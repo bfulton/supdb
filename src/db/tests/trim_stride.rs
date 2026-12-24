@@ -338,6 +338,7 @@ fn a_peak_told_beside_a_look_is_kept() {
         gave: Some((500, 1000, 1000)),
         ..Trim::default()
     });
+    let most = AtomicUsize::new(MOST);
     let read = |beyond, told| {
         let shared = &shared;
         move || {
@@ -352,7 +353,7 @@ fn a_peak_told_beside_a_look_is_kept() {
         Trim::look_of(
             &shared,
             100,
-            MOST,
+            &most,
             TrimFor::Stride,
             read(beyond, told),
             || {},
@@ -360,25 +361,26 @@ fn a_peak_told_beside_a_look_is_kept() {
     };
     assert_eq!(look(50, 1400), None);
     assert_eq!(shared.lock().unwrap().gave, Some((500, 1000, 1400)));
-    // And so are the least a moved limit sets, with what it takes off the
-    // rest, and what handles free.
+    // And so are the least a moved limit sets, with the rest held to its
+    // most, and what handles free.
     {
         let mut t = shared.lock().unwrap();
         (t.least, t.rest) = (9, 300);
     }
     let moved = || {
         let mut t = shared.lock().unwrap();
-        (t.least, t.rest, t.freed) = (7, 70, t.freed + 30);
+        most.store(160, AtomicOrdering::Relaxed);
+        (t.least, t.rest, t.freed) = (7, 160, t.freed + 30);
         let r = Resident {
             beyond: 50,
             anon: 1000,
         };
         Some((r, 0, std::time::Instant::now()))
     };
-    let none = Trim::look_of(&shared, 100, MOST, TrimFor::Stride, moved, || {});
+    let none = Trim::look_of(&shared, 100, &most, TrimFor::Stride, moved, || {});
     assert_eq!(none, None);
     let t = *shared.lock().unwrap();
-    assert_eq!((t.least, t.rest), (7, 70));
+    assert_eq!((t.least, t.rest), (7, 160));
     assert_eq!(t.memos_left(), 30, "the next look's");
     *shared.lock().unwrap() = Trim {
         least: 0,

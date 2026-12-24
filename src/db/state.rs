@@ -1967,26 +1967,30 @@ impl Trim {
     /// work's look, which tells the shared one what it saw (`saw`), waits
     /// for no trim; a peak it told meanwhile of what the last trim left is
     /// kept, where this look has not judged it, and so are the least a moved
-    /// limit set (`Db::limit_moved`), with what it took off `rest`, and what
-    /// handles have freed, which is the next look's.
+    /// limit set (`Db::limit_moved`) and what handles have freed, which is
+    /// the next look's. `most` is read under the lock, at the copy and as it
+    /// is put back: a limit that moves before either is held to there, and
+    /// one that moves after bounds `rest` itself.
     pub(super) fn look_of(
         shared: &std::sync::Mutex<Trim>,
         stride: usize,
-        most: usize,
+        most: &AtomicUsize,
         of: TrimFor,
         read: impl Fn() -> Option<(Resident, usize, std::time::Instant)>,
         trim: impl FnOnce(),
     ) -> Option<usize> {
         let lock = || shared.lock().unwrap_or_else(|e| e.into_inner());
-        let mut own = *lock();
-        let gave = own.look(stride, most, of, read, trim);
+        let most = || most.load(AtomicOrdering::Relaxed);
+        let (mut own, bound) = {
+            let shared = lock();
+            (*shared, most())
+        };
+        let gave = own.look(stride, bound, of, read, trim);
         let mut now = lock();
         if let (None, Some((_, _, seen)), Some(_)) = (gave, now.gave, own.gave) {
             own.saw(seen);
         }
-        if now.least < own.least {
-            own.rest = own.rest.min(now.rest);
-        }
+        own.rest = own.rest.min(most().max(stride));
         (own.least, own.freed) = (now.least, now.freed);
         *now = own;
         gave
@@ -2046,8 +2050,14 @@ impl Trim {
 pub(super) fn trim_free_memory(shared: &Shared, stride: usize, of: TrimFor) {
     let t = std::time::Instant::now();
     let read = || heap::resident().map(|r| (r, shared.cached_bytes(), std::time::Instant::now()));
-    let most = shared.trim_most.load(AtomicOrdering::Relaxed);
-    let gave = Trim::look_of(&shared.trim, stride, most, of, read, heap::trim);
+    let gave = Trim::look_of(
+        &shared.trim,
+        stride,
+        &shared.trim_most,
+        of,
+        read,
+        heap::trim,
+    );
     if let Some(gave) = gave {
         shared.trims.fetch_add(1, AtomicOrdering::Relaxed);
         shared
