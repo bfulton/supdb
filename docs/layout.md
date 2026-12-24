@@ -303,7 +303,7 @@ A file that ends in its own CRC-32C, as an ordered index does, has `head_crc` eq
 
 The open also refuses for what it finds in the log (section 5.6) and in a run (sections 7.3 to 7.5).
 
-Every named segment has an ordered index (section 8). A missing ordered index, or one that fails a check of section 8, is not damage: the open builds it again from the segment. A form file (section 9) is optional. A missing form file, or one that fails a check of section 9, is not damage: it is not used, and reads go to the segment.
+Every named segment has an ordered index (section 8). A missing ordered index, or one that fails a check of section 8, is not damage: the open builds it again from the segment, and reads over it in memory where there is no room to write it. A form file (section 9) is optional. A missing form file, or one that fails a check of section 9, is not damage: it is not used, and reads go to the segment.
 
 ### 3.6 What a slot makes live
 

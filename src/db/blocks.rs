@@ -2150,6 +2150,16 @@ pub(crate) fn vm_flags(p: *const u8) -> String {
     panic!("no mapping holds {p:?}");
 }
 
+/// `bytes` in a mapping of memory, read as a mapped file is: outside what a
+/// store counts of its blocks.
+#[cold]
+#[inline(never)]
+pub(crate) fn map_of(bytes: &[u8]) -> std::io::Result<crate::bytes::MmapBytes> {
+    let mut m = memmap2::MmapMut::map_anon(bytes.len())?;
+    m.copy_from_slice(bytes);
+    Ok(crate::bytes::MmapBytes::from_map(m.make_read_only()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

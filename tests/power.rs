@@ -8512,6 +8512,68 @@ fn an_open_after_the_segment_works_failed_directory_sync_makes_the_names_anew() 
     }
 }
 
+/// An ordered index an open composes again and has no room to write refuses no
+/// store: the open reads over the index in memory, leaves nothing of the file,
+/// and the next one, with room, writes it. With the segments' keys checked at
+/// the open and at their first read, whose open writes a piece's facts as
+/// well; and any other failure of the write refuses the open as it did.
+#[test]
+fn an_open_with_no_room_for_an_ordered_index_reads_over_one_in_memory() {
+    use supdb::KeyCheck::{AtFirstRead, AtOpen};
+    for (name, key_check) in [("ord-no-room", AtOpen), ("ord-no-room-first", AtFirstRead)] {
+        let opts = Options {
+            key_check,
+            compact: false,
+            ..no_runs(common::files(base()))
+        };
+        let d = scratch(name);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for c in 0..12 {
+            write(&mut db, c);
+            db.commit().unwrap();
+        }
+        db.flush().unwrap();
+        db.close().unwrap();
+        let ords = |d: &Path| -> Vec<String> {
+            names(d)
+                .into_iter()
+                .filter(|n| n.starts_with("ord-"))
+                .collect()
+        };
+        let stood = ords(&d);
+        assert!(!stood.is_empty(), "{name}: premise: {:?}", names(&d));
+        for n in &stood {
+            std::fs::remove_file(d.join(n)).unwrap();
+        }
+        let s = cutfs::watch(&[&d]);
+        let refuse = |e: i32| {
+            s.fault(Box::new(move |w, p| {
+                (w.contains("write") && named(p, "ord-")).then_some(e)
+            }));
+        };
+        refuse(libc::EIO);
+        let e = Db::open(&d, opts.clone()).map(drop).unwrap_err();
+        assert!(s.faults() > 0, "{name}: premise: {e}");
+        refuse(libc::ENOSPC);
+        let before = s.faults();
+        let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(s.faults() > before, "{name}: premise, no room for one");
+        assert_eq!(db.ord_rebuilt(), stood.len() as u64, "{name}");
+        assert_eq!(
+            ords(&d),
+            Vec::<String>::new(),
+            "{name}: nothing is left of it"
+        );
+        gone(db, &opts);
+        holds_a_prefix(&d, &opts, 12, 12).unwrap_or_else(|e| panic!("{name}: {e}"));
+        s.fault(Box::new(|_, _| None));
+        holds_a_prefix(&d, &opts, 12, 12).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(ords(&d), stood, "{name}: written once there is room");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A sync of the directory that fails behind a cipher's marker written over
 /// the one that stood leaves the mark as any does: it covers whatever names
 /// the store had made as well.
