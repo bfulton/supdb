@@ -776,6 +776,9 @@ mod pace_runs_tests {
         }
         db.commit().unwrap();
         db.flush().unwrap();
+        // The flush is answered before its landing, and a scan before the
+        // landing ends no run.
+        db.settle().unwrap();
         // A commit that waits for the pass is let go after a minute, and told.
         let (done, told) = std::sync::mpsc::channel::<()>();
         let watch = std::thread::spawn({

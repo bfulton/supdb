@@ -16458,11 +16458,12 @@ fn a_runs_due_commit_whose_log_sync_could_not_chain_the_live_file_drops_its_batc
     db.hold_seal_durable(true);
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         db.seal().unwrap();
-        db.fail_next_wal_write(0);
+        db.fail_next_wal_header();
         let e = sr_commits_answer(&mut db, 0, 10)
             .expect_err("the due commit answers the header that would not write");
         assert!(
-            e.to_string().contains("injected: the log's write failed"),
+            e.to_string()
+                .contains("injected: the log's header was not written"),
             "the premise, the header's write and nothing kept: {e}"
         );
         assert_eq!(
@@ -16613,11 +16614,12 @@ fn dw_whole_batch_cut(tag: &str, due: u32, before: u32) {
         }
         let dropped = db.seal_waits().batches_dropped;
         let _ = Db::trace_dir_io(&real_d, true);
-        db.fail_next_wal_write(0);
+        db.fail_next_wal_header();
         let e = dw_batch(&mut db, to, pad)
             .expect_err("the due commit answers the header that would not write");
         assert!(
-            e.to_string().contains("injected: the log's write failed"),
+            e.to_string()
+                .contains("injected: the log's header was not written"),
             "{tag}: the premise, the header's write and nothing kept: {e}"
         );
         assert_eq!(

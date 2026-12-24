@@ -530,7 +530,8 @@ impl Db {
         if !self.loose_wals.is_empty() || !self.loose_runs.is_empty() {
             self.sync_loose()?;
         }
-        self.wal.chain(&mut self.wal_trace)?;
+        self.wal
+            .chain(&mut self.wal_trace, &mut self.fail_log_sync)?;
         // What the log holds written first (`SyncPolicy::Explicit`), less
         // what a durable segment covers, which the commit every caller has
         // just made dropped (`log_commit`): a write that fails is put back,
