@@ -290,8 +290,11 @@ def flipped(runs):
     return sum(n for at, n in ways.items() if at <= sum(units)) / 2 ** len(units)
 
 
-def verdict(q, runs):
-    """`slower`, `clear` or None (not settled) from a mean log ratio a run."""
+def verdict(q, runs, of=0):
+    """`slower`, `clear` or None (not settled) from a mean log ratio a run, of
+    `of` runs made: what half of them or more did not measure is not settled."""
+    if 2 * len(runs) <= of:
+        return None
     mean = statistics.fmean(runs)
     if COUNTS.search(q):
         # No run grew by a hundredth, or as many did not as did.
@@ -322,25 +325,29 @@ def ruled_out(q, runs):
     return clear * off - statistics.fmean(runs)
 
 
-def again(sample, slow):
-    """The second sitting: {quantity: (mean, runs)} of `slow` slower there too."""
+def again(sample, slow, over=lambda: False):
+    """The second sitting: {quantity: (mean, runs)} of `slow` slower there too.
+    Each is judged to its end, or to the next look past the clock (`over`) once
+    one has failed."""
     got = {q: [] for q in slow}
-    left = set(slow)
+    left, held = set(slow), {}
     for i in range(max(LOOKS)):
         # From the other end of the orders than the first.
         pairs = sample(i + max(LOOKS) // 2)
-        for q in left:
+        for q in left & pairs.keys():
             got[q].append(statistics.fmean(pairs[q]))
         if i + 1 in LOOKS:
             for q in sorted(left):
+                if 2 * len(got[q]) <= i + 1:
+                    continue
                 exact = COUNTS.search(q) and max(got[q]) < -0.01
                 if exact or (statistics.fmean(got[q]) <= -LEAST / 2 and flipped(got[q]) < AGAIN):
-                    return {q: (statistics.fmean(got[q]), len(got[q]))}
-                if verdict(q, got[q]) == "clear":
+                    held[q] = statistics.fmean(got[q]), len(got[q])
+                if q in held or verdict(q, got[q], i + 1) == "clear":
                     left.discard(q)
-            if not left:
+            if not left or (held and over()):
                 break
-    return {}
+    return held
 
 
 class Lengths:
@@ -390,7 +397,7 @@ def settle(sample, over, cpu=False, hopeless=lambda made: False):
                 if CPU.search(q) and not cpu:
                     said[q] = ("read", statistics.fmean(runs), len(runs), None)
                 elif said.get(q, (None,))[0] is None:
-                    said[q] = (verdict(q, runs), statistics.fmean(runs), len(runs), ruled_out(q, runs))
+                    said[q] = (verdict(q, runs, i + 1), statistics.fmean(runs), len(runs), ruled_out(q, runs))
             # One rate slower is the test's verdict; not slower takes them all.
             if all(v[0] for v in said.values()) or any(v[0] == "slower" for v in said.values()):
                 break
@@ -610,7 +617,7 @@ def perf(a, sample=run, pause=time.sleep):
         since, test, slow = owed.pop(0)
         pause(max(0, since + a.gap - time.time()))
         at, ran = time.time(), {}
-        held = again(runs_of(test, ran), slow)
+        held = again(runs_of(test, ran), slow, over)
         slower.extend((test, q, v) for q, v in held.items())
         if not held:
             once.append((test, slow))
@@ -792,6 +799,24 @@ def self_test():
     assert verdict("load handed_bytes_per_byte", [0.0] + [-0.02] * 39) == "slower"
     assert verdict("load handed_bytes_per_byte", [0.0] * 5 + [-0.02] * 3) == "clear"
     assert verdict("load handed_bytes_per_byte", [-0.005, -0.009] * 4) == "clear"
+    # One that half the runs or more did not measure has no verdict, in either
+    # sitting, and a second sitting without it at all is no failure of its own.
+    kept = "snapshot-hold kept_disk_bytes_per_byte"
+
+    def at(some):
+        return lambda i: {"scan entries_per_s": [0.0]} | ({kept: [-0.1]} if i % max(LOOKS) in some else {})
+
+    for some, first, second in (({0}, None, {}), (range(4), None, {}), (range(max(LOOKS)), "slower", {kept: (-0.1, 8)})):
+        assert settle(at(some), lambda: False)[0][kept][0] == first, some
+        rests = {(i + max(LOOKS) // 2) % max(LOOKS) for i in some}
+        got = again(at(rests), [kept])
+        assert {q: (round(m, 9), n) for q, (m, n) in got.items()} == second, (some, got)
+    assert again(at(()), [kept]) == {}
+    # Every rate slower in both sittings is named, the slowest to say so too;
+    # past the clock the first to fail ends it.
+    mixed = lambda i: {"a ops_per_s": [-0.1], "b ops_per_s": [0.02 if i % 40 in range(20, 23) else -0.1], "c ops_per_s": [0.0]}
+    assert sorted(again(mixed, ["a ops_per_s", "b ops_per_s", "c ops_per_s"])) == ["a ops_per_s", "b ops_per_s"]
+    assert list(again(mixed, ["a ops_per_s", "b ops_per_s", "c ops_per_s"], lambda: True)) == ["a ops_per_s"]
     # The CPU of every thread is taken, and has a rate's rule where it is judged.
     assert judged("scan cpu_us_per_op") and judged("scan cpu_us_per_op_3t")
     assert not judged("beside-rewrite cpu_us_per_op") and not judged("lag-burst cpu_us_per_op_upd1pct")
