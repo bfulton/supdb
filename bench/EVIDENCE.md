@@ -65,9 +65,12 @@ hundred thousand and a million keys, two sittings each, reads on three threads
 first. It costs at a million: scans 0.68x and 0.89x and mix A with adjacent hot
 keys 0.86x and 0.87x (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-nopin
 SIZE --passes load,read,read-threaded,scan,mixes`, `--reps 5` and `3`, at
-`90c9c0a5c`). It costs the ordered load at a million keys too; the shuffled load
-beside it was not kept. The arm keeps it for the reads, and
-`rocksdb-tuned-nopin` is the arm without it.
+`90c9c0a5c`). Both loads are level at a million keys, the ordered 1.00x [0.97,
+1.04] and the shuffled 1.00x [0.98, 1.03], at 95% over the pairs
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-nopin 1000000 --passes load
+--reps 10 --pairs load`, two sittings with the arms swapped in the second, at
+`cf6f8ed23`). The arm keeps it for the reads, and `rocksdb-tuned-nopin` is the
+arm without it.
 
 **Blocks of 16 KiB** over 4 KiB, at a hundred thousand and a million keys:
 reads on two threads 1.03x-1.22x in every sitting, scans 0.95x-1.47x and

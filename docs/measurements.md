@@ -638,12 +638,17 @@ converts a partition once the saving would repay it
 (`Options::zpages_stride_convert`).
 
 - At ten million keys under 1.25 GiB, against the block form alone, every cell
-  taken but the ordered load reads ahead in both orders of the arms: reads
+  taken but the ordered load read ahead in both orders of the arms: reads
   2.16-3.8x, scans 1.79-2.24x, C 3.77x and 2.42x, D 2.63x and 2.76x, A 1.22x and
   1.15x, E 1.13x, the scrambled mixes 1.23-3.07x. `pair.sh
   supdb-zstridealldropagaincdrop supdb 10000000 --bound 1342177280 --passes $ROW
-  --ops-div 10 --reps 4`, at `9e47454`. The form costs the ordered load; the
-  shuffled load beside it was not kept.
+  --ops-div 10 --reps 4`, at `9e47454`.
+- Neither load is told apart from the block form's there: the ordered 0.97x
+  [0.93, 1.01] and the shuffled 0.97x [0.94, 1.00], at 95% over the pairs, each
+  behind in 12 of 16 pairs. The ordered load leaves 1.12-1.13x the bytes on disk
+  and takes 0.64x the processor time an operation. `pair.sh supdb supdb-zloadend
+  10000000 --bound 1342177280 --passes load --ops-div 10 --reps 8 --pairs load`,
+  two sittings with the arms swapped in the second, at `cf6f8ed23`.
 - At three million keys under 1.25 GiB, where every form fits, it reads point
   reads 1.2-1.85x of the raw form, C 1.9-2.2x and D 1.5-1.7x, and A and E
   0.7-0.8x. `pair.sh A B SIZE --bound BYTES --passes $ROW --reps 1 --ops-div 10`,
