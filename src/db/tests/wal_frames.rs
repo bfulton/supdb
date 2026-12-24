@@ -475,6 +475,27 @@ fn a_sync_makes_none_of_a_loose_file_or_run_a_landing_retired() {
     }
 }
 
+/// A file begun while a run is still loose says so, though the log closed
+/// for it holds nothing: a power cut that takes the run's end leaves a gap
+/// before the new file.
+#[test]
+fn a_file_begun_past_a_loose_run_says_so() {
+    let (dir, mut db) = loose_store("loose-past-run", Options::default());
+    db.hold_seal_landing(true);
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    let premise = (db.log_unsynced(), db.loose_runs.len(), db.loose_wals.len());
+    let rotated = db.rotate_wal();
+    let said = (db.wal.loose, db.wal.after_run);
+    db.hold_seal_landing(false);
+    assert_eq!(premise, (false, 1, 0), "premise: the run alone is loose");
+    rotated.unwrap();
+    assert_eq!(said, (true, true));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An open of v0.1.0's sealed log cuts the frames it holds back to their
 /// last whole batch (`wal_whole_end`), a pass of checksums over every one
 /// of them, only where a record may stand past where the log's records

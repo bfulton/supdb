@@ -210,6 +210,38 @@ fn a_run_cut_short_ends_the_history_before_the_run_after_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A run whose commit no sync covered, under a `seal_bytes` that closes it
+/// at once, a commit of nothing, and a commit of the log's: a power cut that
+/// takes the run and keeps the log leaves a history that ends before the
+/// run, whatever the commit of nothing made of the log.
+#[test]
+fn a_commit_of_nothing_behind_a_loose_run_leaves_a_log_that_ends_there() {
+    let d = scratch("empty-commit");
+    let opts = Options {
+        seal_bytes: 0,
+        ..buffered()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_seal_landing(true);
+    db.append(b"m", b"run");
+    db.commit().unwrap();
+    assert_eq!(db.runs_unsynced(), (None, 1), "premise: closed, loose");
+    db.commit().unwrap();
+    db.append(b"a", b"log");
+    db.commit().unwrap();
+    db.crash();
+    std::fs::remove_file(run_file(&d, 0)).unwrap();
+    let db = Db::open(&d, opts).unwrap();
+    for k in [b"m", b"a"] {
+        assert!(
+            values(&db, k).is_empty(),
+            "{k:?}: past the run that is gone"
+        );
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A run that closed unsynced, frames in the log after it, and a crash
 /// that kept the frames and not the run's file at all: young enough that
 /// its name had not reached the directory. The frames stand past the run's

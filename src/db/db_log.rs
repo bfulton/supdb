@@ -359,9 +359,10 @@ impl Db {
         // So a store whose policy never syncs keeps a name per closed file
         // still owed a sync and not one per rotation of its life.
         self.forget_retired();
-        // An older file still loose is before the new one too, whatever
-        // the one closed here holds.
-        let loose = unsynced || after_run || !self.loose_wals.is_empty();
+        // An older file or run still loose is before the new one too,
+        // whatever the one closed here holds.
+        let past_run = after_run || !self.loose_runs.is_empty();
+        let loose = unsynced || past_run || !self.loose_wals.is_empty();
         // The description the frames were written through, kept to the
         // file's sync: a dup of it, the same description, outliving the
         // `Wal` it belongs to. Asked for before anything moves, so that one
@@ -379,7 +380,7 @@ impl Db {
         } else {
             None
         };
-        let kind = if after_run {
+        let kind = if past_run {
             WAL_LOOSE_RUN
         } else if loose {
             WAL_LOOSE
