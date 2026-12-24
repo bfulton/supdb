@@ -309,7 +309,7 @@ fn a_stores_own_bytes_are_the_most_since_its_last_trim() {
         .bytes
         .fetch_sub(200, AtomicOrdering::Relaxed);
     assert_eq!(sh.own_bytes(), 300, "the most, with 100 held now");
-    trim_free_memory(&sh, 1, TrimFor::Quiet);
+    trim_free_memory(&sh, 0, TrimFor::Quiet);
     assert_eq!(sh.trims.load(AtomicOrdering::Relaxed), 1, "premise");
     assert_eq!(sh.own_bytes(), 100, "after a trim");
     sh.retired_forms

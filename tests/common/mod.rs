@@ -448,8 +448,7 @@ pub fn dead_arena(bytes: usize) -> Vec<u8> {
         for _ in 0..bytes >> 20 {
             held.push(vec![1u8; 1 << 20]);
         }
-        let mut keeper = vec![0u8; 2 << 20];
-        keeper[0] = 1;
+        let keeper = vec![1u8; 2 << 20];
         std::hint::black_box(&held);
         keeper
     })

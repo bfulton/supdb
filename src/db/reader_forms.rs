@@ -1802,17 +1802,18 @@ impl Reader {
     /// it has grown since into room that comes and goes
     /// (`grow_auto_budget`), or, where there is none, of what the writer's
     /// cache holds and no less than `HELD_FORMS_LEAST`: the replaced ones
-    /// that wait, and, where a
-    /// caller's pin stands that will hold them, the published ones the
-    /// writer has replaced in its own table since its last publish
-    /// (`Shared::forms_over`), which that publish retires. Past it nothing
-    /// is made beside a form a pin may hold: a pass drops the block it
-    /// would copy to write into (`copy_refused`), or whose clean form the
-    /// write would grow; a publish marks a block and leaves its form owed;
-    /// no fill builds; and a scan of the writer's walks a block with no
-    /// form from its sources (`short_of_room`). So a pin that stands, a
-    /// cursor's or a long scan's, costs that and the forms it found,
-    /// however long it stands beside commits, and nobody waits for it.
+    /// that wait, those a replaced state was left with among them
+    /// (`leave_form`), and, where a caller's pin stands that will hold
+    /// them, the published ones the writer has replaced in its own table
+    /// since its last publish (`Shared::forms_over`), which that publish
+    /// retires. Past it nothing is made beside a form a pin may hold: a
+    /// pass drops the block it would copy to write into (`copy_refused`),
+    /// or whose clean form the write would grow; a publish marks a block
+    /// and leaves its form owed; no sparse form becomes a copy; and a block
+    /// with no form is walked from its sources (`short_of_room`). So a pin
+    /// that stands, a cursor's or a long scan's, costs that and the forms
+    /// it found, however long it stands beside commits, and nobody waits
+    /// for it.
     pub(super) fn held_forms_past(&self) -> bool {
         let given = self.opts.scan_cache_bytes.max(self.shared.auto_cache_bytes);
         let most = match given {
@@ -2937,9 +2938,6 @@ impl Reader {
             {
                 continue;
             }
-            if self.held_forms_past() {
-                return;
-            }
             if let Err(e) = table.snap_at(self, seg, unsealed) {
                 self.form_not_made(&e);
                 return;
@@ -3349,9 +3347,6 @@ impl Reader {
                 } else if table.is_unbuildable(b) {
                     whole = false;
                     continue;
-                }
-                if self.held_forms_past() {
-                    return false;
                 }
                 self.shared.forms_events[6].fetch_add(1, AtomicOrdering::Relaxed);
                 let t_build = std::time::Instant::now();
@@ -4783,6 +4778,10 @@ impl Reader {
         let Cached::Sparse(sb) = &*form else {
             return Ok(());
         };
+        // A copy is larger than the form, whoever holds it.
+        if self.slot.is_none() && self.held_forms_past() {
+            return Ok(());
+        }
         // Past the slot's and the one here, the state's or a reader's.
         if std::sync::Arc::strong_count(&form) > 2 && self.copy_refused(at, b, &form) {
             return Ok(());

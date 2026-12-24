@@ -4517,21 +4517,21 @@ impl Maint {
     /// since the look before, with no commit and no cache grown or shrunk,
     /// has nothing about to take the memory again (`TrimFor::Quiet`), and
     /// the loop does not sleep for good before one look has found it so
-    /// (`clock_due`). At most once a period, but for handles that went
-    /// (`handles_freed_due`): a loop that looks again at the floor calls it
-    /// each turn. And only for a store that held a stride since its last
-    /// trim (`Shared::own_bytes`): the walk and the trim take the lock of
-    /// every arena, for as long as what the whole program has free in it
-    /// takes, and a smaller store has left it nothing to give back.
+    /// (`clock_due`). At most once a period: a loop that looks again at the
+    /// floor calls it each turn, as one that handles left something to look
+    /// at does until the period is up (`fall_asleep`). And only for a store
+    /// that held a stride since its last trim (`Shared::own_bytes`): the
+    /// walk and the trim take the lock of every arena, for as long as what
+    /// the whole program has free in it takes, and a smaller store has left
+    /// it nothing to give back.
     pub(super) fn trim_ask(&mut self, now: std::time::Instant) {
         let stride = self.opts.forms_trim_bytes;
         if stride == 0 {
             return;
         }
-        if !self.shared.handles_freed_due(stride)
-            && self
-                .trim_last
-                .is_some_and(|t| now.saturating_duration_since(t) < SHORT_LOOK_PERIOD)
+        if self
+            .trim_last
+            .is_some_and(|t| now.saturating_duration_since(t) < SHORT_LOOK_PERIOD)
         {
             return;
         }
@@ -4574,6 +4574,7 @@ impl Maint {
                 .store(true, AtomicOrdering::Release);
         }
         self.shared.trim_wanted.store(true, AtomicOrdering::Release);
+        IdleCounts::add(&self.shared.idle.trim_wants);
         if let Some(t) = self.shared.trim_thread.get() {
             t.unpark();
         }
