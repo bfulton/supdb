@@ -101,8 +101,7 @@ SLOTS = {
     ("RocksDB", "buffered"): ["rocksdb-tuned-nosync"],
 }
 # A row whose only buffered RocksDB arm is RocksDB as it ships is drawn
-# without it: ROADMAP.md quotes no buffered RocksDB number until the arm is
-# tuned, and `rocksdb-nosync` is not.
+# without it.
 ARM_TEXT = {
     "lmdb": "LMDB as it opens by default",
     "lmdb-nordahead": "LMDB with readahead off",
@@ -705,7 +704,7 @@ def ooc_figure(T, groups, foot):
     w = 11.0 if ng > 1 else 7.6
     h = n * 0.36 + 3.15
     fig = plt.figure(figsize=(w, h), dpi=200)
-    fig.text(0.008, 1 - 0.15 / h, "Out of core: 5M keys under 640 MiB", fontsize=17, weight="bold", va="top", color=T["ink"])
+    fig.text(0.008, 1 - 0.15 / h, "Out of core", fontsize=17, weight="bold", va="top", color=T["ink"])
     fig.text(
         0.008,
         1 - 0.55 / h,
@@ -1119,7 +1118,7 @@ def meta_of(row, cells):
     return (
         f"One run, every arm interleaved rep by rep · {reps} reps per cell · median with the order statistics' interval of the median "
         f"(the suite's statistic) · supdb {row['sha'][:7]} · {date} · {m['cpu_model']}, {m['cpus']} vCPU, "
-        f"{m['mem_total_kb'] / 1048576:.1f} GiB, {m['virtualised']} · 16-byte keys, 100-byte values"
+        f"{m['mem_total_kb'] / 1048576:.1f} GiB, {m['virtualised']} · 16-byte keys{' of random ids' if row.get('keys') == 'Ids' else ''}, {row.get('value_size') or 100}-byte values"
     )
 
 
@@ -1197,7 +1196,7 @@ def main():
         if groups:
             ooc_foot = (
                 "bench ab, two arms a process, three pairs a sitting after a warmup pair, the order swapped between sittings; "
-                "--bound 671088640, a cgroup memory limit of 640 MiB over the process and its page cache; reads divided by ten; "
+                "under a cgroup memory limit over the process and its page cache (--bound); reads divided by ten; "
                 + " · ".join(
                     f"against {g['title']}: supdb {arm_note(g['sittings'][0]['sup'])}, at {', '.join(sorted({s['sha'] for s in g['sittings']}))}"
                     for g in groups
@@ -1224,7 +1223,7 @@ def main():
         page.append(
             "<p class=note>This row's buffered RocksDB arm is RocksDB as it ships (<code>rocksdb-nosync</code>: no Bloom filter, "
             "default block cache and write buffers) while its durable arm is tuned, so buffered RocksDB is left out of every figure "
-            "and table here: <code>ROADMAP.md</code> quotes no buffered RocksDB number until that arm is tuned.</p>\n"
+            "and table here.</p>\n"
         )
     page.append(figure_html("fig0-summary", "Summary: supdb's advantage over each comparator", cap["fig0-summary"]))
     if comp:
@@ -1245,7 +1244,7 @@ def main():
         page.append(figure_html(spec["name"], spec["title"], cap[spec["name"]]))
         page.append(table_html(cells, sizes, table_specs(spec)))
     if groups:
-        page.append(figure_html("fig7-out-of-core", "Out of core: 5M keys under 640 MiB", args.ooc_note or "Out of core."))
+        page.append(figure_html("fig7-out-of-core", "Out of core", args.ooc_note or "Out of core."))
         page.append(ooc_table_html(groups))
     page.append(
         "<p style=\"color:var(--muted);font-size:12px;margin-top:24px\">Raw per-rep samples: <a href=\"cells.csv\">cells.csv</a>. "

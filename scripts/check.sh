@@ -18,8 +18,8 @@
 # A check defined in one place cannot be running in one of them and not the
 # other.
 #
-# A limit is a check: the unit tests over a minute and a `ci` job over 20
-# (scripts/tier.py) fail, and are made to fit by making something faster,
+# A limit is a check: the unit tests over a minute, a `ci` job over 20 and
+# the timing job over 30, 20 of them measuring (scripts/tier.py), fail, and are made to fit by making something faster,
 # moving it to `main` or deleting it, never by a longer limit. The whole of
 # `ci` on one machine is longer than its limit, which is each CI job's, so
 # there it is timed and not limited.
@@ -276,7 +276,7 @@
 #            tree and once for each red input
 #   machine  the suite's machine capture on an Apple Silicon host: `bench
 #            machine` read its line size and read 128. Not in the default
-#            set: it is that host's alone, and refuses any other. `ci`'s
+#            set: it is that host's alone, and refuses any other. `main.yml`'s
 #            `machine` job runs it on a macOS runner
 #   cipher   every test on the library built with its cipher: the test
 #            group's whole run on the other build, then three of
