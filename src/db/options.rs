@@ -2642,10 +2642,10 @@ pub struct Options {
     /// The forms' buffers are blocks of the store's own pool and not the
     /// allocator's (`form_pool`): what of them nobody asks for goes back at
     /// the same looks, whatever this says, and every idle one before a trim
-    /// for room or for quiet. This is for the rest: the smallest forms and
-    /// the structures around them, which go back to the arena their thread
-    /// took them from, and an arena gives memory to the system only from
-    /// its top.
+    /// for room or for quiet. This is for the rest: the handles' memos, and
+    /// the buffers a machine of large pages has no block for, which go back
+    /// to the arena their thread took them from, and an arena gives memory to
+    /// the system only from its top.
     /// The trim runs on a thread of its own, so the segment work (a
     /// seal's landing, a flush's answer, a merge's publish) does not wait
     /// for it; but it returns each arena's pages with that arena's lock
@@ -2658,6 +2658,12 @@ pub struct Options {
     /// build still links.
     #[doc(hidden)]
     pub forms_trim_bytes: usize,
+    /// The forms' buffers are cut from blocks of the store's own
+    /// (`FormPool`), which any thread's next form takes again and which go
+    /// back to the system with no lock of the allocator's held. Off, they are
+    /// the allocator's, and go back by the trim alone.
+    #[doc(hidden)]
+    pub form_pool: bool,
     /// The forms are built and grown to fit, with their three parts
     /// (`forms_fit_shed`, `forms_fit_sweep`, `forms_trim_bytes`), while
     /// the store is short of memory and not otherwise: while its
@@ -4529,6 +4535,7 @@ impl Default for Options {
             forms_fit_shed: true,
             forms_fit_sweep: true,
             forms_trim_bytes: 32 << 20,
+            form_pool: true,
             forms_fit_when_short: true,
             wal_hold_bytes: 64 << 20,
             held_frames: true,

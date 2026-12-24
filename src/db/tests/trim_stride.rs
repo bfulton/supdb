@@ -290,8 +290,8 @@ fn a_look_is_worth_it_only_where_something_moved() {
     assert!(worth(&t, 1030, 500, TrimFor::Quiet, now));
 }
 
-/// A store's own count for its trims (`Shared::own_bytes`) is the most of the
-/// allocator's its forms held since its last trim.
+/// A store's own count for its trims (`Shared::own_bytes`) is the most it
+/// held since its last trim.
 #[test]
 fn a_stores_own_bytes_are_the_most_since_its_last_trim() {
     if !Db::trim_supported() {
@@ -311,17 +311,20 @@ fn a_stores_own_bytes_are_the_most_since_its_last_trim() {
     )
     .unwrap();
     let sh = db.shared.clone();
-    // Buffers of forms, too small for a block of the pool's.
-    let small = |n| FormBuf::<u8>::with_capacity(n, sh.own().form_pool());
-    let (one, two) = (small(200), small(100));
-    let block = small(64 << 10);
-    assert_eq!(sh.own_bytes(), 300, "and no block of the pool's");
-    drop(one);
+    sh.retired_forms
+        .bytes
+        .fetch_add(300, AtomicOrdering::Relaxed);
+    assert_eq!(sh.own_bytes(), 300);
+    sh.retired_forms
+        .bytes
+        .fetch_sub(200, AtomicOrdering::Relaxed);
     assert_eq!(sh.own_bytes(), 300, "the most, with 100 held now");
     trim_free_memory(&sh, 0, TrimFor::Quiet);
     assert_eq!(sh.trims.load(AtomicOrdering::Relaxed), 1, "premise");
     assert_eq!(sh.own_bytes(), 100, "after a trim");
-    drop((two, block));
+    sh.retired_forms
+        .bytes
+        .fetch_sub(100, AtomicOrdering::Relaxed);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

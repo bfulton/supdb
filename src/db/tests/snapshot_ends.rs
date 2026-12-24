@@ -1805,7 +1805,12 @@ fn a_store_with_no_budget_bounds_what_a_standing_cursor_holds() {
 /// drop of all it holds leaves none to that publish.
 #[test]
 fn a_form_the_writer_lets_go_of_is_retired_once() {
-    let (dir, mut db) = published("snapshot-ends-leave", inline());
+    // The forms the allocator's, for what the close trims by to be of them.
+    let opts = Options {
+        form_pool: false,
+        ..inline()
+    };
+    let (dir, mut db) = published("snapshot-ends-leave", opts);
     for i in (0..4000u32).step_by(7) {
         db.put(&i.to_be_bytes(), &[2; 100]);
     }
@@ -1833,8 +1838,7 @@ fn a_form_the_writer_lets_go_of_is_retired_once() {
     assert!(db.leave_form(0, 0, &two), "another is published there");
     assert!(db.leave_form(usize::MAX, 0, &one), "none is");
     assert_eq!(kept(), db.fbytes(&one) + db.fbytes(&two));
-    // What a close trims by is the allocator's part of the forms.
-    assert_eq!(db.own_at_close(), sh.heap_forms());
+    assert_eq!(db.own_at_close(), kept() + db.fs().cache_bytes.get());
     {
         let tables = db.fs().tables.borrow();
         let mut held = tables[0].borrow_mut();

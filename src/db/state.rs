@@ -3104,9 +3104,12 @@ impl Shared {
     }
 
     /// The allocator's bytes of the forms' buffers, whose fall is what a trim
-    /// may find to give back.
+    /// may find to give back: every form's with no pool of them.
     pub(super) fn heap_forms(&self) -> usize {
-        self.own().formed().map_or(0, |p| p.heap_bytes())
+        match self.own().formed() {
+            Some(pool) => pool.heap_bytes(),
+            None => self.cached_bytes(),
+        }
     }
 
     /// The reads the handles made of a store with pieces and no partition

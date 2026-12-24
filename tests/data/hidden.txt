@@ -37,6 +37,7 @@ Options::direct_puts	arm	supdb-putlog
 Options::drain_answers_readable	arm	supdb-drainstrict
 Options::drain_syncs_beside	arm	supdb-ingestsyncbeside
 Options::flush_schedules	arm	supdb-ingestleave
+Options::form_pool	arm	supdb-noformpool
 Options::forms_convert_from	arm	supdb-convert16, supdb-densefrom, supdb-ingestconvert16
 Options::forms_convert_reads	arm	supdb-densefrom, supdb-ingestdensefrom
 Options::forms_convert_yield	arm	supdb-ingestnoyield, supdb-noyield

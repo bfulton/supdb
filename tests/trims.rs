@@ -5,6 +5,10 @@
 //! What is resident beyond the allocator's use is the process's, and so are
 //! the arenas that threads which ended leave to the next, so each test runs
 //! in a process of its own (`in_a_process_of_its_own`).
+//!
+//! The forms here are the allocator's (`Options::form_pool` off): what the
+//! store's own pool of them holds goes back by itself
+//! (`src/db/tests/form_blocks.rs`).
 
 mod common;
 use common::{dead_arena, kv, scratch, wait_for_with};
@@ -47,14 +51,11 @@ fn stays<T>(keeper: T) {
 }
 
 /// `keys` keys written, flushed and written again, for a scan's forms to be
-/// copies of the live table's. The values are short and of two lengths: a
-/// form has its keys and its entries apart then, in buffers of the
-/// allocator's and not blocks of the store's pool, which goes back by itself
-/// (`src/db/tests/form_blocks.rs`).
+/// copies of the live table's.
 fn written_twice(db: &mut Db, keys: u32) {
     for v in [1u8, 2] {
         for i in 0..keys {
-            db.put(&i.to_be_bytes(), &[v; 41][i as usize % 2..]);
+            db.put(&i.to_be_bytes(), &[v; 100]);
         }
         db.commit().unwrap();
         if v == 1 {
@@ -83,6 +84,7 @@ fn what_dropped_handles_free_goes_back_every_time() {
         &dir,
         Options {
             forms_trim_bytes: stride,
+            form_pool: false,
             // Every value stays in the live table, for the handles' forms
             // to be copies of.
             seal_bytes: 256 << 20,
@@ -90,7 +92,7 @@ fn what_dropped_handles_free_goes_back_every_time() {
         },
     )
     .unwrap();
-    let keys = 150_000u32;
+    let keys = 60_000u32;
     written_twice(&mut db, keys);
     // The allocator's threshold for a mapping of its own raised past the
     // keepers' two megabytes.
@@ -169,7 +171,7 @@ fn a_close_gives_back_what_its_store_freed() {
     drop(dead_arena(MB));
     for round in 0..3 {
         let (dir, mut db) = closing_store();
-        let keys = 100_000;
+        let keys = 40_000;
         written_twice(&mut db, keys);
         Db::trim_now();
         let base = beyond();
@@ -228,6 +230,7 @@ fn closing_store() -> (std::path::PathBuf, Db) {
             upkeep: supdb::Upkeep::Inline,
             publish_in_background: false,
             forms_trim_bytes: 4 * MB,
+            form_pool: false,
             seal_bytes: 256 << 20,
             ..common::options()
         },
@@ -269,6 +272,7 @@ fn quiet_store(name: &str, stride: usize) -> (std::path::PathBuf, Db) {
         &dir,
         Options {
             forms_trim_bytes: stride,
+            form_pool: false,
             zpages: supdb::ZPages::Off,
             forms_fit_when_short: false,
             merge_plan_idle: false,
@@ -312,7 +316,7 @@ fn what_stood_beside_scans_goes_back_once_they_end() {
     }
     let stride = 4 * MB;
     let (dir, mut db) = quiet_store("trims-scans", stride);
-    let keys = 150_000u32;
+    let keys = 60_000u32;
     written_twice(&mut db, keys);
     // The allocator's threshold for a mapping of its own raised past the
     // keepers' two megabytes.
@@ -428,7 +432,7 @@ fn handles_in_turn_are_counted_one_at_a_time() {
         return;
     }
     let (dir, mut db) = closing_store();
-    let keys = 5_000;
+    let keys = 2_000;
     written_twice(&mut db, keys);
     let mut held = 0;
     for _ in 0..40 {
@@ -464,7 +468,7 @@ fn what_handles_free_beside_a_sleep_goes_back() {
     }
     let stride = 4 * MB;
     let (dir, mut db) = quiet_store("trims-asleep", stride);
-    let keys = 150_000u32;
+    let keys = 60_000u32;
     written_twice(&mut db, keys);
     // The allocator's threshold for a mapping of its own raised past the
     // keepers' two megabytes.

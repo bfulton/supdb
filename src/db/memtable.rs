@@ -254,6 +254,9 @@ impl StoreBytes {
     pub(super) fn floored(&self, opts: &Options, auto: usize) -> AtomicUsize {
         let floor = auto.max(opts.scan_cache_bytes);
         self.cache_floor.store(floor, AtomicOrdering::Relaxed);
+        if !opts.form_pool {
+            let _ = self.forms.set(None);
+        }
         let memos = opts.memory_budget.map_or(0, zselect::stated_memos);
         self.memos_most.store(memos, AtomicOrdering::Relaxed);
         // A store that keeps no room grants nothing by its readings.
@@ -295,7 +298,8 @@ impl StoreBytes {
             ("pieces' pool", kept(1)),
             (
                 "forms' pool",
-                self.formed().map_or(0, |p| p.idle_bytes()) as u64,
+                self.formed()
+                    .map_or(0, |p| p.idle_bytes() + p.slack_bytes()) as u64,
             ),
             ("handles' memos", self.memos.load(AtomicOrdering::Relaxed)),
             (

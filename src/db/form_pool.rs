@@ -18,6 +18,10 @@
 //! untouched since the last two looks is what `look` gives back, a share at
 //! a time, and `release` gives back all of it.
 //!
+//! A buffer too small for a block has a part of one: a slab is a block of
+//! class `SLAB` cut into parts of one of `PARTS`, and a block nobody has again
+//! once the last part of it comes back.
+//!
 //! One short lock a class: under it a stack is pushed, popped or cut, and
 //! nothing is mapped, advised or allocated.
 
@@ -44,10 +48,18 @@ const SIZES: [usize; 19] = {
     out
 };
 
-/// A buffer of at least this many bytes is a block: under it more than a
-/// quarter of the smallest would be left over, and the allocator's own
-/// small chunks serve it.
-const FROM: usize = 6 << 10;
+/// The parts' lengths, two a doubling, for a buffer too small for a block.
+const PARTS: [usize; 14] = [
+    64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144,
+];
+
+/// The class of the blocks parts are cut from, and their length, which such
+/// a block starts at a multiple of.
+const SLAB: usize = 6;
+const SLAB_BYTES: usize = SIZES[SLAB];
+
+/// Where a slab's first part starts: past its `Head`, on a line of its own.
+const PARTS_AT: usize = 64;
 
 /// A mapping's bytes.
 const CHUNK: usize = 1 << 20;
@@ -60,7 +72,7 @@ const LOOK_PART: usize = 8;
 /// The class of a buffer of `bytes`, none where it is no block.
 #[inline]
 fn class_of(bytes: usize) -> Option<usize> {
-    if bytes < FROM || bytes > SIZES[SIZES.len() - 1] {
+    if bytes <= PARTS[PARTS.len() - 1] || bytes > SIZES[SIZES.len() - 1] {
         return None;
     }
     Some(SIZES.partition_point(|&s| s < bytes))
@@ -188,6 +200,167 @@ impl Class {
     }
 }
 
+/// What a slab says of itself, at its start: a block of class `SLAB` cut into
+/// parts of one length. Its class's lock covers it.
+struct Head {
+    /// The slabs with a part to give, a list both ways; null at its ends.
+    next: *mut Head,
+    prev: *mut Head,
+    /// The offsets of the last part given back, whose first bytes are the
+    /// offset of the one before it, and of the parts never given out.
+    free: u32,
+    fresh: u32,
+    used: u32,
+}
+
+/// The slabs of one length of part that have one to give.
+#[repr(align(128))]
+struct Parts {
+    open: Mutex<Open>,
+    /// The bytes of the slabs, and of the parts of them that are out.
+    slabs: AtomicUsize,
+    out: AtomicUsize,
+}
+
+struct Open(*mut Head);
+
+// SAFETY: the slabs a list names are the pool's, reached under its lock.
+unsafe impl Send for Open {}
+
+impl Open {
+    /// # Safety
+    /// `h` is a slab's on no list.
+    unsafe fn link(&mut self, h: *mut Head) {
+        // SAFETY: the caller's word, and every slab listed stands.
+        unsafe {
+            (*h).next = self.0;
+            (*h).prev = std::ptr::null_mut();
+            if let Some(n) = self.0.as_mut() {
+                n.prev = h;
+            }
+        }
+        self.0 = h;
+    }
+
+    /// # Safety
+    /// `h` is on this list.
+    unsafe fn unlink(&mut self, h: *mut Head) {
+        // SAFETY: the caller's word, and every slab listed stands.
+        unsafe {
+            let (next, prev) = ((*h).next, (*h).prev);
+            match prev.as_mut() {
+                Some(p) => p.next = next,
+                None => self.0 = next,
+            }
+            if let Some(n) = next.as_mut() {
+                n.prev = prev;
+            }
+        }
+    }
+
+    /// A part of `size` bytes of slab `h`, which has one and is on this list
+    /// unless it was its last.
+    ///
+    /// # Safety
+    /// `h` is on this list, of parts of `size` bytes.
+    unsafe fn part(&mut self, h: *mut Head, size: usize) -> *mut u8 {
+        // SAFETY: a slab on the list has a part free, given back or never
+        // given out, and nobody else has it.
+        unsafe {
+            let at = if (*h).free != 0 {
+                let at = (*h).free;
+                (*h).free = h.byte_add(at as usize).cast::<u32>().read();
+                at
+            } else {
+                let at = (*h).fresh;
+                (*h).fresh += size as u32;
+                at
+            };
+            (*h).used += 1;
+            if (*h).free == 0 && (*h).fresh as usize + size > SLAB_BYTES {
+                self.unlink(h);
+            }
+            h.byte_add(at as usize).cast()
+        }
+    }
+}
+
+impl Parts {
+    fn new() -> Parts {
+        Parts {
+            open: Mutex::new(Open(std::ptr::null_mut())),
+            slabs: AtomicUsize::new(0),
+            out: AtomicUsize::new(0),
+        }
+    }
+
+    fn lock(&self) -> impl std::ops::DerefMut<Target = Open> + '_ {
+        self.open.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A part of `size` bytes of a slab that has one.
+    fn take(&self, size: usize) -> Option<*mut u8> {
+        let mut open = self.lock();
+        let h = open.0;
+        // SAFETY: the first of the list, by its lock.
+        let p = (!h.is_null()).then(|| unsafe { open.part(h, size) })?;
+        self.out.fetch_add(size, AtomicOrdering::Relaxed);
+        Some(p)
+    }
+
+    /// `slab`, a block nobody else has, made one of this length's, and its
+    /// first part.
+    fn take_of(&self, slab: NonNull<u8>, size: usize) -> *mut u8 {
+        let h = slab.cast::<Head>().as_ptr();
+        self.slabs.fetch_add(SLAB_BYTES, AtomicOrdering::Relaxed);
+        self.out.fetch_add(size, AtomicOrdering::Relaxed);
+        // SAFETY: a whole block, the caller's alone until it is listed.
+        unsafe {
+            h.write(Head {
+                next: std::ptr::null_mut(),
+                prev: std::ptr::null_mut(),
+                free: 0,
+                fresh: PARTS_AT as u32,
+                used: 0,
+            });
+            let mut open = self.lock();
+            open.link(h);
+            open.part(h, size)
+        }
+    }
+
+    /// Part `p` back from its buffer; its slab where that was the last of it
+    /// out, which is a block nobody has.
+    ///
+    /// # Safety
+    /// `p` is a part of `size` bytes of this length's that nobody has.
+    unsafe fn put(&self, p: *mut u8, size: usize) -> Option<NonNull<u8>> {
+        let at = p as usize % SLAB_BYTES;
+        let mut open = self.lock();
+        self.out.fetch_sub(size, AtomicOrdering::Relaxed);
+        // SAFETY: a slab starts at a multiple of its length, with its head,
+        // which the lock covers; the part is the caller's to give.
+        unsafe {
+            let h = p.byte_sub(at).cast::<Head>();
+            let full = (*h).free == 0 && (*h).fresh as usize + size > SLAB_BYTES;
+            p.cast::<u32>().write((*h).free);
+            (*h).free = at as u32;
+            (*h).used -= 1;
+            if (*h).used > 0 {
+                if full {
+                    open.link(h);
+                }
+                return None;
+            }
+            if !full {
+                open.unlink(h);
+            }
+            self.slabs.fetch_sub(SLAB_BYTES, AtomicOrdering::Relaxed);
+            Some(NonNull::new_unchecked(h.cast()))
+        }
+    }
+}
+
 /// What a pool holds, in bytes: its mappings, and the idle blocks' whose
 /// pages are resident.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -199,6 +372,7 @@ pub(super) struct PoolBytes {
 /// A store's pool of blocks for `FormBuf`.
 pub(super) struct FormPool {
     classes: [Class; SIZES.len()],
+    parts: [Parts; PARTS.len()],
     /// Every mapping, and how many of them each class was cut from.
     chunks: std::sync::Mutex<Vec<usize>>,
     /// The blocks each class was cut into.
@@ -212,8 +386,8 @@ pub(super) struct FormPool {
     heap: Heap,
 }
 
-/// The bytes the allocator holds of the buffers too small for a block, on a
-/// line of its own: every thread that makes a form writes it.
+/// The bytes the allocator holds of the buffers no part or block here is of
+/// the length of, on a line of its own: every thread that makes one writes it.
 #[repr(align(128))]
 struct Heap(AtomicUsize);
 
@@ -221,6 +395,7 @@ impl FormPool {
     pub(super) fn new() -> Arc<FormPool> {
         Arc::new(FormPool {
             classes: std::array::from_fn(|_| Class::new()),
+            parts: std::array::from_fn(|_| Parts::new()),
             chunks: std::sync::Mutex::new(Vec::new()),
             cut: std::array::from_fn(|_| AtomicUsize::new(0)),
             page: blocks::page_size(),
@@ -239,6 +414,42 @@ impl FormPool {
     #[inline]
     fn class(&self, bytes: usize) -> Option<usize> {
         class_of(bytes).filter(|&c| SIZES[c].is_multiple_of(self.page))
+    }
+
+    /// The length of part a buffer of `bytes` is of here: none where a slab
+    /// is not whole pages of this machine's.
+    #[inline]
+    fn part(&self, bytes: usize) -> Option<usize> {
+        let small = bytes <= PARTS[PARTS.len() - 1] && SLAB_BYTES.is_multiple_of(self.page);
+        small.then(|| PARTS.partition_point(|&s| s < bytes))
+    }
+
+    fn take_part(&self, k: usize) -> Option<NonNull<u8>> {
+        if self.left_to_parent() {
+            return None;
+        }
+        let p = match self.parts[k].take(PARTS[k]) {
+            Some(p) => p,
+            None => self.parts[k].take_of(self.take(SLAB)?, PARTS[k]),
+        };
+        NonNull::new(p)
+    }
+
+    /// A part of length `k` back from its buffer.
+    fn put_part(&self, k: usize, p: NonNull<u8>) {
+        if self.left_to_parent() {
+            return;
+        }
+        // As `put` does.
+        // SAFETY: a whole part, whose buffer has done with it.
+        #[cfg(debug_assertions)]
+        unsafe {
+            p.write_bytes(0xDD, PARTS[k])
+        };
+        // SAFETY: a part of this length's by its buffer's bytes.
+        if let Some(slab) = unsafe { self.parts[k].put(p.as_ptr(), PARTS[k]) } {
+            self.put(SLAB, slab);
+        }
     }
 
     /// A block of class `c`, or none where the kernel gives no mapping.
@@ -262,7 +473,15 @@ impl FormPool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(at);
-        let (size, n) = (SIZES[c], CHUNK / SIZES[c]);
+        let size = SIZES[c];
+        let chunk = at;
+        // A slab is found from its parts by where it starts.
+        let at = if c == SLAB {
+            at.next_multiple_of(size)
+        } else {
+            at
+        };
+        let n = (chunk + CHUNK - at) / size;
         let total = self.cut[c].fetch_add(n, AtomicOrdering::Relaxed) + n;
         // Room past what there is, so that a class that grows a mapping at a
         // time moves its stacks once a doubling.
@@ -318,6 +537,13 @@ impl FormPool {
     pub(super) fn idle_bytes(&self) -> usize {
         let of = |(k, size): (&Class, &usize)| k.warm.load(AtomicOrdering::Relaxed) * size;
         self.classes.iter().zip(&SIZES).map(of).sum()
+    }
+
+    /// The bytes of the slabs that no part out of them holds.
+    pub(super) fn slack_bytes(&self) -> usize {
+        let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed);
+        let of = |k: &Parts| ld(&k.slabs).saturating_sub(ld(&k.out));
+        self.parts.iter().map(of).sum()
     }
 
     /// The bytes of the pool the kernel has resident, asked of it for each
@@ -401,6 +627,7 @@ unsafe impl<T: Copy + Sync> Sync for FormBuf<T> {}
 /// Where a buffer's block came from.
 enum Whose {
     Heap,
+    Part(usize),
     Pool(usize),
     Map,
 }
@@ -408,7 +635,8 @@ enum Whose {
 impl<T: Copy> FormBuf<T> {
     const SIZE: usize = {
         let size = std::mem::size_of::<T>();
-        assert!(size > 0 && std::mem::align_of::<T>() <= blocks::ALIGN);
+        // A part of `PARTS`' second starts at a multiple of thirty-two.
+        assert!(size > 0 && std::mem::align_of::<T>() <= 32);
         size
     };
 
@@ -453,7 +681,7 @@ impl<T: Copy> FormBuf<T> {
         match pool.class(bytes) {
             Some(c) => Whose::Pool(c),
             None if bytes > SIZES[SIZES.len() - 1] => Whose::Map,
-            None => Whose::Heap,
+            None => pool.part(bytes).map_or(Whose::Heap, Whose::Part),
         }
     }
 
@@ -468,6 +696,10 @@ impl<T: Copy> FormBuf<T> {
         let mut to = FormBuf::<T>::new(self.pool.clone());
         let got = match Self::whose(&to.pool, want) {
             Whose::Heap => None,
+            Whose::Part(k) => {
+                let pool = to.pool.as_ref().expect("a part is a pool's");
+                pool.take_part(k).map(|p| (p, PARTS[k]))
+            }
             Whose::Pool(c) => {
                 let pool = to.pool.as_ref().expect("a class is a pool's");
                 pool.take(c).map(|p| (p, SIZES[c]))
@@ -478,7 +710,7 @@ impl<T: Copy> FormBuf<T> {
                 .map(|p| (p, want)),
         };
         let (p, bytes) = got.unwrap_or_else(|| {
-            // Too small for a block, or the kernel gave none: the
+            // No part or block here is of its length, or the kernel gave none: the
             // allocator's, as every block of this buffer is from here on
             // where the length says a block.
             if !matches!(Self::whose(&to.pool, want), Whose::Heap) {
@@ -536,6 +768,7 @@ impl<T: Copy> FormBuf<T> {
             return;
         }
         let least = match Self::whose(&self.pool, want) {
+            Whose::Part(k) => PARTS[k],
             Whose::Pool(c) => SIZES[c],
             Whose::Heap | Whose::Map => want,
         };
@@ -590,6 +823,7 @@ impl<T: Copy> Drop for FormBuf<T> {
         }
         let (p, bytes) = (self.ptr.cast::<u8>(), self.bytes as usize);
         match (Self::whose(&self.pool, bytes), &self.pool) {
+            (Whose::Part(k), Some(pool)) => pool.put_part(k, p),
             (Whose::Pool(c), Some(pool)) => pool.put(c, p),
             // SAFETY: mapped by `regrow` with this length.
             (Whose::Map, _) => unsafe { blocks::free(p.as_ptr(), bytes, true) },
@@ -797,11 +1031,81 @@ mod tests {
         assert_eq!(p.bytes().mapped, mapped);
         // The allocator's part, while it stands.
         let mut small = FormBuf::<u32>::with_capacity(8, &pool);
+        assert_eq!(p.heap_bytes(), 0, "a part");
+        small.reserve_exact(4 << 10);
+        assert_eq!((p.heap_bytes(), p.slack_bytes()), (0, 0));
+    }
+
+    /// Where a slab would be less than a page a small buffer is the
+    /// allocator's, and counted.
+    #[test]
+    fn a_page_past_a_slab_leaves_small_buffers_the_allocators() {
+        let mut p = FormPool::new();
+        Arc::get_mut(&mut p).unwrap().page = 64 << 10;
+        let pool = Some(p.clone());
+        let mut small = FormBuf::<u32>::with_capacity(8, &pool);
         assert_eq!(p.heap_bytes(), 32);
         small.reserve_exact(100);
         assert_eq!(p.heap_bytes(), 400);
-        small.reserve_exact(4 << 10);
+        small.reserve_exact(16 << 10);
         assert_eq!(p.heap_bytes(), 0, "grown to a block");
+    }
+
+    /// Parts of every length given out in turns with others and back in any
+    /// order lie apart and inside their slabs, a slab half given back is the
+    /// next to give, and one all of whose parts are back is a block again,
+    /// with nothing of it kept.
+    #[test]
+    fn a_slab_whose_parts_are_back_is_a_block_again() {
+        let pool = Some(FormPool::new());
+        let p = pool.as_deref().unwrap();
+        if !SLAB_BYTES.is_multiple_of(p.page) {
+            return;
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
+        let slabs = || {
+            p.parts
+                .iter()
+                .map(|k| k.slabs.load(AtomicOrdering::Relaxed))
+        };
+        let mut most = 0;
+        for _ in 0..3 {
+            let mut all = Vec::new();
+            for i in 0..6000 {
+                let size = PARTS[next(&mut seed) % PARTS.len()];
+                let mut b = FormBuf::<u8>::with_capacity(size - next(&mut seed) % 30, &pool);
+                assert_eq!(b.capacity(), size);
+                b.extend_from_slice(&vec![i as u8; size]);
+                all.push((b, i as u8));
+                if i % 3 == 0 {
+                    let at = next(&mut seed) % all.len();
+                    all.swap_remove(at);
+                }
+            }
+            let mut at: Vec<_> = all
+                .iter()
+                .map(|(b, _)| (b.as_ptr() as usize, b.len()))
+                .collect();
+            at.sort_unstable();
+            assert!(at.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0));
+            assert!(at
+                .iter()
+                .all(|&(p, n)| p % SLAB_BYTES >= PARTS_AT && p % SLAB_BYTES + n <= SLAB_BYTES));
+            assert!(all.iter().all(|(b, i)| b.iter().all(|x| x == i)));
+            let held: usize = at.iter().map(|&(_, n)| n).sum();
+            let stand: usize = slabs().sum();
+            assert_eq!(p.slack_bytes(), stand - held);
+            // A third of each length came back and was given out again.
+            assert!(stand < held + held / 4, "{stand} bytes of slabs for {held}");
+            while !all.is_empty() {
+                let at = next(&mut seed) % all.len();
+                all.swap_remove(at);
+            }
+            assert!(slabs().all(|n| n == 0) && p.slack_bytes() == 0);
+            most = most.max(stand);
+            assert!(p.idle_bytes() <= 2 * most, "the slabs, blocks again");
+        }
+        assert_eq!(p.heap_bytes(), 0);
     }
 
     /// A child forked with the pool takes nothing of it and gives nothing
@@ -811,17 +1115,20 @@ mod tests {
         let mut p = FormPool::new();
         Arc::get_mut(&mut p).unwrap().forks = forked::forks_now().wrapping_add(1);
         let holds: Vec<_> = p.classes.iter().map(|k| k.free.lock().unwrap()).collect();
+        let small: Vec<_> = p.parts.iter().map(|k| k.lock()).collect();
         let pool = Some(p.clone());
         let mut b = FormBuf::<u8>::with_capacity(SIZES[3], &pool);
         assert!(b.pool.is_none(), "the allocator's");
+        assert!(FormBuf::<u8>::with_capacity(64, &pool).pool.is_none());
         b.extend_from_slice(&[7; 1 << 20]);
         assert!(b.iter().all(|&x| x == 7));
         assert_eq!((p.look(), p.release()), (0, 0));
         // One the parent's had: left as it is.
         let c = p.class(SIZES[0]).unwrap_or(0);
-        let block = Box::leak(Box::new([0u8; 64]));
-        p.put(c, NonNull::from(block).cast());
-        drop(holds);
+        let block = NonNull::from(Box::leak(Box::new([0u8; 64])));
+        p.put(c, block.cast());
+        p.put_part(0, block.cast());
+        drop((holds, small));
         assert_eq!(p.idle_bytes(), 0);
     }
 }
