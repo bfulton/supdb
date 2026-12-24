@@ -11266,8 +11266,6 @@ pub fn full_top(mem_total_kb: u64, record: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    /// The store whose load no clock is on is the one FASTER's log stands
-    /// whole in: a timed load pays for its own pages, on both sides.
     /// The absent reads are timed on one thread and on each count of the
     /// plan's, and on one alone in a duet.
     #[test]
@@ -11278,6 +11276,8 @@ mod tests {
         assert_eq!(absent_threads(&[2, 3], true), [1]);
     }
 
+    /// The store whose load no clock is on is the one FASTER's log stands
+    /// whole in: a timed load pays for its own pages, on both sides.
     #[test]
     fn only_the_threads_store_has_its_log_whole_from_the_open() {
         let p = Plan::new(Scale::Quick, vec![], 10_000, 4);
