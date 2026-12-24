@@ -8158,9 +8158,14 @@ pub fn db_bench_flags(arm: &str, keys: u64) -> Res<String> {
 
 /// The options the store db_bench opens under `db_bench_flags` may differ
 /// from the arm's in: the log files kept to be written over, for which it
-/// has no flag, and with and without which the suite's ordered load, a
-/// thousand records a sync as its own is, reads level; the name it gives the
-/// same filter; and what no read, load or scan of its reaches.
+/// has no flag and which its store does without; the name it gives the same
+/// filter; and what no read, load or scan of its reaches. Without the log
+/// file kept, the suite's ordered load, a thousand records a sync as its own
+/// is, runs at 0.98x twice, 0.93x and 0.82x, 1.02x and 0.98x, and 0.97x and
+/// 0.98x at ten, thirty, a hundred and three hundred thousand keys, slower in
+/// six rounds of six in one sitting of the first and in five in one of the
+/// second (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-norecyclelog SIZE
+/// --passes load --reps 6`, at `d3bb704e7`).
 #[cfg(feature = "rocksdb")]
 const DB_BENCH_ALONE: [&str; 5] = [
     "recycle_log_file_num",
@@ -13064,6 +13069,7 @@ mod tests {
     /// the base's four of 128 MiB, fewer as the buffer rises and four at
     /// its cap; under a bound, the buffers together a third of it; and the
     /// block cache a third of the bound, or of the machine's memory.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn rocksdb_is_sized_from_the_store_and_the_bound() {
         let batch = 116_000;
@@ -13142,6 +13148,7 @@ mod tests {
     /// it stands: a supdb store whose merge is held at its start reads one
     /// merge in flight, and none once it is let go and settled; a
     /// RocksDB store reads its running work and pending bytes by name.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn the_background_a_load_leaves_is_read_as_it_stands() {
         let root =
@@ -13344,6 +13351,7 @@ mod tests {
     /// thousand keys and given sixty thousand, fills its 64 KiB buffers
     /// faster than it flushes them and stalls its writer: the time it held
     /// writes back reads more than none, and so does a condition's count.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn a_rocksdb_store_that_stalls_says_so_and_why() {
         let root = std::env::temp_dir().join(format!("supdb-bench-stalls-{}", std::process::id()));
@@ -13375,6 +13383,7 @@ mod tests {
     }
 
     /// RocksDB's stall counts by condition, read from its own line.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn rocksdbs_stall_counts_are_read_by_condition() {
         let line =
@@ -13399,6 +13408,7 @@ mod tests {
 
     /// The DB stats' stall line, as RocksDB prints it, read to the
     /// microsecond it carries, and anything else refused.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn rocksdbs_stall_line_is_read_to_its_millisecond() {
         let at = |l: &str| {
@@ -13430,6 +13440,7 @@ mod tests {
     /// returns: its memtables flushed, as the engine's default sync seals
     /// its live table, and nothing its writes queued, flush or compaction,
     /// pending or running. Every key reads back through its tables.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn the_tuned_rocksdb_store_is_its_tables_before_its_reads() {
         let root = std::env::temp_dir().join(format!("supdb-bench-levels-{}", std::process::id()));
@@ -13860,6 +13871,7 @@ mod tests {
     /// The compressing RocksDB is the tuned durable arm with LZ4 over its
     /// SSTs and nothing else: named for it, durable, in the bounded roster,
     /// and its features the tuned arm's.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn the_compressing_rocksdb_is_the_tuned_arm_with_lz4() {
         assert_eq!(guarantee("rocksdb-tuned-lz4"), Some(Guarantee::Durable));
@@ -13930,6 +13942,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(feature = "rocksdb")]
     fn rocks_options(dir: &Path) -> std::collections::BTreeMap<String, String> {
         super::rocks_options(dir).unwrap()
     }
@@ -13938,6 +13951,7 @@ mod tests {
     /// are none of theirs: of eight logs filled and flushed in turn,
     /// two files stand, the live one and one kept, and the kept one is no byte
     /// of the store's. The logs of what is not flushed are its bytes.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn a_log_kept_to_be_written_over_is_no_byte_of_rocksdbs_store() {
         use std::os::unix::fs::MetadataExt;
@@ -14004,6 +14018,7 @@ mod tests {
     /// and its memtable as it stood: level 0 filled past its trigger with
     /// the compaction held to 2 MB a second is what it waits for. The
     /// `sync` that waits for none leaves it.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn a_rocksdb_store_settles_by_waiting_out_its_compactions() {
         let root = std::env::temp_dir().join(format!("supdb-bench-settle-{}", std::process::id()));
@@ -14095,6 +14110,7 @@ mod tests {
     /// tuned store, or one that prices a setting, differs from a store at
     /// RocksDB's defaults is a flag of the same value, and every flag is an
     /// option of the store's. Read from the options files RocksDB writes.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn db_bench_is_handed_the_options_the_arm_opens_with() {
         let root = std::env::temp_dir().join(format!("supdb-bench-flags-{}", std::process::id()));
@@ -14219,6 +14235,7 @@ mod tests {
     /// An arm that prices a setting of the tuned RocksDB opens it with that
     /// setting moved, to the value written here, and no other: every line
     /// RocksDB writes of the two stores' options is compared.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn a_priced_rocksdb_arm_moves_the_one_setting_it_names() {
         let root = std::env::temp_dir().join(format!("supdb-bench-priced-{}", std::process::id()));
@@ -14338,7 +14355,7 @@ mod tests {
     /// roster ran before was RocksDB as it ships beside a tuned durable
     /// one: a difference that was not the one the group is for, and the
     /// roster holds the tuned one now.
-    #[cfg(feature = "lmdb")]
+    #[cfg(all(feature = "lmdb", feature = "rocksdb"))]
     #[test]
     fn the_buffered_comparators_differ_from_the_durable_ones_in_the_sync() {
         assert_eq!(guarantee("rocksdb-tuned-nosync"), Some(Guarantee::Buffered));
