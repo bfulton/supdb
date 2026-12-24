@@ -800,6 +800,10 @@ pub(super) struct FormsState {
     /// has: a handle's own, since each handle's cache is its own and the
     /// room is read with every cache in it.
     pub(super) auto_grown: std::cell::Cell<usize>,
+    /// Of what it has grown to and was granted, what the memory was read
+    /// short by since (`Reader::hold_grown`): out of both until it is read
+    /// with the room again.
+    pub(super) auto_cut: std::cell::Cell<usize>,
     /// The store's own budget `auto_grown` was grown from: one under it is
     /// a memory limit come down (`grown_under`).
     pub(super) auto_own: std::cell::Cell<usize>,
@@ -812,7 +816,7 @@ pub(super) struct FormsState {
     /// The blocks walked for want of room since one was built
     /// (`Reader::no_room`).
     pub(super) short_turns: std::cell::Cell<u32>,
-    /// When a grant was last held to its place (`Reader::hold_copies_look`).
+    /// When the budget was last held to the memory (`Reader::hold_budget_look`).
     pub(super) credit_looked: std::cell::Cell<Option<std::time::Instant>>,
     /// `Shared::tables_landed` as the upkeep thread's pass in flight
     /// pinned its state, and what a table landed under the pin costs
@@ -1054,6 +1058,7 @@ impl FormsState {
             forms_off: std::cell::Cell::new(false),
             cache_bound: std::cell::Cell::new(false),
             auto_grown: std::cell::Cell::new(0),
+            auto_cut: std::cell::Cell::new(0),
             auto_own: std::cell::Cell::new(0),
             auto_credit: std::cell::Cell::new(false),
             auto_base: std::cell::Cell::new(0),

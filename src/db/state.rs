@@ -678,11 +678,6 @@ pub(super) struct Shared {
     /// epoch it was replaced at, freed once no pin older than that epoch
     /// follows a word replaced in place (`Reader::reach`).
     pub(super) retired_forms: RetireList<RetiredForm>,
-    /// The bytes of the published forms the writer's table has replaced
-    /// with copies of its own and no publish has retired yet: what a pass
-    /// has made beside what stands, counted with the retired ones against
-    /// the bound on both (`Reader::held_forms_past`).
-    pub(super) forms_over: AtomicUsize,
     /// Snapshots a publish replaced, freed as the forms beside them are.
     /// Any handle may push here.
     pub(super) retired_snaps: RetireList<RetiredSnap>,
@@ -2415,7 +2410,7 @@ pub(super) struct RetireList<T> {
     /// (`RetireList::of_forms`), and what the items keep together: added
     /// at the push and taken off as each goes.
     pub(super) weight: fn(&T) -> usize,
-    pub(super) bytes: crate::sync::AtomicUsize,
+    pub(super) bytes: std::sync::Arc<AtomicUsize>,
     /// A test's hold (`Reader::hold_sweep_taken`): a sweep on the upkeep
     /// thread waits with the list taken, past its read of the pins and
     /// before it frees or puts anything back, while `TAKEN_HOLD` is set;
@@ -2469,10 +2464,12 @@ impl RetireList<Box<State>> {
 impl RetireList<RetiredForm> {
     /// The replaced forms' list, which counts their bytes for the writer to
     /// hold them to (`Reader::held_forms_past`).
-    pub(super) fn of_forms() -> RetireList<RetiredForm> {
+    /// `bytes` is the store's count of them (`StoreBytes::forms_kept`).
+    pub(super) fn of_forms(bytes: std::sync::Arc<AtomicUsize>) -> RetireList<RetiredForm> {
         let mut l: RetireList<RetiredForm> = RetireList::new();
         // SAFETY: the list's own until it drops it.
         l.weight = |f| unsafe { &*f.0 }.bytes;
+        l.bytes = bytes;
         l
     }
 }
@@ -2482,7 +2479,7 @@ impl<T> RetireList<T> {
         RetireList {
             alone: |_| {},
             weight: |_| 0,
-            bytes: crate::sync::AtomicUsize::new(0),
+            bytes: Default::default(),
             head: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
             found_taken: crate::sync::AtomicU64::new(0),
             len: crate::sync::AtomicUsize::new(0),
@@ -2860,6 +2857,31 @@ impl Shared {
         let files = self.mem_files();
         let b = self.table_pool.3.budget(opts, zfile::Usage::Left)?;
         Some(files.map_or(b, |f| b.beside(f)))
+    }
+
+    /// What `st` names, for a reading of the tables' room: each table once,
+    /// a frozen one being in the look's list too where the look has not
+    /// read it. Of the tables nothing where no caller's pin stands: what the
+    /// store then counts beside them is a table a landing has just replaced,
+    /// which goes as the store's own operation ends.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn standing<'a>(&self, st: &'a State) -> Standing<'a> {
+        if !self.readers.a_caller_holds() {
+            return Standing::segs(&st.segs);
+        }
+        let kept = st.replaced();
+        let mut named: Vec<&std::sync::Arc<MemTable>> = vec![&st.mem];
+        for t in st.frozen.iter().chain(kept.iter()) {
+            if !named.iter().any(|n| std::sync::Arc::ptr_eq(n, t)) {
+                named.push(t);
+            }
+        }
+        let sum = |of: fn(&blocks::Charge) -> usize| named.iter().map(|t| of(&t.charge)).sum();
+        Standing {
+            segs: &st.segs,
+            tables: Some((sum(blocks::Charge::bytes), sum(blocks::Charge::copy_held))),
+        }
     }
 
     /// What the store's files hold of the memory where they are memory

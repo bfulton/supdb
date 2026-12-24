@@ -2739,6 +2739,11 @@ pub struct Budget {
     /// memory the files' plaintext past its least (`stated_room`), which the
     /// tables' room is not shortened by (`Options::room_top`).
     pub gives: u64,
+    /// Of the budget's shortfall of the limit, what neither `anon` nor the
+    /// margin accounts for: the shared memory (`with_shmem`), less the pages
+    /// a store's own reads go through and with what its writers are still to
+    /// write (`beside`).
+    pub apart: u64,
 }
 
 /// The least room a fill is begun for (`fill_begins`).
@@ -2877,6 +2882,7 @@ impl Budget {
             kernel: None,
             margin: margin(limit),
             gives: 0,
+            apart: 0,
         }
     }
 
@@ -2923,7 +2929,17 @@ impl Budget {
             None => signed(self.budget) - signed(files.announced),
         };
         let budget = u64::try_from(budget).unwrap_or(0);
-        Budget { budget, ..self }
+        let apart = match self.shmem {
+            Some(shmem) => shmem
+                .saturating_add(files.coming)
+                .saturating_sub(files.held),
+            None => files.announced,
+        };
+        Budget {
+            budget,
+            apart,
+            ..self
+        }
     }
 
     /// The budget with the group's file pages read beside it.
@@ -2934,9 +2950,11 @@ impl Budget {
     /// The budget with the shared memory charged read beside it, and out of
     /// it: memory files' pages, whoever's, which no page of a file can have.
     pub fn with_shmem(self, shmem: Option<u64>) -> Budget {
-        let budget = self.budget.saturating_sub(shmem.unwrap_or(0));
+        let apart = shmem.unwrap_or(0);
+        let budget = self.budget.saturating_sub(apart);
         Budget {
             shmem,
+            apart,
             budget,
             ..self
         }
@@ -2988,7 +3006,8 @@ impl Budget {
 
     /// The budget as it would read with the process holding `anon` bytes of
     /// anonymous memory, where that is more than it holds now: the limit
-    /// less that and the margin, and no more than the budget as read. What
+    /// less that, the margin and what is taken beside them (`apart`), and no
+    /// more than the budget as read. What
     /// a choice that stands through the process's growth is made against,
     /// with `anon` the most the process has lately held
     /// (`Options::zpages_stride_convert`, [`WindowMax`]): a load's
@@ -2999,8 +3018,28 @@ impl Budget {
         self.budget.min(
             self.limit
                 .saturating_sub(anon.max(self.anon))
+                .saturating_sub(self.apart)
                 .saturating_sub(self.margin),
         )
+    }
+
+    /// What a cache that holds, or was granted, `promised` bytes no reading
+    /// sees gives up for the memory to have its margin whole again: nothing
+    /// until half the margin is gone, since what the other owners hold moves
+    /// by less than that between two looks and a cache cut at every such
+    /// move builds what it shed again.
+    pub fn short(&self, promised: u64) -> u64 {
+        let taken = self
+            .anon
+            .saturating_sub(self.gives)
+            .saturating_add(self.apart)
+            .saturating_add(promised);
+        let short = taken.saturating_add(self.margin).saturating_sub(self.limit);
+        if short > self.margin / 2 {
+            short
+        } else {
+            0
+        }
     }
 }
 
@@ -4876,10 +4915,49 @@ mod tests {
         assert_eq!(tight.budget, (500 << 20) - (64 << 20));
         assert_eq!(tight.held_at(100 << 20), tight.budget);
         assert_eq!(tight.held_at(900 << 20), gib - (900 << 20) - (64 << 20));
+        // The shared memory is out of it as it is out of the budget, but
+        // for the pages a store's own reads go through, and what is coming.
+        let shared = b.with_shmem(Some(300 << 20));
+        assert_eq!(shared.held_at(0), shared.budget);
+        assert_eq!(shared.held_at(200 << 20), gib - (564 << 20));
+        let own = shared.beside(MemFiles {
+            held: 100 << 20,
+            announced: 90 << 20,
+            coming: 50 << 20,
+        });
+        assert_eq!(own.held_at(0), own.budget);
+        assert_eq!(own.held_at(200 << 20), gib - (514 << 20));
         // A stated memory leaves its twentieth there too, and no least.
         let small = Budget::stated(40 << 20, 0);
         assert_eq!(small.held_at(0), 38 << 20);
         assert_eq!(small.held_at(10 << 20), 28 << 20);
+        let writes = small.beside(MemFiles {
+            announced: 5 << 20,
+            ..MemFiles::default()
+        });
+        assert_eq!(writes.held_at(0), writes.budget);
+        assert_eq!(writes.held_at(10 << 20), 23 << 20);
+    }
+
+    /// What a grown cache is short by (`Budget::short`): nothing while half
+    /// the margin stands, and then the whole of what the margin lacks, of
+    /// everything taken, but for what its owner gives back.
+    #[test]
+    fn a_cache_is_short_by_what_the_margin_lacks_once_half_of_it_is_gone() {
+        const MIB: u64 = 1 << 20;
+        let of = |anon: u64| Budget::of(1024 * MIB, anon * MIB, None);
+        assert_eq!(of(0).margin, 64 * MIB);
+        assert_eq!(of(960).short(0), 0);
+        assert_eq!(of(992).short(0), 0, "half the margin");
+        assert_eq!(of(993).short(0), 33 * MIB);
+        assert_eq!(of(900).short(93 * MIB), 33 * MIB, "promised");
+        assert_eq!(of(900).with_shmem(Some(93 * MIB)).short(0), 33 * MIB);
+        assert_eq!(of(2000).short(0), (2000 + 64 - 1024) * MIB);
+        let gives = Budget {
+            gives: 10 * MIB,
+            ..of(1003)
+        };
+        assert_eq!(gives.short(0), 33 * MIB);
     }
 
     /// The model over any populations: one population is the compact form's

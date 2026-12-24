@@ -3488,7 +3488,7 @@ impl Reader {
     #[inline(never)]
     fn settle_moved(&self) -> Result<()> {
         if self.counted {
-            self.hold_copies_look();
+            self.hold_budget_look();
         }
         self.settle_pending()
     }

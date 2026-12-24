@@ -2277,7 +2277,7 @@ impl Maint {
     /// Whether the block cache holds the raw records' place, by a grant or
     /// with none (`z_heads_look`). A point read come near ends every grant
     /// here at once: a handle gives its own back at its next scan
-    /// (`Reader::hold_copies_look`), and one that reads only points from
+    /// (`Reader::hold_budget_look`), and one that reads only points from
     /// then on makes none.
     pub(super) fn place_beside(&self) -> bool {
         self.shared.points_far.load(AtomicOrdering::Acquire)

@@ -894,7 +894,12 @@ impl Db {
         // Marked on the way to its top (`blocks::Charge::set_room`): the
         // room read again, which moves the mark on or finds the top here.
         if !mem.charge.spent() {
-            room_reread(&self.opts, &self.shared, mem, &self.state().segs);
+            room_reread(
+                &self.opts,
+                &self.shared,
+                mem,
+                self.shared.standing(self.state()),
+            );
         }
         mem.charge.spent()
     }

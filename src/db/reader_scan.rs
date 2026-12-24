@@ -1621,7 +1621,7 @@ impl Reader {
         put(
             &mut out,
             "forms_over",
-            self.shared.forms_over.load(AtomicOrdering::Relaxed) as u64,
+            self.shared.own().forms_over.load(AtomicOrdering::Relaxed) as u64,
         );
         put(&mut out, "retf_shared_n", retf_shared);
         put(&mut out, "rets_n", rets_n);
