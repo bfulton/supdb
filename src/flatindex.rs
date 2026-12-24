@@ -244,10 +244,10 @@ impl std::ops::DerefMut for Aligned {
 /// Hash slots for `keys`: the smallest power of two that keeps the table at
 /// or under `HASH_MAX_LOAD`.
 ///
-/// Two things ride on the bound. Neither probe loop has a termination guard
-/// -- an insert and a lookup both walk `s = (s + 1) & mask` until they find
-/// what they came for -- so a full table does not slow down, it spins. And
-/// the capacity is what the section costs: eight bytes a slot, every slot,
+/// Two things ride on the bound. It keeps an empty slot, where an insert
+/// ends, and it keeps the probe of a key that is not there short; a lookup is
+/// held to the capacity as well, whatever the file's table holds. And the
+/// capacity is what the section costs: eight bytes a slot, every slot,
 /// whether or not a key ever lands in it.
 ///
 /// The rule was `cap >= keys * 2`. Rounded to a power of two that is not two
@@ -647,8 +647,8 @@ pub fn piece_crc(row: &[u8], i: usize) -> Option<u32> {
 }
 
 /// Offsets are 32-bit, so the record region is bounded. At the ~40 bytes per
-/// key this format uses that is about 100M keys, past which the caller falls
-/// back to the heap index rather than silently truncating.
+/// key this format uses that is about 100M keys, past which the writer
+/// refuses the key.
 pub const MAX_RECS: usize = u32::MAX as usize;
 
 /// Bytes of the section header. A reader that holds only the header and the
@@ -1544,7 +1544,7 @@ pub struct Plan {
     /// this exceeds the key count.
     ///
     /// The directory is the only thing standing between an insertion and an
-    /// in-place checkpoint. Records have slack and the hash runs at half load,
+    /// in-place checkpoint. Records have slack and the hash is never full,
     /// so both can take a new key where they lie -- but the directory is a
     /// sorted array of record offsets and an insertion shifts everything after
     /// it, which is not a change a concurrent reader can be allowed to catch
@@ -1725,10 +1725,6 @@ pub fn stream_record_as(
     stream_record_tail_at(out, key, exts, tail, compact).map(|(len, _)| len)
 }
 
-/// `stream_record_as`, reporting beside the record's length where its tail
-/// begins within it, since the record is padded to its alignment after the
-/// tail: what a reader that keeps a reference to the tail's bytes in place
-/// of a copy needs from the one definition of the layout.
 /// The bytes a record of a key `klen` long, `exts` and a tail of `tail`
 /// bytes takes in `stream_record_tail_at`'s layout, compact where
 /// `compact` and the extents allow; `None` where no record can hold them.
@@ -1758,15 +1754,15 @@ pub(crate) fn record_tail_at(klen: usize, exts: &[Ext], compact: bool) -> usize 
     }
 }
 
-/// One record into `rec`, exactly `record_len_for` bytes of it, the
-/// padding zeroed wherever the slice came from; the tail's offset within
-/// the record is returned. The one definition of the layout that
-/// `stream_record_tail_at` and a writer laying records out in place share.
 /// Where a record's key begins: after its two-byte key length and its
 /// two-byte extent count. A table that reads its keys in place in a
 /// record stream reads them here (`MemTable::key_of`).
 pub(crate) const RECORD_KEY_AT: usize = 4;
 
+/// One record into `rec`, exactly `record_len_for` bytes of it, the
+/// padding zeroed wherever the slice came from; the tail's offset within
+/// the record is returned. The one definition of the layout that
+/// `stream_record_tail_at` and a writer laying records out in place share.
 pub(crate) fn record_into(
     rec: &mut [u8],
     key: &[u8],
@@ -1879,6 +1875,10 @@ pub(crate) fn record_into_lean(
     at
 }
 
+/// `stream_record_as`, reporting beside the record's length where its tail
+/// begins within it, since the record is padded to its alignment after the
+/// tail: what a reader that keeps a reference to the tail's bytes in place
+/// of a copy needs from the one definition of the layout.
 pub fn stream_record_tail_at(
     out: &mut Vec<u8>,
     key: &[u8],
@@ -1898,7 +1898,8 @@ pub fn stream_record_tail_at(
 /// the trailer -- fences, directory, hash slots, each aligned -- follows
 /// them. The `n` keys are answered by position: `key_at(i)` is the i-th
 /// key, asked for the fence samples alone, and `each(i)` is where the
-/// i-th record starts in the section with the key's `key_hash`, asked
+/// i-th record starts in the record region, which begins at `HEADER`,
+/// with the key's hash under `seed` (`Seed::hash`), asked
 /// exactly once for each i in key order -- the directory and the hash
 /// slots are filled in that one pass -- so a caller whose keys live in a
 /// table it already keeps reads each entry once and copies nothing for
@@ -2157,15 +2158,7 @@ pub fn plan_inline(
     })
 }
 
-/// Where a section's regions land, from the four aggregates that decide them:
-/// the key count, the record bytes, and the fence's entry count and blob
-/// length. Nothing here needs the keys themselves.
-///
-/// Public and separate because the head reserve has to be sized before a key
-/// is written, and a caller streaming its input cannot hand over slices of
-/// everything. `plan_inline` calls this after counting; `reserve::Planner`
-/// calls it after accumulating. Two copies of this arithmetic would be two
-/// definitions of the section, and they would drift.
+/// Where a section's regions land and how long it is (`section_layout`).
 pub struct SectionLayout {
     pub hash_cap: usize,
     pub dir_cap: usize,
@@ -2176,6 +2169,15 @@ pub struct SectionLayout {
     pub total: usize,
 }
 
+/// Where a section's regions land, from the four aggregates that decide them:
+/// the key count, the record bytes, and the fence's entry count and blob
+/// length. Nothing here needs the keys themselves.
+///
+/// Public and separate because the head reserve has to be sized before a key
+/// is written, and a caller streaming its input cannot hand over slices of
+/// everything. `plan_inline` calls this after counting; `reserve::Planner`
+/// calls it after accumulating. Two copies of this arithmetic would be two
+/// definitions of the section, and they would drift.
 pub fn section_layout(
     keys: usize,
     rec_bytes: usize,
@@ -2466,7 +2468,7 @@ pub fn encode_inline(
         on_threads(parts, |(r, d, a, b)| write_records(r, d, a, b));
     }
 
-    // `store` is cfg'd off the wasm build; the timing hook goes with it.
+    // The timing hook is not in the wasm build.
     #[cfg(not(target_family = "wasm"))]
     enc_phase("recs", _t_enc);
     let _t_enc = std::time::Instant::now();
@@ -2485,7 +2487,7 @@ pub fn encode_inline(
         out[o..o + 4].copy_from_slice(&(p.fence_blob_len as u32).to_le_bytes());
     }
 
-    // `store` is cfg'd off the wasm build; the timing hook goes with it.
+    // The timing hook is not in the wasm build.
     #[cfg(not(target_family = "wasm"))]
     enc_phase("fence", _t_enc);
     let _t_enc = std::time::Instant::now();
@@ -2767,12 +2769,10 @@ impl KeyHash {
 /// The hash the flat index of a segment from before seeds is built with
 /// (`Seed`), still read.
 ///
-/// It lives here rather than in `store.rs` because `store.rs` is the write
-/// path and does not compile for wasm, while `blob.rs` -- the reader that
-/// does -- has to agree with the writer about this function exactly. `encode`
-/// already takes the hash as a parameter for the same reason: a writer and a
-/// reader that disagreed about it would present as keys that exist and cannot
-/// be found, which is the hardest class of bug this format can have.
+/// It lives here, beside `Seed`, because the segment writer does not compile
+/// for wasm while the reader, which does, has to agree with it about the hash
+/// exactly: a writer and a reader that disagreed about it would present as
+/// keys that exist and cannot be found.
 ///
 /// FNV-1a. Not a fast hash, deliberately: FxHash was tried for the store's
 /// internal maps and made the write path ten times slower, because the keys
@@ -3085,10 +3085,7 @@ impl FlatIndex {
         // Records are laid out 4-aligned within the section and the section is
         // written at an 8-aligned file offset, so the extent borrow inside
         // `parse_record` is aligned by construction. It checks anyway, and the
-        // check has already earned its keep: before `write_section_raw`
-        // aligned the section, records were aligned relative to the section
-        // and not absolutely, and this is what turned undefined behaviour
-        // into a miss.
+        // check is what makes a section lent anywhere else a miss.
         let recs = sec.part(self.recs.0, self.recs.1)?;
         recs.record(off).map(|(k, e, t, _)| (k, e, t))
     }
@@ -3307,7 +3304,7 @@ impl FlatIndex {
         let tag = ((h >> 56) | 1) & 0xff;
         let mut s = first_slot(h, self.mask);
         // Bounded by the table size: a full table would otherwise spin here,
-        // and the table is only ever half full, but the bound comes out of a
+        // and a writer's table is never full, but the bound comes out of a
         // file so it is enforced rather than trusted.
         for _ in 0..self.hash_cap {
             let packed = hash.u64_at(s * SLOT)?;
@@ -3553,39 +3550,6 @@ impl FlatIndex {
         Some(out)
     }
 
-    /// The inverse of `encode_record`, for a buffer that is not a mapping.
-    ///
-    /// `record` borrows `&[Ext]` straight out of a mapping and is the read
-    /// path; this copies, and exists for the redo log, whose records are read
-    /// once at open and applied to an in-memory table rather than served. It
-    /// takes the same length and alignment care as `record` does, because a
-    /// log is exactly as likely to be damaged as any other part of the file
-    /// and the damage tests feed it garbage on purpose.
-    pub fn decode_record(rec: &[u8]) -> Option<(Vec<u8>, Vec<Ext>)> {
-        let klen = rd_u16(rec, 0)? as usize;
-        let n = rd_u16(rec, 2)?;
-        let key = rec.get(4..4 + klen)?.to_vec();
-        let mut at = align_up(4 + klen, REC_ALIGN);
-        if n & COMPACT != 0 {
-            let (_, exts, _, _) = parse_record(rec, 0)?;
-            return Some((key, exts.to_vec()));
-        }
-        let n = n as usize;
-        let mut exts = Vec::with_capacity(n);
-        for _ in 0..n {
-            let b = rec.get(at..at + EXT_BYTES)?;
-            exts.push(Ext {
-                block: u32::from_le_bytes(b[0..4].try_into().ok()?),
-                off: u32::from_le_bytes(b[4..8].try_into().ok()?),
-                len: u32::from_le_bytes(b[8..12].try_into().ok()?),
-                last: u32::from_le_bytes(b[12..16].try_into().ok()?),
-                count: u32::from_le_bytes(b[16..20].try_into().ok()?),
-            });
-            at += EXT_BYTES;
-        }
-        Some((key, exts))
-    }
-
     /// Reserve room for a record in the slack. Returns its section offset and
     /// its offset relative to the record region, or None if the slack is out.
     ///
@@ -3607,7 +3571,6 @@ impl FlatIndex {
     /// The header word holding the bump cursor, so the writer can publish it.
     pub const BUMP_AT: usize = 112;
 
-    /// Position of the first key at or after `key`.
     /// The fence key at entry `i`, borrowed from the blob.
     fn fence_key<'a, S: Sect<'a>>(&self, sec: S, i: usize) -> Option<&'a [u8]> {
         if i >= self.fence_n {
@@ -3651,7 +3614,8 @@ impl FlatIndex {
         (start, end)
     }
 
-    /// `fence` selects the arm, so both can be run over one file.
+    /// Position of the first key at or after `key`, the key count where there
+    /// is none. `fence` selects the arm, so both can be run over one file.
     pub fn seek_with<'a, S: Sect<'a>>(&self, sec: S, key: &[u8], fence: bool) -> usize {
         if fence && self.fence_n > 0 {
             let (lo, hi) = self.fence_window(sec, key);
@@ -4164,9 +4128,6 @@ mod compact_tests {
                 assert_eq!(&*exts, &[e][..], "{lens:?} tomb {tomb}");
                 assert_eq!(tail, &run[..]);
                 assert_eq!(len, wrote);
-                // The legacy decoder reads it too.
-                let (dk, de) = FlatIndex::decode_record(&out).expect("it decodes");
-                assert_eq!((&dk[..], &de[..]), (key, &[e][..]));
             }
         }
     }

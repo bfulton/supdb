@@ -4291,10 +4291,6 @@ impl SegmentWriter {
         Ok(())
     }
 
-    /// Sections are aligned in the FILE, not just within themselves: the
-    /// index hands back `&[Ext]` borrowed from the mapping at its absolute
-    /// address, and `store::write_section_raw` carries the story of the
-    /// lookups that returned nothing when that was forgotten.
     /// The checksum row of a records-first section `total` bytes long at
     /// `key_off`, whose header is `header` as it will be written and whose
     /// every other byte has gone through `out`: each piece from the helper
@@ -4357,6 +4353,9 @@ impl SegmentWriter {
         Ok(row)
     }
 
+    /// Zeroes up to the next multiple of `align` in the file. A section is
+    /// aligned in the file and not only within itself, since the index hands
+    /// back `&[Ext]` borrowed from the mapping at its absolute address.
     pub(super) fn pad_to(&mut self, align: u64) -> Result<()> {
         let rem = self.pos % align;
         if rem != 0 {
@@ -5006,11 +5005,10 @@ pub struct SegmentOptions {
     /// Off in a store's options, its reads and its merges' inputs are also
     /// read unverified.
     pub checksums: bool,
-    /// Sort and encode the key index across threads rather than on one.
-    ///
-    /// On by default. The sort splits and merges, the record loop splits
-    /// because `rec_offs` is a prefix sum, and the hash claims slots with
-    /// compare-exchange.
+    /// Write the records and the hash of a blocks-first segment, one of no
+    /// inline runs (`SegmentWriter::set_inline_max` at 0), across threads
+    /// where it has 65,536 keys or more. On by default, and of no effect on a
+    /// records-first segment, whose records are written as their keys come.
     pub parallel_index: bool,
     /// A record whose one run is inline and short written compact, a
     /// four-byte header in place of its twenty-byte extent

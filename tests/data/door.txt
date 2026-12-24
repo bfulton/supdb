@@ -93,3 +93,4 @@ cfgout	src/flatindex.rs	records_asked	1	not debug_assertions: no count
 cfgout	src/lib.rs	<file>	2	a big-endian target and one not of 64 bits: the refusals of the build
 cfgout	src/lib.rs	mod not_lent	1	doctest: the calls that must not compile outside the crate, documentation and no code
 cfgout	src/lib.rs	mod wasmapi	1	wasm: the browser's C ABI, a file the door's build does not compile (its text is held whole)
+cfgout	src/wasmapi.rs	supdb_guided_scan	1	the guided group (supdb_guided): the parsers its fuzzers call alone

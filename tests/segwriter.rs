@@ -2282,8 +2282,8 @@ fn a_head_reserve_of_any_length_reads_back() {
             let what = format!("reserve {reserve}, rounded {rounded}");
             let blob = open(&path);
             assert_eq!(
-                blob.index_offset() % 8 == 0,
-                rounded || reserve % 8 == 0,
+                blob.index_offset().is_multiple_of(8),
+                rounded || reserve.is_multiple_of(8),
                 "{what}"
             );
             let mut scanned = 0;
@@ -2334,8 +2334,6 @@ fn an_intersection_of_values_in_any_order_is_theirs() {
             .collect()
     };
     let words = |w: &[&str]| -> Values { w.iter().map(|w| w.as_bytes().to_vec()).collect() };
-    let be4 =
-        |of: std::ops::Range<u32>| -> Values { of.map(|i| i.to_be_bytes().to_vec()).collect() };
     for (what, width, a, b, common) in [
         ("four", 4, le4(3), le4(5), 200),
         ("eight", 8, le8(3), le8(5), 200),
