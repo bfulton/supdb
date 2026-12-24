@@ -4218,7 +4218,7 @@ mod tests {
             made(std::slice::from_ref(&a)).unwrap(),
             "19 December 2026, at commit `abcdef0`"
         );
-        let both = [b, a.clone(), a];
+        let both = [a.clone(), b, a];
         assert_eq!(
             made(&both).unwrap(),
             "19 December 2026 and 2 January 2027, at commits `0123456` and `abcdef0`"
@@ -5274,6 +5274,7 @@ mod tests {
         let says =
             |rows: &[Row]| absent(rows).map(|s| s.is_some_and(|s| s.contains("of 4 KiB; on")));
         assert_eq!(says(&[of(None), of(None)]), Ok(true));
+        assert_eq!(says(&[of(Some("the kernel's pages"))]), Ok(true));
         assert_eq!(says(&[of(Some("pages of 2 MiB"))]), Ok(false));
         assert!(says(&[of(None), of(Some("pages of 2 MiB"))]).is_err());
     }
