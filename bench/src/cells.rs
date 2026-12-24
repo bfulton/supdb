@@ -535,6 +535,31 @@ pub fn rocksdb_unstood(row: &Row) -> Option<String> {
         })
 }
 
+/// Why nothing of a row, or less than it should, is counted against RocksDB:
+/// it holds the wrong arm of it (`rocksdb_unstood`), or in a guarantee where
+/// it holds another comparator no arm of it at all.
+pub fn rocksdb_missing(row: &Row) -> Option<String> {
+    let without = || {
+        let guarantees = [Guarantee::Durable, Guarantee::Buffered];
+        guarantees
+            .into_iter()
+            .zip(rocksdb_in(row))
+            .find(|(g, (stands, _))| {
+                let mut of = (row.measurements.iter())
+                    .filter(|m| m.guarantee == *g && COMPARATORS.contains(&m.arm.as_str()))
+                    .peekable();
+                of.peek().is_some() && !of.any(|m| m.arm == *stands)
+            })
+            .map(|(_, (stands, _))| {
+                format!(
+                    "{} holds no {stands}, which stands for RocksDB",
+                    row.file_name()
+                )
+            })
+    };
+    rocksdb_unstood(row).or_else(without)
+}
+
 /// The shares of `cells` (`Shares`), of the comparators that stand for
 /// their engines: the one count `bench cells` prints and the README is held
 /// to.
@@ -889,7 +914,7 @@ pub fn of_runs(runs: &Path, scale: Scale) -> io::Result<Vec<Cell>> {
     let mut cells = Vec::new();
     newest_rows(runs, scale, |class, row, taken| {
         let unstood = rocksdb_unstood(row);
-        if let Some(why) = &unstood {
+        if let Some(why) = rocksdb_missing(row) {
             eprintln!("cells: not counted against RocksDB: {why}");
         }
         let (c, gave) = of_row(class, row, taken);
@@ -1588,6 +1613,20 @@ mod tests {
         ]);
         let why = rocksdb_unstood(&buffered).unwrap();
         assert!(why.contains("not rocksdb-tuned-nosync-memtable,"), "{why}");
+        assert_eq!(rocksdb_missing(&buffered), Some(why));
+        // One with another comparator and no RocksDB is told of apart, and
+        // one with none, or with the arm that stands, is not.
+        let why = rocksdb_missing(&of(&own)).unwrap();
+        let none = "holds no rocksdb-tuned-memtable, which stands for RocksDB";
+        assert!(why.ends_with(none), "{why}");
+        let nosync = [
+            at("rocksdb-tuned-memtable", Durable),
+            at("lmdb-nosync", Buffered),
+        ];
+        let why = rocksdb_missing(&of(&nosync)).unwrap();
+        assert!(why.contains("no rocksdb-tuned-nosync-memtable,"), "{why}");
+        assert_eq!(rocksdb_missing(&of(&own[..1])), None);
+        assert_eq!(rocksdb_missing(&of(&[own[1], nosync[0]])), None);
         // Counted from a directory, the row gives its cell of LMDB alone.
         let dir = std::env::temp_dir().join(format!("supdb-cells-unstood-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

@@ -2656,7 +2656,13 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
             "lmdb-nosync-writemap" => {
                 "LMDB's writable map where commits are not synced".to_string()
             }
-            a => return Err(format!("the README has no words for the comparator {a}")),
+            a => {
+                let lacks = rows.iter().filter(|r| counts(r));
+                if let Some(why) = lacks.filter_map(cells::rocksdb_missing).next() {
+                    return Err(why);
+                }
+                return Err(format!("the README has no words for the comparator {a}"));
+            }
         });
     }
     let tuned = "rocksdb-tuned";
@@ -5634,6 +5640,32 @@ mod tests {
         assert_eq!(says(&[of(Some("the kernel's pages"))]), Ok(true));
         assert_eq!(says(&[of(Some("pages of 2 MiB"))]), Ok(false));
         assert!(says(&[of(None), of(Some("pages of 2 MiB"))]).is_err());
+    }
+
+    /// Rows of a day when another RocksDB stood, with none of it, are refused
+    /// by the arm they lack and the row.
+    #[test]
+    fn rows_without_the_rocksdb_that_stands_are_refused_by_its_name() {
+        let mut r = row(&[
+            ("supdb", Durable, "read", "reads_per_s", 10_000, 2.0),
+            ("lmdb", Durable, "read", "reads_per_s", 10_000, 1.0),
+        ]);
+        r.utc = "20261225T180759Z".into();
+        let mut faster = r.measurements[0].clone();
+        faster.arm = "faster".into();
+        let stands = |a: &&str| a.starts_with("rocksdb");
+        for a in crate::engines::ARMS_EVERYWHERE
+            .iter()
+            .filter(|a| !stands(a))
+        {
+            faster.arm = a.to_string();
+            r.measurements.push(faster.clone());
+        }
+        let why = absent(&[r]).unwrap_err();
+        assert!(
+            why.contains("no rocksdb-tuned-memtable, which stands for RocksDB"),
+            "{why}"
+        );
     }
 
     /// Rows of two tuned RocksDBs, one with write buffers of the store's size

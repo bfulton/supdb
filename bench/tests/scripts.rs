@@ -265,3 +265,60 @@ fn a_pairing_by_hand_is_of_the_trees_binary_or_a_named_one() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The chart draws the RocksDB the counts are of (`cells::rocksdb_in`), by
+/// the row's limit and day, and refuses a row that holds the other alone.
+#[test]
+fn the_chart_draws_the_rocksdb_that_stands() {
+    let dir = scratch("charts");
+    // What it draws with, which reading a row does not touch.
+    let stubs = "import sys\n\
+         from unittest.mock import MagicMock\n\
+         for m in ('', '.pyplot', '.colors', '.lines', '.patches', '.ticker'):\n\
+         \x20   sys.modules['matplotlib' + m] = MagicMock()\n\
+         sys.path.insert(0, sys.argv[1])\n\
+         import charts\n\
+         row, _, _ = charts.load_row(sys.argv[2])\n\
+         print(row['_arms'].get(('RocksDB', 'durable')), row['_arms'].get(('RocksDB', 'buffered')))\n";
+    let run = dir.join("run.py");
+    std::fs::write(&run, stubs).unwrap();
+    let drawn = |utc: &str, limit: Option<u64>, arms: &[&str]| {
+        let ms: Vec<_> = (arms.iter())
+            .map(|a| {
+                let g = if a.contains("nosync") {
+                    "buffered"
+                } else {
+                    "durable"
+                };
+                serde_json::json!({"arm": a, "guarantee": g, "workload": "read", "size": 10_000,
+                    "quantity": "reads_per_s_1t", "unit": "op/s", "samples": [1.0, 1.0, 1.0]})
+            })
+            .collect();
+        let row = serde_json::json!({"utc": utc, "measurements": ms,
+            "machine": {"mem_limit_bytes": limit}});
+        let at = dir.join("row.json");
+        std::fs::write(&at, row.to_string()).unwrap();
+        let out = Command::new("python3")
+            .arg(&run)
+            .arg(script(""))
+            .arg(&at)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output()
+            .unwrap();
+        said(&out)
+    };
+    let (new, old) = ("20261225T000000Z", "20261224T045043Z");
+    let (keeps, flushes) = ("rocksdb-tuned-memtable", "rocksdb-tuned");
+    let nosync = ["rocksdb-tuned-nosync-memtable", "rocksdb-tuned-nosync"];
+    let all = [keeps, flushes, nosync[0], nosync[1]];
+    let two = |a: &str, b: &str| (Some(0), format!("{a} {b}\n"), String::new());
+    assert_eq!(drawn(new, None, &all), two(keeps, nosync[0]));
+    assert_eq!(drawn(new, Some(1 << 30), &all), two(flushes, nosync[1]));
+    assert_eq!(drawn(old, None, &all), two(flushes, nosync[1]));
+    assert_eq!(drawn(new, None, &["lmdb"]), two("None", "None"));
+    let (code, _, err) = drawn(new, None, &[keeps, nosync[1]]);
+    assert_eq!(code, Some(1), "{err}");
+    let why = format!("holds {} and not {}, which stands", nosync[1], nosync[0]);
+    assert!(err.contains(&why), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

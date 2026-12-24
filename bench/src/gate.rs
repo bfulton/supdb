@@ -379,6 +379,10 @@ pub struct Report {
     /// Where the row holds less than its run was asked for
     /// (`Row::falls_short`): each fails the row, whatever it does hold.
     pub unfinished: Vec<String>,
+    /// Why the row is not counted against RocksDB, where it is not
+    /// (`cells::rocksdb_missing`): it fails the row, but for one cut by its
+    /// arms that holds none of RocksDB at all.
+    pub without_rocksdb: Option<String>,
     /// The limit the row's mixes ran under, where it had one
     /// (`Row::pass_limit_secs`), with the passes it cut: a row whose
     /// mixes stopped at a limit is no row of the series, and fails.
@@ -438,6 +442,7 @@ impl Report {
             || !self.short.is_empty()
             || !self.gone.is_empty()
             || !self.unfinished.is_empty()
+            || self.without_rocksdb.is_some()
     }
 
     /// A floor or a comparator below its window is the machine, never the
@@ -717,6 +722,9 @@ impl Report {
                 "UNFINISHED: the row falls short of what its run was asked for: {short}\n"
             ));
         }
+        if let Some(why) = &self.without_rocksdb {
+            out.push_str(&format!("WITHOUT ROCKSDB: {why}\n"));
+        }
         if let Some((limit, cut)) = self.limited {
             out.push_str(&format!(
                 "LIMITED: the mixes ran under a limit of {limit} s, which cut {cut} of them; \
@@ -981,6 +989,7 @@ fn arm_of(series: &str) -> &str {
 pub fn gate_cut(row: &Row, runs: &Path, asked: Option<f64>) -> io::Result<Report> {
     let mut report = gate(row, runs)?;
     report.limited = report.limited.filter(|(secs, _)| Some(*secs) != asked);
+    report.without_rocksdb = crate::cells::rocksdb_unstood(row);
     let ran: std::collections::HashSet<String> = row
         .measurements
         .iter()
@@ -1186,6 +1195,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
             &TAKEN_AWAY,
         ),
         unfinished: row.falls_short(),
+        without_rocksdb: crate::cells::rocksdb_missing(row),
         limited: row.pass_limit_secs.map(|l| (l, row.cut.len())),
         share,
     })
@@ -1388,6 +1398,36 @@ mod tests {
                 "{said}"
             );
         }
+    }
+
+    /// A row with LMDB and no RocksDB is no whole row, by the arm's name,
+    /// but for one of some arms by plan, and one with a RocksDB that does not
+    /// stand for it is none either way.
+    #[test]
+    fn a_row_without_the_rocksdb_that_stands_ends_4() {
+        let (dir, rows) = fixture(MIN_HISTORY);
+        let with = |arms: &[&str]| {
+            let mut new = rows[0].clone();
+            new.utc = "20270101T000000Z".into();
+            for arm in arms {
+                let mut m = new.measurements[0].clone();
+                m.arm = arm.to_string();
+                m.guarantee = crate::row::Guarantee::Durable;
+                new.measurements.push(m);
+            }
+            [gate(&new, &dir), gate_cut(&new, &dir, None)].map(Result::unwrap)
+        };
+        let ends = |r: &[Report; 2]| r.each_ref().map(|r| r.exit_code() == 4);
+        assert_eq!(ends(&with(&["lmdb", "rocksdb-tuned-memtable"])), [false; 2]);
+        let none = with(&["lmdb"]);
+        assert_eq!(ends(&none), [true, false]);
+        let said = none[0].render();
+        let why = "holds no rocksdb-tuned-memtable, which stands for RocksDB";
+        assert!(
+            said.contains("WITHOUT ROCKSDB: ") && said.contains(why),
+            "{said}"
+        );
+        assert_eq!(ends(&with(&["lmdb", "rocksdb-tuned"])), [true; 2]);
     }
 
     /// A cell of the engine's that every row of a full window holds and the
@@ -2022,7 +2062,7 @@ mod tests {
                     1.2,
                 ],
             });
-            let rep = gate(&zero, &dir).unwrap();
+            let rep = gate_cut(&zero, &dir, None).unwrap();
             let text = rep.render();
             assert_eq!(rep.failed(), is_byte_count(q), "{q}: {text}");
             assert_eq!(
@@ -2540,7 +2580,7 @@ mod tests {
             [60.0, 100.0, 100.0, 100.0],
             [80.0, 50.0, 80.0, 80.0],
         );
-        let rep = gate(&new, &dir).unwrap();
+        let rep = gate_cut(&new, &dir, None).unwrap();
         let text = rep.render();
         assert_eq!(
             rep.share,
@@ -2576,7 +2616,7 @@ mod tests {
             [60.0, 100.0, 60.0, 100.0],
             [80.0, 50.0, 80.0, 80.0],
         );
-        let rep = gate(&new, &dir).unwrap();
+        let rep = gate_cut(&new, &dir, None).unwrap();
         let text = rep.render();
         assert!(rep.regressed(), "{text}");
         assert_eq!(rep.exit_code(), 1, "{text}");
@@ -2584,7 +2624,7 @@ mod tests {
         // With no comparator below its window the share withholds nothing,
         // however few the engine's cells worse.
         let new = build("20260201T000000Z", [60.0, 100.0, 100.0, 100.0], [80.0; 4]);
-        let rep = gate(&new, &dir).unwrap();
+        let rep = gate_cut(&new, &dir, None).unwrap();
         assert!(
             rep.regressed() && !rep.share.withholds(),
             "{}",
@@ -2602,7 +2642,7 @@ mod tests {
         }
         .withholds());
         let level = build("20260201T000000Z", [100.0; 4], [80.0; 4]);
-        let rep = gate(&level, &dir).unwrap();
+        let rep = gate_cut(&level, &dir, None).unwrap();
         let text = rep.render();
         assert!(
             !rep.share.withholds() && !text.lines().any(|l| l.starts_with("no verdict:")),
@@ -2628,7 +2668,7 @@ mod tests {
             r.measurements.retain(|m| m.arm == "lmdb");
             r.write(&only).unwrap();
         }
-        let rep = gate(&level, &only).unwrap();
+        let rep = gate_cut(&level, &only, None).unwrap();
         let text = rep.render();
         assert!(rep.not_judged() && !rep.failed(), "{text}");
         assert_eq!(rep.exit_code(), 3, "{text}");
@@ -2640,7 +2680,7 @@ mod tests {
         // A comparator below its window with no engine cell worse is
         // nothing to withhold, and the report does not say it withheld.
         let comparator = build("20260201T000000Z", [100.0; 4], [80.0, 50.0, 80.0, 80.0]);
-        let rep = gate(&comparator, &dir).unwrap();
+        let rep = gate_cut(&comparator, &dir, None).unwrap();
         let text = rep.render();
         assert!(
             !rep.share.withholds() && !text.lines().any(|l| l.starts_with("no verdict:")),
