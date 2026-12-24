@@ -6811,13 +6811,23 @@ pub(crate) fn expect(path: impl AsRef<Path>, bytes: u64) {
 /// segment writer's path is its caller's, and the engine's own are temp
 /// names.
 pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
+    make_rw(path.as_ref(), false)
+}
+
+/// `create_rw` of a file that is not there: one that stands under the name
+/// is an error, and is left as it is.
+pub(crate) fn create_rw_new(path: impl AsRef<Path>) -> Result<File> {
+    make_rw(path.as_ref(), true)
+}
+
+fn make_rw(path: &Path, new: bool) -> Result<File> {
     door("creates a file");
-    let path = path.as_ref();
     let plain = |p: &Path| {
         store_open(
             OpenOptions::new()
                 .read(true)
                 .create(true)
+                .create_new(new)
                 .write(true)
                 .truncate(true),
             p,

@@ -1702,6 +1702,146 @@ fn a_join_waits_for_the_seals() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A merge's landing makes the merge that is due and no join ahead of it,
+/// whatever makes it due: here a partition an older release left holding a
+/// deleted key, which no piece stands over.
+#[test]
+fn a_join_waits_for_the_merge_that_is_due() {
+    let d = scratch("join-due");
+    let mut model = Model::new();
+    let apart = Options {
+        join_partitions: false,
+        merge_plan_idle: false,
+        partition_on_flush: false,
+        l0_trigger: 1,
+        partition_bytes: Some(1 << 20),
+        ..opts()
+    };
+    let mut db = Db::create(&d, apart.clone()).unwrap();
+    db.write_as_older_release(true);
+    for r in 0..8 {
+        write(&mut db, &mut model, r * 100..r * 100 + 10, 0);
+        // The last, since the next flush would merge it away.
+        if r == 7 {
+            db.delete(&key(705));
+            model.remove(&key(705));
+            db.commit().unwrap();
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    assert_eq!(db.levels(), (8, 0), "premise");
+    drop(db);
+    let o = Options {
+        join_partitions: true,
+        ..apart
+    };
+    let mut db = Db::open(&d, o).unwrap();
+    let bare = |db: &mut Db| {
+        db.with_maint(|m| Ok(m.segs().iter().filter(|s| s.bare).count()))
+            .unwrap()
+    };
+    assert_eq!(bare(&mut db), 1, "premise: one bare partition");
+    // No settle's to merge, which goes on until no delete makes a range due.
+    db.settle().unwrap();
+    assert_eq!(bare(&mut db), 1, "a settle leaves it to a landing");
+    let begun = |db: &mut Db| {
+        db.with_maint(|m| {
+            let first = (m.segs()[0].lo.clone(), m.segs()[0].hi.clone());
+            m.start_compact(Some(vec![first]), false)?;
+            assert!(!m.compacting.is_empty(), "premise: a merge to land");
+            crate::bytes::wait_for("the merge's end", || m.merge_finished());
+            // No read since the last landing, or this one plans for it.
+            m.chain_life = m.scan_life();
+            m.collect();
+            let begun = m.compacting.iter().map(|c| c.inputs.len()).sum::<usize>();
+            let _op = m.op();
+            m.join_compact()?;
+            Ok((begun, m.segs().iter().filter(|s| s.bare).count()))
+        })
+        .unwrap()
+    };
+    assert_eq!(begun(&mut db), (1, 0), "a join ahead of the due merge");
+    let (joined, _) = begun(&mut db);
+    assert!(joined >= 4, "premise: they were there to join: {joined}");
+    holds(&db, &model, "joined");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Emptied partitions count for no bytes where a join is chosen and where it
+/// is begun: on a filesystem of no links, whose joins are merges, a run of
+/// them longer than an output's bytes in files is joined, and not asked for
+/// at every landing and refused.
+#[test]
+fn emptied_partitions_count_for_nothing_in_a_join() {
+    const PART: usize = 128 << 10;
+    let d = scratch("join-emptied");
+    let mut model = Model::new();
+    let apart = Options {
+        join_partitions: false,
+        merge_plan_idle: false,
+        partition_bytes: Some(PART),
+        ..opts()
+    };
+    let mut db = Db::create(&d, apart.clone()).unwrap();
+    // Ten partitions of keys that stay, and between them the emptied.
+    let kept = |r: u32| r.is_multiple_of(20);
+    for r in 0..200 {
+        for i in r * 120..r * 120 + 120 {
+            db.append(&key(i), b"v");
+            model.entry(key(i)).or_default().push(b"v".to_vec());
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+    for i in (0..200)
+        .filter(|&r| !kept(r))
+        .flat_map(|r| r * 120..r * 120 + 120)
+    {
+        db.delete(&key(i));
+        model.remove(&key(i));
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    drop(db);
+    let o = Options {
+        join_partitions: true,
+        ..apart
+    };
+    let mut db = Db::open(&d, o).unwrap();
+    let refuse = &db.shared.clone().refuse_links.0;
+    refuse.store(libc::EPERM, AtomicOrdering::Release);
+    let begun = db
+        .with_maint(|m| {
+            let (mut held, mut empty) = (0, 0);
+            for s in m.segs() {
+                let bytes = std::fs::metadata(d.join(&s.name))?.len() as usize;
+                match s.blob.keys() {
+                    0 => empty += bytes,
+                    _ => held += bytes,
+                }
+            }
+            let keys: usize = m.segs().iter().map(|s| s.blob.keys()).sum();
+            assert!(
+                held <= PART && empty > PART && keys > 1_000,
+                "premise: {held} bytes of {keys} keys, {empty} of none, {:?}",
+                m.segs().len()
+            );
+            let _op = m.op();
+            let begun = m.join_ranges(true)?;
+            m.join_compact()?;
+            Ok(begun)
+        })
+        .unwrap();
+    assert!(begun, "chosen and not begun: {:?}", db.levels());
+    assert_eq!(db.levels(), (1, 0));
+    holds(&db, &model, "joined");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A join of more than one output holds is not begun: cut into partitions
 /// again, it would be due at its own landing.
 #[test]

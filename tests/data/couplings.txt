@@ -52,6 +52,7 @@ src/bytes.rs	MmapBytes::resident_share	paged	code	1	stays	the seam: Paging, piec
 src/bytes.rs	MmapBytes::slice_slow	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	Own::<item>	paged	code	2	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	Paging::<item>	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
+src/db.rs	HeldBlocks::file_made	vault::create_rw_new	code	1	stays	the file of a caller's held blocks, made only where none stands under its name; the door's call, create_rw refusing a file that is there
 src/db.rs	Db::<item>	vault (field or module word)	code	1	stays	Db.vault field: the open store under a cipher
 src/db.rs	Db::<item>	vault::Held	code	1	stays	Db.vault field: the open store under a cipher
 src/db.rs	Db::checkpoint	crate-root alias of an encryption item	code	1	stays	a checkpoint is of a store in the clear; the API names the mode (dirkey::DirState, aliased at the crate root)
@@ -444,7 +445,7 @@ src/db/vault.rs	a_sealed_manifest_opens_whole_or_not_at_all	seg/ord/form ident	t
 src/db/vault.rs	companion	seg/ord/form ident	code	4	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	const RECORD_HEAD	log record	code	1	S6	
 src/db/vault.rs	create	passes(	code	1	S6	the log, the spare and the manifest pass to the directory by name
-src/db/vault.rs	create_rw	passes(	code	1	S6	the log, the spare and the manifest pass to the directory by name
+src/db/vault.rs	make_rw	passes(	code	1	S6	the log, the spare and the manifest pass to the directory by name
 src/db/vault.rs	disk_parse	kind of form file	code	5	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	exists	passes(	code	1	S6	the log, the spare and the manifest pass to the directory by name
 src/db/vault.rs	expect	passes(	code	1	stays	the door: a name that passes to the directory is announced to nobody

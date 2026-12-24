@@ -382,7 +382,10 @@ impl Maint {
             let base = self.opts.l0_trigger.max(1);
             let plans = self.opts.merge_chains()
                 && self.opts.compact()
-                && (reads || writes || self.range_behind(base.saturating_mul(2)));
+                && (reads
+                    || writes
+                    || self.range_behind(base.saturating_mul(2))
+                    || self.odd_behind());
             if plans {
                 self.merge_why.1 = true;
                 self.unasked = self.landed_unasked && !self.seal_landed;
@@ -393,7 +396,7 @@ impl Maint {
                 self.plan_made();
             }
             // Behind every merge that is due.
-            if done.is_ok() && (plans || !self.range_behind(base)) {
+            if done.is_ok() && (plans || !(self.range_behind(base) || self.odd_behind())) {
                 done = self.join_ranges(false).map(|_| ());
             }
         }

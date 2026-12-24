@@ -544,6 +544,60 @@ fn a_forked_child_keeps_stores_beside_its_parents_handle_on_a_closed_one() {
     }
 }
 
+/// Nor to the file its parent's held blocks are on, which the copy shares.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_childs_segment_writer_leaves_its_parents_held_blocks() {
+    if !alone("a_forked_childs_segment_writer_leaves_its_parents_held_blocks") {
+        return;
+    }
+    let d = common::scratch("fork-held");
+    std::fs::create_dir_all(&d).unwrap();
+    let p = d.join("x.sup");
+    let mut w = supdb::SegmentWriter::create(&p, &supdb::SegmentOptions::default()).unwrap();
+    w.set_inline_max(256);
+    // Each run of seventeen is past the bound on what is held in memory.
+    let put = |w: &mut supdb::SegmentWriter, is: std::ops::Range<u32>, v: u8| {
+        is.into_iter()
+            .try_for_each(|i| w.put_one(format!("k{i:06}").as_bytes(), &vec![v; 1 << 20]))
+    };
+    put(&mut w, 0..17, 1).unwrap();
+    let (mut go_r, mut go_w) = std::io::pipe().unwrap();
+    // SAFETY: as `beside_a_child_that_writes`; this process has no store.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        // SAFETY: two calls with no memory of this process's in them.
+        unsafe {
+            libc::alarm(30);
+            libc::close(go_w.as_raw_fd());
+        }
+        let _ = go_r.read(&mut [0u8]);
+        let refused = |e: supdb::Error| e.to_string().contains("forked from");
+        let put = put(&mut w, 17..34, 2).is_err_and(refused);
+        // SAFETY: ends the child.
+        unsafe { libc::_exit(if put { SAID } else { 1 }) };
+    }
+    put(&mut w, 17..34, 1).unwrap();
+    go_w.write_all(&[1]).unwrap();
+    let mut status = 0;
+    // SAFETY: this test's own child, waited for once.
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    w.finish(1).unwrap();
+    // SAFETY: the file is finished, and nothing writes it from here.
+    let blob = supdb::Blob::open(unsafe { supdb::MmapBytes::open(&p) }.unwrap()).unwrap();
+    for i in 0..34 {
+        let mut whole = false;
+        blob.read_all(format!("k{i:06}").as_bytes(), |v| {
+            whole = v == vec![1u8; 1 << 20]
+        })
+        .unwrap();
+        assert!(whole, "key {i} reads the child's");
+    }
+    assert_eq!(status, DONE, "the child's puts");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A forked child's copy of a segment's writer writes nothing to its
 /// parent's file, in a process that has opened no store: the writer itself
 /// asks to be told of a fork.
