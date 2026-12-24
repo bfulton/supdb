@@ -4660,7 +4660,7 @@ impl SegmentWriter {
         // a constant, and a load of the cap there was an instruction a
         // record of every merge and run.
         if self.recs_len > self.recs_cap {
-            return Err(self.recs_refused(self.rec_offs.len()));
+            return Err(self.recs_refused(self.key_count()));
         }
         if compose.is_none() && self.deferred.is_some() {
             return Err(err(
@@ -4694,7 +4694,7 @@ impl SegmentWriter {
         let (key_off, key_len, header): (u64, usize, Option<Vec<u8>>) = match layout {
             Layout::RecordsFirst | Layout::RecordsHeld => {
                 let key_off = self.section_at;
-                let limits = || self.recs_refused(self.rec_offs.len());
+                let limits = || self.recs_refused(self.key_count());
                 let (header, trailer, total) = match compose {
                     Some(compose) => {
                         let (header, trailer, total, made) = compose(&self)?;
@@ -4803,7 +4803,7 @@ impl SegmentWriter {
                     false,
                     self.parallel_index,
                 )
-                .ok_or_else(|| self.recs_refused(self.rec_offs.len()))?
+                .ok_or_else(|| self.recs_refused(self.key_count()))?
             };
             // A segment reserves no slack, so the section is complete and
             // takes its checksum row here, over pieces laid on the object's

@@ -951,6 +951,37 @@ fn a_writers_syncs_are_spread_in_either_layout() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A section past its limit is refused at the finish in words that count the
+/// keys the writer took, one that kept no copy of them as well.
+#[test]
+fn a_section_past_its_limit_is_refused_by_its_count_of_keys() {
+    let dir = fresh("recs-limit");
+    let o = SegmentOptions {
+        max_recs: 4096,
+        ..Default::default()
+    };
+    for deferred in [false, true] {
+        let mut w = SegmentWriter::create(&dir.join("s.sup"), &o).unwrap();
+        w.set_inline_max(256);
+        if deferred {
+            w.set_deferred_keys().unwrap();
+        }
+        for i in 0..100u32 {
+            let key = format!("key-{i:06}");
+            if deferred {
+                // The record's bytes are its caller's to write.
+                w.put_encoded(key.as_bytes(), 128, 100).unwrap();
+                w.out.write_all(&[7; 128]).unwrap();
+            } else {
+                w.put_one(key.as_bytes(), &[7; 100]).unwrap();
+            }
+        }
+        let e = w.finish(1).expect_err("past the limit");
+        assert!(e.to_string().contains(" 100 keys,"), "{deferred}: {e}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Blocks a writer put on its file beside the segment and the device did not
 /// keep are damage to its finish, and never a segment that reads other bytes:
 /// each finish holds what it copies back to what was written, one whose blocks
