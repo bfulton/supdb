@@ -381,6 +381,57 @@ fn a_run_of_unsynced_commits_finds_its_next_block_made() {
     }
 }
 
+/// A commit that waits for no sync starts the device on nothing, which may
+/// make it wait: the run's helper starts it, and a sync. One that is synced
+/// starts each whole piece as it lands. And what the finish of a run writes is
+/// started, no commit behind it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_commit_that_waits_for_no_sync_starts_the_device_on_nothing() {
+    const PIECE: u64 = 1 << 20;
+    for (name, sync, starts) in [
+        ("run-starts", SyncPolicy::EveryN(u32::MAX), false),
+        ("run-starts-synced", SyncPolicy::Always, true),
+    ] {
+        let dir = fresh(name);
+        let opts = Options {
+            sync,
+            ..Options::default()
+        };
+        assert_eq!(opts.segment.write_piece as u64, PIECE, "premise");
+        let mut db = Db::create(&dir, opts).unwrap();
+        let mut key = 0u64;
+        // Short of the helper's start and past it.
+        for to in [3 * PIECE + PIECE / 2, 6 * PIECE + PIECE / 2] {
+            while db.run_written_and_held().is_none_or(|(w, _)| w < to) {
+                for _ in 0..500 {
+                    db.put(&key.to_be_bytes(), &[7; 100]);
+                    key += 1;
+                }
+                db.commit().unwrap();
+            }
+            let out = &db.direct.as_ref().expect("a run is open").w.0.out;
+            let whole = out.written / PIECE * PIECE;
+            let want = if starts { whole } else { 0 };
+            assert_eq!(out.begun.get(), want, "{name}: at {}", out.written);
+        }
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let dir = fresh("run-starts-finish");
+    let file = crate::db::vault::create_rw(dir.join("file")).unwrap();
+    let maps = SegmentOptions::default().piece_maps();
+    let mut out = AlignedWriter::new(file, PIECE as usize, 1 << 30, maps).unwrap();
+    out.back = 1 << 30;
+    let piece = vec![7; PIECE as usize];
+    out.write_all(&piece).unwrap();
+    assert_eq!(out.begun.get(), 0, "ahead of the finish");
+    out.end_waits();
+    out.write_all(&piece).unwrap();
+    assert_eq!(out.begun.get(), PIECE, "by the finish");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A helper started early for a run's waits is handed the hashing where
 /// any helper starts, an `ahead` into the file, and waits for nothing once
 /// the finish begins, nor is one started there; the section's row is right
