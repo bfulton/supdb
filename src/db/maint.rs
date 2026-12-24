@@ -792,11 +792,10 @@ impl Maint {
         let Some(front) = self.sealing.front() else {
             return Ok(());
         };
-        let names = front.readable.placed().cloned().unwrap_or_default();
-        let facts = front.readable.facts.get().cloned().unwrap_or_default();
-        let synced = front.readable.synced();
+        let readable = front.readable.clone();
+        let names = readable.placed().cloned().unwrap_or_default();
         let t = std::time::Instant::now();
-        let segs = self.open_placed(&names, &facts, synced)?;
+        let segs = self.open_placed(&names, &readable)?;
         if let Some(s) = self.sealing.front_mut() {
             s.opened = Some(segs);
         }
@@ -808,21 +807,22 @@ impl Maint {
     }
 
     /// A seal's segments opened, and the directory synced for their names:
-    /// `open_front`'s work. `synced` where the segments' syncs have all
-    /// returned, so that their ordered indexes have their names.
+    /// `open_front`'s work. Whether their syncs have all returned, so that
+    /// their ordered indexes have their names, is read at each: over many
+    /// segments the syncs return while they are opened.
     fn open_placed(
         &mut self,
         names: &[String],
-        facts: &[Option<(BlockedBloom, Tombs)>],
-        synced: bool,
+        readable: &SealReadable,
     ) -> Result<Vec<std::sync::Arc<Seg>>> {
-        let open = if synced {
-            Seg::open_landed
-        } else {
-            Seg::open_landing
-        };
+        let facts = readable.facts.get().map_or(&[][..], |f| f);
         let mut segs = Vec::with_capacity(names.len());
         for (i, name) in names.iter().enumerate() {
+            let open = if readable.synced() {
+                Seg::open_landed
+            } else {
+                Seg::open_landing
+            };
             // Opened as a segment this process has just written: the key
             // section's checksum row is not read back, and the Bloom and
             // the tombstone flag are the writer's where it has them, not a
@@ -1727,10 +1727,7 @@ impl Maint {
             // What of the readable landing the loop has not come to.
             let opened = match opened {
                 Some(segs) => Ok(segs),
-                None => {
-                    let facts = readable.facts.get().cloned().unwrap_or_default();
-                    self.open_placed(&names, &facts, true)
-                }
+                None => self.open_placed(&names, &readable),
             };
             if let Err(e) = opened.and_then(|segs| self.land_readable(&names, segs, &table)) {
                 self.stop_seals(&e);
