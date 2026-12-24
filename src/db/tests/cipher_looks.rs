@@ -2510,3 +2510,225 @@ fn a_blocks_state_asked_beside_a_resting_cursor_breaks_its_rest() {
     drop((h, db));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Under a cipher the files the merges and the form files' builds write are
+/// memory until they are durable, and as many are written at once as an
+/// eighth of the memory holds: a merge starts beside another and a form
+/// file's build beside a merge only within it, and one of either always
+/// may. A store in the clear has no such bound.
+#[test]
+fn merges_and_form_builds_write_what_the_memory_holds_at_once() {
+    assert_eq!(zselect::outputs_most(8 << 20, 2 << 20), 1, "one always");
+    for (in_memory, memory, most) in [
+        (true, 16 << 20, 1usize),
+        (true, 32 << 20, 2),
+        (true, 48 << 20, 3),
+        (false, 16 << 20, usize::MAX),
+    ] {
+        let what = format!("memory files {in_memory} of {memory}");
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-outputs-room-{in_memory}-{most}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut opts = Options {
+            partition_bytes: Some(2 << 20),
+            partition_on_flush: true,
+            zpages: ZPages::Always,
+            zpages_min_bytes: 0,
+            memory_budget: Some(memory),
+            merge_parallel: 2,
+            merge_parallel_quiet: 2,
+            publish_in_background: false,
+            upkeep: Upkeep::Inline,
+            ..Options::default()
+        };
+        if in_memory {
+            opts.encryption = Encryption::Cipher(vault::tests::cipher(31));
+        }
+        let mut db = Db::create(&dir, opts).unwrap();
+        let load = |db: &mut Db| {
+            for i in 0..50_000u32 {
+                db.put(
+                    format!("k{:06}", (i * 7919) % 50_000).as_bytes(),
+                    &[b'v'; 100],
+                );
+            }
+            db.commit().unwrap();
+        };
+        load(&mut db);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.hold_merge_start(true);
+        load(&mut db);
+        db.seal().unwrap();
+        db.settle().unwrap();
+        let shared = db.shared.clone();
+        let starts = || shared.z.build_starts.load(AtomicOrdering::Relaxed);
+        let was = starts();
+        let MaintHome::Here(m) = &mut db.maint else {
+            panic!("the premise: segment work done inline")
+        };
+        assert!(m.compacting.is_empty(), "the premise: no merge yet");
+        assert_eq!(m.outputs_room(), most, "{what}");
+        assert_eq!(m.merges_room(), 2, "{what}: with none in flight");
+        assert!(m.z_build_room(), "{what}: with nothing written");
+        let _op = m.op();
+        m.start_compact(None).unwrap();
+        assert_eq!(m.compacting.len(), 1, "the premise: a merge, held");
+        assert_eq!(m.merges_room(), most.min(2), "{what}");
+        assert_eq!(m.z_build_room(), most > 1, "{what}: beside a merge");
+        // The controller's plan for a build at each output's finish, which is
+        // beside the next output.
+        m.z_auto = true;
+        m.z_past_budget = true;
+        assert_eq!(m.z_finish_plan().is_some(), most > 1, "{what}");
+        m.z_auto = false;
+        let seg = m.segs().iter().find(|s| s.level > 0).unwrap().clone();
+        m.z_settling = true;
+        m.z_start(seg.clone(), ZKind::Build, false);
+        assert_eq!(starts() - was, u64::from(most > 1), "{what}: asked for");
+        // A move to the other form that has no room keeps what it was paid.
+        let built = m.zbuild.take();
+        m.z_conv_rent.insert(seg.name.clone(), Default::default());
+        m.z_convert(seg.clone());
+        assert_eq!(m.z_conv_rent.remove(&seg.name).is_some(), most == 1);
+        m.zbuild = built;
+        // Nor is one that failed counted tried again.
+        let retries = || shared.z.build_retries.load(AtomicOrdering::Relaxed);
+        if most == 1 {
+            m.z_start(seg.clone(), ZKind::Retry, false);
+            assert_eq!((starts() - was, retries()), (0, 0), "{what}: a retry");
+        }
+        // Beside a merge and a build, in whichever slot, or at a finish.
+        assert_eq!(m.z_build_room(), most > 2, "{what}: beside both");
+        m.zahead = m.zbuild.take();
+        assert_eq!(m.z_build_room(), most > 2, "{what}: ahead");
+        m.zbuild = m.zahead.take();
+        shared.z_finish_live.fetch_add(1, AtomicOrdering::AcqRel);
+        assert_eq!(m.z_build_room(), most > 3, "{what}: and a finish's");
+        shared.z_finish_live.fetch_sub(1, AtomicOrdering::AcqRel);
+        // The merge over, what was left is started at the next turn.
+        shared
+            .merge_hold
+            .fetch_and(!MERGE_HOLD_START, AtomicOrdering::AcqRel);
+        m.join_compact().unwrap();
+        if let Some(b) = m.zbuild.take() {
+            m.z_collect(b);
+        }
+        let was = starts();
+        m.z_step();
+        assert_eq!(starts() - was, 1, "{what}: after the merge");
+        assert!(m.zbuild.is_some());
+        assert_eq!(m.z_build_room(), most > 1, "{what}: beside a build");
+        m.z_settling = false;
+        // The second build ahead, beside the first.
+        m.z_auto = true;
+        m.zbuild.as_mut().unwrap().dormant = true;
+        m.z_prebuild_step();
+        assert_eq!(m.zahead.is_some(), most > 1, "{what}: a second ahead");
+        for b in [m.zbuild.take(), m.zahead.take()].into_iter().flatten() {
+            m.z_collect(b);
+        }
+        m.z_auto = false;
+        drop(_op);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A settle, a settle of the forms and a close each end where the memory
+/// holds one output and form files are due beside a merge: a build that has
+/// no room is left and not waited in, so none waits for a merge that waits
+/// for the settle.
+#[test]
+fn a_settle_and_a_close_end_with_builds_left_beside_a_merge() {
+    for closed in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-builds-left-{closed}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = || Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(32)),
+            partition_bytes: Some(2 << 20),
+            seal_bytes: 512 << 10,
+            zpages: ZPages::Always,
+            zpages_min_bytes: 0,
+            zpages_eager: true,
+            zpages_retry_ms: 3_600_000,
+            // An eighth of it is one partition's.
+            memory_budget: Some(16 << 20),
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts()).unwrap();
+        let load = |db: &mut Db| {
+            for i in 0..60_000u32 {
+                let k = (i * 7919) % 60_000;
+                db.put(format!("k{k:06}").as_bytes(), &[b'v'; 100]);
+                if i % 500 == 499 {
+                    db.commit().unwrap();
+                }
+            }
+        };
+        // One partition's build failed, its next try far off.
+        db.shared.fail_zbuild.store(true, AtomicOrdering::Release);
+        load(&mut db);
+        db.flush().unwrap();
+        db.zpages_settle().unwrap();
+        db.hold_merge_start(true);
+        load(&mut db);
+        db.seal().unwrap();
+        crate::bytes::wait_for("a merge in flight, held", || {
+            db.shared.in_merge.load(AtomicOrdering::Acquire) > 0
+        });
+        let c = db.zpage_counts();
+        assert_eq!(c.build_failed, 1, "the premise: one with no form");
+        assert_eq!(c.build_starts, c.build_collected, "the premise: none runs");
+        {
+            let _op = db.op();
+            let failed = |s: &&std::sync::Arc<Seg>| {
+                s.z_declined.load(AtomicOrdering::Relaxed) == zfile::DECLINED_FAILED
+            };
+            let seg = db.segs().iter().find(failed).unwrap();
+            // As one never tried, which the turns build.
+            seg.z_declined.store(0, AtomicOrdering::Relaxed);
+        }
+        // Several turns of the segment work, each of which finds it due: a
+        // seal's landing is one, and no join of the merge.
+        for _ in 0..3 {
+            db.put(b"k000000", b"again");
+            db.commit().unwrap();
+            db.seal().unwrap();
+            crate::bytes::wait_for("the seal landed", || !db.in_flight().0);
+        }
+        let shared = db.shared.clone();
+        let joins = shared.joins_begun.load(AtomicOrdering::Acquire);
+        let left = db.zpage_counts();
+        assert_eq!(left.build_starts, c.build_starts, "a build beside it");
+        // Let go once the settle or the close below waits for the merge.
+        let free = std::thread::spawn(move || {
+            crate::bytes::wait_for("the merge waited for", || {
+                shared.joins_begun.load(AtomicOrdering::Acquire) > joins
+            });
+            shared
+                .merge_hold
+                .fetch_and(!MERGE_HOLD_START, AtomicOrdering::AcqRel);
+        });
+        if closed {
+            db.close().unwrap();
+            free.join().unwrap();
+            db = Db::open(&dir, opts()).unwrap();
+        } else {
+            db.settle().unwrap();
+            free.join().unwrap();
+        }
+        assert_eq!(db.seal_waits().merges_beside, 0, "one output at a time");
+        db.zpages_settle().unwrap();
+        let c = db.zpage_counts();
+        assert!(c.partitions > 1, "the premise: {c:?}");
+        assert_eq!(c.form_files, c.partitions, "each has its form: {c:?}");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

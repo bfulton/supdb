@@ -892,6 +892,9 @@ pub(super) struct Shared {
     /// as the store goes, which `ahead_hold` holds no builder through.
     #[cfg(test)]
     pub(super) ahead_gate: std::sync::Arc<std::sync::Mutex<()>>,
+    /// A test's: the merges the segment work has gone to join (`join_merge`).
+    #[cfg(test)]
+    pub(super) joins_begun: AtomicUsize,
     /// A test's: the trim's thread passes this as it ends.
     #[cfg(test)]
     pub(super) trim_gate: std::sync::Arc<std::sync::Mutex<()>>,

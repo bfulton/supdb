@@ -2975,17 +2975,43 @@ impl Maint {
     /// `Options::merge_parallel`, or `merge_parallel_quiet` where it is
     /// more, the writer's last commit saw no read since the one before, no
     /// read having come since (`Shared::write_quiet`), and the compact form
-    /// is installed.
+    /// is installed; and no more than the memory has room to hold the
+    /// outputs of, where those are memory files (`outputs_room`).
     pub(super) fn merges_room(&self) -> usize {
         let base = self.opts.merge_parallel().max(1);
-        if self.opts.merge_parallel_quiet > base
+        let most = if self.opts.merge_parallel_quiet > base
             && self.shared.write_quiet.load(AtomicOrdering::Acquire)
             && self.shared.zgate.is_z()
         {
             self.opts.merge_parallel_quiet
         } else {
             base
+        };
+        if self.compacting.is_empty() {
+            return most;
         }
+        most.min(self.outputs_room())
+    }
+
+    /// The most files the merges and the form files' builds may write at
+    /// once (`zselect::outputs_most`): under a cipher each is memory the
+    /// kernel cannot take back until it is durable. A store in the clear
+    /// has no such bound, nor one whose memory has none.
+    #[inline]
+    pub(super) fn outputs_room(&self) -> usize {
+        if self.shared.mem_files().is_none() {
+            return usize::MAX;
+        }
+        self.outputs_room_read()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn outputs_room_read(&self) -> usize {
+        let part = self.opts.partition_limit() as u64;
+        self.shared
+            .budget(&self.opts)
+            .map_or(usize::MAX, |b| zselect::outputs_most(b.limit, part))
     }
 
     /// A mark of the plan's trace, on the clock its lines print.

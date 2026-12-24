@@ -666,6 +666,8 @@ impl Db {
                 #[cfg(test)]
                 ahead_gate: Default::default(),
                 #[cfg(test)]
+                joins_begun: AtomicUsize::new(0),
+                #[cfg(test)]
                 trim_gate: Default::default(),
                 z_finish_names: std::sync::Mutex::new(Vec::new()),
                 z_finish_coded: std::sync::Mutex::new(Vec::new()),
@@ -2842,6 +2844,8 @@ impl Db {
             finish_end_pause: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             ahead_gate: Default::default(),
+            #[cfg(test)]
+            joins_begun: AtomicUsize::new(0),
             #[cfg(test)]
             trim_gate: Default::default(),
             z_finish_names: std::sync::Mutex::new(Vec::new()),

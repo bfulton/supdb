@@ -668,3 +668,9 @@ src/db.rs	a_store_of_memory_files_reads_its_budget_without_them	cipher	test	2	st
 src/db.rs	a_store_of_memory_files_reads_its_budget_without_them	crypt	test	3	stays	platform_reading: what a store's memory files take of the budget its askers read, beside a store in the clear
 src/db.rs	a_store_of_memory_files_reads_its_budget_without_them	vault::expect	test	1	stays	platform_reading: what a store's memory files take of the budget its askers read, beside a store in the clear
 src/db.rs	a_store_of_memory_files_reads_its_budget_without_them	vault::tests	test	1	stays	platform_reading: what a store's memory files take of the budget its askers read, beside a store in the clear
+src/db.rs	a_settle_and_a_close_end_with_builds_left_beside_a_merge	cipher	test	2	stays	cipher_looks: a settle, a settle of the forms and a close beside a merge, the builds that had no room left
+src/db.rs	a_settle_and_a_close_end_with_builds_left_beside_a_merge	crypt	test	2	stays	cipher_looks: a settle, a settle of the forms and a close beside a merge, the builds that had no room left
+src/db.rs	a_settle_and_a_close_end_with_builds_left_beside_a_merge	vault::tests	test	1	stays	cipher_looks: a settle, a settle of the forms and a close beside a merge, the builds that had no room left
+src/db.rs	merges_and_form_builds_write_what_the_memory_holds_at_once	cipher	test	2	stays	cipher_looks: the merges and the form files' builds a store of memory files writes at once, beside a store in the clear
+src/db.rs	merges_and_form_builds_write_what_the_memory_holds_at_once	crypt	test	2	stays	cipher_looks: the merges and the form files' builds a store of memory files writes at once, beside a store in the clear
+src/db.rs	merges_and_form_builds_write_what_the_memory_holds_at_once	vault::tests	test	1	stays	cipher_looks: the merges and the form files' builds a store of memory files writes at once, beside a store in the clear

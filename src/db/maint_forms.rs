@@ -1187,7 +1187,7 @@ impl Maint {
     /// settle's wait for the asked files, a reopen -- would then take for
     /// the served one.
     pub(super) fn z_convert(&mut self, seg: std::sync::Arc<Seg>) {
-        if self.zbuild.is_none() {
+        if self.zbuild.is_none() && self.z_build_room() {
             // What the move had been paid is spent on it: the form the
             // partition lands in starts its own balance from nothing.
             self.z_conv_rent.remove(&seg.name);
@@ -3782,7 +3782,7 @@ impl Maint {
                 let _op = self.op();
                 self.segs().len()
             };
-            while self.zbuild.is_none() && turns > 0 {
+            while self.zbuild.is_none() && turns > 0 && self.z_build_room() {
                 turns -= 1;
                 let next = {
                     let _op = self.op();
@@ -4416,7 +4416,8 @@ impl Maint {
         } else {
             self.z_past_budget || self.z_land_due
         };
-        if !due {
+        // An output's form file is written beside the merge's next output.
+        if !due || self.outputs_room() < 2 {
             return None;
         }
         let past = installed || self.z_land_past;
@@ -4579,6 +4580,23 @@ impl Maint {
         self.zbuild.as_ref().is_some_and(|b| b.dormant) || self.zahead.is_some()
     }
 
+    /// Whether a form file may be built beside the merges' outputs and the
+    /// builds in flight (`outputs_room`). Where it may not it is left, and
+    /// asked for again at the turn a merge's end or a build's brings: the
+    /// builds give way to the merges, no merge to a build, and nothing
+    /// waits.
+    pub(super) fn z_build_room(&self) -> bool {
+        let building = |b: &Option<ZBuild>| {
+            let b = b.as_ref();
+            usize::from(b.is_some_and(|b| matches!(b.job, ZJob::Build(_))))
+        };
+        let writing = self.compacting.len()
+            + building(&self.zbuild)
+            + building(&self.zahead)
+            + self.shared.z_finish_live.load(AtomicOrdering::Acquire);
+        writing == 0 || writing < self.outputs_room()
+    }
+
     /// One build ahead started where one is due and the builder is free.
     pub(super) fn z_prebuild_step(&mut self) {
         if self.opts.zpages_land_pct == 0 {
@@ -4604,6 +4622,7 @@ impl Maint {
             && !self.z_loading
             && self.zahead.is_none()
             && self.zbuild.as_ref().is_some_and(|b| b.dormant)
+            && self.z_build_room()
         {
             let next = {
                 let _op = self.op();
@@ -5426,6 +5445,13 @@ impl Maint {
             self.z_warm(seg, id, end);
             return;
         }
+        // Left where the memory has no room for its file (`z_build_room`): a
+        // first build once a file on disk has been asked for, below, and
+        // the others before anything of the partition's is touched.
+        let room = self.z_build_room();
+        if !room && kind != ZKind::Build {
+            return;
+        }
         let retry_ms = self.opts.zpages_retry_ms();
         match kind {
             ZKind::Rebuild => {
@@ -5450,6 +5476,9 @@ impl Maint {
         // one being replaced.
         let convert = kind == ZKind::Convert;
         if !convert && self.z_attach_on_disk(&seg, id, end, dormant, refused) {
+            return;
+        }
+        if !room {
             return;
         }
         let failed = |why: u8| {

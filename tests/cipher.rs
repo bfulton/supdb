@@ -4535,6 +4535,9 @@ fn a_settle_leaves_the_cache_to_the_builds_it_waits_for() {
     let dir = common::scratch_name("settle-builds");
     let o = Options {
         memory_budget: Some(16 << 20),
+        // Two files' room in an eighth of it: an output's form file is built
+        // beside the next output.
+        partition_bytes: Some(1 << 20),
         encryption: Encryption::Cipher(cipher(56)),
         ..base()
     };
