@@ -926,3 +926,15 @@ scan_at_probe::scans
 +land_many: supdb::db::BuildCtx::table_bounds 0.0365
 +land: supdb::db::Reader::make_table 0.00785
 +land_many: supdb::db::Reader::make_table 0.11
+# A scan whose search stops at a record that does not read is placed by those
+# that do: a test of the seek's answer, and one at each block's end, nine a
+# scan. A settle asks of each write it files whether a record placed it, less
+# than one instruction an operation, and a build whether its block is one a
+# lost record keeps from being made.
++scan,scan_long: supdb::db::Reader::scan_blocks 9.01
++scan,scan_long: supdb::db::Reader::scan_seek 1.01
++land: supdb::db::Reader::scan_blocks 0.001
++land,land_many: supdb::db::Reader::settle_each 0.88
++land: supdb::db::BuildCtx::materialize 0.08
++land_many: supdb::db::BuildCtx::materialize 0.2
++land_many: supdb::db::Reader::make_table 0.311
