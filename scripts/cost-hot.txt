@@ -778,3 +778,8 @@ scan_at_probe::scans
 +merge: supdb::db::numbered 0.0251
 +merge: supdb::db::vault::drop_pages_but 0.0114
 +merge: supdb::flatindex::PieceChecks::verify 0.584
+# A sweep reads the count of asks again before it says the lowest tag it kept
+# (`RetireList::kept`), three instructions each: beside another sweep it says
+# none, where it answered for its own part alone.
++land: supdb::db::Reader::sweep_retired_snaps 0.00084
++land: supdb::db::retire_state 0.0009
