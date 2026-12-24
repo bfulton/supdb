@@ -774,7 +774,9 @@ impl Seg {
     /// or an older release's (`ordindex::SOURCE_SYNCED`) -- is composed again from the
     /// segment's keys exactly as its writer composed it, written synced
     /// under its name, and mapped. The walk is one pass over the key
-    /// section, on an open after a crash and nowhere else.
+    /// section, on an open after a crash and nowhere else. Where there is no
+    /// room to write it, the open goes on over the index in memory, and the
+    /// next one composes it again.
     pub(super) fn open_ord(
         dir: &Path,
         name: &str,
@@ -798,7 +800,11 @@ impl Seg {
             Err(e) => e,
         };
         let b = Seg::read_around(blob, random, || Seg::ord_builder(blob, Walk::OrdRebuild))?;
-        write_ord(dir, name, &b.finish_bound_in(row))?;
+        let bytes = b.finish_bound_in(row);
+        if !Seg::ord_written(dir, name, &bytes)? {
+            let ord = crate::ordindex::OrdIndex::open_in_memory(&bytes, blob.keys(), row)?;
+            return Ok((ord, true));
+        }
         let ord = crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row).map_err(|e| {
             vault::context(
                 std::io::Error::from(e),
@@ -806,6 +812,25 @@ impl Seg {
             )
         })?;
         Ok((ord, true))
+    }
+
+    /// An index an open composed again written under its name (`write_ord`), or
+    /// `false` where there was no room for it (`no_room`): a file the store
+    /// can do without refuses no store.
+    #[cold]
+    #[inline(never)]
+    fn ord_written(dir: &Path, name: &str, bytes: &[u8]) -> Result<bool> {
+        match write_ord(dir, name, bytes) {
+            Err(e) if no_room(&e).is_some() => {
+                // Part of one is no index, and the room it takes is the
+                // store's.
+                if let Some(o) = Db::ord_name_for(name) {
+                    let _ = vault::remove_file(dir.join(format!("{o}.tmp")));
+                }
+                Ok(false)
+            }
+            r => r.map(|()| true),
+        }
     }
 
     /// The builder an open composes `blob`'s ordered index in again, every
@@ -847,6 +872,9 @@ impl Seg {
     /// Bloom and tombstone flags its open walked for (`piece_facts`), so the
     /// next open under `KeyCheck::AtFirstRead` takes them from there: a new
     /// file renamed over the old, as an open's rebuild of an index is.
+    ///
+    /// Where there is no room to write it (`ord_written`) the next open walks
+    /// for the facts again.
     pub(super) fn write_facts(dir: &Path, name: &str, seg: &Seg) -> Result<()> {
         let Some(bloom) = seg.bloom.as_ref() else {
             return Ok(());
@@ -862,7 +890,7 @@ impl Seg {
         // (`ordindex::SOURCE_AT`), or the open after refuses it.
         let ord =
             crate::ordindex::with_facts(b.finish_bound_in(row), &piece_facts(bloom, tombs, row));
-        write_ord(dir, name, &ord)
+        Seg::ord_written(dir, name, &ord).map(|_| ())
     }
 
     /// The ordered index taken again from its file, as the open takes it,

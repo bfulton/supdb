@@ -226,8 +226,9 @@ module's own):
   (`a_retired_log_put_back_from_another_history_is_not_read`);
 - the empty file `dir-lost`, which is in the clear with no tag and says a
   sync of the directory failed, put there: the next `open` makes the names of
-  the logs and runs anew and syncs the directory, and answers as it would
-  have (`a_directory_sync_whose_failure_was_kept_is_made_by_the_next_open`);
+  the logs, the runs, the slots and the segments a slot does not know durable
+  anew and syncs the directory, and answers as it would have
+  (`a_directory_sync_whose_failure_was_kept_is_made_by_the_next_open`);
 - with a mark you hold (below), another store under the same key put in
   this one's place, and the store taken back to a copy from before the
   mark, or its log cut at a record's end past it: the `open` is refused,
