@@ -21,7 +21,6 @@ Blob::raw_read_span	internal	called across the crate's modules and by the tests
 Blob::record_region_bytes	internal	called across the crate's modules and by the tests
 Blob::record_region_place	internal	called across the crate's modules and by the tests
 Blob::verify_key_pieces	internal	called across the crate's modules and by the tests
-Blob::z_records_len	internal	called across the crate's modules and by the tests
 Blob::z_source_facts	internal	called across the crate's modules and by the tests
 Db::crash	suite	the suite's recovery workloads end a store's process with it
 Db::piece_pool_counts	internal	called across the crate's modules and by the tests

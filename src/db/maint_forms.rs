@@ -3710,7 +3710,7 @@ impl Maint {
             self.segs()
                 .iter()
                 .filter(|s| s.level > 0)
-                .filter_map(|s| s.blob.for_zfile().z_records_len())
+                .map(|s| s.foot().1)
                 .sum()
         };
         if at_recs == 0 || recs <= at_recs {

@@ -12764,18 +12764,31 @@ fn the_sample_waits_for_a_seal_in_flight_where_the_controller_suspects_at_the_cr
 /// at the same size: grown, the partitions built after the growth are
 /// block-coded and the ones served before it keep their raw tails;
 /// rewritten, nothing is taken back and every build is raw-tailed. The
-/// reads answer the model through both.
+/// reads answer the model through both. Under a cipher too, where a reader
+/// lends no key section whole.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_raw_tail_pick_is_taken_back_once_the_store_grows_past_the_fill_share() {
-    for grow in [true, false] {
-        let what = format!("grow {grow}");
+    for (grow, cipher) in [(true, false), (false, false), (true, true)] {
+        if cipher && !cfg!(feature = "cipher") {
+            continue;
+        }
+        let what = format!("grow {grow} cipher {cipher}");
         let (dir, mut db, mut model, inject) = auto_store_with(
-            &format!("coding-repick-{grow}"),
+            &format!("coding-repick-{grow}-{cipher}"),
             1 << 40,
             0.0,
             FAULT_1MS,
-            |o| o.zpages_build_eager = true,
+            |o| {
+                o.zpages_build_eager = true;
+                #[cfg(feature = "cipher")]
+                if cipher {
+                    o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+                        common::Gcm::new(&[0x5a; 32]),
+                        common::Gcm::new,
+                    ));
+                }
+            },
             |_| {},
         );
         // A reader before the pick, which the raw tails wait for.
