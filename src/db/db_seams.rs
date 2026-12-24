@@ -3509,6 +3509,23 @@ impl Db {
         Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_RENAME, on);
     }
 
+    /// A test's: while `on`, a build that has ended, or failed, waits
+    /// before the segment work takes it in (`ZHOLD_END`). Lifted before
+    /// any settle of the form or the close, which wait for the build.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_zpage_end(&self, on: bool) {
+        Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_END, on);
+    }
+
+    /// Whether a build that has ended is parked there.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn zpage_end_held(&self) -> bool {
+        let h = self.shared.zbuild_hold.load(AtomicOrdering::Acquire);
+        (h >> ZHOLD_WAITING) & h & ZHOLD_END != 0
+    }
+
     /// Whether the builder's thread is parked at one of the holds. A test
     /// that lands something under a hold waits for this first: a build
     /// that has started is in its pages until it reaches the rename, and a

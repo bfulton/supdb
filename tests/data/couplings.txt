@@ -373,7 +373,7 @@ src/db/onefile.rs	One::head_sum	path out of the encryption modules	code	1	stays	
 src/db/onefile.rs	One::open	path out of the encryption modules	code	1	stays	the same check, read
 src/db/onefile.rs	One::parse	vault::plain_name	code	1	stays	a name the one-file store's table of extents holds is held to the door's plain-name test the same way, before it is joined to the store's directory
 src/db/onefile.rs	One::section_crc	path out of the encryption modules	code	2	stays	the manifest's table of places is checked by the format's CRC (block::crc32), over the manifest's sequence and the table
-src/db/onefile.rs	One::still_held	vault::data_file	code	1	stays	an open drops the pages of the free room neither slot names and counts what stayed, through an open of its own of the data file by the door's own words
+src/db/onefile.rs	One::still_held	vault::data_file	code	1	stays	an open drops the pages of the free room neither slot names, and a file let go before a sync covered it those of its own, and counts what stayed, through an open of its own of the data file by the door's own words
 src/db/onefile.rs	One::sync	vault::door_waits	code	1	stays	the data file's sync for what rode, asked whether it is made over the cache as every other sync is
 src/db/vault.rs	Kind::suffix	kind of form file	code	5	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	LogCipher::<item>	log record	code	3	S6	one of them the impl of the build without the cipher, whose log cipher is a type nothing makes

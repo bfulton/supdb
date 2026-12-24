@@ -361,7 +361,10 @@ pub(crate) struct Ext {
     loc: RwLock<Loc>,
     /// Its bytes: the furthest a write has reached, or `set_len`'s answer.
     len: AtomicU64,
-    /// The writes made to it, counted.
+    /// The furthest a write was asked to reach in this life, one that
+    /// failed and one a cut left behind the end included; zero for none.
+    tried: AtomicU64,
+    /// The writes made to it, counted, those that failed too.
     wrote: AtomicU64,
     /// One more than the count of writes a sync has covered: zero for
     /// none, so a file never written and never synced is not durable.
@@ -390,6 +393,7 @@ impl Ext {
         Ext {
             loc: RwLock::new(Loc { base: 0, cap: 0 }),
             len: AtomicU64::new(0),
+            tried: AtomicU64::new(0),
             wrote: AtomicU64::new(0),
             covered: AtomicU64::new(0),
             rode: Mutex::new((0, 0)),
@@ -496,22 +500,37 @@ struct Inner {
     /// The data file's length as reserved.
     end: u64,
     /// Ranges given back that a manifest on the device may still name:
-    /// `(the newest sequence that listed it, offset, length)`.
-    waiting: Vec<(u64, u64, u64)>,
+    /// free once one after the newest that listed it is durable.
+    waiting: Vec<Gone>,
     /// The newest manifest sequence known durable.
     durable: u64,
     /// Ranges a file has let go that are neither free nor waiting yet:
     /// their pages are dropped from the page cache first, outside the
     /// table's lock, by whoever let them go (`One::release`,
-    /// `One::dropped`), each with the sequence that listed it.
-    dropping: Vec<(u64, u64, u64)>,
+    /// `One::dropped`).
+    dropping: Vec<Gone>,
     /// Ranges no slot names whose pages an open could not give back
     /// (`One::still_held`), which no file is given: zeroed once the open
     /// has taken the store (`One::zero_held`), or out of use for this life.
+    /// And those of a file let go in this life that could be neither given
+    /// back nor zeroed (`One::looked`).
     held: Vec<(u64, u64)>,
     /// What an earlier open of the store may still be read of, where one
     /// was found standing at this one.
     behind: Option<Behind>,
+}
+
+/// Room a file has let go.
+#[derive(Clone, Copy)]
+struct Gone {
+    /// The newest manifest sequence that listed the file; zero for none.
+    named: u64,
+    at: u64,
+    len: u64,
+    /// Bytes were written there that no sync is known to have covered
+    /// (`One::unsure`): its pages are looked at before it is free
+    /// (`One::looked`).
+    unsure: bool,
 }
 
 /// The data file as an open found it beside a handle of an earlier open of
@@ -538,6 +557,18 @@ impl Inner {
             b.kept.give(at, from - at);
         }
         self.space.give(from, at + len - from);
+    }
+
+    /// `g` given back, no slot naming it: free, or put on `look` where its
+    /// pages are to be looked at first (`One::looked`). What a handle of an
+    /// earlier open may read is looked at once that has gone (`One::room`).
+    fn freed(&mut self, g: Gone, look: &mut Vec<(u64, u64)>) {
+        let kept = self.behind.as_ref().is_some_and(|b| g.at < b.end);
+        if g.unsure && !kept {
+            look.push((g.at, g.len));
+        } else {
+            self.give(g.at, g.len);
+        }
     }
 }
 
@@ -604,6 +635,9 @@ pub(crate) struct One {
     /// Bytes of room given back whose pages were dropped (`forget`).
     forgotten: AtomicU64,
     head_reads: AtomicU64,
+    /// A sync of the data file has failed in this life: what another
+    /// description's sync covers is not known from here (`unsure`).
+    refused: AtomicBool,
     /// The store this table was of is gone, as a process's death takes it
     /// (`kill`): nothing more is written through it.
     dead: AtomicBool,
@@ -818,6 +852,7 @@ impl One {
             news: AtomicU64::new(0),
             forgotten: AtomicU64::new(0),
             head_reads: AtomicU64::new(0),
+            refused: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             fail_sync: std::sync::atomic::AtomicU8::new(0),
             marks: AtomicU64::new(0),
@@ -921,7 +956,7 @@ impl One {
         OneCounts {
             end: s.end,
             free: s.space.bytes(),
-            waiting: s.waiting.iter().map(|w| w.2).sum::<u64>()
+            waiting: s.waiting.iter().map(|w| w.len).sum::<u64>()
                 + s.behind.as_ref().map_or(0, |b| b.kept.bytes()),
             files: seen.len() as u64,
             held,
@@ -1058,11 +1093,9 @@ impl One {
     /// process's that has no such call says so in one of many ways, and a
     /// store that took its writes is not refused for it.
     ///
-    /// Room new in this life needs no look at its pages (`still_held`): a
-    /// write that the device refuses there is told to the next sync of the
-    /// data file, whoever's, whose failure is kept (`Db::lost`), and no
-    /// segment is made durable after it, so only the next open's life could
-    /// write over what it left.
+    /// Room new in this life needs no look at its pages (`still_held`): no
+    /// file has been written there. What one leaves is looked at as the
+    /// file is let go, where no sync covered it (`looked`).
     fn reserve(&self, from: u64, to: u64) -> Result<()> {
         self.range(to)?;
         if self.no_room.load(Ordering::Acquire) != 0 {
@@ -1124,11 +1157,18 @@ impl One {
 
     /// A range a file held given back. Free at once where no manifest
     /// listed it; else waiting for a later manifest to be durable.
-    fn release(&self, s: &mut Inner, named: u64, at: u64, len: u64) {
-        if len == 0 {
-            return;
+    fn release(&self, s: &mut Inner, gone: Gone) {
+        if gone.len != 0 {
+            s.dropping.push(gone);
         }
-        s.dropping.push((named, at, len));
+    }
+
+    /// Whether what `e` wrote may not be on the device: no sync has covered its last write, or a sync of the data
+    /// file failed in this life. A kernel tells a failure once to each
+    /// description open then, so one opened after it answers `Ok` over
+    /// pages that were lost.
+    fn unsure(&self, e: &Ext) -> bool {
+        self.refused.load(Ordering::Acquire) || !self.is_durable(e)
     }
 
     /// The room `gone` lists (`Inner::dropping`, taken out under the
@@ -1151,24 +1191,60 @@ impl One {
     /// would take the new file's pages.
     ///
     /// A page still dirty is started on its way to the device and stays
-    /// (`POSIX_FADV_DONTNEED`), which a retired file's are only where
-    /// nothing synced it: a file that rode and was retired before the
-    /// sync it rode for.
-    fn dropped(&self, gone: Vec<(u64, u64, u64)>) {
+    /// (`POSIX_FADV_DONTNEED`), which are only those of a file nothing
+    /// synced: its room is free once the look at it is done (`looked`).
+    fn dropped(&self, gone: Vec<Gone>) {
         if gone.is_empty() {
             return;
         }
-        for &(_, at, len) in &gone {
-            self.forget(at, len);
+        for g in &gone {
+            self.forget(g.at, g.len);
         }
+        let mut look = Vec::new();
         let mut s = self.s();
-        for (named, at, len) in gone {
-            if named != 0 && named >= s.durable {
-                s.waiting.push((named, at, len));
+        for g in gone {
+            if g.named != 0 && g.named >= s.durable {
+                s.waiting.push(g);
             } else {
-                s.give(at, len);
+                s.freed(g, &mut look);
             }
         }
+        drop(s);
+        self.looked(look);
+    }
+
+    /// The room `look`, let go by files no sync is known to have covered,
+    /// made free once the page cache holds nothing of it (`still_held`,
+    /// which says what a page left there does to the next file). What is
+    /// dirty is written back and waited for, by whoever let the file go and
+    /// with the table's lock not held; what stays is zeroed where it lies,
+    /// and where the filesystem will not, held for this life.
+    fn looked(&self, look: Vec<(u64, u64)>) {
+        // A killed table gives no room, and the bytes may be another's.
+        if look.is_empty() || self.dead.load(Ordering::Acquire) {
+            return;
+        }
+        let mut space = Space::default();
+        for &(at, len) in &look {
+            space.give(at, len);
+        }
+        let mut held = self.still_held(&look);
+        for &(at, len) in &held {
+            let was = space.take_at(at, len);
+            debug_assert!(was, "a range held was let go");
+        }
+        held.retain(|&(at, len)| {
+            let zeroed = self.zeroed(at, len);
+            if zeroed {
+                space.give(at, len);
+            }
+            !zeroed
+        });
+        let mut s = self.s();
+        for (at, len) in space.free {
+            s.give(at, len);
+        }
+        s.held.append(&mut held);
     }
 
     /// The data file's pages over `[at, at + len)` dropped from the page
@@ -1200,6 +1276,7 @@ impl One {
     /// one before it is replaced: the ranges that only those listed are
     /// free.
     pub(crate) fn durable(&self, seq: u64) {
+        let mut look = Vec::new();
         let mut s = self.s();
         if seq <= s.durable {
             return;
@@ -1207,13 +1284,15 @@ impl One {
         s.durable = seq;
         let mut i = 0;
         while i < s.waiting.len() {
-            if s.waiting[i].0 < seq {
-                let (_, at, len) = s.waiting.swap_remove(i);
-                s.give(at, len);
+            if s.waiting[i].named < seq {
+                let g = s.waiting.swap_remove(i);
+                s.freed(g, &mut look);
             } else {
                 i += 1;
             }
         }
+        drop(s);
+        self.looked(look);
     }
 
     /// The store this table was of taken away as a process's death takes
@@ -1307,7 +1386,13 @@ impl One {
         let (at, len) = (loc.base, loc.cap);
         loc.cap = 0;
         drop(loc);
-        self.release(s, e.named.load(Ordering::Acquire), at, len);
+        let gone = Gone {
+            named: e.named.load(Ordering::Acquire),
+            at,
+            len,
+            unsure: self.unsure(e),
+        };
+        self.release(s, gone);
     }
 
     /// A new file under `name`, of no bytes and no room yet, open to be
@@ -1399,6 +1484,7 @@ impl One {
         let b = self.sync_begun.fetch_add(1, Ordering::AcqRel) + 1;
         self.failed_sync(FAIL_TABLE)
             .and_then(|()| self.file.with(|f| f.sync_data()))
+            .inspect_err(|_| self.refused.store(true, Ordering::Release))
             .map_err(super::vault::sync_failed)?;
         self.sync_done.fetch_max(b, Ordering::AcqRel);
         self.news.fetch_add(1, Ordering::AcqRel);
@@ -1913,7 +1999,12 @@ impl One {
             .flat_map(|&(at, n)| (at..at + n).step_by(LOOK).map(move |a| (a, at + n - a)));
         for (at, left) in parts {
             let len = left.min(LOOK as u64);
-            let pages = file.let_go(at, len);
+            let (pages, failed) = file.let_go(at, len);
+            if failed {
+                // Told to this look alone, of what may be another file's
+                // that rides.
+                self.refused.store(true, Ordering::Release);
+            }
             for (from, n) in unlet(pages.as_deref(), at, len) {
                 match held.last_mut() {
                     Some((h, m)) if *h + *m == from => *m += n,
@@ -1940,31 +2031,39 @@ impl One {
         self.zero(&mut self.s());
     }
 
-    #[cfg(target_os = "linux")]
     fn zero(&self, s: &mut Inner) {
-        use std::os::fd::AsRawFd;
         for (at, len) in std::mem::take(&mut s.held) {
-            let zeroed = self.file.with(|f| {
-                // SAFETY: a call over a descriptor this owns, which stands
-                // while it runs; no memory of ours is read or written.
-                Ok(unsafe {
-                    libc::fallocate(
-                        f.as_raw_fd(),
-                        libc::FALLOC_FL_ZERO_RANGE | libc::FALLOC_FL_KEEP_SIZE,
-                        at as libc::off_t,
-                        len as libc::off_t,
-                    )
-                } == 0)
-            });
-            match zeroed {
-                Ok(true) => s.space.give(at, len),
-                _ => s.held.push((at, len)),
+            match self.zeroed(at, len) {
+                true => s.space.give(at, len),
+                false => s.held.push((at, len)),
             }
         }
     }
 
+    /// `[at, at + len)` of the data file zeroed by the filesystem, whether
+    /// it did: its pages taken and its blocks marked as none written.
+    #[cfg(target_os = "linux")]
+    fn zeroed(&self, at: u64, len: u64) -> bool {
+        use std::os::fd::AsRawFd;
+        let zeroed = self.file.with(|f| {
+            // SAFETY: a call over a descriptor this owns, which stands
+            // while it runs; no memory of ours is read or written.
+            Ok(unsafe {
+                libc::fallocate(
+                    f.as_raw_fd(),
+                    libc::FALLOC_FL_ZERO_RANGE | libc::FALLOC_FL_KEEP_SIZE,
+                    at as libc::off_t,
+                    len as libc::off_t,
+                )
+            } == 0)
+        });
+        matches!(zeroed, Ok(true))
+    }
+
     #[cfg(not(target_os = "linux"))]
-    fn zero(&self, _: &mut Inner) {}
+    fn zeroed(&self, _: u64, _: u64) -> bool {
+        false
+    }
 
     /// The file under `name` copied to `to`, a file of its own, and
     /// synced: one file of a copy of the store. `None` where it is no file
@@ -2100,6 +2199,7 @@ impl Drop for ExtFile {
         }
         let (one, e) = (&self.u.one, &self.u.ext);
         let mut s = one.s();
+        let mut gone = Vec::new();
         if e.writers.fetch_sub(1, Ordering::AcqRel) == 1 {
             // The last writer: what it did not use goes back.
             let mut loc = e.loc.write().unwrap_or_else(|e| e.into_inner());
@@ -2108,9 +2208,19 @@ impl Drop for ExtFile {
                 let (at, n) = (loc.base + keep, loc.cap - keep);
                 loc.cap = keep;
                 drop(loc);
-                s.give(at, n);
+                // Written, where a write failed or the file was cut.
+                let unsure = e.tried.load(Ordering::Acquire) > keep && one.unsure(e);
+                let tail = Gone {
+                    named: 0,
+                    at,
+                    len: n,
+                    unsure,
+                };
+                s.freed(tail, &mut gone);
             }
         }
+        drop(s);
+        one.looked(gone);
     }
 }
 
@@ -2236,6 +2346,7 @@ impl ExtFile {
     pub(crate) fn mark_failed(&self) {
         let m = self.u.one.marks.fetch_add(1, Ordering::AcqRel) + 1;
         self.heard.fetch_max(m, Ordering::AcqRel);
+        self.u.one.refused.store(true, Ordering::Release);
     }
 
     /// The marks made since this description last heard, told once:
@@ -2362,16 +2473,30 @@ impl ExtFile {
             });
             if let Err(e) = copied {
                 // The file stands where it stood, and the room found for it
-                // is nobody's: free at once, since no manifest listed it.
-                s.space.give(at, want);
+                // is nobody's: no manifest listed it, and part of the copy
+                // may be in it.
+                let gone = Gone {
+                    named: 0,
+                    at,
+                    len: want,
+                    unsure: true,
+                };
+                drop(loc);
+                drop(s);
+                one.dropped(vec![gone]);
                 return Err(e);
             }
             done += n as u64;
         }
         // The old room goes back as any file's does: free at once for a
         // file no manifest has listed, which a file being written is.
-        let named = e.named.load(Ordering::Acquire);
-        one.release(&mut s, named, loc.base, loc.cap);
+        let gone = Gone {
+            named: e.named.load(Ordering::Acquire),
+            at: loc.base,
+            len: loc.cap,
+            unsure: one.unsure(e),
+        };
+        one.release(&mut s, gone);
         *loc = Loc {
             base: at,
             cap: want,
@@ -2404,6 +2529,7 @@ impl ExtFile {
     /// Before a write of `[at, end)`: the room, and the gap before it.
     #[inline]
     fn before_write(&self, at: u64, end: u64) -> Result<()> {
+        self.u.ext.tried.fetch_max(end, Ordering::AcqRel);
         if end > self.u.ext.loc().cap {
             self.grow(end)?;
         }
@@ -2429,6 +2555,13 @@ impl ExtFile {
         Ok(loc)
     }
 
+    /// A write counted that failed, part of it in the file it may be: no
+    /// sync before it covers the file.
+    #[cold]
+    fn failed_write(&self) {
+        self.u.ext.wrote.fetch_add(1, Ordering::AcqRel);
+    }
+
     #[inline]
     fn wrote(&self, end: u64) {
         self.u.ext.len.fetch_max(end, Ordering::AcqRel);
@@ -2444,7 +2577,7 @@ impl ExtFile {
             let n = n.as_ref().ok().copied();
             self.u.ext.head_wrote(at, n, std::iter::once(buf));
         }
-        let n = n?;
+        let n = n.inspect_err(|_| self.failed_write())?;
         self.hinted(loc.base + at, n as u64);
         drop(loc);
         self.wrote(at + n as u64);
@@ -2460,7 +2593,7 @@ impl ExtFile {
             let n = done.is_ok().then_some(buf.len());
             self.u.ext.head_wrote(at, n, std::iter::once(buf));
         }
-        done?;
+        done.inspect_err(|_| self.failed_write())?;
         self.hinted(loc.base + at, buf.len() as u64);
         drop(loc);
         self.wrote(at + buf.len() as u64);
@@ -2504,6 +2637,8 @@ impl ExtFile {
         drop(loc);
         if n > 0 {
             self.wrote(at + n as u64);
+        } else if n < 0 {
+            self.failed_write();
         }
         n
     }
@@ -2603,8 +2738,14 @@ impl ExtFile {
     /// sync of the data file through this handle's own description, which
     /// answers the errors of this file's writes, and after which a
     /// manifest may name the file. Every file of the store that rode
-    /// (`ride`) before it began is durable with it.
+    /// (`ride`) before it began is durable with it, while no sync of the
+    /// data file has failed.
     pub(crate) fn sync(&self) -> Result<()> {
+        self.synced()
+            .inspect_err(|_| self.u.one.refused.store(true, Ordering::Release))
+    }
+
+    fn synced(&self) -> Result<()> {
         let w = self.u.ext.wrote.load(Ordering::Acquire);
         let b = self.u.one.sync_begun.fetch_add(1, Ordering::AcqRel) + 1;
         #[cfg(test)]
@@ -2626,7 +2767,12 @@ impl ExtFile {
         if marks != 0 {
             self.hear(marks)?;
         }
-        self.u.one.sync_done.fetch_max(b, Ordering::AcqRel);
+        // Not once a sync has failed: this description may be one the
+        // failure was not told to, and the files that rode wait for the
+        // table's sync, which is.
+        if !self.u.one.refused.load(Ordering::Acquire) {
+            self.u.one.sync_done.fetch_max(b, Ordering::AcqRel);
+        }
         self.u.ext.covered.fetch_max(w + 1, Ordering::AcqRel);
         self.u.one.news.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -2807,6 +2953,267 @@ mod tests {
             0,
             "its pages are gone from the cache"
         );
+    }
+
+    /// Room a file leaves in this life is another's once the page cache
+    /// holds nothing of it, where what was written there was not synced: a
+    /// page something maps, which no drop takes, is zeroed where it lies.
+    /// Each way a file leaves room: its name taken off after its sync
+    /// failed, or before any was asked, a cut's tail, a move and a move that
+    /// failed. A synced file's room is given back as it is, its bytes with
+    /// it, until a sync of the data file has failed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn room_no_sync_covered_is_free_once_its_pages_are_gone() {
+        let len = 1u64 << 20;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum How {
+            Synced,
+            SyncedThenAnotherFailed,
+            SyncFailed,
+            Unsynced,
+            Cut,
+            Moved,
+            MoveFailed,
+        }
+        use How::*;
+        let all = [
+            Synced,
+            SyncedThenAnotherFailed,
+            SyncFailed,
+            Unsynced,
+            Cut,
+            Moved,
+            MoveFailed,
+        ];
+        for (mapped, how) in all.iter().flat_map(|h| [(true, *h), (false, *h)]) {
+            let tag = format!("{how:?} mapped {mapped}");
+            let d = scratch("no-sync");
+            let one = One::create(&d).unwrap();
+            one.tight.store(true, Ordering::Relaxed);
+            let f = one.make("seal-1.tmp").unwrap();
+            f.write_all_at(&bytes(len as usize, 1), 0).unwrap();
+            let (at, _) = one.place("seal-1.tmp").unwrap();
+            // Behind it, so that it cannot grow where it stands.
+            put(&one, "seal-2.tmp", &bytes(len as usize, 2));
+            let whole = one.counts().end;
+            let file = OsFile::open(d.join(NAME)).unwrap();
+            // SAFETY: a file of the test's own, not cut while it is mapped.
+            let m = mapped.then(|| unsafe { memmap2::Mmap::map(&file) }.unwrap());
+            if let Some(m) = &m {
+                let read = m.chunks(4096).map(|p| u64::from(p[0])).sum::<u64>();
+                assert!(read > 0, "premise: every page is mapped");
+            }
+            // The room left, and what was in it.
+            let mut left = (at, len);
+            match how {
+                Synced => {
+                    f.sync().unwrap();
+                    drop(f);
+                    one.remove("seal-1.tmp").unwrap();
+                }
+                SyncedThenAnotherFailed => {
+                    f.sync().unwrap();
+                    drop(f);
+                    let g = one.make("zpg-1.zpg").unwrap();
+                    g.write_all_at(&[1; 100], 0).unwrap();
+                    one.fail_sync.store(FAIL_OWN, Ordering::Release);
+                    g.sync().unwrap_err();
+                    one.remove("seal-1.tmp").unwrap();
+                }
+                SyncFailed => {
+                    one.fail_sync.store(FAIL_OWN, Ordering::Release);
+                    f.sync().unwrap_err();
+                    drop(f);
+                    one.remove("seal-1.tmp").unwrap();
+                }
+                Unsynced => {
+                    drop(f);
+                    one.remove("seal-1.tmp").unwrap();
+                }
+                Cut => {
+                    f.set_len(len / 2).unwrap();
+                    drop(f);
+                    left = (at + len / 2, len / 2);
+                }
+                Moved => {
+                    f.write_all_at(&[1; 100], len).unwrap();
+                    assert_eq!(one.counts().moves, 1, "{tag}: premise");
+                }
+                MoveFailed => {
+                    // The room the move found is past the second file.
+                    left = (at + 2 * len, len);
+                    let g = OsFile::options().write(true).open(d.join(NAME)).unwrap();
+                    g.write_all_at(&bytes(len as usize, 3), left.0).unwrap();
+                    one.fail_move.store(true, Ordering::Relaxed);
+                    f.write_all_at(&[1; 100], len).unwrap_err();
+                }
+            }
+            let (from, n) = left;
+            assert!(from + n <= whole, "{tag}: premise: it was in the file");
+            assert_eq!(one.s().held, [], "{tag}");
+            let pages = resident(&one, from, n);
+            let mut now = vec![0u8; n as usize];
+            file.read_exact_at(&mut now, from).unwrap();
+            let zeroes = now.iter().all(|&b| b == 0);
+            if how == Synced {
+                assert_eq!(pages > 0, mapped, "{tag}: asked for and no more");
+                assert!(!zeroes, "{tag}: its bytes were changed");
+            } else {
+                assert_eq!(pages, 0, "{tag}: pages stayed");
+                // Unmapped, a page may be of a folio that reaches past the
+                // room, which no drop of the room takes either.
+                assert!(zeroes || !mapped, "{tag}: no drop takes a mapped page");
+            }
+            assert!(one.s().space.take_at(from, n), "{tag}: the room is free");
+        }
+    }
+
+    /// Room no sync covered that a manifest on the device may still name is
+    /// left as it is, and looked at once a later one is durable. A table that
+    /// was killed looks at nothing: the bytes are the next open's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn room_a_manifest_names_is_looked_at_once_it_no_longer_does() {
+        let d = scratch("no-sync-named");
+        let len = 1u64 << 20;
+        for killed in [false, true] {
+            let one = One::create(&d).unwrap();
+            let data = bytes(len as usize, 1);
+            put(&one, "seg-1.sup", &data);
+            let (at, _) = one.place("seg-1.sup").unwrap();
+            one.image(1, &["seg-1.sup".to_string()], &[]).unwrap();
+            one.durable(1);
+            // Written again behind the listing: the last write is no sync's.
+            let f = one.reopen("seg-1.sup", true).unwrap().unwrap();
+            f.write_all_at(&data[..100], 0).unwrap();
+            let file = OsFile::open(d.join(NAME)).unwrap();
+            // SAFETY: a file of the test's own, not cut while it is mapped.
+            let m = unsafe { memmap2::Mmap::map(&file) }.unwrap();
+            let is = || {
+                let mut b = vec![0u8; len as usize];
+                file.read_exact_at(&mut b, at).unwrap();
+                b
+            };
+            assert_eq!(m[at as usize..][..len as usize], data, "premise: mapped");
+            if killed {
+                one.kill();
+            }
+            drop(f);
+            one.remove("seg-1.sup").unwrap();
+            assert_eq!(one.counts().waiting, len, "named by the slot");
+            assert_eq!(is(), data, "a slot names these bytes");
+            assert!(!one.s().space.take_at(at, GRAIN));
+            one.durable(2);
+            assert_eq!(one.counts().waiting, 0);
+            assert_eq!(is() == data, killed, "killed {killed}");
+            assert_eq!(one.s().space.take_at(at, len), !killed);
+        }
+    }
+
+    /// A write that fails after a file's sync may have reached it in part:
+    /// the sync covers the file no longer, whichever call failed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_write_that_fails_is_covered_by_no_sync_before_it() {
+        let d = scratch("write-fails");
+        let one = One::create(&d).unwrap();
+        // Bytes the kernel cannot read: the write answers EFAULT.
+        // SAFETY: a mapping of the test's own that gives no access.
+        let none = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(none, libc::MAP_FAILED);
+        // SAFETY: mapped for the test's life, and handed to the kernel alone.
+        let bad = unsafe { std::slice::from_raw_parts(none.cast::<u8>(), 4096) };
+        let f = one.make("seal-1.tmp").unwrap();
+        f.write_all_at(&bytes(9000, 1), 0).unwrap();
+        let writes: [&dyn Fn() -> bool; 3] = [
+            &|| f.write_at(bad, 4096).is_err(),
+            &|| f.write_all_at(bad, 4096).is_err(),
+            &|| f.pwritev(&[std::io::IoSlice::new(bad)], 4096) < 0,
+        ];
+        for (i, fails) in writes.iter().enumerate() {
+            f.sync().unwrap();
+            assert!(!one.unsure(&f.u.ext), "{i}: premise: synced");
+            assert!(fails(), "{i}: premise: the write fails");
+            assert!(one.unsure(&f.u.ext), "{i}");
+        }
+        // SAFETY: the mapping made above, which nothing reads after.
+        unsafe { libc::munmap(none, 4096) };
+    }
+
+    /// Room a handle of an earlier open may still read is not looked at as a
+    /// file of this life lets it go: it is kept with the rest, which is
+    /// looked at once the handle has gone (`One::room`).
+    #[test]
+    fn room_an_earlier_handle_may_read_is_kept_as_it_is() {
+        let d = scratch("no-sync-behind");
+        let one = One::create(&d).unwrap();
+        let data = bytes(1 << 20, 1);
+        let f = one.make("seg-1.sup").unwrap();
+        f.write_all_at(&data, 0).unwrap();
+        drop(f);
+        let (at, len) = one.place("seg-1.sup").unwrap();
+        let file = OsFile::open(d.join(NAME)).unwrap();
+        // SAFETY: a file of the test's own, not cut while it is mapped.
+        let m = unsafe { memmap2::Mmap::map(&file) }.unwrap();
+        one.s().behind = Some(Behind {
+            end: at + len,
+            kept: Space::default(),
+            named: Vec::new(),
+        });
+        one.remove("seg-1.sup").unwrap();
+        assert_eq!(m[at as usize..][..len as usize], data, "its bytes stand");
+        let s = one.s();
+        assert_eq!(s.behind.as_ref().unwrap().kept.bytes(), len);
+        assert_eq!(s.space.run_at(at), 0, "and the room is no file's");
+    }
+
+    /// Once a sync of the data file has failed, a sync through another
+    /// description covers its own file and none that rode: it may have been
+    /// opened after the failure, and is then not told of it. The table's is.
+    #[test]
+    fn a_file_that_rode_beside_a_failed_sync_waits_for_the_tables() {
+        for (fails, seam) in [(false, false), (true, false), (true, true)] {
+            let d = scratch("rode-failed");
+            let one = One::create(&d).unwrap();
+            let ord = one.make("ord-1.oidx").unwrap();
+            ord.write_all_at(&bytes(5000, 1), 0).unwrap();
+            ord.ride();
+            if fails {
+                let z = one.make("zpg-1.zpg").unwrap();
+                z.write_all_at(&bytes(5000, 2), 0).unwrap();
+                if seam {
+                    // A test's failure in a real one's place says the same.
+                    z.mark_failed();
+                } else {
+                    one.fail_sync.store(FAIL_OWN, Ordering::Release);
+                    z.sync().unwrap_err();
+                }
+            }
+            put(&one, "seg-1.sup", &bytes(5000, 3));
+            let (segs, with) = (["seg-1.sup".to_string()], ["ord-1.oidx".to_string()]);
+            let listed = |seq| One::parse(seq, &one.image(seq, &segs, &with).unwrap());
+            assert_eq!(one.owed(&with), (!fails, fails));
+            assert_eq!(listed(1).unwrap().len(), if fails { 1 } else { 2 });
+            one.sync().unwrap();
+            assert_eq!(listed(2).unwrap().len(), 2, "the table's covers it");
+            // And one of the table's that fails says as much, alone.
+            ord.write_all_at(&[1], 0).unwrap();
+            ord.ride();
+            one.fail_sync.store(FAIL_TABLE, Ordering::Release);
+            one.sync().unwrap_err();
+            put(&one, "seg-2.sup", &bytes(5000, 4));
+            assert_eq!(listed(3).unwrap().len(), 1);
+        }
     }
 
     /// Free room whose pages another process holds mapped is given to no
