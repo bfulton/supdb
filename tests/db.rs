@@ -8383,6 +8383,41 @@ fn refused_merge(what: &str, forge: fn(&mut [u8], &supdb::flatindex::Header), un
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A segment's first key damaged, under a row that does not match, beside
+/// the ordered index its writer made: an open that verifies no key takes the
+/// index for another segment's, and refuses the segment with the index and
+/// the directory as they were, where it wrote the index again from the
+/// damaged key first.
+#[test]
+fn an_ordered_index_is_never_written_again_from_a_damaged_key() {
+    let (d, o) = first_read_store_of("ord-damaged", common::files(common::options()));
+    let seg = common::seg_names(&d).remove(0);
+    let mut b = std::fs::read(d.join(&seg)).unwrap();
+    let at = b.windows(9).position(|w| w == b"key-00000").unwrap();
+    b[at] ^= 0x02;
+    std::fs::write(d.join(&seg), &b).unwrap();
+    let listing = |d: &std::path::Path| -> Vec<(std::ffi::OsString, Vec<u8>)> {
+        let mut v: Vec<_> = (std::fs::read_dir(d).unwrap())
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_name() != "LOCK")
+            .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
+            .collect();
+        v.sort();
+        v
+    };
+    let before = listing(&d);
+    let e = Db::open(&d, o).err().expect("refused");
+    assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{e}");
+    assert!(e.to_string().contains(&seg), "{e}");
+    let after = listing(&d);
+    let names = |l: &[(std::ffi::OsString, Vec<u8>)]| -> Vec<_> {
+        l.iter().map(|(n, _)| n.clone()).collect()
+    };
+    assert_eq!(names(&after), names(&before));
+    assert!(after == before, "a file changed under the refused open");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The route a store checked at first read keeps while it keeps damage,
 /// whatever became of the segments: damage kept with no piece failed
 /// (`Db::keep_damage`, a liar, since a real failure keeps its segment on

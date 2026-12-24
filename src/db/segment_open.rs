@@ -521,19 +521,16 @@ impl Seg {
                 return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
             }
         }
-        let (mut ord, ord_rebuilt) = {
-            let ends = (first.unwrap_or_default(), last);
-            Seg::open_ord(
-                dir,
-                name,
-                &oname,
-                &blob,
-                ends,
-                random,
-                row == KeyRow::Landing,
-            )
-        }
-        .map_err(|e| Seg::refused(dir, name, e))?;
+        let ends = (first.unwrap_or_default(), last);
+        let found = Seg::open_ord(dir, name, &oname, &blob, ends, random, row)
+            .map_err(|e| Seg::refused(dir, name, e))?;
+        // An index is written again from keys that have been verified alone:
+        // out of a damaged key it would take the place of a good one, and
+        // the segment be refused behind it.
+        let Some((mut ord, ord_rebuilt)) = found else {
+            let row = KeyRow::Verify;
+            return Seg::open_full(dir, name, random, advise_ord, verify, row, facts);
+        };
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
@@ -758,7 +755,9 @@ impl Seg {
     /// or an older release's (`ordindex::SOURCE_SYNCED`) -- is composed again from the
     /// segment's keys exactly as its writer composed it, written synced
     /// under its name, and mapped. The walk is one pass over the key
-    /// section, on an open after a crash and nowhere else.
+    /// section, on an open after a crash and nowhere else. `None`, with
+    /// nothing written, where it is to be composed and `known` says that the
+    /// keys were not verified.
     pub(super) fn open_ord(
         dir: &Path,
         name: &str,
@@ -766,8 +765,8 @@ impl Seg {
         blob: &Blob<MmapBytes>,
         (first_key, last_key): (&[u8], &[u8]),
         random: bool,
-        landing: bool,
-    ) -> Result<(crate::ordindex::OrdIndex, bool)> {
+        known: KeyRow,
+    ) -> Result<Option<(crate::ordindex::OrdIndex, bool)>> {
         let path = dir.join(oname);
         let row = key_row_crc(blob)?;
         let at = |p: &Path| {
@@ -776,13 +775,14 @@ impl Seg {
         };
         // The temp name first: the seal's thread takes the one away as it
         // gives the other.
-        let found = if landing {
+        let found = if known == KeyRow::Landing {
             at(&dir.join(format!("{oname}.tmp"))).or_else(|_| at(&path))
         } else {
             at(&path)
         };
         let first = match found {
-            Ok(ord) => return Ok((ord, false)),
+            Ok(ord) => return Ok(Some((ord, false))),
+            Err(_) if known != KeyRow::Verify => return Ok(None),
             Err(e) => e,
         };
         let b = Seg::read_around(blob, random, || Seg::ord_builder(blob, Walk::OrdRebuild))?;
@@ -793,7 +793,7 @@ impl Seg {
                 &format!("ordered index rebuilt after `{first}` and refused again"),
             )
         })?;
-        Ok((ord, true))
+        Ok(Some((ord, true)))
     }
 
     /// The builder an open composes `blob`'s ordered index in again, every
