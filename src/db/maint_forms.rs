@@ -5500,6 +5500,9 @@ impl Maint {
         if !convert && self.z_attach_on_disk(&seg, id, end, dormant, refused) {
             return;
         }
+        // Read again, since the attach just asked may be the one that
+        // refused the file: the build that declines removes it.
+        let refused = seg.z_declined.load(AtomicOrdering::Relaxed) == zfile::DECLINED_REFUSED;
         let failed = |why: u8| {
             if convert {
                 // The partition is served as it was.
