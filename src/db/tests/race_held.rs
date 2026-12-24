@@ -634,7 +634,36 @@ fn a_prefetching_scan_asks_for_what_it_walks() {
         about(got, 30 + 15),
         "{got} values asked for a cursor of thirty"
     );
+    // One scan too where the forms are given up: a handle's that keeps
+    // none, and the writer's own, one start in the window it takes the
+    // share of.
+    h.forms_off_now.set(true);
+    let (before, off) = (counts(), db.forms_off_counts()[2]);
+    assert!(scan(0, usize::MAX) == want, "a scan by no form");
+    let one = std::array::from_fn(|i| counts()[i] - before[i]);
+    assert_eq!(one, [1, 0, 0], "one scan, by no block");
+    assert_eq!(db.forms_off_counts()[2], off + 1, "one without the forms");
+    // As it was claimed: its drop counts by it.
+    h.forms_off_now.set(false);
     drop(h);
+    db.shared.zgate.store(zselect::GATE_Z);
+    {
+        let _in = db.r.entered();
+        db.r.forms_off_enter();
+    }
+    db.r.fs().reuse.set((0, 0));
+    let (was, off) = (said(&db), db.forms_off_counts()[2]);
+    // From the second key: a start on a sampled one is in no window.
+    let n = db.scan(&key(1), usize::MAX, |_, _| {}).unwrap();
+    assert_eq!(n, want.len() - 1);
+    assert_eq!(
+        db.forms_off_counts()[2],
+        off + 1,
+        "the writer's, by no form"
+    );
+    assert_eq!(said(&db), (was.0 + 1, was.1 + 1), "said once");
+    assert_eq!(db.r.fs().reuse.get().0, 1, "one start");
+    assert_eq!(db.block_cache_size().0, 0, "no walk of it built a form");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
