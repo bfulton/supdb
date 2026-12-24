@@ -356,11 +356,9 @@ impl Db {
             return Err(self.wal_write_failed(e));
         }
         let unsynced = self.log_unsynced();
-        // Pruned of the files the landings have retired, so a store
-        // whose policy never syncs keeps a name per closed file still
-        // standing and not one per rotation of its life.
-        self.loose_wals.retain(|p| vault::exists(p));
-        self.loose_wal_files.retain(|(p, _)| vault::exists(p));
+        // So a store whose policy never syncs keeps a name per closed file
+        // still owed a sync and not one per rotation of its life.
+        self.forget_retired();
         // An older file still loose is before the new one too, whatever
         // the one closed here holds.
         let loose = unsynced || after_run || !self.loose_wals.is_empty();
@@ -420,7 +418,6 @@ impl Db {
         );
         SealCounts::add(&self.shared.seal_counts.wal_rotations, 1);
         self.closed_wals.push(old_wal.path.clone());
-        self.prune_retired();
         if let Some(f) = kept {
             self.loose_wals.push(old_wal.path.clone());
             self.loose_wal_files.push((old_wal.path.clone(), f));
@@ -439,29 +436,12 @@ impl Db {
         }
     }
 
-    /// The barrier a sync by policy is: the directory a rotation owes its
-    /// new file, then the runs of ordered ingest that closed loose, each
-    /// file synced and the directory once for the temp names no barrier
-    /// has promised, then the files loose rotations closed, each synced
-    /// and forgotten, then the live file's header chained, since nothing
-    /// before it is loose any more, and the live file itself; `unsynced`
-    /// starts over. A loose file a landing has retired meanwhile is
-    /// covered by a durable segment, and its absence is no error; a loose
-    /// run whose segment has landed is synced again for nothing, and its
-    /// temp name, gone, asks for no barrier. The runs are forgotten
-    /// together and only once the barrier is through. A sync of any of
-    /// them that fails is kept (`Db::lost`), never retried: every call
-    /// after it answers the kept error.
-    pub(super) fn sync_wal(&mut self) -> Result<()> {
-        // A wait on the device, in an operation that is pinned through it
-        // and reads nothing of the store's files here: said so, for a
-        // store under a cipher (`Reader::unlend`). A durable store syncs
-        // at every commit, and with the commit's pin read as a reader's
-        // the cache gave nothing back for the length of each: the
-        // builders and the merges beside a burst waited out the cache
-        // behind every fdatasync of the log.
-        let _io = self.r.unlend();
-        self.wal_dir_barrier()?;
+    /// `sync_wal`'s part for the files and runs left loose, those a landing
+    /// has retired forgotten first (`forget_retired`).
+    #[cold]
+    #[inline(never)]
+    fn sync_loose(&mut self) -> Result<()> {
+        self.forget_retired();
         // A run that closed loose is older than the live log, and its sync
         // is kept as the log's is where it fails (`Db::lost`): a sync of a
         // file whose writeback failed returns success the second time.
@@ -470,11 +450,7 @@ impl Db {
                 return Err(self.keep_lost(e));
             }
         }
-        if self
-            .loose_runs
-            .iter()
-            .any(|r| !r.named && vault::exists(&r.tmp))
-        {
+        if self.loose_runs.iter().any(|r| !r.named) {
             self.dir_barrier()?;
             SealCounts::add(&self.shared.seal_counts.run_names, 1);
         }
@@ -516,6 +492,34 @@ impl Db {
                 Err(e) => return Err(e),
             }
             self.loose_wals.remove(0);
+        }
+        Ok(())
+    }
+
+    /// The barrier a sync by policy is: the directory a rotation owes its
+    /// new file, then the runs of ordered ingest that closed loose, each
+    /// file synced and the directory once for the temp names no barrier
+    /// has promised, then the files loose rotations closed, each synced
+    /// and forgotten, then the live file's header chained, since nothing
+    /// before it is loose any more, and the live file itself; `unsynced`
+    /// starts over. A loose file or run a landing has retired is
+    /// covered by a durable segment, and is owed neither a sync nor a
+    /// barrier (`forget_retired`). The runs are forgotten
+    /// together and only once the barrier is through. A sync of any of
+    /// them that fails is kept (`Db::lost`), never retried: every call
+    /// after it answers the kept error.
+    pub(super) fn sync_wal(&mut self) -> Result<()> {
+        // A wait on the device, in an operation that is pinned through it
+        // and reads nothing of the store's files here: said so, for a
+        // store under a cipher (`Reader::unlend`). A durable store syncs
+        // at every commit, and with the commit's pin read as a reader's
+        // the cache gave nothing back for the length of each: the
+        // builders and the merges beside a burst waited out the cache
+        // behind every fdatasync of the log.
+        let _io = self.r.unlend();
+        self.wal_dir_barrier()?;
+        if !self.loose_wals.is_empty() || !self.loose_runs.is_empty() {
+            self.sync_loose()?;
         }
         self.wal.chain(&mut self.wal_trace)?;
         // What the log holds written first (`SyncPolicy::Explicit`), less
@@ -664,22 +668,28 @@ impl Db {
         Ok(())
     }
 
-    /// The segment work's notes of what it retired (`Shared::note_retired`)
-    /// cut to the names the writer tracks, the loose log files and loose
-    /// runs': a note of any other name answers no look of the writer's.
-    pub(super) fn prune_retired(&self) {
-        let mut r = self
-            .shared
-            .retired_names
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if r.is_empty() {
+    /// The loose files and runs a landing has retired, forgotten: a durable
+    /// manifest covers what they hold, and nothing in them is owed a sync.
+    /// By the segment work's note (`Shared::note_retired`), made before the
+    /// name goes, and never by a name that cannot be found: a lookup that
+    /// fails says nothing of the file, and a file forgotten over commits no
+    /// sync covered is one the next sync answers `Ok` without. The notes
+    /// are taken with it, since they are of these lists alone.
+    pub(super) fn forget_retired(&mut self) {
+        let gone = std::mem::take(
+            &mut *self
+                .shared
+                .retired_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        if gone.is_empty() {
             return;
         }
-        r.retain(|n| {
-            self.loose_wals.iter().any(|p| p.file_name() == Some(n))
-                || self.loose_runs.iter().any(|l| l.tmp.file_name() == Some(n))
-        });
+        let kept = |p: &Path| !p.file_name().is_some_and(|n| gone.iter().any(|g| g == n));
+        self.loose_wals.retain(|p| kept(p));
+        self.loose_wal_files.retain(|(p, _)| kept(p));
+        self.loose_runs.retain(|r| kept(&r.tmp));
     }
 
     /// The names a failed directory barrier was for, each given a guard,

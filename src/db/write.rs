@@ -3816,22 +3816,27 @@ impl Db {
     /// policy syncs (`sync_wal`), and the log made to say that what
     /// follows stands past such a run (`wal_after_loose_run`).
     pub(super) fn note_loose_run(&mut self, run: LooseRun) -> Result<()> {
-        self.loose_runs.retain(|r| vault::exists(&r.tmp));
-        if !vault::exists(&run.tmp) {
-            // Landed and named already: durable, and nothing's to sync. A
-            // name the landing did not retire is one lost.
-            if self.shared.covered_retired(&run.tmp) {
+        let tmp = run.tmp.clone();
+        self.loose_runs.push(run);
+        self.forget_retired();
+        if self.loose_runs.last().is_none_or(|r| r.tmp != tmp) {
+            // Landed already: durable, and nothing's to sync.
+            return Ok(());
+        }
+        if !vault::exists(&tmp) {
+            self.loose_runs.pop();
+            // A name the landing did not retire is one lost.
+            if self.shared.covered_retired(&tmp) {
                 return Ok(());
             }
             return Err(self.keep_lost(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!(
                     "{}: a run's temp name gone that no landing retired",
-                    run.tmp.display()
+                    tmp.display()
                 ),
             )));
         }
-        self.loose_runs.push(run);
         self.say_loose_run();
         Ok(())
     }

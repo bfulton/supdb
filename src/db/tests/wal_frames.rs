@@ -395,6 +395,86 @@ fn a_file_begun_past_an_older_loose_one_is_loose() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A buffered store that seals nothing by itself, for the tests of what a
+/// rotation leaves loose.
+fn loose_store(name: &str, opts: Options) -> (PathBuf, Db) {
+    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        sync: SyncPolicy::EveryN(u32::MAX),
+        one_file: false,
+        ..opts
+    };
+    let db = Db::create(&dir, opts).unwrap();
+    (dir, db)
+}
+
+/// A log file left loose is owed its sync until a landing retires it: a
+/// rotation while its name cannot be looked up, the store's directory
+/// away for a moment, forgets nothing, and the sync after makes the file
+/// durable before it answers.
+#[test]
+fn a_loose_file_whose_name_cannot_be_looked_up_is_still_synced() {
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let (dir, mut db) = loose_store("loose-lookup", opts);
+    let away = dir.with_extension("away");
+    let _ = std::fs::remove_dir_all(&away);
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let first = db.wal_durable().0;
+    db.rotate_wal().unwrap();
+    assert_eq!(db.loose_wals.len(), 1, "premise: left loose");
+    std::fs::rename(&dir, &away).unwrap();
+    let refused = db.rotate_wal();
+    std::fs::rename(&away, &dir).unwrap();
+    refused.expect_err("premise: no file is made in a directory that is away");
+    db.trace_wal_syncs(true);
+    db.sync().unwrap();
+    let synced = db.wal_syncs_traced();
+    let first = vault::real(&first);
+    assert!(
+        synced.iter().any(|(p, len)| *p == first && len.is_some()),
+        "{synced:?}"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A log file or a run left loose that a landing has retired since is
+/// owed nothing: the next sync makes no sync of it, though the writer
+/// holds a description of it still.
+#[test]
+fn a_sync_makes_none_of_a_loose_file_or_run_a_landing_retired() {
+    for run in [false, true] {
+        let opts = Options {
+            direct_ingest: run,
+            ..Options::default()
+        };
+        let (dir, mut db) = loose_store(&format!("loose-landed-{run}"), opts);
+        db.append(b"k", b"v");
+        db.commit().unwrap();
+        if !run {
+            db.rotate_wal().unwrap();
+        }
+        db.hold_seal_landing(true);
+        db.seal().unwrap();
+        let loose = (db.loose_wals.len(), db.loose_runs.len());
+        db.hold_seal_landing(false);
+        assert_eq!(loose, (usize::from(!run), usize::from(run)), "premise");
+        db.settle().unwrap();
+        let before = db.seal_waits().loose_synced;
+        db.sync().unwrap();
+        assert_eq!(db.seal_waits().loose_synced, before, "run {run}");
+        assert!(db.loose_wals.is_empty() && db.loose_wal_files.is_empty());
+        assert!(db.loose_runs.is_empty());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// An open of v0.1.0's sealed log cuts the frames it holds back to their
 /// last whole batch (`wal_whole_end`), a pass of checksums over every one
 /// of them, only where a record may stand past where the log's records

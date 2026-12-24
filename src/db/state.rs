@@ -1240,8 +1240,8 @@ pub(super) struct Shared {
     /// has retired (`Maint::retire_covered`), each noted before the file
     /// is unlinked or renamed, since a durable manifest covers it: the
     /// writer reads the absence of one it tracks as no name owed
-    /// (`Db::guard_names`), and any other absence as a name lost. Pruned
-    /// by the writer to the names it tracks (`Db::prune_retired`). A lock
+    /// (`Db::guard_names`), and any other absence as a name lost. Taken
+    /// by the writer as it forgets those files (`Db::forget_retired`). A lock
     /// the two take for a push or a look and nothing else, as `spare_run`.
     pub(super) retired_names: std::sync::Mutex<Vec<std::ffi::OsString>>,
     /// A test's: the segment work's next sync of the directory for a run's
