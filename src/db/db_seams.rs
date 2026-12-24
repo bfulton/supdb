@@ -902,6 +902,9 @@ impl Db {
         let mut waited = false;
         let mut by_bytes = false;
         let mut by_pieces = false;
+        // Under a cipher, from the first park to the return: the merges
+        // waited for go ahead of the reads (`pager::Pager::hurry`).
+        let mut hurry = None;
         // Woken at each publish of the segment work's and at a stop of
         // its queue (`Shared::room_wakers`). Entered before the first
         // look and not after it, as the other waits are: the look at the
@@ -933,6 +936,7 @@ impl Db {
             if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
                 return Err(self.keep_wedged());
             }
+            hurry.get_or_insert_with(|| self.shared.pager.as_ref().map(|p| p.hurry()));
             waited = true;
             waiting.count_park();
             let floor = waiting.floor();

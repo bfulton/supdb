@@ -2320,7 +2320,7 @@ impl Db {
         if !self.fs().cache_used.get() || self.fs().log_gen.get() != cur.gen {
             return false;
         }
-        if self.settle_pending().is_err() {
+        if self.settle_pending().is_err() || self.abandon_forms() {
             return false;
         }
         // Published regardless, every form the writer held became a

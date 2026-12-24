@@ -475,11 +475,13 @@ impl StoreCipher {
     /// Whether a merge reads its inputs beside the store's cache: each
     /// chunk decrypted into a buffer of the merge's own, which its rests
     /// write again, a chunk the cache holds copied from it, and nothing of
-    /// the inputs put into the cache or given back from it. As shipped,
-    /// off: priced against the shape that reads them through the cache it
-    /// read the pass after a full rewrite better and the passes after the
-    /// load worse, the cache coming out of the load holding the merges'
-    /// outputs where it had held their inputs (`ROADMAP.md`).
+    /// the inputs put into the cache or given back from it. A merge does so
+    /// whatever this says where the cache has the least its room leaves it
+    /// (`pager::Hold::beside`). As shipped, off elsewhere: priced against
+    /// the shape that reads them through the cache it read the pass after a
+    /// full rewrite better and the passes after the load worse, the cache
+    /// coming out of the load holding the merges' outputs where it had held
+    /// their inputs (`ROADMAP.md`).
     #[doc(hidden)]
     pub fn merges_beside_cache(mut self, on: bool) -> StoreCipher {
         self.beside = on;
