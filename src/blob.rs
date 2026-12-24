@@ -155,6 +155,23 @@ pub struct SuperExt {
     pub header: [u8; flatindex::HEADER_BYTES],
 }
 
+impl SuperExt {
+    /// The head reserve's copies of parts of the key section: where each
+    /// lies, its length, and where what it copies does. One of another
+    /// length than its part is not used (`SparseBlob::open_with`).
+    fn copies(&self) -> impl Iterator<Item = (u64, u64, u64)> {
+        [
+            self.fence_copy.map(|(o, n, _)| (o, n, self.fence)),
+            self.row_copy.map(|o| (o, self.row.1, self.row)),
+            self.dir_copy.map(|(o, _)| (o, self.dir.1, self.dir)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&(_, len, (_, n))| len == n)
+        .map(|(at, len, (off, _))| (at, len, off))
+    }
+}
+
 fn fnv64(bytes: &[u8]) -> u64 {
     if cfg!(supdb_guided) {
         return block::GUIDED_SUM;
@@ -577,8 +594,9 @@ const ROW_OUTSIDE: &str = "the key index names a checksum row outside its sectio
 
 /// The extension's places held to the ones the key section's header gives:
 /// a reader that opens by the extension and one that opens by the section
-/// would else read two dictionaries out of one file.
-fn ext_in_place(x: &SuperExt, hdr: &flatindex::Header, sb: &Super) -> Result<()> {
+/// would else read two dictionaries out of one file. The copies of a head
+/// reserve lie in the object of `len` bytes, whichever of them a reader reads.
+fn ext_in_place(x: &SuperExt, hdr: &flatindex::Header, sb: &Super, len: u64) -> Result<()> {
     let sec_len = sb.key_stored as usize;
     let (foff, flen) = fence_region(hdr, sec_len)?;
     let place = |off: usize, len: usize| (sb.key_off.saturating_add(off as u64), len as u64);
@@ -592,10 +610,13 @@ fn ext_in_place(x: &SuperExt, hdr: &flatindex::Header, sb: &Super) -> Result<()>
         && x.row == place(hdr.crc_off, row)
         && x.table_copy
             .is_none_or(|t| t == (sb.blk_off, sb.blk_stored));
-    match same {
-        true => Ok(()),
-        false => Err(copy_differs("places")),
+    if !same {
+        return Err(copy_differs("places"));
     }
+    for (at, n, _) in x.copies() {
+        in_object(&[(at, n)], len)?;
+    }
+    Ok(())
 }
 
 #[cold]
@@ -621,21 +642,11 @@ fn ext_holds<'a, B: Bytes, S: Sect<'a>>(
     }
     let hdr = flatindex::Header::parse(&x.header)
         .ok_or_else(|| corrupt("the superblock extension's header copy does not parse"))?;
-    ext_in_place(x, &hdr, sb)?;
+    ext_in_place(x, &hdr, sb, src.len())?;
     if !all {
         return Ok(());
     }
-    let copies = [
-        x.fence_copy.map(|(o, n, _)| (o, n, x.fence)),
-        x.row_copy.map(|o| (o, x.row.1, x.row)),
-        x.dir_copy.map(|(o, _)| (o, x.dir.1, x.dir)),
-    ];
-    for (at, len, (off, n)) in copies.into_iter().flatten() {
-        // Of another length it is not used (`SparseBlob::open_with`).
-        if len != n {
-            continue;
-        }
-        in_object(&[(at, len)], src.len())?;
+    for (at, len, off) in x.copies() {
         let mut copy = crate::bytes::zeroes(len as usize)?;
         src.read_at(at, &mut copy)?;
         let from = (off - sb.key_off) as usize;
@@ -4313,10 +4324,11 @@ pub fn open_sparse_ranges_opts(
             let hdr = flatindex::Header::parse(&x.header)
                 .ok_or_else(|| corrupt("the superblock extension's header copy does not parse"))?;
             v.push(x.table_copy.unwrap_or((sb.blk_off, sb.blk_stored)));
-            match x.fence_copy {
-                Some((o, l, _)) => v.push((o, l)),
-                None => v.push(x.fence),
-            }
+            v.push(match x.fence_copy {
+                // One of another length is not used (`SparseBlob::open_with`).
+                Some((o, l, _)) if l == x.fence.1 => (o, l),
+                _ => x.fence,
+            });
             if hdr.crc_off != 0 {
                 v.push(match x.row_copy {
                     Some(o) => (o, x.row.1),
@@ -4582,7 +4594,7 @@ impl<B: Bytes> SparseBlob<B> {
             )));
         }
         if let Some(x) = &ext {
-            ext_in_place(x, &hdr, &sb)?;
+            ext_in_place(x, &hdr, &sb, src.len())?;
         }
         let (foff, flen) = fence_region(&hdr, sec_len)?;
         // The fence: from the head reserve's copy when the writer left one,
@@ -4910,21 +4922,17 @@ impl<B: Bytes> SparseBlob<B> {
         let (start, end) = if monotone {
             (
                 d[0] as usize,
-                if r1 < h.nkeys {
-                    d[m] as usize
-                } else {
-                    h.recs_len
-                },
+                if r1 < h.nkeys { d[m] as usize } else { h.recs_cap },
             )
         } else {
             // An index updated in place after these keys were written holds
             // records out of key order, in the slack. The span is then the
-            // lowest record named through the content end: wide, and still
-            // exact about what the walk reads. A write-once segment and a
+            // lowest record named through the region's end: wide, and still
+            // every byte the walk reads. A write-once segment and a
             // rewritten index never take this arm.
-            (d[..m].iter().copied().min().unwrap_or(0) as usize, h.bump)
+            (d[..m].iter().copied().min().unwrap_or(0) as usize, h.recs_cap)
         };
-        if end < start || end > h.bump {
+        if end < start || end > h.recs_cap {
             return Err(corrupt(
                 "the directory names records outside the record region",
             ));

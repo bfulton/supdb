@@ -145,18 +145,53 @@ let opened = 0;
 let refused = 0;
 let alike = 0;
 
+// What docs/layout.md has a reader by ranges refuse where one that holds the
+// section whole goes on (6.6, 6.8), and a head reserve's copy, which only the
+// reader that reads it holds to its part. Every other file is refused by both
+// or by neither, and so is every call.
+const mayDiffer = (error) =>
+  [
+    "the dictionary is out of key order",
+    "the key index names a fence outside its section",
+    "the fence names a key its rank does not hold",
+    "the superblock extension's copies are not the key index's own",
+  ].some((words) => `${error.message}`.includes(words));
+
+// One outcome of `x` under `what`, held to the memory reader's, `first`.
+function held(what, how, first, x, n) {
+  if (first === undefined || x === undefined || first.trap || x.trap) return;
+  alike++;
+  if ("ok" in first && "ok" in x) {
+    if (said(first.ok) !== said(x.ok)) fail(`${what}: memory and ${how} differ`, n);
+    return;
+  }
+  const error = first.error ?? x.error;
+  if (("ok" in first || "ok" in x) && !mayDiffer(error)) {
+    fail(`${what}: ${"ok" in x ? "memory" : how} alone says: ${error.message}`, n);
+  }
+}
+
 async function readAll(bytes, keys, n) {
   const some = Array.from({ length: 12 }, () => keys[under(keys.length)]);
   some.push(NONE, new Uint8Array(20).fill(255));
   const width = 1 + under(130);
   const limit = under(2) ? 1e6 : under(40);
-  const answers = [];
+  // The memory reader's outcomes: its open, its calls in their order and its
+  // walk of every key.
+  const first = [];
+  let open0;
+  let walk0;
   for (const [how, open] of [
     ["memory", () => openMemory(wasm, bytes)],
     ["cached", () => openCached(wasm, cacheOf(bytes, n))],
     ["sparse", () => openSparse(wasm, cacheOf(bytes, n))],
   ]) {
     const r = await attempt(`${how} open`, n, open);
+    const opens = r.ok ? { ok: true } : r;
+    if (how === "memory") open0 = opens;
+    // The sparse reader opens a file by a part of it, and says of the rest at
+    // its reads (`dict`).
+    else if (how === "cached" || r.error) held("open", how, open0, opens, n);
     if (!r.ok) {
       refused++;
       continue;
@@ -172,10 +207,11 @@ async function readAll(bytes, keys, n) {
     };
     if (how === "sparse") {
       const from = some[0];
-      await go("dict", async () => {
+      const walk = await go("dict", async () => {
         await rd.ensureDict(NONE, null);
         return rd.dictCounts(NONE, null);
       });
+      held("dict", how, open0.error ? open0 : walk0, walk, n);
       await go("dict range", async () => {
         await rd.ensureDict(from, null);
         return rd.dictCounts(from, null);
@@ -190,24 +226,26 @@ async function readAll(bytes, keys, n) {
       const same = async (what, f) => {
         const x = await go(what, f);
         const at = step++;
-        if (x === undefined || !("ok" in x)) return;
-        if (how === "memory") answers[at] = said(x.ok);
-        else if (answers[at] !== undefined) {
-          alike++;
-          if (answers[at] !== said(x.ok)) fail(`${what}: memory and cached differ`, n);
-        }
+        if (how === "memory") first[at] = x;
+        else held(what, how, first[at], x, n);
+        return x;
       };
       for (const k of some) {
-        if (rd.cache) await go("ensure", () => rd.ensure([k]));
+        const plan = rd.cache && (await go("ensure", () => rd.ensure([k])));
         await same("count", () => rd.count(k));
         await same("lookup", () => rd.lookup(k));
-        await same("readConcat", () => rd.readConcat(k));
+        const read = await same("readConcat", () => rd.readConcat(k));
+        if (plan?.error && read && "ok" in read) {
+          fail(`a key is read and its plan says: ${plan.error.message}`, n);
+        }
         await same("countFixed", () => rd.countFixed(k, width));
         await same("storedBytes", () => rd.storedBytes(k));
       }
       await same("planRanges", () => rd.planRanges(some));
       await same("scanCounts", () => [...rd.scanCounts(some[0], limit)]);
       await same("scanCountsFixed", () => [...rd.scanCountsFixed(some[1], 1e6, width)]);
+      const walk = await same("scanCounts whole", () => [...rd.scanCounts(NONE, 1e6)]);
+      if (how === "memory") walk0 = walk;
     }
     if (!dead) await go("close", () => rd.close());
   }
@@ -218,7 +256,7 @@ async function readAll(bytes, keys, n) {
 const keysOf = [];
 for (const [i, bytes] of objects.entries()) {
   const r = await openMemory(wasm, bytes);
-  const keys = [...r.scanCounts(NONE, 1e6)].map((row) => row.key.slice());
+  const keys = [...r.scanCounts(NONE, 1e6)].map((row) => row.keyBytes);
   r.close();
   for (const open of [openCached, openSparse]) (await open(wasm, cacheOf(bytes, -1))).close();
   keysOf.push(keys.length ? keys : [NONE]);
@@ -249,6 +287,22 @@ for (const bytes of objects) {
   }
 }
 if (!wrapped) fail("no record to wrap", -1);
+
+// The header's word that every reader passes over (docs/layout.md, `bump`)
+// at a number no 32 bits hold: read as any other, by the module as natively.
+for (const [i, bytes] of objects.entries()) {
+  const b = bytes.slice();
+  const v = new DataView(b.buffer);
+  const at = Number(v.getBigUint64(24, true));
+  for (const header of [at, 1024 + 160]) v.setBigUint64(header + 112, M, true);
+  const want = said([...(await openMemory(wasm, bytes)).scanCounts(NONE, 1e6)]);
+  for (const open of [openMemory, openCached]) {
+    const source = open === openMemory ? b : cacheOf(b, -1);
+    const r = await attempt(`${open.name} past 32 bits in a word not read`, -1, () => open(wasm, source));
+    if (r.error) fail(`${open.name} refuses ${names[i]} by a word it does not read: ${r.error.message}`, -1);
+    else if (r.ok && said([...r.ok.scanCounts(NONE, 1e6)]) !== want) fail(`${names[i]} reads otherwise`, -1);
+  }
+}
 
 for (let n = Number(first); n < Number(first) + Number(count); n++) {
   state = BigInt(n) << 20n;

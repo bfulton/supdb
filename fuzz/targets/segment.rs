@@ -47,20 +47,26 @@ fn said<B: Bytes>(b: &Blob<B>, probes: &[Vec<u8>]) -> Said {
     for k in probes.iter().chain(&own) {
         let mut v: Vec<Vec<u8>> = Vec::new();
         let mut bytes = 0usize;
-        gets.push(
-            b.read_all(k, |x: &[u8]| {
+        let read = b
+            .read_all(k, |x: &[u8]| {
                 bytes += x.len();
                 if v.len() < 64 && bytes < 1 << 20 {
                     v.push(x.to_vec())
                 }
             })
-            .ok()
-            .map(|_| v),
-        );
+            .ok();
+        gets.push(read.map(|_| v));
         counts.push(b.count(k).ok());
         let _ = b.stored_bytes(k);
         let _ = b.count_fixed(k, 8);
-        let _ = b.ranges_for(k);
+        // One reader's calls against each other: a run that is read has a
+        // plan, and is of as many values as are counted.
+        if let Some(n) = read {
+            assert_eq!(b.count(k).ok(), Some(n), "a run read whole and its count");
+            if let Err(e) = b.ranges_for(k) {
+                panic!("a run is read and its plan says: {e}");
+            }
+        }
         let r = b.seek(k);
         let _ = b
             .exts_at_full(r)
@@ -111,33 +117,39 @@ fn said<B: Bytes>(b: &Blob<B>, probes: &[Vec<u8>]) -> Said {
     }
 }
 
-/// Where both readers answer, the answers are one answer.
+/// What docs/layout.md has a reader by ranges refuse where one that holds the
+/// section whole goes on (6.6, 6.8), and a copy of a head reserve that only
+/// the reader that reads it can hold to its part: every other file is refused
+/// by both readers or by none.
+fn may_differ(words: &str) -> bool {
+    [
+        "the dictionary is out of key order",
+        "the key index names a fence outside its section",
+        "the fence names a key its rank does not hold",
+        "the superblock extension's copies are not the key index's own",
+    ]
+    .iter()
+    .any(|w| words.contains(w))
+}
+
+/// Two readers of the same bytes give one answer, and one refuses what the
+/// other refuses.
 fn alike(a: &Said, b: &Said, who: &str) {
     assert_eq!(a.keys, b.keys, "{who}: keys");
     for (i, (x, y)) in a.at.iter().zip(&b.at).enumerate() {
-        if x.is_some() && y.is_some() {
-            assert_eq!(x, y, "{who}: key_at({i})");
-        }
+        assert_eq!(x, y, "{who}: key_at({i})");
     }
     for (i, (x, y)) in a.gets.iter().zip(&b.gets).enumerate() {
-        if let (Some(x), Some(y)) = (x, y) {
-            assert_eq!(x, y, "{who}: get {i}");
-        }
+        assert_eq!(x, y, "{who}: get {i}");
     }
     for (i, (x, y)) in a.counts.iter().zip(&b.counts).enumerate() {
-        if let (Some(x), Some(y)) = (x, y) {
-            assert_eq!(x, y, "{who}: count {i}");
-        }
+        assert_eq!(x, y, "{who}: count {i}");
     }
-    if let (Some(x), Some(y)) = (&a.scan, &b.scan) {
-        assert_eq!(x, y, "{who}: scan");
-    }
-    if let (Some(x), Some(y)) = (&a.scan_counts, &b.scan_counts) {
-        assert_eq!(x, y, "{who}: scan_counts");
-    }
+    assert_eq!(a.scan, b.scan, "{who}: scan");
+    assert_eq!(a.scan_counts, b.scan_counts, "{who}: scan_counts");
 }
 
-fn sparse<B: Bytes>(s: &SparseBlob<B>, probes: &[Vec<u8>]) -> Option<Vec<(Vec<u8>, u64)>> {
+fn sparse<B: Bytes>(s: &SparseBlob<B>, probes: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, u64)>, String> {
     for k in probes.iter().take(6) {
         let _ = s.dictionary_plan(k, None);
         let _ = s.dictionary_plan(b"", Some(k));
@@ -163,8 +175,8 @@ fn sparse<B: Bytes>(s: &SparseBlob<B>, probes: &[Vec<u8>]) -> Option<Vec<(Vec<u8
         whole = c.len() < RANKS;
         whole
     })
-    .ok()?;
-    whole.then_some(c)
+    .map_err(|e| e.to_string())?;
+    Ok(c)
 }
 
 fn seeds(dir: &std::path::Path) {
@@ -234,24 +246,35 @@ fuzz_target!(
         let a = Blob::open(SliceBytes(data));
         let b = Blob::open(Copying(data.to_vec()));
         assert_eq!(a.is_ok(), b.is_ok(), "one reader opens it and the other does not: {:?} {:?}", a.as_ref().err(), b.as_ref().err());
-        let mut walked = None;
+        let (mut walked, mut keys) = (None, RANKS);
         if let (Ok(a), Ok(b)) = (&a, &b) {
             let (x, y) = (said(a, &probes), said(b, &probes));
             alike(&x, &y, "lent and copying");
-            if x.keys < RANKS {
-                walked = x.scan_counts;
-            }
+            (keys, walked) = (x.keys, x.scan_counts);
         }
         let s = SparseBlob::open(SliceBytes(data));
         let t = SparseBlob::open(Copying(data.to_vec()));
         assert_eq!(s.is_ok(), t.is_ok(), "one sparse reader opens it and the other does not");
+        if let (Ok(_), Err(e)) = (&a, &s) {
+            let e = e.to_string();
+            assert!(may_differ(&e), "the whole reader opens it and the sparse one says: {e}");
+        }
         if let (Ok(s), Ok(t)) = (&s, &t) {
             let (x, y) = (sparse(s, &probes), sparse(t, &probes));
-            if let (Some(x), Some(y)) = (&x, &y) {
-                assert_eq!(x, y, "sparse lent and copying");
+            assert_eq!(x, y, "sparse lent and copying");
+            // The sparse reader opens a file by a part of it, and says of
+            // the rest at the reads.
+            if let (Err(e), Ok(x)) = (&a, &x) {
+                let e = e.to_string();
+                assert!(may_differ(&e), "the sparse reader walks {} keys and the whole one says: {e}", x.len());
             }
-            if let (Some(x), Some(w)) = (&x, &walked) {
-                assert_eq!(x, w, "sparse and whole");
+            if keys < RANKS {
+                match (&x, &walked) {
+                    (Ok(x), Some(w)) => assert_eq!(x, w, "sparse and whole"),
+                    (Err(e), Some(_)) => assert!(may_differ(e), "the whole reader walks the keys and the sparse one says: {e}"),
+                    (Ok(_), None) => panic!("the sparse reader walks the keys and the whole one does not"),
+                    (Err(_), None) => (),
+                }
             }
         }
     }

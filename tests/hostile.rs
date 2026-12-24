@@ -347,6 +347,53 @@ fn every_reader_answers_every_pristine_shape() {
     }
 }
 
+/// The reader by ranges reads what the whole reader reads, and refuses what
+/// it refuses, at the words only one of them needs: a records' length short
+/// of the region's, whose last record is then past it; a copy of a head
+/// reserve past the object, which the open does not read; and a fence's copy
+/// of another length than the fence, which neither reads and no plan names.
+#[test]
+fn the_reader_by_ranges_and_the_whole_one_take_the_same_files() {
+    let (b, m) = &shapes()[0];
+    let (ko, _) = key_section(b);
+    let ext_word = |b: &mut [u8], word: usize, v: u64| {
+        b[1024 + 8 * word..1032 + 8 * word].copy_from_slice(&v.to_le_bytes());
+        forge_ext_header(b, |_| ());
+    };
+    let walked = |b: &[u8]| -> supdb::Result<usize> {
+        SparseBlob::open(SliceBytes(b))?.dictionary_counts(b"", None, |_: &[u8], _: u64| true)
+    };
+    let keys = m.values().filter(|v| !v.is_empty()).count();
+    let whole = |b: &[u8]| blob_verdict(Blob::open(SliceBytes(b)), m);
+
+    let mut short = b.clone();
+    let len = u64::from_le_bytes(short[ko + 96..ko + 104].try_into().unwrap()) - 1;
+    short[ko + 96..ko + 104].copy_from_slice(&len.to_le_bytes());
+    forge_ext_header(&mut short, |h| {
+        h[96..104].copy_from_slice(&len.to_le_bytes())
+    });
+    forge_row(&mut short);
+    assert_eq!(whole(&short), Verdict::Answered);
+    assert_eq!(walked(&short).unwrap(), keys);
+
+    let mut past = b.clone();
+    ext_word(&mut past, 16, 1 << 50);
+    assert_eq!(whole(&past), Verdict::Refused);
+    assert!(walked(&past).is_err(), "a copy past the object");
+
+    let mut other = b.clone();
+    ext_word(&mut other, 12, 1 << 50);
+    ext_word(&mut other, 13, 7);
+    assert_eq!(whole(&other), Verdict::Answered);
+    assert_eq!(walked(&other).unwrap(), keys);
+    let plan = supdb::blob::open_sparse_ranges(&other[..4096], other.len() as u64).unwrap();
+    let fence = ko as u64 + u64::from_le_bytes(other[ko + 120..ko + 128].try_into().unwrap());
+    assert!(
+        plan.iter().any(|&(at, n)| at <= fence && fence < at + n),
+        "the plan names the fence the open reads: {plan:?}"
+    );
+}
+
 /// A key index's hash and its superblock's magic are written together: a
 /// keyed index (version 4) under the magic 0008, an index by FNV-1a
 /// (version 3) under 0007. A segment of this writer with its magic set back

@@ -677,9 +677,8 @@ pub struct Header {
     pub dir_cap: usize,
     pub recs_off: usize,
     pub recs_len: usize,
-    /// Content end of the record region: past `recs_len` when in-place
-    /// updates have written records into the slack.
-    pub bump: usize,
+    /// The record region's length, slack past its records included.
+    pub recs_cap: usize,
     pub fence_offs_off: usize,
     pub fence_n: usize,
     pub fence_stride: usize,
@@ -730,7 +729,7 @@ impl Header {
             dir_cap,
             recs_off: rd_usize(sec, 88)?,
             recs_len,
-            bump: rd_usize(sec, 112)?.max(recs_len).min(recs_cap),
+            recs_cap,
             fence_offs_off: rd_usize(sec, 120)?,
             fence_n: rd_usize(sec, 128)?,
             fence_stride: rd_usize(sec, 136)?,
@@ -2970,7 +2969,9 @@ impl FlatIndex {
         let recs_off = rd_usize(sec, 88)?;
         let recs_len = rd_usize(sec, 96)?;
         let recs_cap = rd_usize(sec, 104)?.max(recs_len);
-        let bump = rd_usize(sec, 112)?.max(recs_len).min(recs_cap);
+        // Where the next in-place update lands, which no reader asks: any
+        // number, and one past what a 32-bit host counts is no refusal there.
+        let bump = (rd_u64(sec, 112)?.min(recs_cap as u64) as usize).max(recs_len);
         let fence_offs_off = rd_usize(sec, 120)?;
         let fence_n = rd_usize(sec, 128)?;
         let fence_stride = rd_usize(sec, 136)?;
