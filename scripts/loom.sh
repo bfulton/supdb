@@ -87,9 +87,9 @@
 #                     at (`RetireList::take_back`): retired again by its
 #                     later owner's birth it is past the end of the snapshot
 #                     that reads it, and the next sweep frees it;
-#   given             the giver's read of whether the store is open relaxed
-#                     (`Freer::given`): what it handed over beside the
-#                     close is left to a thread that is gone;
+#   given             the close's look at what was handed over before it
+#                     says it closes (`Freer::close`): what is handed over
+#                     between them is left to a thread that is gone;
 #   a close           the flag relaxed and the bump relaxed at a scan's close
 #                     (`close_to_writes`): a write that read the table open
 #                     beside a close that read its pin out. The flag
@@ -605,11 +605,11 @@ EOF
 
 red given src/db.rs db::loom_models::what_is_handed_over_beside_a_close_is_freed_by_one_of_the_two \
   "handed over and freed by neither" <<'EOF'
-        if !self.open.load(AtomicOrdering::SeqCst) {
-            free();
+        self.open.store(false, AtomicOrdering::Release);
+        last();
 =>
-        if !self.open.load(AtomicOrdering::Relaxed) {
-            free();
+        last();
+        self.open.store(false, AtomicOrdering::Release);
 EOF
 
 red close src/db.rs db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for \

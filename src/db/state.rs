@@ -2523,11 +2523,11 @@ impl Freer {
 
     /// Something has been put where the thread takes it: the thread woken,
     /// or `free` called where the store has begun to close, whose last look
-    /// (`close`) may have come before. The put and this read, against the
-    /// close's store and its look, are a store-buffering pair, sequentially
-    /// consistent.
+    /// (`close`) may have come before. The put and that look are both
+    /// read-modify-writes of the list's head: the later reads the earlier's,
+    /// so the look finds what was put or this reads the store closed.
     pub(super) fn given(&self, free: impl FnOnce()) {
-        if !self.open.load(AtomicOrdering::SeqCst) {
+        if !self.open.load(AtomicOrdering::Acquire) {
             free();
             return;
         }
@@ -2538,9 +2538,10 @@ impl Freer {
     }
 
     /// Nothing is handed over from here on but what its giver frees itself
-    /// (`given`); `last` is the store's look at what was, the thread gone.
+    /// (`given`); `last` is the store's look at what was, the thread gone,
+    /// and comes after the store says so.
     pub(super) fn close(&self, last: impl FnOnce()) {
-        self.open.store(false, AtomicOrdering::SeqCst);
+        self.open.store(false, AtomicOrdering::Release);
         last();
     }
 
