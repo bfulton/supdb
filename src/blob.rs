@@ -1278,14 +1278,14 @@ thread_local! {
 
 /// The last run in a block a thread was handed by a rank of a reader.
 #[derive(Clone, Copy)]
-struct Walked {
+struct LastWalk {
     id: u64,
     rank: usize,
     runs: flatindex::RunsApart,
 }
 
-impl Walked {
-    const NONE: Walked = Walked {
+impl LastWalk {
+    const NONE: LastWalk = LastWalk {
         id: 0,
         rank: 0,
         runs: flatindex::RunsApart::NONE,
@@ -1299,10 +1299,10 @@ const WALKED_KEEPS: usize = 256;
 
 thread_local! {
     /// The reader this thread read last by rank (`Blob::walked`).
-    static WALKED: Cell<Walked> = const { Cell::new(Walked::NONE) };
+    static WALKED: Cell<LastWalk> = const { Cell::new(LastWalk::NONE) };
     /// The ones it read before that: a walk over several segments goes from
     /// one to the next at every key.
-    static WALKED_BEFORE: std::cell::RefCell<Vec<Walked>> =
+    static WALKED_BEFORE: std::cell::RefCell<Vec<LastWalk>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -2661,7 +2661,7 @@ impl<B: Bytes> Blob<B> {
 
     /// What this thread was last handed by a rank of this reader.
     #[inline(always)]
-    fn last_walked(&self) -> Walked {
+    fn last_walked(&self) -> LastWalk {
         let last = WALKED.get();
         if last.id == self.id.0 {
             last
@@ -2677,15 +2677,18 @@ impl<B: Bytes> Blob<B> {
     /// place forget each other, whose walks then begin anew.
     #[cold]
     #[inline(never)]
-    fn walked_before(&self, last: Walked) -> Walked {
+    fn walked_before(&self, last: LastWalk) -> LastWalk {
         let id = self.id.0;
-        let none = Walked { id, ..Walked::NONE };
+        let none = LastWalk {
+            id,
+            ..LastWalk::NONE
+        };
         let place = |id: u64| id as usize % WALKED_KEEPS;
         // A thread at its end keeps none.
         let kept = WALKED_BEFORE.try_with(|w| {
             let mut w = w.borrow_mut();
             if w.is_empty() {
-                w.resize(WALKED_KEEPS, Walked::NONE);
+                w.resize(WALKED_KEEPS, LastWalk::NONE);
             }
             w[place(last.id)] = last;
             w[place(id)]
@@ -4069,7 +4072,7 @@ impl<B: Bytes> Blob<B> {
     fn runs_to(&self, rank: usize, runs: flatindex::RunsApart) {
         let _ = self.last_walked();
         let (id, rank) = (self.id.0, rank.saturating_sub(1));
-        WALKED.set(Walked { id, rank, runs });
+        WALKED.set(LastWalk { id, rank, runs });
     }
 
     /// `scan`, from a rank a caller already has, by the record: `limit`

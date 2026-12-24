@@ -182,8 +182,10 @@ for t in $targets; do
         [ "$size" -le 22500 ] || cut=", the first 22500 alone"
         echo "guided: ${f##*/}, $size bytes, sha256 $(sha256sum <"$f" | cut -d' ' -f1), in base64$cut: $(head -c 22500 "$f" | base64 -w0)" >&2
       done
-      [ -n "$red" ] || grep -q "ERROR: " "$log" ||
+      if [ -z "$red" ] && ! grep -q "ERROR: " "$log"; then
+        show "$log"
         fail "$t: did not run: it ended with no input and no report ($log)"
+      fi
       fail "$t: red ($log; its input, where it left one, is beside it)"
     }
     # The runs past those of the kept files.

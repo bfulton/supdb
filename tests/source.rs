@@ -9718,6 +9718,13 @@ const REWORDED_EXEMPT: &[(&str, &str, &str, usize, &str)] = &[
         "the library's mark of a kind, which carries the caught error whole",
     ),
     (
+        "src/db.rs",
+        "error",
+        "UnreadInput(i, why)",
+        1,
+        "a merge's input by its place, around the damage a walk found in a record, which no sync answered; it carries the error whole, and `named` takes it out",
+    ),
+    (
         "src/db/vault.rs",
         "sync_failed",
         "SyncFailed(e)",

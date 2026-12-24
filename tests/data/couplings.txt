@@ -294,6 +294,9 @@ src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	cipher	test	4	st
 src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	crypt	test	2	stays	cipher_looks: the close's joins under a cipher, the cache read through its own handle past the store
 src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	pager	test	9	stays	cipher_looks: the close's joins under a cipher, the cache read through its own handle past the store
 src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	vault::tests	test	1	stays	cipher_looks: the close's joins under a cipher, the cache read through its own handle past the store
+src/db.rs	a_failed_input_is_named_by_no_key_under_a_cipher	cipher	test	3	stays	seg_missing: what a merge and a promotion say of an input they could not read, under a cipher, by no part of a key
+src/db.rs	a_failed_input_is_named_by_no_key_under_a_cipher	crypt	test	2	stays	seg_missing: what a merge and a promotion say of an input they could not read, under a cipher, by no part of a key
+src/db.rs	a_failed_input_is_named_by_no_key_under_a_cipher	vault::tests	test	1	stays	seg_missing: what a merge and a promotion say of an input they could not read, under a cipher, by no part of a key
 src/db.rs	a_landing_reads_its_indexes_top_levels_under_a_cipher	cipher	test	4	stays	cipher_looks: every live index's top level read by its landing, after an ordered load and after rewrites, and none by an open
 src/db.rs	a_landing_reads_its_indexes_top_levels_under_a_cipher	crypt	test	2	stays	cipher_looks: every live index's top level read by its landing, after an ordered load and after rewrites, and none by an open
 src/db.rs	a_landing_reads_its_indexes_top_levels_under_a_cipher	vault::tests	test	1	stays	cipher_looks: every live index's top level read by its landing, after an ordered load and after rewrites, and none by an open
