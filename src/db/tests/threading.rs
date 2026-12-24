@@ -167,9 +167,13 @@ fn a_forked_childs_drop_leaves_the_memo_and_a_handed_table() {
 /// `child` run on a copy of `of` in a forked child, every lock the store's
 /// memory goes back through, and its trim thread's, held by another thread of
 /// this process at the fork: the list of mapped blocks until the fork waits
-/// for it, or has returned.
+/// for it, or has returned. One such fork at a time: a second thread that
+/// took the list as the first let it go would hold it from a fork that has
+/// the lock its own waits for.
 #[cfg(target_os = "linux")]
 fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let shared = of.store();
     let (blocks, pieces) = (shared.block_pool.clone(), shared.piece_pool.clone());
     let (held, forked) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
