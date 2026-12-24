@@ -2752,3 +2752,74 @@ fn staged_keys_in_a_list_stay_with_who_filed_them_past_a_merge() {
     super::kept_memory::staged_keys_beneath_a_merge(db, 3_000, |i| rest_key(i as u32));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Every look at the writer's upkeep takes it home from the thread that has
+/// it, a wait that holds nothing of the cache where the look is by itself,
+/// which a checked build asks; and that leaves what a read is lent as it was
+/// where the look is made in the read's callback. What the slot says shows
+/// it: `page` moves to the epoch as a wait that gave it up ends.
+#[test]
+fn a_look_at_the_upkeep_leaves_a_read_what_it_was_lent() {
+    let mut db = store_of_keys("look-home", 3_000);
+    let readers = &db.shared.clone().readers;
+    let own = db.r.pin_slot.unwrap();
+    let page = || readers.slots[own].page.load(AtomicOrdering::SeqCst);
+    let looks: &[(&str, &dyn Fn(&Db))] = &[
+        ("forms_walks", &|d| drop(d.forms_walks())),
+        ("build_kinds", &|d| drop(d.build_kinds())),
+        ("wide_walks", &|d| drop(d.wide_walks())),
+        ("copy_starts", &|d| drop(d.copy_starts())),
+        ("copy_patches", &|d| drop(d.copy_patches())),
+        ("copy_packs", &|d| drop(d.copy_packs())),
+        ("settle_density", &|d| drop(d.settle_density())),
+        ("settle_refusals", &|d| drop(d.settle_refusals())),
+        ("settle_built", &|d| drop(d.settle_built())),
+        ("settle_built_listed", &|d| drop(d.settle_built_listed())),
+        ("settle_shed", &|d| drop(d.settle_shed())),
+        ("lazy_cuts", &|d| drop(d.lazy_cuts())),
+        ("settle_short", &|d| drop(d.settle_short())),
+        ("seeks_planned", &|d| drop(d.seeks_planned())),
+        ("patch_asks", &|d| drop(d.patch_asks())),
+        ("settle_ahead_asks", &|d| drop(d.settle_ahead_asks())),
+        ("dir_prefetches", &|d| drop(d.dir_prefetches())),
+        ("block_cache_bytes", &|d| drop(d.block_cache_bytes())),
+        ("forms_by_partition", &|d| drop(d.forms_by_partition())),
+        ("memory_census", &|d| drop(d.memory_census())),
+        ("block_state", &|d| drop(d.block_state(&rest_key(7)))),
+        ("debug_key", &|d| drop(d.debug_key(&rest_key(7)))),
+        ("forms_tables_complete", &|d| {
+            drop(d.forms_tables_complete())
+        }),
+        ("a handle's build_kinds", &|d| drop(d.r.build_kinds())),
+    ];
+    for (name, look) in looks {
+        let lend = |db: &mut Db| {
+            db.scan(b"", 100, |_, _| ()).unwrap();
+            db.put(&rest_key(7), b"again");
+            db.commit().unwrap();
+            assert!(!db.r.fs_home(), "{name}: premise: the upkeep is lent");
+        };
+        lend(&mut db);
+        look(&db);
+        assert!(db.r.fs_home(), "{name}: home");
+        lend(&mut db);
+        let mut ran = 0;
+        db.read_all(&rest_key(7), |_| {
+            ran += 1;
+            assert!(!db.r.fs_home(), "{name}: premise: lent inside the read");
+            let (was, epoch) = (page(), readers.bump());
+            assert!(
+                was < epoch,
+                "{name}: premise: the read holds what it is lent"
+            );
+            look(&db);
+            assert_eq!(page(), was, "{name}: what the read is lent was given up");
+            assert!(db.r.fs_home(), "{name}: home inside the read");
+        })
+        .unwrap();
+        assert_eq!(ran, 1);
+    }
+    drop(db);
+    let dir = format!("supdb-next-keys-look-home-{}", std::process::id());
+    std::fs::remove_dir_all(std::env::temp_dir().join(dir)).unwrap();
+}

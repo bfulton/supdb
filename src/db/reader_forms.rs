@@ -2009,7 +2009,7 @@ impl Reader {
     /// partition, which has the forms in hand.
     pub fn block_state(&self, key: &[u8]) -> Option<(usize, usize, bool, u32, &'static str)> {
         self.await_landing();
-        let _e = self.entered();
+        let _e = self.entered_home();
         // The records of the partition are read below, which a store under
         // a cipher is told at a read's start.
         if attn_paged(self.attn.get()) {

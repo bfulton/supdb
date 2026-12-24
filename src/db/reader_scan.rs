@@ -715,7 +715,7 @@ impl Reader {
     pub fn debug_key(&self, key: &[u8]) -> String {
         self.await_landing();
         use std::fmt::Write as _;
-        let entered = self.entered();
+        let entered = self.entered_home();
         // A read of the store's files as any: under a cipher a handle with a
         // snapshot holds the cache for one from here.
         self.zcensus_begin(false);
@@ -1076,7 +1076,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn build_kinds(&self) -> ([u64; 4], u64, u64) {
-        let _e = self.entered();
+        let _e = self.entered_home();
         let fs = self.fs();
         (fs.built_kinds.get(), fs.recopies.get(), fs.sheds.get())
     }
@@ -1094,14 +1094,14 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forms_tables_complete(&self) -> bool {
-        let _e = self.entered();
+        let _e = self.entered_home();
         self.fs().tables_complete.get()
     }
 
     /// The bytes this handle's block cache holds in the blocks it has built,
     /// which its budget (`Options::scan_cache_bytes`) is of.
     pub fn block_cache_bytes(&self) -> usize {
-        let _e = self.entered();
+        let _e = self.entered_home();
         self.fs().cache_bytes.get()
     }
 
@@ -1180,7 +1180,7 @@ impl Reader {
     /// where the pass it precedes is a probe's.
     pub fn forms_by_partition(&self) -> Vec<String> {
         self.await_landing();
-        let _e = self.entered();
+        let _e = self.entered_home();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
         let fs = self.fs();
@@ -1232,7 +1232,7 @@ impl Reader {
         &self,
         handed: &[std::sync::Arc<MemTable>],
     ) -> Vec<(String, u64)> {
-        let _e = self.entered();
+        let _e = self.entered_home();
         let st = self.state();
         let fs = self.fs();
         let mut seen = CensusSeen::default();

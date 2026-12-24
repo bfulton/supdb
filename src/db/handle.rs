@@ -3197,6 +3197,15 @@ impl Reader {
         }
     }
 
+    /// `entered` for a look at the upkeep itself, which is home behind it.
+    /// The operation first: a look made in a read's callback is then inside
+    /// that read, whose bytes the wait keeps (`fs_back`).
+    pub(super) fn entered_home(&self) -> Entered<'_> {
+        let e = self.entered();
+        self.fs_back();
+        e
+    }
+
     #[cold]
     #[inline(never)]
     fn fs_back_waited(&self) {
