@@ -977,3 +977,8 @@ scan_at_probe::scans
 +land: supdb::db::BuildCtx::materialize 0.08
 +land_many: supdb::db::BuildCtx::materialize 0.2
 +land_many: supdb::db::Reader::make_table 0.311
+# A table whose snapshot is rebuilt lets go what was kept about the keys filed
+# since the last one, the blocks a lost record keeps from being made with them.
++land: supdb::db::Reader::rebase_tables 0.0705
++land_many: supdb::db::Reader::rebase_tables 0.128
++land_many: supdb::db::Reader::refresh_snapshot_to 0.0914
