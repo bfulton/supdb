@@ -15377,12 +15377,12 @@ fn a_burst_beside_point_reads_stands_down_until_a_scan() {
     }
 }
 
-/// A scan that finds more left unfiled than one in sixteen of the store's
-/// keys, and more than 4,096 writes, drops the forms and builds the blocks it
-/// meets (`Options::bursts_stand_down`); one that finds fewer files them, and
-/// so does every scan with the option off, which leaves none so many. Every
-/// key reads as written, through the writer and through a handle with forms
-/// of its own, at that scan and at the one after it.
+/// A scan after a burst left for it that finds more unfiled than one in eight
+/// of the store's keys, and more than 4,096 writes, drops the forms and builds
+/// the blocks it meets (`Options::bursts_stand_down`); one that finds fewer
+/// files them, and so does every scan with the option off, which leaves none so
+/// many. Every key reads as written, through the writer and through a handle
+/// with forms of its own, at that scan and at the one after it.
 #[test]
 fn a_scan_after_a_long_stretch_left_unfiled_builds_its_blocks_again() {
     let run = |name: &str, on: bool, stretches: &[(u32, bool)]| {
@@ -15475,6 +15475,81 @@ fn a_scan_after_a_long_stretch_left_unfiled_builds_its_blocks_again() {
         false,
         &[(8, false), (40, false), (96, false)],
     );
+}
+
+/// A backlog the upkeep thread is behind with is filed by the scan that finds
+/// it, however long: under the held log a burst's batches are lent and waited
+/// for by nobody (`Options::held_bursts_lend`), and with the thread held before
+/// its pass a handle's scan finds two writes unfiled for every five of the
+/// store's keys. It drops no forms, and nor does the writer's after it. Every
+/// key reads as written through both.
+#[test]
+fn a_scan_files_a_held_logs_backlog_however_long() {
+    let d = scratch("backlog-lent");
+    let mut db = Db::create(
+        &d,
+        Options {
+            sync: supdb::SyncPolicy::Explicit,
+            upkeep: supdb::Upkeep::Background(1),
+            partition_bytes: Some(256 << 10),
+            seal_max_pct: 0,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let keys = 20_000u32;
+    let key = |k: u32| format!("key-{k:06}").into_bytes();
+    let mut want: Vec<String> = vec!["0".into(); keys as usize];
+    for k in 0..keys {
+        db.append(&key(k), b"0");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let live = db.reader().unwrap();
+    // Read whole in short scans, which walk the blocks' forms.
+    let check = |r: &Reader, want: &[String], by: &str| {
+        for from in (0..keys).step_by(100) {
+            let mut k = from;
+            r.scan(
+                &key(from),
+                100,
+                kv(&mut |_, v| {
+                    assert_eq!(v, want[k as usize].as_bytes(), "key {k} by {by}");
+                    k += 1;
+                }),
+            )
+            .unwrap();
+            assert_eq!(k, from + 100, "every key by {by}");
+        }
+    };
+    for _ in 0..2 {
+        check(&db, &want, "the writer");
+        check(&live, &want, "a handle");
+    }
+    let given_up = db.stats().forms_drops[8];
+    let watch = Watchdog::arm("a burst or a handle's scan never returned beside a held thread");
+    db.hold_upkeep_pass(true);
+    for n in 0..8_000u32 {
+        let k = n * 7 % keys;
+        want[k as usize] = format!("w{n}");
+        db.put(&key(k), want[k as usize].as_bytes());
+        if n % 400 == 399 {
+            db.commit().unwrap();
+        }
+    }
+    assert!(
+        db.stats().upkeep_behind_writes >= 8_000,
+        "premise: the burst lent and none of it filed"
+    );
+    check(&live, &want, "a handle");
+    assert_eq!(db.stats().forms_drops[8], given_up, "a handle's scan");
+    db.hold_upkeep_pass(false);
+    drop(watch);
+    check(&db, &want, "the writer");
+    assert_eq!(db.stats().forms_drops[8], given_up, "the writer's scan");
+    drop(live);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Bursts large enough to stand down (`Options::bursts_stand_down`), with

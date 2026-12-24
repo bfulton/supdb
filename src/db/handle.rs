@@ -769,6 +769,10 @@ pub(super) struct FormsState {
     /// tables, from the table and length it last counted at), and the
     /// count at the last scan it saw.
     pub(super) scans_life_seen: std::cell::Cell<u64>,
+    /// The last burst left for the scans that a settle of this handle has met
+    /// (`Shared::stood_at`): one it has not is what may drop the forms
+    /// (`Reader::settle_or_drop`).
+    pub(super) stood_seen: std::cell::Cell<u64>,
     pub(super) writes_seen: std::cell::Cell<u64>,
     pub(super) writes_at_scan: std::cell::Cell<u64>,
     pub(super) log_counted: std::cell::Cell<(u64, usize)>,
@@ -974,6 +978,7 @@ impl FormsState {
             publish_due: std::cell::Cell::new(false),
             scans_seen: std::cell::Cell::new(0),
             scans_life_seen: std::cell::Cell::new(0),
+            stood_seen: std::cell::Cell::new(u64::MAX),
             writes_seen: std::cell::Cell::new(0),
             writes_at_scan: std::cell::Cell::new(0),
             log_counted: std::cell::Cell::new((0, 0)),

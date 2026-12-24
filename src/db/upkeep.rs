@@ -310,14 +310,15 @@ impl PaceRuns {
 /// The commits a burst files beside point reads before it stands down.
 pub(super) const POINT_RUN_MIN: u32 = 4;
 
-/// What a scan files of the writes it finds unfiled (`Reader::settle_or_drop`):
-/// this many whatever the store holds, and past them one in `BACKLOG_PART` of
-/// its keys. A write costs a third to a half of a microsecond to file at a
-/// million keys and the store's every block 70 ms to build again, so the two
-/// come to the same at a sixth of the keys where the scans go on to read the
-/// whole store, and at fewer where they read a part of it.
+/// What a scan files of a burst left for it (`Reader::settle_or_drop`): this
+/// many writes whatever the store holds, and past them one in `BACKLOG_PART`
+/// of its keys. Filing a backlog is the first scan's to wait for, a quarter of
+/// a microsecond a write; building blocks again is every scan's that meets one.
+/// Over a store then read whole the two come within a third of each other from
+/// an eighth of the keys to a half, and the first scan is two to nine times
+/// shorter for the drop.
 pub(super) const BACKLOG_MIN: usize = 4096;
-pub(super) const BACKLOG_PART: usize = 16;
+pub(super) const BACKLOG_PART: usize = 8;
 
 /// A burst's commits that another handle's point read came before and no
 /// scan did, for where the burst stands its filing down
