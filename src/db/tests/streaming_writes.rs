@@ -381,13 +381,14 @@ fn a_run_of_unsynced_commits_finds_its_next_block_made() {
     }
 }
 
-/// A commit that waits for no sync starts the device on nothing, which may
-/// make it wait: the run's helper starts it, and a sync. One that is synced
-/// starts each whole piece as it lands. And what the finish of a run writes is
-/// started, no commit behind it.
+/// A commit that waits for no sync starts the device on nothing once the run
+/// has a helper, since it may be made to wait: the helper starts it, and a
+/// sync. Ahead of the helper it does, and one that is synced starts each whole
+/// piece as it lands. And what the finish of a run writes is started, no
+/// commit behind it.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_commit_that_waits_for_no_sync_starts_the_device_on_nothing() {
+fn a_commit_that_waits_for_no_sync_starts_the_device_ahead_of_the_helper_alone() {
     const PIECE: u64 = 1 << 20;
     for (name, sync, starts) in [
         ("run-starts", SyncPolicy::EveryN(u32::MAX), false),
@@ -401,7 +402,6 @@ fn a_commit_that_waits_for_no_sync_starts_the_device_on_nothing() {
         assert_eq!(opts.segment.write_piece as u64, PIECE, "premise");
         let mut db = Db::create(&dir, opts).unwrap();
         let mut key = 0u64;
-        // Short of the helper's start and past it.
         for to in [3 * PIECE + PIECE / 2, 6 * PIECE + PIECE / 2] {
             while db.run_written_and_held().is_none_or(|(w, _)| w < to) {
                 for _ in 0..500 {
@@ -412,8 +412,10 @@ fn a_commit_that_waits_for_no_sync_starts_the_device_on_nothing() {
             }
             let out = &db.direct.as_ref().expect("a run is open").w.0.out;
             let whole = out.written / PIECE * PIECE;
-            let want = if starts { whole } else { 0 };
+            let ahead = whole.min(3 * PIECE);
+            let want = if starts { whole } else { ahead };
             assert_eq!(out.begun.get(), want, "{name}: at {}", out.written);
+            assert_eq!(out.helper.is_some(), !starts && ahead < whole, "{name}");
         }
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -422,7 +424,7 @@ fn a_commit_that_waits_for_no_sync_starts_the_device_on_nothing() {
     let file = crate::db::vault::create_rw(dir.join("file")).unwrap();
     let maps = SegmentOptions::default().piece_maps();
     let mut out = AlignedWriter::new(file, PIECE as usize, 1 << 30, maps).unwrap();
-    out.back = 1 << 30;
+    (out.back, out.helper_done) = (PIECE / 2, true);
     let piece = vec![7; PIECE as usize];
     out.write_all(&piece).unwrap();
     assert_eq!(out.begun.get(), 0, "ahead of the finish");
