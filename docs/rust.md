@@ -128,8 +128,12 @@ scan began, and keeps what a rollback drops meanwhile.
   a torn write does, and so does a cut that takes the headers naming what
   it took.
 - Every data block and every piece of the key index is checksummed: a damaged
-  key index fails the open, and a damaged block fails the read that reaches
-  it, rather than answering wrongly.
+  key index fails the open, and a damaged block fails the first read that
+  reaches it, rather than answering wrongly. Each checksum is verified once
+  while the store is open, not each time the system reads a page in again. So
+  where the device later returns other bytes for a page it gave whole before,
+  with no error, a read may answer a wrong value or miss a key. Under a cipher
+  what is read from a segment is checked each time it is decrypted.
 
 ### Keys
 
