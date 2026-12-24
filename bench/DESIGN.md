@@ -132,11 +132,13 @@ such a row records the points it took.
 A load's clock stops where the arm's guarantee is met, at the engine's
 `sync`. That `sync` is where each engine waits for the work its writes
 queued: supdb seals its live table and joins the merges its seals handed on,
-RocksDB flushes and waits out the compactions its flushes queued, LMDB has
-none and FASTER takes a checkpoint. `supdb` partitions what it sealed before it
-answers; the arms that leave that to the background (`supdb-ingest`,
-`supdb-heldnoframes`) stop with a merge running, which the row's audit records
-(`Engine::background`).
+RocksDB waits out the flushes and compactions its writes queued, LMDB has
+none and FASTER takes a checkpoint. The RocksDB arms not named for keeping
+their memtable (`-memtable`) flush it there first. `supdb` partitions what it
+sealed before it answers; the arms that leave that to the background
+(`supdb-ingest`, `supdb-heldnoframes`) stop with a merge running. What an engine
+still runs then is recorded in the row's audit and not waited for, for every
+engine alike (`Engine::background`).
 
 Supdb's loads give their keys to `append`, in either order. LMDB's ordered
 load uses `MDB_APPEND`, its call for keys that come in order, and every other
@@ -566,19 +568,20 @@ engine counts a commit's with a scan's.
 Each run is a process of its own, in a group of its own where it is under a
 limit. The runs are drawn apart and never averaged, each with its own marks, and
 the figure says how many a line stands on. In memory the arms are `supdb`,
-`lmdb`, `rocksdb-tuned`, `supdb-heldnoframes` and `faster` (`long::ARMS`). The
-limited sitting is at a quarter of the store's records, and its arms are those
-the bounded roster draws: `supdb`, `lmdb-nordahead`, `rocksdb-tuned-lz4`,
-`supdb-heldpart` and `faster` (`long::LIMITED_ARMS`). FASTER is in none at ten
-million keys: with no index at all, its two overflow pages and its smallest log
-take more than the limit. An arm that cannot run a workload is named in the row
-and has an empty panel in the figure, each with why. That is FASTER's alone:
-where a workload scans, where the values are not of a hundred bytes, where the
-limit has no room for it, and where the build is without it (`long::cannot`).
-Supdb's arm of the same promise is then left out too, since its rate would stand
-by those of arms that promise more. The figure's panels and the table's lines
-stand by what a commit survives, each group named, and a sitting's arms are
-matched within their group as a row's are (`engines::check_matched`).
+`lmdb`, `rocksdb-tuned-memtable`, `supdb-heldnoframes` and `faster`
+(`long::ARMS`). The limited sitting is at a quarter of the store's records, and
+its arms are those the bounded roster draws: `supdb`, `lmdb-nordahead`,
+`rocksdb-tuned-lz4`, `supdb-heldpart` and `faster` (`long::LIMITED_ARMS`).
+FASTER is in none at ten million keys: with no index at all, its two overflow
+pages and its smallest log take more than the limit. An arm that cannot run a
+workload is named in the row and has an empty panel in the figure, each with
+why. That is FASTER's alone: where a workload scans, where the values are not of
+a hundred bytes, where the limit has no room for it, and where the build is
+without it (`long::cannot`). Supdb's arm of the same promise is then left out
+too, since its rate would stand by those of arms that promise more. The figure's
+panels and the table's lines stand by what a commit survives, each group named,
+and a sitting's arms are matched within their group as a row's are
+(`engines::check_matched`).
 
 `moves` prices the choice of layout, and is run under a limit: in memory the
 default serves the raw form and has nothing to choose, so `bench long` takes a
@@ -1208,7 +1211,13 @@ of `beside-rewrite`, beside which each engine makes its own number of updates.
 The counts, and the shares `bench cells` prints, are against the arms that stand
 for their engine (`cells::stands_for_engine`). An arm that prices one setting of
 a comparator, as `rocksdb-tuned-smallbuffers` does, has a line of its own there
-and is in no count.
+and is in no count. RocksDB is stood for in memory by the arm that keeps its
+memtable after a load, since nothing asks RocksDB to flush it, and by the one
+that flushes it under a memory limit and in the rows from before the first was
+run (`cells::rocksdb_in`). The other of the two is run beside it, and
+`bench readme` prints how many cells more would be lost if the better of them
+stood in each. A row without the arm that stands is named and is in no count
+against RocksDB, and a page is not written from it.
 
 **The first version** is read by the same rule from one row that holds its
 arms beside today's (`cells::FIRST`, `runs/first-version`), taken under a

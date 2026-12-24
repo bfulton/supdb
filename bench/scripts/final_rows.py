@@ -559,11 +559,12 @@ def self_test_whole(name):
 
 def self_test():
     all_ = rows()
-    roster = ["supdb", "supdb-nocache", "lmdb", "rocksdb-tuned", "rocksdb-plain", "supdb-nosync",
-              "supdb-ingest", "lmdb-nosync-writemap", "rocksdb-tuned-nosync", "supdb-heldnoframes", "faster"]
+    roster = ["supdb", "supdb-nocache", "lmdb", "rocksdb-tuned", "rocksdb-tuned-memtable", "rocksdb-plain",
+              "supdb-nosync", "supdb-ingest", "lmdb-nosync-writemap", "rocksdb-tuned-nosync",
+              "rocksdb-tuned-nosync-memtable", "supdb-heldnoframes", "faster"]
     # The two halves of a rung are its roster, no arm in both.
     d, o = (arms_of(all_[f"memory-3m-{k}"], roster) for k in ("durable", "others"))
-    assert d == roster[:5] and o == roster[5:], (d, o)
+    assert d == roster[:6] and o == roster[6:], (d, o)
     assert arms_of(all_["memory-to-1m"], roster) == []
     assert arms_of(all_["first-version"], roster)[-2:] == ["supdb-v0", "supdb-v0held"]
     # A row and its twin are of one model, and so is all the bounded figure's.

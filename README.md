@@ -135,6 +135,8 @@ Over random ids, in rows of the same commits near the memory limit, its factors 
 
 Against FASTER nothing of Supdb's is durable until a `sync`. Of those 446 cells 250 are of a store that builds no log frames, by an option its documentation hides; and 72 are of threads that write through handles of their own, a mode the crate marks as an experiment.
 
+Under a memory limit 304 of RocksDB's cells are against it uncompressed, where Supdb wins 198; of its 304 against RocksDB with LZ4 it wins 182.
+
 <!-- /printed -->
 
 <!-- printed: what a cell rests on -->

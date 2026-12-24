@@ -46,12 +46,13 @@ pub const WORKLOADS: [&str; 5] = [MIX_A, MIX_E, UPDATES, YCSB_A, moves::MOVES];
 
 /// The arms of a sitting: the engine and its comparators as the suite
 /// groups them, a durable commit and then FASTER's promise, in memory and
-/// under a limit, where RocksDB's is the compressed one: what the device
-/// holds is what a read costs there.
+/// under a limit. RocksDB's in memory is the one that stands for it there
+/// (`cells::rocksdb_in`), and under a limit the compressed one: what the
+/// device holds is what a read costs there.
 pub const ARMS: [&str; 5] = [
     "supdb",
     "lmdb",
-    "rocksdb-tuned",
+    "rocksdb-tuned-memtable",
     "supdb-heldnoframes",
     "faster",
 ];

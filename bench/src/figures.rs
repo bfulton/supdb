@@ -497,8 +497,10 @@ pub(crate) fn newest_rows(
 /// (`render_overview`).
 pub const OVERVIEW_FIGURE: &str = "overview";
 
-/// The overview's arms, in the order its key names them.
-const OVERVIEW_ARMS: [&str; 3] = ["supdb", "lmdb", "rocksdb-tuned"];
+/// The overview's arms of a row, in the order its key names them.
+fn overview_arms(row: &Row) -> [&'static str; 3] {
+    ["supdb", "lmdb", crate::cells::rocksdb_in(row)[0].0]
+}
 
 /// The overview's panels but its mixes: workload, quantity and words. The
 /// mixes stand before the last.
@@ -611,6 +613,7 @@ fn overview(row: &Row) -> Option<String> {
 /// The overview with its mixes of one family.
 fn overview_of(row: &Row, family: (&str, &str)) -> Option<String> {
     let of = overview_panels(family);
+    let arms = overview_arms(row);
     let (comparisons, _) = comparisons(row, &[]);
     let mut panels: Vec<Vec<&Curve>> = Vec::new();
     for (workload, quantity, _) in &of {
@@ -619,8 +622,7 @@ fn overview_of(row: &Row, family: (&str, &str)) -> Option<String> {
                 && c.guarantee == Guarantee::Durable
         })?;
         panels.push(
-            OVERVIEW_ARMS
-                .iter()
+            arms.iter()
                 .map(|a| c.curves.iter().find(|k| k.arm == *a))
                 .collect::<Option<_>>()?,
         );
@@ -653,7 +655,7 @@ fn overview_of(row: &Row, family: (&str, &str)) -> Option<String> {
     );
     // The key: a stroke as each curve has it, and the engine's name.
     let mut kx = 12.0;
-    for arm in OVERVIEW_ARMS {
+    for arm in arms {
         let (col, dash) = style(arm);
         let _ = writeln!(
             s,
@@ -662,7 +664,11 @@ fn overview_of(row: &Row, family: (&str, &str)) -> Option<String> {
             kx + 30.0,
             dash_attr(dash),
             kx + 37.0,
-            if arm == "supdb" { "Supdb" } else { pretty(arm) }
+            match arm {
+                "supdb" => "Supdb",
+                "lmdb" => "LMDB",
+                _ => "RocksDB",
+            }
         );
         kx += 118.0;
     }
@@ -983,7 +989,7 @@ fn ratio_figure(
         // Each comparator drawn that stands for its engine, in their order.
         let drawn = |c: &&&str| curves.iter().any(|(a, _)| a == **c);
         for comp in (crate::cells::COMPARATORS.iter())
-            .filter(|c| crate::cells::stands_for_engine(c))
+            .filter(|c| (drawn_rows.iter()).any(|r| crate::cells::stands_for_engine(r, c)))
             .filter(drawn)
         {
             // A rate, and the cell's verdict by the one rule.
@@ -2874,7 +2880,7 @@ mod tests {
             of.sort();
             of.dedup();
             for (workload, quantity, _) in &of {
-                for (i, arm) in OVERVIEW_ARMS.iter().enumerate() {
+                for (i, arm) in ["supdb", "lmdb", "rocksdb-tuned"].iter().enumerate() {
                     for size in [10_000, 30_000, 100_000] {
                         if leave == Some((workload.as_str(), *arm, size)) {
                             continue;
@@ -2924,6 +2930,17 @@ mod tests {
         // YCSB's name is its own workloads', and no mix's that commits a
         // hundred writes at a time.
         assert!(!svg.contains("YCSB"));
+        // The RocksDB drawn is the one that stands for it in the row.
+        let mut today = whole(None);
+        today.utc = "20270101T000000Z".into();
+        today.machine.mem_limit_bytes = None;
+        assert!(overview(&today).is_none(), "no arm that keeps its memtable");
+        for m in &mut today.measurements {
+            if m.arm == "rocksdb-tuned" {
+                m.arm = "rocksdb-tuned-memtable".into();
+            }
+        }
+        assert!(overview(&today).unwrap().contains(">RocksDB</text>"));
         // And what a commit holds is said, as the row was run.
         assert!(svg.contains(": 1,000 new keys each in the loads, 100 updates in the mixes."));
         let mut one = whole(None);

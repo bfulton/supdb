@@ -87,10 +87,15 @@ impl Page {
     }
 }
 
-/// The name the README gives the engine a comparator arm stands for, none
+/// The name the README gives the engine a cell's comparator stands for, none
 /// for an arm that prices a setting of one and is in no count.
-fn engine_of(comparator: &str) -> Option<&'static str> {
-    made_by(comparator).filter(|_| cells::stands_for_engine(comparator))
+fn engine_of(c: &Cell) -> Option<&'static str> {
+    made_by(&c.comparator).filter(|_| c.stands)
+}
+
+/// The same of an arm of a row.
+fn engine_in(row: &Row, arm: &str) -> Option<&'static str> {
+    made_by(arm).filter(|_| cells::stands_for_engine(row, arm))
 }
 
 /// The engine of a comparator arm, one that prices a setting of it too.
@@ -193,7 +198,7 @@ fn counted(cells: &[Cell]) -> impl Iterator<Item = (&'static str, &Cell)> {
     cells
         .iter()
         .filter(|c| c.standing.verdict != Verdict::Unpaired)
-        .filter_map(|c| Some((engine_of(&c.comparator)?, c)))
+        .filter_map(|c| Some((engine_of(c)?, c)))
 }
 
 /// Counts by verdict.
@@ -492,8 +497,10 @@ fn kept_in_memory(rows: &[Row]) -> String {
                 ["kept_memory_bytes_per_byte", "held_memory_bytes_per_byte"]
                     .into_iter()
                     .flat_map(move |q| medians(r, "snapshot-hold", q))
+                    .filter(move |(arm, ..)| {
+                        (*arm == OWN[0]) == own && (own || engine_in(r, arm).is_some())
+                    })
             })
-            .filter(|(arm, ..)| (*arm == OWN[0]) == own && (own || engine_of(arm).is_some()))
             .map(|(.., v)| v)
             .fold(0.0, f64::max)
     };
@@ -931,10 +938,11 @@ const LINES: [Line; 14] = [
 /// The columns of the table of factors: the engine's name, and the arms it
 /// is run as beside the durable default, or beside FASTER's guarantee. An
 /// arm of a store that is all in memory, or one whose commits are not
-/// synced, is in the counts alone.
+/// synced, is in the counts alone. Of RocksDB's two, a row's is the one that
+/// stands for it there (`cells::rocksdb_in`).
 const COLUMNS: [(&str, &[&str]); 4] = [
     ("LMDB", &["lmdb", "lmdb-nordahead"]),
-    ("RocksDB", &["rocksdb-tuned"]),
+    ("RocksDB", &["rocksdb-tuned", "rocksdb-tuned-memtable"]),
     (LZ4, &["rocksdb-tuned-lz4"]),
     ("FASTER", &["faster"]),
 ];
@@ -1070,6 +1078,7 @@ fn figured(
         r.measurements.iter().any(|m| {
             m.size.is_some_and(|z| place(r, z) == at)
                 && arms.contains(&&*m.arm)
+                && (made_by(&m.arm).is_none() || engine_in(r, &m.arm).is_some())
                 && line.1.contains(&&*m.workload)
                 && cells::base(&m.quantity) == line.2
                 && !cells::diagnostic(paced, &m.workload, &m.quantity)
@@ -1114,7 +1123,7 @@ fn beside_rows(rows: &[Row]) -> Vec<(&Row, Cell)> {
     rows.iter()
         .flat_map(|r| {
             let of = cells::of_row(&r.class(), r, &[]).0;
-            of.into_iter().map(move |c| (r, c))
+            of.into_iter().filter(|c| c.stands).map(move |c| (r, c))
         })
         .collect()
 }
@@ -1126,7 +1135,7 @@ fn factors(rows: &[Row]) -> Result<String, String> {
     let cells = beside_rows(rows);
     // The picture above the tables is of the arms that sync each commit.
     let undrawn = (cells.iter())
-        .any(|(_, c)| engine_of(&c.comparator) == Some("FASTER"))
+        .any(|(_, c)| engine_of(c) == Some("FASTER"))
         .then_some("FASTER, which syncs no commit, is not drawn. ");
     let mut s = undrawn.unwrap_or_default().to_string();
     s.push_str("Supdb's rate over the competitor's, so that under 1x is behind:");
@@ -1255,13 +1264,13 @@ fn reopen(rows: &[Row]) -> Result<String, String> {
 }
 
 /// Whether an arm is one of an engine's as a table of the most of
-/// something names engines.
-fn in_table(engine: &str, arm: &str) -> bool {
+/// something names engines, in a row.
+fn in_table(row: &Row, engine: &str, arm: &str) -> bool {
     let lz4 = arm.ends_with("-lz4");
     match engine {
         "Supdb" => OWN.contains(&arm),
         LZ4 => cells::COMPARATORS.contains(&arm) && lz4,
-        e => cells::COMPARATORS.contains(&arm) && !lz4 && engine_of(arm) == Some(e),
+        e => cells::COMPARATORS.contains(&arm) && !lz4 && engine_in(row, arm) == Some(e),
     }
 }
 
@@ -1271,8 +1280,9 @@ fn in_table(engine: &str, arm: &str) -> bool {
 /// RocksDB's compressed arms are an engine of their own here.
 pub fn bytes_per_byte(rows: &[Row], engine: &str, of: (&str, &str), from: u64) -> Option<f64> {
     rows.iter()
-        .flat_map(|r| medians(r, of.0, of.1))
-        .filter(|(a, _, z, _)| in_table(engine, a) && *z >= from)
+        .flat_map(|r| {
+            medians(r, of.0, of.1).filter(move |(a, _, z, _)| in_table(r, engine, a) && *z >= from)
+        })
         .map(|(_, _, _, v)| v)
         .reduce(f64::max)
 }
@@ -1304,7 +1314,7 @@ fn held_in_memory(rows: &[Row]) -> Option<String> {
             Some(b) => format!("Under a memory limit of {} GiB", gib(b)),
         };
         let of = || rows.iter().filter(|r| r.machine.mem_limit_bytes == limit);
-        let killed = || of().flat_map(|r| &r.memory_killed);
+        let killed = || of().flat_map(|r| r.memory_killed.iter().map(move |k| (r, k)));
         for moment in moments {
             // What each arm held in each row, a byte stored.
             let mut held: BTreeMap<(usize, &str, u64), [Option<f64>; 2]> = BTreeMap::new();
@@ -1318,12 +1328,15 @@ fn held_in_memory(rows: &[Row]) -> Option<String> {
                 }
             }
             // A rung every pass was killed at is one with an answer too.
-            let sizes = held.keys().map(|k| k.2).chain(killed().map(|k| k.size));
+            let sizes = held
+                .keys()
+                .map(|k| k.2)
+                .chain(killed().map(|(_, k)| k.size));
             let Some(top) = sizes.max() else {
                 continue;
             };
             held.retain(|k, _| k.2 == top);
-            let any_killed = killed().any(|k| k.size == top);
+            let any_killed = killed().any(|(_, k)| k.size == top);
             for (i, (words, _)) in moment.into_iter().enumerate() {
                 if !any_killed && held.values().all(|cells| cells[i].is_none()) {
                     continue;
@@ -1332,13 +1345,15 @@ fn held_in_memory(rows: &[Row]) -> Option<String> {
                 for e in engines {
                     // Killed in one rep is killed: the reps that lived are of
                     // the least it needed.
-                    if killed().any(|k| k.size == top && in_table(e, &k.arm)) {
+                    if killed().any(|(r, k)| k.size == top && in_table(r, e, &k.arm)) {
                         lines.push_str(" killed |");
                         continue;
                     }
                     let sum = |cells: &[Option<f64>; 2]| cells.iter().flatten().sum::<f64>();
                     let most = (held.iter())
-                        .filter(|((_, arm, _), _)| in_table(e, arm))
+                        .filter(|((at, arm, _), _)| {
+                            of().nth(*at).is_some_and(|r| in_table(r, e, arm))
+                        })
                         .map(|(_, cells)| cells)
                         .max_by(|a, b| sum(a).total_cmp(&sum(b)));
                     let _ = match most.map(|cells| cells[i]) {
@@ -1811,7 +1826,7 @@ fn distinct(cells: &[Cell]) -> usize {
 fn rule(rows: &[Row], cells: &[Cell]) -> String {
     let unpaired = cells
         .iter()
-        .filter(|c| c.standing.verdict == Verdict::Unpaired && engine_of(&c.comparator).is_some())
+        .filter(|c| c.standing.verdict == Verdict::Unpaired && engine_of(c).is_some())
         .count();
     let (over, under) = (over(), under());
     format!(
@@ -1833,9 +1848,8 @@ fn rule(rows: &[Row], cells: &[Cell]) -> String {
 /// a round (`figures::tail_holds`), and in how many Supdb is behind by what
 /// they read; nothing where none are.
 fn short_tails(rows: &[Row]) -> String {
-    let tail = |c: &Cell| {
-        crate::figures::samples_needed(&c.quantity).is_some() && engine_of(&c.comparator).is_some()
-    };
+    let tail =
+        |c: &Cell| crate::figures::samples_needed(&c.quantity).is_some() && engine_of(c).is_some();
     let (mut left, mut behind) = (0, 0);
     for r in rows {
         let of = |r: &Row| cells::of_row(&r.class(), r, &[]).0;
@@ -2135,7 +2149,7 @@ fn shapes(rows: &[Row], ids: &[Row], numbered: &[Row]) -> Result<(Option<String>
             for c in cells::of_row(&r.class(), r, &[]).0 {
                 // An arm that prices a setting is in no share, and so in no
                 // count of the cells the shares are over.
-                if c.standing.verdict == Verdict::Unpaired || engine_of(&c.comparator).is_none() {
+                if c.standing.verdict == Verdict::Unpaired || engine_of(&c).is_none() {
                     continue;
                 }
                 let of = (r.sha.clone(), r.machine.mem_limit_bytes);
@@ -2319,7 +2333,7 @@ fn opened_then(rows: &[Row], then: &[&Row]) -> Result<Option<String>, String> {
     let alike =
         "RocksDB was opened alike for both kinds of row, and not as in the rows above: with ";
     let silent = |r: &&&Row| {
-        audited(r, "rocksdb-tuned", "write_buffer_bytes")
+        audited(r, cells::rocksdb_in(r)[0].0, "write_buffer_bytes")
             .next()
             .is_none()
     };
@@ -2368,7 +2382,8 @@ fn cache_in_memory(rows: &[Row]) -> Result<String, String> {
         .iter()
         .filter(|r| r.machine.mem_limit_bytes.is_none() && holds_tuned(r))
         .flat_map(|r| {
-            let mut of: Vec<f64> = audited(r, "rocksdb-tuned", "block_cache_bytes").collect();
+            let mut of: Vec<f64> =
+                audited(r, cells::rocksdb_in(r)[0].0, "block_cache_bytes").collect();
             if of.is_empty() {
                 of.push(f64::from(256 << 20));
             }
@@ -2402,7 +2417,7 @@ fn write_buffers(rows: &[Row]) -> Result<String, String> {
             .measurements
             .iter()
             .map(|m| m.arm.as_str())
-            .filter(|a| a.starts_with("rocksdb-tuned") && engine_of(a).is_some())
+            .filter(|a| a.starts_with("rocksdb-tuned") && engine_in(r, a).is_some())
             .collect();
         for arm in arms {
             let before = all.len();
@@ -2432,19 +2447,91 @@ fn write_buffers(rows: &[Row]) -> Result<String, String> {
     }
 }
 
+/// How many cells under a limit Supdb wins from an arm, and of how many.
+fn won_under_a_limit(rows: &[Row], comparator: &str) -> (usize, usize) {
+    let of: Vec<Cell> = rows
+        .iter()
+        .filter(|r| r.machine.mem_limit_bytes.is_some())
+        .flat_map(|r| cells::of_row(&r.class(), r, &[]).0)
+        .filter(|c| c.comparator == comparator && c.standing.verdict != Verdict::Unpaired)
+        .collect();
+    let won = |c: &&Cell| c.standing.verdict == Verdict::Won;
+    (of.iter().filter(won).count(), of.len())
+}
+
+/// Which of RocksDB's cells are against it uncompressed under a limit, a
+/// shape few would run, and how those against it compressed read; nothing
+/// where no row holds both.
+fn uncompressed(rows: &[Row]) -> String {
+    let (won, of) = won_under_a_limit(rows, "rocksdb-tuned");
+    let (won_lz4, of_lz4) = won_under_a_limit(rows, "rocksdb-tuned-lz4");
+    if of == 0 || of_lz4 == 0 {
+        return String::new();
+    }
+    format!(
+        "\n\nUnder a memory limit {} of RocksDB's cells are against it uncompressed, where Supdb \
+         wins {}; of its {} against RocksDB with LZ4 it wins {}.",
+        count(of),
+        count(won),
+        count(of_lz4),
+        count(won_lz4)
+    )
+}
+
+/// How many cells more would be lost if the better of RocksDB's two arms
+/// stood in each: those the arm that stands does not win from Supdb and the
+/// one beside it does. Nothing where no row holds the second.
+fn better_of_two(rows: &[Row]) -> String {
+    let (mut both, mut more) = (0, 0);
+    for r in rows {
+        let of = cells::of_row(&r.class(), r, &[]).0;
+        for (stands, beside) in cells::rocksdb_in(r) {
+            let at = |c: &Cell| {
+                (
+                    c.workload.clone(),
+                    c.quantity.clone(),
+                    c.own.clone(),
+                    c.size,
+                )
+            };
+            let by: BTreeMap<_, _> = (of.iter())
+                .filter(|c| c.comparator == beside)
+                .map(|c| (at(c), c.standing.verdict))
+                .collect();
+            for c in of.iter().filter(|c| c.comparator == stands) {
+                let Some(other) = by.get(&at(c)) else {
+                    continue;
+                };
+                both += 1;
+                let lost = |v: Verdict| v == Verdict::Lost;
+                more += usize::from(lost(*other) && !lost(c.standing.verdict));
+            }
+        }
+    }
+    if both == 0 {
+        return String::new();
+    }
+    format!(
+        " In memory it keeps its last writes in its memory tables after a load, and runs a second \
+         time flushing them. Were the better of the two to stand in each of the {} cells that hold \
+         both, {} more would be lost.",
+        count(both),
+        count(more)
+    )
+}
+
 /// What the comparators' memory and compression change: Supdb's rates and
 /// latencies against RocksDB in memory with and without a bound on its own
 /// block cache, and its cells under a limit against RocksDB uncompressed and
 /// compressed.
 fn settings(rows: &[Row]) -> Result<(String, String), String> {
-    let tuned = "rocksdb-tuned";
     let bounded = "supdb-cache256";
     let share = |own: &str| {
         let of: Vec<Cell> = rows
             .iter()
             .filter(|r| r.machine.mem_limit_bytes.is_none())
             .filter(|r| r.measurements.iter().any(|m| m.arm == bounded))
-            .flat_map(|r| cells::between(&r.class(), r, own, &[tuned]))
+            .flat_map(|r| cells::between(&r.class(), r, own, &[cells::rocksdb_in(r)[0].0]))
             .filter(|c| cells::is_time(&c.quantity) && c.standing.verdict != Verdict::Unpaired)
             .collect();
         let won = |c: &&Cell| c.standing.verdict == Verdict::Won;
@@ -2457,18 +2544,8 @@ fn settings(rows: &[Row]) -> Result<(String, String), String> {
         ));
     }
     let limited = |comparator: &str| {
-        let of: Vec<Cell> = rows
-            .iter()
-            .filter(|r| r.machine.mem_limit_bytes.is_some())
-            .flat_map(|r| cells::of_row(&r.class(), r, &[]).0)
-            .filter(|c| c.comparator == comparator && c.standing.verdict != Verdict::Unpaired)
-            .collect();
-        let won = |c: &&Cell| c.standing.verdict == Verdict::Won;
-        format!(
-            "{} of {}",
-            count(of.iter().filter(won).count()),
-            count(of.len())
-        )
+        let (won, of) = won_under_a_limit(rows, comparator);
+        format!("{} of {}", count(won), count(of))
     };
     let cache = cache_in_memory(rows)?;
     let buffers = write_buffers(rows)?;
@@ -2481,12 +2558,13 @@ fn settings(rows: &[Row]) -> Result<(String, String), String> {
          [block cache](docs/glossary.md) holds merged results of scans and no disk blocks, starts at \
          an eighth of the machine's memory, about {eighth:.0} GB here{}, and grows into what the \
          store's files leave free. RocksDB reads through its block cache, {cache} in the rows in \
-         memory, and has {buffers}.",
+         memory, and has {buffers}.{}",
         if largest / 1e9 < eighth {
             " and more than any of the stores in memory"
         } else {
             ""
-        }
+        },
+        better_of_two(rows)
     );
     let whole = format!(
         "With Supdb's block cache held to {BOUND}, {}it wins {held} of its {n} durable rates and \
@@ -2498,7 +2576,7 @@ fn settings(rows: &[Row]) -> Result<(String, String), String> {
         } else {
             ""
         },
-        limited(tuned),
+        limited("rocksdb-tuned"),
         limited("rocksdb-tuned-lz4")
     );
     Ok((short, whole))
@@ -2530,7 +2608,8 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
         .collect();
     let mut out = Vec::new();
     for arm in crate::engines::ARMS_EVERYWHERE {
-        if engine_of(arm).is_none() || ran.contains(arm) {
+        let counts = |r: &Row| engine_in(r, arm).is_some();
+        if !rows.iter().any(counts) || ran.contains(arm) {
             continue;
         }
         out.push(match arm {
@@ -2590,6 +2669,20 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
                 .into(),
         );
     }
+    // Which RocksDB the rows in memory have, where it is the older one.
+    let flushes = |r: &Row| {
+        r.machine.mem_limit_bytes.is_none()
+            && cells::rocksdb_in(r)[0].0 == tuned
+            && r.measurements.iter().any(|m| m.arm == tuned)
+    };
+    if rows.iter().any(flushes) {
+        said.push(
+            "RocksDB in the rows in memory here writes its memory tables to files at the end of a \
+             load. One that keeps them, as nothing asks it to flush, reads small stores faster, \
+             and is what the suite now counts there ([each](EVIDENCE.md#rocksdbs-settings-paired))."
+                .into(),
+        );
+    }
     // FASTER's memory is on small pages in a row that does not say otherwise.
     let faster = "faster";
     let holds = |r: &&Row| r.measurements.iter().any(|m| m.arm == faster);
@@ -2616,10 +2709,10 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
 fn gaps(rows: &[Row]) -> Option<String> {
     let arms = |of: &dyn Fn(&str) -> bool| -> BTreeSet<&str> {
         rows.iter()
-            .flat_map(|r| &r.measurements)
-            .filter(|m| of(&m.workload))
-            .filter(|m| cells::COMPARATORS.contains(&m.arm.as_str()))
-            .filter_map(|m| engine_of(&m.arm))
+            .flat_map(|r| r.measurements.iter().map(move |m| (r, m)))
+            .filter(|(_, m)| of(&m.workload))
+            .filter(|(_, m)| cells::COMPARATORS.contains(&m.arm.as_str()))
+            .filter_map(|(r, m)| engine_in(r, &m.arm))
             .collect()
     };
     let mut out = Vec::new();
@@ -2852,7 +2945,7 @@ pub fn said(rows: &[Row], of: &Beside) -> Result<Vec<Said>, String> {
     let mut said = vec![
         one("what it is worth", opening(rows)?),
         one("its rate over each competitor's", factors(rows)?),
-        one("the table of cells", table(&cells)),
+        one("the table of cells", table(&cells) + &uncompressed(rows)),
         one("what a cell rests on", brief(rows, &cells)?),
         one("what it loses", loses(&cells)? + &kept_in_memory(rows)),
         one("the caches beside each other", cache_short),
@@ -3124,7 +3217,7 @@ fn platform(r: &Row) -> &'static str {
 /// those the shares are over (`Band::points`).
 fn standing_beside(a: &Row, b: &Row) -> Vec<Pair> {
     let mut pairs = band::beside(a, b);
-    pairs.retain(|p| engine_of(&p.here.comparator).is_some());
+    pairs.retain(|p| engine_of(&p.here).is_some());
     pairs
 }
 
@@ -3201,7 +3294,7 @@ impl Band {
         let mut s = String::new();
         for (e, _) in ENGINES {
             let mut pairs = self.alike().flat_map(|p| &p.1);
-            if !pairs.any(|p| engine_of(&p.here.comparator) == Some(e)) {
+            if !pairs.any(|p| engine_of(&p.here) == Some(e)) {
                 let _ = write!(s, "; against {e} not known");
             }
         }
@@ -3216,7 +3309,7 @@ impl Band {
                 ENGINES.iter().filter_map(|(e, _)| {
                     let of: Vec<&Pair> = pairs
                         .iter()
-                        .filter(|p| engine_of(&p.here.comparator) == Some(e))
+                        .filter(|p| engine_of(&p.here) == Some(e))
                         .collect();
                     band::share_moved(&of)
                 })
@@ -3290,6 +3383,9 @@ fn read_named(text: &str, dir: &Path) -> Result<Named, String> {
             .iter()
             .map(|p| {
                 let r = Row::read(&dir.join(p)).map_err(|e| format!("{p}: {e}"))?;
+                if let Some(why) = cells::rocksdb_unstood(&r) {
+                    return Err(why);
+                }
                 Ok((p.trim_start_matches("bench/").to_string(), r))
             })
             .collect();
@@ -4185,6 +4281,167 @@ mod tests {
                 && said.contains("behind in 1 of them"),
             "{said}"
         );
+    }
+
+    /// The better of RocksDB's two arms costs the cells that the one beside
+    /// takes and the one that stands does not, a guarantee at a time.
+    #[test]
+    fn the_better_of_rocksdbs_two_arms_is_priced() {
+        let at = |arm, g, size, v| (arm, g, "read", "reads_per_s", size, v);
+        let mut ms = Vec::new();
+        // Lost to the one beside alone, to both, to the standing one alone, to
+        // neither.
+        for (size, flushes, keeps) in [
+            (10_000, 1.0, 9.0),
+            (30_000, 9.0, 9.0),
+            (100_000, 9.0, 1.0),
+            (300_000, 1.0, 1.0),
+        ] {
+            ms.push(at("supdb", Durable, size, 4.0));
+            ms.push(at("rocksdb-tuned", Durable, size, flushes));
+            ms.push(at("rocksdb-tuned-memtable", Durable, size, keeps));
+        }
+        let said = |ms: &[_], more: &str| {
+            let said = better_of_two(&[row(ms)]);
+            assert!(said.contains(more), "{said}");
+        };
+        said(&ms, "of the 4 cells that hold both, 1 more would");
+        ms.push(at("supdb-nosync", Guarantee::Buffered, 10_000, 4.0));
+        ms.push(at("rocksdb-tuned-nosync", Guarantee::Buffered, 10_000, 1.0));
+        ms.push(at(
+            "rocksdb-tuned-nosync-memtable",
+            Guarantee::Buffered,
+            10_000,
+            9.0,
+        ));
+        said(&ms, "of the 5 cells that hold both, 2 more would");
+        ms.retain(|m| !m.0.ends_with("-memtable"));
+        assert_eq!(better_of_two(&[row(&ms)]), "");
+    }
+
+    /// A row in memory from the arm that keeps its memtable on is tabled by
+    /// that arm, and one from before says which RocksDB it holds.
+    #[test]
+    fn the_tables_read_the_rocksdb_that_stands_in_a_row() {
+        let q = "bytes_on_disk_per_byte";
+        let ms = [
+            ("supdb", Durable, "load", q, LARGE, 1.0),
+            ("rocksdb-tuned", Durable, "load", q, LARGE, 5.0),
+            ("rocksdb-tuned-memtable", Durable, "load", q, LARGE, 3.0),
+            ("supdb", Durable, "read", "reads_per_s", LARGE, 10.0),
+            ("rocksdb-tuned", Durable, "read", "reads_per_s", LARGE, 5.0),
+            (
+                "rocksdb-tuned-memtable",
+                Durable,
+                "read",
+                "reads_per_s",
+                LARGE,
+                2.0,
+            ),
+        ];
+        let old = row(&ms);
+        let mut new = row(&ms);
+        new.utc = "20270101T000000Z".into();
+        let most = |r: &Row| bytes_per_byte(std::slice::from_ref(r), "RocksDB", ("load", q), 0);
+        assert_eq!((most(&old), most(&new)), (Some(5.0), Some(3.0)));
+        let read = |r: &Row| {
+            let cells = beside_rows(std::slice::from_ref(r));
+            assert!(cells.iter().all(|(_, c)| c.stands));
+            factor(&cells, &POINT_READS, Place::Free, COLUMNS[1].1).map(|f| f.words(times))
+        };
+        assert_eq!(read(&old).as_deref(), Some("2.0x (2.0 to 2.0)"));
+        assert_eq!(read(&new).as_deref(), Some("5.0x (5.0 to 5.0)"));
+        let ran = |r: &Row| {
+            let r = std::slice::from_ref(r);
+            figured(
+                r,
+                &beside_rows(r),
+                &POINT_READS,
+                Place::Free,
+                COLUMNS[1].1,
+                times,
+            )
+        };
+        assert!(ran(&new).is_some());
+        new.measurements.retain(|m| !m.arm.ends_with("-memtable"));
+        assert_eq!(
+            ran(&new),
+            None,
+            "the arm beside it is no RocksDB of a table"
+        );
+        let buffers = |r: &Row| {
+            let mut r = r.clone();
+            let mut audit = r.measurements[1].clone();
+            audit.workload = crate::run::AUDIT_WORKLOAD.into();
+            audit.quantity = "write_buffer_bytes".into();
+            audit.samples = vec![67_108_864.0; 3];
+            r.measurements.push(audit);
+            r.measurements
+                .extend(cells::COMPARATORS.map(|arm| Measurement {
+                    arm: arm.into(),
+                    ..r.measurements[1].clone()
+                }));
+            absent(&[r]).unwrap().unwrap_or_default()
+        };
+        let says = "writes its memory tables to files at the end";
+        assert!(buffers(&old).contains(says));
+        let mut new = row(&ms);
+        new.utc = "20270101T000000Z".into();
+        assert!(!buffers(&new).contains(says));
+    }
+
+    /// The cells under a limit against RocksDB uncompressed are told apart
+    /// from those against it compressed, where rows hold both.
+    #[test]
+    fn rocksdbs_uncompressed_cells_under_a_limit_are_counted_apart() {
+        let at = |arm, size, v| (arm, Durable, "read", "reads_per_s", size, v);
+        let ms = [
+            at("supdb", 10_000, 4.0),
+            at("rocksdb-tuned", 10_000, 1.0),
+            at("rocksdb-tuned-lz4", 10_000, 1.0),
+            at("supdb", 30_000, 4.0),
+            at("rocksdb-tuned", 30_000, 1.0),
+            at("supdb", 100_000, 4.0),
+            at("rocksdb-tuned", 100_000, 9.0),
+            at("rocksdb-tuned-lz4", 100_000, 9.0),
+        ];
+        let limited = |ms: &[_]| {
+            let mut r = row(ms);
+            r.machine.mem_limit_bytes = Some(1 << 30);
+            uncompressed(&[r])
+        };
+        assert_eq!(
+            limited(&ms),
+            "\n\nUnder a memory limit 3 of RocksDB's cells are against it uncompressed, where \
+             Supdb wins 2; of its 2 against RocksDB with LZ4 it wins 1."
+        );
+        assert_eq!(limited(&ms[..2]), "", "no LZ4");
+        assert_eq!(uncompressed(&[row(&ms)]), "", "no limit");
+    }
+
+    /// A row a page names is refused where it lacks the arm that stands for
+    /// RocksDB.
+    #[test]
+    fn a_named_row_without_the_rocksdb_that_stands_is_refused() {
+        let dir = std::env::temp_dir().join(format!("supdb-readme-unstood-{}", std::process::id()));
+        let reads = |arm| (arm, Durable, "read", "reads_per_s", 10_000, 1.0);
+        let named = |arm| {
+            let mut r = row(&[reads("supdb"), reads("rocksdb-tuned"), reads(arm)]);
+            r.utc = "20270101T000000Z".into();
+            let path = r.write(&dir).unwrap();
+            let path = path.strip_prefix(&dir).unwrap().display().to_string();
+            let text: String = ["rows", "ids", "numbered", "first-version", "band"]
+                .iter()
+                .map(|key| format!("<!-- {key}: {path} -->\n"))
+                .collect();
+            read_named(&text, &dir).map(|n| n.len())
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let (whole, without) = (named("rocksdb-tuned-memtable"), named("lmdb"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(whole, Ok(5));
+        let why = without.unwrap_err();
+        assert!(why.contains("not rocksdb-tuned-memtable,"), "{why}");
     }
 
     /// The memory a held snapshot makes the store keep is said by the most it
@@ -5222,7 +5479,7 @@ mod tests {
     fn a_comparator_no_row_holds_is_named_until_one_does() {
         let all: Vec<_> = crate::engines::ARMS_EVERYWHERE
             .into_iter()
-            .filter(|a| engine_of(a).is_some())
+            .filter(|a| cells::COMPARATORS.contains(a))
             .map(|a| (a, Durable, "read", "reads_per_s", 10_000, 1.0))
             .collect();
         let buffered = |gone: &[&str], buffer: Option<[f64; 2]>| {
@@ -5232,6 +5489,7 @@ mod tests {
                 .filter(|m| !gone.contains(&m.0))
                 .collect();
             let mut r = row(&of);
+            r.utc = "20270101T000000Z".into();
             if let Some(b) = buffer {
                 r.measurements.push(Measurement {
                     workload: crate::run::AUDIT_WORKLOAD.into(),
@@ -5300,7 +5558,7 @@ mod tests {
         let of = |buffer: f64| {
             let all: Vec<_> = crate::engines::ARMS_EVERYWHERE
                 .into_iter()
-                .filter(|a| engine_of(a).is_some())
+                .filter(|a| engine_in(&row(&[]), a).is_some())
                 .map(|a| (a, Durable, "read", "reads_per_s", 10_000, 1.0))
                 .collect();
             let mut r = row(&all);
