@@ -6809,7 +6809,7 @@ impl Engine for Supdb {
             ("copies_packed", db.copy_packs()[0] as f64),
             ("copies_unpacked", db.copy_packs()[1] as f64),
             // The sweeps answered from the remembered pin without a walk
-            // of the reader table (`Readers::oldest_for`).
+            // of the reader table (`Readers::pins_for`).
             ("sweep_shortcuts", db.sweep_shortcuts() as f64),
             // The groups the walks decoded into their cursors' own buffers
             // (a first touch the memo did not admit), over every form file.

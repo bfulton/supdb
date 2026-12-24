@@ -1693,7 +1693,8 @@ impl Reader {
     /// cut and whether the record there is its key, in key order, each
     /// seek from the rank before it (`Options::rebase_recuts_sparse`).
     /// False where a key resolves outside the block, which the same
-    /// boundaries rule out and a form is dropped for all the same; the
+    /// boundaries rule out and a form is dropped for all the same, or where
+    /// a published one may not be copied (`copy_refused`); the
     /// form is this table's own afterwards, a published one copied first.
     pub(super) fn recut_sparse(
         &self,
@@ -1701,6 +1702,9 @@ impl Reader {
         b: usize,
         form: &mut std::sync::Arc<Cached>,
     ) -> bool {
+        if std::sync::Arc::strong_count(form) > 1 && self.copy_refused(self.fbytes(form)) {
+            return false;
+        }
         let Cached::Sparse(sb) = std::sync::Arc::make_mut(form) else {
             return false;
         };
@@ -2029,6 +2033,15 @@ impl Reader {
             self.attn_open.set(self.attn_open.get() & !ATTN_LAZY);
         }
         r
+    }
+
+    /// Whether the page a cursor has just read is one to hand over: as a
+    /// read's end asks (`stands`), since a cursor hands its pages over
+    /// before its read ends.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn page_stands(&self) -> Result<()> {
+        self.stands(Ok(()))
     }
 
     /// `read_all` for a store under a cipher, from the census's test at the
@@ -2752,7 +2765,11 @@ impl Reader {
         // ask was 44 instructions a read of the read pass for nothing.
         // Without them D read 0.90-0.95x and the scrambled D 0.95-0.97x at
         // three hundred thousand keys.
-        let tombs = st.has_tombstones() || (!mem_empty && self.unbounded());
+        let tombs = if BELOW {
+            st.older_tombstones()
+        } else {
+            st.has_tombstones() || (!mem_empty && self.unbounded())
+        };
         let mut words = PieceWords::unasked();
         words.ask_all(l0, key);
         if !part_z && tombs {
@@ -3280,6 +3297,11 @@ impl Reader {
     /// where `scan` lends its callback each value in place: a caller who
     /// can take a scan's values in a callback takes them with no copy.
     ///
+    /// A cursor left standing keeps in memory and on disk what it reads, as
+    /// a snapshot does (`snapshot`), the store's replacements of it beside
+    /// it. Made inside another operation of this handle's and kept past it,
+    /// it keeps everything the store replaces meanwhile.
+    ///
     /// One given to `std::mem::forget` keeps its state until the handle is
     /// dropped. Where the cursor was the store's own (`Db::cursor`), that is
     /// until the store closes, and under a cipher the store keeps in its
@@ -3290,6 +3312,7 @@ impl Reader {
         self.read_begins::<true>(true);
         let view = self.view();
         self.cursor_made();
+        self.cursor_ends();
         let stamped = self.zcensus_lapse();
         Cursor {
             r: self,
@@ -3495,7 +3518,7 @@ impl Reader {
             return self.scan_windows(from, limit, window, f);
         }
         self.prefetch_walk(from, limit.min(window));
-        self.scan_walked::<_, STOPS>(from, limit, span, f)
+        self.scan_walked::<_, STOPS>(from, limit, span, true, f)
     }
 
     /// Ask the segments for the value bytes a scan of `limit` keys from
@@ -3565,7 +3588,6 @@ impl Reader {
         let mut seen = 0usize;
         let mut next: Vec<u8> = from.to_vec();
         let mut last: Vec<u8> = Vec::new();
-        let own = (self.counted && self.slot.is_some()).then(|| self.own());
         let counts = || {
             let (tick, s) = (self.fs().scan_tick.get(), self.slot.map(|_| self.own()));
             (tick, s.map(|s| s.hit.load(AtomicOrdering::Relaxed)))
@@ -3577,7 +3599,7 @@ impl Reader {
             // Each walk advised by the scan's whole span, as the scan in
             // one walk is.
             self.prefetch_walk(&next, want);
-            let n = self.scan_walked::<_, false>(&next, want, limit, |k, v| {
+            let n = self.scan_walked::<_, false>(&next, want, limit, seen == 0, |k, v| {
                 handed = true;
                 if last.as_slice() != k {
                     last.clear();
@@ -3585,17 +3607,10 @@ impl Reader {
                 }
                 f(k, v)
             })?;
-            if seen > 0 {
-                let after = counts();
-                let blocks = after.0 != before.0;
-                if blocks {
-                    self.uncount_scan(after.1 != before.1);
-                }
-                if let Some(s) = own {
-                    s.scans.fetch_sub(1, AtomicOrdering::Relaxed);
-                    s.blockpath
-                        .fetch_sub(u64::from(blocks), AtomicOrdering::Relaxed);
-                }
+            // Counted by the block path, which every walk of it is.
+            let after = counts();
+            if seen > 0 && after.0 != before.0 {
+                self.uncount_scan(after.1 != before.1);
             }
             seen += n;
             if n < want || seen >= limit {
@@ -3913,16 +3928,20 @@ impl Reader {
         if self.opts.read_advice == ReadAdvice::Prefetch {
             return self.scan_asked::<F, STOPS>(from, limit, span, f);
         }
-        self.scan_walked::<F, STOPS>(from, limit, span, f)
+        self.scan_walked::<F, STOPS>(from, limit, span, true, f)
     }
 
-    /// `scan_body` past what `ReadAdvice::Prefetch` asks for.
+    /// `scan_body` past what `ReadAdvice::Prefetch` asks for. `first` is
+    /// false for a walk that is the same scan going on (`scan_windows`): it
+    /// is no scan to whoever counts them, and takes the path that stands,
+    /// the forms being given up and taken back at a scan's start alone.
     #[inline(always)]
     fn scan_walked<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
         &self,
         from: &[u8],
         limit: usize,
         span: usize,
+        first: bool,
         mut f: F,
     ) -> Result<usize> {
         let long = match self.scan_wants_readahead(span) {
@@ -3965,9 +3984,18 @@ impl Reader {
             self.share_scanned
                 .set(self.share_scanned.get().saturating_add(limit as u64));
         }
-        let forms_off = !STOPS && cache_on && partitioned && self.forms_off_scan(from);
+        let forms_off = !STOPS
+            && cache_on
+            && partitioned
+            && if first {
+                self.forms_off_scan(from)
+            } else {
+                self.forms_off_now.get()
+            };
         let use_cache = !STOPS && cache_on && partitioned && !forms_off;
-        if forms_off {
+        if !first {
+            // Counted at its start.
+        } else if forms_off {
             self.signal_scan();
             self.shared
                 .forms_off_scans
@@ -3976,7 +4004,7 @@ impl Reader {
             self.count_unshaped();
             self.note_merged_scan();
         }
-        if let (true, Some(_)) = (self.counted, self.slot) {
+        if let (true, true, Some(_)) = (first, self.counted, self.slot) {
             let s = self.own();
             s.scans.fetch_add(1, AtomicOrdering::Relaxed);
             if use_cache {

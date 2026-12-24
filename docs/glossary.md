@@ -363,8 +363,8 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **publish.** Install a new state by one compare-and-swap. The writer and
   the segment work both publish (`Db::swap_state`).
 - **epoch.** A counter bumped at each publish that replaces something. What
-  was replaced is freed once no reader is pinned before the bump
-  (`Readers`).
+  was replaced is freed once no pin older than the bump reaches it
+  (`Readers`, `Pins::holds`).
 - **pin.** A reader recording the epoch it read at, for the length of an
   operation (`Readers::pin`).
 - **handle.** The read API on another thread (`Reader`, `Db::reader`).

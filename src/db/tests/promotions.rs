@@ -857,6 +857,10 @@ mod a_last_key_that_does_not_read {
             "premise: a failure kept"
         );
         flip(&at);
+        assert!(
+            db.cursor(&key(0), 1).next_value().is_err(),
+            "a cursor's page after a failure kept"
+        );
         db.with_maint(|m| {
             let _op = m.op();
             let due = m.merge_due(1, false).unwrap();
@@ -887,6 +891,7 @@ mod a_last_key_that_does_not_read {
             let op = db.op();
             if shared {
                 db.max_key_stale = true;
+                db.max_key_short = true;
             } else {
                 db.recount_max_key();
             }
@@ -901,6 +906,65 @@ mod a_last_key_that_does_not_read {
             flip(&at);
             drop(db);
             holds(&Db::open(&d, o).unwrap(), "unread-greatest");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// So a write past every key goes on over it, however it is asked, and a
+    /// put of a key the store holds replaces it.
+    #[test]
+    fn takes_the_writes_past_it() {
+        type Write = fn(&mut Db, &[u8]);
+        let append: Write = |db, k| db.append(k, b"past");
+        let put: Write = |db, k| db.put(k, b"past");
+        let batch: Write = |db, k| db.put_batch(&[(k, b"past")]);
+        for (direct_ingest, direct_puts, write, replaces) in [
+            (true, true, put, true),
+            (true, true, batch, true),
+            (true, true, append, false),
+            (true, false, put, true),
+            (true, false, batch, true),
+            (false, true, put, true),
+            (false, true, append, false),
+        ] {
+            let (d, o) = store_over("unread-past", 1, &between());
+            let o = Options {
+                direct_ingest,
+                direct_puts,
+                ..o
+            };
+            let mut db = Db::open(&d, o.clone()).unwrap();
+            let at = out_of_cache(&db, &d, last_key);
+            flip(&at);
+            for k in [key(2), key(KEYS)] {
+                db.max_key = key(1);
+                db.max_key_stale = true;
+                db.max_key_short = true;
+                write(&mut db, &k);
+                db.commit().unwrap();
+            }
+            assert!(db.max_key >= key(KEYS), "never short of a key it took");
+            {
+                let _op = db.op();
+                let s = db.segs().iter().max_by_key(|s| s.blob.keys()).unwrap();
+                assert!(s.last_key().is_err(), "premise: it does not read");
+            }
+            flip(&at);
+            drop(db);
+            let db = Db::open(&d, o).unwrap();
+            let all = |k: &[u8]| {
+                let mut got = Vec::new();
+                db.read_all(k, |v| got.push(v.to_vec())).unwrap();
+                got
+            };
+            let held = match replaces {
+                true => vec![b"past".to_vec()],
+                false => vec![wide(2), b"past".to_vec()],
+            };
+            assert!(all(&key(2)) == held, "a key the store held");
+            assert_eq!(all(&key(KEYS)), [b"past".to_vec()], "past every key");
+            assert!(all(&key(KEYS - 1)) == [wide(KEYS - 1)], "the last before");
+            drop(db);
             let _ = std::fs::remove_dir_all(&d);
         }
     }

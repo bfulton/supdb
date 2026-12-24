@@ -42,8 +42,8 @@ fn an_open_reads_the_platform_once() {
 
 /// Every quantity a store takes from the memory limit is taken again from
 /// one that has moved (`Db::limit_moved`): the kept tables' bytes, the
-/// frozen tables', the block cache's own budget, the two pools' caps, and
-/// the room's reach, which the next reading sets.
+/// frozen tables', the block cache's own budget, the two pools' caps, what a
+/// trim lets stand, and the room's reach, which the next reading sets.
 #[test]
 fn a_moved_limit_moves_all_that_was_sized_by_it() {
     let d = fresh("limit-moved-all");
@@ -60,12 +60,19 @@ fn a_moved_limit_moves_all_that_was_sized_by_it() {
             pool(&s.piece_pool),
         ]
     };
+    let let_stand = || {
+        let least = s.trim.lock().unwrap().least as u64;
+        (s.trim_most.load(AtomicOrdering::Relaxed) as u64, least)
+    };
     for limit in [1u64 << 30, 1 << 40, 256 << 20] {
         Db::limit_moved(&opts, s, limit);
         let pool = (limit / 64).min(BLOCK_POOL_BYTES as u64);
         assert_eq!(sized(), [limit / 8, limit / 8, limit / 8, pool, pool]);
         assert_eq!(s.mem_limit.load(AtomicOrdering::Relaxed), limit);
+        assert_eq!(let_stand(), (limit / 16, limit / 64));
     }
+    Db::limit_moved(&opts, s, u64::MAX);
+    assert_eq!(let_stand(), (0, 0), "no more than the stride unbounded");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }

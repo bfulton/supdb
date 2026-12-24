@@ -104,44 +104,50 @@ fn a_read_inside_another_is_counted_by_no_window_whatever_marks_the_depth() {
     }
 }
 
+/// Whether the handle's census is in the middle of an operation's stamps.
+fn counting(h: &Reader) -> bool {
+    h.attn_open.get() & ATTN_COUNTING != 0
+}
+
 /// What a cursor's caller does between two of its values is in no stamp:
-/// the window's wall is the cursor's making, its pages' and its end's,
-/// whether the cursor is dropped part way or read to its end. A page's own
-/// time is in it, and a cursor made inside another operation leaves that
-/// one's stamps to it.
+/// a page's stamps begin at the call that fills it, and the end's at the
+/// call that ends it, whether the cursor is dropped part way or read to its
+/// end. A page's own time is counted, and a cursor made inside another
+/// operation leaves that one's stamps to it.
 #[test]
 fn a_cursors_stamps_are_its_pages_and_not_its_callers() {
-    let wait = std::time::Duration::from_millis(40);
     for whole in [false, true] {
         let (d, db) = counted(if whole { "whole" } else { "part" }, false);
         let h = reader(&db);
-        let counting = |h: &Reader| h.attn_open.get() & ATTN_COUNTING != 0;
         let busy = |h: &Reader| h.zwin.get().busy[0];
         let mut c = h.cursor(b"", usize::MAX);
         assert!(!counting(&h), "made, it stands in its caller's hands");
         let made = busy(&h);
         assert!(made > 0, "its making is stamped");
-        std::thread::sleep(wait);
-        let mut n = 0;
-        while c.next_value().unwrap().is_some() {
+        let (mut n, mut pages) = (0, 0);
+        loop {
+            let (was, called) = (busy(&h), std::time::Instant::now());
+            let more = c.next_value().unwrap().is_some();
+            assert!(!counting(&h), "between two values");
+            if busy(&h) > was {
+                pages += 1;
+                assert!(h.zwin.get().t0 >= called, "from the call on");
+            }
+            if !more {
+                break;
+            }
             n += 1;
-            if n == 1 {
-                assert!(busy(&h) > made, "and its page");
-                assert!(!counting(&h));
-                std::thread::sleep(wait);
-                if !whole {
-                    break;
-                }
+            if !whole {
+                break;
             }
         }
+        let called = std::time::Instant::now();
+        let was = busy(&h);
         drop(c);
+        assert!(busy(&h) == was || h.zwin.get().t0 >= called, "its drop");
         assert_eq!(n, if whole { 4_000 } else { 1 });
+        assert!(pages >= if whole { 2 } else { 1 }, "its pages are counted");
         assert!(!counting(&h), "nothing is left begun");
-        assert!(
-            busy(&h) < wait.as_nanos() as u64,
-            "whole {whole}: {} ns",
-            busy(&h)
-        );
         // Inside a scan, the scan's own stamps go on through it.
         let before = busy(&h);
         h.scan(b"", 1, |_, _| {
@@ -153,6 +159,39 @@ fn a_cursors_stamps_are_its_pages_and_not_its_callers() {
         })
         .unwrap();
         assert!(busy(&h) > before && !counting(&h));
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A cursor's stamps end with its page wherever its read ends: under a
+/// cursor made after it, and asked again once it has ended, when it reads
+/// nothing.
+#[test]
+fn a_cursor_that_ended_leaves_no_stamp_begun() {
+    for &paged in PAGED {
+        let (d, db) = counted("ended", paged);
+        let h = reader(&db);
+        let mut first = h.cursor(b"", 3);
+        let mut then = h.cursor(b"", 3);
+        while first.next_value().unwrap().is_some() {}
+        assert!(!counting(&h), "paged {paged}: ended under another");
+        assert!(first.next_value().unwrap().is_none());
+        assert!(!counting(&h), "paged {paged}: and asked again");
+        while then.next_value().unwrap().is_some() {}
+        assert!(!counting(&h));
+        assert!(first.next_value().unwrap().is_none());
+        assert!(!counting(&h), "paged {paged}: with nothing in progress");
+        // Inside a scan, the scan's stamps stand.
+        h.scan(b"", 1, |_, _| {
+            let at = h.zwin.get().t0;
+            assert!(first.next_value().unwrap().is_none());
+            assert!(counting(&h) && h.zwin.get().t0 == at, "paged {paged}");
+        })
+        .unwrap();
+        drop((first, then));
+        assert_eq!(h.depth_plain(), 0);
         drop(h);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
@@ -329,6 +368,41 @@ fn the_rests_in_suspect_double_until_a_read() {
     })
     .unwrap();
     drop(h);
+    db.with_maint(|m| {
+        let sec = std::time::Duration::from_secs;
+        let read = |phi_raw| {
+            Some(zselect::Model {
+                phi_raw,
+                phi_z: None,
+                phi_z_scan: None,
+                refault_rate: 0.0,
+                budget: 1 << 50,
+            })
+        };
+        // Its longest rest over, a reading that finds the store no longer
+        // short is followed by the shortest, until the readings that say so
+        // are enough.
+        m.watch_rest = WATCH_REST_MAX;
+        let mut at = sec(200);
+        let mut rested = sec(0);
+        while m.zsel.phase() == zselect::Phase::Suspect {
+            m.zsel.step(&zselect::Input {
+                now: at,
+                model: read(0.0),
+                ..Default::default()
+            });
+            let rest = m.fall_asleep().unwrap();
+            m.awake(true);
+            if m.zsel.phase() == zselect::Phase::Suspect {
+                assert_eq!(rest, SHORT_LOOK_PERIOD, "a calm reading");
+                at += rest;
+                rested += rest;
+            }
+        }
+        assert!(rested < WATCH_REST_MAX, "{rested:?}");
+        Ok(())
+    })
+    .unwrap();
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -66,14 +66,28 @@ impl Seg {
     /// from there from here on (`Options::heads_owned`): whether this call
     /// made the copy. The mapping's pages are asked for whole first, since
     /// the copy reads every one and the mapping is advised for seeks.
-    /// A test's refusal (`blocks::Refusal`), the store's, is asked first.
-    pub(super) fn own_heads(&self, refusal: Option<&blocks::Refusal>) -> bool {
+    /// The copy given up before, where a snapshot has kept it since, is
+    /// taken again in the place of a new one (`RetireList::take_back`). A
+    /// test's refusal (`blocks::Refusal`), the store's, is asked first.
+    pub(super) fn own_heads(&self, shared: &Shared) -> bool {
+        let refusal = shared.block_pool.as_deref().map(|p| &p.refusal);
         if self.ord.is_empty() {
             return false;
         }
         let mut held = self.heads.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_some() {
             return false;
+        }
+        let of = self.blob.id();
+        if let Some(buf) = shared
+            .retired_heads
+            .take_back(&shared.readers, |b| b.of == of)
+        {
+            // SAFETY: a copy made whole below for this index, freed as one
+            // made now is.
+            unsafe { self.ord.set_heads(buf.p) };
+            *held = Some(buf);
+            return true;
         }
         self.ord.willneed_heads_all();
         // A mapping read by the piece has no heads to copy: its reads go
@@ -96,7 +110,11 @@ impl Seg {
         // SAFETY: the copy is whole, and it is freed with the segment or
         // through the epoch by whoever takes it out (`disown_heads`).
         unsafe { self.ord.set_heads(p) };
-        *held = Some(std::sync::Arc::new(HeadsBuf { p, len: src.len() }));
+        *held = Some(std::sync::Arc::new(HeadsBuf {
+            p,
+            len: src.len(),
+            of,
+        }));
         true
     }
 
@@ -127,16 +145,33 @@ impl Seg {
     /// written unsynced -- is written back by the drop and goes at a later
     /// reclaim.
     pub(super) fn drop_raw_pages(&self, dir: &Path, ev: &zfile::ZEvents) {
+        self.drop_keys_again(dir);
+        self.drop_ord_again(dir);
+        zfile::ZEvents::add(&ev.raw_dropped, 1);
+    }
+
+    /// The raw file's half of `drop_raw_pages`, made again where the
+    /// background check has read the file through this mapping
+    /// (`Maint::key_check_return`).
+    pub(super) fn drop_keys_again(&self, dir: &Path) {
         self.blob.advise_dontneed();
+        if let Ok(f) = vault::open(dir.join(&self.name)) {
+            f.drop_all();
+        }
+    }
+
+    /// The ordered index's half of `drop_raw_pages`, made again where a
+    /// promotion's open has read the index through a mapping of its own: a
+    /// page a mapping holds is not the file's advice to take. Its pages
+    /// still dirty are owed to the second drop.
+    pub(super) fn drop_ord_again(&self, dir: &Path) {
         self.ord.advise_dontneed();
-        let names = [Some(self.name.clone()), Db::ord_name_for(&self.name)];
-        for name in names.into_iter().flatten() {
-            if let Ok(f) = vault::open(dir.join(&name)) {
+        if let Some(name) = Db::ord_name_for(&self.name) {
+            if let Ok(f) = vault::open(dir.join(name)) {
                 f.drop_all();
             }
         }
         self.z_drop_noted.store(true, AtomicOrdering::Release);
-        zfile::ZEvents::add(&ev.raw_dropped, 1);
     }
 
     /// The ordered index's drop made again (`Options::zpages_drop_again`),
@@ -565,6 +600,7 @@ impl Seg {
                 tombs,
                 bare,
                 data,
+                born: AtomicU64::new(0),
                 z: zfile::ZCell::new(),
                 hot_reads16: AtomicU64::new(0),
                 z_declined: std::sync::atomic::AtomicU8::new(0),
@@ -621,6 +657,7 @@ impl Seg {
                 tombs: false,
                 bare: false,
                 data,
+                born: AtomicU64::new(0),
                 z: zfile::ZCell::new(),
                 hot_reads16: AtomicU64::new(0),
                 z_declined: std::sync::atomic::AtomicU8::new(0),
@@ -670,6 +707,7 @@ impl Seg {
             tombs,
             bare,
             data,
+            born: AtomicU64::new(0),
             z: zfile::ZCell::new(),
             hot_reads16: AtomicU64::new(0),
             z_declined: std::sync::atomic::AtomicU8::new(0),
@@ -710,6 +748,8 @@ impl Seg {
             // Handed over past the publish, with the list it is on
             // (`Maint::advice_follows`).
             near: _,
+            // The returned one's publish says it.
+            born: _,
             name,
             ranks,
             bounds,
@@ -754,6 +794,7 @@ impl Seg {
             #[cfg(feature = "testing")]
             raw_touches: AtomicU64::new(0),
             near: Default::default(),
+            born: AtomicU64::new(0),
             name: name.clone(),
             ranks: ranks.again(),
             bounds: bounds.again(),
@@ -838,6 +879,8 @@ impl Seg {
             key0_len: _,
             below_fence: _,
             slot_ask: _,
+            // Its publish says it.
+            born: _,
             key_hash: _,
         } = old;
         let byte = |b: &std::sync::atomic::AtomicU8| {
@@ -1490,7 +1533,7 @@ mod taken_over_tests {
     /// Everything the store decides, counts or attaches for a segment after
     /// its open, but the form file: each a value apart from the one a
     /// segment opens with.
-    fn mark(seg: &Seg) {
+    fn mark(seg: &Seg, sh: &Shared) {
         seg.z_declined.store(3, AtomicOrdering::Relaxed);
         seg.z_hot_asked.store(1, AtomicOrdering::Relaxed);
         seg.z_drop_noted.store(true, AtomicOrdering::Release);
@@ -1501,7 +1544,7 @@ mod taken_over_tests {
         seg.z_backoff.store(11, AtomicOrdering::Relaxed);
         seg.z_warmed.store(true, AtomicOrdering::Release);
         seg.z_ahead_cold.store(true, AtomicOrdering::Release);
-        assert!(seg.own_heads(None), "premise: a copy of the heads made");
+        assert!(seg.own_heads(sh), "premise: a copy of the heads made");
         #[cfg(feature = "testing")]
         seg.raw_touches.store(13, AtomicOrdering::Relaxed);
     }
@@ -1559,7 +1602,7 @@ mod taken_over_tests {
             .find(|s| s.lazy.as_ref().is_some_and(|l| l.keys.is_some()))
             .expect("premise: a segment on its checks")
             .clone();
-        mark(&old);
+        mark(&old, &db.shared);
         old.ranks.put(41, Arc::new(vec![1]));
         old.bounds.put(43, Arc::new(vec![2]));
         // What an open finds of a segment and no segment here has: a fence
@@ -1880,7 +1923,7 @@ mod taken_over_tests {
         let mut db = Db::create(&d, opts()).unwrap();
         load(&mut db, 0..3000);
         let old = last(&db);
-        mark(&old);
+        mark(&old, &db.shared);
         let before = db.promotions().0;
         load(&mut db, 3000..6000);
         assert!(db.promotions().0 > before, "premise: the piece promoted");
@@ -2013,10 +2056,11 @@ mod taken_over_tests {
         let o = Options {
             zpages_hold_build: false,
             zpages_drop_raw: true,
+            partition_bytes: Some(4 << 20),
             ..building(opts())
         };
         let mut db = Db::create(&d, o.clone()).unwrap();
-        load(&mut db, 0..3000);
+        load(&mut db, 0..20_000);
         db.zpages_settle().unwrap();
         drop(db);
         let mut db = Db::open(&d, o).unwrap();
@@ -2028,21 +2072,46 @@ mod taken_over_tests {
         };
         let (z, lazy, name) = serving(&db);
         assert!(lazy, "premise: on its checks, its form file attached");
+        {
+            let seg = at(&db, &first);
+            let checks = seg.lazy.as_ref().and_then(|l| l.keys.clone()).unwrap();
+            let (done, of) = (checks.verified(), checks.pieces() as u64);
+            assert!(done * 4 < of, "premise: left to the check: {done} of {of}");
+        }
         db.with_maint(|m| {
             while m.key_check_step(std::time::Duration::from_secs(1)) {}
             Ok(())
         })
         .unwrap();
         assert_eq!(serving(&db), (z, false, name.clone()), "returned");
+        #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+        {
+            let seg = at(&db, &first);
+            let file = seg.blob.0.source();
+            use crate::bytes::Bytes as _;
+            let mapped = file.mapped_share(0, file.len() as usize);
+            assert!(
+                mapped.is_some_and(|m| m < 0.5),
+                "raw pages the check read: {mapped:?}"
+            );
+        }
         at(&db, &first)
             .z_drop_noted
             .store(false, AtomicOrdering::Release);
         let before = db.promotions().0;
-        load(&mut db, 3000..6000);
+        load(&mut db, 20_000..23_000);
         assert!(db.promotions().0 > before, "premise: the piece promoted");
         let (now, _, closed) = serving(&db);
         assert_ne!(closed, name, "premise: closed under another name");
         assert_eq!(now, z, "the partition's form file through a promotion");
+        #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+        {
+            let mapped = at(&db, &first).ord.mapped_share();
+            assert!(
+                mapped.is_some_and(|m| m < 0.5),
+                "raw pages the open read: {mapped:?}"
+            );
+        }
         // The promotion's open read the ordered index, whose pages the
         // attach had dropped: the drop is owed again.
         db.with_maint(|m| {

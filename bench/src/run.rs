@@ -12754,12 +12754,19 @@ mod tests {
         let mut plan = Plan::new(Scale::Quick, vec![], 1_500, 4);
         plan.min_pass_secs = 0.03;
         let payload = Payload::new(100, 0.5, 0xE1);
-        let mut e = rewriting(100, false);
-        let mut counting = Counting::new(None, Path::new("."), None).unwrap();
-        beside_rewrite(&mut e, "rewriting", 1_500, &plan, &payload, &mut counting).unwrap();
-        let whole = e.keys.len() / 1_500;
-        assert!(whole >= 2, "{} updates", e.keys.len());
-        for (i, round) in e.keys.chunks(1_500).enumerate() {
+        // Twice the minimum until the pass has written every key twice: how
+        // often it does in a time is the machine's.
+        let keys = loop {
+            let mut e = rewriting(100, false);
+            let mut counting = Counting::new(None, Path::new("."), None).unwrap();
+            beside_rewrite(&mut e, "rewriting", 1_500, &plan, &payload, &mut counting).unwrap();
+            if e.keys.len() >= 3_000 {
+                break e.keys;
+            }
+            plan.min_pass_secs *= 2.0;
+            assert!(plan.min_pass_secs < 10.0, "{} updates", e.keys.len());
+        };
+        for (i, round) in keys.chunks(1_500).enumerate() {
             let mut round = round.to_vec();
             let n = round.len();
             round.sort_unstable();

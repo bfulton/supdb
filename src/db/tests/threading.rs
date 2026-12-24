@@ -25,7 +25,8 @@ fn the_state_is_shared_and_the_handle_is_sent() {
 /// thread of its parent's held at the fork, which nothing in the child
 /// lets go: the store's memory, which goes back through the pools of
 /// blocks and pieces and the list of mapped ones, is left to the child's
-/// end, a run's writer's among it.
+/// end, a run's writer's among it, and the trim of a store that closes,
+/// due here at any memory, is not looked for.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
@@ -34,6 +35,7 @@ fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
     let opts = super::Options {
         direct_ingest: true,
         seal_bytes: 64 << 20,
+        forms_trim_bytes: 1,
         ..super::Options::default()
     };
     let mut db = super::Db::create(&d, opts).unwrap();

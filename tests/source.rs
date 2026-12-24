@@ -8282,13 +8282,21 @@ fn the_sequence_locks_copies_are_atomic_on_both_sides() {
 /// and then its read, all four sequentially consistent. The release half
 /// has a processor test that fails without it (`db::quiet_litmus`); the
 /// look half has none, nor a model, so its orderings are held here by
-/// their text: each site's one ordering, by name. Every model of the `loom`
-/// group passes with any one of the four weakened.
+/// their text: each site's one ordering, by name. And the accesses a
+/// snapshot's end rests on: the bump each publish and retirement makes, and
+/// the end set, taken away and moved, which fence on x86-64 and under loom's
+/// mapping whatever a weaker spelling of the load beside each store says.
 const SB_RELEASE_SITES: &[&str] = &[
     "Readers::unpin_snapshot",
     "RetireList::len_quiet",
     "RetireList::push",
     "Readers::read_in_flight",
+    "Readers::bump",
+    "Readers::close_at",
+    "Readers::reopen_at",
+    "Readers::pin_ahead",
+    "Readers::pin_past",
+    "Readers::move_up_at",
 ];
 
 /// Where a site of the pair names an ordering other than `SeqCst`, or
@@ -8376,7 +8384,8 @@ fn a_quiet_look_without_its_barrier_fails() {
     assert!(e.contains("no barrier before the look"), "{e}");
 }
 
-/// The check's red inputs: each of the four sites weakened in turn, the
+/// The check's red inputs: each of the pair's four sites and three of a
+/// snapshot's end weakened in turn, the
 /// failure naming that site.
 #[test]
 fn a_weakened_access_of_the_release_and_look_pair_fails_by_its_site() {
@@ -8401,6 +8410,21 @@ fn a_weakened_access_of_the_release_and_look_pair_fails_by_its_site() {
             "Readers::read_in_flight",
             "            let e = s.epoch.load(AtomicOrdering::SeqCst);\n            e != 0 && e != u64::MAX && e < below && !snapshot(i)",
             "            let e = s.epoch.load(AtomicOrdering::Relaxed);\n            e != 0 && e != u64::MAX && e < below && !snapshot(i)",
+        ),
+        (
+            "Readers::bump",
+            "self.epoch.fetch_add(1, AtomicOrdering::SeqCst) + 1",
+            "self.epoch.fetch_add(1, AtomicOrdering::AcqRel) + 1",
+        ),
+        (
+            "Readers::close_at",
+            "        s.upto.store(e, AtomicOrdering::SeqCst);",
+            "        s.upto.store(e, AtomicOrdering::Release);",
+        ),
+        (
+            "Readers::reopen_at",
+            "        let _ = self.epoch.load(AtomicOrdering::SeqCst);",
+            "        let _ = self.epoch.load(AtomicOrdering::Acquire);",
         ),
     ];
     for (scope, from, to) in swaps {
@@ -8767,8 +8791,19 @@ fn read_ends_check(db_rs: &str) -> Result<(), String> {
             bad.push(format!("{scope} is on READS_THROUGH and not in src/db.rs"));
         }
     }
-    if !has("Reader::end_slow", ".check()") {
-        bad.push("Reader::end_slow does not ask the cache's check".to_string());
+    // The read's end and the page a cursor hands over before it ask the
+    // same (`Reader::stands`).
+    for (asks, of) in [
+        ("Reader::end_slow", ".stands("),
+        ("Reader::page_stands", ".stands("),
+        ("Cursor::fill_page", ".page_stands("),
+    ] {
+        if !has(asks, of) {
+            bad.push(format!("{asks} does not go to Reader::stands"));
+        }
+    }
+    if !has("Reader::stands", ".check()") {
+        bad.push("Reader::stands does not ask the cache's check".to_string());
     }
     // `Entered::finish` and the cursor's `Entered::finish_apart` share
     // the end's look (`Entered::look`), which goes to it.
@@ -8831,7 +8866,17 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
         (
             "            Some(p) => p.check().and(r),\n            None => r,\n        }\n    }\n\n    /// The slow half of the outermost operation's end",
             "            Some(_) => r,\n            None => r,\n        }\n    }\n\n    /// The slow half of the outermost operation's end",
-            "Reader::end_slow does not ask the cache's check",
+            "Reader::stands does not ask the cache's check",
+        ),
+        (
+            "        self.stands(r)\n",
+            "        r\n",
+            "Reader::end_slow does not go to Reader::stands",
+        ),
+        (
+            "            if let Err(e) = r.page_stands() {\n",
+            "            if let Err(e) = Ok(()) {\n",
+            "Cursor::fill_page does not go to Reader::stands",
         ),
         (
             "                    return self.read_all_paged(key, f);\n",

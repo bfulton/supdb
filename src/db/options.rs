@@ -97,11 +97,12 @@ pub enum KeyCheck {
     /// Each piece at the first read that touches it, through the segment's
     /// reader (`blob::Blob::check_as_read`), and the pieces the open
     /// itself reads at the open: a segment's header, its first key and its
-    /// last. A read that meets a piece that fails its word is answered with the
-    /// damage, and so is every read of the store after it until the store
-    /// is opened again, since a piece that failed stays failed; the read
-    /// does not answer from the damaged bytes, nor take them for an absent
-    /// key. A level-0 piece's Bloom is taken from its ordered index, where
+    /// last. A segment whose first or last key lies in a piece that fails
+    /// its word refuses the open. A read that meets a piece that fails its
+    /// word is answered with the damage, and so is every read of the store
+    /// after it until the store is opened again, since a piece that failed
+    /// stays failed; the read does not answer from the damaged bytes, nor
+    /// take them for an absent key. A level-0 piece's Bloom is taken from its ordered index, where
     /// a store that checks so writes it; one whose index carries none that
     /// checks out is opened verified, as `AtOpen` opens it. The ordered
     /// indexes are checked at the open under every setting.
@@ -111,7 +112,8 @@ pub enum KeyCheck {
     /// value held inline in a record -- so damage there is answered as the
     /// store's, a key or a value that was not written, a scan that ends
     /// short of a piece's keys, or refused only where a read's bounds check
-    /// meets it.
+    /// meets it. The open still reads each segment's first and last key,
+    /// and refuses the store where the record of one does not parse.
     Never,
 }
 
@@ -262,8 +264,8 @@ pub struct Options {
     /// which with inline values is the whole segment. `AtOpen`, the
     /// default, verifies every piece at the open; `AtFirstRead` verifies a
     /// piece at the first read that touches it, so that an open reads the
-    /// sections' headers and nothing else of them; `Never` reads them
-    /// unchecked. See `KeyCheck` for what each leaves checked.
+    /// sections' headers and each one's first and last key, and nothing
+    /// else of them; `Never` reads them unchecked. See `KeyCheck` for what each leaves checked.
     pub key_check: KeyCheck,
     /// The seed the store's hashes are keyed by, pinned: every table and
     /// every segment the store writes takes the seed of these two words,
@@ -1772,8 +1774,9 @@ pub struct Options {
     /// start in the blocks recent scans started in under an eighth of the
     /// time keeps no block forms and takes the merge path, as the arm with
     /// no block cache does, until that share passes a quarter, the store is
-    /// back in core, a handle the caller holds is live, which the forms
-    /// are published for, or the reading has gone stale under a stretch of
+    /// back in core, a handle the caller holds keeps block tables, whose
+    /// scans walk the forms the writer publishes, or the reading has gone
+    /// stale under a stretch of
     /// small commits (`scan_forms_off_stale_writes`). The block path builds a form
     /// for every block a scan walks, and repays the build only where a
     /// later scan walks the block again: at ten million keys under
@@ -2617,15 +2620,22 @@ pub struct Options {
     /// the commit's sweep or the next publish's.
     #[doc(hidden)]
     pub forms_fit_sweep: bool,
-    /// With `forms_to_fit`: one stride, counted twice. A handle that has
-    /// freed this many bytes of forms, by a shed or by dropping its
-    /// tables, asks the trim thread to look at the allocator; and the
-    /// thread trims (`malloc_trim`) when the allocator holds this much
-    /// more free than it did after its last trim, so a cache that frees
-    /// what its next build takes again, on one thread, is not trimmed at
-    /// all. Forms given up until a scan that come to a stride ask as well,
+    /// The stride the memory a store has freed goes back to the system by
+    /// (`malloc_trim`): where what is resident beyond the allocator's use
+    /// has come to this much more than the last trim left. The segment work
+    /// asks once a second, by a count of the kernel's that takes no lock of
+    /// the allocator's, and before it sleeps; and a handle that has freed
+    /// this many bytes of forms, by a snapshot's release or, with
+    /// `forms_to_fit`, by a shed or by dropping its tables, asks at once.
+    /// Forms given up until a scan that come to a stride ask as well,
     /// fitted or not, and the raw form's files are asked back into the
-    /// page cache after that trim. A freed form goes back to the arena its thread took it from,
+    /// page cache after that trim.
+    /// Where what a trim gave back was taken again by the next time one is
+    /// due, twice as much is let stand, from a sixty-fourth of the memory
+    /// available up to a sixteenth, so a cache that frees what its next
+    /// build takes again is left its pages; a store that has gone quiet
+    /// gives back all but the stride. A close gives back what the store leaves, past a stride.
+    /// A freed form goes back to the arena its thread took it from,
     /// and an arena gives memory to the system only from its top: the
     /// forms a burst's patches built on the upkeep thread and the scans
     /// after it shed stay as small free chunks in an arena nothing
