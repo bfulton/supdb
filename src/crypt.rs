@@ -158,6 +158,11 @@ fn refused(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, format!("supdb: {msg}"))
 }
 
+/// The refusal of a caller's argument, which says nothing of any bytes.
+fn misused(msg: &str) -> Error {
+    Error::new(ErrorKind::InvalidInput, format!("supdb: {msg}"))
+}
+
 /// An authenticated cipher, keyed: the caller's.
 ///
 /// One instance is one key. Both calls work in place, and the tag travels
@@ -268,15 +273,28 @@ impl Header {
 
     /// A header for `plain_len` bytes of plaintext in stored chunks of
     /// `1 << chunk_shift`. Refuses a shift outside the bounds and a length
-    /// whose chunks a thirty-two-bit index cannot count.
+    /// whose chunks a thirty-two-bit index cannot count, each as the
+    /// argument it is (`crate::ErrorKind::Refused`).
     pub fn new(
         plain_len: u64,
         chunk_shift: u32,
         id: [u8; 16],
         key_id: u64,
     ) -> crate::Result<Header> {
+        Header::held(plain_len, chunk_shift, id, key_id, misused)
+    }
+
+    /// `new`, what is out of its bounds answered by `refuse`: an argument
+    /// where a writer gives it, damage where a stored header says it.
+    fn held(
+        plain_len: u64,
+        chunk_shift: u32,
+        id: [u8; 16],
+        key_id: u64,
+        refuse: fn(&str) -> Error,
+    ) -> crate::Result<Header> {
         if !(MIN_CHUNK_SHIFT..=MAX_CHUNK_SHIFT).contains(&chunk_shift) {
-            return Err(crate::Error::from(refused(&format!(
+            return Err(crate::Error::from(refuse(&format!(
                 "an encrypted object's chunk shift is {chunk_shift}, outside \
                  {MIN_CHUNK_SHIFT}..={MAX_CHUNK_SHIFT}"
             ))));
@@ -293,7 +311,7 @@ impl Header {
         // The index is the nonce's last four bytes, and the stored length
         // has to be a number.
         let too_long = || {
-            refused(&format!(
+            refuse(&format!(
                 "{plain_len} bytes is more than an encrypted object of chunk shift \
                  {chunk_shift} can hold"
             ))
@@ -309,6 +327,9 @@ impl Header {
     }
 
     /// The header the first `Header::LEN` bytes of a stored object hold.
+    /// One of another version than this build's is
+    /// `crate::ErrorKind::Unsupported`, and any other that cannot be a
+    /// header is damage.
     pub fn parse(bytes: &[u8]) -> crate::Result<Header> {
         let Some(b) = bytes.get(..Header::LEN) else {
             return Err(crate::Error::from(refused(
@@ -324,15 +345,20 @@ impl Header {
         let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
         let version = u32_at(8);
         if version != VERSION {
-            return Err(crate::Error::from(refused(&format!(
-                "an encrypted object of version {version}; this reader reads version {VERSION}"
-            ))));
+            return Err(crate::Error::from(Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "supdb: an encrypted object of version {version}; this reader reads version \
+                     {VERSION}"
+                ),
+            )));
         }
-        Header::new(
+        Header::held(
             u64_at(16),
             u32_at(12),
             b[24..40].try_into().unwrap(),
             u64_at(40),
+            refused,
         )
     }
 
@@ -672,8 +698,10 @@ pub(crate) fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) 
 /// How `encrypt` lays an envelope out.
 #[derive(Clone, Copy, Debug)]
 pub struct EncryptOptions {
-    /// Plaintext bytes a chunk, as a shift. A smaller chunk is less to
-    /// decrypt for a small read and more tags.
+    /// Stored bytes a chunk, its ciphertext and its tag together, as a
+    /// shift: a chunk holds the plaintext of `Header::chunk_len`, which is
+    /// sixteen bytes less. A smaller chunk is less to decrypt for a small
+    /// read and more tags.
     pub chunk_shift: u32,
     /// The caller's word for the key in use, stored in the header.
     pub key_id: u64,

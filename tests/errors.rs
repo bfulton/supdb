@@ -516,6 +516,40 @@ fn the_ciphers_kinds_are_answered_where_their_failures_are_made() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An envelope's writer given an option out of its bounds, and a reader
+/// given a later release's envelope, are told so: neither is damage. A
+/// header whose own words are out of their bounds is.
+#[test]
+fn an_envelopes_misuse_and_a_later_version_are_not_damage() {
+    use supdb::crypt::{encrypt, EncryptOptions, Header};
+    let aead = common::Gcm::new(&[1; 32]);
+    let src = supdb::SliceBytes(b"ten bytes.");
+    for chunk_shift in [0, 30] {
+        let opts = EncryptOptions {
+            chunk_shift,
+            ..Default::default()
+        };
+        let e = encrypt(&src, &mut Vec::new(), &aead, &opts).expect_err("a shift out of bounds");
+        assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+        assert!(e.to_string().contains("chunk shift"), "{e}");
+    }
+    let e = Header::new(u64::MAX, 12, [0; 16], 0).expect_err("a length no envelope holds");
+    assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+    let good = Header::new(10, 12, [0; 16], 0).unwrap().encode();
+    let with = |at: usize, v: &[u8]| {
+        let mut b = good;
+        b[at..at + v.len()].copy_from_slice(v);
+        Header::parse(&b).expect_err("a header changed")
+    };
+    let e = with(8, &3u32.to_le_bytes());
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
+    assert!(e.to_string().contains("of version 3"), "{e}");
+    for (at, v) in [(12, &30u32.to_le_bytes()[..]), (16, &[0xff; 8])] {
+        let e = with(at, v);
+        assert_eq!(e.kind(), ErrorKind::Damaged, "{at}: {e}");
+    }
+}
+
 /// The error is `io::Error`'s size and converts to it and back by a move:
 /// a caller on `io::Result` takes it with `?` and keeps its words, its
 /// source and, converted back, its kind.
