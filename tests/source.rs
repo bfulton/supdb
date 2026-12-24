@@ -185,6 +185,7 @@ const DOOR: &[&str] = &[
     "open_slot",
     "map",
     "rename",
+    "put_aside",
     "hard_link",
     "Linked",
     "takes_no_link",

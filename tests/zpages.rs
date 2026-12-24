@@ -12990,7 +12990,7 @@ fn a_raw_tail_pick_is_taken_back_once_the_store_grows_past_the_fill_share() {
 fn a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again() {
     assert!(Options::default().zpages_build_at_finish);
     let (dir, mut db, mut model, inject) = auto_store_with(
-        "coding-repick-finish",
+        &format!("coding-repick-finish-{cipher}"),
         1 << 40,
         0.0,
         FAULT_1MS,
@@ -13062,6 +13062,15 @@ fn a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again() 
     // Every live partition served, by the files installed now
     // (`ZCounts::form_files`) and not by the attaches ever made, which the
     // partitions the merges retired attached once each: seven attaches over
+    for cipher in [false, true] {
+        if cfg!(feature = "cipher") || !cipher {
+            finish_coding_taken_back(cipher);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn finish_coding_taken_back(cipher: bool) {
     // six partitions read every partition served with the two outputs of
     // the merge not yet attached, and with nothing given back yet. A settle
     // joins the finish builds and attaches nothing.
@@ -13074,6 +13083,13 @@ fn a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again() 
     );
     let c = db.zpage_counts();
     assert!(
+            #[cfg(feature = "cipher")]
+            if cipher {
+                o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+                    common::Gcm::new(&[0x5a; 32]),
+                    common::Gcm::new,
+                ));
+            }
         c.finish_builds >= 1 && c.ahead_recoded >= 1,
         "the outputs built at their finish raw-tailed given back: {c:?}"
     );

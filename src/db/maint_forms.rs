@@ -4927,13 +4927,7 @@ impl Maint {
             if let (Some(want), Some(&built)) = (want, self.z_ahead_coding.get(&name)) {
                 // A build ahead cancelled or failed left no file to give.
                 if built != want && Db::z_on_disk(&self.dir, &seg.name) {
-                    let n = shared.next_dead.fetch_add(1, AtomicOrdering::Relaxed);
-                    let dead = self.dir.join(zfile::zpg_dead_name(n));
-                    if vault::rename(self.dir.join(&name), &dead).is_ok() {
-                        self.spares.push(dead);
-                    } else {
-                        let _ = vault::remove_file(self.dir.join(&name));
-                    }
+                    self.spares.extend(z_dead_rename(&shared, &self.dir, seg));
                     zfile::ZEvents::add(&ev.ahead_recoded, 1);
                 }
                 self.z_ahead_coding.remove(&name);
