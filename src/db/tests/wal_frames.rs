@@ -532,6 +532,32 @@ fn a_header_is_written_again_with_no_file_opened() {
     }
 }
 
+/// A flush that returned leaves no handle on a log file its landing
+/// retired, whose blocks the filesystem could not free for it.
+#[test]
+fn a_flush_lets_go_of_the_log_files_left_loose() {
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let (dir, mut db) = loose_store("loose-flush", opts);
+    // A partition first: the flush that makes the store's first syncs the
+    // log itself.
+    db.put(b"a", b"v");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    for _ in 0..3 {
+        db.put(b"k", b"v");
+        db.commit().unwrap();
+        db.rotate_wal().unwrap();
+    }
+    assert_eq!(db.loose_wal_files.len(), 3, "premise");
+    db.flush().unwrap();
+    assert!(db.loose_wals.is_empty() && db.loose_wal_files.is_empty());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An open of v0.1.0's sealed log cuts the frames it holds back to their
 /// last whole batch (`wal_whole_end`), a pass of checksums over every one
 /// of them, only where a record may stand past where the log's records
