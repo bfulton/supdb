@@ -4450,14 +4450,7 @@ impl Vault {
         };
         // The marker's temp name and a stray data file are counted only
         // as due: `swept` counts the envelopes.
-        // The temporary name is a writer's while the writer holds the
-        // marker's exclusion: a rewrap beside this open is between its
-        // write and its rename. Where another holds it the name is left to
-        // the next open.
-        let mut due = match marker_excl_now(&self.real)? {
-            Some(_excl) => usize::from(gone(&self.real.join(format!("{MARKER}.tmp")))),
-            None => 0,
-        };
+        let mut due = self.sweep_marker_temp(&gone)?;
         // A data file beside a store that is not kept in one is nobody's:
         // a creation's that never wrote its manifest. One that holds
         // anything beside no slot was refused before this
@@ -4496,12 +4489,25 @@ impl Vault {
         Ok(swept)
     }
 
+    /// The marker's temp name handed to `gone`: how many it answered for.
+    fn sweep_marker_temp(&self, gone: &dyn Fn(&Path) -> bool) -> Result<usize> {
+        // The temporary name is a writer's while the writer holds the
+        // marker's exclusion: a rewrap beside this open is between its
+        // write and its rename. Where another holds it the name is left to
+        // the next open.
+        Ok(match marker_excl_now(&self.real)? {
+            Some(_excl) => usize::from(gone(&self.real.join(format!("{MARKER}.tmp")))),
+            None => 0,
+        })
+    }
+
     /// The part of `sweep` that rests on no slot's word: the temp names an
-    /// envelope is written under (`envelope_temp`), removed ahead of what
-    /// the open writes.
+    /// envelope is written under (`envelope_temp`) and the marker's, removed ahead
+    /// of what the open writes.
     #[cold]
     #[inline(never)]
     fn sweep_temps(&self) -> Result<()> {
+        self.sweep_marker_temp(&|p| std::fs::remove_file(p).is_ok())?;
         let mut swept = 0;
         for entry in std::fs::read_dir(&self.real)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
@@ -8178,8 +8184,8 @@ fn len_plain(path: &Path) -> Result<u64> {
 }
 
 /// The temp names a crash left in a store's directory, removed: `temps`, of
-/// its listing, and those of envelopes, which no listing of a store under a
-/// cipher has (`Vault::sweep_temps`). One that stays is left to the next
+/// its listing, and those no listing of a store under a cipher has
+/// (`Vault::sweep_temps`). One that stays is left to the next
 /// open.
 pub(crate) fn remove_temps<'a>(dir: &Path, temps: impl Iterator<Item = &'a String>) -> Result<()> {
     for name in temps {
