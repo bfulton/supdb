@@ -477,6 +477,7 @@ impl State {
         *room = 0;
         let parts = StateParts {
             forms: StateForms(std::mem::take(&mut self.forms)),
+            #[cfg(feature = "testing")]
             bytes,
             _segs: std::mem::take(&mut self.segs),
         };
@@ -485,9 +486,10 @@ impl State {
 }
 
 /// What a state hands over of itself (`State::hand_parts`): its forms, of
-/// `bytes`, and its segments.
+/// `bytes` for a test's census, and its segments.
 pub(super) struct StateParts {
     pub(super) forms: StateForms,
+    #[cfg(feature = "testing")]
     pub(super) bytes: usize,
     pub(super) _segs: Vec<std::sync::Arc<Seg>>,
 }
@@ -2180,7 +2182,7 @@ pub(super) fn mono_secs() -> f64 {
 /// would wait on, a commit's among them; and of what was handed over before
 /// a look was asked for, before that look.
 pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, stride: usize) {
-    let _ends = AtUnwind(&shared.readers.freer);
+    let unwound = AtUnwind(&shared.readers.freer);
     while !stop.load(AtomicOrdering::Acquire) {
         #[cfg(test)]
         if shared.frees_held(stop) {
@@ -2225,19 +2227,18 @@ pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, s
         }
         std::thread::park();
     }
+    std::mem::forget(unwound);
     #[cfg(test)]
     drop(shared.trim_gate.lock());
 }
 
 /// The trim thread gone by a panic: nothing more is handed to it, and what
-/// was waits for the close.
+/// was waits for the close. Dropped by an unwinding alone.
 struct AtUnwind<'a>(&'a Freer);
 
 impl Drop for AtUnwind<'_> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.close(|| ());
-        }
+        self.0.close(|| ());
     }
 }
 
