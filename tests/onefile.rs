@@ -1540,6 +1540,8 @@ fn a_place_holding_another_partitions_keys_is_refused_past_a_torn_slot() {
     );
     let pieces = segments(&d, "pcs-");
     assert!(pieces.len() >= 4, "premise: a piece of deletes beside puts");
+    let indexes = segments(&d, "ord-");
+    assert!(indexes.len() > 3, "premise: indexes {}", indexes.len());
     db.crash();
     tear_a_publish(&d);
     // Each given the other's bytes, the lower the higher's and the reverse.
@@ -1586,6 +1588,19 @@ fn a_place_holding_another_partitions_keys_is_refused_past_a_torn_slot() {
         said.push(page);
     }
     assert!(said.len() > 3, "premise: a partition of pages: {said:?}");
+    // Every ordered index damaged beside it: the open refuses before it
+    // makes one again, whichever segment is the one written over.
+    for (name, at, _) in files.iter().chain(&pieces) {
+        copy_files(&d, &c);
+        for (_, at, bytes) in &indexes {
+            write_place(&c, at + bytes.len() as u64 / 2, &[0xa5; 8]);
+        }
+        write_place(&c, *at, &[0xa5; 4096]);
+        let before = std::fs::read(c.join("store.one")).unwrap();
+        refused_by_place(&c, with(KeyCheck::AtOpen), name, "which store.one");
+        let after = std::fs::read(c.join("store.one")).unwrap();
+        assert!(before == after, "{name}: the refused open wrote");
+    }
     // A byte of the first key flipped, its piece's checksum left.
     copy_files(&d, &c);
     let (name, at, bytes) = &pairs[0].0;
