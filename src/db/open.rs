@@ -1180,8 +1180,9 @@ impl Db {
     /// clear the directory's one listing says which names are there; under
     /// a cipher each envelope a slot names is looked for. Under a cipher such
     /// a segment's envelope has its key in no slot the open can read: it is
-    /// swept, and an open that passes over a damaged slot and is not refused
-    /// answers without the writes only that slot named. Under
+    /// swept, and its writes are replayed from the log. An open that passes
+    /// over a damaged slot is refused where the log the slot before it needs
+    /// has gone. Under
     /// `Options::manifest_pending` a pending segment the open reads back
     /// whole is fsynced, and the directory, before the open writes the slot naming it durable.
     /// A store with one slot file, which the shape before the slots left,

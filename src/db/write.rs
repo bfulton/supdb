@@ -3388,7 +3388,7 @@ impl Db {
         let mut w = PieceWriter::create(tmp, opts, 0, self.opts.inline_bytes)?;
         // Where each commit syncs, its sync has covered every block.
         if self.opts.sync != SyncPolicy::Always {
-            w.set_gives_up();
+            w.set_gives_up(self.shared.table_pool.0.clone());
         }
         let watch = Db::run_watch(tmp, memory_file)?;
         w.0.out.fault |= std::mem::take(&mut self.run_fault_open);

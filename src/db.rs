@@ -668,6 +668,10 @@ mod kept_memory;
 #[path = "db/tests/table_ends.rs"]
 mod table_ends;
 
+#[cfg(test)]
+#[path = "db/tests/stream_blocks.rs"]
+mod stream_blocks;
+
 /// Why a handle's unpin cannot be trusted to see a retire list
 /// (`Readers::unpin`), on the processors: a leave's unpin (a release) and
 /// then its read of the list's length, against a retirement's push and

@@ -525,7 +525,6 @@ tests/data/couplings.txt	src/db/pager.rs path out of the encryption modules test
 tests/data/couplings.txt	src/db/vault.rs log record test	32	36	a test's seam that begins a log file in the sealed form with no link
 tests/data/door.txt	thread src/db/vault.rs *	1	2	a writer of a cipher store's marker tries the directory's lock for a bounded time, asleep between its tries, where it waited for good on whoever held it
 tests/data/door.txt	allow src/db.rs checkpoint_claim	0	1	a checkpoint's directory is claimed by one call, which makes it or takes over what a crash left there: the caller's destination, which is no store's file, by the system's own calls
-tests/data/unreached.txt	src/db.rs impl Db::fn zpages_settle	0	16	the lines Db::zpages_settle_with held, moved with its body into the one function that called it
 tests/data/couplings.txt	src/db.rs cipher test	55	63	the merge and the promotion that failed, made again under a cipher: the test names the store's cipher in its options
 tests/data/couplings.txt	src/db.rs crypt test	26	30	the merge and the promotion that failed, made again under a cipher: the test names the store's cipher in its options
 tests/data/couplings.txt	src/db.rs vault::tests test	20	22	the merge and the promotion that failed, made again under a cipher: the test names the store's cipher in its options
@@ -536,7 +535,6 @@ tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	200	216	ea
 tests/data/couplings.txt	src/db/vault.rs kind of form file test	10	12	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident test	62	72	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 tests/data/door.txt	thread src/litmus.rs *	0	1	the wait of a round the litmus tests of both sides share yields its core, in one place where each had its own
-tests/data/unreached.txt	src/blob.rs impl<B:Bytes>SparseBlob<B>::fn checked	0	1	the line that was `verify_span`'s, whose place the function took: a checksum row shorter than the pieces the open counted in it
 tests/data/couplings.txt	src/db.rs vault::Link test	0	4	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 tests/data/couplings.txt	src/db.rs vault::NO_LINK code	0	2	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there, the writer notes it at each freeze and a refusal names it
 tests/data/couplings.txt	src/db.rs vault::OLD_FORM test	0	9	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
@@ -545,7 +543,6 @@ tests/data/couplings.txt	src/db.rs vault::Place test	0	6	tests of the sealed log
 tests/data/couplings.txt	src/db.rs vault::under code	8	13	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there, the writer notes it at each freeze and a refusal names it; and an open asks whether its store is under a cipher before it takes the ordered indexes from the device (Db::from_device)
 tests/data/couplings.txt	src/db/vault.rs log record code	27	28	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there, the writer notes it at each freeze and a refusal names it
 tests/data/couplings.txt	src/db.rs vault::copy_synced code	1	2	the copy a run's segment is made by where links are refused, its bytes and its sync through the one description that wrote them (vault::copy_synced), in a store in the clear
-tests/data/unreached.txt	src/db/vault.rs fn link	0	7	the lines of vault::hard_link no test reaches, whose body moved into the function that makes the link, under the one that tells a refusal for good from a failure
 tests/data/couplings.txt	src/db.rs vault (field or module word) code	9	10	a forked child's copy of a store leaks the vault it holds rather than drop it, whose drop would stop a cache's thread the child does not have (Db::drop_in_child)
 tests/data/couplings.txt	src/db.rs vault (field or module word) code	10	11	a test's hold on the thread that gives the cache's units back (Db::hold_cipher_evictor), beside Db::restart_cipher_peak
 tests/data/couplings.txt	src/db.rs vault::LOOK_TOOK test	4	6	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
@@ -618,3 +615,138 @@ tests/data/couplings.txt	src/db.rs vault::door_waits code	0	3	an unlink of the s
 tests/data/couplings.txt	src/db/onefile.rs vault::door_waits code	0	1	the data file's sync for what rode is a wait on the device: a checked build asks whether it is made over the cache of plaintext
 tests/data/couplings.txt	src/db.rs item used from an encryption module test	3	6	a test of a snapshot reads the checked build's count of the thread's pins
 tests/data/couplings.txt	src/db.rs use of an encryption module test	1	2	the same test's import of that count's reader
+tests/data/unreached.txt	src/blob.rs fn sparse_fence_ranges_via_opts	9	12	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/blob.rs impl<B:Bytes>SparseBlob<B>::fn open_with	10	12	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/blob.rs impl<B:Bytes>Blob<B>::fn open_with	7	8	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/blob.rs impl<B:Bytes>SparseBlob<B>::fn checked	0	8	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/blob.rs impl<B:Bytes>Blob<B>::fn intersect_exts	0	3	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/blob.rs impl<B:Bytes>Blob<B>::fn with_lookup	0	2	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/blob.rs impl<B:Bytes>Blob<B>::fn apart_bytes	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/blob.rs impl<B:Bytes>Blob<B>::fn entry_holds	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/blob.rs impl<B:Bytes>Blob<B>::fn read_all	0	1	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/blob.rs impl<B:Bytes>Blob<B>::fn with_key	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/block.rs fn decompress_into	2	5	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/bytes.rs fn no_room	0	4	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/bytes.rs fn zeroes	0	3	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/bytes.rs fn fill	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/crypt.rs impl Header::fn read	1	2	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/crypt.rs impl<B:Bytes, A:Aead>Encrypted<B, A>::fn keep_with	1	2	the function is changed since the base; 1 by scripts/check.sh cover at b260e6fd0, 2 at 8dd4d4fbf, the function the same in both and no test taken away between: held at the larger until a test holds the state
+tests/data/unreached.txt	src/db.rs impl Reader::fn debug_key	111	113	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Maint::fn z_hot_look	77	79	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Reader::fn complete_forms	12	25	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Db::fn close_run	19	21	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Maint::fn z_rewarm_look	19	21	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Db::fn open	18	20	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Db::fn create	17	19	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Db::fn zpages_settle	0	16	the lines Db::zpages_settle_with held, moved with its body into the one function that called it
+tests/data/unreached.txt	src/db.rs impl Maint::fn merged_set	0	12	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs fn b	0	11	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Maint::fn z_redrop_look	6	8	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Seg::fn open_first_read	7	8	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs fn checkpoint_claim	0	7	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs fn landing_hold_expired	0	7	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Db::fn run_start_by_name	0	6	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Reader::fn build_settled	2	6	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Wal::fn replay_view	4	5	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs fn wal_whole_end	3	4	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Seg::fn may_hold_lazy	0	4	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Wal::fn overlap	0	4	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Wal::fn replay_frames	3	4	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs fn manifest_parse_with	0	3	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs fn raise_builders	0	3	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Shared::fn kept_err	1	3	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs fn forks	0	2	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl ByteArena::fn reserve_shared	0	2	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Db::fn freeze_settling	0	2	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Db::fn sync_run	1	2	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Maint::fn z_census	1	2	the function is the base's, whose list says fewer; 0 by scripts/check.sh cover at b260e6fd0, 2 at 8dd4d4fbf, the function the same in both and no test taken away between: held at the larger until a test holds the state
+tests/data/unreached.txt	src/db.rs impl MemTable::fn prefetch_chunk	1	2	the function is the base's, whose list says fewer; 1 by scripts/check.sh cover at b260e6fd0, 2 at 8dd4d4fbf, the function the same in both and no test taken away between: held at the larger until a test holds the state
+tests/data/unreached.txt	src/db.rs impl Reader::fn ahead_held	0	2	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Reader::fn cache_scan	0	2	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl SegmentWriter::fn say_synced	0	2	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl SyncHelper::fn start	1	2	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl WriterHelper::fn finish	0	2	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl std::fmt::Debug for CreateSeam::fn fmt	0	2	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs fn cursor_values	0	1	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs fn cut_ranges	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs fn in_child	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs fn in_order	0	1	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs fn input_failed	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs fn open_threads	0	1	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs fn parent_of	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs fn remove_empty	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Db::fn copy_run	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Db::fn finish_hand	0	1	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Db::fn from_device	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Db::fn hold_seal_landing	0	1	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Db::fn prune_retired	0	1	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Db::fn seal_landing_hold_expired	0	1	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Db::fn seal_log_synced	0	1	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Db::fn widen_below_fence	0	1	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl HelperSeams::fn written_back	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl LooseRun::fn sync	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Maint::fn beside_kept_out	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Maint::fn do_job	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Maint::fn end_unwound	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Maint::fn join_finishes	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Maint::fn join_forms	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Maint::fn link_promoted	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Maint::fn promote	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl MemTable::fn chain_is	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl MemTable::fn insert_record	0	1	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl MemTable::fn log_end	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Reader::fn check_empty_slots	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Reader::fn first_write	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Reader::fn forms_off_flipped	0	1	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Reader::fn leave_marked	0	1	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Reader::fn rest_keys	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Room::fn ordered_in	0	1	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Seg::fn redrop_ord_pages	0	1	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl SegmentWriter::fn retire_helper	0	1	a function the base does not have; 0 by scripts/check.sh cover at b260e6fd0, 1 at 8dd4d4fbf, the function the same in both and no test taken away between: held at the larger until a test holds the state
+tests/data/unreached.txt	src/db.rs impl Shared::fn covered_retired	0	1	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Shared::fn note_retired	0	1	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl Wal::fn place_here	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl<'a>PartReader<'a>::fn run_fits	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db.rs impl<'s>BuildCtx<'s>::fn copy_from_deltas	0	1	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/dirkey.rs mod sys::fn protect	7	8	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/dirkey.rs mod sys::fn policy	2	6	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/dirkey.rs mod sys::fn add	0	2	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/dirkey.rs mod sys::fn marked_encrypted	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/onefile.rs impl One::fn ranged	0	3	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/onefile.rs impl ExtFile::fn grow	1	2	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/onefile.rs fn byte_lock	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/onefile.rs impl One::fn range	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/pager.rs impl Paged::fn fill	19	21	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/pager.rs fn taken_back	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/vault.rs fn link	0	7	the lines of vault::hard_link no test reaches, whose body moved into the function that makes the link, under the one that tells a refusal for good from a failure
+tests/data/unreached.txt	src/db/vault.rs fn open_rw	2	4	the function is changed since the base; 2 by scripts/check.sh cover at b260e6fd0, 4 at 8dd4d4fbf, the function the same in both and no test taken away between: held at the larger until a test holds the state
+tests/data/unreached.txt	src/db/vault.rs impl LogCipher::fn seal_into	1	4	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/vault.rs fn taken	0	2	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/vault.rs impl File::fn ranges_reach_the_device	0	2	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/vault.rs impl LogCipher::fn open_past	0	2	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/vault.rs impl Vault::fn coming	0	2	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/vault.rs fn marker_excl_now	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/vault.rs fn sync_made	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/vault.rs impl File::fn block	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/vault.rs impl File::fn in_memory	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/vault.rs impl LogCipher::fn open_on	0	1	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/vault.rs impl Vault::fn envelope_into	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/vault.rs impl Vault::fn unseal_store	0	1	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/zfile.rs impl<'a>ZCursor<'a>::fn values	6	10	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/zfile.rs impl<'a>ZCursor<'a>::fn run_bytes	0	6	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/db/zlz4.rs fn flat_loop_avx512	0	10	what a processor with AVX-512F alone runs: 10 by scripts/check.sh cover at b260e6fd0, 0 at 8dd4d4fbf
+tests/data/unreached.txt	src/db/zlz4.rs fn decompress_in_flat_had	0	1	what a processor with AVX-512F alone runs: 1 by scripts/check.sh cover at b260e6fd0, 0 at 8dd4d4fbf
+tests/data/unreached.txt	src/db/zlz4.rs fn decompress_more_flat_had	0	1	what a processor with AVX-512F alone runs: 1 by scripts/check.sh cover at b260e6fd0, 0 at 8dd4d4fbf
+tests/data/unreached.txt	src/db/zlz4.rs fn flat_on	0	1	what a processor with AVX-512F alone runs: 1 by scripts/check.sh cover at b260e6fd0, 0 at 8dd4d4fbf
+tests/data/unreached.txt	src/error.rs impl ErrorKind::fn name	0	12	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/error.rs impl fmt::Debug for Error::fn fmt	0	5	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/error.rs fn kind_of	0	2	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/error.rs impl Error::fn into_io	0	2	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/error.rs impl ErrorKind::fn code	0	2	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/error.rs impl fmt::Display for ErrorKind::fn fmt	0	2	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/flatindex.rs impl FlatIndex::fn with_lookup_hashed	1	8	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/flatindex.rs impl FlatIndex::fn with_lookup	0	7	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/flatindex.rs fn record_need	0	2	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/flatindex.rs impl MappedBlocks::fn entry_holds	0	2	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/flatindex.rs impl FlatIndex::fn with_lookup_or	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/litmus.rs fn missed_of	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
