@@ -141,7 +141,7 @@ fn a_dirty_scan_a_put_lands_inside_hands_over_one_version() {
 #[test]
 fn a_cut_pass_leaves_a_frozen_tables_writes_owed_with_nothing_new_to_read() {
     const KEYS: u32 = 2000;
-    let d = std::env::temp_dir().join(format!("supdb-next-owed-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("supdb-next-owed-tail-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -346,14 +346,15 @@ fn a_paced_commit_waits_for_no_fill_of_the_stores_forms() {
 }
 
 /// A paced store of `KEYS` keys, a scan behind every commit so that a commit
-/// waits for all of its writes, and its handle.
-fn paced(name: &str, keys: u32, level: u8) -> (std::path::PathBuf, Db, Reader) {
+/// waits for all of its writes, and its handle; `every` as the option is.
+fn paced(name: &str, keys: u32, level: u8, every: bool) -> (std::path::PathBuf, Db, Reader) {
     let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Background(level),
         scan_cache_ahead: false,
         seal_max_pct: 0,
+        forms_settle_every: every,
         ..Options::default()
     };
     let mut db = Db::create(&d, opts).unwrap();
@@ -397,7 +398,11 @@ fn a_fill_stops_at_a_block_for_a_commit_that_waits() {
     const KEYS: u32 = 20_000;
     const FILLING: u8 = 32;
     const AT_A_BLOCK: u8 = 64;
-    let (d, mut db, h) = paced("fill-stops", KEYS, 1);
+    let (d, mut db, h) = paced("fill-stops", KEYS, 1, false);
+    // Nothing in the live table, so that the first pass's batch is small.
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(whole_count(&h, b'b'), (KEYS, 100));
     let made = |db: &Db| {
         let c = &db.shared.seal_counts;
         c.tables_remade.load(AtomicOrdering::Relaxed)
@@ -424,15 +429,20 @@ fn a_fill_stops_at_a_block_for_a_commit_that_waits() {
     // The fill of the pass after it is held before it begins.
     hold(FILLING);
     let at = built();
-    // A scan behind the commit, as behind those before: the next waits for
-    // all of its writes.
-    assert_eq!(whole_count(&h, b'c'), (KEYS, 100));
-    // Of other blocks than the first, whose own pass builds those it filed.
-    paced_batch(&mut db, KEYS, 100, 103, b'c');
+    // With no scan since the commit before and fewer writes than wake the
+    // thread or come to the backlog's bound, the pass that files these is due
+    // by the fill it is left alone.
+    // Two commits, since with no scan between them the thread may trail by
+    // one. Of other blocks than the first's, whose own pass builds those it
+    // filed.
+    let owed = shared.fill_owed_due.load(AtomicOrdering::Relaxed);
+    paced_batch(&mut db, KEYS, 80, 104, b'c');
+    db.commit().unwrap();
+    paced_batch(&mut db, KEYS, 80, 154, b'c');
     let waited = std::thread::scope(|s| {
         let shared = &shared;
         let seen = s.spawn(move || {
-            let waits = || shared.upkeep.paced.load(AtomicOrdering::Acquire);
+            let waits = || shared.upkeep.paced.load(AtomicOrdering::Acquire) != 0;
             while !waits() && std::time::Instant::now() < end {
                 std::thread::yield_now();
             }
@@ -447,15 +457,70 @@ fn a_fill_stops_at_a_block_for_a_commit_that_waits() {
     });
     assert!(waited, "the premise: the commit waited");
     assert_eq!(built() - at, 0, "forms built before a commit that waited");
-    assert_eq!(whole_count(&h, b'c'), (KEYS, 200));
     shared.upkeep_hold_at.store(0, AtomicOrdering::Release);
-    db.settle().unwrap();
-    paced_batch(&mut db, KEYS, 1, 7, b'c');
-    db.commit().unwrap();
     db.settle().unwrap();
     assert!(db.r.fs().tables_complete.get(), "the fill made");
     assert!(built() - at > 20, "the premise: forms were left");
-    assert_eq!(whole_count(&h, b'c'), (KEYS, 201));
+    assert_eq!(
+        shared.fill_owed_due.load(AtomicOrdering::Relaxed),
+        owed + 1,
+        "the premise: due by nothing else"
+    );
+    assert_eq!(whole_count(&h, b'c'), (KEYS, 260));
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A fill stops for no commit whose writes its pass has filed
+/// (`Reader::commit_waits`): with the commit told and not yet gone on, the
+/// pass that told it builds every form, no commit after it to make another.
+#[test]
+fn a_fill_stops_for_no_commit_that_was_told() {
+    const KEYS: u32 = 20_000;
+    let (d, mut db, h) = paced("fill-told", KEYS, 1, true);
+    paced_batch(&mut db, KEYS, 4000, 1, b'x');
+    for k in 0..4000u32 {
+        db.put(format!("new{k:05}").as_bytes(), b"x");
+    }
+    db.rollback().unwrap();
+    let shared = db.shared.clone();
+    let left = shared.fill_deferred.load(AtomicOrdering::Relaxed);
+    paced_batch(&mut db, KEYS, 100, 3, b'c');
+    // The pass held until the commit has come to wait for it.
+    db.hold_upkeep_pass(true);
+    let let_go = {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while shared.upkeep.paced.load(AtomicOrdering::Acquire) == 0
+                && std::time::Instant::now() < end
+            {
+                std::thread::yield_now();
+            }
+            Db::set_hold_bit(&shared.upkeep_hold_at, 1, false);
+        })
+    };
+    let told = std::rc::Rc::new(Cell::new(false));
+    let saw = told.clone();
+    with_lend_seam(
+        move |lend, at| {
+            if at == TakeAt::Paced {
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while !lend.caught_up() && std::time::Instant::now() < end {
+                    std::thread::yield_now();
+                }
+                saw.set(lend.caught_up() && lend.paced.load(AtomicOrdering::Relaxed) != 0);
+            }
+        },
+        || db.commit().unwrap(),
+    );
+    let_go.join().unwrap();
+    assert!(told.get(), "the premise: waited, and held past the pass");
+    db.settle().unwrap();
+    assert!(db.r.fs().tables_complete.get(), "the fill made");
+    assert_eq!(shared.fill_deferred.load(AtomicOrdering::Relaxed), left);
+    assert_eq!(whole_count(&h, b'c'), (KEYS, 100));
     drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
@@ -467,7 +532,7 @@ fn a_fill_stops_at_a_block_for_a_commit_that_waits() {
 #[test]
 fn a_fill_stops_for_no_commit_that_waits_for_the_whole_pass() {
     const KEYS: u32 = 20_000;
-    let (d, mut db, h) = paced("fill-whole", KEYS, 3);
+    let (d, mut db, h) = paced("fill-whole", KEYS, 3, true);
     let made = |db: &Db| {
         let c = &db.shared.seal_counts;
         c.tables_remade.load(AtomicOrdering::Relaxed)
@@ -525,7 +590,7 @@ fn a_fill_stops_for_no_commit_that_waits_for_the_whole_pass() {
 #[test]
 fn a_paced_commits_wait_has_an_end_until_the_backlog_has_none() {
     const KEYS: u32 = 20_000;
-    let (d, mut db, h) = paced("pace-end", KEYS, 1);
+    let (d, mut db, h) = paced("pace-end", KEYS, 1, true);
     db.hold_upkeep_pass(true);
     let held = db.shared.upkeep.holds.load(AtomicOrdering::Relaxed);
     let shared = db.shared.clone();
@@ -548,6 +613,11 @@ fn a_paced_commits_wait_has_an_end_until_the_backlog_has_none() {
         assert!(
             t.elapsed().as_secs() < 20,
             "commit {i} waited for the thread"
+        );
+        assert_eq!(
+            shared.upkeep.paced.load(AtomicOrdering::Relaxed),
+            0,
+            "a fill stops for a commit that went on"
         );
     }
     assert!(
@@ -1757,6 +1827,8 @@ pub(super) enum TakeAt {
     Ask,
     /// The ask found the pass still in flight: before the park.
     Park,
+    /// `Db::hold_within`'s wait over, before it says that it waits no more.
+    Paced,
 }
 
 /// `Lend::take_back`'s: the hook set on this thread, taken out while

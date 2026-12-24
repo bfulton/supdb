@@ -64,11 +64,13 @@ pub(super) struct Lend {
     /// Whoever waits for the end of a pass, woken by the thread when it
     /// puts the upkeep back.
     pub(super) waiter: crate::sync::AtomicPtr<std::thread::Thread>,
-    /// Whether a commit held to the pace waits (`Db::hold_within`), for the
-    /// thread's fill, which stops for it (`Reader::commit_waits`): it waits
-    /// for writes to be filed, which the next pass does. A waiter of any
-    /// other kind waits for a pass's end, its fill with it.
-    pub(super) paced: std::sync::atomic::AtomicBool,
+    /// How many of the writes lent a commit held to the pace waits to see
+    /// filed (`Db::hold_within`), and zero where none waits: for the
+    /// thread's fill, which stops for it while fewer are
+    /// (`Reader::commit_waits`), and not for one it has told, which may be
+    /// long in waking. A waiter of any other kind waits for a pass's end,
+    /// its fill with it.
+    pub(super) paced: AtomicU64,
     /// A pass that panicked -- a debug assertion in the maintenance, in
     /// the checked profile -- for the writer to raise when it takes the
     /// upkeep back, rather than wait on a thread that has none to give.
@@ -2021,8 +2023,9 @@ impl Db {
             }
             // A burst's batch lent: the thread brought within a share of
             // the store of the writer before the next batch is committed,
-            // so the thread files behind the writer and the backlog never
-            // grows past the share (`Options::upkeep_pace_syncs_bp`).
+            // so the thread files behind the writer and the backlog stays
+            // within the share (`Options::upkeep_pace_syncs_bp`), or within
+            // `PACE_SHARES` of it where the wait came to its end.
             Hand::Pace(within, most) => {
                 self.hold_within(within, most);
                 true
@@ -2078,8 +2081,10 @@ impl Db {
     pub(super) fn hold_within(&mut self, within: u64, most: u64) {
         let t = std::time::Instant::now();
         let lend = &self.shared.upkeep;
-        lend.paced
-            .store(self.upkeep_behind() > within, AtomicOrdering::Relaxed);
+        if self.upkeep_behind() > within {
+            lend.paced
+                .store(self.upkeep_lent - within, AtomicOrdering::Relaxed);
+        }
         // Asked again once this thread is named the waiter
         // (`tell_and_take`).
         while self.upkeep_behind() > within
@@ -2101,7 +2106,9 @@ impl Db {
             self.r
                 .unlent(|| std::thread::park_timeout(std::time::Duration::from_millis(1)));
         }
-        lend.paced.store(false, AtomicOrdering::Relaxed);
+        #[cfg(test)]
+        race_held::lend_seam(lend, race_held::TakeAt::Paced);
+        lend.paced.store(0, AtomicOrdering::Relaxed);
         lend.holds.fetch_add(1, AtomicOrdering::Relaxed);
         lend.say_held(t);
     }
@@ -2766,10 +2773,15 @@ impl Db {
     #[doc(hidden)]
     pub fn forms_in_states(&self) -> (usize, bool) {
         let _e = self.entered();
-        let mut retired = false;
-        self.shared.retired.census(&self.shared.readers, |s| {
-            retired |= s.forms_bytes.load(AtomicOrdering::Relaxed) > 0;
-        });
+        let (mut retired, mut met) = (false, false);
+        // A list found in a sweep's hands is asked for again, not taken for
+        // an empty one.
+        while !met && self.shared.retired.len() > 0 {
+            self.shared.retired.census(&self.shared.readers, |s| {
+                met = true;
+                retired |= s.forms_bytes.load(AtomicOrdering::Relaxed) > 0
+            });
+        }
         (
             self.state().forms_bytes.load(AtomicOrdering::Relaxed),
             retired,
@@ -2817,6 +2829,14 @@ impl Db {
     #[doc(hidden)]
     pub fn upkeep_outran(&self) -> bool {
         self.shared.outran()
+    }
+
+    /// Whether the upkeep thread has no pass to end and none to begin: for a
+    /// test.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn upkeep_at_rest(&self) -> bool {
+        self.shared.upkeep.caught_up()
     }
 
     /// Whether the upkeep thread is asked to give its forms up and has not

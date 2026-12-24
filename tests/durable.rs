@@ -22057,9 +22057,10 @@ fn refused_beside(snapshot: bool) {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A table frozen with nothing in it but what dropped batches left, or right
-/// after a batch was dropped from it, seals what was committed and nothing
-/// more: no segment of no key, no key of a dropped batch, and the log let go.
+/// A table with entries of dropped batches in it, one dropped right before its
+/// freeze, seals what was committed beside them and nothing more: no key of a
+/// dropped batch, and the log let go. One with nothing else in it is not
+/// frozen: no segment of no key.
 #[test]
 fn a_table_frozen_behind_a_dropped_batch_seals_its_commits_alone() {
     let d = scratch("dur-contract-rollback-freeze");
@@ -22067,40 +22068,58 @@ fn a_table_frozen_behind_a_dropped_batch_seals_its_commits_alone() {
     db.append(b"0", b"kept");
     db.commit().unwrap();
     db.flush().unwrap();
-    // A read in progress from before the one table that is made again, so
-    // that the batches dropped after it stay where they lie.
+    // Batches dropped as a read is in progress from before the one table that
+    // is made again, so that those after it stay where they lie.
     let held = db.reader().unwrap();
-    held.scan(
-        b"",
-        10,
-        kv(&mut |_, _| {
-            for i in 0..20u32 {
-                for j in 0..5 {
-                    db.put(format!("gone-{}", (i + j) % 7).as_bytes(), b"dropped");
+    let drops = |db: &mut Db| {
+        let was = db.seal_waits();
+        held.scan(
+            b"",
+            1,
+            kv(&mut |_, _| {
+                for i in 0..20u32 {
+                    for j in 0..5 {
+                        db.put(format!("gone-{}", (i + j) % 7).as_bytes(), b"dropped");
+                    }
+                    db.rollback().unwrap();
                 }
-                db.rollback().unwrap();
-            }
-        }),
-    )
-    .unwrap();
-    assert!(
-        db.seal_waits().remakes_put_off > 0,
-        "premise: left in place"
-    );
+            }),
+        )
+        .unwrap();
+        let now = db.seal_waits();
+        assert_eq!(now.tables_remade - was.tables_remade, 1, "premise: once");
+        assert!(
+            now.remakes_put_off > was.remakes_put_off,
+            "premise: left in place"
+        );
+    };
+    drops(&mut db);
     assert_eq!(whole(&db).len(), 1);
+    let publishes = db.seal_waits().publishes;
     db.seal().unwrap();
     db.flush().unwrap();
+    assert_eq!(db.seal_waits().publishes, publishes, "nothing frozen");
     assert_eq!(db.segments(), 1, "no segment of no key");
     assert_eq!(whole(&db).len(), 1);
-    // Committed keys beside the dropped ones, and a batch dropped last.
-    db.append(b"b", b"kept");
-    db.append(b"a", b"kept");
-    db.append(b"gone-3", b"kept");
+    // Committed keys beside the dropped ones, one of them a dropped key, and
+    // of more bytes than the drops left, so that the table stands at the
+    // batch dropped last.
+    drops(&mut db);
+    let kept = [b'x'; 4000];
+    db.append(b"b", &kept);
+    db.append(b"a", &kept);
+    db.append(b"gone-3", &kept);
     db.commit().unwrap();
     db.put(b"a", b"dropped");
     db.put(b"gone-9", b"dropped");
     db.delete(b"b");
+    let remade = db.seal_waits().tables_remade;
     db.rollback().unwrap();
+    assert_eq!(
+        db.seal_waits().tables_remade,
+        remade,
+        "premise: the entries of dropped keys are in the table"
+    );
     let want = whole(&db);
     assert_eq!(want.len(), 4);
     db.seal().unwrap();
@@ -22110,6 +22129,7 @@ fn a_table_frozen_behind_a_dropped_batch_seals_its_commits_alone() {
     }
     db.flush().unwrap();
     db.settle().unwrap();
+    assert!(db.seal_waits().publishes > publishes, "premise: sealed");
     assert_eq!(whole(&db), want, "sealed");
     assert_eq!(whole(&held), want, "through a handle");
     drop(held);
@@ -22348,6 +22368,10 @@ fn a_table_of_dropped_batches_alone_takes_a_run_and_no_seal() {
                 remade,
                 "premise: dropped where it lay"
             );
+            // The same batch once more, its keys' entries in the table by now.
+            if round == 2 {
+                drop_one(&mut db, want.len(), round);
+            }
             // Nothing to seal in it: a sync leaves it, and a drain replaces
             // it with an empty one, which the run of one round opens over.
             let before = db.seal_waits().publishes;
@@ -22359,7 +22383,10 @@ fn a_table_of_dropped_batches_alone_takes_a_run_and_no_seal() {
                 db.settle().unwrap();
             }
             assert_eq!(db.seal_waits().publishes, before, "a seal of nothing");
-            let dropped = db.forms_events()[0];
+            // Of the writer's forms: a handle's go at each new table, which
+            // is their one refusal to be carried (`rebase_refusals`).
+            let forms_dropped = |db: &Db| db.forms_events()[1] - db.stats().rebase_refusals[1];
+            let dropped = forms_dropped(&db);
             let mut at = r.cursor(b"", usize::MAX);
             let first = at
                 .next_value()
@@ -22373,6 +22400,8 @@ fn a_table_of_dropped_batches_alone_takes_a_run_and_no_seal() {
                 db.append(key, b"run");
                 assert!(db.live_ordered(), "no run opened, round {round}");
             }
+            let charged: usize = keys.iter().map(|k| k.len() + b"run".len()).sum();
+            assert_eq!(db.live_table_bytes(), charged, "of the run alone");
             // The forms published over the dropped entries are at a place
             // in their log, not in the run's: read before the upkeep has
             // published into the run's state.
@@ -22390,7 +22419,7 @@ fn a_table_of_dropped_batches_alone_takes_a_run_and_no_seal() {
             drop(at);
             assert_eq!(whole(&db), want, "round {round}");
             assert_eq!(whole(&r), want, "a handle, round {round}");
-            assert_eq!(db.forms_events()[0], dropped, "the writer's forms dropped");
+            assert_eq!(forms_dropped(&db), dropped, "the writer's forms dropped");
             db.flush().unwrap();
             db.settle().unwrap();
         }

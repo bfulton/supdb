@@ -142,6 +142,8 @@ impl Db {
         if !bare {
             self.carry_switch(&old);
         }
+        // What the dropped batches left goes with their table.
+        self.mem_bytes = 0;
     }
 
     pub(super) fn append_pinned(&mut self, key: &[u8], value: &[u8]) {
@@ -3942,8 +3944,8 @@ impl Db {
             }
         };
         // Every WAL record below the run's end was in a table sealed
-        // before the run opened -- a run opens only over an empty table
-        // and writes nothing to the log -- so its landing covers the
+        // before the run opened -- a run opens only over a table that holds
+        // nothing and writes nothing to the log -- so its landing covers the
         // files a size rotation closed as a seal's does.
         let wals = std::mem::take(&mut self.closed_wals);
         let handed = {
