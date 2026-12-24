@@ -31354,7 +31354,10 @@ fn a_damaged_slot_of_a_piece_beside_a_delete_answers_no_older_value() {
         }
         db.commit().unwrap();
         db.seal().unwrap();
-        wait_for("the piece", || db.levels().1 == 1);
+        // Past the slot that names the piece, or the open would drop its file
+        // and take the log's records.
+        db.settle().unwrap();
+        assert_eq!(db.levels().1, 1, "premise: the piece");
         db.crash();
         let pieces: Vec<String> = common::seg_names(&d)
             .into_iter()
