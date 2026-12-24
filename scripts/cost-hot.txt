@@ -843,8 +843,7 @@ scan_at_probe::scans
 +land,land_many: supdb::db::Reader::cache_over_binds 1.87 adds
 +land: supdb::db::Reader::cache_page_budget 0.0045
 +land_many: supdb::db::Reader::cache_page_budget 0.0065
-+land_many: supdb::db::Reader::granted 1.93
-+land: supdb::db::Reader::granted 2.2
++land: supdb::db::Reader::granted 0.0015
 +land: supdb::db::Reader::hold_budget_look 0.0025
 +land_many: supdb::db::Reader::hold_budget_look 0.0035
 +work: supdb::db::Reader::hold_budget_look 0.0105
@@ -1010,13 +1009,15 @@ scan_at_probe::scans
 # operation that retired last goes on; a merge's start asks whether a build is
 # to stop.
 +land: supdb::db::Maint::z_give_way 0.0015
-+land_many: supdb::db::Reader::cache_budget 0.0565
-+land: supdb::db::Reader::cache_budget 0.0645
-+land_many: supdb::db::Reader::granted 0.495 adds
-+land: supdb::db::Reader::granted 0.565 adds
 +load_buffered: supdb::db::RetireList::sweep_taking 0.0115 adds
 +land: supdb::db::RetireList::sweep_taking 0.0095 adds
 +land_many: supdb::db::RetireList::sweep_taking 0.017 adds
 +load_buffered: supdb::db::StoreBytes::grant 0.0115
 +land: supdb::db::StoreBytes::promised 0.002 adds
 +land_many: supdb::db::StoreBytes::promised 0.003 adds
+# A cache under a stated memory is held to its grant where the budget is first
+# asked of, inlined into both askers, which spares a landing the whole budget
+# at every block it fills.
++land: supdb::db::Reader::cache_budget 0.0025
++land,land_many: supdb::db::Reader::cache_over_binds 0.165 adds
++land: supdb::db::Reader::shed 0.063 adds

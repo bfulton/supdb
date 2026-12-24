@@ -450,6 +450,16 @@ impl StoreBytes {
         self.cache_floor.load(AtomicOrdering::Relaxed) as u64 / 16
     }
 
+    /// Whether the writer's cache, its own budget `own`, and the forms
+    /// `beside` it are short of what a stated memory has granted it by half
+    /// a step and more, where no more is asked for (`Reader::granted`).
+    #[inline]
+    pub(super) fn within_grant(&self, own: usize, beside: usize) -> bool {
+        let grant = self.cache_grants[0].load(AtomicOrdering::Relaxed);
+        let held = self.writers.load(AtomicOrdering::Relaxed) + beside;
+        held + self.cache_seed() as usize / 2 <= grant.min(own)
+    }
+
     /// The two block caches and the memos: what each holds, the writer's
     /// with the forms beside it, which are of its budget, and what it may
     /// still take.

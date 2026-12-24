@@ -4144,14 +4144,20 @@ impl Reader {
     }
 
     /// Whether an engine's handle's cache is within the budget given, or the
-    /// store's own: the common case of every question of the budget, answered
-    /// without what the handle's has grown to. A caller's asks its share.
+    /// store's own, or what a stated memory has granted of it: the common
+    /// case of every question of the budget, answered without what the
+    /// handle's has grown to. A caller's asks its share.
     #[inline(always)]
     pub(super) fn cache_within_own(&self) -> bool {
-        let own = self.cache_own();
-        !self.counted
-            && self.opts.memory_budget.is_none()
-            && self.fs().cache_bytes.get() + self.shared.own().forms_beside(own) <= own
+        if self.counted {
+            return false;
+        }
+        let (own, bytes) = (self.cache_own(), self.shared.own());
+        let beside = bytes.forms_beside(own);
+        if self.opts.memory_budget.is_some() {
+            return bytes.within_grant(own, beside);
+        }
+        self.fs().cache_bytes.get() + beside <= own
     }
 
     /// The store's own budget for the block cache, before it has grown: the
