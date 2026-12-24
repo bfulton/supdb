@@ -292,6 +292,15 @@ impl Db {
         if self.opts.seal_rotates_wal() || self.wal.written < self.opts.seal_bytes as u64 {
             return;
         }
+        // Each file closed unsynced holds a descriptor to its sync or its
+        // landing: past so many the log stays on the file it has, whose
+        // size is all a rotation is for.
+        if self.loose_wal_files.len() >= Db::LOOSE_HELD {
+            self.forget_retired();
+            if self.loose_wal_files.len() >= Db::LOOSE_HELD {
+                return;
+            }
+        }
         if let Err(e) = self.rotate_wal() {
             self.pending_err.get_or_insert(e);
         }
@@ -302,6 +311,10 @@ impl Db {
             self.mem().full.store(true, AtomicOrdering::Relaxed);
         }
     }
+
+    /// The log files closed unsynced whose descriptors the writer holds at
+    /// once, a quarter of the lowest limit a process is usually given.
+    pub(super) const LOOSE_HELD: usize = 64;
 
     /// The log files a table written over in place may close behind it
     /// (`Options::put_in_place`) before it is sealed: what a dropped batch

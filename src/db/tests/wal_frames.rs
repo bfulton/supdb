@@ -532,6 +532,41 @@ fn a_header_is_written_again_with_no_file_opened() {
     }
 }
 
+/// The log files closed unsynced hold no more than so many descriptors: past
+/// them the log stays on the file it has, with every commit answered, and
+/// goes on to the next once a landing has retired some.
+#[test]
+fn the_log_files_left_loose_hold_a_bounded_number_of_descriptors() {
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let (dir, mut db) = loose_store("loose-bound", opts);
+    // Each file asked as one that has reached its size.
+    let put = |db: &mut Db| {
+        db.put(b"k", b"v");
+        db.commit().unwrap();
+        let (id, written) = (db.wal_id, db.wal.written);
+        db.wal.written = db.opts.seal_bytes as u64;
+        db.rotate_wal_by_size();
+        if db.wal_id == id {
+            db.wal.written = written;
+        }
+    };
+    for _ in 0..Db::LOOSE_HELD + 3 {
+        put(&mut db);
+    }
+    assert_eq!(db.loose_wal_files.len(), Db::LOOSE_HELD);
+    let rotated = db.seal_waits().wal_rotations;
+    db.seal().unwrap();
+    db.settle().unwrap();
+    put(&mut db);
+    assert_eq!(db.seal_waits().wal_rotations, rotated + 1);
+    assert_eq!(db.loose_wal_files.len(), 1, "the retired ones let go");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A flush that returned leaves no handle on a log file its landing
 /// retired, whose blocks the filesystem could not free for it.
 #[test]
