@@ -1145,8 +1145,7 @@ impl Db {
     /// kernel keeps all the same, another process having it mapped or the
     /// system giving no such advice, is read as it is and copied to a new
     /// file under its name once the open has decided, which takes its size in
-    /// room; one on a filesystem that is memory is taken as it stands. In
-    /// the clear the segments' ordered indexes are taken so too.
+    /// room; one on a filesystem that is memory is taken as it stands.
     ///
     /// What the open replays from the log is visible from the open on, and
     /// durable once the open has returned, under every `SyncPolicy`: a power
