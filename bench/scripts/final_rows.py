@@ -29,6 +29,8 @@ back and not taken again until it passes; 2 refused, nothing started.
 
     python3 scripts/final_rows.py --self-test
 """
+import contextlib
+import io
 import json
 import os
 import re
@@ -65,6 +67,15 @@ class Row:
         if arms:
             o += ["--arms", ",".join(arms)]
         return o + self.extra
+
+    def pass_limit(self):
+        """The seconds a mix of the row may run for, where it was asked for."""
+        limit = self.asked("--pass-limit")
+        return float(limit) if limit else None
+
+    def asked(self, flag):
+        """The value of one of the options besides, None where it is not one."""
+        return self.extra[self.extra.index(flag) + 1] if flag in self.extra else None
 
 
 class Long:
@@ -164,7 +175,7 @@ def refusals(model, asked, stamp, head, dirty, pinned, busy):
     return no
 
 
-def wrong(row, arms, found):
+def wrong(row, arms, rungs, found):
     """What a finished row does not hold of what was asked of it."""
     if isinstance(row, Long):
         runs = {}
@@ -182,9 +193,21 @@ def wrong(row, arms, found):
     ms = found["measurements"]
     no = []
     # The machine's floors are of no store, and most have no size.
-    sizes = {m["size"] for m in ms if m.get("size") and m["arm"] != "floor"}
-    if max(sizes, default=0) != row.top or (row.bottom and min(sizes, default=0) != row.bottom):
-        no.append(f"its stores are of {sorted(sizes)} keys")
+    sizes = {}
+    for m in ms:
+        if m.get("size") and m["arm"] != "floor":
+            sizes.setdefault(m["arm"], set()).add(m["size"])
+    for a, of in sizes.items():
+        if of != set(rungs):
+            no.append(f"its stores of {a} are of {sorted(of)} keys, and not of {rungs}")
+    # A row says the keys and the values where they are not the suite's own.
+    keys, value = found.get("keys") or "Numbered", found.get("value_size") or 100
+    if keys != ("Ids" if row.asked("--keys") == "ids" else "Numbered"):
+        no.append(f"its keys are {keys}")
+    if value != int(row.asked("--value-size") or 100):
+        no.append(f"its values are of {value} bytes")
+    if ("--release" in row.extra) != any(m["workload"] == "heldout" for m in ms):
+        no.append("its held-out workload is not as asked")
     held = {m["arm"]: m["guarantee"] for m in ms if m["arm"] != "floor"}
     missing = [a for a in arms if a not in held]
     if missing:
@@ -194,6 +217,8 @@ def wrong(row, arms, found):
         no.append("its guarantee is not what the name says: " + ", ".join(odd))
     if (found["machine"].get("mem_limit_bytes") or None) != row.limit:
         no.append(f"its memory limit is {found['machine'].get('mem_limit_bytes')}")
+    if found.get("pass_limit_secs") != row.pass_limit():
+        no.append(f"its pass limit is {found.get('pass_limit_secs')}")
     return no
 
 
@@ -201,7 +226,8 @@ def verdict(gate):
     """What `bench gate`'s exit says: whether the row stands, and in words."""
     return {
         0: (True, "bench gate passed it"),
-        3: (True, "bench gate did not judge it: fewer than ten rows of its class stand before it"),
+        3: (True, "bench gate gave no verdict, for the reason above"),
+        4: (False, "bench gate says it is no whole measurement"),
         1: (False, "bench gate is red"),
     }.get(gate, (False, f"bench gate could not read it (exit {gate})"))
 
@@ -268,17 +294,17 @@ def ledger_of(out):
     long_ = found_row(os.path.join(out, "long"))[0]
     if long_:
         return long_
-    at = os.path.join(out, "inflight")
-    dirs = [d for d in os.listdir(at) if os.path.isdir(os.path.join(at, d))] if os.path.isdir(at) else []
-    whole = [d for d in dirs if os.path.exists(os.path.join(at, d, "head.json"))]
-    return os.path.join(at, max(whole)) if whole else None
+    # A run under a pass limit has its ledger a directory further down.
+    whole = [at for at, _, files in os.walk(out)
+             if os.path.basename(os.path.dirname(at)) == "inflight" and "head.json" in files]
+    return max(whole, key=os.path.basename) if whole else None
 
 
 def state(name):
     return os.path.join(out_of(["sh", "scripts/target.sh"]), "final", name)
 
 
-def finish(name, row, arms, bench, dir_, code):
+def finish(name, row, arms, rungs, bench, dir_, code):
     """The verdict of a run that ended, and the row put in its place."""
     path, killed = found_row(os.path.join(dir_, "runs"))
     if path is None:
@@ -289,15 +315,17 @@ def finish(name, row, arms, bench, dir_, code):
         return RED
     with open(path) as f:
         row_ = json.load(f)
-    no = wrong(row, arms, row_)
+    no = wrong(row, arms, rungs, row_)
     if isinstance(row, Long):
         said, stands, words = "", True, "no gate judges a long row"
         code = 0 if code == 137 else code
     else:
         # The first version's is held to be whole and against no series.
         series = os.path.join(dir_, "no-series") if row.first else "runs"
+        asked = ["--pass-limit", str(row.pass_limit())] if row.pass_limit() else []
         gate = subprocess.run(
-            [bench, "gate", path, "--runs", series, "--cut"], cwd=HERE, capture_output=True, text=True
+            [bench, "gate", path, "--runs", series, "--cut", *asked],
+            cwd=HERE, capture_output=True, text=True,
         )
         said = gate.stdout
         stands, words = verdict(gate.returncode)
@@ -312,6 +340,8 @@ def finish(name, row, arms, bench, dir_, code):
     to = os.path.join(HERE, "runs", under)
     os.makedirs(os.path.dirname(to), exist_ok=True)
     shutil.copyfile(path, to)
+    if said:
+        print("\n".join(said.strip().splitlines()[-3:]))
     print(f"{name}: stands: {words}\nrow: bench/runs/{under}\ncommit it and name it in your report")
     others = [n for n in together(name) if n != name]
     if others:
@@ -335,9 +365,10 @@ def take(name, cpu):
                 print(f"{name}: runs. {lines[-1].strip()[:120] if lines else 'No round has ended.'}")
                 return RUNS
     if os.path.exists(said):
-        roster = open(os.path.join(dir_, "arms")).read().split(",")
+        with open(os.path.join(dir_, "asked")) as f:
+            asked = json.load(f)
         with open(said) as f:
-            return finish(name, row, [a for a in roster if a], bench, dir_, int(f.read()))
+            return finish(name, row, asked["arms"], asked["rungs"], bench, dir_, int(f.read()))
     if processor() != cpu:
         # Before a build of minutes; `refusals` holds the binary's word too.
         print(f"{name}: refused: this machine's processor is {processor()!r}, and the row is of {cpu!r}")
@@ -364,18 +395,22 @@ def take(name, cpu):
     if no:
         print(f"{name}: refused: " + "\n  ".join(no))
         return REFUSED
-    roster = []
+    roster, rungs = [], []
     if isinstance(row, Row):
         scale = ["--scale", row.scale] + (["--bound", str(row.limit)] if row.limit else [])
-        plan = out_of([bench, "run", *scale, "--top", str(row.top), "--print-plan"])
+        plan = out_of([bench, "run", *scale, *row.options([]), "--print-plan"])
+        rungs = [int(n) for n in re.search(r"^rungs (\S+)", plan, re.M)[1].split(",")]
         roster = re.search(r"^arms (\S+)", plan, re.M)[1].split(",")
     arms = arms_of(row, roster)
     os.makedirs(dir_, exist_ok=True)
     if not ledger and os.path.isdir(out):
         # A run cut before its first record left nothing to take up.
         shutil.rmtree(out)
-    with open(os.path.join(dir_, "arms"), "w") as f:
-        f.write(",".join(arms or roster))
+    with open(os.path.join(dir_, "asked"), "w") as f:
+        json.dump({"arms": arms or roster, "rungs": rungs}, f)
+    if "--quarter" in row.extra:
+        # `ooc.sh` makes the room for the other rows under a limit.
+        out_of(["sh", "scripts/room.sh", bench])
     cmd = command(row, arms, bench, out, ledger)
     with open(log, "a") as f:
         f.write("+ " + " ".join(cmd) + "\n")
@@ -409,6 +444,119 @@ def run(said, log, cmd):
     return code
 
 
+def stand_in(a):
+    """What the suite's binary answers to the calls made here, as strict as it
+    is: the first run of each row is cut after its first record."""
+    get = lambda flag, or_=None: a[a.index(flag) + 1] if flag in a else or_
+    if a == ["machine"]:
+        print(json.dumps({"cpu_model": processor()}) + "\nclass: none")
+    elif a == ["stamp"]:
+        print("abc1 rustc 1.2.3 (x)")
+    elif a[0] == "gate":
+        with open(a[1]) as f:
+            row = json.load(f)
+        first = any(m["arm"] == "supdb-v0" for m in row["measurements"])
+        assert "--cut" in a and (get("--runs") != "runs") == first, a
+        limit = row.get("pass_limit_secs")
+        print("the gate's reason")
+        return 1 if limit and str(limit) != get("--pass-limit") else 3
+    elif a[0] == "long":
+        path = get("--row") or os.path.join(get("--out"), "long", "r.json")
+        arms = {"supdb", "lmdb", "rocksdb", "supdb-heldpart"}
+        runs = [{"workload": get("--workloads"), "arm": x, "run": i} for x in arms for i in range(3)]
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"machine": {"cpu_model": "A", "mem_limit_bytes": 1 if "--quarter" in a else None},
+                       "left_out": [["faster", get("--workloads"), "why"]],
+                       "runs": runs if "--row" in a else runs[:1]}, f)
+        if "--row" not in a:
+            os.kill(os.getpid(), signal.SIGKILL)
+    elif "--resume" in a:
+        at = get("--resume")
+        with open(f"{at}/head.json") as f:
+            asked = json.load(f)
+        guarantee = lambda x: "durable" if x in ("supdb", "lmdb", "supdb-v0") else "buffered"
+        ms = [{"arm": x, "guarantee": guarantee(x), "size": z, "workload": w}
+              for x in asked["arms"] for z in asked["sizes"] for w in asked["workloads"]]
+        shutil.rmtree(at)
+        to = os.path.join(os.path.dirname(os.path.dirname(at)), asked["scale"])
+        os.makedirs(to)
+        with open(f"{to}/r.json", "w") as f:
+            json.dump({"machine": {"cpu_model": "A", "mem_limit_bytes": asked["bound"]},
+                       "pass_limit_secs": asked["limit"], "measurements": ms, **asked["shape"]}, f)
+    else:
+        bound = get("--bound")
+        roster = ["supdb", "lmdb", "supdb-nosync"]
+        # FASTER's binding takes values of 100 bytes alone.
+        roster += ["faster"] if get("--value-size", "100") == "100" else []
+        top = int(get("--top"))
+        sizes = [int(get("--bottom", top // 10)), top]
+        if "--print-plan" in a:
+            print("arms " + ",".join(roster) + "\nrungs " + ",".join(str(z) for z in sizes))
+            return 0
+        arms = get("--arms", ",".join(roster)).split(",")
+        if set(arms) - {*roster, "supdb-v0", "supdb-v0held"}:
+            return 2
+        limit = get("--pass-limit")
+        at = os.path.join(get("--out"), *(["limited"] if limit else []), "inflight", "20-a")
+        os.makedirs(at)
+        # As a row is written: what is the suite's own is not said.
+        shape = {"keys": "Ids"} if get("--keys") == "ids" else {}
+        if "--value-size" in a:
+            shape["value_size"] = int(get("--value-size"))
+        with open(f"{at}/head.json", "w") as f:
+            json.dump({"arms": arms, "sizes": sizes, "scale": get("--scale"), "shape": shape,
+                       "workloads": ["load"] + ["heldout"] * ("--release" in a),
+                       "bound": bound and int(bound), "limit": limit and float(limit)}, f)
+        os.kill(os.getpid(), signal.SIGKILL)
+    return 0
+
+
+def self_test_whole(name):
+    """A row from its first call to its verdict, cut once, in a tree that
+    stands in for the repository."""
+    global HERE, busy
+    was = HERE, busy, os.environ["PATH"]
+    with tempfile.TemporaryDirectory() as t:
+        me = f"{sys.executable} -I {os.path.realpath(__file__)} --stand-in"
+        for path, text in {
+            "bench/scripts/target.sh": f"echo {t}/built",
+            "bench/scripts/room.sh": f"echo $1 > {t}/room",
+            "bench/scripts/ooc.sh": f'b=$1; shift; exec {me} run --scale ooc --bound "$b" "$@"',
+            "scripts/deps.sh": "",
+            "rust-toolchain.toml": 'channel = "1.2.3"',
+            "bin/git": '[ "$1" = status ] || echo abc1',
+            "bin/cargo": "",
+            "built/release/bench": f'exec {me} "$@"',
+        }.items():
+            os.makedirs(os.path.dirname(f"{t}/{path}"), exist_ok=True)
+            with open(f"{t}/{path}", "w") as f:
+                f.write(text if path.endswith(".toml") else "#!/bin/sh\n" + text + "\n")
+            os.chmod(f"{t}/{path}", 0o755)
+        said = io.StringIO()
+        try:
+            HERE, busy = f"{t}/bench", lambda: []
+            os.environ["PATH"] = f"{t}/bin:" + was[2]
+            with contextlib.redirect_stdout(said):
+                codes = []
+                for _ in range(3):
+                    codes.append(take(name, processor()))
+                    with open(f"{t}/built/final/{name}/pid") as f:
+                        pid = int(f.read())
+                    if codes[-1] == RUNS:
+                        os.waitpid(pid, 0)
+        finally:
+            HERE, busy, os.environ["PATH"] = was
+        said = said.getvalue()
+        assert codes == [RUNS, RUNS, 0] and "taken up from" in said, (name, codes, said)
+        long_ = isinstance(rows()[name], Long)
+        assert ("the gate's reason" in said) != long_, (name, said)
+        assert os.path.exists(f"{t}/room") == (long_ and name.endswith("-quarter")), name
+        banked = re.search(r"^row: (.*)$", said, re.M)[1]
+        assert os.path.exists(f"{t}/{banked}"), (name, banked)
+        return banked
+
+
 def self_test():
     all_ = rows()
     roster = ["supdb", "supdb-nocache", "lmdb", "rocksdb-tuned", "rocksdb-plain", "supdb-nosync",
@@ -430,9 +578,9 @@ def self_test():
     long_ = lambda n, limit=1, of="mix100s-E": {
         "machine": {"mem_limit_bytes": limit}, "left_out": [["faster", of, "no scan"]],
         "runs": [{"workload": of, "arm": a, "run": i} for a in "abcd" for i in range(3)][:n]}
-    assert wrong(w, [], long_(12)) == []
+    assert wrong(w, [], [], long_(12)) == []
     for bad in (long_(11), long_(9), long_(12, None), long_(12, 1, "moves")):
-        assert len(wrong(w, [], bad)) == 1, bad
+        assert len(wrong(w, [], [], bad)) == 1, bad
     # A row and its twin differ in the keys alone.
     twins = [n for n in all_ if n.endswith("-ids")]
     assert len(twins) == 7
@@ -452,8 +600,8 @@ def self_test():
         assert len(refusals(**{**ok, k: v})) == 1, (k, v)
     # A finished row is held to what was asked of it.
     def made(**kw):
-        m = lambda arm, g, size: {"arm": arm, "guarantee": g, "size": size}
-        ms = [m("supdb", "durable", 30000000), m("lmdb", "durable", 30000000), {"arm": "floor", "guarantee": "memory"}]
+        m = lambda arm, g, size: {"arm": arm, "guarantee": g, "size": size, "workload": "load"}
+        ms = [m("supdb", "durable", 30000000), m("lmdb", "durable", 30000000), {"arm": "floor", "guarantee": "memory", "workload": "floor"}]
         r = {"machine": {"mem_limit_bytes": GIB}, "measurements": ms}
         if "guarantee" in kw:
             ms[1]["guarantee"] = kw["guarantee"]
@@ -461,13 +609,26 @@ def self_test():
             ms[1]["size"] = kw["size"]
         if "limit" in kw:
             r["machine"]["mem_limit_bytes"] = kw["limit"]
+        if "workload" in kw:
+            ms[0]["workload"] = kw["workload"]
+        r.update({k: kw[k] for k in ("keys", "value_size") if k in kw})
         return r
     r = all_["limit-1gib-30m"]
-    assert wrong(r, ["supdb", "lmdb"], made()) == []
-    assert len(wrong(r, ["supdb", "lmdb", "faster"], made())) == 1
-    for kw in ({"guarantee": "buffered"}, {"size": 10}, {"limit": None}):
-        assert len(wrong(r, ["supdb"], made(**kw))) == 1, kw
-    assert [verdict(c)[0] for c in (0, 3, 1, 2, 137)] == [True, True, False, False, False]
+    of = [30000000]
+    assert wrong(r, ["supdb", "lmdb"], of, made()) == []
+    assert len(wrong(r, ["supdb", "lmdb", "faster"], of, made())) == 1
+    for kw in ({"guarantee": "buffered"}, {"size": 10}, {"limit": None}, {"keys": "Ids"},
+               {"value_size": 1024}, {"workload": "heldout"}):
+        assert len(wrong(r, ["supdb"], of, made(**kw))) == 1, kw
+    assert len(wrong(r, ["supdb"], of, {**made(), "pass_limit_secs": 5.0})) == 1
+    # Each arm at each rung, and what a row's name says of its shape.
+    assert len(wrong(r, ["supdb"], [10, *of], made())) == 2
+    for extra, kw in ((["--keys", "ids"], {"keys": "Ids"}), (["--release"], {"workload": "heldout"}),
+                      (["--value-size", "1024"], {"value_size": 1024})):
+        x = Row(*of, *of, GIB, extra=extra)
+        assert wrong(x, ["supdb"], of, made(**kw)) == [], kw
+        assert len(wrong(x, ["supdb"], of, made())) == 1, kw
+    assert [verdict(c)[0] for c in (0, 3, 1, 4, 2, 137)] == [True, True] + [False] * 4
     # A run's exit is written once it ended, and not where a signal cut it.
     with tempfile.TemporaryDirectory() as t:
         said, log = f"{t}/exit", f"{t}/log"
@@ -489,6 +650,10 @@ def self_test():
         assert ledger_of(t) == f"{t}/inflight/20-a"
         assert found_row(t) == (f"{t}/killed/ooc/x.json", True)
     assert not alive(os.getppid()) and not alive(1 << 30)
+    # Every row, cut once, taken up and told to stand.
+    banked = {n: self_test_whole(n) for n in all_}
+    assert banked["first-version"] == "bench/runs/first-version/quick/r.json", banked
+    assert banked["limit-1gib-3m"] == "bench/runs/ooc/r.json" and banked["held-out"] == "bench/runs/quick/r.json"
     print("final_rows.py self-test: ok")
     return 0
 
@@ -496,6 +661,8 @@ def self_test():
 def main(a):
     if a[:1] == ["--self-test"]:
         return self_test()
+    if a[:1] == ["--stand-in"]:
+        return stand_in(a[1:])
     if a[:1] == ["--run"]:
         return run(a[1], a[2], a[3:])
     if a == ["--machine"]:

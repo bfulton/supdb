@@ -158,6 +158,10 @@ pub struct LongRun {
     #[serde(default)]
     pub rewarms: u32,
     pub end: End,
+    /// What the groups above the run's own had left as it began, where one of
+    /// them has a limit (`Bound::room_above`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_above: Option<u64>,
 }
 
 /// The end of a run: the device's count at the pass's start, once the
@@ -315,6 +319,11 @@ pub fn sitting(
                     };
                     let one = in_child(spec, bound, n)?;
                     eprintln!("bench long: {}", said(&one));
+                    if let Some(note) =
+                        run::room_note(arm, row.size, one.run as usize, one.room_above, limit)
+                    {
+                        eprintln!("bench long: {note}");
+                    }
                     row.runs.push(one);
                     write(row, path)?;
                 }
@@ -466,6 +475,7 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
         None => None,
     };
     spec.plan.bound = group.as_ref().map(|g| g.bound());
+    let room_above = spec.plan.bound.as_ref().and_then(Bound::room_above);
     let file = spec.out.with_extension("spec");
     let text = serde_json::to_vec(&spec).map_err(|e| format!("the run's spec: {e}"))?;
     std::fs::write(&file, text).map_err(|e| format!("the run's spec: {e}"))?;
@@ -509,6 +519,7 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
                 rewarms: line.as_ref().map_or(0, |r| r.rewarms),
                 line: line.map(|r| r.line).unwrap_or_default(),
                 end: End::default(),
+                room_above,
             });
         }
         return Err(format!(
@@ -517,7 +528,8 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
         ));
     }
     let text = std::fs::read_to_string(&spec.out).map_err(|e| format!("the run's result: {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("the run's result: {e}"))
+    let one = serde_json::from_str(&text).map_err(|e| format!("the run's result: {e}"))?;
+    Ok(LongRun { room_above, ..one })
 }
 
 /// The file a run's process makes as its pass begins, beside its store.
@@ -565,6 +577,7 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
         rewarms: 0,
         line: Line::default(),
         end: End::default(),
+        room_above: None,
     };
     let seam = std::env::var(run::KILL_AFTER).ok();
     let trace = || PhaseTrace::new(&spec.dir, arm, spec.run as usize, seam.as_deref());
@@ -909,6 +922,7 @@ pub(crate) mod tests {
             },
             rewarms: 1,
             end: End::default(),
+            room_above: None,
         }
     }
 

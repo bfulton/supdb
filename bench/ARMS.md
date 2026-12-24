@@ -166,6 +166,8 @@ jemalloc is made with the row that priced it, never by the table alone.
 
 The tuned RocksDB arms (`Rocks::with`), a line a setting. "The guide" is
 "Setup Options and Basic Tuning", the wiki page as edited on 1 November 2022.
+The table is of the arms as they are opened now; the rows the README counts may
+have had others ([which](README.md#what-the-readme-counts)).
 
 | setting | RocksDB opens with | the tuned arms | source |
 |---|---|---|---|

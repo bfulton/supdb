@@ -32,7 +32,7 @@ usage:
   bench long [--workloads a,b,...] [--arms a,b,...] [--size KEYS] [--secs SECS] [--runs N] [--every N]
              [--bound BYTES|--quarter|--no-limit] [--keys numbered|ids] [--value-size BYTES] [--out DIR|--row ROW.json]
   bench long --show ROW.json [--figures DIR]
-  bench gate ROW.json [--runs DIR] [--cut]
+  bench gate ROW.json [--runs DIR] [--cut [--pass-limit SECS]]
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
   bench cells [--runs DIR] [--scale quick|full|ooc] [--counts]
   bench cells --fixed|--encrypted ROW.json... [--counts]
@@ -209,9 +209,8 @@ fn pass_limit_arg(a: &Args) -> Result<Option<f64>, String> {
 
 /// The bound an argument names, checked and not yet entered: `None` with
 /// no `--bound`, the bytes otherwise, or the refusal. A bound below
-/// `MIN_BOUND_BYTES` is refused, since the floors cannot run under it,
-/// and it is the known-red input `scripts/ooc.sh --prove-red` proves its
-/// gate on; one that is not a whole number of mebibytes is refused too,
+/// `MIN_BOUND_BYTES` is refused, since the floors cannot run under it; one
+/// that is not a whole number of mebibytes is refused too,
 /// since the row's class names the bound in exact mebibytes
 /// (`Row::class`). Checked before anything is written, so a bad number
 /// never costs the scan floor's file.
@@ -821,7 +820,15 @@ fn cmd_gate(a: Args) -> i32 {
         }
     };
     let judged = if a.has("--cut") {
-        gate::gate_cut(&row, &runs)
+        let asked = match a.get("--pass-limit").map(str::parse::<f64>) {
+            Some(Err(e)) => {
+                eprintln!("--pass-limit: {e}\n\n{USAGE}");
+                return 2;
+            }
+            Some(Ok(secs)) => Some(secs),
+            None => None,
+        };
+        gate::gate_cut(&row, &runs, asked)
     } else {
         gate::gate(&row, &runs)
     };

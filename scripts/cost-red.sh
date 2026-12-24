@@ -4,7 +4,7 @@
 #
 #   sh scripts/cost-red.sh
 #
-# Twelve steps, each a fact about the job and not about the engine:
+# Thirteen steps, each a fact about the job and not about the engine:
 #   A. the comparator (scripts/cost-diff.py) over made-up counts: a hot
 #      function that gains while the total stands still is red; a total that
 #      gains in no hot function is green; a side whose toggle collected

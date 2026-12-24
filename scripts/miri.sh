@@ -7,8 +7,8 @@
 #   sh scripts/miri.sh --install   # Miri, for the nightly it runs on
 #   sh scripts/miri.sh --list      # the tests it runs
 #
-# The tests are those of each module of src/ in which one has a case for Miri
-# (`cfg!(miri)`), so a module joins by having one, and those of NAMED below.
+# The tests are those of each module of src/ outside src/db/tests/ in which one
+# has a case for Miri (`cfg!(miri)`), so a module joins by having one, and those of NAMED below.
 # Each is a process of its own, as many at once as there are processors: one
 # that Miri stops ends its process, and the others have their verdicts still.
 # It fails where a test does not end `ok`, by Miri's word, by its own failure

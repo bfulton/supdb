@@ -801,8 +801,8 @@ fn store_to_bound(r: &Row, size: u64) -> f64 {
 /// two rows may be of two machines, into
 /// `out/<class without the bound>/`. The newest suite-shaped set's figure
 /// takes a copy under `LATEST`, and the same machine's rows of values that
-/// do not compress (`/c0`) theirs beside it, suffixed `-c0`, so the README
-/// embeds both by a path that survives a change of host. A row the bound
+/// do not compress (`/c0`) theirs beside it, suffixed `-c0`, so bench/DESIGN.md
+/// embeds the first by a path that survives a change of host. A row the bound
 /// killed an arm in (`runs/killed/`) is read as the others are: its arms
 /// that ran are points, and each kill is drawn at its ratio, marked and
 /// named, so the figure never drops the point that most needs reading.
@@ -2417,12 +2417,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The figure of a bounded read against the store's ratio to its bound
-    /// is drawn from the rows of one machine and one shape under several
-    /// bounds at the newest row's commit, a point at each rung's records
-    /// over its row's bound, and takes a copy under `LATEST`, and one
-    /// suffixed `-c0` from the same machine's rows of values that do not
-    /// compress; a row of another commit is in neither.
     /// Every file under `dir`, at any depth.
     fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
         let mut out = Vec::new();
@@ -2438,6 +2432,12 @@ mod tests {
         out
     }
 
+    /// The figure of a bounded read against the store's ratio to its bound
+    /// is drawn from the rows of one machine and one shape under several
+    /// bounds at the newest row's commit, a point at each rung's records
+    /// over its row's bound, and takes a copy under `LATEST`, and one
+    /// suffixed `-c0` from the same machine's rows of values that do not
+    /// compress; a row of another commit is in neither.
     #[test]
     fn the_ratio_figure_is_drawn_from_one_commits_rows_under_several_bounds() {
         let root = std::env::temp_dir().join(format!("supdb-next-figratio-{}", std::process::id()));
@@ -2757,11 +2757,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The memory guarantee's figures are the pair's: drawn where the held
-    /// arm and FASTER both have the cell, with the engine's arm as "supdb"
-    /// in the headline and FASTER named, and not drawn where one of them
-    /// stands alone -- the held arm's scans, and every cell of a row from
-    /// before the held arm.
     #[test]
     fn a_tail_is_drawn_only_where_its_count_holds_its_quantile() {
         let root = std::env::temp_dir().join(format!("supdb-next-figtail-{}", std::process::id()));
@@ -2996,6 +2991,11 @@ mod tests {
         assert_eq!(before, ["supdb", "supdb-ingest", "supdb-heldnoframes"]);
     }
 
+    /// The memory guarantee's figures are the pair's: drawn where the held
+    /// arm and FASTER both have the cell, with the engine's arm as "supdb"
+    /// in the headline and FASTER named, and not drawn where one of them
+    /// stands alone -- the held arm's scans, and every cell of a row from
+    /// before the held arm.
     #[test]
     fn the_memory_groups_figures_are_the_pairs_and_no_arms_alone() {
         let root =

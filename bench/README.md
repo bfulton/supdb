@@ -89,7 +89,7 @@ snapshots, and crash recovery, with durability matched
 
 <!-- printed: what a cell is -->
 
-A cell is one measure of one workload at one size against one competitor. It is counted once for each durability, each configuration of the competitor and each memory limit it ran under, so the 2,614 cells are 1,164 different ones. Another 5 have no verdict, a round of theirs being missing. Supdb wins a cell when it is more than 5% ahead on average and more than 5% behind in no round, and a mixed win is ahead on average with a round more than 5% behind. Losses mirror these, and the rest are level.
+A cell is one measure of one workload at one size against one competitor. It is counted once for each durability, each configuration of the competitor and each memory limit it ran under, so the 2,614 cells are 1,164 different ones. Another 5 have no verdict, a round of theirs being missing. Another 43 are of tail latencies with too few samples in a round to hold their quantile, and are in no count; Supdb is behind in 24 of them. Supdb wins a cell when it is more than 5% ahead on average and more than 5% behind in no round, and a mixed win is ahead on average with a round more than 5% behind. Losses mirror these, and the rest are level.
 
 <!-- /printed -->
 
@@ -105,7 +105,7 @@ How much of this is chance shows between two arms that do the same work: Supdb, 
 |---|---|---|
 | `supdb` | 1,539 | nothing: every commit is synced |
 | `supdb-ingest` | 629 | each commit is written to the log and not synced (`SyncPolicy::EveryN`), and merging is left to the background threads (`Options::partition_on_flush` off) |
-| `supdb-heldnoframes` | 250 | against FASTER in memory: nothing is durable until a `sync` (`SyncPolicy::Explicit`), merging is left to the background threads, and no log frames are built (`Options::held_frames` off) |
+| `supdb-heldnoframes` | 250 | against FASTER in memory: nothing is durable until a `sync` (`SyncPolicy::Explicit`), merging is left to the background threads, and no log frames are built (`Options::held_frames` off, an option its documentation hides) |
 | `supdb-heldpart` | 196 | against FASTER under a memory limit: nothing is durable until a `sync` (`SyncPolicy::Explicit`), and the log's frames are held in memory, those over `Options::wal_hold_bytes` written and not synced |
 
 <!-- /printed -->
@@ -126,6 +126,15 @@ Where the store is about as large as its memory limit, the second layout is wort
 | Numbered | 12x (6.11 to 22) | 12x (7.16 to 23) |
 | Random ids | 5.15x (2.88 to 10) | 8.37x (3.57 to 18) |
 
+There Supdb's rate over the competitor's is, over numbered keys and over random ids:
+
+| | LMDB | RocksDB | FASTER |
+|---|---|---|---|
+| Point reads | 6.8x and 2.8x | 29x and 13x | 14x and 8.1x |
+| Scans of 100 entries | 4.3x and 3.0x | 26x and 18x | - |
+| Mix C, all reads | 4.5x and 2.6x | 32x and 17x | 23x and 8.1x |
+| Mix E, scans of 50 | 2.9x and 1.5x | 16x and 6.9x | - |
+
 RocksDB was opened alike for both kinds of row, and not as in the rows above: with four write buffers of 128 MiB, which nothing flushed after a load, so in a small store its reads were of memory and its open after a crash replayed the whole load.
 
 <!-- /printed -->
@@ -138,13 +147,13 @@ With Supdb's block cache held to 256 MB, as RocksDB's is, it wins 238 of its 295
 
 <!-- printed: the comparators no row holds -->
 
-RocksDB in these rows has write buffers of 0.5 to 32 MB, sized to the store, and blocks of 4 KiB. The suite also runs RocksDB's PlainTable, LMDB's writable map where commits are not synced and RocksDB with its own write buffers of 64 MiB, its guide's blocks of 16 KiB and a cache of a third of the memory, which these rows are too old to hold.
+RocksDB in these rows has write buffers of 0.5 to 32 MB, sized to the store, and blocks of 4 KiB. The suite also runs RocksDB's PlainTable, LMDB's writable map where commits are not synced and RocksDB with its own write buffers of 64 MiB, its guide's blocks of 16 KiB and a cache of a third of the memory, which these rows are too old to hold. Nor do they hold the HyperClockCache, the `bytes_per_sync` and the recycled log it now opens RocksDB with. Today's settings read faster on several threads and load in random order slower ([each](ARMS.md#rocksdbs-settings)). FASTER in these rows had its memory on pages of 4 KiB; on the pages of 2 MiB the suite now gives it, it reads faster ([how much](ARMS.md#supdb-under-fasters-guarantee)).
 
 <!-- /printed -->
 
 <!-- printed: what the rows leave out -->
 
-Several threads that write one store are measured against FASTER alone. A read of FASTER's that has to wait for the device is completed before its thread begins the next, where FASTER can have many under way. The suite has a held-out workload, of random ids with one to sixteen values a key, which no default was chosen on, and no row here holds it. Beside a writer, these rows let each engine write as fast as it can, so those cells compare engines that made different numbers of updates; the suite now offers every engine the same rates of updates, and no row here holds them.
+Several threads that write one store are measured against FASTER alone. A read of FASTER's that has to wait for the device is completed before its thread begins the next, where FASTER can have many under way. The suite has a held-out workload, of random ids with one to sixteen values a key, which no default was chosen on, and no row here holds it. Beside a writer, these rows let each engine write as fast as it can, so those cells compare engines that made different numbers of updates; the suite now offers every engine the same rates of updates, and no row here holds them. What else no row holds is in the [roadmap](../ROADMAP.md#evidence).
 
 <!-- /printed -->
 
@@ -269,6 +278,7 @@ Each line is a passage of the README's that claims a figure, the rows it is coun
 |---|---|---|
 | [What it is worth](../README.md) | A, B, C, D | the order, and a ratio within 1.55x in nine cells of ten; against FASTER not known; under a memory limit not known |
 | [Its rate over each competitor's](../README.md#results) | A, B, C, D | the order, and a ratio within 1.55x in nine cells of ten, an open after a crash within 3.03x; against FASTER not known; under a memory limit not known |
+| [Its rate over random ids](../README.md#results) | E, F, G, H, I, J, K, L | a share under 1x; under a memory limit not known |
 | [The table of cells](../README.md#results) | A, B, C, D | 331 of 4,280 cells with another verdict, and each share within 6 points; against FASTER not known; under a memory limit not known |
 | [What a cell rests on](../README.md#results) | A, B, C, D | said of the rows alone |
 | [What it loses](../README.md#results) | A, B, C, D | 331 of 4,280 cells with another verdict, and each share within 6 points; against FASTER not known; under a memory limit not known |
@@ -276,7 +286,7 @@ Each line is a passage of the README's that claims a figure, the rows it is coun
 | [What a choice is worth](../README.md#how-it-chooses-a-layout) | A, B, C, D | a ratio within 1.55x in nine cells of ten; against the best arm, the median within 1.01x and the 90th percentile within 1.15x; under a memory limit not known |
 | [The first version's share](../README.md#how-a-change-is-accepted) | M | each share within 6 points; against FASTER not known; for the first version not known |
 
-Each row is of the commit its name ends in. E, F, G, H, I, J, K and L are counted on this page alone, for the keys' shape. The time is of its timed passes alone, without what lies between them, nor the first round of a run in memory, which is not recorded. The disk is what the run asks to find free.
+Each row is of the commit its name ends in. The time is of its timed passes alone, without what lies between them, nor the first round of a run in memory, which is not recorded. The disk is what the run asks to find free.
 
 | | Row | Machine | Taken again by | Timed passes | Disk |
 |---|---|---|---|---|---|

@@ -614,7 +614,8 @@ figures.
 ## Arms
 
 An arm is a shipping supdb configuration or the comparator a user would
-otherwise pick, and every comparison is of one guarantee.
+otherwise pick, but for `supdb-heldnoframes`, whose `Options::held_frames` the
+documentation hides, and every comparison is of one guarantee.
 
 | guarantee | a commit survives | the engine's arm |
 |---|---|---|
@@ -704,8 +705,8 @@ warmup round is discarded.
 the memory line. The committed full rows were stopped at three million keys, in
 memory. A rung's time grows faster than its keys, and by a different factor for
 each engine, so a run is sized from the arm slowest at the rung wanted. A
-release's row is `bench run --scale full --release`, on a quiet machine at the
-commit tagged.
+release's rows are those `scripts/final_rows.py --list` prints, `held-out`
+among them, each taken on a quiet machine at the commit tagged.
 
 ### The bounded scale
 
@@ -1091,7 +1092,8 @@ pass.
 
 ### The series' gate
 
-`bench gate ROW` reads a row against the last ten of its class and scale. A
+`bench gate ROW` reads each cell against the last ten rows of its class and
+scale that hold its arm at its size, since a run may be taken in parts. A
 cell **regresses** if its interval lies wholly on the worse side of every one
 of theirs. One better than all of them is flagged: it is a win or a broken
 measurement, and a person should know which. It sees large drift and not a
@@ -1105,9 +1107,12 @@ killed under its bound fails whatever its cells read, but for a kill in the
 engine cell all ten hold, unless the change that takes it away names it in
 `gate::TAKEN_AWAY`. With `--cut`, for a row that is some of a run's sizes or
 arms by plan (`scripts/final_rows.py`), the cells of a size and an arm it holds
-nothing of are not looked for. A memory cell is not missed where a kill of that
+nothing of are not looked for, and the pass limit named beside it with
+`--pass-limit` fails nothing. A memory cell is not missed where a kill of that
 arm's `memory` pass left none of them at the rung, nor one of the page cache
-where the row reads it of no arm.
+where the row reads it of no arm. A row that is no whole measurement, by a cell
+it lacks, an empty or a short pass, or cold reads refused in every round, exits
+4, and any other failure 1.
 
 **The machine is judged first**, since a class does not pin the host a guest
 lands on. Three controls withhold a verdict, and none fails a row:

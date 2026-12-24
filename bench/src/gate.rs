@@ -12,7 +12,8 @@
 //! drift.
 //!
 //! For each (class, workload, arm, size, quantity), take the last `WINDOW`
-//! rows at the same scale in `runs/` for that class. The new row regresses
+//! rows at the same scale in `runs/` for that class that hold the arm at the
+//! size, since a run may be taken in parts, a row each. The new row regresses
 //! if its interval lies entirely on the worse side of every one of those
 //! rows' intervals. A row better than every prior CI is flagged, not failed: it is
 //! either a win or a broken measurement, and a person should know which.
@@ -416,14 +417,21 @@ impl Report {
     /// window (`regressed`), a pass the bound killed, which no cell of
     /// the row can answer for, or a cold cell refused in every rep of an
     /// arm's rung (`every_rep_refused`).
+    ///
+    /// So does a row that is no whole measurement (`partial`) and one whose
+    /// mixes ran under a limit.
     pub fn failed(&self) -> bool {
-        self.regressed()
-            || !self.killed.is_empty()
-            || !self.cold_refused_every_rep.is_empty()
+        self.regressed() || !self.killed.is_empty() || self.partial() || self.limited.is_some()
+    }
+
+    /// Whether the row is no whole measurement, whatever its cells read: a
+    /// cold cell refused in every rep, a pass that did nothing or did not last
+    /// its minimum, or an engine cell the series holds and the row lacks.
+    pub fn partial(&self) -> bool {
+        !self.cold_refused_every_rep.is_empty()
             || !self.empty.is_empty()
             || !self.short.is_empty()
             || !self.gone.is_empty()
-            || self.limited.is_some()
     }
 
     /// A floor or a comparator below its window is the machine, never the
@@ -465,12 +473,14 @@ impl Report {
         })
     }
 
-    /// `bench gate`'s answer for the row: 1 where it failed (worse, a
-    /// kill and the like), 3 where the engine was not judged or a control
+    /// `bench gate`'s answer for the row: 4 where it is no whole measurement
+    /// (`partial`), 1 where it failed otherwise (worse, killed, limited), 3 where the engine was not judged or a control
     /// withheld an engine cell's verdict, which is no pass, and 0 where
     /// every engine cell that was worse had a verdict and none was.
     pub fn exit_code(&self) -> i32 {
-        if self.failed() {
+        if self.partial() {
+            4
+        } else if self.failed() {
             1
         } else if self.not_judged() || self.withheld() {
             3
@@ -955,8 +965,11 @@ fn arm_of(series: &str) -> &str {
 /// which holds it to the arms and the sizes asked of it): a cell of an arm at
 /// a rung the row holds nothing of is no cell gone. One gone from an arm and a
 /// rung the row ran is, as in any row.
-pub fn gate_cut(row: &Row, runs: &Path) -> io::Result<Report> {
+///
+/// The limit its mixes ran under fails nothing where it is the one `asked`.
+pub fn gate_cut(row: &Row, runs: &Path, asked: Option<f64>) -> io::Result<Report> {
     let mut report = gate(row, runs)?;
+    report.limited = report.limited.filter(|(secs, _)| Some(*secs) != asked);
     let ran: std::collections::HashSet<String> = row
         .measurements
         .iter()
@@ -976,15 +989,28 @@ fn of_arm_at(arm: &str, size: Option<u64>) -> String {
 
 pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
     let all = history(row, runs)?;
-    let window: Vec<&Row> = all.iter().rev().take(WINDOW).collect();
+    // The rows behind each arm at each rung so far, newest first.
+    let mut behind: HashMap<(String, Option<u64>), usize> = HashMap::new();
 
     // Prior CIs and medians by key.
     type Key = CellKey;
     let mut prior: HashMap<Key, Vec<(f64, f64)>> = HashMap::new();
     let mut prior_med: HashMap<Key, Vec<f64>> = HashMap::new();
-    for r in &window {
+    for r in all.iter().rev() {
         let series = SeriesArms::of(r);
-        for m in r.measurements.iter().filter(|m| judged(m)) {
+        let at = |m: &crate::row::Measurement| (series.name(&m.arm), m.size);
+        let holds = |m: &&crate::row::Measurement| judged(m) && !m.samples.is_empty();
+        let mut of: std::collections::HashSet<_> =
+            r.measurements.iter().filter(holds).map(at).collect();
+        of.retain(|k| {
+            let n = behind.entry(k.clone()).or_default();
+            *n += 1;
+            *n <= WINDOW
+        });
+        for m in r.measurements.iter().filter(holds) {
+            if !of.contains(&at(m)) {
+                continue;
+            }
             let k = (
                 m.workload.clone(),
                 series.name(&m.arm),
@@ -1135,7 +1161,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
     Ok(Report {
         class: row.class(),
         scale: row.scale.as_str(),
-        prior_rows: window.len(),
+        prior_rows: all.len().min(WINDOW),
         findings,
         killed: row.killed.clone(),
         memory_killed: row.memory_killed.clone(),
@@ -1335,7 +1361,7 @@ mod tests {
         let r = gate(&new, &dir).unwrap();
         assert_eq!(r.gone, ["read p99_us of supdb at 10000"]);
         assert!(r.failed() && !r.regressed());
-        assert_eq!(r.exit_code(), 1);
+        assert_eq!(r.exit_code(), 4);
         assert!(
             r.render()
                 .contains("GONE: 1 engine cell every row of the window holds and this one does not (read p99_us of supdb at 10000)"),
@@ -1344,7 +1370,7 @@ mod tests {
         );
         // A row cut by plan is held to the arms and the rungs it ran, and to
         // every cell of those.
-        let missing = |row: &Row| gate_cut(row, &dir).unwrap().gone;
+        let missing = |row: &Row| gate_cut(row, &dir, None).unwrap().gone;
         assert_eq!(missing(&new), ["read p99_us of supdb at 10000"]);
         let mut cut = new.clone();
         for m in &mut cut.measurements {
@@ -1358,6 +1384,14 @@ mod tests {
         }
         assert_eq!(gate(&cut, &dir).unwrap().gone.len(), 2);
         assert_eq!(missing(&cut), Vec::<String>::new());
+        // The limit it was asked with is no failure, and another's is, as
+        // one that nobody asked for.
+        cut.pass_limit_secs = Some(5.0);
+        let limited = |asked| gate_cut(&cut, &dir, asked).unwrap();
+        assert!(limited(Some(5.0)).limited.is_none() && !limited(Some(5.0)).failed());
+        for asked in [None, Some(6.0)] {
+            assert!(limited(asked).limited.is_some() && limited(asked).failed());
+        }
         // A cell with no sample in it is not there either.
         new.measurements[0].samples.clear();
         let held = |w: &str, a: &str, q: &str, n: usize| {
@@ -1462,6 +1496,56 @@ mod tests {
             priors.push(r);
         }
         (dir, priors)
+    }
+
+    /// A run taken in parts leaves rows of one class that hold different
+    /// arms: each cell has the last ten rows that hold its arm at its rung
+    /// behind it, and no row past those.
+    #[test]
+    fn a_cells_window_is_of_the_rows_that_hold_its_arm_at_its_rung() {
+        let (dir, _) = fixture(0);
+        let part = |n: usize, arm: &str, size: u64, rate: f64| {
+            let mut r = row(
+                &format!("202601{:02}T{:02}0000Z", n / 24 + 1, n % 24),
+                4,
+                [rate; 5],
+                [5.0; 5],
+            );
+            for m in &mut r.measurements {
+                (m.arm, m.size) = (arm.into(), Some(size));
+            }
+            r
+        };
+        // The oldest is past the window, and its rate would widen the band.
+        part(0, "supdb", 10_000, 1.0).write(&dir).unwrap();
+        for i in 0..WINDOW {
+            for (k, (arm, size)) in [
+                ("supdb", 10_000),
+                ("supdb-nocache", 10_000),
+                ("supdb", 30_000),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rate = 100.0 * (k + 1) as f64;
+                part(3 * i + k + 1, arm, size, rate).write(&dir).unwrap();
+            }
+        }
+        let of = |arm: &str, size: u64, rate: f64| {
+            let r = gate(&part(60, arm, size, rate), &dir).unwrap();
+            assert!(r.findings.iter().all(|f| f.prior_rows == WINDOW), "{arm}");
+            r
+        };
+        assert!(!of("supdb", 10_000, 100.0).regressed());
+        assert!(of("supdb", 10_000, 50.0).regressed());
+        assert!(of("supdb-nocache", 10_000, 100.0).regressed());
+        assert!(of("supdb", 30_000, 200.0).regressed());
+        // A cell all ten of those hold is gone, whatever the others lack.
+        let mut lacks = part(60, "supdb-nocache", 10_000, 200.0);
+        lacks.measurements.retain(|m| m.quantity != "p99_us");
+        let gone = gate_cut(&lacks, &dir, None).unwrap().gone;
+        assert_eq!(gone, ["read p99_us of supdb-nocache at 10000"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn floor(workload: &str, quantity: &str, unit: &str, v: f64) -> Measurement {
@@ -2903,7 +2987,7 @@ mod tests {
             "{short:?}"
         );
         let r = gate(&new, &dir).unwrap();
-        assert!(r.failed() && r.exit_code() == 1);
+        assert!(r.failed() && r.exit_code() == 4);
         assert!(
             r.render().contains("SHORT: 1 pass under the minimum"),
             "{}",

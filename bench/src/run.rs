@@ -626,8 +626,7 @@ impl Passes {
 /// The smallest bound a run accepts: the floors alone hold a 64 MiB
 /// chase buffer, a prime of at least 16 MiB and the stores' own tables,
 /// and a bound below this is one the floors cannot run under, refused
-/// before anything is measured. It is also the known-red input the
-/// wrapper proves its gate on (`scripts/ooc.sh --prove-red`).
+/// before anything is measured.
 pub const MIN_BOUND_BYTES: u64 = 256 << 20;
 
 /// The default divisor of a bounded run's read operations
@@ -969,7 +968,7 @@ pub(crate) const MIX100S_SEED_SALT: u64 = 0x5300;
 /// The updates a mix commits at once, the threaded mixes' a thread's, and
 /// a read-modify-write's that stages its puts (`SupdbWriter::rmw`).
 pub(crate) const MIX_BATCH: usize = 100;
-const MIX_SCAN: usize = 50;
+pub const MIX_SCAN: usize = 50;
 
 /// What each operation of a threaded mix is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

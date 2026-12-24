@@ -183,13 +183,13 @@ for g in $groups; do
       say perf
       if [ "${PERF_PHASE:-}" = row ]; then
         # One row of every arm on this host, the series' measurement
-        # (`ci`'s `perf-record` legs), apart from the pairing's verdict.
+        # (`main.yml`'s `perf-record` legs), apart from the pairing's verdict.
         cargo build --release --bin bench
         bin="$(sh scripts/target.sh)/release/bench"
         rm -rf runs-ci
-        # `ARMS`, where set, names the arms to run (`ci`'s `arms` input): a
+        # `ARMS`, where set, names the arms to run (`main.yml`'s `arms` input): a
         # reader reproducing a row runs two arms in a fraction of the time.
-        # `KEYS`, where set, names the keys' shape (`ci`'s `keys` input,
+        # `KEYS`, where set, names the keys' shape (`main.yml`'s `keys` input,
         # `bench run --keys`): `ids` takes the row of random ids, a series
         # of its own beside the numbered keys'. The loop above runs over
         # `$groups`, so the positional parameters are free to hold the
@@ -214,12 +214,18 @@ for g in $groups; do
         # Then the gate against the committed series, a report of drift as
         # it is no pairing: its 1, a regression, and
         # its 3, a class short of its window, are read and fail nothing;
-        # its 2, or any other exit, is a gate that did not run. A row a kill
+        # its 4 is a row that is no whole measurement, and its 2, or any
+        # other exit, a gate that did not run. A row a kill
         # cut is not under runs-ci/quick/, and the gate reads none.
         st=0
-        "$bin" gate runs-ci/quick/*.json --runs runs || st=$?
+        # A run of some arms is not asked for the others' cells.
+        "$bin" gate runs-ci/quick/*.json --runs runs ${arms:+--cut} || st=$?
         case $st in
           0 | 1 | 3) ;;
+          4)
+            echo "perf: the row is no whole measurement, by the gate's words above" >&2
+            exit 1
+            ;;
           *)
             echo "perf: the series' gate exited $st" >&2
             exit 2
