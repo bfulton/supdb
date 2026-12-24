@@ -9674,6 +9674,19 @@ fn long_commit(db: &mut Db, n: &mut usize, keys: usize) -> supdb::Result<()> {
     Ok(())
 }
 
+/// The megabytes of its file a run's helper waits for at a time
+/// (`RUN_BACK`), a block of the run's table each.
+#[cfg(target_os = "linux")]
+const RUN_WAIT: u64 = 2;
+
+/// The blocks of a run's table that lie whole below `waits` waits: the
+/// first block begins behind the file's head, so the last of them ends past
+/// what was waited for.
+#[cfg(target_os = "linux")]
+fn blocks_below(waits: u64) -> u64 {
+    (waits * RUN_WAIT).saturating_sub(1)
+}
+
 /// A run's blocks are given up behind a writeback its helper waited for,
 /// and none behind one the device refused, the first or a later one. The
 /// refusal is told once, to the helper's wait, and every wait and sync
@@ -9706,7 +9719,8 @@ fn a_run_gives_up_no_block_behind_a_refused_writeback() {
         let e = told.unwrap();
         assert_eq!(e.raw_os_error(), Some(code), "{nth}: {e}");
         let gone = db.stream_recycled();
-        assert!(gone < nth, "{nth}: a block given up behind it");
+        let most = blocks_below(nth - 1);
+        assert!(gone <= most, "{nth}: {gone} given up, {most} waited for");
         long_commit(&mut db, &mut n, 1).expect_err("a commit after a kept failure");
         db.sync().expect_err("a sync after a kept failure");
         assert_eq!(db.stream_recycled(), gone, "{nth}: a block given up since");
@@ -9725,6 +9739,82 @@ fn a_run_gives_up_no_block_behind_a_refused_writeback() {
         drop(s);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// A run finished after a refused commit hears of the pages the device
+/// lost before it, though another party was told of them first: `flush` and
+/// `close` answer the error, or what they answered `Ok` for is there after a
+/// power cut.
+#[test]
+fn a_run_finished_after_a_refused_commit_answers_for_pages_lost_before_it() {
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    let mut wrong = Vec::new();
+    for (one_file, close) in [(false, false), (false, true), (true, false), (true, true)] {
+        let tag = format!("one file {one_file}, close {close}");
+        let d = scratch(&format!("run-refused-lost-{one_file}-{close}"));
+        // No merge, which would write the lost pages again from the cache.
+        let opts = Options {
+            one_file,
+            sync: SyncPolicy::EveryN(u32::MAX),
+            partition_bytes: Some(1 << 30),
+            seal_bytes: 64 << 20,
+            ..common::options()
+        };
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for i in 0..40 {
+            db.append(&key(i), &[7; 200]);
+            db.commit().unwrap();
+        }
+        // Another party's sync of the run fails, and it alone is told.
+        s.fault(Box::new(|w, p| {
+            (w == "fdatasync" && named(p, "direct-")).then_some(libc::EIO)
+        }));
+        let run = names(&d)
+            .into_iter()
+            .map(|n| d.join(n))
+            .find(|p| named(p, "direct-") && std::fs::metadata(p).unwrap().len() > 0)
+            .expect("premise: a run");
+        let other = std::fs::File::open(run).unwrap();
+        other.sync_data().expect_err("premise: another is told");
+        drop(other);
+        // The next commit's write is refused.
+        let mut armed = true;
+        s.fault(Box::new(move |w, p| {
+            let hit = armed && w.contains("write") && named(p, "direct-");
+            armed &= !hit;
+            hit.then_some(libc::ENOSPC)
+        }));
+        db.append(&key(40), &[7; 200]);
+        db.commit().expect_err("premise: the refused write");
+        s.fault(Box::new(|_, _| None));
+        let answer = if close {
+            let answer = db.close();
+            s.cut_now();
+            answer
+        } else {
+            let answer = db.flush().and_then(|()| db.sync());
+            s.cut_now();
+            db.crash();
+            answer
+        };
+        s.restore(Mode::Drop);
+        drop(s);
+        if answer.is_ok() {
+            match Db::open(&d, opts) {
+                Err(e) => wrong.push(format!("{tag}: answered Ok, then: {e}")),
+                Ok(db) => {
+                    let there = |&i: &usize| read_vec(&db, &key(i)) == [[7; 200]];
+                    let kept = (0..40).filter(there).count();
+                    if kept < 40 {
+                        wrong.push(format!("{tag}: answered Ok, {kept} of 40 there"));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    assert_eq!(wrong, [""; 0]);
 }
 
 /// Where a wait for a range says nothing of the bytes -- an overlay mount,
@@ -9780,8 +9870,8 @@ fn a_runs_blocks_go_behind_a_sync_where_no_wait_for_a_range_is_believed() {
 /// a range: on a device no faster than the writer a wait is due at every
 /// turn, and the sync would be left to the run's close. The third wait is
 /// held until the writer is past `sync_ahead`, and the call after it is the
-/// sync. Each wait covers the megabyte it was made of and gives up no block
-/// past it, whatever has landed.
+/// sync. Each wait covers the bytes it was made of (`RUN_WAIT`) and gives up
+/// no block past them, whatever has landed.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_runs_helper_syncs_by_its_bytes_whatever_waits_are_due() {
@@ -9823,7 +9913,7 @@ fn a_runs_helper_syncs_by_its_bytes_whatever_waits_are_due() {
     made(3);
     let to = db.run_written_and_held().unwrap().0 + 1;
     grow(&mut db, to);
-    assert_eq!(db.stream_recycled(), 1, "two megabytes were waited for");
+    assert_eq!(db.stream_recycled(), blocks_below(2), "two waits were made");
     grow(&mut db, 12 << 20);
     go.send(()).unwrap();
     made(4);

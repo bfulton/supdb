@@ -2770,7 +2770,7 @@ impl Db {
     ///
     /// A step of this that fails is kept by the caller (`Db::lost`): a
     /// file that lacks a record a commit made, which no path leaves; a sync
-    /// of the old writer's helper that had failed; the cut and its sync; the
+    /// of the old writer's or its helper's that failed; the cut and its sync; the
     /// writer over the file; a frozen list with no
     /// room behind a seal queue that stopped; and the close.
     #[cold]
@@ -2827,11 +2827,12 @@ impl Db {
             let mut opts = Db::segment_opts(&self.opts);
             self.shared.job_buffers(&mut opts);
             // Refused, the run is left as it stood, its table read on. The
-            // helper is joined first: a failed sync of its may have lost
-            // earlier commits, and no later open of the file reports it.
+            // writer is retired first, its file synced: a writeback that
+            // failed may have lost earlier commits, and the open the run
+            // goes on through is told nothing of it.
             let made =
                 d.w.0
-                    .retire_helper()
+                    .retire()
                     .and_then(|()| SegmentWriter::cut_run(&d.tmp, n))
                     .and_then(|run| PieceWriter::resume_run(&d.tmp, None, &opts, &run, run_start));
             let w = match made {
@@ -3783,9 +3784,10 @@ impl Db {
     pub(super) fn close_run(&mut self, d: Direct, table: std::sync::Arc<MemTable>) -> Result<()> {
         debug_assert_eq!(table.len(), d.committed, "a run closes between batches");
         // The landings' notes of the runs before this one: a store fed by
-        // runs alone rotates no log, which is the other place they are cut,
-        // and kept a name for each run of its life.
-        self.prune_retired();
+        // runs alone rotates no log, which is the other place they are taken,
+        // and kept a name for each run of its life. This run is handed over
+        // after, so no note of its own is taken here.
+        self.forget_retired();
         // Loose where a commit of the run is unsynced, and where its temp
         // name is behind no barrier, which after a sync of the file is a
         // barrier that failed: either way a machine's crash may take the
@@ -4133,22 +4135,27 @@ impl Db {
     /// policy syncs (`sync_wal`), and the log made to say that what
     /// follows stands past such a run (`wal_after_loose_run`).
     pub(super) fn note_loose_run(&mut self, run: LooseRun) -> Result<()> {
-        self.loose_runs.retain(|r| vault::exists(&r.tmp));
-        if !vault::exists(&run.tmp) {
-            // Landed and named already: durable, and nothing's to sync. A
-            // name the landing did not retire is one lost.
-            if self.shared.covered_retired(&run.tmp) {
+        let tmp = run.tmp.clone();
+        self.loose_runs.push(run);
+        self.forget_retired();
+        if self.loose_runs.last().is_none_or(|r| r.tmp != tmp) {
+            // Landed already: durable, and nothing's to sync.
+            return Ok(());
+        }
+        if !vault::exists(&tmp) {
+            self.loose_runs.pop();
+            // A name the landing did not retire is one lost.
+            if self.shared.covered_retired(&tmp) {
                 return Ok(());
             }
             return Err(self.keep_lost(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!(
                     "{}: a run's temp name gone that no landing retired",
-                    run.tmp.display()
+                    tmp.display()
                 ),
             )));
         }
-        self.loose_runs.push(run);
         self.say_loose_run();
         Ok(())
     }

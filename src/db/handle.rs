@@ -1108,9 +1108,10 @@ pub struct Db {
     pub(super) wal: Wal,
     pub(super) wal_id: u64,
     /// WAL files a size rotation closed (`Options::seal_rotates_wal` off),
-    /// each synced whole before the next was started, and handed to the
-    /// next seal's job: every record in them is below that seal's end, so
-    /// its durable landing's manifest covers them.
+    /// each synced whole before the next was started or listed in
+    /// `loose_wals` as well, and handed to the next seal's job: every
+    /// record in them is below that seal's end, so its durable landing's
+    /// manifest covers them.
     pub(super) closed_wals: Vec<PathBuf>,
     /// The files size rotations closed with frames the policy had not
     /// synced (`rotate_wal`), which is all that ever puts one here: an open
