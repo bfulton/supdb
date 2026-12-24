@@ -65,9 +65,12 @@ extern "C" fn watch() {
             );
         }
     }));
-    // SAFETY: registers a function that lives as long as the process.
-    let rc = unsafe { libc::atexit(end) };
-    assert_eq!(rc, 0, "the process's end is watched");
+    // Miri runs no `atexit`, and no test of a store under it.
+    if !cfg!(miri) {
+        // SAFETY: registers a function that lives as long as the process.
+        let rc = unsafe { libc::atexit(end) };
+        assert_eq!(rc, 0, "the process's end is watched");
+    }
 }
 
 extern "C" fn end() {

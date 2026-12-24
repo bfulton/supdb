@@ -575,6 +575,7 @@ pub(crate) mod lend_seal {
 /// extents are read where they lie, and a section lent at another address
 /// is copied as one a source does not lend is, into bytes aligned by their
 /// type ([`flatindex::Aligned`]).
+#[derive(Clone)]
 enum Sec {
     Lent { off: u64, len: usize },
     Owned(flatindex::Aligned, u64),
@@ -1069,6 +1070,10 @@ pub struct Blob<B: Bytes> {
 /// written it, of a buffer of its own, the next read of the inner read's
 /// place was served bytes nothing had decoded there (`tests/blob.rs`,
 /// `a_read_inside_a_read_leaves_every_later_read_right`).
+///
+/// A read made as the thread's locals are destroyed, by another local's
+/// drop, may find this one gone: it reads into buffers of its own and
+/// remembers nothing.
 struct Scratch {
     raw: Cell<Fetched>,
     dec: Cell<Vec<u8>>,
@@ -1097,7 +1102,7 @@ impl Fetched {
             self.of = None;
         }
         if run <= SCRATCH_KEEPS {
-            SCRATCH.with(|s| s.raw.set(self));
+            let _ = SCRATCH.try_with(|s| s.raw.set(self));
         }
     }
 }
@@ -1123,6 +1128,14 @@ thread_local! {
 
 /// Reader ids, one per open.
 static NEXT_BLOB_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's: how many blobs this thread has asked for their keys
+    /// (`Blob::keys`), which a walk that adds up a store's segments asks
+    /// each of.
+    pub(crate) static KEYS_ASKED: Cell<u64> = const { Cell::new(0) };
+}
 
 /// What a derived file that copies a segment's records (a form file of the z
 /// form, `db::zpages`) binds itself to, as the segment says it of itself:
@@ -1564,7 +1577,8 @@ impl<B: Bytes> Blob<B> {
         self.decodes.load(AtomicOrdering::Relaxed)
     }
 
-    /// A number no other open blob in this process has: what a cache
+    /// A number no other open blob in this process has but the plain reader
+    /// made of this one over its mapping (`Blob::plain`): what a cache
     /// derived from one blob is keyed by, so it cannot be read against
     /// another over the same range. The caches are the engine's, which
     /// the wasm build has none of, so the accessor is compiled where a
@@ -1575,6 +1589,8 @@ impl<B: Bytes> Blob<B> {
     }
 
     pub fn keys(&self) -> usize {
+        #[cfg(test)]
+        KEYS_ASKED.with(|n| n.set(n.get() + 1));
         match &self.index {
             Index::Flat { idx, .. } => idx.len(),
             Index::Sparse(s) => s.hdr.nkeys,
@@ -1591,6 +1607,16 @@ impl<B: Bytes> Blob<B> {
 
     pub fn blocks(&self) -> usize {
         self.blocks.len()
+    }
+
+    /// The file's bytes outside its key section, the most its blocks take;
+    /// zero for a file with none.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn block_region_most(&self) -> u64 {
+        if self.blocks() == 0 {
+            return 0;
+        }
+        self.src.len().saturating_sub(self.index_bytes() as u64)
     }
 
     /// (generation, milliseconds) of the checkpoint this reader opened.
@@ -2483,14 +2509,14 @@ impl<B: Bytes> Blob<B> {
     /// The span of a block the thread's decompression buffer holds, when
     /// it is this reader's.
     fn dec_at(&self) -> Option<(u32, usize, usize)> {
-        SCRATCH.with(|s| match s.dec_at.get() {
-            Some((id, b, lo, hi)) if id == self.id => Some((b, lo, hi)),
+        match SCRATCH.try_with(|s| s.dec_at.get()) {
+            Ok(Some((id, b, lo, hi))) if id == self.id => Some((b, lo, hi)),
             _ => None,
-        })
+        }
     }
 
     fn set_dec_at(&self, at: Option<(u32, usize, usize)>) {
-        SCRATCH.with(|s| s.dec_at.set(at.map(|(b, lo, hi)| (self.id, b, lo, hi))));
+        let _ = SCRATCH.try_with(|s| s.dec_at.set(at.map(|(b, lo, hi)| (self.id, b, lo, hi))));
     }
 
     /// Verify only the chunks `lo..hi` of a block actually touches.
@@ -2641,7 +2667,7 @@ impl<B: Bytes> Blob<B> {
             if b > un || un > raw.len().saturating_mul(block::LZ4_MAX_RATIO) {
                 return Err(corrupt("extent runs past its block"));
             }
-            let mut dec = SCRATCH.with(|s| s.dec.take());
+            let mut dec = SCRATCH.try_with(|s| s.dec.take()).unwrap_or_default();
             // What the buffer holds when the callback is called: what it
             // is put back under.
             let mut held = None;
@@ -2686,7 +2712,7 @@ impl<B: Bytes> Blob<B> {
             if b - a > SCRATCH_KEEPS {
                 (dec, held) = (Vec::new(), None);
             }
-            SCRATCH.with(|s| s.dec.set(dec));
+            let _ = SCRATCH.try_with(|s| s.dec.set(dec));
             self.set_dec_at(held);
             r
         })();
@@ -2712,7 +2738,7 @@ impl<B: Bytes> Blob<B> {
         lent: &'b mut Option<Fetched>,
     ) -> Result<&'b [u8]> {
         let (at, n) = (block_at(&loc, span.start), span.len());
-        let held = lent.insert(SCRATCH.with(|s| s.raw.take()));
+        let held = lent.insert(SCRATCH.try_with(|s| s.raw.take()).unwrap_or_default());
         let skip = held
             .of
             .filter(|&(id, from)| id == self.id && from <= at)
@@ -4748,6 +4774,61 @@ impl Blob<crate::bytes::MmapBytes> {
         )?;
         let checks = blob.check_as_read(opts, None)?;
         Ok((blob, checks))
+    }
+
+    /// This reader with its source lent on the bounds check alone, over the
+    /// mapping it has: what a reader checked as it is read (`check_as_read`)
+    /// is once every piece has held its word. The same reader otherwise --
+    /// its identity, what it parsed and the chunks it verified -- since
+    /// every offset and every address taken of the one is the other's.
+    /// `None` for a source with no mapped file under it, and for a sparse
+    /// index, which no store reads.
+    pub(crate) fn plain(&self) -> Option<Self> {
+        // Taken apart by name, so that a field added is said to be carried
+        // or made again here.
+        let Blob {
+            src,
+            index,
+            blk,
+            blocks,
+            generation,
+            timestamp,
+            block_sums,
+            opts,
+            verified,
+            open_ahead,
+            id,
+            chunk,
+            decodes,
+            #[cfg(debug_assertions)]
+            advised_random,
+        } = self;
+        let Index::Flat { key, idx } = index else {
+            return None;
+        };
+        let word = |w: &AtomicU64| AtomicU64::new(w.load(AtomicOrdering::Relaxed));
+        Some(Blob {
+            src: src.plain()?,
+            index: Index::Flat {
+                key: key.clone(),
+                idx: idx.clone(),
+            },
+            blk: blk.clone(),
+            blocks: *blocks,
+            generation: *generation,
+            timestamp: *timestamp,
+            block_sums: *block_sums,
+            opts: *opts,
+            verified: verified.iter().map(word).collect(),
+            open_ahead: *open_ahead,
+            id: *id,
+            chunk: *chunk,
+            decodes: word(decodes),
+            #[cfg(debug_assertions)]
+            advised_random: std::sync::atomic::AtomicBool::new(
+                advised_random.load(AtomicOrdering::Relaxed),
+            ),
+        })
     }
 
     /// Up to `max` pieces of the key section that `checks` has not

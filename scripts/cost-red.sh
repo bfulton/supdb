@@ -113,6 +113,10 @@
 #      with the flag scripts/cost.sh links its probes with
 #      (`cost.sh --probe-link`), valgrind reads and counts. The same program
 #      off that page, with RELRO, is read: the layout is the cause.
+#   H. the job's own script with the buffered load's stores at 100,000 keys, past
+#      where the segment writer's helper thread starts: exit 2, the thread
+#      named, and no count of the head's. And with the thread's name in it
+#      another: exit 2 over the durable load, in which it starts.
 # S, B, W, T and C count the point read alone, U the scan, K the ordered load
 # and Q the shared table, and all eight build in the count's own target, at
 # its fixed path (scripts/cost.sh), which keeps RocksDB built from one run to
@@ -911,7 +915,7 @@ RS
 }
 mk() { # out [link flag]: built by the repository's toolchain
     (cd "$ROOT" && rustc -O ${2:+-C "link-arg=$2"} -o "$r/$1" "$r/p.rs") >"$r/$1.log" 2>&1 ||
-        fail "R: the program did not build; see $r/$1.log"
+        { python3 "$ROOT/scripts/said.py" "$r/$1.log"; fail "R: the program did not build; see $r/$1.log"; }
 }
 # The writable segments as (vaddr, file offset end) and RELRO's end.
 layout() { # binary -> `relro_file_end%page data_vaddr%page writable_loads`
@@ -928,7 +932,8 @@ print("none" if relro is None else relro, rw[-1] % 4096 if rw else "none", len(r
 }
 read_syms() { # binary -> 1 where valgrind read its symbols and the toggle counted
     valgrind -v --tool=callgrind --callgrind-out-file="$r/cg.out" --collect-atstart=no \
-        --toggle-collect='p::work' "$1" 100000 >/dev/null 2>"$r/vg.log" || fail "R: valgrind failed; see $r/vg.log"
+        --toggle-collect='p::work' "$1" 100000 >/dev/null 2>"$r/vg.log" ||
+        { python3 "$ROOT/scripts/said.py" "$r/vg.log"; fail "R: valgrind failed; see $r/vg.log"; }
     if grep -q "Reading syms from $1\$" "$r/vg.log" &&
         callgrind_annotate --auto=no --inclusive=no "$r/cg.out" | grep -q 'p::work'; then
         echo 1
@@ -968,9 +973,28 @@ echo "cost-red: R ok (padding $fit)"
 rm -rf "$r"
 }
 
+step_H() {
+# H. A count the device has a say in, and a name that finds nothing.
+helper() { # name old new probe said
+    cp "$ROOT/scripts/cost.sh" "$R/$1.sh"
+    edit "$R/$1.sh" "$2" "$3"
+    st=0
+    env -u COST_TARGET -u COST_BASE_TARGET -u COST_HEAD_TARGET COST_DIR="$R/w" \
+        sh "$R/$1.sh" HEAD "$4" >"$R/$1.log" 2>&1 || st=$?
+    shown "$1"
+    [ "$st" = 2 ] && grep -q "$5" "$R/$1.log" || fail "H: $1: the job exited $st"
+    [ ! -e "$R/w/out/head.$4.self" ] || fail "H: $1: the head was counted all the same"
+}
+helper H1 'load_only|supdb-ingest 10000 6' 'load_only|supdb-ingest 100000 1' load_buffered \
+    "base load_buffered started the segment writer's helper thread"
+helper H2 "grep -c 'WriterHelper>::spawn'" "grep -c 'NoSuchThread>::spawn'" load_durable \
+    "base load_durable names no start of the segment writer's helper thread"
+echo "cost-red: H ok"
+}
+
 # Every step, the quick ones first. tests/source.rs holds this list to the
 # steps above, and the legs of .github/workflows/cost.yml to both.
-STEPS="A G R V S B W U K T C Q"
+STEPS="A G R V S B W U K T C Q H"
 # The steps with no edit of the tree have nothing to anchor.
 anchored && default="V B W U K T C Q" || default=$STEPS
 for step in ${COST_RED_STEPS:-$default}; do

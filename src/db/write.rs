@@ -259,6 +259,8 @@ impl Db {
         self.fs().log_gen.set(st.gen);
         self.fs().log_seen.set(0);
         self.note_over(st);
+        #[cfg(debug_assertions)]
+        self.check_carried(st);
     }
 
     /// The open's fsync of each pending segment it took, and of the
@@ -1593,13 +1595,8 @@ impl Db {
     pub(super) fn max_seg_key(segs: &[std::sync::Arc<Seg>]) -> Vec<u8> {
         let mut best: Vec<u8> = Vec::new();
         for s in segs {
-            let b = s.raw();
-            if b.keys() > 0 {
-                if let Some(k) = b.key_at(b.keys() - 1) {
-                    if k > best.as_slice() {
-                        best = k.to_vec();
-                    }
-                }
+            if *s.last > *best {
+                best = s.last.to_vec();
             }
         }
         best
@@ -2730,7 +2727,9 @@ impl Db {
             Err(e) => return Err(self.keep_lost(e)),
         };
         // The writer's own tables and snapshot name the table that goes,
-        // and its scans may have filed the staged writes into them.
+        // and its scans may have filed the staged writes into them. A pass
+        // of the upkeep thread's gives up what it makes of them.
+        raise_pass(self.bring_fs_home_to_drop());
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
         self.fs().snap_stale.borrow_mut().clear();
@@ -2913,7 +2912,9 @@ impl Db {
     /// a run of ordered ingest -- the batch staged again in order goes to
     /// a run as it would have. The greatest key of the segments, of every
     /// frozen table and of the live one, as the open counts it
-    /// (`max_key_of`).
+    /// (`max_key_of`): a segment's as it was opened or published
+    /// (`Seg::last`), since a last key damaged since would answer a lower
+    /// one, and a put of a key the store holds would go to a run.
     #[cold]
     #[inline(never)]
     pub(super) fn recount_max_key(&mut self) {
@@ -3132,6 +3133,11 @@ impl Db {
     /// `commit_direct` with a batch for the run's file.
     #[inline(always)]
     pub(super) fn commit_run_batch(&mut self) -> Result<()> {
+        // A failure the run's helper met is kept from here, as one of the
+        // log's is, before a byte of the batch is written.
+        if self.direct.as_ref().is_some_and(|d| d.w.0.helper_told()) {
+            return Err(self.run_helper_failed());
+        }
         if self.direct.is_none() {
             // In the file made ahead where it is ready (`Options::run_spare`):
             // its name is behind a directory sync already, so the run asks
@@ -3170,6 +3176,10 @@ impl Db {
             let mut opts = Db::segment_opts(&self.opts);
             self.shared.job_buffers(&mut opts);
             let mut w = PieceWriter::create(&tmp, &opts, 0, self.opts.inline_bytes)?;
+            // Where each commit syncs, its sync has covered every block.
+            if self.opts.sync != SyncPolicy::Always {
+                w.set_gives_up();
+            }
             // A run whose file is a memory file until its envelope has no
             // file to watch.
             let memory_file = self.r.mem().after & RUN_LOGGED != 0;
@@ -3246,7 +3256,6 @@ impl Db {
                 let payload = mem.stream_payload() - d.payload_from;
                 let first = mem.entry(a);
                 let last = mem.entry(b - 1);
-                let shape = mem.stream_record_shape(last);
                 #[cfg(debug_assertions)]
                 {
                     let (mut bytes, mut pay) = (0usize, 0u64);
@@ -3272,14 +3281,13 @@ impl Db {
                     b - a,
                     to - d.stream_from,
                     payload,
-                    shape,
                 )?;
                 d.payload_from = mem.stream_payload();
             } else {
                 for i in d.committed..mem.len() {
                     let e = mem.entry(i);
-                    let (rec_len, tail_at, vlen) = mem.stream_record_shape(e);
-                    d.w.put_encoded(mem.key_of(e), rec_len, tail_at, vlen)?;
+                    let (rec_len, _, vlen) = mem.stream_record_shape(e);
+                    d.w.put_encoded(mem.key_of(e), rec_len, vlen)?;
                 }
             }
             let to = mem.stream_tail(wk.writing());
@@ -3366,20 +3374,28 @@ impl Db {
         let mem: &MemTable = self.r.mem();
         mem.commit(self.wkey.writing());
         if mapped > 0 {
-            // The blocks the file holds whole and synced given up, their
-            // records read through the run's mapping from here on: its
-            // length published first, so a reader that finds a block gone
-            // finds the bytes. Synced, since a page the device refuses is
-            // clean and may leave the cache, and a block given up above it
-            // was its records' other copy. And only of a batch that is
+            // The blocks the device has taken whole given up, their records
+            // read through the run's mapping from here on: its length
+            // published first, so a reader that finds a block gone finds
+            // the bytes. A reader is given bytes from memory, or from a
+            // file whose sync, or whose waited-for writeback, has returned
+            // `Ok`: a page the device refuses is clean and may leave the
+            // cache, and a block given up above it was its records' other
+            // copy. And only of a batch that is
             // committed: a failure cuts the file back to the commit before
             // (`unwrite_run_batch`), and a reader of the batch staged reads
             // it in its blocks.
             let shared: &Shared = &self.r.shared;
             let d = self.direct.as_ref().expect("opened above");
-            // Never back, where the helper's extent no longer counts.
-            let gone = mem.run_flushed.load(AtomicOrdering::Relaxed);
-            let held = mapped.min(d.w.file_synced()).max(gone);
+            let held = if due {
+                // The sync above returned, over all the file held.
+                debug_assert!(mapped <= d.w.file_taken());
+                mapped
+            } else {
+                // Never back, where the helper's extent no longer counts.
+                let gone = mem.run_flushed.load(AtomicOrdering::Relaxed);
+                mapped.min(d.w.file_taken()).max(gone)
+            };
             mem.set_run_flushed(held);
             let n = mem.recycle_stream(self.wkey.writing(), held, &shared.readers);
             shared
@@ -3481,6 +3497,15 @@ impl Db {
             SealCounts::add(&self.shared.seal_counts.run_names, 1);
         }
         Ok(())
+    }
+
+    /// The failure the open run's helper stored, kept (`run_failed`).
+    #[cold]
+    #[inline(never)]
+    fn run_helper_failed(&mut self) -> std::io::Error {
+        let d = self.direct.as_mut().expect("the caller found its helper");
+        let e = d.w.0.helper_failed().expect("the caller found its failure");
+        self.run_failed(e)
     }
 
     /// A failed sync of the run's file: a write's failure is the answer,
@@ -3600,6 +3625,7 @@ impl Db {
                     file,
                     named: d.named,
                     failed: None,
+                    helper: d.w.0.helper_word(),
                 }),
                 None => {
                     debug_assert!(
@@ -3616,6 +3642,7 @@ impl Db {
                             file,
                             named: d.named,
                             failed: None,
+                            helper: d.w.0.helper_word(),
                         }),
                         Err(e) => {
                             let _ = self.keep_lost(e);

@@ -73,6 +73,10 @@ the open, and refuses a newer one by its version.
   filesystem without hard links a range is merged where it would have been
   promoted.
 - A block that cannot be read fails the scan that reads it, and no commit.
+- A cursor answers a store's damage at the page that met it, where it handed
+  the page over.
+- An open refuses a store where a segment's last key does not read, under every
+  `KeyCheck`; the option says so.
 - An open whose logs hold more than one memtable addresses replays them into
   several, where it was refused.
 - A store past about 11 GiB of data with large values seals more often: the
@@ -153,6 +157,15 @@ the open, and refuses a newer one by its version.
 - Browser: an S3 key may hold any characters, but no segment `.` or `..`.
 - A scan made inside another scan's callback, through the same handle, no longer
   panics in a store larger than memory.
+- `Db::reader` called inside a scan's callback no longer panics.
+- A scan over a tail of unsealed keys holds a part of the block cache's budget
+  and no more: the copy of a block stays within an eighth of
+  `Options::scan_cache_bytes`, its build within what is free of it, and a walk
+  merges 4,096 keys at a time. The builds going on at one time, over every
+  handle, share half of the budget.
+- With `ReadAdvice::Prefetch`, a scan asks for the values it walks and not for
+  as many keys of every segment.
+- A scan no longer fails for a damaged block elsewhere in the partition.
 
 ## 0.1.0 (2026-12-03)
 

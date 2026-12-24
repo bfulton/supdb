@@ -178,6 +178,20 @@ impl Maint {
         }
     }
 
+    /// The builds at the merges' finishes and the crossing's rewarm waited
+    /// out, holding nothing the cache may be asked for (`Reader::unlent`):
+    /// a build reads its segment through the cache and rests for it to be
+    /// given back, which is a wait for this thread's pin.
+    pub(super) fn join_z_finishes(&mut self) {
+        let rewarm = self.z_rewarm.take();
+        self.r.unlent(|| {
+            z_finish_wait(&self.shared);
+            if let Some(h) = rewarm {
+                let _ = h.join();
+            }
+        });
+    }
+
     /// What the writer waits for; see `MaintAsk`.
     pub(super) fn answer(&mut self, ask: MaintAsk) -> Result<()> {
         match ask {
@@ -203,8 +217,7 @@ impl Maint {
                         break;
                     }
                 }
-                z_finish_wait(&self.shared);
-                self.z_rewarm_join();
+                self.join_z_finishes();
                 self.z_join_asks();
                 self.z_raw_settle();
                 self.sync_owed_slot(true)
@@ -228,8 +241,7 @@ impl Maint {
             MaintAsk::ZSettle => {
                 self.join_seal(false)?;
                 self.join_compact()?;
-                z_finish_wait(&self.shared);
-                self.z_rewarm_join();
+                self.join_z_finishes();
                 self.z_join_asks();
                 // Every partition given its form file or its reason, one
                 // build at a time, with whatever lands meanwhile landed:
@@ -506,7 +518,8 @@ impl Maint {
     /// Whether nothing is in flight and nothing is owed: no seal, merge,
     /// build, warm, sample or rewarm, no landing or look the loop would
     /// make again at its next turn whatever happened meanwhile, and the
-    /// controller (`ZPages::Auto`) at the raw gate, settled. Each word read
+    /// controller (`ZPages::Auto`) at the raw gate, settled, or watching a
+    /// store it may have work for later (`watch_rest`). Each word read
     /// here is one whose change wakes the thread, or one the loop itself
     /// writes. Anything this does not know of keeps the loop polling.
     /// A stopped seal queue (`Shared::seal_wedged`, `seals_stopped`) is
@@ -542,6 +555,9 @@ impl Maint {
             && self.z_sampling.is_none()
             && self.z_rewarm.is_none()
             && self.spares.is_empty()
+            // The segments a stretch of commits left the kernel's advice are
+            // put back a step at a time (`quiet_look`).
+            && self.quiet.is_empty()
             && self.retiring_tmps.is_empty())
         {
             return false;
@@ -552,7 +568,15 @@ impl Maint {
             || sh.z_redrop_owe.load(AtomicOrdering::Acquire)
             || sh.z_finish_live.load(AtomicOrdering::Acquire) != 0
             || sh.retired_heads.len() > 0
+            // The trim thread unparks this one, but a wait in the turn's
+            // own work may have taken that.
+            || sh.refill_due.load(AtomicOrdering::Acquire)
         {
+            return false;
+        }
+        // Pieces of a key section to verify, or a segment to return
+        // (`key_check_step`).
+        if sh.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY != 0 && self.key_checks_owed() {
             return false;
         }
         if self.plan_unlooked() {
@@ -577,9 +601,19 @@ impl Maint {
             return false;
         }
         if self.z_auto {
-            if self.shared.zgate.load() != zselect::GATE_RAW
-                || self.zsel.phase() != zselect::Phase::Fits
-                || self.z_past_fill
+            // In SUSPECT it looks at its clock (`clock_due`), and a read
+            // wakes it: a neighbour that refaults keeps the selector there
+            // for as long as it goes on, with nothing for this store to do.
+            // A store past the fill share (`z_past_fill`) sleeps so as well:
+            // the heads it copies (`z_heads_look`) are for scans.
+            let suspect = self.zsel.phase() == zselect::Phase::Suspect;
+            let gate = if suspect {
+                zselect::GATE_CENSUS
+            } else {
+                zselect::GATE_RAW
+            };
+            if self.shared.zgate.load() != gate
+                || !(suspect || self.zsel.phase() == zselect::Phase::Fits)
                 || self.z_ask_pending
                 || self.z_conv_waits
             {
@@ -602,8 +636,9 @@ impl Maint {
     }
 
     /// Asleep with no deadline, or with only the clock's own work's
-    /// (`clock_due`): the flag raised and, under the controller, the raw
-    /// gate marked (`ZGate::sleep`), so that the first read under the
+    /// (`clock_due`) or the next look at a store the selector suspects
+    /// or one past the fill share (`watch_rest`): the flag raised and,
+    /// under the controller, the raw gate marked (`ZGate::sleep`), so that the first read under the
     /// census wakes the thread; a job, a landing's thread, a read that
     /// asks for the store's shaping, a test's seam, the close and a crash
     /// unpark it as they did. The sleep's length, for `second_look`'s
@@ -614,7 +649,19 @@ impl Maint {
         if self.plan_unlooked() {
             return None;
         }
-        let clock = self.clock_due();
+        let mut clock = self.clock_due();
+        let mut rest = std::time::Duration::ZERO;
+        if self.z_auto && (self.zsel.phase() == zselect::Phase::Suspect || self.z_past_fill) {
+            rest = if self.zsel.calming() {
+                SHORT_LOOK_PERIOD
+            } else {
+                watch_rest_after(self.watch_rest)
+            };
+            clock = Some(clock.map_or(rest, |c| c.min(rest)));
+            // Read afresh at the next step: what the group refaulted while
+            // the store rested is no interval's (`z_refault_delta`).
+            self.z_census_refaults = None;
+        }
         raise_asleep(&self.shared.idle_asleep.0);
         if self.z_auto {
             self.shared.zgate.sleep();
@@ -649,6 +696,8 @@ impl Maint {
                 return Some(MAINT_POLL);
             }
         }
+        // Taken only here: a look at the floor is no rest to double.
+        self.watch_rest = rest;
         Some(clock.unwrap_or(IDLE_FOREVER))
     }
 
@@ -673,6 +722,7 @@ impl Maint {
         }
         if !mine {
             self.quiet_looks = 0;
+            self.watch_rest = std::time::Duration::ZERO;
         }
     }
 
@@ -788,7 +838,9 @@ impl Maint {
         };
         let names = front.readable.get().cloned().unwrap_or_default();
         let facts = front.readable.facts.get().cloned().unwrap_or_default();
-        let table = front.table.clone();
+        let Some(table) = front.table.clone() else {
+            return Ok(());
+        };
         let t = std::time::Instant::now();
         self.shared.drain_steps.stamp(8);
         match self.land_readable(&names, &facts, &table, defer_dir) {
@@ -796,6 +848,7 @@ impl Maint {
                 self.shared.drain_steps.stamp(9);
                 if let Some(s) = self.sealing.front_mut() {
                     s.landed = true;
+                    s.table = None;
                     s.dir_owed = owed;
                 }
                 SealCounts::add(
@@ -1244,6 +1297,7 @@ impl Maint {
             flush_owed: false,
             chain_life: 0,
             idle_life: 0,
+            idle_none: None,
             wake: None,
             shaped_at: 0,
             zbuild: None,
@@ -1259,6 +1313,7 @@ impl Maint {
                 sel
             },
             z_auto,
+            limit_looked: None,
             z_trace: switch!("SUPDB_ZPAGES_TRACE"),
             merge_trace: switch!("SUPDB_MERGE_TRACE"),
             plan_marks: [0.0; 4],
@@ -1266,8 +1321,10 @@ impl Maint {
             replan_owed: false,
             short_last: None,
             quiet_looks: 0,
+            watch_rest: std::time::Duration::ZERO,
             trim_stands: None,
             trim_clock: false,
+            trim_last: None,
             floor_look: false,
             z_last_collect: None,
             z_epoch: std::time::Instant::now(),
@@ -1277,6 +1334,13 @@ impl Maint {
             z_census_on: false,
             z_census_last: ZCensusSums::default(),
             z_census_refaults: None,
+            z_refill: 0,
+            z_refill_cures: false,
+            z_refill_came: None,
+            z_kept: (0, std::time::Duration::ZERO),
+            z_lately: Lately::default(),
+            z_walked: 0,
+            z_waited: 0,
             z_census_slots: Vec::new(),
             z_want_build: false,
             z_sampling: None,
@@ -1286,6 +1350,14 @@ impl Maint {
             z_handed_gen: u64::MAX,
             z_refresh_due: false,
             z_leaves_raw: false,
+            fill_bounded: false,
+            fill_wait: 0,
+            fill_faults: 0,
+            z_loading: false,
+            z_commits_read: 0,
+            quiet: Vec::new(),
+            quiet_at: 0,
+            z_log_mark: 0,
             z_misfit_caches: false,
             z_past_fill: false,
             z_coding_pick: None,
@@ -1298,6 +1370,7 @@ impl Maint {
             z_land_sus: false,
             z_land_reason: std::cell::Cell::new(u8::MAX),
             z_crossed: false,
+            z_retired: false,
             z_ask_pending: false,
             z_block_built: (0, 0),
             z_land_due: false,
@@ -1390,16 +1463,16 @@ impl Maint {
         hi.is_none()
     }
 
-    /// Whether `name` is an input of a merge in flight. A promotion renames what it promotes, and a merge's landing
+    /// The inputs of the merges in flight, to ask names among them: once
+    /// for a look over the partitions, and not a walk of them a partition.
+    /// A promotion renames what it promotes, and a merge's landing
     /// replaces its inputs by name, so a partition promoted under a merge
     /// survived its landing beside the outputs that replaced it: two
     /// generations of partitions over one range, and the next merge over
     /// them found keys outside every fence it was given. The ranges it
     /// holds wait for it instead.
-    pub(super) fn in_flight_input(&self, name: &str) -> bool {
-        self.compacting
-            .iter()
-            .any(|m| m.inputs.iter().any(|n| n == name))
+    pub(super) fn in_flight_inputs(&self) -> Among<'_> {
+        Among::of(self.compacting.iter().flat_map(|m| &m.inputs))
     }
 
     /// A merge's writers' options (`Db::segment_opts`), their arrays
@@ -1608,9 +1681,9 @@ impl Maint {
                 return Err(e);
             }
         };
-        if !landed {
+        if let (false, Some(table)) = (landed, &table) {
             let facts = readable.facts.get().cloned().unwrap_or_default();
-            if let Err(e) = self.land_readable(&names, &facts, &table, false) {
+            if let Err(e) = self.land_readable(&names, &facts, table, false) {
                 self.stop_seals(&e);
                 self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
                 return Err(e);
@@ -1752,10 +1825,11 @@ impl Maint {
             // time over an ordered load, inside the sync the load ends in.
             // Counted through the `Arc` it is published in: counted before
             // it, the segment was moved once more on its way into it.
+            let random = self.opens_random();
             let seg = std::sync::Arc::new(Seg::open_landed(
                 &self.dir,
                 name,
-                self.advice_random(),
+                random,
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
                 facts.get(i).cloned().flatten(),
@@ -1770,10 +1844,8 @@ impl Maint {
         self.r.reads_pinned();
         // SAFETY: this handle is pinned for its operation, as the publish
         // below reads the state.
-        let live = std::sync::Arc::ptr_eq(
-            &unsafe { &*self.shared.state.load(AtomicOrdering::Acquire) }.mem,
-            table,
-        );
+        let now = unsafe { &*self.shared.state.load(AtomicOrdering::Acquire) };
+        let live = std::sync::Arc::ptr_eq(&now.mem, table);
         let fresh = if live {
             SealCounts::add(&self.shared.seal_counts.landing_tables, 1);
             // Bound by its records as every table the writer makes is
@@ -1785,9 +1857,12 @@ impl Maint {
                 // What a merge over the set this publishes would hold for
                 // its cuts, which the room a fresh table is given leaves
                 // out.
-                &segs,
+                Standing {
+                    segs: &segs,
+                    ..self.shared.standing(now)
+                },
                 &self.shared.seal_counts.publishes,
-                Platform::Unread,
+                Platform::Unread(&self.shared.table_pool.3),
             )?;
             t.born = self.shared.readers.birth();
             t.recs_bound
@@ -1950,7 +2025,7 @@ impl Maint {
             // shuffled load ends in.
             if self.opts.land_bounds_read
                 && (self.shared.writer_forms_off.load(AtomicOrdering::Acquire)
-                    || self.shared.tables_bytes.load(AtomicOrdering::Relaxed) == 0)
+                    || self.shared.own().block_tables.load(AtomicOrdering::Relaxed) == 0)
                 && self.shared.table_handles.load(AtomicOrdering::Relaxed) == 0
             {
                 self.shared
@@ -2185,14 +2260,35 @@ impl Maint {
         }
         self.idle_life = life;
         let op = self.op();
+        if self.idle_settled() {
+            SealCounts::add(&self.shared.seal_counts.plans_kept, 1);
+            self.plan_made();
+            return;
+        }
         let base = self.opts.l0_trigger.max(1);
+        self.idle_none = Some((self.state().gen, std::time::Instant::now()));
+        self.merge_unstarted = None;
         let done = self.plan_merges(base);
+        // A merge the system refused a thread for is due still.
+        if done.is_err() || self.merge_unstarted.is_some() {
+            self.idle_none = None;
+        }
         SealCounts::add(&self.shared.seal_counts.plans, 1);
         self.plan_made();
         if let Err(e) = done {
             self.post(e);
         }
         drop(op);
+    }
+
+    /// Whether an idle plan now would find what the last one did, which
+    /// started nothing: a scan alone makes no range due, and the plan is a
+    /// walk of every segment at each turn of the loop beside the scans.
+    fn idle_settled(&self) -> bool {
+        self.idle_none.is_some_and(|(gen, looked)| {
+            let due = |f: &FailedMerge| f.until > looked && f.until <= std::time::Instant::now();
+            gen == self.state().gen && !self.failing.iter().any(due)
+        })
     }
 
     /// Whether the writer's block forms leave the store's pieces to its
@@ -2218,12 +2314,9 @@ impl Maint {
             || !self.shared.points_far.load(AtomicOrdering::Acquire)
     }
 
-    /// Whether scans are near (`Shared::scans_far_at`): a scan in the
-    /// store's life, and none of the writer's seals since it has found the
-    /// store two stores' worth of writes past it.
+    /// `Shared::scans_near`.
     pub(super) fn scans_near(&self) -> bool {
-        let life = self.scan_life();
-        life > 0 && self.shared.scans_far_at.load(AtomicOrdering::Acquire) != life
+        self.shared.scans_near()
     }
 
     pub(super) fn publish_segs(&mut self, segs: Vec<std::sync::Arc<Seg>>) {
@@ -2445,6 +2538,9 @@ impl Maint {
         fresh: Option<std::sync::Arc<MemTable>>,
     ) {
         self.r.reads_pinned();
+        if landed.is_some() {
+            self.limit_look();
+        }
         let l0_aligned = sort_segs(&mut segs);
         let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         // One fresh table for every attempt: a landing that lost the swap
@@ -2464,6 +2560,7 @@ impl Maint {
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
         let store_bytes = Db::store_bytes_of(&self.dir, &segs);
         let data_bytes = Db::data_bytes_of(&segs);
+        let part_totals = PartTotals::of(&segs);
         self.shared
             .raw_ahead
             .store(raw_ahead_on(data_bytes), AtomicOrdering::Relaxed);
@@ -2473,6 +2570,12 @@ impl Maint {
         loop {
             debug_assert!(self.r.depth.get() > 0, "a state read under no pin");
             let cur_p = self.shared.state.load(AtomicOrdering::Acquire);
+            // The library's own tests' hold: a publish that lands no table
+            // held between its load of the state and its use of it.
+            #[cfg(test)]
+            if landed.is_none() {
+                Db::kept_held(&self.shared, 1);
+            }
             // SAFETY: this handle is pinned for its operation, and a state
             // is freed only past every pinned slot.
             let cur = unsafe { &*cur_p };
@@ -2533,6 +2636,11 @@ impl Maint {
                 mem,
                 frozen,
                 gen: cur.gen + 1,
+                forms_gen: if landed.is_none() && Db::same_blobs(&cur.segs, &segs) {
+                    cur.forms_gen
+                } else {
+                    cur.gen + 1
+                },
                 born: 0,
                 lives: cur.lives + u64::from(swapped_live),
                 replaced: std::sync::Mutex::new(
@@ -2541,6 +2649,7 @@ impl Maint {
                 mean_key_bytes,
                 store_bytes,
                 data_bytes,
+                part_totals,
                 l0_aligned,
                 parts,
                 piece_runs: piece_runs.clone(),
@@ -2603,8 +2712,8 @@ impl Maint {
             // store far from its limit pays the question alone.
             if Options::room_near(&self.shared.table_pool) {
                 // SAFETY: just published, and this operation is pinned.
-                let live = &unsafe { &*p }.mem;
-                room_reread(&self.opts, &self.shared, live, &segs);
+                let st = unsafe { &*p };
+                room_reread(&self.opts, &self.shared, &st.mem, self.shared.standing(st));
             }
             retire_state(&self.shared, cur_p);
             break;
@@ -3077,13 +3186,15 @@ impl Maint {
                 rest.push(f);
                 continue;
             }
-            // The partition's last key, or nothing if it is empty.
-            let floor: Option<Vec<u8>> = {
-                let b = self.segs()[pi].raw();
-                if b.keys() == 0 {
-                    None
-                } else {
-                    b.key_at(b.keys() - 1).map(|k| k.to_vec())
+            // The partition's last key, or nothing if it is empty: one that
+            // does not read leaves the range to the merge, which refuses a
+            // damaged input by its name.
+            let floor: Option<Vec<u8>> = match self.segs()[pi].last_key() {
+                Ok(k) => k.map(<[u8]>::to_vec),
+                Err(e) => {
+                    self.z_refused(&format!("promotion: {e}"));
+                    rest.push(f);
+                    continue;
                 }
             };
             // Counted before the renames, which change the fences the
@@ -3187,11 +3298,8 @@ impl Maint {
             .filter(|(_, s)| s.level == 0)
             .map(|(i, _)| i)
             .collect();
-        if pieces.is_empty()
-            || pieces
-                .iter()
-                .any(|&i| self.in_flight_input(&self.segs()[i].name))
-        {
+        let in_flight = self.in_flight_inputs();
+        if pieces.is_empty() || pieces.iter().any(|&i| in_flight.has(&self.segs()[i].name)) {
             if !pieces.is_empty() {
                 self.z_refused("promotion: a full-range piece is a merge's input");
             }
@@ -3280,8 +3388,9 @@ impl Maint {
         counted: (u64, u64),
     ) -> Result<Promotion> {
         let (mut linked, mut no_links) = (0, false);
-        let segs = match self.link_promoted(&named, &mut linked, &mut no_links) {
-            Ok(segs) => segs,
+        let Linked { segs, replaced } = match self.link_promoted(&named, &mut linked, &mut no_links)
+        {
+            Ok(made) => made,
             Err(e) => {
                 self.unlink_promoted(&named[..linked]);
                 if no_links {
@@ -3296,6 +3405,10 @@ impl Maint {
         SealCounts::add(&counts.promoted, counted.0);
         SealCounts::add(&counts.promoted_open, counted.1);
         self.publish_segs(segs);
+        for (old, new) in &replaced {
+            self.builds_follow(old, new);
+            self.advice_follows(old, new, false);
+        }
         self.publish()?;
         let old_names: Vec<String> = named.into_iter().map(|(_, old, _)| old).collect();
         self.retire_segs(&old_names);
@@ -3339,14 +3452,17 @@ impl Maint {
     /// A promotion up to its publish: each segment linked under its new
     /// name and opened there, the links made durable, and the live set
     /// that has them. `linked` counts the names made, and `no_links` says
-    /// the error is a link's, refused for good.
+    /// the error is a link's, refused for good. The segments replaced are
+    /// left as they stood, whatever the outcome: what a promoted one takes
+    /// over it shares.
     pub(super) fn link_promoted(
         &mut self,
         named: &[(usize, String, String)],
         linked: &mut usize,
         no_links: &mut bool,
-    ) -> Result<Vec<std::sync::Arc<Seg>>> {
+    ) -> Result<Linked> {
         let mut segs = self.segs().to_vec();
+        let mut replaced = Vec::with_capacity(named.len());
         for (si, old, new) in named {
             let si = *si;
             if let vault::Linked::NoLinks(e) = self.link_name(old, new)? {
@@ -3367,11 +3483,12 @@ impl Maint {
             // it verified is not hashed again and a piece that failed under
             // it stays failed; and unchecked where it had none, the open
             // having verified it or its writer handed it.
+            let random = self.opens_random();
             let opened = match segs[si].lazy.as_ref().and_then(|l| l.keys.clone()) {
                 Some(checks) if !checks.all() => Seg::open_first_read(
                     &self.dir,
                     new,
-                    self.advice_random(),
+                    random,
                     self.opts.read_advice != ReadAdvice::Normal,
                     self.opts.segment.checksums,
                     &self.shared.store_checks,
@@ -3380,7 +3497,7 @@ impl Maint {
                 _ => Seg::open(
                     &self.dir,
                     new,
-                    self.advice_random(),
+                    random,
                     self.opts.read_advice != ReadAdvice::Normal,
                     self.opts.segment.checksums,
                     KeyCheck::Never,
@@ -3393,7 +3510,7 @@ impl Maint {
             // file: a partition the open found holding a record with no
             // value, its fence closed by the pieces promoted above it,
             // holds it still (`Seg::bare`).
-            seg.bare = segs[si].bare;
+            seg.learned_from(&segs[si]);
             // A file nothing verified is not verified by a new name, and a
             // file verified is not unverified by one: the plain open above
             // is `Never`'s for a segment whose checks were done or that
@@ -3408,11 +3525,35 @@ impl Maint {
                 _ if seg.lazy.as_deref().is_some_and(|l| l.unverified) => seg.lazy = None,
                 _ => {}
             }
-            segs[si] = std::sync::Arc::new(seg);
+            // A partition whose fence closes under the pieces promoted
+            // above it is the partition it was, over the same bytes and
+            // under the same form file's name: what the store decided of it
+            // and the form file that serves it are taken over
+            // (`Seg::take_over`). Dropped on purpose is what stands on its
+            // fences or its reader: the ranks and the bounds a piece keeps
+            // against the partitions, which no partition is asked for, and
+            // the identity of its key sequence, by which a cached block
+            // vouches for its keys' ranks, since the blocks are cut and the
+            // last one ends by the fences that have changed.
+            seg.take_over(&segs[si]);
+            // The open above read the ordered index whole, where the form
+            // file serving the partition had its pages dropped: dropped again.
+            if seg.z.get().is_some() && z_drop_now(&self.opts, &self.shared) {
+                seg.drop_ord_again(&self.dir);
+            }
+            let seg = std::sync::Arc::new(seg);
+            replaced.push((std::mem::replace(&mut segs[si], seg.clone()), seg));
         }
+        // A promotion decided over a file that did not read is not named,
+        // as a merge's outputs are not (`compact_run`). A piece of keys
+        // that failed its check between a segment's first key and its last
+        // is no question of a promotion, which copies nothing: the reads
+        // answer it, before and after (`Reader::lazy_end`), and the merge
+        // that takes the segment.
+        vault::check(&self.dir)?;
         self.dir_sync()?;
         self.rank_before_publish(&segs)?;
-        Ok(segs)
+        Ok(Linked { segs, replaced })
     }
 
     /// A promotion's renames as names: each segment whose fences change,

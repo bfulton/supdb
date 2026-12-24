@@ -26,9 +26,10 @@
 use super::{
     asleep_seen, close_to_writes, cursor_end_gone, look_lives, look_stands, move_and_sweep,
     name_and_read, publish_over, put_where_empty, raise_asleep, release_and_sweep, retire_bumped,
-    retire_in, seq_begin, seq_kept, seq_write_begin, shared_lock, shared_release, stop_over,
-    sweep_quiet_lists, take_waiting, tell_and_take, write_begins, write_is_out, write_nests,
-    write_reads_closed, CommitMarks, QuietEnd, QuietList, Readers, RetireList, REACHED_OPEN,
+    retire_in, seq_begin, seq_kept, seq_write_begin, shared_lock, shared_release, shared_unlock,
+    stop_over, sweep_quiet_lists, take_waiting, tell_and_take, write_begins, write_is_out,
+    write_nests, write_reads_closed, CommitMarks, QuietEnd, QuietList, Readers, RetireList,
+    REACHED_OPEN,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -333,7 +334,11 @@ impl Drop for World {
 
 fn model(threads_preempted: usize, f: impl Fn() + Sync + Send + 'static) {
     let mut b = loom::model::Builder::new();
-    b.preemption_bound = Some(threads_preempted);
+    // A red input is explored under a smaller bound first (`scripts/loom.sh`):
+    // what fails there is an interleaving this bound has as well.
+    let most = std::env::var("SUPDB_LOOM_PREEMPTIONS").ok();
+    let most = most.map_or(threads_preempted, |m| m.parse().expect("a count"));
+    b.preemption_bound = Some(threads_preempted.min(most));
     b.max_branches = 100_000;
     b.check(f);
 }
@@ -630,6 +635,16 @@ impl Stripe {
         shared_release(&self.lock, v);
     }
 
+    /// A writer that changes nothing (`MemTable::chain_shared_if` refused):
+    /// the hold, what it covers read as it lies, the word given back as it
+    /// was. How many holds changed the value before this one.
+    fn look(&self) -> u32 {
+        let v = shared_lock(&self.lock);
+        let n = self.held.with(|n| unsafe { *n });
+        shared_unlock(&self.lock, v);
+        n
+    }
+
     /// A reader's copy (`MemTable::lean_read`): the two words by relaxed
     /// loads (`racy_copy_out`'s) inside the sequence lock's read.
     fn copy(&self) -> (u64, u64) {
@@ -689,6 +704,42 @@ fn a_stripe_hold_excludes_another() {
     });
 }
 
+/// A stripe given back with nothing changed, beside a writer: what the
+/// hold read lies before the write of the hold after it, which the release
+/// of the unchanged word orders and nothing else does.
+#[test]
+fn a_stripe_given_back_unchanged_has_read_before_the_next_hold_writes() {
+    model(3, || {
+        let s = stripe();
+        let a = s.clone();
+        let wa = loom::thread::spawn(move || a.rewrite(1));
+        let n = s.look();
+        assert!(n <= 1);
+        wa.join().unwrap();
+        assert_eq!(s.look(), 1);
+        assert_eq!(s.lock.load(Acquire), 2, "one hold of the two changed it");
+    });
+}
+
+/// A stripe changed and then held again with nothing changed, beside a
+/// reader: the unchanged word is the change's own number, and a reader that
+/// takes it from the second hold keeps the change.
+#[test]
+fn a_stripe_given_back_unchanged_still_says_what_changed_before_it() {
+    model(3, || {
+        let s = stripe();
+        let r = s.clone();
+        let reader = loom::thread::spawn(move || (seq_begin(&r.lock), r.lo.load(Relaxed)));
+        s.rewrite(1);
+        s.look();
+        let (v, lo) = reader.join().unwrap();
+        assert!(
+            v == 0 || lo == 1,
+            "the word of a change, and the value before it"
+        );
+    });
+}
+
 /// Two sweeps of one list, as a publish's and a reader's leave make them,
 /// with nothing after (no quiet sweep): the list holds an item a reader's
 /// pin holds; one sweep keeps it on that pin and puts it back, while the
@@ -709,6 +760,35 @@ fn a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind() {
             r.unpin(slot);
             l.sweep(&*r);
         });
+        list.sweep(&*rd);
+        leaver.join().unwrap();
+        assert_eq!(list.len(), 0, "an item left behind past every pin");
+    });
+}
+
+/// Two readers leaving at once, each with its leave's sweep, over an item
+/// both their pins hold and a sweep has kept past the older: the one whose
+/// sweep finds that pin standing leaves the list as it is
+/// (`RetireList::kept_by`), and the item is freed all the same, by the
+/// other's sweep, which reads the first one's unpin.
+#[test]
+fn a_leave_that_reads_no_list_beside_another_leaves_nothing_behind() {
+    model(2, || {
+        let rd = Arc::new(Readers::with_slots(false, 2));
+        let list = Arc::new(RetireList::<u64>::new());
+        let old = rd.claim_in(0..2).expect("a slot");
+        rd.pin(old);
+        let young = rd.claim_in(0..2).expect("a slot");
+        rd.pin(young);
+        list.push(0, rd.bump(), 0);
+        list.sweep(&*rd);
+        assert_eq!(list.len(), 1, "premise: kept past the pins");
+        let (r, l) = (rd.clone(), list.clone());
+        let leaver = loom::thread::spawn(move || {
+            r.unpin(young);
+            l.sweep(&*r);
+        });
+        rd.unpin(old);
         list.sweep(&*rd);
         leaver.join().unwrap();
         assert_eq!(list.len(), 0, "an item left behind past every pin");
@@ -895,6 +975,30 @@ fn a_stop_beside_an_error_that_waits_is_heard() {
             "a stopped queue that no commit hears of"
         );
         assert!(over.is_null() || over == merges);
+    });
+}
+
+/// A piece of a key section found damaged beside a read of it
+/// (`flatindex::refuse_piece`, `flatindex::piece_refused`, as
+/// `PieceChecks::verify` calls them): the read that finds the piece refused
+/// hashes nothing, answers as if the key were not there, and asks the store
+/// for its damage at its end (`Reader::lazy_end`), which stands by then.
+#[test]
+fn a_read_a_failed_piece_refuses_finds_the_damage() {
+    model(2, || {
+        let bad = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicU64::new(0));
+        let damage = Arc::new(AtomicBool::new(false));
+        let (b, d) = (bad.clone(), damage.clone());
+        let read = loom::thread::spawn(move || {
+            assert!(
+                !crate::flatindex::piece_refused(&*b, 3) || d.load(Relaxed),
+                "a read of a refused piece found no damage"
+            );
+        });
+        crate::flatindex::refuse_piece(&*bad, &*failed, 3, || damage.store(true, Relaxed));
+        read.join().unwrap();
+        assert_eq!(failed.load(Relaxed), 4);
     });
 }
 

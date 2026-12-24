@@ -31,7 +31,7 @@ fn cipher(n: u8) -> StoreCipher {
 fn base() -> Options {
     Options {
         one_file: common::one_file_switch(),
-        ..Options::default()
+        ..common::defaults()
     }
 }
 

@@ -78,7 +78,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        steps: [A G R V S B, W U, K T, C Q]
+        steps: [A G R V S B, W U, K T, C Q H]
     runs-on: ubuntu-24.04
     # In run 51359145585 A, G, R and V took seconds, the others 4 to 6
     # minutes each and RocksDB's build, which each leg makes first, about

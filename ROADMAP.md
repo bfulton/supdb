@@ -17,14 +17,6 @@ such citation to its commit.
 
 ### Correctness and durability
 
-- [ ] **A partition's form history is lost when its segment returns to the
-  plain mapping.** Under `KeyCheck::AtFirstRead`, once every piece is
-  verified `Maint::key_check_return` publishes a new segment and attaches its
-  form file again: the file's attach and any damage met in it are counted
-  twice, and the partition's rebuild count and its decline start over, so
-  the cap of `ZREBUILDS` rebuilds is not held across the return. Done when
-  that state is carried or the return waits for it, and the form tests of
-  `tests/zpages.rs` pass with the check at first read as the default.
 - [ ] **A store's thread that gives up its count before the store.** The
   finish build's thread (`ZFinish::build`) makes its count (`Life`), the one
   a crash and a drop wait for, as a local of its closure and holds the
@@ -368,6 +360,32 @@ such citation to its commit.
   level with `supdb-heldinplace` in both orders at a hundred and three
   hundred thousand keys, with E and the scan passes no slower. Design:
   `docs/measurements.md`, "Beside FASTER in memory".
+- [ ] **The first second of a pass beside a writer, past memory.** Once
+  the store reads as one nobody scans, the forms are given up at the pass's
+  start, and the default still trails the arm that keeps none by more than a
+  tenth in reads and in updates
+  (`bench ab --arms supdb,supdb-nocache --size 3000000 --bound 1073741824 --passes load,lag,beside --reps 3`
+  at `6ecd69dac`, two sittings). All of it is in the pass's first second:
+  after it both arms run at one rate, and the writer waits for the upkeep at
+  no commit of the pass. The forms' memory is freed through the allocator,
+  swept and then trimmed, and the group's anonymous memory stands meanwhile,
+  so the reader faults on the device; then the refill reads the records back
+  and the reader waits for its pages. Done when the forms' buffers go back
+  to the kernel as they are freed, with no trim, and the pairing above reads
+  within a tenth in two sittings.
+- [ ] **A scan every few hundred commits.** A store that scans once in three
+  hundred commits of a hundred writes updates at about half to four fifths
+  the rate of one with no cache where a handle or the writer scans under
+  `SyncPolicy::EveryN`, and at under a half through a handle under
+  `SyncPolicy::Explicit`, read by a probe in one sitting. The first commit after nearly every such scan
+  waits for the upkeep thread's pass to end so as to take the upkeep back
+  (`Upkeep::wait_ns`), and no balance is charged with that wait: `Unscanned`
+  counts the commits' holds and the reads' faults. Charged with it, the
+  store under `Explicit` regained a part of it and the one under
+  `EveryN` that scans itself lost more, since the forms stood down were
+  built again for the next scan. Done when the suite has the shape as a
+  pass, the wait is charged or taken away, and the default reads within a
+  tenth of the arm with no cache there while its scans keep their rate.
 - [ ] **The upkeep thread's alertness beside point writes.** Backed off,
   the thread costs A a sixth less and E an unresolved amount. Done when E's
   price is counted at ten, a hundred and three hundred thousand keys and
@@ -475,6 +493,12 @@ such citation to its commit.
   Done when the commit that added them is named, the update pairs at or
   above `1701c3f`'s in two sittings, and the read counts no more than
   main's with ThreadSanitizer's group green.
+- [ ] **Idle handles and one cache budget.** The handles that keep block
+  tables divide `Options::scan_cache_bytes` evenly, one that scanned and
+  stopped as one that scans on, so that beside six idle ones two that scan
+  have a small part of it and merge most blocks. Done when a handle's part
+  follows who scans, and a suite cell with idle handles beside scanning ones
+  reads no worse than each handle with a budget of its own.
 
 ### Performance past memory
 
@@ -491,6 +515,24 @@ such citation to its commit.
   the key section's headers and leaves the rest to a verify paced behind the
   reads. Done when the open is level with the comparators with the passes
   after it no slower.
+- [ ] **Opening at first read costs the point reads after it.** Under
+  `KeyCheck::AtFirstRead`, at ten million keys under 1 GiB, point reads are
+  slower than the default's in every pair of two sittings, while the open is
+  several times faster in both load orders. Done when the open keeps its
+  gain and no read cell is slower past the pairing's lean, with a shuffled
+  read cell in the suite.
+- [ ] **A kill beside a rewrite, with no owner.** Under a 256 MiB bound one
+  run in twenty-eight of three million keys is killed in `beside-rewrite`,
+  the group's anonymous memory going from 83 to 252 MB in 0.58 s (`sh
+  bench/scripts/ooc.sh 268435456 --arms supdb --top 3000000 --bottom
+  3000000 --reps 1` at `bfec7abd5`). No segment writer held a byte of
+  records or blocks there, over the 328 outputs of one run that finished.
+  The pass alone is not killed, in twenty-five runs. The kill at thirty
+  million keys under 332 MiB (*The bounded figure across what it turns
+  on*) is in the same pass. Candidates: the tables standing frozen; the
+  cached blocks an upkeep pass copies under a reader's pin, counted once it
+  publishes. Done when the owner is named by count and fifty runs in a row
+  end.
 - [ ] **The first read pass past memory beside the load's builds.** At 4.3
   times the bound the first pass of reads runs while the store finishes the
   form builds its load left, reading 260 to 900 MB in the background: its
@@ -913,6 +955,12 @@ such citation to its commit.
   and keeps the failure only where that fails too (`Db::guard_names`);
   `docs/design.md`, "Crashes", says so. Done when the owner's rule
   and the source say the same.
+- [ ] **A seal refused for want of a resource ends the store's writes.** A
+  seal whose step is refused a mapping or a descriptor before anything of it
+  is published is kept as a failed sync is, though nothing on the device is
+  in doubt. It could stay at the front of the queue, its table and log
+  standing, and be tried again at the next commit. The steps past the first
+  publish must go on being kept.
 
 ### Encryption
 

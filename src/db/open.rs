@@ -307,6 +307,9 @@ impl Db {
         // fails (`put_back`): the directory is left as the creation found
         // it, the first slot included. Ok would claim a durable store whose
         // slot's or directory's sync failed.
+        // What the store holds by owner, which a cipher's cache gives way to
+        // under a stated budget (`StoreCipher::within`).
+        let own: std::sync::Arc<StoreBytes> = Default::default();
         let mut lock = None;
         #[cfg(feature = "cipher")]
         let mut held = None;
@@ -347,7 +350,7 @@ impl Db {
                     cipher_controller(&mut opts);
                     held = Some(vault::Vault::create(
                         dir,
-                        &cipher.within(opts.stated_room()),
+                        &cipher.within(Db::stated_room(&opts, &own)),
                     )?);
                 }
             }
@@ -503,14 +506,18 @@ impl Db {
             // The platform's one reading for the whole create (`Platform`).
             let reading = Platform::read(&opts);
             let platform = Platform::Read(&reading);
+            let sized = Db::sized_by(&opts, reading.as_ref());
+            let sized = Platform::Read(&sized);
             let block_pool: TablePool = (
-                opts.block_pool(platform),
-                Some(Default::default()),
+                own.keeps(0, opts.block_pool(sized)),
+                Some(own.tables.clone()),
                 opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
+                own.clone(),
             );
             let mean_key_bytes = 0;
             let store_bytes = 0;
             let data_bytes = 0;
+            let part_totals = PartTotals::default();
             let l0_aligned = false;
             let segs_tombs = false;
             let segs_bare = false;
@@ -539,7 +546,7 @@ impl Db {
                     let mem = opts.live_table(
                         &block_pool,
                         opts.seal_bytes,
-                        &[],
+                        Standing::segs(&[]),
                         &AtomicU64::new(0),
                         platform,
                     )?;
@@ -549,12 +556,14 @@ impl Db {
                 },
                 frozen: Vec::new(),
                 gen: 1,
+                forms_gen: 1,
                 born: 0,
                 lives: 0,
                 replaced: std::sync::Mutex::new(Vec::new()),
                 mean_key_bytes,
                 store_bytes,
                 data_bytes,
+                part_totals,
                 l0_aligned,
                 parts,
                 piece_runs,
@@ -564,19 +573,21 @@ impl Db {
                 parts_scan,
                 layout,
             };
-            let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
-            let trim_most = platform
-                .budget(&opts)
-                .map_or(0, |b| (b.limit / 16) as usize);
+            let frozen_bytes = Db::resolve_frozen_bytes(&opts, sized);
+            let trim_most = Db::trim_most_of(sized.budget(&opts).map(|b| b.limit));
             let shared = std::sync::Arc::new(Shared {
                 state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
                 pager: held.as_ref().map(|h| h.vault().pager().clone()),
                 readers: Readers::new(opts.asym_pins),
                 retired: RetireList::of_states(),
                 raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
-                advice_random: std::sync::atomic::AtomicBool::new(starts_random),
-                retired_forms: RetireList::of_forms(),
-                forms_over: AtomicUsize::new(0),
+                advice: std::sync::atomic::AtomicU8::new(if starts_random {
+                    ADVICE_FAR
+                } else {
+                    0
+                }),
+                near: Default::default(),
+                retired_forms: RetireList::of_forms(own.forms_kept.clone()),
                 retired_snaps: RetireList::new(),
                 snap_builds: AtomicU64::new(0),
                 snap_stood: AtomicU64::new(0),
@@ -636,6 +647,8 @@ impl Db {
                 merge_wakers: Wakers::new(),
                 z_job_wakers: Wakers::new(),
                 #[cfg(test)]
+                panic_zjob: std::sync::atomic::AtomicU8::new(0),
+                #[cfg(test)]
                 panic_finish: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
@@ -665,7 +678,7 @@ impl Db {
                 z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
                 zgate: ZGate::new(opts.zpages),
                 block_pool: block_pool.0.clone(),
-                piece_pool: opts.piece_pool(&block_pool),
+                piece_pool: block_pool.3.keeps(1, opts.piece_pool(&block_pool)),
                 table_pool: block_pool.clone(),
                 asks: AskCounts::default(),
                 run_remaps: AtomicU64::new(0),
@@ -693,6 +706,8 @@ impl Db {
                 merge_ahead_asks: AtomicU64::new(0),
                 merge_ahead_bytes: AtomicU64::new(0),
                 merge_syncs: AtomicU64::new(0),
+                writer_held: AtomicU64::new(0),
+                writer_turns: AtomicU64::new(0),
                 merge_cap_cuts: AtomicU64::new(0),
                 merge_cut_bytes: AtomicUsize::new(0),
                 #[cfg(test)]
@@ -705,11 +720,11 @@ impl Db {
                 mode_scans: AtomicU64::new(0),
                 mode_points: AtomicU64::new(0),
                 live_handles: AtomicUsize::new(0),
+                scan_handles: AtomicUsize::new(0),
                 table_handles: AtomicUsize::new(0),
                 shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
                 writer_slots: std::sync::Mutex::new(Vec::new()),
                 write_counts: Grown::new(WriteCount::new),
-                slots_claimed: AtomicUsize::new(0),
                 writes_departed: AtomicU64::new(0),
                 writer_pin: AtomicUsize::new(usize::MAX),
                 share_idle: Default::default(),
@@ -724,6 +739,7 @@ impl Db {
                 shared_grace_hold: std::sync::atomic::AtomicU8::new(0),
                 writer_forms_off: std::sync::atomic::AtomicBool::new(false),
                 write_quiet: std::sync::atomic::AtomicBool::new(false),
+                commits_read: AtomicU64::new(0),
                 blk_reader: AtomicU64::new(0),
                 blk_engine: AtomicU64::new(0),
                 blk_upkeep: AtomicU64::new(0),
@@ -792,19 +808,23 @@ impl Db {
                 resume_forms: std::sync::atomic::AtomicBool::new(false),
                 upkeep: Lend::default(),
                 upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
-                keep_bytes: Db::resolve_keep_bytes(&opts, platform),
-                frozen_bytes,
+                mem_limit: AtomicU64::new(
+                    Db::room_of(&opts, 0, reading.as_ref()).unwrap_or(u64::MAX),
+                ),
+                keep_bytes: AtomicU64::new(Db::resolve_keep_bytes(&opts, sized)),
+                frozen_bytes: AtomicU64::new(frozen_bytes),
                 seal_div: Db::seal_div_of(&opts),
-                auto_cache_bytes: Db::resolve_auto_cache(&opts, platform),
-                trim_most,
-                tables_bytes: Default::default(),
+                auto_cache_bytes: block_pool
+                    .3
+                    .floored(&opts, Db::resolve_auto_cache(&opts, sized)),
+                trim_most: AtomicUsize::new(trim_most),
                 tables_refusals: AtomicU64::new(0),
                 cache_bindings: AtomicU64::new(0),
                 cache_growths: AtomicU64::new(0),
                 cache_copies_grants: AtomicU64::new(0),
                 cache_copies_revokes: AtomicU64::new(0),
-                copies_stand: std::sync::atomic::AtomicBool::new(false),
-                cache_seen: AtomicUsize::new(0),
+                copies_stand: std::sync::atomic::AtomicUsize::new(0),
+                copies_building: Default::default(),
                 points_far: std::sync::atomic::AtomicBool::new(true),
                 cache_bound_any: std::sync::atomic::AtomicBool::new(false),
                 abandon_at: AtomicU64::new(u64::MAX),
@@ -817,12 +837,20 @@ impl Db {
                 forms_off_scans: AtomicU64::new(0),
                 forms_off_stale: AtomicU64::new(0),
                 abandons_pinned: AtomicU64::new(0),
+                abandons_unscanned: AtomicU64::new(0),
                 tables_landed: AtomicU64::new(0),
                 upkeep_hold_at: std::sync::atomic::AtomicU8::new(0),
                 upkeep_holding: std::sync::atomic::AtomicBool::new(false),
                 kept_hold: std::sync::atomic::AtomicU8::new(0),
                 kept_holding: std::sync::atomic::AtomicU8::new(0),
                 trim_wanted: std::sync::atomic::AtomicBool::new(false),
+                trim_owed: AtomicU64::new(0),
+                trim_asked: AtomicU64::new(0),
+                room_given: AtomicU64::new(0),
+                fault_ns: AtomicU64::new(0),
+                blocks_walked: AtomicU64::new(0),
+                trim_refills: std::sync::atomic::AtomicBool::new(false),
+                refill_due: std::sync::atomic::AtomicBool::new(false),
                 trim: std::sync::Mutex::new(Trim {
                     least: trim_most / 4,
                     ..Trim::default()
@@ -833,6 +861,7 @@ impl Db {
                 trim_for_room: std::sync::atomic::AtomicBool::new(false),
                 trim_for_quiet: std::sync::atomic::AtomicBool::new(false),
                 handles_freed: AtomicUsize::new(0),
+                memos_freed: AtomicUsize::new(0),
                 own_most: AtomicUsize::new(0),
                 trim_looks: AtomicU64::new(0),
                 trim_ns: AtomicU64::new(0),
@@ -863,6 +892,7 @@ impl Db {
             let merge_asks = shared.merge_asks;
             let undo_on = opts.put_in_place && !opts.held_frames;
             let line = SlotLine::of(&shared.readers, None, pin_slot);
+            let zmemo = opts.handle_memo(&shared.table_pool.3);
             let r = Reader {
                 shared,
                 counted: false,
@@ -883,7 +913,7 @@ impl Db {
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
                 ord_declined: std::cell::Cell::new(0),
-                zmemo: opts.handle_memo(),
+                zmemo,
                 zwin: std::cell::Cell::new(ZWindow::closed()),
                 attn_open: std::cell::Cell::new(0),
                 attn: std::cell::Cell::new(u8::from(
@@ -912,6 +942,8 @@ impl Db {
                 opts,
                 fs: FormsCell::new(),
                 signalled: std::cell::Cell::new((0, usize::MAX)),
+                scanned: std::cell::Cell::new(false),
+                walked: std::cell::Cell::new(0),
                 mode_note: ModeNote::default(),
                 log_bound: std::cell::Cell::new(usize::MAX),
                 len_bound: std::cell::Cell::new(usize::MAX),
@@ -1003,6 +1035,7 @@ impl Db {
                 since_point: 0,
                 upkeep_life: 0,
                 upkeep_since_scan: 0,
+                unscanned: Unscanned::default(),
                 pace_runs: PaceRuns::default(),
                 wal_ahead_done: (0, 0),
                 wal_held_done: (0, 0, 0, 0),
@@ -1207,6 +1240,9 @@ impl Db {
             Encryption::Cipher(c) => c.expected().map(|mark| mark.seq()),
             _ => None,
         };
+        // What the store holds by owner, which a cipher's cache gives way to
+        // under a stated budget (`StoreCipher::within`).
+        let own: std::sync::Arc<StoreBytes> = Default::default();
         // The store under a cipher and, beside it, what is left to do of
         // its opening once the lock is taken.
         type Owed = Box<dyn FnOnce() -> Result<()>>;
@@ -1228,7 +1264,7 @@ impl Db {
                 dirkey::refuse_locked(dir)?;
                 lock_taken = Db::open_verdict(dir)?;
                 cipher_controller(&mut opts);
-                let given = cipher.within(opts.stated_room());
+                let given = cipher.within(Db::stated_room(&opts, &own));
                 let held = vault::Vault::open(dir, &given)?;
                 let owed = held.owed_under_lock(given);
                 (Some(held), Some(Box::new(owed)))
@@ -2002,10 +2038,13 @@ impl Db {
         // The platform's one reading for the whole open (`Platform`).
         let reading = Platform::read(&opts);
         let platform = Platform::Read(&reading);
+        let sized = Db::sized_by(&opts, reading.as_ref());
+        let sized = Platform::Read(&sized);
         let block_pool: TablePool = (
-            opts.block_pool(platform),
-            Some(Default::default()),
+            own.keeps(0, opts.block_pool(sized)),
+            Some(own.tables.clone()),
             opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
+            own.clone(),
         );
         // The one writer's table whatever the store shares: the replay
         // writes through the one writer's path (`MemTable::write`), which a
@@ -2020,7 +2059,7 @@ impl Db {
                 false,
                 &block_pool,
                 opts.seal_bytes,
-                &[],
+                Standing::segs(&[]),
                 &AtomicU64::new(0),
                 platform,
             )?;
@@ -2102,7 +2141,7 @@ impl Db {
         let mut walked = false;
         let mut links: Vec<Option<After>> = Vec::with_capacity(wal_ids.len());
         // The log files the tables the replay filled end in, each with the
-        // sequence the first of them there ends below (`Wal::note_head`).
+        // sequence the first of them there ends below (`Wal::note_heads`).
         #[cfg(feature = "cipher")]
         let mut heads: Vec<(u64, u64)> = Vec::new();
         for (i, &id) in wal_ids.iter().enumerate() {
@@ -2263,7 +2302,7 @@ impl Db {
         }
         #[cfg(feature = "cipher")]
         for (id, end) in heads {
-            Wal::note_head(dir, id, end, log_synced.contains(&id))?;
+            Wal::note_heads(dir, &[id], &log_synced, Some(end))?;
         }
         // The open has decided the store is what it reads: a marker of
         // v0.1.0's layout is written anew as of this one's, before a log
@@ -2321,7 +2360,7 @@ impl Db {
             opts.live_table(
                 &block_pool,
                 opts.seal_bytes,
-                &[],
+                Standing::segs(&[]),
                 &AtomicU64::new(0),
                 platform,
             )?
@@ -2449,6 +2488,11 @@ impl Db {
             #[cfg(not(feature = "testing"))]
             let _ = again;
         }
+        // The greatest key of each, which the store counts from: one that
+        // does not read refuses the open, whatever checks it was opened on.
+        for s in segs.iter_mut() {
+            s.learn_last()?;
+        }
         // A walk that found every partition clean is said in a slot, once,
         // at the first open after a slot that said nothing of them, so that
         // the next open walks none (`MANIFEST_CLEAN`).
@@ -2468,7 +2512,7 @@ impl Db {
         // the run's open checked it (`Seg::below_fence`): read and merged
         // from where its keys lie. Nothing is written for it here.
         let widened = if segs.iter().any(|s| s.below_fence) {
-            Db::widen_below_fence(&mut segs)
+            Db::widen_below_fence(&mut segs)?
         } else {
             0
         };
@@ -2476,9 +2520,10 @@ impl Db {
         let _ = widened;
         let mut segs: Vec<std::sync::Arc<Seg>> =
             segs.into_iter().map(std::sync::Arc::new).collect();
-        // Whether a segment's reader left pieces to its reads: its handles'
-        // reads then end where a piece's failure is answered (`ATTN_LAZY`).
-        let lazy_keys = segs.iter().any(|s| s.key_checks_pending());
+        // Whether a segment is read on its checks: its handles' reads then
+        // end where a piece's failure is answered, and the segment work's
+        // turns verify what is left and return it (`ATTN_LAZY`).
+        let lazy_keys = segs.iter().any(|s| s.on_key_checks());
         let l0_aligned = sort_segs(&mut segs);
         let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         // A store reopened under `Always` attaches the form files it finds
@@ -2605,7 +2650,8 @@ impl Db {
         // from, and otherwise what the headers and the slot say already.
         // Left at those where the open had synced the rest, a store of
         // one commit a life never named one, and a record lost before its
-        // last read as the log's end.
+        // last read as the log's end. A name behind no barrier yet, lost,
+        // takes this header with it.
         let known = if loose_wals.is_empty() && settled {
             from
         } else {
@@ -2614,6 +2660,16 @@ impl Db {
         let mut wal = Wal::open_append(
             &wal_path, wal_id, from, kind, settled, known, after, valid_len,
         )?;
+        // Under a slot that says no place none is noted: a table the replay
+        // fills then ends at the head of the file that holds the next
+        // record (`Wal::note_heads`), which a slot of it leaves standing.
+        #[cfg(feature = "cipher")]
+        if let Some(p) = place {
+            let past = wal_ids.partition_point(|&id| id <= p.id);
+            let found = &wal_ids[past..live_wal.max(past)];
+            Wal::note_heads(dir, found, &log_synced, None)?;
+        }
+        wal.note_begun();
         // So does a live file that holds a header alone: one just made, as
         // in a checkpoint, which holds no log, or one a killed process had
         // made and not yet named durably, which says nothing of it.
@@ -2646,6 +2702,7 @@ impl Db {
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
         let store_bytes = Db::store_bytes_of(dir, &segs);
         let data_bytes = Db::data_bytes_of(&segs);
+        let part_totals = PartTotals::of(&segs);
         let segs_tombs = segs.iter().any(|s| s.tombs);
         let segs_bare = segs.iter().any(|s| s.level > 0 && s.bare);
         let parts_scan = !segs_bare && segs.first().is_some_and(|s| s.level > 0);
@@ -2684,12 +2741,14 @@ impl Db {
             mem: tables[0].0.clone(),
             frozen: Vec::new(),
             gen: 1,
+            forms_gen: 1,
             born: 0,
             lives: 0,
             replaced: std::sync::Mutex::new(Vec::new()),
             mean_key_bytes,
             store_bytes,
             data_bytes,
+            part_totals,
             l0_aligned,
             parts,
             piece_runs,
@@ -2699,19 +2758,17 @@ impl Db {
             parts_scan,
             layout,
         };
-        let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
-        let trim_most = platform
-            .budget(&opts)
-            .map_or(0, |b| (b.limit / 16) as usize);
+        let frozen_bytes = Db::resolve_frozen_bytes(&opts, sized);
+        let trim_most = Db::trim_most_of(sized.budget(&opts).map(|b| b.limit));
         let shared = std::sync::Arc::new(Shared {
             state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
             readers,
             retired: RetireList::of_states(),
             raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
-            advice_random: std::sync::atomic::AtomicBool::new(starts_random),
-            retired_forms: RetireList::of_forms(),
-            forms_over: AtomicUsize::new(0),
+            advice: std::sync::atomic::AtomicU8::new(if starts_random { ADVICE_FAR } else { 0 }),
+            near: Default::default(),
+            retired_forms: RetireList::of_forms(own.forms_kept.clone()),
             retired_snaps: RetireList::new(),
             snap_builds: AtomicU64::new(0),
             snap_stood: AtomicU64::new(0),
@@ -2769,6 +2826,8 @@ impl Db {
             merge_wakers: Wakers::new(),
             z_job_wakers: Wakers::new(),
             #[cfg(test)]
+            panic_zjob: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
             panic_finish: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
@@ -2798,7 +2857,7 @@ impl Db {
             z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
             zgate: ZGate::new(opts.zpages),
             block_pool: block_pool.0.clone(),
-            piece_pool: opts.piece_pool(&block_pool),
+            piece_pool: block_pool.3.keeps(1, opts.piece_pool(&block_pool)),
             table_pool: block_pool.clone(),
             asks: AskCounts::default(),
             run_remaps: AtomicU64::new(0),
@@ -2828,6 +2887,8 @@ impl Db {
             merge_ahead_asks: AtomicU64::new(0),
             merge_ahead_bytes: AtomicU64::new(0),
             merge_syncs: AtomicU64::new(0),
+            writer_held: AtomicU64::new(0),
+            writer_turns: AtomicU64::new(0),
             merge_cap_cuts: AtomicU64::new(0),
             merge_cut_bytes: AtomicUsize::new(0),
             #[cfg(test)]
@@ -2840,11 +2901,11 @@ impl Db {
             mode_scans: AtomicU64::new(0),
             mode_points: AtomicU64::new(0),
             live_handles: AtomicUsize::new(0),
+            scan_handles: AtomicUsize::new(0),
             table_handles: AtomicUsize::new(0),
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
             writer_slots: std::sync::Mutex::new(Vec::new()),
             write_counts: Grown::new(WriteCount::new),
-            slots_claimed: AtomicUsize::new(0),
             writes_departed: AtomicU64::new(0),
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
@@ -2859,6 +2920,7 @@ impl Db {
             shared_grace_hold: std::sync::atomic::AtomicU8::new(0),
             writer_forms_off: std::sync::atomic::AtomicBool::new(false),
             write_quiet: std::sync::atomic::AtomicBool::new(false),
+            commits_read: AtomicU64::new(0),
             blk_reader: AtomicU64::new(0),
             blk_engine: AtomicU64::new(0),
             blk_upkeep: AtomicU64::new(0),
@@ -2931,19 +2993,21 @@ impl Db {
             resume_forms: std::sync::atomic::AtomicBool::new(false),
             upkeep: Lend::default(),
             upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
-            keep_bytes: Db::resolve_keep_bytes(&opts, platform),
-            frozen_bytes,
+            mem_limit: AtomicU64::new(Db::room_of(&opts, 0, reading.as_ref()).unwrap_or(u64::MAX)),
+            keep_bytes: AtomicU64::new(Db::resolve_keep_bytes(&opts, sized)),
+            frozen_bytes: AtomicU64::new(frozen_bytes),
             seal_div: Db::seal_div_of(&opts),
-            auto_cache_bytes: Db::resolve_auto_cache(&opts, platform),
-            trim_most,
-            tables_bytes: Default::default(),
+            auto_cache_bytes: block_pool
+                .3
+                .floored(&opts, Db::resolve_auto_cache(&opts, sized)),
+            trim_most: AtomicUsize::new(trim_most),
             tables_refusals: AtomicU64::new(0),
             cache_bindings: AtomicU64::new(0),
             cache_growths: AtomicU64::new(0),
             cache_copies_grants: AtomicU64::new(0),
             cache_copies_revokes: AtomicU64::new(0),
-            copies_stand: std::sync::atomic::AtomicBool::new(false),
-            cache_seen: AtomicUsize::new(0),
+            copies_stand: std::sync::atomic::AtomicUsize::new(0),
+            copies_building: Default::default(),
             points_far: std::sync::atomic::AtomicBool::new(true),
             cache_bound_any: std::sync::atomic::AtomicBool::new(false),
             abandon_at: AtomicU64::new(u64::MAX),
@@ -2956,12 +3020,20 @@ impl Db {
             forms_off_scans: AtomicU64::new(0),
             forms_off_stale: AtomicU64::new(0),
             abandons_pinned: AtomicU64::new(0),
+            abandons_unscanned: AtomicU64::new(0),
             tables_landed: AtomicU64::new(0),
             upkeep_hold_at: std::sync::atomic::AtomicU8::new(0),
             upkeep_holding: std::sync::atomic::AtomicBool::new(false),
             kept_hold: std::sync::atomic::AtomicU8::new(0),
             kept_holding: std::sync::atomic::AtomicU8::new(0),
             trim_wanted: std::sync::atomic::AtomicBool::new(false),
+            trim_owed: AtomicU64::new(0),
+            trim_asked: AtomicU64::new(0),
+            room_given: AtomicU64::new(0),
+            fault_ns: AtomicU64::new(0),
+            blocks_walked: AtomicU64::new(0),
+            trim_refills: std::sync::atomic::AtomicBool::new(false),
+            refill_due: std::sync::atomic::AtomicBool::new(false),
             trim: std::sync::Mutex::new(Trim {
                 least: trim_most / 4,
                 ..Trim::default()
@@ -2972,6 +3044,7 @@ impl Db {
             trim_for_room: std::sync::atomic::AtomicBool::new(false),
             trim_for_quiet: std::sync::atomic::AtomicBool::new(false),
             handles_freed: AtomicUsize::new(0),
+            memos_freed: AtomicUsize::new(0),
             own_most: AtomicUsize::new(0),
             trim_looks: AtomicU64::new(0),
             trim_ns: AtomicU64::new(0),
@@ -3002,6 +3075,7 @@ impl Db {
         let merge_asks = shared.merge_asks;
         let line = SlotLine::of(&shared.readers, None, pin_slot);
         let undo_on = opts.put_in_place && !opts.held_frames;
+        let zmemo = opts.handle_memo(&shared.table_pool.3);
         let r = Reader {
             shared,
             counted: false,
@@ -3022,7 +3096,7 @@ impl Db {
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
-            zmemo: opts.handle_memo(),
+            zmemo,
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
             attn: std::cell::Cell::new(u8::from(
@@ -3049,6 +3123,8 @@ impl Db {
             opts,
             fs: FormsCell::with_tables(Db::tables_for(ntables)),
             signalled: std::cell::Cell::new((0, usize::MAX)),
+            scanned: std::cell::Cell::new(false),
+            walked: std::cell::Cell::new(0),
             mode_note: ModeNote::default(),
             log_bound: std::cell::Cell::new(usize::MAX),
             len_bound: std::cell::Cell::new(usize::MAX),
@@ -3140,6 +3216,7 @@ impl Db {
             since_point: 0,
             upkeep_life: 0,
             upkeep_since_scan: 0,
+            unscanned: Unscanned::default(),
             pace_runs: PaceRuns::default(),
             wal_ahead_done: (0, 0),
             wal_held_done: (0, 0, 0, 0),

@@ -9,5 +9,6 @@ channel = "1.100.0"
 profile = "minimal"
 components = ["clippy", "rustfmt"]
 # wasm32 for the browser reader (web/build.sh); aarch64-apple-darwin for the
-# lint group's type-check of the macOS side of the tree's cfg guards.
-targets = ["wasm32-unknown-unknown", "aarch64-apple-darwin"]
+# lint group's type-check of the macOS side of the tree's cfg guards, and
+# x86_64-unknown-linux-musl for its type-check over musl.
+targets = ["wasm32-unknown-unknown", "aarch64-apple-darwin", "x86_64-unknown-linux-musl"]

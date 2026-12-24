@@ -14,7 +14,8 @@ directory the logs go to.
 
 A binary fails by a report, by its exit, and by running no test ("did not
 run" is a failure, not a pass). Two run at a time, each in a TMPDIR of its
-own, which is removed after it. SAN_ONLY, a list of names between spaces,
+own, which is removed after it. What a failed one's log says is printed
+(scripts/said.py). SAN_ONLY, a list of names between spaces,
 runs those alone, by hand.
 """
 import fnmatch
@@ -25,12 +26,20 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from said import said
+
 # A binary still running after this many seconds is a hang.
 HANG = 90 * 60
+
+
+def said_of(log, report):
+    """The log's words, a line each, below the verdict that names it."""
+    return "\n" + "\n".join(said(log.read_text(errors="replace"), report))
 
 
 def built(lines):
@@ -100,31 +109,16 @@ def run(name, path, skips, report, out):
     reports = text.count(report)
     res = re.search(r"^test result: (\w+)\. (\d+) passed", text, re.M)
     passed = int(res[2]) if res else 0
-    said = f"{name}: {passed} passed in {time.monotonic() - began:.0f} s"
+    ended = f"{name}: {passed} passed in {time.monotonic() - began:.0f} s"
     if reports:
-        return f"{name}: {reports} reports ({log})", said
+        return f"{name}: {reports} reports ({log})", ended
     if not res:
-        return f"{name}: did not run to its end (exit {code}; {log})", said
+        return f"{name}: did not run to its end (exit {code}; {log})", ended
     if code != 0:
-        return f"{name}: its tests failed (exit {code}; {log})", said
+        return f"{name}: its tests failed (exit {code}; {log})", ended
     if not passed:
-        return f"{name}: ran no test ({log})", said
-    return None, said
-
-
-def told(log, report):
-    """What a failing binary's log says of it, for a job whose disk is gone
-    with it: each failure, panic and watchdog's line and the first report
-    whole, with the log's last lines."""
-    lines = log.read_text(errors="replace").splitlines()
-    keep = set(range(max(0, len(lines) - 15), len(lines)))
-    for i, l in enumerate(lines):
-        if re.search(r"\.\.\. FAILED$|panicked at |^watchdog: ", l):
-            keep.update(range(i, min(i + 4, len(lines))))
-    first = next((i for i, l in enumerate(lines) if report in l), None)
-    if first is not None:
-        keep.update(range(first, min(first + 90, len(lines))))
-    return "\n".join("  " + lines[i][:300] for i in sorted(keep))
+        return f"{name}: ran no test ({log})", ended
+    return None, ended
 
 
 def main():
@@ -147,14 +141,17 @@ def main():
         sys.exit(f"{group}: nothing to run")
     # Each said as it ends, so that a job's log shows where it stands.
     bad = []
+    # Two binaries run at a time, and a verdict is its lines and nothing between.
+    say = threading.Lock()
 
     def one(b):
-        wrong, said = run(b, bins[b], sorted(tests.get(b, {})), report, out)
-        print(f"{group}: {wrong or said}", flush=True)
+        wrong, ended = run(b, bins[b], sorted(tests.get(b, {})), report, out)
+        text = f"{group}: {wrong or ended}" + (said_of(out / f"{b}.log", report) if wrong else "")
+        with say:
+            print(text, flush=True)
         if wrong:
             bad.append(wrong)
-            print(f"{group}: {b}'s log:\n{told(out / f'{b}.log', report)}", flush=True)
-        return said
+        return ended
 
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(one, todo))

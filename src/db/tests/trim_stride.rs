@@ -190,7 +190,8 @@ fn what_was_taken_again_counts_though_it_went_since() {
     }
 }
 
-/// A landing whose room fell short waits for no stride.
+/// A landing whose room fell short waits for no stride where no trim has
+/// yet shown its memory taken again.
 #[test]
 fn a_landing_short_of_room_trims_what_there_is() {
     let (h, mut t) = (Heap::default(), Trim::default());
@@ -271,6 +272,16 @@ fn a_look_is_worth_it_only_where_something_moved() {
             "{anon} {cached}"
         );
     }
+    // What handles freed as they went, their memos in no cache's count.
+    for (left, is) in [(29, false), (1, true)] {
+        t.freed += left;
+        assert_eq!(worth(&t, 1000, 500, TrimFor::Stride, now), is, "{left}");
+    }
+    t.freed_then = t.freed;
+    assert!(
+        !worth(&t, 1000, 500, TrimFor::Stride, now),
+        "seen by a look"
+    );
     let old = now + TRIM_LOOK_AGAIN;
     assert!(worth(&t, 1000, 500, TrimFor::Stride, old));
     // What may stand past the stride counts for the stride's asker alone.
@@ -279,8 +290,8 @@ fn a_look_is_worth_it_only_where_something_moved() {
     assert!(worth(&t, 1030, 500, TrimFor::Quiet, now));
 }
 
-/// A store's own count for its close (`Shared::own_bytes`) is the most it
-/// held since its last trim, what its handles freed among it.
+/// A store's own count for its trims (`Shared::own_bytes`) is the most it
+/// held since its last trim.
 #[test]
 fn a_stores_own_bytes_are_the_most_since_its_last_trim() {
     if !Db::trim_supported() {
@@ -303,17 +314,68 @@ fn a_stores_own_bytes_are_the_most_since_its_last_trim() {
     sh.retired_forms
         .bytes
         .fetch_add(300, AtomicOrdering::Relaxed);
-    assert_eq!(sh.own_bytes(200), 500);
+    assert_eq!(sh.own_bytes(), 300);
     sh.retired_forms
         .bytes
         .fetch_sub(200, AtomicOrdering::Relaxed);
-    assert_eq!(sh.own_bytes(0), 500, "the most, with 100 held now");
-    trim_free_memory(&sh, 1, TrimFor::Quiet);
+    assert_eq!(sh.own_bytes(), 300, "the most, with 100 held now");
+    trim_free_memory(&sh, 0, TrimFor::Quiet);
     assert_eq!(sh.trims.load(AtomicOrdering::Relaxed), 1, "premise");
-    assert_eq!(sh.own_bytes(0), 100, "after a trim");
+    assert_eq!(sh.own_bytes(), 100, "after a trim");
     sh.retired_forms
         .bytes
         .fetch_sub(100, AtomicOrdering::Relaxed);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the segment work's look tells the shared count while the trim
+/// thread looks at its copy is kept: a peak that says the last trim's pages
+/// were taken again, of a look that found nothing due.
+#[test]
+fn a_peak_told_beside_a_look_is_kept() {
+    let shared = std::sync::Mutex::new(Trim {
+        gave: Some((500, 1000, 1000)),
+        ..Trim::default()
+    });
+    let read = |beyond, told| {
+        let shared = &shared;
+        move || {
+            if told > 0 {
+                shared.lock().unwrap().saw(told);
+            }
+            let r = Resident { beyond, anon: 1000 };
+            Some((r, 0, std::time::Instant::now()))
+        }
+    };
+    let look = |beyond, told| {
+        Trim::look_of(
+            &shared,
+            100,
+            MOST,
+            TrimFor::Stride,
+            read(beyond, told),
+            || {},
+        )
+    };
+    assert_eq!(look(50, 1400), None);
+    assert_eq!(shared.lock().unwrap().gave, Some((500, 1000, 1400)));
+    // And so are the floor a moved limit sets and what handles free.
+    let moved = || {
+        let mut t = shared.lock().unwrap();
+        (t.least, t.freed) = (7, t.freed + 30);
+        let r = Resident {
+            beyond: 50,
+            anon: 1000,
+        };
+        Some((r, 0, std::time::Instant::now()))
+    };
+    let none = Trim::look_of(&shared, 100, MOST, TrimFor::Stride, moved, || {});
+    assert_eq!(none, None);
+    let t = *shared.lock().unwrap();
+    assert_eq!((t.least, t.memos_left()), (7, 30), "the next look's");
+    shared.lock().unwrap().least = 0;
+    // The look that judges it finds the pages taken again.
+    assert!(look(600, 0).is_some());
+    assert_eq!(shared.lock().unwrap().rest, 100);
 }

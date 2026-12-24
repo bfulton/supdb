@@ -28,6 +28,21 @@ impl<T> Default for IdCache<T> {
 }
 
 impl<T> IdCache<T> {
+    /// A second cache of the values this one holds, each counted once more:
+    /// for a segment that replaces another over the same bytes.
+    pub(super) fn again(&self) -> IdCache<T> {
+        let to = IdCache::default();
+        let mut p = self.head.load(AtomicOrdering::Acquire);
+        while !p.is_null() {
+            // SAFETY: published whole by `put` and freed only with the
+            // cache.
+            let n = unsafe { &*p };
+            to.put(n.id, n.val.clone());
+            p = n.next;
+        }
+        to
+    }
+
     /// `f` on every value, for `Reader::memory_census`.
     pub(super) fn each(&self, mut f: impl FnMut(&T)) {
         let mut p = self.head.load(AtomicOrdering::Acquire);
@@ -199,7 +214,8 @@ pub(super) struct Ahead {
     pub(super) rx: std::sync::mpsc::Receiver<Built>,
     /// The builder's word: zero to go on, `AHEAD_STOP`, or `AHEAD_REST`.
     pub(super) stop: std::sync::Arc<std::sync::atomic::AtomicU8>,
-    /// The generation it builds over: its forms are of that state alone.
+    /// What it builds over (`State::forms_gen`): its forms are of the states
+    /// under that mark alone.
     pub(super) gen: u64,
     /// The write log's length at the commit the builder took its
     /// watermark from: every write logged from here on is one its forms
@@ -326,8 +342,8 @@ impl Since {
     }
 }
 
-/// PROTOTYPE: one form built ahead: the state's generation it was built
-/// at, the partition by name, the block, and the form.
+/// PROTOTYPE: one form built ahead: the mark of the state it was built
+/// over (`State::forms_gen`), the partition by name, the block, and the form.
 pub(super) struct Built {
     pub(super) gen: u64,
     pub(super) name: String,
@@ -358,8 +374,8 @@ pub(super) type BlockBounds = (Option<Vec<u8>>, Option<Vec<u8>>);
 /// PROTOTYPE: forms the builder sends in one message.
 pub(super) const AHEAD_BATCH: usize = 64;
 
-/// PROTOTYPE: a commit as the builder ahead holds it: the state's
-/// generation, the watermark, the write log's length and the entry
+/// PROTOTYPE: a commit as the builder ahead holds it: the state's mark
+/// (`State::forms_gen`), the watermark, the write log's length and the entry
 /// count, all of one commit.
 pub(super) struct AtCommit {
     pub(super) gen: u64,
@@ -370,7 +386,7 @@ pub(super) struct AtCommit {
 
 impl Reader {
     /// PROTOTYPE: the builder ahead of the reader, on a handle of its
-    /// own: the state of generation `gen` held under the last commit's
+    /// own: a state under the mark `gen` (`State::forms_gen`) held under the last commit's
     /// watermark `wm`, a snapshot of the `live_len` entries that commit
     /// covers, and every block a piece or an unsealed key overlays built
     /// from the partitions, the pieces and the memtables, each form sent
@@ -426,7 +442,8 @@ impl Reader {
         let mut sent = 0usize;
         let np = self.segs().partition_point(|s| s.level > 0);
         let l0 = &self.segs()[np..];
-        for (pi, seg) in self.segs()[..np].iter().enumerate() {
+        let met = pieces_met(&self.segs()[..np], l0);
+        for ((pi, seg), met) in self.segs()[..np].iter().enumerate().zip(met.iter()) {
             // A partition whose pages the page cache does not hold is the
             // scans' to build from, block by block, not the builder's to
             // read whole from the device.
@@ -435,7 +452,7 @@ impl Reader {
                 continue;
             }
             let nblocks = seg.blocks();
-            let (pieces, piece_ranks) = ctx.table_bounds(seg, l0)?;
+            let (pieces, piece_ranks) = ctx.table_bounds(seg, l0, met)?;
             let table = BlockTable {
                 slots: (0..nblocks).map(|_| None).collect(),
                 dense: (0..nblocks).map(|_| None).collect(),
@@ -457,7 +474,7 @@ impl Reader {
                 layout: 0,
                 blob: seg.blob.id(),
                 keyseq: seg.keyseq,
-                _charge: TableCharge::new(&self.shared.tables_bytes, nblocks),
+                _charge: TableCharge::new(&self.shared.own().block_tables, nblocks),
             };
             if table.clean_throughout() {
                 continue;

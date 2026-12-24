@@ -49,7 +49,7 @@ allow	src/db.rs	Maint::checkpoint_into	1	the caller's destination, removed where
 allow	src/db.rs	checkpoint_claim	1	the caller's destination, made, and what a crash left there removed; refused under a cipher in Db::checkpoint
 # The engine: a form file asked by path, fail closed under a cipher.
 # The compact form's builder and reader.
-allow	src/db/zfile.rs	thread_major_faults	1	getrusage (G3: Memory)
+allow	src/db/zfile.rs	major_faults_of	1	getrusage (G3: Memory)
 allow	src/db/zfile.rs	read_budget	1	/proc and cgroup reads (G3: Memory)
 # Paths written outside the door's modules.
 literal	src/db.rs	llc_bytes	1	/sys/devices/system/cpu (G3: Memory)
@@ -57,7 +57,7 @@ literal	src/db.rs	resident_anon	1	/proc/self/statm (G3: Memory)
 literal	src/db.rs	thread_majflt	1	/proc/thread-self/stat (G3: Memory)
 literal	src/db.rs	thread_minflt	1	/proc/thread-self/stat (G3: Memory)
 literal	src/db.rs	thread_runq	1	/proc/thread-self/schedstat (G3: Memory)
-literal	src/db/zfile.rs	budget_from	4	/proc meminfo, cgroup, mounts and status, read through read_budget's closure (G3: Memory)
+literal	src/db/zfile.rs	budget_from	4	/proc meminfo, cgroup, mountinfo and status, read through read_budget's closure (G3: Memory)
 # Threads, until S1.
 thread	src/crypt.rs	*	1	a reader yields while another thread decrypts its chunk (S1: pin::)
 thread	src/db.rs	*	99	the engine's threads, waits and sleeps (S1: pin::)
@@ -82,7 +82,8 @@ cfgout	src/db.rs	prefetch_lines	1	not x86_64: no prefetch
 cfgout	src/db/zfile.rs	<file>	2	not Linux: drop_behind and ask_ahead do nothing
 cfgout	src/db/zfile.rs	ask_file	1	not Linux: nothing asked
 cfgout	src/db/zfile.rs	drop_written_range	1	not Linux: nothing dropped
-cfgout	src/db/zfile.rs	read_budget	1	not Linux: no budget
+cfgout	src/db/zfile.rs	major_faults_of	1	not Linux: no count of faults
+cfgout	src/db/zfile.rs	read_budget	1	not Linux: the machine's memory (blocks::machine_memory), or none
 cfgout	src/db/zfile.rs	swap_ahead	1	not Linux: nothing swapped
 cfgout	src/db/zlz4.rs	fast_turn	1	not x86_64: the wide decodes' arm falls to the flat loop
 cfgout	src/flatindex.rs	FlatIndex::ask_record	1	not x86_64: no prefetch

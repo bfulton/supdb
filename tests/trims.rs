@@ -2,19 +2,48 @@
 //! stride (`Options::forms_trim_bytes`) once it is quiet, the second time as
 //! the first, and what its close leaves.
 //!
-//! A test binary of its own, since what is resident beyond the allocator's
-//! use is the process's; its tests run one at a time (`ALONE`).
+//! What is resident beyond the allocator's use is the process's, and so are
+//! the arenas that threads which ended leave to the next, so each test runs
+//! in a process of its own (`in_a_process_of_its_own`).
 
 mod common;
 use common::{dead_arena, kv, scratch, wait_for_with};
 use supdb::{Db, Options, Reader};
 
-static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Whether this is the process `test` has to itself. In any other, this
+/// binary is run again for that test alone, and its answer is the test's.
+fn in_a_process_of_its_own(test: &str) -> bool {
+    const ALONE: &str = "SUPDB_TEST_TRIMS_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--test-threads=1", "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "{test} in a process of its own: {text}"
+    );
+    false
+}
 
 const MB: usize = 1 << 20;
 
 fn beyond() -> usize {
     Db::resident_beyond_use().unwrap()
+}
+
+/// What a thread left above what it freed stays to the end of the process:
+/// freed, it would join both to its arena's top, which no trim gives back,
+/// and the threads of the tests after this one would leave it resident. It
+/// is written whole, since memory in use that is not resident hides as much
+/// that is and is not in use (`Db::resident_beyond_use`).
+fn stays<T>(keeper: T) {
+    // Seen, or the compiler leaves out an allocation nothing reads.
+    std::mem::forget(std::hint::black_box(keeper));
 }
 
 /// `keys` keys written, flushed and written again, for a scan's forms to be
@@ -42,7 +71,9 @@ fn what_dropped_handles_free_goes_back_every_time() {
     if !Db::trim_supported() {
         return;
     }
-    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    if !in_a_process_of_its_own("what_dropped_handles_free_goes_back_every_time") {
+        return;
+    }
     let stride = 4 * MB;
     let dir = scratch("trims-handles");
     let mut db = Db::create(
@@ -70,11 +101,9 @@ fn what_dropped_handles_free_goes_back_every_time() {
         let all = &std::sync::Barrier::new(4);
         // Each thread leaves an allocation above its forms, so that they are
         // free inside its arena and not at the top, which goes by itself.
-        let keepers = std::sync::Mutex::new(Vec::new());
         std::thread::scope(|s| {
             for _ in 0..4 {
                 let r = db.reader().unwrap();
-                let keepers = &keepers;
                 s.spawn(move || {
                     let mut n = 0;
                     r.scan(
@@ -89,9 +118,8 @@ fn what_dropped_handles_free_goes_back_every_time() {
                     assert_eq!(n, keys);
                     // Each handle's forms beside the others'.
                     all.wait();
-                    let mut keeper = vec![0u8; 2 * MB];
-                    keeper[0] = 1;
-                    keepers.lock().unwrap().push(keeper);
+                    let keeper = vec![1u8; 2 * MB];
+                    stays(keeper);
                     drop(r);
                 });
             }
@@ -130,7 +158,9 @@ fn a_close_gives_back_what_its_store_freed() {
     if !Db::trim_supported() {
         return;
     }
-    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    if !in_a_process_of_its_own("a_close_gives_back_what_its_store_freed") {
+        return;
+    }
     // The allocator's threshold for a mapping of its own raised past the
     // keepers' two megabytes.
     drop(dead_arena(MB));
@@ -154,7 +184,7 @@ fn a_close_gives_back_what_its_store_freed() {
             closed + 16 * MB < open,
             "round {round}: {open} before the close and {closed} after"
         );
-        drop(keepers);
+        stays(keepers);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -167,7 +197,9 @@ fn a_close_leaves_what_the_program_freed() {
     if !Db::trim_supported() {
         return;
     }
-    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    if !in_a_process_of_its_own("a_close_leaves_what_the_program_freed") {
+        return;
+    }
     let (dir, mut db) = closing_store();
     written_twice(&mut db, 100);
     let keeper = dead_arena(64 * MB);
@@ -179,10 +211,8 @@ fn a_close_leaves_what_the_program_freed() {
         closed + 16 * MB > open,
         "{open} before the close and {closed} after"
     );
-    // Given back while the keeper stands: free up to its arena's top it
-    // would stay, and be the next test's.
     Db::trim_now();
-    drop(keeper);
+    stays(keeper);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -219,8 +249,7 @@ fn built(db: &Db, keys: u32) -> Vec<(Reader, Vec<u8>)> {
                     assert_eq!(n, keys);
                     // Each handle's forms beside the others'.
                     all.wait();
-                    let mut keeper = vec![0u8; 2 * MB];
-                    keeper[0] = 1;
+                    let keeper = vec![1u8; 2 * MB];
                     (r, keeper)
                 })
             })
@@ -240,6 +269,9 @@ fn quiet_store(name: &str, stride: usize) -> (std::path::PathBuf, Db) {
             zpages: supdb::ZPages::Off,
             forms_fit_when_short: false,
             merge_plan_idle: false,
+            // What a store at work lets stand is by the memory there is
+            // (`Trim::least`): 128 MiB of this, more than any test here frees.
+            memory_budget: Some(8 << 30),
             ..common::options()
         },
     )
@@ -266,37 +298,40 @@ fn goes_back_to(most: usize, what: &str) {
 /// Scans go on beside a store with no writer, so the segment work's looks
 /// before it sleeps find the caches moving, a store at work, which lets more
 /// stand. The clock brings it back until it has seen the store stand, and
-/// then all but a stride goes back, and the clock with it.
+/// then what handles freed before them goes back, and the clock goes.
 #[test]
 fn what_stood_beside_scans_goes_back_once_they_end() {
     if !Db::trim_supported() {
         return;
     }
-    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    if !in_a_process_of_its_own("what_stood_beside_scans_goes_back_once_they_end") {
+        return;
+    }
     let stride = 4 * MB;
     let (dir, mut db) = quiet_store("trims-scans", stride);
-    // Few keys, so that the scans' forms move the caches and take little of
-    // the arena.
-    written_twice(&mut db, 200);
+    let keys = 60_000u32;
+    written_twice(&mut db, keys);
+    // The allocator's threshold for a mapping of its own raised past the
+    // keepers' two megabytes.
+    drop(dead_arena(MB));
+    let (handles, keepers): (Vec<_>, Vec<_>) = built(&db, keys).into_iter().unzip();
+    let mut readers = vec![db.reader().unwrap()];
     Db::trim_now();
     let base = beyond();
-    let keeper = dead_arena(32 * MB);
-    // The arena may lie over what another test's thread left resident at the
-    // top of its own.
-    let died = beyond();
-    assert!(died > base + 2 * stride, "premise: {base} -> {died}");
-    let mut readers = vec![db.reader().unwrap()];
     let before = readers[0].idle_counts();
+    drop(handles);
+    let freed = beyond();
+    assert!(freed > base + 2 * stride, "premise: {base} -> {freed}");
     let mut turn = 0u32;
     wait_for_with(
         || {
             // A handle more every twenty turns of the wait, a turn a
-            // millisecond.
+            // millisecond, each with the forms of a few keys.
             turn += 1;
             if turn.is_multiple_of(20) {
                 let r = db.reader().unwrap();
                 let mut n = 0;
-                r.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+                r.scan(b"", 200, kv(&mut |_, _| n += 1)).unwrap();
                 assert_eq!(n, 200);
                 readers.push(r);
             }
@@ -305,18 +340,112 @@ fn what_stood_beside_scans_goes_back_once_they_end() {
         },
         || format!("two sleeps beside the scans: {before:?}"),
     );
-    // At work it is left more than the arena, a sixty-fourth of the memory.
-    let stood = beyond();
-    assert!(
-        stood + 2 * stride > died,
-        "{stood} bytes stand beside the scans of {died}"
-    );
-    goes_back_to(base + 2 * stride, "the arena");
+    goes_back_to(base + 2 * stride, "what the handles freed");
     wait_for_with(
         || readers[0].idle_counts().sleeps > before.sleeps,
         || format!("a sleep with no deadline: {:?}", readers[0].idle_counts()),
     );
-    drop((keeper, readers, db));
+    stays(keepers);
+    drop((readers, db));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store that held next to nothing leaves the program's own free memory
+/// where it is while it runs, as its close does.
+#[test]
+fn a_store_that_held_little_trims_nothing_of_the_programs() {
+    if !Db::trim_supported() {
+        return;
+    }
+    if !in_a_process_of_its_own("a_store_that_held_little_trims_nothing_of_the_programs") {
+        return;
+    }
+    let (dir, mut db) = quiet_store("trims-host", 4 * MB);
+    let keeper = dead_arena(64 * MB);
+    let open = beyond();
+    assert!(open > 48 * MB, "premise: {open}");
+    written_twice(&mut db, 100);
+    let r = db.reader().unwrap();
+    wait_for_with(
+        || r.idle_counts().sleeps > 0,
+        || format!("a sleep with no deadline: {:?}", r.idle_counts()),
+    );
+    let asked = r.idle_counts().trim_wants;
+    let stands = beyond();
+    assert!(
+        asked == 0 && stands + 16 * MB > open,
+        "{open} before the store and {stands} beside it, {asked} asks of the trim thread"
+    );
+    Db::trim_now();
+    stays(keeper);
+    drop((r, db));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// While a cursor holds something retired the segment work looks again at
+/// the floor, and at what is resident once a second all the same.
+#[test]
+fn looks_at_the_floor_ask_no_trim_each() {
+    if !in_a_process_of_its_own("looks_at_the_floor_ask_no_trim_each") {
+        return;
+    }
+    let (dir, mut db) = quiet_store("trims-floor", 4 * MB);
+    written_twice(&mut db, 4_000);
+    let (r, h) = (db.reader().unwrap(), db.reader().unwrap());
+    let mut c = h.cursor(b"", usize::MAX);
+    assert!(c.next_value().unwrap().is_some());
+    db.flush().unwrap();
+    let floor = |n: u64| {
+        let from = r.idle_counts();
+        wait_for_with(
+            || r.idle_counts().floor_looks >= from.floor_looks + n,
+            || format!("{n} looks at the floor: {:?}", r.idle_counts()),
+        );
+    };
+    floor(1);
+    let (t, from) = (std::time::Instant::now(), r.idle_counts());
+    floor(50);
+    let asks = r.idle_counts().trim_asks - from.trim_asks;
+    let most = t.elapsed().as_secs() + 1;
+    assert!(asks <= most, "{asks} asks, {most} at most");
+    drop(c);
+    drop((r, h));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Handles that go one after another are not held at once: a close beside
+/// them leaves the program's memory where it is.
+#[test]
+fn handles_in_turn_are_counted_one_at_a_time() {
+    if !Db::trim_supported() {
+        return;
+    }
+    if !in_a_process_of_its_own("handles_in_turn_are_counted_one_at_a_time") {
+        return;
+    }
+    let (dir, mut db) = closing_store();
+    let keys = 2_000;
+    written_twice(&mut db, keys);
+    let mut held = 0;
+    for _ in 0..40 {
+        let r = db.reader().unwrap();
+        let mut n = 0;
+        r.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+        assert_eq!(n, keys);
+        held += r.block_cache_bytes();
+    }
+    assert!(held > 8 * MB, "premise: {held} bytes over the handles");
+    let keeper = dead_arena(64 * MB);
+    let open = beyond();
+    drop(db);
+    let closed = beyond();
+    assert!(
+        closed + 16 * MB > open,
+        "{open} before the close and {closed} after"
+    );
+    Db::trim_now();
+    stays(keeper);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -327,7 +456,9 @@ fn what_handles_free_beside_a_sleep_goes_back() {
     if !Db::trim_supported() {
         return;
     }
-    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    if !in_a_process_of_its_own("what_handles_free_beside_a_sleep_goes_back") {
+        return;
+    }
     let stride = 4 * MB;
     let (dir, mut db) = quiet_store("trims-asleep", stride);
     let keys = 60_000u32;
@@ -362,9 +493,9 @@ fn what_handles_free_beside_a_sleep_goes_back() {
             || db.stats().reader.forms_trims > trims,
             || format!("a trim once handles went from {what}"),
         );
-        keepers
+        stays(keepers);
     };
-    let _kept = leave(&db, asleep, "a store asleep");
+    leave(&db, asleep, "a store asleep");
     // The look after the flush finds the store moved and keeps the clock,
     // which would find the handles too; the one after it does not.
     let at = r.idle_counts();
@@ -385,7 +516,7 @@ fn what_handles_free_beside_a_sleep_goes_back() {
         || r.idle_counts().held > at.held + 1,
         || format!("the look after the clock's sleep: {:?}", r.idle_counts()),
     );
-    let _kept_too = leave(&db, falling, "a store falling asleep");
+    leave(&db, falling, "a store falling asleep");
     drop((r, db));
     let _ = std::fs::remove_dir_all(&dir);
 }

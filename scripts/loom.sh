@@ -53,6 +53,10 @@
 #                     (`seq_kept`), and the writer's test for a hold taken
 #                     gone (`shared_lock`): a torn copy kept, two holds at
 #                     once.
+#   given back        a stripe given back unchanged with a relaxed store
+#                     (`shared_unlock`): the next hold writes beside what
+#                     this one read, and a reader that takes the change's
+#                     number from this hold's word misses the change;
 #   the flag raised   the quiet side's flag a release (`raise_asleep`): the
 #                     wake's pair with no fence on the quiet side, whose
 #                     sweep reads the list empty while the retirement reads
@@ -72,6 +76,10 @@
 #                     alone passes: the holder's splice reads the later
 #                     sweep's take of the head, a release while the take
 #                     is sequentially consistent, and the count before it;
+#   a pin asked first a sweep's look for the pin that stood at the last one
+#                     taken before the sweep is counted
+#                     (`RetireList::sweep`): two leaves each read
+#                     the other's pin standing and the item stands;
 #   a take back       the sweep after it gone (`RetireList::take_back`): the
 #                     leave's sweep found the list in the take's hands and
 #                     left its part, and the item it held stands;
@@ -99,6 +107,10 @@
 #                     (`tell_and_take`): a commit names itself behind the
 #                     swap, reads the old count and waits for a word
 #                     already given;
+#   the refusal       a failed piece's bit set before the damage is kept
+#                     (`flatindex::refuse_piece`), and the bit read with
+#                     nothing acquired (`flatindex::piece_refused`): a read
+#                     refused the piece finds no damage at its end;
 #   the mark          the count that names a commit's mark stored relaxed
 #                     (`CommitMarks::put`): a read under the mark a dropped
 #                     batch moved finds the head it had put back before;
@@ -169,6 +181,8 @@ db::loom_models::a_pin_holds_what_it_read_beside_another_reader
 db::loom_models::two_publishers_retire_each_replaced_state_once
 db::loom_models::a_stripe_reader_never_keeps_a_torn_copy
 db::loom_models::a_stripe_hold_excludes_another
+db::loom_models::a_stripe_given_back_unchanged_has_read_before_the_next_hold_writes
+db::loom_models::a_stripe_given_back_unchanged_still_says_what_changed_before_it
 db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind
 db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind
@@ -179,6 +193,7 @@ db::loom_models::a_look_past_a_cursors_going_holds_what_it_loads
 db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone
 db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
 db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind
+db::loom_models::a_leave_that_reads_no_list_beside_another_leaves_nothing_behind
 db::loom_models::an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind
 db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
@@ -186,6 +201,7 @@ db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_wai
 db::loom_models::a_look_beside_a_publish_trims_what_it_read
 db::loom_models::a_stop_beside_an_error_that_waits_is_heard
 db::loom_models::a_commit_that_waits_beside_the_word_of_its_filing_is_woken_or_reads_it
+db::loom_models::a_read_a_failed_piece_refuses_finds_the_damage
 db::loom_models::a_read_beside_a_dropped_batch_never_reads_its_chunk
 db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other
 db::pager::loom_models::an_envelopes_set_or_an_advice_reads_the_other
@@ -200,26 +216,42 @@ run() {
     -- --test-threads=1 > "$log" 2>&1)
 }
 
+# show LOG [REPORT]: what a log says of its failure (scripts/said.py), since a
+# hosted machine's files go with it.
+show() {
+  python3 "$root/scripts/said.py" "$@" >&2
+}
+
 # 1. The tree: every model, by name.
 log="$work/tree.log"
 run "$root" "$root/target/loom" "$log" loom_models::
 tree=$?
 for m in $MODELS; do
   grep -q "^test $m \.\.\. ok$" "$log" || {
-    tail -n 60 "$log" >&2
+    show "$log"
     fail "$m did not pass on the tree ($log)"
   }
 done
-[ "$tree" = 0 ] || fail "the models' run failed ($log)"
+[ "$tree" = 0 ] || {
+  show "$log"
+  fail "the models' run failed ($log)"
+}
 n=$(printf '%s\n' $MODELS | grep -c .)
 ran=$(grep -c '^test db::\(pager::\)\{0,1\}loom_models::.* \.\.\. ok$' "$log")
-[ "$ran" = "$n" ] || fail "$ran models passed and the list names $n: a model not listed here ($log)"
+[ "$ran" = "$n" ] || {
+  show "$log"
+  fail "$ran models passed and the list names $n: a model not listed here ($log)"
+}
 
 # 2. The red inputs: NAME FILE MODEL WORDS, then the text and its mutant on
 # stdin, read by red() below.
 red() {
   name=$1; file=$2; model=$3; words=$4
-  copy="$(mktemp -d "$work/red.XXXXXX")" || fail "no temporary directory"
+  # One place for every copy, by which cargo knows the crate: what a mutant
+  # does not touch is the last copy's build of it (the profile is
+  # incremental), and not the whole library's again.
+  copy="$work/red"
+  rm -rf "$copy" && mkdir "$copy" || fail "no place for a copy"
   cp -R "$root/src" "$root/tests" "$root/examples" "$root/Cargo.toml" "$root/Cargo.lock" "$copy/" ||
     fail "copy"
   python3 -c '
@@ -231,16 +263,42 @@ edit.replace(sys.argv[2], a, b.rstrip("\n"))
 ' "$root" "$copy/$file" || fail "the red input $name did not apply"
   rlog="$work/red-$name.log"
   # A target directory of its own: one shared with the tree's took the
-  # tree's build of the crate for the copy's.
-  run "$copy" "$work/target-red" "$rlog" "$model" -- --exact
-  [ $? != 0 ] || fail "the red input $name: $model passed over its mutant ($rlog)"
+  # tree's build of the crate for the copy's. The library is not optimised
+  # and what it is explored by is (`--config`): each copy is built for one
+  # model, whose time is loom's. Explored under one preemption first, then
+  # two, then the model's own bound, the first that fails: an interleaving a
+  # smaller bound has, the model's has too, and under its own a model may be
+  # minutes on its way to one.
+  began=$(date +%s)
+  for bound in 1 2 ""; do
+    (export CARGO_INCREMENTAL=1 CARGO_PROFILE_CHECKED_OPT_LEVEL=0
+      [ -z "$bound" ] || export SUPDB_LOOM_PREEMPTIONS="$bound"
+      run "$copy" "$work/target-red" "$rlog" \
+        --config 'profile.checked.package."*".opt-level=3' "$model" -- --exact)
+    code=$?
+    # Its own build and not the copy's before it, whose files lay in the
+    # same place.
+    [ "$bound" != 1 ] || grep -q "^ *Compiling supdb v" "$rlog" || {
+      show "$rlog"
+      fail "the red input $name: the copy was not built ($rlog)"
+    }
+    [ "$code" = 0 ] || break
+  done
+  [ "$code" != 0 ] || fail "the red input $name: $model passed over its mutant ($rlog)"
   grep -q "^test $model \.\.\. FAILED$" "$rlog" ||
-    fail "the red input $name: $model did not run ($rlog)"
+    {
+      show "$rlog"
+      fail "the red input $name: $model did not run ($rlog)"
+    }
   grep -qF "$words" "$rlog" ||
-    fail "the red input $name: $model failed, but not with \"$words\" ($rlog)"
+    {
+      show "$rlog"
+      fail "the red input $name: $model failed, but not with \"$words\" ($rlog)"
+    }
   rm -rf "$copy"
   copy=""
-  echo "loom: the red input $name fails $model"
+  echo "loom: the red input $name fails $model ($(($(date +%s) - began)) s, $(
+    sed -n 's/^test result: .* finished in \(.*\)$/\1/p' "$rlog") of it the model, preemptions ${bound:-its own})"
 }
 
 red pin src/db.rs db::loom_models::a_pin_holds_what_it_read_past_a_publish \
@@ -286,6 +344,26 @@ red stripe-hold src/db.rs db::loom_models::a_stripe_hold_excludes_another \
         if (v & 1 == 0 || v & 1 == 1)
             && lock
                 .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
+EOF
+
+red unchanged-hold src/db/memtable.rs \
+  db::loom_models::a_stripe_given_back_unchanged_has_read_before_the_next_hold_writes \
+  "Causality violation" <<'EOF'
+fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v, AtomicOrdering::Release);
+=>
+fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v, AtomicOrdering::Relaxed);
+EOF
+
+red unchanged-word src/db/memtable.rs \
+  db::loom_models::a_stripe_given_back_unchanged_still_says_what_changed_before_it \
+  "the word of a change, and the value before it" <<'EOF'
+fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v, AtomicOrdering::Release);
+=>
+fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v, AtomicOrdering::Relaxed);
 EOF
 
 red owe src/db.rs db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind \
@@ -460,12 +538,35 @@ EOF
 red later-sweep src/db.rs db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind \
   "an item left behind past every pin" <<'EOF'
         let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        if !asked && self.all_held(pins) {
+            pins.answered();
+            return false;
+        }
         loop {
             let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::SeqCst);
 =>
         let mut said = self.asks.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        if !asked && self.all_held(pins) {
+            pins.answered();
+            return false;
+        }
         loop {
             let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::Acquire);
+EOF
+
+red asked-first src/db.rs db::loom_models::a_leave_that_reads_no_list_beside_another_leaves_nothing_behind \
+  "an item left behind past every pin" <<'EOF'
+        let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        if !asked && self.all_held(pins) {
+            pins.answered();
+            return false;
+        }
+=>
+        if !asked && self.all_held(pins) {
+            pins.answered();
+            return false;
+        }
+        let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
 EOF
 
 red take-back src/db.rs db::loom_models::an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind \
@@ -550,6 +651,24 @@ red filed src/db.rs db::loom_models::a_commit_that_waits_beside_the_word_of_its_
     let w = waiter.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
     filed.store(lent, AtomicOrdering::Release);
     w
+EOF
+
+red refusal src/flatindex.rs db::loom_models::a_read_a_failed_piece_refuses_finds_the_damage \
+  "a read of a refused piece found no damage" <<'EOF'
+    keep();
+    let _ = failed.compare_exchange(0, p as u64 + 1, Ordering::AcqRel, Ordering::Acquire);
+    bad.fetch_or(1u64 << (p % 64), Ordering::AcqRel);
+=>
+    bad.fetch_or(1u64 << (p % 64), Ordering::AcqRel);
+    let _ = failed.compare_exchange(0, p as u64 + 1, Ordering::AcqRel, Ordering::Acquire);
+    keep();
+EOF
+
+red refused src/flatindex.rs db::loom_models::a_read_a_failed_piece_refuses_finds_the_damage \
+  "a read of a refused piece found no damage" <<'EOF'
+    bad.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (p % 64)) != 0
+=>
+    bad.load(std::sync::atomic::Ordering::Relaxed) & (1u64 << (p % 64)) != 0
 EOF
 
 red tell src/db/pager.rs db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other \

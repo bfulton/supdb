@@ -438,7 +438,10 @@ impl Merging {
 
 /// Whether two merges, each its inputs and its fences, would touch the
 /// same thing: an input both take, or a range both rewrite. The first
-/// partitioning (no fences) takes every segment and meets everything.
+/// partitioning (no fences) takes every segment and meets everything. The
+/// fences are each merge's own, disjoint and in key order, and one side's
+/// names and ranges are searched for each of the other's: two merges of
+/// small partitions hold thousands each.
 pub(super) fn merges_meet(
     a_inputs: &[String],
     a_fences: Option<&[Fence]>,
@@ -448,9 +451,9 @@ pub(super) fn merges_meet(
     let (Some(a), Some(b)) = (a_fences, b_fences) else {
         return true;
     };
-    b_inputs.iter().any(|n| a_inputs.contains(n))
-        || a.iter()
-            .any(|(lo, hi)| b.iter().any(|(blo, bhi)| fences_overlap(lo, hi, blo, bhi)))
+    let among = Among::of(a_inputs);
+    b_inputs.iter().any(|n| among.has(n))
+        || a.iter().any(|(lo, hi)| !fences_met(b, lo, hi).is_empty())
 }
 
 /// A form file build in flight on the builder's thread (`Maint::z_step`):
@@ -788,18 +791,40 @@ pub(super) struct ZReading {
     pub(super) attach_per_file: f64,
 }
 
-/// Waits for every build at a merge's output finish to end.
 /// The form file builder's job, a build or a warm, said ended on its
-/// thread: counted first, so that a turn the wake brings finds it ended
+/// thread as this drops, whichever way it ends: counted first, so that a
+/// turn the wake brings finds it ended
 /// (`ZCounts::job_ends`), then the second form's settle woken
 /// (`Shared::z_job_wakers`), then the segment work's thread, after the
 /// wait, which an unpark of the thread first could end before the wake
-/// read its slot.
-pub(super) fn z_job_end(shared: &Shared, wake: Option<std::thread::Thread>) {
-    zfile::ZEvents::add(&shared.z.job_ends, 1);
-    shared.z_job_wakers.wake();
-    if let Some(t) = wake {
-        t.unpark();
+/// read its slot. A job that unwound past the count left the ends one short
+/// of the starts for the store's life, and a settle waiting out its long
+/// floor.
+pub(super) struct ZJobEnd {
+    pub(super) shared: std::sync::Arc<Shared>,
+    pub(super) wake: Option<std::thread::Thread>,
+}
+
+#[cfg(test)]
+impl ZJobEnd {
+    /// A test's: a job of `kind` panics here where one is asked to
+    /// (`Shared::panic_zjob`).
+    pub(super) fn panics(&self, kind: u8) {
+        let (acq, rel) = (AtomicOrdering::Relaxed, AtomicOrdering::AcqRel);
+        let asked = &self.shared.panic_zjob;
+        if asked.compare_exchange(kind, 0, rel, acq).is_ok() {
+            panic!("a test's panic of a form file's job");
+        }
+    }
+}
+
+impl Drop for ZJobEnd {
+    fn drop(&mut self) {
+        zfile::ZEvents::add(&self.shared.z.job_ends, 1);
+        self.shared.z_job_wakers.wake();
+        if let Some(t) = self.wake.take() {
+            t.unpark();
+        }
     }
 }
 
@@ -1010,6 +1035,11 @@ impl SegBlob {
         self.0.index_bytes()
     }
 
+    /// The most the segment's data blocks take of its file.
+    pub(super) fn block_region_most(&self) -> u64 {
+        self.0.block_region_most()
+    }
+
     /// Whether any run lies in a data block: where none does, each is in
     /// its record and no longer than `Options::inline_bytes`.
     pub(super) fn has_blocks(&self) -> bool {
@@ -1063,6 +1093,10 @@ pub(super) struct SegLazy {
     /// Set where its return to the plain mapping failed: kept, never
     /// retried, the segment read through its checks for the open's life.
     pub(super) no_return: std::sync::atomic::AtomicBool,
+    /// The segment this one was returned as, over the same mapping: whose
+    /// it is, from then on, to say how the mapping is advised
+    /// (`Maint::advice_follows`). Set under the lock of `Shared::near`.
+    pub(super) heir: std::sync::OnceLock<std::sync::Weak<Seg>>,
     /// Whether nothing holds the key section to its checksum row: an open
     /// under `KeyCheck::Never` of a file this process did not write, or a
     /// promotion of one. What a form build that copies the section's
@@ -1084,11 +1118,19 @@ impl SegLazy {
             #[cfg(feature = "testing")]
             facts_walked: false,
             no_return: Default::default(),
+            heir: Default::default(),
             unverified: true,
             build_checks: Default::default(),
         }
     }
 }
+
+/// A segment's reader lies at the segment's start, so that a read hands it
+/// on with no sum made: behind the other fields, where the compiler lays
+/// it once the fields of the reader's source have no more spare values than
+/// theirs (`bytes::Own`), a read through a form file adds the reader's
+/// place two and a half times and a scan once an entry.
+const _: () = assert!(std::mem::offset_of!(Seg, blob) == 0);
 
 pub(super) struct Seg {
     pub(super) blob: SegBlob,
@@ -1106,6 +1148,12 @@ pub(super) struct Seg {
     #[cfg(feature = "testing")]
     pub(super) raw_touches: AtomicU64,
     pub(super) name: String,
+    /// Whether this mapping was left the kernel's advice by a long scan
+    /// (`Reader::scan_enters`) or in a stretch of commits with nobody
+    /// reading (`Reader::quiet_begins`), each of which lists it: written
+    /// under the lock of the scans' list, and handed on with the mapping or
+    /// the form file (`Maint::advice_follows`).
+    pub(super) near: std::sync::atomic::AtomicBool,
     /// PROTOTYPE: for a level-0 piece aligned to a partition, each of its
     /// keys' rank in that partition, shifted left one, with the low bit
     /// set when the partition holds the key: where the key cuts a block's
@@ -1203,10 +1251,11 @@ pub(super) struct Seg {
     /// but reaches the segment only if it ends no earlier (`Slot::upto`).
     pub(super) born: AtomicU64,
     /// The partition's form file (`Options::zpages`), once one is attached:
-    /// set once, never cleared, freed with the segment. A segment that
-    /// replaces another -- a merge's output, a promotion's re-open -- starts
-    /// with an empty cell, and its reads go to the raw form until the
-    /// form file is attached again.
+    /// taken out where it leaves service, and given up with the segment. A
+    /// segment over the same bytes as the one it replaces -- one returned to
+    /// the plain mapping, a promotion's re-open -- holds the same form file
+    /// (`Seg::take_over`); a merge's output is another file and starts with
+    /// an empty cell, its reads the raw form's until one is attached.
     pub(super) z: zfile::ZCell,
     /// Why a partition was given no form file, for the life of the segment,
     /// as `zfile::Decline::code` numbers the reasons (`zfile::DECLINED_FAILED`
@@ -1240,6 +1289,10 @@ pub(super) struct Seg {
     /// values alone come to where its keys are one width, as the stride
     /// form asks (`Seg::stride_bytes`).
     pub(super) key0_len: u32,
+    /// The last key as it read at the open, or as the segment was published:
+    /// the greatest the segment holds, whatever its file has become since
+    /// (`Db::recount_max_key`).
+    pub(super) last: Box<[u8]>,
     /// A `pcs-` piece whose first key lies below the low fence its name
     /// gives: a run of ordered ingest a writer before `Db::run_opens_at`
     /// opened below the last partition's fence and laid over it. Found
@@ -1280,7 +1333,7 @@ pub(super) struct Seg {
     /// the store reads as out of core and the raw form serves this
     /// partition (`Options::heads_owned`); none otherwise. Set and taken
     /// by the segment work's thread alone.
-    pub(super) heads: std::sync::Mutex<Option<HeadsBuf>>,
+    pub(super) heads: std::sync::Mutex<Option<std::sync::Arc<HeadsBuf>>>,
 }
 
 /// A merge's fences from the ranges `given` to it: the partitions standing
@@ -1303,22 +1356,23 @@ pub(super) fn resolve_fences(parts: &[Fence], pieces: &[Fence], given: &[Fence])
     }
     // A piece over one partition, which is every piece cut at the standing
     // fences, reaches into no other and grows nothing.
-    let wide: Vec<_> = pieces
+    let mut wide: Vec<_> = pieces
         .iter()
         .map(|(lo, hi)| fences_met(parts, lo, hi))
         .filter(|r| r.len() > 1)
         .collect();
-    loop {
-        let mut grew = false;
-        for r in &wide {
-            let over = &mut taken[r.clone()];
-            if over.contains(&true) && over.contains(&false) {
-                over.fill(true);
-                grew = true;
-            }
+    // The wide ones that reach into each other are one run of partitions,
+    // however long the chain of them, and any of it taken takes it all: one
+    // pass over them from the lowest partition up.
+    wide.sort_unstable_by_key(|r| r.start);
+    let mut wide = wide.into_iter().peekable();
+    while let Some(mut run) = wide.next() {
+        while let Some(r) = wide.next_if(|r| r.start < run.end) {
+            run.end = run.end.max(r.end);
         }
-        if !grew {
-            break;
+        let over = &mut taken[run];
+        if over.contains(&true) {
+            over.fill(true);
         }
     }
     let fences: Vec<Fence> = parts
@@ -1779,6 +1833,29 @@ mod merge_fences {
         (lo.as_bytes().to_vec(), hi.map(|h| h.as_bytes().to_vec()))
     }
 
+    /// Whether two merges meet costs what their inputs and ranges come to,
+    /// not their product.
+    #[test]
+    fn two_merges_are_held_apart_by_searches() {
+        let asked = |n: usize| {
+            let names = |of: &str| (0..4 * n).map(|i| format!("{of}-{i}")).collect::<Vec<_>>();
+            let bound = |i: usize| format!("k{i:08}");
+            let ranges = |odd: usize| -> Vec<Fence> {
+                let at = |i: usize| 2 * i + odd;
+                let one = |i| f(&bound(at(i)), Some(&bound(at(i) + 1)));
+                (0..n).map(one).collect()
+            };
+            let (a, b) = (ranges(0), ranges(1));
+            let was = (NAMES_READ.get(), RANGES_READ.get());
+            assert!(!merges_meet(&names("a"), Some(&a), &names("b"), Some(&b)));
+            let now = (NAMES_READ.get(), RANGES_READ.get());
+            (now.0 - was.0, now.1 - was.1)
+        };
+        let (few, many) = (asked(500), asked(1000));
+        assert!(few.0 > 0 && few.1 > 0, "the premise: {few:?}");
+        assert!(many.0 < 3 * few.0 && many.1 < 3 * few.1, "{few:?} {many:?}");
+    }
+
     /// The searches of a tiling answer what a walk of it does, for every
     /// range over it: aligned to one tile, over several, inside one, at the
     /// ends, open on either side, and empty; and the ranges a merge's own
@@ -1916,18 +1993,37 @@ pub(super) trait Ranged {
 
 impl Ranged for Fence {
     fn lo(&self) -> &[u8] {
+        #[cfg(test)]
+        RANGES_READ.with(|n| n.set(n.get() + 1));
         &self.0
     }
     fn hi(&self) -> Option<&[u8]> {
+        #[cfg(test)]
+        RANGES_READ.with(|n| n.set(n.get() + 1));
         self.1.as_deref()
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: the segments' fences this thread's searches read.
+    pub(super) static FENCES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// And of ranges that are no segment's.
+    pub(super) static RANGES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A test's: the names this thread's searches of names read (`Among`),
+    /// at the most.
+    pub(super) static NAMES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Ranged for std::sync::Arc<Seg> {
     fn lo(&self) -> &[u8] {
+        #[cfg(test)]
+        FENCES_READ.with(|n| n.set(n.get() + 1));
         &self.lo
     }
     fn hi(&self) -> Option<&[u8]> {
+        #[cfg(test)]
+        FENCES_READ.with(|n| n.set(n.get() + 1));
         self.hi.as_deref()
     }
 }
@@ -1954,6 +2050,54 @@ pub(super) fn fences_met<R: Ranged>(
     from..from + met
 }
 
+/// Each partition's pieces, by their places in `l0`, in its order: the
+/// pieces that meet its range. One walk of the pieces, each finding its
+/// partitions, for whoever asks it of every partition.
+pub(super) fn pieces_met(parts: &[std::sync::Arc<Seg>], l0: &[std::sync::Arc<Seg>]) -> PiecesMet {
+    let over: Vec<_> = l0.iter().map(|p| fences_met(parts, &p.lo, &p.hi)).collect();
+    // Each partition's count, then where its places begin, then, as they
+    // are laid down, where they end.
+    let mut ends = vec![0u32; parts.len() + 1];
+    for met in &over {
+        for n in &mut ends[met.start + 1..met.end + 1] {
+            *n += 1;
+        }
+    }
+    let mut total = 0;
+    for n in &mut ends {
+        total += *n;
+        *n = total;
+    }
+    let mut places = vec![0u32; total as usize];
+    for (j, met) in over.into_iter().enumerate() {
+        for at in &mut ends[met] {
+            places[*at as usize] = j as u32;
+            *at += 1;
+        }
+    }
+    ends.pop();
+    PiecesMet { ends, places }
+}
+
+/// What `pieces_met` finds, in one run of places and not a list a partition.
+pub(super) struct PiecesMet {
+    /// Where each partition's places end, the next one's beginning there.
+    ends: Vec<u32>,
+    places: Vec<u32>,
+}
+
+impl PiecesMet {
+    /// Each partition's, in the partitions' order.
+    pub(super) fn iter(&self) -> impl Iterator<Item = impl Iterator<Item = usize> + '_> + '_ {
+        let mut from = 0;
+        self.ends.iter().map(move |&to| {
+            let of = &self.places[from..to as usize];
+            from = to as usize;
+            of.iter().map(|&j| j as usize)
+        })
+    }
+}
+
 /// The partition of `parts` at exactly these fences, if one is: `parts`
 /// are a state's partitions, in key order and no two opening at one key.
 pub(super) fn part_at<R: Ranged>(parts: &[R], lo: &[u8], hi: &Option<Vec<u8>>) -> Option<usize> {
@@ -1971,13 +2115,15 @@ pub(super) fn part_at<R: Ranged>(parts: &[R], lo: &[u8], hi: &Option<Vec<u8>>) -
 pub(super) struct Among<'a>(Vec<&'a str>);
 
 impl<'a> Among<'a> {
-    pub(super) fn of(names: &'a [String]) -> Among<'a> {
-        let mut v: Vec<&str> = names.iter().map(String::as_str).collect();
+    pub(super) fn of(names: impl IntoIterator<Item = &'a String>) -> Among<'a> {
+        let mut v: Vec<&str> = names.into_iter().map(String::as_str).collect();
         v.sort_unstable();
         Among(v)
     }
 
     pub(super) fn has(&self, name: &str) -> bool {
+        #[cfg(test)]
+        NAMES_READ.with(|n| n.set(n.get() + 1 + self.0.len().checked_ilog2().map_or(0, u64::from)));
         self.0.binary_search(&name).is_ok()
     }
 }

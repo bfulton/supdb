@@ -1,11 +1,12 @@
 #!/bin/sh
 # Everything this project checks, in one place.
 #
-#   sh scripts/check.sh          # all of it, as a contributor runs before pushing
+#   sh scripts/check.sh          # the default groups, which main runs after a merge
 #   sh scripts/check.sh lint     # one group
 #   sh scripts/check.sh test wasm
 #
-#   sh scripts/check.sh dev      # a tier: the edit loop
+#   sh scripts/check.sh dev      # a tier: the edit loop; perf in it on Linux on
+#                                # x86-64 alone, and elsewhere named as left out
 #   sh scripts/check.sh ci       # a tier: what gates a merge
 #   sh scripts/check.sh ci lint  # some of a tier's groups, under its time limit
 #   sh scripts/check.sh main     # a tier: what main runs after a merge
@@ -91,10 +92,24 @@
 #            segment on its checks. The stride group's binaries. Its
 #            own group for the stride group's reason: a switch only a
 #            hand ran holds nothing between two hand runs
+#   firstread
+#            on the library built with its cipher, as stride is: the tests
+#            again with their stores' key sections checked as they are read
+#            (`KeyCheck::AtFirstRead`): every test that takes its options
+#            from tests/common, under SUPDB_TEST_FIRST_READ, but the tests
+#            of a check made at the open, which say so; held to a count that
+#            a store of tests/db.rs's and one of tests/durable.rs's opened on
+#            its checks; and bounded seed ranges of the differential fuzz
+#            with the `z` store checked so (ZFUZZ_KEYCHECK), in the block
+#            form, in the stride form and as the shapes are drawn, each
+#            failing a range whose reopens left no segment on its checks or
+#            returned none to the plain mapping. The test group's binaries. Not in the
+#            default set: it runs after a merge
 #   lint     clippy at -D warnings, for this host and for the macOS target,
-#            each with the cipher and without, and for the library as it
-#            ships, without the tests' seams and reading no environment
-#            (scripts/shipped/clippy.toml), with its cipher and without;
+#            each with the cipher and without, for the library over musl, and
+#            for the library as it ships, without the tests' seams and
+#            reading no environment (scripts/shipped/clippy.toml), with its
+#            cipher and without;
 #            and for the developer command (supdev/), both targets;
 #            rustdoc both ways; the format
 #            gate, on Linux the door (scripts/door: the
@@ -133,7 +148,8 @@
 #   perf     the engine as it stands against the base scripts/base.sh
 #            decides, PERF_BASE the explicit override: the two builds run as
 #            duets on one CPU, the tests that failed most recently first,
-#            each to a verdict before the next (bench/scripts/duet.sh).
+#            each to its end before the next, but one that cannot come to it
+#            before the clock's (bench/scripts/duet.sh).
 #            `perf 5m` is that many minutes of measuring, the builds aside:
 #            the dev tier takes five and ci twenty. With no length it is
 #            every test, hours of them on one machine, which main.yml shares
@@ -250,6 +266,12 @@
 #            failed test and a binary that ran none, its red input (a read
 #            of a freed box) first. Not in the default set: it needs the
 #            tsan group's nightly
+#   miri     the tests of the key index, of the block decoder and of a
+#            segment's reads under Miri (scripts/miri.sh): those of each
+#            module in which one has a case for it, a process a test, failing
+#            what Miri stops, a test that fails and one past its minutes, its
+#            red input (a read past an end) first. Not in the default set: it needs Miri for the tsan
+#            group's nightly, and runs each test hundreds of times slower
 #   loom     the lock-free protocols under the model checker
 #            (scripts/loom.sh): the lib built with `--cfg loom`, under which
 #            the atomics of the reader table's pins, the retire lists, the
@@ -331,7 +353,7 @@ DEV="unit perf=5m"
 UNIT_SECONDS=60
 UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
 CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs perf=20m"
-MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan asan msrv cost perf"
+MAIN="build test stride onefile firstread cipher lint wasm ships bench lists loom tsan asan miri msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
   shift 3
@@ -356,7 +378,19 @@ tier() { # name minutes its-groups [group...]
   exec python3 scripts/tier.py "$name" "$limit" "$@"
 }
 case "${1:-}" in
-  dev) shift && tier dev 0 "$DEV" "$@" ;;
+  dev)
+    shift
+    # perf times two builds on Linux on x86-64 alone (bench/scripts/duet.sh):
+    # elsewhere the tier is the rest, and its verdict says what it left out.
+    if [ $# -eq 0 ] && [ "$(uname -sm)" != "Linux x86_64" ]; then
+      SUPDB_TIER_LEFT="perf, which runs on Linux on x86-64 alone and is left to the request's ci"
+      export SUPDB_TIER_LEFT
+      for g in $DEV; do
+        case "$g" in perf=*) ;; *) set -- "$@" "$g" ;; esac
+      done
+    fi
+    tier dev 0 "$DEV" "$@"
+    ;;
   ci) shift && if [ $# -gt 0 ]; then tier ci 20 "$CI" "$@"; else tier ci 0 "$CI"; fi ;;
   main) shift && tier main 0 "$MAIN" "$@" ;;
 esac
@@ -599,10 +633,9 @@ for g in $groups; do
       # the group passes. A store in one file reserves its data file's
       # growth from the device, so a test's store of a few hundred
       # kilobytes holds a megabyte or three where a store of files holds
-      # what it wrote: the group's stores were three gigabytes beside the
-      # test group's one, and the first run of them left a test binary
-      # dead of a full disk. Spelled as the kernel resolves it, since the
-      # tests that find a store's mappings match /proc/self/maps by the
+      # what it wrote: the group's stores take 4.4 GiB at the most, by `du`
+      # of the directory each second of a run. Spelled as the kernel resolves
+      # it, since the tests that find a store's mappings match /proc/self/maps by the
       # store's directory. A group that fails leaves its stores to be read.
       one_tmp=$(mktemp -d "${TMPDIR:-/tmp}/supdb-onefile.XXXXXX")
       one_tmp=$(cd "$one_tmp" && pwd -P)
@@ -634,6 +667,35 @@ for g in $groups; do
         ZFUZZ_KEYCHECK=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
       cipher_ran onefile "TMPDIR=$one_tmp SUPDB_TEST_ONEFILE=1"
       rm -rf "$one_tmp"
+      ;;
+    firstread)
+      say "firstread"
+      # On the library built with its cipher, as the stride group is.
+      # The library's own tests take no option from the switch.
+      # shellcheck disable=SC2046
+      SUPDB_TEST_FIRST_READ=1 cargo test --profile checked --features cipher --no-fail-fast \
+        $(targets_but fuzz)
+      # The count that the switch reached the two helpers the tests build
+      # their stores on (tests/common, and tests/durable.rs's `base`), asked
+      # for by name, so a helper gone back to the default fails here and not
+      # by holding nothing.
+      out=$(SUPDB_TEST_FIRST_READ=1 cargo test --profile checked --features cipher \
+        --test db --test durable the_stores_here_are_checked_as_they_are_read_under_the_switch \
+        -- --exact 2>&1) || {
+        printf '%s\n' "$out"
+        exit 1
+      }
+      [ "$(printf '%s\n' "$out" |
+        grep -c "^test the_stores_here_are_checked_as_they_are_read_under_the_switch \.\.\. ok")" = 2 ] || {
+        echo "firstread: the two counts of stores opened on their checks did not run" >&2
+        exit 1
+      }
+      fuzz_seeds fuzz_range cipher ZFUZZ_KEYCHECK=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
+      fuzz_seeds fuzz_range cipher ZFUZZ_KEYCHECK=1 ZFUZZ_ZPAGES=1 \
+        ZFUZZ_FROM=0 ZFUZZ_TO=24
+      fuzz_seeds fuzz_range cipher ZFUZZ_KEYCHECK=1 ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 \
+        ZFUZZ_FROM=0 ZFUZZ_TO=24
+      cipher_ran firstread SUPDB_TEST_FIRST_READ=1
       ;;
     lint)
       say "lint"
@@ -689,6 +751,11 @@ for g in $groups; do
         cargo clippy --release --all-targets --manifest-path supdev/Cargo.toml \
           --target-dir target/supdev --target "$mac" -- -D warnings
       fi
+      # The library over musl, whose calls and constants in the `libc` crate
+      # are fewer than glibc's: no other check compiles it so.
+      say "lint: musl"
+      cargo clippy --release --lib --target x86_64-unknown-linux-musl -- -D warnings
+      cargo clippy --release --lib --features cipher --target x86_64-unknown-linux-musl -- -D warnings
       sh scripts/fmt.sh --check
       # The crate's docs, built with rustdoc's warnings denied: a link from
       # a public item's doc to a private one, or to a name that is gone,
@@ -866,6 +933,7 @@ for g in $groups; do
       say "lists"
       # What holds a tier to its limit, and a merge to main's verdict.
       python3 scripts/tier.py --self-test || exit 1
+      python3 scripts/said.py --self-test || exit 1
       sh scripts/main-green.sh --self-test || exit 1
       # The red input first, as the cost group's: a check that has not
       # failed where it must has earned no verdict on the tree.
@@ -964,6 +1032,10 @@ for g in $groups; do
       say "asan"
       sh scripts/asan.sh || exit 1
       ;;
+    miri)
+      say "miri"
+      sh scripts/miri.sh || exit 1
+      ;;
     loom)
       say "loom"
       sh scripts/loom.sh || exit 1
@@ -1051,7 +1123,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac

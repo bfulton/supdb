@@ -601,6 +601,51 @@ fn a_third_threads_stop_while_a_settle_joins_a_merge_writes_no_slot() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A build of the builder's that panics, and a warm, is said ended as it
+/// unwinds (`ZJobEnd`), is collected, and the store goes on and closes.
+#[test]
+fn a_builders_job_that_panics_is_said_ended() {
+    for (kind, what) in [(1, "build"), (2, "warm")] {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-z{what}-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Db::create(
+            &dir,
+            Options {
+                zpages: ZPages::Always,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        db.shared.panic_zjob.store(kind, AtomicOrdering::Release);
+        for i in 0..40_000u32 {
+            db.append(format!("key-{i:06}").as_bytes(), &[b'v'; 100]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        // The jobs follow the flush on the segment work's thread, one at a
+        // time: the one that panicked is over once its end is counted.
+        crate::bytes::wait_for_with(
+            || {
+                let c = db.zpage_counts();
+                db.shared.panic_zjob.load(AtomicOrdering::Acquire) == 0
+                    && c.build_collected >= 1
+                    && c.build_collected == c.build_starts
+                    && c.warm_collected == c.warm_starts
+                    && c.job_ends == c.build_starts + c.warm_starts
+            },
+            || {
+                format!(
+                    "a {what} taking the panic, and every job said ended: {:?}",
+                    db.zpage_counts()
+                )
+            },
+        );
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A build at a merge's finish that panics gives its slot back as it
 /// unwinds (`ZFinishEnd`): the count of builds in flight is back to
 /// nothing, its name off the list, the wait for every build ends, and
