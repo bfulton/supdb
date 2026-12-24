@@ -2831,3 +2831,24 @@ fn a_long_key_of_a_short_records_tag_is_asked_for_at_a_blocks_end() {
     drop(db);
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// A record's lock word counts its overwrites and goes round at its end: the
+/// overwrite there lands, and the key is read and overwritten after it.
+#[test]
+fn a_lock_word_at_its_end_goes_round() {
+    let m = rewriting(1 << 20);
+    let mut l = TableLocal::default();
+    let k = key(1);
+    let h = m.hash(&k);
+    assert!(m
+        .write_shared(&mut l, None, h, &k, SharedWrite::Put(b"a"))
+        .unwrap());
+    let (r, p) = m.lean_find(h, &k, true).unwrap().unwrap();
+    let word = m.lean_words(r, p).0;
+    word.store(u32::MAX - 1, Relaxed);
+    for (v, after) in [(b"b", 0), (b"c", 2)] {
+        assert_eq!(m.lean_overwrite(&mut l, h, &k, v, None), LeanWrite::Done);
+        assert_eq!(word.load(Relaxed), after, "even, and the next");
+        assert_eq!(copied(&m, &k), Some((vec![v.to_vec()], true)));
+    }
+}

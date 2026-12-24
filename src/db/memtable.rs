@@ -8068,10 +8068,11 @@ pub(super) fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
 }
 
 /// A stripe taken at `v` given back past a change: the next even word,
-/// which a reader that read `v` before the change reads again unequal.
+/// which a reader that read `v` before the change reads again unequal, zero
+/// past the last.
 #[inline(always)]
 pub(super) fn shared_release<W: crate::sync::LockWord>(lock: &W, v: u32) {
-    lock.store(v + 2, AtomicOrdering::Release);
+    lock.store(v.wrapping_add(2), AtomicOrdering::Release);
 }
 
 /// The sequence lock's writer, holding the stripe, before its first store
