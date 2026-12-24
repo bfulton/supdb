@@ -680,7 +680,8 @@ impl Charge {
     }
 
     /// The mark set to `at`: full at once where the table's blocks are
-    /// there already.
+    /// there already, so that the commit that takes the flag (`asked`) reads
+    /// this mark or a later one.
     fn set_mark(&self, at: usize) {
         self.set_mark_in::<true>(at)
     }
@@ -692,7 +693,7 @@ impl Charge {
     fn set_mark_in<const FENCED: bool>(&self, at: usize) {
         self.mark.store(at, pair_order::<FENCED>());
         if self.bytes.load(pair_order::<FENCED>()) >= at {
-            self.full.store(true, Ordering::Relaxed);
+            self.full.store(true, Ordering::Release);
         }
     }
 
