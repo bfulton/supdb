@@ -424,6 +424,33 @@ fn a_scan_hands_out_no_bytes_for_two_keys() {
     assert!(blob.scan_at(0, 2, kv(&mut |_, _| ())).is_err());
 }
 
+/// A block of one LZ4 stream longer than a chunk, which no writer makes, is
+/// refused by every read of it: a stream is decoded whole for each key that
+/// names a part of it, so a long one of many keys was decoded for all of
+/// them again and again.
+#[test]
+fn a_block_of_one_stream_longer_than_a_chunk_is_refused() {
+    let m: Model = (0..40u32)
+        .map(|i| (format!("k{i:02}").into_bytes(), vec![vec![i as u8; 1_500]]))
+        .collect();
+    let good = written("hostile-stream", &m, 0, |w| {
+        w.set_compress(true);
+        w.set_chunk_bytes(64 << 10).unwrap();
+    });
+    assert_eq!(blocks_of(&good), 1, "premise");
+    let row = block_row(&good, 0);
+    assert_eq!(good[row + 24] & 2, 0, "premise: of one stream");
+    assert_ne!(good[row + 8..row + 12], good[row + 12..row + 16], "premise");
+    assert_eq!(taken(&good, b"k07").len(), 16, "premise: read by every way");
+    let flags = u64::from_le_bytes(good[72..80].try_into().unwrap());
+    assert_ne!(flags & 0xff00, 0, "premise: a chunk of its own size");
+    let mut b = good.clone();
+    set_super(&mut b, 9, flags & !0xff00);
+    forge_super(&mut b);
+    assert!(Blob::open(SliceBytes(&b)).is_ok());
+    assert_eq!(taken(&b, b"k07"), []);
+}
+
 /// The key section's row computed again over the section as it stands.
 fn forge_row(b: &mut [u8]) {
     let (ko, co) = key_section(b);

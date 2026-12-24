@@ -743,7 +743,7 @@ The table entry tells the block's form. There is no codec byte.
 | Form | Test | Stored bytes |
 |---|---|---|
 | plain | `stored == uncompressed` | The payload. Every block a store writes is plain. |
-| LZ4 | `stored ≠ uncompressed`, flag bit 1 clear | One LZ4 block (section 1.2) of `stored` bytes, decoding to `uncompressed` bytes |
+| LZ4 | `stored ≠ uncompressed`, flag bit 1 clear | One LZ4 block (section 1.2) of `stored` bytes, decoding to `uncompressed` bytes, which are at most a chunk size (`cs` below); a longer one is refused |
 | chunked | `stored ≠ uncompressed`, flag bit 1 set | Chunk header, then chunks (below) |
 
 Chunked layout, with `cs` the file's chunk size (superblock flags bits 8-15; 4096 in a store) and `n` = ⌈uncompressed / cs⌉:

@@ -2924,6 +2924,12 @@ impl<B: Bytes> Blob<B> {
                     && matches!(self.dec_at(), Some((blk, l, h))
                         if blk == e.block && l <= a && b <= h);
                 if !hit {
+                    // One stream is decoded whole for whatever part of it a
+                    // read wants, so a writer makes one of no block longer
+                    // than a chunk.
+                    if !loc.chunked && un > self.chunk {
+                        return Err(corrupt("a block of one stream is longer than a chunk"));
+                    }
                     self.trim_for(&mut dec);
                     self.entry_holds(e.block, loc)?;
                     if dec.len() < un {
