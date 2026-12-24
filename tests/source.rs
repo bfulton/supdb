@@ -198,6 +198,8 @@ const DOOR: &[&str] = &[
     "is_file",
     "read",
     "sync_dir",
+    "sync_dir_alone",
+    "mark_dir_lost",
     "copy",
     "dir_exists",
     "open_rw",
@@ -221,6 +223,8 @@ const DOOR: &[&str] = &[
     "guard",
     "guarded",
     "renew_entry",
+    "made_anew",
+    "unguard",
     "adopt_guard",
     "forget_guards",
     "GUARD_SUFFIX",
@@ -10596,6 +10600,131 @@ fn every_sleep_in_a_test_is_listed_with_its_reason() {
     let root = root();
     if let Err(e) = sleeps_check(&all_sources(&root), &sleeps_listed(&root)) {
         panic!("the sleeps:\n{e}");
+    }
+}
+
+/// The syncs of a directory that leave no `dir-lost` where they fail, by file
+/// and scope, how many there are, and why none is owed. Every other is
+/// `vault::sync_dir` or `vault::HeldDir::sync`, which leave it.
+const UNMARKED_DIR_SYNCS: &[(&str, &str, usize, &str)] = &[
+    (
+        "src/db.rs",
+        "Db::create",
+        6,
+        "a creation whose sync fails is put back and is no store",
+    ),
+    (
+        "src/db.rs",
+        "put_back",
+        1,
+        "that creation's, which marks the directory itself where a store may stand after all",
+    ),
+    (
+        "src/db.rs",
+        "manifest_make_slots",
+        1,
+        "a creation's slots; an open's call marks",
+    ),
+    (
+        "src/db.rs",
+        "Db::dir_barrier",
+        1,
+        "each name the barrier was for gets a guard, and the guards' own sync marks",
+    ),
+    (
+        "src/db.rs",
+        "Maint::checkpoint_fill",
+        1,
+        "a checkpoint not yet under its name, removed where this fails",
+    ),
+    (
+        "src/db.rs",
+        "Maint::checkpoint_into",
+        2,
+        "the directory a checkpoint is in, which is the caller's and no store's",
+    ),
+    ("src/db/vault.rs", "HeldDir::sync", 1, "the call that marks"),
+    (
+        "src/db/vault.rs",
+        "HeldDir::sync_unmarked",
+        1,
+        "the words of the failure",
+    ),
+    (
+        "src/db/vault.rs",
+        "dir_sync_failed",
+        1,
+        "the words of the failure",
+    ),
+    ("src/db/vault.rs", "sync_dir", 1, "the call that marks"),
+    (
+        "src/db/vault.rs",
+        "sync_dir_alone",
+        1,
+        "the words of the failure",
+    ),
+    (
+        "src/db/vault.rs",
+        "write_marker",
+        1,
+        "a creation's; one over a marker that stands marks (`replace_marker`)",
+    ),
+];
+
+/// The words that say a directory is synced with no mark for a failure: the
+/// door's two functions, its sync of a filesystem for a directory's name, and
+/// the wording of a directory's failed fsync, which each call of the system's
+/// own is given.
+const UNMARKED: [&str; 5] = [
+    "sync_dir_alone",
+    "sync_unmarked",
+    "sync_made",
+    "dir_sync_failed",
+    "DIR_SYNCS",
+];
+
+/// The syncs of a directory in `src` with no mark for a failure
+/// (`UNMARKED`), by file and scope, outside the tests.
+fn unmarked_dir_syncs(src: &BTreeMap<String, String>) -> BTreeMap<(String, String), usize> {
+    let mut out = BTreeMap::new();
+    for (f, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
+        let lines = regions(text);
+        let (s, line_of) = joined(&lines, true);
+        let ws = words(&s);
+        for (k, (i, w)) in ws.iter().enumerate() {
+            let l = &lines[line_of[*i]];
+            let defined = k > 0 && ["fn", "const"].contains(&ws[k - 1].1.as_str());
+            if UNMARKED.contains(&w.as_str()) && !l.test && !defined {
+                *out.entry((f.clone(), l.scope.clone())).or_insert(0) += 1;
+            }
+        }
+    }
+    out
+}
+
+/// A sync of a store's directory that fails leaves `dir-lost`, whoever asks
+/// for it, or is listed with why it leaves none: without it the next open
+/// takes the names the failure was for as made, and acknowledges commits a
+/// power cut takes with them.
+#[test]
+fn every_sync_of_a_directory_that_leaves_no_mark_is_listed_with_its_reason() {
+    let src = sources(&root());
+    let have = unmarked_dir_syncs(&src);
+    let listed: BTreeMap<_, _> = UNMARKED_DIR_SYNCS
+        .iter()
+        .map(|(f, s, n, _)| ((f.to_string(), s.to_string()), *n))
+        .collect();
+    assert_eq!(have, listed, "left what the source has, right the list");
+    assert!(UNMARKED_DIR_SYNCS.iter().all(|l| !l.3.is_empty()));
+    // The count sees one made anywhere, by either name.
+    for call in [
+        "vault::sync_dir_alone(dir)",
+        "self.dir_held.sync_unmarked()",
+    ] {
+        let mut src = src.clone();
+        let text = src.get_mut("src/db.rs").unwrap();
+        text.push_str(&format!("\nfn another() {{ let _ = {call}; }}\n"));
+        assert_ne!(unmarked_dir_syncs(&src), listed, "{call}");
     }
 }
 

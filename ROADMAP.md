@@ -821,14 +821,6 @@ such citation to its commit.
   (`SealWaits::log_dry_walks` beside a count of the runs' walk), and a
   pairing of the shape reads the open no slower than the same log with no
   run.
-- [ ] **A failed sync of a store in one file's table is looked at again.**
-  After the segment work's sync of the data file through the table's
-  description fails, its look does not ask again until something new
-  rides or syncs, so a file that rode stays unlisted until then: rebuilt
-  at the next open, not lost. Done when a failed table sync is followed
-  by another within `ONE_RIDE_WAIT`, held to by
-  `tests/onefile.rs::a_failed_sync_of_the_tables_description_lists_nothing_it_was_for`
-  reading the listing after it.
 - [ ] **An open of a killed buffered store writes its log to the device.**
   What the open replays is made durable before it returns, and pages it is to
   trust are given back first, which writes back the dirty ones. Done when
@@ -903,8 +895,7 @@ such citation to its commit.
   whether it holds no value, and the writer's rule that such a record
   carries the flag is a `debug_assert`; a forged file can hold one too.
   Such a record in a partition is counted and not handed: a scan answers a
-  count above the keys it handed, and `Reader::scan_page` at a limit of one
-  names its first key again without end. Done when a walk that counts a
+  count above the keys it handed. Done when a walk that counts a
   key it hands nothing for is an error, or every record is asked, with a
   forged partition and a slot rewritten to say clean as the red inputs.
 - [ ] **A failed barrier the rules call kept.** `CLAUDE.md`'s invariant "A
@@ -912,7 +903,7 @@ such citation to its commit.
   kept. The source answers a failed directory barrier for a new log or run
   name with a `.guard` link to each name and the directory synced again,
   and keeps the failure only where that fails too (`Db::guard_names`);
-  `docs/design.md`, "Crashes", says so. Done when the owner's rule
+  `docs/glossary.md`, "guard, dir-lost", says so. Done when the owner's rule
   and the source say the same.
 - [ ] **A seal refused for want of a resource ends the store's writes.** A
   seal whose step is refused a mapping or a descriptor before anything of it
@@ -1989,18 +1980,6 @@ such citation to its commit.
   units; `a39aaaa5` had one reader. Done when `git diff 99d44af 09cadec --
   src tests/source.rs scripts` has had a review by someone who did not write
   it.
-- [ ] **The read-only parsers fuzzed behind a valid checksum.** `Blob`,
-  `SparseBlob` and the wasm ABI parse objects fetched from elsewhere, and a
-  CRC stops an accident, not an author. The key section is forged under
-  recomputed rows (`tests/forged.rs`), every reader held to no panic and no
-  endless read. Still to forge under their own checksums: the block table, a
-  block's chunks and the superblock's two slots; and the wasm ABI is not
-  driven at all. The harness that changes a store's and a segment's bytes
-  (`release/findings/hostile-input/harness` at `07dec03b`) built no store that
-  kept a form file, so none was changed, and its runs under AddressSanitizer
-  were shorter than its plain ones. Done when each is, with a known-red run
-  for each, a form file among the files changed, and the long ranges run
-  under AddressSanitizer.
 - [ ] **Miri in a gate.** Miri found the memtable's index freed under a live
   borrow, fixed since, and runs in no gate. Every `flatindex` test and
   `blob::tests::a_segment_reads_wherever_its_bytes_lie` read ok under it, one
@@ -2209,12 +2188,11 @@ such citation to its commit.
   signature, the third are made by an `unsafe fn` or from a `Box`, and each
   of the fourth is an `assert!` off the hot path or says that the checked
   profile holds it.
-- [ ] **Structures nothing fills, and a field nothing reads.** Phase 1 took
-  out the paths that filled `Seg.ranks` and `BlockTable.dense`, and their
-  readers stand: a settle still prefetches a line of `dense` for a block
-  ahead and takes from it at each block. `SegmentWriter::last_value` is set
-  at six sites and read at none. Done when each is out and the count reads
-  level or under.
+- [ ] **Structures nothing fills.** Phase 1 took out the paths
+  that filled `Seg.ranks` and `BlockTable.dense`, and their readers
+  stand: a settle still prefetches a line of `dense` for a block ahead and
+  takes from it at each block. Done when each is out and the count reads level
+  or under.
 - [ ] **`SegmentOptions::compact_records`, in or out.** With it off a writer
   keeps full records in a segment of the same format, and only the tests of
   segments full throughout hold the reader of a full record that would have

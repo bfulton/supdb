@@ -659,7 +659,7 @@ impl Db {
         // (`vault::HeldDir::failed_here`).
         let r = if self.fail_log_sync & FAIL_SYNC_DIR != 0 {
             self.fail_log_sync &= !FAIL_SYNC_DIR;
-            self.dir_held.failed_here();
+            self.dir_held.failed_unmarked();
             Err(std::io::Error::other(
                 "injected: the log directory's fsync failed",
             ))
@@ -668,12 +668,12 @@ impl Db {
             .fail_dir_barrier
             .swap(false, AtomicOrdering::AcqRel)
         {
-            self.dir_held.failed_here();
+            self.dir_held.failed_unmarked();
             Err(std::io::Error::other(
                 "the directory's sync failed (injected)",
             ))
         } else {
-            self.dir_held.sync()
+            self.dir_held.sync_unmarked()
         };
         if let Err(e) = r {
             self.guard_names(e)?;

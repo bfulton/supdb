@@ -3445,7 +3445,7 @@ impl Wal {
             any = true;
         }
         if any {
-            Db::sync_names(dir).map_err(|e| {
+            vault::sync_dir(dir).map_err(|e| {
                 vault::reworded(
                     &e,
                     format!(

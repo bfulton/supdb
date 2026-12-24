@@ -4146,6 +4146,30 @@ impl Readers {
         self.oldest_walk(lowest)
     }
 
+    /// Whether the pin the last walk remembered still stands below every tag
+    /// `list` holds, so that a sweep of it would free nothing: `oldest_for`'s
+    /// first answer, asked before the list is taken. The writer asks at its
+    /// every operation's end while anything waits, and a sweep walks the list
+    /// twice to say no: under a snapshot held across four hundred landings a
+    /// put was a hundred times itself. Whoever publishes sweeps for itself
+    /// (`retire_in`), and so does a snapshot's release, so what is left out
+    /// here is only what would have found nothing.
+    #[inline]
+    pub(super) fn blocks<T>(&self, list: &RetireList<T>) -> bool {
+        let at = self.block_slot.load(AtomicOrdering::Relaxed);
+        let epoch = self.block_epoch.load(AtomicOrdering::Relaxed);
+        let stands = epoch < list.kept.load(AtomicOrdering::Relaxed)
+            && self
+                .slots
+                .first()
+                .get(at)
+                .is_some_and(|s| s.epoch.load(AtomicOrdering::Relaxed) == epoch);
+        if stands {
+            self.block_hits.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        stands
+    }
+
     /// `oldest_for` where the remembered pin does not answer: the walk of
     /// every slot, behind the barrier where the plain walk frees nothing,
     /// and the lowest pin it finds remembered. Out of line, so that the
@@ -4408,13 +4432,13 @@ impl Readers {
 const DELETED: usize = 1 << 30;
 
 impl MemTable {
-    /// The bytes the table's keys and values take in its arenas, for a
-    /// seal that says what its pieces will hold (`vault::expect`).
     /// The store's pool its blocks come from, for a test's refusal.
     pub(super) fn block_pool(&self) -> Option<std::sync::Arc<blocks::BlockPool>> {
         self.vals.src.pool().cloned()
     }
 
+    /// The bytes the table's keys and values take in its arenas, for a
+    /// seal that says what its pieces will hold (`vault::expect`).
     pub(super) fn arena_used(&self) -> usize {
         [&self.keys, &self.vals, &self.vals2]
             .iter()
@@ -6689,8 +6713,6 @@ impl MemTable {
         self.index().map(|idx| (idx, slot_of(hash, idx.mask)))
     }
 
-    /// `probe` for the writer's put: the entry holding `key`, or the vacant
-    /// slot its probe ended at, for `index_insert_at`.
     /// This table's hash of `key`, under the store's seed.
     #[inline(always)]
     pub(super) fn hash(&self, key: &[u8]) -> u64 {
@@ -6710,6 +6732,8 @@ impl MemTable {
         }
     }
 
+    /// `probe` for the writer's put: the entry holding `key`, or the vacant
+    /// slot its probe ended at, for `index_insert_at`.
     pub(super) fn probe_or_vacant(
         &self,
         hash: u64,

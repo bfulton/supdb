@@ -548,6 +548,11 @@ scan_at_probe::scans
 +land_many: supdb::db::Maint::unlink_retired 5.3
 +land_many: supdb::db::Maint::retire_segs 0.75
 +merge: supdb::db::vault::rename_only 0.013
+# A sweep notes the lowest tag it kept, some twelve to eighteen instructions a
+# landing in each function it is inlined into: what lets an operation's end
+# under a held snapshot leave the next sweep out (`Readers::blocks`).
++land: supdb::db::retire_state 0.001
++land: supdb::db::Reader::sweep_retired_snaps 0.0015
 # A segment's open holds the regions of its key section apart, for the reader
 # by ranges as for the whole one, in one function, and a reader that closes
 # gives its thread's long buffers back (`ReaderId`). Once a segment, of which

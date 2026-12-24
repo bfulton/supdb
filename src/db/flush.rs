@@ -1275,10 +1275,12 @@ impl Db {
     /// level-0 count says so), and what is in memory is not sealed. For an
     /// experiment that wants a store in a known shape before it measures.
     ///
-    /// An `Ok` leaves no range due by its deletes and no merge put off: as
-    /// long as one is and cannot be merged,
-    /// for a full disk or a damaged segment, every settle tries it and
-    /// answers why, and reads, commits and flushes elsewhere go on.
+    /// An `Ok` leaves no range due by its deletes and no merge put off but
+    /// a join of small partitions or a fold of empty ones, which are
+    /// optional and answered to none (`Stats::merges_put_off`). As long as
+    /// another is and cannot be merged, for a full disk or a damaged
+    /// segment, every settle tries it and answers why, and reads, commits
+    /// and flushes elsewhere go on.
     ///
     /// A failure the store keeps (`SyncPolicy`, `Db::lost`) is the answer
     /// of the settle that meets it and of every settle after it until the

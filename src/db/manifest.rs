@@ -620,15 +620,20 @@ pub(super) const CREATE_TEMP: &str = "manifest.tmp";
 /// run's file made ahead, the data file of a store in one file, and a
 /// cipher's marker under its own temp name or its own.
 pub(super) fn unfinished_create(names: &[String]) -> bool {
-    let ours = |n: &str| {
-        n == StoreLock::NAME
-            || n == "wal-00000000"
-            || n == "spare-00000000"
-            || n == "direct-00000000.tmp"
-            || n == onefile::NAME
-            || begins_create(n)
-    };
-    names.iter().any(|n| begins_create(n)) && names.iter().all(|n| ours(n))
+    names.iter().any(|n| begins_create(n))
+        && names.iter().all(|n| before_slot(n) || begins_create(n))
+}
+
+/// Whether `n` is a name a creation leaves ahead of its first slot, but one
+/// that says it was begun (`begins_create`): the mark of a failed sync of the
+/// directory among them.
+fn before_slot(n: &str) -> bool {
+    n == StoreLock::NAME
+        || n == "wal-00000000"
+        || n == "spare-00000000"
+        || n == "direct-00000000.tmp"
+        || n == onefile::NAME
+        || n == vault::DIR_LOST_MARK
 }
 
 /// Whether `n` is a name that says a creation was begun and no slot of it
@@ -742,11 +747,13 @@ pub(super) const NOT_PUT_BACK: &str =
                             and a creation refuses";
 
 /// The `names` of a creation in `dir` removed, under its lock: one a crash
-/// ended, or one refused. Stopped at any step, by a failure or a power cut,
-/// it leaves an unfinished creation (`unfinished_create`), or the empty store
-/// it found. So the slots go first, the first of them back to the temp name
-/// it was written under, which with a cipher's marker says what the others
-/// are and goes last; each behind a barrier.
+/// ended, or one refused. A name no creation writes is another program's, made
+/// there since the creation read the directory as empty, and stays. Stopped at
+/// any step, by a failure or a power cut, it leaves an unfinished creation
+/// (`unfinished_create`), or the empty store it found. So the slots go first,
+/// the first of them back to the temp name it was written under, which with a
+/// cipher's marker says what the others are and goes last; each behind a
+/// barrier.
 pub(super) fn unmake(
     dir: &Path,
     names: &[String],
@@ -763,7 +770,7 @@ pub(super) fn unmake(
         synced(dir)?;
     }
     for n in names {
-        if n != StoreLock::NAME && !begins_create(n) && !MANIFEST_SLOTS.contains(&n.as_str()) {
+        if n != StoreLock::NAME && before_slot(n) {
             vault::remove_file(dir.join(n))?;
         }
     }
@@ -780,33 +787,31 @@ pub(super) fn unmake(
     Ok(())
 }
 
-/// What a creation made from its lock to its return, put back where a
-/// step of it failed with `e`, its vault and its store let go: the names
-/// it made removed (`unmake`) -- every name but the lock, since the directory
-/// held nothing else of anyone's under it (`dir_verdict`) -- the `LOCK`
-/// unlinked while it is still held where the creation made it
-/// (`StoreLock::unlink`), the directory synced, and the directory itself
-/// removed and its parent synced where the creation made it. Under the
-/// kernel's key the directory's policy stays: the kernel sets one on an empty
-/// directory and takes none back. With no lock, nothing was decided under one
-/// and nothing of the store's was made but the directory and, where the lock
-/// itself was refused, its file, which stands in no creation's way and is not
-/// unlinked by a process that does not hold it. `e` is answered; a put back
-/// that fails is said beside it, but for a directory's sync where the slot had
-/// no name yet: what a power cut can bring back of the names removed is then
-/// an unfinished creation, which the next one takes.
+/// What a creation made from its lock to its return, put back where a step of
+/// it failed with `e`, its vault and its store let go: the names it made
+/// removed (`unmake`), the `LOCK` unlinked while it is still held where the
+/// creation made it (`StoreLock::unlink`), the directory synced, and the
+/// directory itself removed and its parent synced where the creation made it.
+/// Under the kernel's key the directory's policy stays: the kernel sets one on
+/// an empty directory and takes none back. With no lock, nothing was decided
+/// under one and nothing of the store's was made but the directory and, where
+/// the lock itself was refused, its file, which stands in no creation's way
+/// and is not unlinked by a process that does not hold it. `e` is answered; a
+/// put back that fails is said beside it, but for a directory's sync where the
+/// slot had no name yet: what a power cut can bring back of the names removed
+/// is then an unfinished creation, which the next one takes.
 ///
-/// The directory is removed with the lock still held, by a call that takes
-/// an empty one alone: one another creation has made its `LOCK` in since is
-/// that creation's. One that found the directory and has yet to make its
-/// `LOCK` finds it gone and makes it again (`Db::create`).
+/// The directory is removed with the lock still held, by a call that takes an
+/// empty one alone: one another creation has made its `LOCK` in since is that
+/// creation's. One that found the directory and has yet to make its `LOCK`
+/// finds it gone and makes it again (`Db::create`).
 pub(super) fn put_back(
     dir: &Path,
     found: Found,
     lock: Option<StoreLock>,
     e: std::io::Error,
 ) -> std::io::Error {
-    let synced = |d: &Path, slot: bool| match vault::sync_dir(d) {
+    let synced = |d: &Path, slot: bool| match vault::sync_dir_alone(d) {
         Err(b) if slot => Err(b),
         _ => Ok(()),
     };
@@ -828,10 +833,19 @@ pub(super) fn put_back(
     })();
     match back {
         Ok(()) => e,
-        Err(b) => vault::reworded(
-            &e,
-            format!("{e}; and what the creation made was not all put back: {b}: {NOT_PUT_BACK}"),
-        ),
+        Err(b) => {
+            // The store that may stand is opened in the same boot, over names
+            // a sync that failed here was for.
+            if vault::exists(dir.join(MANIFEST_SLOTS[0])) {
+                vault::mark_dir_lost(dir);
+            }
+            vault::reworded(
+                &e,
+                format!(
+                    "{e}; and what the creation made was not all put back: {b}: {NOT_PUT_BACK}"
+                ),
+            )
+        }
     }
 }
 
@@ -1648,8 +1662,10 @@ pub(super) fn manifest_write_slot_unsynced(
 /// file is there to say the crossing is done, since an open that finds
 /// both files makes nothing and fsyncs no directory before it removes
 /// what the manifest renamed into place stopped naming, and an open
-/// killed between the make and the fsync after it leaves both. `fail` is a test's (`Options::fail_open_dir_sync`):
-/// the fsync after the make fails, where one is made.
+/// killed between the make and the fsync after it leaves both.
+///
+/// `fail` is a test's (`Options::fail_open_dir_sync`): the fsync after the
+/// make fails, where one is made.
 pub(super) fn manifest_make_slots(dir: &Path, fail: bool, settle: bool) -> Result<()> {
     let mut made = false;
     for slot in MANIFEST_SLOTS {
@@ -1669,9 +1685,14 @@ pub(super) fn manifest_make_slots(dir: &Path, fail: bool, settle: bool) -> Resul
     }
     if made {
         if fail {
+            vault::mark_dir_lost(dir);
             return Err(err("a test failed the open's directory fsync"));
         }
-        vault::sync_dir(dir)?;
+        if settle {
+            vault::sync_dir(dir)?;
+        } else {
+            vault::sync_dir_alone(dir)?;
+        }
     }
     Ok(())
 }
@@ -2162,8 +2183,6 @@ mod store_format {
             .collect()
     }
 
-    /// A closed store of a thousand keys sealed into a segment, with the
-    /// newest of its manifests.
     /// The slot file a manifest of `seq` goes to beside `m`, the store's
     /// newest, as publishes after it would alternate: `m`'s own for a
     /// sequence of `m`'s parity, the other for the next.
@@ -2213,6 +2232,8 @@ mod store_format {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A closed store of a thousand keys sealed into a segment, with the
+    /// newest of its manifests.
     fn a_store(name: &str) -> (PathBuf, Manifest) {
         let d = fresh(name);
         let mut db = Db::create(&d, Options::default()).unwrap();

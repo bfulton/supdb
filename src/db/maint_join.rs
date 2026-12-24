@@ -416,15 +416,6 @@ impl Maint {
         }
     }
 
-    /// Merge the L0 tail and every partition it overlaps into a new
-    /// disjoint set. Inputs stay live until `join_compact` publishes the
-    /// outputs, so a reader during the merge sees the old set and a crash
-    /// during it leaves the old set.
-    /// `fence: None` is the initial partitioning -- everything live, split
-    /// into partitions by size. `Some(range)` is the incremental merge: one
-    /// partition and the pieces aligned to it, rewritten as one partition
-    /// with the same fence. The second reads and writes O(range) where the
-    /// first is O(store), which is what the merge measurements convicted.
     /// Whether a refused merge stands (`merges_refused`), its sets read
     /// against the partitions live now: a set with an input no longer live
     /// is one whose inputs changed, and is dropped wherever the list is
@@ -440,6 +431,17 @@ impl Maint {
         !self.merges_refused.is_empty()
     }
 
+    /// Merge the L0 tail and every partition it overlaps into a new
+    /// disjoint set. Inputs stay live until `join_compact` publishes the
+    /// outputs, so a reader during the merge sees the old set and a crash
+    /// during it leaves the old set.
+    ///
+    /// `fences: None` is the initial partitioning: everything live, split
+    /// into partitions by size. `Some(ranges)` is the incremental merge: a
+    /// partition and the pieces aligned to it, rewritten as one partition
+    /// with the same fence. The second reads and writes O(range) where the
+    /// first is O(store).
+    ///
     /// `join` makes the ranges, which lie side by side, one range of the
     /// output, cut again only where it passes a partition's size.
     pub(super) fn start_compact(&mut self, fences: Option<Vec<Fence>>, join: bool) -> Result<()> {

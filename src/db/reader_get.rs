@@ -197,21 +197,6 @@ impl Reader {
         self.segs().iter().filter(|s| s.level == 0).count()
     }
 
-    /// Every value for `key`, in append order: partitions first, then L0
-    /// oldest to newest, then the frozen memtables oldest first, then the
-    /// live one.
-    ///
-    /// `may_hold` is the routing F38-F41 settled. A partition answers from
-    /// its fence in two comparisons and no memory beyond the `Seg`; an L0
-    /// segment answers from a Bloom in one cache line. Neither can produce
-    /// a false negative, so a skipped segment is a segment that provably
-    /// holds nothing for this key.
-    /// Put the segment mappings in `random` if they are not already there.
-    ///
-    /// A no-op unless the mode actually changes, so the steady state costs a
-    /// `Cell` load and a compare. On a change it is one `madvise` per live
-    /// segment -- a cost priced over a store of several segments, since the
-    /// earlier measurement was over a single mapping.
     /// Will this scan walk enough contiguous bytes for readahead to pay?
     ///
     /// The span is the limit times what a key costs on disk, taken from the
@@ -284,6 +269,12 @@ impl Reader {
         }
     }
 
+    /// Put the segment mappings in `random` if they are not already there.
+    ///
+    /// A no-op unless the mode actually changes, so the steady state costs a
+    /// `Cell` load and a compare. On a change it is one `madvise` per live
+    /// segment -- a cost priced over a store of several segments, since the
+    /// earlier measurement was over a single mapping.
     #[inline]
     pub(super) fn advise(&self, random: bool) {
         if self.opts.read_advice != ReadAdvice::Adaptive || self.advice_random() == random {
@@ -474,20 +465,6 @@ impl Reader {
         (advised, total)
     }
 
-    /// What the second form (`Options::zpages`) has done over the store's
-    /// life, whichever handle did it: the reads and counts it answered, the
-    /// reads of a partition that went to the raw form and why, the scans it
-    /// stood aside for, what building and attaching form files did, and the
-    /// form files as the segments hold them now. Zero throughout without the
-    /// option, but for the partitions it counts and the files the open's
-    /// sweep removed, which runs under either setting.
-    ///
-    /// Read from the slots, the store's shared words and the live segments
-    /// alone: the reads' counts are on the slots' lines, which a handle's
-    /// release leaves where they are, so a threaded pass's handles dropped
-    /// before the counters are read are in the sum.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
     /// A test's: the raw form's touches through `Seg::raw` on segments with
     /// a form file installed, and the reads a cursor over a stride file
     /// made through the form file's door (`ZFile::raw_reads`), summed over
@@ -506,12 +483,6 @@ impl Reader {
             .sum()
     }
 
-    /// Each partition's form file in key order: the partition's lower
-    /// fence and keys, the file's bytes (a raw-tailed one holds about half
-    /// again the bytes a key of a block-coded one at the suite's shape), and
-    /// the groups decoded from it over its life, counted in
-    /// sixteens (`ZFile::decodes16`). For a test, and the suite's per-mix
-    /// heat line (`SUPDB_MIX_HEAT`), which says where the decodes land.
     /// The partitions the hot-raw policy holds raw, by lower fence, with
     /// the reads counted on them (`Seg::hot_read`, `Seg::hot_scan`), for a
     /// test.
@@ -538,6 +509,11 @@ impl Reader {
     /// it over its life (`ZHeat`): a listing for a probe of which
     /// partitions the reads go to, which allocates and pins the state for
     /// its walk, so it is read between passes and not inside one.
+    ///
+    /// A raw-tailed file holds about half again the bytes a key of a
+    /// block-coded one at the suite's shape, and the decodes are counted in
+    /// sixteens (`ZFile::decodes16`). The suite's per-mix heat line
+    /// (`SUPDB_MIX_HEAT`) says by it where the decodes land.
     pub fn zpage_heat(&self) -> Vec<ZHeat> {
         self.await_landing();
         let _entered = self.entered();
@@ -592,6 +568,18 @@ impl Reader {
         out
     }
 
+    /// What the second form (`Options::zpages`) has done over the store's
+    /// life, whichever handle did it: the reads and counts it answered, the
+    /// reads of a partition that went to the raw form and why, the scans it
+    /// stood aside for, what building and attaching form files did, and the
+    /// form files as the segments hold them now. Zero throughout without the
+    /// option, but for the partitions it counts and the files the open's
+    /// sweep removed, which runs under either setting.
+    ///
+    /// Read from the slots, the store's shared words and the live segments
+    /// alone: the reads' counts are on the slots' lines, which a handle's
+    /// release leaves where they are, so a threaded pass's handles dropped
+    /// before the counters are read are in the sum.
     pub fn zpage_counts(&self) -> ZCounts {
         self.await_landing();
         let _entered = self.entered();
@@ -856,10 +844,6 @@ impl Reader {
         (self.ord_served.get(), self.ord_declined.get())
     }
 
-    /// Point reads this handle answered by the read of a partition and
-    /// the live table alone, and by the layered read of every source in
-    /// its common shape; a read counted in neither took the general read. A
-    /// handle's own count, as `ord_point_reads` is.
     /// A test's: the length of the live table this handle reads as it was
     /// last carried, not carried here.
     #[cfg(feature = "testing")]
@@ -902,6 +886,10 @@ impl Reader {
         self.placed_live_probes.get()
     }
 
+    /// Point reads this handle answered by the read of a partition and
+    /// the live table alone, and by the layered read of every source in
+    /// its common shape; a read counted in neither took the general read. A
+    /// handle's own count, as `ord_point_reads` is.
     pub fn point_lean_reads(&self) -> (u64, u64) {
         (self.lone_reads.get(), self.layer_reads.get())
     }
@@ -1061,18 +1049,6 @@ impl Reader {
         self
     }
 
-    /// `key`'s values in a partition read from its form file
-    /// (`Options::zpages`), or from the raw form, which `raw` reads, where
-    /// the partition has no form file in service or a check of the form file
-    /// failed on this read: counted either way, on this handle's line.
-    ///
-    /// The form file answers or it does not before a value is handed to `f`,
-    /// so a read that falls back has emitted nothing and the raw read does
-    /// not repeat a value.
-    ///
-    /// Out of line on purpose, as `part_via_ord` is: its one call site
-    /// invites the compiler to inline it, and inlined it grows `read_all`,
-    /// which every point read runs.
     /// Whether the gate says the compact form: every dispatch to the form
     /// asks first, one relaxed load of a word on its own line, so an
     /// attached cell under the raw gate (the trial, or a form file attached
@@ -1130,6 +1106,18 @@ impl Reader {
         at
     }
 
+    /// `key`'s values in a partition read from its form file
+    /// (`Options::zpages`), or from the raw form, which `raw` reads, where
+    /// the partition has no form file in service or a check of the form file
+    /// failed on this read: counted either way, on this handle's line.
+    ///
+    /// The form file answers or it does not before a value is handed to `f`,
+    /// so a read that falls back has emitted nothing and the raw read does
+    /// not repeat a value.
+    ///
+    /// Out of line on purpose, as `part_via_ord` is: its one call site
+    /// invites the compiler to inline it, and inlined it grows `read_all`,
+    /// which every point read runs.
     #[inline(never)]
     pub(super) fn part_read_z<F: FnMut(&[u8])>(
         &self,
@@ -1591,16 +1579,6 @@ impl Reader {
         (rank, same)
     }
 
-    /// The block whose key range holds `key`, and the key's cut as the
-    /// forms carry it (`BuildCtx::cut_known`), by `cache_seek_exact`. Over
-    /// the raw form whether the key at the rank is `key` comes from the
-    /// heads where they can say, as it does at a scan's start: asked of
-    /// the record, it was a cold line in the record region for every write
-    /// a settle filed, and the record parse was the largest leaf of the
-    /// settle's samples after the lag burst at three hundred thousand keys;
-    /// and a batch resolved in key order hands each key the rank the key
-    /// before it reached as `floor`, so the heads' seek gallops from one
-    /// answer to the next over warm heads.
     /// The block a settle may file `key` under with its cut unresolved: the
     /// one the ordered index's samples name (`Options::settle_lazy_raw` for
     /// a raw partition's)
@@ -1700,6 +1678,16 @@ impl Reader {
         true
     }
 
+    /// The block whose key range holds `key`, and the key's cut as the
+    /// forms carry it (`BuildCtx::cut_known`), by `cache_seek_exact`. Over
+    /// the raw form whether the key at the rank is `key` comes from the
+    /// heads where they can say, as it does at a scan's start: asked of
+    /// the record, it was a cold line in the record region for every write
+    /// a settle filed, and the record parse was the largest leaf of the
+    /// settle's samples after the lag burst at three hundred thousand keys;
+    /// and a batch resolved in key order hands each key the rank the key
+    /// before it reached as `floor`, so the heads' seek gallops from one
+    /// answer to the next over warm heads.
     pub(super) fn cache_owner_of(&self, seg: &Seg, key: &[u8], floor: usize) -> (usize, u32) {
         let (rank, same) = self.cache_seek_exact(seg, key, floor);
         let owner = if same { rank } else { rank.saturating_sub(1) };
@@ -1725,10 +1713,6 @@ impl Reader {
         (owner / CACHE_BLOCK, ((rank as u32) << 1) | same as u32)
     }
 
-    /// `Blob::key_at` for the block cache, the key copied into `out`:
-    /// whether the rank holds one. Through the form file where `zc` says
-    /// so (`ZFile::key_at_into`, counted as a walk's parts are) and through
-    /// the door otherwise.
     /// The keys that bound block `b` of `seg` for a splice (`BlockBounds`):
     /// the block's first record's key, or the lower fence for the first
     /// block, and the next block's first record's key, or the upper fence
@@ -1755,6 +1739,10 @@ impl Reader {
         (self.opts.bounds_by_heads, &self.shared.asks)
     }
 
+    /// `Blob::key_at` for the block cache, the key copied into `out`:
+    /// whether the rank holds one. Through the form file where `zc` says
+    /// so (`ZFile::key_at_into`, counted as a walk's parts are) and through
+    /// the door otherwise.
     pub(super) fn cache_key_at(&self, seg: &Seg, rank: usize, out: &mut Vec<u8>) -> bool {
         if let Some(z) = self.zc(seg) {
             let r = z.key_at_into(&self.zmemo, rank, out);
@@ -1852,17 +1840,6 @@ impl Reader {
         }
     }
 
-    /// A point read's pass over a store with tombstones: the sources newest
-    /// first -- the live table, the frozen tables newest first, the pieces
-    /// newest first -- to the newest one holding a tombstone for `key`,
-    /// whose place among the sources (as `read_all` numbers them) is where
-    /// live values begin, zero where none does. A piece is asked only where
-    /// it has tombstones at all. What the pass found of each source it
-    /// probed comes back beside the cut, for the reads after it to take: a
-    /// `put` is a delete and an append, so every store an update has
-    /// reached has tombstones, and the value pass probed the live table,
-    /// the frozen tables and each piece's filter a second time, 1,658
-    /// instructions a read against 1,492 by callgrind.
     /// A frozen table's hash of `key`, under the table's own seed
     /// (`MemTable::hash_with`): the read's word where it was taken under
     /// that seed, and the key hashed again otherwise, since each table
@@ -1905,6 +1882,17 @@ impl Reader {
         (!mem_empty || !st.frozen.is_empty()).then(|| KeyWord::of(&st.mem.head.seed, key))
     }
 
+    /// A point read's pass over a store with tombstones: the sources newest
+    /// first -- the live table, the frozen tables newest first, the pieces
+    /// newest first -- to the newest one holding a tombstone for `key`,
+    /// whose place among the sources (as `read_all` numbers them) is where
+    /// live values begin, zero where none does. A piece is asked only where
+    /// it has tombstones at all. What the pass found of each source it
+    /// probed comes back beside the cut, for the reads after it to take: a
+    /// `put` is a delete and an append, so every store an update has
+    /// reached has tombstones, and the value pass probed the live table,
+    /// the frozen tables and each piece's filter a second time, 1,658
+    /// instructions a read against 1,492 by callgrind.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tomb_pass<'s>(
         &self,
@@ -2009,6 +1997,14 @@ impl Reader {
         self.end_slow(r)
     }
 
+    /// Every value for `key`, in append order: partitions first, then L0
+    /// oldest to newest, then the frozen memtables oldest first, then the
+    /// live one.
+    ///
+    /// A partition answers from its fence in two comparisons and no memory
+    /// beyond the `Seg`; an L0 segment answers from a Bloom in one cache
+    /// line. Neither can produce a false negative, so a skipped segment is a
+    /// segment that provably holds nothing for this key.
     #[inline(always)]
     pub(super) fn read_all_in<F: FnMut(&[u8]), const PAGED: bool>(
         &self,
@@ -2280,7 +2276,7 @@ impl Reader {
         };
         // The live table first: the values of the key's chain newest
         // first, the first `live_n` of `live`. They are slices of the
-
+        // table's arenas.
         let mh = mem.hash_with(key, kw);
         // A table that rewrites in place is read through a copy of the
         // chain under its record's lock, and its values are slices of the
@@ -2843,10 +2839,9 @@ impl Reader {
         Ok(n)
     }
 
-    /// The sorted snapshot of every unsealed key (frozen table first, then
-    /// live), one entry per key.
-    /// The snapshot over the frozen table and the live one's first
-    /// `live_len` entries: the count is the caller's, taken once, since
+    /// The sorted snapshot of every unsealed key, one entry a key: the
+    /// frozen table's first, then the live one's first `live_len` entries.
+    /// The count is the caller's, taken once, since
     /// the writer may be appending while this builds, and what the
     /// snapshot covers is what the log replay must not file again.
     /// Inline in each of its two callers, `snapshot_to` as before the
@@ -4027,8 +4022,6 @@ impl Reader {
         }
     }
 
-    /// PROTOTYPE: every cached block dropped, and the flag that says a
-    /// write need not look.
     /// PROTOTYPE: the writes since this handle last looked, from the
     /// memtable's log: the keys created since the snapshot, for filing,
     /// and every write's key, for settling into the block it landed in

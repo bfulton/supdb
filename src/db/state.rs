@@ -414,8 +414,6 @@ impl Drop for State {
     }
 }
 
-/// What every handle on one store shares: the state, the reader table
-/// the writer frees against, and the mappings' advice mode.
 /// The store-level word that says which form a read takes (`zselect`):
 /// `GATE_RAW`, `GATE_CENSUS` or `GATE_Z`, pinned at the raw form by
 /// `ZPages::Off` and at the compact form by `ZPages::Always`, and moved by
@@ -563,6 +561,8 @@ pub(super) fn z_auto_inert(opts: &Options) -> bool {
     opts.zpages == ZPages::Auto && (!opts.publish_in_background || !cfg!(target_os = "linux"))
 }
 
+/// What every handle on one store shares: the state, the reader table
+/// the writer frees against, and the mappings' advice mode.
 pub(super) struct Shared {
     pub(super) state: crate::sync::AtomicPtr<State>,
     /// The cache a store under a cipher reads its files through
@@ -1989,6 +1989,11 @@ pub(super) struct RetireList<T> {
     /// and take weakened fail it (`scripts/loom.sh`'s red input
     /// `later-sweep`).
     pub(super) asks: crate::sync::AtomicU64,
+    /// The lowest tag the last sweep kept, zero before any: what an
+    /// operation's end asks before it sweeps (`Readers::blocks`). No part of
+    /// the protocol, and so none of the model's atomics: on its word a sweep
+    /// is left out, and nothing is freed.
+    pub(super) kept: std::sync::atomic::AtomicU64,
     /// A test's hold (`Reader::hold_sweep_taken`): a sweep on the upkeep
     /// thread waits with the list taken, past its read of the pins and
     /// before it frees or puts anything back, while `TAKEN_HOLD` is set;
@@ -2024,6 +2029,7 @@ impl<T> RetireList<T> {
             found_taken: crate::sync::AtomicU64::new(0),
             len: crate::sync::AtomicUsize::new(0),
             asks: crate::sync::AtomicU64::new(0),
+            kept: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testing")]
             taken_hold: std::sync::atomic::AtomicU8::new(0),
         }
@@ -2169,7 +2175,7 @@ impl<T> RetireList<T> {
             #[cfg(feature = "testing")]
             self.taken_held();
             let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
-            let mut freed = 0;
+            let (mut freed, mut kept) = (0, u64::MAX);
             while !p.is_null() {
                 // SAFETY: taken off the list by the swap, so this sweep's
                 // alone.
@@ -2178,6 +2184,8 @@ impl<T> RetireList<T> {
                     drop(unsafe { Box::from_raw(p) });
                     freed += 1;
                 } else {
+                    // SAFETY: as above.
+                    kept = kept.min(unsafe { (*p).epoch });
                     unsafe { (*p).next = first };
                     if first.is_null() {
                         last = p;
@@ -2190,6 +2198,7 @@ impl<T> RetireList<T> {
             if first.is_null() {
                 return;
             }
+            self.kept.store(kept, AtomicOrdering::Relaxed);
             self.splice(first, last);
             // Another sweep counted since this one's count found the list
             // in these hands, or came after the put back and has it now:

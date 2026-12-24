@@ -1075,15 +1075,6 @@ pub(super) fn stands_in(have: u64, of: u64) -> bool {
     have.saturating_mul(2) >= of
 }
 
-/// The store's segment work: a seal's landing, a merge's and a piece
-/// merge's, a promotion, the manifest that names what is live, and the WAL
-/// files and temp names retired once the manifest covers what they held.
-/// Every change it makes to the live set is published by a
-/// compare-and-swap of the state pointer against whatever is current,
-/// made again over a state another thread published first -- the
-/// writer's publishes change the memtables and nothing this holds -- and
-/// its own handle pins what it reads, so the writer need not be the thread
-/// that runs it.
 /// The thread that makes a pending publish durable beside the seal's fsync
 /// (`Maint::land_readable`, `Options::manifest_pending`): one per segment
 /// work, parked between landings and woken by each. A thread spawned for
@@ -1291,6 +1282,15 @@ pub(super) const UNLINKS_OWED_MOST: usize = 1024;
 pub(super) const MERGE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const MERGE_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(64);
 
+/// The store's segment work: a seal's landing, a merge's and a piece
+/// merge's, a promotion, the manifest that names what is live, and the WAL
+/// files and temp names retired once the manifest covers what they held.
+/// Every change it makes to the live set is published by a
+/// compare-and-swap of the state pointer against whatever is current,
+/// made again over a state another thread published first -- the
+/// writer's publishes change the memtables and nothing this holds -- and
+/// its own handle pins what it reads, so the writer need not be the thread
+/// that runs it.
 pub(super) struct Maint {
     /// Its view of the store: a slot of the engine's own, pinned for each
     /// of its operations as the writer's is, and tables of its own it
