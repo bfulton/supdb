@@ -34,8 +34,9 @@ type Life = (
 type Kept = (usize, usize, usize);
 
 /// `room`: the room the store reads through the seam (limit, others,
-/// kernel), or the platform's where none is given.
-fn life(name: &str, room: Option<(u64, u64, u64)>) -> Life {
+/// kernel), or the memory stated (`common::ROOM`) where none is given.
+/// `sizes`: a value's bytes as it is loaded and as it is written over.
+fn life(name: &str, room: Option<(u64, u64, u64)>, sizes: (usize, usize)) -> Life {
     let d = common::scratch(&format!("jobsmapped-{name}"));
     // The files are listed by name: a store of files (`common::files`).
     let opts = common::files(common::options());
@@ -52,13 +53,16 @@ fn life(name: &str, room: Option<(u64, u64, u64)>) -> Life {
             inject.set_room(limit, others, kernel);
             inject
         }),
+        // The seam is the platform's reading, which a memory stated takes no
+        // part of.
+        memory_budget: opts.memory_budget.filter(|_| room.is_none()),
         ..opts
     };
     let maps_before = Db::job_buffers_mapped();
     let mut db = Db::create(&d, opts).unwrap();
     let keys = 60_000u32;
     for k in 0..keys {
-        db.append(&key(k), &[b'a'; 100]);
+        db.append(&key(k), &vec![b'a'; sizes.0]);
         if k % 1000 == 999 {
             db.commit().unwrap();
         }
@@ -70,7 +74,7 @@ fn life(name: &str, room: Option<(u64, u64, u64)>) -> Life {
     // is a hash table and the seal sorts it.
     for i in 0..keys {
         let k = (i as u64 * 7919 % keys as u64) as u32;
-        db.put(&key(k), &[b'b'; 90]);
+        db.put(&key(k), &vec![b'b'; sizes.1]);
         if i % 1000 == 999 {
             db.commit().unwrap();
         }
@@ -114,14 +118,14 @@ fn life(name: &str, room: Option<(u64, u64, u64)>) -> Life {
 /// trailer composed in a mapping too. A piece's own buffers, the block it
 /// is written through and its index's heads, are mappings of their own
 /// only where the job starts with the tables in reach of their room
-/// (`Shared::job_buffers`): a store whose room is the machine's takes them
+/// (`Shared::job_buffers`): a store whose stated memory is large takes them
 /// from the mappings it keeps and gives them back, one whose room the seam
 /// makes small keeps none and maps each fresh, and a store that comes into
 /// reach gives back what it kept at the first job that starts there.
 #[test]
 fn a_jobs_large_arrays_are_mapped_and_go_with_the_job() {
     let mapped_before = Db::mapped_bytes();
-    let (files, made, read, kept) = life("mapped", None);
+    let (files, made, read, kept) = life("mapped", None, (100, 90));
     // Every array the store maps, each large at sixty thousand keys: the
     // seal's sort and its order, the writer's four, the builder's two for
     // the piece it writes and for the merge's output, the merge's key
@@ -130,10 +134,19 @@ fn a_jobs_large_arrays_are_mapped_and_go_with_the_job() {
     // the machine's room is not, so each is given back to be the next
     // piece's, and the later pieces take what the earlier gave.
     const PIECE: [&str; 2] = ["writer buffer", "index heads"];
-    assert_eq!(made.len(), 14, "the sites the jobs map");
+    // The records a writer holds while its blocks stream are none where
+    // every value lies in its record, as here, and a mapping where the
+    // values lie in blocks.
+    const HELD: &str = "writer records";
+    assert_eq!(made.len(), 15, "the sites the jobs map");
     for &(site, n) in &made {
-        assert!(n > 0, "no {site} array became a mapping: {made:?}");
+        assert_eq!(n > 0, site != HELD, "{site} as a mapping: {made:?}");
     }
+    let (_, in_blocks, read_in_blocks, _) = life("mapped-blocks", None, (400, 400));
+    for &(site, n) in &in_blocks {
+        assert!(n > 0, "no {site} array became a mapping: {in_blocks:?}");
+    }
+    assert!(read_in_blocks.len() == 60_000 && read_in_blocks.iter().all(|(_, n)| *n == 400));
     let (held, takes, gives) = kept;
     assert!(
         held > 0 && gives > 0 && takes > 0,
@@ -146,8 +159,11 @@ fn a_jobs_large_arrays_are_mapped_and_go_with_the_job() {
     );
     // The same life in a room the tables are in reach of from their first
     // blocks: the piece's two are mappings, and go with the job.
+    // Of a limit whose eighth is held back: a top of sixteen megabytes, and
+    // in reach from four.
     let mb = |x: u64| x << 20;
-    let (_, near, read_near, kept_near) = life("mapped-near", Some((mb(120), mb(30), mb(6))));
+    let (_, near, read_near, kept_near) =
+        life("mapped-near", Some((mb(288), mb(198), mb(6))), (100, 90));
     // The run of ordered ingest is no table's blocks, so its piece is
     // written out of reach and its buffers kept; the first job that starts
     // in reach gives them back to the kernel, and nothing is kept after.
@@ -183,7 +199,7 @@ fn a_jobs_large_arrays_are_mapped_and_go_with_the_job() {
     let d = common::scratch("jobsmapped-crash");
     let opts = || Options {
         zpages: supdb::ZPages::Off,
-        ..Options::default()
+        ..common::defaults()
     };
     let mut db = Db::create(&d, opts()).unwrap();
     for k in 0..60_000u32 {

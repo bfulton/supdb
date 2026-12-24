@@ -1095,9 +1095,23 @@ impl OrdIndex {
         key: &[u8],
         key_at: impl Fn(usize) -> Option<&'a [u8]>,
     ) -> usize {
+        self.advance_below_to(from, self.n, key, key_at)
+    }
+
+    /// `advance_below` stopped at `end`, or at `n` where that is less: the
+    /// answer is that rank where every key before it is below `key`.
+    #[inline]
+    pub(crate) fn advance_below_to<'a>(
+        &self,
+        from: usize,
+        end: usize,
+        key: &[u8],
+        key_at: impl Fn(usize) -> Option<&'a [u8]>,
+    ) -> usize {
+        let end = end.min(self.n);
         let Some(prefix) = self.prefix.as_deref() else {
             let mut r = from;
-            while r < self.n && key_at(r).is_some_and(|k| k < key) {
+            while r < end && key_at(r).is_some_and(|k| k < key) {
                 r += 1;
             }
             return r;
@@ -1106,14 +1120,14 @@ impl OrdIndex {
             let m = self.pfx.min(key.len()).min(prefix.len());
             match cmp_short(&key[..m], &prefix[..m]) {
                 std::cmp::Ordering::Less => return from,
-                std::cmp::Ordering::Greater => return self.n,
+                std::cmp::Ordering::Greater => return end,
                 std::cmp::Ordering::Equal if m < self.pfx => return from,
                 std::cmp::Ordering::Equal => {}
             }
         }
         let hk = head_of(key, self.pfx);
         let mut r = from;
-        while r < self.n {
+        while r < end {
             let h = self.head(r);
             if h > hk {
                 break;
@@ -1130,6 +1144,42 @@ impl OrdIndex {
             r += 1;
         }
         r
+    }
+
+    /// This index again over the mapping it has, reading its heads where it
+    /// reads them now: for a second segment over the same file, whose index
+    /// is then neither mapped nor checked a second time. A copy of the
+    /// heads (`set_heads`) is held by whoever holds both. `None` for a
+    /// mapping read by the piece.
+    pub(crate) fn again(&self) -> Option<OrdIndex> {
+        // Taken apart by name, so that a field added is said to be carried
+        // or made again here.
+        let OrdIndex {
+            map,
+            advised,
+            n,
+            pfx,
+            uniform_len,
+            prefix,
+            top_eager,
+            // A mapped file's top level is `top_eager`.
+            top_late: _,
+            heads,
+            lim,
+        } = self;
+        let load = std::sync::atomic::Ordering::Acquire;
+        Some(OrdIndex {
+            map: map.plain()?,
+            advised: std::sync::atomic::AtomicBool::new(advised.load(load)),
+            n: *n,
+            pfx: *pfx,
+            uniform_len: *uniform_len,
+            prefix: prefix.clone(),
+            top_eager: top_eager.clone(),
+            top_late: std::sync::OnceLock::new(),
+            heads: std::sync::atomic::AtomicPtr::new(heads.load(load)),
+            lim: *lim,
+        })
     }
 
     /// `MADV_RANDOM` for the heads.
@@ -3319,7 +3369,8 @@ mod tests {
 
     /// `whole_key_at` is the key from the heads where a head is a whole
     /// key and nothing where it is not, and `advance_below` from any rank
-    /// against any query is what walking the records would answer: over
+    /// against any query, stopped at any rank or not, is what walking the
+    /// records would answer: over
     /// keys of one length, over keys of one length that tie on the head,
     /// over keys of many lengths that tie on the head, and with no prefix
     /// learned, where only the records can say.
@@ -3405,6 +3456,14 @@ mod tests {
                         idx.advance_below(from, q, resolver(&keys)),
                         naive(from, q),
                         "{name}: from {from} query {:?}",
+                        String::from_utf8_lossy(q)
+                    );
+                    // To one past the last rank, which is the last.
+                    let to = from + (next() % (keys.len() - from + 2) as u64) as usize;
+                    assert_eq!(
+                        idx.advance_below_to(from, to, q, resolver(&keys)),
+                        naive(from, q).min(to),
+                        "{name}: from {from} to {to} query {:?}",
                         String::from_utf8_lossy(q)
                     );
                 }

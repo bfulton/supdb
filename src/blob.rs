@@ -575,6 +575,7 @@ pub(crate) mod lend_seal {
 /// extents are read where they lie, and a section lent at another address
 /// is copied as one a source does not lend is, into bytes aligned by their
 /// type ([`flatindex::Aligned`]).
+#[derive(Clone)]
 enum Sec {
     Lent { off: u64, len: usize },
     Owned(flatindex::Aligned, u64),
@@ -1128,6 +1129,14 @@ thread_local! {
 /// Reader ids, one per open.
 static NEXT_BLOB_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: how many blobs this thread has asked for their keys
+    /// (`Blob::keys`), which a walk that adds up a store's segments asks
+    /// each of.
+    pub(crate) static KEYS_ASKED: Cell<u64> = const { Cell::new(0) };
+}
+
 /// What a derived file that copies a segment's records (a form file of the z
 /// form, `db::zpages`) binds itself to, as the segment says it of itself:
 /// every quantity a writer fixes once and nothing changes after. The form file
@@ -1568,7 +1577,8 @@ impl<B: Bytes> Blob<B> {
         self.decodes.load(AtomicOrdering::Relaxed)
     }
 
-    /// A number no other open blob in this process has: what a cache
+    /// A number no other open blob in this process has but the plain reader
+    /// made of this one over its mapping (`Blob::plain`): what a cache
     /// derived from one blob is keyed by, so it cannot be read against
     /// another over the same range. The caches are the engine's, which
     /// the wasm build has none of, so the accessor is compiled where a
@@ -1579,6 +1589,8 @@ impl<B: Bytes> Blob<B> {
     }
 
     pub fn keys(&self) -> usize {
+        #[cfg(test)]
+        KEYS_ASKED.with(|n| n.set(n.get() + 1));
         match &self.index {
             Index::Flat { idx, .. } => idx.len(),
             Index::Sparse(s) => s.hdr.nkeys,
@@ -1595,6 +1607,16 @@ impl<B: Bytes> Blob<B> {
 
     pub fn blocks(&self) -> usize {
         self.blocks.len()
+    }
+
+    /// The file's bytes outside its key section, the most its blocks take;
+    /// zero for a file with none.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn block_region_most(&self) -> u64 {
+        if self.blocks() == 0 {
+            return 0;
+        }
+        self.src.len().saturating_sub(self.index_bytes() as u64)
     }
 
     /// (generation, milliseconds) of the checkpoint this reader opened.
@@ -4752,6 +4774,61 @@ impl Blob<crate::bytes::MmapBytes> {
         )?;
         let checks = blob.check_as_read(opts, None)?;
         Ok((blob, checks))
+    }
+
+    /// This reader with its source lent on the bounds check alone, over the
+    /// mapping it has: what a reader checked as it is read (`check_as_read`)
+    /// is once every piece has held its word. The same reader otherwise --
+    /// its identity, what it parsed and the chunks it verified -- since
+    /// every offset and every address taken of the one is the other's.
+    /// `None` for a source with no mapped file under it, and for a sparse
+    /// index, which no store reads.
+    pub(crate) fn plain(&self) -> Option<Self> {
+        // Taken apart by name, so that a field added is said to be carried
+        // or made again here.
+        let Blob {
+            src,
+            index,
+            blk,
+            blocks,
+            generation,
+            timestamp,
+            block_sums,
+            opts,
+            verified,
+            open_ahead,
+            id,
+            chunk,
+            decodes,
+            #[cfg(debug_assertions)]
+            advised_random,
+        } = self;
+        let Index::Flat { key, idx } = index else {
+            return None;
+        };
+        let word = |w: &AtomicU64| AtomicU64::new(w.load(AtomicOrdering::Relaxed));
+        Some(Blob {
+            src: src.plain()?,
+            index: Index::Flat {
+                key: key.clone(),
+                idx: idx.clone(),
+            },
+            blk: blk.clone(),
+            blocks: *blocks,
+            generation: *generation,
+            timestamp: *timestamp,
+            block_sums: *block_sums,
+            opts: *opts,
+            verified: verified.iter().map(word).collect(),
+            open_ahead: *open_ahead,
+            id: *id,
+            chunk: *chunk,
+            decodes: word(decodes),
+            #[cfg(debug_assertions)]
+            advised_random: std::sync::atomic::AtomicBool::new(
+                advised_random.load(AtomicOrdering::Relaxed),
+            ),
+        })
     }
 
     /// Up to `max` pieces of the key section that `checks` has not

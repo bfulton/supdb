@@ -38,6 +38,13 @@
 # the option read the switch itself and printed it at each store's close),
 # which the run holds every head probe to (`run`).
 #
+# And under SUPDB_MEMORY_BUDGET, on both sides: every store a probe opens is
+# sized by eight gibibytes stated (`Options::memory_budget`) and reads nothing
+# of the platform's memory. Read, the room a store has follows what else the
+# machine holds, and with it which buffers are kept and which forms are made,
+# so a function nobody changed gained by the count's neighbours. No probe is
+# there to count the platform's reading.
+#
 # The probes carry no RELRO segment: each is linked with -z norelro, on
 # both sides alike. valgrind 3.22 reads no symbols of a binary lld laid out
 # with its data segment beginning on the page where its RELRO segment ends,
@@ -60,6 +67,8 @@
 #
 #   sh scripts/cost.sh BASE [probe ...]
 #   sh scripts/cost.sh --probe-link   (the flag the probes are linked with)
+#   sh scripts/cost.sh --counted OUT TOGGLE BINARY [argument ...]
+#       (one probe's run as the count makes it, for scripts/cost-red.sh)
 #
 # A head whose library has the `cipher` feature is counted a third time,
 # its probes built with it (side `cipher`): a store in the clear pays
@@ -101,21 +110,15 @@
 # layouts before this one, are refused: the target's path is in the
 # binaries, so it is fixed with the build directory's.
 #
-# The count is otherwise sensitive to the memory group's state: the compact
-# form's controller reads the group's room and refaults on a clock, so on a
-# box whose other work fills the group's page cache near its limit one side
-# can be counted through the census and the asks out of core (in a count of
-# b3a043dc against itself in #38's review, scan_long's base ran
-# `zcensus_begin_slow`, `Blob::willneed_ranks` and `mincore` and its head
-# did not, -390 an op on the same binaries). Each probe's run starts with
-# the page cache dropped where /proc/sys/vm/drop_caches is writable, as
-# bench/scripts/room.sh drops it; where it is not, the count says so and
-# each side meets the group as the box leaves it. The drop is the whole
-# machine's page cache, so nothing else may run beside a count -- no other
-# check.sh, cargo test or test binary: a zpages test that reads what the
-# cache holds failed under a count's drops. The counts of the store's own
-# clock-driven work move with the machine's load as well
-# (scripts/cost-hot.txt).
+# What a count still takes of the machine is the page cache: which pages of
+# a store's files are resident, which its forms ask of the kernel. Each
+# probe's run starts with it dropped where /proc/sys/vm/drop_caches is
+# writable, as bench/scripts/room.sh drops it; where it is not, the count says
+# so and each side meets the cache as the box leaves it. The drop is the whole
+# machine's, so nothing else may run beside a count: no other check.sh, cargo
+# test or test binary, since a zpages test that reads what the cache holds
+# fails under a count's drops. The counts of the store's own clock-driven
+# work move with the machine's load as well (scripts/cost-hot.txt).
 set -eu
 # The probes' link (the header says why), and the red step's way to read it.
 PROBE_LINK=-Wl,-z,norelro
@@ -123,16 +126,53 @@ if [ "${1:-}" = --probe-link ]; then
     echo "$PROBE_LINK"
     exit 0
 fi
-BASE=${1:?usage: cost.sh BASE [probe ...]}
-shift
-ROOT=$(git rev-parse --show-toplevel)
-HEAD_TREE=${COST_HEAD:-$ROOT}
-W=${COST_DIR:-${TMPDIR:-/tmp}/supdb-cost-$$}
 # The build's paths, fixed (the header says why).
 BUILD=/tmp/supdb-cost
 SRC=$BUILD/src
 T=$BUILD/t
 BIN=$BUILD/bin
+# One probe's run under callgrind, the one way a side is counted: OUT.out the
+# counts, OUT.stdout and OUT.vg what the probe and valgrind said. Every run of
+# either side has one environment, named here whole, one working directory and
+# one path of its binary and of its store, all under $RUN. Its strings lie at
+# the top of the stack and in the heap ahead of the store's own, so another
+# shell's variables or a longer path move where the store's arrays fall, and
+# with them the allocator's instructions and libc's.
+RUN=$BUILD/run
+counted() { # out (absolute) toggle binary [argument ...]
+    c_out=$1 c_tog=$2 c_bin=$3
+    shift 3
+    rm -rf "$RUN"
+    mkdir -p "$RUN/tmp"
+    ln "$c_bin" "$RUN/probe"
+    c_vg=$(command -v valgrind)
+    if [ -n "$c_tog" ]; then
+        set -- --collect-atstart=no "--toggle-collect=$c_tog" "$RUN/probe" "$@"
+    else
+        set -- "$RUN/probe" "$@"
+    fi
+    # `-v` for valgrind's line that it read the binary's symbols, and
+    # nothing of the program's: valgrind's own messages go to the .vg file.
+    # Every seed the head's stores draw pinned, so that each count walks
+    # the same index (Options::hash_seed); a base from before seeds reads
+    # no such variable.
+    c_st=0
+    (cd "$RUN" && env -i PATH=/usr/bin:/bin TMPDIR="$RUN/tmp" \
+        SUPDB_IDLE_SLEEP=off SUPDB_HASH_SEED=1,2 SUPDB_MEMORY_BUDGET=8589934592 \
+        "$c_vg" -v --tool=callgrind --callgrind-out-file="$c_out.out" "$@") >"$c_out.stdout" 2>"$c_out.vg" || c_st=$?
+    rm -rf "$RUN"
+    return "$c_st"
+}
+if [ "${1:-}" = --counted ]; then
+    shift
+    counted "$@"
+    exit
+fi
+BASE=${1:?usage: cost.sh BASE [probe ...]}
+shift
+ROOT=$(git rev-parse --show-toplevel)
+HEAD_TREE=${COST_HEAD:-$ROOT}
+W=${COST_DIR:-${TMPDIR:-/tmp}/supdb-cost-$$}
 if [ -n "${COST_TARGET:-}${COST_BASE_TARGET:-}${COST_HEAD_TARGET:-}" ]; then
     echo "cost: COST_TARGET, COST_BASE_TARGET and COST_HEAD_TARGET are gone: both sides build in $T, at a fixed path, since a target's path is in the binaries; nothing built"
     exit 2
@@ -142,6 +182,9 @@ WHOLE=0
 [ $# -ne 0 ] || WHOLE=1
 GET='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get'
 SCAN='supdb_bench::engines::supdb_range'
+# The keys of a buffered store counted, in the load and in the commits: `probe`
+# says why so few, and `run` refuses a size at which the load meets the device.
+BUFFERED=10000
 WB='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::write_batch'
 probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces and all
     case $1 in
@@ -155,9 +198,22 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     scan_s) echo "1000|$SCAN|lag0_probe|supdb-nocachezstride 100000 1" ;;
     scan_long_s) echo "1000|$SCAN|lag0_probe|supdb-nocachezstride 100000 1 2000" ;;
     load_durable) echo "100000||load_only|supdb 100000 1" ;;
-    load_buffered) echo "100000||load_only|supdb-ingest 100000 1" ;;
+    # A run whose commits are not synced is synced by the writer's helper
+    # thread, which starts once so much of its file is written: 8 MiB
+    # (`SegmentOptions::sync_ahead`), or two of the run's table's 1 MiB blocks
+    # where the table gives each up behind its writeback. A block leaves
+    # memory once the device has it, so past that the device says at which
+    # commit each goes, which block the next takes and which records are read
+    # from the file, and one tree counted against itself is red. So a store of
+    # the buffered arm's takes `BUFFERED` keys, whose file stays under the
+    # lower of the two to its close, and `run` refuses a count in which the
+    # helper started. The load is of six such stores, for its slack; the
+    # commits' is of one, whose count is the same to the instruction, where a
+    # second store meets the heap the first one left. The durable arm syncs
+    # every commit itself, and counts the blocks' leaving.
+    load_buffered) echo "$((6 * BUFFERED))||load_only|supdb-ingest $BUFFERED 6" ;;
     commit_durable) echo "100000|$WB|load_only|supdb 100000 1" ;;
-    commit_buffered) echo "100000|$WB|load_only|supdb-ingest 100000 1" ;;
+    commit_buffered) echo "$BUFFERED|$WB|load_only|supdb-ingest $BUFFERED 1" ;;
     work) echo "300000||work_probe|100000 whole" ;;
     # Two probes of keys behind a namespace of forty-eight bytes, whose
     # partitions' names carry fences past what a directory takes: the point
@@ -231,14 +287,19 @@ mkdir -p "$W/out" || { echo "cost: cannot make $W/out"; exit 2; }
 W=$(cd "$W" && pwd -P)
 cleanup() {
     git -C "$ROOT" worktree remove --force "$SRC" 2>/dev/null || true
-    rm -rf "$SRC" "$BIN" "$BUILD"/tmp-*
+    rm -rf "$SRC" "$BIN" "$RUN"
 }
 # What a count killed before its end left on the fixed paths, its worktree
 # among them.
 cleanup
 trap cleanup EXIT
+# What a log says of its failure, since a hosted machine's files go with it.
+said() {
+    python3 "$ROOT/scripts/said.py" "$1"
+}
 if ! git -C "$ROOT" worktree add -f --detach "$SRC" "$BASE" >"$W/out/worktree.log" 2>&1; then
     echo "cost: the worktree of BASE '$BASE' could not be made; see $W/out/worktree.log"
+    said "$W/out/worktree.log"
     exit 2
 fi
 # The suite's code a toggle counts through, the same text on both sides: a
@@ -300,6 +361,22 @@ for e in $EX; do
     cp "$HEAD_TREE/bench/examples/$e.rs" "$SRC/bench/examples/$e.rs" ||
         { echo "cost: the head's probe $e could not be copied into the base"; exit 2; }
 done
+# Where the base's suite has no way to state the memory, the head's lines of it
+# (`memory_budget_env`) are written into the base's suite, so that both sides'
+# stores are sized alike.
+python3 - "$SRC/bench/src/engines.rs" "$HEAD_TREE/bench/src/engines.rs" <<'PY' ||
+import sys
+base, head = (open(p).read() for p in sys.argv[1:3])
+if "fn memory_budget_env(" not in base:
+    at = head.index("pub fn memory_budget_env(")
+    fn = head[at : head.index("\n}\n", at) + 3]
+    pin = "        opts.idle_sleep = idle_sleep_env();\n"
+    if base.count(pin) != 1:
+        sys.exit("cost: the base's suite pins no idle_sleep, where the memory is stated beside it")
+    base = base.replace(pin, pin + "        opts.memory_budget = memory_budget_env().or(opts.memory_budget);\n")
+    open(sys.argv[1], "w").write(base + "\n" + fn)
+PY
+    { echo "cost: the base's stores could not be given a stated memory; nothing counted"; exit 2; }
 # The head's build in the base, so the two sides are compiled alike:
 # bench/.cargo/config.toml is the machine level and the code-generation
 # policy every engine of the suite is built with, read from the directory
@@ -339,7 +416,7 @@ faster_for() { # tree
 # files are the ones git lists in it, tracked and untracked but not ignored,
 # or, where it is no git work tree, every file but .git and the targets.
 sync_head() { # head-tree build-directory
-    python3 - "$1" "$2" >"$W/out/sync.log" <<'PY' || { echo "cost: the head's tree could not be synced into $2; see $W/out/sync.log"; exit 2; }
+    python3 - "$1" "$2" >"$W/out/sync.log" <<'PY' || { echo "cost: the head's tree could not be synced into $2; see $W/out/sync.log"; said "$W/out/sync.log"; exit 2; }
 import filecmp, os, shutil, subprocess, sys
 
 head, dest = sys.argv[1:3]
@@ -413,6 +490,7 @@ build() { # side [cargo option ...]: the build directory built into the one targ
         if ! (cd "$SRC/bench" && CARGO_TARGET_DIR="$T" cargo rustc --release --example "$e" "$@" -- -C "link-arg=$PROBE_LINK") \
             >>"$W/out/build-$side.log" 2>&1; then
             echo "cost: the $side build failed; see $W/out/build-$side.log"
+            said "$W/out/build-$side.log"
             exit 2
         fi
     done
@@ -430,29 +508,18 @@ run() { # side name
     tog=$(echo "$spec" | cut -d'|' -f2)
     bin=$(echo "$spec" | cut -d'|' -f3)
     args=$(echo "$spec" | cut -d'|' -f4)
-    t="$BUILD/tmp-$side-$name"
-    mkdir -p "$t"
-    if [ -n "$tog" ]; then
-        set -- "$@" --collect-atstart=no "--toggle-collect=$tog"
-    fi
     # Both sides' runs meet the memory group alike: the page cache dropped
     # first where that can be done (the header says why).
     if [ -n "$DROP" ]; then
         { sync && echo 1 >/proc/sys/vm/drop_caches; } 2>/dev/null ||
             { echo "cost: the page cache could not be dropped before $side $name"; exit 2; }
     fi
-    # `-v` for valgrind's line that it read the binary's symbols, and
-    # nothing of the program's: valgrind's own messages go to the .vg file.
     # shellcheck disable=SC2086
-    # Every seed the head's stores draw pinned, so that each count walks
-    # the same index (Options::hash_seed); a base from before seeds reads
-    # no such variable.
-    if ! TMPDIR="$t" SUPDB_IDLE_SLEEP=off SUPDB_HASH_SEED=1,2 valgrind -v --tool=callgrind --callgrind-out-file="$W/out/$side.$name.out" "$@" \
-        "$BIN/$side/$bin" $args >"$W/out/$side.$name.stdout" 2>"$W/out/$side.$name.vg"; then
+    if ! counted "$W/out/$side.$name" "$tog" "$BIN/$side/$bin" $args; then
         echo "cost: $side $name exited non-zero; see $W/out/$side.$name.vg"
+        said "$W/out/$side.$name.vg"
         exit 2
     fi
-    rm -rf "$t"
     # The store's threads kept from sleeping (the header says why), by the
     # engine's own count: under the switch every store's close prints the
     # process's sleeps on stderr (into the .vg file), and the head's every
@@ -473,8 +540,9 @@ run() { # side name
     fi
     # A binary valgrind read no symbols of has no function it can name: a
     # toggle never fires and a listing names nothing of it. Said so, and red.
-    if ! grep -q "Reading syms from .*/bin/$side/$bin\$" "$W/out/$side.$name.vg"; then
+    if ! grep -q "Reading syms from $RUN/probe\$" "$W/out/$side.$name.vg"; then
         echo "cost: valgrind read no symbols from $BIN/$side/$bin ($side $name), so it can name none of its functions; see $W/out/$side.$name.vg"
+        said "$W/out/$side.$name.vg"
         echo "$side" >>"$W/out/$name.nosyms"
     fi
     # From the build directory: callgrind_annotate names a source under the
@@ -484,6 +552,18 @@ run() { # side name
     # workspace's from a library's.
     (cd "$SRC" && callgrind_annotate --auto=no --inclusive=no --threshold=100 "$W/out/$side.$name.out") \
         >"$W/out/$side.$name.self"
+    # The writer's helper thread, by its start: none in the buffered load,
+    # whose count is the device's from there on (`probe`), and one in the
+    # durable load, or the name looked for here is no longer the thread's.
+    helper=$(grep -c 'WriterHelper>::spawn' "$W/out/$side.$name.self" || true)
+    if [ "$name" = load_buffered ] && [ "$helper" != 0 ]; then
+        echo "cost: $side load_buffered started the segment writer's helper thread, so its count follows the device, and commit_buffered's with it: lower BUFFERED"
+        exit 2
+    fi
+    if [ "$name" = load_durable ] && [ "$helper" = 0 ]; then
+        echo "cost: $side load_durable names no start of the segment writer's helper thread (WriterHelper::spawn), by which load_buffered is held to none"
+        exit 2
+    fi
 }
 side() { # side [cargo option ...]: build the build directory, then count every probe on its copies
     faster_for "$SRC"
@@ -572,8 +652,9 @@ sys.exit(1 if red else 0)
 PY
     done
 fi
-# The hot lines no probe of a whole run reached: inlined into their callers
-# on both sides today, or gone. Named, not failed: a probe that matched no
+# The hot lines no probe of a whole run counted under their own name: inlined
+# into their callers on both sides today, whose counts hold theirs, or gone.
+# Named, not failed: a probe that matched no
 # line at all has failed above. A run of named probes reaches what those
 # probes run, so it names nothing.
 [ "$WHOLE" = 0 ] || python3 - "$ROOT/scripts/cost-hot.txt" "$W/out/seen" <<'PY'
@@ -585,7 +666,7 @@ lines = [l.strip() for l in open(sys.argv[1]) if l.strip() and l[0] not in "#!~@
 seen = {l.strip() for l in open(sys.argv[2])}
 for l in lines:
     if (l if l.endswith("::") else canon(l)) not in seen:
-        print(f"== hot line reached by no probe of this run: {l}")
+        print(f"== hot line under its own name in no probe of this run, inlined into its callers or gone: {l}")
 PY
 if [ "$status" -ne 0 ]; then
     echo "cost: RED"

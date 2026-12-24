@@ -366,6 +366,9 @@ pub struct ZCounts {
     pub census_read_faults: u64,
     pub census_scans: u64,
     pub census_scan_faults: u64,
+    /// The keys the scans of those windows walked, by which the controller
+    /// prices a scan through the form.
+    pub census_scan_keys: u64,
     /// Over the windows that counted: the operations whose wall and CPU
     /// were stamped, and the busy wall and the CPU of the
     /// windows with no commit inside, nanoseconds, scaled where the draws
@@ -373,6 +376,9 @@ pub struct ZCounts {
     pub census_stamped: u64,
     pub census_busy_ns: u64,
     pub census_cpu_ns: u64,
+    /// What the point reads that faulted waited, their wall less their CPU,
+    /// nanoseconds, in windows with a commit inside and without.
+    pub census_read_wait_ns: u64,
     pub census_t_f_ns: u64,
     pub census_t_hit_ns: u64,
     pub census_t_hit_scan_ns: u64,
@@ -667,14 +673,17 @@ pub struct Stats {
     /// Asks to give the forms up a settle heard between the writes it
     /// applies.
     pub settle_apply_abandons: u64,
-    /// The times the upkeep thread gave its forms up because the writes
-    /// outran it.
+    /// The times the forms were given up until a scan, since the writes
+    /// outran the upkeep thread or no scan came for what keeping them cost,
+    /// and the times the thread gave them up to a writer waiting to drop
+    /// them.
     pub upkeep_abandons: u64,
     /// Of those, the ones the thread's own pin decided.
     pub upkeep_abandons_pinned: u64,
     /// The times the writer asked for the forms because point reads came
-    /// and no scan did, and it had waited for their filing longer than
-    /// building them again takes.
+    /// and no scan did, and its waits for their filing and the reads' on
+    /// the faults their bytes made came to more than building them again
+    /// takes.
     pub upkeep_abandons_unscanned: u64,
     /// Writes lent to the upkeep thread and not yet filed, by its last
     /// report.

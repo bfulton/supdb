@@ -651,7 +651,11 @@ fn main() {
     println!(
         "codec: lz4_flex {} (bench/Cargo.lock); decoder run: {decoder:?}; coding: {}",
         lz4_version(),
-        if coding() == ZCODING_RECORD { "record" } else { "block" },
+        if coding() == ZCODING_RECORD {
+            "record"
+        } else {
+            "block"
+        },
     );
     if decoder != Lz4Decoder::Safe {
         eprintln!("the engine's decoder in this build is not the one it ships");

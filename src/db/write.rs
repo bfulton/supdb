@@ -115,11 +115,13 @@ impl Db {
     #[cold]
     #[inline(never)]
     pub(super) fn open_direct_table(&mut self) {
+        self.max_key_below.clone_from(&self.max_key);
         let old = self.mem().clone();
-        let table = MemTable::new_ordered(
+        let mut table = MemTable::new_ordered(
             self.opts.block_shape(&self.shared.table_pool),
             self.opts.segment.compact_records,
         );
+        table.born = self.shared.readers.birth();
         table
             .recs_bound
             .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
@@ -257,6 +259,8 @@ impl Db {
         self.fs().log_gen.set(st.gen);
         self.fs().log_seen.set(0);
         self.note_over(st);
+        #[cfg(debug_assertions)]
+        self.check_carried(st);
     }
 
     /// The open's fsync of each pending segment it took, and of the
@@ -644,7 +648,9 @@ impl Db {
     /// ranges an open noted and, in the clear, the segments' ordered indexes,
     /// which are written unsynced (`Options::ord_durable`) and held to their
     /// checksum once, where the open maps them. A sync or a writeback of any
-    /// may have failed in a life before this one. A segment a slot names is
+    /// may have failed in a life before this one. Of a run what a returned
+    /// sync covered stands, as its last marker says (`RunWalk::doubted`), but
+    /// its first bytes, which a finish writes again in place. A segment a slot names is
     /// none of them: it was named once its fsync had returned, and one named
     /// before (`Options::manifest_pending`) is asked where it is read back
     /// (`Db::pending_whole`). Nor is a form file, synced before it has its
@@ -653,7 +659,14 @@ impl Db {
     /// each chunk read of it is held to its tag. An index made anew is not
     /// synced, as it need not be where it is first written: torn, it is
     /// composed again from its segment (`Seg::open_ord`).
-    pub(super) fn from_device(dir: &Path) -> Result<()> {
+    ///
+    /// Each run is opened before its pages go and answered with its name, for
+    /// the finish the open makes of it to go on in (`SegmentWriter::resume_run`):
+    /// a writeback error is told once to each description open when the
+    /// kernel recorded it, and one opened after another party was told
+    /// answers `Ok` over what the open read and that failure lost.
+    pub(super) fn from_device(dir: &Path) -> Result<Vec<(String, vault::File)>> {
+        let mut heard = Vec::new();
         let clear = vault::under(dir).is_none();
         for name in vault::names(dir)? {
             let log = name.starts_with("wal-") && !name.ends_with(".aside");
@@ -663,20 +676,37 @@ impl Db {
             let index = clear && name.ends_with(".oidx");
             if log || run || slot || range || index {
                 let p = dir.join(&name);
-                let taken = vault::from_device(&p, !index).and_then(|written| match written {
-                    // Which no step after this syncs, written where it lies.
-                    true if range => vault::open(&p)?.sync_data(),
-                    _ => Ok(()),
+                let taken = Db::run_heard(&p, run).and_then(|held| {
+                    let (held, from) = held.unzip();
+                    let head = RunWalk::BASE as u64;
+                    match vault::from_device_but(&p, !index, head, from.unwrap_or(0))? {
+                        // Which no step after this syncs, written where it lies.
+                        vault::Taken::Written if range => vault::open(&p)?.sync_data()?,
+                        // The copy's from here, which is durable.
+                        vault::Taken::Copied if run => return vault::open_rw(&p).map(Some),
+                        _ => {}
+                    }
+                    Ok(held)
                 });
-                taken.map_err(|e| {
+                let held = taken.map_err(|e| {
                     vault::reworded(
                         &e,
                         format!("the open could not take {name} from the device: {e}"),
                     )
                 })?;
+                heard.extend(held.map(|f| (name, f)));
             }
         }
-        Ok(())
+        Ok(heard)
+    }
+
+    /// Where the file at `path` is a run, a description of it to finish it
+    /// through, and from where no returned sync covered it.
+    fn run_heard(path: &Path, run: bool) -> Result<Option<(vault::File, u64)>> {
+        match run {
+            true => Ok(Some((vault::open_rw(path)?, RunWalk::doubted(path)?))),
+            false => Ok(None),
+        }
     }
 
     /// Whether every segment in `names` reads back whole: its superblock
@@ -906,6 +936,7 @@ impl Db {
         opts: &Options,
         id: u64,
         tmp: &Path,
+        held: Option<vault::File>,
         run: &RunWalk,
         run_start: Option<(u64, bool)>,
         sealed: u64,
@@ -922,7 +953,7 @@ impl Db {
             Some(lo) => format!("pcs-{id:08}-{sealed:016}-{lo}-.sup"),
             None => Db::seg_name(id, sealed),
         };
-        let w = PieceWriter::resume_run(tmp, &Db::segment_opts(opts), run, run_start)?;
+        let w = PieceWriter::resume_run(tmp, held, &Db::segment_opts(opts), run, run_start)?;
         // A piece, whose open takes the Bloom the finish composes.
         let (seg, ord, fact) = w.finish_unsynced_from(run, true)?;
         let fact = fact.expect("a Bloom asked for");
@@ -1341,6 +1372,7 @@ impl Db {
         mut next: u64,
         upto: u64,
         runs: &mut std::collections::BTreeMap<u64, (u64, PathBuf, bool)>,
+        heard: &mut Vec<(String, vault::File)>,
         walks: &mut RunWalks,
         covs: &mut Vec<(u64, u64)>,
         live: &mut Vec<String>,
@@ -1373,11 +1405,13 @@ impl Db {
                 vault::sync_dir(dir)?;
                 break;
             }
+            let held = heard.iter().position(|(n, _)| tmp.ends_with(n));
             Db::finish_run(
                 dir,
                 opts,
                 id,
                 &tmp,
+                held.map(|i| heard.swap_remove(i).1),
                 &run,
                 Some((next, chained)),
                 sealed,
@@ -1405,8 +1439,17 @@ impl Db {
     /// one opened under a key a handle wrote made a piece open above over
     /// keys the shared table's pieces held beside it: partitions promoted
     /// from them did not tile, and a merge refused its own key.
+    ///
+    /// One a dropped batch raised (`max_key_high`) is counted again whole,
+    /// and only over an empty live table, where a run could open.
     pub(super) fn refresh_max_key(&mut self) {
-        self.max_key_stale = false;
+        if self.max_key_high && self.mem().is_empty() {
+            return self.recount_max_key();
+        }
+        self.max_key_stale = self.max_key_high;
+        if !std::mem::take(&mut self.max_key_short) {
+            return;
+        }
         let st = self.state();
         let mut best = Db::max_seg_key(&st.segs);
         for t in st.frozen.iter().filter(|t| t.shared.is_some()) {
@@ -1582,13 +1625,8 @@ impl Db {
     pub(super) fn max_seg_key(segs: &[std::sync::Arc<Seg>]) -> Vec<u8> {
         let mut best: Vec<u8> = Vec::new();
         for s in segs {
-            let b = s.raw();
-            if b.keys() > 0 {
-                if let Some(k) = b.key_at(b.keys() - 1) {
-                    if k > best.as_slice() {
-                        best = k.to_vec();
-                    }
-                }
+            if *s.last > *best {
+                best = s.last.to_vec();
             }
         }
         best
@@ -1731,10 +1769,7 @@ impl Db {
         ) {
             self.mem_bytes += std::mem::size_of::<u32>();
             self.puts_in_place += 1;
-            self.in_place_at = (
-                self.state().lives,
-                self.r.mem().mark.load(AtomicOrdering::Relaxed),
-            );
+            self.in_place_at = (self.state().lives, self.r.mem().marks.count());
             if self.undo.on && self.undo.at != self.in_place_at {
                 self.undo.begin(self.in_place_at);
             }
@@ -2139,6 +2174,8 @@ impl Db {
             if background && !(readable || sealed) {
                 self.hand_over_upkeep(due);
             }
+            #[cfg(test)]
+            super::dirty::look(super::dirty::At::BeforeSync);
             if due {
                 if let Err(e) = self.sync_wal() {
                     return Err(crate::Error::from(self.sync_failed(e)));
@@ -2537,7 +2574,7 @@ impl Db {
                 d.w.0
                     .retire_helper()
                     .and_then(|()| SegmentWriter::cut_run(&d.tmp, n))
-                    .and_then(|run| PieceWriter::resume_run(&d.tmp, &opts, &run, run_start));
+                    .and_then(|run| PieceWriter::resume_run(&d.tmp, None, &opts, &run, run_start));
             let w = match made {
                 Ok(w) => w,
                 Err(e) => {
@@ -2552,8 +2589,9 @@ impl Db {
             self.direct = Some(d);
         }
         self.note_dropped();
+        let greatest = self.run_greatest(n);
         self.close_direct_with_room()?;
-        self.recount_max_key();
+        self.max_key = greatest;
         Ok(())
     }
 
@@ -2565,10 +2603,12 @@ impl Db {
     ///
     /// `Err` is a failure the store had kept for its next call, which
     /// this call answers as a commit would have; the batch is dropped all
-    /// the same. One batch cannot be dropped, and the store keeps the
+    /// the same. Two batches cannot be dropped, and the store keeps the
     /// failure and answers no commit after it (`SyncPolicy`): one of an
     /// ordered run that cannot close for want of room behind a seal queue
-    /// that stopped.
+    /// that stopped; and one whose drop has to have memory, which few do,
+    /// and is refused it. No commit makes such a batch durable, and no read
+    /// but one under `Isolation::Dirty` sees it.
     ///
     /// A store whose handles write its live table
     /// (`Options::shared_writers`, or a table shared on demand) stages
@@ -2594,20 +2634,32 @@ impl Db {
     }
 
     /// What is staged, dropped: the log's staging emptied
-    /// (`Wal::unstage`), and the live table left for one that holds what
-    /// its last commit covered and nothing else.
+    /// (`Wal::unstage`), and the live table holding what its last commit
+    /// covered and nothing else.
     ///
-    /// Left, not cut back: a table is never written again below what a
+    /// Nothing is cut back: a table is never written again below what a
     /// reader may hold of it (`Slab::truncate`), and a handle under
     /// `Isolation::Dirty` holds every staged entry and chunk, as a probe
     /// of the index under any isolation holds an entry before it is held
-    /// to its commit's count (`MemTable::get_with`). So a hashed table's
-    /// committed writes are made again in a fresh one
-    /// (`MemTable::copy_committed`), which is published in its place, the
-    /// writer's forms dropped with the table they were of; and an ordered
-    /// run's table is cut to its last commit and closed, as a write the
-    /// run cannot take closes it (`leave_direct`). Nothing where nothing
-    /// is staged in the table.
+    /// to its commit's count (`MemTable::get_with`). So the batch is taken
+    /// out of the chains and left where it lies, which costs what the batch
+    /// holds (`MemTable::unlink_staged`), every form of the table standing:
+    /// a pass of the upkeep's too that a commit whose sync then failed had
+    /// named the batch's own position (`hand_over_upkeep`), since the keys
+    /// put back are logged past it.
+    ///
+    /// Otherwise a hashed table's committed writes are made again in a
+    /// fresh one (`MemTable::copy_committed`), which is published in its
+    /// place, the writer's forms dropped with the table they were of: for a
+    /// batch that wrote over committed values where they lay, and where
+    /// what dropped batches have left outweighs what the table holds
+    /// (`MemTable::outweighed`) by more than may stand over the store's
+    /// partitions (`hole_stands`) and no reader keeps the table the last
+    /// such copy replaced; there the batch is taken out where it lies after
+    /// all where the copy is refused its blocks. An ordered run's table is
+    /// cut to its last commit and closed, as a write the run cannot take
+    /// closes it (`leave_direct`). Nothing where nothing is staged in the
+    /// table.
     ///
     /// `Err` where the batch cannot be dropped, with the failure kept
     /// (`Db::lost`): see `rollback`.
@@ -2651,11 +2703,26 @@ impl Db {
         if mem.log_len() == mem.committed_log() {
             return Ok(());
         }
-        // The fresh table and its copy need blocks: one the kernel or the
-        // allocator will not give leaves the batch where it is, and is
-        // kept as any batch that cannot be dropped is (`rollback`).
-        let fresh = match MemTable::new(self.opts.block_shape(&self.shared.table_pool)) {
+        let over = self.in_place_at == (self.state().lives, mem.marks.count());
+        let again = over
+            || mem.outweighed(self.wkey.writing())
+                && !self.hole_stands(&mem)
+                && self.remade_is_gone();
+        // A log that cannot be given room leaves the table as it was, for
+        // the copy, whose refusal is the answer.
+        if !again && self.drop_where_it_lies(&mem) {
+            return Ok(());
+        }
+        // Every other batch leaves the greatest key what it was.
+        let raised = (mem.committed_log()..mem.log_len())
+            .any(|i| mem.key_of(mem.entry(mem.log_at(i).0)) == self.max_key.as_slice());
+        // The fresh table and its copy need blocks. Where the kernel or the
+        // allocator will not give one, the batch is taken out where it lies
+        // where it can be, and kept otherwise as any batch that cannot be
+        // dropped is (`rollback`).
+        let mut fresh = match MemTable::new(self.opts.block_shape(&self.shared.table_pool)) {
             Ok(f) => f,
+            Err(_) if !over && self.drop_where_it_lies(&mem) => return Ok(()),
             Err(e) => return Err(self.keep_lost(e)),
         };
         // The batch's table holds what the old one held: the top it was
@@ -2670,36 +2737,98 @@ impl Db {
         fresh
             .recs_bound
             .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
-        let bytes =
-            if self.in_place_at == (self.state().lives, mem.mark.load(AtomicOrdering::Relaxed)) {
-                if self.wal.frameless {
-                    debug_assert_eq!(
-                        self.undo.at, self.in_place_at,
-                        "the batch's overwrites kept"
-                    );
-                    mem.put_back(self.wkey.writing(), &self.undo);
-                    mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
-                } else {
-                    self.remake_live(&fresh)
-                }
-            } else {
+        let bytes = if over {
+            if self.wal.frameless {
+                debug_assert_eq!(
+                    self.undo.at, self.in_place_at,
+                    "the batch's overwrites kept"
+                );
+                mem.put_back(self.wkey.writing(), &self.undo);
                 mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
-            };
+            } else {
+                self.remake_live(&fresh)
+            }
+        } else {
+            mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
+        };
         let bytes = match bytes {
             Ok(bytes) => bytes,
+            Err(_) if !over && self.drop_where_it_lies(&mem) => return Ok(()),
             Err(e) => return Err(self.keep_lost(e)),
         };
         // The writer's own tables and snapshot name the table that goes,
-        // and its scans may have filed the staged writes into them.
+        // and its scans may have filed the staged writes into them. A pass
+        // of the upkeep thread's gives up what it makes of them.
+        raise_pass(self.bring_fs_home_to_drop());
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
         self.fs().snap_stale.borrow_mut().clear();
         self.drop_blocks_for(10);
+        // The upkeep's look is forgotten with the forms, so that no publish
+        // keeps the tables this makes again for it (`State::replaced`).
+        self.shared
+            .upkeep_lives
+            .store(u64::MAX, AtomicOrdering::Relaxed);
+        fresh.born = self.shared.readers.birth();
         self.set_mem(std::sync::Arc::new(fresh));
+        self.remade_at = self.shared.readers.bump();
         self.mem_bytes = bytes;
-        self.recount_max_key();
+        if raised {
+            self.recount_max_key();
+        }
+        SealCounts::add(&self.shared.seal_counts.tables_remade, 1);
         self.note_dropped();
         Ok(())
+    }
+
+    /// The staged batch taken out of `mem`, the live table, where it lies
+    /// (`MemTable::unlink_staged`): false, and nothing changed, where the
+    /// table's log cannot be given the room.
+    fn drop_where_it_lies(&mut self, mem: &MemTable) -> bool {
+        let Ok(greatest) = mem.unlink_staged(self.wkey.writing()) else {
+            return false;
+        };
+        if greatest.is_some_and(|k| k == self.max_key.as_slice()) {
+            self.max_key_stale = true;
+            self.max_key_high = true;
+        }
+        self.note_dropped();
+        true
+    }
+
+    /// Whether the holes of the dropped batches in `mem`, with what is
+    /// staged as one more, may stand though they outweigh what the table
+    /// holds: a table made again drops the forms of every block of every
+    /// partition, which are built once more after it, whatever little the
+    /// table holds. While the entries that hold nothing are no more than
+    /// a hundredth of the partitions' keys, and the holes' bytes no more
+    /// than a sixteenth of the seal's threshold. Counted over every hole of
+    /// the table's, so that what stands is bounded however many batches are
+    /// dropped.
+    fn hole_stands(&mut self, mem: &MemTable) -> bool {
+        let (bytes, hollow) = mem.holes_with_staged(self.wkey.writing());
+        let keys: usize = self
+            .state()
+            .segs
+            .iter()
+            .filter(|s| s.level > 0)
+            .map(|s| s.blob.keys())
+            .sum();
+        keys > 0 && hollow <= keys / HOLLOW_SHARE && bytes <= self.opts.seal_bytes / HOLE_SHARE
+    }
+
+    /// Whether no reader keeps the live table the last dropped batch had
+    /// made again (`remade_at`) and would keep the one that stands now,
+    /// asked where another is due: a refusal is counted
+    /// (`SealWaits::remakes_put_off`). A snapshot from before the table that
+    /// stands was published reaches nothing of it, and puts nothing off.
+    fn remade_is_gone(&self) -> bool {
+        let at = self.remade_at;
+        if at == 0 || self.shared.readers.oldest_reaching(self.mem().born) >= at {
+            return true;
+        }
+        SealCounts::add(&self.shared.seal_counts.remakes_put_off, 1);
+        false
     }
 
     /// The live table's committed writes made again in `fresh` from the
@@ -2813,30 +2942,28 @@ impl Db {
     /// a run of ordered ingest -- the batch staged again in order goes to
     /// a run as it would have. The greatest key of the segments, of every
     /// frozen table and of the live one, as the open counts it
-    /// (`max_key_of`).
+    /// (`max_key_of`): a segment's as it was opened or published
+    /// (`Seg::last`), since a last key damaged since would answer a lower
+    /// one, and a put of a key the store holds would go to a run.
     #[cold]
     #[inline(never)]
     pub(super) fn recount_max_key(&mut self) {
+        SealCounts::add(&self.shared.seal_counts.max_key_counts, 1);
         let st = self.state();
-        let mut best: Vec<u8> = Vec::new();
-        for s in st.segs.iter() {
-            let b = s.raw();
-            if let Some(k) = b.keys().checked_sub(1).and_then(|i| b.key_at(i)) {
-                if k > best.as_slice() {
-                    best = k.to_vec();
-                }
-            }
-        }
+        let mut best = Db::max_seg_key(&st.segs);
         for t in st.frozen.iter().chain(std::iter::once(&st.mem)) {
             for e in (0..t.len()).map(|i| t.entry(i)) {
                 let k = t.key_of(e);
-                if k > best.as_slice() {
+                // A key only a dropped batch wrote is in no source.
+                if k > best.as_slice() && MemTable::head(e) != NO_CHUNK {
                     best = k.to_vec();
                 }
             }
         }
         self.max_key = best;
         self.max_key_stale = false;
+        self.max_key_high = false;
+        self.max_key_short = false;
     }
 
     /// The open run's table takes no write from here on: no value goes
@@ -2903,11 +3030,26 @@ impl Db {
                 .truncate_entries(self.wkey.writing(), committed);
         }
         self.note_dropped();
+        let greatest = self.run_greatest(committed);
         if let Err(e) = self.close_direct_with_room() {
             return Err(self.keep_lost(e));
         }
-        self.recount_max_key();
+        self.max_key = greatest;
         Ok(())
+    }
+
+    /// The greatest key the store holds once the open run is cut to its
+    /// first `n` keys: the last of them, since a run's keys rise, each
+    /// above every key there was, and what stood before it where none is
+    /// left (`max_key_below`).
+    fn run_greatest(&self, n: usize) -> Vec<u8> {
+        match n.checked_sub(1) {
+            Some(i) => {
+                let mem = self.mem();
+                mem.key_of(mem.entry(i)).to_vec()
+            }
+            None => self.max_key_below.clone(),
+        }
     }
 
     /// What is staged made durable where it is going: the batch's records
@@ -3021,6 +3163,11 @@ impl Db {
     /// `commit_direct` with a batch for the run's file.
     #[inline(always)]
     pub(super) fn commit_run_batch(&mut self) -> Result<()> {
+        // A failure the run's helper met is kept from here, as one of the
+        // log's is, before a byte of the batch is written.
+        if self.direct.as_ref().is_some_and(|d| d.w.0.helper_told()) {
+            return Err(self.run_helper_failed());
+        }
         if self.direct.is_none() {
             // In the file made ahead where it is ready (`Options::run_spare`):
             // its name is behind a directory sync already, so the run asks
@@ -3059,6 +3206,10 @@ impl Db {
             let mut opts = Db::segment_opts(&self.opts);
             self.shared.job_buffers(&mut opts);
             let mut w = PieceWriter::create(&tmp, &opts, 0, self.opts.inline_bytes)?;
+            // Where each commit syncs, its sync has covered every block.
+            if self.opts.sync != SyncPolicy::Always {
+                w.set_gives_up();
+            }
             // A run whose file is a memory file until its envelope has no
             // file to watch.
             let memory_file = self.r.mem().after & RUN_LOGGED != 0;
@@ -3135,7 +3286,6 @@ impl Db {
                 let payload = mem.stream_payload() - d.payload_from;
                 let first = mem.entry(a);
                 let last = mem.entry(b - 1);
-                let shape = mem.stream_record_shape(last);
                 #[cfg(debug_assertions)]
                 {
                     let (mut bytes, mut pay) = (0usize, 0u64);
@@ -3161,14 +3311,13 @@ impl Db {
                     b - a,
                     to - d.stream_from,
                     payload,
-                    shape,
                 )?;
                 d.payload_from = mem.stream_payload();
             } else {
                 for i in d.committed..mem.len() {
                     let e = mem.entry(i);
-                    let (rec_len, tail_at, vlen) = mem.stream_record_shape(e);
-                    d.w.put_encoded(mem.key_of(e), rec_len, tail_at, vlen)?;
+                    let (rec_len, _, vlen) = mem.stream_record_shape(e);
+                    d.w.put_encoded(mem.key_of(e), rec_len, vlen)?;
                 }
             }
             let to = mem.stream_tail(wk.writing());
@@ -3255,20 +3404,28 @@ impl Db {
         let mem: &MemTable = self.r.mem();
         mem.commit(self.wkey.writing());
         if mapped > 0 {
-            // The blocks the file holds whole and synced given up, their
-            // records read through the run's mapping from here on: its
-            // length published first, so a reader that finds a block gone
-            // finds the bytes. Synced, since a page the device refuses is
-            // clean and may leave the cache, and a block given up above it
-            // was its records' other copy. And only of a batch that is
+            // The blocks the device has taken whole given up, their records
+            // read through the run's mapping from here on: its length
+            // published first, so a reader that finds a block gone finds
+            // the bytes. A reader is given bytes from memory, or from a
+            // file whose sync, or whose waited-for writeback, has returned
+            // `Ok`: a page the device refuses is clean and may leave the
+            // cache, and a block given up above it was its records' other
+            // copy. And only of a batch that is
             // committed: a failure cuts the file back to the commit before
             // (`unwrite_run_batch`), and a reader of the batch staged reads
             // it in its blocks.
             let shared: &Shared = &self.r.shared;
             let d = self.direct.as_ref().expect("opened above");
-            // Never back, where the helper's extent no longer counts.
-            let gone = mem.run_flushed.load(AtomicOrdering::Relaxed);
-            let held = mapped.min(d.w.file_synced()).max(gone);
+            let held = if due {
+                // The sync above returned, over all the file held.
+                debug_assert!(mapped <= d.w.file_taken());
+                mapped
+            } else {
+                // Never back, where the helper's extent no longer counts.
+                let gone = mem.run_flushed.load(AtomicOrdering::Relaxed);
+                mapped.min(d.w.file_taken()).max(gone)
+            };
             mem.set_run_flushed(held);
             let n = mem.recycle_stream(self.wkey.writing(), held, &shared.readers);
             shared
@@ -3370,6 +3527,15 @@ impl Db {
             SealCounts::add(&self.shared.seal_counts.run_names, 1);
         }
         Ok(())
+    }
+
+    /// The failure the open run's helper stored, kept (`run_failed`).
+    #[cold]
+    #[inline(never)]
+    fn run_helper_failed(&mut self) -> std::io::Error {
+        let d = self.direct.as_mut().expect("the caller found its helper");
+        let e = d.w.0.helper_failed().expect("the caller found its failure");
+        self.run_failed(e)
     }
 
     /// A failed sync of the run's file: a write's failure is the answer,
@@ -3489,6 +3655,7 @@ impl Db {
                     file,
                     named: d.named,
                     failed: None,
+                    helper: d.w.0.helper_word(),
                 }),
                 None => {
                     debug_assert!(
@@ -3505,6 +3672,7 @@ impl Db {
                             file,
                             named: d.named,
                             failed: None,
+                            helper: d.w.0.helper_word(),
                         }),
                         Err(e) => {
                             let _ = self.keep_lost(e);

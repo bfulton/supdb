@@ -169,6 +169,13 @@ thread_local! {
     static PINS: Cell<u32> = const { Cell::new(0) };
 }
 
+#[cfg(feature = "cipher")]
+thread_local! {
+    /// When this thread's last wait for a crowded cache ended with the cache
+    /// as crowded (`Pager::breathe_unless`).
+    static BREATHED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
 /// No build without the cipher pins a cache (`cipher`): a hold is a type
 /// nothing makes there, and every branch on one is removed.
 #[cfg(not(feature = "cipher"))]
@@ -585,6 +592,10 @@ impl NoPager {
     pub(crate) fn restart_peak(&self) {
         match *self {}
     }
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_evictor(&self, _hold: bool) {
+        match *self {}
+    }
     pub(crate) fn breathe_swamped(&self) {
         match *self {}
     }
@@ -592,6 +603,9 @@ impl NoPager {
         match *self {}
     }
     pub(crate) fn budget(&self) -> u64 {
+        match *self {}
+    }
+    pub(crate) fn mem_files(&self) -> [u64; 3] {
         match *self {}
     }
     pub(crate) fn check(&self) -> Result<()> {
@@ -644,6 +658,9 @@ pub(crate) struct Pager {
     hard: AtomicU64,
     /// Where it is `swamped`.
     swamp: AtomicU64,
+    /// A test's hold on the evictor (`hold_evictor`): asked, and taken.
+    #[cfg(feature = "testing")]
+    hold_evictor: [AtomicBool; 2],
     /// The room the budget follows, where it follows one.
     follow: Option<Follow>,
     limit: AtomicU64,
@@ -704,10 +721,31 @@ pub(crate) struct Pager {
     /// Linux.
     tid: AtomicI64,
     counts: Counts,
+    /// What the store's writers have said is coming (`mem_files`).
+    coming: std::sync::OnceLock<Arc<super::vault::Coming>>,
 }
 
 #[cfg(feature = "cipher")]
 impl Pager {
+    /// The store's writers say what is coming to `coming`: once, as the
+    /// store's vault is made.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn hears(&self, coming: Arc<super::vault::Coming>) {
+        let _ = self.coming.set(coming);
+    }
+
+    /// What the store's files hold of the memory now, bytes: the cache's
+    /// pages that can be given back, which a file has none of until it has
+    /// its envelope (`unbacked`); what the files its writers have in hand
+    /// are to hold, and the part
+    /// of that still to come.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn mem_files(&self) -> [u64; 3] {
+        let (announced, coming) = self.coming.get().map_or((0, 0), |c| c.sums());
+        let held = self.held().saturating_sub(self.unbacked());
+        [held, announced, coming]
+    }
+
     /// A cache that may hold `limit` bytes of plaintext, with its evictor
     /// started.
     #[cfg(feature = "cipher")]
@@ -760,6 +798,8 @@ impl Pager {
         let p = Arc::new(Pager {
             hard: AtomicU64::new(0),
             swamp: AtomicU64::new(0),
+            #[cfg(feature = "testing")]
+            hold_evictor: Default::default(),
             follow,
             told: Flag(AtomicBool::new(false)),
             limit: AtomicU64::new(limit),
@@ -788,6 +828,7 @@ impl Pager {
             pid: std::process::id(),
             forks: super::forked::forks_now(),
             tid: AtomicI64::new(0),
+            coming: std::sync::OnceLock::new(),
             counts: Counts::default(),
         });
         p.set_budget(limit);
@@ -1285,9 +1326,19 @@ impl Pager {
 
     /// `breathe` for a waiter someone may be waiting for in turn: the
     /// wait ends as well where `leave` says so, looked at between naps.
+    ///
+    /// A breath that ends with the cache as crowded gave nothing back: others
+    /// read it full as fast. The thread then works for as long as it waited
+    /// before it waits again, short of `swamped`, where they wait too. With a
+    /// wait at every rest two handles that scanned held the writer's fill,
+    /// the merges and the builds to a step a breath, and a commit behind a
+    /// merge waited minutes.
     #[cfg(feature = "cipher")]
     pub(crate) fn breathe_unless(&self, leave: impl Fn() -> bool) {
         if !self.crowded() || self.stopped() {
+            return;
+        }
+        if BREATHED.get().is_some_and(|t| t.elapsed() < BREATH) && !self.swamped() {
             return;
         }
         Counts::bump(&self.counts.breaths);
@@ -1296,6 +1347,27 @@ impl Pager {
             self.nudge();
             std::thread::sleep(Duration::from_micros(200));
         }
+        BREATHED.set(self.crowded().then(std::time::Instant::now));
+    }
+
+    /// A test's: the evictor held between two passes, or let go. Returns
+    /// once it is held: from there nothing is given back.
+    #[cfg(all(feature = "cipher", feature = "testing"))]
+    pub(crate) fn hold_evictor(&self, hold: bool) {
+        self.hold_evictor[1].store(false, Ordering::SeqCst);
+        self.hold_evictor[0].store(hold, Ordering::SeqCst);
+        while hold && !self.stopped() && !self.hold_evictor[1].load(Ordering::SeqCst) {
+            self.nudge();
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Whether a test holds the evictor, which is told that it is held.
+    #[cfg(all(feature = "cipher", feature = "testing"))]
+    fn evictor_held(&self) -> bool {
+        let held = self.hold_evictor[0].load(Ordering::SeqCst);
+        self.hold_evictor[1].store(held, Ordering::SeqCst);
+        held
     }
 
     /// Whether the evictor is gone, or going: a store left as a crash
@@ -1310,9 +1382,10 @@ impl Pager {
     fn run(me: Weak<Pager>) {
         #[cfg(target_os = "linux")]
         if let Some(p) = me.upgrade() {
+            // By its number: a glibc before 2.30 has no `gettid`.
             // SAFETY: a call with no arguments that only reads.
-            p.tid
-                .store(i64::from(unsafe { libc::gettid() }), Ordering::Release);
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            p.tid.store(tid as i64, Ordering::Release);
         }
         loop {
             let Some(p) = me.upgrade() else {
@@ -1325,7 +1398,11 @@ impl Pager {
             // what the look reads, and one after it tells again (`nudge`).
             clear_told::<true, _>(&p.told);
             p.follow_room();
-            let idle = !p.pass();
+            #[cfg(feature = "testing")]
+            let held = p.evictor_held();
+            #[cfg(not(feature = "testing"))]
+            let held = false;
+            let idle = held || !p.pass();
             if idle {
                 // Nothing to give back, or nothing that may be: wait to be
                 // told, and look again before long in case the telling was
@@ -2781,6 +2858,11 @@ impl Paging for Paged {
         }
         Some(have as f64 / (b - a + 1) as f64)
     }
+
+    #[cfg(all(test, target_os = "linux", feature = "cipher"))]
+    fn given_back(&self, off: u64) -> bool {
+        self.state[(off / CHUNK as u64) as usize].load(Ordering::SeqCst) == EMPTY
+    }
 }
 
 /// A file of a store under a cipher read once and in order by one thread
@@ -4184,7 +4266,10 @@ mod loom_models {
 
     fn model(f: impl Fn() + Sync + Send + 'static) {
         let mut b = loom::model::Builder::new();
-        b.preemption_bound = Some(2);
+        // A red input's smaller bound first, as in `db::loom_models`.
+        let most = std::env::var("SUPDB_LOOM_PREEMPTIONS").ok();
+        let most = most.map_or(2, |m| m.parse().expect("a count"));
+        b.preemption_bound = Some(most.min(2));
         b.max_branches = 100_000;
         b.check(f);
     }
@@ -5687,6 +5772,7 @@ mod tests {
         let p = Paged::adopt(&pager, &mem, bytes.len() as u64, "unbacked").unwrap();
         drop(mem);
         assert_eq!(pager.held(), 12 * unit);
+        assert_eq!(pager.mem_files(), [0; 3], "none of it a read's to take");
         pager.release_looks();
         // Four units past the room, none of it the cache's to give back.
         crate::bytes::wait_for("the overshoot kept back", || pager.budget() == 4 * unit);
@@ -5711,6 +5797,8 @@ mod tests {
         });
         crate::bytes::wait_for("the budget at its room", || pager.budget() == 8 * unit);
         assert_eq!(pager.counts().spared, 0);
+        assert!(pager.held() > 0);
+        assert_eq!(pager.mem_files(), [pager.held(), 0, 0]);
         drop(p);
         pager.stop();
         let _ = std::fs::remove_dir_all(&dir);
@@ -6026,6 +6114,55 @@ mod tests {
         let c = pager.counts();
         assert!(c.evicted_units > 0, "{c:?}");
         assert!(pager.check().is_ok());
+        drop(p);
+        pager.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cache others keep crowded is waited for half the time and worked
+    /// beside the other half, and one far past its budget at every rest. A
+    /// hold that keeps the evictor from giving back stands for the readers
+    /// that take back what it gives.
+    #[test]
+    fn a_cache_kept_crowded_holds_the_stores_work_to_half_its_time() {
+        let dir = scratch("half");
+        let unit = (unit_chunks() * CHUNK) as u64;
+        let bytes = plain(16 * unit as usize, 23);
+        envelope(&dir.join("e"), &bytes, 23);
+        let pager = Pager::new(4 * unit);
+        let p = sparse(&pager, &dir.join("e"), 23);
+        let kept = pager.hold();
+        let mut at = 0;
+        while !pager.crowded() {
+            assert!(read(&p, at, 100).is_some());
+            at += 4080;
+        }
+        assert!(!pager.swamped(), "premise: between the two lines");
+        let rests = |n: u32| {
+            let pager = pager.clone();
+            std::thread::spawn(move || {
+                let began = std::time::Instant::now();
+                (0..n).for_each(|_| pager.breathe());
+                began.elapsed()
+            })
+            .join()
+            .unwrap()
+        };
+        let took = rests(1);
+        assert!(
+            took >= BREATH,
+            "a crowded cache was not waited for: {took:?}"
+        );
+        let took = rests(200);
+        assert!(took < 100 * BREATH, "a wait at every rest: {took:?}");
+        assert!(pager.crowded(), "premise: crowded throughout");
+        while !pager.swamped() {
+            assert!(read(&p, at, 100).is_some());
+            at += 4080;
+        }
+        let took = rests(5);
+        assert!(took >= 5 * BREATH, "a swamped cache read on: {took:?}");
+        drop(kept);
         drop(p);
         pager.stop();
         let _ = std::fs::remove_dir_all(&dir);

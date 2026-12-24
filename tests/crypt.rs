@@ -165,26 +165,6 @@ fn an_encrypted_segment_answers_as_the_plain_one_does() {
     }
 }
 
-/// A read through a reader that keeps nothing, made as its thread ends by a
-/// local that outlived the ones the reader decrypts through, answers.
-#[test]
-fn an_encrypted_segment_answers_a_read_made_at_its_threads_end() {
-    let test = "an_encrypted_segment_answers_a_read_made_at_its_threads_end";
-    common::a_read_at_the_threads_end(test, || {
-        let dir = common::scratch("at-exit");
-        let path = dir.join("segment.supdb");
-        let want = build(&path, 40, true);
-        let (enc, _) = encrypt_file(&path, &KEY, &EncryptOptions::default());
-        let stored = std::fs::read(&enc).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        let nothing = ReadOptions { keep_bytes: 0 };
-        let source = Encrypted::open_with(Copying(stored), Gcm::new(&KEY), &nothing).unwrap();
-        let blob = Blob::open(source).unwrap();
-        let truth = answers(&blob, &want);
-        Box::new(move || answers(&blob, &want) == truth)
-    });
-}
-
 /// The cipher, counting the chunks it decrypts.
 struct Counting(Gcm, std::sync::Arc<std::sync::atomic::AtomicU64>);
 
@@ -240,6 +220,26 @@ fn a_bound_below_the_key_section_is_left_to_the_values() {
     assert!(read() > 0, "the first read decrypts");
     assert_eq!(read(), 0, "the second has it kept");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A read through a reader that keeps nothing, made as its thread ends by a
+/// local that outlived the ones the reader decrypts through, answers.
+#[test]
+fn an_encrypted_segment_answers_a_read_made_at_its_threads_end() {
+    let test = "an_encrypted_segment_answers_a_read_made_at_its_threads_end";
+    common::a_read_at_the_threads_end(test, || {
+        let dir = common::scratch("at-exit");
+        let path = dir.join("segment.supdb");
+        let want = build(&path, 40, true);
+        let (enc, _) = encrypt_file(&path, &KEY, &EncryptOptions::default());
+        let stored = std::fs::read(&enc).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let nothing = ReadOptions { keep_bytes: 0 };
+        let source = Encrypted::open_with(Copying(stored), Gcm::new(&KEY), &nothing).unwrap();
+        let blob = Blob::open(source).unwrap();
+        let truth = answers(&blob, &want);
+        Box::new(move || answers(&blob, &want) == truth)
+    });
 }
 
 #[test]

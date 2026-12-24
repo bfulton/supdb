@@ -1333,6 +1333,7 @@ impl<R: MergeRest> Emitter<'_, R> {
         // helper syncs behind those writes until the finish stops it.
         let flushes = w.helper_flushes();
         self.helpers += u64::from(w.helper_started());
+        w.count_held_in(self.ids);
         let p = &self.pieces[self.pi];
         let id = p.id.ok_or_else(|| err("merge piece not opened"))?;
         let tmp = merge_output_tmp(self.dir, id);
@@ -1547,7 +1548,8 @@ impl<R: MergeRest> Emitter<'_, R> {
 }
 
 /// A merge's outputs, and those of them it wrote no key into but keys a
-/// partition among its inputs held (`Emitter::fresh`).
+/// partition among its inputs held (`Emitter::fresh`), in the outputs'
+/// order.
 #[derive(Default)]
 pub(super) struct MergeOut {
     pub(super) names: Vec<String>,
@@ -2102,6 +2104,9 @@ pub(super) struct SealCounts {
     pub(super) merge_ns: AtomicU64,
     pub(super) merges: AtomicU64,
     pub(super) plans: AtomicU64,
+    /// Looks of the idle plan that planned nothing again, the store being
+    /// as the last one left it (`Maint::idle_settled`).
+    pub(super) plans_kept: AtomicU64,
     pub(super) merges_beside: AtomicU64,
     /// Partition merges started past `merge_parallel`, in a write-only
     /// stretch (`Options::merge_parallel_quiet`).
@@ -2139,6 +2144,16 @@ pub(super) struct SealCounts {
     /// Batches dropped out of the live table: a failed commit's and a
     /// rollback's (`Db::drop_staged`).
     pub(super) batches_dropped: AtomicU64,
+    /// The hashed live tables made again without the batch dropped
+    /// (`Db::drop_staged`).
+    pub(super) tables_remade: AtomicU64,
+    /// The batches dropped where they lay though the table was due to be
+    /// made again, a reader keeping the one the last such drop replaced
+    /// (`Db::remade_is_gone`).
+    pub(super) remakes_put_off: AtomicU64,
+    /// The times the greatest key was counted again from every segment and
+    /// table (`Db::recount_max_key`).
+    pub(super) max_key_counts: AtomicU64,
     /// Drains answered once their seal was readable, with its fsync and
     /// its manifest left to the segment work's loop
     /// (`Options::drain_answers_readable`).
@@ -2224,6 +2239,9 @@ impl SealCounts {
             idle_seals: get(&self.idle_seals),
             room_seals: get(&self.room_seals),
             batches_dropped: get(&self.batches_dropped),
+            tables_remade: get(&self.tables_remade),
+            remakes_put_off: get(&self.remakes_put_off),
+            max_key_counts: get(&self.max_key_counts),
             drains_early: get(&self.drains_early),
             drains_beside: get(&self.drains_beside),
             drains_owed: get(&self.drains_owed),
@@ -2308,6 +2326,10 @@ pub struct IdleWakes {
     /// The jobs it found handed when it read its channel again past the
     /// idle flag, where it would otherwise have slept (`Maint::second_look_due`).
     pub late_jobs: u64,
+    /// The looks at whether a trim may be due (`Maint::trim_ask`), and
+    /// those that asked the trim thread.
+    pub trim_asks: u64,
+    pub trim_wants: u64,
     /// The upkeep thread's parks, its sleeps with no deadline, and the
     /// commits that woke it from one.
     pub upkeep_parks: u64,
@@ -2335,6 +2357,8 @@ pub(super) struct IdleCounts {
     pub(super) held: AtomicU64,
     pub(super) floor_looks: AtomicU64,
     pub(super) late_jobs: AtomicU64,
+    pub(super) trim_asks: AtomicU64,
+    pub(super) trim_wants: AtomicU64,
 }
 
 impl IdleCounts {
@@ -2355,6 +2379,8 @@ impl IdleCounts {
             held: g(&self.held),
             floor_looks: g(&self.floor_looks),
             late_jobs: g(&self.late_jobs),
+            trim_asks: g(&self.trim_asks),
+            trim_wants: g(&self.trim_wants),
             upkeep_parks: g(&lend.parks),
             upkeep_sleeps: g(&lend.sleeps),
             upkeep_wakes: g(&lend.wakes),
@@ -2433,6 +2459,15 @@ pub struct SealWaits {
     /// Batches dropped out of the live table, by a commit that failed
     /// and by `Db::rollback`.
     pub batches_dropped: u64,
+    /// Those of them that made the live table again without the batch,
+    /// where the others took it out where it lay.
+    pub tables_remade: u64,
+    /// The drops that would have made it again and did not, since a reader
+    /// kept the table the last of them had replaced.
+    pub remakes_put_off: u64,
+    /// The times a dropped batch had the greatest key counted again from
+    /// every segment and table: only one that had raised it.
+    pub max_key_counts: u64,
     /// Drains answered once their seal was readable
     /// (`Options::drain_answers_readable`).
     pub drains_early: u64,

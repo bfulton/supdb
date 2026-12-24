@@ -109,6 +109,193 @@ fn an_unarmed_seams_helper_counts_no_failure() {
     assert_eq!(fault.failed(), 0, "nor did the finish count one");
 }
 
+/// The helper is woken by the landing that owes it something -- a range to
+/// wait for, a sync, a buffer of the section to hash -- and by no other,
+/// each cause by itself and with the thread asleep before it.
+#[test]
+fn a_helper_is_woken_for_each_kind_of_work_and_for_nothing_else() {
+    const PIECE: u64 = 64 << 10;
+    const MIB: u64 = 1 << 20;
+    let dir = fresh("helper-wakes");
+    // `step` is what the cause is owed for. The thread starts at an `ahead`
+    // of the file, so the hash is asked for past its first sync.
+    for (cause, ahead, back, section, step, end) in [
+        ("a wait", 1 << 30, MIB / 2, None, MIB / 2, 4 * MIB),
+        ("a sync", MIB / 2, 0, None, MIB / 2, 4 * MIB),
+        ("a hash", 8 * MIB, 0, Some(0), MIB, 15 * MIB),
+    ] {
+        let file = crate::db::vault::create_rw(dir.join("file")).unwrap();
+        let maps = SegmentOptions::default().piece_maps();
+        let mut out = AlignedWriter::new(file, PIECE as usize, ahead, maps).unwrap();
+        out.back = back;
+        out.section = section;
+        // Every filesystem answers its waits, by a sync where by no range.
+        let fault = std::sync::Arc::new(HelperFault::default());
+        fault.answer_ranges(true);
+        out.helper_fault = Some(fault);
+        let (mut done, mut woken) = (0, 0);
+        while out.written < end {
+            // A whole piece, which is written at once: one landing.
+            out.write_all(&[7; PIECE as usize]).unwrap();
+            let landed = out.written;
+            let Some(h) = &out.helper else { continue };
+            if landed - done >= step {
+                woken += 1;
+                done = landed / step * step;
+            }
+            assert_eq!(h.wakes, woken, "{cause}: at {landed} bytes");
+            let s = &h.shared;
+            let reached = || match cause {
+                "a wait" => s.taken.load(AtomicOrdering::Acquire),
+                "a sync" => s.synced.load(AtomicOrdering::Acquire),
+                _ => s.hashed_to.load(AtomicOrdering::Acquire),
+            };
+            let began = std::time::Instant::now();
+            // And nothing else is owed, so that the thread sleeps before the
+            // next landing: a sync falls due beside the hash at its start.
+            while reached() < done || s.owes(landed) {
+                assert!(
+                    began.elapsed() < std::time::Duration::from_secs(30),
+                    "{cause}: {} done of {done} owed at {landed} bytes",
+                    reached()
+                );
+                std::thread::yield_now();
+            }
+        }
+        assert!(woken >= 7, "{cause}: the premise, {woken} wakes");
+    }
+}
+
+/// A range the helper waits for ends at bytes on the file, whatever the
+/// writer's own sync covered since the helper found the wait owed: past
+/// them it would be told of a writeback of nothing, and the blocks of the
+/// bytes written there next be given up unwritten.
+#[test]
+fn a_helpers_wait_ends_at_what_is_written() {
+    const PIECE: usize = 64 << 10;
+    const MIB: u64 = 1 << 20;
+    let dir = fresh("helper-wait-end");
+    let file = crate::db::vault::create_rw(dir.join("file")).unwrap();
+    let maps = SegmentOptions::default().piece_maps();
+    let mut out = AlignedWriter::new(file, PIECE, 1 << 30, maps).unwrap();
+    out.back = MIB / 2;
+    let fault = std::sync::Arc::new(HelperFault::default());
+    fault.answer_ranges(true);
+    fault.hold_wait(true);
+    out.helper_fault = Some(fault.clone());
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let began = std::time::Instant::now();
+        while !done() {
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(20),
+                "{what}"
+            );
+            std::thread::yield_now();
+        }
+    };
+    let write_to = |out: &mut AlignedWriter, end: u64| {
+        while out.written < end {
+            out.write_all(&[7; PIECE]).unwrap();
+        }
+    };
+    write_to(&mut out, MIB);
+    until("the helper never came to its wait", &|| fault.at_wait());
+    // The file grows and the writer syncs it, with the wait found owed.
+    write_to(&mut out, 2 * MIB);
+    out.file.sync_data().unwrap();
+    out.synced_all().unwrap();
+    assert_eq!(out.file_taken(), 2 * MIB, "the premise: the sync covers it");
+    fault.hold_wait(false);
+    out.helper.as_mut().expect("a helper runs").stop();
+    assert_eq!(out.file_taken(), out.written, "taken past what is written");
+}
+
+/// A helper started early for a run's waits is handed the hashing where
+/// any helper starts, an `ahead` into the file, and waits for nothing once
+/// the finish begins, nor is one started there; the section's row is right
+/// wherever the finish falls.
+#[test]
+fn a_runs_early_helper_hashes_from_ahead_and_waits_for_nothing_at_the_finish() {
+    const AHEAD: u64 = 256 << 10;
+    let dir = fresh("early-helper");
+    // By the keys: a file under two waits, one between those and `ahead`,
+    // and one past it.
+    for (keys, helped, hashes) in [(300, false, false), (1500, true, false), (6000, true, true)] {
+        for early in [false, true] {
+            let fault = std::sync::Arc::new(HelperFault::default());
+            fault.answer_ranges(true);
+            // The writer alone asks for a helper that is refused it.
+            fault.refuse_reopen(!early);
+            let sopts = SegmentOptions {
+                write_piece: 4096,
+                sync_ahead: AHEAD,
+                helper_fault: Some(fault),
+                ..Default::default()
+            };
+            let path = dir.join(format!("{keys}-{early}.sup"));
+            let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+            w.set_inline_max(256);
+            w.out.back = if early { AHEAD / 4 } else { 0 };
+            let (_, hashed) = w.helper_counts();
+            for i in 0..keys {
+                w.begin(format!("key-{i:08}").as_bytes()).unwrap();
+                w.value(format!("value-{i:0100}").as_bytes());
+                w.end_with(false).unwrap();
+            }
+            if early {
+                let at = w.out.written;
+                assert_eq!(at >= AHEAD / 2, helped, "{keys}: the premise, {at}");
+                assert_eq!(at >= AHEAD, hashes, "{keys}: the premise, {at}");
+                assert_eq!(w.out.helper.is_some(), helped, "{keys}: at {at}");
+                assert_eq!(!w.out.own_on, hashes, "{keys}: who hashes at {at}");
+            }
+            let shared = w.out.helper.as_ref().map(|h| h.shared.clone());
+            w.finish(1).unwrap();
+            if let Some(s) = &shared {
+                let back = s.back.load(AtomicOrdering::Relaxed);
+                assert_eq!(back, 0, "{keys}: the finish waits still");
+            }
+            let n = hashed.load(AtomicOrdering::Relaxed);
+            assert_eq!(n > 0, early && hashes, "{keys}: {n} pieces hashed behind");
+            // Every piece of the section held to its row, whoever hashed it.
+            let blob = crate::blob::Blob::open(crate::bytes::MmapBytes::open_store(&path).unwrap())
+                .unwrap();
+            let checks = blob.key_piece_checks().expect("the section has a row");
+            blob.verify_through(&checks).unwrap();
+            let last = format!("key-{:08}", keys - 1);
+            assert_eq!(blob.count(last.as_bytes()).unwrap(), 1);
+        }
+    }
+    // And a finish whose own writes take the file past two waits starts no
+    // helper for them.
+    let fault = std::sync::Arc::new(HelperFault::default());
+    fault.refuse_reopen(true);
+    let sopts = SegmentOptions {
+        write_piece: 4096,
+        sync_ahead: AHEAD,
+        helper_fault: Some(fault.clone()),
+        ..Default::default()
+    };
+    let path = dir.join("crossed.sup");
+    let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+    w.set_inline_max(256);
+    w.out.back = AHEAD / 4;
+    let mut i = 0;
+    while w.out.written + 8192 < AHEAD / 2 {
+        w.begin(format!("key-{i:08}").as_bytes()).unwrap();
+        w.value(format!("value-{i:0100}").as_bytes());
+        w.end_with(false).unwrap();
+        i += 1;
+    }
+    w.finish(1).unwrap();
+    let len = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        (AHEAD / 2..AHEAD).contains(&len),
+        "the premise: the finish crosses two waits and no `ahead`, {len}"
+    );
+    assert_eq!(fault.refused(), 0, "a helper asked for at the finish");
+}
+
 /// A writer whose helper cannot open the file goes on hashing its own
 /// row, so the finish has nothing of the section to read back.
 #[test]
@@ -256,6 +443,55 @@ pub(super) fn a_failed_commit_gives_up_no_block(arm: Options, sealed: bool) {
 #[test]
 fn a_failed_commit_of_a_run_gives_up_no_block_of_its_batch() {
     a_failed_commit_gives_up_no_block(Options::default(), false);
+}
+
+/// A batch of an ordered run whose marker would take the run past its
+/// section's limit is refused at its commit, the store as it was: the
+/// marker is counted with the records it closes. Acknowledged, it was
+/// refused at the run's finish and at every open after.
+#[test]
+fn a_batch_whose_marker_passes_the_sections_limit_is_refused() {
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    let batch = |db: &mut Db| {
+        for i in 0..2_000 {
+            db.put(&key(i), &[7; 100]);
+        }
+        db.commit()
+    };
+    let made = |max_recs: Option<usize>| {
+        let dir = fresh("marker-limit");
+        let mut opts = Options {
+            direct_ingest: true,
+            ..Default::default()
+        };
+        if let Some(n) = max_recs {
+            opts.segment.max_recs = n;
+        }
+        (dir.clone(), Db::create(&dir, opts.clone()).unwrap(), opts)
+    };
+    let (dir, mut db, _) = made(None);
+    batch(&mut db).unwrap();
+    let whole = db.direct.as_ref().expect("premise: a run").stream_from;
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+    for (short, takes) in [(0, true), (1, false), (DIRECT_MARK_LEN, false)] {
+        let (dir, mut db, opts) = made(Some(whole - short));
+        let got = batch(&mut db);
+        assert_eq!(got.is_ok(), takes, "{short} short: {got:?}");
+        if let Err(e) = got {
+            assert!(e.to_string().contains("key section exceeds"), "{e}");
+        }
+        db.put(&key(9_000), b"after");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        drop(db);
+        let db = Db::open(&dir, opts).unwrap();
+        for (k, n) in [(0, takes), (1_999, takes), (9_000, true)] {
+            assert_eq!(db.count(&key(k)).unwrap(), n as u64, "{short}: key {k}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Every key of a finished segment read back under checks at its open.
@@ -455,6 +691,87 @@ fn a_marker_names_the_markers_a_sync_covered_and_no_record_past_them() {
     );
     assert!(walk.whole(&path).is_ok());
     drop(walk);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run says where what no sync covered begins by its last marker, found
+/// from the file's end past room made ahead: a value that reads as a marker
+/// and names the whole file is not taken for one, however many a value
+/// holds, and a run with no seed, which cannot tell the two apart, or with
+/// nothing committed in reach of its end, says nothing.
+#[test]
+fn a_run_says_where_what_no_sync_covered_begins_and_no_value_says_it() {
+    let dir = fresh("run-doubt");
+    let path = dir.join("direct-00000001.tmp");
+    // Of a batch before it, whose CRC is not right; or, for a run of no
+    // seed, of a batch of nothing, whose CRC is right wherever it stands.
+    let forged = |n: usize, right: bool| -> Vec<u8> {
+        let mut m = [0u8; DIRECT_MARK_LEN];
+        m[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
+        m[20..24].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        if right {
+            let crc = crate::block::crc32_resume(crc32(&[]), &m[12..24]) ^ seed_crc(0);
+            m[8..12].copy_from_slice(&crc.to_le_bytes());
+        } else {
+            m[12..16].copy_from_slice(&4096u32.to_le_bytes());
+        }
+        m.repeat(n)
+    };
+    for (seed, tail, last) in [
+        (true, 1, 20),
+        (true, 1, 10_000),
+        (true, 5000, 20),
+        // What reads as a marker costs a hash each, and no more is hashed
+        // than the file holds: the last commit's own is past that.
+        (true, 5000, 10_000),
+        (true, 50_000, 20),
+        (false, 1, 20),
+    ] {
+        let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+        w.set_inline_max(1 << 14);
+        w.set_marks(true);
+        let put = |w: &mut SegmentWriter, i: u32, v: &[u8]| {
+            w.begin(format!("key-{i:08}").as_bytes()).unwrap();
+            w.value(v);
+            w.end_with(false).unwrap();
+        };
+        (0..100).for_each(|i| put(&mut w, i, &[7; 100]));
+        w.mark().unwrap();
+        w.sync().unwrap();
+        let synced = RunWalk::BASE + w.recs_len;
+        put(&mut w, 100, &vec![b'l'; last]);
+        w.mark().unwrap();
+        // Records of a commit that has no marker yet.
+        for (i, _) in (0..tail).step_by(500).enumerate() {
+            put(&mut w, 101 + i as u32, &forged(tail.min(500), !seed));
+        }
+        w.write_out().unwrap();
+        drop(w);
+        let mut file = std::fs::read(&path).unwrap();
+        let note = run_note(0, false, seed.then_some(9));
+        file[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES].copy_from_slice(&note);
+        // The markers as a run of that seed writes them.
+        let mut head = [0u8; 8];
+        head[4..].copy_from_slice(&DIRECT_MARK_NAMED);
+        for q in (0..file.len() - 7)
+            .filter(|&q| file[q..q + 8] == head)
+            .take(2)
+            .collect::<Vec<_>>()
+        {
+            let crc = u32::from_le_bytes(file[q + 8..q + 12].try_into().unwrap());
+            file[q + 8..q + 12].copy_from_slice(&(crc ^ seed_crc(9)).to_le_bytes());
+        }
+        file.extend_from_slice(&[0; 300_000]);
+        std::fs::write(&path, &file).unwrap();
+        // The last holds more of the values than the look reaches past.
+        let said = seed && tail < 50_000 && (tail, last) != (5000, 10_000);
+        let want = if said { synced as u64 } else { 0 };
+        assert_eq!(
+            RunWalk::doubted(&path).unwrap(),
+            want,
+            "{seed} {tail} {last}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

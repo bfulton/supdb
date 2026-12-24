@@ -72,7 +72,9 @@ use super::*;
 /// commits no sync covered is synced by the next sync, before the log,
 /// whether or not its seal has landed. The run's file reaches the device
 /// by other ways as well: the thread behind the run's writer fdatasyncs
-/// it once the file is `SegmentOptions::sync_ahead` long, the kernel
+/// it once the file is `SegmentOptions::sync_ahead` long and, where the
+/// policy leaves commits unsynced, waits for the writeback of what is written, a megabyte
+/// at a time, before the table gives up the memory that held it, the kernel
 /// writes back its pages, and a run that closes has its records synced by
 /// the flush that closes it and its whole file
 /// by its seal. A crash that keeps such bytes and loses older frames of
@@ -94,7 +96,8 @@ use super::*;
 /// is held for a later commit or sync; a step of the cut that fails is
 /// kept as a failed sync is.
 /// A failed fdatasync of the run's file, the commit's own or the one a
-/// thread makes behind the writer, is kept as the log's is, and the run is
+/// thread makes behind the writer, or a writeback that thread waited for
+/// and the device refused, is kept as the log's is, and the run is
 /// never closed into a segment over it. The batch of the commit that
 /// answers it is cut out of the run's table at the table's mark
 /// (`Db::cut_run_at_mark`), which stands until the store is reopened: no
@@ -337,9 +340,14 @@ pub enum Upkeep {
     ///   read hands it to the thread and holds until the thread has filed
     ///   everything, so that read finds nothing left. It lends nothing
     ///   else, and a store whose commits never hold runs no thread.
-    /// - 3: everything, at every commit, whoever reads; and while reads
-    ///   are around a commit holds for every batch, however small, where
-    ///   level 2 files a small one itself.
+    /// - 3: everything, at every commit, whether or not a scan came lately;
+    ///   and while reads are around a commit holds for every batch, however
+    ///   small, where level 2 files a small one itself.
+    ///
+    /// At every level the forms are given up where nobody scans and keeping
+    /// them has cost the writer and the point reads more than building them
+    /// again would, or where the writes outrun the thread: nothing is filed
+    /// from then on, and the next scan has them built again.
     ///
     /// A level past 3 is 3, and 0 lends a commit's batch as 1 does without
     /// the cases in which a commit of 1 files or waits for a burst's.
@@ -418,10 +426,11 @@ pub enum ReadAdvice {
     /// The other three tell the kernel what kind of access to expect and let
     /// it decide what to fetch. This one stops guessing: the reader is handed
     /// a `limit`, so it knows the span, plans the exact ranges its records
-    /// name and asks for those. There is no phase to detect and no mode to
-    /// switch, which makes it the simplest of the four rather than the most
-    /// elaborate -- whether it is also the fastest is a question for the
-    /// measurement.
+    /// name and asks for those, a window of at most a megabyte of an average
+    /// key's values and 1,024 keys ahead of the walk. There is no phase to
+    /// detect and no mode to switch, which makes it the simplest of the four
+    /// rather than the most elaborate -- whether it is also the fastest is a
+    /// question for the measurement.
     Prefetch,
 }
 

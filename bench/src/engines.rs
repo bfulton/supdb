@@ -4934,10 +4934,11 @@ impl Supdb {
         // for it.
         let mut opts = opts;
         // The count's pins (scripts/cost.sh), from the environment it runs
-        // the probes under: every seed the store draws, and its threads kept
-        // from sleeping with no deadline.
+        // the probes under: every seed the store draws, its threads kept
+        // from sleeping with no deadline, and the memory it is sized by.
         opts.hash_seed = hash_seed_env();
         opts.idle_sleep = idle_sleep_env();
+        opts.memory_budget = memory_budget_env().or(opts.memory_budget);
         // The shapes a store under a cipher is priced against itself in:
         // an ordered load through the log with no run, the shape before,
         // and the compact form's controller on, the shape not shipped.
@@ -6808,7 +6809,7 @@ impl Engine for Supdb {
             ("copies_packed", db.copy_packs()[0] as f64),
             ("copies_unpacked", db.copy_packs()[1] as f64),
             // The sweeps answered from the remembered pin without a walk
-            // of the reader table (`Readers::oldest_for`).
+            // of the reader table (`Readers::pins_for`).
             ("sweep_shortcuts", db.sweep_shortcuts() as f64),
             // The groups the walks decoded into their cursors' own buffers
             // (a first touch the memo did not admit), over every form file.
@@ -7068,6 +7069,7 @@ impl Engine for Supdb {
             ("zpage_census_read_faults", z.census_read_faults as f64),
             ("zpage_census_scans", z.census_scans as f64),
             ("zpage_census_scan_faults", z.census_scan_faults as f64),
+            ("zpage_census_scan_keys", z.census_scan_keys as f64),
             ("zpage_census_t_f_ns", z.census_t_f_ns as f64),
             ("zpage_census_t_hit_ns", z.census_t_hit_ns as f64),
             ("zpage_census_t_hit_scan_ns", z.census_t_hit_scan_ns as f64),
@@ -9939,6 +9941,14 @@ pub fn hash_seed_env() -> Option<[u64; 2]> {
 /// `SUPDB_IDLE_SLEEP=off` (`Options::idle_sleep`, scripts/cost.sh).
 pub fn idle_sleep_env() -> bool {
     std::env::var_os("SUPDB_IDLE_SLEEP").is_none_or(|v| v != "off")
+}
+
+/// The memory every store of the process is sized by, stated in bytes, from
+/// `SUPDB_MEMORY_BUDGET` (`Options::memory_budget`, scripts/cost.sh). `None`
+/// where unset, and each store reads the platform's.
+pub fn memory_budget_env() -> Option<u64> {
+    let v = std::env::var("SUPDB_MEMORY_BUDGET").ok()?;
+    Some(v.parse().expect("SUPDB_MEMORY_BUDGET is a count of bytes"))
 }
 
 /// The reads a light form takes before its conversion for

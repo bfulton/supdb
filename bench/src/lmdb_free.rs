@@ -163,14 +163,18 @@ mod tests {
             assert_eq!(l.last_txn, env.info().last_txn_id as u64, "{what}");
             l
         };
-        accounted("empty");
+        // As many keys as free more pages in one commit than a page holds the
+        // numbers of, at eight bytes each: LMDB's page is the system's, 16 KiB
+        // on a Mac.
+        let page = accounted("empty").page_size;
+        let keys = 60_000.max((page * page / 1_500) as u32);
         rewrite(0, 1_000, 100, 1);
         accounted("a small store");
-        rewrite(0, 60_000, 60_000, 2);
+        rewrite(0, keys, keys as usize, 2);
         // Freed whole by one commit: a list past a page.
-        rewrite(0, 60_000, 60_000, 3);
+        rewrite(0, keys, keys as usize, 3);
         let l = accounted("a list of pages");
-        assert!(l.freed.iter().any(|(_, n)| *n > 1_000), "{l:?}");
+        assert!(l.freed.iter().any(|(_, n)| n * 8 > page), "{l:?}");
         let live = env.non_free_pages_size().unwrap();
         // On a thread of its own: LMDB gives a thread one reader, and the
         // count of the store's pages above takes it.
@@ -184,7 +188,7 @@ mod tests {
         .unwrap();
         let at = env.info().last_txn_id as u64;
         // Many commits under a reader: a list deeper than its root.
-        rewrite(0, 60_000, 100, 4);
+        rewrite(0, keys, 100, 4);
         let l = accounted("under a reader");
         assert!(l.freed.len() > 500, "{} records", l.freed.len());
         let kept = l.reusable(l.last_txn) - l.reusable(at);

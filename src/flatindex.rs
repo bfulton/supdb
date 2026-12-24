@@ -1087,6 +1087,62 @@ impl StoreChecks {
     }
 }
 
+/// A word a failed piece is said in: the protocol's view of an `AtomicU64`
+/// (`refuse_piece`, `piece_refused`), so that its code runs over the checks'
+/// own words and, under `cfg(loom)`, over a model's (`sync`).
+pub(crate) trait RefusalWord {
+    fn load(&self, order: std::sync::atomic::Ordering) -> u64;
+    fn fetch_or(&self, v: u64, order: std::sync::atomic::Ordering) -> u64;
+    fn compare_exchange(
+        &self,
+        current: u64,
+        new: u64,
+        success: std::sync::atomic::Ordering,
+        failure: std::sync::atomic::Ordering,
+    ) -> std::result::Result<u64, u64>;
+}
+
+impl RefusalWord for std::sync::atomic::AtomicU64 {
+    #[inline(always)]
+    fn load(&self, order: std::sync::atomic::Ordering) -> u64 {
+        std::sync::atomic::AtomicU64::load(self, order)
+    }
+    #[inline(always)]
+    fn fetch_or(&self, v: u64, order: std::sync::atomic::Ordering) -> u64 {
+        std::sync::atomic::AtomicU64::fetch_or(self, v, order)
+    }
+    #[inline(always)]
+    fn compare_exchange(
+        &self,
+        current: u64,
+        new: u64,
+        success: std::sync::atomic::Ordering,
+        failure: std::sync::atomic::Ordering,
+    ) -> std::result::Result<u64, u64> {
+        std::sync::atomic::AtomicU64::compare_exchange(self, current, new, success, failure)
+    }
+}
+
+/// Piece `p` found to fail its word: the damage kept for the store first
+/// (`keep`), then the failure of these checks, and the piece's bit in its
+/// word of `bad` last. Another thread that finds the bit hashes nothing and
+/// keeps nothing (`piece_refused`), and the bytes it is refused read as a
+/// key that is not there, so the damage its read's end asks for has to
+/// stand by then (`StoreChecks::damage`).
+pub(crate) fn refuse_piece<W: RefusalWord>(bad: &W, failed: &W, p: usize, keep: impl FnOnce()) {
+    use std::sync::atomic::Ordering;
+    keep();
+    let _ = failed.compare_exchange(0, p as u64 + 1, Ordering::AcqRel, Ordering::Acquire);
+    bad.fetch_or(1u64 << (p % 64), Ordering::AcqRel);
+}
+
+/// Whether piece `p` has failed, by its word of the bits: what was kept
+/// before the bit was set is seen by whoever finds it (`refuse_piece`).
+#[inline(always)]
+pub(crate) fn piece_refused<W: RefusalWord>(bad: &W, p: usize) -> bool {
+    bad.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (p % 64)) != 0
+}
+
 /// The pieces of a section that its source verifies as a read first
 /// touches them, where the open verified none
 /// (`blob::Blob::open_checked_as_read`): the row's place and the
@@ -1106,7 +1162,7 @@ pub struct PieceChecks {
     /// The first piece that failed, plus one; zero while none has.
     failed: std::sync::atomic::AtomicU64,
     /// A bit a piece that failed, so that a touch of it after is refused
-    /// by a load and not hashed again.
+    /// by a load and not hashed again (`refuse_piece`).
     bad: Box<[std::sync::atomic::AtomicU64]>,
     /// Where a failure is kept for the store, with the segment's name
     /// (`StoreChecks`), set by the store as it opens the segment.
@@ -1271,13 +1327,19 @@ impl PieceChecks {
         }
     }
 
+    /// Piece `p` alone verified against `whole` (`ensure`), for a test.
+    #[cfg(test)]
+    pub(crate) fn ensure_piece(&self, whole: &[u8], p: usize) -> bool {
+        self.verify(whole, p)
+    }
+
     /// Piece `p` held to its word in the row; its bit set where it holds,
     /// and the first failure kept where it does not.
     #[cold]
     #[inline(never)]
     fn verify(&self, whole: &[u8], p: usize) -> bool {
         use std::sync::atomic::Ordering;
-        if self.bad[p / 64].load(Ordering::Acquire) & (1u64 << (p % 64)) != 0 {
+        if piece_refused(&self.bad[p / 64], p) {
             return false;
         }
         let (start, end) = self.span(p, p);
@@ -1290,13 +1352,11 @@ impl PieceChecks {
                 .zip(whole.get(self.crc_off..))
                 .is_some_and(|(bytes, row)| piece_crc(row, p) == Some(crate::block::crc32(bytes)));
         if !ok {
-            self.bad[p / 64].fetch_or(1u64 << (p % 64), Ordering::AcqRel);
-            let _ =
-                self.failed
-                    .compare_exchange(0, p as u64 + 1, Ordering::AcqRel, Ordering::Acquire);
-            if let Some((damage, seg)) = self.damage.get() {
-                damage.record(seg, p);
-            }
+            refuse_piece(&self.bad[p / 64], &self.failed, p, || {
+                if let Some((damage, seg)) = self.damage.get() {
+                    damage.record(seg, p);
+                }
+            });
             return false;
         }
         let prev = self.bits[p / 64].fetch_or(1u64 << (p % 64), Ordering::AcqRel);
@@ -2574,6 +2634,7 @@ pub fn encode_inline(
 /// and re-parsing the header on every lookup to dodge that would put fifteen
 /// header reads on a path whose whole purpose is to be short. The section is
 /// passed back in at each call instead.
+#[derive(Clone)]
 pub struct FlatIndex {
     hash: (usize, usize),
     /// How the section's keys hash: by its version, and under its seed.
@@ -4271,7 +4332,7 @@ mod tests {
 
     #[test]
     fn every_key_is_found_with_its_extents() {
-        let all = corpus(5000);
+        let all = corpus(if cfg!(miri) { 300 } else { 5000 });
         let sec = padded(encode(&refs(&all), 7, None, H, 0, false).expect("encode"));
         let ix = FlatIndex::parse(&sec).expect("parse");
         assert_eq!(ix.len(), all.len());
@@ -4287,7 +4348,8 @@ mod tests {
     /// encoder's bytes, and every key is found.
     #[test]
     fn an_encoder_refused_its_threads_encodes_alone() {
-        let all = corpus(70_000);
+        // Under Miri there is one processor, and the section is the caller's.
+        let all = corpus(if cfg!(miri) { 300 } else { 70_000 });
         let alone = padded(encode(&refs(&all), 7, None, H, 0, false).expect("encode"));
         let threads = std::thread::available_parallelism()
             .map_or(1, |t| t.get())
@@ -4368,7 +4430,7 @@ mod tests {
 
     #[test]
     fn rank_order_matches_key_order() {
-        let all = corpus(1000);
+        let all = corpus(if cfg!(miri) { 200 } else { 1000 });
         let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
         let ix = FlatIndex::parse(&sec).unwrap();
         for (i, (k, e)) in all.iter().enumerate() {
@@ -4389,7 +4451,7 @@ mod tests {
     /// every present key, every gap between keys, and both ends.
     #[test]
     fn the_fence_never_changes_where_a_seek_lands() {
-        for n in [0usize, 1, 17, 64, 65, 5000] {
+        for n in [0usize, 1, 17, 64, 65, if cfg!(miri) { 300 } else { 5000 }] {
             let all = corpus(n);
             let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
             let ix = FlatIndex::parse(&sec).expect("parse");
@@ -4483,6 +4545,10 @@ mod tests {
         for n in [
             1usize, 2, 3, 15, 16, 17, 63, 64, 65, 255, 257, 500, 999, 1025,
         ] {
+            // The larger ones take Miri past its minutes.
+            if cfg!(miri) && n > 257 {
+                continue;
+            }
             let all = corpus(n);
             let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
             let ix = FlatIndex::parse(&sec).unwrap();
@@ -4545,7 +4611,7 @@ mod tests {
 
     #[test]
     fn truncation_never_panics() {
-        let all = corpus(200);
+        let all = corpus(if cfg!(miri) { 20 } else { 200 });
         let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
         for cut in 0..sec.len() {
             if let Some(ix) = FlatIndex::parse(&sec[..cut]) {
@@ -4948,5 +5014,23 @@ mod block_tests {
                 }
             }
         }
+    }
+
+    /// The damage a failed piece leaves is kept before the piece is refused
+    /// to another thread's read, which hashes nothing and answers from what
+    /// is kept.
+    #[test]
+    fn a_failed_piece_is_refused_only_once_its_damage_is_kept() {
+        let (bad, failed) = (
+            std::sync::atomic::AtomicU64::new(0),
+            std::sync::atomic::AtomicU64::new(0),
+        );
+        let mut kept = false;
+        refuse_piece(&bad, &failed, 5, || {
+            assert!(!piece_refused(&bad, 5), "refused with no damage kept");
+            kept = true;
+        });
+        assert!(kept && piece_refused(&bad, 5) && !piece_refused(&bad, 4));
+        assert_eq!(failed.load(std::sync::atomic::Ordering::Relaxed), 6);
     }
 }

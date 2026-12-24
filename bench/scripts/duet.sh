@@ -28,16 +28,16 @@ base=$(git rev-parse --verify "$PERF_BASE^{commit}")
 bin=target-duet/bin
 mkdir -p "$bin"
 
-if [ "$(uname -sm)" != "Linux x86_64" ] || ! command -v taskset > /dev/null; then
-  echo "perf: perf runs on Linux on x86-64, with taskset" >&2
-  exit 2
-fi
 # What the engine is built from. Where none of it moved the two builds are
-# one engine, and there is nothing to measure.
+# one engine, and there is nothing to measure, on any machine.
 if git -C .. diff --quiet "$base" -- src Cargo.toml Cargo.lock rust-toolchain.toml &&
   [ -z "$(git -C .. ls-files --others --exclude-standard -- src)" ]; then
   echo "perf: the engine is the base's ($base), so there is nothing to measure"
   exit 0
+fi
+if [ "$(uname -sm)" != "Linux x86_64" ] || ! command -v taskset > /dev/null; then
+  echo "perf: perf runs on Linux on x86-64, with taskset" >&2
+  exit 2
 fi
 
 key=$base-$(git rev-parse "HEAD:./")
@@ -97,6 +97,8 @@ if [ "$suite" = base ]; then
   length="$length --suite $bin/suite"
 fi
 echo "perf: both builds in $(($(date +%s) - at)) s, under the $suite's suite; the base is $base"
+# A loss can be one processor's.
+echo "perf: on $(sed -n 's/^model name[^:]*: *//p' /proc/cpuinfo | sort -u | head -1)"
 # The lines the base has: an ask git refuses is no empty file.
 had=$(git ls-tree "$base" -- scripts/slower.txt)
 : > "$bin/spent"

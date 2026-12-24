@@ -77,32 +77,18 @@ impl Reader {
     /// key, taken as a fence, must lie strictly above what came before it
     /// (the partition's last key, then the previous piece's last key) and
     /// inside the range. Returns each piece's fence boundary, or `None` when
-    /// something overlaps and a merge is what is needed.
+    /// something overlaps, or a piece's first or last key does not read, and
+    /// a merge is what is needed: it refuses a damaged input by its name.
     pub(super) fn promotion_chain(
         &self,
         range: &Fence,
         floor: Option<Vec<u8>>,
         pieces: &mut [usize],
     ) -> Option<Vec<Vec<u8>>> {
+        self.reads_pinned();
         if pieces.is_empty() {
             return None;
         }
-        let first_of = |si: usize| -> Option<Vec<u8>> {
-            let b = self.segs()[si].raw();
-            if b.keys() == 0 {
-                None
-            } else {
-                b.key_at(0).map(|k| k.to_vec())
-            }
-        };
-        let last_of = |si: usize| -> Option<Vec<u8>> {
-            let b = self.segs()[si].raw();
-            if b.keys() == 0 {
-                None
-            } else {
-                b.key_at(b.keys() - 1).map(|k| k.to_vec())
-            }
-        };
         // An empty piece has nothing to promote; leave it to the merge.
         if pieces.iter().any(|&si| self.segs()[si].blob.keys() == 0) {
             self.z_refused("promotion: an empty piece");
@@ -120,19 +106,39 @@ impl Reader {
             ));
             return None;
         }
-        pieces.sort_by_key(|&si| first_of(si));
-        let mut bounds = Vec::with_capacity(pieces.len());
-        let mut prev_last: Option<Vec<u8>> = floor;
+        // Each piece's first and last key where they lie, which the caller's
+        // pin holds, in the order of the first.
+        let mut ends = Vec::with_capacity(pieces.len());
         for &si in pieces.iter() {
-            let first = first_of(si)?;
+            let s = &self.segs()[si];
+            match (s.first_key(), s.last_key()) {
+                (Ok(Some(first)), Ok(last)) => ends.push((first, last, si)),
+                (first, last) => {
+                    self.z_refused(&format!(
+                        "promotion: an end of {} does not read: {:?} {:?}",
+                        s.name,
+                        first.err(),
+                        last.err()
+                    ));
+                    return None;
+                }
+            }
+        }
+        ends.sort_by_key(|&(first, ..)| first);
+        for (at, (_, _, si)) in pieces.iter_mut().zip(&ends) {
+            *at = *si;
+        }
+        let mut bounds = Vec::with_capacity(pieces.len());
+        let mut prev_last = floor.as_deref();
+        for (first, last, si) in ends {
             // Strictly above everything before it: the fence that opens
             // at the piece's first key above the last key before it.
-            if prev_last.as_ref().is_some_and(|pl| *pl >= first) {
+            if prev_last.is_some_and(|pl| pl >= first) {
                 self.z_refused(&format!(
                     "promotion: {} first {} not above {}",
                     self.segs()[si].name,
-                    String::from_utf8_lossy(&first),
-                    String::from_utf8_lossy(prev_last.as_deref().unwrap_or_default())
+                    String::from_utf8_lossy(first),
+                    String::from_utf8_lossy(prev_last.unwrap_or_default())
                 ));
                 return None;
             }
@@ -146,25 +152,25 @@ impl Reader {
             // (`tests/fences.rs`). So the fence is taken above whichever
             // of the two is higher, and a key that is the range's lower
             // fence, the empty key over the open one among them, has none.
-            let below: &[u8] = match &prev_last {
-                Some(pl) if pl.as_slice() > range.0.as_slice() => pl,
+            let below: &[u8] = match prev_last {
+                Some(pl) if pl > range.0.as_slice() => pl,
                 _ => &range.0,
             };
-            let b = match fence_above(below, &first) {
+            let b = match fence_above(below, first) {
                 Some(b) if range.1.as_ref().is_none_or(|h| b < h.as_slice()) => b.to_vec(),
                 Some(_) => {
                     self.z_refused(&format!(
                         "promotion: {} first {} outside the range",
                         self.segs()[si].name,
-                        String::from_utf8_lossy(&first)
+                        String::from_utf8_lossy(first)
                     ));
                     return None;
                 }
-                None if first.as_slice() <= range.0.as_slice() => {
+                None if first <= range.0.as_slice() => {
                     self.z_refused(&format!(
                         "promotion: {} first {} outside the range",
                         self.segs()[si].name,
-                        String::from_utf8_lossy(&first)
+                        String::from_utf8_lossy(first)
                     ));
                     return None;
                 }
@@ -172,13 +178,13 @@ impl Reader {
                     self.z_refused(&format!(
                         "promotion: {} first {} parts from the key before it past a fence's length",
                         self.segs()[si].name,
-                        String::from_utf8_lossy(&first)
+                        String::from_utf8_lossy(first)
                     ));
                     return None;
                 }
             };
             bounds.push(b);
-            prev_last = last_of(si);
+            prev_last = last;
         }
         Some(bounds)
     }
@@ -423,6 +429,15 @@ impl Reader {
     #[doc(hidden)]
     pub fn merge_cap_cuts(&self) -> u64 {
         self.shared.merge_cap_cuts.load(AtomicOrdering::Relaxed)
+    }
+
+    /// The times the writers of seals and merges went from holding their
+    /// blocks to holding their records, or back, over the store's life
+    /// (`SegmentWriter::hold_records`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn writer_turns(&self) -> u64 {
+        self.shared.writer_turns.load(AtomicOrdering::Relaxed)
     }
 
     /// A test's: each merge started from here on ends its outputs ahead
@@ -742,9 +757,11 @@ impl Reader {
             census_read_faults: rd.stat(|s| &s.zcrflt),
             census_scans: rd.stat(|s| &s.zcscans),
             census_scan_faults: rd.stat(|s| &s.zcsflt),
+            census_scan_keys: rd.stat(|s| &s.zcskeys),
             census_stamped: rd.stat(|s| &s.zcstamped),
             census_busy_ns: rd.stat(|s| &s.zcfwall),
             census_cpu_ns: rd.stat(|s| &s.zcfcpu),
+            census_read_wait_ns: get(&ev.read_waits),
             census_t_f_ns: get(&ev.census_costs[0]),
             census_t_hit_ns: get(&ev.census_costs[1]),
             census_t_hit_scan_ns: get(&ev.census_costs[2]),
@@ -1676,14 +1693,18 @@ impl Reader {
     /// cut and whether the record there is its key, in key order, each
     /// seek from the rank before it (`Options::rebase_recuts_sparse`).
     /// False where a key resolves outside the block, which the same
-    /// boundaries rule out and a form is dropped for all the same; the
+    /// boundaries rule out and a form is dropped for all the same, or where
+    /// a published one may not be copied (`copy_refused`); the
     /// form is this table's own afterwards, a published one copied first.
     pub(super) fn recut_sparse(
         &self,
         seg: &Seg,
-        b: usize,
+        (p, b): (usize, usize),
         form: &mut std::sync::Arc<Cached>,
     ) -> bool {
+        if std::sync::Arc::strong_count(form) > 1 && self.copy_refused(p, b, form) {
+            return false;
+        }
         let Cached::Sparse(sb) = std::sync::Arc::make_mut(form) else {
             return false;
         };
@@ -2012,6 +2033,15 @@ impl Reader {
             self.attn_open.set(self.attn_open.get() & !ATTN_LAZY);
         }
         r
+    }
+
+    /// Whether the page a cursor has just read is one to hand over: as a
+    /// read's end asks (`stands`), since a cursor hands its pages over
+    /// before its read ends.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn page_stands(&self) -> Result<()> {
+        self.stands(Ok(()))
     }
 
     /// `read_all` for a store under a cipher, from the census's test at the
@@ -2735,7 +2765,11 @@ impl Reader {
         // ask was 44 instructions a read of the read pass for nothing.
         // Without them D read 0.90-0.95x and the scrambled D 0.95-0.97x at
         // three hundred thousand keys.
-        let tombs = st.has_tombstones() || (!mem_empty && self.unbounded());
+        let tombs = if BELOW {
+            st.older_tombstones()
+        } else {
+            st.has_tombstones() || (!mem_empty && self.unbounded())
+        };
         let mut words = PieceWords::unasked();
         words.ask_all(l0, key);
         if !part_z && tombs {
@@ -3045,6 +3079,13 @@ impl Reader {
         // the answer, four a key of the work probe's (`scripts/cost.sh`,
         // read by instruction).
         let entered = self.enter();
+        // In the library's own unit tests every callback through one
+        // pointer, so that they compile the scan once and not a copy for
+        // each closure of a test's.
+        #[cfg(test)]
+        let mut f = f;
+        #[cfg(test)]
+        let f: &mut dyn FnMut(&[u8], &[u8]) = &mut f;
         let r = entered.r.scan_in(from, limit, f);
         entered.finish(r).map_err(crate::Error::from)
     }
@@ -3255,12 +3296,24 @@ impl Reader {
     /// scan's callback does. The cursor copies each value it hands over,
     /// where `scan` lends its callback each value in place: a caller who
     /// can take a scan's values in a callback takes them with no copy.
+    ///
+    /// A cursor left standing keeps in memory and on disk what it reads, as
+    /// a snapshot does (`snapshot`), the store's replacements of it beside
+    /// it. Made inside another operation of this handle's and kept past it,
+    /// it keeps everything the store replaces meanwhile.
+    ///
+    /// One given to `std::mem::forget` keeps its state until the handle is
+    /// dropped. Where the cursor was the store's own (`Db::cursor`), that is
+    /// until the store closes, and under a cipher the store keeps in its
+    /// cache what its last write read as well.
     pub fn cursor(&self, from: &[u8], limit: usize) -> Cursor<'_> {
         let entered = self.entered();
         self.note_read(true);
         self.read_begins::<true>(true);
         let view = self.view();
         self.cursor_made();
+        self.cursor_ends();
+        let stamped = self.zcensus_lapse();
         Cursor {
             r: self,
             view,
@@ -3271,6 +3324,7 @@ impl Reader {
             page: self.cursor_page(),
             bufs: CursorBufs::take(),
             at: 0,
+            stamped,
         }
     }
 
@@ -3424,6 +3478,151 @@ impl Reader {
                 Unlent(Some((self.shared.clone(), slot)))
             }
             _ => Unlent(None),
+        }
+    }
+
+    /// What a scan that finds the log or the state moved settles before it
+    /// walks. A handle of the caller's has no commit to look at its grant of
+    /// the records' place at, and looks here. Out of line, so that a scan's
+    /// entry is what it was without the look (`cost`, the `scan` probe).
+    #[inline(never)]
+    fn settle_moved(&self) -> Result<()> {
+        if self.counted {
+            self.hold_budget_look();
+        }
+        self.settle_pending()
+    }
+
+    /// `scan_body` under `ReadAdvice::Prefetch`, which never changes mode:
+    /// the segments are asked for the value bytes the scan will walk, before
+    /// it walks them, and a scan longer than one window of the asks is walked
+    /// a window at a time, so that what is asked for is what is walked next.
+    /// Out of line, and `f` taken whole: a scan that lent it from its own
+    /// frame kept it in memory for every other advice as well (`cost`, the
+    /// `scan` probe). The walks are over a pointer to it, one type whatever
+    /// the caller's.
+    #[cold]
+    #[inline(never)]
+    fn scan_asked<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
+        &self,
+        from: &[u8],
+        limit: usize,
+        span: usize,
+        mut f: F,
+    ) -> Result<usize> {
+        let f: &mut dyn FnMut(&[u8], &[u8]) = &mut f;
+        let window = page_of(self.state().mean_key_bytes, 1);
+        // A walk that stops at its bytes says where itself, and is one walk:
+        // its first window is asked for.
+        if !STOPS && limit > window {
+            return self.scan_windows(from, limit, window, f);
+        }
+        self.prefetch_walk(from, limit.min(window));
+        self.scan_walked::<_, STOPS>(from, limit, span, true, f)
+    }
+
+    /// Ask the segments for the value bytes a scan of `limit` keys from
+    /// `from` walks (`ReadAdvice::Prefetch`), and say how many were asked
+    /// for. The scan ends by the key that is `limit` past `from` in the
+    /// partitions, and by that key of each piece: the first of them ends
+    /// the ask in every segment. Keys deleted in a newer source take the
+    /// scan on past it, over bytes fetched as they are touched. A plan that
+    /// cannot be built is dropped with its error, and leaves a scan that
+    /// fetches as it goes and not one that fails.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn prefetch_walk(&self, from: &[u8], limit: usize) -> u64 {
+        let segs = self.segs();
+        let np = segs.partition_point(|s| s.level > 0);
+        let mut end: Option<&[u8]> = None;
+        let first = self.first_reaching(np, from);
+        let mut left = limit;
+        for seg in &segs[first..np] {
+            let at = seg.raw().seek(from);
+            let held = seg.blob.keys() - at;
+            if held > left {
+                end = seg.raw().key_at(at + left);
+                break;
+            }
+            left -= held;
+        }
+        for seg in &segs[np..] {
+            let at = seg.raw().seek(from).saturating_add(limit);
+            end = [end, seg.raw().key_at(at)].into_iter().flatten().min();
+        }
+        let mut asked = 0;
+        // The partitions the walk reaches, and every piece.
+        let ahead = segs[first..np]
+            .iter()
+            .take_while(|s| end.is_none_or(|e| s.lo.as_slice() < e));
+        for seg in ahead.chain(&segs[np..]) {
+            #[cfg(debug_assertions)]
+            self.fs().asked_segs.set(self.fs().asked_segs.get() + 1);
+            let raw = seg.raw();
+            let n = end.map_or(seg.blob.keys(), |e| raw.seek(e)) - raw.seek(from);
+            if n > 0 {
+                asked += raw.prefetch_scan(from, n).unwrap_or(0);
+            }
+        }
+        #[cfg(debug_assertions)]
+        {
+            let fs = self.fs();
+            fs.asked.set(fs.asked.get() + asked);
+            fs.asks.set(fs.asks.get() + 1);
+        }
+        asked
+    }
+
+    /// A scan of more than a window of the asks, over the one state and at
+    /// the one commit this read pinned, `window` keys at a time: each walk
+    /// asks for its own values as it starts, at the first key after the last
+    /// the walk before it gave; an error where a full one gave none. The
+    /// walks are one scan to whoever counts them.
+    fn scan_windows(
+        &self,
+        from: &[u8],
+        limit: usize,
+        window: usize,
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<usize> {
+        let mut seen = 0usize;
+        let mut next: Vec<u8> = from.to_vec();
+        let mut last: Vec<u8> = Vec::new();
+        let counts = || {
+            let (tick, s) = (self.fs().scan_tick.get(), self.slot.map(|_| self.own()));
+            (tick, s.map(|s| s.hit.load(AtomicOrdering::Relaxed)))
+        };
+        loop {
+            let want = (limit - seen).min(window);
+            let mut handed = false;
+            let before = counts();
+            // Each walk advised by the scan's whole span, as the scan in
+            // one walk is.
+            self.prefetch_walk(&next, want);
+            let n = self.scan_walked::<_, false>(&next, want, limit, seen == 0, |k, v| {
+                handed = true;
+                if last.as_slice() != k {
+                    last.clear();
+                    last.extend_from_slice(k);
+                }
+                f(k, v)
+            })?;
+            // Counted by the block path, which every walk of it is.
+            let after = counts();
+            if seen > 0 && after.0 != before.0 {
+                self.uncount_scan(after.1 != before.1);
+            }
+            seen += n;
+            if n < want || seen >= limit {
+                return Ok(seen);
+            }
+            if !handed {
+                return Err(page_of_no_values());
+            }
+            // The least key above the last: the last with a zero after it.
+            next.clear();
+            next.extend_from_slice(&last);
+            next.push(0);
         }
     }
 
@@ -3724,6 +3923,25 @@ impl Reader {
         from: &[u8],
         limit: usize,
         span: usize,
+        f: F,
+    ) -> Result<usize> {
+        if self.opts.read_advice == ReadAdvice::Prefetch {
+            return self.scan_asked::<F, STOPS>(from, limit, span, f);
+        }
+        self.scan_walked::<F, STOPS>(from, limit, span, true, f)
+    }
+
+    /// `scan_body` past what `ReadAdvice::Prefetch` asks for. `first` is
+    /// false for a walk that is the same scan going on (`scan_windows`): it
+    /// is no scan to whoever counts them, and takes the path that stands,
+    /// the forms being given up and taken back at a scan's start alone.
+    #[inline(always)]
+    fn scan_walked<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
+        &self,
+        from: &[u8],
+        limit: usize,
+        span: usize,
+        first: bool,
         mut f: F,
     ) -> Result<usize> {
         let long = match self.scan_wants_readahead(span) {
@@ -3738,16 +3956,6 @@ impl Reader {
         debug_assert!(limit > 0, "a walk of no key in a scan of {span}");
         if self.opts.read_advice == ReadAdvice::Adaptive && (long | !self.advice_random()) {
             self.advise_scan(long, from);
-        }
-        // `Prefetch` never changes mode, so `advise` above is a no-op for it.
-        // Instead the segments are told exactly which value bytes this scan
-        // will walk, before it walks them. Errors are dropped: a plan that
-        // cannot be built is a scan that fetches the way it always did, not a
-        // scan that fails.
-        if self.opts.read_advice == ReadAdvice::Prefetch {
-            for seg in self.segs() {
-                let _ = seg.raw().prefetch_scan(from, limit);
-            }
         }
         let gen = self.state().gen;
         // The snapshot outlives writes on both paths. With the block
@@ -3776,9 +3984,18 @@ impl Reader {
             self.share_scanned
                 .set(self.share_scanned.get().saturating_add(limit as u64));
         }
-        let forms_off = !STOPS && cache_on && partitioned && self.forms_off_scan(from);
+        let forms_off = !STOPS
+            && cache_on
+            && partitioned
+            && if first {
+                self.forms_off_scan(from)
+            } else {
+                self.forms_off_now.get()
+            };
         let use_cache = !STOPS && cache_on && partitioned && !forms_off;
-        if forms_off {
+        if !first {
+            // Counted at its start.
+        } else if forms_off {
             self.signal_scan();
             self.shared
                 .forms_off_scans
@@ -3787,7 +4004,7 @@ impl Reader {
             self.count_unshaped();
             self.note_merged_scan();
         }
-        if let (true, Some(_)) = (self.counted, self.slot) {
+        if let (true, true, Some(_)) = (first, self.counted, self.slot) {
             let s = self.own();
             s.scans.fetch_add(1, AtomicOrdering::Relaxed);
             if use_cache {
@@ -3843,7 +4060,7 @@ impl Reader {
         // short of every write this one's look took from the log.
         if (use_cache || STOPS) && moved {
             let t = self.tick_start();
-            self.settle_pending()?;
+            self.settle_moved()?;
             self.scan_tick(2, t);
         }
         let t = self.tick_start();
@@ -3863,6 +4080,7 @@ impl Reader {
         // three, for a number nothing read.
         if use_cache {
             let seen = self.scan_blocks(from, limit, unsealed, &mut f)?;
+            self.note_walked(seen);
             // A walk that stopped at a window cut short of its sources says
             // so in its count's top bit (`WALK_CUT`), which no count of keys
             // reaches: one test of the answer in hand, where a compare with
@@ -4033,8 +4251,14 @@ impl Reader {
                 self.fs().snap_added.borrow_mut().clear();
                 self.fs().snap_stale.borrow_mut().clear();
             }
-            self.fs().pending.borrow_mut().clear();
-            self.drop_blocks_for(1);
+            // A handle's tables stand with its snapshot, and the writes it
+            // has read and not settled with them; the writer's, which the
+            // state's forms are copies of, are `rebase_tables`'s to carry.
+            if stands && self.slot.is_some() && self.fs().cache_used.get() {
+                self.carry_tables(st);
+            } else {
+                self.drop_blocks_for(1);
+            }
             if self.fs().tables.borrow().len() != st.segs.len() {
                 *self.fs().tables.borrow_mut() = Db::tables_for(st.segs.len());
             }
@@ -4042,18 +4266,13 @@ impl Reader {
         let mem = &st.mem;
         let mut n = mem.log_end(self.log_bound.get());
         let seen = self.fs().log_seen.get();
-        // In steps of `UPKEEP_YIELD_ENTRIES` where the pass yields
+        // In steps (`FormsState::yield_step`) where the pass yields
         // (`Options::upkeep_yields`): the caller settles each step before
         // it reads the next, and asks between them whether the writer
         // wants its upkeep back. A step is not a short pass.
-        // Nor is any of it read before what the frozen tables left is
-        // settled (`settle_pending_more`).
         if self.understudy && self.opts.upkeep_yields {
-            let step = if self.fs().pending_frozen.borrow().is_empty() {
-                UPKEEP_YIELD_ENTRIES
-            } else {
-                0
-            };
+            let step = self.fs().yield_step.get();
+            debug_assert_eq!(step == 0, !self.fs().pending_frozen.borrow().is_empty());
             n = n.min(seen.saturating_add(step));
         }
         if seen == n {
@@ -4077,6 +4296,17 @@ impl Reader {
             self.fs().log_seen.set(n);
             return true;
         }
+        self.file_log(mem, seen..n, file);
+        self.fs().log_seen.set(n);
+        true
+    }
+
+    /// `sync_log`'s walk over the log's entries `run`: the slots created
+    /// since the snapshot, the slots written since its runs were copied,
+    /// and with `file` every write for the settle. Out of line, a loop over
+    /// every entry of the log with the registers to itself.
+    #[inline(never)]
+    fn file_log(&self, mem: &MemTable, run: std::ops::Range<usize>, file: bool) {
         let covered = self.fs().snap_entries.get();
         let mut added = self.fs().snap_added.borrow_mut();
         let mut pending = self.fs().pending.borrow_mut();
@@ -4094,7 +4324,7 @@ impl Reader {
             .as_ref()
             .map_or(usize::MAX, |(_, s)| s.log_at);
         let mut stale = self.fs().snap_stale.borrow_mut();
-        for i in seen..n {
+        for i in run {
             let (id, new) = mem.log_at(i);
             if i >= run_at {
                 stale.insert(id as u32);
@@ -4124,8 +4354,6 @@ impl Reader {
                 }
             }
         }
-        self.fs().log_seen.set(n);
-        true
     }
 
     /// Whether this handle's scan snapshot stands in `st`, a state

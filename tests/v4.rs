@@ -400,7 +400,7 @@ fn todays_seal_writes_the_checked_in_segment_byte_for_byte() {
         l0_trigger: 1000,
         seal_bytes: 64 << 20,
         zpages: supdb::ZPages::Off,
-        ..Options::default()
+        ..common::defaults()
     };
     let mut db = Db::create(&d, opts).unwrap();
     for (k, vs) in &e.keys {

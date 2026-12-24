@@ -91,7 +91,7 @@ snap = { version = "1", optional = true }
 # the engine's own (its manifest asks for these and no others): cargo unifies
 # a dependency's features across the whole build, so a feature asked for here
 # is the engine's in every example and test binary.
-lz4_flex = { version = "0.11", default-features = false, features = ["std", "frame", "safe-decode"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode"] }
 
 [build-dependencies]
 # For FASTER's C++ store and its shim (`vendor/faster`), for LZAV under

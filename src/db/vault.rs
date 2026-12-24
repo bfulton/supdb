@@ -368,13 +368,17 @@ pub struct StoreCipher {
     expect: Option<Arc<CipherMark>>,
     beside: bool,
     drops_keep: bool,
-    room: Option<Arc<RoomFn>>,
+    room: Option<StoreRoom>,
 }
 
 /// A room handed to a store in place of the platform's
 /// (`StoreCipher::cache_room`): what its plaintext may hold, given what it
 /// holds.
 type RoomFn = dyn Fn(u64) -> Option<u64> + Send + Sync;
+
+/// A store's own room, after the least its cache is given of it whatever is
+/// coming and whatever it lately held past its budget.
+type StoreRoom = (u64, Arc<RoomFn>);
 
 impl StoreCipher {
     /// A store's cipher from what wraps its key under the caller's -- a
@@ -455,21 +459,22 @@ impl StoreCipher {
         mut self,
         room: impl Fn(u64) -> Option<u64> + Send + Sync + 'static,
     ) -> StoreCipher {
-        self.room = Some(Arc::new(room));
+        self.room = Some((0, Arc::new(room)));
         self
     }
 
     /// The cipher of a store whose caller states its memory
-    /// (`Options::memory_budget`), `tables` the count of its tables' bytes:
-    /// where neither a size nor a room is set, the cache's room is the
-    /// statement's (`stated_room`), and the platform is not read for it.
+    /// (`Options::memory_budget`), `room` the least of it the cache is given
+    /// and what the statement leaves a cache that holds so many bytes as
+    /// the store stands: the cache's room where neither a size nor a room
+    /// is set, and the platform is not read for it.
     #[cfg(feature = "cipher")]
-    pub(crate) fn within(mut self, memory: Option<u64>, tables: &Arc<AtomicUsize>) -> StoreCipher {
-        if let (Some(memory), None, None) = (memory, self.cache, &self.room) {
-            let tables = tables.clone();
-            self.room = Some(Arc::new(move |_| {
-                Some(stated_room(memory, tables.load(Ordering::Relaxed) as u64))
-            }));
+    pub(crate) fn within(
+        mut self,
+        room: Option<(u64, impl Fn(u64) -> u64 + Send + Sync + 'static)>,
+    ) -> StoreCipher {
+        if let (Some((least, room)), None, None) = (room, self.cache, &self.room) {
+            self.room = Some((least, Arc::new(move |held| Some(room(held)))));
         }
         self
     }
@@ -893,15 +898,36 @@ impl Nonces {
     }
 }
 
+/// What `write`, which encrypts under the caller's cipher, answers, with a
+/// panic of that cipher (`Aead::encrypt`) the failure of what was to be
+/// written: it has no other way to say one, and an unwind through a commit
+/// would pass every step that takes a failed write back (`Wal::put_back`),
+/// leaving the batch it closed at the head of the next commit's, whose
+/// checksum no replay then finds.
+#[cfg(feature = "cipher")]
+fn caught<T>(write: impl FnOnce() -> Result<T>) -> Result<T> {
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write));
+    ran.unwrap_or_else(|p| {
+        let why = p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".to_string());
+        Err(Error::other(format!(
+            "the store's cipher panicked as it encrypted: {why}"
+        )))
+    })
+}
+
 /// `plain` sealed under `aead`: `nonce | ciphertext | tag`.
 #[cfg(feature = "cipher")]
-fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Vec<u8> {
+fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(NONCE + plain.len() + TAG);
     out.extend_from_slice(&nonce);
     out.extend_from_slice(plain);
-    let tag = aead.encrypt(&nonce, aad, &mut out[NONCE..]);
+    let tag = caught(|| Ok(aead.encrypt(&nonce, aad, &mut out[NONCE..])))?;
     out.extend_from_slice(&tag);
-    out
+    Ok(out)
 }
 
 /// What `seal` sealed, or nothing where the tag does not hold: zeroed
@@ -1881,39 +1907,36 @@ impl Coming {
     /// last writer's handle from here.
     #[cfg(feature = "cipher")]
     fn bytes(&self) -> u64 {
+        self.sums().1
+    }
+
+    /// What the files still in a writer's hands are to hold, and the part
+    /// of it still to come (`bytes`).
+    pub(crate) fn sums(&self) -> (u64, u64) {
         let mut c = lock(&self.files);
         c.retain(|(f, _)| f.strong_count() > 0);
         c.iter()
             .filter_map(|(f, want)| {
                 let len = f.upgrade()?.metadata().ok()?.len();
-                Some(want.saturating_sub(len))
+                Some((len.max(*want), want.saturating_sub(len)))
             })
-            .sum()
+            .fold((0, 0), |(a, c), (all, left)| (a + all, c + left))
     }
 }
 
-/// The room a store's cache follows where its cipher names no size (`Of`),
+/// The room a store's cache follows where its cipher names no size: the
+/// platform's, or in its place the one a caller's statement leaves
+/// (`StoreCipher::within`) or a test handed it (`StoreCipher::cache_room`),
 /// less what the store's writers have said is coming (`Coming`).
 #[cfg(feature = "cipher")]
-struct PlatformRoom(Of, Arc<Coming>);
-
-/// What a store's room is read from.
-#[cfg(feature = "cipher")]
-enum Of {
-    /// The platform.
-    Platform,
-    /// What the memory its caller stated leaves (`StoreCipher::within`), or
-    /// what a test handed it (`StoreCipher::cache_room`): this store's
-    /// alone, and nothing the process holds is charged to it.
-    Given(Arc<RoomFn>),
-}
+struct PlatformRoom(Option<StoreRoom>, Arc<Coming>);
 
 #[cfg(feature = "cipher")]
 impl super::pager::Room for PlatformRoom {
     fn read(&self, held: u64) -> Option<u64> {
         let room = match &self.0 {
-            Of::Given(room) => room(held)?,
-            Of::Platform => PlatformRoom::platform(held)?,
+            Some((_, room)) => room(held)?,
+            None => PlatformRoom::platform(held)?,
         };
         // Less what this store's own writers have said is coming: each
         // store's off its own share.
@@ -1921,21 +1944,21 @@ impl super::pager::Room for PlatformRoom {
     }
     fn floor(&self) -> u64 {
         match &self.0 {
-            Of::Given(_) => 0,
-            Of::Platform => ROOM_FLOOR,
+            Some((least, _)) => *least,
+            None => ROOM_FLOOR,
         }
     }
     /// What the cache gives way to at once: this store's announcements,
     /// and beside the platform's room the buffers the process has mapped
-    /// -- none of those with a room given, since they are every
+    /// -- none of those with a room stated or a test's, since they are every
     /// store's in the process, and beside a room that is one store's alone
-    /// they took its budget to nothing whenever another test mapped a
+    /// they took its budget to nothing whenever another store mapped a
     /// table.
     fn claimed(&self) -> u64 {
         let said = self.1.said.load(Ordering::Relaxed);
         match &self.0 {
-            Of::Given(_) => said,
-            Of::Platform => super::zfile::buffers_mapped().saturating_add(said),
+            Some(_) => said,
+            None => super::zfile::buffers_mapped().saturating_add(said),
         }
     }
 }
@@ -2133,21 +2156,6 @@ fn trace_room(slack: i64) {
         }
     }
     eprintln!("{line}");
-}
-
-/// What the plaintext of a store whose caller states `memory` for it may
-/// hold with `tables` bytes in its tables: the statement less the twentieth
-/// left for the kernel's own (`zselect::Budget::stated`), the block cache's
-/// eighth and the tables, and an eighth at least, under which a store
-/// reads at the rate of its misses.
-#[cfg(feature = "cipher")]
-fn stated_room(memory: u64, tables: u64) -> u64 {
-    let b = super::zselect::Budget::stated(memory);
-    let eighth = b.limit / 8;
-    b.budget
-        .saturating_sub(eighth)
-        .saturating_sub(tables)
-        .max(eighth)
 }
 
 /// The least a cache that follows the platform's room is given: sixty-four
@@ -2802,14 +2810,12 @@ impl Vault {
                 let pager = match cipher.cache {
                     Some(bytes) => Pager::new(bytes),
                     None => Pager::following(Box::new(PlatformRoom(
-                        match &cipher.room {
-                            Some(room) => Of::Given(room.clone()),
-                            None => Of::Platform,
-                        },
+                        cipher.room.clone(),
                         coming.clone(),
                     ))),
                 };
                 pager.started()?;
+                pager.hears(coming.clone());
                 pager.merge_beside(cipher.beside);
                 pager.drops_keep(cipher.drops_keep);
                 pager
@@ -3162,7 +3168,7 @@ impl Vault {
         let aead = self.sealer(&salt)?;
         let mut out = Vec::with_capacity(SALT + NONCE + plain.len() + TAG);
         out.extend_from_slice(&salt);
-        out.extend_from_slice(&seal(&*aead, nonce, aad, plain));
+        out.extend_from_slice(&seal(&*aead, nonce, aad, plain)?);
         Ok(out)
     }
 
@@ -3187,7 +3193,7 @@ impl Vault {
     fn wrap_v2(&self, of: &[u8], key: &Key) -> Result<Wrapped> {
         let mut nonce = [0u8; NONCE];
         drawn(&mut nonce)?;
-        let w = seal(self.store_v2()?, nonce, of, &key.0[..]);
+        let w = seal(self.store_v2()?, nonce, of, &key.0[..])?;
         Ok(Wrapped::read(&w).expect("a wrap is a wrap's length"))
     }
 
@@ -4454,8 +4460,9 @@ impl Vault {
         manifest: &[u8],
         files: &[FileKey],
         covered: u64,
+        needs_log: u64,
     ) -> Result<Vec<u8>> {
-        let place = lock(&self.places).of_slot(covered);
+        let place = lock(&self.places).of_slot(covered, needs_log);
         let mut body = crypt::Wiped(Vec::with_capacity(
             4 + manifest.len() + PLACE_BYTES + files.len() * (17 + WRAPPED),
         ));
@@ -4551,6 +4558,21 @@ impl Vault {
     /// before `place` holds sequences below `seq` alone.
     pub(crate) fn note_place(&self, seq: u64, place: Place) {
         lock(&self.places).at.insert(seq, place);
+    }
+
+    /// The place before the first record of a log file noted: what a slot
+    /// that needs that file and none before it says, where the place it
+    /// covers to is in one it lets go (`Places::of_slot`).
+    pub(crate) fn note_head(&self, head: Place) {
+        lock(&self.places).heads.insert(head.id, head);
+    }
+
+    /// A test's: the place a slot that covers up to `covered` and needs the
+    /// log from the file `needs_log` on would say. Its one caller is a Linux
+    /// test's.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn place_of_slot(&self, covered: u64, needs_log: u64) -> Option<Place> {
+        lock(&self.places).of_slot(covered, needs_log)
     }
 
     /// The nearest place noted at `seq` or below it: where a walk of the
@@ -4852,6 +4874,9 @@ struct Places {
     /// The sequence of the place the last slot said: those below it are
     /// nobody's, since no slot written later covers less.
     said: u64,
+    /// The head of each log file a slot may come to need, by its id
+    /// (`Vault::note_head`).
+    heads: std::collections::BTreeMap<u64, Place>,
 }
 
 #[cfg(feature = "cipher")]
@@ -4863,14 +4888,45 @@ impl Places {
         })
     }
 
-    /// The place a slot that covers up to `covered` says.
-    fn of_slot(&mut self, covered: u64) -> Option<Place> {
+    /// The place a slot that covers up to `covered`, and needs the log file
+    /// `needs_log` and those after it, says. Where the place noted is in a
+    /// file before that one, no file between them holds a record past it,
+    /// and the slot says the head of the file it needs: a place in a file
+    /// that goes would leave the open to tell files of no record, retired,
+    /// from files of the history lost (`Wal::walk_of`). A file a power loss
+    /// left with nothing in it has no head (`Wal::note_heads`), and the slot
+    /// says the next one's, which follows the same record: that no record
+    /// stands between them is what its tag says.
+    ///
+    /// Said here and not noted where the file is begun, whose name may not
+    /// be on the device yet: a slot that said its head while the file before
+    /// it stands would refuse, after a power cut that took the name, a store
+    /// that lost nothing. A slot that needs the file refuses without it
+    /// whatever place it says.
+    fn of_slot(&mut self, covered: u64, needs_log: u64) -> Option<Place> {
         let said = self.said;
         self.at.retain(|&s, _| s >= said);
         if let Some((&s, _)) = self.at.range(..=covered).next_back() {
             self.said = s;
         }
-        self.of(covered)
+        self.heads.retain(|&id, _| id >= needs_log);
+        let place = self.of(covered)?;
+        if place.id >= needs_log {
+            return Some(place);
+        }
+        let head = self.heads.range(needs_log..).next().map(|(_, h)| h);
+        debug_assert!(
+            head.is_some_and(|h| h.tag == place.tag),
+            "{head:?} is the first head noted from file {needs_log} on, and does not follow \
+             {place:?}, which a slot covers to {covered}"
+        );
+        Some(
+            head.filter(|h| h.tag == place.tag)
+                .map_or(place, |&head| Place {
+                    exact: place.exact,
+                    ..head
+                }),
+        )
     }
 }
 
@@ -5082,6 +5138,19 @@ impl LogCipher {
         self.link
     }
 
+    /// The place before the file's first record, which stands at `at` of its
+    /// stream; none for a file whose header holds no link.
+    pub(crate) fn head(&self, at: u64, synced: bool) -> Option<Place> {
+        self.link.map(|link| Place {
+            id: self.id,
+            own: Some(link),
+            at,
+            tag: link,
+            exact: false,
+            synced,
+        })
+    }
+
     /// The link of the file begun after this one: the tag of the last
     /// record sealed into this one, or its own link where it held none.
     pub(crate) fn next_link(&self) -> Link {
@@ -5148,9 +5217,11 @@ impl LogCipher {
         out.extend_from_slice(&nonce);
         out.extend_from_slice(plain);
         let (aad, n) = self.aad(at, len, &self.last);
-        let tag = self
-            .aead
-            .encrypt(&nonce, &aad[..n], &mut out[RECORD_HEAD..]);
+        let tag = caught(|| {
+            Ok(self
+                .aead
+                .encrypt(&nonce, &aad[..n], &mut out[RECORD_HEAD..]))
+        })?;
         out.extend_from_slice(&tag);
         self.last = tag;
         Ok(())
@@ -6112,15 +6183,18 @@ impl File {
     }
 
     /// `[at, at + len)` written back and waited for, a length of nothing
-    /// reaching the file's end, and the writeback's error read:
+    /// reaching the file's end, and the writeback's error read: by
     /// `sync_file_range` with both waits, which reports a writeback error
     /// the descriptor has not yet seen as an fsync does, once, and asks
     /// the filesystem for no journal commit and the device for no flush,
-    /// as an fsync would. Off Linux, where nothing waits for a range, and
-    /// where the call is refused for good, the file's sync.
-    pub(crate) fn written_back(&self, at: u64, len: u64) -> Result<()> {
+    /// as an fsync would. By the file's sync where that call's answer says
+    /// nothing of the bytes: off Linux, on a filesystem not known to write
+    /// the range (`ranges_reach_the_device`), and where the system has no
+    /// such call or refuses it. The answer is whether it was the range
+    /// alone, and not all of the file by its sync.
+    pub(crate) fn written_back(&self, at: u64, len: u64) -> Result<bool> {
         #[cfg(target_os = "linux")]
-        {
+        if self.ranges_reach_the_device() {
             let rc = self.sync_range(
                 at,
                 len,
@@ -6129,19 +6203,37 @@ impl File {
                     | libc::SYNC_FILE_RANGE_WAIT_AFTER,
             );
             if rc == 0 {
-                return Ok(());
+                return Ok(true);
             }
             let e = Error::last_os_error();
-            if not_here(&e) {
-                return self.sync_data();
+            if !not_here(&e) {
+                return Err(sync_failed(e));
             }
-            Err(sync_failed(e))
         }
         #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (at, len);
-            self.sync_data()
+        let _ = (at, len);
+        self.sync_data().map(|()| false)
+    }
+
+    /// Whether a waited `sync_file_range` of this file writes its pages:
+    /// on ext2, ext3, ext4, xfs and tmpfs. On overlayfs it answers `0` and
+    /// writes nothing, the pages being another inode's, so a filesystem is
+    /// named here once it is known to, and any other's files are synced.
+    #[cfg(target_os = "linux")]
+    fn ranges_reach_the_device(&self) -> bool {
+        let Some((fd, ..)) = self.fd_range(0, 0) else {
+            return false;
+        };
+        // SAFETY: plain integers, for which zeroes are a value.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: an open file, and a struct of the call's own to fill.
+        if unsafe { libc::fstatfs(fd, &mut st) } != 0 {
+            return false;
         }
+        const EXT: u32 = 0xef53;
+        const XFS: u32 = 0x5846_5342;
+        const TMPFS: u32 = 0x0102_1994;
+        matches!(st.f_type as u32, EXT | XFS | TMPFS)
     }
 
     /// Another open file description of the same file, for a thread that
@@ -6252,6 +6344,16 @@ impl File {
             });
         }
         false
+    }
+
+    /// The filesystem's block, the least of a file it writes at once; a
+    /// page where it does not say.
+    fn block(&self) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        match self.kept() {
+            Kept::Os(f) => f.metadata().map_or(4096, |m| m.blksize()),
+            _ => 4096,
+        }
     }
 
     /// The file's inode number, for a test's seam that names which file a
@@ -6798,8 +6900,7 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// file that can be made again from others, and is held to a checksum of its
 /// own at each open, needs none. Off Linux, where there is neither the
 /// advice nor the count, every page is written again where it lies, for the
-/// store's next sync of the file to cover, and the answer says so: `true`
-/// where the file was written and not synced.
+/// store's next sync of the file to cover, and the answer says so.
 ///
 /// A page the device took may still be in the device's own cache, so the
 /// policy's sync is owed as before.
@@ -6811,7 +6912,21 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// does not find is out of the cache or not filled, and is read again.
 ///
 /// Under a cipher a segment is its envelope, the file on the device.
-pub(crate) fn from_device(path: impl AsRef<Path>, synced: bool) -> Result<bool> {
+pub(crate) fn from_device(path: impl AsRef<Path>, synced: bool) -> Result<Taken> {
+    from_device_but(path, synced, 0, 0)
+}
+
+/// `from_device` of a file whose own words say that a sync covered what
+/// stands between its first `head` bytes and the place `from`: its pages
+/// there are left, and the rest taken from the device, from the start of the
+/// filesystem's block that holds `from`, which is the least it writes. A
+/// file whose pages stay held is copied whole.
+pub(crate) fn from_device_but(
+    path: impl AsRef<Path>,
+    synced: bool,
+    head: u64,
+    from: u64,
+) -> Result<Taken> {
     let path = path.as_ref();
     #[cfg(feature = "cipher")]
     if let Behind::Vault(v, name) = behind(path) {
@@ -6819,9 +6934,22 @@ pub(crate) fn from_device(path: impl AsRef<Path>, synced: bool) -> Result<bool> 
             true => Some(v.real().join(&name)),
             false => v.envelope(&name),
         };
-        return at.map_or(Ok(false), |p| taken(&p, HELD_ENVELOPE, synced));
+        return at.map_or(Ok(Taken::Dropped), |p| {
+            taken(&p, HELD_ENVELOPE, synced, (head, from))
+        });
     }
-    taken(path, HELD, synced)
+    taken(path, HELD, synced, (head, from))
+}
+
+/// What became of a file an open took from the device (`from_device`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Taken {
+    /// Its pages given back, or none there to give.
+    Dropped,
+    /// Another file under its name, durable.
+    Copied,
+    /// Written again where it lies, and not synced.
+    Written,
 }
 
 /// The temp names a held file is copied under (`copied_anew`): of a seal's
@@ -6830,32 +6958,54 @@ const HELD: &str = "seal-held.tmp";
 #[cfg(feature = "cipher")]
 const HELD_ENVELOPE: &str = "x-held.tmp";
 
-/// `from_device` of a file of the directory's own, a copy of it made under
+/// `from_device_but` of a file of the directory's own, a copy of it made under
 /// the name `tmp` beside it.
-fn taken(path: &Path, tmp: &str, synced: bool) -> Result<bool> {
+fn taken(path: &Path, tmp: &str, synced: bool, (head, from): (u64, u64)) -> Result<Taken> {
     let f = match open(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Taken::Dropped),
         f => f?,
     };
     if cfg!(target_os = "linux") {
-        for ask in 0..=DROP_ASKS {
-            if ask > 0 {
-                let _ = f.written_back(0, 0);
+        let len = f.len()?;
+        // A range that ends or begins inside a folio, the run of pages the
+        // cache holds as one, leaves the folio whole, and a folio is aligned
+        // to its own size: where the count finds pages held once they are
+        // written back, the range is taken to wider boundaries, and the file
+        // whole at the last.
+        let steps = [f.block(), 128 << 10, 2 << 20];
+        let parts = |step: u64| {
+            let upto = head.div_ceil(step).saturating_mul(step);
+            let from = from - from % step;
+            match head == 0 || from <= upto {
+                // A length of nothing reaches the file's end, however it grew.
+                true => [None, Some((0, 0))],
+                false => [Some((0, upto)), (from < len).then_some((from, 0))],
             }
-            f.drop_all();
-            if f.cached_pages(0, 0) == Some(0) || f.in_memory() {
-                return Ok(false);
+        };
+        let twice = steps.into_iter().flat_map(|s| [s, s]);
+        let whole = std::iter::repeat_n(u64::MAX, DROP_ASKS as usize + 1);
+        for step in twice.chain(whole) {
+            let mut out = true;
+            for (at, n) in parts(step).into_iter().flatten() {
+                f.drop_range(at, n);
+                if f.cached_pages(at, n) != Some(0) {
+                    out = false;
+                    let _ = f.written_back(at, n);
+                }
+            }
+            if out || f.in_memory() {
+                return Ok(Taken::Dropped);
             }
         }
         let tmp = path.with_file_name(tmp);
         return copied_anew(&f, path, &tmp, synced)
-            .map(|()| false)
+            .map(|()| Taken::Copied)
             .inspect_err(|_| {
                 let _ = remove_file(&tmp);
             });
     }
     copy_bytes(&f, &open_write(path)?)?;
-    Ok(f.len()? > 0)
+    Ok(Taken::Written)
 }
 
 /// `f`, the file at `path`, made anew: its bytes copied to `tmp`, that file
@@ -8648,7 +8798,12 @@ pub(crate) mod tests {
             // it is mapped.
             let m = unsafe { memmap2::Mmap::map(&f) }.unwrap();
             assert_eq!(m[..], bytes[..], "premise: every page mapped");
-            assert!(!from_device(&p, true).unwrap());
+            let want = if device {
+                Taken::Copied
+            } else {
+                Taken::Dropped
+            };
+            assert_eq!(from_device(&p, true).unwrap(), want);
             let made = std::fs::metadata(&p).unwrap().ino() != before;
             assert_eq!(made, device, "{}", d.display());
             assert_eq!(std::fs::read(&p).unwrap(), bytes);
@@ -8705,7 +8860,7 @@ pub(crate) mod tests {
             return;
         };
         assert!(c.cached >= 1 && c.busy() >= 1, "written, unsynced: {c:?}");
-        f.written_back(0, 0).unwrap();
+        _ = f.written_back(0, 0).unwrap();
         let c = f.cache_held(0, 0).unwrap();
         assert!(c.cached >= 1 && c.busy() == 0, "written back: {c:?}");
         // SAFETY: a name the call copies, and flags of none.
@@ -9173,6 +9328,25 @@ pub(crate) mod tests {
         assert_eq!(forms(&real), 0);
     }
 
+    /// A stated memory's room carries the least of it the cache is given,
+    /// which stands whatever is coming; a size or a room of the caller's
+    /// own is left as it was.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_stated_room_keeps_its_least() {
+        use super::super::pager::Room;
+        let stated = || Some((3 << 20, |held: u64| held + 1));
+        let coming = Arc::new(Coming::default());
+        let mem = Arc::new(Descriptor::new(memfile().unwrap()));
+        coming.expect(&mem, 1 << 30);
+        let own = cipher(7).within(stated()).room;
+        let room = PlatformRoom(own, coming);
+        assert_eq!((room.read(8), room.floor()), (Some(0), 3 << 20));
+        assert!(cipher(7).cache_bytes(1).within(stated()).room.is_none());
+        let given = cipher(7).cache_room(|_| None).within(stated()).room;
+        assert_eq!(given.map(|(least, _)| least), Some(0));
+    }
+
     /// A room gives way at once to what its store announces: the bytes
     /// said, every one ever, are what the cache's budget is lowered by
     /// between two readings (`Room::claimed`), a test's room carrying its
@@ -9184,8 +9358,9 @@ pub(crate) mod tests {
         use super::super::pager::Room;
         let coming = Arc::new(Coming::default());
         let mem = Arc::new(Descriptor::new(memfile().unwrap()));
-        let fixed: Arc<RoomFn> = Arc::new(|_| Some(1 << 30));
-        let room = PlatformRoom(Of::Given(fixed), coming.clone());
+        let fixed: StoreRoom = (7 << 20, Arc::new(|_| Some(1 << 30)));
+        let room = PlatformRoom(Some(fixed), coming.clone());
+        assert_eq!(room.floor(), 7 << 20, "the room's own least");
         assert_eq!(room.claimed(), 0);
         assert_eq!(room.read(0), Some(1 << 30));
         coming.expect(&mem, 5 << 20);
@@ -9194,8 +9369,8 @@ pub(crate) mod tests {
         // Beside the platform's room: over a room with nothing announced
         // by exactly what was, read where the buffers stood still.
         let (plat, bare) = (
-            PlatformRoom(Of::Platform, coming.clone()),
-            PlatformRoom(Of::Platform, Arc::default()),
+            PlatformRoom(None, coming.clone()),
+            PlatformRoom(None, Arc::default()),
         );
         let over = loop {
             let before = bare.claimed();
@@ -9793,7 +9968,7 @@ pub(crate) mod tests {
             ([5u8; 16], Wrapped::read(&[6u8; WRAPPED_V2]).unwrap()),
         ];
         let slot = v
-            .seal_manifest(9, b"the manifest's own bytes", &files, 3)
+            .seal_manifest(9, b"the manifest's own bytes", &files, 3, 0)
             .unwrap();
         assert!(!holds(&slot, b"manifest's own"));
         let (m, f, _) = v.open_manifest(&slot).unwrap();
@@ -9812,7 +9987,7 @@ pub(crate) mod tests {
         }
         assert!(v.open_manifest(&slot[..slot.len() - 1]).is_err());
         assert!(v.open_manifest(&[]).is_err());
-        let empty = v.seal_manifest(0, b"", &[], 0).unwrap();
+        let empty = v.seal_manifest(0, b"", &[], 0, 0).unwrap();
         assert_eq!(
             v.open_manifest(&empty).unwrap(),
             (Vec::new(), Vec::new(), None)
@@ -9843,7 +10018,7 @@ pub(crate) mod tests {
         assert_eq!(names(held.dir()).unwrap(), vec!["seg-1.sup"]);
         // Two seals of the same bytes are not the same bytes.
         assert_ne!(
-            v.seal_manifest(9, b"the manifest's own bytes", &files, 3)
+            v.seal_manifest(9, b"the manifest's own bytes", &files, 3, 0)
                 .unwrap(),
             slot
         );
@@ -10472,12 +10647,31 @@ pub(crate) mod tests {
         ] {
             assert_eq!(p.of(seq), Some(place(at, exact)), "{seq}");
         }
-        assert_eq!(p.of_slot(9), Some(place(900, false)));
-        assert_eq!(p.of_slot(9), Some(place(900, false)), "the same slot again");
+        assert_eq!(p.of_slot(9, 0), Some(place(900, false)));
+        assert_eq!(
+            p.of_slot(9, 0),
+            Some(place(900, false)),
+            "the same slot again"
+        );
         assert_eq!(p.of(5), None, "below what the last slot covers");
-        assert_eq!(p.of_slot(12), Some(place(1200, true)));
-        assert_eq!(p.of_slot(12).map(|p| p.at), Some(1200));
+        assert_eq!(p.of_slot(12, 0), Some(place(1200, true)));
+        assert_eq!(p.of_slot(12, 0).map(|p| p.at), Some(1200));
         assert_eq!(p.of(9), None);
+        // A slot that needs a later file than the place's says the head of
+        // that one, as exact as the place it stands for.
+        let id = place(0, true).id;
+        let head = |id| Place {
+            id,
+            ..place(48, false)
+        };
+        for later in 1..=3 {
+            p.heads.insert(id + later, head(id + later));
+        }
+        let at = |id, exact| Place { exact, ..head(id) };
+        assert_eq!(p.of_slot(12, id), Some(place(1200, true)));
+        assert_eq!(p.of_slot(12, id + 2), Some(at(id + 2, true)));
+        assert_eq!(p.of_slot(13, id + 2), Some(at(id + 2, false)));
+        assert!(!p.heads.contains_key(&(id + 1)), "a file let go");
     }
 
     /// A record of a log file opens only behind the record it was sealed

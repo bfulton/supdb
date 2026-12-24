@@ -4,7 +4,7 @@
 #
 #   sh scripts/cost-red.sh
 #
-# Twelve steps, each a fact about the job and not about the engine:
+# Fourteen steps, each a fact about the job and not about the engine:
 #   A. the comparator (scripts/cost-diff.py) over made-up counts: a hot
 #      function that gains while the total stands still is red; a total that
 #      gains in no hot function is green; a side whose toggle collected
@@ -55,7 +55,9 @@
 #      names no commit exits 2 and names it, before anything is made, as it
 #      does where COST_TARGET, COST_HEAD_TARGET or COST_BASE_TARGET is set,
 #      a target the build's fixed paths have no room for, and where another
-#      count holds the build's lock.
+#      count holds the build's lock; and the group's halves, `cost-red` and
+#      `cost-count`, exit non-zero where their own script fails, the count's
+#      saying where its red input runs.
 #   V. the job over a scratch copy whose suite's `supdb_get` reads a value's
 #      length and not the value, and over one whose sink is `#[inline(never)]`:
 #      exit 2 before anything is built, the suite's per-operation code
@@ -111,22 +113,35 @@
 #      with the flag scripts/cost.sh links its probes with
 #      (`cost.sh --probe-link`), valgrind reads and counts. The same program
 #      off that page, with RELRO, is read: the layout is the cause.
-# S, B, T and C count the point read alone, U the scan, K the ordered load
-# and Q the shared table, and all seven build in the count's own target, at its fixed path
-# (scripts/cost.sh), which keeps RocksDB built from one run to the next.
-# Everything else is made under COST_RED_DIR (default
+#   H. the job's own script with the buffered load's stores at 100,000 keys, past
+#      where the segment writer's helper thread starts: exit 2, the thread
+#      named, and no count of the head's. And with the thread's name in it
+#      another: exit 2 over the durable load, in which it starts.
+#   E. the scan's probe run as the count runs it (`cost.sh --counted`), under
+#      two environments and from two directories with two TMPDIRs: one listing,
+#      to the instruction. And what holds it there, each part taken out: with
+#      the caller's environment let in and the probe's key anywhere on the
+#      stack, some length of a variable moves libc's compare; at that length
+#      the count's own environment holds that probe, and a key at a page's
+#      start holds with the caller's; and with the caller's TMPDIR let in, a
+#      longer one moves the count.
+# S, B, W, T and C count the point read alone, U the scan, K the ordered load,
+# Q the shared table, H a load of either arm and E the scan, and all ten build in the
+# count's own target, at its fixed path (scripts/cost.sh), which keeps RocksDB
+# built from one run to the next. Everything else is made under COST_RED_DIR (default
 # $TMPDIR/supdb-cost-red-PID) and removed at the end, pass or fail.
-# COST_RED_STEPS (default `A G R V S B U K T C Q`) runs the steps it names, in the order
-# named, and each step's checks are the ones above whichever runs. The last
-# line is `cost-red: ok` or names the step that went wrong; exit 0 or 1.
+# COST_RED_STEPS (default every step, in the order of STEPS below) runs the
+# steps it names, in the order named, as the machines of
+# .github/workflows/cost.yml share them, and each step's checks are the ones
+# above whichever runs. The last line is `cost-red: ok` or names the step
+# that went wrong; exit 0 or 1.
 #
 # COST_RED_ANCHORS=1 makes every step's edit of the tree as it stands and
 # builds nothing: each edit's text found once, the job not run, in the time
 # a copy of the tree takes. The `lint` group runs it, since the whole job
-# runs only where CI runs it, on a pull request: two edits of db.rs named
-# text a change and a merge had replaced, and the group read red at a pull
-# request's first run, two days after the first of them, where the gate had
-# passed every day.
+# runs only where CI runs it, after a merge: two edits of db.rs named text a
+# change and a merge had replaced, and the group read red two days after the
+# first of them, where the gate had passed every day.
 set -eu
 ROOT=$(git rev-parse --show-toplevel)
 R=${COST_RED_DIR:-${TMPDIR:-/tmp}/supdb-cost-red-$$}
@@ -734,6 +749,21 @@ flock -n /tmp/supdb-cost/lock env -u COST_TARGET -u COST_HEAD_TARGET -u COST_BAS
 shown G5
 [ "$st" = 2 ] && grep -q 'another count holds /tmp/supdb-cost/lock' "$R/G5.log" && [ ! -e "$R/g5" ] ||
     fail "G: cost.sh exited $st beside a count that holds the build's lock"
+# The group's halves, a job's each in CI, where their own script fails.
+st=0
+env -u COST_RED_DIR -u COST_DIR COST_RED_STEPS=no_such_step \
+    sh "$ROOT/scripts/check.sh" cost-red >"$R/G6.log" 2>&1 || st=$?
+shown G6
+[ "$st" != 0 ] && grep -q 'cost-red: no step no_such_step' "$R/G6.log" ||
+    fail "G: the group's red half exited $st where cost-red.sh failed"
+st=0
+env -u COST_RED_DIR -u COST_DIR COST_PROBES=no_such_probe \
+    sh "$ROOT/scripts/check.sh" cost-count >"$R/G7.log" 2>&1 || st=$?
+shown G7
+[ "$st" != 0 ] && grep -q 'cost: no probe no_such_probe' "$R/G7.log" ||
+    fail "G: the group's count exited $st where cost.sh failed"
+grep -q '^cost: the red input is not run here: it is the group cost-red' "$R/G7.log" ||
+    fail "G: the group's count did not say where its red input runs"
 echo "cost-red: G ok"
 }
 
@@ -893,7 +923,7 @@ RS
 }
 mk() { # out [link flag]: built by the repository's toolchain
     (cd "$ROOT" && rustc -O ${2:+-C "link-arg=$2"} -o "$r/$1" "$r/p.rs") >"$r/$1.log" 2>&1 ||
-        fail "R: the program did not build; see $r/$1.log"
+        { python3 "$ROOT/scripts/said.py" "$r/$1.log"; fail "R: the program did not build; see $r/$1.log"; }
 }
 # The writable segments as (vaddr, file offset end) and RELRO's end.
 layout() { # binary -> `relro_file_end%page data_vaddr%page writable_loads`
@@ -910,7 +940,8 @@ print("none" if relro is None else relro, rw[-1] % 4096 if rw else "none", len(r
 }
 read_syms() { # binary -> 1 where valgrind read its symbols and the toggle counted
     valgrind -v --tool=callgrind --callgrind-out-file="$r/cg.out" --collect-atstart=no \
-        --toggle-collect='p::work' "$1" 100000 >/dev/null 2>"$r/vg.log" || fail "R: valgrind failed; see $r/vg.log"
+        --toggle-collect='p::work' "$1" 100000 >/dev/null 2>"$r/vg.log" ||
+        { python3 "$ROOT/scripts/said.py" "$r/vg.log"; fail "R: valgrind failed; see $r/vg.log"; }
     if grep -q "Reading syms from $1\$" "$r/vg.log" &&
         callgrind_annotate --auto=no --inclusive=no "$r/cg.out" | grep -q 'p::work'; then
         echo 1
@@ -950,11 +981,94 @@ echo "cost-red: R ok (padding $fit)"
 rm -rf "$r"
 }
 
+step_H() {
+# H. A count the device has a say in, and a name that finds nothing.
+helper() { # name old new probe said
+    cp "$ROOT/scripts/cost.sh" "$R/$1.sh"
+    edit "$R/$1.sh" "$2" "$3"
+    st=0
+    env -u COST_TARGET -u COST_BASE_TARGET -u COST_HEAD_TARGET COST_DIR="$R/w" \
+        sh "$R/$1.sh" HEAD "$4" >"$R/$1.log" 2>&1 || st=$?
+    shown "$1"
+    [ "$st" = 2 ] && grep -q "$5" "$R/$1.log" || fail "H: $1: the job exited $st"
+    [ ! -e "$R/w/out/head.$4.self" ] || fail "H: $1: the head was counted all the same"
+}
+helper H1 'BUFFERED=10000' 'BUFFERED=100000' load_buffered \
+    "base load_buffered started the segment writer's helper thread"
+helper H2 "grep -c 'WriterHelper>::spawn'" "grep -c 'NoSuchThread>::spawn'" load_durable \
+    "base load_durable names no start of the segment writer's helper thread"
+echo "cost-red: H ok"
+}
+
+step_E() {
+# E. One count whatever shell and directory it is made from.
+e="$R/place"
+mkdir -p "$e/a" "$e/a-directory-of-a-longer-name-than-the-other-by-some-way"
+probed() { # name: the scan's probe of the tree at $R/h, built as the count's
+    (cd "$R/h/bench" && CARGO_TARGET_DIR=/tmp/supdb-cost/t cargo rustc --release --example lag0_probe -- \
+        -C "link-arg=$(sh "$ROOT/scripts/cost.sh" --probe-link)") >"$e/$1.log" 2>&1 ||
+        { python3 "$ROOT/scripts/said.py" "$e/$1.log"; fail "E: the probe did not build; see $e/$1.log"; }
+    cp /tmp/supdb-cost/t/release/examples/lag0_probe "/tmp/supdb-cost/red-$1"
+}
+counts() { # script probe directory pad -> the listing, by function, at $e/said
+    (cd "$e/$3" && TMPDIR="$e/$3" PADDING=$(printf "%0$4d" 0) sh "$1" --counted "$e/run" \
+        'supdb_bench::engines::supdb_range' "/tmp/supdb-cost/red-$2" supdb-nocachezstride 100000 1) ||
+        { python3 "$ROOT/scripts/said.py" "$e/run.vg"; fail "E: the probe did not run"; }
+    callgrind_annotate --auto=no --inclusive=no --threshold=100 "$e/run.out" |
+        grep -E '^ *[0-9,]+ \(' >"$e/said"
+    grep -q 'supdb' "$e/said" || fail "E: the listing names nothing of the engine's"
+}
+compare() { grep '__memcmp' "$e/said" || true; }
+copy "$R/h"
+if [ -d "$ROOT/bench/vendor/faster/src" ]; then
+    rm -rf "$R/h/bench/vendor/faster"
+    cp -R "$ROOT/bench/vendor/faster" "$R/h/bench/vendor/faster"
+fi
+probed page
+edit "$R/h/bench/examples/lag0_probe.rs" '#[repr(align(4096))]' '#[repr(align(16))]'
+probed anywhere
+cp "$ROOT/scripts/cost.sh" "$e/env.sh"
+edit "$e/env.sh" 'env -i PATH=/usr/bin:/bin TMPDIR=' 'env TMPDIR='
+cp "$ROOT/scripts/cost.sh" "$e/tmpdir.sh"
+edit "$e/tmpdir.sh" 'PATH=/usr/bin:/bin TMPDIR="$RUN/tmp"' 'PATH=/usr/bin:/bin TMPDIR="$TMPDIR"'
+long=a-directory-of-a-longer-name-than-the-other-by-some-way
+# The length that moves the compare: the stack's place in steps of half a
+# cache line, over a page, so that some step of them meets the heap's.
+counts "$e/env.sh" anywhere a 1
+first=$(compare)
+[ -n "$first" ] || fail "E: the scan's probe ran no compare of libc's"
+pad=33
+while counts "$e/env.sh" anywhere a "$pad"; [ "$(compare)" = "$first" ]; do
+    pad=$((pad + 32))
+    [ "$pad" -le 4160 ] || fail "E: no length of a variable in the caller's environment moved the compare"
+done
+echo "cost-red: E: the compare moved at $pad bytes:" "$first" "->" "$(compare)"
+for probe in anywhere page; do
+    counts "$ROOT/scripts/cost.sh" "$probe" a 1
+    cp "$e/said" "$e/held"
+    counts "$ROOT/scripts/cost.sh" "$probe" "$long" "$pad"
+    cmp "$e/held" "$e/said" || fail "E: $probe: another environment and directory moved the count"
+done
+counts "$e/env.sh" page a 1
+first=$(compare)
+counts "$e/env.sh" page a "$pad"
+[ "$(compare)" = "$first" ] || fail "E: a key at a page's start left the compare to the stack's place"
+counts "$e/tmpdir.sh" page a 1
+cp "$e/said" "$e/held"
+counts "$e/tmpdir.sh" page "$long" 1
+! cmp -s "$e/held" "$e/said" || fail "E: with the caller's TMPDIR a longer one moved nothing"
+rm -rf "$R/h" "$e" /tmp/supdb-cost/red-page /tmp/supdb-cost/red-anywhere
+echo "cost-red: E ok"
+}
+
+# Every step, the quick ones first. tests/source.rs holds this list to the
+# steps above, and the legs of .github/workflows/cost.yml to both.
+STEPS="A G R V S B W U K T C Q H E"
 # The steps with no edit of the tree have nothing to anchor.
-anchored && default="V B W U K T C Q" || default="A G R V S B W U K T C Q"
+anchored && default="V B W U K T C Q" || default=$STEPS
 for step in ${COST_RED_STEPS:-$default}; do
-    case $step in
-    A | G | R | V | S | B | W | U | K | T | C | Q) "step_$step" ;;
+    case " $STEPS " in
+    *" $step "*) "step_$step" ;;
     *) fail "no step $step" ;;
     esac
 done

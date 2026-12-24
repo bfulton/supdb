@@ -285,6 +285,45 @@ fn a_segment_put_back_is_let_go_outside_the_lists_lock() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A promotion's segment takes over the form file of the one it replaces,
+/// and with it what a stretch of commits is owed: the list names it, and it
+/// is put back, where the segment it replaced has gone.
+#[test]
+fn a_quiet_stretchs_advice_goes_on_to_the_segment_that_replaces_one() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-quiet-heir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        publish_in_background: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    db.append(b"key", b"v");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.with_maint(|m| {
+        let open = |m: &Maint, name: &str| {
+            let checks = &m.shared.store_checks;
+            Seg::open(&m.dir, name, true, true, true, KeyCheck::Never, checks)
+                .map(std::sync::Arc::new)
+        };
+        let old = open(m, &m.segs()[0].name)?;
+        let new = open(m, &old.name)?;
+        assert!(m.quiet_begins(&old), "premise: left the kernel's advice");
+        list_seg(&mut m.quiet, &old);
+        m.advice_follows(&old, &new, false);
+        assert!(!old.near.load(AtomicOrdering::Relaxed));
+        assert!(new.near.load(AtomicOrdering::Relaxed), "handed on");
+        drop(old);
+        m.quiet_look();
+        assert!(m.quiet.is_empty() && !new.near.load(AtomicOrdering::Relaxed));
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A long scan walked with rests, as one under a cipher is, answers an
 /// error at a page of counted keys that hands over nothing, as the other
 /// walks taken a page at a time do (`tests/db.rs`,
@@ -346,13 +385,11 @@ fn a_rested_scan_ends_at_a_page_that_hands_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The names of form files the kernel was asked for, kept for the next
-/// settle to wait on, go with the files where the retention's end retires
-/// them: a name left kept the segment work awake (`Maint::idle_now`) until
-/// a settle came.
+/// The segment work does not sleep on advice a stretch of commits is owed
+/// back (`Maint::quiet`): the steps after it put that back.
 #[test]
-fn the_files_the_retention_gives_up_are_no_longer_waited_for() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-asked-{}", std::process::id()));
+fn advice_a_stretch_is_owed_keeps_the_segment_work_awake() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-owed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         zpages: ZPages::Off,
@@ -363,22 +400,6 @@ fn the_files_the_retention_gives_up_are_no_longer_waited_for() {
     db.append(b"key", b"value");
     db.commit().unwrap();
     db.with_maint(|m| {
-        m.z_asked_note(vec!["asked".to_string()]);
-        let mut d = zselect::Decision {
-            phase: zselect::Phase::Fits,
-            gate: zselect::GATE_RAW,
-            census: false,
-            sample: false,
-            build: false,
-            retire: false,
-            event: None,
-        };
-        m.z_drive(&d);
-        assert_eq!(m.z_asked.len(), 1, "waited for until they go");
-        d.retire = true;
-        m.z_drive(&d);
-        assert!(m.z_asked.is_empty(), "gone with the files");
-        assert!(!m.z_past_fill, "the other word that keeps it awake");
         // Segments a stretch of commits left the kernel's advice are put
         // back by the steps after it, which a sleep would be before.
         assert!(m.idle_now(), "nothing owed");

@@ -1826,7 +1826,7 @@ mod tests {
                 ..Effort::SHIPPED
             },
         ] {
-            for c in cases() {
+            for c in decode_cases() {
                 roundtrip(&mut enc, &c, e);
             }
         }

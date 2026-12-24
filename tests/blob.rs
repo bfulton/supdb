@@ -570,9 +570,9 @@ fn a_section_verified_at_first_read_answers_the_same() {
 }
 
 /// A section's checks say every piece is verified (`PieceChecks::all`) at
-/// the verification of its last piece and not one piece before: what a
-/// promotion asks before it opens a segment's new name unchecked
-/// (`db::Seg::key_checks_pending`), so a piece left over would be read
+/// the verification of its last piece and not one piece before: what the
+/// segment work asks before it returns a segment to the plain mapping
+/// (`Maint::key_check_step`), so a piece left over would be read
 /// unchecked after it. Each piece verified on its own, in order, the count
 /// rising one a piece.
 #[test]

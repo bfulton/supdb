@@ -730,6 +730,10 @@ struct More {
     serial_index: bool,
     full_records: bool,
     block: Option<usize>,
+    /// Runs past this many bytes in blocks, of 128 bytes where `block`
+    /// draws none: segments whose blocks outweigh their records, whose
+    /// writers hold the records (`Db::writer_turns`).
+    out_of_line: Option<usize>,
     /// `KeyCheck::Never`, on both stores.
     unchecked: bool,
 }
@@ -744,9 +748,10 @@ impl More {
             forms_off: r.chance(15),
             settle_builds: r.chance(15),
             settle_late: r.chance(15),
+            // From the least a store takes up (`Options::memory_budget`).
             budget: r
                 .chance(25)
-                .then(|| [1 << 20, 64 << 20, 1 << 30][r.below(3)]),
+                .then(|| [16 << 20, 64 << 20, 1 << 30][r.below(3)]),
             low_io: r.chance(15),
             sync_every: if r.chance(15) { 4 << 10 } else { 0 },
             advice: r
@@ -757,6 +762,8 @@ impl More {
             full_records: r.chance(15),
             block: r.chance(25).then(|| [512, 4 << 10][r.below(2)]),
             unchecked: r.chance(15),
+            // The last draw, so that every other is what it was.
+            out_of_line: r.chance(25).then(|| [1, 16, 48][r.below(3)]),
         }
     }
 }
@@ -1260,6 +1267,10 @@ fn opts(c: &Cfg) -> Options {
     o.segment.compact_records = !m.full_records;
     if let Some(n) = m.block {
         o.segment.block_size = n;
+    }
+    if let Some(n) = m.out_of_line {
+        o.inline_bytes = n;
+        o.segment.block_size = m.block.unwrap_or(128);
     }
     if m.unchecked {
         o.key_check = supdb::KeyCheck::Never;
@@ -4031,6 +4042,10 @@ struct Stats {
     /// the limit (`Db::merge_cap_cuts`), summed as `abandons` is: what says
     /// a run under `ZFUZZ_OPTVARY` reached the cut.
     cuts: u64,
+    /// The times a segment's writer went from holding its blocks to holding
+    /// its records or back (`Db::writer_turns`), summed as `cuts` is, over
+    /// both stores' opens.
+    turns: u64,
     /// The times either store's own cache budget bound
     /// (`Options::scan_cache_auto`), summed as `abandons` is: what says a
     /// run under `ZFUZZ_AUTOCACHE` reached the binding.
@@ -4350,6 +4365,7 @@ fn bank(st: &mut Stats, (z, dz): (&Db, &std::path::Path), (r, dr): (&Db, &std::p
     for (d, dir) in [(z, dz), (r, dr)] {
         st.abandons += d.stats().upkeep_abandons;
         st.cuts += d.merge_cap_cuts();
+        st.turns += d.writer_turns();
         st.bindings += d.stats().reader.cache_bindings;
         st.beside += d.seal_waits().merges_beside;
         st.owed += d.seal_waits().drains_owed;
@@ -4572,6 +4588,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         routed: 0,
         abandons: 0,
         cuts: 0,
+        turns: 0,
         bindings: 0,
         beside: 0,
         owed: 0,
@@ -5631,6 +5648,7 @@ fn run_range() {
         (Vec::new(), 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut recuts = 0u64;
     let mut cuts = 0u64;
+    let mut turns = 0u64;
     let mut point = [0u64; 18];
     let mut heads = [0u64; 2];
     let mut held = [0u64; 2];
@@ -5687,6 +5705,7 @@ fn run_range() {
                 reopens += s.reopens;
                 abandons += s.abandons;
                 cuts += s.cuts;
+                turns += s.turns;
                 bindings += s.bindings;
                 beside += s.beside;
                 owed += s.owed;
@@ -5749,7 +5768,7 @@ fn run_range() {
         }
     }
     eprintln!(
-        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, merge cuts {cuts}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, seal pieces laid {}, log frames dropped {} spilled {}, held logs with no frames {frameless}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
+        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, merge cuts {cuts}, writers turned {turns}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, seal pieces laid {}, log frames dropped {} spilled {}, held logs with no frames {frameless}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
         heads[0],
         heads[1],
         point[0],
@@ -5813,6 +5832,14 @@ fn run_range() {
     {
         bad.push(format!(
             "no point part, key hit or cursor step of a form file in {ran} seeds: {forms:?}"
+        ));
+    }
+    // A range that drew runs out of line and whose writers never went from
+    // holding their blocks to holding their records tested no segment with
+    // its blocks ahead of its key section.
+    if bad.is_empty() && ran >= GATE_SEEDS && env_flag("ZFUZZ_OPTVARY") && turns == 0 {
+        bad.push(format!(
+            "no segment's writer turned to holding its records in {ran} seeds"
         ));
     }
     // A range that drew flushes that do not partition and never had one

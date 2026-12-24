@@ -29,6 +29,19 @@ pub fn scratch_name(name: &str) -> std::path::PathBuf {
     scratch_name_in(&std::env::temp_dir(), name)
 }
 
+/// The names in the temp directory of this process's scratch places whose
+/// name holds `name`, and of what a test put beside them.
+#[allow(dead_code)]
+pub fn scratch_left(name: &str) -> Vec<String> {
+    let pid = format!("-{}", std::process::id());
+    std::fs::read_dir(std::env::temp_dir())
+        .expect("the temp directory")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(name) && n.contains(&pid))
+        .collect()
+}
+
 /// `scratch` under another root than the temp directory (`/dev/shm`, for
 /// a tmpfs): emptied and made.
 pub fn scratch_in(root: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -161,12 +174,24 @@ pub fn with_stride(mut o: supdb::Options) -> supdb::Options {
     o
 }
 
+/// The memory the tests' stores are told they have
+/// (`Options::memory_budget`), whatever the machine has.
+#[allow(dead_code)]
+pub const ROOM: u64 = 8 << 30;
+
 /// The options a test builds on in place of `Options::default()`: the
 /// default, and under the switch (`stride_switch`) the compact form forced
 /// (`ZPages::Always`) with its floor lowered, since the floor declines every
 /// partition a test can afford to write, and the stride form asked for. A
 /// test that names a form keeps it: the switch moves what a test builds on
 /// and nothing it says, so a field a test sets is the test's.
+///
+/// The memory is stated (`ROOM`), room for every table a test freezes. Sized
+/// by a machine or a group with little of it, a writer waited for room in the
+/// frozen list behind landings the test itself held, and never came back. The
+/// stores of the kills, the checkpoints, the leaks, the shared tables and
+/// the older release build on `machine_options`, where a store reads its
+/// machine as a user's does.
 ///
 /// `direct_puts` is off: a test that puts keys in order to have them in the
 /// live table and the log has them there. A test of the puts that are
@@ -176,7 +201,8 @@ pub fn options() -> supdb::Options {
     let o = supdb::Options {
         one_file: one_file_switch(),
         direct_puts: false,
-        ..supdb::Options::default()
+        memory_budget: Some(ROOM),
+        ..defaults()
     };
     if !stride_switch() {
         return o;
@@ -186,6 +212,17 @@ pub fn options() -> supdb::Options {
         zpages_min_bytes: 0,
         ..o
     })
+}
+
+/// `options`, with the memory read from the machine and not stated, as a
+/// store opened with the defaults reads it: for a test that holds no
+/// landing, whose store has to come through on whatever room it finds.
+#[allow(dead_code)]
+pub fn machine_options() -> supdb::Options {
+    supdb::Options {
+        memory_budget: None,
+        ..options()
+    }
 }
 
 /// Whether the tests' stores are kept in one file (`Options::one_file`):
@@ -198,6 +235,34 @@ pub fn options() -> supdb::Options {
 pub fn one_file_switch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SUPDB_TEST_ONEFILE").is_ok_and(|v| v == "1"))
+}
+
+/// Whether the tests' stores leave their segments' key sections to be
+/// checked as they are read (`KeyCheck::AtFirstRead`):
+/// `SUPDB_TEST_FIRST_READ=1`, read once. The engine's default checks them
+/// at the open, so a run of the tests under the switch is the one run that
+/// opens every store of theirs through the checks and has its segment work
+/// return the segments to the plain mapping while the test reads. A test
+/// that is about when the check is made names it.
+pub fn first_read_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SUPDB_TEST_FIRST_READ").is_ok_and(|v| v == "1"))
+}
+
+/// The engine's defaults, and under the switch (`first_read_switch`) the
+/// key sections checked as they are read: what a test that builds its
+/// options on no other helper of this module builds on.
+#[allow(dead_code)]
+pub fn defaults() -> supdb::Options {
+    let d = supdb::Options::default();
+    supdb::Options {
+        key_check: if first_read_switch() {
+            supdb::KeyCheck::AtFirstRead
+        } else {
+            d.key_check
+        },
+        ..d
+    }
 }
 
 /// `o` as a store of files, whatever the switch says: for a test of the
@@ -628,7 +693,7 @@ pub fn zpg_mapped_inodes(dir: &std::path::Path) -> Vec<(u64, String)> {
 /// permissions, offset, device and inode, the padding before it trimmed;
 /// none for an anonymous mapping.
 #[cfg(target_os = "linux")]
-fn maps_path(line: &str) -> Option<&str> {
+pub fn maps_path(line: &str) -> Option<&str> {
     let mut rest = line;
     for _ in 0..5 {
         rest = rest.trim_start();
@@ -661,8 +726,7 @@ pub fn dead_arena(bytes: usize) -> Vec<u8> {
         for _ in 0..bytes >> 20 {
             held.push(vec![1u8; 1 << 20]);
         }
-        let mut keeper = vec![0u8; 2 << 20];
-        keeper[0] = 1;
+        let keeper = vec![1u8; 2 << 20];
         std::hint::black_box(&held);
         keeper
     })
@@ -1104,6 +1168,29 @@ pub fn is_run_file(d: &std::path::Path, name: &str) -> bool {
     name.starts_with("direct-")
         && name.ends_with(".tmp")
         && std::fs::metadata(d.join(name)).is_ok_and(|m| m.len() > 0)
+}
+
+/// The end of a forked child, by `_exit`: none of what the parent runs at its
+/// exit is run in its copy. The counts of a coverage build are written at an
+/// exit too, so the child writes its own first, and what it alone reaches
+/// reads as reached (`supdb_cover`, scripts/cover.sh).
+///
+/// # Safety
+/// The caller is a child this process forked, on the thread that forked it.
+#[cfg(unix)]
+#[allow(dead_code)] // of the binaries that fork alone
+pub unsafe fn leave_child(code: i32) -> ! {
+    #[cfg(supdb_cover)]
+    {
+        extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: the profiler runtime's own call, of this process's counts.
+        let wrote = unsafe { __llvm_profile_write_file() };
+        assert_eq!(wrote, 0, "a forked child's counts were not written");
+    }
+    // SAFETY: the caller's.
+    unsafe { libc::_exit(code) }
 }
 
 /// A watchdog's exit: the message on the process's own stderr, past the

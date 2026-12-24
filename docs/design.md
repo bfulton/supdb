@@ -176,7 +176,7 @@ lists where each lies, and the log, the slots and the runs stay files.
 ## The segment
 
 A segment is this store's SSTable: an immutable sorted file with its own
-index. A store writes its regions in one order:
+index. Its regions:
 
 - the **superblock**, the first 4,096 bytes, which says where every other
   region lies;
@@ -184,17 +184,18 @@ index. A store writes its regions in one order:
   holding the key and either its values or where they lie; every n-th key
   copied out, to start a search; a directory of the records' offsets; the
   hash table; and a row of checksums;
-- the **blocks**, which hold the values too large for a record. A block
-  packs the runs of many keys and is checksummed by the chunk;
-- the **block table**, which says where each block lies.
+- the **blocks**, which hold the values too large for a record, and come
+  before the key section where they outweigh it. A block packs the runs of
+  many keys and is checksummed by the chunk;
+- the **block table**: where each block lies.
 
 The hash table has 8-byte slots, each a tag and the offset of the key's
 record, and is at most three-quarters full. A point read hashes the key,
 probes the table and compares the key in the record it lands on. A run of up
 to `Options::inline_bytes` (256) is in the record itself, so reading it
 touches no block. A key that is not there ends at an empty slot, so a
-partition needs no filter in front of it. The hash is keyed by a seed the
-segment carries, so keys cannot be chosen in advance to share a slot.
+partition needs no filter. The hash is keyed by a seed the segment
+carries, so keys cannot be chosen in advance to share a slot.
 
 The index is designed for data in memory, where the unit of transfer is a
 64-byte cache line and the scarce thing is dependent misses. A B-tree's
@@ -370,10 +371,9 @@ outputs of a merge beside its inputs, until it lands; the log and one
 retired file of it; and a compact form where one is built, which is a second
 copy.
 
-**A held snapshot** keeps every file, table and version that was retired
-after it was taken, until it is released. Rewriting the store under a
-snapshot therefore keeps the old store as well, in memory for what was in
-tables and on disk for what was in files. The writer never waits for it.
+**A held snapshot** keeps the files, tables and versions it reads until its
+release: rewriting the store keeps the old one beside the new, and rewriting
+it again keeps no more.
 
 These are derived from the code. What the suite measures of them is
 `device_read_bytes_per_op`, `device_bytes_per_byte` over the ordered load,
@@ -420,15 +420,15 @@ file out of service, and the read goes to the raw form.
 
 A controller (`ZSelect` in `src/db/zselect.rs`) sets the gate under
 `ZPages::Auto`, the default. It weighs decoding against page faults, and
-takes the time and its inputs from its caller, so a test feeds it a trace.
+takes time and inputs from its caller, so a test feeds it a trace.
 [Its measurements](measurements.md#forms) are under the same name.
 
 | input | where it comes from |
 |---|---|
-| `B`, the memory for file pages | the cgroup's or machine's limit, less the process's anonymous memory and margin; or `Options::memory_budget` less a twentieth |
+| `B`, the memory for file pages | the cgroup's or machine's limit, less the process's anonymous memory and margin; or `Options::memory_budget`, less the store's own and a twentieth |
 | `raw`, faults a read in the raw form | a model: two sets of pages, the partitions' hash tables and records, each read uniformly under an LRU cache of size `B` (Che's approximation); zero while both fit |
-| `z`, faults a read in the compact form | a model: the share of the form's pages that does not fit in `B`, with the form's size taken from a sample of partitions |
-| faults and operations | counted by the handles' threads each 100 ms, only while `raw` says the store may not fit |
+| `z`, faults a read in the compact form | a model: the share of the form's pages that does not fit in `B`, the form's size taken from a sample of partitions |
+| faults and operations | counted by the handles' threads each 100 ms, while `raw` says the store may not fit |
 | `t_f`, `t_z`, `t_hit` | the time of a page fault, of a read that decodes and of one that does not: measured, with priors until then |
 
 The rules follow from one quantity, the break-even saving *s*: the faults a
@@ -479,8 +479,10 @@ and merges, each by one compare-and-swap.
 Memory is reclaimed by epochs. A reader pins before each operation by
 recording the current epoch in its own slot of a reader table. A publisher
 that replaces something bumps the epoch, and frees what it replaced once no
-reader is pinned before the bump. Neither side waits for the other, but for
-a store under a cipher, where the cache waits for readers before it frees
+reader pinned before the bump reaches it. Neither side waits for the other:
+a pin holds memory alone, a snapshot's nothing published after it. Past a
+quarter of the cache's budget in replaced forms a pin holds, the writer
+publishes none. Only a cipher's cache waits for readers, before it frees
 plaintext it lent them.
 
 The pin and the publisher's sweep are each a store and then a load of the
@@ -498,11 +500,12 @@ The threads of a store:
 - **seal threads**, one a seal in flight;
 - the **segment work**, which installs seals in order, starts merges, each
   on a thread of its own, and writes manifests;
-- the **upkeep thread**, which keeps the block cache current. That work is
-  the writer's, lent: one atomic word says who holds it, and the writer
-  never takes a lock the upkeep thread holds. The forms are
-  given up where reads come, none a scan, and have cost the writer and the
-  reads more waiting than building them again would, until the next scan;
+- the **upkeep thread**, which keeps the block cache current, work lent by
+  the writer: one atomic word says who holds it, and the writer takes no
+  lock that thread holds. Its forms go to handles that scan, given up
+  until one where writer and point reads have waited for them longer,
+  less what scans used, than a rebuild takes, for an eighth of the time or
+  on faults alone;
 - the **manifest thread**, which syncs the slots;
 - a segment writer's **helper**, which syncs a file in slices as it is
   written;
@@ -583,15 +586,14 @@ Crotty, Leis and Pavlo (CIDR 2022, below) give four reasons not to use
 - **I/O stalls.** A read of a page that is not in memory is a page fault,
   and it blocks the calling thread. The store does not remove this: there is
   no asynchronous read, and a caller wanting several reads in flight uses
-  several threads. It reduces the stalls. Mappings are advised as random
-  while the store answers point reads, and as the kernel's default where a
-  long scan walks, the page cache has room, or writes go unread
-  (`ReadAdvice::Adaptive`),
-  out of core a scan asks for its pages ahead with `MADV_WILLNEED`, and the
-  compact form takes a point read to one page. Appending a commit to the log and syncing it read no segment.
+  several threads. It reduces the stalls. Mappings are advised random under
+  point reads, and the kernel's default where a long scan walks, the page
+  cache has room or writes go unread (`ReadAdvice::Adaptive`), out of core a
+  scan asks for pages ahead with `MADV_WILLNEED`, and the compact form takes a point read
+  to one page. Appending a commit to the log and syncing it read no segment.
 - **Error handling.** Checksums are verified as [The segment](#the-segment)
   says, once for each open and not each time the kernel reads a page in, so
-  a page that the device returns wrong later, with no error, is not caught.
+  a page the device returns wrong later, with no error, is not caught.
   An I/O error under a mapped read, or a file cut short by another process,
   arrives as `SIGBUS` and ends the process. The store installs no signal
   handler, which would be the host program's to do;
