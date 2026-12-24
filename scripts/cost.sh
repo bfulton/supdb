@@ -67,6 +67,8 @@
 #
 #   sh scripts/cost.sh BASE [probe ...]
 #   sh scripts/cost.sh --probe-link   (the flag the probes are linked with)
+#   sh scripts/cost.sh --counted OUT TOGGLE BINARY [argument ...]
+#       (one probe's run as the count makes it, for scripts/cost-red.sh)
 #
 # A head whose library has the `cipher` feature is counted a third time,
 # its probes built with it (side `cipher`): a store in the clear pays
@@ -124,16 +126,53 @@ if [ "${1:-}" = --probe-link ]; then
     echo "$PROBE_LINK"
     exit 0
 fi
-BASE=${1:?usage: cost.sh BASE [probe ...]}
-shift
-ROOT=$(git rev-parse --show-toplevel)
-HEAD_TREE=${COST_HEAD:-$ROOT}
-W=${COST_DIR:-${TMPDIR:-/tmp}/supdb-cost-$$}
 # The build's paths, fixed (the header says why).
 BUILD=/tmp/supdb-cost
 SRC=$BUILD/src
 T=$BUILD/t
 BIN=$BUILD/bin
+# One probe's run under callgrind, the one way a side is counted: OUT.out the
+# counts, OUT.stdout and OUT.vg what the probe and valgrind said. Every run of
+# either side has one environment, named here whole, one working directory and
+# one path of its binary and of its store, all under $RUN. Its strings lie at
+# the top of the stack and in the heap ahead of the store's own, so another
+# shell's variables or a longer path move where the store's arrays fall, and
+# with them the allocator's instructions and libc's.
+RUN=$BUILD/run
+counted() { # out (absolute) toggle binary [argument ...]
+    c_out=$1 c_tog=$2 c_bin=$3
+    shift 3
+    rm -rf "$RUN"
+    mkdir -p "$RUN/tmp"
+    ln "$c_bin" "$RUN/probe"
+    c_vg=$(command -v valgrind)
+    if [ -n "$c_tog" ]; then
+        set -- --collect-atstart=no "--toggle-collect=$c_tog" "$RUN/probe" "$@"
+    else
+        set -- "$RUN/probe" "$@"
+    fi
+    # `-v` for valgrind's line that it read the binary's symbols, and
+    # nothing of the program's: valgrind's own messages go to the .vg file.
+    # Every seed the head's stores draw pinned, so that each count walks
+    # the same index (Options::hash_seed); a base from before seeds reads
+    # no such variable.
+    c_st=0
+    (cd "$RUN" && env -i PATH=/usr/bin:/bin TMPDIR="$RUN/tmp" \
+        SUPDB_IDLE_SLEEP=off SUPDB_HASH_SEED=1,2 SUPDB_MEMORY_BUDGET=8589934592 \
+        "$c_vg" -v --tool=callgrind --callgrind-out-file="$c_out.out" "$@") >"$c_out.stdout" 2>"$c_out.vg" || c_st=$?
+    rm -rf "$RUN"
+    return "$c_st"
+}
+if [ "${1:-}" = --counted ]; then
+    shift
+    counted "$@"
+    exit
+fi
+BASE=${1:?usage: cost.sh BASE [probe ...]}
+shift
+ROOT=$(git rev-parse --show-toplevel)
+HEAD_TREE=${COST_HEAD:-$ROOT}
+W=${COST_DIR:-${TMPDIR:-/tmp}/supdb-cost-$$}
 if [ -n "${COST_TARGET:-}${COST_BASE_TARGET:-}${COST_HEAD_TARGET:-}" ]; then
     echo "cost: COST_TARGET, COST_BASE_TARGET and COST_HEAD_TARGET are gone: both sides build in $T, at a fixed path, since a target's path is in the binaries; nothing built"
     exit 2
@@ -248,7 +287,7 @@ mkdir -p "$W/out" || { echo "cost: cannot make $W/out"; exit 2; }
 W=$(cd "$W" && pwd -P)
 cleanup() {
     git -C "$ROOT" worktree remove --force "$SRC" 2>/dev/null || true
-    rm -rf "$SRC" "$BIN" "$BUILD"/tmp-*
+    rm -rf "$SRC" "$BIN" "$RUN"
 }
 # What a count killed before its end left on the fixed paths, its worktree
 # among them.
@@ -469,30 +508,18 @@ run() { # side name
     tog=$(echo "$spec" | cut -d'|' -f2)
     bin=$(echo "$spec" | cut -d'|' -f3)
     args=$(echo "$spec" | cut -d'|' -f4)
-    t="$BUILD/tmp-$side-$name"
-    mkdir -p "$t"
-    if [ -n "$tog" ]; then
-        set -- "$@" --collect-atstart=no "--toggle-collect=$tog"
-    fi
     # Both sides' runs meet the memory group alike: the page cache dropped
     # first where that can be done (the header says why).
     if [ -n "$DROP" ]; then
         { sync && echo 1 >/proc/sys/vm/drop_caches; } 2>/dev/null ||
             { echo "cost: the page cache could not be dropped before $side $name"; exit 2; }
     fi
-    # `-v` for valgrind's line that it read the binary's symbols, and
-    # nothing of the program's: valgrind's own messages go to the .vg file.
     # shellcheck disable=SC2086
-    # Every seed the head's stores draw pinned, so that each count walks
-    # the same index (Options::hash_seed); a base from before seeds reads
-    # no such variable.
-    if ! TMPDIR="$t" SUPDB_IDLE_SLEEP=off SUPDB_HASH_SEED=1,2 SUPDB_MEMORY_BUDGET=8589934592 valgrind -v --tool=callgrind --callgrind-out-file="$W/out/$side.$name.out" "$@" \
-        "$BIN/$side/$bin" $args >"$W/out/$side.$name.stdout" 2>"$W/out/$side.$name.vg"; then
+    if ! counted "$W/out/$side.$name" "$tog" "$BIN/$side/$bin" $args; then
         echo "cost: $side $name exited non-zero; see $W/out/$side.$name.vg"
         said "$W/out/$side.$name.vg"
         exit 2
     fi
-    rm -rf "$t"
     # The store's threads kept from sleeping (the header says why), by the
     # engine's own count: under the switch every store's close prints the
     # process's sleeps on stderr (into the .vg file), and the head's every
@@ -513,7 +540,7 @@ run() { # side name
     fi
     # A binary valgrind read no symbols of has no function it can name: a
     # toggle never fires and a listing names nothing of it. Said so, and red.
-    if ! grep -q "Reading syms from .*/bin/$side/$bin\$" "$W/out/$side.$name.vg"; then
+    if ! grep -q "Reading syms from $RUN/probe\$" "$W/out/$side.$name.vg"; then
         echo "cost: valgrind read no symbols from $BIN/$side/$bin ($side $name), so it can name none of its functions; see $W/out/$side.$name.vg"
         said "$W/out/$side.$name.vg"
         echo "$side" >>"$W/out/$name.nosyms"

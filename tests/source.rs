@@ -4994,9 +4994,11 @@ fn a_line_the_tree_or_the_job_does_not_have_fails() {
 /// arm is stated there.
 fn unstated_memory(cost: &str, suite: &str, probes: &[(String, String)]) -> Vec<String> {
     let mut bad = Vec::new();
-    let runs = |l: &&str| l.contains(" valgrind ") && l.contains("SUPDB_HASH_SEED=");
-    let run: Vec<_> = cost.lines().filter(runs).collect();
-    if run.len() != 1 || !run[0].contains(" SUPDB_MEMORY_BUDGET=8589934592 ") {
+    // One command runs a probe, and its environment is the one it names.
+    let run = (cost.split_once(" && env -i ")).and_then(|r| r.1.split_once(" --tool=callgrind "));
+    if !run.is_some_and(|r| {
+        r.0.contains(" SUPDB_MEMORY_BUDGET=8589934592 ") && !r.1.contains("--tool=callgrind")
+    }) {
         bad.push("scripts/cost.sh: a probe's run states no memory".to_string());
     }
     if !suite
@@ -5055,6 +5057,8 @@ fn no_probe_of_the_cost_count_reads_the_platforms_memory() {
         &suite,
         &probes,
     );
+    assert_eq!(e.len(), 1, "{e:?}");
+    let e = unstated_memory(&of(" && env -i ", " && env ", &cost), &suite, &probes);
     assert_eq!(e.len(), 1, "{e:?}");
     let e = unstated_memory(
         &cost,
