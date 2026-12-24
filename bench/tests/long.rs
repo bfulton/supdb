@@ -234,6 +234,65 @@ fn a_killed_run_says_what_it_had_finished() {
     assert_eq!(code, Some(0), "{err}");
 }
 
+/// A run under a limit carries the room the groups above its own had left as
+/// it began, one that is killed too, and a sitting says where that is less
+/// than the limit. Where this host has cgroup v1's memory controller to make
+/// the group above with (`tests/bound_isolation.rs`).
+#[test]
+fn a_run_says_what_room_the_groups_above_it_had() {
+    struct Above(PathBuf);
+    impl Drop for Above {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    let of = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let v1 = |l: &str| {
+        let mut l = l.splitn(3, ':').skip(1);
+        let memory = l.next()?.split(',').any(|c| c == "memory");
+        l.next().filter(|_| memory).map(str::to_string)
+    };
+    let Some(own) = of.lines().find_map(v1) else {
+        return;
+    };
+    let above = Path::new("/sys/fs/cgroup/memory")
+        .join(own.trim_start_matches('/'))
+        .join(format!("supdb-long-above-{}", std::process::id()));
+    if std::fs::create_dir(&above).is_err() {
+        return;
+    }
+    let above = Above(above);
+    let dir = Dir::new("room");
+    let bound: u64 = 256 << 20;
+    // A group above with more room than the limit, and one with less.
+    for (limit, at) in [
+        (2 * bound, ""),
+        (2 * bound, "supdb:pass:1"),
+        (bound - 4096, ""),
+    ] {
+        std::fs::write(above.0.join("memory.limit_in_bytes"), limit.to_string()).unwrap();
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg("echo $$ > \"$0\"/cgroup.procs && exec \"$@\"")
+            .arg(&above.0)
+            .arg(env!("CARGO_BIN_EXE_bench"))
+            .args(["long", "--arms", "supdb", "--workloads", "updates-uniform"])
+            .args(["--size", "20000", "--secs", "1", "--runs", "1"])
+            .args(["--bound", &bound.to_string(), "--out"])
+            .arg(dir.0.join("runs"))
+            .env("TMPDIR", &dir.0)
+            .envs((!at.is_empty()).then_some((run::KILL_AFTER, at)))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        let r = &row_at(&String::from_utf8_lossy(&out.stdout)).1.runs[0];
+        assert_eq!(r.killed, !at.is_empty(), "{err}");
+        let room = r.room_above.expect("a limited group above");
+        assert!(room > 0 && room < limit, "{room} of {limit}");
+        assert_eq!(err.contains("began with"), limit < bound, "{err}");
+    }
+}
+
 /// A number that is none is refused, and never the default in its place. No
 /// sitting begins: the last flag is one that is refused too.
 #[test]
