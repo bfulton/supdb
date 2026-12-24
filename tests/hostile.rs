@@ -741,6 +741,50 @@ fn a_read_of_a_long_block_asks_for_the_chunks_it_spans() {
     }
 }
 
+/// A hash table whose every slot names one record of many extents, under the
+/// tag of a key that is not there: a read of that key compares the record's
+/// key and reads none of its extents, whose count a slot each multiplied.
+#[test]
+fn a_record_of_another_key_is_refused_by_its_key_alone() {
+    let m: Model = (0..64u32)
+        .map(|i| (format!("k{i:03}").into_bytes(), vec![vec![1u8; 4_000]]))
+        .collect();
+    let good = written("hostile-slots", &m, 40_000, |_| ());
+    let (ko, _) = key_section(&good);
+    let h = flatindex::Header::parse(&good[ko..]).unwrap();
+    let mut b = good.clone();
+    // The record's extents no reader can take: a lookup that parsed them
+    // finds a record that does not read, where one that asks the key first
+    // finds another key's.
+    let (at, _) = record_at(&b, 5);
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let off = word(&b, ko + h.dir_off + 5 * 4);
+    b[at + 2..at + 4].copy_from_slice(&0x7ffeu16.to_le_bytes());
+    for i in 0..4u32 {
+        let absent = format!("absent-{i}").into_bytes();
+        // Every slot the record's, under the tag this key looks for.
+        let hash = Blob::open(SliceBytes(&good)).unwrap().key_hash().unwrap();
+        let tag = (hash.hash(&absent).bits() >> 56) as u8 | 1;
+        for s in 0..h.hash_cap {
+            let to = ko + h.hash_off + s * 8;
+            b[to..to + 4].copy_from_slice(&off.to_le_bytes());
+            b[to + 4..to + 8].copy_from_slice(&[0, 0, 0, tag]);
+        }
+        forge_row(&mut b);
+        fn none<B: Bytes>(blob: &Blob<B>, k: &[u8]) {
+            assert_eq!(blob.read_all(k, vf(&mut |_| ())).unwrap(), 0);
+            assert!(blob.lookup_full(k).is_none());
+            // The record's own key finds it, and that it does not read.
+            assert!(blob.exts_at(5).is_none());
+        }
+        none(&Blob::open(SliceBytes(&b)).unwrap(), &absent);
+        none(&Blob::open(Copying(b.clone())).unwrap(), &absent);
+    }
+    // The premise: the record itself does not read.
+    let blob = Blob::open(SliceBytes(&b)).unwrap();
+    assert!(blob.exts_at(5).is_none() && blob.key_at(5).is_some());
+}
+
 /// A block of one LZ4 stream longer than a chunk, which no writer makes, is
 /// refused by every read of it: a stream is decoded whole for each key that
 /// names a part of it, so a long one of many keys was decoded for all of

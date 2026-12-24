@@ -915,12 +915,28 @@ pub(crate) fn compact_fixed_tomb_at(buf: &[u8], off: usize) -> Option<CompactFix
 
 #[inline]
 pub fn parse_record(buf: &[u8], off: usize) -> Option<ParsedRecord<'_>> {
+    parse_record_of(buf, off, |_| true)?
+}
+
+/// `parse_record` where `wanted` takes the record's key, and `Some(None)`
+/// where it does not: the extents of a record of another key, of which a
+/// damaged hash table can name one at every slot, are not read.
+#[inline(always)]
+fn parse_record_of(
+    buf: &[u8],
+    off: usize,
+    wanted: impl FnOnce(&[u8]) -> bool,
+) -> Option<Option<ParsedRecord<'_>>> {
     let klen = rd_u16(buf, off)? as usize;
     let header: [u8; 4] = buf.get(off..off.checked_add(4)?)?.try_into().ok()?;
     let key = buf.get(off + 4..off + 4 + klen)?;
+    if !wanted(key) {
+        return Some(None);
+    }
     let e_at = off.checked_add(align_up(4 + klen, REC_ALIGN))?;
     let (exts, tail, used) = parse_record_tail(header, buf.get(e_at..)?)?;
-    Some((key, exts, tail, align_up(e_at + used - off, REC_ALIGN)))
+    let len = align_up(e_at + used - off, REC_ALIGN);
+    Some(Some((key, exts, tail, len)))
 }
 
 /// The part of `parse_record` past the key: for a record whose four header
@@ -1088,6 +1104,9 @@ pub trait Sect<'a>: Copy {
     fn u64_at(self, at: usize) -> Option<u64>;
     /// The record at `off`, parsed (`parse_record`).
     fn record(self, off: usize) -> Option<ParsedRecord<'a>>;
+    /// The record at `off` if it is `key`'s, and `Some(None)` where it is
+    /// another key's (`parse_record_of`).
+    fn record_of(self, off: usize, key: &[u8]) -> Option<Option<ParsedRecord<'a>>>;
     /// The key of the record at `off` alone (`record_key`).
     fn key(self, off: usize) -> Option<&'a [u8]>;
     /// The section's length in bytes.
@@ -1118,6 +1137,10 @@ impl<'a> Sect<'a> for &'a [u8] {
     #[inline(always)]
     fn record(self, off: usize) -> Option<ParsedRecord<'a>> {
         parse_record(self, off)
+    }
+    #[inline(always)]
+    fn record_of(self, off: usize, key: &[u8]) -> Option<Option<ParsedRecord<'a>>> {
+        parse_record_of(self, off, |k| k == key)
     }
     #[inline(always)]
     fn key(self, off: usize) -> Option<&'a [u8]> {
@@ -1519,6 +1542,10 @@ impl<'a, B: crate::bytes::Bytes + ?Sized> Sect<'a> for Pieces<'a, B> {
     #[inline]
     fn record(self, off: usize) -> Option<ParsedRecord<'a>> {
         self.window(off, |w| parse_record(w, 0), record_need)
+    }
+    #[inline]
+    fn record_of(self, off: usize, key: &[u8]) -> Option<Option<ParsedRecord<'a>>> {
+        self.window(off, |w| parse_record_of(w, 0, |k| k == key), record_need)
     }
     #[inline]
     fn key(self, off: usize) -> Option<&'a [u8]> {
@@ -3285,16 +3312,19 @@ impl FlatIndex {
                 return None;
             }
             if packed >> 56 == tag {
-                if let Some((k, exts, tail, _)) = slot_rec(packed).and_then(|off| recs.record(off))
-                {
-                    if k == key {
+                match slot_rec(packed).and_then(|off| recs.record_of(off, key)) {
+                    Some(Some((_, exts, tail, _))) => {
                         return Some(match exts {
                             Exts::One(e) => f(std::slice::from_ref(&e), tail),
                             Exts::Borrowed(exts) => f(exts, tail),
                         });
                     }
-                } else if let Some(r) = unread() {
-                    return Some(r);
+                    Some(None) => {}
+                    None => {
+                        if let Some(r) = unread() {
+                            return Some(r);
+                        }
+                    }
                 }
             }
             s = (s + 1) & self.mask;
@@ -3387,6 +3417,7 @@ impl FlatIndex {
         h: IndexHash,
     ) -> Option<(Exts<'a>, &'a [u8])> {
         let hash = sec.part(self.hash.0, self.hash.1)?;
+        let recs = sec.part(self.recs.0, self.recs.1)?;
         let h = h.bits();
         let tag = ((h >> 56) | 1) & 0xff;
         let mut s = first_slot(h, self.mask);
@@ -3399,11 +3430,9 @@ impl FlatIndex {
                 return None;
             }
             if packed >> 56 == tag {
-                let rec = slot_rec(packed).and_then(|off| self.record_full(sec, off));
-                if let Some((k, exts, tail)) = rec {
-                    if k == key {
-                        return Some((exts, tail));
-                    }
+                let rec = slot_rec(packed).and_then(|off| recs.record_of(off, key));
+                if let Some(Some((_, exts, tail, _))) = rec {
+                    return Some((exts, tail));
                 }
             }
             s = (s + 1) & self.mask;
