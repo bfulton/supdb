@@ -287,6 +287,9 @@ impl Reader {
     /// plain store's read three instructions for a branch it never takes.
     #[inline(never)]
     pub(super) fn end_slow<T>(&self, r: Result<T>) -> Result<T> {
+        // By the depth, cursors and all, and not by `outermost`: beside a
+        // cursor the count open and the lists are the cursor's, which its
+        // own end looks to, and the slot's word is `RESTED`'s to put back.
         if self.depth_plain() == 1
             && (self.page_snap.get() || self.attn_open.get() & (ATTN_COUNTING | ATTN_LISTS) != 0)
         {
