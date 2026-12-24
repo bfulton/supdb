@@ -2008,7 +2008,7 @@ impl<B: Bytes> Blob<B> {
         let Some((a, b)) = idx.record_span(dir, rank, n) else {
             return;
         };
-        let b = b.min(a + cap).min(recs.len());
+        let b = b.min(a.saturating_add(cap)).min(recs.len());
         if a < b {
             crate::db::prefetch_lines(recs[a..].as_ptr(), b - a);
         }
@@ -4496,11 +4496,6 @@ fn block_at(loc: &BlockLoc, at: usize) -> u64 {
     loc.off.wrapping_add(at as u64)
 }
 
-/// Where the fence lies in the section: from its offset array to the start
-/// of whichever region comes next, or the section end. The blob's exact
-/// length is in the array's last word, which is not resident yet, so the
-/// region is bounded by layout instead. Both writers put the fence directly
-/// before another region, so the slack is alignment padding at most.
 /// The stored bytes a read of `e` fetches from its block: the 4 KiB chunks
 /// the run spans when the block is plain and carries per-chunk checksums,
 /// else the whole block -- compressed and unchunked blocks are verified and

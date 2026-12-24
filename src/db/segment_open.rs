@@ -831,10 +831,6 @@ impl Seg {
         Ok(b)
     }
 
-    /// The Bloom for a level-0 piece, whether any of its extents carries
-    /// the tombstone flag and whether any of its records holds no value:
-    /// one walk of the key section for all three, which a piece pays for
-    /// the Bloom anyway.
     /// A level-0 piece's ordered index written again from its keys with the
     /// Bloom and tombstone flags its open walked for (`piece_facts`), so the
     /// next open under `KeyCheck::AtFirstRead` takes them from there: a new
@@ -1029,6 +1025,10 @@ impl Seg {
         Ok(seg)
     }
 
+    /// The Bloom for a level-0 piece, whether any of its extents carries
+    /// the tombstone flag and whether any of its records holds no value:
+    /// one walk of the key section for all three, which a piece pays for
+    /// the Bloom anyway.
     pub(super) fn bloom_and_tombs(
         blob: &Blob<MmapBytes>,
         walk: Walk,
