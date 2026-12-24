@@ -1418,6 +1418,9 @@ such citation to its commit.
 
 ### Performance past memory
 
+- [ ] **A sample's costs follow the values.** The compact form's costs are of
+  the last sample, and a store is sampled again only when it suspects: values
+  that turn cheaper to decode keep the dearer line until then.
 - [ ] **The writer's reads in the census.** No arm differs from the
   default in `zpages_writer_census` alone. Done when one does and the A and
   F mixes are priced with it.
