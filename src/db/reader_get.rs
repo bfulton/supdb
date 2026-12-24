@@ -1710,6 +1710,8 @@ impl Reader {
         let Cached::Sparse(sb) = std::sync::Arc::make_mut(form) else {
             return false;
         };
+        // Refused over the records the rewrite replaced.
+        sb.refused = None;
         let mut floor = b * CACHE_BLOCK;
         let keys = &sb.keys;
         for e in sb.ents.iter_mut() {

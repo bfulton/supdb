@@ -1592,6 +1592,7 @@ impl<'s> BuildCtx<'s> {
             keys: Vec::with_capacity(ov.over.len() * 24),
             ents: Vec::with_capacity(ov.over.len()),
             vals: Vec::with_capacity(ov.over.len() * 128),
+            refused: None,
         };
         let mut rank = ranks.start;
         let mut fits = true;
