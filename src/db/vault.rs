@@ -7448,6 +7448,20 @@ pub(crate) fn len(path: impl AsRef<Path>) -> Result<u64> {
     }
 }
 
+/// Whether the file at `path` has a name beside this one, in this directory
+/// or another: a checkpoint's link (`Db::checkpoint`) is out of this store's
+/// sight. Never so of a file under a cipher or in the store's data file, which
+/// a checkpoint refuses and copies out.
+pub(crate) fn shared(path: &Path) -> Result<bool> {
+    match behind(path) {
+        Behind::Fitted(p) => shared(&p),
+        Behind::Plain => {
+            Ok(std::os::unix::fs::MetadataExt::nlink(&std::fs::symlink_metadata(path)?) > 1)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// The length of a file of the directory's own. What is no regular file --
 /// a link, a pipe -- has none, as it has no open (`store_open`): a pipe's
 /// reads as zero, which in a run's place said that it held nothing.
