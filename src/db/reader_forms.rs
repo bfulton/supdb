@@ -564,7 +564,7 @@ impl Reader {
     /// `bytes` of forms freed, counted toward the next look at what the
     /// allocator holds free (`Options::forms_trim_bytes`): asked of the
     /// trim thread, which makes the look and the trim on a thread of its
-    /// own whoever freed. A store with no trim thread (the stride zero, or
+    /// own whoever freed. A store that trims nothing (the stride zero, or
     /// the option off) is asked nothing, and one whose thread is gone is
     /// asked in vain.
     pub(super) fn note_freed(&self, bytes: usize) {

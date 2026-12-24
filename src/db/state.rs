@@ -2163,10 +2163,10 @@ pub(super) fn mono_secs() -> f64 {
     ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
 }
 
-/// The trim thread (`Options::forms_trim_bytes`): asleep until a handle
-/// has freed a stride of forms or the segment work's look asks, then a look
-/// at the allocator, and a trim if one is due (`Trim`). A thread of its
-/// own and not the segment work's, which a trim of tens of milliseconds
+/// The trim thread (`Options::forms_trim_bytes`): asleep until a sweep
+/// hands it something, a handle has freed a stride of forms or the segment
+/// work's look asks, then a look at the allocator, and a trim if one is due
+/// (`Trim`). A thread of its own and not the segment work's, which a trim of tens of milliseconds
 /// held from landing a seal or answering a flush; and not niced, since it
 /// holds an arena's lock for as long as it trims it and a thread that
 /// could be preempted holding one is the one that keeps the rest waiting.
@@ -2543,6 +2543,12 @@ impl Freer {
         self.open.store(false, AtomicOrdering::SeqCst);
         last();
     }
+
+    /// `RetireList::leave`'s, in a forked child, which has not the thread.
+    pub(super) fn leave(&self) {
+        self.open.store(false, AtomicOrdering::Relaxed);
+        self.states.leave();
+    }
 }
 
 impl PinTable for Readers {
@@ -2569,8 +2575,8 @@ impl PinTable for Readers {
 /// (`Pins::holds`). Any thread
 /// pushes and any thread sweeps, and none of them waits: a push is one
 /// compare-and-swap onto the head, and a sweep takes the whole list with
-/// one swap, drops what no pinned reader can reach and puts the rest back
-/// the same way. Two sweeps at once split the list between them, and what
+/// one swap, frees what no pinned reader can reach, or hands it to who
+/// does (`Freer`), and puts the rest back the same way. Two sweeps at once split the list between them, and what
 /// one holds the other does not see; nothing is freed early, because only
 /// a sweep that took an item decides it, and nothing is left behind,
 /// because a sweep says that it came before it takes the list and reads
@@ -2934,7 +2940,7 @@ impl<T> RetireList<T> {
         }
     }
 
-    /// The chain from `first`, `n` items no pin holds, freed: by this thread
+    /// The chain from `first`, items no pin holds, freed: by this thread
     /// where it is little, and otherwise by the one that is there for it.
     fn see_off(&self, first: *mut RetireNode<T>, pins: &impl PinTable) {
         if let Some(f) = pins.freer() {

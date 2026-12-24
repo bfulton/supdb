@@ -2534,14 +2534,14 @@ fn state_left_waiting(db: &mut Db) -> std::sync::Weak<MemTable> {
 }
 
 /// Commits' passes on the writer's thread, the segment work on its own.
-fn threaded() -> Options {
+pub(super) fn threaded() -> Options {
     Options {
         upkeep: Upkeep::Inline,
         ..Options::default()
     }
 }
 
-fn hold_frees(sh: &Shared, on: bool) {
+pub(super) fn hold_frees(sh: &Shared, on: bool) {
     sh.free_hold.store(on, AtomicOrdering::Release);
 }
 
@@ -2560,8 +2560,7 @@ fn states_forms_waiting(sh: &Shared) -> usize {
 
 /// A commit whose end finds a replaced state no pin holds any more frees
 /// none of its forms: the trim thread does, which the commit has not waited
-/// for, before the look at the allocator that is asked for next. The state's
-/// table goes at once, whose blocks are the next one's.
+/// for. The state's table goes at once, whose blocks are the next one's.
 #[test]
 fn a_commit_frees_no_replaced_states_forms_itself() {
     for stride in [Options::default().forms_trim_bytes, 0] {
@@ -2581,17 +2580,8 @@ fn a_commit_frees_no_replaced_states_forms_itself() {
         assert_eq!(sh.retired.len(), 0, "swept");
         assert_eq!(table.strong_count(), 0, "the table freed");
         assert!(states_forms_waiting(&sh) > 0, "handed over");
-        let begun = sh.trim_begun.load(AtomicOrdering::Acquire);
-        sh.ask_trim();
         hold_frees(&sh, false);
-        if stride > 0 {
-            crate::bytes::wait_for("the look", || {
-                sh.trim_begun.load(AtomicOrdering::Acquire) > begun
-            });
-            assert_eq!(states_forms_waiting(&sh), 0, "freed before the look");
-        } else {
-            crate::bytes::wait_for("the frees", || states_forms_waiting(&sh) == 0);
-        }
+        crate::bytes::wait_for("the frees", || states_forms_waiting(&sh) == 0);
         assert_eq!(FORMS_FREED.get(), 0);
         db.close().unwrap();
         drop(sh);
@@ -2616,9 +2606,9 @@ fn a_close_frees_what_was_handed_over() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Two states whose segments a merge has replaced, which nothing else
-/// holds: a commit that finds both frees neither the segments nor their
-/// files' blocks.
+/// Two states with one segment between them, which a merge has replaced and
+/// nothing else holds: a commit that finds both frees neither the segment
+/// nor its file's blocks, whichever state goes first.
 #[test]
 fn a_commit_frees_no_replaced_segments_itself() {
     let (dir, mut db) = fixture(
@@ -2638,32 +2628,42 @@ fn a_commit_frees_no_replaced_segments_itself() {
     };
     round(&mut db);
     let sh = db.shared.clone();
-    hold_frees(&sh, true);
-    let slot = sh.readers.claim().unwrap();
-    sh.readers.pin(slot);
-    let segs: Vec<_> = {
+    let seg = {
         let _op = db.op();
-        db.segs().iter().map(std::sync::Arc::downgrade).collect()
+        db.segs()[0].clone()
     };
-    let live = |db: &mut Db| {
-        let _op = db.op();
-        let same =
-            |s: &std::sync::Weak<Seg>, l| std::ptr::eq(s.as_ptr(), std::sync::Arc::as_ptr(l));
-        segs.iter().any(|s| db.segs().iter().any(|l| same(s, l)))
-    };
-    while live(&mut db) {
+    // Its count as this test's alone: replaced, and every state that held it
+    // gone.
+    for _ in 0..50 {
         round(&mut db);
+        if std::sync::Arc::strong_count(&seg) == 1 {
+            break;
+        }
     }
-    assert_eq!(db.forms_in_states(), (0, false), "premise: no form");
-    assert!(sh.retired.len() > 1, "premise: held by the pin");
-    sh.readers.unpin(slot);
-    sh.readers.release(slot);
+    assert_eq!(std::sync::Arc::strong_count(&seg), 1, "premise: the last");
+    assert!(seg.file_bytes() >= FREED_HERE as u64, "premise: much");
+    let states: Vec<_> = {
+        let _op = db.op();
+        let fresh = db.state().mem.clone();
+        let made = (0..2).map(|_| {
+            let mut st = Db::frozen_over(db.state(), &fresh, None);
+            st.segs = vec![seg.clone()];
+            Box::new(st)
+        });
+        made.collect()
+    };
+    let weak = std::sync::Arc::downgrade(&seg);
+    drop(seg);
+    hold_frees(&sh, true);
+    for st in states {
+        sh.retired.push(0, sh.readers.bump(), st);
+    }
     db.put(&1u32.to_be_bytes(), &[3; 100]);
     db.commit().unwrap();
     assert_eq!(sh.retired.len(), 0, "swept");
-    assert!(segs.iter().all(|s| s.strong_count() == 1), "handed over");
+    assert_eq!(weak.strong_count(), 1, "handed over");
     hold_frees(&sh, false);
-    crate::bytes::wait_for("the frees", || segs.iter().all(|s| s.strong_count() == 0));
+    crate::bytes::wait_for("the frees", || weak.strong_count() == 0);
     db.close().unwrap();
     drop(sh);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2685,7 +2685,7 @@ fn an_inline_store_frees_its_replaced_states_itself() {
 
 /// A form of `bytes`, as the count has it, retired with no pin to hold it,
 /// and swept.
-fn form_swept(sh: &Shared, bytes: usize) {
+pub(super) fn form_swept(sh: &Shared, bytes: usize) {
     let form = std::sync::Arc::new(Cached::Wide(WideBlock {
         sorted: Vec::new(),
         seen: 0,
@@ -2729,6 +2729,26 @@ fn forms_handed_over_are_counted_until_they_are_freed() {
     hold_frees(&sh, false);
     crate::bytes::wait_for("the thread to free it", || bytes() == 0);
     assert_eq!((FORMS_FREED.get(), seen()), (1, 0));
+    // And of a thread that has nothing else to wake for.
+    for _ in 0..20 {
+        form_swept(&sh, FREED_HERE);
+        crate::bytes::wait_for("the thread woken", || bytes() == 0);
+    }
+    // Before the look asked for past it, which is held as it begins.
+    let begun = || sh.trim_begun.load(AtomicOrdering::Acquire);
+    let was = begun();
+    hold_frees(&sh, true);
+    sh.trim_hold.store(true, AtomicOrdering::Release);
+    sh.ask_trim();
+    crate::bytes::wait_for("the ask taken", || {
+        !sh.trim_wanted.load(AtomicOrdering::Acquire)
+    });
+    form_swept(&sh, FREED_HERE);
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("the look", || begun() > was);
+    assert_eq!(bytes(), 0, "freed before the look");
+    sh.trim_hold.store(false, AtomicOrdering::Release);
+    assert_eq!(FORMS_FREED.get(), 1);
     db.close().unwrap();
     form_swept(&sh, FREED_HERE);
     assert_eq!((FORMS_FREED.get(), bytes()), (2, 0), "past the close");

@@ -172,6 +172,7 @@ impl Shared {
         self.retired_snaps.leave();
         self.retired_z.leave();
         self.retired_heads.leave();
+        self.readers.freer.leave();
     }
 }
 
