@@ -1447,6 +1447,17 @@ fn disk_name(token: &Token, kind: Kind) -> String {
 #[cfg(feature = "cipher")]
 const ENVELOPE_TMP: &str = ".tmp";
 
+/// Whether `name` is one an envelope stands under while it is written
+/// (`persist_form`) or copied (`copy_held`): a crash's where an open finds
+/// it, and nobody's.
+#[cfg(feature = "cipher")]
+fn envelope_temp(name: &str) -> bool {
+    name == HELD_ENVELOPE
+        || name
+            .strip_suffix(ENVELOPE_TMP)
+            .is_some_and(|n| disk_parse(n).is_some())
+}
+
 /// The token and kind an envelope's name carries, or nothing for a name
 /// that is not one.
 #[cfg(feature = "cipher")]
@@ -4391,11 +4402,7 @@ impl Vault {
         let mut swept = 0;
         for entry in std::fs::read_dir(&self.real)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
-            let temp = name.strip_suffix(ENVELOPE_TMP);
-            if name == HELD_ENVELOPE || temp.is_some_and(|n| disk_parse(n).is_some()) {
-                // An envelope a crash came while it was written under its
-                // temp name (`persist_form`), or copied under another
-                // (`copy_held`): nobody's.
+            if envelope_temp(&name) {
                 if gone(&self.real.join(&name)) {
                     swept += 1;
                 }
@@ -4422,6 +4429,23 @@ impl Vault {
         }
         Counts::add(&self.counts.swept, swept as u64);
         Ok(swept)
+    }
+
+    /// The part of `sweep` that rests on no slot's word: the temp names an
+    /// envelope is written under (`envelope_temp`), removed ahead of what
+    /// the open writes.
+    #[cold]
+    #[inline(never)]
+    fn sweep_temps(&self) -> Result<()> {
+        let mut swept = 0;
+        for entry in std::fs::read_dir(&self.real)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if envelope_temp(&name) && std::fs::remove_file(self.real.join(&name)).is_ok() {
+                swept += 1;
+            }
+        }
+        Counts::add(&self.counts.swept, swept);
+        Ok(())
     }
 
     // -- the manifest ----------------------------------------------------
@@ -8045,6 +8069,21 @@ fn len_plain(path: &Path) -> Result<u64> {
         return Err(crate::bytes::not_of_a_store(path, "no regular file"));
     }
     Ok(m.len())
+}
+
+/// The temp names a crash left in a store's directory, removed: `temps`, of
+/// its listing, and those of envelopes, which no listing of a store under a
+/// cipher has (`Vault::sweep_temps`). One that stays is left to the next
+/// open.
+pub(crate) fn remove_temps<'a>(dir: &Path, temps: impl Iterator<Item = &'a String>) -> Result<()> {
+    for name in temps {
+        let _ = remove_file(dir.join(name));
+    }
+    #[cfg(feature = "cipher")]
+    if let Some(v) = under(dir) {
+        return v.sweep_temps();
+    }
+    Ok(())
 }
 
 /// The names of the files in a store's directory, as `std::fs::read_dir`
