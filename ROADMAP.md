@@ -1305,6 +1305,27 @@ such citation to its commit.
   `b3a043dc`). Done when each lead a comparator holds in those rows has its
   pairing, and the scrambled E leads over ids under both policies.
   Design: `docs/measurements.md`, "Beside LMDB over random ids".
+- [ ] **The wait for the device at the reopening of a store that synced
+  nothing.** An open after a process's death writes what the dead process
+  left of its log to the device, reads it back and syncs it before it
+  answers, so a store killed with nothing synced reopens slower than it
+  must, most on a slow disk. Sealing the replayed table as the open ends,
+  and resting nothing on the log until that seal's slot lands, would take
+  the wait out of the open. What it has to keep: a commit an earlier life
+  synced is named by the life after it, or one damaged record reads as the
+  log's end. A log file replayed so is relied on by nothing again, since a
+  block whose first write failed may read as zeroes after a rewrite and a
+  good fsync: the log goes on in a new file. Every word that says a sync
+  covered something (a page header, `Db::cipher_mark`, `WAL_CHAINED`) starts
+  from the slot's place or what the walk found named, whichever is greater.
+  The directory is fsynced before the first slot. A commit whose sync is due
+  has the seal made before it logs its batch. An open that takes a run keeps
+  the whole of today's step, as `SyncPolicy::Always` does and a log too
+  small to be worth a segment. Done when `supdb-ingest:recover`, shuffled,
+  reads no slower from ten thousand keys to three hundred thousand than an
+  open that takes the log from the page cache, with a power cut at each step
+  between the open and the slot, and a changed bit in a synced commit's
+  record after a life that synced nothing refused.
 - [ ] **An open after a crash, priced by its parts.** An open that finds a
   merge held at its landing by the crash costs over half again an open of
   the same store with no slot synced and nothing checked; folding the check
