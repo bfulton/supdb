@@ -2768,12 +2768,20 @@ impl Db {
             // Its thread gave up its own (`Maint::run`) and has ended; the
             // jobs it never took, a closed run's writer among them, go
             // with the channel's last sender: dropped, they write nothing.
+            // And its handle, as the upkeep's below: a thread that has ended
+            // keeps its stack until somebody lets go of the handle, and a
+            // test that crashes thousands of stores runs its process out of
+            // mappings.
             // SAFETY: as above.
-            MaintHome::Away(a) => drop(unsafe { std::ptr::read(&a.tx) }),
+            MaintHome::Away(a) => unsafe {
+                drop(std::ptr::read(&a.tx));
+                drop(std::ptr::read(&a.handle));
+            },
         }
         // SAFETY: `me` is never dropped, and nothing of the store runs:
         // each field is read here once and closed once.
         unsafe {
+            drop(std::ptr::read(&me.upkeeper));
             drop(std::ptr::read(&me.dir_held));
             drop(std::ptr::read(&me.wal.file));
             drop(std::ptr::read(&me.loose_wal_files));

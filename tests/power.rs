@@ -2749,8 +2749,9 @@ fn a_held_log_is_copied_with_no_step_that_loses_a_commit() {
 }
 
 /// What a killed process left written and not synced is in the page cache
-/// dirty: the open has it written back and takes it from there, with no copy
-/// of the file and no sync the policy did not ask for.
+/// dirty, where the open's first ask leaves it: the open has it written back
+/// and takes it from there, with no copy of the file and no sync the policy did
+/// not ask for.
 #[test]
 fn a_log_a_killed_process_left_dirty_is_written_back_and_not_copied() {
     for (form, o) in forms() {
@@ -2767,6 +2768,7 @@ fn a_log_a_killed_process_left_dirty_is_written_back_and_not_copied() {
         db.commit().unwrap();
         db.crash();
         let from = s.trail().len();
+        s.keep_pages_once("wal-");
         let db = Db::open(&d, opts).unwrap();
         for i in 0..10 {
             assert_eq!(read_vec(&db, format!("k{i}").as_bytes()), [[7; 100]]);
@@ -7115,7 +7117,7 @@ fn a_run_gives_up_no_block_behind_a_refused_writeback() {
             told = long_commit(&mut db, &mut n, 1000).err();
             // No further ahead of the helper than the wait it has due: past
             // `sync_ahead` it syncs in a wait's place, and gives up every
-            // block that covers. It starts at the second block
+            // block that covers. It starts once two blocks are full
             // (`AlignedWriter::landed`).
             let due = db.run_written_and_held().map_or(0, |(w, _)| w / RUN_BLOCK);
             let due = if due < 2 { 0 } else { due.min(nth) };

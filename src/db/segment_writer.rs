@@ -53,9 +53,9 @@ pub(super) struct AlignedWriter {
     /// hashing, once the layout has said.
     pub(super) ahead: u64,
     /// Bytes the thread waits for the writeback of at a time, for a run
-    /// whose table gives its blocks up behind them (`RUN_BACK`); zero for
-    /// none, as from the finish on (`end_waits`). The thread then starts at
-    /// two of these, and is handed the hashing at `ahead` as any is.
+    /// whose table gives its blocks up behind them (`RUN_BACK`): its thread
+    /// starts at two of these, and is handed the hashing at `ahead` as any is.
+    /// Zero for no such waits, as from the finish on (`end_waits`).
     pub(super) back: u64,
     /// The pool the run's table takes its blocks from, for a run that gives
     /// them up (`set_gives_up`): the helper keeps the next ones there.
@@ -1052,14 +1052,18 @@ pub(super) const RUN_BACK: u64 = 1 << STREAM_SHIFT;
 /// How long the file of a run that syncs no commit is when its helper begins
 /// to make the blocks its table takes next (`HelperShared::stock`): two of
 /// them, which is where the thread starts for its waits by default. A shorter
-/// run starts no thread, and its writer makes the second block, a step at a
-/// time (`ByteArena::pages_to`). With a thread started within the first block
-/// to make the second, a load of thirty thousand keys was 6 to 8% slower than
-/// eee5b8bca's on two AMD processors (`PERF_BASE=eee5b8bca sh
-/// bench/scripts/duet.sh all supdb-ingest:load-put:30000` at d01e6fa34). With
-/// the second made by the writer, all of it in one commit, such a load's
-/// longest commit was 15 to 85% longer than eee5b8bca's on two Intel ones
-/// (`supdb-ingest:load:30000` at 824264ad1).
+/// run starts no thread, and its writer makes the second block, on a huge page
+/// where this processor is quick about one (`blocks::BlockPool::large`) and a
+/// step at a time where not (`ByteArena::pages_to`). Each of the other ways
+/// was slower than eee5b8bca on some processor (`PERF_BASE=eee5b8bca sh
+/// bench/scripts/duet.sh all TEST`). With a thread started within the first
+/// block to make the second, a load of thirty thousand keys ran 6 to 8%
+/// slower on two of AMD's (`supdb-ingest:load-put:30000` at d01e6fa34). With
+/// the second on a huge page on every processor, its longest commit was 15 to
+/// 85% longer on two of Intel's (`supdb-ingest:load:30000` at 824264ad1). With
+/// each block a step at a time on every one, loads of forty to a hundred
+/// thousand keys ran 3 to 8% slower on one of AMD's
+/// (`supdb-ingest:load-put:40000` at 7124f05f8).
 pub(super) const RUN_STOCKS_FROM: u64 = 2 << STREAM_SHIFT;
 
 /// The thread behind a segment's writer (`SegmentOptions::sync_ahead`):
@@ -1194,12 +1198,12 @@ impl HelperShared {
     }
 
     /// The blocks the run's table takes next, put in its pool before the
-    /// writer comes to them, whose commits would else make each a step at a
-    /// time. Two are kept ready from `RUN_STOCKS_FROM` on, since the thread's
-    /// waits for the device last longer than a block. A block the table was
-    /// given back it takes before any of these (`ByteArena::block_at`), so
-    /// where the device keeps up with the writer no more than those two are
-    /// made.
+    /// writer comes to them, whose commits would else make them. Two are kept
+    /// ready from `RUN_STOCKS_FROM` on, since a wait of the thread's for the
+    /// device can last longer than the writer takes to fill one. A block the
+    /// table was given back it takes before any of these
+    /// (`ByteArena::block_at`), so where the device keeps up with the writer
+    /// no more than those two are made.
     pub(super) fn stock(&self, landed: u64) {
         let Some(pool) = &self.stock else { return };
         if landed < RUN_STOCKS_FROM {

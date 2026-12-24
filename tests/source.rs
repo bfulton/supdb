@@ -7233,7 +7233,14 @@ fn stands_under(lines: &[&str], i: usize, kept: &str) -> bool {
         let own = lines[from..to].iter().filter(|l| !l.starts_with("//"));
         own.copied().collect::<String>()
     };
-    let is_fn = |l: &&str| l.starts_with("fn ") || l.starts_with("pub") && l.contains(" fn ");
+    let before = |w: &str| {
+        w.starts_with("pub")
+            || w.ends_with(')')
+            || ["unsafe", "const", "async", "extern", "\"C\""].contains(&w)
+    };
+    let is_fn = |l: &&str| {
+        (l.split_once("fn ")).is_some_and(|(head, _)| head.split_whitespace().all(before))
+    };
     let item = lines[..i].iter().rposition(is_fn);
     above(i).contains(kept) || item.is_some_and(|f| above(f).contains(kept))
 }
@@ -7264,6 +7271,11 @@ fn no_reordering_is_asked_for_in_the_cover_groups_build() {
         format!("#[cfg(not(supdb_emulated))]\n{ask}"),
         format!("{kept}let a = 1;\n{ask}"),
         within(""),
+        format!(
+            "{}\n{}",
+            within(whole),
+            within("").replace("fn a", "unsafe fn b")
+        ),
         within("#[cfg(not(supdb_emulated))]\n#[test]\n"),
         within(&format!("// {kept}#[test]\n")),
         within(&format!("{whole}fn b() {{}}\n\n#[test]\n")),
