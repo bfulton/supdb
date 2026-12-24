@@ -278,12 +278,17 @@ pub const DWELL_FLOOR: Duration = Duration::from_secs(60);
 /// The dwell is this many times how long the last builds ran ([`Build::spent`])
 /// when that is more than [`DWELL_FLOOR`].
 pub const DWELL_BUILD_FACTOR: u32 = 10;
+/// The longest dwell, however long the builds took: a workload that has
+/// changed is served in its old form no longer than this.
+pub const DWELL_MAX: Duration = Duration::from_secs(60 * 60);
 /// The shortest time a form file is kept after the form is left, while a
 /// re-entry is likelier to be cheaper than a rebuild.
 pub const RETAIN_FLOOR: Duration = Duration::from_secs(600);
 /// The retention is this many times how long the last builds ran when that is
 /// more than [`RETAIN_FLOOR`].
 pub const RETAIN_BUILD_FACTOR: u32 = 20;
+/// The longest retention, however long the builds took.
+pub const RETAIN_MAX: Duration = Duration::from_secs(2 * 60 * 60);
 /// The back-off between one trial's end and the next one's start, until a
 /// wrong trial or a cancelled build doubles it: a trial that is wrong costs
 /// the hot set's refault, a few seconds of one thread, and a gap this long
@@ -1672,22 +1677,22 @@ impl ZSelect {
     }
 
     /// The dwell: `DWELL_BUILD_FACTOR` times how long the last purchase's
-    /// builds ran, and no less than `DWELL_FLOOR`. A switch must pay back
+    /// builds ran, from `DWELL_FLOOR` to `DWELL_MAX`. A switch must pay back
     /// what it cost, and a long build costs
     /// more.
     pub fn dwell(&self) -> Duration {
         self.last_build
             .saturating_mul(DWELL_BUILD_FACTOR)
-            .max(DWELL_FLOOR)
+            .clamp(DWELL_FLOOR, DWELL_MAX)
     }
 
     /// How long form files are kept after the form is left:
     /// `RETAIN_BUILD_FACTOR` times how long the last purchase's builds ran,
-    /// and no less than `RETAIN_FLOOR`.
+    /// from `RETAIN_FLOOR` to `RETAIN_MAX`.
     pub fn retain(&self) -> Duration {
         self.last_build
             .saturating_mul(RETAIN_BUILD_FACTOR)
-            .max(RETAIN_FLOOR)
+            .clamp(RETAIN_FLOOR, RETAIN_MAX)
     }
 
     /// The gap before the next trial may start; it doubles on a wrong trial
@@ -4752,12 +4757,12 @@ mod tests {
             (0.9, Duration::from_secs(30))
         );
         assert_eq!(
-            (DWELL_FLOOR, DWELL_BUILD_FACTOR),
-            (Duration::from_secs(60), 10)
+            (DWELL_FLOOR, DWELL_BUILD_FACTOR, DWELL_MAX),
+            (Duration::from_secs(60), 10, Duration::from_secs(3600))
         );
         assert_eq!(
-            (RETAIN_FLOOR, RETAIN_BUILD_FACTOR),
-            (Duration::from_secs(600), 20)
+            (RETAIN_FLOOR, RETAIN_BUILD_FACTOR, RETAIN_MAX),
+            (Duration::from_secs(600), 20, Duration::from_secs(7200))
         );
         assert_eq!(
             (TRIAL_BACKOFF_MIN, TRIAL_BACKOFF_MAX),
@@ -4809,7 +4814,7 @@ mod tests {
         assert_eq!(s.dwell(), Duration::from_secs(450));
         assert_eq!(s.retain(), Duration::from_secs(900));
         s.last_build = Duration::MAX;
-        assert_eq!(s.dwell(), Duration::MAX, "saturates");
+        assert_eq!((s.dwell(), s.retain()), (DWELL_MAX, RETAIN_MAX));
     }
 
     #[test]
