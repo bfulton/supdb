@@ -622,7 +622,9 @@ Gaps between regions are zero and are covered by the checksum row. The section's
 
 ### 6.6 Records
 
-A key has exactly one record. Records are 4-aligned, each a multiple of 4 bytes long, and appear in key order. The directory and the hash table give their offsets. The order of the keys is the writer's word. A reader holds the section to its checksum and not to its order, so a file whose keys are out of order under checksums made to match opens; a reader that holds the section whole, the native one or the browser's, reads it without an error and finds only some of its keys, and one that reads the dictionary by range refuses a range where it meets keys out of order. No reader leaves the file for it.
+A key has exactly one record. Records are 4-aligned, each a multiple of 4 bytes long, and appear in key order. The directory and the hash table give their offsets. Each record ends at or before the next one's offset. A reader that verifies a section it holds whole refuses one whose directory does not ascend, and any reader refuses a read that meets a record running over the next, or two keys naming the same bytes of a block.
+
+The order of the keys is the writer's word. A reader holds the section to its checksum and not to its order, so a file whose keys are out of order under checksums made to match opens; a reader that holds the section whole, the native one or the browser's, reads it without an error and finds only some of its keys, and one that reads the dictionary by range refuses a range where it meets keys out of order. No reader leaves the file for it.
 
 Every record starts:
 
@@ -686,6 +688,8 @@ A **run** is a key's values in order.
 | prefixed | Otherwise (mixed widths, an empty value, no values) | Per value: uvarint length, then the bytes. The values must end exactly at `len`, and their number must equal `count`. |
 
 A single non-empty value is FIXED. A record with no values has an empty run.
+
+A record's block extents ascend by block and offset, and none begins before the last one's end. Its inline extents' lengths come to no more than T. A run that is not empty has a count of at least 1. Otherwise the record is malformed.
 
 When a key has several extents, its values are the runs read in extent order and concatenated. A TOMBSTONE flag on any of them marks the record as a tombstone.
 

@@ -1689,6 +1689,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
     // The inputs that are partitions: a key none of them holds is one the
     // output's range did not have (`Emitter::fresh`).
     let from_partition: Vec<bool> = inputs.iter().map(|n| n.starts_with("par-")).collect();
+    let mut blocks = vec![crate::flatindex::RunsApart::default(); blobs.len()];
     merge_ranks(&blobs, rest, |k, tied| {
         let mut start = 0usize;
         let mut live = 0u64;
@@ -1699,6 +1700,11 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
             let Some((_, exts)) = blobs[i].exts_at(rank) else {
                 return Err(err("segment key walk: a rank the index does not have"));
             };
+            if !blocks[i].takes_all(&exts) {
+                let why = "supdb: two keys name the same bytes of a block";
+                let e = std::io::Error::new(std::io::ErrorKind::InvalidData, why);
+                return Err(input_read_failed(&inputs[i], e));
+            }
             if exts.iter().any(|e| e.is_tombstone()) {
                 start = j;
                 live = 0;

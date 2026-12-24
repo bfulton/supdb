@@ -8023,6 +8023,148 @@ fn first_read_value(k: u32) -> Vec<u8> {
     }
 }
 
+/// The key section of the first segment of the store at `d` changed by `f`,
+/// its checksum row computed again over what it holds then, and its ordered
+/// index and the facts there bound to that row, as a forger does.
+fn forge_segment(d: &std::path::Path, f: impl Fn(&mut [u8], &supdb::flatindex::Header)) {
+    use supdb::flatindex;
+    let seg = common::seg_names(d).remove(0);
+    let mut b = std::fs::read(d.join(&seg)).unwrap();
+    let ko = u64::from_le_bytes(b[24..32].try_into().unwrap()) as usize;
+    let h = flatindex::Header::parse(&b[ko..]).unwrap();
+    let to = ko + h.crc_off;
+    f(&mut b[ko..to], &h);
+    let row = flatindex::checksum_row(&b[ko..to], flatindex::PIECE_SHIFT, ko as u64);
+    b[to..to + row.len()].copy_from_slice(&row);
+    std::fs::write(d.join(&seg), &b).unwrap();
+    let row = common::crc32c_from(0, &row).to_le_bytes();
+    let name = seg.replacen("seg-", "ord-", 1).replace(".sup", ".oidx");
+    let mut o = std::fs::read(d.join(&name)).unwrap();
+    let word = |o: &[u8], at: usize| u64::from_le_bytes(o[at..at + 8].try_into().unwrap()) as usize;
+    let (facts, n) = (word(&o, 40), word(&o, 48));
+    assert!(n > 0, "premise: an index that carries its facts");
+    o[56..60].copy_from_slice(&row);
+    o[facts + 24..facts + 28].copy_from_slice(&row);
+    for (from, end) in [(facts, facts + n - 4), (0, facts + n)] {
+        let crc = common::crc32c_from(0, &o[from..end]).to_le_bytes();
+        o[end..end + 4].copy_from_slice(&crc);
+    }
+    std::fs::write(d.join(&name), &o).unwrap();
+}
+
+/// A segment whose directory names one record for many ranks, under a row
+/// that matches: refused by an open that verifies it, and under a store
+/// checked at first read by its scans, a window at a time. Once every piece
+/// is verified the segment stays on its checks, since the plain mapping's
+/// walk asks no such thing of it.
+#[test]
+fn a_segment_that_names_a_record_twice_is_never_scanned() {
+    let d = scratch("first-read-twice");
+    let o = Options {
+        key_check: supdb::KeyCheck::AtFirstRead,
+        compact: false,
+        publish_in_background: false,
+        zpages: supdb::ZPages::Off,
+        ..common::files(common::options())
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    for k in 0..3_000u32 {
+        db.append(format!("key-{k:05}").as_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.close().unwrap();
+    let scan = |db: &Db| db.scan(b"key-01001", 100, kv(&mut |_, _| ()));
+    for twice in [false, true] {
+        if twice {
+            forge_segment(&d, |sec, h| {
+                let at = h.dir_off + 1_010 * 4;
+                sec.copy_within(at..at + 4, at + 4);
+            });
+            let verified = Options {
+                key_check: supdb::KeyCheck::AtOpen,
+                ..o.clone()
+            };
+            let e = Db::open(&d, verified).err().expect("refused").to_string();
+            assert!(e.contains("before or over the last"), "{e}");
+        }
+        let mut db = Db::open(&d, o.clone()).unwrap();
+        assert_eq!(db.ord_rebuilt(), 0, "premise: the index is taken");
+        assert_eq!(db.segments_checked_as_read(), 1, "premise");
+        assert_eq!(scan(&db).is_err(), twice);
+        let settled = db.settle();
+        let [returned, verified, _, _] = db.key_check_counts();
+        assert!(verified > 0, "premise: the rest verified, {settled:?}");
+        assert_eq!(returned, u64::from(!twice), "on the plain mapping");
+        assert_eq!(scan(&db).is_err(), twice);
+        drop(db);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Two keys of a segment that name the same bytes of a block, under a row
+/// that matches: a merge refuses the segment as damaged input, and the store
+/// keeps what it had.
+#[test]
+fn a_merge_refuses_a_segment_whose_keys_share_a_blocks_bytes() {
+    let d = scratch("merge-shares");
+    let o = Options {
+        key_check: supdb::KeyCheck::AtFirstRead,
+        compact: false,
+        zpages: supdb::ZPages::Off,
+        ..common::files(common::options())
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    for k in 0..300u32 {
+        db.append(format!("key-{k:05}").as_bytes(), &[k as u8; 2_000]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.put(b"key-00002", b"after");
+    db.commit().unwrap();
+    db.close().unwrap();
+    forge_segment(&d, |sec, h| {
+        let at = |rank: usize| {
+            let word = &sec[h.dir_off + rank * 4..][..4];
+            // Past the lengths and nine bytes of key, to four.
+            h.recs_off + u32::from_le_bytes(word.try_into().unwrap()) as usize + 16
+        };
+        let (from, to) = (at(100), at(101));
+        assert_eq!(sec[from + 8..from + 12], 2_000u32.to_le_bytes(), "premise");
+        sec.copy_within(from..from + 20, to);
+    });
+    let mut db = Db::open(
+        &d,
+        Options {
+            key_check: supdb::KeyCheck::AtOpen,
+            publish_in_background: false,
+            compact: true,
+            l0_trigger: 1,
+            ..o
+        },
+    )
+    .unwrap();
+    let before = common::seg_names(&d);
+    // Told at the call that met it or at the next seal's landing, which a
+    // plan made between leaves it to.
+    let mut said = vec![db.settle()];
+    db.put(b"key-00003", b"after");
+    said.push(db.commit().map(|_| ()));
+    said.push(db.flush().map(|_| ()));
+    said.push(db.settle());
+    let said: Vec<String> = (said.into_iter().filter_map(|r| r.err()))
+        .map(|e| e.to_string())
+        .collect();
+    assert!(
+        said.iter().any(|e| e.contains("the same bytes of a block")),
+        "{said:?}"
+    );
+    assert!(before.iter().all(|n| common::seg_names(&d).contains(n)));
+    assert_eq!(read_vec(&db, b"key-00007"), vec![vec![7u8; 2_000]]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The route a store checked at first read keeps while it keeps damage,
 /// whatever became of the segments: damage kept with no piece failed
 /// (`Db::keep_damage`, a liar, since a real failure keeps its segment on
