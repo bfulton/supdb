@@ -795,7 +795,7 @@ impl Seg {
     /// section, on an open after a crash and nowhere else. Where there is no
     /// room to write it, the open goes on over the index in memory, and the
     /// next one composes it again. `None`, with nothing written, where it is
-    /// to be composed and `known` says that nobody verified the keys (`Unread`).
+    /// to be composed and `known` says that nobody verified the keys (`Unread`, `Reopened`).
     pub(super) fn open_ord(
         dir: &Path,
         name: &str,
@@ -808,8 +808,10 @@ impl Seg {
         let path = dir.join(oname);
         let row = key_row_crc(blob)?;
         let at = |p: &Path| {
-            crate::ordindex::OrdIndex::open_bound(p, blob.keys(), row)
-                .and_then(|ord| ord.of_ends(first_key, last_key))
+            crate::ordindex::OrdIndex::open_bound(p, blob.keys(), row).and_then(|ord| match known {
+                KeyRow::Reopened => Ok(ord),
+                _ => ord.of_ends(first_key, last_key),
+            })
         };
         // The temp name first: the seal's thread takes the one away as it
         // gives the other.
@@ -820,7 +822,7 @@ impl Seg {
         };
         let first = match found {
             Ok(ord) => return Ok(Some((ord, false))),
-            Err(_) if known == KeyRow::Unread => return Ok(None),
+            Err(_) if matches!(known, KeyRow::Unread | KeyRow::Reopened) => return Ok(None),
             Err(e) => e,
         };
         let b = Seg::read_around(blob, random, || Seg::ord_builder(blob, Walk::OrdRebuild))?;

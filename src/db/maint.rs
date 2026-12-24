@@ -3893,14 +3893,14 @@ impl Maint {
                 )
             };
             let plain = || {
-                Seg::open(
+                Seg::open_full(
                     &self.dir,
                     new,
                     self.advice_random(),
                     self.opts.read_advice != ReadAdvice::Normal,
                     self.opts.segment.checksums,
-                    KeyCheck::Never,
-                    &self.shared.store_checks,
+                    KeyRow::Reopened,
+                    None,
                 )
             };
             let opened = match segs[si].lazy.as_ref().and_then(|l| l.keys.clone()) {
@@ -3920,17 +3920,14 @@ impl Maint {
             seg.learned_from(&segs[si]);
             // A file nothing verified is not verified by a new name, and a
             // file verified is not unverified by one: the plain open above
-            // is `Never`'s for a segment whose checks were done or that
-            // nothing checks, so the old segment says which.
-            match segs[si].lazy.as_deref() {
-                Some(old) if old.unverified => {
-                    if let (Some(c), Some(new)) = (old.build_checks.get(), seg.lazy.as_deref()) {
-                        let _ = new.build_checks.set(c.clone());
-                    }
+            // is of a segment whose checks were done or that nothing checks,
+            // so the old segment says which.
+            if let Some(old) = segs[si].lazy.as_deref().filter(|old| old.unverified) {
+                let new = SegLazy::unverified();
+                if let Some(c) = old.build_checks.get() {
+                    let _ = new.build_checks.set(c.clone());
                 }
-                // Verified, or checked as read and opened so above.
-                _ if seg.lazy.as_deref().is_some_and(|l| l.unverified) => seg.lazy = None,
-                _ => {}
+                seg.lazy = Some(Box::new(new));
             }
             segs[si] = std::sync::Arc::new(seg);
         }

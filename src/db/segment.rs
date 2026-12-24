@@ -1083,6 +1083,10 @@ pub(super) enum KeyRow {
     /// Nothing, and nothing is asked of them: an ordered index is composed
     /// from no key of theirs.
     Unread,
+    /// As `Unread`, of a file this process reads under another name: its
+    /// ordered index was held to its keys as that name was opened, and keys
+    /// damaged since are their reads' to answer.
+    Reopened,
     /// That this process has just written them and their sync has not
     /// answered: the ordered index may stand under its temp name
     /// (`sync_landing`).
