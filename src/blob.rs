@@ -2617,7 +2617,7 @@ impl<B: Bytes> Blob<B> {
             return self.values_at_pieces(rank, f).map_err(crate::Error::from);
         };
         let read = idx.with_record_at(sec, rank, |exts, tail| {
-            self.read_exts_inline(rank, exts, tail, &mut f)
+            self.read_ranked(rank, exts, tail, &mut f)
         });
         match read {
             Some(read) => read,
@@ -3465,11 +3465,9 @@ impl<B: Bytes> Blob<B> {
     /// second way to fetch a block, for a source that lends by the piece
     /// -- took a register from the walk's loop over a partition whose
     /// values are all inline, four instructions an entry of a plain
-    /// store's scan through its form. `rank` is the record's, by which a run
-    /// in a block is held to lie past the last (`walked`).
+    /// store's scan through its form.
     pub fn read_exts_inline<F: FnMut(&[u8])>(
         &self,
-        rank: usize,
         exts: &[Ext],
         tail: &[u8],
         mut f: F,
@@ -3484,7 +3482,7 @@ impl<B: Bytes> Blob<B> {
                     .ok_or_else(|| corrupt("inline run runs past its record"))?;
                 crate::index::each_value(&tail[a..b], e, &mut |v| f(v)).map_err(corrupt)?
             } else {
-                self.read_block_run(rank, e, &mut f)?
+                self.read_block_run(e, &mut f)?
             };
         }
         Ok(n)
@@ -3492,11 +3490,34 @@ impl<B: Bytes> Blob<B> {
 
     /// The values of one run that lies in a block (`read_exts_inline`).
     #[inline(never)]
-    fn read_block_run<F: FnMut(&[u8])>(&self, rank: usize, e: &Ext, f: &mut F) -> Result<u64> {
-        self.walked(rank, e)?;
+    fn read_block_run<F: FnMut(&[u8])>(&self, e: &Ext, f: &mut F) -> Result<u64> {
         self.with_extent(*e, |run| {
             crate::index::each_value(run, e, &mut |v| f(v)).map_err(corrupt)
         })
+    }
+
+    /// `read_exts_inline` of the record at `rank`, each run in a block held to
+    /// lie past the last one (`walked`).
+    #[inline(always)]
+    fn read_ranked<F: FnMut(&[u8])>(
+        &self,
+        rank: usize,
+        exts: &[Ext],
+        tail: &[u8],
+        mut f: F,
+    ) -> crate::Result<u64> {
+        let mut n = 0u64;
+        for e in exts {
+            n += if e.is_inline() {
+                self.with_run(*e, tail, |run| {
+                    crate::index::each_value(run, e, &mut |v| f(v)).map_err(corrupt)
+                })?
+            } else {
+                self.walked(rank, e)?;
+                self.read_block_run(e, &mut f)?
+            };
+        }
+        Ok(n)
     }
 
     /// Every value of `key`, in append order, appended to `out` back to back
