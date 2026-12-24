@@ -452,23 +452,19 @@ scan_at_probe::scans
 # compiler leaves out of line of it.
 +land: supdb::db::Maint::merge_opts 0.0016
 +land: alloc::boxed::box_new_uninit 0.001
-# The same over thousands of partitions: a landing asks each whether it is
-# small enough to join, so that a store flushed in small batches keeps few; a
-# plan adds up the deletes over each range, so that a queue's are merged by
-# them; an open of a segment its writer gave the facts of, 1,821 in the run,
-# stores the count of its records with no value and asks whether there is one,
-# an instruction each; and a join's start and landing.
-+land_many: supdb::db::Maint::join_ranges 1.6
+# The same over thousands of partitions: a plan adds up the deletes over each
+# range, so that a queue's are merged by them.
 +land_many: supdb::db::Reader::merge_due_in 1.59
-+land_many: supdb::db::Seg::open_full 0.146
-+land_many: supdb::db::Maint::join_merge 0.0368
-+land_many: supdb::db::Maint::merge_opts 0.0032
 # Once a segment: the path beside which a writer of its caller's puts the
 # blocks it holds past a bound, made and dropped, and once a piece, whether the
 # writer spreads its syncs, in either layout.
 +seal: supdb::db::SegmentWriter::create 0.0013
 +seal: core::ptr::drop_glue (over the engine) 0.00285
 +seal: supdb::db::AlignedWriter::hashed_so_far 0.003
+# Once a write: whether the writer spreads its syncs.
++seal: supdb::db::AlignedWriter::write_buf_with 0.00088
+# Once a segment's file is made: whether one under its name is an error.
++seal: supdb::db::vault::make_rw 0.00116
 +commit_durable,commit_buffered: supdb::db::PieceWriter::create 0.0011
 +commit_durable,commit_buffered: supdb::db::AlignedWriter::stream_flush 0.0012
 # A key's values asked against an extent's count ahead of its bytes, so that a
@@ -768,7 +764,7 @@ scan_at_probe::scans
 # behind its merges, by its pieces or its deletes, what lies under a piece, and
 # a merge's options and the ends of a form's build as it starts and lands. Once
 # a landing, over the segments that stand.
-+land_many: supdb::db::Maint::join_ranges 4.68
++land_many: supdb::db::Maint::join_ranges 2.06
 +land_many: supdb::db::Maint::join_z_finishes 0.00445
 +land_many: supdb::db::Maint::may_join 0.00376
 +land_many: supdb::db::Maint::merge_opts 0.0032
