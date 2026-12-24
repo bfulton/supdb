@@ -1873,6 +1873,14 @@ pub(super) struct Trim {
     /// The last look: what it read, the bytes the caches held beside it,
     /// and when.
     pub(super) looked: Option<(Resident, usize, std::time::Instant)>,
+    /// The bytes handles have freed as they went over the store's life, and
+    /// as many of them as the last look was made after. A handle's memo is
+    /// in no count of the caches: resident at the look and still, it showed
+    /// as nothing moved (`worth`), and a store at rest kept the memos of
+    /// every handle that had gone. A form's are counted twice, which brings
+    /// a look forward.
+    pub(super) freed: usize,
+    pub(super) freed_then: usize,
 }
 
 impl Trim {
@@ -1892,17 +1900,6 @@ impl Trim {
     pub(super) fn saw(&mut self, anon: usize) {
         if let Some((_, _, most)) = &mut self.gave {
             *most = anon.max(*most);
-        }
-    }
-
-    /// `left` bytes that handles freed as they went, counted among what the
-    /// caches held at the last look (`worth`), since a memo's are in no
-    /// count of the caches: resident then as now, they showed as nothing
-    /// moved, and a store at rest kept every memo of the handles that had
-    /// gone. A form's are counted twice, which brings a look forward.
-    pub(super) fn freed(&mut self, left: usize) {
-        if let Some((_, had, _)) = &mut self.looked {
-            *had = had.saturating_add(left);
         }
     }
 
@@ -1932,7 +1929,9 @@ impl Trim {
         let Some((was, had, at)) = self.looked else {
             return true;
         };
-        let moved = anon.saturating_sub(was.anon) + had.saturating_sub(cached);
+        let moved = anon.saturating_sub(was.anon)
+            + had.saturating_sub(cached)
+            + self.freed.wrapping_sub(self.freed_then);
         moved >= due.saturating_sub(was.beyond) / 2
             || now.saturating_duration_since(at) >= TRIM_LOOK_AGAIN
     }
@@ -1954,6 +1953,7 @@ impl Trim {
         let looked = read()?;
         let held = looked.0;
         self.looked = Some(looked);
+        self.freed_then = self.freed;
         self.saw(held.anon);
         self.floor = self.floor.min(held.beyond);
         if held.beyond < self.due_at(stride, of) {
@@ -2000,6 +2000,8 @@ pub(super) fn trim_free_memory(shared: &Shared, stride: usize, of: TrimFor) {
     {
         let mut now = lock();
         trim.least = now.least;
+        // What went while the pages were given back is the next look's.
+        trim.freed = now.freed;
         *now = trim;
     }
     if let Some(gave) = gave {

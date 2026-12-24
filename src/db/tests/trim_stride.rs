@@ -273,10 +273,14 @@ fn a_look_is_worth_it_only_where_something_moved() {
     }
     // What handles freed as they went, their memos in no cache's count.
     for (left, is) in [(29, false), (1, true)] {
-        t.freed(left);
+        t.freed += left;
         assert_eq!(worth(&t, 1000, 500, TrimFor::Stride, now), is, "{left}");
     }
-    t.looked = Some((was, 500, now));
+    t.freed_then = t.freed;
+    assert!(
+        !worth(&t, 1000, 500, TrimFor::Stride, now),
+        "seen by a look"
+    );
     let old = now + TRIM_LOOK_AGAIN;
     assert!(worth(&t, 1000, 500, TrimFor::Stride, old));
     // What may stand past the stride counts for the stride's asker alone.
@@ -314,8 +318,14 @@ fn a_stores_own_bytes_are_the_most_since_its_last_trim() {
         .bytes
         .fetch_sub(200, AtomicOrdering::Relaxed);
     assert_eq!(sh.own_bytes(0), 500, "the most, with 100 held now");
-    trim_free_memory(&sh, 1, TrimFor::Quiet);
-    assert_eq!(sh.trims.load(AtomicOrdering::Relaxed), 1, "premise");
+    // The allocator is the process's: another test's trim leaves this one
+    // nothing to give back until something more is freed.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while sh.trims.load(AtomicOrdering::Relaxed) == 0 {
+        assert!(std::time::Instant::now() < end, "premise: a trim made");
+        drop((0..256).map(|_| vec![1u8; 4096]).collect::<Vec<_>>());
+        trim_free_memory(&sh, 1, TrimFor::Quiet);
+    }
     assert_eq!(sh.own_bytes(0), 100, "after a trim");
     sh.retired_forms
         .bytes
