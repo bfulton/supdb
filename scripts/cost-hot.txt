@@ -577,3 +577,15 @@ scan_at_probe::scans
 # A seal's landing, 15 instructions each: its source that ships is as it was,
 # and they lie over the lines of what is inlined into it, four at most at one.
 +land: supdb::db::Maint::land_front 0.0012
+# An ordered run's fresh block is given its pages 64 KiB at a time and no longer
+# whole. The step's end is tested where the block's room was, 16 instructions
+# fewer a put in `ByteArena::reserve_contig`, and what a step or a new block does
+# stands in functions of its own.
++load_durable,commit_durable: supdb::db::ByteArena::contig_past 0.027
++load_buffered,commit_buffered: supdb::db::ByteArena::contig_past 0.12
++merge: supdb::db::ByteArena::contig_past 0.06
++commit_durable: supdb::db::ByteArena::pages_to 0.004
++commit_buffered: supdb::db::ByteArena::pages_to 0.01
++commit_durable: supdb::db::ByteArena::contig_blocks 0.0031
++commit_buffered: supdb::db::ByteArena::contig_blocks 0.0072
++land: supdb::db::ByteArena::with_shift 0.0008
