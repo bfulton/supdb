@@ -52,6 +52,28 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   row, the check of an unnamed segment reads what it needs and not the whole
   file, and both opens read level with RocksDB's, growing with what the log
   holds and not with the store.
+- **The wait for the device at the reopening of a store that synced nothing.**
+  An open after a process's death writes what that process left of its log to the
+  device, waits, and reads it back before it answers (`vault::from_device`). A
+  store killed with nothing synced so reopens slower than it must. Sealing the
+  replayed table as the open ends, and resting nothing on the log until that
+  seal's slot lands, would take the wait out. What it has to keep: a commit an
+  earlier life synced is named by the life after it; a log file replayed so is
+  relied on by nothing again, and the log goes on in a new file; every word that
+  says a sync covered something starts from the sequence the slot covers or what
+  the walk found named, whichever is greater; the directory is fsynced before
+  the first slot; and a commit whose sync is due has the seal made before it logs
+  its batch. An open that takes a run, `SyncPolicy::Always` and a log too small
+  to be worth a segment keep today's step. Short of that, the wait can go behind
+  the replay, its verdict asked before anything the replay made is published or
+  removed. Reading the pages again cannot be spared on their being dirty: one
+  append dirties its whole folio, over bytes whose first write failed. The
+  extent map (`FIEMAP`) shows such a block as unwritten, but not one written over
+  in place. Done when `supdb-ingest:recover`, shuffled, reads no slower from ten
+  thousand keys to three hundred thousand than an open that takes the log from
+  the page cache, with a power cut at each step between the open and the slot,
+  and a changed bit in a synced commit's record refused after a life that synced
+  nothing.
 - **The forms stood down through point operations.** On one thread FASTER leads
   mixes A and F with adjacent hot keys and scrambled mix D at every size in
   memory, and the smaller sizes of most others, because the scans' forms are

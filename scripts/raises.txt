@@ -547,7 +547,7 @@ tests/data/door.txt	thread src/litmus.rs *	0	1	the wait of a round the litmus te
 tests/data/couplings.txt	src/db.rs vault::Link test	0	4	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 tests/data/couplings.txt	src/db.rs vault::NO_LINK code	0	2	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there, the writer notes it at each freeze and a refusal names it
 tests/data/couplings.txt	src/db.rs vault::OLD_FORM test	0	9	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
-tests/data/couplings.txt	src/db.rs vault::Place code	0	12	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there, the writer notes it at each freeze and a refusal names it
+tests/data/couplings.txt	src/db.rs vault::Place code	0	11	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there, the writer notes it at each freeze and a refusal names it
 tests/data/couplings.txt	src/db.rs vault::Place test	0	6	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 tests/data/couplings.txt	src/db.rs vault::under code	8	14	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there, the writer notes it at each freeze and a refusal names it; and an open asks whether its store is under a cipher before it takes the ordered indexes from the device (Db::from_device)
 tests/data/couplings.txt	src/db.rs vault::under code	14	15	the head of the log file the store begins, or an open goes on in, is noted for the slots that come to need it first (Wal::note_begun_sealed): a slot says no place in a file it retires
@@ -570,7 +570,8 @@ tests/data/door.txt	allow src/db.rs RunWalk::doubted	0	1	an open maps a run's fi
 tests/data/unreached.txt	src/blob.rs fn sparse_fence_ranges_via_opts	9	12	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
 tests/data/unreached.txt	src/blob.rs impl<B:Bytes>SparseBlob<B>::fn open_with	10	12	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
 tests/data/unreached.txt	src/blob.rs impl<B:Bytes>Blob<B>::fn open_with	7	8	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
-tests/data/unreached.txt	src/blob.rs impl<B:Bytes>SparseBlob<B>::fn checked	0	8	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/unreached.txt	src/blob.rs impl<B:Bytes>SparseBlob<B>::fn checked	0	1	the line that was `verify_span`'s, whose place the function took: a checksum row shorter than the pieces the open counted in it
+tests/data/unreached.txt	src/blob.rs impl<B:Bytes>SparseBlob<B>::fn checked	1	8	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
 tests/data/unreached.txt	src/blob.rs impl<B:Bytes>Blob<B>::fn intersect_exts	0	3	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
 tests/data/unreached.txt	src/blob.rs impl<B:Bytes>Blob<B>::fn with_lookup	0	2	the function is the base's, whose list says fewer: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
 tests/data/unreached.txt	src/blob.rs impl<B:Bytes>Blob<B>::fn apart_bytes	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
