@@ -6,8 +6,8 @@ use supdb_bench::bound::{Bound, Want};
 use supdb_bench::ledger::{self, Ledger};
 use supdb_bench::workload::KeyShape;
 use supdb_bench::{
-    cells, engines, env, figures, gate, line, long, long_figures, memory, moves, readme, row, run,
-    Scale,
+    cells, duet, engines, env, figures, gate, line, long, long_figures, memory, moves, readme, row,
+    run, Scale,
 };
 
 /// Every allocation counted by its thread (`alloc_census`), in a build
@@ -446,6 +446,8 @@ fn main() {
         );
         std::process::exit(2);
     }
+    // Before anything is allocated that a pass may read.
+    duet::scatter();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         Some("run") => cmd_run(Args(args[1..].to_vec())),

@@ -18,6 +18,7 @@
 
 use crate::absent::{self, load as load_absent};
 use crate::bound::{Bound, BoundStat};
+use crate::duet::Clock;
 use crate::engines::{self, Batch, Engine, Features, ZState};
 use crate::env::{self, IoCounters};
 use crate::gate;
@@ -6844,7 +6845,7 @@ fn recover_store_w<const N: usize>(
         .key_into(load_key(perm.as_ref(), size.saturating_sub(1)), &mut kb);
     prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
     phase_mark(arm, workload, "start");
-    let t = Instant::now();
+    let t = Clock::start();
     let mut e = engines::reopen_sized(
         arm,
         dir,
@@ -6854,7 +6855,7 @@ fn recover_store_w<const N: usize>(
     let replayed = e
         .replayed()
         .map(|r| [r.log_bytes, r.table_bytes, r.seal_threshold]);
-    let t = Instant::now();
+    let t = Clock::start();
     let got = e.get(&kb)?;
     let first_s = t.elapsed().as_secs_f64();
     phase_mark(arm, workload, "end");
@@ -9712,7 +9713,7 @@ fn load_w<const N: usize>(
     // Before the clock, since a duet's sides meet here.
     phase_mark(e.name(), "load", "start");
     let io0 = IoCounters::read_now();
-    let t = Instant::now();
+    let t = Clock::start();
     let (mut tc, mut tfirst, mut tmax, mut nc) = (0f64, 0f64, 0f64, 0usize);
     let mut commits = Hist::new();
     let flt0 = minflt_self();
@@ -9728,7 +9729,7 @@ fn load_w<const N: usize>(
         km.key_into(order(i), &mut kb);
         buf.push_key(&kb, payload.get(&mut vrng));
         if buf.len() == plan.batch {
-            let t0 = Instant::now();
+            let t0 = Clock::start();
             flush(&mut buf, e)?;
             let el = t0.elapsed();
             commits.record(el.as_nanos() as u64);
@@ -9744,7 +9745,7 @@ fn load_w<const N: usize>(
             }
         }
     }
-    let t0 = Instant::now();
+    let t0 = Clock::start();
     let last = !buf.is_empty();
     flush(&mut buf, e)?;
     let el = t0.elapsed();
@@ -9760,7 +9761,7 @@ fn load_w<const N: usize>(
     // (`Db::merge_in_flight_bytes`): read under the phases line alone, and
     // its read taken off the load's clock.
     let (at_sync, tread) = if phases {
-        let tr = Instant::now();
+        let tr = Clock::start();
         let c = e.counters();
         let get = |n: &str| c.iter().find(|x| x.0 == n).map_or(0.0, |x| x.1);
         (
@@ -9770,7 +9771,7 @@ fn load_w<const N: usize>(
     } else {
         ((0.0, 0.0), 0.0)
     };
-    let ts = Instant::now();
+    let ts = Clock::start();
     e.sync()?;
     let tsync = ts.elapsed().as_secs_f64();
     let secs = t.elapsed().as_secs_f64() - tread;
@@ -13777,6 +13778,20 @@ mod tests {
         let p99 = Tail::of(&h).p99_us;
         assert_eq!(e.batches, 1);
         assert!(p99 >= 2_000.0, "a load of one short batch times it: {p99}");
+    }
+
+    /// The passes a few turns on the CPU long, a load with its commits and an
+    /// open with its first read, are timed by the clock that leaves the other
+    /// side's turns out.
+    #[test]
+    fn a_pass_of_a_few_turns_reads_the_duets_clock() {
+        let src = include_str!("run.rs");
+        for pass in ["fn load_w<", "fn recover_store_w<"] {
+            let body = &src[src.find(pass).unwrap()..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(body.contains("Clock::start()"), "{pass}");
+            assert!(!body.contains("Instant::now()"), "{pass}");
+        }
     }
 
     /// An engine that says when its first batch is written, and keeps none.

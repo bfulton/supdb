@@ -44,7 +44,7 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 git init -q "$tmp"
-git -C "$tmp" fetch -q --depth 1 https://github.com/microsoft/FASTER.git "$pin"
+sh "$bench/scripts/fetch.sh" "$tmp" https://github.com/microsoft/FASTER.git "$pin"
 git -C "$tmp" checkout -q FETCH_HEAD
 got=$(git -C "$tmp" rev-parse HEAD)
 if [ "$got" != "$pin" ]; then

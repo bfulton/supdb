@@ -991,11 +991,8 @@ Work on what holds the engine, not on the engine itself.
   with a red input, and a tree that pays nothing reads green.
 - **A count that moves with its source unchanged.** `Reader::patch_block`
   counts one instruction a call more in `land` with its source and its
-  callees' the same. And `memcmp` takes a longer path near the end of a page,
-  so the length of the environment moves a count past its allowance. Done when
-  a bisect of the branch against `283d193e` names the hunk, and placement
-  cannot move a verdict, with one binary under two environments green and an
-  added compare red.
+  callees' the same. Done when a bisect of the branch against `283d193e` names
+  the hunk.
 - **An install ends where a refresh fails on a source it does not use.**
   `scripts/apt.sh` stops when any source refuses `apt-get update`, one its
   packages do not come from included. Done when it goes on where its own

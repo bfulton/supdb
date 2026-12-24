@@ -1046,6 +1046,112 @@ fn a_handles_cursors_and_scans_keep_the_cache_to_its_budget_together() {
     assert!(over.is_empty(), "past a budget of {cache}: {over:?}");
 }
 
+/// Past the cache's second line every walk of a caller's waits for the
+/// thread that gives units back, a scan's and a cursor's page alike: with
+/// that thread held, what is read past the line is a walk's bytes a wait. By
+/// the writer, by a handle, and by a cursor through a snapshot.
+#[test]
+fn a_walk_past_the_caches_second_line_waits_whichever_it_is() {
+    let _quiet = one_at_a_time();
+    let n = 300_000;
+    let cache: u64 = 2 << 20;
+    // The line, six units over the budget, and a walk: the bytes it rests
+    // at and the units they lie in.
+    let (line, walk) = (cache + (6 << 20), 6 << 20);
+    let dir = common::scratch_name("walks-wait");
+    let o = Options {
+        encryption: Encryption::Cipher(cipher(12).cache_bytes(cache)),
+        ..small()
+    };
+    let mut db = Db::create(&dir, o.clone()).unwrap();
+    fill(&mut db, n);
+    drop(db);
+    let mut over = Vec::new();
+    for by in ["scan", "writer's cursor", "handle's", "snapshot's"] {
+        let db = Db::open(&dir, o.clone()).unwrap();
+        let h = db.reader().unwrap();
+        let mut seen = 0u32;
+        let mut walked = |mut c: supdb::db::Cursor| {
+            while c.next_value().unwrap().is_some() {
+                seen += 1;
+            }
+        };
+        db.hold_cipher_evictor(true);
+        let was = db.cipher_counts().unwrap().cache.breaths;
+        match by {
+            "scan" => {
+                h.scan(b"", usize::MAX, kv(&mut |_, _| seen += 1)).unwrap();
+            }
+            "writer's cursor" => walked(db.cursor(b"", usize::MAX)),
+            _ => {
+                if by == "snapshot's" {
+                    h.snapshot();
+                }
+                walked(h.cursor(b"", usize::MAX));
+            }
+        }
+        let c = db.cipher_counts().unwrap().cache;
+        db.hold_cipher_evictor(false);
+        assert_eq!(seen, n, "{by}");
+        assert!(c.peak > line + 2 * walk, "the premise: {by}: {c:?}");
+        let waits = c.breaths - was;
+        if c.peak > line + (waits + 1) * walk {
+            over.push(format!("{by}: {} bytes at {waits} waits", c.peak));
+        }
+    }
+    assert!(over.is_empty(), "past the line at {line}: {over:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cursor walked inside a scan's callback waits for nobody, however far
+/// past its lines the cache is: the scan lends its callback bytes, which the
+/// thread the cursor would wait for could not give back, and which a cursor
+/// that said its handle holds nothing would have it give back under the
+/// callback. The cursor hands over what it does outside one.
+#[test]
+fn a_cursor_inside_a_scans_callback_does_not_wait() {
+    let _quiet = one_at_a_time();
+    let (n, cache) = (200_000, 2 << 20);
+    let dir = common::scratch_name("cursor-in-callback");
+    let o = Options {
+        encryption: Encryption::Cipher(cipher(12).cache_bytes(cache)),
+        ..small()
+    };
+    let mut db = Db::create(&dir, o.clone()).unwrap();
+    fill(&mut db, n);
+    drop(db);
+    let db = Db::open(&dir, o).unwrap();
+    db.hold_cipher_evictor(true);
+    // Past the second line from here on, since nothing is given back.
+    let h = db.reader().unwrap();
+    h.scan(b"", n as usize / 2, kv(&mut |_, _| ())).unwrap();
+    let cache_of = |db: &Db| db.cipher_counts().unwrap().cache;
+    let c = cache_of(&db);
+    assert!(c.held > cache + (6 << 20), "the premise: {c:?}");
+    assert!(c.breaths > 0, "the premise: outside a callback it waits");
+    let (mut scanned, mut walked) = (0u32, 0u32);
+    let from = k(n / 2);
+    let mut see = |key: &[u8], value: &[u8]| {
+        scanned += 1;
+        if scanned > 1 {
+            return;
+        }
+        let (was, lent) = (cache_of(&db).breaths, (key.to_vec(), value.to_vec()));
+        let mut c = h.cursor(&k(n / 2), 20_000);
+        while c.next_value().unwrap().is_some() {
+            walked += 1;
+        }
+        assert_eq!(cache_of(&db).breaths, was, "a wait inside the callback");
+        assert!((key, value) == (&lent.0[..], &lent.1[..]), "lent still");
+    };
+    h.scan(&from, 10, kv(&mut see)).unwrap();
+    assert_eq!((scanned, walked), (10, 20_000));
+    db.hold_cipher_evictor(false);
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A snapshot taken inside a read of its handle's, in the read's callback,
 /// says at the read's end what a snapshot taken outside one says at once:
 /// that it holds nothing of the cache until its next read. Until then its
@@ -1818,8 +1924,9 @@ fn a_scan_into_wider_records_keeps_the_cache_to_its_budget() {
                 (dead == "piece", dead == "table"),
                 "the premise: where the deletes are"
             );
-            let before = db.cipher_counts().unwrap().cache.peak;
-            assert!(before < 32 << 20, "the premise: the open's own {before}");
+            // The open's own is another line's: it reads each piece's keys
+            // whole.
+            db.restart_cipher_peak();
             let mut at = 0u32;
             let mut see = |k: &[u8], v: &[u8]| {
                 if gone.contains(&at) {

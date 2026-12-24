@@ -1010,6 +1010,22 @@ one it takes from the other, and the ratio of their rates stands. The method
 is that of Bulej et al., *Duet Benchmarking* (2020), with one CPU for their
 two.
 
+Both leave their meeting alike: once both have come they sleep to one moment
+and wake by turns, one first in one round and the other in the next. The side
+that came last, were it to go straight on, would start its clock with the rest
+of its turn on the CPU and then wait out a whole one of the other's.
+
+A load, each of its commits and an open last a few turns or less, so the clock
+of each leaves out what its thread waited for the CPU, able to run, by the
+kernel's own count (`/proc/thread-self/schedstat`). By the wall, one part in
+twenty more of work can read as twice the time. What the thread waits for the
+device or for another thread stays in. A pass of two hundred milliseconds or
+more has the turns of both in it and is timed by the wall.
+
+A rate found slower is printed run by run, and `pair.yml` makes named tests
+again on machines of their own (`duets`, `machines`): what is one processor's
+reads so there, and what is the engine's reads so on each.
+
 - **A test** is an arm, a pass and a size, run alone. A run is one rep of it,
   without the floors.
 - **One suite** is over both engines: the head's, or the base's where the
@@ -1025,6 +1041,14 @@ two.
   the distances within one function's code and its frame are the same in every
   order, so a loss that lies there is the same in all of them and is not
   averaged out.
+- **Where memory lies** is another in every run too, and on both sides alike. A
+  block lies where the ones before it left off, the same in every run of one
+  build and elsewhere in the next: commits that changed nothing a read runs
+  were level, three and seven in a hundred slower at point reads on one CPU
+  model. So both sides are started by paths of one length, and each gives up a
+  block of every heap before it does anything, as long as the run says
+  (`duet::scatter`). To sample a layout as one samples a rate is Curtsinger and
+  Berger's, *Stabilizer* (2013).
 - **The verdict** is read after 8, 12, 18, 27 and 40 runs, by Student's t over
   the runs' log ratios. *Slower* is by two in a hundred at least, at a chance
   of one in a hundred thousand, and has to hold by the runs' signs as well,

@@ -131,6 +131,7 @@ for g in $groups; do
       sh scripts/pair-gate.sh --self-test
       sh scripts/target.sh --self-test
       sh scripts/whole.sh --self-test
+      sh scripts/fetch.sh --self-test
       python3 scripts/rocksdb_platform.py
       ;;
     figures)

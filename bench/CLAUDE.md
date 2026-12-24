@@ -76,10 +76,6 @@ in the same class. There are no claims and no expected states.
   options the arm was opened with.
 - What an arm cannot have is excused by name in `engines::ALLOWED_GAPS`,
   never by dropping the axis. What it has a setting for is set.
-- A change to a comparator's version, its options or its build flags
-  dispatches `comparators.yml` by hand on its branch, and a failure is read
-  over several runs: the check reads each side once, minutes apart, and
-  nothing else runs it.
 - A policy field that follows the engine is an `Option` resolved through
   `supdb::Options::default()`. A default stated twice is two defaults
   (`scripts/policy_defaults.py`).

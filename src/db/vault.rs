@@ -5932,11 +5932,12 @@ impl File {
         }
     }
 
-    /// The pages of `len` bytes at `at` handed to the device, waiting for
-    /// nothing: `sync_file_range` with the write flag on Linux, where it
+    /// The pages of `len` bytes at `at` handed to the device, waiting for none
+    /// to be written: `sync_file_range` with the write flag on Linux, where it
     /// is a hint the later fsync is shorter for; nothing on another
     /// platform, and nothing on an error, since the fsync that follows
-    /// writes whatever this did not.
+    /// writes whatever this did not. A device with much to write already
+    /// makes the caller wait for room in its queue.
     #[inline]
     pub(crate) fn start_writeback(&self, at: u64, len: u64) {
         #[cfg(target_os = "linux")]
@@ -6038,11 +6039,14 @@ impl File {
     }
 
     /// The pages of `[at, at + len)` the page cache holds, a length of
-    /// nothing reaching the file's end: `mincore` over a read-only shared
-    /// mapping of the range's pages, which faults nothing in and is unmapped
-    /// before the count returns, so the kernel's answer and not the store's
-    /// record of what it asked. `None` where the count cannot be made, and
-    /// off Linux.
+    /// nothing reaching the file's end: `mincore` over a shared mapping of
+    /// the range's pages that gives no access, which faults nothing in and is
+    /// unmapped before the count returns, so the kernel's answer and not the
+    /// store's record of what it asked. No access, since valgrind reads the
+    /// head of every file mapped to be read, looking for a program's tables,
+    /// and those pages would then be found held behind each drop of an open
+    /// it counts (scripts/cost-red.sh, D). `None` where the count cannot be
+    /// made, and off Linux.
     pub(crate) fn cached_pages(&self, at: u64, len: u64) -> Option<u64> {
         let pages = self.pages_cached(at, len)?;
         Some(pages.iter().filter(|b| **b & 1 != 0).count() as u64)
@@ -6068,14 +6072,14 @@ impl File {
             let first = at & !(page - 1);
             let span = usize::try_from((at + len).next_multiple_of(page) - first).ok()?;
             let off = libc::off_t::try_from(first).ok()?;
-            // SAFETY: a read-only shared mapping of pages of an open file,
-            // nothing read through it, and unmapped below before the
-            // function returns.
+            // SAFETY: a shared mapping of pages of an open file, which nothing
+            // can be read through, and unmapped below before the function
+            // returns.
             let base = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
                     span,
-                    libc::PROT_READ,
+                    libc::PROT_NONE,
                     libc::MAP_SHARED,
                     fd,
                     off,
@@ -6324,6 +6328,16 @@ impl File {
             });
         }
         false
+    }
+
+    /// The filesystem's block, the least of a file it writes at once; a
+    /// page where it does not say.
+    fn block(&self) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        match self.kept() {
+            Kept::Os(f) => f.metadata().map_or(4096, |m| m.blksize()),
+            _ => 4096,
+        }
     }
 
     /// The file's inode number, for a test's seam that names which file a
@@ -6870,8 +6884,7 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// file that can be made again from others, and is held to a checksum of its
 /// own at each open, needs none. Off Linux, where there is neither the
 /// advice nor the count, every page is written again where it lies, for the
-/// store's next sync of the file to cover, and the answer says so: `true`
-/// where the file was written and not synced.
+/// store's next sync of the file to cover, and the answer says so.
 ///
 /// A page the device took may still be in the device's own cache, so the
 /// policy's sync is owed as before.
@@ -6883,7 +6896,21 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// does not find is out of the cache or not filled, and is read again.
 ///
 /// Under a cipher a segment is its envelope, the file on the device.
-pub(crate) fn from_device(path: impl AsRef<Path>, synced: bool) -> Result<bool> {
+pub(crate) fn from_device(path: impl AsRef<Path>, synced: bool) -> Result<Taken> {
+    from_device_but(path, synced, 0, 0)
+}
+
+/// `from_device` of a file whose own words say that a sync covered what
+/// stands between its first `head` bytes and the place `from`: its pages
+/// there are left, and the rest taken from the device, from the start of the
+/// filesystem's block that holds `from`, which is the least it writes. A
+/// file whose pages stay held is copied whole.
+pub(crate) fn from_device_but(
+    path: impl AsRef<Path>,
+    synced: bool,
+    head: u64,
+    from: u64,
+) -> Result<Taken> {
     let path = path.as_ref();
     #[cfg(feature = "cipher")]
     if let Behind::Vault(v, name) = behind(path) {
@@ -6891,9 +6918,22 @@ pub(crate) fn from_device(path: impl AsRef<Path>, synced: bool) -> Result<bool> 
             true => Some(v.real().join(&name)),
             false => v.envelope(&name),
         };
-        return at.map_or(Ok(false), |p| taken(&p, HELD_ENVELOPE, synced));
+        return at.map_or(Ok(Taken::Dropped), |p| {
+            taken(&p, HELD_ENVELOPE, synced, (head, from))
+        });
     }
-    taken(path, HELD, synced)
+    taken(path, HELD, synced, (head, from))
+}
+
+/// What became of a file an open took from the device (`from_device`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Taken {
+    /// Its pages given back, or none there to give.
+    Dropped,
+    /// Another file under its name, durable.
+    Copied,
+    /// Written again where it lies, and not synced.
+    Written,
 }
 
 /// The temp names a held file is copied under (`copied_anew`): of a seal's
@@ -6902,32 +6942,54 @@ const HELD: &str = "seal-held.tmp";
 #[cfg(feature = "cipher")]
 const HELD_ENVELOPE: &str = "x-held.tmp";
 
-/// `from_device` of a file of the directory's own, a copy of it made under
+/// `from_device_but` of a file of the directory's own, a copy of it made under
 /// the name `tmp` beside it.
-fn taken(path: &Path, tmp: &str, synced: bool) -> Result<bool> {
+fn taken(path: &Path, tmp: &str, synced: bool, (head, from): (u64, u64)) -> Result<Taken> {
     let f = match open(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Taken::Dropped),
         f => f?,
     };
     if cfg!(target_os = "linux") {
-        for ask in 0..=DROP_ASKS {
-            if ask > 0 {
-                let _ = f.written_back(0, 0);
+        let len = f.len()?;
+        // A range that ends or begins inside a folio, the run of pages the
+        // cache holds as one, leaves the folio whole, and a folio is aligned
+        // to its own size: where the count finds pages held once they are
+        // written back, the range is taken to wider boundaries, and the file
+        // whole at the last.
+        let steps = [f.block(), 128 << 10, 2 << 20];
+        let parts = |step: u64| {
+            let upto = head.div_ceil(step).saturating_mul(step);
+            let from = from - from % step;
+            match head == 0 || from <= upto {
+                // A length of nothing reaches the file's end, however it grew.
+                true => [None, Some((0, 0))],
+                false => [Some((0, upto)), (from < len).then_some((from, 0))],
             }
-            f.drop_all();
-            if f.cached_pages(0, 0) == Some(0) || f.in_memory() {
-                return Ok(false);
+        };
+        let twice = steps.into_iter().flat_map(|s| [s, s]);
+        let whole = std::iter::repeat_n(u64::MAX, DROP_ASKS as usize + 1);
+        for step in twice.chain(whole) {
+            let mut out = true;
+            for (at, n) in parts(step).into_iter().flatten() {
+                f.drop_range(at, n);
+                if f.cached_pages(at, n) != Some(0) {
+                    out = false;
+                    let _ = f.written_back(at, n);
+                }
+            }
+            if out || f.in_memory() {
+                return Ok(Taken::Dropped);
             }
         }
         let tmp = path.with_file_name(tmp);
         return copied_anew(&f, path, &tmp, synced)
-            .map(|()| false)
+            .map(|()| Taken::Copied)
             .inspect_err(|_| {
                 let _ = remove_file(&tmp);
             });
     }
     copy_bytes(&f, &open_write(path)?)?;
-    Ok(f.len()? > 0)
+    Ok(Taken::Written)
 }
 
 /// `f`, the file at `path`, made anew: its bytes copied to `tmp`, that file
@@ -8720,7 +8782,12 @@ pub(crate) mod tests {
             // it is mapped.
             let m = unsafe { memmap2::Mmap::map(&f) }.unwrap();
             assert_eq!(m[..], bytes[..], "premise: every page mapped");
-            assert!(!from_device(&p, true).unwrap());
+            let want = if device {
+                Taken::Copied
+            } else {
+                Taken::Dropped
+            };
+            assert_eq!(from_device(&p, true).unwrap(), want);
             let made = std::fs::metadata(&p).unwrap().ino() != before;
             assert_eq!(made, device, "{}", d.display());
             assert_eq!(std::fs::read(&p).unwrap(), bytes);

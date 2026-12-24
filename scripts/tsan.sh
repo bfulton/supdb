@@ -5,7 +5,7 @@
 # the sanitizer, run by the `tsan` group of scripts/check.sh.
 #
 #   sh scripts/tsan.sh            # prints `tsan: ok (...)`
-#   SAN_ONLY="settle share" sh scripts/tsan.sh   # those alone, by hand
+#   SAN_LEG="settle share" sh scripts/tsan.sh   # those alone, and no more built
 #   sh scripts/tsan.sh --install  # installs the pinned nightly and stops
 #   sh scripts/tsan.sh --nightly  # prints its name (scripts/asan.sh)
 #
@@ -13,8 +13,9 @@
 # on both sides, and a plain copy at any of them is a data race that every
 # test passes, since a torn copy is thrown away: only the sanitizer sees it.
 # The verdict is every report the sanitizer makes but a thread leak, which
-# is off (`report_thread_leaks=0`): the store's threads outlive a test,
-# which is not memory unsafety. A data race and a use after free have titles
+# is off (`report_thread_leaks=0`): no thread of a store runs past its close
+# or its drop, which the library's own tests hold, and what the sanitizer's
+# word on leaks would add is open (ROADMAP.md). A data race and a use after free have titles
 # of their own, the tests print `ok` past either, and either fails. It fails
 # too where a binary's tests fail, and where one ran no test or printed no
 # result ("did not run" is a failure, not a pass).
@@ -24,7 +25,9 @@
 # test that reads a box another thread freed, which has to be reported as
 # that, or the run has shown nothing about the tree. The copy stands under
 # target/tsan, so cargo reads the configuration the tree's builds read, and
-# is removed at the end.
+# is removed at the end. Where SAN_LEG names what is run (scripts/sanbins.py)
+# they run if it names `red`, as one of CI's legs does for all of them
+# (.github/workflows/main.yml).
 #
 # Needs a nightly toolchain with its sources (`-Zsanitizer`, `-Zbuild-std`),
 # where alone the sanitizer is, so this group alone runs outside
@@ -114,6 +117,7 @@ run() {
   echo "$reports $passed"
 }
 
+reds() {
 # 1. The red inputs, in a copy of the tree: the lean read's copy plain again,
 # and a read of what another thread freed.
 cp -R "$root/src" "$root/tests" "$root/examples" "$root/Cargo.toml" "$root/Cargo.lock" "$copy/" ||
@@ -168,26 +172,28 @@ grep -q '^WARNING: ThreadSanitizer: heap-use-after-free' "$work/red-freed.log" |
   fail "the red input's report is not of a use after free ($work/red-freed.log)"
 }
 echo "tsan: the red input reports a read of a freed box"
+}
+case " ${SAN_LEG:-red} " in
+*" red "*) reds ;;
+*) echo "tsan: the red inputs are not run here, but where SAN_LEG names red (.github/workflows/main.yml)" ;;
+esac
 
-# 2. The tree. A target directory of its own: with one for both, cargo took
-# the red copy's build of the crate for the tree's.
+# 2. The tree: what is left out of it, and the rest built and run.
 cd "$root" || exit 1
 export TSAN_OPTIONS="$TSAN_OPTIONS exitcode=0"
-CARGO_TARGET_DIR="$work/target-tree" cargo +"$NIGHTLY" test -Zbuild-std --target $host \
-  --profile checked --features cipher --tests --no-run --message-format=json \
-  > "$work/build.json" || fail "the build failed"
 litmus="it counts how often the processor reorders two threads, which the sanitizer's own work hides"
 trim="it waits for a trim of the C library's allocator, and the sanitizer has its own"
 cuts="it opens a store at every step of a run, one after another, and does not end in half an hour"
 fork="the sanitizer ends a child forked beside threads where it starts one or lets go of one of its parent's"
 long="it does not end in a quarter hour, and tests/fuzz.rs reads the same forms"
-# What only the fuzz reads: the forms and the options varied.
-export ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_ZPAGES=1
-python3 scripts/sanbins.py tsan "WARNING: ThreadSanitizer: " "$work/logs" \
+locked="it asks the kernel to lock its pages, and the sanitizer answers that call itself"
+set -- \
   "source=it reads the tree's text and runs nothing of the engine" \
   "keydump=it reads its own core, and finds a key in the sanitizer's shadow of it" \
   "lib::db::*litmus::*=$litmus" \
   "lib::db::pager::tests::pairs::*=$litmus" \
+  "lib::db::pager::tests::the_child_reads_through_a_cache_of_locked_pages=$locked" \
+  "lib::db::pager::tests::a_process_that_locks_its_memory_gets_the_caches_back=$locked" \
   "lib::db::room_order::*=$litmus" \
   "resident=it measures what the allocator's trim returns, and the sanitizer has its own allocator" \
   "db::a_cache_kept_to_fit_gives_the_allocator_back*=$trim" \
@@ -197,5 +203,14 @@ python3 scripts/sanbins.py tsan "WARNING: ThreadSanitizer: " "$work/logs" \
   "lock::a_forked_child_keeps_stores_beside_its_parents_handle_on_a_closed_one=$fork" \
   "power=$cuts" "everysync=$cuts" "zpages=$long" \
   "durable::every_honest_power_cut*=$cuts" \
-  "durable::damage_to_a_paged_log*=$cuts" \
-  < "$work/build.json"
+  "durable::damage_to_a_paged_log*=$cuts"
+what=$(python3 scripts/sanbins.py --build "$@") || fail "no test binary to build"
+# A target directory of its own: with one for both, cargo took the red copy's
+# build of the crate for the tree's.
+# shellcheck disable=SC2086
+CARGO_TARGET_DIR="$work/target-tree" cargo +"$NIGHTLY" test -Zbuild-std --target $host \
+  --profile checked --features cipher $what --no-run --message-format=json \
+  > "$work/build.json" || fail "the build failed"
+# What only the fuzz reads: the forms and the options varied.
+export ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_ZPAGES=1
+python3 scripts/sanbins.py tsan "WARNING: ThreadSanitizer: " "$work/logs" "$@" < "$work/build.json"

@@ -551,7 +551,8 @@ same](rust.md#damage).
 
 Segments are read through mappings, so their bytes are the kernel's page
 cache, taken back under pressure. The process
-holds the tables, a sorted view of them for scans, the block cache (merged
+holds the tables, two pools of freed blocks of at most 64 MiB each, a sorted
+view of the tables for scans, the block cache (merged
 results of scans, no [disk blocks](glossary.md#the-standard-terms)), the filters,
 and what seals and merges have in flight. Frozen tables have a budget
 (`Options::frozen_bytes`), the writer's block cache another, and the callers'
@@ -582,12 +583,11 @@ answers:
   contract](rust.md#a-stores-files)): a signal handler is the host program's.
 - **Performance out of core.** The kernel evicts pages on few threads, faults
   contend for the page table, and unmapping a page interrupts the other cores
-  to clear their TLBs. The store pays all three when it is larger than memory.
-  It lowers the rate: the compact form shrinks the pages in use, a raw file's
+  to clear their TLBs. The store pays all three when larger than memory, and
+  lowers the rate: the compact form shrinks the pages in use, a raw file's
   pages are dropped in one call once a form serves
-  (`Options::zpages_drop_raw`), and large blocks are pooled instead of unmapped
-  (`src/db/blocks.rs`). The suite does not measure this cost on machines of
-  many cores.
+  (`Options::zpages_drop_raw`), and large blocks are pooled, not unmapped
+  (`src/db/blocks.rs`). The suite does not measure this cost on many cores.
 
 What the mapping buys is a hit with no buffer-pool lookup, no pin of its page
 and no copy. A store under its own cipher decrypts from a mapping of the

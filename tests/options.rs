@@ -152,7 +152,7 @@ fn shaped(kept: Kept, under: &[&Value]) -> Options {
         ..common::options()
     };
     o.one_file |= kept.one_file;
-    #[cfg(feature = "cipher")]
+    #[cfg(all(feature = "cipher", target_os = "linux"))]
     if kept.cipher {
         let master = common::Gcm::new(&[7; 32]);
         o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(master, common::Gcm::new));
@@ -362,7 +362,7 @@ fn live_all(tag: &str, lives: &[(u64, Kept, Vec<&Value>, Vec<&Value>)]) {
     );
 }
 
-const CIPHERS: &[bool] = if cfg!(feature = "cipher") {
+const CIPHERS: &[bool] = if cfg!(all(feature = "cipher", target_os = "linux")) {
     &[false, true]
 } else {
     &[false]
