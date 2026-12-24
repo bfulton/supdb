@@ -1846,6 +1846,21 @@ impl RunWalk {
         false
     }
 
+    /// Whether a walk answers every record of `recs`, whole records end to
+    /// end, as it was given: each a key with one value, held in the record.
+    pub(super) fn answers(recs: &[u8]) -> bool {
+        let mut p = 0;
+        while p < recs.len() {
+            let one = flatindex::parse_record(&recs[p..], 0)
+                .is_some_and(|(_, exts, _, _)| matches!(*exts, [e] if e.count & !Ext::FIXED == 1));
+            match RunWalk::parse(&recs[p..]) {
+                Some((_, _, len)) if one => p += len,
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// One record of a run's stream at the start of `rest`: its key, its
     /// one inline value, and the record's length. None for anything else,
     /// which is where a walk ends.
@@ -2107,6 +2122,9 @@ pub struct SegmentWriter {
     /// A marking segment's records since its last marker, written and
     /// hashed as one at the marker (`mark`).
     pub(super) batch_buf: Vec<u8>,
+    /// A record the recovery does not answer as it was given
+    /// (`RunWalk::answers`) went past `batch_buf`: no marker is made.
+    pub(super) unanswered: bool,
     /// Where the key section starts, from its first byte on: the
     /// records-first layout's head, or where the held records were
     /// streamed (`stream_records`).
@@ -2524,6 +2542,7 @@ impl SegmentWriter {
             seed: opts.seed.unwrap_or_else(flatindex::Seed::draw),
             rec_buf: Vec::new(),
             batch_buf: Vec::new(),
+            unanswered: false,
             section_at: 0,
             pending_blocks: HeldBlocks::default(),
             held_recs: blocks::BigVec::new(blocks::Site::WriterRecs, opts.maps()),
@@ -2589,6 +2608,13 @@ impl SegmentWriter {
     /// ends with one, before its sync, so a crash leaves whole batches.
     /// Refused, as `sync` and the finish are, once a write failed in the
     /// middle of a batch.
+    ///
+    /// What the recovery answers is a key with one value, held in its record
+    /// (`set_inline_max`), in a file with no head reserve: a mark in any
+    /// other file, or behind a key with no value, with more than one, with a
+    /// delete or with a value past the inline limit, is refused, and every
+    /// mark after it. The records are the file's all the same, and the finish
+    /// takes them.
     pub fn mark(&mut self) -> crate::Result<()> {
         if self.open_key.is_some() {
             return Err(crate::Error::from(misuse(
@@ -2609,6 +2635,11 @@ impl SegmentWriter {
             return Err(crate::Error::from(cut_short()));
         }
         self.marker_fits().map_err(crate::Error::from)?;
+        if !self.batch_answered() || self.key_start() != crate::format::SUPER {
+            return Err(crate::Error::from(misuse(
+                "segment writer: a marker stands behind keys of one inline value, in a file with no head reserve",
+            )));
+        }
         self.write_batch()?;
         let m = self.marker_bytes();
         if let Err(e) = self.out.write_all(&m) {
@@ -2617,6 +2648,15 @@ impl SegmentWriter {
         }
         self.marked();
         Ok(())
+    }
+
+    /// Whether the recovery answers every record so far as it was given, the
+    /// batch's looked at here: asked before a batch leaves `batch_buf`.
+    #[cold]
+    #[inline(never)]
+    fn batch_answered(&mut self) -> bool {
+        self.unanswered |= !RunWalk::answers(&self.batch_buf);
+        !self.unanswered
     }
 
     /// The batch's records, hashed and written as one; the CRC of the
@@ -2953,6 +2993,7 @@ impl SegmentWriter {
             // walk's CRC spans every record since the last marker, these
             // among them, so a sync that writes them ahead of their marker
             // must not leave them out of its CRC.
+            self.batch_answered();
             self.write_batch()?;
         }
         // A streamed writer's tail, held for a whole piece: a sync covers
@@ -3066,7 +3107,7 @@ impl SegmentWriter {
 
     /// The keys and values a direct segment's stream holds up to its last
     /// commit marker, in order: what a crash left acknowledged
-    /// (`walk_run`), each copied out.
+    /// (`walk_run`), each copied out. `mark` says which keys it answers.
     pub fn recover_direct(path: &Path) -> crate::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let run = SegmentWriter::walk_run(path)?;
         Ok((0..run.len())
