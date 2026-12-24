@@ -48,17 +48,16 @@ fn opts() -> Options {
 }
 
 /// A batch `write` makes over a store `prep` filled and committed, with the
-/// store's blocks at `site` past the first `after` refused once: the
-/// refusal fired; the commit answers it, of the kernel's kind; nothing of
-/// the batch is staged -- the writer and a handle read the store as before
-/// it, its keys included, a commit of nothing is `Ok`, and the next batch
-/// carries nothing of it; and the store reopened reads as before it and
-/// the next batch.
+/// store's next `asks` for a block at `site` refused: a refusal fired; the
+/// commit answers it, of the kernel's kind; nothing of the batch is staged --
+/// the writer and a handle read the store as before it, its keys included, a
+/// commit of nothing is `Ok`, and the next batch carries nothing of it; and the
+/// store reopened reads as before it and the next batch.
 fn a_refused_batch(
     tag: &str,
     o: Options,
     site: BlockSite,
-    after: u64,
+    asks: u64,
     prep: &dyn Fn(&mut Db, &std::path::Path),
     write: &dyn Fn(&mut Db),
     batch_keys: &[&[u8]],
@@ -69,14 +68,15 @@ fn a_refused_batch(
     db.commit().unwrap();
     let before = all(&db);
     let h = db.reader().unwrap();
-    db.refuse_blocks(site, after, 1);
+    db.refuse_blocks(site, 0, asks);
     write(&mut db);
-    assert_eq!(
-        db.blocks_refused(),
-        1,
-        "{tag}: the premise, a block refused"
+    let refused = db.blocks_refused() as u64;
+    assert!(
+        (1..=asks).contains(&refused),
+        "{tag}: the premise, a block refused: {refused}"
     );
     let e = db.commit().expect_err("the refusal is the commit's answer");
+    db.refuse_blocks(site, 0, 0);
     assert_eq!(
         e.kind(),
         supdb::ErrorKind::Io,
@@ -137,7 +137,7 @@ fn a_refused_arena_block_refuses_the_batch() {
         "arena",
         opts(),
         BlockSite::ArenaTail,
-        0,
+        1,
         &|db, _| puts(db, 100),
         &|db| {
             db.put(b"big-a", &big);
@@ -156,7 +156,7 @@ fn a_refused_slab_block_refuses_the_batch() {
         "slab",
         opts(),
         BlockSite::SlabCell,
-        0,
+        1,
         &|db, _| puts(db, 65_535),
         &|db| {
             db.put(b"z-1", b"one");
@@ -175,7 +175,7 @@ fn a_refused_index_doubling_refuses_the_batch() {
         "index",
         opts(),
         BlockSite::IndexDoubling,
-        0,
+        1,
         &|db, _| puts(db, 512),
         &|db| {
             db.put(b"key-000003", b"over");
@@ -193,7 +193,7 @@ fn a_null_from_the_allocator_refuses_the_batch() {
         "heap",
         opts(),
         BlockSite::Heap,
-        0,
+        1,
         &|db, _| puts(db, 512),
         &|db| {
             db.delete(b"key-000003");
@@ -207,7 +207,8 @@ fn a_null_from_the_allocator_refuses_the_batch() {
 /// is the table's log, and the record is taken back before anything names
 /// it (`MemTable::append_ordered`). Values small enough to go direct
 /// (`Options::inline_bytes`), two megabytes and more of them, so the stream
-/// steps to a block of its own.
+/// steps to a block of its own. Refused twice: a writer that makes that block
+/// ahead of its need, as one does on an AMD processor, asks again there.
 #[test]
 fn a_refused_stream_block_refuses_a_runs_batch() {
     let val = vec![3u8; 200];
@@ -215,7 +216,7 @@ fn a_refused_stream_block_refuses_a_runs_batch() {
         "stream",
         opts(),
         BlockSite::ArenaTail,
-        0,
+        2,
         &|db, d| {
             for i in 0..10 {
                 db.append(format!("run-{i:05}").as_bytes(), b"v");
@@ -243,7 +244,7 @@ fn a_refused_block_as_a_run_is_left_refuses_the_batch() {
         "leave",
         opts(),
         BlockSite::ArenaTail,
-        0,
+        1,
         &|db, d| {
             for i in 0..10 {
                 db.append(format!("run-{i:04}").as_bytes(), b"v");
@@ -270,7 +271,7 @@ fn a_refused_fresh_table_as_a_run_is_left_refuses_the_batch() {
         "leave-fresh",
         opts(),
         BlockSite::IndexDoubling,
-        0,
+        1,
         &|db, d| {
             for i in 0..10 {
                 db.append(format!("run-{i:04}").as_bytes(), b"v");
