@@ -14343,6 +14343,147 @@ fn reader_threads_over_forms_a_buffered_writer_files_at_its_commits() {
     reader_threads_over_blocks_on(true, supdb::Upkeep::Background(1), Some(true));
 }
 
+/// Threads beside a buffered writer whose bursts are lent to the upkeep
+/// thread and paced within a share of the store
+/// (`Options::upkeep_pace_bursts_bp`): each reads points through a burst of
+/// eight commits and scans the store as soon as it ends, over what the upkeep
+/// thread still trails by, while the writer goes on. Every read and every
+/// scan answers a key as of the last commit before it began, or newer. No
+/// thread scans inside a burst, so that its commits are paced and not filed,
+/// which the count of the commits that held says.
+#[test]
+fn reader_threads_meet_every_commit_of_a_paced_burst() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    let d = scratch("paced-burst-threads");
+    let keys = 3_000u32;
+    let mut db = Db::create(
+        &d,
+        Options {
+            sync: supdb::SyncPolicy::EveryN(u32::MAX),
+            upkeep: supdb::Upkeep::Background(1),
+            // A fifth of the keys, six hundred writes, for batches of 400.
+            upkeep_pace_bursts_bp: 2_000,
+            // The raw form, in core, whatever the run's switches ask.
+            zpages: supdb::ZPages::Off,
+            seal_bytes: 256 << 10,
+            partition_bytes: Some(64 << 10),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let key = |k: u32| format!("key-{k:05}").into_bytes();
+    for k in 0..keys {
+        db.append(&key(k), b"0");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    // Each key's version as of the last commit that has returned.
+    let latest: std::sync::Arc<Vec<AtomicU64>> =
+        std::sync::Arc::new((0..keys).map(|_| AtomicU64::new(0)).collect());
+    let bursting = std::sync::Arc::new(AtomicBool::new(false));
+    let turn = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let bursts = 25u64;
+    let threads: Vec<_> = (0..3u64)
+        .map(|t| {
+            let r = db.reader().unwrap();
+            let (latest, bursting, turn) = (latest.clone(), bursting.clone(), turn.clone());
+            std::thread::spawn(move || {
+                let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ t;
+                let mut points = 0u64;
+                let scan = |when: u64| {
+                    let floor: Vec<u64> = latest.iter().map(|v| v.load(SeqCst)).collect();
+                    let mut at = 0u32;
+                    r.scan(
+                        b"",
+                        usize::MAX,
+                        kv(&mut |k, v| {
+                            assert_eq!(k, key(at).as_slice(), "burst {when}: the scan's order");
+                            let got: u64 = std::str::from_utf8(v).unwrap().parse().unwrap();
+                            let floor = floor[at as usize];
+                            assert!(got >= floor, "burst {when}: key {at} {got}, not {floor}");
+                            at += 1;
+                        }),
+                    )
+                    .unwrap();
+                    assert_eq!(at, keys, "burst {when}: every key scanned");
+                };
+                // Reads around before the first burst.
+                scan(0);
+                for burst in 1..=bursts {
+                    turn.wait();
+                    while bursting.load(SeqCst) {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let k = (x % keys as u64) as u32;
+                        let floor = latest[k as usize].load(SeqCst);
+                        let got = read_vec(&r, &key(k));
+                        let got: u64 = std::str::from_utf8(&got[0]).unwrap().parse().unwrap();
+                        assert!(
+                            got >= floor,
+                            "burst {burst}: key {k} read {got}, not {floor}"
+                        );
+                        points += 1;
+                    }
+                    for _ in 0..3 {
+                        scan(burst);
+                    }
+                    turn.wait();
+                }
+                points
+            })
+        })
+        .collect();
+    let mut x = 42u64;
+    let mut version = 0u64;
+    let mut commit = |db: &mut Db, batch: usize| {
+        version += 1;
+        let mut wrote = Vec::with_capacity(batch);
+        for _ in 0..batch {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let k = (x % keys as u64) as u32;
+            db.put(&key(k), version.to_string().as_bytes());
+            wrote.push(k);
+        }
+        db.commit().unwrap();
+        for k in wrote {
+            latest[k as usize].store(version, SeqCst);
+        }
+    };
+    let mut held = 0;
+    for _ in 0..bursts {
+        bursting.store(true, SeqCst);
+        turn.wait();
+        let before = db.upkeep_counts()[4];
+        for _ in 0..8 {
+            commit(&mut db, 400);
+        }
+        held += db.upkeep_counts()[4] - before;
+        bursting.store(false, SeqCst);
+        // Beside the scans.
+        for _ in 0..4 {
+            commit(&mut db, 50);
+        }
+        turn.wait();
+    }
+    let points: u64 = threads.into_iter().map(|t| t.join().unwrap()).sum();
+    assert!(
+        points > 100,
+        "the threads read through the bursts: {points}"
+    );
+    // The first commit of a burst follows scans and the last comes before
+    // them, so the store's history may file those two; a landing takes the
+    // upkeep home and leaves its commit nothing to hold for.
+    assert!(
+        held >= 4 * bursts,
+        "commits of the bursts that were paced: {held}"
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// And the buffered store lending every batch, the shape before it.
 #[test]
 fn reader_threads_over_forms_a_buffered_writer_lends() {
@@ -14742,6 +14883,8 @@ fn a_buffered_commit_near_reads_files_its_burst_and_lends_a_small_batch() {
     let opts = Options {
         upkeep: supdb::Upkeep::Background(1),
         upkeep_inline_bursts: true,
+        // No batch paced, so that every one is its commit's to file.
+        upkeep_pace_bursts_bp: 0,
         sync: supdb::SyncPolicy::EveryN(u32::MAX),
         partition_bytes: Some(256 << 10),
         // The plain seal, so the few hundred writes below seal nothing.
@@ -14864,6 +15007,9 @@ fn a_held_logs_burst_is_lent_and_never_waited_for() {
             partition_bytes: Some(256 << 10),
             // The plain seal, so the few hundred writes below seal nothing.
             seal_max_pct: 0,
+            // The pace of a commit that syncs nothing off, which lends and
+            // waits: what lends here is the held log's option.
+            upkeep_pace_bursts_bp: 0,
             ..common::options()
         };
         if let Some(lend) = lend {
@@ -14980,68 +15126,167 @@ fn a_held_logs_burst_is_lent_and_never_waited_for() {
     );
 }
 
-/// As the options stand, a buffered burst's batches are filed by their
-/// commits, the ones after the first as the first is: none is lent to the
-/// upkeep thread and no commit holds for it. The batches here are within a
-/// hundredth of the store's keys.
+/// A buffered burst's batch within `Options::upkeep_pace_bursts_bp` of the
+/// store's keys is lent to the upkeep thread, the first after a scan among
+/// them, and its commit returns once the thread trails by at most that
+/// share; every other is filed by its commit, which lends the thread nothing
+/// and waits for none of its passes: a batch over the share, any batch at the
+/// compact form's gate, any batch with the option at zero, and a batch after
+/// which a scan is the likelier next, by the runs of commits between the
+/// scans before it. The census's gate paces as the raw form's does. Every key
+/// reads as written through the writer and through a handle. The gate is set
+/// by hand, the controller off so that nothing moves it.
 #[test]
-fn a_default_burst_is_filed_by_its_commits() {
-    let d = scratch("default-burst-filed");
+fn a_buffered_bursts_batches_are_paced_within_a_share_and_filed_over_it() {
+    // Twenty thousand keys and a share of a tenth: two thousand writes.
+    let run = |name: &str, bp: usize, gate: u8, batch: usize, paced: bool| {
+        let d = scratch(name);
+        let mut db = Db::create(
+            &d,
+            Options {
+                sync: supdb::SyncPolicy::EveryN(u32::MAX),
+                upkeep: supdb::Upkeep::Background(1),
+                upkeep_pace_bursts_bp: bp,
+                zpages: supdb::ZPages::Off,
+                partition_bytes: Some(256 << 10),
+                seal_max_pct: 0,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let keys = 20_000u32;
+        let key = |k: u32| format!("key-{k:06}").into_bytes();
+        let mut want: HashMap<u32, String> = HashMap::new();
+        for k in 0..keys {
+            db.append(&key(k), b"0");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        assert!(db.levels().0 > 0, "partitions for the forms to hang on");
+        let live = db.reader().unwrap();
+        let check = |db: &Reader, want: &HashMap<u32, String>, when: &str| {
+            let mut seen = 0u32;
+            db.scan(
+                &key(0),
+                keys as usize,
+                kv(&mut |k, v| {
+                    let kn: u32 = std::str::from_utf8(&k[4..]).unwrap().parse().unwrap();
+                    let expect = want.get(&kn).map_or("0", |s| s.as_str());
+                    let got = std::str::from_utf8(v).unwrap();
+                    assert_eq!(got, expect, "{name}: key {kn} {when}");
+                    seen += 1;
+                }),
+            )
+            .unwrap();
+            assert_eq!(seen, keys, "{name}: every key {when}");
+        };
+        // Reads around, and the thread with nothing to do.
+        check(&db, &want, "before the burst");
+        db.settle().unwrap();
+        db.zgate_set(gate);
+        let share = keys as u64 * bp as u64 / 10_000;
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut write = |db: &mut Db, want: &mut HashMap<u32, String>, v: &str| {
+            for _ in 0..batch {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let k = (x % keys as u64) as u32;
+                db.put(&key(k), v.as_bytes());
+                want.insert(k, v.to_string());
+            }
+            db.commit().unwrap();
+        };
+        // The commits that held, and the writes the thread trails by.
+        let state = |db: &Db| (db.upkeep_counts()[4], db.stats().upkeep_behind_writes);
+        for round in 0..6u64 {
+            let (holds, behind) = state(&db);
+            write(&mut db, &mut want, &format!("b{round}"));
+            let (now, trails) = state(&db);
+            if paced {
+                assert_eq!(now, holds + 1, "{name}: commit {round} held once");
+                assert!(
+                    trails <= share,
+                    "{name}: commit {round} left the thread {trails} behind, of {share}"
+                );
+            } else {
+                assert_eq!(
+                    (now, trails),
+                    (holds, behind),
+                    "{name}: commit {round} lent nothing and held for nothing"
+                );
+            }
+        }
+        db.zgate_set(0);
+        check(&db, &want, "after the burst");
+        check(&live, &want, "after the burst, through a handle");
+        // A scan after each commit. The runs before are the burst's one, of
+        // six commits, and so the third such commit is the first after which
+        // a scan is the likelier next.
+        for round in 0..4u64 {
+            let (holds, _) = state(&db);
+            write(&mut db, &mut want, &format!("s{round}"));
+            let held = state(&db).0 - holds;
+            assert_eq!(
+                held,
+                u64::from(round < 2 && batch as u64 <= share),
+                "{name}: the commit a scan followed, {round}"
+            );
+            check(&db, &want, "after a commit of its own");
+            check(&live, &want, "after a commit of its own, through a handle");
+        }
+        drop(live);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    };
+    run("paced-burst", 1000, 0, 1000, true);
+    run("paced-burst-census", 1000, 1, 1000, true);
+    run("paced-burst-compact", 1000, 2, 1000, false);
+    run("paced-burst-at-the-share", 1000, 0, 2000, true);
+    run("paced-burst-over-the-share", 1000, 0, 2001, false);
+    run("paced-burst-off", 0, 0, 1000, false);
+    // As the options stand: two hundredths, four hundred writes here.
+    let bp = common::options().upkeep_pace_bursts_bp;
+    assert_eq!(bp, 200);
+    run("paced-burst-default", bp, 0, 400, true);
+    run("paced-burst-default-over", bp, 0, 401, false);
+}
+
+/// The commit that syncs is paced by its own share and not by the buffered
+/// burst's: with the syncs' pace off it lends its batch and holds for
+/// nothing, whatever the other option says.
+#[test]
+fn a_syncing_commit_is_not_paced_by_the_buffered_bursts_share() {
+    let d = scratch("sync-not-burst-paced");
     let mut db = Db::create(
         &d,
         Options {
-            sync: supdb::SyncPolicy::EveryN(u32::MAX),
             upkeep: supdb::Upkeep::Background(1),
+            upkeep_pace_syncs_bp: 0,
+            upkeep_pace_bursts_bp: 10_000,
             partition_bytes: Some(256 << 10),
             seal_max_pct: 0,
             ..common::options()
         },
     )
     .unwrap();
-    let keys = 100_000u32;
     let key = |k: u32| format!("key-{k:06}").into_bytes();
-    for k in 0..keys {
+    for k in 0..20_000 {
         db.append(&key(k), b"0");
     }
     db.commit().unwrap();
     db.flush().unwrap();
-    assert!(db.levels().0 > 0, "partitions for the forms to hang on");
-    let mut want: HashMap<u32, String> = HashMap::new();
-    // Reads around: a scan over the store.
     let mut n = 0u32;
     db.scan(&key(0), 100, kv(&mut |_, _| n += 1)).unwrap();
     assert_eq!(n, 100);
-    let (holds, lent) = (db.upkeep_counts()[4], db.stats().upkeep_behind_writes);
-    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let holds = db.upkeep_counts()[4];
     for round in 0..4u32 {
-        for _ in 0..300 {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            let k = (x % keys as u64) as u32;
-            db.put(&key(k), format!("b{round}").as_bytes());
-            want.insert(k, format!("b{round}"));
+        for k in 0..300 {
+            db.put(&key(k * 61 + round), b"1");
         }
         db.commit().unwrap();
-        assert_eq!(
-            (db.upkeep_counts()[4], db.stats().upkeep_behind_writes),
-            (holds, lent),
-            "commit {round}: nothing lent and nothing held for"
-        );
     }
-    let mut seen = 0u32;
-    db.scan(
-        &key(0),
-        keys as usize,
-        kv(&mut |k, v| {
-            let kn: u32 = std::str::from_utf8(&k[4..]).unwrap().parse().unwrap();
-            let expect = want.get(&kn).map_or("0", |s| s.as_str());
-            assert_eq!(std::str::from_utf8(v).unwrap(), expect, "key {kn}");
-            seen += 1;
-        }),
-    )
-    .unwrap();
-    assert_eq!(seen, keys);
+    assert_eq!(db.upkeep_counts()[4], holds, "no syncing commit held");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -15059,6 +15304,7 @@ fn a_burst_filed_in_the_commit_leaves_its_builds_to_the_walk() {
         let opts = Options {
             upkeep: supdb::Upkeep::Background(1),
             upkeep_inline_bursts: true,
+            upkeep_pace_bursts_bp: 0,
             sync: supdb::SyncPolicy::EveryN(u32::MAX),
             partition_bytes: Some(256 << 10),
             seal_max_pct: 0,

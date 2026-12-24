@@ -1497,15 +1497,24 @@ impl Db {
         {
             lend.wake();
         }
-        // With reads around, a batch worth waking the thread for is filed
-        // by a commit that does not sync, and the thread is lent nothing
-        // of it; one that syncs lends it, since the thread works through
-        // the fsync: see `Options::upkeep_inline_bursts`, and
-        // `UPKEEP_WAKE_WRITES` for where "worth waking for" is drawn.
+        // With reads around, a batch worth waking the thread for is lent
+        // and waited for within a share of the store by a commit that does
+        // not sync, or filed by it where the batch is over the share; one
+        // that syncs lends it, since the thread works through the fsync:
+        // see `Options::upkeep_pace_bursts_bp` and
+        // `Options::upkeep_inline_bursts`, and `UPKEEP_WAKE_WRITES` for
+        // where "worth waking for" is drawn.
         let mut pace = false;
         // The share of the store's keys a paced batch is within and the
-        // thread may trail by (`Options::upkeep_pace_syncs_bp`).
+        // thread may trail by, in writes (`Options::upkeep_pace_syncs_bp`,
+        // `Options::upkeep_pace_bursts_bp`).
         let mut share = 0u64;
+        let share_of = |bp: usize| (keys as u64).saturating_mul(bp as u64) / 10_000;
+        // Neither pace holds out of core: a resolve is a major fault there,
+        // and the hold would pace the writer by the device. Out of core is
+        // the compact form installed, the census being one a full rewrite in
+        // core can enter, which the raw gate alone read as out of core.
+        let in_core = !self.shared.zgate.is_z();
         // Under the held log a burst's batch is lent and never filed here
         // or waited for (`Options::held_bursts_lend`).
         let burst_lent = self.opts.held_bursts_lend
@@ -1518,21 +1527,28 @@ impl Db {
             && reads_around
             && batch >= UPKEEP_WAKE_WRITES
         {
-            // Filed here, the first such batch after a scan and every one
-            // after it.
-            self.upkeep_hand = Hand::File;
-            self.upkeep_file_first = self.upkeep_since_scan == 0;
-            return;
+            // Lent and paced where the batch is within its share of the
+            // store, so the thread files it behind the writer and the first
+            // scan after the burst meets no more than the share unfiled
+            // (`Options::upkeep_pace_bursts_bp`). A commit after its own
+            // sync, whose landing took the upkeep home, files as it did.
+            share = share_of(self.opts.upkeep_pace_bursts_bp);
+            pace = batch as u64 <= share
+                && in_core
+                && self.unsynced > 0
+                && !self.pace_runs.hold_pays();
+            if !pace {
+                // Filed here, the first such batch after a scan and every
+                // one after it.
+                self.upkeep_hand = Hand::File;
+                self.upkeep_file_first = self.upkeep_since_scan == 0;
+                return;
+            }
         }
         // A syncing commit's batch of a burst paced as well, within its own
         // share, while the store is in core (`Options::upkeep_pace_syncs_bp`):
         // its thread files through the fsync, and the hold after it bounds
-        // what the first scan after the burst meets. Out of core a resolve
-        // is a major fault, and the hold would pace the writer by the device;
-        // out of core is the compact form installed, the census being one a
-        // full rewrite in core can enter, which the raw gate alone read as
-        // out of core.
-        let in_core = !self.shared.zgate.is_z();
+        // what the first scan after the burst meets.
         if level == 1
             && syncs
             && self.opts.upkeep_pace_syncs_bp > 0
@@ -1540,7 +1556,7 @@ impl Db {
             && batch > 0
             && in_core
         {
-            share = (keys as u64).saturating_mul(self.opts.upkeep_pace_syncs_bp as u64) / 10_000;
+            share = share_of(self.opts.upkeep_pace_syncs_bp);
             pace = true;
         }
         // A smaller batch with a scan since the last commit: the scans
@@ -1551,6 +1567,7 @@ impl Db {
         if level == 1
             && self.opts.upkeep_inline_bursts()
             && !burst_lent
+            && !pace
             && !syncs
             && reads_around
             && self.upkeep_since_scan == 0
@@ -1689,7 +1706,8 @@ impl Db {
             // A burst's batch lent: the thread brought within a share of
             // the store of the writer before the next batch is committed,
             // so the thread files behind the writer and the backlog never
-            // grows past the share (`Options::upkeep_pace_syncs_bp`).
+            // grows past the share (`Options::upkeep_pace_syncs_bp`,
+            // `Options::upkeep_pace_bursts_bp`).
             Hand::Pace(within) => {
                 self.hold_within(within);
                 Ok(true)

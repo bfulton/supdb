@@ -324,8 +324,12 @@ pub enum Upkeep {
     ///
     /// - 1: what a commit would have filed, by the same rules, and no
     ///   commit waits for it: the default, so a write never waits on work
-    ///   done for the reads -- except that a commit with no fsync to work
-    ///   beside files a burst's batch itself when reads are around
+    ///   done for the reads -- except that a burst's batch, when reads are
+    ///   around and the store is in core, is waited for until the thread
+    ///   trails by at most a share of the store's keys
+    ///   (`Options::upkeep_pace_syncs_bp`,
+    ///   `Options::upkeep_pace_bursts_bp`), and one over the share is
+    ///   filed by a commit that does not sync
     ///   (`Options::upkeep_inline_bursts`).
     /// - 2: what `Inline` does, except that while reads are around -- a
     ///   scan over the store within the last two stores' worth of writes

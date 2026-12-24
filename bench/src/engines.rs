@@ -1050,6 +1050,12 @@ pub struct Supdb {
     /// The syncing pace at five basis points of the store's keys where
     /// `Options::upkeep_pace_syncs_bp` ships 25. `supdb-pacesyncs5`.
     pacesyncs5: bool,
+    /// The buffered burst's pace (`Options::upkeep_pace_bursts_bp`), in
+    /// basis points of the store's keys; `None` for the engine's own, and
+    /// zero for every batch filed by its commit, the shape before.
+    /// `supdb-ingestnopacebursts`, `supdb-ingestpacebursts100` and
+    /// `supdb-ingestpacebursts300`.
+    pacebursts: Option<usize>,
     /// The mechanisms for a store out of core read it so where the compact
     /// form is installed alone (`Options::out_of_core_installed`).
     /// `supdb-oocz`.
@@ -1639,6 +1645,12 @@ struct Policy {
     /// The syncing pace at five basis points of the store's keys where
     /// `Options::upkeep_pace_syncs_bp` ships 25. `supdb-pacesyncs5`.
     pacesyncs5: bool,
+    /// The buffered burst's pace (`Options::upkeep_pace_bursts_bp`), in
+    /// basis points of the store's keys; `None` for the engine's own, and
+    /// zero for every batch filed by its commit, the shape before.
+    /// `supdb-ingestnopacebursts`, `supdb-ingestpacebursts100` and
+    /// `supdb-ingestpacebursts300`.
+    pacebursts: Option<usize>,
     /// The mechanisms for a store out of core read it so where the compact
     /// form is installed alone (`Options::out_of_core_installed`).
     /// `supdb-oocz`.
@@ -1970,6 +1982,7 @@ impl Default for Policy {
             formson: false,
             nopacesyncs: false,
             pacesyncs5: false,
+            pacebursts: None,
             oocz: false,
             walprefill: false,
             noalert: false,
@@ -3900,6 +3913,21 @@ impl Supdb {
         )
     }
 
+    /// `supdb-ingest` whose burst batches are paced within `bp` basis points
+    /// of the store's keys (`Options::upkeep_pace_bursts_bp`): at zero every
+    /// one is filed by its commit.
+    fn create_ingest_pacebursts(path: &Path, bp: usize) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                pacebursts: Some(bp),
+                ..Policy::default()
+            },
+        )
+    }
+
     /// `supdb` with the upkeep thread's back-off as it was, the shape
     /// before `Options::upkeep_alert`.
     pub fn create_noalert(path: &Path) -> Res<Supdb> {
@@ -4514,6 +4542,7 @@ impl Supdb {
             formson,
             nopacesyncs,
             pacesyncs5,
+            pacebursts,
             oocz,
             walprefill,
             noalert,
@@ -4728,6 +4757,8 @@ impl Supdb {
             } else {
                 supdb::Options::default().upkeep_pace_syncs_bp
             },
+            upkeep_pace_bursts_bp: pacebursts
+                .unwrap_or(supdb::Options::default().upkeep_pace_bursts_bp),
             out_of_core_installed: oocz,
             wal_ahead_bytes: if walprefill { 0 } else { 1 << 20 },
             upkeep_alert: !noalert,
@@ -5042,6 +5073,7 @@ impl Supdb {
             formson,
             nopacesyncs,
             pacesyncs5,
+            pacebursts,
             oocz,
             walprefill,
             noalert,
@@ -6377,6 +6409,13 @@ impl Engine for Supdb {
         }
         if self.pacesyncs5 {
             return "supdb-pacesyncs5";
+        }
+        match self.pacebursts {
+            None => {}
+            Some(0) => return "supdb-ingestnopacebursts",
+            Some(100) => return "supdb-ingestpacebursts100",
+            Some(300) => return "supdb-ingestpacebursts300",
+            Some(bp) => unreachable!("no arm paces its bursts at {bp}"),
         }
         if self.walprefill {
             return "supdb-walprefill";
@@ -9826,6 +9865,9 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestmanifestpending"
         | "supdb-ingestpiece256"
         | "supdb-ingestnoalert"
+        | "supdb-ingestnopacebursts"
+        | "supdb-ingestpacebursts100"
+        | "supdb-ingestpacebursts300"
         | "supdb-ingesthold"
         | "lmdb-nosync"
         | "lmdb3-nosync"
@@ -10985,6 +11027,9 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-walprefill" => supdb_arm(Supdb::create_walprefill, dir)?,
         "supdb-noalert" => supdb_arm(Supdb::create_noalert, dir)?,
         "supdb-ingestnoalert" => supdb_arm(Supdb::create_ingest_noalert, dir)?,
+        "supdb-ingestnopacebursts" => supdb_arm(|p| Supdb::create_ingest_pacebursts(p, 0), dir)?,
+        "supdb-ingestpacebursts100" => supdb_arm(|p| Supdb::create_ingest_pacebursts(p, 100), dir)?,
+        "supdb-ingestpacebursts300" => supdb_arm(|p| Supdb::create_ingest_pacebursts(p, 300), dir)?,
         "supdb-ingestnoyield" => supdb_arm(Supdb::create_ingest_noyield, dir)?,
         "supdb-idle" => supdb_arm(Supdb::create_idle, dir)?,
         "supdb-shapeidle" => supdb_arm(Supdb::create_shape_idle, dir)?,
@@ -14015,6 +14060,27 @@ mod tests {
                         arm
                     );
                     assert_eq!(guarantee(arm), guarantee(s.name()), "{arm}");
+                }
+                // A buffered store's bursts paced within another share, or
+                // none, differing from its sibling by that alone.
+                for (bp, arm) in [
+                    (0, "supdb-ingestnopacebursts"),
+                    (100, "supdb-ingestpacebursts100"),
+                    (300, "supdb-ingestpacebursts300"),
+                ] {
+                    let z = Supdb::create_ingest_pacebursts(&dir(arm), bp).unwrap();
+                    assert_eq!(z.name(), arm);
+                    assert_eq!(z.features(), sib.features(), "{arm}");
+                    let o = z.db.as_ref().unwrap().options();
+                    let so = sib.db.as_ref().unwrap().options();
+                    assert_eq!(o.upkeep_pace_bursts_bp, bp, "{arm}");
+                    assert_ne!(so.upkeep_pace_bursts_bp, bp, "{arm}");
+                    assert_eq!(o.upkeep_pace_syncs_bp, so.upkeep_pace_syncs_bp, "{arm}");
+                    assert_eq!(
+                        open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
+                        arm
+                    );
+                    assert_eq!(guarantee(arm), guarantee(sib.name()), "{arm}");
                 }
                 for (z, s, arm) in [
                     (

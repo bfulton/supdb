@@ -1599,8 +1599,10 @@ pub struct Options {
     /// With reads around, a commit that does not sync and whose batch is
     /// large enough to wake the upkeep thread for files the batch itself
     /// before it returns, whatever the settle bound says, and lends the
-    /// thread nothing of it; a commit that syncs lends as ever, since the
-    /// thread works through the fsync, and so does a smaller batch.
+    /// thread nothing of it, where the batch is over the share of the store
+    /// that `upkeep_pace_bursts_bp` has the thread file; a commit that syncs
+    /// lends as ever, since the thread works through the fsync, and so does a
+    /// smaller batch.
     /// Filing a burst's writes is a fixed bill, about the same a write on
     /// whichever thread pays it, and a buffered commit has no barrier for
     /// the thread to work beside: a burst of one commit -- the lag
@@ -1665,6 +1667,15 @@ pub struct Options {
     /// before: `supdb-nopacesyncs`.
     #[doc(hidden)]
     pub upkeep_pace_syncs_bp: usize,
+    /// A burst's batch in a commit that syncs nothing lent and paced as
+    /// well, where it is within this share of the store's keys, in basis
+    /// points, while the store is in core: the commit returns once the upkeep
+    /// thread trails by at most the share. A batch over the share is filed by
+    /// its commit (`upkeep_inline_bursts`), and so is one where a scan is the
+    /// likelier next by the store's own history (`PaceRuns::hold_pays`).
+    /// Zero files every one, the shape before: `supdb-ingestnopacebursts`.
+    #[doc(hidden)]
+    pub upkeep_pace_bursts_bp: usize,
     /// The head asks that are for a store out of core -- the
     /// settle's ahead of its resolves (`OrdIndex::willneed_heads`) and the
     /// bounds' ahead of their walk (`ask_bounds_heads`) -- made where the
@@ -4319,6 +4330,7 @@ impl Default for Options {
             upkeep_inline_bursts: true,
             held_bursts_lend: true,
             upkeep_pace_syncs_bp: 25,
+            upkeep_pace_bursts_bp: 200,
             out_of_core_installed: false,
             scan_timers: false,
             snapshot_carry: false,
