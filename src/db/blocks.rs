@@ -1995,7 +1995,7 @@ impl Slab {
     }
 
     /// The block's bytes, for a test.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn held(&self) -> usize {
         self.inner.bytes
     }

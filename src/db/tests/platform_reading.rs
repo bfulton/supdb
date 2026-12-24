@@ -510,6 +510,9 @@ fn pieces_stand_beside_no_top(name: &str, stated: bool) {
     } else {
         inject.set_room(MEMORY, MEMORY, 0);
     }
+    // Nothing reads with the store at rest, and the tables are out of reach
+    // of the top it has: the next freeze is to.
+    room.reach.store(0, at);
     let landed = sh.seal_counts.publishes.load(at);
     let (done, over) = std::sync::mpsc::channel();
     let go = sh.clone();

@@ -3753,7 +3753,7 @@ impl ZMemo {
 
     /// A test's: the memo's slab made as its first decode makes it, and its
     /// bytes.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn slab_made(&self) -> usize {
         let _ = self.fresh_buf();
         let m = self.memo.borrow();
