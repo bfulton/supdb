@@ -184,10 +184,6 @@ impl Db {
         dropped
     }
 
-    /// WAL files are numbered and rotate at each seal: the sealing thread
-    /// owns the old file and deletes it once its segment is renamed into
-    /// place, while commits continue into the next file. Replay walks them
-    /// in id order; sequence numbers are continuous across the boundary.
     /// The id a log file's name carries (`wal_path`), or none for a path
     /// that is not a log file's.
     pub(super) fn wal_id_of(p: &Path) -> Option<u64> {
@@ -877,10 +873,6 @@ impl Db {
         e
     }
 
-    /// A failed write of the log: put back by `Wal::write`, for the commit
-    /// to drop its batch or, of batches the log held, for the next write
-    /// to make again; unless its bytes could not be cut back off the file,
-    /// which is kept (`Db::lost`).
     /// Whether the live table's blocks reached the top the room gave it as
     /// it was made (`Options::room_top`), with `SEAL_CAP_FLOOR` or more of
     /// records in it: a table's first blocks take more than a small room's
@@ -905,6 +897,10 @@ impl Db {
         mem.shared.is_some() && mem.value_bytes() >= SEAL_CAP_FLOOR
     }
 
+    /// A failed write of the log: put back by `Wal::write`, for the commit
+    /// to drop its batch or, of batches the log held, for the next write
+    /// to make again; unless its bytes could not be cut back off the file,
+    /// which is kept (`Db::lost`).
     #[cold]
     #[inline(never)]
     pub(super) fn wal_write_failed(&mut self, e: std::io::Error) -> std::io::Error {

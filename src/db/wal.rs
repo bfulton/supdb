@@ -247,8 +247,8 @@ pub(super) struct Wal {
     /// How far from the file's start its pages have been dropped from
     /// the page cache (`WAL_DROP_BYTES`), a page boundary.
     pub(super) dropped: u64,
-    /// The file's header length: `WAL_MAGIC`'s, or under a cipher that and
-    /// the file's wrapped key.
+    /// Where the file's first frame begins: past `WAL_MAGIC` and the header
+    /// of page 0, or under a cipher past the file's wrapped key.
     pub(super) head: u64,
     /// Under a cipher (`Encryption::Cipher`), the file's: each `write` is one
     /// record sealed under it, a commit's batch whole, where a plain log
@@ -925,11 +925,10 @@ pub(super) fn wal_plain_head(r: &mut impl Read, written: u64) -> Result<[u8; WAL
 /// the header with the frames, so no frame behind such a sector was ever
 /// acknowledged. A zero header over a first sector that holds anything
 /// else is not a lost page, and stays refused as a header that is not a
-/// log's. A file `Options::recycle_wal` writes through to its length
-/// before its first use was synced with its header, so a crash leaves it
-/// whole there, and so does a recycled file's header, rewritten in place
-/// over one an earlier life synced; a file the open itself begins is not
-/// written through, and reads by this rule as any fresh file does.
+/// log's. A recycled file's header is rewritten in place over one an
+/// earlier life synced, so a crash leaves it whole, as it does a file's
+/// written through to its length and synced before its first use
+/// (`Options::wal_ahead_bytes` 0); any other fresh file reads by this rule.
 pub(super) fn wal_head_lost(buf: &[u8]) -> bool {
     buf[..buf.len().min(WAL_LOST_SECTOR)]
         .iter()
