@@ -1257,15 +1257,15 @@ impl<'a> ZCursor<'a> {
     /// its bytes do, `off` past the last of them, or its page says of its
     /// groups what it did not when it was checked.
     fn next_group(&mut self) {
-        if matches!(self.group, Group::Page(_) | Group::Buf(_) | Group::Memo(..)) {
-            let len = match &self.part {
-                Some(part) => part.ulen(),
-                None => self.group().len(),
-            };
-            if self.off != len {
-                self.out_of_place();
-                return;
-            }
+        let len = match &self.group {
+            Group::Buf(n) => self.part.as_ref().map_or(*n, |part| part.ulen()),
+            Group::Memo(_, n) => *n,
+            Group::Page(p) => p.len(),
+            _ => self.off,
+        };
+        if self.off != len {
+            self.out_of_place();
+            return;
         }
         // A stride position's end is the run's (`stride_load`), so it comes
         // here only past the run, to the load that makes it the end; asked
@@ -2663,18 +2663,6 @@ fn aligned_for_extents(payload: &[u8]) -> bool {
     (payload.as_ptr() as usize).is_multiple_of(std::mem::align_of::<Ext>())
 }
 
-/// A stored payload at `coff` of its page that cannot be parsed where it lies:
-/// the page's damage where its own offset is not of whole words, which the
-/// builder writes and a first check holds it to; the source's where it is.
-#[cold]
-fn misaligned(coff: u16) -> Fail {
-    if usize::from(coff).is_multiple_of(std::mem::align_of::<Ext>()) {
-        Fail::Misaligned
-    } else {
-        Fail::Check(ZError::Header("a payload does not begin at a whole word"))
-    }
-}
-
 /// How many values `exts` say they hold, `tail` the inline runs' bytes, or
 /// `None` where a run says otherwise: none over bytes, values of one width
 /// the run's length is not a multiple of, or, of an inline run of many, a last
@@ -2747,7 +2735,7 @@ pub(super) fn first_decode<'a>(
         .ok_or(Fail::Check(ZError::Header("no such group in the page")))?;
     let payload = view.payload(j).ok_or(Fail::Check(ZError::Length))?;
     if g.stored && !aligned_for_extents(payload) {
-        return Err(misaligned(g.coff));
+        return Err(Fail::Misaligned);
     }
     let group = decode_group_with(&view, j, buf, own)?;
     check_group(group, &view, j, entry)?;
@@ -2815,7 +2803,7 @@ pub(super) fn verified_group_in<'a>(
         .ok_or(Fail::Check(ZError::Header("no such group in the page")))?;
     let payload = view.payload(j).ok_or(Fail::Check(ZError::Length))?;
     if g.stored && !aligned_for_extents(payload) {
-        return Err(misaligned(g.coff));
+        return Err(Fail::Misaligned);
     }
     let group = decode_group_with(view, j, buf, own)?;
     Ok((group, usize::from(g.first), usize::from(g.count), !g.stored))
@@ -4938,7 +4926,7 @@ impl ZFile {
                     if !was_verified {
                         match first_checks(page, self.bind, entry, None, self.dec()) {
                             Ok(_) => set_bit(&self.verified, p),
-                            Err(Fail::Misaligned) => return None,
+                            Err(Fail::Misaligned) => return self.misaligned(p, page),
                             Err(Fail::Check(_)) => {
                                 self.fail(p);
                                 return None;
@@ -5001,7 +4989,7 @@ impl ZFile {
                     };
                     match opened {
                         Ok((g, first, count, _)) => (first, count, g.len()),
-                        Err(Fail::Misaligned) => return None,
+                        Err(Fail::Misaligned) => return self.misaligned(p, page),
                         Err(Fail::Check(_)) => {
                             self.fail(p);
                             return None;
@@ -5042,12 +5030,25 @@ impl ZFile {
                 }
                 Some((Opened::Borrowed(g), first, count, decoded))
             }
-            Err(Fail::Misaligned) => None,
+            Err(Fail::Misaligned) => self.misaligned(p, page),
             Err(Fail::Check(_)) => {
                 self.fail(p);
                 None
             }
         }
+    }
+
+    /// A stored group of page `p` that cannot be parsed where it lies: the
+    /// page's damage where `page` itself lies on a word, since the builder puts
+    /// a payload on one and a first check holds it there; the source's, which
+    /// is no damage to the file, where not.
+    #[cold]
+    #[inline(never)]
+    fn misaligned<T>(&self, p: usize, page: &[u8]) -> Option<T> {
+        if aligned_for_extents(page) {
+            self.fail(p);
+        }
+        None
     }
 
     /// Page `p`'s view over its bytes `page`: with its directory trusted
@@ -16733,7 +16734,7 @@ mod tests {
                     let got = c.zfile.count(&c.fx.memo, &key);
                     let holds = match to {
                         0 => false,
-                        _ if one => run % usize::from(to) == 0,
+                        _ if one => run.is_multiple_of(usize::from(to)),
                         _ => to == 7,
                     };
                     if holds {
