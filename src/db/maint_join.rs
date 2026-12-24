@@ -111,6 +111,19 @@ fn join_sizes<'a, R: Ranged>(
     parts.iter().enumerate().map(size).collect()
 }
 
+/// The keys an output of `pb` bytes holds, of a merge's `keys` in `bytes`:
+/// all of them where the bytes are no more, which the quotient rounds under
+/// where they are as many.
+fn output_keys(pb: usize, bytes: u64, keys: usize) -> usize {
+    let per_key = (bytes as f64 / keys.max(1) as f64).max(1.0);
+    let held = (pb as f64 / per_key) as usize;
+    if bytes <= pb as u64 {
+        held.max(keys)
+    } else {
+        held
+    }
+}
+
 /// The partitions a merge from every key is cut into, of the `asked` its
 /// bytes come to at the size a partition is asked to be: no more than one
 /// for each thousand of its `keys`, the fewest a later merge leaves a
@@ -160,7 +173,7 @@ impl Maint {
         };
         let free =
             |i: usize, p: &std::sync::Arc<Seg>| (i + 1 < np || last) && !out.contains(&p.name);
-        let file = |p: &std::sync::Arc<Seg>| vault::len(self.dir.join(&p.name)).ok();
+        let file = |p: &std::sync::Arc<Seg>| self.join_bytes(p).ok();
         let sizes = join_sizes(parts, pieces, small, held, free, file);
         if !sizes.windows(2).any(|w| w[0].is_some() && w[1].is_some()) {
             return Ok(false);
@@ -205,6 +218,16 @@ impl Maint {
         // A thread the system refused is asked for at a later landing.
         self.merge_unstarted = None;
         Ok(!self.compacting.is_empty())
+    }
+
+    /// What a segment brings to a join, where one is chosen and where it is
+    /// begun: its file's bytes, and none where it holds no key, since nothing
+    /// of it is written.
+    fn join_bytes(&self, s: &Seg) -> Result<u64> {
+        match s.blob.keys() {
+            0 => Ok(0),
+            _ => vault::len(self.dir.join(&s.name)),
+        }
     }
 
     /// The next run's file made, where the writer has reserved its id and
@@ -502,7 +525,16 @@ impl Maint {
         // the records cut, and a length that cannot be read answered here:
         // counted as no bytes, it left the cut off and the merge met the
         // writer's refusal.
-        let bytes = inputs_bytes(&self.dir, &inputs, |p| vault::len(p))?;
+        // A join's are counted as it was chosen by.
+        let among = Among::of(&inputs);
+        let bytes = if join {
+            let mut taken = self.segs().iter().filter(|s| among.has(&s.name));
+            taken.try_fold(0, |sum, s| {
+                Ok::<_, std::io::Error>(sum + self.join_bytes(s)?)
+            })?
+        } else {
+            inputs_bytes(&self.dir, &inputs, |p| vault::len(p))?
+        };
         let parts = match &fences {
             Some(f) => f.len(),
             None => (bytes as usize).div_ceil(pb).max(1),
@@ -523,7 +555,6 @@ impl Maint {
             );
         }
         let began = self.merge_trace.then(std::time::Instant::now);
-        let among = Among::of(&inputs);
         let live_keys: usize = self
             .segs()
             .iter()
@@ -574,7 +605,7 @@ impl Maint {
         // target, and the merge that writes an output holds its values in
         // memory until it finishes.
         let floor = ((PART_FLOOR as f64 / per_key) as usize).clamp(1, 1_000);
-        let max_keys = ((pb as f64 / per_key) as usize)
+        let max_keys = output_keys(pb, bytes, live_keys)
             .max(floor)
             .min(recs_keys.max(1));
         // A join is of what one output holds, by the count the output is
@@ -1356,6 +1387,24 @@ mod join_runs {
         }
         let counts = [met, none, at, wide];
         assert!(counts.iter().all(|&c| c > 1_000), "premise: {counts:?}");
+    }
+
+    /// An output takes every key of inputs that are no more than its bytes,
+    /// to the byte: a join chosen by `join_run` under that cap is begun.
+    #[test]
+    fn an_output_takes_every_key_of_inputs_of_its_bytes() {
+        for keys in 1..20_000usize {
+            for pb in [64 << 10, 1 << 20, 3_333_333] {
+                for bytes in [pb - 1, pb] {
+                    let held = output_keys(pb, bytes as u64, keys);
+                    assert!(
+                        held >= keys,
+                        "{held} of {keys} keys in {bytes} bytes of {pb}"
+                    );
+                }
+                assert!(output_keys(pb, 2 * pb as u64, keys) < keys.max(2));
+            }
+        }
     }
 
     /// A join takes no more partitions than its mappings may be, and the
