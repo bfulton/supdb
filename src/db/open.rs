@@ -1679,6 +1679,30 @@ impl Db {
             Ok((ranges, runs, replays, dry_walked))
         };
         let mut walked = walk(acts)?;
+        // The temp names, nobody's whatever the slot says, which may hold the
+        // last room of the disk: removed ahead of the first step that needs
+        // room, the copies below among them. A seal's, a merge's, an ordered
+        // index's and a form file's, each renamed into place once its file is
+        // whole, and a form file put by to be removed. An envelope's, which no
+        // listing of a store under a cipher has, goes with them.
+        //
+        // A retired log file and a stray data file go once the directory's
+        // entries are durable (`manifest_make_slots`, below): what took their
+        // place may stand in the page cache alone. The segments no slot names,
+        // their indexes and their form files go once those the slot names
+        // check out, and a run's file once its piece is durable.
+        let nobodys: Vec<&String> = listed
+            .iter()
+            .filter(|n| match name_kind(n) {
+                Some((Named::Temp, _)) => true,
+                Some((Named::Index, _)) => n.ends_with(".tmp"),
+                Some((Named::Form, id)) => id.is_none() || n.ends_with(".tmp"),
+                _ => false,
+            })
+            .collect();
+        if !kept.is_empty() {
+            vault::remove_temps(dir, nobodys.iter().copied())?;
+        }
         // The files whose pages the kernel keeps, copied now that nothing is
         // left to refuse. A copy takes the file's guard with it, a name of the
         // file it was. What the open decided on is read again from the
@@ -1699,10 +1723,15 @@ impl Db {
                 return Err(crate::Error::from(err(
                     "refused: what the manifest's slots name read otherwise once the files the \
                      kernel keeps in memory were copied; the copies stand in their places, \
-                     and nothing was removed",
+                     and nothing of the store's was removed",
                 )));
             }
-            walked = walk(acts)?;
+            // A refusal from here on comes after the temp names went.
+            walked = walk(acts).map_err(|e| {
+                let words = e.to_string();
+                let was = "nothing was removed";
+                vault::reworded(&e, words.replace(was, "nothing of the store's was removed"))
+            })?;
         }
         let (ranges, mut run_walks, replays, dry_walked) = walked;
         // What the walk found the replay will apply is made durable here,
@@ -1721,14 +1750,14 @@ impl Db {
             &mut open_synced,
             &mut wal_opened,
         )?;
-        // From here the open removes and writes. The temp names of a seal or a
-        // merge a crash or a failure left go first, ahead of the copies below,
-        // which take room a full disk has only in these: each is renamed into
-        // place when its file is whole, so one that stands under its temp name
-        // is nobody's. An envelope's temp name, which no listing of a store
-        // under a cipher has, goes with them.
-        let temp = |n: &&String| matches!(name_kind(n), Some((Named::Temp, _)));
-        vault::remove_temps(dir, listed.iter().filter(temp))?;
+        // From here the open removes and writes, and what is nobody's goes
+        // first, but for what went ahead of the copies above.
+        if kept.is_empty() {
+            vault::remove_temps(dir, nobodys.iter().copied())?;
+        }
+        let form = |n: &&&String| matches!(name_kind(n), Some((Named::Form, _)));
+        let forms_gone = nobodys.iter().filter(form);
+        let forms_gone = forms_gone.filter(|n| !vault::exists(dir.join(n))).count() as u64;
         // The last life kept a directory failure it could not guard, or a sync
         // of the directory failed that no guard answers
         // (`vault::DIR_LOST_MARK`): the names, seen here in the kernel's
@@ -1770,6 +1799,13 @@ impl Db {
         // before a segment is removed: the first fsync is what makes that
         // life's renames durable before the file is there to say they are.
         manifest_make_slots(dir, opts.fail_open_dir_sync(), true)?;
+        // The retired log files (`spare_extra`, below), where the log has been
+        // walked, ahead of what needs room from here.
+        for n in listed.iter().filter(|_| dry_walked) {
+            if Db::spare_id(n).is_some() {
+                let _ = vault::remove_file(dir.join(n));
+            }
+        }
         // A name an earlier open linked to a run it finished and named in no
         // slot, before the run is taken again below: the run's temp name is
         // the same file. But one that is all that says where its run starts
@@ -1927,7 +1963,7 @@ impl Db {
             let _ = vault::remove_file(dir.join(name));
         }
         let zev = zfile::ZEvents::default();
-        zfile::ZEvents::add(&zev.swept, Db::z_sweep_but(dir, &claimed)?);
+        zfile::ZEvents::add(&zev.swept, forms_gone + Db::z_sweep_but(dir, &claimed)?);
         // The runs of ordered ingest a crash left under their temp names.
         // A run's records up to its last commit marker are the batches
         // that were acknowledged, rewritten as a piece over the last range
@@ -2449,10 +2485,15 @@ impl Db {
         for (id, end) in heads {
             Wal::note_heads(dir, &[id], &log_synced, Some(end))?;
         }
-        // The open has decided the store is what it reads: a marker of
-        // v0.1.0's layout is written anew as of this one's, before a log
-        // file is cut, removed or written. A slot of
-        // this layout may be written before it, which a build of that
+        // The open has decided the store is what it reads: the retired log
+        // files go, ahead of what needs room below, where no walk ahead of the
+        // replay had them go before.
+        for p in &spare_extra {
+            let _ = vault::remove_file(p);
+        }
+        // And a marker of v0.1.0's layout is written anew as of this one's,
+        // before a log file the replay read is cut, removed or written. A slot
+        // of this layout may be written before it, which a build of that
         // release passes over or refuses.
         if let Some(v) = vault::under(dir) {
             v.finish_open()?;
@@ -2490,9 +2531,6 @@ impl Db {
         } else {
             mem
         };
-        for p in &spare_extra {
-            let _ = vault::remove_file(p);
-        }
         for &later in wal_later.iter().rev() {
             vault::remove_emptied(&Db::wal_path(dir, later))?;
         }
