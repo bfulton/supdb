@@ -8228,6 +8228,163 @@ fn a_merge_refuses_a_segment_whose_keys_share_a_blocks_bytes() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A segment whose keys after the first all name its run in a block, under a
+/// row that matches: every walk of a store refuses the second of them, one
+/// segment or two, with keys still in the memtable between or none, with the
+/// block cache or without it, and as often as it is asked. The reads of one
+/// key go on.
+#[test]
+fn a_store_scans_no_run_of_a_block_for_two_keys() {
+    let n = 400u32;
+    let shapes = [false, true]
+        .into_iter()
+        .flat_map(|cache| [(cache, false), (cache, true)])
+        .flat_map(|(cache, over)| [(cache, over, false), (cache, over, true)]);
+    for (cache, over, unsealed) in shapes {
+        let what = format!("cache {cache} pieces over {over} unsealed {unsealed}");
+        let d = scratch("scan-shares");
+        let o = Options {
+            key_check: supdb::KeyCheck::AtFirstRead,
+            compact: false,
+            publish_in_background: false,
+            zpages: supdb::ZPages::Off,
+            scan_block_cache: cache,
+            ..common::files(common::options())
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        let key = |k: u32| format!("key-{k:05}");
+        for k in 0..n {
+            db.append(key(k).as_bytes(), &[k as u8; 2_000]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        if over {
+            for k in (0..n).step_by(3) {
+                db.append(key(k).as_bytes(), b"over");
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        db.close().unwrap();
+        for forged in [false, true] {
+            if forged {
+                forge_segment(&d, |sec, h| {
+                    let at = |sec: &[u8], rank: usize| {
+                        let word = &sec[h.dir_off + rank * 4..][..4];
+                        // Past the lengths and nine bytes of key, to four.
+                        h.recs_off + u32::from_le_bytes(word.try_into().unwrap()) as usize + 16
+                    };
+                    let from = at(sec, 0);
+                    assert_eq!(sec[from + 8..from + 12], 2_000u32.to_le_bytes(), "premise");
+                    for rank in 1..h.nkeys {
+                        let to = at(sec, rank);
+                        sec.copy_within(from..from + 20, to);
+                    }
+                });
+            }
+            let mut db = Db::open(&d, o.clone()).unwrap();
+            if unsealed {
+                for k in (1..n).step_by(7) {
+                    db.append(key(k).as_bytes(), b"unsealed");
+                }
+                db.commit().unwrap();
+            }
+            for pass in 0..4 {
+                if pass == 2 {
+                    let _ = db.settle();
+                }
+                let (mut runs, mut said) = (0u32, 0u32);
+                let got = db.scan(
+                    b"",
+                    usize::MAX,
+                    kv(&mut |_, v| {
+                        said += 1;
+                        runs += u32::from(v.len() == 2_000);
+                    }),
+                );
+                if forged {
+                    let e = got.err().unwrap_or_else(|| panic!("{what}: {runs} runs"));
+                    assert!(
+                        e.to_string().contains("the same bytes of a block"),
+                        "{what}: {e}"
+                    );
+                    assert!(runs <= 1, "{what} pass {pass}: {runs} times");
+                } else {
+                    assert_eq!(got.unwrap(), n as usize, "{what} pass {pass}");
+                    assert_eq!(runs, n, "{what} pass {pass}");
+                    assert_eq!(said > n, over || unsealed, "premise: {what}");
+                }
+            }
+            for k in [0, 5, n - 1] {
+                assert!(!read_vec(&db, key(k).as_bytes()).is_empty(), "{what}");
+            }
+            drop(db);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A segment whose directory names one record for two ranks, under a row that
+/// matches, promoted under a new name once every piece of it is verified: it
+/// stays on its checks, which ask what no verifying open asked of it, and no
+/// scan hands a key out twice and leaves its neighbour out.
+#[test]
+fn a_promoted_segment_is_opened_plain_where_its_directory_ascends() {
+    for twice in [false, true] {
+        let d = scratch("promote-twice");
+        let o = Options {
+            key_check: supdb::KeyCheck::AtFirstRead,
+            compact: false,
+            publish_in_background: false,
+            zpages: supdb::ZPages::Off,
+            ..common::files(common::options())
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        for k in 0..3_000u32 {
+            db.append(format!("key-{k:05}").as_bytes(), b"value");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+        if twice {
+            forge_segment(&d, |sec, h| {
+                let at = h.dir_off + 1_010 * 4;
+                sec.copy_within(at..at + 4, at + 4);
+            });
+        }
+        let compacting = Options { compact: true, ..o };
+        let mut db = Db::open(&d, compacting).unwrap();
+        assert_eq!(db.segments_checked_as_read(), 1, "premise");
+        db.settle().unwrap();
+        let [_, verified, _, _] = db.key_check_counts();
+        assert!(verified > 0, "premise: every piece verified");
+        let had = common::seg_names(&d);
+        for k in 0..100u32 {
+            db.append(format!("zey-{k:05}").as_bytes(), b"value");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let has = common::seg_names(&d);
+        assert_eq!((had.len(), has.len()), (1, 2), "{has:?}");
+        assert!(!has.contains(&had[0]), "premise: under a new name {has:?}");
+        assert_eq!(db.segments_checked_as_read(), u64::from(twice));
+        // With the first of the two in the memtable the walk ends at it and
+        // goes on from the second.
+        for unsealed in [false, true] {
+            if unsealed {
+                db.append(b"key-01010", b"more");
+                db.commit().unwrap();
+            }
+            let mut keys = Vec::new();
+            let got = db.scan(b"key-01001", 20, kv(&mut |k, _| keys.push(k.to_vec())));
+            keys.dedup();
+            assert_eq!(got.is_err(), twice, "unsealed {unsealed}: {keys:?}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Every record of a segment but the last says its value goes on into the
 /// next: `forge_segment`'s change, for records of a nine-byte key and one
 /// value.

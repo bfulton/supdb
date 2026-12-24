@@ -333,6 +333,50 @@ fn a_record_hands_out_none_of_its_bytes_twice() {
     assert!(sizes[0] == 200 && sizes[1] == 200, "{sizes:?}");
 }
 
+/// Two keys that name one run of a block, read a rank at a time and by walks
+/// of one record, in any mix of the two and with another file read at every
+/// key between: the second is refused. A rank read again, one below the last
+/// and one after a file's whole walk are not.
+#[test]
+fn reads_by_rank_hand_out_no_run_of_a_block_for_two_keys() {
+    let m: Model = (0..6u8)
+        .map(|k| (vec![b'a' + k], vec![vec![k; 2_000]]))
+        .collect();
+    let good = written("hostile-ranks", &m, 256, |_| ());
+    let mut forged = good.clone();
+    let (from, to) = (record_at(&good, 2).1, record_at(&good, 3).1);
+    forged.copy_within(from..from + 20, to);
+    forge_row(&mut forged);
+    let by = |b: &Blob<SliceBytes>, rank: usize, walk: bool| match walk {
+        true => b.scan_at(rank, 1, kv(&mut |_, _| ())).map(|n| n as u64),
+        false => b.values_at(rank, vf(&mut |_| ())),
+    };
+    for mix in 0..4usize {
+        let walk = |rank: usize| (mix >> (rank % 2)) & 1 != 0;
+        let blob = Blob::open(SliceBytes(&forged)).unwrap();
+        let other = Blob::open(SliceBytes(&good)).unwrap();
+        for rank in 0..6 {
+            let read = by(&blob, rank, walk(rank));
+            assert_eq!(read.is_err(), rank == 3, "mix {mix} rank {rank}");
+            assert_eq!(by(&other, rank, walk(rank)).unwrap(), 1);
+        }
+        for rank in [5, 5, 3, 3, 2, 0] {
+            assert_eq!(by(&blob, rank, walk(rank)).unwrap(), 1, "rank {rank}");
+        }
+        // Read from the callback of another file's walk, which ends after it.
+        for rank in 0..6 {
+            let mut read = Ok(0);
+            let walked = other.scan_at(rank, 1, kv(&mut |_, _| read = by(&blob, rank, false)));
+            assert_eq!(walked.unwrap(), 1);
+            assert_eq!(read.is_err(), rank == 3, "mix {mix} nested rank {rank}");
+        }
+        for walks in 0..2 {
+            let all = other.scan_at(0, usize::MAX, kv(&mut |_, _| ()));
+            assert_eq!(all.unwrap(), 6, "walk {walks}");
+        }
+    }
+}
+
 /// Two keys that name the same bytes: a walk over both is refused, whether
 /// the bytes are a block's, the record's own or its neighbour's, so that no
 /// scan hands out more than its file holds.

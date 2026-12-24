@@ -1034,6 +1034,9 @@ pub(crate) struct RunsApart {
 }
 
 impl RunsApart {
+    /// No run taken yet.
+    pub(crate) const NONE: RunsApart = RunsApart { end: 0 };
+
     /// Whether `e`, a run in a block, lies past every run taken before it.
     #[inline(always)]
     pub(crate) fn takes(&mut self, e: &Ext) -> bool {

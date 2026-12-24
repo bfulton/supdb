@@ -3832,9 +3832,12 @@ impl Maint {
             // under `AtFirstRead`, through the checks it made, so that what
             // it verified is not hashed again and a piece that failed under
             // it stays failed; and unchecked where it had none, the open
-            // having verified it or its writer handed it.
-            let opened = match segs[si].lazy.as_ref().and_then(|l| l.keys.clone()) {
-                Some(checks) if !checks.all() => Seg::open_first_read(
+            // having verified it or its writer handed it. Checks that are
+            // done say nothing of the directory's order, which only a
+            // verifying open and a checked walk ask, so it is asked before
+            // they are let go (`Maint::key_check_return`).
+            let first_read = |checks| {
+                Seg::open_first_read(
                     &self.dir,
                     new,
                     self.advice_random(),
@@ -3842,8 +3845,10 @@ impl Maint {
                     self.opts.segment.checksums,
                     &self.shared.store_checks,
                     Some(checks),
-                ),
-                _ => Seg::open(
+                )
+            };
+            let plain = || {
+                Seg::open(
                     &self.dir,
                     new,
                     self.advice_random(),
@@ -3851,7 +3856,15 @@ impl Maint {
                     self.opts.segment.checksums,
                     KeyCheck::Never,
                     &self.shared.store_checks,
-                ),
+                )
+            };
+            let opened = match segs[si].lazy.as_ref().and_then(|l| l.keys.clone()) {
+                Some(checks) if !checks.all() => first_read(checks),
+                Some(checks) => match plain() {
+                    Ok(seg) if !seg.blob.0.directory_ascends() => first_read(checks),
+                    opened => opened,
+                },
+                None => plain(),
             };
             let mut seg = opened.map_err(|e| input_failed("promotion", old, e))?;
             self.count_install(&seg);

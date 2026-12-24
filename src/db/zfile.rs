@@ -537,13 +537,14 @@ fn walk_fixed<'g, F: FnMut(&[u8], &[u8])>(
     (off, took, None)
 }
 
-/// Record `i` of a coded group handed to `f` as the walk hands a decoded
-/// record: its key assembled into `key`, and its values read where the raw
-/// tail lies when the record parses there, else from the record decoded on
-/// its own into `scratch`. `Ok(false)` is damage -- a record that does not
-/// parse either way -- for the caller to fail the page on.
+/// Record `i` of a coded group, the one at `rank`, handed to `f` as the walk
+/// hands a decoded record: its key assembled into `key`, and its values read
+/// where the raw tail lies when the record parses there, else from the record
+/// decoded on its own into `scratch`. `Ok(false)` is damage -- a record that
+/// does not parse either way -- for the caller to fail the page on.
 fn coded_record_to<F: FnMut(&[u8], &[u8])>(
     raw: &Blob<MmapBytes>,
+    rank: usize,
     g: &CodedGroup<'_>,
     i: usize,
     key: &mut Vec<u8>,
@@ -561,7 +562,7 @@ fn coded_record_to<F: FnMut(&[u8], &[u8])>(
         if let Some(h) = coded_header(head0, &r) {
             if let Some((exts, tail, _)) = parse_record_tail(h, r.tail) {
                 let k: &[u8] = key.as_slice();
-                raw.read_exts_inline(&exts, tail, |v: &[u8]| f(k, v))?;
+                raw.read_exts_inline(rank, &exts, tail, |v: &[u8]| f(k, v))?;
                 return Ok(true);
             }
         }
@@ -572,7 +573,7 @@ fn coded_record_to<F: FnMut(&[u8], &[u8])>(
     let Some((k, exts, tail, _)) = parse_record(img, 0) else {
         return Ok(false);
     };
-    raw.read_exts_inline(&exts, tail, |v: &[u8]| f(k, v))?;
+    raw.read_exts_inline(rank, &exts, tail, |v: &[u8]| f(k, v))?;
     Ok(true)
 }
 
@@ -1399,6 +1400,7 @@ impl<'a> ZCursor<'a> {
                 let read = match CodedGroup::open(payload, count) {
                     Ok(g) => coded_record_to(
                         self.raw(),
+                        self.rank,
                         &g,
                         self.off,
                         &mut key,
@@ -1421,8 +1423,10 @@ impl<'a> ZCursor<'a> {
             }
             Group::Page(_) | Group::Buf(_) | Group::Memo(..) => {
                 match parse_record(self.group(), self.off) {
-                    Some((_, exts, tail, _)) => (self.raw().read_exts_inline(&exts, tail, &mut *f))
-                        .map_err(std::io::Error::from),
+                    Some((_, exts, tail, _)) => {
+                        (self.raw().read_exts_inline(self.rank, &exts, tail, &mut *f))
+                            .map_err(std::io::Error::from)
+                    }
                     None => {
                         // The first decode walked every record of the group
                         // whole, so this is a group changed under the mapping:
@@ -1634,7 +1638,15 @@ impl<'a> ZCursor<'a> {
                                     }
                                 }
                             }
-                            if !coded_record_to(raw, &g, i, &mut self.keybuf, &mut self.buf, f)? {
+                            if !coded_record_to(
+                                raw,
+                                rank,
+                                &g,
+                                i,
+                                &mut self.keybuf,
+                                &mut self.buf,
+                                f,
+                            )? {
                                 damaged = true;
                                 break;
                             }
@@ -1711,7 +1723,7 @@ impl<'a> ZCursor<'a> {
                         }
                     }
                     self.raw()
-                        .read_exts_inline(&exts, tail, &mut |v: &[u8]| f(k, v))?;
+                        .read_exts_inline(rank, &exts, tail, &mut |v: &[u8]| f(k, v))?;
                     off += len;
                     rank += 1;
                     n += 1;
@@ -5261,7 +5273,7 @@ impl ZFile {
                     let want = (limit - out.seen).min(gend.saturating_sub(rank));
                     let from = rank.saturating_sub(gstart);
                     for i in from..from + want {
-                        if !coded_record_to(raw, &g, i, &mut key, buf, f)? {
+                        if !coded_record_to(raw, rank, &g, i, &mut key, buf, f)? {
                             self.fail(p);
                             out.end = ScanEnd::Fallback;
                             return Ok(());
@@ -5332,7 +5344,7 @@ impl ZFile {
                                 out.end = ScanEnd::Fallback;
                                 return Ok(());
                             };
-                            raw.read_exts_inline(&exts, tail, &mut |v: &[u8]| f(k, v))?;
+                            raw.read_exts_inline(rank, &exts, tail, &mut |v: &[u8]| f(k, v))?;
                             off += len;
                         }
                     }
@@ -5453,7 +5465,7 @@ impl ZFile {
                 decoded,
             } => match parse_record(opened.bytes(), off) {
                 Some((_, exts, tail, _)) => raw
-                    .read_exts_inline(&exts, tail, &mut *f)
+                    .read_exts_inline(rank, &exts, tail, &mut *f)
                     .map(|n| ZRead::Served { n, decoded }),
                 None => {
                     // The first decode walked every record whole: a group

@@ -1276,6 +1276,34 @@ thread_local! {
     };
 }
 
+/// The last run in a block a thread was handed by a rank of a reader.
+#[derive(Clone, Copy)]
+struct Walked {
+    id: u64,
+    rank: usize,
+    runs: flatindex::RunsApart,
+}
+
+impl Walked {
+    const NONE: Walked = Walked {
+        id: 0,
+        rank: 0,
+        runs: flatindex::RunsApart::NONE,
+    };
+}
+
+/// How many readers a thread remembers so beside the one it read last.
+const WALKED_KEEPS: usize = 1024;
+
+thread_local! {
+    /// The reader this thread read last by rank (`Blob::walked`).
+    static WALKED: Cell<Walked> = const { Cell::new(Walked::NONE) };
+    /// The ones it read before that, the last of them at the end: a walk
+    /// over several segments goes from one to the next at every key.
+    static WALKED_BEFORE: std::cell::RefCell<Vec<Walked>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Reader ids, one per open.
 static NEXT_BLOB_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1511,6 +1539,9 @@ fn holds_value(exts: &[Ext]) -> bool {
     exts.iter().any(|e| e.records() > 0)
 }
 
+/// What a walk says that meets a run beginning before the last one's end.
+const SHARED_RUN: &str = "two keys name the same bytes of a block";
+
 /// The values of one record, each handed to `$f` with the record's key
 /// `$k`: the body of a scan's general walk, which reads a record of any
 /// shape -- an inline run out of the record's tail, a run in a plain block lent
@@ -1531,7 +1562,7 @@ macro_rules! emit_record {
                 continue;
             }
             if !$blocks.takes(e) {
-                return Err(corrupt("two keys name the same bytes of a block"));
+                return Err(corrupt(SHARED_RUN));
             }
             // The fast path wants a lending source and a plain block:
             // anything else falls back, because a decompressed block
@@ -2585,19 +2616,68 @@ impl<B: Bytes> Blob<B> {
         let Some((sec, idx)) = self.flat() else {
             return self.values_at_pieces(rank, f).map_err(crate::Error::from);
         };
-        let read = idx.with_record_at(sec, rank, |exts, tail| -> Result<u64> {
-            let mut n = 0u64;
-            for e in exts {
-                n += self.with_run(*e, tail, |run| {
-                    crate::index::each_value(run, e, &mut |v| f(v)).map_err(corrupt)
-                })?;
-            }
-            Ok(n)
+        let read = idx.with_record_at(sec, rank, |exts, tail| {
+            self.read_exts_inline(rank, exts, tail, &mut f)
         });
         match read {
-            Some(read) => read.map_err(crate::Error::from),
+            Some(read) => read,
             None => self.no_values(rank),
         }
+    }
+
+    /// Whether `e`, a run in a block the record at `rank` names, lies past
+    /// the last run a lower rank of this reader handed this thread, which a
+    /// writer's always does. So it is asked of every read by rank, whatever
+    /// walk makes it and whatever the thread reads between: a scan reads
+    /// through cursors and copies, a rank at a time or a few, and none of
+    /// them knows what the last was handed. A rank read again, or one below
+    /// it, begins anew.
+    #[inline(always)]
+    fn walked(&self, rank: usize, e: &Ext) -> Result<()> {
+        let mut last = self.last_walked();
+        let again = rank <= last.rank;
+        last.rank = rank;
+        let apart = last.runs.takes(e) || again;
+        WALKED.set(last);
+        if apart {
+            Ok(())
+        } else {
+            Err(corrupt(SHARED_RUN))
+        }
+    }
+
+    /// What this thread was last handed by a rank of this reader.
+    #[inline(always)]
+    fn last_walked(&self) -> Walked {
+        let last = WALKED.get();
+        if last.id == self.id.0 {
+            last
+        } else {
+            self.walked_before(last)
+        }
+    }
+
+    /// `last_walked` where the thread read another reader last, `last`,
+    /// which is kept for when it comes back to it.
+    #[cold]
+    #[inline(never)]
+    fn walked_before(&self, last: Walked) -> Walked {
+        let id = self.id.0;
+        let none = Walked { id, ..Walked::NONE };
+        // A thread at its end keeps none.
+        let kept = WALKED_BEFORE.try_with(|w| {
+            let mut w = w.borrow_mut();
+            let at = w.iter().rposition(|w| w.id == id);
+            let was = at.map_or(none, |at| w.remove(at));
+            if last.id != Walked::NONE.id {
+                if w.len() == WALKED_KEEPS {
+                    w.remove(0);
+                }
+                w.push(last);
+            }
+            was
+        });
+        kept.unwrap_or(none)
     }
 
     /// The values of a record `exts_at_full` answered, as `values_at` hands
@@ -2663,6 +2743,9 @@ impl<B: Bytes> Blob<B> {
         let read = idx.with_record_at(sec, rank, |exts, tail| -> Result<u64> {
             let mut n = 0u64;
             for e in exts {
+                if !e.is_inline() {
+                    self.walked(rank, e)?;
+                }
                 n += self.with_run(*e, tail, |run| {
                     crate::index::each_value(run, e, &mut |v| f(v)).map_err(corrupt)
                 })?;
@@ -3382,9 +3465,11 @@ impl<B: Bytes> Blob<B> {
     /// second way to fetch a block, for a source that lends by the piece
     /// -- took a register from the walk's loop over a partition whose
     /// values are all inline, four instructions an entry of a plain
-    /// store's scan through its form.
+    /// store's scan through its form. `rank` is the record's, by which a run
+    /// in a block is held to lie past the last (`walked`).
     pub fn read_exts_inline<F: FnMut(&[u8])>(
         &self,
+        rank: usize,
         exts: &[Ext],
         tail: &[u8],
         mut f: F,
@@ -3399,7 +3484,7 @@ impl<B: Bytes> Blob<B> {
                     .ok_or_else(|| corrupt("inline run runs past its record"))?;
                 crate::index::each_value(&tail[a..b], e, &mut |v| f(v)).map_err(corrupt)?
             } else {
-                self.read_block_run(e, &mut f)?
+                self.read_block_run(rank, e, &mut f)?
             };
         }
         Ok(n)
@@ -3407,7 +3492,8 @@ impl<B: Bytes> Blob<B> {
 
     /// The values of one run that lies in a block (`read_exts_inline`).
     #[inline(never)]
-    fn read_block_run<F: FnMut(&[u8])>(&self, e: &Ext, f: &mut F) -> Result<u64> {
+    fn read_block_run<F: FnMut(&[u8])>(&self, rank: usize, e: &Ext, f: &mut F) -> Result<u64> {
+        self.walked(rank, e)?;
         self.with_extent(*e, |run| {
             crate::index::each_value(run, e, &mut |v| f(v)).map_err(corrupt)
         })
@@ -3900,20 +3986,53 @@ impl<B: Bytes> Blob<B> {
         mut f: F,
         mut cached: Option<(u32, &'a [u8])>,
     ) -> Result<usize> {
-        let mut blocks = flatindex::RunsApart::default();
+        // From where the thread's last read of a lower rank left it: a store
+        // walks a segment by as many calls as there are keys above it.
+        let mut blocks = match self.blocks.len() {
+            0 => flatindex::RunsApart::NONE,
+            _ => self.runs_below(rank),
+        };
         while seen < limit {
             let Some((k, exts, tail)) = (match walk {
                 Some((idx, recs, dir)) => idx.at_full_in(recs, dir, rank),
                 None => self.exts_at_full(rank),
             }) else {
-                return self.walk_ends(rank, seen);
+                break;
             };
             let counts = !KEYS || holds_value(&exts);
             emit_record!(self, f, cached, blocks, k, exts, tail);
             seen += usize::from(counts);
             rank += 1;
         }
+        if self.blocks.len() > 0 {
+            self.runs_to(rank, blocks);
+        }
+        if seen < limit {
+            return self.walk_ends(rank, seen);
+        }
         Ok(seen)
+    }
+
+    /// The runs a walk from `rank` goes on past (`walked`).
+    #[cold]
+    #[inline(never)]
+    fn runs_below(&self, rank: usize) -> flatindex::RunsApart {
+        let last = self.last_walked();
+        WALKED.set(last);
+        if rank > last.rank {
+            last.runs
+        } else {
+            flatindex::RunsApart::NONE
+        }
+    }
+
+    /// The runs a walk that ended before `rank` went past, for the next read.
+    #[cold]
+    #[inline(never)]
+    fn runs_to(&self, rank: usize, runs: flatindex::RunsApart) {
+        let _ = self.last_walked();
+        let (id, rank) = (self.id.0, rank.saturating_sub(1));
+        WALKED.set(Walked { id, rank, runs });
     }
 
     /// `scan`, from a rank a caller already has, by the record: `limit`
