@@ -99,6 +99,69 @@ fn the_others_step_goes_with_the_memory_they_give_back() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// One growth of the others is held back for the landings after it and not for
+/// the store's life: `STEP_LANDINGS` of them at the least, twice that at the
+/// most, and with no more than that known the room holds back what it does
+/// before any growth. A larger one since takes its place at once, a stretch
+/// with no reading in it takes it away, and so does memory given back.
+#[test]
+fn a_growth_of_the_others_leaves_the_room_after_a_stretch_of_landings() {
+    const MB: u64 = 1 << 20;
+    const N: u64 = super::memtable::STEP_LANDINGS;
+    for began in [0, 1, N / 2, N - 1] {
+        let room = Room::default();
+        for at in 0..=began {
+            assert_eq!(room.stepped(10 * MB, 0, at), 0);
+        }
+        assert_eq!(room.stepped(84 * MB, 0, began), 74 * MB);
+        let gone = (began..began + 3 * N)
+            .find(|at| room.stepped(20 * MB, 0, *at) == 0)
+            .expect("the growth let go");
+        let stood = gone - began;
+        assert!((N..=2 * N).contains(&stood), "from {began}: stood {stood}");
+        assert_eq!(room.stepped(25 * MB, 0, gone), 5 * MB);
+        assert_eq!(room.stepped(35 * MB, 0, gone + 1), 10 * MB);
+        assert_eq!(room.stepped(36 * MB, 0, gone + 2), 10 * MB);
+        // Of a stretch out of reach nothing is known, the growth over it least.
+        assert_eq!(room.stepped(90 * MB, 0, gone + 2 + 2 * N), 0);
+        assert_eq!(room.stepped(92 * MB, 0, gone + 3 + 2 * N), 2 * MB);
+        room.forget_step();
+        assert_eq!(room.stepped(92 * MB, 0, gone + 3 + 2 * N), 0);
+    }
+}
+
+/// What a block cache is granted is left out of the room as it is granted, and
+/// is no growth of the others beside: neither when it is promised nor as the
+/// cache takes it. What they grow by beyond it is.
+#[test]
+fn a_caches_grant_is_no_step_of_the_others() {
+    const MB: u64 = 1 << 20;
+    let at = AtomicOrdering::Relaxed;
+    let inject = std::sync::Arc::new(ZInject::new());
+    let opts = Options {
+        zpages_inject: Some(inject.clone()),
+        ..Options::default()
+    };
+    let own = std::sync::Arc::new(StoreBytes::default());
+    let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own.clone());
+    let read = |others: u64, unfilled: u64| {
+        inject.set_room(1000 * MB, others * MB, 0);
+        own.unfilled.store((unfilled * MB) as usize, at);
+        let top = opts.room_top(&pool, 0, 0, Standing::segs(&[]), Platform::Unread(&own));
+        let room = pool.2.as_ref().unwrap();
+        let (held, step) = (room.held.load(at), room.step.load(at));
+        assert_eq!(held, (others + unfilled) * MB);
+        let back = if step == 0 { held.min(125 * MB) } else { step };
+        assert_eq!(top as u64, (1000 * MB - held - back) / 3);
+        step / MB
+    };
+    assert_eq!(read(20, 0), 0);
+    assert_eq!(read(20, 78), 0, "promised");
+    assert_eq!(read(60, 38), 0, "half of it taken");
+    assert_eq!(read(98, 0), 0, "and the rest");
+    assert_eq!(read(103, 50), 5, "five more, beside another grant");
+}
+
 /// What a store holds goes back, and not its bounds alone, when a neighbour
 /// takes the memory it was sized by: the pools' blocks at the look that reads
 /// it, the tables' at the landings that let them go, and the block cache's at
