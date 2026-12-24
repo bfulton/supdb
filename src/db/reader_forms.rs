@@ -586,9 +586,9 @@ impl Reader {
     /// Forms given up that a landing had carried into the state it
     /// published meanwhile (`State::carry_published`), dropped from there
     /// too: the giving up drops from the state its pass is pinned to. For
-    /// the thread at its pass's end, inside the operation: a landing past
-    /// this look is the next pass's, which the next commit lends, since a
-    /// writer files nothing itself with the store outrun.
+    /// the thread at its pass's end, inside the operation, and for a commit
+    /// that keeps the upkeep (`Db::answer_ask`): a landing past this look is
+    /// the next pass's, which the next commit lends, or that commit's own.
     pub(super) fn give_up_carried(&self) {
         if !self.shared.outran() {
             return;
@@ -653,21 +653,6 @@ impl Reader {
         self.shared.trim_begun.load(AtomicOrdering::Acquire)
     }
 
-    /// Whether a step of the upkeep thread's pass is to stop and give
-    /// the forms up, checked where the steps
-    /// loop: an ask found now is noted in `FormsState::abandoned`, and one
-    /// noted before still holds. Three things ask. The writer, where it
-    /// drops every form the pass makes and waits for it to end
-    /// (`Reader::bring_fs_home_to_drop`). The writer, where a
-    /// publish kept fewer tables than the look is behind
-    /// (`Db::ask_abandon`), for an ask no scan has made stale -- a stale
-    /// one is cleared. And the pass's own pin, where the tables landed
-    /// since it pinned, each held by nobody but the pass, cost more than
-    /// `Options::upkeep_keep_bytes`: out of core a pass that resolves a
-    /// key a major fault runs for seconds, and the look stays current
-    /// while every table a landing retires waits behind its pin. Only on
-    /// the thread, since the writer's own look drops what was not kept
-    /// for it and its operations pin for one operation.
     /// Whether the writer wants its upkeep back while this pass holds it
     /// (`Options::upkeep_yields`): asked at a pass's steps, so that the
     /// writer waits for a step and not a pass. Off the thread, never.
@@ -724,6 +709,21 @@ impl Reader {
         false
     }
 
+    /// Whether a step of the upkeep thread's pass is to stop and give
+    /// the forms up, checked where the steps
+    /// loop: an ask found now is noted in `FormsState::abandoned`, and one
+    /// noted before still holds. Three things ask. The writer, where it
+    /// drops every form the pass makes and waits for it to end
+    /// (`Reader::bring_fs_home_to_drop`). The writer, where a
+    /// publish kept fewer tables than the look is behind
+    /// (`Db::ask_abandon`), for an ask no scan has made stale -- a stale
+    /// one is cleared. And the pass's own pin, where the tables landed
+    /// since it pinned, each held by nobody but the pass, cost more than
+    /// `Options::upkeep_keep_bytes`: out of core a pass that resolves a
+    /// key a major fault runs for seconds, and the look stays current
+    /// while every table a landing retires waits behind its pin. Only on
+    /// the thread, since the writer's own look drops what was not kept
+    /// for it and its operations pin for one operation.
     ///
     /// In a store under a cipher every look is a rest as well
     /// (`abandon_slow`), and neither of the two tests a plain store's look
