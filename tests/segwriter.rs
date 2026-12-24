@@ -1742,6 +1742,8 @@ fn write_sorted_applies_every_per_file_setting() {
 
     // Each setting produces the same bytes the streaming writer does with the
     // same setters, which is what says they were applied and nothing else was.
+    // `sync_every` changes no byte: its syncs are counted in
+    // `tests/everysync.rs`.
     for (name, w) in [
         (
             "compress",
@@ -1754,13 +1756,6 @@ fn write_sorted_applies_every_per_file_setting() {
             "inline",
             supdb::SegmentWrite {
                 inline_max: INLINE,
-                ..Default::default()
-            },
-        ),
-        (
-            "sync_every",
-            supdb::SegmentWrite {
-                sync_every: 4096,
                 ..Default::default()
             },
         ),
@@ -1865,6 +1860,8 @@ fn compression_does_not_move_the_reserve() {
 /// when forgotten, which is why they belong on the constructor rather than in
 /// four calls a caller can get wrong. The check is against the four setters
 /// called by hand: same bytes, or the constructor is not doing what it says.
+/// `sync_every` changes no byte, and its syncs are counted in
+/// `tests/everysync.rs`.
 #[test]
 fn create_with_applies_the_settings_and_the_reserve() {
     let dir = common::scratch("segwriter-create-with");
