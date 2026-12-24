@@ -9176,13 +9176,19 @@ pub(crate) mod tests {
             }
             Ok(())
         }
-        let hooks: [(&str, EnvelopeHook); 4] = [
+        let hooks: [(&str, EnvelopeHook); 5] = [
             ("segment", |_, n| full(n, "")),
             ("index", |_, n| full(n, ".o")),
             ("form", |_, n| full(n, ".z.tmp")),
             ("gone", |v, n| {
                 if n.ends_with(".o") {
                     v.files().remove("ord-1.oidx").expect("premise: the index");
+                }
+                Ok(())
+            }),
+            ("form gone", |v, n| {
+                if n.ends_with(".z.tmp") {
+                    v.files().remove("zpg-1.zpg").expect("premise: the form");
                 }
                 Ok(())
             }),
@@ -9216,16 +9222,21 @@ pub(crate) mod tests {
                 let persist = || match form {
                     true => v
                         .persist_form("par-1.sup", "zpg-1.zpg", None)
-                        .map(|(made, _)| assert!(made)),
+                        .map(|(made, _)| assert_eq!(made, !gone, "{tag}")),
                     false => v.persist(&pairs, false).map(drop),
                 };
                 let before = envelopes();
                 *ENVELOPE_HOOK.lock().unwrap() = Some((real.clone(), hook));
                 let r = persist();
                 *ENVELOPE_HOOK.lock().unwrap() = None;
-                if what == "gone" {
+                if gone {
                     r.unwrap();
-                    assert_eq!(envelopes().len(), 1, "{tag}: {:?}", envelopes());
+                    assert_eq!(
+                        envelopes().len(),
+                        1 + usize::from(form),
+                        "{tag}: {:?}",
+                        envelopes()
+                    );
                 } else {
                     let e = r.expect_err(&tag);
                     assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{tag}: {e}");

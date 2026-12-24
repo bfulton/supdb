@@ -4910,6 +4910,14 @@ impl Maint {
                 return;
             }
         };
+        // One builder of a form file at a time: its temporary name, and under
+        // a cipher its envelope's, are made of the file's name alone.
+        debug_assert!(
+            !(self.z_builder_holds(&seg.name)
+                || self.z_ahead_holds(&seg.name)
+                || self.z_finishing(&seg.name)),
+            "a second build of a form file"
+        );
         let out = self.dir.join(zfile::zpg_name(id, end));
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         // A build ahead leaves the raw form's cache as it found it while
