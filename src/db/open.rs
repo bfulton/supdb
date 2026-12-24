@@ -20,7 +20,7 @@ impl Db {
     pub(super) fn next_wal_file(&mut self, id: u64, kind: u8) -> Result<Wal> {
         let path = Db::wal_path(&self.dir, id);
         if path == self.wal.path {
-            return Err(err("a rotation named the live WAL"));
+            return Err(internal("a rotation named the live WAL"));
         }
         if self.opts.recycle_wal() {
             let ahead = wal_ahead(&self.opts);
@@ -242,13 +242,16 @@ impl Db {
     /// a relative one is resolved here, against the process's working
     /// directory at the call, which may change after. The empty path is
     /// refused.
-    ///
-    /// Never inlined: once a store, and inlined into a caller that also
+    pub fn create(dir: impl AsRef<Path>, opts: Options) -> crate::Result<Db> {
+        Db::create_in(dir.as_ref(), opts)
+    }
+
+    /// `create`, never inlined: once a store, and inlined into a caller that also
     /// runs a loop an operation, the store's making -- the door, the lock,
     /// the log, the reader table and the run's spare -- took registers from
     /// that caller's loop, two moves an operation of the merge probe's.
     #[inline(never)]
-    pub fn create(dir: &Path, mut opts: Options) -> crate::Result<Db> {
+    fn create_in(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&mut opts)?;
         let dir = &std::path::absolute(dir)?;
         hold_seal_under_recs(&mut opts);
@@ -273,10 +276,20 @@ impl Db {
         let made_dir = std::cell::Cell::new(false);
         let make_dir = || -> Result<()> {
             made_dir.set(!there(dir)?);
+            if !made_dir.get() && !vault::is_dir(dir) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refused: {} is not a directory: a store is created only in an empty \
+                         directory; nothing was removed",
+                        dir.display()
+                    ),
+                ));
+            }
             // The door (tests/data/door.txt): the store's real directory, which holds the marker
             // before any vault exists.
             #[allow(clippy::disallowed_methods)]
-            std::fs::create_dir_all(dir)
+            std::fs::create_dir_all(dir).map_err(|e| vault::said(e, "making the directory", dir))
         };
         make_dir()?;
         // A step up to the store's lock, taken again from the directory's
@@ -879,7 +892,7 @@ impl Db {
             let writer_pin = shared
                 .readers
                 .claim_engine()
-                .ok_or_else(|| err("reader table: the engine's slots are taken"))?;
+                .ok_or_else(|| internal("reader table: the engine's slots are taken"))?;
             shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
             let pin_slot = Some(writer_pin);
             let merge_asks = shared.merge_asks;
@@ -1191,21 +1204,26 @@ impl Db {
     ///
     /// Options are refused as `Db::create` refuses them, before the
     /// directory is read.
-    pub fn open(dir: &Path, mut opts: Options) -> crate::Result<Db> {
+    pub fn open(dir: impl AsRef<Path>, opts: Options) -> crate::Result<Db> {
+        Db::open_in(dir.as_ref(), opts)
+    }
+
+    fn open_in(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&mut opts)?;
         let dir = &std::path::absolute(dir)?;
         // No directory: no store, said as an open says it of an empty one,
         // the system's answer under it, before anything asks the directory
         // anything else.
         if let Err(e) = vault::dir_exists(dir) {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                let what = format!("no store at {}: there is no directory there", dir.display());
-                return Err(crate::error::marked(
-                    crate::ErrorKind::NoStore,
-                    vault::context(e, &what),
-                )
-                .into());
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) {
+                return Err(no_directory(dir, e).into());
             }
+        } else if !vault::is_dir(dir) {
+            let e = std::io::Error::from(std::io::ErrorKind::NotADirectory);
+            return Err(no_directory(dir, e).into());
         }
         hold_seal_under_recs(&mut opts);
         // An open opens a store and never makes one: a directory with no
@@ -1458,9 +1476,14 @@ impl Db {
                          {what}; nothing was removed"
                     )
                 };
-                let refused = |e: std::io::Error| vault::reworded(&e, words(&format!("and {e}")));
+                // Of its own kind: what the system answered of the data file
+                // is no damage, but for a file that is not there.
+                let refused = |e: std::io::Error| match e.kind() {
+                    std::io::ErrorKind::NotFound => err(&words(&format!("and {e}"))),
+                    _ => vault::reworded(&e, words(&format!("and {e}"))),
+                };
                 if opts.manifest_pending {
-                    return Err(crate::Error::from(err(&words(
+                    return Err(crate::Error::from(unsupported(&words(
                         "which opens under no manifest_pending",
                     ))));
                 }
@@ -3182,7 +3205,7 @@ impl Db {
         let writer_pin = shared
             .readers
             .claim_engine()
-            .ok_or_else(|| err("reader table: the engine's slots are taken"))?;
+            .ok_or_else(|| internal("reader table: the engine's slots are taken"))?;
         shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
         let pin_slot = Some(writer_pin);
         let merge_asks = shared.merge_asks;

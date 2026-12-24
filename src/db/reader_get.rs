@@ -946,7 +946,7 @@ impl Reader {
             Some(true) if seg.raw().key_at(rank) == Some(key) => Some(
                 seg.raw()
                     .values_at(rank, &mut *f)
-                    .map_err(|e| vault::context(std::io::Error::from(e), "segment read"))?,
+                    .map_err(|e| seg.said("segment read", e))?,
             ),
             _ => None,
         };
@@ -1126,7 +1126,7 @@ impl Reader {
         };
         let served = z
             .read_all(&self.zmemo, seg.blob.for_zfile(), key, f)
-            .map_err(|e| vault::context(e, "segment read"))?;
+            .map_err(|e| seg.said("segment read", e))?;
         self.zmemo_take();
         match served {
             zfile::ZRead::Served { n, decoded } => {
@@ -1157,7 +1157,7 @@ impl Reader {
         let raw = || {
             seg.raw()
                 .count(key)
-                .map_err(|e| vault::context(std::io::Error::from(e), "segment count"))
+                .map_err(|e| seg.said("segment count", e))
         };
         if !self.z_on() {
             return raw();
@@ -1228,7 +1228,7 @@ impl Reader {
         };
         let r = z
             .scan_at(&self.zmemo, seg.blob.for_zfile(), rank, n, f)
-            .map_err(|e| vault::context(e, "segment scan"))?;
+            .map_err(|e| seg.said("segment scan", e))?;
         self.zmemo_take();
         self.zbump_by(|s| &s.zscangroups, r.decoded);
         self.zbump_by(|s| &s.zinplace, r.inplace);
@@ -1270,7 +1270,7 @@ impl Reader {
     ) -> Result<usize> {
         seg.raw()
             .scan_either(rank, n, f)
-            .map_err(|e| vault::context(e, "segment scan"))
+            .map_err(|e| seg.said("segment scan", e))
     }
 
     /// A scan's seek of a partition: the rank of the first key at or after
@@ -1350,7 +1350,7 @@ impl Reader {
         let raw = |f: &mut F| {
             seg.raw()
                 .values_at(rank, &mut *f)
-                .map_err(|e| vault::context(std::io::Error::from(e), "segment scan read"))
+                .map_err(|e| seg.said("segment scan read", e))
         };
         if !self.z_on() {
             return raw(f);
@@ -1360,7 +1360,7 @@ impl Reader {
         };
         let served = z
             .values_at(&self.zmemo, seg.blob.for_zfile(), rank, f)
-            .map_err(|e| vault::context(e, "segment scan read"))?;
+            .map_err(|e| seg.said("segment scan read", e))?;
         self.zmemo_take();
         match served {
             zfile::ZRead::Served { n, decoded } => {
@@ -1415,9 +1415,7 @@ impl Reader {
             self.raw_scan(seg, rank, n, f)?
         };
         if got < n {
-            return Err(err(
-                "segment scan: a partition's walk stopped short of its key count",
-            ));
+            return Err(seg.stopped_short());
         }
         Ok(got)
     }
@@ -1447,7 +1445,7 @@ impl Reader {
         } else {
             blob.scan_either(rank, n, &mut *f)
         };
-        r.map_err(|e| vault::context(e, "segment scan"))
+        r.map_err(|e| seg.said("segment scan", e))
     }
 
     /// `Blob::values_at` for the block cache: the values of the record at
@@ -1467,7 +1465,7 @@ impl Reader {
         } else {
             seg.raw()
                 .values_at(rank, &mut *f)
-                .map_err(|e| vault::context(std::io::Error::from(e), "block cache read"))
+                .map_err(|e| seg.said("block cache read", e))
         }
     }
 
@@ -2371,9 +2369,7 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key, part_word), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => {
-                        return Some(Err(vault::context(std::io::Error::from(e), "segment read")))
-                    }
+                    Err(e) => return Some(Err(st.part_read_failed(key, e))),
                 }
             }
         }
@@ -2500,9 +2496,7 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key, None), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => {
-                        return Some(Err(vault::context(std::io::Error::from(e), "segment read")))
-                    }
+                    Err(e) => return Some(Err(st.part_read_failed(key, e))),
                 }
             }
         }
@@ -2592,9 +2586,7 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key, part_word), f)
                 {
                     Ok(k) => below = k,
-                    Err(e) => {
-                        return Some(Err(vault::context(std::io::Error::from(e), "segment read")))
-                    }
+                    Err(e) => return Some(Err(st.part_read_failed(key, e))),
                 }
             }
         }
@@ -2740,7 +2732,7 @@ impl Reader {
         let seg_read_w = |seg: &Seg, w: SegWord, f: &mut F| {
             seg.raw()
                 .read_all_fixed_hashed(key, seg.bits(w), f)
-                .map_err(|e| vault::context(std::io::Error::from(e), "segment read"))
+                .map_err(|e| seg.said("segment read", e))
         };
         // The partition's, by the word a step above took where one did.
         let seg_read =

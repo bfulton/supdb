@@ -477,7 +477,7 @@ fn ckey(i: u32) -> Vec<u8> {
 fn a_cursors_page_is_bounded_by_its_bytes() {
     const PAGE: usize = 1 << 20;
     let big = vec![b'v'; 128 << 10];
-    let mut db = Db::create(&scratch("cursorpage"), common::options()).unwrap();
+    let mut db = Db::create(scratch("cursorpage"), common::options()).unwrap();
     for i in 0..200 {
         db.append(&ckey(i), &big);
     }
@@ -543,7 +543,7 @@ fn a_cursors_page_is_bounded_by_its_bytes() {
 fn a_cursors_page_ends_at_the_key_that_fills_it() {
     const PAGE: usize = 1 << 20;
     let big = vec![b'v'; 128 << 10];
-    let mut db = Db::create(&scratch("cursorfull"), common::options()).unwrap();
+    let mut db = Db::create(scratch("cursorfull"), common::options()).unwrap();
     for i in 0..64u32 {
         db.append(&ckey(i), &big);
     }
@@ -1902,7 +1902,7 @@ fn a_pass_the_writer_wants_its_upkeep_back_from_yields_at_its_next_step() {
 fn a_pass_that_yields_files_a_frozen_tables_writes_before_the_live_ones() {
     for yields in [true, false] {
         let mut db = Db::create(
-            &scratch("yield-order"),
+            scratch("yield-order"),
             Options {
                 upkeep: supdb::Upkeep::Background(1),
                 upkeep_yields: yields,
@@ -1975,7 +1975,7 @@ fn a_pass_that_yields_files_a_frozen_tables_writes_before_the_live_ones() {
 #[test]
 fn a_pass_cut_inside_a_frozen_tables_writes_leaves_the_rest_owed() {
     let mut db = Db::create(
-        &scratch("yield-cut"),
+        scratch("yield-cut"),
         Options {
             upkeep: supdb::Upkeep::Background(1),
             upkeep_yields: true,
@@ -3448,7 +3448,7 @@ fn ord_fixture_with(name: &str, shape: OrdShape, opts: Options) -> OrdFixture {
     // a drain merges every piece into its partition, tombstones with them,
     // where a lone seal leaves its piece beside the partition until
     // `l0_trigger` of them pile up.
-    let mut db = Db::create(&scratch(name), opts).unwrap();
+    let mut db = Db::create(scratch(name), opts).unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
     let mut masked = BTreeSet::new();
     let key = |k: u32| ord_key(shape, k);
@@ -4285,7 +4285,7 @@ fn each_partition_of_a_store_reads_through_its_own_ordered_index() {
     let value = |k: u32| format!("v-{k:090}").into_bytes();
     let build = |name: &str, via_ord: bool| {
         let mut db = Db::create(
-            &scratch(name),
+            scratch(name),
             Options {
                 partition_bytes: Some(64 << 10),
                 l0_trigger: 2,
@@ -6561,7 +6561,7 @@ fn an_advising_store_advises_the_ordered_companions_too() {
 #[test]
 fn a_long_range_gives_up_the_random_advice_and_a_short_one_keeps_it() {
     let mut db = Db::create(
-        &scratch("range-advice"),
+        scratch("range-advice"),
         Options {
             seal_bytes: 256 << 10,
             partition_bytes: Some(512 << 10),
@@ -7560,7 +7560,7 @@ fn forge_bare_partition(d: &std::path::Path, keys: &[Vec<u8>]) {
         .into_iter()
         .find(|n| n.starts_with("par-") && n.ends_with(".sup"))
         .expect("the partition's file");
-    let mut w = supdb::SegmentWriter::create(&d.join(&seg), &supdb::SegmentOptions::default())
+    let mut w = supdb::SegmentWriter::create(d.join(&seg), &supdb::SegmentOptions::default())
         .expect("create");
     for k in keys {
         w.begin(k).unwrap();
@@ -7678,7 +7678,7 @@ fn a_segment_that_holds_the_keys_of_another_range_is_refused_by_its_name() {
         let b = supdb::Blob::open(supdb::bytes::SliceBytes(&sound[n][..])).unwrap();
         b.key_at(b.keys() - 1).unwrap().to_vec()
     };
-    let mut w = supdb::SegmentWriter::create(&d.join(parts[1]), &supdb::SegmentOptions::default())
+    let mut w = supdb::SegmentWriter::create(d.join(parts[1]), &supdb::SegmentOptions::default())
         .expect("create");
     for k in [last(parts[0]), last(parts[1])] {
         w.begin(&k).unwrap();
@@ -9960,7 +9960,7 @@ fn a_handles_grant_of_the_records_place_is_beside_the_others_forms() {
     let inject = std::sync::Arc::new(supdb::ZInject::new());
     inject.set_budget(1 << 30);
     let mut db = Db::create(
-        &scratch("grant-handles"),
+        scratch("grant-handles"),
         Options {
             seal_bytes: 4 << 20,
             partition_bytes: Some(64 << 10),
@@ -10602,7 +10602,7 @@ fn a_raw_partitions_settle_files_a_key_under_the_block_its_samples_name() {
 fn the_caches_own_budget_grows_inside_the_memory_stated() {
     const PAGES: u64 = 16 << 20;
     let mut db = Db::create(
-        &scratch("cache-stated"),
+        scratch("cache-stated"),
         Options {
             memory_budget: Some(80 << 20),
             seal_bytes: 256 << 20,
@@ -10670,7 +10670,7 @@ fn the_caches_own_budget_grows_inside_the_memory_stated() {
 fn the_handles_caches_grow_inside_the_memory_stated_together() {
     const PAGES: usize = 72 << 20;
     let mut db = Db::create(
-        &scratch("handles-stated"),
+        scratch("handles-stated"),
         Options {
             memory_budget: Some(136 << 20),
             seal_bytes: 256 << 20,
@@ -13417,7 +13417,7 @@ fn long_run_store(name: &str, long: &[u32], bytes: usize, each: usize) -> (Db, S
         upkeep: supdb::Upkeep::Inline,
         ..common::options()
     };
-    let mut db = Db::create(&scratch(name), opts).unwrap();
+    let mut db = Db::create(scratch(name), opts).unwrap();
     let mut m = ScanModel::default();
     let val = "v".repeat(each);
     for k in 0..200u32 {
@@ -21714,7 +21714,7 @@ fn a_handles_tables_are_held_to_the_cache_budget_to_the_byte() {
 fn the_handles_hold_the_caches_budget_together() {
     const BUDGET: usize = 1 << 19;
     let mut db = Db::create(
-        &scratch("handles-budget"),
+        scratch("handles-budget"),
         Options {
             scan_cache_bytes: BUDGET,
             scan_cache_ahead: false,
@@ -21777,7 +21777,7 @@ fn the_handles_hold_the_caches_budget_together() {
 /// the tests of what the callers' handles hold of the block cache.
 fn overlaid(name: &str, keys: usize, budget: usize, cache: bool) -> Db {
     let mut db = Db::create(
-        &scratch(name),
+        scratch(name),
         Options {
             scan_cache_bytes: budget,
             scan_block_cache: cache,
@@ -21852,7 +21852,7 @@ fn a_handle_beside_idle_ones_has_an_even_part_of_the_cache() {
 fn a_handle_alone_builds_into_any_budget_and_into_none() {
     for (what, budget) in [("two blocks", 1 << 14), ("none", 0)] {
         let mut db = Db::create(
-            &scratch(&format!("pool-alone-{budget}")),
+            scratch(&format!("pool-alone-{budget}")),
             Options {
                 scan_cache_bytes: budget,
                 scan_cache_auto: false,
@@ -31818,7 +31818,7 @@ mod empty_slots {
     /// One partition of `BLOCKS` blocks, scanned once by the writer.
     fn loaded(name: &str, scan_cache_bytes: usize) -> Db {
         let mut db = Db::create(
-            &scratch(name),
+            scratch(name),
             Options {
                 upkeep: supdb::Upkeep::Inline,
                 scan_cache_bytes,

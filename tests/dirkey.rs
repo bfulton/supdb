@@ -441,7 +441,7 @@ fn a_wrong_key_refused_leaves_the_store_open_under_it_alone() {
         .expect("opened under another key");
     assert!(e.to_string().contains("another key"), "{e}");
     goes_on("a refused open");
-    let e = Db::create(&mine.join("inner"), under(&lives))
+    let e = Db::create(mine.join("inner"), under(&lives))
         .err()
         .expect("made under another key");
     assert!(e.to_string().contains("another policy"), "{e}");

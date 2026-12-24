@@ -94,6 +94,9 @@
 //! - The store's writer is `&mut Db`, which a callback of a read through
 //!   `&Db` does not have.
 
+// Every `unsafe` of the library says why it is sound.
+#![cfg_attr(not(test), warn(clippy::undocumented_unsafe_blocks))]
+
 /// Whether the environment names `$name`, read once a site: the traces and
 /// diagnostics a person asks a test or a probe for (`SUPDB_ZPAGES_TRACE`,
 /// `SUPDB_MERGE_TRACE` and their kind). Under the `testing` feature alone;

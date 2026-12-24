@@ -1987,10 +1987,12 @@ impl Back {
         // The door's question of a store's thread (`vault::door`): this
         // open reaches the kernel past the vault's own.
         super::vault::door("opens an envelope");
-        let file = crate::bytes::store_open(std::fs::OpenOptions::new().read(true), path)?;
+        let file = crate::bytes::store_open(std::fs::OpenOptions::new().read(true), path)
+            .map_err(|e| crate::error::said_at(e, "opening", path))?;
         // SAFETY: the contract `MmapBytes::open` takes: an envelope is
         // written once, before the store names it, and not again.
-        let map = super::vault::mapped(unsafe { memmap2::Mmap::map(&file) })?;
+        let map = super::vault::mapped(unsafe { memmap2::Mmap::map(&file) })
+            .map_err(|e| crate::error::said_at(e, "mapping", path))?;
         Back::over(map, path, 0, None, aead, context)
     }
 
@@ -2201,6 +2203,7 @@ static VIEWED: Mutex<std::collections::BTreeSet<u64>> =
 // that could hold a borrow (the module's docs).
 #[cfg(feature = "cipher")]
 unsafe impl Send for Paged {}
+// SAFETY: as `Send`'s.
 #[cfg(feature = "cipher")]
 unsafe impl Sync for Paged {}
 
@@ -2564,9 +2567,6 @@ impl Paged {
                 ),
             )
         })?;
-        // SAFETY: the chunk is `BUSY` by this thread's hand, so nobody
-        // else writes it and nobody reads it; its bytes are inside the
-        // mapping.
         if guard_on() {
             let ps = page_size();
             let a = (c * CHUNK) / ps * ps;
@@ -2580,6 +2580,9 @@ impl Paged {
                 )
             };
         }
+        // SAFETY: the chunk's bytes are inside the mapping, writable since
+        // the call above or from the start, and the chunk is `BUSY` by this
+        // thread's hand, so nobody else writes it and nobody reads it.
         let dst = unsafe { std::slice::from_raw_parts_mut(self.base.add(c * CHUNK), n) };
         back.open_chunk(c, stored, dst, &self.label)
     }

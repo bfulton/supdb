@@ -920,6 +920,7 @@ fn a_store_in_one_file_is_refused_under_the_manifest_shapes_it_cannot_keep_in(
             },
         );
         let e = Db::open(&d, o).err().expect("refused");
+        assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{e}");
         let e = e.to_string();
         assert!(
             e.contains("refused") && e.contains("one file") && e.contains("nothing was removed"),
@@ -2449,4 +2450,30 @@ fn a_data_file_with_no_room_to_grow_is_answered_in(
     db.flush().unwrap();
     db.settle().unwrap();
     assert_eq!(dump(&db), model, "{tag}: and writes and seals again");
+}
+
+/// An open whose data file the system will not open answers with that, and
+/// one that finds no data file under a slot that names it finds damage.
+#[test]
+fn an_open_tells_a_data_file_it_may_not_open_from_one_that_is_gone() {
+    let d = scratch("data-file-kinds");
+    let mut db = Db::create(&d, small(true)).unwrap();
+    load(&mut db, &mut BTreeMap::new(), 1000, "a");
+    db.close().unwrap();
+    let ask = |kind: supdb::ErrorKind| {
+        let e = Db::open(&d, small(true)).err().expect("refused");
+        assert_eq!(e.kind(), kind, "{e}");
+        let words = e.to_string();
+        assert!(
+            words.contains("one file") && words.contains("nothing was removed"),
+            "{words}"
+        );
+    };
+    let data = d.join("store.one");
+    std::fs::rename(&data, d.join("aside")).unwrap();
+    ask(supdb::ErrorKind::Damaged);
+    // A directory opens for no writing, whoever asks.
+    std::fs::create_dir(&data).unwrap();
+    ask(supdb::ErrorKind::Io);
+    let _ = std::fs::remove_dir_all(&d);
 }

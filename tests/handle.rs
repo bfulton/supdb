@@ -893,7 +893,7 @@ fn a_dirty_read_a_put_lands_inside_answers_one_version() {
 #[test]
 fn the_block_caches_counts_are_answered_inside_a_scan() {
     let mut db = Db::create(
-        &common::scratch("counts-inside"),
+        common::scratch("counts-inside"),
         Options {
             zpages: supdb::ZPages::Off,
             partition_bytes: Some(64 << 10),
@@ -1728,7 +1728,7 @@ fn a_dirty_read_of_a_run_ends_where_the_run_stood() {
         for commits in [false, true] {
             let what = format!("{outer:?}, committing {commits}");
             let mut db = Db::create(
-                &common::scratch("dirty-run"),
+                common::scratch("dirty-run"),
                 Options {
                     direct_ingest: true,
                     ..Options::default()

@@ -724,3 +724,5 @@ src/db.rs	a_pending_slot_synced_by_the_segment_work_holds_nothing_of_the_cache	v
 src/db.rs	the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache	cipher	test	2	stays	the writer's own waits for the upkeep it lent, over a store under a cipher
 src/db.rs	the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache	crypt	test	2	stays	the writer's own waits for the upkeep it lent, over a store under a cipher
 src/db.rs	the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache	vault::tests	test	1	stays	the writer's own waits for the upkeep it lent, over a store under a cipher
+src/db.rs	Seg::shown	piecewise/ASK_PIECES	code	1	stays	a read's error names its segment: by its file's name, and under a cipher, whose segments lend by the piece, by the first field of it, since the rest carries keys
+src/db/vault.rs	said	passes(	code	1	stays	an error of a file call shows the file where it lies: a name that passes is its own under a cipher too

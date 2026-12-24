@@ -1093,7 +1093,7 @@ pub(super) fn merge_output_name(id: u64, end_seq: u64, lo: &[u8], hi: Option<&[u
 /// `k` is not above `last`.
 pub(super) fn cut_join(last: Option<&[u8]>, k: &[u8]) -> Result<Vec<u8>> {
     let Some(last) = last else {
-        return Err(err(&format!(
+        return Err(internal(&format!(
             "a merge's output has no room for the record of its first key, {}: \
              the record passes the key section's limit alone",
             hex(k)
@@ -1207,7 +1207,7 @@ impl<R: MergeRest> Emitter<'_, R> {
         let p = self
             .pieces
             .get(self.pi)
-            .ok_or_else(|| err("merge visited a key past its last piece"))?;
+            .ok_or_else(|| internal("merge visited a key past its last piece"))?;
         // The slices tile the ranks; a key that belongs to no piece is a
         // key that would have been dropped, silently, on the way to disk.
         if self.r < p.from || self.r >= p.to {
@@ -1224,7 +1224,7 @@ impl<R: MergeRest> Emitter<'_, R> {
                     )
                 })
                 .collect();
-            return Err(err(&format!(
+            return Err(internal(&format!(
                 "merge slices leave a key unassigned: rank {} against piece {} of {}, ranks [{}, {}); the pieces: {}",
                 self.r,
                 self.pi,
@@ -1241,7 +1241,7 @@ impl<R: MergeRest> Emitter<'_, R> {
             if (!p.lo.is_empty() && k < p.lo.as_slice())
                 || p.hi.as_ref().is_some_and(|h| k >= h.as_slice())
             {
-                return Err(err(&format!(
+                return Err(internal(&format!(
                     "compaction would write a key outside its fence: key {} at rank {} of piece {} of {}, ranks [{}, {}), fence [{}, {})",
                     hex(k),
                     self.r,
@@ -1310,7 +1310,10 @@ impl<R: MergeRest> Emitter<'_, R> {
     /// the key stands in, and under a cipher with a cache too small for its
     /// stores the key read as another's.
     pub(super) fn finish_piece(&mut self, rest: bool) -> Result<()> {
-        let mut w = self.w.take().ok_or_else(|| err("merge piece not open"))?;
+        let mut w = self
+            .w
+            .take()
+            .ok_or_else(|| internal("merge piece not open"))?;
         // A merge's output, which its finish says in its first page
         // (`MERGE_NOTE_MAGIC`). Here and not where the writer is made:
         // in `enter`, every key's step, or in the merge's body, the note's
@@ -1326,7 +1329,7 @@ impl<R: MergeRest> Emitter<'_, R> {
         self.helpers += u64::from(w.helper_started());
         w.count_held_in(self.ids);
         let p = &self.pieces[self.pi];
-        let id = p.id.ok_or_else(|| err("merge piece not opened"))?;
+        let id = p.id.ok_or_else(|| internal("merge piece not opened"))?;
         let tmp = merge_output_tmp(self.dir, id);
         // A test's (`Shared::twin_id`): the name an older release could
         // give two outputs of two merges, its temp name its own.
@@ -1479,7 +1482,10 @@ impl<R: MergeRest> Emitter<'_, R> {
             self.cut(k)?;
         }
         let to = self.enter(Some(k))?;
-        let w = self.w.as_mut().ok_or_else(|| err("merge piece not open"))?;
+        let w = self
+            .w
+            .as_mut()
+            .ok_or_else(|| internal("merge piece not open"))?;
         w.begin(k)?;
         pull(w)?;
         w.end_with(tombstone)?;
@@ -1511,7 +1517,7 @@ impl<R: MergeRest> Emitter<'_, R> {
 
     pub(super) fn finish(mut self, total: usize) -> Result<MergeOut> {
         if self.r != total || self.pi != self.pieces.len() {
-            return Err(err("merge ended with a piece still open"));
+            return Err(internal("merge ended with a piece still open"));
         }
         for name in std::mem::take(&mut self.unrested) {
             self.rest_output(&name)?;

@@ -1181,7 +1181,7 @@ fn a_section_past_its_limit_is_refused_by_its_count_of_keys() {
         ..Default::default()
     };
     for deferred in [false, true] {
-        let mut w = SegmentWriter::create(&dir.join("s.sup"), &o).unwrap();
+        let mut w = SegmentWriter::create(dir.join("s.sup"), &o).unwrap();
         w.set_inline_max(256);
         if deferred {
             w.set_deferred_keys().unwrap();
@@ -1317,7 +1317,7 @@ fn a_records_first_writers_blocks_are_held_to_a_bound() {
     }
     // A block that could not be put on the file leaves its key out, and the
     // finish says so whatever is written after it.
-    let mut w = SegmentWriter::create(&dir.join("short.sup"), &sopts).unwrap();
+    let mut w = SegmentWriter::create(dir.join("short.sup"), &sopts).unwrap();
     w.set_inline_max(256);
     w.pending_blocks.holds = Holds::All;
     w.pending_blocks.file = Some(vault::open(&a).unwrap());

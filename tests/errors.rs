@@ -97,11 +97,131 @@ fn a_read_of_a_changed_byte_is_damage_with_the_refusal_under_it() {
         words.starts_with("segment ") || words.starts_with("block cache read"),
         "the step's words: {words}"
     );
+    assert!(words.contains(&name), "the segment named: {words}");
     let under = chain(&e);
     assert!(
         under.first().is_some_and(|s| words.ends_with(s.as_str())),
         "the segment's refusal is the source, as the words show it: {words} / {under:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A failed point read names the partition its key lies in, in a store of
+/// several: the read finds the segment again by the key once it has failed
+/// (`State::part_read_failed`), so a finding that went wrong would name
+/// another's file. Each partition's file is damaged in turn, and read with
+/// nothing above it and under a live table that holds every key.
+#[test]
+fn a_failed_point_read_names_the_partition_of_its_key() {
+    let dir = scratch("named");
+    let opts = || Options {
+        partition_bytes: Some(2 << 20),
+        zpages: supdb::ZPages::Off,
+        ..plain()
+    };
+    let mut db = Db::create(&dir, opts()).unwrap();
+    for i in 0..4_000u32 {
+        db.append(&k(i), &vec![(i % 251) as u8; 5_000]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    drop(db);
+    let parts = segments(&dir);
+    assert!(
+        parts.len() > 4,
+        "the premise: several partitions: {parts:?}"
+    );
+    let failed = |db: &Db| {
+        (0..4_000u32)
+            .find_map(|i| db.read_all(&k(i), vf(&mut |_| {})).err())
+            .map(|e| e.to_string())
+    };
+    for (len, name) in &parts {
+        let path = dir.join(name);
+        let pristine = std::fs::read(&path).unwrap();
+        // The first byte, of a walk through the file, that a read refuses
+        // and the open does not.
+        let mut found = false;
+        for at in (*len as usize / 3..*len as usize).step_by(*len as usize / 16) {
+            let mut bytes = pristine.clone();
+            bytes[at] ^= 0x5a;
+            std::fs::write(&path, &bytes).unwrap();
+            let Ok(mut db) = Db::open(&dir, opts()) else {
+                continue;
+            };
+            let Some(alone) = failed(&db) else {
+                continue;
+            };
+            assert!(alone.contains(name.as_str()), "{name} damaged: {alone}");
+            for i in 0..4_000u32 {
+                db.append(&k(i), b"above");
+            }
+            db.commit().unwrap();
+            let under = failed(&db).expect("the same byte, read under a live table");
+            assert!(under.contains(name.as_str()), "{name} damaged: {under}");
+            found = true;
+            break;
+        }
+        assert!(found, "the premise: a byte of {name} a point read refuses");
+        std::fs::write(&path, &pristine).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A failed scan over pieces no merge has taken names the piece whose read
+/// failed, where every piece holds every key: the cursor names it, and not
+/// the scan (`Reader::scan_merged`). Each piece's file is damaged in turn.
+#[test]
+fn a_failed_scan_over_pieces_names_the_piece_that_failed() {
+    let dir = scratch("pieces");
+    let opts = || Options {
+        compact: false,
+        zpages: supdb::ZPages::Off,
+        scan_block_cache: false,
+        ..plain()
+    };
+    let mut db = Db::create(&dir, opts()).unwrap();
+    for round in 0..3u32 {
+        for i in 0..200u32 {
+            db.append(&k(i), &vec![(i + round) as u8; 5_000]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+    db.close().unwrap();
+    let pieces = segments(&dir);
+    assert_eq!(pieces.len(), 3, "the premise: three pieces: {pieces:?}");
+    for (len, name) in &pieces {
+        let path = dir.join(name);
+        let pristine = std::fs::read(&path).unwrap();
+        // The first byte, of a walk through the file, that a scan refuses
+        // and the open does not.
+        let mut found = false;
+        for at in (*len as usize / 3..*len as usize).step_by(*len as usize / 16) {
+            let mut bytes = pristine.clone();
+            bytes[at] ^= 0x5a;
+            std::fs::write(&path, &bytes).unwrap();
+            let Ok(db) = Db::open(&dir, opts()) else {
+                continue;
+            };
+            let failed = db.scan(b"", usize::MAX, kv(&mut |_, _| {})).err();
+            assert_eq!(segments(&dir), pieces, "the premise: no merge took them");
+            db.crash();
+            let Some(e) = failed.map(|e| e.to_string()) else {
+                continue;
+            };
+            assert!(
+                e.starts_with("segment scan read"),
+                "the premise: a piece's read: {e}"
+            );
+            assert!(e.contains(name.as_str()), "{name} damaged: {e}");
+            found = true;
+            break;
+        }
+        assert!(found, "the premise: a byte of {name} a scan refuses");
+        std::fs::write(&path, &pristine).unwrap();
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -151,12 +271,6 @@ fn a_segment_the_open_cannot_map_is_that_failure_and_not_a_missing_one() {
     );
     assert!(!e.to_string().contains("not in the store"), "{e}");
     assert!(e.to_string().contains(&seg), "the segment named: {e}");
-    let under = e.source().and_then(|s| s.downcast_ref::<std::io::Error>());
-    assert_eq!(
-        under.map(std::io::Error::kind),
-        Some(e.as_io().kind()),
-        "{e}"
-    );
     // The system's own code for a mapping of a directory: Linux answers
     // no such device, macOS an invalid argument.
     let refused = if cfg!(target_os = "macos") {
@@ -164,10 +278,85 @@ fn a_segment_the_open_cannot_map_is_that_failure_and_not_a_missing_one() {
     } else {
         libc::ENODEV
     };
-    assert_eq!(
-        under.and_then(std::io::Error::raw_os_error),
-        Some(refused),
-        "{e}"
+    assert_eq!(e.raw_os_error(), Some(refused), "{e}");
+    assert_eq!(chain(&e).len(), 2, "{e}: {:?}", chain(&e));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a caller gives that no envelope is made with is its misuse, the
+/// same numbers in a stored header are damage, and a version this build
+/// does not know is neither.
+#[test]
+fn an_envelopes_misuse_its_damage_and_its_version_are_told_apart() {
+    use supdb::crypt::{Header, MAX_CHUNK_SHIFT};
+    let good = Header::new(5000, 12, [1; 16], 0).unwrap().encode();
+    for shift in [0u32, MAX_CHUNK_SHIFT + 1] {
+        let e = Header::new(1, shift, [0; 16], 0).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+        let mut b = good;
+        b[12..16].copy_from_slice(&shift.to_le_bytes());
+        let e = Header::parse(&b).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Damaged, "{e}");
+        assert!(e.to_string().contains("chunk shift"), "{e}");
+    }
+    let e = Header::new(u64::MAX, 12, [0; 16], 0).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+    let mut b = good;
+    b[8] = 9;
+    let e = Header::parse(&b).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
+}
+
+/// A mapping or an open of a caller's file that the system refuses names
+/// the file, and a store asked for where a file is, or below one, answers
+/// by kind and in words that say so.
+#[test]
+fn a_path_that_is_no_store_is_named() {
+    let dir = scratch("paths");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("file");
+    std::fs::write(&file, "not a store").unwrap();
+    let absent = dir.join("absent.sup");
+    let ask = |r: supdb::Result<()>, kind, words: &[&str]| {
+        let e = r.expect_err("a refusal");
+        assert_eq!(e.kind(), kind, "{e}");
+        for w in words {
+            assert!(e.to_string().contains(w), "{w}: {e}");
+        }
+    };
+    let (at, gone) = (file.display().to_string(), absent.display().to_string());
+    // SAFETY: nothing is at the path.
+    let mapped = unsafe { supdb::MmapBytes::open(&absent) }.map(drop);
+    ask(mapped, ErrorKind::Io, &[&gone, "No such file"]);
+    let made = supdb::SegmentWriter::create(file.join("s.sup"), &supdb::SegmentOptions::default());
+    ask(made.map(drop), ErrorKind::Io, &["making", &at]);
+    ask(
+        Db::open(&file, plain()).map(drop),
+        ErrorKind::NoStore,
+        &["no store at", &at, "there is no directory there"],
+    );
+    ask(
+        Db::create(&file, plain()).map(drop),
+        ErrorKind::Exists,
+        &[&at, "is not a directory"],
+    );
+    ask(
+        Db::create(file.join("under"), plain()).map(drop),
+        ErrorKind::Io,
+        &["looking for", &at],
+    );
+    let store = dir.join("store");
+    let mut db = Db::create(&store, plain()).unwrap();
+    ask(
+        db.checkpoint(dir.join("no/where")),
+        ErrorKind::Io,
+        &["a checkpoint to", "no/where", "needs its directory"],
+    );
+    drop(db);
+    ask(
+        Db::create(&store, plain()).map(drop),
+        ErrorKind::Exists,
+        &["Db::open opens it"],
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -307,7 +496,7 @@ fn a_misuse_of_a_segment_writer_is_not_damage() {
     let _ = std::fs::create_dir_all(&dir);
     let make = |inline: usize| {
         let mut w =
-            supdb::SegmentWriter::create(&dir.join("s.sup"), &supdb::SegmentOptions::default())
+            supdb::SegmentWriter::create(dir.join("s.sup"), &supdb::SegmentOptions::default())
                 .unwrap();
         w.set_inline_max(inline);
         w
@@ -436,7 +625,7 @@ fn a_segment_writers_misuse_is_not_damage() {
     use supdb::{SegmentOptions, SegmentWriter};
     let dir = scratch("writer-misuse");
     std::fs::create_dir_all(&dir).unwrap();
-    let writer = |n: &str| SegmentWriter::create(&dir.join(n), &SegmentOptions::default()).unwrap();
+    let writer = |n: &str| SegmentWriter::create(dir.join(n), &SegmentOptions::default()).unwrap();
     type Wrong = fn(&mut SegmentWriter) -> supdb::Result<()>;
     let wrong: [(&str, Wrong); 7] = [
         ("increasing order", |w| {
@@ -513,6 +702,12 @@ fn the_ciphers_kinds_are_answered_where_their_failures_are_made() {
     drop(db);
     let e = Db::open(&dir, under(2)).err().expect("another cipher");
     assert_eq!(e.kind(), ErrorKind::WrongKey, "{e}");
+    let full = scratch("cipherkinds-full");
+    std::fs::create_dir_all(&full).unwrap();
+    std::fs::write(full.join("file"), "another's").unwrap();
+    let e = Db::create(&full, under(1)).err().expect("a full directory");
+    assert_eq!(e.kind(), ErrorKind::Exists, "{e}");
+    let _ = std::fs::remove_dir_all(&full);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -593,7 +788,9 @@ fn an_error_at_a_limit_of_the_process_names_the_limit() {
     };
     names(libc::EMFILE, "ulimit -n");
     #[cfg(target_os = "linux")]
-    names(libc::ENOMEM, "vm.max_map_count");
+    for says in ["vm.max_map_count", "Options::partition_bytes"] {
+        names(libc::ENOMEM, says);
+    }
     let (said, system) = words(libc::EIO);
     assert_eq!(said, system);
 }

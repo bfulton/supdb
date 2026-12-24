@@ -518,7 +518,7 @@ fn a_cipher_that_panics_as_it_wraps_a_key_leaves_it_nowhere() {
         };
         let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             Db::create(
-                &dir.join("store"),
+                dir.join("store"),
                 Options {
                     encryption: Encryption::Cipher(c),
                     ..options()

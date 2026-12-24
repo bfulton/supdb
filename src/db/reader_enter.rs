@@ -2179,6 +2179,20 @@ impl State {
         })
     }
 
+    /// `e`, met by a point read of `key` in the partition that holds it, with
+    /// the segment named (`Seg::said`). By the key and not by the segment,
+    /// whose address a read would have to keep through the read of it: an
+    /// instruction a read, by `cost`, for a failure alone.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn part_read_failed(
+        &self,
+        key: &[u8],
+        e: impl Into<std::io::Error>,
+    ) -> std::io::Error {
+        self.segs[self.part_of(key)].said("segment read", e)
+    }
+
     /// `pieces_over(self.parts, at)` by the runs the publish took
     /// (`piece_runs`): a load where that is two searches of the pieces.
     #[inline(always)]

@@ -10762,6 +10762,7 @@ pub(super) fn thread_major_faults() -> Option<u64> {
         // SAFETY: a zeroed rusage is a valid out-buffer for the call's one
         // write.
         let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: the call writes one `rusage`, `ru`.
         if unsafe { libc::getrusage(RUSAGE_THREAD, &mut ru) } == 0 {
             return Some(ru.ru_majflt as u64);
         }

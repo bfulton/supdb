@@ -474,7 +474,7 @@ fn a_checkpoint_whose_lock_is_refused_is_made_without_it_or_leaves_nothing() {
         let root = scratch("refused-claim");
         let s = cutfs::watch(&[&root]);
         let mk = || opts(one_file, false);
-        let mut db = Db::create(&root.join("store"), mk()).unwrap();
+        let mut db = Db::create(root.join("store"), mk()).unwrap();
         let mut model = Model::new();
         for n in 0..6 {
             batch(&mut db, &mut model, n).unwrap();
@@ -655,7 +655,7 @@ fn a_store_whose_links_are_refused_asks_for_a_runs_link_once() {
     }));
     // One partition's room for the whole load, so that nothing is promoted.
     let mut db = Db::create(
-        &root.join("store"),
+        root.join("store"),
         Options {
             partition_bytes: Some(1 << 30),
             l0_trigger: 1000,
@@ -679,4 +679,108 @@ fn a_store_whose_links_are_refused_asks_for_a_runs_link_once() {
     assert_eq!(asked.len(), 1, "{asked:?}");
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A short life of a store in `root`, ended at the first call of it that
+/// fails: made, loaded, flushed, copied by a checkpoint where it is in the
+/// clear, closed, and opened and written again.
+fn short_life(root: &Path, one_file: bool, cipher: bool) -> Result<(), supdb::Error> {
+    let (d, mut model) = (root.join("store"), Model::new());
+    let mut db = Db::create(&d, opts(one_file, cipher))?;
+    for n in 0..8 {
+        batch(&mut db, &mut model, n)?;
+    }
+    db.sync()?;
+    db.flush()?;
+    if !cipher {
+        db.checkpoint(root.join("copy"))?;
+    }
+    for n in 8..12 {
+        batch(&mut db, &mut model, n)?;
+    }
+    db.close()?;
+    let mut db = Db::open(&d, opts(one_file, cipher))?;
+    batch(&mut db, &mut model, 12)?;
+    db.settle()?;
+    db.close()
+}
+
+/// A call on a file that the system fails, whichever call of a store's life
+/// it is and on whichever thread: where the caller is answered with it, the
+/// words say what was being done and to which file, the system's own words
+/// and its code with them. Each kind of call on each kind of file is failed
+/// at its first making and at some later ones.
+///
+/// A thread a form: its calls are watched by its own directory.
+#[test]
+fn an_error_of_a_file_call_says_the_step_and_the_file() {
+    std::thread::scope(|s| {
+        for (what, one_file, cipher) in FORMS {
+            s.spawn(move || errors_name_their_files(what, one_file, cipher));
+        }
+    });
+}
+
+fn errors_name_their_files(what: &str, one_file: bool, cipher: bool) {
+    // The calls of a life with nothing failed, by the call and the
+    // file's kind: its name up to the first digit, and its extension.
+    let kind = |call: &str, p: &Path| {
+        let n = p.file_name().unwrap_or_default().to_string_lossy();
+        let (head, ext) = (
+            n.split(|c: char| c.is_ascii_digit() || c == '-').next(),
+            n.rsplit('.').next(),
+        );
+        format!("{call} {} {}", head.unwrap_or(""), ext.unwrap_or(""))
+    };
+    let life = |fail: Option<(&str, u64)>| {
+        let root = scratch(&format!("named-error-{one_file}-{cipher}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let s = cutfs::watch(&[&root]);
+        let made = Arc::new(std::sync::Mutex::new(BTreeMap::<String, u64>::new()));
+        let (m, want) = (made.clone(), fail.map(|(k, n)| (k.to_string(), n)));
+        s.fault(Box::new(move |call, p| {
+            let k = kind(call, p);
+            let mut m = m.lock().unwrap_or_else(|e| e.into_inner());
+            let n = m.entry(k.clone()).or_default();
+            *n += 1;
+            (want.as_ref() == Some(&(k, *n))).then_some(libc::ENOSPC)
+        }));
+        let r = short_life(&root, one_file, cipher);
+        let n = s.faults();
+        drop(s);
+        let at = std::fs::canonicalize(&root).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let made = made.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (r, n, at, made)
+    };
+    let (r, _, _, made) = life(None);
+    r.unwrap_or_else(|e| panic!("{what}: with nothing failed: {e}"));
+    let (mut failed, mut answered, mut bare) = (0, 0, Vec::new());
+    for (k, &n) in &made {
+        for i in std::collections::BTreeSet::from([1, n]) {
+            let (r, fired, at, _) = life(Some((k, i)));
+            failed += fired;
+            let Err(e) = r else { continue };
+            answered += 1;
+            let words = e.to_string();
+            // The directory, or the last of a path shown shorter.
+            if !words.contains(&*at.to_string_lossy())
+                || !words.contains("No space left on device")
+                || e.raw_os_error() != Some(libc::ENOSPC)
+            {
+                bare.push(format!("{k} #{i}: {words}"));
+            }
+        }
+    }
+    println!(
+        "{what}: {} kinds of call, {failed} failed, {answered} answered",
+        made.len()
+    );
+    assert!(answered > 30, "{what}: premise: {answered} answered");
+    assert!(
+        bare.is_empty(),
+        "{what}: {} answers that name no file:\n{}",
+        bare.len(),
+        bare.join("\n")
+    );
 }

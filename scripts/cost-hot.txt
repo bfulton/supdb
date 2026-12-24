@@ -902,3 +902,30 @@ scan_at_probe::scans
 +land: supdb::db::blocks::Held::give 0.0173 adds
 +land_many: supdb::db::blocks::Held::give 0.0294 adds
 +shared_rmw_resized: supdb::db::blocks::alloc_huge 0.0038
+# A read's and a scan's error names its segment, and a file call's its step and
+# its file. A block scan and a walk of the block cache keep what names it.
++scan,scan_long: supdb::db::Reader::scan 3.01
++land: supdb::db::Reader::cache_scan 0.255
++land_many: supdb::db::Reader::cache_scan 0.504
+# A file call looks at its answer once, for the name.
++commit_durable: supdb::db::AlignedWriter::stream_flush 0.0034 adds
++commit_durable: supdb::db::pwritev_all 0.0045
++land: supdb::db::vault::map 0.0013 adds
++land_many: supdb::db::vault::map 1.19 adds
++land_many: supdb::db::vault::len 0.51 adds
++seal: supdb::db::vault::File::sync_all 0.0012
++seal: supdb::db::vault::File::write_all_at 0.0016
+# What a caller holds that stood in functions of their own: the trailer's
+# `stream_trailer_in` and `BigVec::push` in the finish and the merge, and
+# `Blob::key_at` in the overlay. Each probe as a whole takes fewer.
++merge: supdb::db::SegmentWriter::finish_unsynced_with 84.8
++merge: supdb::db::SegmentWriter::put_one 12.01
++merge: supdb::db::compact_run 9 adds
++seal: supdb::db::SegmentWriter::finish_unsynced_with 54.8
++land: supdb::db::BuildCtx::overlay_runs 6.85
++land_many: supdb::db::BuildCtx::overlay_runs 13.72
+# The bodies of calls that take any path, under new names.
++load_durable: supdb::db::Db::create_in::{closure#6} 0.0152
++seal: supdb::db::SegmentWriter::create_at 0.0141
+# Unexplained: the probe's own loop, whose source did not move.
++merge: merge_walk::main 0.51

@@ -5362,7 +5362,8 @@ fn a_batch_dropped_from_a_log_with_no_frames_leaves_no_gap_before_a_run() {
                 assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
                 assert_eq!(
                     e.to_string(),
-                    "a key of 65536 bytes is longer than the 65535 a store holds"
+                    "a key of 65536 bytes is longer than the 65535 a store holds: nothing \
+                     staged with it was committed"
                 );
             }
             _ => {}

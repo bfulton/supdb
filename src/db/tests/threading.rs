@@ -89,7 +89,7 @@ fn a_forked_childs_segment_writer_waits_for_no_helper() {
         write_piece: 4096,
         ..Default::default()
     };
-    let mut w = super::SegmentWriter::create(&d.join("seg.sup"), &o).unwrap();
+    let mut w = super::SegmentWriter::create(d.join("seg.sup"), &o).unwrap();
     w.set_inline_max(256);
     let mut n = 0u32;
     while w.out.helper.is_none() {

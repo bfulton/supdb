@@ -1533,6 +1533,12 @@ such citation to its commit.
   SIGBUS and not an error. Asking first with `MADV_POPULATE_WRITE` answers an
   error, at a price a fill that is not measured in the suite. Done when the
   read answers an error there, and a miss's price is read with the ask in.
+- [ ] **A long run read through a source that copies.** Such a reader keeps
+  the block it last fetched, but not past a run of more than 1 MiB
+  (`SCRATCH_KEEPS`, `src/blob.rs`), so a compressed block of several such runs
+  is fetched and decoded whole for each. Low. Done when a read or a walk
+  fetches each block's bytes once, held by a test over a source that counts
+  what it is asked for, and a thread keeps no such buffer once it is done.
 - [ ] **An ordered index in memory counted against the budget.** An open
   with no room to write an index keeps it in memory, about 8 bytes a key, for
   as long as the segment lives, and no line of the store's memory counts it.

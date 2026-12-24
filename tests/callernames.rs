@@ -99,7 +99,7 @@ fn the_child_gives_long_names_of_its_own() {
     };
     let state = std::env::var(STATE).unwrap();
     let held = held(&state, &root.join("held"));
-    let mut db = Db::create(&root.join("db"), plain()).unwrap();
+    let mut db = Db::create(root.join("db"), plain()).unwrap();
     db.put(b"a key", b"a value");
     db.commit().unwrap();
     let (cks, segs) = (root.join("cks"), root.join("segs"));

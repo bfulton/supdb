@@ -751,3 +751,7 @@ tests/data/unreached.txt	src/flatindex.rs fn record_need	0	2	a function the base
 tests/data/unreached.txt	src/flatindex.rs impl MappedBlocks::fn entry_holds	0	2	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
 tests/data/unreached.txt	src/flatindex.rs impl FlatIndex::fn with_lookup_or	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
 tests/data/unreached.txt	src/litmus.rs fn missed_of	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
+tests/data/couplings.txt	src/db.rs piecewise/ASK_PIECES code	0	1	a read's error names its segment, and under a cipher by the first field of its name alone (Seg::shown)
+tests/data/couplings.txt	src/db/vault.rs passes( code	28	29	an error of a file call says the file's place in the directory (vault::said)
+tests/data/door.txt	allow src/db.rs Db::create_in	0	1	the body of Db::create, whose allowance this was, under a generic path's name
+tests/data/door.txt	allow src/db.rs Db::checkpoint_to	0	1	the body of Db::checkpoint, whose allowance this was, under a generic path's name

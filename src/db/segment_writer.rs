@@ -224,7 +224,7 @@ impl AlignedWriter {
         } else if self.written >= end as u64 {
             self.file.write_all_at(bytes, off as u64)
         } else {
-            Err(err(
+            Err(internal(
                 "segment writer: the file's head is neither buffered nor written",
             ))
         }
@@ -519,7 +519,7 @@ impl AlignedWriter {
     /// by the writer.
     fn hashed_so_far(&mut self) -> std::io::Result<Option<HelperRow>> {
         match self.helper.take() {
-            Some(h) => match h.finish()? {
+            Some(h) => match h.finish().map_err(|e| self.file.said(e, "syncing"))? {
                 Some(row) => Ok(Some(row)),
                 None => Ok(self.own_row_so_far()),
             },
@@ -753,9 +753,8 @@ impl AlignedWriter {
     /// written, did not.
     pub(super) fn synced_all(&mut self) -> std::io::Result<()> {
         if let Some(h) = &self.helper {
-            let code = h.shared.error.load(AtomicOrdering::Acquire);
-            if code != 0 {
-                return Err(vault::sync_failed(std::io::Error::from_raw_os_error(code)));
+            if let Some(e) = h.shared.failure(|e| self.file.said(e, "syncing")) {
+                return Err(e);
             }
             for to in [&h.shared.synced, &h.shared.taken] {
                 to.fetch_max(self.written, AtomicOrdering::AcqRel);
@@ -991,6 +990,7 @@ pub(super) fn pwritev_all(
     pwritev_loop(at, parts, |iov: &[std::io::IoSlice<'_>], at: u64| {
         plain.pwritev(iov, at)
     })
+    .map_err(|e| file.said(e, "writing"))
 }
 
 /// A write past `pwritev_all`'s compare: the loop over `File::pwritev`, on
@@ -999,6 +999,7 @@ pub(super) fn pwritev_at(file: &vault::File, at: u64, parts: &[&[u8]]) -> std::i
     pwritev_loop(at, parts, |iov: &[std::io::IoSlice<'_>], at: u64| {
         file.pwritev(iov, at)
     })
+    .map_err(|e| file.said(e, "writing"))
 }
 
 /// The loop of a positioned write: `call` is one `pwritev` of the slices
@@ -1249,10 +1250,14 @@ pub(super) struct HelperShared {
 }
 
 impl HelperShared {
-    /// The failure of an fdatasync the thread made, where it stored one.
-    pub(super) fn failure(&self) -> Option<std::io::Error> {
+    /// The failure of an fdatasync the thread made, where it stored one: the
+    /// system's code alone, to which `named` gives the file.
+    pub(super) fn failure(
+        &self,
+        named: impl FnOnce(std::io::Error) -> std::io::Error,
+    ) -> Option<std::io::Error> {
         let code = self.error.load(AtomicOrdering::Acquire);
-        (code != 0).then(|| vault::sync_failed(std::io::Error::from_raw_os_error(code)))
+        (code != 0).then(|| named(vault::sync_failed(std::io::Error::from_raw_os_error(code))))
     }
 
     /// The answer of a sync or a writeback the thread made: a failure's
@@ -1884,8 +1889,8 @@ impl RunWalk {
     /// Whether the file's first page says a sync of it returned
     /// (`RUN_SYNCED_OFF`).
     pub(super) fn said_synced(&self) -> bool {
-        // SAFETY: as `names_a_sync`.
         self.map.as_ref().is_some_and(|m| {
+            // SAFETY: as `names_a_sync`.
             run_said_synced(unsafe { std::slice::from_raw_parts(m.as_ptr(), m.len()) })
         })
     }
@@ -2596,13 +2601,16 @@ impl SegmentWriter {
     /// Open `path` for a fresh segment. `opts` supplies the block size, the
     /// checksum switch and whether the index build may use threads; the
     /// rest of `SegmentOptions` describes machinery this writer does not have.
-    ///
-    /// Never inlined: once a segment, and inlined into a caller that writes
+    pub fn create(path: impl AsRef<Path>, opts: &SegmentOptions) -> crate::Result<SegmentWriter> {
+        SegmentWriter::create_at(path.as_ref(), opts)
+    }
+
+    /// `create`, never inlined: once a segment, and inlined into a caller that writes
     /// its keys in the same function its open with the door's call and the
     /// tests' seams beside them took registers from that caller's loop, a
     /// spill a key of the seal probe's.
     #[inline(never)]
-    pub fn create(path: &Path, opts: &SegmentOptions) -> crate::Result<SegmentWriter> {
+    fn create_at(path: &Path, opts: &SegmentOptions) -> crate::Result<SegmentWriter> {
         // Read as well as write: `finish` reads the streamed records back to
         // compute the key section's checksum row.
         let file = vault::create_rw(path)?;
@@ -2728,7 +2736,9 @@ impl SegmentWriter {
     /// first-touched on the writer's path.
     pub(crate) fn set_deferred_keys(&mut self) -> Result<()> {
         if !self.spans.is_empty() || self.open_key.is_some() {
-            return Err(err("segment writer: keys deferred after a key was written"));
+            return Err(internal(
+                "segment writer: keys deferred after a key was written",
+            ));
         }
         self.deferred = Some(0);
         Ok(())
@@ -2955,7 +2965,7 @@ impl SegmentWriter {
             return Err(misuse("segment writer: begin while a key is open"));
         }
         let Some(had) = self.deferred else {
-            return Err(err(
+            return Err(internal(
                 "segment writer: a batch accounted at once needs its keys deferred",
             ));
         };
@@ -3218,17 +3228,13 @@ impl SegmentWriter {
     #[cold]
     #[inline(never)]
     pub(crate) fn helper_failed(&mut self) -> Option<std::io::Error> {
-        let code = self
+        let e = self
             .out
             .helper
             .as_ref()?
             .shared
-            .error
-            .load(AtomicOrdering::Acquire);
-        (code != 0).then(|| {
-            self.out
-                .lose(vault::sync_failed(std::io::Error::from_raw_os_error(code)))
-        })
+            .failure(|e| self.out.file.said(e, "syncing"))?;
+        Some(self.out.lose(e))
     }
 
     /// What the writer's helper says of its syncs, for a party that syncs
@@ -3532,7 +3538,7 @@ impl SegmentWriter {
         seed: Option<u64>,
     ) -> Result<()> {
         if self.pos != crate::format::SUPER {
-            return Err(err(
+            return Err(internal(
                 "segment writer: a run's start is said before its first key",
             ));
         }
@@ -3559,7 +3565,7 @@ impl SegmentWriter {
     pub(crate) fn say_synced(&mut self) -> Result<()> {
         let (start, _) = self
             .run_start
-            .ok_or_else(|| err("segment writer: a file that is no run's says no sync"))?;
+            .ok_or_else(|| internal("segment writer: a file that is no run's says no sync"))?;
         let said = head_note(RUN_SYNCED_MAGIC, start);
         self.out
             .patch_head(RUN_SYNCED_OFF, &said[..24])
@@ -3572,7 +3578,9 @@ impl SegmentWriter {
     /// said by the finish, so asked before it.
     pub(crate) fn set_merge_output(&mut self, end_seq: u64) -> Result<()> {
         if self.run_start.is_some() {
-            return Err(err("segment writer: a run's segment is no merge's output"));
+            return Err(internal(
+                "segment writer: a run's segment is no merge's output",
+            ));
         }
         self.merge_end = Some(end_seq);
         Ok(())
@@ -4405,7 +4413,7 @@ impl SegmentWriter {
         payload: u64,
     ) -> Result<()> {
         if self.marks {
-            return Err(err(
+            return Err(internal(
                 "segment writer: a marking writer takes its records streamed",
             ));
         }
@@ -4712,7 +4720,7 @@ impl SegmentWriter {
     ) -> Result<Composed> {
         let n = src.len();
         if self.deferred != Some(n) {
-            return Err(err(
+            return Err(internal(
                 "segment writer: the key source holds a different count of keys than were written",
             ));
         }
@@ -4788,7 +4796,7 @@ impl SegmentWriter {
             return Err(self.recs_refused(self.key_count()));
         }
         if compose.is_none() && self.deferred.is_some() {
-            return Err(err(
+            return Err(internal(
                 "segment writer: deferred keys need their source at the finish",
             ));
         }
@@ -4938,7 +4946,7 @@ impl SegmentWriter {
             // A section with slack would have no row, which a reader refuses
             // as damage (`blob::named_row`); a segment never reserves any.
             if reserve > section.len() {
-                return Err(err(
+                return Err(internal(
                     "segment writer: a key section with slack has no checksum row",
                 ));
             }
@@ -4959,7 +4967,9 @@ impl SegmentWriter {
                     section.get(off..off.checked_add(n)?)
                 })
                 .map(block::crc32)
-                .ok_or_else(|| err("segment writer: the section it wrote names no checksum row"))?;
+                .ok_or_else(|| {
+                    internal("segment writer: the section it wrote names no checksum row")
+                })?;
             self.out.write_all(&section)?;
             let key_len = reserve.max(section.len());
             if key_len > section.len() {
@@ -4985,7 +4995,7 @@ impl SegmentWriter {
         // sparse open needs, so it plans itself from the first probe; and
         // the reserve's contents -- table, then the fence copy when it fits.
         let hdr = flatindex::Header::parse(&header_bytes)
-            .ok_or_else(|| err("segment writer: the header it wrote does not parse"))?;
+            .ok_or_else(|| internal("segment writer: the header it wrote does not parse"))?;
         let (foff, flen) = flatindex::fence_span(&hdr, key_len);
         let row_len = if hdr.crc_off != 0 {
             flatindex::checksum_row_len(hdr.crc_off, hdr.piece_shift, key_off)
@@ -5055,7 +5065,7 @@ impl SegmentWriter {
         } else {
             crate::format::SB_NO_BLOCK_SUMS
         } | crate::format::chunk_flags(self.chunk)
-            .ok_or_else(|| err("segment writer: a chunk size no file names"))?;
+            .ok_or_else(|| internal("segment writer: a chunk size no file names"))?;
         let fields: [u64; 16] = [
             generation,
             generation,
@@ -6002,7 +6012,7 @@ impl PieceWriter {
         payload: u64,
     ) -> Result<()> {
         if !self.3 {
-            return Err(err(
+            return Err(internal(
                 "segment writer: a batch accounted at once needs its keys deferred",
             ));
         }
@@ -6028,7 +6038,7 @@ impl PieceWriter {
         payload: u64,
     ) -> Result<()> {
         if !self.3 {
-            return Err(err(
+            return Err(internal(
                 "segment writer: a batch accounted at once needs its keys deferred",
             ));
         }

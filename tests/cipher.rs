@@ -6061,22 +6061,28 @@ fn a_marker_of_another_layout_is_refused_by_the_open() {
         3,
         "the premise"
     );
-    let mut cases: Vec<(Vec<u8>, String)> = [1u32, 4]
+    let mut cases: Vec<(Vec<u8>, String, supdb::ErrorKind)> = [1u32, 4]
         .into_iter()
         .map(|version| {
             let mut bad = good.clone();
             bad[8..12].copy_from_slice(&version.to_le_bytes());
-            (bad, format!("of version {version}"))
+            let words = format!("of version {version}");
+            (bad, words, supdb::ErrorKind::Unsupported)
         })
         .collect();
     let mut reserved = good.clone();
     reserved[12] = 1;
-    cases.push((reserved, "reserved word".to_string()));
-    for (bad, words) in cases {
+    cases.push((
+        reserved,
+        "reserved word".to_string(),
+        supdb::ErrorKind::Damaged,
+    ));
+    for (bad, words, kind) in cases {
         std::fs::write(&marker, &bad).unwrap();
         let before = snapshot(&dir);
-        let e = Db::open(&dir, under(8)).err().expect("opened").to_string();
-        assert!(e.contains(&words), "refused as {e}");
+        let e = Db::open(&dir, under(8)).err().expect("opened");
+        assert_eq!(e.kind(), kind, "{e}");
+        assert!(e.to_string().contains(&words), "refused as {e}");
         assert!(
             snapshot(&dir) == before,
             "{words}: the directory was changed"

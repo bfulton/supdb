@@ -2569,7 +2569,7 @@ impl Maint {
                     let ids = Db::name_id(&s.name).zip(Db::name_end_seq(&s.name));
                     let take = |shape: zfile::FillShape| match ids {
                         Some((id, end)) => zfile::sample(s.blob.for_zfile(), id, end, floor, shape),
-                        None => Err(err("z sample: a partition without an id")),
+                        None => Err(internal("z sample: a partition without an id")),
                     };
                     let r = take(zfile::FillShape {
                         group_bytes,
@@ -5108,7 +5108,7 @@ impl Maint {
         let outcome = self
             .r
             .unlent(|| thread_joined("joins a form's build", handle))
-            .unwrap_or_else(|_| Err(err("the form file's build panicked")));
+            .unwrap_or_else(|_| Err(internal("the form file's build panicked")));
         // A build's own wall, CPU and major faults beside the time from its
         // spawn to this collect, and the time since the last collect: what
         // a controller's build from the buy to the install is made of.

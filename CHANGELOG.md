@@ -44,6 +44,9 @@ the open, and refuses a newer one by its version.
 - Every fallible call answers `supdb::Error`, whose `ErrorKind` tells damage
   from misuse, a refused store and a failure of the system's. A mistake in a
   call to a `SegmentWriter` is `ErrorKind::Refused`.
+- An error the system answered says what the store was doing and to which file,
+  and one a read met in a segment names the segment.
+- The calls that take a path take anything that is `AsRef<Path>`.
 - `SegmentWriter::finish` refuses a segment that is not what its caller wrote:
   after a write or a sync that failed, after a value given with no key open, and
   where the inline limit, the head reserve or the marking changed after the
