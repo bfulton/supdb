@@ -252,11 +252,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   across the return. Done when that state is carried or the return waits for
   it, and the form tests of `tests/zpages.rs` pass with the check at first read
   as the default.
-- **A store's thread that gives up its count before the store.** Some of the
-  store's threads drop their count (`Life`) before their `Shared`, so one can
-  tear the store down after whoever waited for it has returned; under a cipher
-  that panics the thread. The form builders do not: they drop what they hold
-  under the count. Done when every such closure does as they do.
 - **The rest of the unsafe code under Miri.** The `miri` group runs the key
   index, the block decoder and a segment's reads. Not run under it: `reserve`,
   `crypt`, `ordindex`, `block`, and in the store the radix index, the memtable
@@ -605,8 +600,7 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   drains answered at a readable landing, copies claimed by key sequence, packed
   copies, frozen tables held to bytes and a run's file made ahead were written
   for a store in the clear. Done when each is read for the bytes it reads and
-  held under a cipher by a test where it reads a file, and the fuzz runs
-  `ZFUZZ_SHARE` there.
+  held under a cipher by a test where it reads a file.
 - **Timing rows against the store before the encryption merge.** A count held
   that a store in the clear pays nothing, and a count sees no stall. Done when
   rows at `09cadec` and `99d44af` on one host leave no plain cell on the worse
@@ -843,11 +837,9 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **`Db::crash` gives back the store's memory.** It keeps some mappings of every
   store it ends. Done when they are freed once the threads have ended, or its
   doc says what it keeps.
-- **The store's threads joined at close.** ThreadSanitizer sees two threads
-  still running after a store is dropped, and `scripts/tsan.sh` turns that
-  report off (`report_thread_leaks=0`), so nothing fails. Done when `close` and
-  `Drop` join both, or each is called detached where it is spawned, and
-  `report_thread_leaks=0` is gone.
+- **The store's threads joined at close.** No thread of a store outlives it
+  (`src/db/tests/threading.rs`), and `scripts/tsan.sh` leaves the sanitizer's own
+  report of one off (`report_thread_leaks=0`). Done when it is on.
 - **What a publish ships.** `publish = false` stands until the owner says
   otherwise. `cargo audit` runs in no workflow. Done when `cargo package` leaves
   out the documents and `cargo audit` runs in a workflow.
@@ -861,21 +853,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   ([what a store takes](docs/rust.md#what-a-store-takes-from-the-program)). Done
   when the trim is the caller's choice or the store's own memory, and the cut
   file is an error or stays the contract with the reason.
-- **A stopped store that cannot sleep.** After the seal queue stops, a merge held
-  at its landing, or a read's wake to shape under `Options::adaptive_shape`,
-  keeps the segment work polling. Done when a count says so for each and both
-  sleep, held by tests.
 
 ## Chores
 
 Work on what holds the engine, not on the engine itself.
-
-### First
-
-- **A test that answers ok over a store's thread that panicked.** The fuzz fails
-  a seed over which a thread of the store panicked (`common::panics::seen`); the other
-  tests' binaries print the panic and pass. Done when a panic on any thread of a
-  store fails the test binary that saw it, with a red input.
 
 ### Tests, checks and tools
 
@@ -942,10 +923,6 @@ Work on what holds the engine, not on the engine itself.
   counts retired states before and after, and a sweep between the two can free
   older ones. Failed once on macOS. Done when it reads a quantity no other
   thread moves, or the engine is shown to free what a pin holds.
-- **Readers beside writers that no writer waits for.** Ten tests start readers no
-  writer waits for, so a machine that starves the readers fails five of them
-  and leaves the other five holding nothing. Done when each holds its reads
-  beside its writes by a count, as `shared_table::Beside` does.
 - **The piece wait's test never stands in a store of two partitions.** There the
   writer waits through the plan its landing is owed into the merge it starts,
   the shape the test once deadlocked in. Done when it runs a second store whose
@@ -953,24 +930,13 @@ Work on what holds the engine, not on the engine itself.
 - **The syncs an open issues, failed in turn.** `tests/everysync.rs` fails each
   sync of a store it creates, and none of an open's own. Done when it counts
   and fails those too.
-- **The owed slot after a kept failure, held by a test.** A drain's unsynced slot
-  is synced after a failure and its logs retired behind it
-  (`Maint::sync_owed_slot`), and no test builds the state. Done when one does,
-  the slot's own failed sync beside it.
-- **The wait for forced forms under a kept failure.** `Db::zpages_settle` answers
-  a kept failure under `ZPages::Always` alone. Done when it does under every
-  option, or is said not to.
-- **A creation's steps that are not syncs failed by a test.** The power-cut layer
-  fails syncs alone. Done when it can fail a name change, and the test fails
-  every step of a creation.
 - **The crash seam's threads with no hold.** A piece merge cannot be held in
   flight at a crash. The builder ahead, the sampler and a form file's warm have
   holds (`Db::hold_ahead`, `Reader::hold_zpage_thread`, `hold_zpage_warm`), and
   no crash test takes the builder's. Done when each is held at a crash, and its
   mutant fails.
 - **Two states of the settle no test builds.** A frozen batch cut by a budget,
-  and the cache's bind at the fill's check; and no test fails a
-  `State::keeps_short` that reads the position before the kept list. Done when
+  and the cache's bind at the fill's check. Done when
   a test builds each, or the path is shown unreachable and removed.
 - **Seams and steps that nothing holds.** A merge's test hold waits outside
   `Life::held_while`, so a crash does not see it. Two comments say other than
