@@ -2779,8 +2779,8 @@ impl Db {
     /// a test may cut a file back once this returns, and so do the
     /// threads of an encrypted store's registration (`vault::crash`), and
     /// the handles' writes, each refused from here on (`end_writes`);
-    /// the trim thread, which touches no file, runs on until the process
-    /// ends.
+    /// the trim thread, which reads and writes no file, runs on until the
+    /// process ends, and may let go the last mapping of an unlinked one.
     #[doc(hidden)]
     pub fn crash(self) {
         let me = std::mem::ManuallyDrop::new(self);

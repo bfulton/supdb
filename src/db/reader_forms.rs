@@ -1351,8 +1351,8 @@ impl Reader {
     }
 
     /// The scan snapshot published in `st`, or null: a word a publish
-    /// replaces in place, so a snapshot's handle loads it with the end of
-    /// its pin taken away (`reach`).
+    /// replaces in place, so a snapshot's handle, whose pin has an end,
+    /// loads it under a pin of the look's own (`reach`).
     #[inline(always)]
     pub(super) fn snap_of(&self, st: &State) -> *mut Snapshot {
         debug_assert!(self.reaches(), "a form followed past the snapshot's end");
@@ -2532,7 +2532,7 @@ impl Reader {
 
     /// `leave_form` for every form of a table the writer drops whole, the
     /// one of partition `p` in the state or of none: where a caller's pin
-    /// stands, since with none what a replaced state holds goes at once.
+    /// stands, since with none no pin keeps what a replaced state holds.
     pub(super) fn leave_table(&self, p: usize, t: &BlockTable) {
         if !self.opts.commit_forms() || !self.shared.readers.a_caller_stands() {
             return;

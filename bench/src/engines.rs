@@ -2632,7 +2632,7 @@ impl Supdb {
         )
     }
 
-    /// DIAGNOSTIC: `supdb` with no trim thread (`Options::forms_trim_bytes`
+    /// DIAGNOSTIC: `supdb` with no trim (`Options::forms_trim_bytes`
     /// zero), so the forms the block cache sheds stay with the allocator and
     /// the builds after them fault no fresh page -- the bound on what the
     /// churn's faults cost, not a shape to ship, since what the allocator

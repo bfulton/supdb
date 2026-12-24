@@ -460,6 +460,8 @@ impl State {
     /// gives their blocks back to the device. The tables go with the state:
     /// a table's blocks are the next table's.
     pub(super) fn hand_parts(&mut self, freer: &Freer) {
+        #[cfg(test)]
+        PARTS_READ.with(|n| n.set(n.get() + 1));
         let forms = self.forms_bytes.load(AtomicOrdering::Relaxed) >= FREED_HERE;
         let last = |s: &&std::sync::Arc<Seg>| std::sync::Arc::strong_count(s) == 1;
         let segs = self.segs.iter().filter(last).map(|s| s.file_bytes());
@@ -1608,7 +1610,8 @@ pub(super) struct Shared {
     /// The trim thread in flight, where whoever starts it puts it: the
     /// writer at the open of a store that fits its forms from the start,
     /// the segment work at the look that first finds the store short
-    /// (`Options::forms_fit_when_short`); the writer's close marks it
+    /// (`Options::forms_fit_when_short`), or a sweep with more to free than
+    /// it does itself (`Freer::ready`); the writer's close marks it
     /// closed and joins the thread, so a start after that is refused.
     pub(super) trimmer: std::sync::Mutex<TrimSlot>,
     pub(super) trim: std::sync::Mutex<Trim>,
@@ -1647,9 +1650,11 @@ pub(super) struct Shared {
     /// requests it has taken up (`Db::hold_trim`).
     pub(super) trim_hold: std::sync::atomic::AtomicBool,
     pub(super) trim_begun: AtomicU64,
-    /// A test's: while set the thread frees nothing it was handed.
+    /// A test's: while the first is set the trim thread stands at the head
+    /// of its turn and frees nothing it was handed, to its end where the
+    /// store closes meanwhile; the second says it stands there.
     #[cfg(test)]
-    pub(super) free_hold: std::sync::atomic::AtomicBool,
+    pub(super) free_hold: [std::sync::atomic::AtomicBool; 2],
     /// What the sweep of the retired snapshots and forms at the end of an
     /// engine thread's operation (`Options::forms_fit_sweep`: the
     /// writer's, the segment work's, the upkeep thread's pass) left
@@ -2171,30 +2176,35 @@ pub(super) fn mono_secs() -> f64 {
 /// holds an arena's lock for as long as it trims it and a thread that
 /// could be preempted holding one is the one that keeps the rest waiting.
 ///
-/// It frees what the sweeps hand over (`Freer`), before the look that was
-/// asked for past it: what a sweep's own thread would wait on, a commit's
-/// among them.
+/// It frees what the sweeps hand over (`Freer`), what a sweep's own thread
+/// would wait on, a commit's among them; and of what was handed over before
+/// a look was asked for, before that look.
 pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, stride: usize) {
     while !stop.load(AtomicOrdering::Acquire) {
-        let wanted = shared.trim_wanted.swap(false, AtomicOrdering::AcqRel);
         #[cfg(test)]
-        while shared.free_hold.load(AtomicOrdering::Acquire) && !stop.load(AtomicOrdering::Acquire)
-        {
-            std::thread::yield_now();
+        if shared.frees_held(stop) {
+            break;
         }
+        // What the look is for is taken with the word that asks for it, and
+        // before what was handed over: each is said after the frees it is
+        // of were, so those are made by the look that takes it. One said
+        // since waits for its own word.
+        let looks = stride > 0 && shared.trim_wanted.swap(false, AtomicOrdering::AcqRel);
+        let taken =
+            |f: &std::sync::atomic::AtomicBool| looks && f.swap(false, AtomicOrdering::AcqRel);
+        let room = taken(&shared.trim_for_room);
+        // The room of forms given up is the records', who are asked back
+        // into it: all but the stride goes, as of a store gone quiet.
+        let refills = taken(&shared.trim_refills);
+        let quiet = taken(&shared.trim_for_quiet) || refills;
         shared.free_given();
-        if wanted && stride > 0 {
+        if looks {
             shared.trim_begun.fetch_add(1, AtomicOrdering::Release);
             while shared.trim_hold.load(AtomicOrdering::Acquire)
                 && !stop.load(AtomicOrdering::Acquire)
             {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            let room = shared.trim_for_room.swap(false, AtomicOrdering::AcqRel);
-            // The room of forms given up is the records', who are asked back
-            // into it: all but the stride goes, as of a store gone quiet.
-            let refills = shared.trim_refills.swap(false, AtomicOrdering::AcqRel);
-            let quiet = shared.trim_for_quiet.swap(false, AtomicOrdering::AcqRel) || refills;
             let of = match (room, quiet) {
                 (true, _) => TrimFor::Room,
                 (_, true) => TrimFor::Quiet,
@@ -2236,20 +2246,21 @@ pub(super) struct TrimSlot {
 /// the stride is zero: one thread for whoever frees forms to ask, and a
 /// request made before it starts is waiting for it (`Shared::trim_wanted`).
 pub(super) fn start_trimmer(shared: &std::sync::Arc<Shared>, opts: &Options) {
-    if opts.forms_trim_bytes > 0 {
-        start_trim_thread(shared, opts.forms_trim_bytes);
+    // A forked child has none of the store's threads and takes none of its
+    // locks.
+    if opts.forms_trim_bytes > 0 && !shared.forked.here() {
+        let slot = shared.trimmer.lock().unwrap_or_else(|e| e.into_inner());
+        start_trim_thread(shared, opts.forms_trim_bytes, slot);
     }
 }
 
 /// `start_trimmer` whatever the stride: one of zero asks no look of the
 /// thread, which frees what it is handed all the same (`Freer`).
-fn start_trim_thread(shared: &std::sync::Arc<Shared>, stride: usize) {
-    // A forked child has none of the store's threads and takes none of its
-    // locks.
-    if shared.forked.here() {
-        return;
-    }
-    let mut slot = shared.trimmer.lock().unwrap_or_else(|e| e.into_inner());
+fn start_trim_thread(
+    shared: &std::sync::Arc<Shared>,
+    stride: usize,
+    mut slot: std::sync::MutexGuard<'_, TrimSlot>,
+) {
     if slot.closed || slot.trimmer.is_some() {
         return;
     }
@@ -2502,13 +2513,11 @@ impl Freer {
     }
 
     /// Whether a thread is there to free what is handed over, started if it
-    /// was not.
+    /// was not; not where another thread has the lock of its start, which
+    /// this one, a commit's maybe, does not wait for.
     #[cold]
     #[inline(never)]
     fn ready(&self) -> bool {
-        if !self.open.load(AtomicOrdering::Acquire) {
-            return false;
-        }
         let Some((shared, stride)) = self.store.get() else {
             return false;
         };
@@ -2516,7 +2525,13 @@ impl Freer {
             return false;
         };
         if shared.trim_thread.get().is_none() {
-            start_trim_thread(&shared, *stride);
+            use std::sync::TryLockError::{Poisoned, WouldBlock};
+            let slot = match shared.trimmer.try_lock() {
+                Ok(slot) => slot,
+                Err(Poisoned(e)) => e.into_inner(),
+                Err(WouldBlock) => return false,
+            };
+            start_trim_thread(&shared, *stride, slot);
         }
         shared.trim_thread.get().is_some()
     }
@@ -2671,6 +2686,8 @@ thread_local! {
 thread_local! {
     /// A test's: the retired items this thread's sweeps read.
     pub(super) static SWEPT_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A test's: the freed states whose parts this thread weighed.
+    pub(super) static PARTS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// A test's: the published forms this thread freed, a replaced state's
     /// and those replaced in place.
     pub(super) static FORMS_FREED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -2808,7 +2825,9 @@ impl<T> RetireList<T> {
     /// push meanwhile finds the list empty or adds to its front, and
     /// nothing is freed that a sweep would not have. The list is swept
     /// after, as `take_back`'s is: a sweep that found it taken left its part,
-    /// and in a store at rest no other comes.
+    /// and in a store at rest no other comes. The trim thread that comes
+    /// while what was handed over is in these hands makes its look without
+    /// it, and is woken to free it after.
     pub(super) fn census(&self, pins: &impl PinTable, mut f: impl FnMut(&T)) {
         for head in [&self.given, &self.head] {
             let first = head.swap(std::ptr::null_mut(), AtomicOrdering::Acquire);
@@ -2944,13 +2963,15 @@ impl<T> RetireList<T> {
     /// The chain from `first`, items no pin holds, freed: by this thread
     /// where it is little, and otherwise by the one that is there for it.
     fn see_off(&self, first: *mut RetireNode<T>, pins: &impl PinTable) {
-        if let Some(f) = pins.freer() {
+        let freer = pins.freer();
+        let freer = freer.filter(|f| f.open.load(AtomicOrdering::Acquire));
+        if let Some(f) = freer {
             if self.dear(first) && f.ready() {
                 self.hand(first, f);
                 return;
             }
         }
-        self.free(first, pins.freer());
+        self.free(first, freer);
     }
 
     /// Whether freeing the chain from `first` is more than a sweep does
@@ -3069,8 +3090,9 @@ impl<T> RetireList<T> {
         mut holds: impl FnMut(&T) -> bool,
         asked: bool,
     ) -> bool {
-        // Nothing retired, in the list or in a sweep's hands.
-        if self.len.load(AtomicOrdering::Relaxed) == 0 {
+        // Nothing retired, in the list or in a sweep's hands: acquired, so
+        // that whoever asks for a trim on it asks past what was handed over.
+        if self.len.load(AtomicOrdering::Acquire) == 0 {
             return false;
         }
         // Said before the list is taken, and so after the unpin this sweep
@@ -3486,6 +3508,22 @@ impl Shared {
     pub(super) fn free_given(&self) {
         self.retired_forms.free_given();
         self.readers.freer.states.free_given();
+    }
+
+    /// A test's hold on the frees (`free_hold`), waited out: whether the
+    /// store closed meanwhile.
+    #[cfg(test)]
+    fn frees_held(&self, stop: &std::sync::atomic::AtomicBool) -> bool {
+        let [held, stands] = &self.free_hold;
+        while held.load(AtomicOrdering::Acquire) {
+            if stop.load(AtomicOrdering::Acquire) {
+                return true;
+            }
+            stands.store(true, AtomicOrdering::Release);
+            std::thread::yield_now();
+        }
+        stands.store(false, AtomicOrdering::Release);
+        false
     }
 
     /// The trim thread asked for a look at what the allocator holds free

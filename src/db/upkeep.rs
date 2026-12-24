@@ -2770,6 +2770,8 @@ impl Db {
         self.shared.retired.census(&self.shared.readers, |s| {
             retired |= s.forms_bytes.load(AtomicOrdering::Relaxed) > 0;
         });
+        let given = &self.shared.readers.freer.states;
+        given.census(&self.shared.readers, |p| retired |= !p.forms.0.is_empty());
         (
             self.state().forms_bytes.load(AtomicOrdering::Relaxed),
             retired,
@@ -2868,7 +2870,8 @@ impl Db {
     /// handle's first request has a thread to wake. Another store starts it
     /// where one is first asked for: at the segment work's look that finds
     /// it short (`Maint::short_look`) or finds enough resident to be worth
-    /// a look (`Maint::trim_ask`), at a snapshot's release, and where a
+    /// a look (`Maint::trim_ask`), at a landing short of room, at a
+    /// snapshot's release, where forms are given up, and where a
     /// sweep has more to free than it does itself (`Freer`), which a store
     /// with threads of its own lets it from here on.
     pub(super) fn start_trimmer(&mut self) {
@@ -2902,7 +2905,9 @@ impl Db {
                 th.unpark();
             }
             if let Some(h) = t.handle.take() {
-                let _ = h.join();
+                // A wait inside the close's operation, under which a cache
+                // gives back as under the segment work's join.
+                let _ = self.r.unlent(|| h.join());
             }
         }
         let sh = &self.shared;
