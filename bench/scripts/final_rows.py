@@ -20,6 +20,10 @@ changes, a compiler that is not `rust-toolchain.toml`'s and a machine busy
 with something else. A disk too small for a rung ends the run, whose log says
 what it needs.
 
+A row is the figures of the engine at its commit. Whether that engine got
+slower is `perf`'s to say (`scripts/check.sh perf`), which `main.yml` runs at
+the same commit against the last one the main tier passed at.
+
 The `long-` rows are sittings of `bench long`, a workload each. A run its
 limit killed is a line of one, and no gate reads them.
 
@@ -908,6 +912,7 @@ def main(a):
         print("\nWhat judges each once it is taken:")
         for n, r in rows().items():
             print(f"  {n:<26} {judged_by(r, os.path.join(HERE, 'runs'))}")
+        print("Whether the engine got slower is `perf`'s to say, in main.yml at the commit the rows are of.")
         sets = {tuple(together(n)) for n in rows()}
         print("\nOn one model of processor, each line:")
         for of in sorted(s for s in sets if len(s) > 1):
