@@ -1200,19 +1200,18 @@ impl<'s> BuildCtx<'s> {
             .map(|((j, at), ranks)| {
                 let p = &src.l0[*j];
                 let (r0, r1) = (at[b] as usize, at[b + 1] as usize);
-                let r = p
-                    .ord
-                    .seek(p.cursor_from(cursor), |i| p.raw().key_at(i))
-                    .clamp(r0, r1);
+                // In the block's own run, by the records it is made of alone.
+                let cut = Self::cut_at(p, r0, r1, p.cursor_from(cursor)).0;
+                let (r, _) = cut_reads(p, cut)?;
                 let end = r1.min(r.saturating_add(limit));
                 Self::cut_last(
                     &mut frontier,
                     end < r1,
                     end.checked_sub(1).and_then(|i| p.raw().key_at(i)),
                 );
-                (*j, r..end, ranks.as_ref().map(|v| v.as_slice()))
+                Ok((*j, r..end, ranks.as_ref().map(|v| v.as_slice())))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         // The memtables' keys capped at `cap` before the pieces' runs are
         // laid beside them: a capped list is a source cut at its last key.
         if mem.len() >= cap {
