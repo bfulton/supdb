@@ -3042,6 +3042,11 @@ fn a_runs_batch_that_cannot_be_cut_back_is_kept() {
         e.to_string().contains("injected") && e.to_string().contains(KEPT),
         "the device's own error, kept: {e}"
     );
+    assert!(
+        e.to_string()
+            .contains("could not be taken back out of its run of ordered ingest"),
+        "in the words of what failed, no sync or write of the log: {e}"
+    );
     assert!(read_vec(&h, b"k2").is_empty(), "read by no handle");
     reads(&h, "k1", "v1", "reads go on");
     kept(db.commit(), "a commit after");

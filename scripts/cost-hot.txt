@@ -540,3 +540,12 @@ scan_at_probe::scans
 # bounds are one structure (`TableBounds`).
 +land: supdb::db::Reader::rebase_tables 0.054
 +land: supdb::db::BlockTable::snap_at 0.0015
+# Every file the segment work retires goes by one call, which counts an unlink
+# that fails and keeps it to be tried again: the unlink's own instructions are
+# counted under it, where they stood in `vault::remove_file`. A rename looks for
+# the file's guard again once it is made, and its body is a function of its own.
++land: supdb::db::Maint::unlink_retired 0.006
++land: supdb::db::Maint::retire_segs 0.0009
++land_many: supdb::db::Maint::unlink_retired 5.3
++land_many: supdb::db::Maint::retire_segs 0.75
++merge: supdb::db::vault::rename_only 0.013

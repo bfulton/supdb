@@ -3287,19 +3287,6 @@ impl Options {
     /// the builds at a merge's output finish -- so that no site restates
     /// the option. A conversion's plan asks for the form its partition is
     /// not served in (`Maint::z_start`).
-    /// Whether a build whose file rides the data file's sync
-    /// (`BuildPlan::rides`) syncs it once named all the same
-    /// (`BuildPlan::sync`): a build that drops its output, whose pages are
-    /// written back as it goes, and every build where the partition's raw
-    /// pages are dropped behind the form (`zpages_drop_raw`). A page of the
-    /// data file still dirty at a drop is left in the cache by the advice,
-    /// and at the drop a second on too where nothing has synced the file
-    /// between (`zpages_drop_again`): the build's sync, before the attach
-    /// whose drop it is, is the one the drops stand on.
-    pub(super) fn z_build_syncs(&self, drop_output: bool) -> bool {
-        drop_output || self.zpages_drop_raw
-    }
-
     pub(super) fn z_stride_ask(&self) -> zfile::StrideAsk {
         match self.zpages_stride {
             ZStride::Off | ZStride::Chosen => zfile::StrideAsk::No,

@@ -2683,7 +2683,7 @@ impl Db {
             // own failure: that is the one a caller acts on.
             match self.unwrite_run_batch() {
                 Ok(()) => return e,
-                Err(_) => self.keep_lost(e),
+                Err(_) => self.keep(kept_answer(KEPT_RUN, &e)),
             }
         };
         self.cut_run_at_mark();

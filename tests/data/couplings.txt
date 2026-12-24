@@ -544,7 +544,6 @@ src/db.rs	checkpoint_file	vault::copy_synced	code	1	stays	a checkpoint's copy of
 src/db.rs	the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of	MergeRest/NoRest	test	1	R4	the test drives a merge's emitter directly over a store in the clear, whose walk rests on nothing (NoRest)
 src/db.rs	Db::create	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
 src/db.rs	Db::drop_in_child	vault (field or module word)	code	1	stays	the child's drop leaks the parent's vault: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
-src/db.rs	Db::pending_whole	vault::under	code	1	stays	an open holds a handle of each pending segment for its sync in a store in the clear alone: under a cipher the envelope was synced before the slot named it
 src/db.rs	write_ord_ahead	vault::under	code	1	stays	an ordered index has its name once it is synced: under a cipher that is its envelope's, and the memory file has it at once
 src/db.rs	Db::open	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
 src/db.rs	Reader::drop	pager	code	1	stays	a caller's handle dropped: under a cipher the cache counts its users, and the last ends its evictor
@@ -637,3 +636,7 @@ src/db.rs	a_log_file_a_power_cut_left_empty_hands_the_place_to_the_next	vault::u
 src/db.rs	bound_pieces_of	pager	code	1	stays	a walk of a table's bounds asks once whether the store has a cache, and rests before each key it reads where it has
 src/db/vault.rs	Nonces::new	path out of the encryption modules	code	1	stays	the process's one count of its forks (db::forked)
 src/db/vault.rs	Nonces::take	path out of the encryption modules	code	1	stays	the process's one count of its forks (db::forked)
+src/db.rs	<item:unlinks>	item used from an encryption module	test	3	stays	the seams a failed unlink is made with stand in the door (`vault::tests`), where every unlink is
+src/db.rs	<item:unlinks>	use of an encryption module	test	1	stays	the same
+src/db.rs	<item:unlinks>	vault::tests	test	1	stays	the same
+src/db/vault.rs	a_removal_that_cannot_unlink_an_envelope_keeps_the_name	file name prefix/suffix	test	4	S6	vault unit tests by stored name; rewritten or die with the envelope arm
