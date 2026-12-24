@@ -16,6 +16,13 @@ use std::time::Instant;
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::workload::{db_key_into, KeyDist, KeyGen, Payload, Permutation, Rng};
 
+/// The probe's own heap, in glibc's place, with every block at a page's start.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "probe_heap/mod.rs"]
+mod heap;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const HEAP_LEAST: usize = 4096;
+
 /// The key a phase reads by, at the start of a page. libc's compare takes a
 /// longer path, four instructions, where the low bits of its two addresses
 /// or together near a page's end; from here the key adds none of them, so
@@ -36,6 +43,8 @@ fn idle_said() {
 }
 
 fn main() {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    heap::placed(4096);
     let args: Vec<String> = std::env::args().collect();
     let arms: Vec<String> = args
         .get(1)

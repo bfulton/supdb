@@ -361,6 +361,8 @@ for e in $EX; do
     cp "$HEAD_TREE/bench/examples/$e.rs" "$SRC/bench/examples/$e.rs" ||
         { echo "cost: the head's probe $e could not be copied into the base"; exit 2; }
 done
+mkdir -p "$SRC/bench/examples/probe_heap" && cp "$HEAD_TREE/bench/examples/probe_heap/mod.rs" "$SRC/bench/examples/probe_heap/mod.rs" ||
+    { echo "cost: the probes' heap could not be copied into the base"; exit 2; }
 # Where the base's suite has no way to state the memory, the head's lines of it
 # (`memory_budget_env`) are written into the base's suite, so that both sides'
 # stores are sized alike.
