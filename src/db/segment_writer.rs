@@ -668,10 +668,12 @@ impl AlignedWriter {
         }
         let h = self.helper.as_mut().expect("spawned above");
         h.shared.landed.store(self.written, AtomicOrdering::Release);
-        // Woken for work and at no landing between: a wake gives the
+        // Behind a run that gives its blocks up, whose commits wait for no
+        // sync, woken for work and at no landing between: a wake gives the
         // writer's processor away where the two share one, for a turn that
-        // finds nothing to do.
-        if h.shared.owes(self.written) {
+        // finds nothing to do. Behind any other writer woken at every
+        // landing: the reads of a store loaded so are the faster.
+        if self.back == 0 || h.shared.owes(self.written) {
             #[cfg(test)]
             {
                 h.wakes += 1;
@@ -1131,7 +1133,7 @@ pub(super) const RUN_BACK: u64 = 2 << STREAM_SHIFT;
 /// then the close's largest piece, 11.5 ms of a 29 ms flush at three
 /// hundred thousand keys, and it moved here for the same reason.
 ///
-/// The thread parks until a landing owes it work (`HelperShared::owes`);
+/// The thread parks until a landing wakes it (`AlignedWriter::landed`);
 /// told to stop, it hashes to the section's end and exits. Behind a run it waits for the
 /// writeback of each `RUN_BACK` too, which gives the run's table its blocks
 /// back and is no sync. A failure of either is kept
