@@ -2819,6 +2819,14 @@ impl Db {
         self.shared.outran()
     }
 
+    /// Whether the upkeep thread has no pass to end and none to begin: for a
+    /// test.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn upkeep_at_rest(&self) -> bool {
+        self.shared.upkeep.caught_up()
+    }
+
     /// Whether the upkeep thread is asked to give its forms up and has not
     /// yet, and what `State::replaced` keeps: for a test.
     #[cfg(feature = "testing")]
