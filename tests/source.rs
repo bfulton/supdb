@@ -10713,7 +10713,7 @@ const THREADS: &[(&str, &str)] = &[
     // Joined by its writer's finish, on a counted thread.
     ("src/db.rs", "WriterHelper::spawn"),
     // Touches no file, and joined by the close (`Db::stop_trimmer`).
-    ("src/db.rs", "start_trimmer"),
+    ("src/db.rs", "start_trim_thread"),
     // Joined before the call that makes them returns.
     ("src/db.rs", "in_order"),
     ("src/flatindex.rs", "on_threads"),
