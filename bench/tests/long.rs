@@ -338,12 +338,14 @@ fn a_run_says_what_room_the_groups_above_it_had() {
         l.next().filter(|_| memory).map(str::to_string)
     };
     let Some(own) = of.lines().find_map(v1) else {
+        eprintln!("no cgroup v1 memory controller here: no group was made above a run");
         return;
     };
     let above = Path::new("/sys/fs/cgroup/memory")
         .join(own.trim_start_matches('/'))
         .join(format!("supdb-long-above-{}", std::process::id()));
-    if std::fs::create_dir(&above).is_err() {
+    if let Err(e) = std::fs::create_dir(&above) {
+        eprintln!("{}: {e}: no group was made above a run", above.display());
         return;
     }
     let above = Above(above);
