@@ -43,7 +43,8 @@ fn stacks() -> usize {
 }
 
 /// The C library keeps up to forty megabytes of ended threads' stacks, twenty
-/// of a store's, and each of these stores had two. One that keeps no such page
+/// of a store's, and each of these stores had two, of which one alone kept is
+/// forty too many. One that keeps no such page
 /// of its own below a stack leaves nothing to count.
 #[cfg(not(supdb_emulated))]
 fn crashed_stores_hold_no_stack() {
@@ -67,7 +68,7 @@ fn crashed_stores_hold_no_stack() {
     }
     let _ = std::fs::remove_dir_all(&d);
     let left = stacks().saturating_sub(before);
-    assert!(left <= 40, "forty crashed stores left {left} stacks");
+    assert!(left <= 20, "forty crashed stores left {left} stacks");
 }
 
 #[test]

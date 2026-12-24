@@ -740,18 +740,17 @@ impl Source {
     /// memory with the first of it that was touched, which took `took`: it
     /// does where the kernel gives it one page (`BlockPool::large`).
     pub(crate) fn came_whole(&self, p: *mut u8, len: usize, took: std::time::Duration) -> bool {
-        if let Some(pool) = &self.pool {
-            pool.large_took(took);
-        }
         #[cfg(target_os = "linux")]
-        {
-            resident_of(p, len) == len
-        }
+        let whole = resident_of(p, len) == len;
         #[cfg(not(target_os = "linux"))]
-        {
+        let whole = {
             let _ = (p, len);
             false
+        };
+        if let Some(pool) = &self.pool {
+            pool.large_took(took, whole);
         }
+        whole
     }
 
     fn alloc_uncharged(&self, len: usize, zeroed: bool) -> std::io::Result<*mut u8> {
@@ -844,6 +843,12 @@ pub(crate) struct BlockPool {
     /// Whether the writer of a run maps its table's blocks for huge pages
     /// (`large`).
     large: std::sync::atomic::AtomicBool,
+    /// Whether the last page of them a writer waited for was slow to come
+    /// (`large_took`).
+    slow: std::sync::atomic::AtomicBool,
+    /// A test's: `large` stays as it was set, however long a page takes.
+    #[cfg(all(test, target_os = "linux"))]
+    pinned: std::sync::atomic::AtomicBool,
     /// A test's: the store's blocks refused (`Refusal`).
     pub(crate) refusal: Refusal,
 }
@@ -874,6 +879,9 @@ impl BlockPool {
             misses: AtomicUsize::new(0),
             missed_bytes: AtomicUsize::new(0),
             large: std::sync::atomic::AtomicBool::new(huge_is_cheap()),
+            slow: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(all(test, target_os = "linux"))]
+            pinned: std::sync::atomic::AtomicBool::new(false),
             refusal: Refusal::default(),
         }
     }
@@ -886,19 +894,31 @@ impl BlockPool {
         self.large.load(Ordering::Relaxed)
     }
 
-    /// `large` set, for a test of either.
+    /// `large` set, for a test of either, and kept: a test's thread that
+    /// loses its processor while a page is made is no slow kernel.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn set_large(&self, on: bool) {
+        self.pinned.store(true, Ordering::Relaxed);
         self.large.store(on, Ordering::Relaxed);
     }
 
-    /// The first touch of a block mapped for a huge page took `took`: past
-    /// `HUGE_WAIT` the writers of this pool's store map no more of them. A
-    /// kernel with no such page free moves others out of its way to make one,
-    /// on the time of whoever asked.
-    pub(crate) fn large_took(&self, took: std::time::Duration) {
+    /// The first touch of a block mapped for a huge page took `took`, and
+    /// brought all of it (`whole`) or not: after two in a row past `HUGE_WAIT`
+    /// the writers of this pool's store map no more of them. A kernel with no
+    /// such page free moves others out of its way to make one, on the time of
+    /// whoever asked, and does so again at the next; one slow page alone may
+    /// be a thread that lost its processor meanwhile.
+    pub(crate) fn large_took(&self, took: std::time::Duration, whole: bool) {
+        #[cfg(all(test, target_os = "linux"))]
+        if self.pinned.load(Ordering::Relaxed) {
+            return;
+        }
         if took > HUGE_WAIT {
-            self.large.store(false, Ordering::Relaxed);
+            if self.slow.swap(true, Ordering::Relaxed) {
+                self.large.store(false, Ordering::Relaxed);
+            }
+        } else if whole {
+            self.slow.store(false, Ordering::Relaxed);
         }
     }
 
@@ -2100,9 +2120,9 @@ fn map(len: usize) -> Option<*mut u8> {
 /// A transparent huge page's bytes, the alignment `map_huge` maps at.
 pub(crate) const HUGE: usize = 2 << 20;
 
-/// What a writer's first touch of a huge page may take before its store's
-/// writers ask for no more (`BlockPool::large_took`): longer than the 512
-/// small pages in its place take on any processor `huge_is_cheap` was
+/// What a writer's first touch of a huge page may take, twice in a row, before
+/// its store's writers ask for no more (`BlockPool::large_took`): longer than
+/// the 512 small pages in its place take on any processor `huge_is_cheap` was
 /// read on.
 pub(crate) const HUGE_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
 
@@ -2110,8 +2130,8 @@ pub(crate) const HUGE_WAIT: std::time::Duration = std::time::Duration::from_mill
 /// for it (`BlockPool::large`), by its maker: AMD's take 75 to 112
 /// microseconds, where the small pages in its place take 560 to 840, and
 /// Intel's 198 to 225, where they take 370 to 505 (`python3
-/// scripts/pageprobe.py`). A commit that waited 200 was the slowest of its
-/// load, or the next to it.
+/// scripts/pageprobe.py`), which made a load's longest commit longer
+/// (`segment_writer::RUN_STOCKS_FROM`).
 fn huge_is_cheap() -> bool {
     #[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
     {
@@ -2913,26 +2933,39 @@ mod tests {
         assert_eq!(pool.refusal.refused(), 1);
     }
 
-    /// A writer waits for one slow huge page and no more: the next block is
-    /// mapped for small ones. A block is told to have come whole where every
-    /// page of it is in memory, and not where some are.
+    /// A writer waits for two slow huge pages in a row and no more: the next
+    /// block is mapped for small ones. One alone is forgotten at the next that
+    /// comes soon, and not at a block that came soon because it got none. A
+    /// block is told to have come whole where every page of it is in memory,
+    /// and not where some are.
     #[cfg(all(target_os = "linux", feature = "testing"))]
     #[test]
-    fn a_huge_page_slow_to_come_is_the_last_a_writer_waits_for() {
+    fn two_huge_pages_slow_to_come_are_the_last_a_writer_waits_for() {
         let pool = std::sync::Arc::new(BlockPool::new(4 * HUGE, true));
         let src = Source::new(true, Some(pool.clone())).role(FOR_ARENA);
-        pool.set_large(true);
+        pool.large.store(true, Ordering::Relaxed);
         let (p, _) = src.alloc_told(HUGE, true).unwrap();
         // SAFETY: the block just mapped, this test's alone.
         unsafe { populate_write(p, HUGE) };
-        let whole = src.came_whole(p, HUGE, HUGE_WAIT);
-        assert_eq!((whole, pool.large()), (!cfg!(supdb_emulated), true));
         let slow = HUGE_WAIT + std::time::Duration::from_nanos(1);
+        for (took, large) in [(slow, true), (HUGE_WAIT, true), (slow, true)] {
+            let whole = src.came_whole(p, HUGE, took);
+            assert_eq!((whole, pool.large()), (!cfg!(supdb_emulated), large));
+        }
+        // One that got no such page says nothing of how long one takes.
+        let (none, _) = src.alloc_told(HUGE, false).unwrap();
+        assert!(!src.came_whole(none, HUGE, HUGE_WAIT));
         let whole = src.came_whole(p, HUGE, slow);
         assert_eq!((whole, pool.large()), (!cfg!(supdb_emulated), false));
+        // SAFETY: from this source with this length, read no more here.
+        unsafe { src.free(none, HUGE) };
         pool.refusal.arm(FOR_ARENA, BY_HUGE, 0, u64::MAX);
         let (q, _) = src.alloc_told(HUGE, true).unwrap();
         assert_eq!(pool.refusal.refused(), 0);
+        // Small pages whatever the kernel gives unasked
+        // (`transparent_hugepage/enabled` at `always`).
+        // SAFETY: the block just mapped, advice alone.
+        unsafe { libc::madvise(q.cast(), HUGE, libc::MADV_NOHUGEPAGE) };
         for touched in [0, MAP_FROM] {
             // SAFETY: as above.
             unsafe { populate_write(q, touched) };
