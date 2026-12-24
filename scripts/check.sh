@@ -889,7 +889,10 @@ for g in $groups; do
       base=$(SUPDB_BASE="${PAIR_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
       echo "pair: the base is $base"
       # Worse (1) and did-not-run (2) are told apart by each of the three.
-      if [ -n "${PAIR_DUETS:-}" ]; then
+      if [ "${PAIR_DUETS:-}" = where ]; then
+        # A probe of one processor: where its time goes, and no verdict.
+        sh bench/scripts/where.sh "$base" || exit $?
+      elif [ -n "${PAIR_DUETS:-}" ]; then
         # shellcheck disable=SC2086
         PERF_BASE=$base sh bench/scripts/duet.sh all $PAIR_DUETS || exit $?
       else
