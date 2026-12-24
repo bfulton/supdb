@@ -363,15 +363,22 @@ scan_at_probe::scans
 # state is a function of its own, out of `Reader::sync_log`, which loses more.
 +scan,scan_long,scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::log_moved 0.165
 +land: supdb::db::Reader::log_moved 0.0035
++land_many: supdb::db::Reader::log_moved 0.103
 # A partition's bounds hold the cuts of its own keys alone, found by their
 # place past the first: a subtraction a key, where each bounds had a word for
 # every unsealed key of the store.
 +land: supdb::db::SnapBounds::cuts_of 0.39
 +land: supdb::db::BuildCtx::snap_bounds 0.056
 +land: supdb::db::BuildCtx::materialize 0.024
++land_many: supdb::db::SnapBounds::cuts_of 0.782
++land_many: supdb::db::BuildCtx::snap_bounds 0.165
 # A block given back to a full pool takes the place of longer ones: the keeping
 # is one function for both ways in, which `BlockPool::give` had in it.
 +land,merge: supdb::db::blocks::Held::give 0.0165
++land_many: supdb::db::blocks::Held::give 0.027
+# A landing asks whether another handle's list of its keys stands before it
+# makes one, so that one is kept and not two.
++land_many: supdb::db::Reader::refresh_snapshot_to 0.128
 # A handle that keeps a list of the unsealed keys lets it go at the first
 # read's end past the state it is of: a compare of two generations there
 # (`Reader::lists_stand`), and none for a handle that keeps no list.
