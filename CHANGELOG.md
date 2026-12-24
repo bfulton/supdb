@@ -60,6 +60,12 @@ the open, and refuses a newer one by its version.
 - A `put` of a key above every key in the store is written as an append is,
   once, to the file it stays in, where its value is at most
   `Options::inline_bytes` and the store is in the clear.
+- `settle` also merges what a delete made due and makes again work that was put
+  off, so it may take longer, and it answers `Err` where one of them cannot be
+  done. `commit` no longer answers a merge or a promotion that only wanted room:
+  `Stats::merges_put_off` and `Stats::merge_put_off_for` say so. An open begins
+  what is due by deletes a second after it, and with
+  `Options::publish_in_background` off leaves it to the next seal or `settle`.
 - An `open` of a large store checks its segments on several cores.
 - A `Db` lends its `Reader` to read through and not to change: it no longer
   implements `DerefMut`.
