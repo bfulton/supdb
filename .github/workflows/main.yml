@@ -15,8 +15,11 @@ run-name: ${{ inputs.base && format('against {0}', inputs.base) || '' }}
 # is gone (scripts/main-green.sh).
 #
 # One run on main at a time, and of the merges made while it runs, the newest
-# is next. The long jobs are held to a share of the runners at once
-# (`max-parallel`), so that a request's checks find some free.
+# is next. Its jobs start together but for the fuzz's sets, which are held to
+# a share of the runners (`max-parallel`, fuzz.yml). 52 hosted jobs have been
+# seen running at once in this repository, about what this run starts with,
+# and a request's check needs about 13: one that comes as this run starts may
+# wait for its short jobs to end.
 
 on:
   push:
@@ -75,23 +78,49 @@ jobs:
     # failed in their set-up on a tree that had not changed. The image is
     # this workflow's to choose, as the ARM leg's already was; moving to a
     # newer one is a change made here, with the scripts it needs.
+    #
+    # The engine's groups are in three legs, each about as long as the
+    # longest group, and in no more, since hosted macOS runners are few,
+    # about five at once.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+        groups: [build test, stride ships, onefile lint]
+    runs-on: ${{ matrix.runner }}
+    # Every job here has a limit, since one without runs to GitHub's six
+    # hours, and each is drawn from its job's times on a hosted runner, with
+    # room to spare. A leg of this one is 32 to 35 minutes on ubuntu-24.04
+    # by the sum of its groups' in run 51359145585: build 1.6, test 29.9,
+    # stride 31.4, onefile 23.6, lint 3.8 and ships 2.1. Of stride's, 7.6
+    # built what onefile ran too, and onefile's own leg builds it again.
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain rust-toolchain.toml names, the one the local gate runs
+      # under; no workflow names a version or a channel of its own.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      # `scripts/check.sh` is the single definition of what this project
+      # checks, so a contributor running it locally runs exactly this.
+      - name: The groups
+        env:
+          CHECK_GROUPS: ${{ matrix.groups }}
+        run: sh scripts/check.sh $CHECK_GROUPS
+
+  suite:
+    # The suite's build, tests and lint, on the `test` job's three platforms
+    # and apart from its groups, none of which needs the comparators.
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.runner }}
-    # Every job here has a limit, since one without runs to GitHub's six
-    # hours: `cross-arm` sat that long in its `apt-get` once, and the run
-    # stayed open until the limit cancelled it. Each is drawn from its
-    # job's longest run on a hosted runner. This one is the Linux leg's: it
-    # passed in 61 to 109 minutes on ubuntu-24.04 (runs 48961136427 and
-    # 48835100437), and twice ran out at 120, once at 01d893a0 (run
-    # 48933121749) and once at 7e233541 (run 48991082521), whose groups ran
-    # 1.0 to 1.8 times their passing run's, binary by binary, the
-    # fsync-heavy ones the most, and the same binaries timed alike at both
-    # commits on one machine; that run would have ended near 145 minutes,
-    # and the limit holds it with a fifth to spare.
-    timeout-minutes: 180
+    # The group took 32 minutes on ubuntu-24.04 in run 51359145585, its
+    # builds from nothing.
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,10 +144,8 @@ jobs:
       # compiler that directory names, beside the pinned one.
       - name: The first engine, for the `supdb-v0` arms
         run: sh bench/scripts/v0.sh
-      # `scripts/check.sh` is the single definition of what this project
-      # checks, so a contributor running it locally runs exactly this.
-      - name: Build, test and lint the engine and the suite
-        run: sh scripts/check.sh build test stride onefile lint ships bench
+      - name: The suite, built, tested and linted
+        run: sh scripts/check.sh bench
       - name: The machine, as a row records it
         run: |
           set -eo pipefail
@@ -127,7 +154,7 @@ jobs:
   perf:
     # The engine at the run's head against its base: every test of the
     # duet's order (bench/scripts/duet.py), shared by twelve machines, each
-    # building both. ci.yml runs the first twenty minutes of the same order.
+    # building both. ci.yml runs twenty minutes of the same order.
     # The base is the last commit this workflow passed at, or the dispatch's.
     runs-on: ubuntu-24.04
     # A share took 20 to 47 minutes of measuring, and the builds three.
@@ -138,7 +165,6 @@ jobs:
       checks: read
     strategy:
       fail-fast: false
-      max-parallel: 8
       matrix:
         shard: [1/12, 2/12, 3/12, 4/12, 5/12, 6/12, 7/12, 8/12, 9/12, 10/12, 11/12, 12/12]
     steps:
@@ -363,6 +389,28 @@ jobs:
       - name: The tests under the sanitizer
         run: sh scripts/check.sh asan
 
+  miri:
+    # The tests of the key index, of the block decoder and of a segment's
+    # reads under Miri, a process a test:
+    # an access the language does not allow passes a test wherever the
+    # machine does what was meant. The red input, a read past an end, runs
+    # first and has to be stopped.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain rust-toolchain.toml names, the one the local gate runs
+      # under; no workflow names a version or a channel of its own.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      # The nightly the tsan job installs, named once, in its script.
+      - name: The nightly, and Miri for it
+        run: sh scripts/tsan.sh --install && sh scripts/miri.sh --install
+      - name: The tests under Miri
+        run: sh scripts/check.sh miri
+
   loom:
     # The reader table's pins, the state pointer's publish and a shared
     # table's stripes under the model checker, over the engine's own code
@@ -390,7 +438,7 @@ jobs:
     # once.
     runs-on: ubuntu-24.04
     # Two builds of the comparators, the suite's and the encrypted one's,
-    # from a cold cache: a test leg's RocksDB build twice over.
+    # from a cold cache: a suite leg's RocksDB build twice over.
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

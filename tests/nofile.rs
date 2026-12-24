@@ -96,8 +96,8 @@ fn a_step_out_of_descriptors_answers_the_systems_kind_and_code() {
         "the system's code under it: {e}"
     );
     assert!(
-        e.to_string().ends_with(&emfile.to_string()),
-        "the step's words, then the system's: {e}"
+        e.to_string().contains(&emfile.to_string()) && e.to_string().ends_with("`ulimit -n`"),
+        "the step's words, then the system's, then the limit's name: {e}"
     );
     // Kept: every call after it answers the same, the code under it, with
     // the descriptors back.

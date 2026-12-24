@@ -1507,17 +1507,7 @@ pub(super) fn manifest_image(
             if let Some(places) = &places {
                 out.extend_from_slice(places);
             }
-            // The place the slot says is in no log file that it retires, but
-            // for one said exactly: the very end of a file, which the files
-            // after it hold no record past.
-            debug_assert!(
-                v.place_for(covered_seq)
-                    .is_none_or(|p| p.id >= needs_log || p.exact),
-                "a slot that needs wal-{needs_log:08} on says the log's place at {covered_seq} \
-                 as {:?}",
-                v.place_for(covered_seq)
-            );
-            v.seal_manifest(seq, &out, &files, covered_seq)
+            v.seal_manifest(seq, &out, &files, covered_seq, needs_log)
         }
         // A store kept in one file: its own format version, and behind
         // the manifest the place of each segment it names and of the
@@ -2367,6 +2357,11 @@ mod store_format {
     /// each, left by a crash as a run under its temp name: the store's
     /// directory and the run's file.
     fn a_run_left(name: &str, opts: &Options) -> (PathBuf, PathBuf) {
+        a_run_left_by(name, opts, Db::crash)
+    }
+
+    /// `a_run_left`, the life after its commits ended by `end`.
+    fn a_run_left_by(name: &str, opts: &Options, end: fn(Db)) -> (PathBuf, PathBuf) {
         let d = fresh(name);
         let mut db = Db::create(&d, opts.clone()).unwrap();
         for b in 0..40u32 {
@@ -2378,7 +2373,7 @@ mod store_format {
             }
             db.commit().unwrap();
         }
-        db.crash();
+        end(db);
         let run = std::fs::read_dir(&d)
             .unwrap()
             .map(|e| e.unwrap())
@@ -2502,6 +2497,57 @@ mod store_format {
         db.crash();
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&cut);
+    }
+
+    /// A run of the format before whose note does not read is placed by the
+    /// piece name its close linked, which no slot names: that name stands
+    /// until the open has written the run a note of its own. An open that
+    /// ends between the sweep and the finish leaves it, and the next takes
+    /// every commit.
+    #[test]
+    fn a_run_placed_by_its_pieces_name_keeps_it_until_it_is_finished() {
+        let opts = Options::default();
+        // Closed, its piece linked, and killed before a slot named it.
+        let (d, run) = a_run_left_by("format-run-named-piece", &opts, |mut db| {
+            db.hold_seal_durable(true);
+            db.seal().unwrap();
+            let linked = |db: &Db| {
+                let names = vault::names(&db.dir).unwrap();
+                names.iter().any(|n| n.starts_with("seg-"))
+            };
+            let t = std::time::Instant::now();
+            while !linked(&db) {
+                assert!(t.elapsed().as_secs() < 60, "premise: the piece linked");
+                std::thread::yield_now();
+            }
+            db.crash();
+        });
+        assert_eq!(markers_as_before(&run), 40, "premise: a marker a commit");
+        slots_as(&d, 2);
+        let mut f = std::fs::read(&run).unwrap();
+        f[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES].fill(0);
+        std::fs::write(&run, &f).unwrap();
+        assert!(
+            SegmentWriter::run_start_of(&run).unwrap().is_none(),
+            "premise: no note"
+        );
+        let id = Db::run_id(&run.file_name().unwrap().to_string_lossy()).unwrap();
+        let piece = d.join(Db::seg_name(id, 2000));
+        assert!(piece.exists(), "premise: {:?}", vault::names(&d));
+        let torn = Options {
+            tear_open_slot_write: true,
+            ..opts.clone()
+        };
+        assert!(
+            Db::open(&d, torn).is_err(),
+            "premise: the open's slot write"
+        );
+        assert!(piece.exists(), "the name that places the run stands");
+        let db = Db::open(&d, opts).expect("the run by its piece's name");
+        assert_eq!(commits_of(&db), 40);
+        assert!(!piece.exists(), "the name goes once the run has its note");
+        db.crash();
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A marker's words are under its CRC, what it names among them, and
@@ -2895,13 +2941,16 @@ mod store_format {
             db.commit().unwrap();
             db.hold_seal_durable(true);
             db.seal().unwrap();
-            // The seal's segment renamed into place: the count the window
-            // leaves, read until it is there.
+            // The seal's segment renamed into place, and its ordered index,
+            // which has its name once synced: until then a copy may find it
+            // under neither of its two names.
             let renamed = |d: &Path| {
-                std::fs::read_dir(d)
+                let names: Vec<String> = std::fs::read_dir(d)
                     .unwrap()
                     .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                    .any(|n| n.ends_with(".sup"))
+                    .collect();
+                names.iter().any(|n| n.ends_with(".sup"))
+                    && names.iter().any(|n| n.ends_with(".oidx"))
             };
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while !renamed(&d) {

@@ -94,22 +94,23 @@ fn cut_ranges<'a>(
 }
 
 impl Db {
-    /// Freeze the memtable and hand the frozen table to a thread that writes it as one immutable segment in today's store
-    /// format, in two phases. Readable: the segment's index and then the
-    /// segment renamed into place (the name carrying the covered
-    /// end-sequence), unsynced, and the segment work told; it publishes
-    /// the segment to readers and retires the frozen table from there.
-    /// (Of a table over more than `Db::SEAL_FILES_HELD` partitions, the earlier
-    /// pieces are synced before the last is written.)
-    /// Durable: the fsyncs, then the segment work writes the manifest,
-    /// syncs the directory, and retires the log files it covers. A reader
-    /// waits for no fsync, and the WAL holds the writes until the
-    /// manifest names the segment; a crash before that leaves a segment
-    /// the manifest does not name, swept at open, and a WAL that replays
-    /// it. Commits continue into the log while it runs. A trigger
-    /// with `FROZEN_CAP` tables frozen waits for room, which the oldest
-    /// seal's readable landing makes (`land_seal`, the writer's
-    /// backpressure); a table a `sync` handed without a freeze
+    /// Freeze the memtable and hand the frozen table to a thread that
+    /// writes it as one immutable segment in today's store format: its
+    /// index and then the segment renamed into place (the name carrying
+    /// the covered end-sequence) and synced, and the segment work told,
+    /// which lands it in two phases. Readable: it publishes the segment to
+    /// readers and retires the frozen table. Durable: it writes the
+    /// manifest, syncs the directory, and retires the log files it covers.
+    /// Readers have the frozen table until the segment's sync has returned
+    /// `Ok`, and for good where it fails: a reader is given bytes from
+    /// memory, or from a file whose sync has returned `Ok`, since the
+    /// kernel drops the pages of a write it could not make. The WAL holds
+    /// the writes until the manifest names the segment; a crash before
+    /// that leaves a segment the manifest does not name, swept at open,
+    /// and a WAL that replays it. Commits continue into the log while it
+    /// runs. A trigger with `FROZEN_CAP` tables frozen waits for room,
+    /// which the oldest seal's readable landing makes (`land_seal`, the
+    /// writer's backpressure); a table a `sync` handed without a freeze
     /// (`hand_tail`) is a seal in flight beside them, holding no place in
     /// the list, and the seals land in the order they were handed.
     pub fn seal(&mut self) -> crate::Result<()> {
@@ -619,24 +620,17 @@ impl Db {
         let mut used = 0usize;
         let mut from = 0usize;
         let mut payload = 0u64;
-        let mut last_rec = (0usize, 0usize, 0u32);
         let mut section = 0usize;
-        let put = |w: &mut PieceWriter,
-                   buf: &[u8],
-                   from: usize,
-                   to: usize,
-                   payload: u64,
-                   last_rec: (usize, usize, u32)|
-         -> Result<()> {
-            w.put_laid_run(
-                buf,
-                view.key_of(&ents[from]),
-                view.key_of(&ents[to - 1]),
-                to - from,
-                payload,
-                last_rec,
-            )
-        };
+        let put =
+            |w: &mut PieceWriter, buf: &[u8], from: usize, to: usize, payload: u64| -> Result<()> {
+                w.put_laid_run(
+                    buf,
+                    view.key_of(&ents[from]),
+                    view.key_of(&ents[to - 1]),
+                    to - from,
+                    payload,
+                )
+            };
         for (i, e) in ents.iter().enumerate() {
             let key = view.key_of(e);
             let v = one(e).expect("checked above");
@@ -647,7 +641,7 @@ impl Db {
             );
             if used + len > buf.len() {
                 if used > 0 {
-                    put(w, &buf[..used], from, i, payload, last_rec)?;
+                    put(w, &buf[..used], from, i, payload)?;
                     used = 0;
                     payload = 0;
                     from = i;
@@ -656,7 +650,7 @@ impl Db {
                     buf.resize(len, 0);
                 }
             }
-            let tail = w.lay_one(&mut buf[used..used + len], key, v);
+            w.lay_one(&mut buf[used..used + len], key, v);
             offs.push(
                 u32::try_from(section).map_err(|_| {
                     err("segment writer: key section exceeds the flat index's limits")
@@ -665,9 +659,8 @@ impl Db {
             section += len;
             used += len;
             payload += (key.len() + v.len()) as u64;
-            last_rec = (len, tail, v.len() as u32);
         }
-        put(w, &buf[..used], from, ents.len(), payload, last_rec)?;
+        put(w, &buf[..used], from, ents.len(), payload)?;
         Ok(true)
     }
 
@@ -713,8 +706,7 @@ impl Db {
 
     /// The pieces a seal holds written and not yet synced, each with its files
     /// open: two descriptors a piece, and more under a cipher or in one file. A
-    /// seal of more syncs and closes these before it opens the next, readable
-    /// or not, so that a table over any number of partitions is sealed under a
+    /// seal of more syncs and closes these before it opens the next, so that a table over any number of partitions is sealed under a
     /// process's usual limit of 1,024.
     const SEAL_FILES_HELD: usize = 64;
 
@@ -798,7 +790,6 @@ impl Db {
         let background_io = self.opts.background_io;
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
-        let ord_durable = self.opts.ord_durable;
         self.wal.note_place();
         let limit = self.partition_limit();
         let mem = table.clone();
@@ -1028,33 +1019,26 @@ impl Db {
             };
             let mut names = Vec::new();
             let mut facts = Vec::new();
-            // The files of the pieces not yet durable, the last of `names`:
-            // `Db::SEAL_FILES_HELD` pieces' at the most, and the rest of them
-            // synced in phase D.
-            let mut files: Vec<(vault::File, vault::File)> = Vec::new();
+            // The files of the pieces not yet synced, `SEAL_FILES_HELD`
+            // pieces' at most.
+            let mut files: Vec<(vault::File, Option<OrdAhead>)> = Vec::new();
             // Those pieces made durable, each through its writer's own
             // handles, and the handles closed.
-            let settle = |names: &[String], files: Vec<(vault::File, vault::File)>| -> Result<()> {
-                if shared.fail_seal_sync.load(AtomicOrdering::Relaxed)
-                    && shared.fail_seal_sync.swap(false, AtomicOrdering::AcqRel)
-                {
-                    return Err(err("a test failed this seal's fsync"));
-                }
-                // Under a cipher the pieces are memory files and their
-                // fsyncs below are of nothing: what makes each durable is
-                // its envelope, written here, where a plain seal pays its
-                // fsync.
-                let from = names.len() - files.len();
-                vault::persist(&dir, || Db::with_ords(&names[from..]))?;
-                for (seg, ordf) in files {
-                    seg.sync_all()?;
-                    shared.drain_steps.stamp(7);
-                    if ord_durable {
-                        ordf.sync_all()?;
+            let settle =
+                |names: &[String], files: Vec<(vault::File, Option<OrdAhead>)>| -> Result<()> {
+                    if shared.fail_seal_sync.load(AtomicOrdering::Relaxed)
+                        && shared.fail_seal_sync.swap(false, AtomicOrdering::AcqRel)
+                    {
+                        return Err(err("a test failed this seal's fsync"));
                     }
-                }
-                Ok(())
-            };
+                    // Under a cipher the pieces are memory files and their
+                    // fsyncs below are of nothing: what makes each durable is
+                    // its envelope, written here, where a plain seal pays its
+                    // fsync.
+                    let from = names.len() - files.len();
+                    vault::persist(&dir, || Db::with_ords(&names[from..]))?;
+                    sync_landing(files, || shared.drain_steps.stamp(7))
+                };
             // In a store kept in one file each piece is given the room it
             // will fill, its share of the table's bytes by its keys with a
             // quarter over for what a segment adds (`piece_room`), so that a
@@ -1192,6 +1176,7 @@ impl Db {
                     }
                     SealCounts::add(&counts.seal_records_ns, t_recs.elapsed().as_nanos() as u64);
                     tombs = w.tombs();
+                    w.count_held_in(&shared);
                     // Named the store's first partition before the finish,
                     // by an upper bound on the finished file's length, a
                     // seal composes no Bloom, which a partition's open
@@ -1256,9 +1241,10 @@ impl Db {
                         hi.as_deref().map(fence_hex).unwrap_or_default()
                     )
                 };
-                // Before the segment's own rename, so the segment never
-                // exists without it.
-                let ordf = write_ord_unsynced(&dir, &name, &ord)?;
+                // Before the segment's own rename, so that whoever finds
+                // the segment finds its index too, under one name or the
+                // other (`Seg::open_landed`).
+                let ordf = write_ord_ahead(&dir, &name, &ord)?;
                 shared.drain_steps.stamp(4);
                 vault::rename(tmp.as_path(), dir.join(&name))?;
                 shared.drain_steps.stamp(5);
@@ -1266,25 +1252,34 @@ impl Db {
                 facts.push(fact);
                 files.push((seg, ordf));
             }
-            // Phase R: every piece is in place and complete, and the
-            // segment work may publish it to readers. Phase D: the fsyncs
-            // still owed, which nothing but the manifest waits for.
-            seal_readable(&shared, readable, &names, facts);
             shared.drain_steps.stamp(6);
+            seal_placed(&shared, readable, &names, facts);
             settle(&names, files)?;
+            // Until here, and for good where a sync fails, the table
+            // answers.
+            seal_readable(&shared, readable);
             SealCounts::add(&counts.seal_thread_ns, t_job.elapsed().as_nanos() as u64);
             // The directory's entries are made durable by the segment work,
-            // at the readable landing, before the WAL retires.
+            // beside the syncs above, before the WAL retires.
             Ok(names)
         };
         self.hand_seal(job, table, retiring, None, false)?;
         Ok(())
     }
 
-    /// Wait for whatever seal and merge are in flight, starting nothing new
-    /// (a joined seal may still trigger a merge when compaction is on and
-    /// the level-0 count says so). For an experiment that wants a store in a
-    /// known shape before it measures.
+    /// Wait for whatever seal and merge are in flight, make again every merge
+    /// that failed for what may pass (`Stats::merges_put_off`), and merge
+    /// every range due by the deletes sealed over it, so that a store that
+    /// stands still after it holds none of their dead values. Nothing else is
+    /// started (a
+    /// joined seal may still trigger a merge when compaction is on and the
+    /// level-0 count says so), and what is in memory is not sealed. For an
+    /// experiment that wants a store in a known shape before it measures.
+    ///
+    /// An `Ok` leaves no range due by its deletes and no merge put off: as
+    /// long as one is and cannot be merged,
+    /// for a full disk or a damaged segment, every settle tries it and
+    /// answers why, and reads, commits and flushes elsewhere go on.
     ///
     /// A failure the store keeps (`SyncPolicy`, `Db::lost`) is the answer
     /// of the settle that meets it and of every settle after it until the
@@ -1556,9 +1551,28 @@ impl Db {
     /// supposed to remove, back through the side door.
     ///
     /// What the open replayed from the log is in the drain's segment like
-    /// any other commit, and while the log holds frames no sync covered,
-    /// replayed ones among them, the flush answers only once the slot that
-    /// names the segment is synced.
+    /// any other commit, and while the log holds frames no sync covered
+    /// the flush answers only once the slot that names the segment is
+    /// synced.
+    ///
+    /// Where every write was durable before the flush -- under
+    /// `SyncPolicy::Always`, or with the log synced by the flush itself --
+    /// a flush that writes the store's first segment, with no delete in it
+    /// and no more than one partition's worth, is answered once that is
+    /// written: the segment takes over from the table once its sync has
+    /// returned. Any other flush leaves work behind the segment, an earlier
+    /// seal or a merge, and is answered once the sync and that are done.
+    /// After the early answer, for as long as the device takes over that
+    /// sync and, under a cipher, the store over encrypting the segment,
+    /// the table answers every read, a scan several times slower than the
+    /// segment will. A call that reports the
+    /// store's segments (`Db::stats`, `Reader::levels`) waits for that
+    /// moment, except inside a read of its own handle's, whose state the
+    /// landing does not change. A caller that flushes to read fast makes
+    /// one before it reads, or `settle`, which waits for the merges too. A
+    /// sync that fails after the answer lost nothing the flush promised,
+    /// which the log holds; it is kept, as below, and the table answers
+    /// the reads until the store is reopened.
     ///
     /// Where the store does not partition on a flush
     /// (`Options::partition_on_flush` off), a merge in flight is not the
@@ -1571,7 +1585,9 @@ impl Db {
     /// and what was owed is scheduled and lands before it returns. A store
     /// dropped before that landing, without its `close`, joins the merge,
     /// lands nothing of it and drops what was owed; the next open removes
-    /// the merge's outputs, which no manifest names.
+    /// the merge's outputs, which no manifest names. A merge that fails for
+    /// want of room is made again, and told to no call but a `settle` that
+    /// waits for it (`Stats::merges_put_off` counts it).
     ///
     /// A failure the store keeps (`SyncPolicy`, `Db::lost`) -- a failed
     /// sync of the log or of an ordered run's file, a seal that fails to
@@ -1580,21 +1596,36 @@ impl Db {
     /// sync or barrier of the store's files -- is the answer of the flush
     /// that meets it and of every flush after it until the store is
     /// reopened, which seals nothing.
+    ///
+    /// A copy of the store's directory as it stood at one instant after the
+    /// flush -- a snapshot of the volume -- opens with every commit, from
+    /// the segment or from the log beside it. A copy made file by file
+    /// while the store is open is of no one instant, since files are named
+    /// and retired under it: `checkpoint` makes one that can be opened.
     pub fn flush(&mut self) -> crate::Result<()> {
-        self.flush_drain()?;
-        // Every commit so far is in a segment a slot on the device names:
+        self.flush_as(true)
+    }
+
+    /// `flush`, answered with its segments in place and their sync owed
+    /// only where `early` says so (`Options::drain_answers_readable`): a
+    /// caller that goes on to the store's files asks for the drain whole.
+    fn flush_as(&mut self, early: bool) -> crate::Result<()> {
+        self.flush_drain(early)?;
+        // Every commit so far is durable, in such a segment or in the log:
         // what a mark may say (`cipher_mark`).
         self.flushed = self.flushed.max(self.wal.seq);
         self.name_covered()
     }
 
     /// `flush`'s drain, whose `Ok` makes every commit before it durable.
-    pub(super) fn flush_drain(&mut self) -> Result<()> {
+    fn flush_drain(&mut self, early: bool) -> Result<()> {
         let _op = self.op();
         self.lock.ask_dir();
         self.shared.drain_steps.stamp(0);
         self.commit_staged()?;
         self.draining = true;
+        self.drain_early =
+            early && self.opts.drain_answers_readable && matches!(self.maint, MaintHome::Away(_));
         self.drain_first = false;
         // Reads come after a drain: its landings, and whatever lands
         // before the next seal says otherwise, take their pieces' ranks,
@@ -1623,7 +1654,6 @@ impl Db {
             // loose (`drain_run`), with every commit synced and its name
             // behind a barrier -- covers writes that were all durable
             // before it.
-            let away = matches!(self.maint, MaintHome::Away(_));
             // What the drain owes a sync, paid here beside the seal where
             // that is all that keeps it from the early answer
             // (`Options::drain_syncs_beside`): the log and what was left
@@ -1632,8 +1662,7 @@ impl Db {
             // seal is a hashed table's, so the drain closed no run of its
             // own, which the answer below asks after as well.
             if self.opts.drain_syncs_beside
-                && self.opts.drain_answers_readable
-                && away
+                && self.drain_early
                 && self.drain_first
                 && !matches!(self.opts.sync, SyncPolicy::Explicit)
                 && self.owes_sync()
@@ -1642,10 +1671,7 @@ impl Db {
                 SealCounts::add(&self.shared.seal_counts.drains_beside, 1);
                 self.shared.drain_steps.stamp(18);
             }
-            let early = self.opts.drain_answers_readable
-                && away
-                && !self.owes_sync()
-                && self.drain_run.is_none();
+            let early = self.drain_early && !self.owes_sync() && self.drain_run.is_none();
             self.maint_request(MaintAsk::Drain { early })
                 .map_err(crate::Error::from)
         });
@@ -1676,12 +1702,14 @@ impl Db {
         let sealed = sealed.map_err(|e| self.heard(std::io::Error::from(e)));
         if sealed.is_ok() {
             // Every seal handed before the drain has landed with its
-            // fsyncs done, or the drain was answered at its seal's readable
-            // landing with nothing owed a sync, no run loose among it
+            // fsyncs done, or the drain was answered with its seal's
+            // segments in place and nothing owed a sync, no run loose among it
             // (`Options::drain_answers_readable`): no run is loose, and a
             // handle kept on one would keep its file's blocks past the
-            // merge that retires it.
+            // merge that retires it. Nor is a log file, whose handle
+            // would keep its blocks past the landing that retired it.
             self.loose_runs.clear();
+            self.loose_wals.clear();
             // And every commit is durable. A drain that failed leaves the
             // count of those no sync covered as it stood, for the commit
             // `SyncPolicy::EveryN` syncs at.
@@ -1757,7 +1785,7 @@ impl Db {
         if let Some(parent) = tmp.parent().filter(|p| !p.as_os_str().is_empty()) {
             vault::dir_exists(parent)?;
         }
-        self.flush()?;
+        self.flush_as(false)?;
         let _op = self.op();
         // The live table's keys where it is the one writer's, which the
         // flush froze: a shared one takes the handles' writes from the

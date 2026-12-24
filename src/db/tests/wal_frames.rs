@@ -365,6 +365,270 @@ fn a_recycled_file_is_headed_before_it_is_named() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A file begun while an older one is still loose says so, though the one
+/// closed for it held nothing a sync had not covered: a power cut that
+/// takes the older file's tail leaves a gap before the new one.
+#[test]
+fn a_file_begun_past_an_older_loose_one_is_loose() {
+    let dir = std::env::temp_dir().join(format!(
+        "supdb-next-loose-past-empty-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        sync: SyncPolicy::EveryN(u32::MAX),
+        direct_ingest: false,
+        ..Default::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    db.rotate_wal().unwrap();
+    assert!(!db.log_unsynced() && db.loose_wals.len() == 1, "premise");
+    db.rotate_wal().unwrap();
+    assert!(db.wal.loose, "the third file, the first unsynced");
+    db.sync().unwrap();
+    assert!(!db.wal.loose, "the sync covered every file before it");
+    db.rotate_wal().unwrap();
+    assert!(!db.wal.loose, "and nothing is loose after it");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A buffered store that seals nothing by itself, for the tests of what a
+/// rotation leaves loose.
+fn loose_store(name: &str, opts: Options) -> (PathBuf, Db) {
+    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        sync: SyncPolicy::EveryN(u32::MAX),
+        one_file: false,
+        ..opts
+    };
+    let db = Db::create(&dir, opts).unwrap();
+    (dir, db)
+}
+
+/// A log file left loose is owed its sync until a landing retires it: a
+/// rotation while its name cannot be looked up, the store's directory
+/// away for a moment, forgets nothing, and the sync after makes the file
+/// durable before it answers.
+#[test]
+fn a_loose_file_whose_name_cannot_be_looked_up_is_still_synced() {
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let (dir, mut db) = loose_store("loose-lookup", opts);
+    let away = dir.with_extension("away");
+    let _ = std::fs::remove_dir_all(&away);
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let first = db.wal_durable().0;
+    db.rotate_wal().unwrap();
+    assert_eq!(db.loose_wals.len(), 1, "premise: left loose");
+    // Another file's note, so that the rotation goes over what it holds.
+    db.shared.note_retired(&dir.join("direct-00000009.tmp"));
+    std::fs::rename(&dir, &away).unwrap();
+    let refused = db.rotate_wal();
+    std::fs::rename(&away, &dir).unwrap();
+    refused.expect_err("premise: no file is made in a directory that is away");
+    db.trace_wal_syncs(true);
+    db.sync().unwrap();
+    let synced = db.wal_syncs_traced();
+    assert!(
+        synced
+            .iter()
+            .any(|(p, len)| p.file_name() == first.file_name() && len.is_some()),
+        "{synced:?}"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A log file or a run left loose that a landing has retired since is
+/// owed nothing: the next sync makes no sync of it, though the writer
+/// holds a description of it still.
+#[test]
+fn a_sync_makes_none_of_a_loose_file_or_run_a_landing_retired() {
+    for run in [false, true] {
+        let opts = Options {
+            direct_ingest: run,
+            ..Options::default()
+        };
+        let (dir, mut db) = loose_store(&format!("loose-landed-{run}"), opts);
+        db.append(b"k", b"v");
+        db.commit().unwrap();
+        if !run {
+            db.rotate_wal().unwrap();
+        }
+        db.hold_seal_landing(true);
+        db.seal().unwrap();
+        let loose = (db.loose_wals.len(), db.loose_runs.len());
+        db.hold_seal_landing(false);
+        assert_eq!(loose, (usize::from(!run), usize::from(run)), "premise");
+        db.settle().unwrap();
+        let before = db.seal_waits().loose_synced;
+        db.sync().unwrap();
+        assert_eq!(db.seal_waits().loose_synced, before, "run {run}");
+        assert!(db.loose_wals.is_empty());
+        assert!(db.loose_runs.is_empty());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A file begun while a run is still loose says so, though the log closed
+/// for it holds nothing: a power cut that takes the run's end leaves a gap
+/// before the new file.
+#[test]
+fn a_file_begun_past_a_loose_run_says_so() {
+    let (dir, mut db) = loose_store("loose-past-run", Options::default());
+    db.hold_seal_landing(true);
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    let premise = (db.log_unsynced(), db.loose_runs.len(), db.loose_wals.len());
+    let rotated = db.rotate_wal();
+    let said = (db.wal.loose, db.wal.after_run);
+    db.hold_seal_landing(false);
+    assert_eq!(premise, (false, 1, 0), "premise: the run alone is loose");
+    rotated.unwrap();
+    assert_eq!(said, (true, true));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The first sync over a log file begun loose, and a run that closes loose
+/// before a file's first frame, write the file's header through the handle
+/// the log holds: neither looks the file up by its name, so neither asks
+/// for a descriptor.
+#[test]
+fn a_header_is_written_again_with_no_file_opened() {
+    for run in [false, true] {
+        let opts = Options {
+            direct_ingest: run,
+            ..Options::default()
+        };
+        let (dir, mut db) = loose_store(&format!("head-handle-{run}"), opts);
+        db.append(b"k", b"v");
+        db.commit().unwrap();
+        if !run {
+            db.rotate_wal().unwrap();
+        }
+        let path = db.wal_durable().0;
+        let away = path.with_extension("away");
+        std::fs::rename(&path, &away).unwrap();
+        let kind = || std::fs::read(&away).unwrap()[WAL_MAGIC.len() - 1];
+        db.hold_seal_landing(true);
+        let sealed = if run { db.seal() } else { Ok(()) };
+        let said = kind();
+        db.hold_seal_landing(false);
+        sealed.unwrap();
+        let loose = if run { WAL_LOOSE_RUN } else { WAL_LOOSE };
+        assert_eq!(said, loose | WAL_PAGED, "run {run}");
+        db.sync().unwrap();
+        assert_eq!(kind(), WAL_CHAINED | WAL_PAGED, "run {run}");
+        std::fs::rename(&away, &path).unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The log files closed unsynced hold no more than so many descriptors: past
+/// them the log stays on the file it has, with every commit answered, and
+/// goes on to the next once a landing has retired some.
+#[test]
+fn the_log_files_left_loose_hold_a_bounded_number_of_descriptors() {
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let (dir, mut db) = loose_store("loose-bound", opts);
+    // Each file asked as one that has reached its size.
+    let put = |db: &mut Db| {
+        db.put(b"k", b"v");
+        db.commit().unwrap();
+        let (id, written) = (db.wal_id, db.wal.written);
+        db.wal.written = db.opts.seal_bytes as u64;
+        db.rotate_wal_by_size();
+        if db.wal_id == id {
+            db.wal.written = written;
+        }
+    };
+    for _ in 0..Db::LOOSE_HELD + 3 {
+        put(&mut db);
+    }
+    assert_eq!(db.loose_wals.len(), Db::LOOSE_HELD);
+    let rotated = db.seal_waits().wal_rotations;
+    db.seal().unwrap();
+    db.settle().unwrap();
+    put(&mut db);
+    assert_eq!(db.seal_waits().wal_rotations, rotated + 1);
+    assert_eq!(db.loose_wals.len(), 1, "the retired ones let go");
+    // And short of the bound, by the rotation itself.
+    db.seal().unwrap();
+    db.settle().unwrap();
+    put(&mut db);
+    assert_eq!(db.loose_wals.len(), 1, "again, at a rotation");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run whose landing has retired it before the writer notes it loose is
+/// durable: it is listed nowhere, and nothing is kept as lost.
+#[test]
+fn a_run_retired_before_it_is_noted_loose_is_owed_nothing() {
+    let (dir, mut db) = loose_store("loose-landed-first", Options::default());
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    let h = db.reader().unwrap();
+    db.hold_loose_note(true);
+    let lifter = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let noted = || !h.shared.retired_names.lock().unwrap().is_empty();
+        while !noted() && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        let landed = noted();
+        h.hold_loose_note(false);
+        landed
+    });
+    let sealed = db.seal();
+    assert!(lifter.join().unwrap(), "premise: retired before the note");
+    sealed.unwrap();
+    assert!(db.loose_runs.is_empty());
+    db.sync().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A flush that returned leaves no handle on a log file its landing
+/// retired, whose blocks the filesystem could not free for it.
+#[test]
+fn a_flush_lets_go_of_the_log_files_left_loose() {
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let (dir, mut db) = loose_store("loose-flush", opts);
+    // A partition first: the flush that makes the store's first syncs the
+    // log itself.
+    db.put(b"a", b"v");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    for _ in 0..3 {
+        db.put(b"k", b"v");
+        db.commit().unwrap();
+        db.rotate_wal().unwrap();
+    }
+    assert_eq!(db.loose_wals.len(), 3, "premise");
+    db.flush().unwrap();
+    assert!(db.loose_wals.is_empty());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An open of v0.1.0's sealed log cuts the frames it holds back to their
 /// last whole batch (`wal_whole_end`), a pass of checksums over every one
 /// of them, only where a record may stand past where the log's records
@@ -824,11 +1088,11 @@ fn a_word_of_what_is_covered_that_fails_is_laid_again() {
     }
 }
 
-/// A sync after an open covers what the open replayed, which the log's file
-/// was handed by a process before: the next write's page says so, and a
-/// loss of any of it is then refused and not read as the log's end.
+/// An open syncs what it replayed, which the log's file was handed by a
+/// process before, and names it: the next write's page says so, and a loss
+/// of any of it is then refused and not read as the log's end.
 #[test]
-fn a_sync_after_an_open_covers_what_it_replayed() {
+fn an_open_knows_durable_what_it_replayed() {
     let d = std::env::temp_dir().join(format!("supdb-next-wal-replayed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let opts = || Options {
@@ -843,7 +1107,8 @@ fn a_sync_after_an_open_covers_what_it_replayed() {
     }
     db.crash();
     let mut db = Db::open(&d, opts()).unwrap();
-    assert!(db.wal.durable < db.wal.seq, "premise: no sync covers them");
+    assert!(db.wal.seq > 0, "premise: it replayed the commits");
+    assert_eq!(db.wal.durable, db.wal.seq);
     db.sync().unwrap();
     assert_eq!(db.wal.durable, db.wal.seq);
     db.close().unwrap();
@@ -889,7 +1154,7 @@ fn a_holding_log_spills_at_its_cap_and_at_its_drop() {
         3,
         "the drop wrote what was held"
     );
-    let mut w = Wal::open_append(&path, None, 7, seq, WAL_CHAINED, false, 0, None, 0).unwrap();
+    let mut w = Wal::open_append(&path, None, 7, seq, 0, None, 0).unwrap();
     w.set_hold(16 << 20, true);
     w.append(b"d", b"4");
     w.mark_commit();

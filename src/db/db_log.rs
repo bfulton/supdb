@@ -125,6 +125,17 @@ impl Db {
         }
     }
 
+    /// A test's: the thread that gives the plaintext cache's units back
+    /// held between two passes, or let go. Nothing where the store is in
+    /// the clear.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_cipher_evictor(&self, hold: bool) {
+        if let Some(h) = self.vault.as_ref() {
+            h.vault().pager().hold_evictor(hold);
+        }
+    }
+
     /// A test's: whether the kernel holds the pages of every ask the
     /// hot-raw policy's last look left in flight, by the count the look
     /// itself reads (`mincore`, against `HOT_RAW_RESIDENT`): a partition's
@@ -184,10 +195,6 @@ impl Db {
         dropped
     }
 
-    /// WAL files are numbered and rotate at each seal: the sealing thread
-    /// owns the old file and deletes it once its segment is renamed into
-    /// place, while commits continue into the next file. Replay walks them
-    /// in id order; sequence numbers are continuous across the boundary.
     /// The id a log file's name carries (`wal_path`), or none for a path
     /// that is not a log file's.
     pub(super) fn wal_id_of(p: &Path) -> Option<u64> {
@@ -290,10 +297,34 @@ impl Db {
         if self.opts.seal_rotates_wal() || self.wal.written < self.opts.seal_bytes as u64 {
             return;
         }
+        // Each file closed unsynced holds a descriptor to its sync or its
+        // landing: past so many the log stays on the file it has, whose
+        // size is all a rotation is for.
+        if self.loose_wals.len() >= Db::LOOSE_HELD {
+            self.forget_retired();
+            if self.loose_wals.len() >= Db::LOOSE_HELD {
+                return;
+            }
+        }
         if let Err(e) = self.rotate_wal() {
             self.pending_err.get_or_insert(e);
         }
+        // A put that overwrites where the value lay adds nothing to the
+        // table, whose bytes ask for a seal, while the log keeps every one:
+        // the log's files ask here, by the flag a full table is sealed by.
+        if self.opts.put_in_place && self.closed_wals.len() >= Db::IN_PLACE_LOGS {
+            self.mem().full.store(true, AtomicOrdering::Relaxed);
+        }
     }
+
+    /// The log files closed unsynced whose descriptors the writer holds at
+    /// once, a quarter of the lowest limit a process is usually given.
+    pub(super) const LOOSE_HELD: usize = 64;
+
+    /// The log files a table written over in place may close behind it
+    /// (`Options::put_in_place`) before it is sealed: what a dropped batch
+    /// replays (`Db::rollback`), as an open does.
+    const IN_PLACE_LOGS: usize = 4;
 
     /// The live WAL swapped for the next file. Every piece of the writer's
     /// state moves before anything that can fail after the swap: the id,
@@ -314,7 +345,7 @@ impl Db {
     /// sweep's one-percent burst at a million keys, in every rep, since
     /// the shuffled load leaves the live file within a few commits of the
     /// boundary at that rung and at three million. A sync is the
-    /// policy's to issue. The new file's header says the one before it
+    /// policy's to issue. The new file's header says a file before it
     /// was left loose, and the first sync by policy after it syncs that
     /// file and chains the header (`sync_wal`).
     pub(super) fn rotate_wal(&mut self) -> Result<()> {
@@ -331,7 +362,8 @@ impl Db {
         // The store's first log file is named durably before there is a
         // second: a slot that names none needed reads the second with the
         // first gone as the first retired (`Db::log_refusal`). A creation
-        // has named it, and an open leaves a name it found or made owed.
+        // has named it, and an open has where it replayed a frame of the
+        // file; the name of one with a header alone it leaves owed.
         if self.wal_id == 0 {
             self.wal_dir_barrier()?;
         }
@@ -344,17 +376,46 @@ impl Db {
             return Err(self.wal_write_failed(e));
         }
         let unsynced = self.log_unsynced();
-        let loose = unsynced || after_run;
-        let kind = if after_run {
+        // So a store whose policy never syncs keeps a name per closed file
+        // still owed a sync and not one per rotation of its life.
+        self.forget_retired();
+        // An older file or run still loose is before the new one too,
+        // whatever the one closed here holds.
+        let past_run = after_run || !self.loose_runs.is_empty();
+        let loose = unsynced || past_run || !self.loose_wals.is_empty();
+        // The description the frames were written through, kept to the
+        // file's sync: a dup of it, the same description, outliving the
+        // `Wal` it belongs to. Asked for before anything moves, so that one
+        // the system refuses refuses the rotation: the file opened again
+        // for its sync can answer `Ok` over a writeback error reported to
+        // nobody.
+        let kept = if unsynced {
+            if self.fail_log_sync & FAIL_KEEP_LOOSE != 0 {
+                self.fail_log_sync &= !FAIL_KEEP_LOOSE;
+                return Err(err(
+                    "injected: a loose log file's handle was not duplicated",
+                ));
+            }
+            Some(self.wal.file.try_clone()?)
+        } else {
+            None
+        };
+        let kind = if past_run {
             WAL_LOOSE_RUN
-        } else if unsynced {
+        } else if loose {
             WAL_LOOSE
         } else {
             WAL_CHAINED
         };
         let mut new_wal = self.next_wal(self.wal_id + 1, kind)?;
         new_wal.seq = self.wal.seq;
-        new_wal.run_end = if after_run { self.wal.seq } else { 0 };
+        // A run the old file was still to name is the new one's to: the
+        // first sync chains the live file alone.
+        new_wal.run_end = if after_run {
+            self.wal.seq
+        } else {
+            self.wal.run_end
+        };
         // What the old file was handed is the first sync's to make durable,
         // which syncs the old file before this one (`sync_wal`).
         new_wal.handed = self.wal.handed;
@@ -365,6 +426,7 @@ impl Db {
         // write had failed, at a commit that wrote nothing and rotated.
         new_wal.fail_next = self.wal.fail_next;
         let old_wal = std::mem::replace(&mut self.wal, new_wal);
+        self.wal.note_begun();
         self.wal_id += 1;
         self.wal_ahead_done.0 += old_wal.ahead_writes;
         self.wal_ahead_done.1 += old_wal.ahead_wait_ns;
@@ -378,20 +440,9 @@ impl Db {
         );
         SealCounts::add(&self.shared.seal_counts.wal_rotations, 1);
         self.closed_wals.push(old_wal.path.clone());
-        self.prune_retired();
-        if unsynced {
-            // Pruned of the files the landings have retired, so a store
-            // whose policy never syncs keeps a name per closed file still
-            // standing and not one per rotation of its life.
-            self.loose_wals.retain(|p| vault::exists(p));
-            self.loose_wals.push(old_wal.path.clone());
-            // The description the frames were written through, kept to the
-            // file's sync: a dup of it, the same description, outliving the
-            // `Wal` it belonged to.
-            self.loose_wal_files.retain(|(p, _)| vault::exists(p));
-            if let Ok(f) = old_wal.file.try_clone() {
-                self.loose_wal_files.push((old_wal.path.clone(), f));
-            }
+        if let Some(file) = kept {
+            let path = old_wal.path.clone();
+            self.loose_wals.push(LooseWal { path, file });
         }
         // The directory barrier the new name needs before anything is
         // acknowledged into it: now, where the policy has acknowledged
@@ -407,16 +458,62 @@ impl Db {
         }
     }
 
+    /// `sync_wal`'s part for the files and runs left loose, those a landing
+    /// has retired forgotten first (`forget_retired`).
+    #[cold]
+    #[inline(never)]
+    fn sync_loose(&mut self) -> Result<()> {
+        self.forget_retired();
+        // A run that closed loose is older than the live log, and its sync
+        // is kept as the log's is where it fails (`Db::lost`): a sync of a
+        // file whose writeback failed returns success the second time.
+        for i in 0..self.loose_runs.len() {
+            if let Err(e) = self.loose_runs[i].sync() {
+                return Err(self.keep_lost(e));
+            }
+        }
+        if self.loose_runs.iter().any(|r| !r.named) {
+            self.dir_barrier()?;
+            SealCounts::add(&self.shared.seal_counts.run_names, 1);
+        }
+        SealCounts::add(
+            &self.shared.seal_counts.loose_synced,
+            self.loose_runs.len() as u64,
+        );
+        self.loose_runs.clear();
+        while let Some(l) = self.loose_wals.first() {
+            let r = if self.fail_log_sync & FAIL_SYNC_LOOSE != 0 {
+                self.fail_log_sync &= !FAIL_SYNC_LOOSE;
+                Err(std::io::Error::other(
+                    "injected: a loose log file's fdatasync failed",
+                ))
+            } else {
+                l.file.sync_data_at(&l.path)
+            };
+            if let (Ok(()), Some(t)) = (&r, &mut self.wal_trace) {
+                t.push((vault::real(&l.path), vault::len(&l.path).ok()));
+            }
+            if let Err(e) = r {
+                return Err(self.keep_lost(e));
+            }
+            SealCounts::add(&self.shared.seal_counts.loose_synced, 1);
+            if self.wal.enc.is_some() {
+                Wal::note_synced(&l.path);
+            }
+            self.loose_wals.remove(0);
+        }
+        Ok(())
+    }
+
     /// The barrier a sync by policy is: the directory a rotation owes its
     /// new file, then the runs of ordered ingest that closed loose, each
     /// file synced and the directory once for the temp names no barrier
     /// has promised, then the files loose rotations closed, each synced
     /// and forgotten, then the live file's header chained, since nothing
     /// before it is loose any more, and the live file itself; `unsynced`
-    /// starts over. A loose file a landing has retired meanwhile is
-    /// covered by a durable segment, and its absence is no error; a loose
-    /// run whose segment has landed is synced again for nothing, and its
-    /// temp name, gone, asks for no barrier. The runs are forgotten
+    /// starts over. A loose file or run a landing has retired is
+    /// covered by a durable segment, and is owed neither a sync nor a
+    /// barrier (`forget_retired`). The runs are forgotten
     /// together and only once the barrier is through. A sync of any of
     /// them that fails is kept (`Db::lost`), never retried: every call
     /// after it answers the kept error.
@@ -430,63 +527,8 @@ impl Db {
         // behind every fdatasync of the log.
         let _io = self.r.unlend();
         self.wal_dir_barrier()?;
-        // A run that closed loose is older than the live log, and its sync
-        // is kept as the log's is where it fails (`Db::lost`): a sync of a
-        // file whose writeback failed returns success the second time.
-        for i in 0..self.loose_runs.len() {
-            if let Some(e) = self.loose_runs[i].failed.take() {
-                return Err(self.keep_lost(e));
-            }
-            if let Err(e) = self.loose_runs[i].file.sync_data() {
-                return Err(self.keep_lost(e));
-            }
-        }
-        if self
-            .loose_runs
-            .iter()
-            .any(|r| !r.named && vault::exists(&r.tmp))
-        {
-            self.dir_barrier()?;
-            SealCounts::add(&self.shared.seal_counts.run_names, 1);
-        }
-        SealCounts::add(
-            &self.shared.seal_counts.loose_synced,
-            self.loose_runs.len() as u64,
-        );
-        self.loose_runs.clear();
-        while let Some(p) = self.loose_wals.first().cloned() {
-            let kept = self
-                .loose_wal_files
-                .iter()
-                .position(|(q, _)| *q == p)
-                .map(|i| self.loose_wal_files.remove(i).1);
-            match kept.map_or_else(|| vault::open(&p), Ok) {
-                Ok(f) => {
-                    let r = if self.fail_log_sync & FAIL_SYNC_LOOSE != 0 {
-                        self.fail_log_sync &= !FAIL_SYNC_LOOSE;
-                        Err(std::io::Error::other(
-                            "injected: a loose log file's fdatasync failed",
-                        ))
-                    } else {
-                        f.sync_data_at(&p)
-                    };
-                    if let Err(e) = r {
-                        return Err(self.keep_lost(e));
-                    }
-                    if let Some(t) = &mut self.wal_trace {
-                        t.push((vault::real(&p), vault::len(&p).ok()));
-                    }
-                    SealCounts::add(&self.shared.seal_counts.loose_synced, 1);
-                }
-                // Retired by a landing: covered by a durable manifest.
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::NotFound
-                        && self.shared.covered_retired(&p) => {}
-                // Gone and covered by nothing: the log lost frames it held.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(self.keep_lost(e)),
-                Err(e) => return Err(e),
-            }
-            self.loose_wals.remove(0);
+        if !self.loose_wals.is_empty() || !self.loose_runs.is_empty() {
+            self.sync_loose()?;
         }
         self.wal.chain(&mut self.wal_trace)?;
         // What the log holds written first (`SyncPolicy::Explicit`), less
@@ -635,22 +677,30 @@ impl Db {
         Ok(())
     }
 
-    /// The segment work's notes of what it retired (`Shared::note_retired`)
-    /// cut to the names the writer tracks, the loose log files and loose
-    /// runs': a note of any other name answers no look of the writer's.
-    pub(super) fn prune_retired(&self) {
-        let mut r = self
-            .shared
-            .retired_names
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if r.is_empty() {
+    /// The loose files and runs a landing has retired, forgotten: a durable
+    /// manifest covers what they hold, and nothing in them is owed a sync.
+    /// By the segment work's note (`Shared::note_retired`), made before the
+    /// name goes, and never by a name that cannot be found: a lookup that
+    /// fails says nothing of the file, and a file forgotten over commits no
+    /// sync covered is one the next sync answers `Ok` without. The notes
+    /// are taken with it, whoever they name. A drain's own run
+    /// (`Db::drain_run`) is in none of the lists, and its note is not to be
+    /// taken before the run is: nothing between its hand-over and
+    /// `note_loose_run`, which lists it first, comes here.
+    pub(super) fn forget_retired(&mut self) {
+        let gone = std::mem::take(
+            &mut *self
+                .shared
+                .retired_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        if gone.is_empty() {
             return;
         }
-        r.retain(|n| {
-            self.loose_wals.iter().any(|p| p.file_name() == Some(n))
-                || self.loose_runs.iter().any(|l| l.tmp.file_name() == Some(n))
-        });
+        let kept = |p: &Path| !p.file_name().is_some_and(|n| gone.iter().any(|g| g == n));
+        self.loose_wals.retain(|l| kept(&l.path));
+        self.loose_runs.retain(|r| kept(&r.tmp));
     }
 
     /// The names a failed directory barrier was for, each given a guard,
@@ -672,7 +722,7 @@ impl Db {
         let mut names: Vec<PathBuf> = Vec::new();
         if self.wal_dir_unsynced {
             names.push(self.wal.path.clone());
-            names.extend(self.loose_wals.iter().cloned());
+            names.extend(self.loose_wals.iter().map(|l| l.path.clone()));
         }
         if let Some(d) = self.direct.as_ref().filter(|d| !d.named) {
             names.push(d.tmp.clone());
@@ -693,7 +743,8 @@ impl Db {
                 // A test's: the file taken away between the list and the
                 // link, by a landing or by someone else.
                 if (fail == GUARD_RETIRED || fail == GUARD_REMOVED)
-                    && (self.loose_wals.contains(n) || self.loose_runs.iter().any(|r| r.tmp == *n))
+                    && (self.loose_wals.iter().any(|l| l.path == *n)
+                        || self.loose_runs.iter().any(|r| r.tmp == *n))
                 {
                     if fail == GUARD_RETIRED {
                         self.shared.note_retired(n);
@@ -821,10 +872,6 @@ impl Db {
         e
     }
 
-    /// A failed write of the log: put back by `Wal::write`, for the commit
-    /// to drop its batch or, of batches the log held, for the next write
-    /// to make again; unless its bytes could not be cut back off the file,
-    /// which is kept (`Db::lost`).
     /// Whether the live table's blocks reached the top the room gave it as
     /// it was made (`Options::room_top`), with `SEAL_CAP_FLOOR` or more of
     /// records in it: a table's first blocks take more than a small room's
@@ -849,6 +896,10 @@ impl Db {
         mem.shared.is_some() && mem.value_bytes() >= SEAL_CAP_FLOOR
     }
 
+    /// A failed write of the log: put back by `Wal::write`, for the commit
+    /// to drop its batch or, of batches the log held, for the next write
+    /// to make again; unless its bytes could not be cut back off the file,
+    /// which is kept (`Db::lost`).
     #[cold]
     #[inline(never)]
     pub(super) fn wal_write_failed(&mut self, e: std::io::Error) -> std::io::Error {

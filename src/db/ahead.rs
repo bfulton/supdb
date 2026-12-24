@@ -112,8 +112,11 @@ unsafe impl<T: Send + Sync> Sync for IdCache<T> {}
 /// walked on its first build or walk and no other block's (`cuts_of`).
 pub(super) struct SnapBounds {
     pub(super) at: Vec<u32>,
-    /// Each entry's cut, `u32::MAX` until its block's are written; an
-    /// entry outside every block keeps it, as a key with no cut.
+    /// The cut of each entry over the partition, `at[0]` on (`Cuts`),
+    /// `u32::MAX` until its block's are written. Of the partition's own
+    /// span of the run and no more, since a run is over every partition of
+    /// the store: a word for each of its keys in each partition's bounds
+    /// was memory by the keys times the partitions.
     pub(super) cuts: Box<[AtomicU32]>,
     /// Per block, whether its cuts are written -- set after them, so a
     /// reader that finds it set finds them all. The bounds are shared
@@ -122,7 +125,49 @@ pub(super) struct SnapBounds {
     pub(super) ready: Box<[std::sync::atomic::AtomicBool]>,
 }
 
+/// The cuts of a run's entries over one partition, by the entry's position
+/// in the run.
+#[derive(Clone, Copy)]
+pub(super) struct Cuts<'c> {
+    /// The position of the first.
+    from: usize,
+    cuts: &'c [AtomicU32],
+}
+
+impl Cuts<'_> {
+    /// The cut of the run's entry `i`, `u32::MAX` where it is not known.
+    #[inline]
+    pub(super) fn of(self, i: usize) -> u32 {
+        self.cuts
+            .get(i.wrapping_sub(self.from))
+            .map_or(u32::MAX, |c| c.load(AtomicOrdering::Relaxed))
+    }
+}
+
 impl SnapBounds {
+    /// The bounds `at` of a run, no block's cuts written.
+    pub(super) fn new(at: Vec<u32>) -> SnapBounds {
+        let span = match (at.first(), at.last()) {
+            (Some(&lo), Some(&hi)) => (hi - lo) as usize,
+            _ => 0,
+        };
+        SnapBounds {
+            cuts: (0..span).map(|_| AtomicU32::new(u32::MAX)).collect(),
+            ready: (1..at.len())
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect(),
+            at,
+        }
+    }
+
+    /// The cuts as they stand.
+    pub(super) fn cuts(&self) -> Cuts<'_> {
+        Cuts {
+            from: self.at.first().map_or(0, |&lo| lo as usize),
+            cuts: &self.cuts,
+        }
+    }
+
     /// The run's keys over block `b`.
     #[inline]
     pub(super) fn over(&self, b: usize) -> usize {
@@ -133,16 +178,16 @@ impl SnapBounds {
     /// entries over the block, `at[b]..at[b + 1]`, where each cuts the
     /// partition's walk, from one forward walk along the index heads
     /// from the block's first rank, since every key over the block is at
-    /// or past it. Indexed by the entry's position in `snap`.
+    /// or past it.
     pub(super) fn cuts_of(
         &self,
         rd: &Reader,
         b: usize,
         seg: &Seg,
         snap: &Snapshot,
-    ) -> Result<&[AtomicU32]> {
+    ) -> Result<Cuts<'_>> {
         if self.ready[b].load(AtomicOrdering::Acquire) {
-            return Ok(&self.cuts);
+            return Ok(self.cuts());
         }
         // A covered partition's cuts are the build's, found where its one cursor stops at each key
         // (`PartReader::scan_until`, `PartReader::cut`): left unresolved
@@ -150,10 +195,11 @@ impl SnapBounds {
         // block not marked ready, so a build that reads the raw form later
         // takes them this way as before.
         if rd.zc(seg).is_some() {
-            return Ok(&self.cuts);
+            return Ok(self.cuts());
         }
         let lo = self.at[b] as usize;
-        let hi = (self.at[b + 1] as usize).min(self.cuts.len());
+        let hi = self.at[b + 1] as usize;
+        let from = self.at[0] as usize;
         let keys = seg.blob.keys();
         let mut r = (b * CACHE_BLOCK).min(keys);
         let mut kbuf = Vec::new();
@@ -178,10 +224,10 @@ impl SnapBounds {
                         None => seg.raw().key_at(r) == Some(k),
                     }
             };
-            self.cuts[i].store(((r as u32) << 1) | same as u32, AtomicOrdering::Relaxed);
+            self.cuts[i - from].store(((r as u32) << 1) | same as u32, AtomicOrdering::Relaxed);
         }
         self.ready[b].store(true, AtomicOrdering::Release);
-        Ok(&self.cuts)
+        Ok(self.cuts())
     }
 }
 pub(super) type SnapById = IdCache<SnapBounds>;

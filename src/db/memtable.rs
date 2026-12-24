@@ -472,7 +472,7 @@ pub(super) fn room_reread(
     let Some(room) = shared.table_pool.2.as_ref() else {
         return;
     };
-    let reserve = merge_reserve(segs);
+    let reserve = merge_reserve(segs, opts.partition_limit(), opts.merges_most());
     room.ordered(&mut || {
         let top = opts.room_top(
             &shared.table_pool,
@@ -616,8 +616,8 @@ pub(super) struct MemTable {
     /// replaced by a larger one when the file outgrows it; the one
     /// replaced is retired under the readers' epoch as an index is.
     pub(super) run: AtomicPtr<RunMap>,
-    /// The length of the run's file its mapping is read below: what a sync
-    /// of it covered, of batches that are committed. Behind it alone are
+    /// The length of the run's file its mapping is read below: what the
+    /// device has taken of it, of batches that are committed. Behind it alone are
     /// blocks given up.
     pub(super) run_flushed: AtomicU64,
     pub(super) retired_runs: WriterOnly<Vec<(u64, Box<RunMap>)>>,
@@ -640,7 +640,7 @@ pub(super) struct MemTable {
     /// has staged is cut from here before the table that has it instead is
     /// published (`Db::close_direct_under`): set before the cut, for a read
     /// under `Isolation::Dirty` that begins in between (`Reader::dirty_at`).
-    pub(super) leaving: std::sync::atomic::AtomicBool,
+    pub(super) leaving: crate::sync::AtomicBool,
     /// Under `ordered` and `stream`: an
     /// entry is a word of `slim`, and `entries` holds only the fat ones a
     /// word points at with `SLIM_FAT`.
@@ -1946,9 +1946,10 @@ impl Index {
 /// hold it. Offsets are logical, block number times the block size plus
 /// the place inside, so an offset finds its block with a shift.
 pub(super) const ARENA_SHIFT: u32 = 22;
-/// A recycled record stream's block: a
-/// megabyte, the writer's piece, so the ring the stream runs in is a few
-/// megabytes whatever the run grows to. The arena addresses `ARENA_BLOCKS`
+/// A recycled record stream's block: a megabyte, the writer's piece. A block
+/// is used again once the device has taken what it held, so the stream runs
+/// in a few of them where the device keeps up with the writer, and in as
+/// many as it takes where it does not, to the run's seal. The arena addresses `ARENA_BLOCKS`
 /// of them, four gigabytes of one run.
 pub(super) const STREAM_SHIFT: u32 = 20;
 /// A streamed table reading its keys in place marks an entry whose key is a copy in `keys` after all -- one that
@@ -3118,6 +3119,10 @@ pub(super) struct Slab<T> {
     /// written in any order by their claimants, and a number read through
     /// the index before the length covers it.
     pub(super) shared: bool,
+    /// The blocks the one writer has made, each for an entry to follow: a
+    /// word in place, as the length is, for a read that asks whether there
+    /// was ever an entry (`MemTable::holds_none`).
+    pub(super) made: AtomicUsize,
     /// The most entries ever published, which a truncation leaves where
     /// it was: a reader that loaded the length before a truncation may
     /// still read any entry below it (`truncate`), so that is what `get`
@@ -3144,6 +3149,7 @@ impl<T> Slab<T> {
             src,
             len: AtomicUsize::new(0),
             shared,
+            made: AtomicUsize::new(0),
             #[cfg(debug_assertions)]
             pushed: AtomicUsize::new(0),
         }
@@ -3258,6 +3264,7 @@ impl<T> Slab<T> {
     pub(super) fn grow(&self, b: usize) -> std::io::Result<()> {
         let p = self.src.alloc(Self::block_bytes(), false)? as *mut T;
         self.blocks[b].store(p, AtomicOrdering::Release);
+        self.made.store(b + 1, AtomicOrdering::Release);
         Ok(())
     }
 
@@ -4523,7 +4530,7 @@ impl MemTable {
             stream_base: AtomicU64::new(0),
             keys_in_stream: false,
             log_range: false,
-            leaving: std::sync::atomic::AtomicBool::new(false),
+            leaving: crate::sync::AtomicBool::new(false),
             slim_entries: false,
             records: false,
             rewrites: false,
@@ -4778,7 +4785,7 @@ impl MemTable {
             stream_base: AtomicU64::new(0),
             keys_in_stream: true,
             log_range: true,
-            leaving: std::sync::atomic::AtomicBool::new(false),
+            leaving: crate::sync::AtomicBool::new(false),
             slim_entries: true,
             slim: Slab::new(src(blocks::FOR_SLAB)),
             vals2: ByteArena::new(src(blocks::FOR_ARENA)),
@@ -4826,11 +4833,41 @@ impl MemTable {
         // An ordered table is answered first, as `len` answers it: it is
         // never shared, and it is the table a load of keys in order reads.
         if self.slim_entries {
-            return self.slim.len().min(bound);
+            return self.held_to(bound);
         }
         match self.shared.as_deref() {
             Some(st) => self.len_claimed(st),
             None => self.entries.len().min(bound),
+        }
+    }
+
+    /// Ordered: the entries a read held to `bound` reads, which are those of
+    /// its bound where it has one, and never the length, since a cut may
+    /// have brought that below the bound (`truncate_entries`).
+    #[inline(always)]
+    fn held_to(&self, bound: usize) -> usize {
+        debug_assert!(self.slim_entries, "an ordered table's entries");
+        match bound {
+            MemTable::ALL => self.slim.len(),
+            n => {
+                #[cfg(debug_assertions)]
+                assert!(
+                    n <= self.slim.pushed.load(AtomicOrdering::Acquire),
+                    "a read held to more entries than its table ever had"
+                );
+                n
+            }
+        }
+    }
+
+    /// Whether the table never held an entry, for a read: `is_empty` but for
+    /// a run cut to no entry, which a read from before the cut reads on.
+    #[inline(always)]
+    pub(super) fn holds_none(&self) -> bool {
+        match self.shared.as_deref() {
+            Some(st) => st.claimed.load(AtomicOrdering::Acquire) == 0,
+            None if self.slim_entries => self.slim.made.load(AtomicOrdering::Acquire) == 0,
+            None => self.entries.len() == 0,
         }
     }
 
@@ -5083,7 +5120,12 @@ impl MemTable {
         e.head
     }
 
-    /// Writer: the entries from `n` on forgotten; see `Slab::truncate`.
+    /// Writer: the entries from `n` on forgotten, by whoever reads the table
+    /// from here on; see `Slab::truncate`. A read under `Isolation::Dirty`
+    /// that began before is held to a count above `n` and reads them still
+    /// (`Reader::len_bound`), so they and their records stay as they lie:
+    /// nothing is written in the table after this (`uncut`), and its memory
+    /// goes with the table, past the pin such a read has.
     pub(super) fn truncate_entries(&self, mut w: Writing<'_>, n: usize) {
         if self.stream {
             // The uncommitted records go with their entries: the stream
@@ -5108,6 +5150,19 @@ impl MemTable {
             return;
         }
         self.entries.truncate(w, n);
+    }
+
+    /// Writer, a checked build's: an ordered table nothing was cut from
+    /// (`truncate_entries`), before anything is laid in its stream. A cut
+    /// takes the stream's tail back, so what was laid next would go over
+    /// records a read may be at.
+    #[cfg(debug_assertions)]
+    pub(super) fn uncut(&self) {
+        assert_eq!(
+            self.slim.len(),
+            self.slim.pushed.load(AtomicOrdering::Relaxed),
+            "memtable: a write into a run that was cut"
+        );
     }
 
     /// Writer: what is written is committed. The quantities go into the
@@ -5641,6 +5696,8 @@ impl MemTable {
         value: &[u8],
     ) -> std::io::Result<()> {
         debug_assert!(self.ordered, "an ordered table's append");
+        #[cfg(debug_assertions)]
+        self.uncut();
         debug_assert!(
             self.stream && self.slim_entries && self.keys_in_stream && self.log_range,
             "an ordered table is a stream of slim entries"
@@ -6080,7 +6137,8 @@ impl MemTable {
     }
 
     /// Writer, `stream` with `recycle`, once a commit: the stream's
-    /// blocks wholly below the file's `written` bytes, synced, given up, their
+    /// blocks wholly below the file's `written` bytes, which the device has
+    /// taken (`AlignedWriter::file_taken`), given up, their
     /// records read through the run's mapping from here on
     /// (`ByteArena::recycle_below`), the mapping covering `written` and
     /// `run_flushed` published at it first. Returns the blocks taken.
@@ -6535,7 +6593,7 @@ impl MemTable {
     /// past it is a key that commit does not hold -- staged by the writer
     /// or committed after -- and a direct run's exit truncates its
     /// uncommitted tail below the length a reader may have loaded
-    /// (`Slab::truncate`).
+    /// (`truncate_entries`).
     pub(super) fn get(&self, key: &[u8], upto: usize) -> Option<Entry<'_>> {
         self.slot_of(key, upto).map(|i| self.entry(i))
     }
@@ -6561,7 +6619,7 @@ impl MemTable {
     /// every read of the partition's keys fourteen steps to find nothing.
     pub(super) fn slot_of(&self, key: &[u8], upto: usize) -> Option<usize> {
         if self.ordered {
-            let n = self.len().min(upto);
+            let n = self.held_to(upto);
             if n == 0 {
                 return None;
             }

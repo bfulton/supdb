@@ -235,7 +235,7 @@ impl Maint {
                     b,
                     Tombs {
                         any: old.tombs,
-                        bare: old.bare,
+                        dels: old.dels,
                     },
                 )
             });
@@ -248,7 +248,7 @@ impl Maint {
                 facts,
             ) {
                 Ok(mut seg) => {
-                    seg.bare = old.bare;
+                    seg.learned_from(old);
                     seg.ord_rebuilt = old.ord_rebuilt;
                     // The fences the open gave it and not its name's again:
                     // a piece laid below its name's low fence was widened
@@ -1910,7 +1910,7 @@ impl Maint {
         // attached -- a settle that came while the loop built the partition
         // a drain had just landed asked every page of the records back, in
         // a test of the drop three runs in forty once a durable flush was
-        // answered at its seal's readable landing, and none before.
+        // answered ahead of its seal's durable landing, and none before.
         let building: Vec<&str> = [self.zbuild.as_ref(), self.zahead.as_ref()]
             .into_iter()
             .flatten()

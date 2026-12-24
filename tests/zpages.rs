@@ -412,6 +412,9 @@ fn oracle_opts(z: bool, inline: bool, raw_tails: bool) -> Options {
             Options::default().inline_bytes
         },
         l0_trigger: 2,
+        // A partition a few keys long stands beside its neighbours, so the
+        // reads end over several whatever a landing met.
+        join_partitions: false,
         ..Options::default()
     };
     // The `z` store asks for the stride form under the stride switch, as
@@ -1426,9 +1429,9 @@ fn a_build_in_flight_at_a_crash_is_through_or_held_when_the_crash_returns() {
         common::wait_for(&format!("{name}: the build reaching its hold"), || {
             db.zpage_build_waiting()
         });
-        // The load's flush is answered at its seal's readable landing
+        // The load's flush is answered once its seal's files are written
         // (`Options::drain_answers_readable`), ahead of the manifest that
-        // names the partition, and the build starts at that landing too. A
+        // names the partition, and the build starts ahead of it too. A
         // crash inside the window leaves the run under its temp name, which
         // the open makes a piece: no partition and no form file, one run in
         // twenty here and every run with the seal held short of durable.
@@ -10850,6 +10853,8 @@ fn a_merge_waiting_for_a_build_slot_holds_nothing_of_a_ciphers_cache() {
             o.zpages_ahead_builders = 1;
             o.partition_bytes = Some(1 << 20);
             o.l0_trigger = 1;
+            // The merge is held at its build while the commits go on.
+            o.memory_budget = Some(common::ROOM);
             // The builds ahead at landing by the controller's budget alone:
             // a cache this small is past their line under a cipher from the
             // load on (`Options::zpages_land_cache_pct`).

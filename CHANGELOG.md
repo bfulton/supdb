@@ -60,6 +60,12 @@ the open, and refuses a newer one by its version.
 - A `put` of a key above every key in the store is written as an append is,
   once, to the file it stays in, where its value is at most
   `Options::inline_bytes` and the store is in the clear.
+- `settle` also merges what a delete made due and makes again work that was put
+  off, so it may take longer, and it answers `Err` where one of them cannot be
+  done. `commit` no longer answers a merge or a promotion that only wanted room:
+  `Stats::merges_put_off` and `Stats::merge_put_off_for` say so. An open begins
+  what is due by deletes a second after it, and with
+  `Options::publish_in_background` off leaves it to the next seal or `settle`.
 - An `open` of a large store checks its segments on several cores.
 - A `Db` lends its `Reader` to read through and not to change: it no longer
   implements `DerefMut`.
@@ -128,6 +134,8 @@ the open, and refuses a newer one by its version.
 - A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
   raised that far, reads back from a store under a cipher, where it read as
   absent.
+- Threads that read a store under a cipher past its cache's bound read what its
+  files hold. A read could answer that a good file was damaged, or zeroes.
 - A batch of more than one memtable addresses is refused at its `commit`, where
   it panicked. One whose keys pass what a segment's key section holds is sealed
   in several segments, where the store acknowledged it and then sealed nothing
@@ -145,11 +153,15 @@ the open, and refuses a newer one by its version.
   refuses a store with no log file, and damage to a commit that a later write
   knew was durable.
 - A read or a scan under `Isolation::Dirty` is of one moment, the staged batch as
-  far as it had come.
+  far as it had come, also where the writer leaves an ordered load meanwhile.
 - Browser: a slot offset past 32 bits is refused, as natively, where it was cut.
 - Browser: an S3 key may hold any characters, but no segment `.` or `..`.
 - A scan made inside another scan's callback, through the same handle, no longer
   panics in a store larger than memory.
+- A write the device refused while an ordered index was being written was
+  told to nobody, and most range scans then left keys out, with no error,
+  until the store was opened again; point reads were right. The store now
+  answers the failure and takes no further commit until it is reopened.
 
 ## 0.1.0 (2026-12-03)
 

@@ -5,7 +5,7 @@
 supdb = { git = "https://github.com/bfulton/supdb" }
 ```
 
-It needs Rust 1.95 or later. The engine runs on little-endian Unix. Choosing a layout at run time and
+It needs Rust 1.95 or later. The engine runs on little-endian 64-bit Unix. Choosing a layout at run time and
 encrypting a live store need Linux, and `wasm32-unknown-unknown` gets the
 reader alone.
 
@@ -101,6 +101,8 @@ back while the scan is under way.
   every commit, `sync`, `flush` and `settle`, in the failure's own words,
   until it is reopened, a commit before anything of its batch reaches the
   log. Reads go on, and the reopen replays every log no manifest covers.
+  The first open once a failing device is well may answer the device's
+  error once more, which the system tells late; the open after it goes on.
 - `Options::sync` says when a commit is durable. `Always`, the default, has
   synced it when the call returns. `EveryN(n)` syncs once in `n` commits, so
   a machine's crash takes at most the last `n`. `Explicit` promises nothing
@@ -110,6 +112,11 @@ back while the scan is under way.
 - Under a policy that syncs at the commit, no other handle reads a batch
   until its sync has returned. Between the syncs of `EveryN`, and under
   `Explicit`, a handle reads a batch from its commit.
+- Under `EveryN` and `Explicit` a run of ordered appends keeps its records in
+  memory until the device has taken them, so that no read depends on a page
+  the device may yet refuse: a few megabytes where the device keeps up with
+  the writer, and at most what a table holds before it is sealed, for each run
+  whose segment has not landed.
 
 ### Damage
 

@@ -245,6 +245,8 @@ fn a_scan_whose_builder_ahead_is_refused_answers() {
         ahead_in_core_scans_div: 0,
         upkeep: Upkeep::Inline,
         zpages: ZPages::Auto,
+        // Room for the builder, so that it is asked for and refused.
+        memory_budget: Some(table_ends::ROOM),
         ..Options::default()
     };
     let mut db = Db::create(&d, opts).unwrap();
@@ -304,6 +306,7 @@ fn a_seal_past_a_table_with_no_seal_is_refused() {
                 direct_ingest: false,
                 publish_in_background: background,
                 manifest_pending: pending,
+                memory_budget: Some(table_ends::ROOM),
                 ..Options::default()
             };
             let mut db = Db::create(&d, opts).unwrap();

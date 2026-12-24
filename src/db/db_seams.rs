@@ -83,6 +83,7 @@ impl Reader {
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
+            lists_at: std::cell::Cell::new(LISTS_LOOK),
             attn: std::cell::Cell::new(0),
             slot: None,
             pin_slot,
@@ -148,6 +149,7 @@ impl Reader {
                 zmemo: self.opts.handle_memo(),
                 zwin: std::cell::Cell::new(ZWindow::closed()),
                 attn_open: std::cell::Cell::new(bits),
+                lists_at: std::cell::Cell::new(LISTS_LOOK),
                 attn: std::cell::Cell::new(bits),
                 slot: Some(slot),
                 pin_slot: None,
@@ -287,6 +289,7 @@ impl Reader {
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
+            lists_at: std::cell::Cell::new(LISTS_LOOK),
             attn: std::cell::Cell::new(u8::from(
                 counted && self.opts.zpages == ZPages::Auto && !z_auto_inert(&self.opts),
             )),
@@ -1132,6 +1135,7 @@ impl Db {
         let readable = std::sync::Arc::new(SealReadable {
             names: std::sync::OnceLock::new(),
             facts: std::sync::OnceLock::new(),
+            synced: std::sync::atomic::AtomicBool::new(false),
             wake,
             ended: std::sync::atomic::AtomicBool::new(false),
         });
@@ -1153,6 +1157,7 @@ impl Db {
         let job = SealJob {
             handle,
             readable,
+            opened: None,
             landed: false,
             table,
             wal,
@@ -1161,7 +1166,6 @@ impl Db {
             awaits_writer,
             early: false,
             early_hint: std::mem::take(&mut self.hand_early),
-            dir_owed: false,
             wal_unsynced: self.log_unsynced() || !self.loose_wals.is_empty(),
         };
         // Counted before it is sent, so the count never reads zero with a
@@ -1372,6 +1376,16 @@ impl Db {
         )
     }
 
+    /// Partitions that held no key and gave their range to a neighbour, or
+    /// to one another (`Maint::fold_ranges`), since the open; for a test
+    /// that asserts the arm was reached or was not.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn ranges_given(&self) -> u64 {
+        let c = &self.shared.seal_counts;
+        c.ranges_given.load(AtomicOrdering::Relaxed)
+    }
+
     /// A test's: how many of the words kept for the stride files a build
     /// of this process left on disk (`Shared::z_left_seals`) name a live
     /// partition's form file -- each such partition's until the attach that
@@ -1379,6 +1393,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_left_seals(&self) -> usize {
+        self.await_landing();
         let names: std::collections::HashSet<String> = {
             let _op = self.look();
             self.segs()
@@ -1436,6 +1451,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_nos(&self) -> Vec<u8> {
+        self.await_landing();
         let _op = self.look();
         self.segs()
             .iter()
@@ -1450,6 +1466,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_foot(&self) -> u64 {
+        self.await_landing();
         let _op = self.look();
         self.segs()
             .iter()
@@ -1467,6 +1484,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn partition_ranges(&self) -> Vec<PartitionRange> {
+        self.await_landing();
         let _op = self.look();
         self.segs()
             .iter()
@@ -1480,7 +1498,10 @@ impl Db {
             .collect()
     }
 
+    /// The segments, and the tables on their way to being one, once the
+    /// segment of a flush already answered is among them (`Db::flush`).
     pub fn segments(&self) -> usize {
+        self.await_landing();
         let _op = self.look();
         // The segments and the seals in flight from one state: the frozen
         // table stands for the segment its seal has not yet published, and
@@ -1497,9 +1518,9 @@ impl Db {
         st.segs.len() + st.frozen.len() + usize::from(handed)
     }
 
-    /// A test's: while `on`, every seal thread waits between its two
-    /// phases -- its segments renamed into place and published to readers,
-    /// their fsyncs not yet paid -- so a test can hold the store in that
+    /// A test's: while `on`, every seal thread waits before its
+    /// job ends -- its segments synced and published to readers, no
+    /// manifest naming them yet -- so a test can hold the store in that
     /// window and ask what lands in it. A `settle`, a `flush` or the next
     /// seal waits for the release, so the caller lifts it before any of
     /// those.
@@ -1507,6 +1528,18 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_seal_durable(&self, on: bool) {
         self.set_seal_hold(SEAL_HOLD_DURABLE, on);
+    }
+
+    /// A test's: while `on`, every seal thread waits with its segments in
+    /// place under their names, before any of them is synced or readable:
+    /// the table still answers, and a failure armed for the sync
+    /// (`fail_next_seal_sync`) is met once the hold is lifted. Lifted
+    /// before a `settle`, a `flush` or the next seal, as
+    /// `hold_seal_durable` is.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_seal_sync(&self, on: bool) {
+        self.set_seal_hold(SEAL_HOLD_SYNC, on);
     }
 
     /// A test's: while `on`, the segment work's own turn (`Maint::collect`)
@@ -1619,7 +1652,7 @@ impl Db {
         })
     }
 
-    /// A test's: the next seal's directory fsync at its readable landing
+    /// A test's: the next seal's directory fsync for its names
     /// fails, after its segments are published and its sequence counted.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -1630,7 +1663,7 @@ impl Db {
     }
 
     /// A test's: a seal thread's next step that makes its segments durable
-    /// fails -- after its readable landing, where the seal reached it.
+    /// fails, and with it the seal: nothing of it is published.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_seal_sync(&self) {
@@ -1691,15 +1724,6 @@ impl Db {
     #[doc(hidden)]
     pub fn open_synced_files(&self) -> Vec<String> {
         self.shared.open_synced.clone()
-    }
-
-    /// A test's: whether a fault set by `fail_next_seal_sync` or
-    /// `fail_next_seal_dir_sync` is still waiting for the sync it fails.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn seal_sync_fault_pending(&self) -> bool {
-        self.shared.fail_seal_sync.load(AtomicOrdering::Acquire)
-            || self.shared.fail_seal_dir_sync.load(AtomicOrdering::Acquire)
     }
 
     /// A test's: the live log's next write hands the file the first
@@ -1781,9 +1805,8 @@ impl Db {
     /// a log file this life is at least what its last recorded sync
     /// covered, and a header rewritten after its file's last sync may be
     /// lost (`wal_syncs_traced`). A trace begins with the fdatasyncs the
-    /// open made of the log: of each file it replayed, where the policy
-    /// has it sync them or it took a run, and of the live file where it
-    /// cut a torn tail off it.
+    /// open made of the log: of each file it replayed, and of the live
+    /// file where it cut a torn tail off it.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn trace_wal_syncs(&mut self, on: bool) {
@@ -1876,6 +1899,15 @@ impl Db {
     #[doc(hidden)]
     pub fn fail_next_loose_wal_sync(&mut self) {
         self.fail_log_sync |= FAIL_SYNC_LOOSE;
+    }
+
+    /// A test's: the next loose rotation is refused the handle it keeps of
+    /// the file it closes (`Db::rotate_wal`), as at the process's limit of
+    /// open files.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn fail_next_loose_wal_handle(&mut self) {
+        self.fail_log_sync |= FAIL_KEEP_LOOSE;
     }
 
     /// A test's: under a cipher, the record at `record` (from 0) among the
@@ -2052,7 +2084,14 @@ impl Db {
     pub fn run_device_synced(&self) -> Option<(u64, u64)> {
         self.direct.as_ref().map(|d| {
             let out = &d.w.0.out;
-            (out.file_synced(), out.flushes.load(AtomicOrdering::Relaxed))
+            let helper = out
+                .helper
+                .as_ref()
+                .map_or(0, |h| h.shared.synced.load(AtomicOrdering::Acquire));
+            (
+                out.synced.max(helper),
+                out.flushes.load(AtomicOrdering::Relaxed),
+            )
         })
     }
 
@@ -2483,7 +2522,7 @@ impl Db {
     }
 
     #[cfg(feature = "testing")]
-    pub(super) fn set_seal_hold(&self, bit: u8, on: bool) {
+    pub(super) fn set_seal_hold(&self, bit: u16, on: bool) {
         if on {
             self.shared.seal_hold.fetch_or(bit, AtomicOrdering::AcqRel);
         } else {
@@ -2724,6 +2763,9 @@ impl Db {
             MaintHome::Here(_) => None,
         };
         me.shared.life.end([maint, me.shared.upkeep.thread.get()]);
+        // No landing comes from here: a handle that outlives the store and
+        // looks at its segments waits for none.
+        me.shared.landing_paid();
         // And the threads of an encrypted store's registration, which run
         // on past a forget where a dead process's do not.
         vault::crash(&me.dir);
@@ -2767,7 +2809,7 @@ impl Db {
         unsafe {
             drop(std::ptr::read(&me.dir_held));
             drop(std::ptr::read(&me.wal.file));
-            drop(std::ptr::read(&me.loose_wal_files));
+            drop(std::ptr::read(&me.loose_wals));
             // The runs of ordered ingest: the one open, its writer's file
             // and the thread that syncs beside it, which stops without a
             // sync (`WriterHelper::stop`), and those closed loose.
@@ -3438,6 +3480,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_form_files(&self) -> Vec<(String, u64, usize, bool)> {
+        self.await_landing();
         let _op = self.look();
         self.segs()
             .iter()
@@ -3446,14 +3489,5 @@ impl Db {
                 Some((s.name.clone(), z.id(), z.pages(), z.damaged()))
             })
             .collect()
-    }
-
-    /// A test's: the store keeps no handle of a log file a rotation or the
-    /// open left loose, as where the process had no descriptor left to keep
-    /// one by, so the next sync by policy opens it by its name.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn drop_loose_wal_files(&mut self) {
-        self.loose_wal_files.clear();
     }
 }
