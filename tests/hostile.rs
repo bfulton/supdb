@@ -1511,3 +1511,228 @@ fn a_run_past_an_extent_is_cut_into_several_and_read_as_one_key() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The fields of `file` that section 10 of docs/layout.md says no reader
+/// reads, as it names them.
+fn ignored(file: &str) -> Vec<String> {
+    let doc = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/layout.md");
+    let doc = std::fs::read_to_string(doc).unwrap();
+    let rows: Vec<String> = doc[doc.find("## 10. Spare fields").unwrap()..]
+        .lines()
+        .take_while(|l| !l.starts_with("## 11"))
+        .filter_map(|l| {
+            let c: Vec<&str> = l.split('|').map(str::trim).collect();
+            (c.len() == 6 && c[1] == file && c[4].starts_with("ignored")).then(|| c[2].to_string())
+        })
+        .collect();
+    assert!(!rows.is_empty(), "the premise, section 10's rows of {file}");
+    rows
+}
+
+/// The bytes of a segment that section 10 says a reader ignores as `field`.
+fn field_bytes(b: &[u8], field: &str) -> Vec<usize> {
+    let word = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize;
+    let half = |at: usize| u16::from_le_bytes(b[at..at + 2].try_into().unwrap()) as usize;
+    let four = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let slots = |f: &[usize]| -> Vec<usize> {
+        let at = |s: usize| {
+            f.iter()
+                .flat_map(move |f| (0..8).map(move |i| s + f * 8 + i))
+        };
+        [0, 512].into_iter().flat_map(at).collect()
+    };
+    let ext = |w: usize, from: usize| 1024 + w * 8 + from..1024 + w * 8 + 8;
+    let (ko, co) = key_section(b);
+    let (bo, blocks) = (word(6 * 8), word(word(6 * 8) + 8));
+    let entry = |i: usize| bo + 16 + 32 * i;
+    let row = |i: usize| bo + 16 + 32 * blocks + 64 * i;
+    let entries = |of: std::ops::Range<usize>| -> Vec<usize> {
+        let at = |i: usize| of.clone().map(move |x| entry(i) + x);
+        (0..blocks).flat_map(at).collect()
+    };
+    let hdr = flatindex::Header::parse(&b[ko..]).unwrap();
+    let recs: Vec<usize> = (0..hdr.nkeys)
+        .map(|r| ko + hdr.recs_off + four(ko + hdr.dir_off + 4 * r))
+        .collect();
+    // What of `from..to` no span covers.
+    let gaps = |from: usize, to: usize, mut spans: Vec<(usize, usize)>| -> Vec<usize> {
+        spans.sort_unstable();
+        spans.push((to, to));
+        let (mut at, mut out) = (from, Vec::new());
+        for (a, z) in spans {
+            out.extend(at..a.max(at));
+            at = at.max(z);
+        }
+        out
+    };
+    let blob_end = || {
+        let last = ko + hdr.fence_offs_off + 4 * hdr.fence_n;
+        hdr.fence_offs_off + 4 * (hdr.fence_n + 1) + four(last)
+    };
+    match field {
+        "Superblock field 1 `history_from`" => slots(&[1]),
+        "Superblock fields 10, 11" => slots(&[10, 11]),
+        "Superblock field 15 `index_gen`" => slots(&[15]),
+        "Page bytes 144..512, 656..1024, 1384..2048, 2080..2560, 2584..3072, 3104..4096" => {
+            let of = field.trim_start_matches("Page bytes ").split(", ");
+            of.flat_map(|r| {
+                let (a, z) = r.split_once("..").unwrap();
+                a.parse().unwrap()..z.parse().unwrap()
+            })
+            .collect()
+        }
+        "Extension words 14, 17, high 32 bits" => ext(14, 4).chain(ext(17, 4)).collect(),
+        "Extension word 19" => ext(19, 0).collect(),
+        "Note at 3072 when the note at 2048 is a merge note" => (3072..3104).collect(),
+        "Merge note bytes 24..32" => (2072..2080).collect(),
+        "Header `prev_*` (16..56)" => (ko + 16..ko + 56).collect(),
+        "Header `bump` (112)" => (ko + 112..ko + 120).collect(),
+        "Key pad, tail pad, run pad in records" => {
+            let mut out = Vec::new();
+            for &r in &recs {
+                let (klen, n) = (half(r), half(r + 2));
+                let e = r + (4 + klen).next_multiple_of(4);
+                out.extend(r + 4 + klen..e);
+                let (tail, len) = if n == 0x8000 {
+                    (e + 4, half(e))
+                } else {
+                    let exts = (0..n).map(|i| e + 20 * i);
+                    let inline = exts.filter(|&x| four(x) == u32::MAX as usize);
+                    let len = inline.map(|x| four(x + 4) + four(x + 8)).max();
+                    (e + 20 * n, len.unwrap_or(0))
+                };
+                out.extend(tail + len..tail + len.next_multiple_of(4));
+            }
+            out
+        }
+        "Gaps between key-section regions" => {
+            let spans = vec![
+                (0, 192),
+                (hdr.recs_off, hdr.recs_off + hdr.recs_len),
+                (hdr.fence_offs_off, blob_end()),
+                (hdr.dir_off, hdr.dir_off + 4 * hdr.nkeys),
+                (hdr.hash_off, hdr.hash_off + 8 * hdr.hash_cap),
+            ];
+            gaps(0, co, spans).into_iter().map(|x| ko + x).collect()
+        }
+        "Fence pad up to the next region" => {
+            let end = [hdr.dir_off, hdr.hash_off, hdr.recs_off, co]
+                .into_iter()
+                .filter(|&x| x >= blob_end())
+                .min();
+            (ko + blob_end()..ko + end.unwrap()).collect()
+        }
+        "Zero pads between two blocks, before the key section and before the block table" => {
+            let mut spans: Vec<(usize, usize)> = (0..blocks)
+                .map(|i| (word(entry(i)), word(entry(i)) + four(entry(i) + 8)))
+                .collect();
+            spans.push((ko, ko + word(4 * 8)));
+            spans.push((bo, row(blocks)));
+            gaps(4096, b.len(), spans)
+        }
+        "Block entry `cap`" => entries(16..20),
+        "Block entry pad (25..32)" => entries(25..32),
+        "Block entry flags bit 0" | "Block entry flags bits 4-7" => entries(24..25),
+        "Block entry `crc` of a chunked block" => (0..blocks)
+            .filter(|&i| b[entry(i) + 24] & 2 != 0)
+            .flat_map(|i| entry(i) + 20..entry(i) + 24)
+            .collect(),
+        f if f.starts_with("Chunk row words past the block's chunks") => (0..blocks)
+            .flat_map(|i| {
+                let used = match b[entry(i) + 24] & 12 {
+                    4 => four(entry(i) + 8).div_ceil(4096),
+                    8 => 1,
+                    _ => 0,
+                };
+                row(i) + 4 * used..row(i) + 64
+            })
+            .collect(),
+        f => panic!("section 10 has a row no test sets: {f}"),
+    }
+}
+
+/// Every byte of a segment that section 10 of docs/layout.md calls ignored,
+/// set to what no writer writes there under checksums made again: every
+/// reader answers as it did.
+#[test]
+fn a_segments_ignored_fields_are_read_by_nobody() {
+    let mut shapes = shapes();
+    // One with a reserve's copies, which words 14 and 17 are of, and one of
+    // compressed blocks long enough to be chunked.
+    let path = common::scratch("hostile-spare").join("segment.supdb");
+    for reserve in [true, false] {
+        let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+        w.set_head_reserve(if reserve { 64 << 10 } else { 0 });
+        w.set_compress(!reserve);
+        let mut m = Model::new();
+        for i in 0..400 {
+            let k = format!("key-{i:04}").into_bytes();
+            let v = b"value".repeat(if reserve { 1 } else { 60 });
+            w.begin(&k).unwrap();
+            w.value(&v);
+            w.end().unwrap();
+            m.insert(k, vec![v]);
+        }
+        w.finish(1).unwrap();
+        shapes.push((std::fs::read(&path).unwrap(), m));
+        std::fs::remove_file(&path).unwrap();
+    }
+    let mut set = BTreeMap::new();
+    for field in ignored("segment") {
+        let bits = match field.as_str() {
+            "Block entry flags bit 0" => 1,
+            "Block entry flags bits 4-7" => 0xf0,
+            _ => 0xa5,
+        };
+        for (i, (good, m)) in shapes.iter().enumerate() {
+            // The bytes past a reserve's copies are the copies'.
+            if i == 7 && field.starts_with("Zero pads") {
+                continue;
+            }
+            let mut b = good.clone();
+            let at = field_bytes(good, &field);
+            *set.entry(field.clone()).or_insert(0) += at.len();
+            for x in at {
+                b[x] ^= bits;
+            }
+            // The checksums that cover it: an entry's, the row, the
+            // extension's copy of the header and the superblocks'.
+            let bo = u64::from_le_bytes(b[48..56].try_into().unwrap()) as usize;
+            let blocks = u64::from_le_bytes(b[bo + 8..bo + 16].try_into().unwrap()) as usize;
+            for e in 0..blocks {
+                let at = bo + 16 + 32 * e;
+                let row = bo + 16 + 32 * blocks + 64 * e;
+                if b[at + 24] & 8 != 0 {
+                    let sum = common::crc32c_from(0, &b[at..at + 32]);
+                    b[row..row + 4].copy_from_slice(&sum.to_le_bytes());
+                }
+            }
+            forge_row(&mut b);
+            let word = |b: &[u8], w: usize| {
+                u64::from_le_bytes(b[1024 + w * 8..][..8].try_into().unwrap()) as usize
+            };
+            // A reserve's copies of the fence, under a sum in word 14, and of
+            // the row.
+            for (copy, from, len) in [(12, 2, 13), (15, 8, 9)] {
+                let (to, from, len) = (word(&b, copy), word(&b, from), word(&b, len));
+                if to != 0 {
+                    b.copy_within(from..from + len, to);
+                }
+                if to != 0 && copy == 12 {
+                    let sum = common::crc32c_from(0, &b[to..to + len]);
+                    b[1024 + 14 * 8..1024 + 14 * 8 + 4].copy_from_slice(&sum.to_le_bytes());
+                }
+            }
+            let (ko, _) = key_section(&b);
+            let hdr = b[ko..ko + flatindex::HEADER_BYTES].to_vec();
+            forge_ext_header(&mut b, |h| h.copy_from_slice(&hdr));
+            forge_super(&mut b);
+            for (reader, v, _) in every_reader(&b, m) {
+                assert_eq!(v, Verdict::Answered, "{field}, shape {i}: {reader}");
+            }
+        }
+    }
+    for (field, n) in set {
+        assert!(n > 0, "no shape has {field}");
+    }
+}
