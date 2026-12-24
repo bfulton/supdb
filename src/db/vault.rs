@@ -3458,7 +3458,7 @@ impl Vault {
         let mut head = [0u8; crypt::Header::LEN];
         let env = self.env_open(&disk.name())?;
         env.read_exact_at(&mut head, 0)?;
-        let hdr = crypt::Header::parse(&head)?;
+        let hdr = crypt::of_a_store(crypt::Header::parse(&head).map_err(Error::from))?;
         if env.len()? != hdr.stored_len() {
             return Err(refused(&format!(
                 "{}: an envelope whose header describes another length than it has",
@@ -10611,6 +10611,22 @@ pub(crate) mod tests {
             // either way the file's bytes are not answered.
             assert!(read(held.dir().join("seg-1.sup")).is_err(), "byte {at}");
         }
+        // The version word's too, wherever a header is read: damage in a
+        // store's own file, and no later release's.
+        let mut bad = good.clone();
+        bad[8] ^= 1;
+        std::fs::write(&path, &bad).unwrap();
+        let held = Vault::open(&real, &cipher(1)).unwrap();
+        held.vault().adopt("seg-1.sup", token, wrapped, None);
+        let seg = held.dir().join("seg-1.sup");
+        for (what, r) in [
+            ("length", len(&seg).map(drop)),
+            ("map", map(&seg).map(drop)),
+        ] {
+            let e = r.expect_err(what);
+            assert_eq!(e.kind(), ErrorKind::InvalidData, "{what}: {e}");
+        }
+        drop(held);
         std::fs::write(&path, &good).unwrap();
         let held = Vault::open(&real, &cipher(1)).unwrap();
         held.vault().adopt("seg-1.sup", token, other, None);

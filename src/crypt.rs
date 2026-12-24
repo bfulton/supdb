@@ -1057,6 +1057,16 @@ pub(crate) fn checked_header<B: Bytes + ?Sized>(src: &B) -> Result<Header> {
     Ok(hdr)
 }
 
+/// A header read in an envelope of a store's own, whose format the manifest
+/// has said and the open has taken: another version there is a changed byte,
+/// and no later release's file.
+pub(crate) fn of_a_store<T>(r: Result<T>) -> Result<T> {
+    r.map_err(|e| match e.kind() {
+        ErrorKind::Unsupported => refused(&format!("a changed byte in a header: {e}")),
+        _ => e,
+    })
+}
+
 /// What a chunk that fails its tag is refused with.
 fn chunk_refused(c: u64) -> Error {
     refused(&format!(

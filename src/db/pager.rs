@@ -2007,7 +2007,7 @@ impl Back {
         // it. Without the tag, a sparse file of terabytes under a header
         // that agrees with it had the view allocate gigabytes, an abort and
         // not a refusal. The price is a chunk decrypted a file, at its open.
-        let hdr = crypt::checked_header(&crate::bytes::SliceBytes(&map))?;
+        let hdr = crypt::of_a_store(crypt::checked_header(&crate::bytes::SliceBytes(&map)))?;
         if hdr.chunk_shift() != CHUNK_SHIFT {
             return Err(Error::new(
                 ErrorKind::InvalidData,

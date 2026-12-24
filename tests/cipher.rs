@@ -6303,25 +6303,71 @@ fn a_retired_log_put_back_from_another_history_is_not_read() {
             .unwrap();
         assert_eq!(got.last(), Some(&v(0, 4)), "a covered file left in place");
     }
-    // The copy from before the cut put back.
-    restore(&dir, &ran_on);
-    std::fs::write(dir.join(&first), &whole).unwrap();
-    let db = Db::open(&dir, opts()).unwrap();
-    for i in 0..50 {
-        let mut got = Vec::new();
-        db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
-            .unwrap();
-        let want = match i {
-            0..5 => Some(v(i, 4)),
-            5..10 => Some(v(i, 1)),
-            _ => None,
-        };
-        assert_eq!(
-            got.last(),
-            want.as_ref(),
-            "key {i}: the store's own history"
-        );
+    // The copy from before the cut put back, and beside an envelope nobody
+    // names, which the open is to remove. Either is an open that walks the log
+    // ahead of what it acts on (`SealWaits::log_dry_walks`), and reads nothing
+    // of the file there.
+    for acts in [false, true] {
+        restore(&dir, &ran_on);
+        std::fs::write(dir.join(&first), &whole).unwrap();
+        let orphan = dir.join("x-000102030405060708090a0b0c0d0e0f");
+        if acts {
+            std::fs::write(&orphan, b"nobody's").unwrap();
+        }
+        let db = Db::open(&dir, opts()).unwrap();
+        assert_eq!(db.seal_waits().log_dry_walks, 1, "premise");
+        assert!(!orphan.exists(), "the orphan swept");
+        for i in 0..50 {
+            let mut got = Vec::new();
+            db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+                .unwrap();
+            let want = match i {
+                0..5 => Some(v(i, 4)),
+                5..10 => Some(v(i, 1)),
+                _ => None,
+            };
+            assert_eq!(
+                got.last(),
+                want.as_ref(),
+                "key {i}: the store's own history"
+            );
+        }
     }
+}
+
+/// A changed version word in an envelope of a store's own is damage, as any
+/// byte of it changed is, and no later release's file: a segment's and an
+/// ordered index's, in an open and in the length asked of a file.
+#[test]
+fn a_changed_version_word_in_a_stores_envelope_is_damage() {
+    let _one = one_at_a_time();
+    let dir = common::scratch_name("version-word");
+    let mut db = Db::create(&dir, under(14)).unwrap();
+    for i in 0..2000 {
+        db.put(&k(i), &v(i, 1));
+    }
+    db.flush().unwrap();
+    db.close().unwrap();
+    let whole = snapshot(&dir);
+    let envelopes: Vec<_> = names(&dir)
+        .into_iter()
+        .filter(|n| n.starts_with("x-"))
+        .collect();
+    assert!(envelopes.len() >= 2, "premise: {envelopes:?}");
+    let mut refused = 0;
+    for name in envelopes {
+        restore(&dir, &whole);
+        let mut b = std::fs::read(dir.join(&name)).unwrap();
+        assert_eq!(&b[8..12], &2u32.to_le_bytes(), "premise: the version word");
+        b[8] ^= 1;
+        std::fs::write(dir.join(&name), &b).unwrap();
+        // An index is made again; what is a segment's refuses.
+        if let Err(e) = Db::open(&dir, under(14)) {
+            assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{name}: {e}");
+            refused += 1;
+        }
+    }
+    assert!(refused > 0, "no envelope refused the open");
 }
 
 /// An open under a cipher that refuses a damaged log decides it before
