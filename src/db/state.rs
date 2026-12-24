@@ -2482,10 +2482,15 @@ pub(super) struct RetireList<T> {
     /// at the push and taken off as each goes.
     pub(super) weight: fn(&T) -> usize,
     pub(super) bytes: std::sync::Arc<AtomicUsize>,
-    /// The bytes the last sweep left, and of them the ones the sweep before
-    /// it had left too.
-    pub(super) left: AtomicUsize,
-    pub(super) twice: std::sync::Arc<AtomicUsize>,
+    /// Of a list that is weighed: the pin, by its slot and its epoch, of the
+    /// operation that retired last (`RetireList::retired_in`), what the list
+    /// kept from before it, and what of the bytes the last sweep left is held
+    /// by others than the operation it was retired in: all of them once that
+    /// pin is gone, and until then what was there before it.
+    pub(super) op_slot: AtomicUsize,
+    pub(super) op_at: AtomicU64,
+    pub(super) before: AtomicUsize,
+    pub(super) held: std::sync::Arc<AtomicUsize>,
     /// A test's hold (`Reader::hold_sweep_taken`): a sweep on the upkeep
     /// thread waits with the list taken, past its read of the pins and
     /// before it frees or puts anything back, while `TAKEN_HOLD` is set;
@@ -2552,8 +2557,24 @@ impl RetireList<RetiredForm> {
         // SAFETY: the list's own until it drops it.
         l.weight = |f| unsafe { &*f.0 }.bytes;
         l.bytes = own.forms_kept.clone();
-        l.twice = own.forms_held.clone();
+        l.held = own.forms_held.clone();
         l
+    }
+
+    /// Said ahead of a push, by the thread that has the writer's upkeep: the
+    /// operation pinned at `slot` retires.
+    pub(super) fn retired_in(&self, slot: usize, readers: &Readers) {
+        let at = readers.slots[slot].epoch.load(AtomicOrdering::Relaxed);
+        let was = (
+            self.op_slot.load(AtomicOrdering::Relaxed),
+            self.op_at.load(AtomicOrdering::Relaxed),
+        );
+        if was != (slot, at) {
+            let kept = self.bytes.load(AtomicOrdering::Relaxed);
+            self.before.store(kept, AtomicOrdering::Relaxed);
+            self.op_slot.store(slot, AtomicOrdering::Relaxed);
+            self.op_at.store(at, AtomicOrdering::Relaxed);
+        }
     }
 }
 
@@ -2563,8 +2584,10 @@ impl<T> RetireList<T> {
             alone: |_| {},
             weight: |_| 0,
             bytes: Default::default(),
-            left: AtomicUsize::new(0),
-            twice: Default::default(),
+            op_slot: AtomicUsize::new(usize::MAX),
+            op_at: AtomicU64::new(0),
+            before: AtomicUsize::new(0),
+            held: Default::default(),
             head: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
             found_taken: crate::sync::AtomicU64::new(0),
             len: crate::sync::AtomicUsize::new(0),
@@ -2774,42 +2797,50 @@ impl<T> RetireList<T> {
         self.sweep_taking(pins, holds, true)
     }
 
+    /// The epoch the operation that retired last is pinned at, or
+    /// `u64::MAX` once it has ended.
+    fn begun(&self, pins: &impl PinTable) -> u64 {
+        let at = self.op_at.load(AtomicOrdering::Relaxed);
+        match self.op_slot.load(AtomicOrdering::Relaxed) {
+            usize::MAX => u64::MAX,
+            slot if pins.stands(slot, at, REACHED_OPEN) => at,
+            _ => u64::MAX,
+        }
+    }
+
     /// The sweep, which takes the list whatever holds it where it is to be
-    /// asked of (`asked`), and what it leaves (`RetireList::twice`).
+    /// asked of (`asked`).
     fn sweep_taking(
         &self,
         pins: &impl PinTable,
-        holds: impl FnMut(&T) -> bool,
+        mut holds: impl FnMut(&T) -> bool,
         asked: bool,
     ) -> bool {
         // Nothing retired, in the list or in a sweep's hands.
         if self.len.load(AtomicOrdering::Relaxed) == 0 {
             return false;
         }
-        let bytes = || self.bytes.load(AtomicOrdering::Relaxed);
-        let was = bytes();
-        let held = self.sweep_list(pins, holds, asked);
-        if was > 0 {
-            let now = bytes();
-            let left = self.left.swap(now, AtomicOrdering::Relaxed);
-            let since = was.saturating_sub(left);
-            self.twice
-                .store(now.saturating_sub(since), AtomicOrdering::Relaxed);
-        }
-        held
-    }
-
-    fn sweep_list(
-        &self,
-        pins: &impl PinTable,
-        mut holds: impl FnMut(&T) -> bool,
-        asked: bool,
-    ) -> bool {
+        // The epoch the operation that retired last is pinned at while it
+        // goes on: what is tagged past it, it retired.
+        let weighed = self.bytes.load(AtomicOrdering::Relaxed);
+        let begun = if weighed > 0 {
+            self.begun(pins)
+        } else {
+            u64::MAX
+        };
         // Said before the list is taken, and so after the unpin this sweep
         // follows (`asks`).
         let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
         if !asked && self.all_held(pins) {
             pins.answered();
+            if weighed > 0 {
+                let before = match begun {
+                    u64::MAX => weighed,
+                    _ => self.before.load(AtomicOrdering::Relaxed),
+                };
+                self.held
+                    .store(before.min(weighed), AtomicOrdering::Relaxed);
+            }
             return false;
         }
         loop {
@@ -2843,6 +2874,7 @@ impl<T> RetireList<T> {
             self.taken_held();
             let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
             let (mut freed, mut bytes, mut held) = (0, 0, false);
+            let mut others = 0;
             // Of what is kept, the lowest tag, and the pin of the lowest
             // epoch that has no end, with the pin asked of last.
             let (mut low, mut open) = (u64::MAX, (usize::MAX, u64::MAX));
@@ -2873,6 +2905,9 @@ impl<T> RetireList<T> {
                     }
                     Some(by) => {
                         held |= holds(&n._item);
+                        if n.epoch <= begun {
+                            others += (self.weight)(&n._item);
+                        }
                         low = low.min(n.epoch);
                         if by != asked_of {
                             asked_of = by;
@@ -2893,6 +2928,12 @@ impl<T> RetireList<T> {
             self.len.fetch_sub(freed, AtomicOrdering::Relaxed);
             if bytes > 0 {
                 self.bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
+            }
+            if weighed > 0 {
+                self.held.store(others, AtomicOrdering::Relaxed);
+                if begun != u64::MAX {
+                    self.before.store(others, AtomicOrdering::Relaxed);
+                }
             }
             if first.is_null() {
                 return false;
