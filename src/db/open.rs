@@ -1625,14 +1625,16 @@ impl Db {
         let sweeps = held.as_ref().is_some_and(|h| h.vault().sweep_due());
         let named = Among::of(&live);
         // The ordered indexes and the form files the slot's segments claim:
-        // any other goes (below).
+        // any other goes, as a temp name does (below).
         let claimed: std::collections::HashSet<String> = live
             .iter()
             .flat_map(|n| [Db::ord_name_for(n), zfile::zpg_name_for(n)])
             .flatten()
             .collect();
-        let stray = |n: &str| {
-            matches!(name_kind(n), Some((Named::Index | Named::Form, _))) && !claimed.contains(n)
+        let goes = |n: &str| match name_kind(n) {
+            Some((Named::Temp, _)) => true,
+            Some((Named::Index | Named::Form, _)) => !claimed.contains(n),
+            _ => false,
         };
         let acts = had_pending
             || upgrade
@@ -1642,10 +1644,7 @@ impl Db {
                 .any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
             || listed.iter().any(|n| n == vault::DIR_LOST_MARK)
             || on_disk.iter().any(|n| !named.has(n))
-            || listed.iter().any(|n| stray(n))
-            || listed
-                .iter()
-                .any(|n| matches!(name_kind(n), Some((Named::Temp, _))))
+            || listed.iter().any(|n| goes(n))
             || (one.is_none()
                 && listed
                     .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
@@ -1905,7 +1904,7 @@ impl Db {
         // removes them.
         let stray: Vec<String> = vault::names(dir)?
             .into_iter()
-            .filter(|n| matches!(name_kind(n), Some((Named::Index, _))) && stray(n))
+            .filter(|n| matches!(name_kind(n), Some((Named::Index, _))) && !claimed.contains(n))
             .collect();
         let mut checked: Vec<String> = Vec::new();
         let removes = sweeps || run_held || !unnamed.is_empty();
@@ -1930,10 +1929,7 @@ impl Db {
             let _ = vault::remove_file(dir.join(name));
         }
         let zev = zfile::ZEvents::default();
-        zfile::ZEvents::add(
-            &zev.swept,
-            Db::z_sweep(dir, live.iter().map(String::as_str))?,
-        );
+        zfile::ZEvents::add(&zev.swept, Db::z_sweep_but(dir, &claimed)?);
         // The runs of ordered ingest a crash left under their temp names.
         // A run's records up to its last commit marker are the batches
         // that were acknowledged, rewritten as a piece over the last range

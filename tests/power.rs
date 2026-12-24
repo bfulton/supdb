@@ -8771,15 +8771,17 @@ fn an_open_with_no_room_for_an_ordered_index_reads_over_one_in_memory() {
     }
 }
 
-/// An open the log refuses removes no ordered index and no form file of no
-/// segment first: with one such file beside a log damaged below a commit a
-/// later page says was durable, the directory stands as it was.
+/// An open the log refuses removes no ordered index, no form file of no
+/// segment and no temp name first: with one such file beside a log damaged
+/// below a commit a later page says was durable, the directory stands as it
+/// was.
 #[test]
 fn an_open_the_log_refuses_leaves_the_files_of_no_segment() {
     let opts = no_runs(common::files(base()));
     for stray in [
         "ord-00009999-0000000000000001.oidx",
         "zpg-dead-00000001.zpg",
+        "compact-00009999.tmp",
     ] {
         let d = scratch("stray-refused");
         let mut db = Db::create(
