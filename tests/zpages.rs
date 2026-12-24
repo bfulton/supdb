@@ -16703,7 +16703,9 @@ fn resident_under(dir: &Path, prefix: &str) -> (u64, u64) {
     // (`common::store_place`).
     for path in common::store_paths(dir) {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if !name.starts_with(prefix) {
+        // Not one still being written, which its writer may rename before it
+        // is asked for.
+        if !name.starts_with(prefix) || name.ends_with(".tmp") {
             continue;
         }
         let len = common::store_len(&path);

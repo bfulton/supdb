@@ -154,9 +154,9 @@ pub(super) struct StoreBytes {
     /// The bytes of the canonical forms the writer replaced that wait for a
     /// pin (`Shared::retired_forms`).
     pub(super) forms_kept: std::sync::Arc<AtomicUsize>,
-    /// Of `forms_kept`, what two sweeps have left waiting, and so what a
-    /// pin holds: what one leaves the first time may be held by the
-    /// operation the sweep is made in (`RetireList::sweep`).
+    /// Of `forms_kept`, what the last sweep found held by another pin than
+    /// that of the operation that replaced it, which goes as the operation
+    /// ends (`RetireList::held`).
     pub(super) forms_held: std::sync::Arc<AtomicUsize>,
     /// The bytes of the published forms the writer's table has replaced
     /// with copies of its own and no publish has retired yet: what a pass
@@ -450,18 +450,19 @@ impl StoreBytes {
         self.cache_floor.load(AtomicOrdering::Relaxed) as u64 / 16
     }
 
-    /// The two block caches and the memos: what each holds, and what it may
+    /// The two block caches and the memos: what each holds, the writer's
+    /// with the forms beside it, which are of its budget, and what it may
     /// still take.
     fn lacks(&self) -> [(u64, u64); 3] {
         let floor = self.cache_floor.load(AtomicOrdering::Relaxed);
-        let cache = |n: &AtomicUsize| {
-            let held = n.load(AtomicOrdering::Relaxed);
+        let cache = |n: &AtomicUsize, beside: usize| {
+            let held = n.load(AtomicOrdering::Relaxed) + beside;
             (held as u64, floor.saturating_sub(held) as u64)
         };
         let memos = self.memos.load(AtomicOrdering::Relaxed);
         [
-            cache(&self.writers),
-            cache(&self.handles),
+            cache(&self.writers, self.forms_beside(floor)),
+            cache(&self.handles, 0),
             (memos, self.memo_lack(memos)),
         ]
     }
@@ -972,17 +973,14 @@ pub(super) fn room_reread(
 }
 
 /// The room read again for a block cache that has come to its grant of a
-/// stated memory (`StoreBytes::grant`), and `live`'s top set to what is left
-/// the tables, as `room_reread` does at a landing; the reading is the store's
-/// own counts, and what fell is a cache's and no page of the allocator's.
+/// stated memory (`StoreBytes::grant`), and the live table's top set to what
+/// is left the tables, as `room_reread` does at a landing; the reading is the
+/// store's own counts, and what fell is a cache's and no page of the
+/// allocator's. `live` answers the state published as it is asked, at each
+/// reading: one made for another thread's ask is of what that one published.
 #[cold]
 #[inline(never)]
-pub(super) fn room_regrant(
-    opts: &Options,
-    shared: &Shared,
-    live: &MemTable,
-    standing: Standing<'_>,
-) {
+pub(super) fn room_regrant<'a>(opts: &Options, shared: &Shared, live: &dyn Fn() -> &'a State) {
     let landings = &shared.seal_counts.publishes;
     let platform = Platform::Unread(&shared.table_pool.3);
     let Some(room) = shared.table_pool.2.as_ref() else {
@@ -993,9 +991,11 @@ pub(super) fn room_regrant(
     let reserve = room.reserve.load(AtomicOrdering::Relaxed);
     room.ordered(&mut || {
         let landings = landings.load(AtomicOrdering::Relaxed);
+        let st = live();
+        let standing = shared.standing(st);
         let top = opts.room_top(&shared.table_pool, reserve, landings, standing, platform);
-        live.charge.set_room(top, reserve);
-        live.charge.moved();
+        st.mem.charge.set_room(top, reserve);
+        st.mem.charge.moved();
     });
 }
 

@@ -2293,14 +2293,29 @@ impl Reader {
             bytes: self.fbytes(form),
             at: 0,
         }));
+        self.retire_form(left);
+        true
+    }
+
+    /// `old`, a form no state publishes any more, retired. A reader pinned
+    /// before the bump may have loaded it before it was replaced; one pinned
+    /// after cannot. Bumped before the push, as every retirement is
+    /// (`retire_in`): a quiet sweep counts a pin as holding what waits by
+    /// its being below the epoch the sweep began at
+    /// (`Readers::read_in_flight`), which a push at the epoch past the
+    /// current one, before its bump, is not.
+    pub(super) fn retire_form(&self, old: *mut CanonicalForm) {
+        if let Some(slot) = self.pin_slot {
+            let forms = &self.shared.retired_forms;
+            forms.retired_in(slot, &self.shared.readers);
+        }
         retire_bumped(
             &self.shared.readers,
             &self.shared.retired_forms,
             REACHED_OPEN,
-            RetiredForm(left),
+            RetiredForm(old),
         );
         self.shared.owe();
-        true
     }
 
     /// The forms published for a handle just claimed, when
@@ -2537,19 +2552,7 @@ impl Reader {
             // below.
             let old_bytes = unsafe { &*old }.bytes;
             st.forms_bytes.fetch_sub(old_bytes, AtomicOrdering::Relaxed);
-            // A reader pinned before the bump may have loaded it before
-            // the swap; one pinned after cannot. Bumped before the push,
-            // as every retirement is (`retire_in`): a quiet sweep counts a
-            // pin as holding what waits by its being below the epoch the
-            // sweep began at (`Readers::read_in_flight`), which a push at
-            // the epoch past the current one, before its bump, is not.
-            retire_bumped(
-                &self.shared.readers,
-                &self.shared.retired_forms,
-                REACHED_OPEN,
-                RetiredForm(old),
-            );
-            self.shared.owe();
+            self.retire_form(old);
         }
     }
 
@@ -3998,26 +4001,47 @@ impl Reader {
         // A grant is half of what is left, the writer's cache's first and the
         // handles' of the rest: under so many steps left, a reading would
         // leave the grant as near as it was, and be asked for at every call.
-        let (held, grant, steps) = if self.counted {
-            (&bytes.handles, &bytes.cache_grants[1], 4)
+        // The forms beside the writer's cache are of its grant too.
+        let (held, beside, grant, steps) = if self.counted {
+            (&bytes.handles, 0, &bytes.cache_grants[1], 4)
         } else {
-            (&bytes.writers, &bytes.cache_grants[0], 2)
+            let beside = bytes.forms_beside(own);
+            (&bytes.writers, beside, &bytes.cache_grants[0], 2)
         };
         let grant = || grant.load(AtomicOrdering::Relaxed);
         // At half a step: a reading leaves a whole one, and asked at that the
         // room was read at every block built.
-        // The forms pins hold beside the writer's cache are of its grant too;
-        // a handle that asks with some held asks a little sooner.
-        let held = held.load(AtomicOrdering::Relaxed) + bytes.held_beside(own);
+        let held = held.load(AtomicOrdering::Relaxed) + beside;
         let near = held + bytes.cache_seed() as usize / 2 > grant();
         if own > 0 && near && grant() < own {
             let left = self.shared.budget(&self.opts).map_or(0, |b| b.budget);
             if left >= steps * bytes.cache_seed() {
-                let st = self.state();
-                room_regrant(&self.opts, &self.shared, &st.mem, self.shared.standing(st));
+                self.regrant();
             }
         }
         own.min(grant().max(1))
+    }
+
+    /// The room read again for this cache's grant, and the live table's top
+    /// set to what is left (`room_regrant`): of the state published as it is
+    /// read, which a freeze may have put over the one this handle holds. A
+    /// pin with an end reaches nothing published past it, so a snapshot's
+    /// reading is of the grants alone, and the tables' top waits for the
+    /// next landing or table.
+    #[cold]
+    #[inline(never)]
+    fn regrant(&self) {
+        if self.upto.get() == u64::MAX {
+            let live = || {
+                let p = self.shared.state.load(AtomicOrdering::Acquire);
+                // SAFETY: this handle is in an operation, whose pin has no
+                // end: what is published as it stands is not freed under it.
+                unsafe { &*p }
+            };
+            room_regrant(&self.opts, &self.shared, &live);
+        } else if let Some(memory) = self.opts.memory_budget {
+            self.shared.own().grant(memory, false);
+        }
     }
 
     /// A caller's handle's share of `budget`: what the other callers'
@@ -4171,7 +4195,7 @@ impl Reader {
             };
             // One add of the difference, which wraps where it is a loss.
             of.fetch_add(now.wrapping_sub(was), AtomicOrdering::Relaxed);
-            if self.fs().granted_to.get() > 0 {
+            if self.fs().auto_grown.get() > 0 {
                 self.unfilled_moved();
             }
         }
@@ -4197,10 +4221,7 @@ impl Reader {
             grown.saturating_sub(fs.auto_cut.get())
         };
         if !self.counted {
-            let grown = match fs.granted_to.get() {
-                0 => 0,
-                _ => of(fs.auto_grown.get()),
-            };
+            let grown = of(fs.auto_grown.get());
             let said = &self.shared.own().writer_grown;
             if said.load(AtomicOrdering::Relaxed) != grown {
                 said.store(grown, AtomicOrdering::Release);
@@ -4300,7 +4321,8 @@ impl Reader {
     /// The forms the builder ahead has made and nobody has taken dropped,
     /// where a cut leaves the writer's budget under them and its cache: a
     /// settle would shed the forms the scans used for ones no scan has. The
-    /// builder reads the budget at its next batch and ends.
+    /// builder reads the budget at its next batch, and makes no more than it
+    /// leaves.
     #[cold]
     #[inline(never)]
     fn drop_ahead_past(&self) {
