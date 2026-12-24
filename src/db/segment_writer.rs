@@ -4541,8 +4541,6 @@ impl SegmentWriter {
         Ok((header, trailer, total, b.map(BloomFill::finish)))
     }
 
-    /// The finish, with `compose` making the trailer of a writer whose
-    /// keys were deferred and the writer's own copies making it otherwise.
     /// The refusal of a key section past its limit, in words that name what
     /// was refused: the keys, the records' bytes and the cap. A cold path:
     /// a recurrence says which shape reached it.
@@ -4555,6 +4553,8 @@ impl SegmentWriter {
         ))
     }
 
+    /// The finish, with `compose` making the trailer of a writer whose
+    /// keys were deferred and the writer's own copies making it otherwise.
     pub(super) fn finish_unsynced_with(
         mut self,
         generation: u64,

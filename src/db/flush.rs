@@ -571,12 +571,6 @@ impl Db {
         went
     }
 
-    /// `table`, a hashed memtable whose every write is committed and
-    /// which the writer writes into no more -- frozen, or handed by a
-    /// `sync` -- written out on a thread of its own and handed to the
-    /// segment work: the WAL rotated, so the table's frames end in the
-    /// file the landing retires, and the table cut at the partitions'
-    /// fences into one piece per range; the second half of `seal`.
     /// A seal's piece laid from the table's copy a batch of records at a
     /// time (`Options::seal_lays_runs`), where every key of it has one
     /// value, no tombstone, and a record `put_one` lays in one piece: the
@@ -730,8 +724,13 @@ impl Db {
         self.seal_table(table, end)
     }
 
-    /// `table`, frozen, written out by a thread of its own as the segments
-    /// that hold what was written below sequence `end_seq`.
+    /// `table`, a hashed memtable whose every write is committed and
+    /// which the writer writes into no more -- frozen, or handed by a
+    /// `sync` -- written out on a thread of its own and handed to the
+    /// segment work, with the log files rotated away from since the last
+    /// seal, which its landing retires. The table is cut at the partitions'
+    /// fences into one piece per range, and the segments made hold what was
+    /// written below sequence `end_seq`; the second half of `seal`.
     #[inline(never)]
     pub(super) fn seal_table(
         &mut self,
@@ -2609,8 +2608,6 @@ impl Db {
         )
     }
 
-    /// Scans through a caller's handle, and those of them
-    /// that took the block path at all.
     /// Blocks materialised by a caller's handle and by the
     /// engine's own; see `Shared::blk_reader`.
     pub fn blocks_built(&self) -> (u64, u64) {
