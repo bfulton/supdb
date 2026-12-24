@@ -54,13 +54,13 @@ Look elsewhere, or read [the design](docs/design.md) first:
 | [LMDB](https://github.com/LMDB/lmdb) | 619 | 61 | 94 | 30 | 128 |
 | [FASTER](https://github.com/microsoft/FASTER) | 145 | 55 | 82 | 40 | 124 |
 
-A cell is won when Supdb is more than 5% ahead on average and more than 5% behind in no round. The 2,614 cells are 1,164 different measurements, counted again for each durability, configuration of the competitor and memory limit. Each is over 3 to 7 rounds, on virtual machines of 4 CPUs. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible. The stores hold up to 3M keys in memory and 10M under a limit of 1 or 1.25 GiB. A commit holds 1,000 puts in the loads and 100 updates in the mixes. Mixes A to F have the proportions of [YCSB](https://github.com/brianfrankcooper/YCSB)'s workloads and, but where their hot keys are adjacent, its draws; YCSB itself commits each write, and the rows counted here hold none of it.
+A cell is won when Supdb is more than 5% ahead on average and more than 5% behind in no round. The 2,614 cells are 1,164 different measurements, counted again for each durability, configuration of the competitor and memory limit. Each is over 3 to 7 rounds, on virtual machines of 4 CPUs and 16 GB of memory, of 3 processor models counted together. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible. The stores hold up to 3M keys in memory and 10M under a cgroup's limit of 1 or 1.25 GiB. A commit holds 1,000 puts in the loads and 100 updates in the mixes. Mixes A to F have the proportions of [YCSB](https://github.com/brianfrankcooper/YCSB)'s workloads and, but where their hot keys are adjacent, its draws; YCSB itself commits each write, and the rows counted here hold none of it.
 
 Where keys are numbered Supdb can place their values by arithmetic. Over random ids it wins 76% against RocksDB, 67% against LMDB and 35% against FASTER; over numbered keys, in the same 1,934 cells of rows of the same commits, 78% against RocksDB, 74% against LMDB and 33% against FASTER. The table is of other commits.
 
 In memory Supdb's block cache has no bound and RocksDB's is 256 MB. With Supdb's held to 256 MB as well, it wins 238 of its 295 durable rates and latencies against RocksDB there, and 238 without. Under a memory limit it wins 198 of 304 cells against RocksDB uncompressed, as it opens, and 182 of 304 against RocksDB with LZ4, as its guide recommends.
 
-The suite also runs LMDB with a writable map and RocksDB's PlainTable, which these rows are too old to hold.
+The suite also runs RocksDB's PlainTable, which these rows are too old to hold.
 
 [Benchmarks](bench/README.md#what-the-readme-counts) says how the cells are counted. Every engine is [compiled](bench/ARMS.md) for one level of the processor. Supdb is built with link-time optimization, which a program [sets for itself](docs/rust.md#building), and the others, which are C and C++, without it.
 
@@ -72,20 +72,20 @@ Supdb loses 398 of 2,614 cells: 146 of 1,236 to RocksDB, 128 of 932 to LMDB and 
 
 The other 169 lost cells are of kinds it loses half of or fewer.
 
-Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb loses 170 of 1,108 cells. These are its rates and latencies lost there, how many more on mixed rounds, and the farthest behind any of them is:
+Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb loses 170 of 1,108 cells. These are its rates and latencies lost there, how many more on mixed rounds, and how far behind the farthest would still be on [another machine](bench/README.md#checking-a-claim):
 
 | Under a memory limit | RocksDB | LMDB | FASTER |
 |---|---|---|---|
-| While one thread reads and another updates | 16 of 56 and 8 mixed, 0.033x at 3M | 6 of 28 and 5 mixed, 0.002x at 3M | 22 of 28 and 2 mixed, 0.016x at 3M |
-| In the shuffled load | none of 16 | none of 8 | 8 of 8, 0.16x at 3M |
-| In point reads | none of 32 | none of 16 | 3 of 16, 0.32x at 3M |
-| With eight values a key | 0 of 24 and 1 mixed, 0.67x at 10M | 4 of 12, 0.46x at 10M | not run |
-| In the mixes with adjacent hot keys | none of 48 | none of 24 | 6 of 20 and 1 mixed, 0.49x at 3M |
-| In the ordered load | none of 16 | 2 of 8, 0.58x at 10M | none of 8 |
-| In scans after a burst of updates | 1 of 56 and 1 mixed, 0.76x at 10M | 2 of 28, 0.58x at 10M | 2 of 12 and 3 mixed, 0.58x at 10M |
-| In the mixes | none of 48 | 0 of 24 and 2 mixed, 0.86x at 3M | 9 of 20 and 1 mixed, 0.62x at 3M |
+| While one thread reads and another updates | 16 of 56 and 8 mixed, by over 10x | 6 of 28 and 5 mixed, by over 100x | 22 of 28 and 2 mixed, by over 10x |
+| In the shuffled load | none of 16 | none of 8 | 8 of 8, by over 2x |
+| In point reads | none of 32 | none of 16 | 3 of 16 |
+| With eight values a key | 0 of 24 and 1 mixed | 4 of 12 | not run |
+| In the mixes with adjacent hot keys | none of 48 | none of 24 | 6 of 20 and 1 mixed |
+| In the ordered load | none of 16 | 2 of 8 | none of 8 |
+| In scans after a burst of updates | 1 of 56 and 1 mixed | 2 of 28 | 2 of 12 and 3 mixed |
+| In the mixes | none of 48 | 0 of 24 and 2 mixed | 9 of 20 and 1 mixed |
 
-The largest store reopened after a crash holds 3M keys. With a cold cache Supdb opens it in 248 ms, against 9.3 ms for RocksDB and 1.6 ms for LMDB.
+The largest store reopened after a crash holds 3M keys. With a cold cache Supdb opened it in 248 ms on the machine it was measured on, against 9.3 ms for RocksDB and 1.6 ms for LMDB.
 
 | Most bytes on disk per byte stored | Supdb | LMDB | RocksDB | RocksDB with LZ4 | FASTER |
 |---|---|---|---|---|---|
@@ -99,12 +99,14 @@ The largest store reopened after a crash holds 3M keys. With a cold cache Supdb 
 
 <!-- numbered: bench/runs/full/20261201T200633Z-5488cd3.json bench/runs/ooc/20261201T124253Z-5488cd3.json bench/runs/ooc/20261201T154958Z-5488cd3.json bench/runs/full/20261204T025838Z-acf1c2a.json -->
 
+<!-- band: bench/runs/quick/20261203T023728Z-d01d0aa.json bench/runs/quick/20261203T024128Z-d01d0aa.json bench/runs/quick/20261203T024239Z-d01d0aa.json bench/runs/quick/20261203T060428Z-8047cc6.json bench/runs/quick/20261203T060628Z-8047cc6.json bench/runs/quick/20261203T061025Z-8047cc6.json bench/runs/quick/20261203T204732Z-33eb928.json bench/runs/quick/20261203T205209Z-33eb928.json bench/runs/quick/20261204T034503Z-a7408a6.json bench/runs/quick/20261204T034539Z-a7408a6.json bench/runs/quick/20261204T034708Z-a7408a6.json bench/runs/quick/20261204T061057Z-bcdbe9b.json bench/runs/quick/20261204T061236Z-bcdbe9b.json bench/runs/quick/20261204T061430Z-bcdbe9b.json bench/runs/quick/20261204T185736Z-f22b2fc.json bench/runs/quick/20261204T190212Z-f22b2fc.json bench/runs/quick/20261204T190351Z-f22b2fc.json bench/runs/quick/20261205T004709Z-b279090.json bench/runs/quick/20261205T004839Z-b279090.json bench/runs/quick/20261205T005023Z-b279090.json bench/runs/quick/20261217T155603Z-51cbf0b.json bench/runs/quick/20261217T160406Z-51cbf0b.json bench/runs/quick/20261217T163028Z-51cbf0b.json -->
+
 ## How it chooses a layout
 
 Each layout and path below ships in some engine, where the application picks it. Supdb picks among them itself, at run time, from what it measures:
 
 - **Read layout:** a hash index over uncompressed records, which is how every store starts. Once the store does not fit in memory, a second copy of the same records may stand in for them: records compressed into pages, or a plain array of values where the keys are consecutive numbers and the values one length. RocksDB ships the first two as its PlainTable and block-based formats, and [Berkeley DB](https://docs.oracle.com/database/bdb181/html/gsg/JAVA/accessmethods.html) the third as Queue, its method for records of a fixed length.
-- **Write path:** through the write-ahead log, or appended straight to a data file. The second is taken when keys arrive above the greatest key, and begins only while the live table is empty and nothing is staged. In RocksDB an application gets it by writing sorted files with `SstFileWriter` and [ingesting them](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/sst_file_writer.h).
+- **Write path:** through the write-ahead log, or appended straight to a data file. The second is taken in a store in the clear, for keys that arrive above the greatest key with values of at most 256 bytes (`Options::inline_bytes`), and begins only while the live table is empty and nothing is staged. In RocksDB an application gets it by writing sorted files with `SstFileWriter` and [ingesting them](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/sst_file_writer.h).
 
 The suite also runs Supdb with one layout choice held fixed. These are the rates and latencies the default wins, holds level or on mixed rounds, and loses against each:
 
@@ -127,7 +129,7 @@ Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands), which 
 
 ## How it is tested
 
-- **Crashes:** a writer is [killed](tests/kill.rs) mid-commit, and [power is cut](tests/power.rs) at every step of a store's history, with whatever no sync covered lost or torn. Every acknowledged commit must be there after.
+- **Crashes:** a writer is [killed](tests/kill.rs) mid-commit, and [power is cut](tests/power.rs) at every step of a store's history, with whatever no sync covered lost or torn. Every commit its sync policy had made durable must be there after, and none in part.
 - **Answers:** a [differential fuzz](tests/fuzz.rs) drives random operations over random configurations against a model.
 - **Damage:** files [altered with their checksums recomputed](tests/forged.rs) must make no reader panic or hang, and are refused where a check covers what was altered.
 - **Concurrency:** the [thread](scripts/tsan.sh) and [address](scripts/asan.sh) sanitizers run over the tests, the [loom](src/db/loom_models.rs) model checker over the pins, the publish and the other lock-free protocols, and the whole suite on ARM, whose memory order is weaker.

@@ -938,6 +938,11 @@ pub(super) struct MemTable {
     /// entries' range, nothing is pushed to `log`, and `log_len` is the
     /// entry count.
     pub(super) log_range: bool,
+    /// The writer is taking this table from the live place, and what it
+    /// has staged is cut from here before the table that has it instead is
+    /// published (`Db::close_direct_under`): set before the cut, for a read
+    /// under `Isolation::Dirty` that begins in between (`Reader::dirty_at`).
+    pub(super) leaving: std::sync::atomic::AtomicBool,
     /// Under `ordered` and `stream`: an
     /// entry is a word of `slim`, and `entries` holds only the fat ones a
     /// word points at with `SLIM_FAT`.
@@ -2248,6 +2253,9 @@ pub(super) const ARENA_SHIFT: u32 = 22;
 /// megabytes whatever the run grows to. The arena addresses `ARENA_BLOCKS`
 /// of them, four gigabytes of one run.
 pub(super) const STREAM_SHIFT: u32 = 20;
+/// What of a fresh block of a record stream is given its pages in one call
+/// (`ByteArena::pages_to`).
+pub(super) const STREAM_STEP: usize = 64 << 10;
 /// A streamed table reading its keys in place marks an entry whose key is a copy in `keys` after all -- one that
 /// straddles two of the stream's blocks, or sits past two gigabytes of the
 /// run -- by this bit in its key offset, which no stream offset below it
@@ -2327,6 +2335,12 @@ pub(super) struct ArenaTail {
     pub(super) next_block: usize,
     /// The tail's block: its logical start.
     pub(super) block_start: usize,
+    /// `reserve_contig` alone: where the pages of the tail's block end that
+    /// need no making, its end for a block used before.
+    pub(super) ready: usize,
+    /// `reserve_contig` alone: the blocks mapped fresh that the tail has not
+    /// entered yet.
+    pub(super) fresh: Vec<usize>,
     /// Blocks below this were offered to `recycle_below` already.
     pub(super) recycled: usize,
     /// Blocks taken out of the arena under an epoch, their memory handed
@@ -2629,6 +2643,17 @@ impl ByteArena {
         })
     }
 
+    /// Writer: whether reservations of `n` bytes together are sure to fit
+    /// below the arena's end. Of two blocks in a row the second's first
+    /// range did not fit in the first, and a range of over a block takes its
+    /// length rounded up behind a block it may leave near empty: three
+    /// blocks for each block of bytes at the most.
+    pub(super) fn takes(&self, w: Writing<'_>, n: usize) -> bool {
+        self.tail.with(w, |t| {
+            Self::fits(t, n) || t.next_block + 3 * (n >> self.shift) + 3 <= self.top
+        })
+    }
+
     /// The tail stepped to a fresh block that holds `n` bytes.
     #[cold]
     #[inline(never)]
@@ -2701,25 +2726,10 @@ impl ByteArena {
         n: usize,
     ) -> std::io::Result<usize> {
         let off = t.at;
-        let room = t.block_end - t.at;
-        if n <= room && t.block_end > 0 {
+        if t.at + n <= t.ready && t.ready > 0 {
             t.at += n;
         } else {
-            self.contig_blocks(t, n - room)?;
-            let mut left = n - room;
-            loop {
-                let b = t.next_block;
-                self.block_at(&mut t.free, b)
-                    .expect("made by contig_blocks above");
-                t.block_start = b << self.shift;
-                t.block_end = t.block_start + self.block_len();
-                t.next_block = b + 1;
-                if left <= self.block_len() {
-                    t.at = t.block_start + left;
-                    break;
-                }
-                left -= self.block_len();
-            }
+            self.contig_past(t, n)?;
         }
         // One writer, so a load and a store: the locked add was twenty
         // cycles a reservation, three or four a put.
@@ -2728,6 +2738,71 @@ impl ByteArena {
             AtomicOrdering::Relaxed,
         );
         Ok(off)
+    }
+
+    /// Writer: the tail moved over `n` bytes that end past `ready`, through
+    /// the blocks they run into, each given its pages as far as the tail goes
+    /// in it (`pages_to`).
+    #[cold]
+    #[inline(never)]
+    fn contig_past(&self, t: &mut ArenaTail, n: usize) -> std::io::Result<()> {
+        let room = t.block_end - t.at;
+        if n <= room && t.block_end > 0 {
+            t.at += n;
+            self.pages_to(t);
+            return Ok(());
+        }
+        let mut left = n - room;
+        self.contig_blocks(t, left)?;
+        if t.block_end > 0 {
+            t.at = t.block_end;
+            self.pages_to(t);
+        }
+        loop {
+            let b = t.next_block;
+            t.block_start = b << self.shift;
+            t.block_end = t.block_start + self.block_len();
+            t.next_block = b + 1;
+            t.ready = match t.fresh.iter().position(|&f| f == b) {
+                Some(i) => {
+                    t.fresh.swap_remove(i);
+                    t.block_start
+                }
+                None => t.block_end,
+            };
+            t.at = t.block_start + left.min(self.block_len());
+            self.pages_to(t);
+            if left <= self.block_len() {
+                return Ok(());
+            }
+            left -= self.block_len();
+        }
+    }
+
+    /// Writer: a fresh block's pages made as far as the tail has come, a
+    /// `STREAM_STEP` in one call where each was a fault of its own at its
+    /// first byte. A run keeps its blocks until the device has their bytes
+    /// (`recycle_below`), so a load writes most of its records to fresh ones.
+    fn pages_to(&self, t: &mut ArenaTail) {
+        if t.at <= t.ready {
+            return;
+        }
+        let step = Self::step(t);
+        if self.src.mapped && self.block_len() >= blocks::MAP_FROM && !step.is_empty() {
+            let p = self.blocks[t.block_start >> self.shift].load(AtomicOrdering::Relaxed);
+            // SAFETY: inside the tail's block, and past every range reserved
+            // in it before this one (`step`), so nobody's bytes yet.
+            unsafe { blocks::populate_write(p.add(step.start - t.block_start), step.len()) };
+        }
+        t.ready = step.end;
+    }
+
+    /// The pages `pages_to` makes for a tail past `ready`: from there to the
+    /// end of the step the tail is in, less the arena's first step, since a
+    /// run of a few records touches a page or two.
+    pub(super) fn step(t: &ArenaTail) -> std::ops::Range<usize> {
+        let end = t.at.next_multiple_of(STREAM_STEP).min(t.block_end);
+        t.ready.max(STREAM_STEP.min(end))..end
     }
 
     /// Writer: the blocks past the tail's that `left` bytes run into made,
@@ -2741,7 +2816,7 @@ impl ByteArena {
             if b >= self.top {
                 return Err(past_a_table());
             }
-            self.block_at(&mut t.free, b)?;
+            self.block_at(t, b)?;
             if left <= self.block_len() {
                 return Ok(());
             }
@@ -2753,7 +2828,7 @@ impl ByteArena {
     /// Writer: block `b`, a plain `self.block_len()` one: the one there if a
     /// rewind left it, else allocated and published. A block the kernel or
     /// the allocator will not give is the error.
-    pub(super) fn block_at(&self, free: &mut Vec<*mut u8>, b: usize) -> std::io::Result<*mut u8> {
+    pub(super) fn block_at(&self, t: &mut ArenaTail, b: usize) -> std::io::Result<*mut u8> {
         let p = self.blocks[b].load(AtomicOrdering::Acquire);
         if !p.is_null() {
             debug_assert_eq!(
@@ -2766,10 +2841,14 @@ impl ByteArena {
         // A block given back by `recycle_below` first: its pages were
         // touched already, and a fresh page costs this host up to tens of
         // microseconds at its first touch.
-        let p = match free.pop() {
+        let p = match t.free.pop() {
             Some(p) => p,
             // Freed by `Drop`.
-            None => self.src.alloc(self.block_len(), false)?,
+            None => {
+                let p = self.src.alloc(self.block_len(), false)?;
+                t.fresh.push(b);
+                p
+            }
         };
         self.caps[b].store(self.block_len(), AtomicOrdering::Release);
         self.blocks[b].store(p, AtomicOrdering::Release);
@@ -2836,6 +2915,8 @@ impl ByteArena {
             t.block_start = b << self.shift;
             t.block_end = t.block_start + self.block_len();
             t.next_block = b + 1;
+            // The tail has been through it.
+            t.ready = t.block_end;
         }
         t.at = to;
     }
@@ -4708,6 +4789,12 @@ impl Readers {
     }
 }
 
+/// What a delete adds to `MemTable::tombs`, whose lower bits count the puts
+/// over a value: one word says that there is a tombstone, which every read
+/// asks, and how many keys may be left without a value, which a scan under
+/// a cipher asks (`Reader::rest_keys`).
+const DELETED: usize = 1 << 30;
+
 impl MemTable {
     /// The bytes the table's keys and values take in its arenas, for a
     /// seal that says what its pieces will hold (`vault::expect`).
@@ -4831,6 +4918,7 @@ impl MemTable {
             stream_base: AtomicU64::new(0),
             keys_in_stream: false,
             log_range: false,
+            leaving: std::sync::atomic::AtomicBool::new(false),
             slim_entries: false,
             records: false,
             rewrites: false,
@@ -4883,16 +4971,16 @@ impl MemTable {
         huge: bool,
         lazy_len: bool,
     ) -> std::io::Result<MemTable> {
+        assert!(
+            !records || cap_bytes < u32::MAX as usize,
+            "a shared table's records name their keys by thirty-two-bit offsets"
+        );
         let mut m = MemTable::new_with(shape, Some((cap_bytes, slots, huge)))?;
         if let Some(st) = m.shared.as_deref_mut() {
             st.recycles = recycles;
             st.head_ahead = head_ahead;
             st.lazy_len = lazy_len;
         }
-        assert!(
-            !records || cap_bytes < u32::MAX as usize,
-            "a shared table's records name their keys by thirty-two-bit offsets"
-        );
         m.records = records;
         m.rewrites = records && in_place;
         Ok(m)
@@ -5094,6 +5182,7 @@ impl MemTable {
             stream_base: AtomicU64::new(0),
             keys_in_stream: true,
             log_range: true,
+            leaving: std::sync::atomic::AtomicBool::new(false),
             slim_entries: true,
             slim: Slab::new(src(blocks::FOR_SLAB)),
             vals2: ByteArena::new(src(blocks::FOR_ARENA)),
@@ -5381,6 +5470,18 @@ impl MemTable {
         self.tombs.load(AtomicOrdering::Relaxed)
     }
 
+    /// The most keys of the table a delete may have left without a value: of
+    /// a shared table, which counts no further than one, all of them. Never
+    /// fewer; a billion puts over a value read as one more.
+    #[cfg(feature = "cipher")]
+    pub(super) fn deleted(&self) -> usize {
+        match self.tombs() / DELETED {
+            0 => 0,
+            _ if self.shared.is_some() => self.len(),
+            n => n,
+        }
+    }
+
     /// The offset of the entry's newest chunk, or `NO_CHUNK`.
     pub(super) fn head(e: Entry<'_>) -> u64 {
         e.head
@@ -5488,6 +5589,54 @@ impl MemTable {
         }
     }
 
+    /// Where the writes made so far end, the staged ones with them: the log
+    /// length, the entry count and the watermark a read under
+    /// `Isolation::Dirty` is held to for its length (`Reader::dirty_at`).
+    /// The writer marks a commit and no other write, so the three are taken
+    /// from what every write leaves: its log entry, pushed last, and its
+    /// chunk, at an offset above every earlier write's.
+    ///
+    /// With nothing staged they are the commit's own. Otherwise the last
+    /// write logged names its entry, whose newest chunk is that write's, or
+    /// one still being made to the same key; the watermark ends at it. The
+    /// log unmoved across the loads says that no other write came between,
+    /// so every write below the length lies below the watermark, and none
+    /// above but that one, which only its own key shows. An entry the count
+    /// takes in of a write not yet logged holds no chunk below the
+    /// watermark, and reads as a key the table does not have. An ordered
+    /// table's entries are its log, and hide a write by the count alone; a
+    /// shared table's reads are unbounded, as they are under `Latest`.
+    ///
+    /// Out of line, where no read under a commit goes.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn written_at(&self) -> (usize, usize, u64) {
+        if self.shared.is_some() {
+            return (usize::MAX, usize::MAX, SEE_ALL);
+        }
+        if self.log_range {
+            let n = self.len();
+            return (n, n, SEE_ALL);
+        }
+        loop {
+            let n = self.log.len();
+            let at = self.committed_at();
+            if at.0 == n {
+                return at;
+            }
+            #[cfg(test)]
+            super::dirty::look(super::dirty::At::LogRead);
+            if n > 0 {
+                let (id, _) = self.log_at(n - 1);
+                let wm = MemTable::head(self.entry(id)) + 1;
+                let len = self.len();
+                if self.log.len() == n {
+                    return (n, len, wm);
+                }
+            }
+        }
+    }
+
     /// The write log's length at the last commit.
     pub(super) fn committed_log(&self) -> usize {
         self.committed_at().0
@@ -5576,6 +5725,23 @@ impl MemTable {
 
     /// The bytes of the value arena a delete takes: a tombstone.
     pub(super) const DELETE_BYTES: usize = CHUNK_HDR;
+
+    /// Writer, the one writer's hashed table: whether a batch whose frames
+    /// take `n` bytes of a log is sure to fit in what is left of what the
+    /// table addresses. A record's frame is longer than its key and what the
+    /// value arena keeps of it (`FRAME_HEADER`, a sequence and a kind), so
+    /// `n` bounds the batch in either arena, and by the shortest frame its
+    /// records in the two slabs. An empty table is not asked: it holds any
+    /// batch that a table held.
+    pub(super) fn takes(&self, mut w: Writing<'_>, n: usize) -> bool {
+        const _: () = assert!(CHUNK_HDR <= FRAME_HEADER + 9);
+        let records = n / (FRAME_HEADER + 9);
+        let numbers = SLAB_BLOCKS << SLAB_SHIFT;
+        self.vals.takes(w.by_ref(), n)
+            && self.keys.takes(w, n)
+            && self.log.len() + records <= numbers
+            && self.len() + records <= numbers
+    }
 
     /// Writer, the one writer's hashed table: room made for one write --
     /// an append, a put or a delete -- of a key `klen` bytes long whose
@@ -6480,16 +6646,16 @@ impl MemTable {
             b[..8].copy_from_slice(&prev.to_le_bytes());
             b[8..].copy_from_slice(&TOMB_LEN.to_le_bytes());
         });
-        self.note_tomb();
+        self.note_tomb(DELETED);
         off as u64
     }
 
-    /// Writer: one more tombstone in the table. A load and a store, the
-    /// table having one writer.
+    /// Writer: one more tombstone in the table, `by` a put's `1` or a
+    /// delete's `DELETED`. A load and a store, the table having one writer.
     #[inline]
-    pub(super) fn note_tomb(&self) {
+    pub(super) fn note_tomb(&self, by: usize) {
         self.tombs.store(
-            self.tombs.load(AtomicOrdering::Relaxed) + 1,
+            self.tombs.load(AtomicOrdering::Relaxed) + by,
             AtomicOrdering::Relaxed,
         );
     }
@@ -6512,7 +6678,7 @@ impl MemTable {
             b[CHUNK_HDR + 8..2 * CHUNK_HDR].copy_from_slice(&(value.len() as u32).to_le_bytes());
             b[2 * CHUNK_HDR..].copy_from_slice(value);
         });
-        self.note_tomb();
+        self.note_tomb(1);
         chunk
     }
 
@@ -7907,6 +8073,7 @@ impl MemTable {
 
     /// Shared: the bytes of a write laid at `off` over `prev`, which the
     /// caller reserved: `shared_chunk_len` of them. The head they make.
+    #[inline(always)]
     pub(super) fn fill_chunks(&self, off: usize, prev: u64, w: SharedWrite<'_>) -> u64 {
         let len = shared_chunk_len(w);
         self.vals.fill(off, len, |b| {
@@ -7928,17 +8095,27 @@ impl MemTable {
                 }
             }
         });
-        if !matches!(w, SharedWrite::Append(_)) {
-            // The count says only that there is a tombstone (`tombs`), and
-            // a word every put stores to is a line every writer's core
-            // takes.
-            if self.tombs.load(AtomicOrdering::Relaxed) == 0 {
-                self.tombs.fetch_add(1, AtomicOrdering::Relaxed);
+        // The count says only that there is a tombstone (`tombs`), and a word
+        // every put stores to is a line every writer's core takes.
+        match w {
+            SharedWrite::Append(_) => {}
+            SharedWrite::Put(_) => {
+                if self.tombs.load(AtomicOrdering::Relaxed) == 0 {
+                    self.tombs.fetch_add(1, AtomicOrdering::Relaxed);
+                }
             }
+            SharedWrite::Delete => self.note_shared_delete(),
         }
         match w {
             SharedWrite::Put(_) => (off + CHUNK_HDR) as u64,
             SharedWrite::Append(_) | SharedWrite::Delete => off as u64,
+        }
+    }
+
+    /// Shared: a delete, by the one the count goes to (`deleted`).
+    fn note_shared_delete(&self) {
+        if self.tombs.load(AtomicOrdering::Relaxed) < DELETED {
+            self.tombs.fetch_add(DELETED, AtomicOrdering::Relaxed);
         }
     }
 

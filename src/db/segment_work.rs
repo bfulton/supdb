@@ -469,7 +469,7 @@ pub(super) fn seal_hold_wait(shared: &Shared, bit: u8) {
 }
 
 /// A test's: a seal thread counted as waiting at a hold of
-/// `SEAL_HOLD_LANDING` for as long as it is (`Db::seals_at_landing_hold`).
+/// `SEAL_HOLD_LANDING` for as long as it is (`Reader::seals_at_landing_hold`).
 #[cfg(feature = "testing")]
 pub(super) struct AtLandingHold<'a>(pub(super) &'a Shared);
 
@@ -1078,8 +1078,22 @@ pub(super) fn stands_in(have: u64, of: u64) -> bool {
 pub(super) struct SyncHelper {
     pub(super) jobs: Option<std::sync::mpsc::Sender<SyncJob>>,
     pub(super) done: std::sync::mpsc::Receiver<std::io::Result<()>>,
-    pub(super) thread: Option<std::thread::JoinHandle<()>>,
+    pub(super) thread: Option<HelperThread>,
+    /// Where the system refused the thread: the directory it would have
+    /// synced and the end its outcomes are sent by, each sync made by the
+    /// caller as it hands it over, behind the seal's fsync instead of
+    /// beside it.
+    pub(super) refused: Option<SyncHere>,
 }
+
+/// The helper's thread, whose answers go by its channel.
+type HelperThread = std::thread::JoinHandle<()>;
+
+/// What `SyncHelper::refused` holds.
+type SyncHere = (
+    std::cell::RefCell<vault::HeldDir>,
+    std::sync::mpsc::Sender<std::io::Result<()>>,
+);
 
 /// A slot's sync handed to the manifest's thread: the slot, a test's
 /// failure, and the count a crash waits on while the sync runs (`Life`),
@@ -1092,33 +1106,57 @@ impl SyncHelper {
     /// before anything its fsyncs cover: a thread that syncs a directory
     /// another syncs too holds an open of its own, since the kernel tells a
     /// writeback error once to a description.
-    pub(super) fn spawn(mut dir: vault::HeldDir) -> std::io::Result<SyncHelper> {
+    ///
+    /// A refused thread is no failure of the store's, which has every
+    /// write it had before it: the syncs are then the caller's own.
+    pub(super) fn spawn(dir: vault::HeldDir) -> SyncHelper {
+        SyncHelper::spawn_by(dir, |body| thread_named("supdb-manifest").spawn(body))
+    }
+
+    /// `spawn`, the thread asked for by `ask`, which a test refuses.
+    pub(super) fn spawn_by(
+        dir: vault::HeldDir,
+        ask: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<HelperThread>,
+    ) -> SyncHelper {
         let (jobs, rx) = std::sync::mpsc::channel::<SyncJob>();
         let (tx, done) = std::sync::mpsc::channel();
-        let thread = thread_named("supdb-manifest").spawn(move || {
+        // Left where a refused thread's directory is found again.
+        let lent = std::sync::Arc::new(std::sync::Mutex::new(Some(dir)));
+        let (theirs, sent) = (lent.clone(), tx.clone());
+        let taken = move || lent.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let asked = ask(Box::new(move || {
+            let dir = theirs.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let Some(mut dir) = dir else { return };
             // Counted for as long as it holds a slot's sync, by the
             // count its job brings: a sync handed over was still
             // running here when a crash returned. Parked between
             // jobs it holds nothing of the store's, and is counted by
             // nothing: a crash does not drop the sender it parks on.
             while let Ok((slot, fail, live)) = rx.recv() {
-                let r = live.run(|| {
-                    if fail {
-                        Err(err("a test failed this manifest slot's fdatasync"))
-                    } else {
-                        slot.sync_data().and_then(|()| dir.sync())
-                    }
-                });
+                let r = live.run(|| SyncHelper::sync(slot, fail, &mut dir));
                 if tx.send(r).is_err() {
                     break;
                 }
             }
-        })?;
-        Ok(SyncHelper {
+        }));
+        let (thread, refused) = match asked {
+            Ok(t) => (Some(t), None),
+            Err(_) => (None, taken().map(|d| (std::cell::RefCell::new(d), sent))),
+        };
+        SyncHelper {
             jobs: Some(jobs),
             done,
-            thread: Some(thread),
-        })
+            thread,
+            refused,
+        }
+    }
+
+    /// One slot's fdatasync and the directory's fsync behind it.
+    fn sync(slot: vault::File, fail: bool, dir: &mut vault::HeldDir) -> std::io::Result<()> {
+        if fail {
+            return Err(err("a test failed this manifest slot's fdatasync"));
+        }
+        slot.sync_data().and_then(|()| dir.sync())
     }
 
     /// `slot` fdatasynced and the thread's directory fsynced, in that
@@ -1131,6 +1169,13 @@ impl SyncHelper {
         fail: bool,
         live: LifeJob,
     ) -> std::io::Result<()> {
+        if let Some((dir, sent)) = &self.refused {
+            let r = SyncHelper::sync(slot, fail, &mut dir.borrow_mut());
+            drop(live);
+            return sent
+                .send(r)
+                .map_err(|_| std::io::Error::other("the manifest's syncs have no reader"));
+        }
         self.jobs
             .as_ref()
             .and_then(|j| j.send((slot, fail, live)).ok())
@@ -1185,24 +1230,8 @@ pub(super) enum Promotion {
     /// Not made, for a reason of these segments' own.
     Left,
     /// Not made, a link refused as the filesystem refuses every one
-    /// (`takes_no_link`).
+    /// (`vault::takes_no_link`).
     NoLinks,
-}
-
-/// Whether a link's refusal says the filesystem, or the file, takes none
-/// at all, so that the same link asked again is refused again.
-#[cold]
-#[inline(never)]
-pub(super) fn takes_no_link(e: &std::io::Error) -> bool {
-    let never = [
-        libc::EPERM,
-        libc::EOPNOTSUPP,
-        libc::ENOTSUP,
-        libc::ENOSYS,
-        libc::EMLINK,
-        libc::EXDEV,
-    ];
-    e.raw_os_error().is_some_and(|c| never.contains(&c))
 }
 
 /// A merge, or a promotion, that failed and may be made yet: its inputs,
@@ -1315,6 +1344,9 @@ pub(super) struct Maint {
     /// taken leave as another file's: the open refused a store the engine
     /// wrote (seed 20010071 under a cipher).
     pub(super) needs_log: u64,
+    /// Whether the store's slots say a log stands (`MANIFEST_HAS_LOG`): the
+    /// live file's name is behind a directory barrier.
+    pub(super) has_log: bool,
     /// The WAL sequence every live segment covers between them: the live
     /// set's bound, raised when a seal's segments are published to readers
     /// and persisted by the manifest once they are durable, so for the
@@ -1325,6 +1357,10 @@ pub(super) struct Maint {
     /// the model oracle as "wal sequence gap: a durable record is missing"
     /// on the reopen after a merge. A durability bound may only ever rise.
     pub(super) covered_seq: u64,
+    /// The sequence the last slot written covers up to: what may retire once
+    /// it is durable (`Maint::retire_covered`), where `covered_seq` can
+    /// already stand past it.
+    pub(super) slot_covers: u64,
     /// The sequence of the last manifest written, every publish one past
     /// it; the open reads it from the manifest it took and hands it here
     /// with the manifests it wrote itself counted.

@@ -24,7 +24,8 @@ pub enum Encryption {
     /// `Db::create` encrypts the directory before it writes anything, and
     /// refuses where the directory cannot be encrypted; `Db::open` holds
     /// the directory to the key, and refuses a directory that is not
-    /// encrypted under it.
+    /// encrypted under it. The kernel holds the key from then until
+    /// `dirkey::lock` gives it up, past the store's close.
     Kernel(dirkey::DirKey),
     /// Everything the store writes to its directory sealed under a cipher
     /// of the caller's (`vault`): the segments, the log, the manifest, and
@@ -184,16 +185,23 @@ pub struct Options {
     /// the kernel's encryption of its directory, or under a cipher the
     /// caller supplies (`Encryption`). One of the three, and the choice is
     /// the store's for its life: `Db::open` refuses a store that is not
-    /// kept the way it is asked to open it.
+    /// kept the way it is asked to open it. The one exception is a store
+    /// under the kernel's encryption opened with `Encryption::None`, which
+    /// opens for as long as the kernel holds its key (`dirkey`).
     pub encryption: Encryption,
-    /// Memtable bytes that seal it at the next commit, 32 MiB by default.
-    /// It is the floor: the seal grows with the store, to the store's size over
-    /// `4 * l0_trigger`, so a merge takes in at least a quarter of what it
-    /// rewrites and level 0 stays a few pieces a range. Under a bound the
-    /// seal, this floor among it, yields to the bound: a table is sealed
-    /// once its blocks reach the top its room gives it
+    /// Memtable bytes that seal it at the next commit, 32 MiB by default,
+    /// until the store has a partition. From then on the seal grows with the
+    /// store: a commit seals at the larger of this and the store's size over
+    /// `4 * l0_trigger`, one gigabyte at most, so that a merge takes in at
+    /// least a quarter of what it rewrites and level 0 stays a few pieces a
+    /// range. Where a tenth of the store's estimated size (1 MiB at the
+    /// least) is less than that, it seals there: a store of less than about
+    /// seven times this many bytes of keys and values seals sooner, and
+    /// raising this changes nothing there. Under a bound on memory a table
+    /// is sealed once its blocks reach the top its room gives it
     /// (`Options::room_top`), with `SEAL_CAP_FLOOR` of records in it or
-    /// more.
+    /// more. Whatever is asked, a table is full with a gibibyte of records, a
+    /// quarter of what one segment's may take.
     pub seal_bytes: usize,
     /// The share of the store's bytes the memtable may reach
     /// before a commit seals, as a cap on `seal_threshold` rather than a
@@ -290,7 +298,11 @@ pub struct Options {
     /// cache of its files' plaintext where `StoreCipher::cache_bytes` is
     /// not set) is sized by this. For a
     /// caller that knows its memory better than the platform says, and for
-    /// a measurement that has to read the same in two runs.
+    /// a measurement that has to read the same in two runs. At least 16 MiB,
+    /// and an open refuses less: what a table may hold before it is sealed
+    /// comes out of it, and each merge rewrites a partition for the share of
+    /// one such table that falls in it, so under a small budget the cost of
+    /// writing a store grows faster than the store.
     ///
     /// What the store counts of its own is held within it together: the
     /// memtables, the block caches of the writer and of the callers'
@@ -390,8 +402,11 @@ pub struct Options {
     /// the records alone: `supdb-cipherautoaheadflat`.
     #[doc(hidden)]
     pub merge_ahead_shares: bool,
-    /// The I/O class of the seal and merge threads: `Normal`, the default, or
-    /// `Low`, the kernel's best-effort class at its lowest level (Linux only).
+    /// The I/O priority of the seal and merge threads: `Normal`, the default,
+    /// leaves them the process's, and `Low` asks for the lowest level of the
+    /// best-effort class, which a scheduler that weighs levels serves after
+    /// the store's other threads' requests and never starves. Linux only,
+    /// and nothing under a scheduler that weighs none.
     pub background_io: BackgroundIo,
     /// The bytes a segment's writer streams between fdatasyncs, so its dirty
     /// pages leave in slices rather than in one flush at the end. Zero, the
@@ -1185,11 +1200,19 @@ pub struct Options {
     /// Runs of values up to this many bytes, 256 by default, are stored
     /// inline in the index record rather than in a block, so a point read of
     /// such a key touches the hash slot and the record and nothing else. Zero
-    /// stores every value in a block.
+    /// stores every value in a block. No more than 1,073,741,823, a quarter
+    /// of what a segment's records may take, since a merge ends a partition
+    /// where one more run of this size could take it past that; an open
+    /// refuses a larger one.
     pub inline_bytes: usize,
     /// Target bytes per partition: how many partitions the first partitioning
     /// cuts, and how many keys one holds before a merge splits it. 64 MiB by
-    /// default; `None` takes `seal_bytes`.
+    /// default; `None` takes `seal_bytes`, or 1 KiB where that is less, and an
+    /// open refuses less than 1 KiB. A partition is a file, an index and a
+    /// mapping, and a seal whose keys touch every partition writes a piece for
+    /// each, so partitions much smaller than the default are for small stores:
+    /// the first partitioning cuts no more than one for each thousand keys, or
+    /// 4,096 where that is more.
     pub partition_bytes: Option<usize>,
     /// How reads advise the kernel about the segment mappings (`ReadAdvice`);
     /// `Adaptive` by default.
@@ -1992,7 +2015,12 @@ pub struct Options {
     pub shared_writers: bool,
     /// Under `shared_writers`: the bytes of values a fresh
     /// shared live table takes before a write finds it full; zero takes
-    /// the seal's threshold, a share of the store (`seal_max_pct`).
+    /// the seal's threshold, a share of the store (`seal_max_pct`). The
+    /// table's index is made whole for it, its pages touched
+    /// (`index_populated`): a quarter of the cap in bytes, up to half of it
+    /// for the power of two (`shared_index_slots`), taken before the first
+    /// key. No more than 4,294,967,294, since the table's records are named
+    /// by thirty-two-bit offsets.
     #[doc(hidden)]
     pub shared_table_bytes: usize,
     /// Under `shared_writers`: the slots a shared table's index
@@ -4222,6 +4250,15 @@ impl Options {
 }
 
 impl Options {
+    /// The most bytes a partition's file is to hold: what the caller says
+    /// (`partition_bytes`), and where it says nothing the seal's, no less
+    /// than the least a caller may say.
+    pub(super) fn partition_limit(&self) -> usize {
+        self.partition_bytes
+            .unwrap_or(self.seal_bytes)
+            .max(bounds::PARTITION_LEAST as usize)
+    }
+
     /// The store's kept mappings for its pieces' own buffers, where it
     /// keeps a room (`Shared::job_buffers`): at the tables' pool's cap
     /// (`Options::block_pool`), a sixty-fourth of the limit the store
@@ -4571,6 +4608,15 @@ pub(super) const RUN_NOTE_BYTES: usize = 32;
 /// note was on the device (`Db::run_refusals`), and its start read by the
 /// copy's.
 pub(super) const RUN_NOTE_COPY: usize = 3072;
+/// Where a run's file says a sync of it returned, in a sector of the
+/// superblock page of its own between the note's two: a magic, the run's
+/// start and the CRC of the two, written behind the first sync that covered
+/// a commit of the run (`SegmentWriter::say_synced`). A marker names the
+/// syncs before its own batch, so a run of one commit has none that names
+/// its sync, and this is what says its note was on the device
+/// (`RunWalk::names_a_sync`). It reaches the device with the next sync.
+pub(super) const RUN_SYNCED_OFF: usize = 2560;
+pub(super) const RUN_SYNCED_MAGIC: u64 = 0x5355_5044_5255_5359;
 
 /// Where a merge's output says it is one: in the run note's place, under
 /// a magic of its own, with the sequence the output covers, which its

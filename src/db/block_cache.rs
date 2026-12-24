@@ -1351,15 +1351,12 @@ pub(super) struct BlockTable {
     /// walk of the run against every boundary was the whole of its
     /// first scan's setup -- 16 us at ten thousand keys, 47 at thirty,
     /// a tenth of the threaded scan pass after the mixes at both.
-    pub(super) snap_at: std::cell::OnceCell<std::sync::Arc<SnapBounds>>,
+    pub(super) snap_at: std::cell::OnceCell<TableBounds>,
     /// The snapshot's positions at the partition's two fences, which is
     /// what `clean_throughout` asks of the bounds: two searches.
     pub(super) snap_span: (u32, u32),
-    /// The same two over each of the snapshot's bases, the frozen tables'
-    /// own runs, oldest first: taken from the base, which keeps them for
-    /// every snapshot over it, and dropped with the live ones or when a
-    /// landing drops bases. Empty past the bases there are.
-    pub(super) fsnap_at: [std::cell::OnceCell<std::sync::Arc<SnapBounds>>; MAX_FROZEN],
+    /// The same over each of the snapshot's bases, the frozen tables' own
+    /// runs, oldest first, empty past the bases there are.
     pub(super) fsnap_span: [(u32, u32); MAX_FROZEN],
     pub(super) snap_gen: u64,
     /// Live slots created since that snapshot, under the block their key
@@ -1368,6 +1365,14 @@ pub(super) struct BlockTable {
     pub(super) added: Vec<Vec<(u32, u32)>>,
     /// Blocks built or patched since the last publish.
     pub(super) dirty: Vec<bool>,
+    /// The blocks the writer has dropped a form of and marked in the state
+    /// as a reader's to build (`Reader::retract_block`), for as long as it
+    /// holds no form of them again. The slot may be empty all the same: a
+    /// landing that had copied it before the mark went in has replaced the
+    /// state since. An empty slot of tables called complete is a clean
+    /// block, so the next look at the log marks the new state too
+    /// (`Reader::rebase_tables`).
+    pub(super) marked: Vec<bool>,
     /// The blocks whose bytes a fill found damaged: no fill builds them
     /// again while this table stands (`Reader::block_not_made`), and a
     /// scan that walks one reads it and answers the damage.
@@ -1391,12 +1396,12 @@ pub(super) struct BlockTable {
 
 /// The bytes a block table spends a block in the vectors that stand
 /// beside every block (`BlockTable`): its form, its merged copy, its
-/// reads, its scan mark, its place in the built list, its dirty flag and
+/// reads, its scan mark, its place in the built list, its two flags and
 /// the list of keys filed into it -- what the census's `tab_aux` counts.
 pub(super) const TABLE_BYTES_A_BLOCK: u64 = (2
     * std::mem::size_of::<Option<std::sync::Arc<Cached>>>()
     + 3 * std::mem::size_of::<u32>()
-    + std::mem::size_of::<bool>()
+    + 2 * std::mem::size_of::<bool>()
     + std::mem::size_of::<Vec<(u32, u32)>>()) as u64;
 
 /// A block table's bytes counted in `StoreBytes::block_tables` from its making
@@ -1442,45 +1447,20 @@ impl BlockTable {
             && self.fsnap_span.iter().all(|s| s.0 == s.1)
     }
 
-    /// The snapshot's bounds, walked now if this table has not yet, and
-    /// the bases' beside them: `overlay_count` reads them all, and a
-    /// block over a base's keys alone counted none and was taken for
-    /// clean.
+    /// The bounds of the snapshot's live run and of each of its bases,
+    /// walked now if this table has not yet.
     pub(super) fn snap_at(
         &self,
         rd: &Reader,
         seg: &Seg,
         unsealed: &Snapshot,
-    ) -> Result<&SnapBounds> {
+    ) -> Result<&TableBounds> {
         if let Some(at) = self.snap_at.get() {
             return Ok(at);
         }
-        for i in 0..unsealed.bases.len() {
-            self.fsnap_at(rd, i, seg, unsealed)?;
-        }
-        let at = BuildCtx::snap_bounds(rd, seg, self.slots.len(), unsealed)?;
+        let at = TableBounds::of(rd, seg, self.slots.len(), unsealed)?;
         let _ = self.snap_at.set(at);
         Ok(self.snap_at.get().expect("just set"))
-    }
-
-    /// Base `i`'s bounds, from the base's own cache or walked now, or
-    /// none past the snapshot's bases.
-    pub(super) fn fsnap_at(
-        &self,
-        rd: &Reader,
-        i: usize,
-        seg: &Seg,
-        unsealed: &Snapshot,
-    ) -> Result<Option<&SnapBounds>> {
-        let Some(base) = unsealed.bases.get(i) else {
-            return Ok(None);
-        };
-        if let Some(at) = self.fsnap_at[i].get() {
-            return Ok(Some(at));
-        }
-        let at = BuildCtx::snap_bounds(rd, seg, self.slots.len(), base)?;
-        let _ = self.fsnap_at[i].set(at);
-        Ok(self.fsnap_at[i].get().map(|a| &**a))
     }
 
     /// The bases' spans over `seg`, oldest first, empty past them.
@@ -1503,12 +1483,64 @@ impl BlockTable {
         self.snap_gen = gen;
     }
 
-    /// The bases' bounds dropped and their spans taken again over
-    /// `unsealed`'s bases: at a replacement of the snapshot, and at a
-    /// landing that keeps the live runs and drops the bases it retired.
+    /// The bases a landing retired dropped from the bounds, the rest moved
+    /// to the front, and the spans taken again over `unsealed`'s bases, the
+    /// ones it kept. Bounds of fewer bases than it kept are of a snapshot
+    /// this one replaced, and are dropped whole.
     pub(super) fn unbase(&mut self, seg: &Seg, unsealed: &Snapshot) {
-        self.fsnap_at = Default::default();
         self.fsnap_span = BlockTable::base_spans(seg, unsealed);
+        if let Some(mut at) = self.snap_at.take() {
+            if at.keep_last(unsealed.bases.len()) {
+                let _ = self.snap_at.set(at);
+            }
+        }
+    }
+
+    /// Whether block `b` has a key above the partition, asked of a table
+    /// that has its bounds: without them the unsealed keys of the snapshot
+    /// count for nothing, and a block they lie over is taken for clean.
+    pub(super) fn overlaid(&self, b: usize) -> bool {
+        debug_assert!(self.snap_at.get().is_some(), "a count without the bounds");
+        BuildCtx::overlay_count(self, b) > 0
+    }
+}
+
+/// Where a snapshot's keys fall against a partition's block boundaries:
+/// its live run's and each of its bases', oldest first. One value, set and
+/// emptied whole, so that the bounds of one run are never read as saying
+/// that another's were walked.
+pub(super) struct TableBounds {
+    pub(super) live: std::sync::Arc<SnapBounds>,
+    /// None past the bases there are.
+    pub(super) bases: [Option<std::sync::Arc<SnapBounds>>; MAX_FROZEN],
+}
+
+impl TableBounds {
+    /// Each run's bounds from the run's own cache, or walked now.
+    pub(super) fn of(
+        rd: &Reader,
+        seg: &Seg,
+        nblocks: usize,
+        unsealed: &Snapshot,
+    ) -> Result<TableBounds> {
+        let mut bases: [Option<std::sync::Arc<SnapBounds>>; MAX_FROZEN] = Default::default();
+        for (at, base) in bases.iter_mut().zip(&unsealed.bases) {
+            *at = Some(BuildCtx::snap_bounds(rd, seg, nblocks, base)?);
+        }
+        let live = BuildCtx::snap_bounds(rd, seg, nblocks, unsealed)?;
+        Ok(TableBounds { live, bases })
+    }
+
+    /// The last `n` bases' bounds kept and moved to the front; false where
+    /// there are fewer.
+    pub(super) fn keep_last(&mut self, n: usize) -> bool {
+        let had = self.bases.iter().flatten().count();
+        let Some(retired) = had.checked_sub(n) else {
+            return false;
+        };
+        self.bases[..had].rotate_left(retired);
+        self.bases[n..].fill(None);
+        true
     }
 }
 

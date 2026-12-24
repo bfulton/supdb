@@ -191,7 +191,41 @@ impl Db {
     /// The id a log file's name carries (`wal_path`), or none for a path
     /// that is not a log file's.
     pub(super) fn wal_id_of(p: &Path) -> Option<u64> {
-        p.file_name()?.to_str()?.strip_prefix("wal-")?.parse().ok()
+        Db::log_id(p.file_name()?.to_str()?)
+    }
+
+    /// The id in `name` where it is the name the store gives a file of that
+    /// id: `prefix`, the id in eight digits or as many as it takes, and
+    /// `suffix`. Any other spelling of an id, and any other end, is no file
+    /// of the store's: it is passed over as a stranger's file is, since
+    /// what is done to the id is done to the store's own file.
+    fn id_named(name: &str, prefix: &str, suffix: &str) -> Option<u64> {
+        let digits = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
+        let id: u64 = digits.parse().ok()?;
+        (format!("{id:08}") == digits).then_some(id)
+    }
+
+    /// The id of the log file `name` is (`wal_path`).
+    pub(super) fn log_id(name: &str) -> Option<u64> {
+        Db::id_named(name, "wal-", "")
+    }
+
+    /// The ids of the log files among `listed`, in order.
+    pub(super) fn log_ids(listed: &[String]) -> Vec<u64> {
+        let mut ids: Vec<u64> = listed.iter().filter_map(|n| Db::log_id(n)).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The id of the spare log file `name` is (`spare_path`).
+    pub(super) fn spare_id(name: &str) -> Option<u64> {
+        Db::id_named(name, "spare-", "")
+    }
+
+    /// The id of the run of ordered ingest whose temp name `name` is
+    /// (`direct_tmp`).
+    pub(super) fn run_id(name: &str) -> Option<u64> {
+        Db::id_named(name, "direct-", ".tmp")
     }
 
     pub(super) fn wal_path(dir: &Path, id: u64) -> PathBuf {
@@ -295,6 +329,13 @@ impl Db {
     /// header says so (`WAL_LOOSE_RUN`), so that a replay which finds the
     /// run short ends the log at that file's start and nowhere inside one.
     pub(super) fn rotate_wal_as(&mut self, after_run: bool) -> Result<()> {
+        // The store's first log file is named durably before there is a
+        // second: a slot that names none needed reads the second with the
+        // first gone as the first retired (`Db::log_refusal`). A creation
+        // has named it, and an open leaves a name it found or made owed.
+        if self.wal_id == 0 {
+            self.wal_dir_barrier()?;
+        }
         // What the log holds goes to the file it committed under, less
         // what a durable segment has covered: the next file's seed would
         // refuse a batch of this one's, and its header is to say what
@@ -314,6 +355,7 @@ impl Db {
         };
         let mut new_wal = self.next_wal(self.wal_id + 1, kind)?;
         new_wal.seq = self.wal.seq;
+        new_wal.run_end = if after_run { self.wal.seq } else { 0 };
         // What the old file was handed is the first sync's to make durable,
         // which syncs the old file before this one (`sync_wal`).
         new_wal.handed = self.wal.handed;
@@ -670,7 +712,14 @@ impl Db {
                     {
                         continue;
                     }
-                    r => r?,
+                    // With no links the names stand as the failure left
+                    // them until the next open, which makes each a new
+                    // entry with nothing beside it (`vault::renew_entry`).
+                    r => {
+                        if let vault::Linked::NoLinks(e) = r? {
+                            return Err(e);
+                        }
+                    }
                 }
                 made += 1;
             }

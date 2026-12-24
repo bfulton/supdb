@@ -996,6 +996,13 @@ fn a_callback_that_moves_its_handle_leaves_the_read_it_is_in_right() {
                         let dirty = whole(&db, Isolation::Dirty);
                         assert_ne!(dirty, now, "{what}: the staged write is read by nobody");
                         same(&all.plain(&r), &dirty, &format!("{what}: dirty inside"));
+                        // And no more of it than stood at the call.
+                        db.append(&key(3), b"staged after the call");
+                        same(
+                            &all.plain(&r),
+                            &dirty,
+                            &format!("{what}: dirty inside, more staged"),
+                        );
                         r.set_isolation(Isolation::Latest);
                         same(
                             &all.plain(&r),
@@ -1014,16 +1021,13 @@ fn a_callback_that_moves_its_handle_leaves_the_read_it_is_in_right() {
                         round += 1;
                         write_round(&mut db, shape.keys, round, seal);
                     });
-                    // A read under `Dirty` reads the live table as it
-                    // stands at each key it comes to, so what the callback
-                    // wrote is its to see or not: it is held to ending.
-                    if begun_under != Isolation::Dirty {
-                        same(
-                            &got,
-                            &want_outer,
-                            &format!("{what}: the read the callback was in"),
-                        );
-                    }
+                    // Under `Dirty` too, whose reads see what was written
+                    // before they began.
+                    same(
+                        &got,
+                        &want_outer,
+                        &format!("{what}: the read the callback was in"),
+                    );
                     // The snapshot the callback left held is the handle's.
                     let after = after.expect("the callback ran");
                     assert_eq!(r.isolation(), Isolation::Snapshot, "{what}");
@@ -1048,6 +1052,315 @@ fn a_callback_that_moves_its_handle_leaves_the_read_it_is_in_right() {
             }
         }
     }
+}
+
+/// The last cursor that stands dropped inside a read begun beside it, on a
+/// handle moved while the cursor stood: the read ends the handle's
+/// operations, and the handle is what its caller last asked for, by that
+/// move or by one made in the callback, as is every read after it, and
+/// every cursor made and move after those. With the callback's panic
+/// caught past the read as with its return.
+#[test]
+fn a_cursor_dropped_inside_a_read_begun_beside_it_leaves_the_handle_as_asked() {
+    type Move = (&'static str, fn(&Reader));
+    let none: Move = ("nothing", |_| ());
+    let snap: Move = ("a snapshot", |r| r.snapshot());
+    let release: Move = ("a release", |r| r.release());
+    let latest: Move = ("latest", |r| r.set_isolation(Isolation::Latest));
+    let dirty: Move = ("dirty", |r| r.set_isolation(Isolation::Dirty));
+    let all = Call::Scan(b"".to_vec(), usize::MAX);
+    // Every combination over one shape of store, the shapes in turn.
+    let shapes: Vec<&Shape> = shapes().filter(|s| !s.staged).collect();
+    let mut turn = shapes.iter().cycle();
+    for begun in [Isolation::Latest, Isolation::Snapshot, Isolation::Dirty] {
+        for before in [none, snap, release, latest, dirty] {
+            for inside in [none, snap, release, latest, dirty] {
+                for panics in [false, true] {
+                    let shape = turn.next().expect("a shape");
+                    let what = format!(
+                        "{}, begun under {begun:?}, {} before and {} inside, panics {panics}",
+                        shape.name, before.0, inside.0
+                    );
+                    let mut db = shape.build("last-cursor");
+                    let r = db.reader().expect("a handle");
+                    r.set_isolation(begun);
+                    // The same moves outside any operation.
+                    let model = db.reader().expect("a handle");
+                    model.set_isolation(begun);
+                    let mut c = Some(r.cursor(b"", usize::MAX));
+                    c.as_mut().unwrap().next_value().expect("cursor");
+                    write_round(&mut db, shape.keys, 1, false);
+                    (before.1)(&r);
+                    (before.1)(&model);
+                    write_round(&mut db, shape.keys, 2, true);
+                    let mut called = false;
+                    let read = std::panic::AssertUnwindSafe(|| {
+                        r.scan(
+                            b"",
+                            1,
+                            kv(&mut |_, _| {
+                                if std::mem::replace(&mut called, true) {
+                                    return;
+                                }
+                                drop(c.take());
+                                (inside.1)(&r);
+                                (inside.1)(&model);
+                                assert!(!panics, "the callback's own");
+                            }),
+                        )
+                        .expect("scan");
+                    });
+                    let ended = std::panic::catch_unwind(read);
+                    assert!(called, "{what}: the premise");
+                    assert_eq!(ended.is_err(), panics, "{what}");
+                    assert_eq!(r.isolation(), model.isolation(), "{what}");
+                    for round in 3..6 {
+                        same(&all.plain(&r), &all.plain(&model), &what);
+                        write_round(&mut db, shape.keys, round, true);
+                    }
+                    // Two cursors, a move, one of them gone, and one
+                    // more made: what the handle reads under is its
+                    // own, and nothing of the read above.
+                    let a = r.cursor(b"", usize::MAX);
+                    let b = r.cursor(b"", usize::MAX);
+                    r.snapshot();
+                    model.snapshot();
+                    drop(b);
+                    let made = Call::Cursor(b"".to_vec(), usize::MAX);
+                    same(&made.plain(&r), &made.plain(&model), &what);
+                    drop(a);
+                    same(&all.plain(&r), &all.plain(&model), &what);
+                    r.release();
+                    same(&all.plain(&r), &whole(&db, Isolation::Latest), &what);
+                }
+            }
+        }
+    }
+}
+
+/// A handle walked at random (`a_handle_walked_at_random_reads_as_asked`)
+/// and what it is to answer: a second handle, moved as it is and never
+/// inside an operation, and what the walked handle's reads see while any
+/// operation of its own is in progress.
+struct Walk<'a> {
+    r: &'a Reader,
+    model: &'a Reader,
+    db: std::cell::RefCell<Db>,
+    /// The cursors that stand, each with what it is to hand over and how
+    /// much of that it has.
+    cursors: std::cell::RefCell<Vec<(supdb::Cursor<'a>, Rows, usize)>>,
+    /// The calls in progress.
+    calls: std::cell::Cell<usize>,
+    /// What a read begun now sees where an operation is in progress: the
+    /// store as the first of them began, or as the last move since took it.
+    seen: std::cell::RefCell<Rows>,
+    rng: std::cell::Cell<u64>,
+    left: std::cell::Cell<u32>,
+    round: std::cell::Cell<usize>,
+    keys: usize,
+    /// The reads that ended the handle's operations with a cursor they
+    /// began beside gone.
+    outlived: std::cell::Cell<u32>,
+    what: String,
+}
+
+impl Walk<'_> {
+    fn draw(&self, n: usize) -> usize {
+        let mut x = self.rng.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng.set(x);
+        (x >> 11) as usize % n
+    }
+
+    fn rows(r: &Reader) -> Rows {
+        let mut rows = Rows::new();
+        r.scan(
+            b"",
+            usize::MAX,
+            kv(&mut |k, v| rows.push((k.to_vec(), v.to_vec()))),
+        )
+        .expect("scan");
+        rows
+    }
+
+    /// What an operation begun now is to read.
+    fn begins(&self) -> Rows {
+        if self.calls.get() == 0 && self.cursors.borrow().is_empty() {
+            *self.seen.borrow_mut() = Self::rows(self.model);
+        }
+        self.seen.borrow().clone()
+    }
+
+    fn moved(&self, set: Option<Isolation>, taken: impl Fn(&Reader)) {
+        let was = self.model.isolation();
+        taken(self.r);
+        taken(self.model);
+        assert_eq!(self.r.isolation(), self.model.isolation(), "{}", self.what);
+        // A snapshot set over a snapshot is a new one.
+        if self.model.isolation() != was || set == Some(Isolation::Snapshot) {
+            *self.seen.borrow_mut() = Self::rows(self.model);
+        }
+    }
+
+    /// A read with more of the walk inside its callback, and now and then a
+    /// panic out of it.
+    fn read(&self, deep: usize) {
+        let want = self.begins();
+        let beside = !self.cursors.borrow().is_empty() && self.calls.get() == 0;
+        let at = self.draw(12);
+        let panics = self.draw(5) == 0;
+        let one =
+            (self.draw(3) == 0 && !want.is_empty()).then(|| want[self.draw(want.len())].0.clone());
+        self.calls.set(self.calls.get() + 1);
+        let mut got = Rows::new();
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut n = 0;
+            let mut each = |k: &[u8], v: &[u8]| {
+                got.push((k.to_vec(), v.to_vec()));
+                n += 1;
+                if n == at + 1 {
+                    self.walk(deep + 1);
+                    if panics {
+                        // Past the hook: a caught panic of the walk's own.
+                        std::panic::resume_unwind(Box::new("the walk's own"));
+                    }
+                }
+            };
+            match &one {
+                Some(k) => {
+                    self.r.read_all(k, vf(&mut |v| each(k, v))).expect("read");
+                }
+                None => {
+                    self.r.scan(b"", usize::MAX, kv(&mut each)).expect("scan");
+                }
+            }
+        }));
+        self.calls.set(self.calls.get() - 1);
+        if beside && self.cursors.borrow().is_empty() {
+            self.outlived.set(self.outlived.get() + 1);
+        }
+        match ran {
+            Ok(()) => {
+                let want: Rows = match &one {
+                    Some(key) => want.into_iter().filter(|(k, _)| k == key).collect(),
+                    None => want,
+                };
+                assert!(got == want, "{}: a read answered another store", self.what);
+            }
+            Err(p) if p.is::<&str>() && panics => {}
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+
+    fn walk(&self, deep: usize) {
+        for _ in 0..2 + self.draw(8) {
+            if self.left.get() == 0 {
+                return;
+            }
+            self.left.set(self.left.get() - 1);
+            match self.draw(16) {
+                0..=2 => {
+                    let want = self.begins();
+                    let c = self.r.cursor(b"", usize::MAX);
+                    self.cursors.borrow_mut().push((c, want, 0));
+                }
+                3 | 4 => {
+                    let mut cursors = self.cursors.borrow_mut();
+                    if cursors.is_empty() {
+                        continue;
+                    }
+                    let i = self.draw(cursors.len());
+                    let steps = [1, 7, usize::MAX][self.draw(3)];
+                    let (c, want, at) = &mut cursors[i];
+                    for _ in 0..steps {
+                        let got = c.next_value().expect("cursor");
+                        let row = want.get(*at).map(|(k, v)| (&k[..], &v[..]));
+                        assert_eq!(got, row, "{}: a cursor's row {at}", self.what);
+                        *at += 1;
+                        if row.is_none() {
+                            cursors.remove(i);
+                            break;
+                        }
+                    }
+                }
+                5..=7 => {
+                    let mut cursors = self.cursors.borrow_mut();
+                    if !cursors.is_empty() {
+                        let i = self.draw(cursors.len());
+                        cursors.remove(i);
+                    }
+                }
+                8 => self.moved(None, |r| r.snapshot()),
+                9 => self.moved(None, |r| r.release()),
+                10 => {
+                    let to =
+                        [Isolation::Latest, Isolation::Snapshot, Isolation::Dirty][self.draw(3)];
+                    self.moved(Some(to), |r| r.set_isolation(to));
+                }
+                11 => {
+                    let round = self.round.get() + 1;
+                    self.round.set(round);
+                    let mut db = self.db.borrow_mut();
+                    write_round(&mut db, self.keys, round, self.draw(2) == 0);
+                    if self.draw(3) == 0 {
+                        db.append(&key(round), b"staged");
+                    }
+                }
+                _ if deep < 4 => self.read(deep),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A handle's calls in any order and any nesting: reads and scans inside
+/// each other's callbacks, cursors made, stepped and dropped anywhere among
+/// them, the isolation moved, panics caught out of a callback, and the
+/// writer committing and sealing between. Every read and every cursor
+/// answers the store its handle was asked for (`Walk`). A few walks here,
+/// and more where `SUPDB_HANDLE_WALKS` says how many.
+#[test]
+fn a_handle_walked_at_random_reads_as_asked() {
+    let walks: u64 = std::env::var("SUPDB_HANDLE_WALKS")
+        .map(|n| n.parse().expect("SUPDB_HANDLE_WALKS is a number"))
+        .unwrap_or(48);
+    let shapes: Vec<&Shape> = shapes().filter(|s| !s.staged).collect();
+    let mut outlived = 0;
+    for seed in 0..walks {
+        let shape = shapes[seed as usize % shapes.len()];
+        let db = shape.build("walk");
+        let (r, model) = (db.reader().expect("a handle"), db.reader().expect("two"));
+        let w = Walk {
+            r: &r,
+            model: &model,
+            db: std::cell::RefCell::new(db),
+            cursors: Default::default(),
+            calls: Default::default(),
+            seen: Default::default(),
+            rng: std::cell::Cell::new((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+            left: std::cell::Cell::new(120),
+            round: Default::default(),
+            keys: shape.keys,
+            outlived: Default::default(),
+            what: format!("walk {seed}, {}", shape.name),
+        };
+        while w.left.get() > 0 {
+            w.walk(0);
+        }
+        w.cursors.borrow_mut().clear();
+        assert!(
+            Walk::rows(&r) == Walk::rows(&model),
+            "{}: at the end",
+            w.what
+        );
+        outlived += w.outlived.get();
+    }
+    assert!(
+        outlived > 0,
+        "premise: a read outlived the cursors beside it"
+    );
 }
 
 /// Cursors made, read and ended in any order with the calls begun while
@@ -1357,6 +1670,51 @@ fn a_handle_that_writes_is_called_from_inside_its_callbacks() {
         assert_eq!(value(r, 3), want);
         assert_eq!(value(r, 280), [b"inside"]);
         assert_eq!(value(r, 281), [b"inside"]);
+    }
+}
+
+/// A read under `Dirty` of a run of ordered ingest is of the run as far as
+/// it had come when the read began: keys its callback appends, and has
+/// committed, are the next read's.
+#[test]
+fn a_dirty_read_of_a_run_ends_where_the_run_stood() {
+    for outer in [
+        Call::Scan(b"".to_vec(), usize::MAX),
+        Call::Cursor(b"".to_vec(), usize::MAX),
+    ] {
+        for commits in [false, true] {
+            let what = format!("{outer:?}, committing {commits}");
+            let mut db = Db::create(
+                &common::scratch("dirty-run"),
+                Options {
+                    direct_ingest: true,
+                    ..Options::default()
+                },
+            )
+            .expect("create");
+            for i in 0..3_000 {
+                db.append(&key(i), b"committed");
+            }
+            db.commit().expect("commit");
+            for i in 3_000..3_010 {
+                db.append(&key(i), b"staged");
+            }
+            let r = db.reader().expect("a handle");
+            r.set_isolation(Isolation::Dirty);
+            let want = outer.expect(&r);
+            // At the first value, pages short of the run's end.
+            let got = outer.run(&r, Some(&[0]), &mut || {
+                for i in 3_010..3_200 {
+                    db.append(&key(i), b"after");
+                }
+                if commits {
+                    db.commit().expect("commit");
+                }
+            });
+            same(&got, &want, &what);
+            let after = whole(&db, Isolation::Dirty);
+            assert_ne!(after, want, "{what}: the premise, the run went on");
+        }
     }
 }
 

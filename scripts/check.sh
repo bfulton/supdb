@@ -49,12 +49,14 @@
 #            power-cut enumerations; the crash and store tests; every other
 #            target but the unit tests, one added included; and the fuzz's
 #            ranges
+#   unit-cipher
+#            the unit group's tests on the library built with its cipher,
+#            some of which only that build has
 #   modes    the tests of each other shape a store is kept in, once: under
 #            a cipher, with the stride form forced and in one file, and a
-#            range of the fuzz in each, and the library's unit tests on the
-#            build with its cipher, some of which only that build has. The
-#            stride, onefile and cipher groups run everything in each, after
-#            a merge
+#            range of the fuzz in each, and a store's lives with the calls
+#            its filesystem or kernel may refuse refused. The stride,
+#            onefile and cipher groups run everything in each, after a merge
 #   stride   on the library built with its cipher (`cipher`), where with
 #            onefile the tests of a store under a cipher run, each group
 #            held to having run three of tests/cipher.rs's by name: the
@@ -67,8 +69,8 @@
 #            the first again with the block cache on and the options
 #            varied, and the first two with the store's partitions asked to change
 #            form as they run (ZFUZZ_CONVERT), each failing a range in
-#            which none left the stride form.
-#            The test group's binaries, so it builds nothing of its own. Its
+#            which none left the stride form. Its binaries are onefile's,
+#            built by whichever of the two runs first. Its
 #            own group because a switch that only a hand ran checked nothing
 #            between two hand runs: the adaptations it made of other tests,
 #            and the stride form under threads and under a checkpoint, ran
@@ -86,13 +88,14 @@
 #            form forced, and with the key sections checked as they are
 #            read (ZFUZZ_KEYCHECK), each failing a range in which no store
 #            kept a file in its data file, the last also one that left no
-#            segment on its checks. The test group's binaries. Its
+#            segment on its checks. The stride group's binaries. Its
 #            own group for the stride group's reason: a switch only a
 #            hand ran holds nothing between two hand runs
 #   lint     clippy at -D warnings, for this host and for the macOS target,
-#            each with the cipher and without, and for the library as it
-#            ships, without the tests' seams and reading no environment
-#            (scripts/shipped/clippy.toml), with its cipher and without;
+#            each with the cipher and without, for the library over musl, and
+#            for the library as it ships, without the tests' seams and
+#            reading no environment (scripts/shipped/clippy.toml), with its
+#            cipher and without;
 #            and for the developer command (supdev/), both targets;
 #            rustdoc both ways; the format
 #            gate, on Linux the door (scripts/door: the
@@ -176,7 +179,13 @@
 #            under a toggle alone, or not in the probes the line names)
 #            (scripts/cost-diff.py). Not in the
 #            default set: it builds the suite's probes twice more and runs
-#            them under callgrind, most of an hour, and needs valgrind
+#            them under callgrind, more than an hour, and needs valgrind
+#   cost-red, cost-count
+#            the cost group in its halves, which CI runs side by side
+#            (.github/workflows/cost.yml): the red input, or the steps of it
+#            COST_RED_STEPS names, and the count, which says where its red
+#            input runs. The count's green stands only where every step of
+#            the red input passed too
 #   pair     the suite at HEAD against the suite at the base scripts/base.sh
 #            decides, PAIR_BASE the explicit override: two builds of the
 #            bench alternated a process at a time, two sittings with the
@@ -279,24 +288,24 @@
 #            set: it is a second toolchain and a second build of the
 #            comparators, ten minutes of C++ the first time
 #   cover    the engine's lines no test reaches (scripts/cover.sh): the test
-#            group's cargo lines, but tests/source.rs, built with rustc's
-#            coverage instrumentation in a target directory of its own, the
-#            counts every process left merged and read against every test
-#            binary, and the lines counted zero written by file and function
-#            to target/cover/unreached.txt and held to
+#            group's cargo lines, but tests/source.rs, with the library's
+#            cipher, built with rustc's coverage instrumentation in a target
+#            directory of its own, the counts every process left merged and
+#            read against every test binary, and the lines counted zero written
+#            by file and function to target/cover/unreached.txt and held to
 #            tests/data/unreached.txt: a function with more lines unreached
-#            than its row, or with some and no row, fails. Its verdict tells
-#            a run that did not run (a failed test, a binary cargo did not
-#            start) and counts it could not read (none left, one that does
-#            not merge, a binary's missing, counts of another build) from
-#            lines unreached, and each fails by its own words. Not in the
-#            default set: it is the test group again, built a second time
-#            and run at the instrumentation's price, and needs the
-#            toolchain's llvm-tools (`sh scripts/deps.sh cover`).
-#            .github/workflows/cover.yml runs it by hand, and no change's
-#            job does: its rows of kind `race` are branches only some
-#            schedules reach, and a run that meets a new one is red on a
-#            tree nothing changed (the list's head says what brings it back)
+#            than its row, or with some and no row, fails. Its verdict tells a
+#            run that did not run (a failed test, a binary cargo did not start
+#            or that ran no test) and counts it could not read (none left, one
+#            that does not merge, a binary's missing, counts of another build)
+#            from lines unreached, and each fails by its own words. Not in the
+#            default set: it is the test group again, built a second time and
+#            run at the instrumentation's price, and needs the toolchain's
+#            llvm-tools (`sh scripts/deps.sh cover`).
+#            .github/workflows/cover.yml runs it by hand, and no change's job
+#            does: its rows of kind `race` are branches only some schedules
+#            reach, and a run that meets a new one is red on a tree nothing
+#            changed (the list's head says what brings it back)
 #   fuzz     the differential fuzz past the gate's seeds (scripts/fuzz.sh):
 #            range after range of one set of the fuzz's switches (FUZZ_SET,
 #            or every set in turn) from the seed FUZZ_FROM names for
@@ -322,7 +331,7 @@ ALL="build test stride onefile lint wasm ships bench lists"
 DEV="unit perf=5m"
 UNIT_SECONDS=60
 UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
-CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs perf=20m"
+CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs perf=20m"
 MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan asan msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
@@ -481,6 +490,13 @@ supdev_tests() {
   cargo test --profile checked --no-fail-fast --manifest-path supdev/Cargo.toml \
     --target-dir target/supdev
 }
+cost_count() {
+  # What a store in the clear pays, counted against the base.
+  base=$(SUPDB_BASE="${COST_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
+  echo "cost: the base is $base"
+  # shellcheck disable=SC2086
+  sh scripts/cost.sh "$base" ${COST_PROBES:-} || exit 1
+}
 
 for g in $groups; do
   case "$g" in
@@ -535,14 +551,15 @@ for g in $groups; do
       say "test-fuzz"
       fuzz_ranges
       ;;
+    unit-cipher)
+      say "unit-cipher"
+      # shellcheck disable=SC2086
+      cargo test --profile checked --features cipher --lib -- $UNIT_BUT
+      ;;
     modes)
       say "modes"
       cargo test --profile checked --features cipher --no-fail-fast \
-        --test cipher --test cipher_fds --test crypt --test dirkey
-      # The library's own tests, those only its cipher's build has among
-      # them, less what the unit group leaves out as well.
-      # shellcheck disable=SC2086
-      cargo test --profile checked --features cipher --lib -- $UNIT_BUT
+        --test cipher --test cipher_fds --test crypt --test dirkey --test refused
       cipher_ran modes ""
       SUPDB_TEST_STRIDE=1 cargo test --profile checked --features cipher --no-fail-fast \
         --test db --test zpages
@@ -673,6 +690,11 @@ for g in $groups; do
         cargo clippy --release --all-targets --manifest-path supdev/Cargo.toml \
           --target-dir target/supdev --target "$mac" -- -D warnings
       fi
+      # The library over musl, whose calls and constants in the `libc` crate
+      # are fewer than glibc's: no other check compiles it so.
+      say "lint: musl"
+      cargo clippy --release --lib --target x86_64-unknown-linux-musl -- -D warnings
+      cargo clippy --release --lib --features cipher --target x86_64-unknown-linux-musl -- -D warnings
       sh scripts/fmt.sh --check
       # The crate's docs, built with rustdoc's warnings denied: a link from
       # a public item's doc to a private one, or to a name that is gone,
@@ -702,6 +724,8 @@ for g in $groups; do
       say "wasm"
       # Builds the module and the floor under -D warnings and prints their
       # sizes; the check is that the module still links, and builds clean.
+      # Its red input first: a build that leaves no artifact fails it.
+      sh web/build-red.sh || exit 1
       sh web/build.sh
       # The envelope's layout is written down in src/crypt.rs and again in
       # web/crypt.mjs; tests/data/crypt-v2.bin is what holds the two to one
@@ -727,6 +751,9 @@ for g in $groups; do
       # checked in under tests/data/v4: every segment of a store of files
       # read against the list the engine's reader made of it.
       node web/fixture.test.mjs web/supdb.wasm || exit 1
+      # What the browser library makes of a caller's arguments, a full cache
+      # and a failure, and what its worker answers.
+      node web/reader.test.mjs web/supdb.wasm || exit 1
       ;;
     ships)
       say "ships"
@@ -818,10 +845,17 @@ for g in $groups; do
       # The red input first: a count that has not failed where it must
       # has earned no verdict on the head.
       sh scripts/cost-red.sh || exit 1
-      base=$(SUPDB_BASE="${COST_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
-      echo "cost: the base is $base"
-      # shellcheck disable=SC2086
-      sh scripts/cost.sh "$base" ${COST_PROBES:-} || exit 1
+      cost_count
+      ;;
+    cost-red)
+      say "cost-red"
+      sh scripts/cost-red.sh || exit 1
+      ;;
+    cost-count)
+      say "cost-count"
+      echo "cost: the red input is not run here: it is the group cost-red," \
+        "whose steps CI runs in the jobs beside this one (.github/workflows/cost.yml)"
+      cost_count
       ;;
     pair)
       say "pair"
@@ -1009,7 +1043,9 @@ for g in $groups; do
       for t in \
         a_store_under_a_key_is_ciphertext_on_the_device_and_reads_as_itself \
         a_locked_store_is_refused_by_name_and_opens_under_its_key \
+        a_policy_that_may_not_be_asked_for_is_told_by_the_directorys_attributes \
         a_directory_under_one_key_refuses_a_store_under_another \
+        a_wrong_key_refused_leaves_the_store_open_under_it_alone \
         a_store_kept_one_way_is_refused_the_other \
         a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit \
         a_creation_over_a_store_under_a_key_is_refused_and_changes_nothing; do
@@ -1021,7 +1057,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost fscrypt cross-arm tsan asan loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac

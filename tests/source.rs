@@ -61,19 +61,21 @@ const SEAM: &[&str] = &["src/bytes.rs", "src/db/onefile.rs"];
 /// The crate's error vocabulary, which both sides name as they name std's
 /// `io::Error`: the error every public function answers with, its kinds,
 /// its `Result`, and the module that holds them, whose constructors the
-/// encryption side calls to mark a kind (`error::marked`). A path to one of
-/// these items counts on neither side. A list of the items, not a pattern:
-/// any other path from either side is judged as it was.
+/// encryption side calls to mark a kind (`error::marked`); and what the
+/// litmus tests of both sides share (`litmus`). A path to one of these items
+/// counts on neither side. A list of the items, not a pattern: any other
+/// path from either side is judged as it was.
 const NEUTRAL: &[&str] = &[
     "crate::Error",
     "crate::ErrorKind",
     "crate::Result",
     "crate::error",
+    "crate::litmus",
 ];
 
-/// The files of that vocabulary, held the other way: they name nothing of
+/// The files of those items, held the other way: they name nothing of
 /// either side, so that neither reaches the other through them.
-const NEUTRAL_FILES: &[&str] = &["src/error.rs"];
+const NEUTRAL_FILES: &[&str] = &["src/error.rs", "src/litmus.rs"];
 
 /// `NEUTRAL` as module paths, for the walk of a path (`paths_out`).
 fn neutral_paths() -> Vec<Vec<String>> {
@@ -89,7 +91,7 @@ fn neutral_paths() -> Vec<Vec<String>> {
         .collect()
 }
 
-/// The paths out of a file of the error vocabulary: every path from
+/// The paths out of a file neither side owns: every path from
 /// `crate` or `super` that leaves it, each a hit at its first word.
 fn neutral_paths_out(file: &str, s: &[char]) -> Vec<usize> {
     let mut hits = Vec::new();
@@ -165,7 +167,9 @@ const FORM: &[&str] = &[
 /// `context`, `damaged`, `reworded` and `copied`, which keep it or the
 /// raw code under it, and `unmarked`, which takes it
 /// off a failure of files the store does not keep), which says of a sync's answer what a
-/// party that hears it keeps. Any other
+/// party that hears it keeps, and what a call refused for good is told by
+/// and answered with (`Linked`, `takes_no_link`, `not_here`, `wanted`,
+/// `mapped`, `SYNCS`). Any other
 /// `vault::name` a form writes is counted under its own name. `vault::real`
 /// is not one: it is the log's name passed through to the directory under a
 /// cipher. `File` is the type every one of those opens and creates answers,
@@ -182,6 +186,8 @@ const DOOR: &[&str] = &[
     "map",
     "rename",
     "hard_link",
+    "Linked",
+    "takes_no_link",
     "remove_file",
     "remove_dir",
     "names",
@@ -197,6 +203,9 @@ const DOOR: &[&str] = &[
     "is_at",
     "sync_file",
     "sync_slot",
+    "sync_made",
+    "from_device",
+    "try_exists",
     "hold_one",
     "one_under",
     "one_of",
@@ -207,6 +216,7 @@ const DOOR: &[&str] = &[
     "ride",
     "guard",
     "guarded",
+    "renew_entry",
     "adopt_guard",
     "forget_guards",
     "GUARD_SUFFIX",
@@ -227,6 +237,10 @@ const DOOR: &[&str] = &[
     "reworded",
     "copied",
     "unmarked",
+    "not_here",
+    "wanted",
+    "mapped",
+    "SYNCS",
 ];
 
 /// The stages a line may name.
@@ -1464,7 +1478,7 @@ fn measure(src: &BTreeMap<String, String>) -> Result<(BTreeMap<Key, usize>, Vec<
         let (flat, line_flat) = joined(&lines, true);
         for at in neutral_paths_out(f, &flat) {
             errs.push(format!(
-                "{f}:{}: the error vocabulary names an item of the crate's outside it",
+                "{f}:{}: a file on neither side names an item of the crate's outside it",
                 line_flat[at] + 1
             ));
         }
@@ -2135,7 +2149,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     )
     .expect_err("impl super::Db in the vault");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 5 > 4"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 8 > 7"),
         "{e}"
     );
     assert!(
@@ -2148,7 +2162,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     });
     let e = check(&src, &listed).expect_err("use super::{Options, Shared}");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 6 > 4"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 9 > 7"),
         "{e}"
     );
     // A method given to a seam type by the pager, named by a form.
@@ -3453,11 +3467,13 @@ fn door_measure(src: &BTreeMap<String, String>) -> Result<DoorMeasured, String> 
         if f == "src/ordindex.rs" {
             let open: String = lines
                 .iter()
-                .filter(|l| !l.test && l.scope == "OrdIndex::open")
+                .filter(|l| !l.test && l.scope == "OrdIndex::open_bound")
                 .map(|l| l.code.as_str())
                 .collect();
             if !open.contains("vault::map(") {
-                errs.push("src/ordindex.rs: OrdIndex::open does not map through vault::map".into());
+                errs.push(
+                    "src/ordindex.rs: OrdIndex::open_bound does not map through vault::map".into(),
+                );
             }
         }
     }
@@ -3805,12 +3821,12 @@ fn the_ordered_index_opens_through_the_door() {
         t.replacen(
             "crate::db::vault::map(path)?",
             "crate::bytes::MmapBytes::open(path)?",
-            1,
+            2,
         )
     });
     let e = door_check(&src, &door_listed(&root())).expect_err("a map past the door");
     assert!(
-        e.contains("OrdIndex::open does not map through vault::map"),
+        e.contains("OrdIndex::open_bound does not map through vault::map"),
         "{e}"
     );
 }
@@ -5027,6 +5043,12 @@ const CI_LINES: &[(&str, &str, &str, &str)] = &[
         "as perf's",
     ),
     (
+        "cost.yml",
+        "cost-red",
+        "          COST_RED_STEPS: ${{ matrix.steps }}",
+        "one leg's steps on every machine leave the others unrun",
+    ),
+    (
         "main.yml",
         "perf",
         "          PERF_SHARD: ${{ matrix.shard }}",
@@ -5055,6 +5077,24 @@ const CI_LINES: &[(&str, &str, &str, &str)] = &[
         "test",
         "    runs-on: ${{ matrix.runner }}",
         "the platforms are the matrix's",
+    ),
+    (
+        "main.yml",
+        "test",
+        "        groups: [build test, stride ships, onefile lint]",
+        "these groups run on ARM and on macOS nowhere else",
+    ),
+    (
+        "main.yml",
+        "suite",
+        "        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]",
+        "the suite's tests on a platform run nowhere else",
+    ),
+    (
+        "main.yml",
+        "suite",
+        "    runs-on: ${{ matrix.runner }}",
+        "the suite's platforms are the matrix's",
     ),
     (
         "main.yml",
@@ -5094,6 +5134,10 @@ const CI_NOT_RUN: &[(&str, &str)] = &[
     (
         "cover",
         "red on main until its list is made again (ROADMAP.md), by hand: cover.yml",
+    ),
+    (
+        "cost",
+        "by hand: its halves, cost-red and cost-count, run side by side in cost.yml",
     ),
 ];
 
@@ -5192,12 +5236,20 @@ fn check_groups(sh: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The words of a line `NAME="..."` of scripts/check.sh.
+/// scripts/cost-red.sh's steps, by the functions that hold them.
+fn red_steps(red: &str) -> BTreeSet<String> {
+    red.lines()
+        .filter_map(|l| l.strip_prefix("step_")?.strip_suffix("() {"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The words of a line `NAME="..."` of a script.
 fn check_list(sh: &str, name: &str) -> BTreeSet<String> {
     let l = sh
         .lines()
         .find_map(|l| l.strip_prefix(name)?.strip_prefix("=\"")?.strip_suffix('"'))
-        .unwrap_or_else(|| panic!("scripts/check.sh has no {name}"));
+        .unwrap_or_else(|| panic!("a script has no line {name}=\"...\""));
     // `perf=20m` is the group perf, for that long.
     l.split_whitespace()
         .map(|g| g.split('=').next().unwrap_or(g).to_string())
@@ -5249,8 +5301,9 @@ fn piped(yaml: &str) -> Vec<String> {
     out
 }
 
-/// What is wrong with the workflows, given as (name, text).
-fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
+/// What is wrong with the workflows, given as (name, text), over the texts of
+/// scripts/check.sh and scripts/cost-red.sh.
+fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
     let text = |n: &str| &files.iter().find(|(f, _)| *f == n).expect("a workflow").1;
     let mut errs = Vec::new();
     let known = check_groups(sh);
@@ -5510,6 +5563,29 @@ fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
             "main.yml: perf: shares {shards:?} are not all of them"
         ));
     }
+    // Each step of the count's red input is in one leg of cost.yml's, and in
+    // the script's own list, which runs where no step is named.
+    let steps = red_steps(red);
+    let listed = check_list(red, "STEPS");
+    if steps.is_empty() || listed != steps {
+        errs.push(format!(
+            "scripts/cost-red.sh: STEPS is {listed:?} of the steps {steps:?}"
+        ));
+    }
+    let legs = jobs_of(text("cost.yml"))
+        .remove("cost-red")
+        .unwrap_or_default();
+    let mut legs: Vec<&str> = (legs.iter())
+        .filter_map(|l| l.strip_prefix("        steps: [")?.strip_suffix(']'))
+        .flat_map(|l| l.split([',', ' ']))
+        .filter(|s| !s.is_empty())
+        .collect();
+    legs.sort_unstable();
+    if !legs.iter().eq(&steps) {
+        errs.push(format!(
+            "cost.yml: cost-red: its legs run {legs:?} of the steps {steps:?}"
+        ));
+    }
     // The cache main saves is the one a request looks for.
     let (saved, wanted) = (
         cache_key(text("main.yml"), "caches"),
@@ -5552,27 +5628,31 @@ fn a_steps_exit_lost_to_a_pipe_is_seen() {
     }
 }
 
-fn ci_as_it_stands() -> (Vec<(String, String)>, String) {
+/// The workflows, scripts/check.sh and scripts/cost-red.sh.
+fn ci_as_it_stands() -> (Vec<(String, String)>, String, String) {
     let dir = std::fs::read_dir(root().join(".github/workflows")).expect("the workflows");
     let mut files: Vec<(String, String)> = dir
         .map(|f| f.expect("a workflow").file_name().into_string().unwrap())
         .map(|f| (f.clone(), workflow(&f)))
         .collect();
     files.sort();
-    let sh = std::fs::read_to_string(root().join("scripts/check.sh")).expect("check.sh reads");
-    (files, sh)
+    let script = |n: &str| {
+        std::fs::read_to_string(root().join("scripts").join(n))
+            .unwrap_or_else(|e| panic!("{n}: {e}"))
+    };
+    (files, script("check.sh"), script("cost-red.sh"))
 }
 
 #[test]
 fn every_check_runs_in_ci_and_a_red_one_stops_a_merge() {
-    let (files, sh) = ci_as_it_stands();
-    let errs = ci_errors(&files, &sh);
+    let (files, sh, red) = ci_as_it_stands();
+    let errs = ci_errors(&files, &sh, &red);
     assert!(errs.is_empty(), "{}", errs.join("\n"));
 }
 
 #[test]
 fn a_check_that_stops_running_in_ci_is_seen() {
-    let (files, sh) = ci_as_it_stands();
+    let (files, sh, red) = ci_as_it_stands();
     for (file, from, to, want) in [
         (
             "main.yml",
@@ -5686,7 +5766,43 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "main.yml",
             "    uses: ./.github/workflows/cost.yml",
             "    uses: ./.github/workflows/fuzz.yml",
-            "the group cost",
+            "the group cost-count",
+        ),
+        (
+            "cost.yml",
+            "run: sh scripts/check.sh cost-count",
+            "run: true",
+            "the group cost-count",
+        ),
+        (
+            "cost.yml",
+            "run: sh scripts/check.sh cost-red",
+            "run: true",
+            "the group cost-red",
+        ),
+        (
+            "cost.yml",
+            "check.sh cost-red",
+            "check.sh cost-red || true",
+            "is not the step's",
+        ),
+        (
+            "cost.yml",
+            "run: sh scripts/check.sh cost-count",
+            "run: sh scripts/check.sh cost",
+            "the group cost: run true",
+        ),
+        // A leg of the red input's steps, a step of one, a step the script
+        // has not, and one in two legs.
+        ("cost.yml", ", K T", "", "its legs run"),
+        ("cost.yml", "W U", "W", "its legs run"),
+        ("cost.yml", "C Q]", "C Q Z]", "its legs run"),
+        ("cost.yml", "C Q]", "C Q A]", "its legs run"),
+        (
+            "cost.yml",
+            "COST_RED_STEPS: ${{ matrix.steps }}",
+            "COST_RED_STEPS: A",
+            "leave the others unrun",
         ),
         (
             "main.yml",
@@ -5702,6 +5818,32 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "are not all of them",
         ),
         ("main.yml", ", macos-latest]", "]", "a platform's tests"),
+        (
+            "main.yml",
+            ", macos-latest]\n    runs-on",
+            "]\n    runs-on",
+            "the suite's tests",
+        ),
+        (
+            "main.yml",
+            ", macos-latest]\n    runs-on: ${{ matrix.runner }}",
+            ", macos-latest]\n    runs-on: ubuntu-24.04",
+            "the suite's platforms",
+        ),
+        (
+            "main.yml",
+            "run: sh scripts/check.sh bench\n",
+            "run: true\n",
+            "the group bench",
+        ),
+        ("main.yml", ", stride ships", "", "the group stride"),
+        ("main.yml", "onefile lint]", "onefile]", "these groups run"),
+        (
+            "main.yml",
+            "CHECK_GROUPS: ${{ matrix.groups }}",
+            "CHECK_GROUPS: build test",
+            "the group onefile",
+        ),
         (
             "main.yml",
             "        runner: [ubuntu-24.04, ubuntu-24.04-arm]",
@@ -5847,11 +5989,11 @@ fn a_check_that_stops_running_in_ci_is_seen() {
         let t = &mut broken.iter_mut().find(|(f, _)| *f == file).expect(file).1;
         assert!(t.contains(from), "{file} has no {from:?}");
         *t = t.replacen(from, to, 1);
-        let errs = ci_errors(&broken, &sh);
+        let errs = ci_errors(&broken, &sh, &red);
         assert!(errs.iter().any(|e| e.contains(want)), "{want}: {errs:?}");
     }
     let apart = sh.replacen("CI=\"unit ", "CI=\"", 1);
-    let errs = ci_errors(&files, &apart);
+    let errs = ci_errors(&files, &apart, &red);
     assert!(
         errs.iter().any(|e| e.contains("all that dev does")),
         "{errs:?}"
@@ -5865,48 +6007,133 @@ fn a_check_that_stops_running_in_ci_is_seen() {
         ("--skip db::quiet_litmus::", "--skip db::"),
     ] {
         assert!(sh.contains(from), "check.sh has no {from:?}");
-        let errs = ci_errors(&files, &sh.replacen(from, to, 1));
+        let errs = ci_errors(&files, &sh.replacen(from, to, 1), &red);
         assert!(!errs.is_empty(), "{to:?}");
     }
     let longer = sh.replacen("tier ci 20 ", "tier ci 30 ", 1);
-    assert!(!ci_errors(&files, &longer).is_empty(), "a longer tier");
+    assert!(
+        !ci_errors(&files, &longer, &red).is_empty(),
+        "a longer tier"
+    );
+    // A step the script gains and no leg names, and one it runs nowhere.
+    for (from, to, want) in [
+        (
+            "\nstep_G() {\n",
+            "\nstep_Z() {\n:\n}\n\nstep_G() {\n",
+            "its legs run",
+        ),
+        ("\nSTEPS=\"A G ", "\nSTEPS=\"A ", "STEPS is"),
+    ] {
+        assert!(red.contains(from), "cost-red.sh has no {from:?}");
+        let errs = ci_errors(&files, &sh, &red.replacen(from, to, 1));
+        assert!(errs.iter().any(|e| e.contains(want)), "{want}: {errs:?}");
+    }
 }
 
-/// The lines of a shell script that take a flag GNU's tool has and the one
-/// macOS ships has not: `sed -i` with no suffix joined to it, `grep -P`,
-/// `date -d`, `stat -c`, `readlink -f` and `head -n -N`.
-fn gnu_only(sh: &str) -> Vec<&str> {
-    let short = |w: &str, f: char| {
-        let flags = w.strip_prefix('-').filter(|r| !r.starts_with('-'));
-        flags.is_some_and(|r| r.contains(f) && r.chars().all(|c| c.is_ascii_alphabetic()))
-    };
-    let gnu = |l: &&str| {
-        // Quotes, substitutions and separators end a word as a blank does.
-        let words: Vec<&str> = (l.split([' ', '\t', '(', ')', '`', ';', '|', '&', '"', '\'']))
-            .filter(|w| !w.is_empty())
-            .collect();
-        words.iter().enumerate().any(|(i, tool)| {
-            let flag = match tool.rsplit('/').next().unwrap_or(tool) {
-                "sed" => 'i',
-                "grep" => 'P',
-                "date" => 'd',
-                "stat" => 'c',
-                "readlink" => 'f',
-                "head" => {
-                    let n = words.get(i + 1..i + 3).unwrap_or(&[]);
-                    return n.first() == Some(&"-n") && n[1].starts_with('-');
-                }
-                _ => return false,
+/// The commands of one line of shell as words, a quoted word one word and a
+/// substitution's command one of its own.
+fn commands(line: &str) -> Vec<Vec<String>> {
+    // An open command: its words, the one being read, whether that is in
+    // double quotes, and what closes the substitution it is in.
+    type Open = (Vec<String>, Option<String>, bool, char);
+    let mut open: Vec<Open> = vec![(Vec::new(), None, false, '\0')];
+    let mut done = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        let (words, word, double, close) = open.last_mut().expect("the line's own");
+        match c {
+            '\\' => word.get_or_insert_default().extend(chars.next()),
+            '\'' if !*double => {
+                let word = word.get_or_insert_default();
+                word.extend(chars.by_ref().take_while(|c| *c != '\''));
+            }
+            '"' => {
+                *double = !*double;
+                word.get_or_insert_default();
+            }
+            _ if c == *close && !*double => {
+                words.extend(word.take());
+                done.extend(open.pop().map(|o| o.0));
+            }
+            '`' => open.push((Vec::new(), None, false, '`')),
+            '$' if chars.peek() == Some(&'(') => {
+                chars.next();
+                word.get_or_insert_default().push('$');
+                open.push((Vec::new(), None, false, ')'));
+            }
+            ' ' | '\t' if !*double => words.extend(word.take()),
+            ';' | '|' | '&' | '(' | ')' if !*double => {
+                words.extend(word.take());
+                done.push(std::mem::take(words));
+            }
+            _ => word.get_or_insert_default().push(c),
+        }
+    }
+    done.extend(open.into_iter().map(|(mut words, word, ..)| {
+        words.extend(word);
+        words
+    }));
+    done
+}
+
+/// Whether a command takes a flag GNU's tool has and the one macOS ships has
+/// not: `sed -i` with no suffix joined to it, `grep -P`, `date -d`, `stat
+/// -c`, `readlink -f`, `-e` and `-m`, `head` told to leave out the last
+/// lines or bytes, and the long name of each.
+fn takes_gnu_only(words: &[String]) -> bool {
+    // A tool, its flags here, those that take a value, and the long names.
+    const TOOLS: [(&str, &str, &str, &[&str]); 6] = [
+        ("sed", "i", "efl", &["--in-place"]),
+        ("grep", "P", "efmABCdD", &["--perl-regexp"]),
+        ("date", "d", "frsv", &["--date"]),
+        ("stat", "c", "ft", &["--format", "--printf"]),
+        ("readlink", "fem", "", &["--canonicalize"]),
+        ("head", "", "nc", &["--lines=-", "--bytes=-"]),
+    ];
+    words.iter().enumerate().any(|(i, w)| {
+        let name = w.rsplit('/').next().unwrap_or(w);
+        let Some((tool, gnu, valued, long)) = TOOLS.iter().find(|t| t.0 == name) else {
+            return false;
+        };
+        let mut args = words[i + 1..].iter().take_while(|w| *w != "--");
+        while let Some(arg) = args.next() {
+            if long.iter().any(|l| arg.starts_with(l)) {
+                return true;
+            }
+            let Some(flags) = arg.strip_prefix('-').filter(|f| !f.starts_with('-')) else {
+                continue;
             };
-            (words[i + 1..].iter())
-                .take_while(|w| w.starts_with('-') && **w != "--")
-                .any(|w| short(w, flag))
-        })
-    };
-    sh.lines()
+            for (at, f) in flags.char_indices() {
+                let joined = &flags[at + f.len_utf8()..];
+                if gnu.contains(f) && (*tool != "sed" || joined.is_empty()) {
+                    return true;
+                }
+                // What follows is its value, a suffix for `sed -i.bak`.
+                if valued.contains(f) || gnu.contains(f) {
+                    // GNU's `stat -f` takes none.
+                    let apart = joined.is_empty() && *tool != "stat";
+                    let next = if apart { args.next() } else { None };
+                    let value = next.map_or(joined, |v| v);
+                    if *tool == "head" && value.starts_with('-') {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+        false
+    })
+}
+
+/// The lines of a shell script with such a command, one carried on by a
+/// backslash read as one.
+fn gnu_only(sh: &str) -> Vec<String> {
+    sh.replace("\\\n", " ")
+        .lines()
         .map(str::trim)
         .filter(|l| !l.starts_with('#'))
-        .filter(gnu)
+        .filter(|l| commands(l).iter().any(|c| takes_gnu_only(c)))
+        .map(str::to_string)
         .collect()
 }
 
@@ -5922,6 +6149,29 @@ fn no_script_takes_a_flag_only_gnus_tools_have() {
         "stat -c %s f",
         "[ -n \"$(readlink -f f)\" ]",
         "head -n -1 f",
+        "head -n-1 f",
+        "head -qc -1 f",
+        "head --lines=-1 f",
+        "head --bytes=-1 f",
+        "sed --in-place s/a/b/ f",
+        "sed -e s/a/b/ -i f",
+        "sed 's/a b/c/' f -ni",
+        "grep --perl-regexp a f",
+        "grep -A 2 -P a f",
+        "grep -A2 -P a f",
+        "date --date=@0",
+        "date -d@0",
+        "date +%s -d @0",
+        "stat -c%s f",
+        "stat --format=%s f",
+        "stat --printf=%s f",
+        "stat f -c %s",
+        "stat -f -c %T f",
+        "readlink -e f",
+        "readlink -nm f",
+        "readlink --canonicalize f",
+        "x=`stat -c %s f`",
+        "echo \"a $(date -d \"$x\") b\"",
     ] {
         assert_eq!(gnu_only(gnu), [gnu]);
     }
@@ -5933,21 +6183,78 @@ fn no_script_takes_a_flag_only_gnus_tools_have() {
         "head -n 1 f",
         "# sed -i s/a/b/ f",
         "readlink f",
+        "sed -i.bak -e s/a/b/ f",
+        "sed -e -i f",
+        "grep -e -P f",
+        "grep -eP f",
+        "echo \"a; date -d b\"",
+        "date +%s; tar -d f",
+        "stat -f%c f",
+        "stat f | cut -c 1",
+        "date \"$(basename -d)\"",
+        "date +%s\\ -d",
     ] {
-        assert_eq!(gnu_only(both), Vec::<&str>::new(), "{both}");
+        assert_eq!(gnu_only(both), Vec::<String>::new(), "{both}");
     }
+    assert_eq!(gnu_only("stat \\\n  -c %s f\n").len(), 1);
     let mut read = 0;
     for dir in ["scripts", "bench/scripts"] {
         for f in std::fs::read_dir(root().join(dir)).expect("the scripts") {
             let p = f.expect("a script").path();
             if p.extension().is_some_and(|e| e == "sh") {
                 let sh = std::fs::read_to_string(&p).expect("a script reads");
-                assert_eq!(gnu_only(&sh), Vec::<&str>::new(), "{}", p.display());
+                assert_eq!(gnu_only(&sh), Vec::<String>::new(), "{}", p.display());
                 read += 1;
             }
         }
     }
     assert!(read > 30, "{read} scripts read");
+}
+
+/// Every cargo line of the coverage run takes the cipher, without which the
+/// cipher's tests are no tests, and its ranges of the fuzz are the test
+/// group's.
+#[test]
+fn the_coverage_run_is_the_test_groups_with_the_cipher() {
+    let read = |p: &str| {
+        let sh = std::fs::read_to_string(root().join(p)).expect("a script reads");
+        let code = sh.replace("\\\n", " ");
+        (code.lines().map(str::trim))
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+    };
+    let cover = read("scripts/cover.sh");
+    let cargo: Vec<_> = (cover.iter())
+        .filter(|l| l.contains("cargo test "))
+        .collect();
+    assert_eq!(cargo.len(), 3, "{cargo:?}");
+    for l in cargo {
+        assert!(l.contains(" --features cipher "), "{l}");
+    }
+    let of = |lines: &[String], head: &str| {
+        let mut got: Vec<Vec<String>> = (lines.iter())
+            .filter_map(|l| l.strip_prefix(head))
+            .map(|l| {
+                let switches = l.split(' ').filter(|w| w.starts_with("ZFUZZ_"));
+                switches.map(str::to_string).collect()
+            })
+            .collect();
+        got.sort();
+        got
+    };
+    let check = read("scripts/check.sh");
+    let from = (check.iter().position(|l| l == "fuzz_ranges() {")).expect("fuzz_ranges");
+    let len = (check[from..].iter().position(|l| l == "}")).expect("its end");
+    let test = of(&check[from..from + len], "fuzz_seeds fuzz_range ");
+    assert_eq!(test.len(), 4, "{test:?}");
+    assert_eq!(of(&cover, "range "), test);
+    for held in [
+        "none=$(empty \"$target/run.log\")",
+        "python3 scripts/cover.py --entered \"$dir/functions.txt\" \"$dir/cover.lcov\" || return 1",
+    ] {
+        assert!(cover.iter().any(|l| l == held), "{held}");
+    }
 }
 
 /// The oldest Rust the crate builds with, as a reader of the usage guide
@@ -6545,8 +6852,8 @@ fn the_seal_leaves_ordinary_code_alone() {
         &seal_edit(
             &src,
             "src/db/pager.rs",
-            "use crate::bytes::Paging;\n",
-            "use crate::bytes::Paging;\n#[cfg(test)]\nmod seal_green {\n    #[test]\n    fn a_local() {\n        let lent = [1u8];\n        assert_eq!(lent, [1u8], \"the bytes lent\");\n    }\n}\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n#[cfg(test)]\nmod seal_green {\n    #[test]\n    fn a_local() {\n        let lent = [1u8];\n        assert_eq!(lent, [1u8], \"the bytes lent\");\n    }\n}\n",
         ),
     );
     green(
@@ -6554,8 +6861,8 @@ fn the_seal_leaves_ordinary_code_alone() {
         &seal_edit(
             &src,
             "src/db/pager.rs",
-            "use crate::bytes::Paging;\n",
-            "use crate::bytes::Paging;\n#[allow(dead_code)]\nfn others(n: usize) -> usize {\n    let lent = |k: usize| k + 1;\n    if !(lent(n) > 1) {\n        return 0;\n    }\n    let b = Others::base();\n    (0..lent(n)).count() + b\n}\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n#[allow(dead_code)]\nfn others(n: usize) -> usize {\n    let lent = |k: usize| k + 1;\n    if !(lent(n) > 1) {\n        return 0;\n    }\n    let b = Others::base();\n    (0..lent(n)).count() + b\n}\n",
         ),
     );
     // A listed signature grown by a parameter.
@@ -6820,8 +7127,8 @@ fn a_seals_token_made_another_way_fails() {
     r.red(
         &edit(
             "src/db/pager.rs",
-            "use crate::bytes::Paging;\n",
-            "use crate::bytes::Paging;\n#[allow(dead_code)]\nfn addr(p: &dyn crate::bytes::Paging, b: crate::bytes::BaseAddressToken) -> *const u8 {\n    p.base_address(b)\n}\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n#[allow(dead_code)]\nfn addr(p: &dyn crate::bytes::Paging, b: crate::bytes::BaseAddressToken) -> *const u8 {\n    p.base_address(b)\n}\n",
         ),
         &["src/db/pager.rs (addr)", "names `base_address`, a word of the seal, outside the sites that may"],
     );
@@ -7093,8 +7400,8 @@ fn a_seals_token_spelled_another_way_fails() {
         &seal_edit(
             &src,
             "src/db/pager.rs",
-            "use crate::bytes::Paging;\n",
-            "use crate::bytes::Paging;\n#[allow(dead_code)]\nfn addr(p: &dyn crate::bytes::Paging) -> fn(&dyn crate::bytes::Paging, crate::bytes::BaseAddressToken) -> *const u8 {\n    let _ = p;\n    <dyn crate::bytes::Paging>::base_address\n}\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n#[allow(dead_code)]\nfn addr(p: &dyn crate::bytes::Paging) -> fn(&dyn crate::bytes::Paging, crate::bytes::BaseAddressToken) -> *const u8 {\n    let _ = p;\n    <dyn crate::bytes::Paging>::base_address\n}\n",
         ),
         &["src/db/pager.rs (addr)", "names `base_address`"],
     );
@@ -8938,19 +9245,21 @@ fn a_kind_the_map_has_no_arm_for_is_found() {
     );
 }
 
-/// The error vocabulary names nothing of either side: a path to the
-/// cipher's module planted in `error.rs` is refused.
+/// A file on neither side names nothing of either: a path to the cipher's
+/// module planted in one is refused.
 #[test]
-fn the_error_vocabulary_naming_a_side_fails() {
+fn a_file_on_neither_side_naming_a_side_fails() {
     let listed = couplings(&root());
-    let src = edited("src/error.rs", |t| {
-        format!("{t}\npub(crate) fn probe() -> usize {{ crate::crypt::NONCE }}\n")
-    });
-    let e = check(&src, &listed).expect_err("a path to the cipher from the error module");
-    assert!(
-        e.contains("src/error.rs:") && e.contains("names an item of the crate's outside it"),
-        "{e}"
-    );
+    for f in NEUTRAL_FILES {
+        let src = edited(f, |t| {
+            format!("{t}\npub(crate) fn probe() -> usize {{ crate::crypt::NONCE }}\n")
+        });
+        let e = check(&src, &listed).expect_err("a path to the cipher from a file on no side");
+        assert!(
+            e.contains(&format!("{f}:")) && e.contains("names an item of the crate's outside it"),
+            "{e}"
+        );
+    }
 }
 
 /// The error vocabulary is named by the encryption side as std's is, and
@@ -9330,7 +9639,6 @@ const THREADS: &[(&str, &str)] = &[
     // Holds the cache weakly, and joined where the cache is dropped.
     ("src/db/pager.rs", "Pager::make"),
     // The tests' seams, each joined by the test that asks for it.
-    ("src/db.rs", "Db::release_seal_landing_after"),
     ("src/db.rs", "Db::release_seal_landing_once_taken"),
     ("src/db.rs", "Db::release_seal_durable_after"),
     ("src/db.rs", "Db::look_after_a_landing"),

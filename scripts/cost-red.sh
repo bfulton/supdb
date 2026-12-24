@@ -41,8 +41,8 @@
 #      types, green under the bound and red past it, and no function of
 #      another name, whether it names them by the function's name or as
 #      `<path> (over the engine)`, the comparator's key.
-#      A function renamed is held to what it gained over its old name, and a
-#      new one that is no other's rename to all of its count.
+#      One function new where one of its type is gone is held to the
+#      difference, its closures too, and any other new one to all of its count.
 #      A `+` line's gain is allowed once: green up to it, red past it, red
 #      where the base's list has the line too, in the probes it names alone;
 #      two on one function add up, and one that names no probe or no gain is
@@ -55,7 +55,9 @@
 #      names no commit exits 2 and names it, before anything is made, as it
 #      does where COST_TARGET, COST_HEAD_TARGET or COST_BASE_TARGET is set,
 #      a target the build's fixed paths have no room for, and where another
-#      count holds the build's lock.
+#      count holds the build's lock; and the group's halves, `cost-red` and
+#      `cost-count`, exit non-zero where their own script fails, the count's
+#      saying where its red input runs.
 #   V. the job over a scratch copy whose suite's `supdb_get` reads a value's
 #      length and not the value, and over one whose sink is `#[inline(never)]`:
 #      exit 2 before anything is built, the suite's per-operation code
@@ -111,22 +113,23 @@
 #      with the flag scripts/cost.sh links its probes with
 #      (`cost.sh --probe-link`), valgrind reads and counts. The same program
 #      off that page, with RELRO, is read: the layout is the cause.
-# S, B, T and C count the point read alone, U the scan, K the ordered load
-# and Q the shared table, and all seven build in the count's own target, at its fixed path
-# (scripts/cost.sh), which keeps RocksDB built from one run to the next.
-# Everything else is made under COST_RED_DIR (default
+# S, B, W, T and C count the point read alone, U the scan, K the ordered load
+# and Q the shared table, and all eight build in the count's own target, at
+# its fixed path (scripts/cost.sh), which keeps RocksDB built from one run to
+# the next. Everything else is made under COST_RED_DIR (default
 # $TMPDIR/supdb-cost-red-PID) and removed at the end, pass or fail.
-# COST_RED_STEPS (default `A G R V S B U K T C Q`) runs the steps it names, in the order
-# named, and each step's checks are the ones above whichever runs. The last
-# line is `cost-red: ok` or names the step that went wrong; exit 0 or 1.
+# COST_RED_STEPS (default every step, in the order of STEPS below) runs the
+# steps it names, in the order named, as the machines of
+# .github/workflows/cost.yml share them, and each step's checks are the ones
+# above whichever runs. The last line is `cost-red: ok` or names the step
+# that went wrong; exit 0 or 1.
 #
 # COST_RED_ANCHORS=1 makes every step's edit of the tree as it stands and
 # builds nothing: each edit's text found once, the job not run, in the time
 # a copy of the tree takes. The `lint` group runs it, since the whole job
-# runs only where CI runs it, on a pull request: two edits of db.rs named
-# text a change and a merge had replaced, and the group read red at a pull
-# request's first run, two days after the first of them, where the gate had
-# passed every day.
+# runs only where CI runs it, after a merge: two edits of db.rs named text a
+# change and a merge had replaced, and the group read red two days after the
+# first of them, where the gate had passed every day.
 set -eu
 ROOT=$(git rev-parse --show-toplevel)
 R=${COST_RED_DIR:-${TMPDIR:-/tmp}/supdb-cost-red-$$}
@@ -485,10 +488,10 @@ was=$hot
 hot="$R/fx/hot.txt"
 was="$R/fx/was.txt"
 printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
-# A function renamed: one of a type gone and one new are one function, held to
-# the difference of their counts. A gain past the slack is red still, and so
-# is a new one where two went, where two came, where none went, and where the
-# one that went is another type's.
+# One function of a type gone and one new: held to the difference of their
+# counts. A gain past the slack is red still, and so is a new one where two
+# went, where two came, where none went, and where the one that went is another
+# type's.
 printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
 all() { row 4,000,000 'supdb::db::Reader::read_all'; }
 fell='<supdb::bytes::MmapBytes>::open'
@@ -500,12 +503,53 @@ fell='<supdb::bytes::MmapBytes>::open'
 { all; row 200,000 "${fell}_store"; row 195,200 "${fell}_file"; row 7,000 '<supdb::bytes::MmapBytes>::advise'; } >"$R/fx/a64"
 { all; row 395,200 '<supdb::blob::Blob>::open_store'; row 7,000 '<supdb::bytes::MmapBytes>::advise'; } >"$R/fx/a65"
 for m in toggle whole; do
-    [ "$(diffs a60 $m "$OWN")" = 0 ] && grep -q 'renamed: supdb::bytes::MmapBytes::open is supdb::bytes::MmapBytes::open_store, +0.000' "$R/fx/a60.out" ||
-        fail "A: $m: a function renamed was red, or not said to be: $(cat "$R/fx/a60.out")"
+    [ "$(diffs a60 $m "$OWN")" = 0 ] && grep -q 'one gone, one new: supdb::bytes::MmapBytes::open, supdb::bytes::MmapBytes::open_store, held to the difference, +0.000' "$R/fx/a60.out" ||
+        fail "A: $m: one function in the place of another was red, or not said to be: $(cat "$R/fx/a60.out")"
     for f in a61 a62 a63 a64 a65; do
         [ "$(diffs $f $m "$OWN")" = 1 ] && grep -q 'HOT GAINED: .*open_store ' "$R/fx/$f.out" ||
-            fail "A: $m: $f, a new function that is no other renamed, was not red: $(cat "$R/fx/$f.out")"
+            fail "A: $m: $f, a new function that takes no other's place, was not red: $(cat "$R/fx/$f.out")"
     done
+done
+# A closure goes with its function, and a new function within the slack
+# beside the two is not a second one.
+{ all; row 395,200 "$fell"; row 9,000 "$fell::{closure#0}"; } >"$R/fx/base"
+{ all; row 395,200 "${fell}_store"; row 9,000 "${fell}_store::{closure#0}"; } >"$R/fx/a66"
+{ all; row 395,200 "${fell}_store"; row 12,000 "${fell}_store::{closure#0}"; } >"$R/fx/a67"
+{ all; row 395,200 "${fell}_store"; row 9,000 "${fell}_store::{closure#0}"; row 60 '<supdb::bytes::MmapBytes>::tiny'; } >"$R/fx/a68"
+for m in toggle whole; do
+    for f in a66 a68; do
+        [ "$(diffs $f $m "$OWN")" = 0 ] || fail "A: $m: $f, a function in the place of another, was red: $(cat "$R/fx/$f.out")"
+    done
+    [ "$(diffs a67 $m "$OWN")" = 1 ] && grep -q 'HOT GAINED: .*open_store::{closure#0}' "$R/fx/a67.out" ||
+        fail "A: $m: a closure that gained was not red: $(cat "$R/fx/a67.out")"
+done
+# A function a line takes out, under a new name its line has too, and a hot
+# one that came beside it: the hot one takes no place, whichever line it is.
+{ all; row 900,000 '<supdb::db::Maint>::z_look'; } >"$R/fx/base"
+{ all; row 900,000 '<supdb::db::Maint>::z_peek'; row 800,000 '<supdb::db::Maint>::price'; } >"$R/fx/a69"
+for l in '@' '@a69: ' '!'; do
+    printf '%s\n' 'supdb::db::Reader::read_all' "${l}supdb::db::Maint::z_peek" >"$hot"
+    for m in toggle whole; do
+        [ "$l$m" != @toggle ] || continue
+        [ "$(diffs a69 $m "$OWN")" = 1 ] && grep -q 'HOT GAINED: supdb::db::Maint::price +8.000' "$R/fx/a69.out" ||
+            fail "A: $m: a new function beside a renamed one the line \`$l\` takes out was not red: $(cat "$R/fx/a69.out")"
+    done
+done
+# Nor does a hot one take the place of one a line takes out.
+{ all; row 800,000 '<supdb::db::Maint>::price'; } >"$R/fx/a70"
+printf '%s\n' 'supdb::db::Reader::read_all' '!supdb::db::Maint::z_look' >"$hot"
+# Nor a closure the base has the place of another.
+{ all; row 395,200 "$fell"; row 9,000 "$fell::{closure#0}"; row 1,000 "${fell}_store::{closure#0}"; } >"$R/fx/base71"
+{ all; row 395,200 "${fell}_store"; row 10,000 "${fell}_store::{closure#0}"; } >"$R/fx/a71"
+for m in toggle whole; do
+    [ "$(diffs a70 $m "$OWN")" = 1 ] && grep -q 'HOT GAINED: supdb::db::Maint::price +8.000' "$R/fx/a70.out" ||
+        fail "A: $m: a hot function new where one a line takes out went was not red: $(cat "$R/fx/a70.out")"
+done
+printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
+mv "$R/fx/base71" "$R/fx/base"
+for m in toggle whole; do
+    [ "$(diffs a71 $m "$OWN")" = 1 ] && grep -q 'HOT GAINED: .*open_store::{closure#0}' "$R/fx/a71.out" ||
+        fail "A: $m: a closure the base has took another's place: $(cat "$R/fx/a71.out")"
 done
 # A listing cut short of its program total: callgrind_annotate's default
 # threshold leaves out the functions under it, and a cost added to one of
@@ -693,6 +737,21 @@ flock -n /tmp/supdb-cost/lock env -u COST_TARGET -u COST_HEAD_TARGET -u COST_BAS
 shown G5
 [ "$st" = 2 ] && grep -q 'another count holds /tmp/supdb-cost/lock' "$R/G5.log" && [ ! -e "$R/g5" ] ||
     fail "G: cost.sh exited $st beside a count that holds the build's lock"
+# The group's halves, a job's each in CI, where their own script fails.
+st=0
+env -u COST_RED_DIR -u COST_DIR COST_RED_STEPS=no_such_step \
+    sh "$ROOT/scripts/check.sh" cost-red >"$R/G6.log" 2>&1 || st=$?
+shown G6
+[ "$st" != 0 ] && grep -q 'cost-red: no step no_such_step' "$R/G6.log" ||
+    fail "G: the group's red half exited $st where cost-red.sh failed"
+st=0
+env -u COST_RED_DIR -u COST_DIR COST_PROBES=no_such_probe \
+    sh "$ROOT/scripts/check.sh" cost-count >"$R/G7.log" 2>&1 || st=$?
+shown G7
+[ "$st" != 0 ] && grep -q 'cost: no probe no_such_probe' "$R/G7.log" ||
+    fail "G: the group's count exited $st where cost.sh failed"
+grep -q '^cost: the red input is not run here: it is the group cost-red' "$R/G7.log" ||
+    fail "G: the group's count did not say where its red input runs"
 echo "cost-red: G ok"
 }
 
@@ -909,11 +968,14 @@ echo "cost-red: R ok (padding $fit)"
 rm -rf "$r"
 }
 
+# Every step, the quick ones first. tests/source.rs holds this list to the
+# steps above, and the legs of .github/workflows/cost.yml to both.
+STEPS="A G R V S B W U K T C Q"
 # The steps with no edit of the tree have nothing to anchor.
-anchored && default="V B W U K T C Q" || default="A G R V S B W U K T C Q"
+anchored && default="V B W U K T C Q" || default=$STEPS
 for step in ${COST_RED_STEPS:-$default}; do
-    case $step in
-    A | G | R | V | S | B | W | U | K | T | C | Q) "step_$step" ;;
+    case " $STEPS " in
+    *" $step "*) "step_$step" ;;
     *) fail "no step $step" ;;
     esac
 done
