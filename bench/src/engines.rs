@@ -8548,28 +8548,68 @@ impl Rocks {
 #[cfg(feature = "rocksdb")]
 impl Rocks {
     /// The bytes of the logs in the store's directory that hold none of its
-    /// records: those numbered below the least RocksDB says it is to keep,
-    /// and, where its memtables hold nothing, every one, the log it is to
-    /// write next being a retired file still of its old length.
+    /// records: a log numbered below the least RocksDB says it is to keep,
+    /// whole, and of any other what stands past its last record, which in a
+    /// retired file being written over is what it held before.
     fn retired_logs_bytes(&self) -> u64 {
-        let of = |p: &rocksdb::properties::PropName| self.db.property_int_value(p).ok().flatten();
-        let least = match self.memtable_entries() {
-            Some(0) => u64::MAX,
-            _ => of(rocksdb::properties::MIN_LOG_NUMBER_TO_KEEP).unwrap_or(0),
-        };
-        let retired = |name: &std::ffi::OsStr| {
-            let number = name.to_str().and_then(|n| n.strip_suffix(".log"));
-            number
-                .and_then(|n| n.parse::<u64>().ok())
-                .is_some_and(|n| n < least)
+        let least = rocksdb::properties::MIN_LOG_NUMBER_TO_KEEP;
+        let least = self.db.property_int_value(least).ok().flatten();
+        let past = |f: std::fs::DirEntry| {
+            let name = f.file_name();
+            let number: u64 = name.to_str()?.strip_suffix(".log")?.parse().ok()?;
+            let held = held_bytes(&f.metadata().ok()?);
+            if number < least.unwrap_or(0) {
+                return Some(held);
+            }
+            let written = rocks_log_written(&f.path(), number).ok()??;
+            Some(held.saturating_sub(written.next_multiple_of(4096)))
         };
         std::fs::read_dir(&self.path)
             .into_iter()
             .flat_map(|files| files.flatten())
-            .filter(|f| retired(&f.file_name()))
-            .filter_map(|f| f.metadata().ok())
-            .map(|m| held_bytes(&m))
+            .filter_map(past)
             .sum()
+    }
+}
+
+/// The bytes of RocksDB's log `path`, numbered `number`, up to its last
+/// record, where RocksDB writes its logs over: each record then names the
+/// log it is of (`db/log_format.h`), and the first that names another is
+/// what the file held before. None of a log whose records name none.
+#[cfg(feature = "rocksdb")]
+fn rocks_log_written(path: &Path, number: u64) -> std::io::Result<Option<u64>> {
+    use std::io::Read;
+    /// The log's blocks, a record's header, and that of one naming its log.
+    const BLOCK: usize = 32 << 10;
+    const HEADER: usize = 7;
+    const NAMING: usize = HEADER + 4;
+    let mut file = std::fs::File::open(path)?;
+    let mut block = Vec::with_capacity(BLOCK);
+    let mut before = 0;
+    loop {
+        block.clear();
+        file.by_ref().take(BLOCK as u64).read_to_end(&mut block)?;
+        let mut at = 0;
+        // What is left of a block too short for a header is padding.
+        while at + NAMING <= block.len() {
+            let h = &block[at..at + NAMING];
+            let len = usize::from(u16::from_le_bytes([h[4], h[5]]));
+            // The whole, first, middle and last pieces that name no log.
+            if (1..=4).contains(&h[6]) {
+                return Ok(None);
+            }
+            let of = u32::from_le_bytes([h[7], h[8], h[9], h[10]]);
+            // Zero is a file's preallocated tail, and no kind of record.
+            if h[6] == 0 || of != number as u32 || at + NAMING + len > block.len() {
+                return Ok(Some(before + at as u64));
+            }
+            at += NAMING + len;
+        }
+        before += at as u64;
+        if block.len() < BLOCK {
+            return Ok(Some(before));
+        }
+        before += (BLOCK - at) as u64;
     }
 }
 
@@ -8642,17 +8682,26 @@ fn rocks_said(arm: &str, bound: Option<u64>) -> Res<String> {
 }
 
 /// What each arm of `arms` was opened with that its store does not ship:
-/// `rocks_said` of a RocksDB arm, or why it could not be read, and the pages
-/// a FASTER arm asks for. What the row records (`Row::opened`), an arm with
+/// `rocks_said` of a RocksDB arm, or why it could not be read, and of a
+/// FASTER arm the pages it asks for and how its keys are hashed. What the row records (`Row::opened`), an arm with
 /// nothing to say left out.
 pub fn opened_with(arms: &[String], bound: Option<u64>) -> Vec<(String, String)> {
     let mut said = rocksdb_settings(arms, bound);
     said.extend(
         arms.iter()
-            .filter(|a| a.starts_with("faster") && *a != "faster-smallpages")
-            .map(|a| (a.clone(), "asked for pages of 2 MiB".to_string())),
+            .filter(|a| a.starts_with("faster"))
+            .map(|a| (a.clone(), faster_said(a))),
     );
     said
+}
+
+/// What FASTER's `arm` is opened with that FASTER would not choose alone.
+fn faster_said(arm: &str) -> String {
+    let hashed = "keys hashed two bytes at a time";
+    if arm == "faster-smallpages" {
+        return hashed.to_string();
+    }
+    format!("asked for pages of 2 MiB; {hashed}")
 }
 
 /// `rocks_said` of each RocksDB arm of `arms`, each read once a process.
@@ -8901,9 +8950,10 @@ impl Engine for Rocks {
         // Everything written reaches the device. A tuned store's
         // memtables are flushed and its compactions waited out, as the
         // engine's default `sync` seals its own live table and lands it
-        // (`Supdb::sync`): the reads after a load are of each engine's
-        // files, never of its memory tables, and the row's
-        // `memtable_entries` says so for both. The flush is the load's, in
+        // (`Supdb::sync`): the reads after a load are of files and not of
+        // memory tables, and the row's `memtable_entries` says so. The arms
+        // that keep the memtable (`Moved::Memtable`) flush nothing here, and
+        // their reads are of it. The flush is the load's, in
         // its window, as the engine's seal is, and syncs the tables it
         // writes, so the log that held the same records is not synced as
         // well: of a store that does not sync its commits that would write
@@ -8934,8 +8984,8 @@ impl Engine for Rocks {
         let w = rocksdb::WaitForCompactOptions::default();
         self.db.wait_for_compact(&w).map_err(|e| e.to_string())
     }
-    /// The store's files less the retired logs RocksDB keeps to write over
-    /// (`recycle_log_file_num`), which hold nothing of the store's.
+    /// The store's files less what the logs RocksDB keeps to write over
+    /// (`recycle_log_file_num`) hold of none of the store's.
     fn size_bytes(&self) -> u64 {
         dir_size(&self.path).saturating_sub(self.retired_logs_bytes())
     }
@@ -14085,6 +14135,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A log is walked to the byte its last record ends at: over the padding
+    /// that ends a block, and up to another log's record, a preallocated
+    /// tail, or a length past its block. One whose records name no log is
+    /// not walked.
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    fn a_rocksdb_log_is_walked_to_its_last_record() {
+        const BLOCK: usize = 32 << 10;
+        let path = std::env::temp_dir().join(format!("supdb-bench-walk-{}", std::process::id()));
+        let record = |kind: u8, number: u32, len: usize| {
+            let mut r = vec![0xAB; 4];
+            r.extend((len as u16).to_le_bytes());
+            r.push(kind);
+            r.extend(number.to_le_bytes());
+            r.resize(r.len() + len, 0xCD);
+            r
+        };
+        let walked = |log: &[u8]| {
+            std::fs::write(&path, log).unwrap();
+            rocks_log_written(&path, 7).unwrap()
+        };
+        // A block but for five bytes, its padding, and a record of the next.
+        let mut log = record(6, 7, BLOCK - 11 - 5);
+        log.resize(BLOCK, 0);
+        assert_eq!(walked(&log), Some(BLOCK as u64));
+        log.extend(record(8, 7, 100));
+        let end = BLOCK as u64 + 111;
+        assert_eq!(walked(&log), Some(end), "the file's end");
+        let then = |more: &[u8]| walked(&[&log[..], more].concat());
+        assert_eq!(then(&record(5, 6, 50)), Some(end), "another log's record");
+        assert_eq!(then(&record(5, 7, 50)), Some(end + 61), "one more");
+        assert_eq!(then(&[0; 4096]), Some(end), "a preallocated tail");
+        assert_eq!(then(&record(0, 7, 50)), Some(end), "no kind of record");
+        let long = &record(5, 7, 60_000)[..BLOCK];
+        assert_eq!(then(long), Some(end), "a length past its block");
+        let full = [record(6, 7, BLOCK - 22), record(6, 6, 0)].concat();
+        assert_eq!(walked(&full), Some(BLOCK as u64 - 11), "a header alone");
+        assert_eq!(walked(&[]), Some(0));
+        assert_eq!(walked(&record(1, 7, 50)), None, "a record naming no log");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The bytes on disk of a RocksDB whose live log is a retired one being
+    /// written over are none of what that log held before. RocksDB cuts it
+    /// to its last record at the close, and they are what the directory then
+    /// holds less the other retired log, but for a page a file.
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    fn a_live_log_written_over_counts_as_far_as_it_is_written() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let shape = RocksShape {
+            moved: Some(Moved::Memtable),
+            ..RocksShape::TUNED
+        };
+        let mut e = Rocks::with(&root, shape).unwrap();
+        let value: Vec<u8> = (0..8192).map(|i| (i * 7 % 251) as u8).collect();
+        let write = |e: &mut Rocks, from: u64, n: u64| {
+            for i in from..from + n {
+                let key = format!("{i:016}");
+                e.write_batch(&[(key.as_bytes(), &value)]).unwrap();
+            }
+        };
+        // Two memtables of 64 MiB in turn, each flushed as it fills.
+        write(&mut e, 0, 8_400);
+        e.sync().unwrap();
+        write(&mut e, 8_400, 8_400);
+        e.sync().unwrap();
+        write(&mut e, 16_800, 300);
+        e.sync().unwrap();
+        let (open, whole) = (e.size_bytes(), dir_size(&root));
+        drop(e);
+        let mut logs: Vec<PathBuf> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "log"))
+            .collect();
+        logs.sort();
+        assert_eq!(logs.len(), 2, "one kept and one live");
+        std::fs::remove_file(&logs[0]).unwrap();
+        let closed = dir_size(&root);
+        println!("{open} counted, {whole} in the directory, {closed} once closed");
+        assert!(whole > open + (96 << 20), "both logs hold a retired one's");
+        assert!(open.abs_diff(closed) < 64 << 10, "{open}, {closed}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A RocksDB arm settled has no flush or compaction running or queued,
     /// and its memtable as it stood: level 0 filled past its trigger with
     /// the compaction held to 2 MB a second is what it waits for. The
@@ -14153,6 +14290,9 @@ mod tests {
             e.settle().unwrap();
             let open = dir_size(&dir);
             assert!(e.size_bytes() <= open, "{arm}");
+            if arm == "rocksdb-tuned-nosync-memtable" {
+                assert_eq!(e.size_bytes(), open, "a log that is no retired one");
+            }
             // FASTER's checkpoint writes its index whole, which is sized
             // here to no count of keys.
             let most = if arm == "faster" {
@@ -14233,13 +14373,13 @@ mod tests {
         assert!(!bound.contains("recycle_log_file_num"), "{bound}");
         assert_eq!(of("rocksdb-nosync", None), "block cache 33554432");
         assert!(of("rocksdb-none", None).starts_with("not read: "));
-        // And FASTER's arms their pages, but the one on FASTER's own.
-        assert_eq!(of("faster", None), "asked for pages of 2 MiB");
-        assert_eq!(
-            of("faster-readcache", Some(1 << 30)),
-            "asked for pages of 2 MiB"
-        );
-        assert_eq!(opened_with(&["faster-smallpages".to_string()], None), []);
+        // And FASTER's arms their pages, but the one on FASTER's own, and
+        // the hash of their keys.
+        let hashed = "keys hashed two bytes at a time";
+        let paged = format!("asked for pages of 2 MiB; {hashed}");
+        assert_eq!(of("faster", None), paged);
+        assert_eq!(of("faster-readcache", Some(1 << 30)), paged);
+        assert_eq!(of("faster-smallpages", None), hashed);
     }
 
     /// `ARMS.md` names the versions of the comparators this tree links.

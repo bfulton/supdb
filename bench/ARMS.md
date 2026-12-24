@@ -309,30 +309,39 @@ The snapshot is a scratch build with the one line of `src/core/faster.h`
 changed to `fold_over_snapshot = false`; it is no arm.
 
 Over `faster`, at ten thousand, a hundred thousand, three hundred thousand
-and a million keys, the first column the mean of two sittings and the second
-one sitting's median:
+and a million keys, the first column the range of four sittings on two
+machines, of two on one at three hundred thousand, and the second one
+sitting's median:
 
 | | no checkpoint | the snapshot kind |
 |---|---|---|
-| Ordered load | 5.8, 1.5, 1.3, 1.2 | 1.06, 1.00, 0.96, 0.96 |
-| Shuffled load | 5.5, 1.5, 1.2, 1.2 | 0.99, 1.00, 1.01, 0.98 |
-| Updates beside a reader | 0.8, 1.4, 1.6, 1.6 | 0.8, 1.2, 1.6, 1.5 |
-| The lag sweep's bursts over every key | 1.1, 1.2, 1.4, 1.4 | 1.1, 1.2, 1.4, 1.4 |
-| The same over a hundredth of them | 1.4, 1.2, 1.2, 1.3 | 1.0, 1.1, 1.2, 1.3 |
+| Ordered load | 4.5-6.0, 1.3-1.6, 1.3, 0.8-1.4 | 1.06, 1.00, 0.96, 0.96 |
+| Shuffled load | 4.1-5.6, 1.3-1.5, 1.2, 1.0-1.4 | 0.99, 1.00, 1.01, 0.98 |
+| Updates beside a reader | 0.7-0.9, 1.1-1.6, 1.6, 1.3-1.6 | 0.8, 1.2, 1.6, 1.5 |
+| The lag sweep's bursts over every key | 1.0-1.2, 1.1-1.5, 1.4, 1.0-1.5 | 1.1, 1.2, 1.4, 1.4 |
 
+The bursts over a hundredth of the keys are not resolved: at ten thousand
+such a burst is a hundred updates, and at a million the sittings disagree.
 The point reads, the mixes and the `threads` workloads are level under both
 but for a cell here and there. (`bench/scripts/pair.sh faster
 faster-nocheckpoint SIZE --reps 4 --passes
 load,read,read-threaded,mixes,mixes-scrambled,beside,mixes-threaded,lag`,
-and `bench/scripts/pair_builds.py` over the two builds with the same passes,
-six rounds and four at a million, at `a8854a4aa`.)
+and `bench/scripts/pair_builds.py` over the two builds, `--arms faster` and
+the same passes, six rounds and four at a million, at `a8854a4aa`. The
+second build is that commit with line 439 of the fetched
+`vendor/faster/src/core/faster.h` edited by hand, `static constexpr bool
+fold_over_snapshot = true;` to `false`, which no commit holds.)
 
 The arm gives a key to FASTER's own hash, which multiplies once an element,
 as eight elements of two bytes. Over sixteen of one byte it reads points on
 one thread at 1.09x, 1.05x, 1.03x and 1.05x at those four sizes, and loads
 level, ordered and shuffled (`bench/scripts/pair_builds.py`, the two builds
 at `a8854a4aa` and `25f3741c3`, `--arms faster --passes
-load,read,read-threaded,mixes,mixes-scrambled,beside,mixes-threaded`).
+load,read,read-threaded,mixes,mixes-scrambled,beside,mixes-threaded`). Of
+the suite's numbered keys it puts a few under one index entry, which costs a
+lookup of the older of the two a second record: 12 pairs at ten thousand and
+926 at a hundred thousand, and none at a million, where the bytes put none
+at any of them.
 
 A store larger than memory is what FASTER's log is made for -- its tail in
 memory, the rest read from the device with `O_DIRECT`, past the page cache
@@ -536,7 +545,8 @@ record whether that work was standing; the arm that waits for it,
 returning behind its tables' fsyncs, and waits out the compactions they
 queue. So the reads at every rung are of each engine's files and neither's
 memory tables (`memtable_entries` in the audit, zero for both after every
-load).
+load), but for the two arms of the next paragraph, whose reads up to three
+hundred thousand keys are of the memtable.
 
 **A RocksDB that flushes nothing.** Nothing asks RocksDB to flush, and its
 write buffers of 64 MiB hold a store of a few hundred thousand records
@@ -545,12 +555,14 @@ two arms with a `sync` that syncs the log, waits for what the writes queued
 and flushes nothing, so that a small store is read from memory and a larger
 one's newest records are. LMDB's `sync` has no such step, FASTER's is a
 checkpoint that leaves its log in memory, and supdb's seals. The flushing
-arms are the ones of every row from before these, chosen so that each engine
-was read from its files. Over them the arms that keep the memtable are
-faster at ten thousand to three hundred thousand keys on loads, point reads,
-scans and most mixes, by the most at the smallest, and at a million level
-but for the durable scan on one thread, which is slower, and mix D, which is
-faster ([`EVIDENCE.md`](EVIDENCE.md#rocksdbs-settings-paired)).
+arms were chosen so that each engine is read from its files, and their
+`sync` flushes from `51cbf0b17`: a row of `rocksdb-tuned` at a commit before
+it is of a `sync` that syncs the log alone. Over them the arms that keep the
+memtable are faster at ten thousand to three hundred thousand keys on loads,
+point reads, scans and most mixes, by the most at the smallest, and at a
+million level but for the durable scan on one thread, which is slower, and
+mix D, which is faster
+([`EVIDENCE.md`](EVIDENCE.md#rocksdbs-settings-paired)).
 
 Under a memory limit the arms that flush are RocksDB's, since what a kept
 memtable holds is memory the block cache then lacks. With it kept
@@ -633,11 +645,12 @@ beside that, at its defaults:
   (`BlockFetcher::ProcessTrailerIfPresent`), but a compaction checks every
   block it reads; a block found in the block cache is checked by no read,
   whatever the option says; and the memtable carries no protection
-  (`memtable_protection_bytes_per_key` is 0). A load's `sync` flushes, so
-  every RocksDB store a quick pass reads is of table files (`check_reach
-  SIZE rocksdb-tuned` lists them); a block a read fetches from them past the
-  block cache is one the option leaves unchecked, and out of core every
-  block-cache miss is such a read.
+  (`memtable_protection_bytes_per_key` is 0). A load's `sync` flushes but in
+  the two arms that keep the memtable, so every other RocksDB store a quick
+  pass reads is of table files (`check_reach SIZE rocksdb-tuned` lists
+  them); a block a read fetches from them past the block cache is one the
+  option leaves unchecked, and out of core every block-cache miss is such a
+  read.
 - `rocksdb-tuned-enc`. The same, under an Env whose AES-256-CTR has no tag:
   a changed byte decrypts to a changed byte, and the block checksums over
   the plaintext, which would see it, are the ones its reads leave unchecked
