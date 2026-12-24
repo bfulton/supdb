@@ -21093,7 +21093,7 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
 /// Over values that do not compress the block form is no smaller than the
 /// stride form, so the room does not say which to build
 /// (`Maint::z_block_no_smaller`): at a budget a byte under the stride form of
-/// the store, the builds after the first block ones ask for the stride form.
+/// the store, every build asks for the stride form, the first by a sample.
 /// The store is the test above's, its values random.
 #[cfg(target_os = "linux")]
 #[test]
@@ -21131,13 +21131,11 @@ fn a_store_whose_values_do_not_compress_is_built_in_the_stride_form() {
     let c = db.zpage_counts();
     assert!(c.partitions > 2, "several partitions: {c:?}");
     assert_eq!(c.form_files, c.partitions, "a form file each: {c:?}");
-    // The first block build is what says so; one more may have begun beside
-    // it before it was collected.
-    assert!(
-        (1..=2).contains(&c.stride_no_room) && c.stride_files + 2 >= c.partitions,
-        "the block form until one is built, the stride form after: {c:?}"
+    assert_eq!(
+        (c.stride_no_room, c.stride_files),
+        (0, c.partitions),
+        "the stride form from the first build: {c:?}"
     );
-    assert!(c.stride_files > 0, "{c:?}");
     let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
     check(&db, &model, &keys, "incompressible");
     let c = db.zpage_counts();
@@ -21155,13 +21153,21 @@ fn a_store_whose_values_do_not_compress_is_built_in_the_stride_form() {
 /// -- where the same store with the room not asked builds its outputs in
 /// the stride form
 /// (`a_merges_outputs_are_built_in_the_stride_form_at_their_finish`), and a
-/// rule that left the pieces out would.
+/// rule that left the pieces out would. Over values that do not compress the
+/// block form is the larger, and every output is built in the stride form.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_merges_outputs_are_built_in_the_block_form_where_the_room_is_short() {
-    let what = "the room at the outputs' finish";
+    for compress in [true, false] {
+        outputs_where_the_room_is_short(compress);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn outputs_where_the_room_is_short(compress: bool) {
+    let what = &format!("the room at the outputs' finish, compressible {compress}");
     let (dir, mut db, mut model, inject, raw) = land_store_loaded(
-        "auto-finish-stride-room",
+        &format!("auto-finish-stride-room-{compress}"),
         50,
         |o| {
             o.zpages_stride = ZStride::Forced;
@@ -21171,7 +21177,13 @@ fn a_merges_outputs_are_built_in_the_block_form_where_the_room_is_short() {
             o.partition_bytes = Some(1 << 20);
             o.l0_trigger = 1;
         },
-        |db| numbered_load(db, 20_000, 100, 0x5F3),
+        |db| {
+            if compress {
+                compressible_load(db, 20_000, 100, 0x5F3)
+            } else {
+                numbered_load(db, 20_000, 100, 0x5F3)
+            }
+        },
     );
     // The values alone fit it, and the raw records do not, so the store is
     // past its budget and its outputs are given their forms at the finish.
@@ -21187,7 +21199,11 @@ fn a_merges_outputs_are_built_in_the_block_form_where_the_room_is_short() {
     let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
     for chunk in keys.chunks(250) {
         for k in chunk {
-            let v: Vec<u8> = (0..100).map(|_| (rng.next() >> 24) as u8).collect();
+            let v: Vec<u8> = if compress {
+                compressible_value(&mut rng, 100)
+            } else {
+                (0..100).map(|_| (rng.next() >> 24) as u8).collect()
+            };
             db.put(k, &v);
             model.insert(k.clone(), vec![v]);
         }
@@ -21200,9 +21216,11 @@ fn a_merges_outputs_are_built_in_the_block_form_where_the_room_is_short() {
         c.finish_builds >= 1 && c.finish_live == 0 && db.stats().merges_in_flight == 0
     });
     let c = db.zpage_counts();
-    assert!(
-        c.finish_builds >= 1 && c.stride_builds == 0 && c.stride_no_room >= 1,
-        "{what}: every output built in the block form, the refusals counted: {c:?}"
+    assert!(c.finish_builds >= 1, "{what}: {c:?}");
+    assert_eq!(
+        (c.stride_builds == 0, c.stride_no_room >= 1),
+        (compress, compress),
+        "{what}: every output built in the smaller form, a refusal counted: {c:?}"
     );
     let stride_on_disk = live_form_files(&dir)
         .iter()
@@ -21212,7 +21230,11 @@ fn a_merges_outputs_are_built_in_the_block_form_where_the_room_is_short() {
                 == Some(supdb::db::zpages::STRIDE_MAGIC)
         })
         .count();
-    assert_eq!(stride_on_disk, 0, "{what}: no stride file on disk");
+    assert_eq!(
+        stride_on_disk == 0,
+        compress,
+        "{what}: stride files on disk"
+    );
     assert!(
         tick_until(&db, 400, |c| c.sel_installs >= 1
             && c.form_files == c.partitions),
@@ -21226,9 +21248,9 @@ fn a_merges_outputs_are_built_in_the_block_form_where_the_room_is_short() {
     drop(r);
     let c = db.zpage_counts();
     assert_eq!(
-        (c.stride_files, c.stride_reads, c.fallbacks),
-        (0, 0, 0),
-        "{what}: served by the block form: {c:?}"
+        (c.stride_files == 0, c.stride_reads == 0, c.fallbacks),
+        (compress, compress, 0),
+        "{what}: served by the form that was built: {c:?}"
     );
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);

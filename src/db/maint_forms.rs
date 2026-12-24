@@ -3907,14 +3907,46 @@ impl Maint {
         fits
     }
 
-    /// Whether the block builds so far came out no smaller than the stride
-    /// form of their partitions, as they do over values that do not
-    /// compress. The stride form then takes no more of the cache than the
-    /// block form, and its reads decode nothing, so the room does not say
-    /// which to build.
+    /// Whether the block form is no smaller than the stride form of the same
+    /// partitions, as it is over values that do not compress: by the block
+    /// builds so far, and before one by a sample of a partition. The stride
+    /// form then takes no more of the cache than the block form, and its
+    /// reads decode nothing, so the room does not say which to build.
     pub(super) fn z_block_no_smaller(&self) -> bool {
-        let (block, stride) = self.z_block_built;
+        let (block, stride) = match self.z_block_built {
+            (_, 0) => self.z_block_sampled().unwrap_or_default(),
+            built => built,
+        };
         stride > 0 && block >= stride
+    }
+
+    /// What the largest partition comes to in the block form, by a sample of
+    /// it, and in the stride form: each with what stands beside it, as
+    /// `z_block_built` sums them. A store whose builds all took the stride
+    /// form has no block file to say, and one reading of the room short of
+    /// it by a burst's pieces then turned every output of a merge to the
+    /// larger form.
+    #[cold]
+    #[inline(never)]
+    fn z_block_sampled(&self) -> Option<(u64, u64)> {
+        let _op = self.op();
+        let parts = self.segs().iter().filter(|s| s.level > 0);
+        let s = parts.max_by_key(|s| s.blob.keys())?;
+        let (id, end) = Db::name_id(&s.name).zip(Db::name_end_seq(&s.name))?;
+        let shape = zfile::FillShape {
+            coding: self.opts.z_coding(),
+            raw_tails: self.opts.zpages_raw_tails,
+            parse: true,
+            parse_chains: ZPARSE_CHAINS,
+            own_decode: true,
+            ..Default::default()
+        };
+        let sample = zfile::sample(s.blob.for_zfile(), id, end, 0, shape).ok()?;
+        if sample.declined.is_some() {
+            return None;
+        }
+        let block = sample.w_z.saturating_add(s.ord.file_bytes());
+        Some((block, self.z_stride_bytes(s)))
     }
 
     /// What a build on this thread asks of the stride form now: what the
