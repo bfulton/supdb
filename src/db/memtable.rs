@@ -344,16 +344,21 @@ impl StoreBytes {
     /// and counted, each shed would ask for another.
     #[inline]
     pub(super) fn forms_beside(&self, own: usize) -> usize {
-        let held = match self.forms_held.load(AtomicOrdering::Relaxed) {
+        self.held_beside(own) + self.forms_made.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Of `forms_beside`, the ones pins hold.
+    #[inline]
+    pub(super) fn held_beside(&self, own: usize) -> usize {
+        match self.forms_held.load(AtomicOrdering::Relaxed) {
             0 => 0,
-            held => self.held_beside(held, own),
-        };
-        held + self.forms_made.load(AtomicOrdering::Relaxed)
+            held => self.held_of(held, own),
+        }
     }
 
     #[cold]
     #[inline(never)]
-    fn held_beside(&self, held: usize, own: usize) -> usize {
+    fn held_of(&self, held: usize, own: usize) -> usize {
         let grant = self.cache_grants[0].load(AtomicOrdering::Relaxed);
         held.min(own.min(grant) / 4)
     }

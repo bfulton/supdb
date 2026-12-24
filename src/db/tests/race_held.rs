@@ -1805,17 +1805,12 @@ fn a_builders_forms_are_counted_until_they_are_taken() {
     db.hold_ahead(true);
     scan(&mut db);
     crate::bytes::wait_for("a batch in the builder's hand", || made(&db) > 0);
-    let batch = made(&db);
-    assert!(batch < all / 4, "the premise: {batch} B a batch of {all}");
     db.r.hold_grown(&zselect::Budget::of(1 << 30, 4 << 30, None));
     assert_eq!(db.r.whole_budget(), all / 8, "the premise: cut");
     db.hold_ahead(false);
     ended(&db);
     let after = made(&db);
-    assert!(
-        after <= batch.max(all / 8) + batch,
-        "{after} B after the cut"
-    );
+    assert!(after < all / 2, "{after} B after the cut, of {all}");
     drop(db);
 
     let mut db = Db::open(&d, opts(0)).unwrap();

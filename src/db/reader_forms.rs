@@ -3897,12 +3897,9 @@ impl Reader {
         let grant = || grant.load(AtomicOrdering::Relaxed);
         // At half a step: a reading leaves a whole one, and asked at that the
         // room was read at every block built.
-        // The forms beside the writer's cache are of its grant too.
-        let beside = match self.counted {
-            true => 0,
-            false => bytes.forms_beside(own),
-        };
-        let held = held.load(AtomicOrdering::Relaxed) + beside;
+        // The forms pins hold beside the writer's cache are of its grant too;
+        // a handle that asks with some held asks a little sooner.
+        let held = held.load(AtomicOrdering::Relaxed) + bytes.held_beside(own);
         let near = held + bytes.cache_seed() as usize / 2 > grant();
         if own > 0 && near && grant() < own {
             let left = self.shared.budget(&self.opts).map_or(0, |b| b.budget);
@@ -4020,8 +4017,8 @@ impl Reader {
     pub(super) fn cache_within_own(&self) -> bool {
         let own = self.cache_own();
         !self.counted
-            && self.fs().cache_bytes.get() + self.shared.own().forms_beside(own) <= own
             && self.opts.memory_budget.is_none()
+            && self.fs().cache_bytes.get() + self.shared.own().forms_beside(own) <= own
     }
 
     /// The store's own budget for the block cache, before it has grown: the
