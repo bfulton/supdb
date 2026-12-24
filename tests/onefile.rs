@@ -516,8 +516,15 @@ fn a_slot_that_names_room_since_written_over_is_refused_in(small: fn(bool) -> Op
     let e = Db::open(&d, small(true))
         .err()
         .expect("a slot of another time");
+    // Under a cipher the look is for the envelope, and says no more.
+    let why = if tag.is_empty() {
+        "which store.one does not hold there"
+    } else {
+        "which is missing"
+    };
+    let e = e.to_string();
     assert!(
-        e.to_string().contains("refused") && e.to_string().contains("missing"),
+        e.contains("refused: the manifest slot") && e.contains(why),
         "{e}"
     );
     assert_eq!(
@@ -1300,8 +1307,7 @@ fn a_close_lists_what_was_built_since_the_last_landing_in(small: fn(bool) -> Opt
 }
 
 /// A place whose first page is not the file the slot listed there is
-/// refused by the slot's own row (`One::on_device`), in the words a
-/// missing file is refused in, before a segment is opened: what an open
+/// refused by the slot's own row (`One::on_device`), before a segment is opened: what an open
 /// that falls back past a damaged slot finds where the room has been
 /// another file's since. Here the page is another segment's, written
 /// over a named one's with the store closed.
@@ -1434,10 +1440,10 @@ fn segments(d: &Path, kind: &str) -> Vec<(String, u64, Vec<u8>)> {
         .collect()
 }
 
-/// What an open that refuses `name` as missing answers, and the directory
-/// left as found.
+/// What an open that refuses `name` as not in its place answers, `why` in
+/// its words, and the directory left as found.
 #[track_caller]
-fn refused_as_missing(d: &Path, opts: Options, name: &str) {
+fn refused_by_place(d: &Path, opts: Options, name: &str, why: &str) {
     let before = listing(d);
     let e = match Db::open(d, opts) {
         Err(e) => e.to_string(),
@@ -1445,7 +1451,7 @@ fn refused_as_missing(d: &Path, opts: Options, name: &str) {
     };
     assert!(
         e.contains("refused: the manifest slot")
-            && e.contains(&format!("names {name}, which is missing"))
+            && e.contains(&format!("names {name}, {why}"))
             && e.contains("nothing was removed"),
         "{e}"
     );
@@ -1455,7 +1461,7 @@ fn refused_as_missing(d: &Path, opts: Options, name: &str) {
 /// Two partitions of one merge may have one length and one first page, which
 /// is all a slot's row holds a file by. A place whose room was given to such
 /// a file holds the other's keys: an open that passes a torn
-/// slot over refuses it in the words a missing file is refused in, whatever the
+/// slot over refuses it, whatever the
 /// key check, and does not answer a store short of the keys that were there.
 /// With every place as it was the same open is whole, an emptied partition
 /// and a piece of deletes among them, and a place whose first key's piece is
@@ -1565,9 +1571,23 @@ fn a_place_holding_another_partitions_keys_is_refused_past_a_torn_slot() {
         for ((name, at, _), other) in &pairs {
             copy_files(&d, &c);
             write_place(&c, *at, other);
-            refused_as_missing(&c, with(check), name);
+            refused_by_place(&c, with(check), name, "which store.one does not hold there");
         }
     }
+    // A page behind the first written by another file, as a small file
+    // given a part of the room is laid: neither the first page nor the
+    // fences' keys tell it.
+    let whole = files.iter().max_by_key(|f| f.2.len()).unwrap();
+    let mut said = Vec::new();
+    for page in 1..whole.2.len() / 4096 {
+        copy_files(&d, &c);
+        write_place(&c, whole.1 + page as u64 * 4096, &[0xa5; 4096]);
+        for check in [KeyCheck::AtOpen, KeyCheck::AtFirstRead, KeyCheck::Never] {
+            refused_by_place(&c, with(check), &whole.0, "past a damaged slot, and");
+        }
+        said.push(page);
+    }
+    assert!(said.len() > 3, "premise: a partition of pages: {said:?}");
     // A byte of the first key flipped, its piece's checksum left.
     copy_files(&d, &c);
     let (name, at, bytes) = &pairs[0].0;
@@ -1662,7 +1682,7 @@ fn a_partition_written_again_at_its_length_is_not_taken_for_the_older_one() {
         .find(|(o, n)| fences(&o.0) == fences(&n.0) && o.0 != n.0 && o.2.len() == n.2.len())
         .expect("premise: a partition written again at its length");
     write_place(&c, old.1, &new.2);
-    refused_as_missing(&c, opts, &old.0);
+    refused_by_place(&c, opts, &old.0, "which store.one does not hold there");
 }
 
 // The data file's failures: a sync of it that fails, through a segment's

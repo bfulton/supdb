@@ -8,7 +8,7 @@
 /// CRC-32C (Castagnoli) over stored bytes.
 ///
 /// Nothing outside the 120-byte superblock used to be checksummed, so a bit
-/// flip, a torn write, or a reused slot produced silently wrong data. LZ4 will
+/// flip or a torn write produced silently wrong data. LZ4 will
 /// decode many corrupted inputs into plausible bytes, so a successful
 /// decompression is not evidence of integrity.
 ///
@@ -380,8 +380,7 @@ pub struct BlockLoc {
     pub off: u64,
     pub stored: u32,
     pub uncompressed: u32,
-    /// Space reserved for this block; >= stored, rounded to a size class so
-    /// the slot can be handed to a later block of similar size.
+    /// Equal to `stored` in every segment written, and ignored by readers.
     pub cap: u32,
     /// Payload is compressed in fixed-size chunks with a directory, so a
     /// point read decompresses one chunk instead of the whole block.
@@ -398,18 +397,11 @@ pub struct BlockLoc {
     /// Per-chunk checksums for this block are stored in the block table.
     ///
     /// When set, a read verifies only the chunks its extent touches instead of
-    /// the whole block. `write_block` chunks the *compressed* path for exactly
+    /// the whole block. The writer chunks the *compressed* path for exactly
     /// this reason -- decompressing 64KiB to reach 960 bytes was 68x read
     /// amplification -- and the same argument was never made about the
     /// checksum, which hashed 64KiB to hand back 100 bytes.
     pub chunk_crc: bool,
-    /// This block holds a single key's extent.
-    ///
-    /// A solo block can never produce a cache hit for another key, so caching
-    /// one is pure loss: it costs an allocation and evicts a shared block that
-    /// would have been reused. Solo blocks decompress into a per-thread
-    /// scratch buffer and are never retained.
-    pub solo: bool,
 }
 
 impl BlockLoc {
@@ -507,9 +499,12 @@ pub fn decompress_into(src: &[u8], dst: &mut Vec<u8>, uncompressed: usize) -> cr
 ///
 /// The chunk size is the read-amplification dial. A wide key holds under a
 /// kilobyte, so a 4 KiB chunk inflates 4 KiB to hand back 960 bytes. Smaller
-/// chunks decompress less per read and compress slightly worse; the reader
-/// takes the size from the block header, so this is a write-time choice and
-/// old blocks stay readable.
+/// chunks decompress less per read and compress slightly worse.
+///
+/// It is part of the format: what a file whose flags name no other size is
+/// cut at (`format::chunk_of`), and what a verbatim block's checksum row is
+/// cut at in every file. A file of another size names it by
+/// `format::chunk_flags`.
 pub const CHUNK: usize = 4096;
 
 /// The most an LZ4 block decodes to, per stored byte. A sequence of
@@ -524,9 +519,9 @@ pub const LZ4_MAX_RATIO: usize = 255;
 /// How many chunk checksums a block may carry beside it.
 ///
 /// Sixteen covers a 64KiB block at `CHUNK` bytes each, which is every packed
-/// block. A solo block holding one oversized value can exceed it and falls
-/// back to the whole-block checksum -- correctly, because a solo block holds a
-/// single key's extent, so verifying all of it *is* verifying what was read.
+/// block. A block of one oversized extent can exceed it and falls back to the
+/// whole-block checksum -- correctly, because it holds a single key's extent,
+/// so verifying all of it *is* verifying what was read.
 pub const MAX_CHUNK_CRCS: usize = 16;
 
 /// Per-chunk checksums for a block stored verbatim.
@@ -619,14 +614,12 @@ pub fn read_chunked_range(
     dst: &mut [u8],
     verify: bool,
 ) -> crate::Result<(usize, usize)> {
-    // These bytes may not be a chunk directory at all -- under Retain::Reclaim
-    // the space a superseded value occupied can have been written over. Decode
-    // defensively and report it, rather than trusting a length read out of
-    // whatever now lives here.
+    // Damaged bytes may be no chunk directory at all: read defensively and
+    // reported, no length of theirs trusted.
     let bad = |what: &str| {
         crate::Error::from(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("not a valid chunked block ({what}); its space may have been reused"),
+            format!("not a valid chunked block ({what})"),
         ))
     };
     if blk.len() < 8 {

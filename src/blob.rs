@@ -2726,7 +2726,6 @@ impl<B: Bytes> Blob<B> {
                 chunked: false,
                 crc: block::crc32(&[]),
                 chunk_crc: false,
-                solo: false,
             });
         }
         Err(corrupt(&format!(
