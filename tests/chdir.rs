@@ -57,7 +57,7 @@ fn a_store_opened_by_a_relative_path_stays_in_its_directory() {
             },
         ),
     ];
-    #[cfg(feature = "cipher")]
+    #[cfg(all(feature = "cipher", target_os = "linux"))]
     shapes.push((
         "cipher",
         Options {

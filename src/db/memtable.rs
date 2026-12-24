@@ -9013,7 +9013,8 @@ pub fn count_stripe_waits(count: Option<std::sync::Arc<AtomicU64>>) {
 #[cold]
 #[inline(never)]
 pub(super) fn stripe_waited() {
-    STRIPE_WAITS.with(|w| {
+    // Gone where the wait is a read's at its thread's end.
+    let _ = STRIPE_WAITS.try_with(|w| {
         if let Some(c) = w.borrow().as_ref() {
             c.fetch_add(1, AtomicOrdering::Relaxed);
         }

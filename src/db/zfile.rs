@@ -3076,11 +3076,8 @@ impl Memo {
         let Ok(off) = u16::try_from(off) else {
             return;
         };
-        if self.keys.is_empty() {
-            if self.no_keys || !self.within() {
-                return;
-            }
-            self.keys = vec![KeyAt::default(); ZKEYS_SLOTS];
+        if self.keys.is_empty() && !self.makes_keys() {
+            return;
         }
         let (i, tag) = Memo::key_slot(h);
         self.keys[i] = KeyAt {
@@ -3090,6 +3087,18 @@ impl Memo {
             index,
             tag,
         };
+    }
+
+    /// The key table made at the first key, where the memo's memory has room
+    /// for one.
+    #[cold]
+    #[inline(never)]
+    fn makes_keys(&mut self) -> bool {
+        if self.no_keys || !self.within() {
+            return false;
+        }
+        self.keys = vec![KeyAt::default(); ZKEYS_SLOTS];
+        true
     }
 
     /// A page touched, for the footprint; nothing while it is not kept.
@@ -6823,8 +6832,10 @@ pub(super) struct ZEvents {
     /// trims gave back.
     pub rewarm_trims: AtomicU64,
     pub rewarm_trim_bytes: AtomicU64,
-    /// The looks at the page cache's unused room that read it, the fills
-    /// begun, and those ended for want of room (`Maint::fill_look`).
+    /// The looks at the page cache's unused room, the fills begun, and
+    /// those ended for want of room (`Maint::fill_look`). No look is one
+    /// that read the room and went no further, the count of the files'
+    /// pages put off.
     pub fill_looks: AtomicU64,
     pub fills: AtomicU64,
     pub fill_ends: AtomicU64,
