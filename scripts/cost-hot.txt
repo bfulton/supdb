@@ -963,39 +963,46 @@ scan_at_probe::scans
 # a mapping cut where it is dry. They took the allocator's arenas and their
 # locks, which a trim of it holds while it walks them.
 +land: alloc::raw_vec::RawVec::grow_one (over the engine) 0.000721
-+land_many: alloc::raw_vec::RawVecInner::finish_grow 0.00356
++land: alloc::raw_vec::RawVec::grow_one 0.0024
++land_many: alloc::raw_vec::RawVec::grow_one 0.00768
++land: alloc::raw_vec::RawVecInner::finish_grow 0.00134
++land_many: alloc::raw_vec::RawVecInner::finish_grow 0.00712
 +land: core::ptr::drop_glue (over the engine) 0.168
 +land_many: core::ptr::drop_glue (over the engine) 0.406
-+land: std::sync::once::Once::call_once_force::{closure#0} (over the engine) 0.00328
-+land_many: std::sync::once::Once::call_once_force::{closure#0} (over the engine) 0.0132
++land: std::sync::once::Once::call_once_force::{closure#0} (over the engine) 0.0116
++land_many: std::sync::once::Once::call_once_force::{closure#0} (over the engine) 0.0461
 +land: supdb::db::BuildCtx::built 0.0704
 +land_many: supdb::db::BuildCtx::built 0.164
-+land: supdb::db::BuildCtx::materialize 0.0548
-+land_many: supdb::db::BuildCtx::materialize 0.132
++land: supdb::db::BuildCtx::materialize 0.0784
++land_many: supdb::db::BuildCtx::materialize 0.19
 +land: supdb::db::CopyBuild::new 0.36
 +land_many: supdb::db::CopyBuild::new 0.838
 +land: supdb::db::FormBuf::regrow 0.465
 +land_many: supdb::db::FormBuf::regrow 1.11
 +land: supdb::db::FormBuf::whose 0.333
 +land_many: supdb::db::FormBuf::whose 0.798
-+land: supdb::db::FormPool::cut 0.0553
-+land_many: supdb::db::FormPool::cut 0.157
++land: supdb::db::FormPool::cut 0.0663
++land_many: supdb::db::FormPool::cut 0.167
 +land: supdb::db::FormPool::put 0.0022
 +land_many: supdb::db::FormPool::put 0.0132
-+land: supdb::db::FormPool::put_part 0.00327
-+land_many: supdb::db::FormPool::put_part 0.023
++land: supdb::db::FormPool::put_part 0.00401
++land_many: supdb::db::FormPool::put_part 0.0281
 +land: supdb::db::FormPool::take 0.441
 +land_many: supdb::db::FormPool::take 1.04
 +land: supdb::db::FormPool::take_part 0.00545
 +land_many: supdb::db::FormPool::take_part 0.0446
-+land: supdb::db::blocks::alloc 0.00732
-+land_many: supdb::db::blocks::alloc 0.0196
++land: supdb::db::blocks::alloc 0.00866
++land_many: supdb::db::blocks::alloc 0.0213
 +land: supdb::db::blocks::free 0.00876
 +land_many: supdb::db::blocks::free 0.00912
 # A buffer's length is of 32 bits, widened at an append: an instruction in two
 # entries.
 +land: supdb::db::CopyBuild::push 0.5
 +land_many: supdb::db::CopyBuild::push 0.999
+# The carry of a commit's tables lets go of the forms it holds no more, whose
+# buffers are the pool's: compiled otherwise, a quarter of an instruction less
+# in `land`.
++land_many: supdb::db::Reader::rebase_tables 0.293
 # A cut or a seek that stops at a record that does not read says so, and its
 # caller answers the damage: a test a cut of a copied block. The start of a scan
 # through the block cache is laid otherwise for it, 8 fewer an operation in
