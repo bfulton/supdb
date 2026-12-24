@@ -366,7 +366,9 @@ impl Maint {
         // writes -- until a range is behind (`Reader::range_behind`): each
         // seal leaves a piece in every range and its plan starts one merge,
         // of a range or two, so that with nothing chained the ranges of a
-        // store of many hold about as many pieces each as there are ranges. A
+        // store of many hold about as many pieces each as there are ranges --
+        // or a partition an older release left holds a deleted key, which no
+        // piece makes due (`Reader::bare_due`). A
         // settle joins the merge in flight itself and goes on with the
         // ranges due by their deletes (`settle_merges`).
         if merged && done.is_ok() && !between {
@@ -385,7 +387,7 @@ impl Maint {
                 && (reads
                     || writes
                     || self.range_behind(base.saturating_mul(2))
-                    || self.odd_behind());
+                    || self.bare_due());
             if plans {
                 self.merge_why.1 = true;
                 self.unasked = self.landed_unasked && !self.seal_landed;
@@ -395,8 +397,10 @@ impl Maint {
                 SealCounts::add(&self.shared.seal_counts.plans, 1);
                 self.plan_made();
             }
-            // Behind every merge that is due.
-            if done.is_ok() && (plans || !(self.range_behind(base) || self.odd_behind())) {
+            // Behind the merges planned here: none is begun beside one in
+            // flight. A range left to the next seal's plan holds none back,
+            // since no join is over a range a piece lies over.
+            if done.is_ok() {
                 done = self.join_ranges(false).map(|_| ());
             }
         }
@@ -2348,7 +2352,7 @@ impl Maint {
         self.idle_life = life;
         let op = self.op();
         let base = self.opts.l0_trigger.max(1);
-        let done = self.plan_merges(base);
+        let done = self.plan_and_join(base);
         SealCounts::add(&self.shared.seal_counts.plans, 1);
         self.plan_made();
         if let Err(e) = done {
@@ -2462,10 +2466,14 @@ impl Maint {
         if !self.failing.is_empty() && self.opts.compact() {
             self.settle_failed()?;
         }
-        if !(self.opts.compact() && self.opts.merge_chains() && self.range_behind(usize::MAX)) {
+        if !(self.opts.compact() && self.opts.merge_chains()) {
             return Ok(());
         }
-        self.settle_dead()
+        if self.range_behind(usize::MAX) {
+            return self.settle_dead();
+        }
+        // What the merge landed here emptied, as the merges a settle makes.
+        self.fold_emptied()
     }
 
     /// Every merge and promotion that failed for what may pass, made again
@@ -2598,7 +2606,7 @@ impl Maint {
         let op = self.op();
         if self.opts.compact() && self.opts.merge_chains() && self.range_behind(usize::MAX) {
             self.unasked = !self.seal_landed;
-            let done = self.plan_merges(usize::MAX);
+            let done = self.plan_and_join(usize::MAX);
             self.unasked = false;
             if let Some(e) = done.err().filter(vault::is_sync_failure) {
                 self.post(e);
@@ -2802,7 +2810,6 @@ impl Maint {
                 .collect::<Vec<_>>()
         );
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
-        let store_bytes = Db::store_bytes_of(&self.dir, &segs);
         let data_bytes = Db::data_bytes_of(&segs);
         self.shared
             .raw_ahead
@@ -2877,7 +2884,6 @@ impl Maint {
                     cur.replaced_after(swapped_live.then_some(&cur.mem), from),
                 ),
                 mean_key_bytes,
-                store_bytes,
                 data_bytes,
                 l0_aligned,
                 parts,
@@ -3353,6 +3359,19 @@ impl Maint {
             if after <= before || after >= self.merges_room() {
                 break;
             }
+        }
+        Ok(())
+    }
+
+    /// `plan_merges` outside a landing. A plan lands the merges it finds
+    /// ended (`plan_once`), and then looks for what may be joined as their
+    /// landing would have (`collect`): in a store at rest none follows.
+    fn plan_and_join(&mut self, trigger: usize) -> Result<()> {
+        let landed = |m: &Maint| m.shared.seal_counts.merges.load(AtomicOrdering::Relaxed);
+        let before = landed(self);
+        self.plan_merges(trigger)?;
+        if landed(self) != before {
+            self.join_ranges(false)?;
         }
         Ok(())
     }
