@@ -50,6 +50,11 @@ the open, and refuses a newer one by its version.
   first key. `sync` and `mark` refuse one after a write that failed inside a
   marked batch, where the call made again answered `Ok` over a batch written
   twice.
+- `SegmentWriter::mark` refuses a marker behind a key that has not exactly one
+  inline value, or in a file with a head reserve: the recovery could not answer
+  those.
+- `Db::open` refuses a store whose two manifest files are gone, and leaves it as
+  found. 0.1.0's opened one with the commits its log held.
 - `Db::create` and `Db::open` refuse an option out of its bounds, by its name and
   with `ErrorKind::Unsupported`, before they touch the store. 0.1.0 took
   `inline_bytes` over 1,073,741,823, `partition_bytes` under 1 KiB,
