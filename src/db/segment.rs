@@ -857,9 +857,9 @@ impl ZJob {
     /// Joined, with the failure of a build that had one.
     pub(super) fn join(self) -> Option<std::io::Error> {
         match self {
-            ZJob::Build(h) => h.join().ok()?.err(),
+            ZJob::Build(h) => thread_joined("joins a build of a form", h).ok()?.err(),
             ZJob::Warm(h) => {
-                let _ = h.join();
+                let _ = thread_joined("joins a build of a form", h);
                 None
             }
         }

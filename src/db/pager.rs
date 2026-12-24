@@ -173,6 +173,11 @@ thread_local! {
     /// the check in `Paged::ensure` that nothing is lent to a thread with
     /// neither.
     static PINS: Cell<u32> = const { Cell::new(0) };
+
+    /// Those of them that are the store's own, a merge's or a builder's
+    /// hold or a slot of the writer's or its threads', under debug
+    /// assertions: what a wait of the store's asks (`holds_nothing`).
+    static LENT: Cell<u32> = const { Cell::new(0) };
 }
 
 #[cfg(feature = "cipher")]
@@ -205,6 +210,9 @@ pub(crate) enum Hold {}
 
 #[cfg(not(feature = "cipher"))]
 impl Hold {
+    pub(crate) fn alone(self) -> Hold {
+        match self {}
+    }
     pub(crate) fn beside(&self) -> bool {
         match *self {}
     }
@@ -244,12 +252,37 @@ pub(crate) struct Hold {
     streamed: Arc<AtomicU64>,
     /// `PUT` as it stood at the last rest that waited, or at the taking.
     put: Cell<u64>,
+    /// Whether the hold is one its thread's waits are asked about
+    /// (`LENT`); all but an open's are (`alone`).
+    #[cfg(debug_assertions)]
+    asked: Cell<bool>,
     /// The thread's own: the debug count of pins is the thread's.
     _thread: std::marker::PhantomData<*const ()>,
 }
 
 #[cfg(feature = "cipher")]
 impl Hold {
+    /// This thread's counts of what it holds, for the checked build.
+    #[inline(always)]
+    fn counted(&self, _taken: bool) {
+        debug_pinned(_taken);
+        #[cfg(debug_assertions)]
+        if self.asked.get() {
+            debug_lent(_taken);
+        }
+    }
+
+    /// The hold of a thread no other fills the cache beside, an open's: its
+    /// waits keep nothing from anybody, and a checked build asks nothing of
+    /// them (`holds_nothing`).
+    pub(crate) fn alone(self) -> Hold {
+        #[cfg(debug_assertions)]
+        if self.asked.replace(false) {
+            debug_lent(false);
+        }
+        self
+    }
+
     /// The hold at the era as it stands: a store, and the era read again,
     /// so an era the evictor moved between the two is not the one left
     /// standing. Sequentially consistent, as the evictor's move and its
@@ -300,10 +333,10 @@ impl Hold {
     pub(crate) fn idle<T>(&self, wait: impl FnOnce() -> T) -> T {
         self.rested();
         self.at.store(0, Ordering::SeqCst);
-        debug_pinned(false);
+        self.counted(false);
         let r = wait();
         self.pin();
-        debug_pinned(true);
+        self.counted(true);
         self.idled.set(true);
         r
     }
@@ -365,7 +398,7 @@ impl Hold {
 #[cfg(feature = "cipher")]
 impl Drop for Hold {
     fn drop(&mut self) {
-        debug_pinned(false);
+        self.counted(false);
         self.at.store(0, Ordering::SeqCst);
         lock(&self.pager.holds).retain(|a| !Arc::ptr_eq(a, &self.at));
     }
@@ -394,20 +427,94 @@ fn idle_class_holds_nothing() {
 
 /// Count a pin of the other kind taken or given up, under debug assertions:
 /// `db::Readers::pin` and `unpin`.
-#[inline]
-pub(crate) fn debug_pinned(taken: bool) {
+#[inline(always)]
+pub(crate) fn debug_pinned(_taken: bool) {
     #[cfg(debug_assertions)]
-    {
-        let _ = PINS.try_with(|p| {
-            p.set(if taken {
-                p.get() + 1
-            } else {
-                p.get().saturating_sub(1)
-            })
-        });
+    let _ = PINS.try_with(|p| counted_pin(p, _taken));
+}
+
+/// A test's: the pins this thread counts as standing.
+#[cfg(all(test, debug_assertions))]
+pub(crate) fn pins_here() -> u32 {
+    PINS.with(|p| p.get())
+}
+
+/// `debug_pinned` of a pin that is the store's own (`LENT`).
+#[cfg(debug_assertions)]
+#[inline(always)]
+pub(crate) fn debug_lent(taken: bool) {
+    let _ = LENT.try_with(|p| counted_pin(p, taken));
+}
+
+/// One given up that was never counted would leave the count above what the
+/// thread holds at the next one taken, and the checks that read it blind.
+/// Inline, and the refusal out of the way: a pin's place against the accesses
+/// around it is what the litmus tests move by single turns.
+#[cfg(debug_assertions)]
+#[inline(always)]
+fn counted_pin(p: &Cell<u32>, taken: bool) {
+    #[cold]
+    #[inline(never)]
+    fn never_counted() {
+        if !unwinding() {
+            panic!("a pin given up that this thread never counted");
+        }
     }
+    match (taken, p.get()) {
+        (true, n) => p.set(n + 1),
+        (false, 0) => never_counted(),
+        (false, n) => p.set(n - 1),
+    }
+}
+
+/// Whether this thread is unwinding: a check of its counts then would abort
+/// the process over the panic it is in.
+#[cfg(debug_assertions)]
+fn unwinding() -> bool {
+    std::thread::panicking()
+}
+
+/// Under debug assertions, that a thread of the store about to wait, for
+/// another thread or for the device, holds nothing of a cache of plaintext:
+/// the evictor waits for whoever does, so the cache gives nothing back for
+/// as long, and grows by whatever is read beside the wait. Asked at every
+/// sync (`vault::door`) and at the joins and the parks the store's work
+/// waits by, so that a wait under a pin that does not say it holds nothing
+/// (`db::Reader::unlent`, `Hold::idle`) fails the test that reaches it.
+#[inline]
+pub(crate) fn holds_nothing(_what: &'static str) {
+    #[cfg(all(debug_assertions, any(test, feature = "testing")))]
+    {
+        #[cfg(feature = "testing")]
+        WAITS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(_what);
+        if LENT.try_with(|p| p.get()).is_ok_and(|n| n > 0) && !unwinding() {
+            panic!("the store's own thread {_what} while it holds the cache of its plaintext");
+        }
+    }
+}
+
+/// The waits `holds_nothing` has asked of, in this process
+/// (`db::waits_asked`).
+#[cfg(all(debug_assertions, feature = "testing"))]
+static WAITS: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A test's: the kinds of wait of the stores of this process that a checked
+/// build has asked whether the thread that waits holds nothing of a cache.
+#[cfg(feature = "testing")]
+pub(crate) fn waits_asked() -> Vec<&'static str> {
+    #[cfg(debug_assertions)]
+    return WAITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .collect();
     #[cfg(not(debug_assertions))]
-    let _ = taken;
+    Vec::new()
 }
 
 /// The store's reader table, as the evictor needs it: a new epoch, and the
@@ -474,6 +581,12 @@ impl Drop for Hurry {
 /// The longest a reader waits for a crowded cache (`Pager::breathe`).
 #[cfg(feature = "cipher")]
 const BREATH: Duration = Duration::from_millis(20);
+
+/// Between two looks of a wait for the cache.
+#[cfg(feature = "cipher")]
+fn look_again() {
+    std::thread::sleep(Duration::from_micros(200));
+}
 
 /// A pager's counts, read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1006,6 +1119,12 @@ impl Pager {
             && self.could_give().saturating_add(FULL) >= self.budget()
     }
 
+    /// A test's: the units a drop asked for and the evictor has not taken.
+    #[cfg(all(test, feature = "cipher", target_os = "linux"))]
+    pub(crate) fn asked_back(&self) -> usize {
+        self.dropped.load(Ordering::Acquire)
+    }
+
     /// A test's: the cache full at its floor from here on.
     #[cfg(all(test, target_os = "linux", feature = "cipher", feature = "testing"))]
     pub(crate) fn press(&self) {
@@ -1123,10 +1242,12 @@ impl Pager {
             rests: Arc::new(AtomicU64::new(0)),
             streamed: Arc::new(AtomicU64::new(0)),
             put: Cell::new(PUT.get()),
+            #[cfg(debug_assertions)]
+            asked: Cell::new(true),
             _thread: std::marker::PhantomData,
         };
         h.pin();
-        debug_pinned(true);
+        h.counted(true);
         h
     }
 
@@ -1450,7 +1571,7 @@ impl Pager {
         let began = std::time::Instant::now();
         while self.swamped() && began.elapsed() < BREATH {
             self.nudge();
-            std::thread::sleep(Duration::from_micros(200));
+            look_again();
         }
     }
 
@@ -1483,7 +1604,7 @@ impl Pager {
         let began = std::time::Instant::now();
         while past() && began.elapsed() < BREATH && !leave() {
             self.nudge();
-            std::thread::sleep(Duration::from_micros(200));
+            look_again();
         }
         BREATHED.set(past().then(std::time::Instant::now));
     }
@@ -1828,6 +1949,15 @@ pub(crate) struct Back {
     /// What the envelope is called in a failure's message, where the
     /// store named it (`named`).
     named: Option<String>,
+    /// The envelope of a file the store can make again, a form file
+    /// (`remade`): a chunk of it that fails its tag is that file's failure
+    /// and not the store's, the read answered as a range the file cannot
+    /// lend, and the form's reader takes the file out of service and reads
+    /// the partition raw (`ZFile::page_bytes`). Every other file's failure
+    /// poisons the store. Said by whoever opens the envelope, from its kind:
+    /// the view over it is made where the file is first read, which is
+    /// under whatever name its writer gave it.
+    remade: bool,
     _room: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
@@ -1877,7 +2007,7 @@ impl Back {
         // it. Without the tag, a sparse file of terabytes under a header
         // that agrees with it had the view allocate gigabytes, an abort and
         // not a refusal. The price is a chunk decrypted a file, at its open.
-        let hdr = crypt::checked_header(&crate::bytes::SliceBytes(&map))?;
+        let hdr = crypt::of_a_store(crypt::checked_header(&crate::bytes::SliceBytes(&map)))?;
         if hdr.chunk_shift() != CHUNK_SHIFT {
             return Err(Error::new(
                 ErrorKind::InvalidData,
@@ -1895,6 +2025,7 @@ impl Back {
             path: path.to_path_buf(),
             at,
             named: None,
+            remade: false,
             _room: room,
         })
         .and_then(|b| {
@@ -1914,12 +2045,35 @@ impl Back {
         self.hdr.plain_len()
     }
 
+    /// Every chunk held to its tag, beside the cache: decrypted one after
+    /// another into one buffer, which nobody reads.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn whole(&self) -> Result<()> {
+        let _ = self.map.advise(memmap2::Advice::Sequential);
+        let mut buf = crypt::Wiped(vec![0u8; self.hdr.chunk_len()]);
+        let mut left = self.hdr.plain_len();
+        let mut c = 0;
+        while left > 0 {
+            let n = left.min(buf.0.len() as u64) as usize;
+            self.open_chunk(c, self.stored(c, n, "")?, &mut buf.0[..n], "")?;
+            (c, left) = (c + 1, left - n as u64);
+        }
+        Ok(())
+    }
+
     /// The envelope named in what its failures say, in place of the label
     /// of the view it backs: a view made before its file had an envelope
     /// has a label that names none.
     #[cfg(feature = "cipher")]
     pub(crate) fn named(mut self, name: String) -> Back {
         self.named = Some(name);
+        self
+    }
+
+    /// Whether the store can make the file again (`Back::remade`).
+    #[cfg(feature = "cipher")]
+    pub(crate) fn remade(mut self, yes: bool) -> Back {
+        self.remade = yes;
         self
     }
 
@@ -1994,13 +2148,6 @@ pub(crate) struct Paged {
     around: Flag,
     /// What the file is called, for an error.
     label: String,
-    /// A file the store can make again, a form file (`zpg-<..>.zpg`, kept as
-    /// `x-<token>.z`, by either name): a chunk
-    /// of it that fails its tag is that file's failure and not the store's,
-    /// the read answered as a range the file cannot lend, and the form's
-    /// reader takes the file out of service and reads the partition raw
-    /// (`ZFile::page_bytes`). Every other file's failure poisons the store.
-    regenerable: bool,
     /// Chunks present, for the drop's count; kept by the fills and the
     /// frees.
     present: AtomicUsize,
@@ -2185,7 +2332,6 @@ impl Paged {
             back: OnceLock::new(),
             around: Flag(AtomicBool::new(false)),
             label: label.to_string(),
-            regenerable: label.ends_with(".zpg") || label.ends_with(".z"),
             present: AtomicUsize::new(if first == EMPTY { 0 } else { chunks }),
             given: AtomicU64::new(0),
             #[cfg(test)]
@@ -2517,7 +2663,7 @@ impl Paged {
                         }
                         Err(e) => {
                             drop(claim);
-                            if !self.regenerable {
+                            if !self.back.get().is_some_and(|b| b.remade) {
                                 self.pager.poison(&e.to_string());
                             }
                             return false;

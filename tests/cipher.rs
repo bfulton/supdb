@@ -5161,8 +5161,7 @@ fn form_file_damage(name: &str, stride: bool) {
     // The form files with where their bytes lie, read while the store is
     // open: a file each in a store of files, a range of the data file in
     // a store kept in one.
-    let (want, forms) = {
-        let mut db = Db::create(&dir, opts()).unwrap();
+    let built = |db: &mut Db| {
         if stride {
             // Numbered keys once each, in order, a value of one width:
             // every partition a run the stride form holds.
@@ -5192,6 +5191,10 @@ fn form_file_damage(name: &str, stride: bool) {
             stride,
             "premise: the body under test is the one built: {z:?}"
         );
+    };
+    let (want, forms) = {
+        let mut db = Db::create(&dir, opts()).unwrap();
+        built(&mut db);
         (digest_of(&db), places(&dir, |n| n.ends_with(".z")))
     };
     let pristine = snapshot(&dir);
@@ -5237,17 +5240,30 @@ fn form_file_damage(name: &str, stride: bool) {
         out_of_service > 0,
         "no flip took a form file out of service: whole {whole}"
     );
-    // The same in service: the file attached whole, then changed in place
-    // under a cache too small to keep its plaintext, so a chunk given back
-    // is decrypted again from the changed envelope and fails there. The
-    // read that meets it takes the file out of service (`ZFile::page_bytes`)
-    // and answers through the raw form.
     restore(&dir, &pristine);
     let small = || Options {
         encryption: Encryption::Cipher(cipher(16).cache_bytes(16 << 10)),
         ..opts()
     };
-    let db = Db::open(&dir, small()).unwrap();
+    form_damaged_in_service(&Db::open(&dir, small()).unwrap(), &dir, stride, want);
+    restore(&dir, &pristine);
+    assert_eq!(digest_of(&Db::open(&dir, opts()).unwrap()), want);
+    // And in the life that built it, where the cache's view of the file is
+    // the one its build read it back through, under the build's own name.
+    let dir = common::scratch_name(&format!("{name}-built"));
+    let mut db = Db::create(&dir, small()).unwrap();
+    built(&mut db);
+    form_damaged_in_service(&db, &dir, stride, want);
+}
+
+/// The form files of the open store `db` at `dir`, whose digest is `want`,
+/// changed in place while it reads them.
+fn form_damaged_in_service(db: &Db, dir: &Path, stride: bool, want: u64) {
+    // The file attached whole, then changed in place under a cache too
+    // small to keep its plaintext, so a chunk given back is decrypted again
+    // from the changed envelope and fails there. The read that meets it
+    // takes the file out of service (`ZFile::page_bytes`) and answers
+    // through the raw form.
     let keys: Vec<u32> = (0..700).collect();
     for &i in &keys {
         let mut got = Vec::new();
@@ -5261,10 +5277,10 @@ fn form_file_damage(name: &str, stride: bool) {
     );
     // Every form file changed, a byte a chunk: which of them the store
     // serves is the controller's, and a file it does not is read by nobody.
-    for (_, file, base, len) in &forms {
+    for (_, file, base, len) in &places(dir, |n| n.ends_with(".z")) {
         use std::os::unix::fs::FileExt;
         let (base, len) = (*base as usize, *len as usize);
-        let mut bad = bytes_of(file)[base..base + len].to_vec();
+        let mut bad = std::fs::read(dir.join(file)).unwrap()[base..base + len].to_vec();
         for at in (4096..bad.len()).step_by(4096) {
             bad[at] ^= 1;
         }
@@ -5299,7 +5315,7 @@ fn form_file_damage(name: &str, stride: bool) {
         },
     );
     assert_eq!(
-        read_digest(&db).unwrap(),
+        read_digest(db).unwrap(),
         want,
         "read as itself through the damage"
     );
@@ -5308,9 +5324,6 @@ fn form_file_damage(name: &str, stride: bool) {
         "a chunk that failed in service took its form file out: {:?}",
         db.zpage_counts()
     );
-    drop(db);
-    restore(&dir, &pristine);
-    assert_eq!(digest_of(&Db::open(&dir, opts()).unwrap()), want);
 }
 
 /// The caller's key rotated under a store with data in it
@@ -6260,6 +6273,9 @@ fn a_retired_log_put_back_from_another_history_is_not_read() {
     let first = wals(&dir).last().cloned().expect("a log");
     let cut = std::fs::read(dir.join(&first)).unwrap();
     batch(&mut db, 2, 50);
+    // A commit after it, whose sync a header of the file names: past where
+    // the history the store goes on in ends.
+    batch(&mut db, 5, 50);
     let whole = std::fs::read(dir.join(&first)).unwrap();
     assert!(whole.len() > cut.len(), "the premise: B is in the file");
     drop(db);
@@ -6287,25 +6303,71 @@ fn a_retired_log_put_back_from_another_history_is_not_read() {
             .unwrap();
         assert_eq!(got.last(), Some(&v(0, 4)), "a covered file left in place");
     }
-    // The copy from before the cut put back.
-    restore(&dir, &ran_on);
-    std::fs::write(dir.join(&first), &whole).unwrap();
-    let db = Db::open(&dir, opts()).unwrap();
-    for i in 0..50 {
-        let mut got = Vec::new();
-        db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
-            .unwrap();
-        let want = match i {
-            0..5 => Some(v(i, 4)),
-            5..10 => Some(v(i, 1)),
-            _ => None,
-        };
-        assert_eq!(
-            got.last(),
-            want.as_ref(),
-            "key {i}: the store's own history"
-        );
+    // The copy from before the cut put back, and beside an envelope nobody
+    // names, which the open is to remove. Either is an open that walks the log
+    // ahead of what it acts on (`SealWaits::log_dry_walks`), and reads nothing
+    // of the file there.
+    for acts in [false, true] {
+        restore(&dir, &ran_on);
+        std::fs::write(dir.join(&first), &whole).unwrap();
+        let orphan = dir.join("x-000102030405060708090a0b0c0d0e0f");
+        if acts {
+            std::fs::write(&orphan, b"nobody's").unwrap();
+        }
+        let db = Db::open(&dir, opts()).unwrap();
+        assert_eq!(db.seal_waits().log_dry_walks, 1, "premise");
+        assert!(!orphan.exists(), "the orphan swept");
+        for i in 0..50 {
+            let mut got = Vec::new();
+            db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+                .unwrap();
+            let want = match i {
+                0..5 => Some(v(i, 4)),
+                5..10 => Some(v(i, 1)),
+                _ => None,
+            };
+            assert_eq!(
+                got.last(),
+                want.as_ref(),
+                "key {i}: the store's own history"
+            );
+        }
     }
+}
+
+/// A changed version word in an envelope of a store's own is damage, as any
+/// byte of it changed is, and no later release's file: a segment's and an
+/// ordered index's, in an open and in the length asked of a file.
+#[test]
+fn a_changed_version_word_in_a_stores_envelope_is_damage() {
+    let _one = one_at_a_time();
+    let dir = common::scratch_name("version-word");
+    let mut db = Db::create(&dir, under(14)).unwrap();
+    for i in 0..2000 {
+        db.put(&k(i), &v(i, 1));
+    }
+    db.flush().unwrap();
+    db.close().unwrap();
+    let whole = snapshot(&dir);
+    let envelopes: Vec<_> = names(&dir)
+        .into_iter()
+        .filter(|n| n.starts_with("x-"))
+        .collect();
+    assert!(envelopes.len() >= 2, "premise: {envelopes:?}");
+    let mut refused = 0;
+    for name in envelopes {
+        restore(&dir, &whole);
+        let mut b = std::fs::read(dir.join(&name)).unwrap();
+        assert_eq!(&b[8..12], &2u32.to_le_bytes(), "premise: the version word");
+        b[8] ^= 1;
+        std::fs::write(dir.join(&name), &b).unwrap();
+        // An index is made again; what is a segment's refuses.
+        if let Err(e) = Db::open(&dir, under(14)) {
+            assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{name}: {e}");
+            refused += 1;
+        }
+    }
+    assert!(refused > 0, "no envelope refused the open");
 }
 
 /// An open under a cipher that refuses a damaged log decides it before
@@ -7828,14 +7890,24 @@ fn a_newer_mark_refuses_the_copies_that_end_before_it_and_no_other() {
 
 /// A data cipher whose `encrypt` panics while its flag stands, as a binding
 /// over a library's or a device's error may.
-struct Panicky(Gcm, std::sync::Arc<std::sync::atomic::AtomicBool>);
+struct Panicky(Gcm, std::sync::Arc<std::sync::atomic::AtomicBool>, Away);
+
+/// How long a `Panicky` is away: for one encryption, whose panic takes its
+/// flag down, or until its test takes it down.
+#[derive(Clone, Copy, PartialEq)]
+enum Away {
+    Once,
+    UntilTold,
+}
 
 impl supdb::crypt::Aead for Panicky {
     fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
-        assert!(
-            !self.1.load(std::sync::atomic::Ordering::SeqCst),
-            "a test's panic of a cipher: the device is away"
-        );
+        use std::sync::atomic::Ordering::SeqCst;
+        let away = match self.2 {
+            Away::Once => self.1.swap(false, SeqCst),
+            Away::UntilTold => self.1.load(SeqCst),
+        };
+        assert!(!away, "a test's panic of a cipher: the device is away");
         self.0.encrypt(nonce, aad, buf)
     }
     fn decrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], tag: &[u8; 16]) -> bool {
@@ -7869,7 +7941,7 @@ fn a_cipher_that_panics_in_a_commit_fails_it_and_loses_no_other() {
             let opts = || {
                 let flag = away.clone();
                 let c = StoreCipher::new(Gcm::new(&[61; 32]), move |key: &[u8; 32]| {
-                    Panicky(Gcm::new(key), flag.clone())
+                    Panicky(Gcm::new(key), flag.clone(), Away::Once)
                 });
                 Options {
                     sync: policy,
@@ -7887,6 +7959,9 @@ fn a_cipher_that_panics_in_a_commit_fails_it_and_loses_no_other() {
             db.sync().unwrap();
             assert_eq!(db.live_ordered(), ordered, "{name}: the premise");
             db.put(b"b2", b"2");
+            // For the commit's encryption alone: a run whose batch fails is
+            // closed, and its seal, which begins before the call answers,
+            // would meet the panic too and have it kept to every later call.
             away.store(true, Ordering::SeqCst);
             let held = matches!(policy, SyncPolicy::Explicit);
             // Caught here, as a server's request handler would: what the
@@ -7945,7 +8020,7 @@ fn a_cipher_that_panics_as_a_log_is_closed_fails_the_next_commit() {
     let opts = |seal_bytes| {
         let flag = away.clone();
         let c = StoreCipher::new(Gcm::new(&[62; 32]), move |key: &[u8; 32]| {
-            Panicky(Gcm::new(key), flag.clone())
+            Panicky(Gcm::new(key), flag.clone(), Away::UntilTold)
         });
         Options {
             seal_bytes,
@@ -7997,7 +8072,7 @@ fn a_cipher_that_panics_as_a_segment_is_written_fails_the_flush() {
         let opts = || {
             let flag = away.clone();
             let c = StoreCipher::new(Gcm::new(&[63; 32]), move |key: &[u8; 32]| {
-                Panicky(Gcm::new(key), flag.clone())
+                Panicky(Gcm::new(key), flag.clone(), Away::UntilTold)
             });
             Options {
                 upkeep,

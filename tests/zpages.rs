@@ -9914,8 +9914,26 @@ fn form_files_an_earlier_open_left_under_a_cipher_are_dormant_and_then_attached(
 #[cfg(target_os = "linux")]
 #[test]
 fn a_lifted_hold_holds_nothing_and_the_builders_jobs_balance_at_rest() {
+    held_and_balanced("auto-held", |_| ());
+}
+
+/// The same under a cipher: each warm is joined holding nothing of the cache,
+/// which a checked build asks.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+#[test]
+fn a_warm_is_joined_holding_nothing_of_the_cache() {
+    held_and_balanced("auto-held-sealed", |o| {
+        o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+            common::Gcm::new(&[0x5e; 32]),
+            common::Gcm::new,
+        ));
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn held_and_balanced(name: &str, set: fn(&mut Options)) {
     let (dir, db, model, inject) = auto_store_with(
-        "auto-held",
+        name,
         1 << 20,
         1_000_000.0,
         FAULT_1MS,
@@ -9925,6 +9943,7 @@ fn a_lifted_hold_holds_nothing_and_the_builders_jobs_balance_at_rest() {
             o.zpages_land_pct = 50;
             o.zpages_cover_resident = false;
             o.zpages_suspect_at_crossing = false;
+            set(o);
         },
         |db| db.hold_zpage_build(true),
     );
@@ -11770,6 +11789,51 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The settle's wait for the form files the store asked for, under a cipher:
+/// every look of it finds nothing resident, so it naps between them as often
+/// as it may, and holds nothing of the cache at any, which a checked build
+/// asks of each nap (`Db::waits_asked`). The store reads as it did.
+#[cfg(all(target_os = "linux", feature = "cipher", feature = "testing"))]
+#[test]
+fn a_settles_wait_for_the_form_files_holds_nothing_of_the_cache() {
+    let (dir, mut db, model, inject, raw) = land_store_with("auto-join-asks-sealed", 50, |o| {
+        o.zpages_cover_resident = false;
+        o.zpages_suspect_at_crossing = false;
+        o.zpages_attach_eager = false;
+        o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+            common::Gcm::new(&[0x5d; 32]),
+            common::Gcm::new,
+        ));
+    });
+    inject.set_budget(raw * 3 / 2);
+    assert!(
+        tick_until(&db, 200, |c| c.prebuilt >= c.partitions),
+        "built ahead: {:?}",
+        db.zpage_counts()
+    );
+    db.settle().unwrap();
+    inject.set_budget(raw * 2 / 3);
+    assert!(
+        tick_until(&db, 200, |c| c.ahead_swapped >= c.partitions),
+        "swapped: {:?}",
+        db.zpage_counts()
+    );
+    inject.hold_asked(100);
+    db.settle().unwrap();
+    let c = db.zpage_counts();
+    assert_eq!((c.ask_joins, c.ask_join_polls > 9), (1, true), "{c:?}");
+    #[cfg(debug_assertions)]
+    assert!(
+        Db::waits_asked().contains(&"waits for the pages it asked for"),
+        "{:?}",
+        Db::waits_asked()
+    );
+    let some: Vec<Vec<u8>> = model.keys().step_by(97).cloned().collect();
+    check(&db.reader().unwrap(), &model, &some, "waited");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A form file built ahead below the selector's line, written back as it

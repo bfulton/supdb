@@ -353,6 +353,7 @@ impl Db {
     /// (`Reader::leave_idle`) is the one this freezes when a handle comes
     /// back to it, and the forms made over it go here with the rest.
     pub(super) fn share(&mut self) -> Result<()> {
+        self.take_back_upkeep();
         self.drop_blocks_for(6);
         self.share_next = true;
         // The mark the table this installs is made whole by, taken by
@@ -745,9 +746,12 @@ impl Db {
         // One directory barrier per seal, off the per-commit path, and a
         // failed one kept for every commit after to answer, as a size
         // rotation's is (`rotate_wal`); the seal itself goes on, since it
-        // needs nothing of the new file.
+        // needs nothing of the new file. A table an open's replay filled
+        // before its last (`seal_replayed`) ends below where the log does,
+        // and the file closed here would hold what the tables after it do:
+        // it rotates none.
         #[cfg(feature = "testing")]
-        if self.opts.seal_rotates_wal() {
+        if self.opts.seal_rotates_wal() && end_seq == self.wal.seq {
             if let Err(e) = self.rotate_wal() {
                 self.pending_err.get_or_insert(e);
             }
@@ -1530,7 +1534,8 @@ impl Db {
             // seal, the handed table's, which replaces the table whatever
             // the pieces stand at, so what it keeps is the states retired
             // while that one seal is written.
-            self.r.unlent(|| std::thread::park_timeout(floor));
+            self.r
+                .unlent(|| parked("waits for room for a table", floor));
         }
         drop(waiting);
         self.mem_handed = None;
@@ -1979,6 +1984,7 @@ impl Db {
         table: &std::sync::Arc<MemTable>,
         fresh: std::sync::Arc<MemTable>,
     ) -> bool {
+        self.take_back_upkeep();
         let settled = self.freeze_prepare();
         let settled_at = self.state() as *const State;
         let from = self.kept_from(&fresh);
@@ -2650,7 +2656,7 @@ impl Db {
     /// The forms the writer's own block walks met, over the store's life:
     /// copies, sparse forms, and anything else.
     pub fn forms_walks(&self) -> [u64; 3] {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().walk_kinds.get()
     }
 
@@ -2658,21 +2664,21 @@ impl Db {
     /// clean -- then the covered blocks copied on their second touch, and
     /// the blocks the budget shed.
     pub fn build_kinds(&self) -> ([u64; 4], u64, u64) {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         let fs = self.r.fs();
         (fs.built_kinds.get(), fs.recopies.get(), fs.sheds.get())
     }
 
     /// The writer's wide walks (`Options::forms_copy_hot_wide`).
     pub fn wide_walks(&self) -> u64 {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().wide_walks.get()
     }
 
     /// The writer's own copy walks by how they started: at the seek's
     /// rank, and by searching the copy.
     pub fn copy_starts(&self) -> [u64; 2] {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().copy_starts.get()
     }
 
@@ -2681,7 +2687,7 @@ impl Db {
     /// partition's records, and by a search of the copy
     /// (`Options::identity_by_keys`).
     pub fn copy_patches(&self) -> [u64; 2] {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().copy_patches.get()
     }
 
@@ -2689,7 +2695,7 @@ impl Db {
     /// records at their build, and the packed copies a patch made the
     /// three buffers again (`Options::copy_packed`).
     pub fn copy_packs(&self) -> [u64; 2] {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().copy_packs.get()
     }
 
@@ -2716,7 +2722,7 @@ impl Db {
     /// settled, and blocks those keys grouped into. It takes the writer's
     /// upkeep home first, since the counts are the upkeep's.
     pub fn settle_density(&self) -> [u64; 3] {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().settle_density.get()
     }
 
@@ -2726,7 +2732,7 @@ impl Db {
     /// every commit's filing wanted with no room to build what it files
     /// into (`Options::forms_settle_builds`), and nothing due.
     pub fn settle_refusals(&self) -> [u64; 4] {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().settle_refused.get()
     }
 
@@ -2734,7 +2740,7 @@ impl Db {
     /// that held none (`Options::forms_settle_builds`), over the store's
     /// life.
     pub fn settle_built(&self) -> u64 {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().settle_built.get()
     }
 
@@ -2743,14 +2749,14 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn settle_built_listed(&self) -> usize {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().settle_built_at.borrow().len()
     }
 
     /// Those forms shed unwalked when the fills' room went
     /// (`Options::forms_settle_builds`).
     pub fn settle_shed(&self) -> u64 {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().settle_shed.get()
     }
 
@@ -2758,7 +2764,7 @@ impl Db {
     /// and the filed cuts its builds resolved by a seek; a build over a covered partition resolves them where its walk stops
     /// and counts none here.
     pub fn lazy_cuts(&self) -> [u64; 2] {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().lazy_cuts.get()
     }
 
@@ -2768,14 +2774,14 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn settle_short(&self) -> [u64; 2] {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().settle_short.get()
     }
 
     /// The writer's own settles' resolves whose stride of heads was
     /// planned ahead of the seek (`Options::settle_seek_ahead`).
     pub fn seeks_planned(&self) -> u64 {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().seeks_planned.get()
     }
 
@@ -2783,7 +2789,7 @@ impl Db {
     /// run was asked for by the key's cut ahead of the patch
     /// (`Options::settle_patch_at_cut`).
     pub fn patch_asks(&self) -> u64 {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().patch_asks.get()
     }
 
@@ -2791,7 +2797,7 @@ impl Db {
     /// for ahead of its patch (`Options::settle_form_ahead`), and those
     /// whose lines of the block table were (`Options::settle_table_ahead`).
     pub fn settle_ahead_asks(&self) -> [u64; 2] {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().settle_ahead.get()
     }
 
@@ -2799,7 +2805,7 @@ impl Db {
     /// directory, over the store's life (`Reader::scan_seek`);
     /// a handle's are `Reader::dir_prefetches`.
     pub fn dir_prefetches(&self) -> u64 {
-        self.take_back_upkeep();
+        let _home = self.r.entered_home();
         self.r.fs().dir_prefetches.get()
     }
 

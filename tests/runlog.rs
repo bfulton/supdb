@@ -4316,6 +4316,7 @@ fn an_open_refused_for_a_lost_record_removes_no_segment() {
         let mut o = Options {
             sync: SyncPolicy::Always,
             partition_bytes: Some(1 << 30),
+            // The segment is counted by its name in the directory.
             ..common::files(common::options())
         };
         #[cfg(all(feature = "cipher", target_os = "linux"))]
@@ -5415,14 +5416,12 @@ fn a_run_an_open_took_is_a_piece_of_the_last_partition() {
     ordered_batch(&mut db, 4);
     db.crash();
     let mut db = Db::open(&d, inline(opts())).unwrap();
-    // The segments by their names, in a data file as in a directory: the
-    // piece made of a run stays in the directory beside the data file, where
-    // the run was.
+    // The segments by their names: in a store of one file the merges' are in
+    // its data file, and the piece of a run is the run's file, in the
+    // directory.
     let of = |kind: &str| -> Vec<String> {
         let mut of = names(&d, kind);
-        if opts().one_file {
-            of.extend(Db::one_names(&d));
-        }
+        of.extend(Db::one_names(&d));
         of.retain(|n| n.starts_with(kind) && n.ends_with(".sup"));
         of.sort();
         of

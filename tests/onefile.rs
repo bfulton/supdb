@@ -1526,7 +1526,8 @@ fn refused_by_place(d: &Path, opts: Options, name: &str, why: &str) {
     };
     assert!(
         e.contains("refused: the manifest slot")
-            && e.contains(&format!("names {name}, {why}"))
+            && e.contains(" names ")
+            && e.contains(&format!("{name}, {why}"))
             && e.contains("nothing was removed"),
         "{e}"
     );
@@ -1651,20 +1652,6 @@ fn a_place_holding_another_partitions_keys_is_refused_past_a_torn_slot() {
             refused_by_place(&c, with(check), name, "which store.one does not hold there");
         }
     }
-    // A page behind the first written by another file, as a small file
-    // given a part of the room is laid: neither the first page nor the
-    // fences' keys tell it.
-    let whole = files.iter().max_by_key(|f| f.2.len()).unwrap();
-    let mut said = Vec::new();
-    for page in 1..whole.2.len() / 4096 {
-        copy_files(&d, &c);
-        write_place(&c, whole.1 + page as u64 * 4096, &[0xa5; 4096]);
-        for check in [KeyCheck::AtOpen, KeyCheck::AtFirstRead, KeyCheck::Never] {
-            refused_by_place(&c, with(check), &whole.0, "past a damaged slot, and");
-        }
-        said.push(page);
-    }
-    assert!(said.len() > 3, "premise: a partition of pages: {said:?}");
     // Every ordered index damaged beside it: the open refuses before it
     // makes one again, whichever segment is the one written over.
     for (name, at, _) in files.iter().chain(&pieces) {
@@ -1692,6 +1679,65 @@ fn a_place_holding_another_partitions_keys_is_refused_past_a_torn_slot() {
         e.contains(name.as_str()) && e.contains("checksum mismatch") && !e.contains("missing"),
         "{e}"
     );
+}
+
+/// A page behind a place's first written by another file, as a small file
+/// given a part of the room is laid, is refused past a torn slot, whichever
+/// page it is and whatever the key check: neither the first page nor the
+/// fences' keys tell it. With every place as it was the same open is whole.
+#[test]
+fn a_place_written_over_behind_its_first_page_is_refused_past_a_torn_slot() {
+    a_place_written_over_behind_its_first_page_is_refused_past_a_torn_slot_in(small, "");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg(feature = "cipher")]
+fn a_place_written_over_behind_its_first_page_is_refused_past_a_torn_slot_under_a_cipher() {
+    a_place_written_over_behind_its_first_page_is_refused_past_a_torn_slot_in(
+        sealed_small,
+        "sealed-",
+    );
+}
+
+fn a_place_written_over_behind_its_first_page_is_refused_past_a_torn_slot_in(
+    small: fn(bool) -> Options,
+    tag: &str,
+) {
+    let d = scratch(&format!("{tag}behind-first"));
+    let c = scratch(&format!("{tag}behind-first-copy"));
+    let with = |key_check: KeyCheck| Options {
+        key_check,
+        ..small(false)
+    };
+    let mut model = BTreeMap::new();
+    let mut db = Db::create(&d, with(KeyCheck::AtOpen)).unwrap();
+    load(&mut db, &mut model, 4000, "a");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // Under a cipher the table has a segment under its envelope's name, a
+    // token with no suffix, and the refusal names it so between the engine's
+    // kind and suffix.
+    let mut segs = segments(&d, "par-");
+    segs.extend(segments(&d, "x-").into_iter().filter(|s| s.0.len() == 34));
+    db.close().unwrap();
+    tear_a_publish(&d);
+    let whole = segs.iter().max_by_key(|s| s.2.len()).unwrap();
+    let pages = whole.2.len() / 4096;
+    assert!(pages > 4, "premise: a partition of pages: {pages}");
+    let name = format!("{}.sup", whole.0.trim_end_matches(".sup"));
+    for check in [KeyCheck::AtOpen, KeyCheck::AtFirstRead, KeyCheck::Never] {
+        copy_files(&d, &c);
+        let db = Db::open(&c, with(check)).unwrap();
+        assert!(db.slot_fell_back(), "premise: a slot was passed over");
+        assert_eq!(dump(&db), model, "whole under {check:?}");
+        drop(db);
+        for page in 1..pages {
+            copy_files(&d, &c);
+            write_place(&c, whole.1 + page as u64 * 4096, &[0xa5; 4096]);
+            refused_by_place(&c, with(check), &name, "past a damaged slot, and");
+        }
+    }
 }
 
 /// Partitions whose names are longer than a directory takes, by fences of

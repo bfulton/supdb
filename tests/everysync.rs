@@ -1336,6 +1336,8 @@ fn the_library_makes_no_raw_call_that_changes_a_file() {
         "SYS_CACHESTAT",
         "SYS_statx",
         "SYS_gettid",
+        // A unit test's, of its own thread.
+        "SYS_setresuid",
     ];
     let named = library_lines("SYS_");
     assert!(

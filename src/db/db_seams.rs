@@ -742,7 +742,7 @@ impl Reader {
         if !h.is_finished() {
             self.shared.forms_events[2].fetch_add(1, AtomicOrdering::Relaxed);
         }
-        h.join().err()
+        self.builder_joined(h).err()
     }
 
     /// PROTOTYPE: the builder waited for, its forms kept for the next
@@ -751,21 +751,33 @@ impl Reader {
     pub(super) fn join_ahead(&self) {
         if let Some(a) = self.fs().ahead.borrow_mut().as_mut() {
             if let Some(h) = a.handle.take() {
-                join_builder(h);
+                self.join_builder(h);
             }
         }
     }
-}
 
-/// The builder ahead's thread joined, and a panic of its raised on the
-/// thread that joins it, as the upkeep thread's is (`Lend::take_back`):
-/// joined and dropped, a builder that panicked -- a debug assertion in the
-/// checked profile, an overflow -- left a test green beside it with no
-/// forms installed. Not while that thread is already unwinding, where a
-/// second panic aborts.
-pub(super) fn join_builder(h: std::thread::JoinHandle<()>) {
-    if let Err(p) = h.join() {
-        raise_builders(p);
+    /// The builder ahead's thread joined, and a panic of its raised on the
+    /// thread that joins it, as the upkeep thread's is (`Lend::take_back`):
+    /// joined and dropped, a builder that panicked -- a debug assertion in the
+    /// checked profile, an overflow -- left a test green beside it with no
+    /// forms installed. Not while that thread is already unwinding, where a
+    /// second panic aborts.
+    pub(super) fn join_builder(&self, h: std::thread::JoinHandle<()>) {
+        if let Err(p) = self.builder_joined(h) {
+            raise_builders(p);
+        }
+    }
+
+    /// The builder's thread waited for, holding nothing of the store's files
+    /// (`unlent`), which it may be resting for: a join is made with nothing
+    /// borrowed, by the upkeep thread's pass, the writer's operation or a
+    /// handle's outermost read (`bounds_rest`). Inside a read's callback what
+    /// that read is lent is held, and the builder's rest is a breath's.
+    fn builder_joined(&self, h: std::thread::JoinHandle<()>) -> std::thread::Result<()> {
+        if self.understudy || self.depth_plain() >= WRITER_OP || self.outermost() {
+            return self.unlent(|| thread_joined("joins a builder", h));
+        }
+        h.join()
     }
 }
 
@@ -949,7 +961,7 @@ impl Db {
             // Parked holding no state (`Reader::unpinned`): the landings
             // waited for retire states, and a pin held here kept each.
             // The live table is kept by `live`, the writer's own.
-            self.r.unpinned(|| std::thread::park_timeout(floor));
+            self.r.unpinned(|| parked("waits for a landing", floor));
         }
         drop(waiting);
         drop(live);
@@ -1223,7 +1235,10 @@ impl Db {
         };
         let answered = self
             .r
-            .unlent(|| rx.recv())
+            .unlent(|| {
+                pager::holds_nothing("waits for the segment work's answer");
+                rx.recv()
+            })
             .unwrap_or_else(|_| Err(err("the store's segment work has stopped")));
         self.rehold();
         if let Some(e) = self.shared.take_maint_err() {
@@ -1239,16 +1254,22 @@ impl Db {
     ///
     /// A failed sync or barrier `f` met is kept there, before the writer
     /// drives the work again (`Maint::post`, on its own thread).
+    ///
+    /// The writer's own operation holds nothing of the cache meanwhile, as
+    /// it holds nothing while it waits for the work on its thread: what `f`
+    /// reads it reads under the work's slot, and each of its waits says
+    /// that that one holds nothing, not this one.
     pub(super) fn with_maint<T>(&mut self, f: impl FnOnce(&mut Maint) -> Result<T>) -> Result<T> {
         let MaintHome::Here(m) = &mut self.maint else {
             unreachable!("the segment work is inline where the writer drives it")
         };
+        let waits = self.r.unlend();
         let op = m.op();
         let out = f(m);
         if let Err(e) = &out {
             m.keep_sync_failure(e);
         }
-        drop(op);
+        drop((op, waits));
         if !self.r.held.load(AtomicOrdering::Relaxed).is_null() {
             let p = self.shared.state.load(AtomicOrdering::Acquire);
             self.r.held.store(p, AtomicOrdering::Relaxed);
@@ -2252,6 +2273,16 @@ impl Db {
         self.shared
             .forms_position_hold
             .store(on, AtomicOrdering::Release);
+    }
+
+    /// A test's: the kinds of wait, of every store of this process, that a
+    /// checked build has asked whether the store's own thread holds nothing
+    /// of a cache of plaintext through it (`pager::holds_nothing`). None in
+    /// a build with no debug assertions.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn waits_asked() -> Vec<&'static str> {
+        pager::waits_asked()
     }
 
     /// A test's: while `on`, a builder ahead waits with the first forms it

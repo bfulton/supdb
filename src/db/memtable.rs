@@ -4038,6 +4038,27 @@ impl Readers {
         }
     }
 
+    /// The slot `_s`, in a store under a cipher, holding something of the
+    /// store's cache from here, or nothing: counted for this thread
+    /// (`pager::debug_pinned`), and beside that where the slot is one of the
+    /// store's own (`pager::debug_lent`). A caller's handle holds what its
+    /// caller has been lent, whatever the store does meanwhile on that
+    /// thread. A pin's own count is `Reader::pin_own`'s.
+    #[inline(always)]
+    pub(super) fn held(&self, _s: &Slot, _taken: bool) {
+        #[cfg(debug_assertions)]
+        {
+            pager::debug_pinned(_taken);
+            let own = self.slots.first();
+            if own[..ENGINE_SLOTS.min(own.len())]
+                .as_ptr_range()
+                .contains(&std::ptr::from_ref(_s))
+            {
+                pager::debug_lent(_taken);
+            }
+        }
+    }
+
     /// The writer: a new epoch, after publishing what it replaces.
     pub(super) fn bump(&self) -> u64 {
         self.epoch.fetch_add(1, AtomicOrdering::SeqCst) + 1
@@ -4115,7 +4136,13 @@ impl Readers {
     /// what was called a wait panics (`pager::debug_pinned`) where in a
     /// release build it would read pages the cache may be giving back.
     pub(super) fn page_idle_at(&self, s: &Slot) {
-        pager::debug_pinned(false);
+        // One wait inside another would end the outer one's word with its
+        // own (`Reader::lends`).
+        debug_assert!(
+            !self.page_is_idle_at(s),
+            "a reader that holds nothing says so again"
+        );
+        self.held(s, false);
         self.page_set_at(s, u64::MAX);
     }
 
@@ -4126,8 +4153,12 @@ impl Readers {
 
     /// `page_back` of a slot by its address.
     pub(super) fn page_back_at(&self, s: &Slot) {
+        // One that never said it held nothing holds what it held.
+        #[cfg(debug_assertions)]
+        if self.page_is_idle_at(s) {
+            self.held(s, true);
+        }
         self.page_pin_at(s);
-        pager::debug_pinned(true);
     }
 
     /// `oldest_pinned` for a sweep whose lowest tag is `lowest`: where the
@@ -4363,7 +4394,6 @@ impl Readers {
     #[inline]
     pub(super) fn pin_at(&self, s: &Slot) {
         pager::debug_pinned(true);
-
         if self.asym {
             loop {
                 let e = self.epoch.load(AtomicOrdering::Acquire);

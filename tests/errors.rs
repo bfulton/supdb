@@ -516,6 +516,40 @@ fn the_ciphers_kinds_are_answered_where_their_failures_are_made() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An envelope's writer given an option out of its bounds, and a reader
+/// given a later release's envelope, are told so: neither is damage. A
+/// header whose own words are out of their bounds is.
+#[test]
+fn an_envelopes_misuse_and_a_later_version_are_not_damage() {
+    use supdb::crypt::{encrypt, EncryptOptions, Header};
+    let aead = common::Gcm::new(&[1; 32]);
+    let src = supdb::SliceBytes(b"ten bytes.");
+    for chunk_shift in [0, 30] {
+        let opts = EncryptOptions {
+            chunk_shift,
+            ..Default::default()
+        };
+        let e = encrypt(&src, &mut Vec::new(), &aead, &opts).expect_err("a shift out of bounds");
+        assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+        assert!(e.to_string().contains("chunk shift"), "{e}");
+    }
+    let e = Header::new(u64::MAX, 12, [0; 16], 0).expect_err("a length no envelope holds");
+    assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+    let good = Header::new(10, 12, [0; 16], 0).unwrap().encode();
+    let with = |at: usize, v: &[u8]| {
+        let mut b = good;
+        b[at..at + v.len()].copy_from_slice(v);
+        Header::parse(&b).expect_err("a header changed")
+    };
+    let e = with(8, &3u32.to_le_bytes());
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
+    assert!(e.to_string().contains("of version 3"), "{e}");
+    for (at, v) in [(12, &30u32.to_le_bytes()[..]), (16, &[0xff; 8])] {
+        let e = with(at, v);
+        assert_eq!(e.kind(), ErrorKind::Damaged, "{at}: {e}");
+    }
+}
+
 /// The error is `io::Error`'s size and converts to it and back by a move:
 /// a caller on `io::Result` takes it with `?` and keeps its words, its
 /// source and, converted back, its kind.
@@ -606,4 +640,59 @@ fn a_copy_passes_over_a_temporary_name_that_went_and_no_other() {
     }
     let _ = std::fs::remove_dir_all(&from);
     let _ = std::fs::remove_dir_all(&to);
+}
+
+/// The names and the numbers a caller across an interface is given a kind
+/// by: each kind's name is its variant's, in every form it is written in,
+/// and its number the place it has held since it was added, which only a new
+/// kind's end of the list extends.
+#[test]
+fn every_kind_keeps_its_name_and_its_number() {
+    let kinds = [
+        (ErrorKind::Io, "Io"),
+        (ErrorKind::Damaged, "Damaged"),
+        (ErrorKind::Exists, "Exists"),
+        (ErrorKind::NoStore, "NoStore"),
+        (ErrorKind::Locked, "Locked"),
+        (ErrorKind::Refused, "Refused"),
+        (ErrorKind::Unsupported, "Unsupported"),
+        (ErrorKind::WrongKey, "WrongKey"),
+        (ErrorKind::Kept, "Kept"),
+        (ErrorKind::Internal, "Internal"),
+    ];
+    for (n, (kind, name)) in kinds.into_iter().enumerate() {
+        assert_eq!(kind.name(), name);
+        assert_eq!(
+            (format!("{kind}"), format!("{kind:?}")),
+            (name.into(), name.into())
+        );
+        assert_eq!(kind.code(), n as u32, "{name}");
+    }
+}
+
+/// A caller's own `io::Error` made the library's, as `?` makes it: the kinds
+/// that say the machine had no room or stopped a call are the system's with
+/// no code under them, a kind the library makes no error of is the library's
+/// own, and the error comes back out as it went in.
+#[test]
+fn an_error_with_no_code_is_answered_by_the_kind_it_was_made_with() {
+    use std::io::ErrorKind as K;
+    for (made, kind) in [
+        (K::StorageFull, ErrorKind::Io),
+        (K::OutOfMemory, ErrorKind::Io),
+        (K::WriteZero, ErrorKind::Io),
+        (K::Interrupted, ErrorKind::Io),
+        (K::DirectoryNotEmpty, ErrorKind::Io),
+        (K::Other, ErrorKind::Internal),
+        (K::BrokenPipe, ErrorKind::Internal),
+    ] {
+        let e = supdb::Error::from(std::io::Error::new(made, "the words"));
+        assert_eq!((e.kind(), e.raw_os_error()), (kind, None), "{made:?}");
+        assert_eq!(
+            format!("{e:?}"),
+            format!("Error {{ kind: {kind:?}, words: \"the words\" }}")
+        );
+        let back = e.into_io();
+        assert_eq!((back.kind(), back.to_string()), (made, "the words".into()));
+    }
 }

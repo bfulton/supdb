@@ -341,14 +341,14 @@ fn logs_of_more_than_a_table_replay_into_several() {
         (2, 6, 5, 2, 1),
         (1, 7, 3, 6, 1),
     ] {
-        replayed_into_several(
-            Options::default(),
-            "",
-            (first, n, top),
-            filled,
-            live,
-            |_| (),
-        );
+        // And where a seal rotates the log it ends at.
+        for (seal_rotates_wal, name) in [(false, ""), (true, "-rotates")] {
+            let of = Options {
+                seal_rotates_wal,
+                ..Options::default()
+            };
+            replayed_into_several(of, name, (first, n, top), filled, live, |_| ());
+        }
     }
 }
 

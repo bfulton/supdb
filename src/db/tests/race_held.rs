@@ -808,7 +808,30 @@ fn a_shared_rmw_of_a_key_the_table_lacks_spreads_and_a_full_tables_refuses() {
 /// which the reads after say.
 #[test]
 fn an_install_that_finds_the_builder_ended_joins_it() {
-    let d = std::env::temp_dir().join(format!("supdb-next-race-held-ahead-{}", std::process::id()));
+    builder_joined("ahead", false, Options::default());
+}
+
+/// The same under a cipher, where a checked build asks of each join of the
+/// builder, the install's and the stop's, whether it holds anything of the
+/// cache the builder may be resting for.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+#[test]
+fn a_join_of_the_builder_holds_nothing_of_the_cache() {
+    for (name, stops) in [("ahead-sealed", false), ("ahead-stopped", true)] {
+        let encryption = crate::db::Encryption::Cipher(vault::tests::cipher(9));
+        let base = Options {
+            encryption,
+            ..Options::default()
+        };
+        builder_joined(name, stops, base);
+    }
+}
+
+fn builder_joined(name: &str, stops: bool, base: Options) {
+    let d = std::env::temp_dir().join(format!(
+        "supdb-next-race-held-{name}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         seal_bytes: 1 << 20,
@@ -823,7 +846,7 @@ fn an_install_that_finds_the_builder_ended_joins_it() {
         // first, and the window is the test's alone.
         upkeep: Upkeep::Inline,
         zpages: ZPages::Auto,
-        ..Options::default()
+        ..base
     };
     let mut db = Db::create(&d, opts).unwrap();
     let key = |k: u32| format!("key-{k:05}").into_bytes();
@@ -861,6 +884,20 @@ fn an_install_that_finds_the_builder_ended_joins_it() {
         installed0,
         "premise: the scan that started the builder installed nothing"
     );
+    if stops {
+        // The scan of a state after its own, which finds it running, stops
+        // it for one of that state's.
+        let stopped = db.forms_events()[3];
+        db.append(&key(1), b"last");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.scan(&key(0), 3, |_, _| ()).unwrap();
+        assert!(db.forms_events()[3] > stopped, "stopped while it ran");
+        db.hold_ahead(false);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    }
     db.hold_ahead(false);
     let ended =
         || {
