@@ -593,3 +593,4 @@ tests/data/door.txt	allow src/db.rs SegmentWriter::walk_run_in	0	1	the allow Seg
 tests/data/unreached.txt	src/db.rs impl SegmentWriter::fn walk_run_in	0	1	the line SegmentWriter::walk_run held, moved with its body into the function that takes the file open
 tests/data/couplings.txt	src/db.rs vault::open_given code	0	1	a file of the caller's is opened by the name the caller gives it, however long (SegmentWriter::recover_direct)
 tests/data/couplings.txt	src/db.rs vault::rename_dir code	0	2	a checkpoint's directory takes the name the caller gives it, however long, in place of two calls of vault::rename
+tests/data/door.txt	thread src/db/loom_models.rs *	0	7	the models of the upkeep's lend park and wake threads of loom's, by which a wake that is missed is found; in the loom build alone
