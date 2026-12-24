@@ -131,8 +131,9 @@ such a row records the points it took.
 A load's clock stops where the arm's guarantee is met, at the engine's
 `sync`. That `sync` is where each engine waits for the work its writes
 queued: supdb seals its live table and joins the merges its seals handed on,
-RocksDB flushes and waits out the compactions its flushes queued, LMDB has
-none and FASTER takes a checkpoint. What an engine still runs then is
+RocksDB waits out the flushes and compactions its writes queued, LMDB has
+none and FASTER takes a checkpoint. The RocksDB arms not named for keeping
+their memtable (`-memtable`) flush it there first. What an engine still runs then is
 recorded in the row's audit and not waited for, for every engine alike
 (`Engine::background`).
 
@@ -1169,7 +1170,13 @@ of `beside-rewrite`, beside which each engine makes its own number of updates.
 The counts, and the shares `bench cells` prints, are against the arms that stand
 for their engine (`cells::stands_for_engine`). An arm that prices one setting of
 a comparator, as `rocksdb-tuned-smallbuffers` does, has a line of its own there
-and is in no count.
+and is in no count. RocksDB is stood for in memory by the arm that keeps its
+memtable after a load, since nothing asks RocksDB to flush it, and by the one
+that flushes it under a memory limit and in the rows from before the first was
+run (`cells::rocksdb_in`). The other of the two is run beside it, and
+`bench readme` prints how many cells more would be lost if the better of them
+stood in each. A row without the arm that stands is named and is in no count
+against RocksDB, and a page is not written from it.
 
 **The first version** is read by the same rule from one row that holds its
 arms beside today's (`cells::FIRST`, `runs/first-version`), taken under a

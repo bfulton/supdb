@@ -213,6 +213,7 @@ mod tests {
             size: 10_000,
             own: "supdb".into(),
             comparator: "lmdb".into(),
+            stands: true,
             standing: Standing {
                 verdict,
                 factor,

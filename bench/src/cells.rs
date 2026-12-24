@@ -14,7 +14,7 @@ use crate::gate::higher_is_better;
 use crate::row::{Guarantee, Row};
 use crate::stats::Samples;
 use crate::Scale;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
@@ -416,6 +416,8 @@ pub struct Cell {
     /// The engine's arm, and the comparator it is held against.
     pub own: String,
     pub comparator: String,
+    /// Whether the comparator stands for its engine in the counts.
+    pub stands: bool,
     pub standing: Standing,
     /// The first version in the same cell against the same comparator,
     /// where the row holds the first version's arms (`FIRST`); none where
@@ -478,11 +480,59 @@ pub fn percent(n: usize, of: usize) -> usize {
     (200 * n + of) / (2 * of)
 }
 
-/// Whether a comparator arm stands for its engine in the counts: every one
-/// but those that price a setting of it, which are read beside it.
-pub fn stands_for_engine(comparator: &str) -> bool {
+/// From when a row in memory holds the RocksDB that flushes nothing after a
+/// load, which stands for it there (`Row::utc`): the roster's commit.
+const ROCKSDB_KEEPS_FROM: &str = "20261224T045044Z";
+
+/// RocksDB in a row's counts, tables and figures: the arm that stands for it
+/// where a commit is synced and where it is not, each with the arm of the same
+/// settings run beside it, which is in no count. In memory the arm that keeps
+/// its memtable after a load stands, and under a limit, and in a row from
+/// before that arm, the one that flushes it. The one place that says it.
+pub fn rocksdb_in(row: &Row) -> [(&'static str, &'static str); 2] {
+    let of = [
+        ("rocksdb-tuned-memtable", "rocksdb-tuned"),
+        ("rocksdb-tuned-nosync-memtable", "rocksdb-tuned-nosync"),
+    ];
+    let keeps = row.machine.mem_limit_bytes.is_none() && *row.utc >= *ROCKSDB_KEEPS_FROM;
+    if keeps {
+        of
+    } else {
+        of.map(|(keeps, flushes)| (flushes, keeps))
+    }
+}
+
+/// Whether a comparator arm stands for its engine in a row's counts: every
+/// one but those that price a setting of it, which are read beside it.
+pub fn stands_for_engine(row: &Row, comparator: &str) -> bool {
+    let rocksdb = rocksdb_in(row);
+    if rocksdb.iter().any(|(stands, _)| *stands == comparator) {
+        return true;
+    }
     !["lmdb-writemap", "faster-readcache"].contains(&comparator)
+        && !rocksdb.iter().any(|(_, beside)| *beside == comparator)
         && !crate::engines::prices_rocksdb(comparator)
+}
+
+/// Why a row's cells against RocksDB are in no count: it holds arms of
+/// RocksDB in a guarantee and not the one that stands for it there.
+pub fn rocksdb_unstood(row: &Row) -> Option<String> {
+    let guarantees = [Guarantee::Durable, Guarantee::Buffered];
+    guarantees
+        .into_iter()
+        .zip(rocksdb_in(row))
+        .find_map(|(g, (stands, _))| {
+            let of: BTreeSet<&str> = (row.measurements.iter())
+                .filter(|m| m.guarantee == g && COMPARATORS.contains(&m.arm.as_str()))
+                .map(|m| m.arm.as_str())
+                .filter(|a| a.starts_with("rocksdb"))
+                .collect();
+            let other = of.first().filter(|_| !of.contains(stands))?;
+            Some(format!(
+                "{} holds {other} and not {stands}, which stands for RocksDB",
+                row.file_name()
+            ))
+        })
 }
 
 /// The shares of `cells` (`Shares`), of the comparators that stand for
@@ -496,7 +546,7 @@ pub fn shares<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> Option<Shares> {
         today_ran: 0,
         first: 0,
     };
-    let of = |c: &&Cell| stands_for_engine(&c.comparator);
+    let of = |c: &&Cell| c.stands;
     for c in cells.into_iter().filter(of) {
         let won = c.standing.verdict == Verdict::Won;
         sh.cells += 1;
@@ -623,6 +673,7 @@ fn each_cell(
                     quantity: c.quantity.clone(),
                     size,
                     own: own.to_string(),
+                    stands: stands_for_engine(row, &comparator),
                     comparator,
                     standing,
                     first: None,
@@ -821,6 +872,7 @@ pub fn of_row(class: &str, row: &Row, taken: &[Guarantee]) -> (Vec<Cell>, Vec<Gu
                     size,
                     own: own.to_string(),
                     comparator: comparator.to_string(),
+                    stands: stands_for_engine(row, comparator),
                     standing,
                     first: has_first.then(|| first_at(&c.quantity, &c.curves, size, comparator)),
                 });
@@ -831,12 +883,20 @@ pub fn of_row(class: &str, row: &Row, taken: &[Guarantee]) -> (Vec<Cell>, Vec<Gu
 }
 
 /// Every cell of `scale` under `runs/`, each class's from the rows its
-/// figures are drawn from.
+/// figures are drawn from. A row without the arm that stands for RocksDB is
+/// named on stderr, and what it holds of RocksDB is in none of them.
 pub fn of_runs(runs: &Path, scale: Scale) -> io::Result<Vec<Cell>> {
     let mut cells = Vec::new();
     newest_rows(runs, scale, |class, row, taken| {
+        let unstood = rocksdb_unstood(row);
+        if let Some(why) = &unstood {
+            eprintln!("cells: not counted against RocksDB: {why}");
+        }
         let (c, gave) = of_row(class, row, taken);
-        cells.extend(c);
+        cells.extend(
+            c.into_iter()
+                .filter(|c| unstood.is_none() || !c.comparator.starts_with("rocksdb")),
+        );
         Ok(gave)
     })?;
     Ok(cells)
@@ -1448,6 +1508,92 @@ mod tests {
         assert_eq!((fixed(&held, &once), fixed(&once, &held)), (0, 0));
     }
 
+    /// The RocksDB that keeps its memtable stands in a row in memory, the one
+    /// that flushes it under a limit and before the first was run, and in each
+    /// the other is a cell and in no share.
+    #[test]
+    fn a_rows_limit_and_day_say_which_rocksdb_stands() {
+        let (keeps, flushes) = ("rocksdb-tuned-memtable", "rocksdb-tuned");
+        let nosync = ("rocksdb-tuned-nosync-memtable", "rocksdb-tuned-nosync");
+        let q = "reads_per_s";
+        let at = |arm, g, v: &'static [f64; 3]| (arm, g, "read", q, 10_000, &v[..]);
+        let ms = [
+            at("supdb", Durable, &[2.0; 3]),
+            at(keeps, Durable, &[9.0; 3]),
+            at(flushes, Durable, &[1.0; 3]),
+            at("supdb-nosync", Buffered, &[2.0; 3]),
+            at(nosync.0, Buffered, &[9.0; 3]),
+            at(nosync.1, Buffered, &[1.0; 3]),
+        ];
+        let limited = |utc: &str| {
+            let mut r = row(utc, &ms);
+            r.machine.mem_limit_bytes = Some(1 << 30);
+            r
+        };
+        let of = [
+            (row(ROCKSDB_KEEPS_FROM, &ms), true),
+            (row("20261224T045043Z", &ms), false),
+            (limited(ROCKSDB_KEEPS_FROM), false),
+            (limited("20270101T000000Z"), false),
+        ];
+        for (r, keeps_stands) in of {
+            let cells = of_row("c", &r, &[]).0;
+            assert_eq!(cells.len(), 4);
+            for c in &cells {
+                let stands = c.comparator.ends_with("-memtable") == keeps_stands;
+                assert_eq!(c.stands, stands, "{} of {}", c.comparator, r.utc);
+                assert_eq!(stands_for_engine(&r, &c.comparator), stands);
+            }
+            let won = cells
+                .iter()
+                .filter(|c| c.stands)
+                .map(|c| c.standing.verdict);
+            let verdict = if keeps_stands {
+                Verdict::Lost
+            } else {
+                Verdict::Won
+            };
+            assert!(won.eq([verdict; 2]), "{cells:?}");
+            assert_eq!(rocksdb_unstood(&r), None);
+        }
+        assert!(COMPARATORS.contains(&keeps) && COMPARATORS.contains(&nosync.0));
+    }
+
+    /// A row that holds RocksDB and not the arm that stands for it is named
+    /// with both, a guarantee at a time, and none of its cells against
+    /// RocksDB is counted.
+    #[test]
+    fn a_row_without_the_arm_that_stands_for_rocksdb_is_named_and_not_counted() {
+        let q = "reads_per_s";
+        let at = |arm, g| (arm, g, "read", q, 10_000, &[1.0; 3][..]);
+        let of = |ms: &[M]| row(ROCKSDB_KEEPS_FROM, ms);
+        let own = [at("supdb", Durable), at("lmdb", Durable)];
+        assert_eq!(rocksdb_unstood(&of(&own)), None, "no RocksDB");
+        let without = of(&[own[0], own[1], at("rocksdb-tuned", Durable)]);
+        let why = rocksdb_unstood(&without).unwrap();
+        assert!(
+            why.ends_with(
+                "holds rocksdb-tuned and not rocksdb-tuned-memtable, which stands for RocksDB"
+            ),
+            "{why}"
+        );
+        // The arm of the other guarantee stands for neither.
+        let buffered = of(&[
+            at("rocksdb-tuned-memtable", Durable),
+            at("rocksdb-nosync", Buffered),
+        ]);
+        let why = rocksdb_unstood(&buffered).unwrap();
+        assert!(why.contains("not rocksdb-tuned-nosync-memtable,"), "{why}");
+        // Counted from a directory, the row gives its cell of LMDB alone.
+        let dir = std::env::temp_dir().join(format!("supdb-cells-unstood-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        without.write(&dir).unwrap();
+        let cells = of_runs(&dir, without.scale).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let named: Vec<_> = cells.iter().map(|c| c.comparator.as_str()).collect();
+        assert_eq!(named, ["lmdb"]);
+    }
+
     /// The arms that price a comparator's setting are read as cells and are
     /// in no engine's share.
     #[test]
@@ -1467,7 +1613,7 @@ mod tests {
             let stands = main.contains(&c) || more.contains(&c);
             let stands =
                 stands || ["lmdb-nosync-writemap", "rocksdb-nosync", "faster"].contains(&c);
-            assert_eq!(stands_for_engine(c), stands, "{c}");
+            assert_eq!(stands_for_engine(&row("1", &[]), c), stands, "{c}");
             assert_eq!(!stands, prices.contains(&c), "{c}");
         }
         let q = "reads_per_s";
