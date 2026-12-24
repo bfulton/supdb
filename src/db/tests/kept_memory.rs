@@ -802,40 +802,47 @@ fn staged_keys_in_a_list_a_seals_landing_leaves_are_read_by_no_commit() {
     }
 }
 
-/// And when a merge does, which leaves every table: in a store whose scans
-/// walk no block of the cache's, and in one under a cipher, whose scans walk
-/// none where they may pass any number of deleted keys.
+/// And when a merge does, which leaves every table, in a store whose scans
+/// walk no block of the cache's. `cipher_looks` has the same under a cipher.
 #[test]
 fn staged_keys_in_a_list_a_merges_landing_leaves_are_read_by_no_commit() {
-    let opts = |scan_block_cache| Options {
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    let opts = Options {
+        scan_block_cache: false,
+        ..merged_by_itself()
+    };
+    let dir = scratch("kept-filed-merge");
+    let mut db = Db::create(&dir, opts).unwrap();
+    for i in 0..3_000 {
+        db.put(&key(i), b"v");
+    }
+    db.commit().unwrap();
+    staged_keys_beneath_a_merge(db, 3_000, key);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A store of a few small partitions, which two pieces over them merge.
+pub(super) fn merged_by_itself() -> Options {
+    Options {
         partition_bytes: Some(1 << 20),
         l0_trigger: 2,
         publish_in_background: false,
         zpages: ZPages::Off,
-        scan_block_cache,
         ..Options::default()
-    };
-    beneath_a_merge("cache-off", opts(false));
-    #[cfg(all(feature = "cipher", target_os = "linux"))]
-    beneath_a_merge(
-        "cipher",
-        Options {
-            encryption: Encryption::Cipher(vault::tests::cipher(7)),
-            ..opts(true)
-        },
-    );
+    }
 }
 
-fn beneath_a_merge(name: &str, opts: Options) {
-    let key = |i: usize| format!("k{i:06}").into_bytes();
-    let dir = scratch(&format!("kept-filed-{name}"));
-    let mut db = Db::create(&dir, opts).unwrap();
-    for i in 0..3_000 {
+/// `staged_keys_stay_with_who_filed_them` for a merge's landing, over `db`
+/// of `n` keys, `merged_by_itself`: values put over them are wide and most
+/// are deleted, since a scan under a cipher walks no block of the cache's
+/// where it may pass more of deleted keys than it reads between two rests.
+pub(super) fn staged_keys_beneath_a_merge(mut db: Db, n: usize, key: impl Fn(usize) -> Vec<u8>) {
+    for i in 0..n {
         db.put(&key(i), &[b'v'; 2000]);
     }
     db.commit().unwrap();
     db.flush().unwrap();
-    assert!(db.levels().0 >= 2, "{name}, premise: partitions");
+    assert!(db.levels().0 >= 2, "premise: partitions");
     db.hold_merge_landing(true);
     let landed = |db: &mut Db| {
         db.commit().unwrap();
@@ -846,23 +853,22 @@ fn beneath_a_merge(name: &str, opts: Options) {
         });
     };
     for _ in 0..2 {
-        for i in (0..3_000).step_by(10) {
+        for i in (0..n).step_by(10) {
             db.put(&key(i), b"again");
         }
         landed(&mut db);
     }
     crate::bytes::wait_for("the merge at its landing", || db.merge_waits_at_landing());
     // A piece the merge has no part in, which stands past its landing.
-    for i in 10..2_990 {
+    for i in 10..n - 10 {
         db.delete(&key(i));
     }
     landed(&mut db);
-    staged_keys_stay_with_who_filed_them(db, Files::Dirty, (3_000, 2_980), key, |db| {
+    staged_keys_stay_with_who_filed_them(db, Files::Dirty, (n, n - 20), key, |db| {
         db.hold_merge_landing(false);
         db.with_maint(|m| m.join_compact()).unwrap();
         assert!(db.levels().1 > 0, "premise: the deletes' piece stands");
     });
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A list with keys filed into it is taken by no handle, though the state
