@@ -212,9 +212,8 @@ impl Maint {
     /// on the plain mapping with what their open found (the Bloom and the
     /// tombstone flags, a partition's record with no value) and published
     /// in their places. A segment whose open fails, or whose directory does
-    /// not ascend, which the checked reads ask a window at a time and the
-    /// plain ones do not (`Blob::scan_pieces`), keeps its checks for
-    /// the open's life (`SegLazy::no_return`), and so does every one of a
+    /// not ascend, which the checked reads refuse a window at a time
+    /// (`Blob::scan_pieces`), keeps its checks for the open's life (`SegLazy::no_return`), and so does every one of a
     /// return whose rank before the publish fails: a failure is kept, and
     /// a return tried again at every turn reopens its segments each time
     /// for a rank that fails again. Each is found in the list

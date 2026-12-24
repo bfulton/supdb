@@ -8102,14 +8102,20 @@ fn forge_segment(d: &std::path::Path, f: impl Fn(&mut [u8], &supdb::flatindex::H
     b[to..to + row.len()].copy_from_slice(&row);
     std::fs::write(d.join(&seg), &b).unwrap();
     let row = common::crc32c_from(0, &row).to_le_bytes();
-    let name = seg.replacen("seg-", "ord-", 1).replace(".sup", ".oidx");
+    let mut of = seg.trim_end_matches(".sup").split('-').skip(1);
+    let name = format!("ord-{}-{}.oidx", of.next().unwrap(), of.next().unwrap());
     let mut o = std::fs::read(d.join(&name)).unwrap();
     let word = |o: &[u8], at: usize| u64::from_le_bytes(o[at..at + 8].try_into().unwrap()) as usize;
     let (facts, n) = (word(&o, 40), word(&o, 48));
-    assert!(n > 0, "premise: an index that carries its facts");
     o[56..60].copy_from_slice(&row);
-    o[facts + 24..facts + 28].copy_from_slice(&row);
-    for (from, end) in [(facts, facts + n - 4), (0, facts + n)] {
+    // A partition's carries none.
+    assert_eq!(n > 0, !seg.starts_with("par-"), "premise: its facts");
+    let mut sums = vec![(0, o.len() - 4)];
+    if n > 0 {
+        o[facts + 24..facts + 28].copy_from_slice(&row);
+        sums.insert(0, (facts, facts + n - 4));
+    }
+    for (from, end) in sums {
         let crc = common::crc32c_from(0, &o[from..end]).to_le_bytes();
         o[end..end + 4].copy_from_slice(&crc);
     }
@@ -8119,8 +8125,7 @@ fn forge_segment(d: &std::path::Path, f: impl Fn(&mut [u8], &supdb::flatindex::H
 /// A segment whose directory names one record for many ranks, under a row
 /// that matches: refused by an open that verifies it, and under a store
 /// checked at first read by its scans, a window at a time. Once every piece
-/// is verified the segment stays on its checks, since the plain mapping's
-/// walk asks no such thing of it.
+/// is verified the segment stays on its checks.
 #[test]
 fn a_segment_that_names_a_record_twice_is_never_scanned() {
     let d = scratch("first-read-twice");
@@ -8227,6 +8232,394 @@ fn a_merge_refuses_a_segment_whose_keys_share_a_blocks_bytes() {
     assert_eq!(read_vec(&db, b"key-00007"), vec![vec![7u8; 2_000]]);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A segment whose keys after the first all name its run in a block, under a
+/// row that matches: every walk of a store refuses the second of them, one
+/// segment or two, with keys still in the memtable between or none, with the
+/// block cache or without it, and as often as it is asked. The reads of one
+/// key go on.
+#[test]
+fn a_store_scans_no_run_of_a_block_for_two_keys() {
+    let n = 400u32;
+    let shapes = [false, true]
+        .into_iter()
+        .flat_map(|cache| [(cache, false), (cache, true)])
+        .flat_map(|(cache, over)| [(cache, over, false), (cache, over, true)]);
+    for (cache, over, unsealed) in shapes {
+        let what = format!("cache {cache} pieces over {over} unsealed {unsealed}");
+        let d = scratch("scan-shares");
+        let o = Options {
+            key_check: supdb::KeyCheck::AtFirstRead,
+            compact: false,
+            publish_in_background: false,
+            zpages: supdb::ZPages::Off,
+            scan_block_cache: cache,
+            ..common::files(common::options())
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        let key = |k: u32| format!("key-{k:05}");
+        for k in 0..n {
+            db.append(key(k).as_bytes(), &[k as u8; 2_000]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        if over {
+            for k in (0..n).step_by(3) {
+                db.append(key(k).as_bytes(), b"over");
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        db.close().unwrap();
+        for forged in [false, true] {
+            if forged {
+                forge_segment(&d, |sec, h| {
+                    let at = |sec: &[u8], rank: usize| {
+                        let word = &sec[h.dir_off + rank * 4..][..4];
+                        // Past the lengths and nine bytes of key, to four.
+                        h.recs_off + u32::from_le_bytes(word.try_into().unwrap()) as usize + 16
+                    };
+                    let from = at(sec, 0);
+                    assert_eq!(sec[from + 8..from + 12], 2_000u32.to_le_bytes(), "premise");
+                    for rank in 1..h.nkeys {
+                        let to = at(sec, rank);
+                        sec.copy_within(from..from + 20, to);
+                    }
+                });
+            }
+            let mut db = Db::open(&d, o.clone()).unwrap();
+            if unsealed {
+                for k in (1..n).step_by(7) {
+                    db.append(key(k).as_bytes(), b"unsealed");
+                }
+                db.commit().unwrap();
+            }
+            for pass in 0..4 {
+                if pass == 2 {
+                    let _ = db.settle();
+                }
+                let (mut runs, mut said) = (0u32, 0u32);
+                let got = db.scan(
+                    b"",
+                    usize::MAX,
+                    kv(&mut |_, v| {
+                        said += 1;
+                        runs += u32::from(v.len() == 2_000);
+                    }),
+                );
+                if forged {
+                    let e = got.err().unwrap_or_else(|| panic!("{what}: {runs} runs"));
+                    assert!(
+                        e.to_string().contains("the same bytes of a block"),
+                        "{what}: {e}"
+                    );
+                    assert!(runs <= 1, "{what} pass {pass}: {runs} times");
+                } else {
+                    assert_eq!(got.unwrap(), n as usize, "{what} pass {pass}");
+                    assert_eq!(runs, n, "{what} pass {pass}");
+                    assert_eq!(said > n, over || unsealed, "premise: {what}");
+                }
+            }
+            for k in [0, 5, n - 1] {
+                assert!(!read_vec(&db, key(k).as_bytes()).is_empty(), "{what}");
+            }
+            drop(db);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A segment whose directory names one record for two ranks, under a row that
+/// matches, promoted under a new name once every piece of it is verified: it
+/// stays on its checks, which ask what no verifying open asked of it, and no
+/// scan hands a key out twice and leaves its neighbour out.
+#[test]
+fn a_promoted_segment_is_opened_plain_where_its_directory_ascends() {
+    for twice in [false, true] {
+        let d = scratch("promote-twice");
+        let o = Options {
+            key_check: supdb::KeyCheck::AtFirstRead,
+            compact: false,
+            publish_in_background: false,
+            zpages: supdb::ZPages::Off,
+            ..common::files(common::options())
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        for k in 0..3_000u32 {
+            db.append(format!("key-{k:05}").as_bytes(), b"value");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+        if twice {
+            forge_segment(&d, |sec, h| {
+                let at = h.dir_off + 1_010 * 4;
+                sec.copy_within(at..at + 4, at + 4);
+            });
+        }
+        let compacting = Options { compact: true, ..o };
+        let mut db = Db::open(&d, compacting).unwrap();
+        assert_eq!(db.segments_checked_as_read(), 1, "premise");
+        db.settle().unwrap();
+        let [_, verified, _, _] = db.key_check_counts();
+        assert!(verified > 0, "premise: every piece verified");
+        let had = common::seg_names(&d);
+        for k in 0..100u32 {
+            db.append(format!("zey-{k:05}").as_bytes(), b"value");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let has = common::seg_names(&d);
+        assert_eq!((had.len(), has.len()), (1, 2), "{has:?}");
+        assert!(!has.contains(&had[0]), "premise: under a new name {has:?}");
+        assert_eq!(db.segments_checked_as_read(), u64::from(twice));
+        // With the first of the two in the memtable the walk ends at it and
+        // goes on from the second.
+        for unsealed in [false, true] {
+            if unsealed {
+                db.append(b"key-01010", b"more");
+                db.commit().unwrap();
+            }
+            let mut keys = Vec::new();
+            let got = db.scan(b"key-01001", 20, kv(&mut |k, _| keys.push(k.to_vec())));
+            keys.dedup();
+            assert_eq!(got.is_err(), twice, "unsealed {unsealed}: {keys:?}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Every record of a segment but the last says its value goes on into the
+/// next: `forge_segment`'s change, for records of a nine-byte key and one
+/// value.
+fn runs_on(sec: &mut [u8], h: &supdb::flatindex::Header) {
+    for rank in 0..h.nkeys - 1 {
+        let word: [u8; 4] = sec[h.dir_off + rank * 4..][..4].try_into().unwrap();
+        // Past the lengths and nine bytes of key, to four.
+        let at = h.recs_off + u32::from_le_bytes(word) as usize + 16;
+        let len = u16::from_le_bytes(sec[at..at + 2].try_into().unwrap());
+        assert_eq!(len, 5, "premise: the values as written");
+        let left = (h.recs_len - (at + 4 - h.recs_off)).min(16_000) as u16;
+        sec[at..at + 2].copy_from_slice(&left.to_le_bytes());
+    }
+}
+
+/// A store whose segment's records run on into each other, under a row that
+/// matches: its scans are refused and hand out no more than the file holds,
+/// verified at its open or at first read. Of a partition so no form file is
+/// built, where one of the same records in their places has one.
+#[test]
+fn a_store_scans_no_record_that_runs_on_into_the_next() {
+    for zpages in [supdb::ZPages::Off, supdb::ZPages::Always] {
+        let d = scratch("runs-on");
+        let forms = zpages == supdb::ZPages::Always;
+        let o = Options {
+            compact: forms,
+            publish_in_background: false,
+            zpages,
+            zpages_min_bytes: 0,
+            ..common::files(common::options())
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        for k in 0..3_000u32 {
+            db.append(format!("key-{k:05}").as_bytes(), b"value");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+        for forged in [false, true] {
+            if forged {
+                let seg = common::seg_names(&d).remove(0);
+                assert_eq!(seg.starts_with("par-"), forms, "premise: {seg}");
+                forge_segment(&d, runs_on);
+                // The sound records' form file.
+                for f in common::store_names(&d) {
+                    if f.starts_with("zpg-") {
+                        std::fs::remove_file(d.join(f)).unwrap();
+                    }
+                }
+            }
+            for check in [supdb::KeyCheck::AtOpen, supdb::KeyCheck::AtFirstRead] {
+                let o = Options {
+                    key_check: check,
+                    ..o.clone()
+                };
+                let mut db = match Db::open(&d, o) {
+                    Ok(db) => db,
+                    // An open that walks the records meets it there.
+                    Err(e) => {
+                        assert!(forged && check == supdb::KeyCheck::AtOpen, "{e}");
+                        let e = e.to_string();
+                        assert!(e.contains("a key's record does not read"), "{e}");
+                        continue;
+                    }
+                };
+                for settled in [false, true] {
+                    let what = format!("{zpages:?}, {check:?}, {settled}");
+                    for from in [0u32, 1_001] {
+                        let mut out = 0;
+                        let r = db.scan(
+                            format!("key-{from:05}").as_bytes(),
+                            usize::MAX,
+                            kv(&mut |k, v| out += k.len() + v.len()),
+                        );
+                        assert_eq!(r.is_err(), forged, "{what}: {r:?}");
+                        assert!(out <= 3_000 * 32, "{what}: {out} bytes handed out");
+                    }
+                    let _ = db.settle();
+                    let _ = db.zpages_settle();
+                    if forms && cfg!(target_os = "linux") {
+                        let c = db.zpage_counts();
+                        assert_eq!(c.form_files, u64::from(!forged) as _, "{what}: {c:?}");
+                        let failed = c.build_failed + c.declined_damage;
+                        assert_eq!(failed > 0, forged, "{what}: {c:?}");
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A merge of such a segment is refused at its record, as the damage of the
+/// input it names: the store keeps the input and the damage, and the input
+/// is not merged again.
+/// So is one whose key does not read, in the walk of the keys alone, which
+/// takes them off the ordered index where their lengths let it, and in the
+/// walk that writes.
+#[test]
+fn a_merge_refuses_a_segment_whose_records_do_not_read() {
+    // A record's key said to go on past the region.
+    fn no_key(sec: &mut [u8], h: &supdb::flatindex::Header) {
+        let word: [u8; 4] = sec[h.dir_off + (h.nkeys - 9) * 4..][..4]
+            .try_into()
+            .unwrap();
+        let at = h.recs_off + u32::from_le_bytes(word) as usize;
+        sec[at..at + 2].copy_from_slice(&[0xff; 2]);
+    }
+    type Forge = fn(&mut [u8], &supdb::flatindex::Header);
+    for (what, forge, uniform) in [
+        ("runs on", runs_on as Forge, true),
+        ("no key, by the heads", no_key, true),
+        ("no key, by the records", no_key, false),
+    ] {
+        refused_merge(what, forge, uniform);
+    }
+}
+
+fn refused_merge(what: &str, forge: fn(&mut [u8], &supdb::flatindex::Header), uniform: bool) {
+    let d = scratch("merge-unread");
+    let o = Options {
+        key_check: supdb::KeyCheck::AtFirstRead,
+        compact: false,
+        zpages: supdb::ZPages::Off,
+        publish_in_background: false,
+        ..common::files(common::options())
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    for k in 0..3_000u32 {
+        db.append(format!("key-{k:05}").as_bytes(), b"value");
+    }
+    if !uniform {
+        db.append(b"key-00000-and-a-longer-one", b"value");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.put(b"key-00002", b"after");
+    db.commit().unwrap();
+    db.close().unwrap();
+    let seg = common::seg_names(&d).remove(0);
+    forge_segment(&d, forge);
+    let o = Options {
+        compact: true,
+        l0_trigger: 1,
+        ..o
+    };
+    let mut db = Db::open(&d, o).unwrap();
+    let mut said = vec![db.settle()];
+    db.put(b"key-00003", b"after");
+    said.push(db.commit().map(|_| ()));
+    said.push(db.flush().map(|_| ()));
+    said.push(db.settle());
+    let said: Vec<String> = (said.into_iter().filter_map(|r| r.err()))
+        .map(|e| e.to_string())
+        .collect();
+    let of = |e: &String| {
+        e.contains(&format!("compact input {seg}: ")) && e.contains("a key's record does not read")
+    };
+    assert!(said.iter().any(of), "{what}: {said:?}");
+    // Kept, as a merge's other damage is: a read past it says so.
+    let kept = db.scan(b"key-00000", 1, kv(&mut |_, _| ()));
+    assert!(kept.is_err(), "{what}: the damage is not kept");
+    let merges = db.merge_key_sources();
+    for k in 0..3u32 {
+        db.put(format!("key-{k:05}").as_bytes(), b"again");
+        let _ = db.commit();
+        let _ = db.flush();
+        let _ = db.settle();
+    }
+    assert_eq!(db.merge_key_sources(), merges, "{what}: merged again");
+    assert!(common::seg_names(&d).contains(&seg), "{what}");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A segment's key damaged, under a row that does not match: an open that
+/// verifies no key refuses the segment and leaves the directory as it was,
+/// the index its writer made in place where there is one, and none made of
+/// the damaged keys where there is none, which every later open of the
+/// segment would take.
+#[test]
+fn an_ordered_index_is_never_written_again_from_a_damaged_key() {
+    use supdb::KeyCheck::{AtFirstRead, Never};
+    // The first key damaged beside its index, whose prefix it then does not
+    // share, and a middle one beside none.
+    let shapes = [(b"key-00000", true), (b"key-01234", false)];
+    for ((key, indexed), check) in shapes
+        .into_iter()
+        .flat_map(|s| [(s, AtFirstRead), (s, Never)])
+    {
+        let what = format!("{} indexed {indexed} {check:?}", key.escape_ascii());
+        let (d, o) = first_read_store_of("ord-damaged", common::files(common::options()));
+        let seg = common::seg_names(&d).remove(0);
+        if !indexed {
+            let ord = seg.replacen("seg-", "ord-", 1).replace(".sup", ".oidx");
+            std::fs::remove_file(d.join(ord)).unwrap();
+        }
+        let mut b = std::fs::read(d.join(&seg)).unwrap();
+        let at = b.windows(9).position(|w| w == key).unwrap();
+        b[at] ^= 0x02;
+        std::fs::write(d.join(&seg), &b).unwrap();
+        let listing = |d: &std::path::Path| -> Vec<(std::ffi::OsString, Vec<u8>)> {
+            let mut v: Vec<_> = (std::fs::read_dir(d).unwrap())
+                .map(|e| e.unwrap())
+                .filter(|e| e.file_name() != "LOCK")
+                .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
+                .collect();
+            v.sort();
+            v
+        };
+        let before = listing(&d);
+        let o = Options {
+            key_check: check,
+            ..o
+        };
+        let e = Db::open(&d, o).err().expect("refused");
+        assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{what}: {e}");
+        assert!(e.to_string().contains(&seg), "{what}: {e}");
+        let after = listing(&d);
+        let names = |l: &[(std::ffi::OsString, Vec<u8>)]| -> Vec<_> {
+            l.iter().map(|(n, _)| n.clone()).collect()
+        };
+        assert_eq!(names(&after), names(&before), "{what}");
+        assert!(
+            after == before,
+            "{what}: a file changed under the refused open"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// The route a store checked at first read keeps while it keeps damage,

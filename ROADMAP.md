@@ -1222,7 +1222,13 @@ such citation to its commit.
   The directory is fsynced before the first slot. A commit whose sync is due
   has the seal made before it logs its batch. An open that takes a run keeps
   the whole of today's step, as `SyncPolicy::Always` does and a log too
-  small to be worth a segment. Done when `supdb-ingest:recover`, shuffled,
+  small to be worth a segment. Short of that, the writeback's wait can go
+  behind the replay, its verdict asked before anything the replay made is
+  published or removed; it hides no more of the wait than the replay lasts.
+  Reading the pages again can be spared only on more than their being dirty
+  (`vault::drop_pages`). The filesystem's extent map (`FIEMAP`) shows a
+  block whose first write was lost as still unwritten, and says nothing of
+  one written over in place. Done when `supdb-ingest:recover`, shuffled,
   reads no slower from ten thousand keys to three hundred thousand than an
   open that takes the log from the page cache, with a power cut at each step
   between the open and the slot, and a changed bit in a synced commit's

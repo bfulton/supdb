@@ -3899,9 +3899,12 @@ impl Maint {
             // under `AtFirstRead`, through the checks it made, so that what
             // it verified is not hashed again and a piece that failed under
             // it stays failed; and unchecked where it had none, the open
-            // having verified it or its writer handed it.
-            let opened = match segs[si].lazy.as_ref().and_then(|l| l.keys.clone()) {
-                Some(checks) if !checks.all() => Seg::open_first_read(
+            // having verified it or its writer handed it. Checks that are
+            // done say nothing of the directory's order, which only a
+            // verifying open and a checked walk ask, so it is asked before
+            // they are let go (`Maint::key_check_return`).
+            let first_read = |checks| {
+                Seg::open_first_read(
                     &self.dir,
                     new,
                     self.advice_random(),
@@ -3909,18 +3912,28 @@ impl Maint {
                     self.opts.segment.checksums,
                     &self.shared.store_checks,
                     Some(checks),
-                ),
-                _ => Seg::open(
+                )
+            };
+            let plain = || {
+                Seg::open_full(
                     &self.dir,
                     new,
                     self.advice_random(),
                     self.opts.read_advice != ReadAdvice::Normal,
                     self.opts.segment.checksums,
-                    KeyCheck::Never,
-                    &self.shared.store_checks,
-                ),
+                    KeyRow::Reopened,
+                    None,
+                )
             };
-            let mut seg = opened.map_err(|e| input_failed("promotion", old, e))?;
+            let opened = match segs[si].lazy.as_ref().and_then(|l| l.keys.clone()) {
+                Some(checks) if !checks.all() => first_read(checks),
+                Some(checks) => match plain() {
+                    Ok(seg) if !seg.blob.0.directory_ascends() => first_read(checks),
+                    opened => opened,
+                },
+                None => plain(),
+            };
+            let mut seg = opened.map_err(|e| input_failed(&self.dir, "promotion", old, e))?;
             self.count_install(&seg);
             // What the old name's open found of its records goes with the
             // file: a partition the open found holding a record with no
@@ -3929,17 +3942,14 @@ impl Maint {
             seg.learned_from(&segs[si]);
             // A file nothing verified is not verified by a new name, and a
             // file verified is not unverified by one: the plain open above
-            // is `Never`'s for a segment whose checks were done or that
-            // nothing checks, so the old segment says which.
-            match segs[si].lazy.as_deref() {
-                Some(old) if old.unverified => {
-                    if let (Some(c), Some(new)) = (old.build_checks.get(), seg.lazy.as_deref()) {
-                        let _ = new.build_checks.set(c.clone());
-                    }
+            // is of a segment whose checks were done or that nothing checks,
+            // so the old segment says which.
+            if let Some(old) = segs[si].lazy.as_deref().filter(|old| old.unverified) {
+                let new = SegLazy::unverified();
+                if let Some(c) = old.build_checks.get() {
+                    let _ = new.build_checks.set(c.clone());
                 }
-                // Verified, or checked as read and opened so above.
-                _ if seg.lazy.as_deref().is_some_and(|l| l.unverified) => seg.lazy = None,
-                _ => {}
+                seg.lazy = Some(Box::new(new));
             }
             segs[si] = std::sync::Arc::new(seg);
         }

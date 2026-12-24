@@ -7180,6 +7180,13 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// writeback that fails there answers nothing here: its pages are clean then,
 /// and go with the rest.
 ///
+/// A page still dirty is no better evidence, and is given back like the
+/// others. One append makes the whole of its folio, the run of pages the
+/// cache holds as one, count as dirty, over bytes whose first write failed;
+/// where that failure was told to another description, a writeback asked
+/// here then answers `Ok` over them, and the device reads as zeroes (seen
+/// on ext4 of Linux 6.18).
+///
 /// A filesystem that is memory holds every page and has no writeback to fail:
 /// a file there is taken as it is, under an overlay too (`over_memory`).
 ///

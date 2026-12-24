@@ -799,11 +799,12 @@ scan_at_probe::scans
 +land: supdb::db::Reader::sweep_retired_snaps 0.00084
 +land: supdb::db::retire_state 0.0009
 +land_many: core::ptr::drop_glue (over the engine) 0.092
-# A block over the key section is refused by its place where it is looked up,
-# a run in a block that begins before the last one ended is refused where the
+# A run in a block that begins before the last one ended is refused where the
 # runs are walked, a run of bytes that counts no value where it is parsed, and
-# a record that ends past the next one's start in the walks. A read of a run
-# in a block pays the first, a merge all four a key.
+# a record that ends past the next one's start in the walks. All three are a
+# record's, and a merge pays them a record of each input: the row its open
+# verified says that the bytes are as they were written, and not that no two
+# records take the same ones.
 +read_z: supdb::blob::Blob::read_exts 2.01
 +scan_s,scan_long_s: supdb::db::zfile::ZCursor::walk_impl 1.01
 +scan_at: supdb::blob::Blob::scan_at_in 5.01
@@ -828,3 +829,43 @@ scan_at_probe::scans
 +land: supdb::blob::ext_in_place 0.001
 +land_many: supdb::blob::ext_in_place 0.74
 +land_many: supdb::ordindex::OrdIndex::over 0.37
+# A record's runs in the blocks are asked for in the order of the reads a rank
+# at a time too, and what a run in a block begins past is kept for the walk's
+# next call. A plain scan pays an instruction a record, that a record begins
+# past the last one's end. A walk from a rank pays three: the compare, its
+# branch, and a move that keeps that end where a record of another shape ends
+# the loop. A group of a form file pays its own compare a record.
++read: supdb::blob::Blob::read_all_fixed_hashed 0.996
++read_z: supdb::blob::Blob::read_exts 2.0
++read_z: supdb::db::zpages::walk_group 1.86
++scan: supdb::blob::Blob::scan_at_in 115.3
++scan_long: supdb::blob::Blob::scan_at_in 2003.2
++scan_z: supdb::db::zpages::walk_group 297.8
++scan_long_z: supdb::db::zpages::walk_group 371.6
++scan_s,scan_long_s: supdb::db::zfile::ZCursor::walk_off_block 3.01
++scan_at: supdb::blob::Blob::scan_at_in 321.7
+# The build of a landing's and a merge's sources asks the same of what it
+# walks. `exts_at_full` and `merge_keys` hold here what stood in their
+# callers, and the merge as a whole takes fewer than it did.
++merge: supdb::blob::Blob::exts_at_full 244.5
++merge: supdb::db::compact_run 67.2
++merge: supdb::db::merge_keys::{closure#1} 8.02
++land: core::ptr::drop_glue (over the engine) 0.004
++land: supdb::blob::Blob::exts_at 3.63
++land: supdb::blob::Blob::scan_at_in 3.3
++land: supdb::blob::Blob::values_at::{closure#0} 13.1
++land: supdb::db::BuildCtx::materialize_with 1.28
++land_many: supdb::blob::Blob::exts_at 7.08
++land_many: supdb::blob::Blob::scan_at_in 6.53
++land_many: supdb::blob::Blob::values_at::{closure#0} 26.1
+# Once an open: a fence is asked to end before the checksum row, and the
+# blocks of a file whose reads verify none to lie apart.
++merge: supdb::flatindex::regions_apart 0.018
++merge: supdb::flatindex::FlatIndex::parse_head::{closure#1} 0.026
++land: supdb::flatindex::FlatIndex::parse_head::{closure#1} 0.011
++land_many: supdb::flatindex::FlatIndex::parse_head::{closure#1} 8.94
++land: supdb::blob::Blob::blocks_apart 0.002
++land_many: supdb::blob::Blob::blocks_apart 1.34
+# A look at the writer's upkeep leaves a read what it was lent.
++work: supdb::db::Reader::scan 0.844
++work: supdb::db::Reader::tomb_pass 2.51

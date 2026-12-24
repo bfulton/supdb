@@ -3959,6 +3959,12 @@ impl ZFile {
             Err(e) if e.kind() == ErrorKind::NotFound => return Err(Reject::Missing),
             Err(e) => return Err(Reject::Damage(format!("the file does not open: {e}"))),
         };
+        // No form is made of a segment with a run in a block
+        // (`Decline::BlockBacked`), and the walks here ask no run of a
+        // block whether another key has it.
+        if blob.blocks() > 0 {
+            return Err(Reject::Identity("its segment has blocks".into()));
+        }
         // The advice before the attach's own reads -- the trailer, the
         // resident part, the sampled pages: under the kernel's default each
         // would pull a readahead window in around it, most of a small
@@ -8338,7 +8344,13 @@ impl Images for PieceImages<'_> {
         let Some(off) = rank.checked_mul(4).and_then(|at| self.dir.u32_at(at)) else {
             return &[];
         };
-        self.recs.image(off as usize).unwrap_or(&[])
+        let image = self.recs.image(off as usize).unwrap_or(&[]);
+        // As `SegImages`: none for a record that runs on into the next.
+        let (last, end) = (rank + 1 >= self.nkeys, off as usize + image.len());
+        if !last && (self.dir.u32_at(rank * 4 + 4)).is_none_or(|next| end > next as usize) {
+            return &[];
+        }
+        image
     }
 }
 
@@ -17449,6 +17461,47 @@ mod tests {
             "{made:?}"
         );
         assert!(!fx.out.exists() && !tmp_of(&fx.out).exists());
+    }
+
+    /// A record that says its run goes on into the next one is no image, of
+    /// a section borrowed whole or read by the piece, and nor is one whose
+    /// next the directory does not hold: a page of it handed out the next
+    /// record's bytes under the wrong key. The last ends where it says.
+    #[test]
+    fn a_record_that_runs_on_into_the_next_is_no_image() {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-zfile-images-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut recs = Vec::new();
+        for (i, run) in [8usize, 12, 8].into_iter().enumerate() {
+            // One value of eight bytes and a key of four, whatever it says.
+            recs.extend([4, 0, 0, 0x80, b'k', b'k', b'k', b'0' + i as u8]);
+            recs.extend([run as u8, 0, 1, 0x80]);
+            recs.extend([i as u8; 8]);
+        }
+        let words: Vec<u8> = [0u32, 20, 40]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let path = dir.join("images");
+        std::fs::write(&path, [&recs[..], &words].concat()).unwrap();
+        let map = MmapBytes::open_store(&path).unwrap();
+        let of = |nkeys: usize, words_len: usize| {
+            let whole = SegImages::new(&recs, &words[..words_len], nkeys);
+            let pieces = PieceImages {
+                recs: crate::flatindex::Pieces::new(&map, 0, recs.len()),
+                dir: crate::flatindex::Pieces::new(&map, recs.len() as u64, words_len),
+                nkeys,
+            };
+            let lens = |i: &dyn Fn(usize) -> usize| (0..3).map(i).collect::<Vec<_>>();
+            let whole = lens(&|r| whole.image(r).len());
+            assert_eq!(whole, lens(&|r| pieces.image(r).len()));
+            whole
+        };
+        assert_eq!(of(3, 12), [20, 0, 20]);
+        assert_eq!(of(2, 12), [20, 24, 20], "the last of two");
+        assert_eq!(of(3, 8), [20, 0, 0], "a directory cut short");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The full record (`SegmentOptions::compact_records` off) carries its

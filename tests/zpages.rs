@@ -1400,6 +1400,67 @@ fn a_reopened_store_attaches_the_form_files_it_finds_and_off_leaves_them_alone()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A form file beside a segment that says it has a block is refused at the
+/// attach, though all of the rest binds the two: no build makes one, and a
+/// walk through it would hand a block's run out without asking whose it is.
+#[test]
+fn a_form_file_beside_a_segment_with_a_block_is_refused() {
+    let (dir, model, keys) = one_partition("with-a-block", 4000, 0x2E0);
+    let seg = common::seg_names(&dir).remove(0);
+    for blocks in [0u64, 1] {
+        // A table of its own at the file's end: its head, a row of one empty
+        // block and a chunk row, where the file's own has none.
+        let mut b = std::fs::read(dir.join(&seg)).unwrap();
+        b.resize(b.len().next_multiple_of(8), 0);
+        let (at, len) = (b.len() as u64, 16 + 96 * blocks);
+        b.extend_from_slice(&0x4B4C_4253u32.to_le_bytes());
+        b.extend_from_slice(&32u32.to_le_bytes());
+        b.extend_from_slice(&blocks.to_le_bytes());
+        b.extend(vec![0u8; 96 * blocks as usize]);
+        let end = b.len() as u64;
+        for slot in [0usize, 512] {
+            for (word, to) in [(6, at), (7, len), (8, len), (12, end)] {
+                let w = slot + word * 8;
+                b[w..w + 8].copy_from_slice(&to.to_le_bytes());
+            }
+            let sum = b[slot..slot + 136]
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325u64, |h, &x| {
+                    (h ^ u64::from(x)).wrapping_mul(0x1000_0000_01b3)
+                });
+            b[slot + 136..slot + 144].copy_from_slice(&sum.to_le_bytes());
+        }
+        std::fs::write(dir.join(&seg), &b).unwrap();
+        // The form file's trailer says the length the segment has now.
+        let form = form_files(&dir).remove(0);
+        let mut f = std::fs::read(&form).unwrap();
+        let t_at = f.len() - ZTRAILER;
+        let trailer = match Trailer::decode(&f[t_at..]) {
+            Ok(mut t) => {
+                t.seg_file_len = end;
+                t.encode()
+            }
+            Err(_) => {
+                let mut t = supdb::db::zpages::StrideTrailer::decode(&f[t_at..]).unwrap();
+                t.seg.file_len = end;
+                t.encode().unwrap()
+            }
+        };
+        f[t_at..].copy_from_slice(&trailer);
+        std::fs::write(&form, &f).unwrap();
+        let db = Db::open(&dir, forced(|_| {})).unwrap();
+        let c = db.zpage_counts();
+        assert_eq!(
+            (c.attached, c.rejected_identity, c.rejected_damage),
+            (1 - blocks, blocks, 0),
+            "{c:?}"
+        );
+        check(&db, &model, &keys[..500], "over a table of its own");
+        db.close().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A form file's build in flight at the tests' crash (`Db::crash`) is no
 /// longer in the directory when the crash returns. It was: the dead
 /// store's builder wrote on under its temp name while the store opened

@@ -641,6 +641,14 @@ pub fn fence_span(h: &Header, sec_len: usize) -> (usize, usize) {
     (start, end - start)
 }
 
+/// Where in the section the fence's keys end, as its last offset says; `None`
+/// for a section with no fence. `fence` is the bytes at `fence_span`.
+pub(crate) fn fence_end(fence: &[u8], h: &Header) -> Option<u64> {
+    let last = h.fence_n.checked_mul(4).filter(|_| h.fence_n > 0)?;
+    let keys = rd_u32(fence, last)?;
+    Some(h.fence_offs_off as u64 + (h.fence_n as u64 + 1) * 4 + u64::from(keys))
+}
+
 /// Piece `i`'s expected checksum out of a row.
 pub fn piece_crc(row: &[u8], i: usize) -> Option<u32> {
     rd_u32(row, i * 4)
@@ -886,7 +894,7 @@ pub(crate) fn compact_fixed_tomb_at(buf: &[u8], off: usize) -> Option<CompactFix
     }
     let klen = u16::from_le_bytes([h[0], h[1]]) as usize;
     let key_at = off + 4;
-    let e_at = align_up(key_at + klen, REC_ALIGN);
+    let e_at = off + align_up(4 + klen, REC_ALIGN);
     let cb: &[u8; 4] = buf.get(e_at..e_at + 4)?.try_into().ok()?;
     let c = u16::from_le_bytes([cb[2], cb[3]]);
     if c & C_FIXED == 0 {
@@ -915,12 +923,28 @@ pub(crate) fn compact_fixed_tomb_at(buf: &[u8], off: usize) -> Option<CompactFix
 
 #[inline]
 pub fn parse_record(buf: &[u8], off: usize) -> Option<ParsedRecord<'_>> {
+    parse_record_of(buf, off, |_| true)?
+}
+
+/// `parse_record` where `wanted` takes the record's key, and `Some(None)`
+/// where it does not: the extents of a record of another key, of which a
+/// damaged hash table can name one at every slot, are not read.
+#[inline(always)]
+fn parse_record_of(
+    buf: &[u8],
+    off: usize,
+    wanted: impl FnOnce(&[u8]) -> bool,
+) -> Option<Option<ParsedRecord<'_>>> {
     let klen = rd_u16(buf, off)? as usize;
     let header: [u8; 4] = buf.get(off..off.checked_add(4)?)?.try_into().ok()?;
     let key = buf.get(off + 4..off + 4 + klen)?;
+    if !wanted(key) {
+        return Some(None);
+    }
     let e_at = off.checked_add(align_up(4 + klen, REC_ALIGN))?;
     let (exts, tail, used) = parse_record_tail(header, buf.get(e_at..)?)?;
-    Some((key, exts, tail, align_up(e_at + used - off, REC_ALIGN)))
+    let len = align_up(e_at + used - off, REC_ALIGN);
+    Some(Some((key, exts, tail, len)))
 }
 
 /// The part of `parse_record` past the key: for a record whose four header
@@ -988,6 +1012,11 @@ fn full_exts(n: usize, rest: &[u8]) -> Option<(&[Ext], usize)> {
     (inline <= tail_len).then_some((exts, tail_len))
 }
 
+/// The directory's word at `rank`, `None` past its last.
+pub(crate) fn word_at(dir: &[u8], rank: usize) -> Option<usize> {
+    rd_u32(dir, rank.checked_mul(4)?).map(|w| w as usize)
+}
+
 /// Whether directory words each name a record past the one before.
 pub(crate) fn words_ascend(words: &[[u8; 4]]) -> bool {
     let of = |w: &[u8; 4]| u32::from_le_bytes(*w);
@@ -1001,20 +1030,21 @@ pub(crate) fn words_ascend(words: &[[u8; 4]]) -> bool {
 /// end, so a run that begins before the last one's end names bytes twice.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RunsApart {
-    block: u32,
     end: u64,
 }
 
 impl RunsApart {
+    /// No run taken yet.
+    pub(crate) const NONE: RunsApart = RunsApart { end: 0 };
+
     /// Whether `e`, a run in a block, lies past every run taken before it.
     #[inline(always)]
     pub(crate) fn takes(&mut self, e: &Ext) -> bool {
-        let off = u64::from(e.off);
-        let past = e.block > self.block || e.block == self.block && off >= self.end;
-        *self = RunsApart {
-            block: e.block,
-            end: off + u64::from(e.len),
-        };
+        // A run's place among all the blocks' bytes, the block above and its
+        // offset below: one that ends past 4 GiB ends past every block.
+        let at = u64::from(e.block) << 32 | u64::from(e.off);
+        let past = at >= self.end;
+        self.end = at.saturating_add(u64::from(e.len));
         past
     }
 
@@ -1085,6 +1115,9 @@ pub trait Sect<'a>: Copy {
     fn u64_at(self, at: usize) -> Option<u64>;
     /// The record at `off`, parsed (`parse_record`).
     fn record(self, off: usize) -> Option<ParsedRecord<'a>>;
+    /// The record at `off` if it is `key`'s, and `Some(None)` where it is
+    /// another key's (`parse_record_of`).
+    fn record_of(self, off: usize, key: &[u8]) -> Option<Option<ParsedRecord<'a>>>;
     /// The key of the record at `off` alone (`record_key`).
     fn key(self, off: usize) -> Option<&'a [u8]>;
     /// The section's length in bytes.
@@ -1115,6 +1148,10 @@ impl<'a> Sect<'a> for &'a [u8] {
     #[inline(always)]
     fn record(self, off: usize) -> Option<ParsedRecord<'a>> {
         parse_record(self, off)
+    }
+    #[inline(always)]
+    fn record_of(self, off: usize, key: &[u8]) -> Option<Option<ParsedRecord<'a>>> {
+        parse_record_of(self, off, |k| k == key)
     }
     #[inline(always)]
     fn key(self, off: usize) -> Option<&'a [u8]> {
@@ -1516,6 +1553,10 @@ impl<'a, B: crate::bytes::Bytes + ?Sized> Sect<'a> for Pieces<'a, B> {
     #[inline]
     fn record(self, off: usize) -> Option<ParsedRecord<'a>> {
         self.window(off, |w| parse_record(w, 0), record_need)
+    }
+    #[inline]
+    fn record_of(self, off: usize, key: &[u8]) -> Option<Option<ParsedRecord<'a>>> {
+        self.window(off, |w| parse_record_of(w, 0, |k| k == key), record_need)
     }
     #[inline]
     fn key(self, off: usize) -> Option<&'a [u8]> {
@@ -3066,6 +3107,16 @@ impl FlatIndex {
             return None;
         }
 
+        // A fence said to end past the row and in the section is refused
+        // before it is dropped for what it overlaps, as a reader by ranges
+        // refuses it, which drops none.
+        let past_row = |row: usize| {
+            let last = fence_n.checked_mul(4).filter(|&n| n > 0)?;
+            let at = fence_offs_off.checked_add(last)?;
+            let end = at.checked_add(4)?.checked_add(word(at)? as usize)?;
+            Some(end > row && end <= len)
+        };
+
         // The fence is an optimisation, so a fence that does not check out is
         // dropped rather than failing the open: the records are still the
         // authority and searching them is still correct, just slower. What is
@@ -3110,7 +3161,7 @@ impl FlatIndex {
         let (crc_off, piece_shift) = match checksum_words(sec).ok()? {
             Some((off, shift)) => {
                 // The fence's keys too are bytes the row covers.
-                if off < HEADER || off > len || fence_blob.1 > off {
+                if off < HEADER || off > len || past_row(off) == Some(true) {
                     return None;
                 }
                 (off, shift)
@@ -3282,16 +3333,19 @@ impl FlatIndex {
                 return None;
             }
             if packed >> 56 == tag {
-                if let Some((k, exts, tail, _)) = slot_rec(packed).and_then(|off| recs.record(off))
-                {
-                    if k == key {
+                match slot_rec(packed).and_then(|off| recs.record_of(off, key)) {
+                    Some(Some((_, exts, tail, _))) => {
                         return Some(match exts {
                             Exts::One(e) => f(std::slice::from_ref(&e), tail),
                             Exts::Borrowed(exts) => f(exts, tail),
                         });
                     }
-                } else if let Some(r) = unread() {
-                    return Some(r);
+                    Some(None) => {}
+                    None => {
+                        if let Some(r) = unread() {
+                            return Some(r);
+                        }
+                    }
                 }
             }
             s = (s + 1) & self.mask;
@@ -3384,6 +3438,7 @@ impl FlatIndex {
         h: IndexHash,
     ) -> Option<(Exts<'a>, &'a [u8])> {
         let hash = sec.part(self.hash.0, self.hash.1)?;
+        let recs = sec.part(self.recs.0, self.recs.1)?;
         let h = h.bits();
         let tag = ((h >> 56) | 1) & 0xff;
         let mut s = first_slot(h, self.mask);
@@ -3396,11 +3451,9 @@ impl FlatIndex {
                 return None;
             }
             if packed >> 56 == tag {
-                let rec = slot_rec(packed).and_then(|off| self.record_full(sec, off));
-                if let Some((k, exts, tail)) = rec {
-                    if k == key {
-                        return Some((exts, tail));
-                    }
+                let rec = slot_rec(packed).and_then(|off| recs.record_of(off, key));
+                if let Some(Some((_, exts, tail, _))) = rec {
+                    return Some((exts, tail));
                 }
             }
             s = (s + 1) & self.mask;
@@ -3417,16 +3470,14 @@ impl FlatIndex {
     /// Byte offset of the publish word within the section.
     pub const DIR_STATE_AT: usize = 152;
 
-    /// The record at `rank` in key order, not held to the next one's place
-    /// (`at_full_in`): for a caller that asks the extents alone, or reads the
-    /// values by `with_record_at`.
+    /// The record at `rank` in key order, for a caller that asks the extents
+    /// alone.
     pub fn at<'a, S: Sect<'a>>(&self, sec: S, rank: usize) -> Option<(&'a [u8], Exts<'a>)> {
         if rank >= self.nkeys {
             return None;
         }
         let (recs, dir) = self.regions(sec)?;
-        let off = dir.u32_at(rank * 4)? as usize;
-        recs.record(off).map(|(k, e, _, _)| (k, e))
+        self.at_full_in(recs, dir, rank).map(|(k, e, _)| (k, e))
     }
 
     /// The extents and tail of the record at `rank`, handed to `f` rather
@@ -3596,9 +3647,9 @@ impl FlatIndex {
         Some(())
     }
 
-    /// Whether the directory names each record past the one before it, as the
-    /// walk of a scan's common records takes it to: their loop asks the next
-    /// word of none but those of several values (`blob::walk_fixed`).
+    /// Whether the directory names each record past the one before it, as an
+    /// open that verifies a section holds it to. Where each record ends is
+    /// asked by the walks (`blob::walk_fixed`, `ends_before_the_next`).
     pub(crate) fn ascends(&self, sec: &[u8]) -> bool {
         let Some(dir) = sec.get(self.dir.0..self.dir.1) else {
             return false;
@@ -4301,6 +4352,28 @@ mod compact_tests {
 mod tests {
     use super::*;
     use crate::index::Extents;
+
+    /// The walk of the common record reads one at any place as `parse_record`
+    /// does, a multiple of four or not.
+    #[test]
+    fn a_compact_record_reads_alike_wherever_it_lies() {
+        // Rounded from the region's start its header would be a byte earlier
+        // or later, and says another run there.
+        let mut rec = vec![0u8; 400];
+        rec[..12].copy_from_slice(&[2, 0, 0, 0x80, b'k', b'k', 0, 1, 0, 1, 64, 0x40]);
+        for at in 0..8 {
+            let mut buf = vec![0u8; at];
+            buf.extend_from_slice(&rec);
+            let f = compact_fixed_tomb_at(&buf, at).unwrap();
+            let (key, exts, tail, len) = parse_record(&buf, at).unwrap();
+            assert_eq!((f.key, f.run, f.next), (key, &tail[..256], at + len));
+            assert_eq!(
+                (f.records as u32, 1),
+                (exts[0].records(), exts.len()),
+                "{at}"
+            );
+        }
+    }
 
     /// The encoder borrows keys out of the shard arenas rather than copying
     /// them; a test that owns its corpus lends it the same way.

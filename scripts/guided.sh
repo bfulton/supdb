@@ -20,9 +20,9 @@
 #   GUIDED_MINUTES   how long each runs (default 10).
 #
 # The red input first: a copy of the tree with a check a target rests on taken
-# out of each (below), in which the input kept under fuzz/red has to crash
+# out of each (below), in which each input kept under fuzz/red has to crash
 # with its words, or the group has shown nothing about the tree; and the
-# tree itself has to take that input and the corpus (fuzz/corpus) well.
+# tree itself has to take those inputs and the corpus (fuzz/corpus) well.
 #
 # It fails on a crash, an input past the bounds below in time or in memory, a
 # run of no input, and one whose coverage never moved past its corpus's own.
@@ -105,6 +105,8 @@ for path, check, gone in (
     # the open and as the section's first piece is read.
     ("src/blob.rs", "    if head != Some(&x.header[..]) {", "    if false && head != Some(&x.header[..]) {"),
     ("src/blob.rs", "                if held[..n] != head[..n] {", "                if false && held[..n] != head[..n] {"),
+    # segment-blocks: two rows of the block table that name the same bytes.
+    ("src/blob.rs", "        if (shared.get(id as usize / 64)).is_some_and(", "        if false && (shared.get(id as usize / 64)).is_some_and("),
     # store and parts: the rows a one-file table's count makes room for.
     ("src/db/onefile.rs", "(count as usize).min(body.len() / 22)", "count as usize"),
 ):
@@ -118,18 +120,23 @@ build "$work/red" "$work/red-build"
 words_of() {
   case "$1" in
     segment) echo "sparse and whole" ;;
+    segment-blocks) echo "a scan hands out" ;;
     *) echo "AddressSanitizer: out of memory" ;;
   esac
 }
 for t in $targets; do
-  log="$out/red-$t.log"
-  if "$work/red-build/$host/release/$t" -rss_limit_mb=3000 "$root/fuzz/red/$t" >"$log" 2>&1; then
-    fail "the red input: $t passes with its check gone"
-  fi
-  grep -q "$(words_of "$t")" "$log" || {
-    show "$log" "ERROR: "
-    fail "the red input: $t ends some other way ($log)"
-  }
+  for red in "$root/fuzz/red/$t" "$root/fuzz/red/$t"-*; do
+    [ -f "$red" ] || continue
+    r=${red##*/}
+    log="$out/red-$r.log"
+    if "$work/red-build/$host/release/$t" -rss_limit_mb=3000 "$red" >"$log" 2>&1; then
+      fail "the red input: $r passes with its check gone"
+    fi
+    grep -q "$(words_of "$r")" "$log" || {
+      show "$log" "ERROR: "
+      fail "the red input: $r ends some other way ($log)"
+    }
+  done
 done
 echo "guided: the red input of each target crashes it: $targets"
 
@@ -141,24 +148,58 @@ for t in $targets; do
   bin="$work/build/$host/release/$t"
   log="$out/$t.log"
   mkdir -p "$out/$t"
-  "$bin" -rss_limit_mb=3000 "$root/fuzz/red/$t" >"$log" 2>&1 || {
-    show "$log" "ERROR: "
-    fail "$t: the red input, over the tree ($log)"
-  }
+  for red in "$root/fuzz/red/$t" "$root/fuzz/red/$t"-*; do
+    [ -f "$red" ] || continue
+    "$bin" -rss_limit_mb=3000 "$red" >"$log" 2>&1 || {
+      show "$log" "ERROR: "
+      fail "$t: the red input ${red##*/}, over the tree ($log)"
+    }
+  done
   # A life of a store is a few hundred bytes of edits, and says so from the
-  # start.
-  more=
-  [ "$t" = store ] && more="-len_control=0 -max_len=400"
-  # shellcheck disable=SC2086
-  "$bin" "$out/$t" "$root/fuzz/corpus/$t" $more -max_total_time=$((minutes * 60)) \
-    -rss_limit_mb=3000 -timeout=60 -print_final_stats=1 -artifact_prefix="$out/$t-" >"$log" 2>&1 || {
-    show "$log" "ERROR: "
-    fail "$t: red ($log; the input is beside it)"
-  }
-  runs=$(sed -n 's/^stat::number_of_executed_units: *//p' "$log")
-  from=$(sed -n 's/.*INITED cov: \([0-9]*\) .*/\1/p' "$log")
-  to=$(sed -n 's/.*DONE  *cov: \([0-9]*\) .*/\1/p' "$log")
-  [ "${runs:-0}" -gt 0 ] || {
+  # start. `Db::crash` never frees the store it ends, which comes to
+  # gigabytes over a long run, so a process makes so many runs and the next
+  # goes on from its corpus, whose files it runs first and counts as runs.
+  end=$(($(date +%s) + minutes * 60))
+  runs=0 from=
+  while left=$((end - $(date +%s))) && [ "$left" -gt 0 ]; do
+    more=
+    if [ "$t" = store ]; then
+      kept=$(find "$out/$t" "$root/fuzz/corpus/$t" -type f | wc -l)
+      more="-len_control=0 -max_len=400 -runs=$((kept + 4000))"
+    fi
+    # shellcheck disable=SC2086
+    "$bin" "$out/$t" "$root/fuzz/corpus/$t" $more -max_total_time="$left" \
+      -rss_limit_mb=3000 -timeout=60 -print_final_stats=1 -artifact_prefix="$out/$t-" >"$log" 2>&1 || {
+      show "$log" "ERROR: "
+      # The input is printed too, as far as a log takes one: whole, it is in
+      # the hosted run's artifact.
+      red=
+      for f in "$out/$t"-*; do
+        [ -f "$f" ] || continue
+        red=1
+        size=$(wc -c <"$f")
+        cut=
+        [ "$size" -le 22500 ] || cut=", the first 22500 alone"
+        echo "guided: ${f##*/}, $size bytes, sha256 $(sha256sum <"$f" | cut -d' ' -f1), in base64$cut: $(head -c 22500 "$f" | base64 -w0)" >&2
+      done
+      [ -n "$red" ] || grep -q "ERROR: " "$log" ||
+        fail "$t: did not run: it ended with no input and no report ($log)"
+      fail "$t: red ($log; its input, where it left one, is beside it)"
+    }
+    # The runs past those of the kept files.
+    made=$(sed -n 's/^stat::number_of_executed_units: *//p' "$log")
+    made=$((${made:-0} - $(sed -n 's/^#\([0-9]*\)[[:space:]]*INITED.*/\1/p' "$log" | grep . || echo 0)))
+    if [ "$made" -le 0 ]; then
+      # The time may end among the kept files, and nothing else may.
+      [ "$(date +%s)" -ge "$end" ] && break
+      show "$log"
+      fail "$t: did not run: a round of no new input ($log)"
+    fi
+    runs=$((runs + made))
+    from=${from:-$(sed -n 's/.*INITED cov: \([0-9]*\) .*/\1/p' "$log")}
+    to=$(sed -n 's/.*DONE  *cov: \([0-9]*\) .*/\1/p' "$log")
+  done
+  [ "$runs" -gt 0 ] || {
     show "$log"
     fail "$t: did not run: no input ($log)"
   }
