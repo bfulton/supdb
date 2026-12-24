@@ -4054,7 +4054,7 @@ fn an_open_walks_its_log_ahead_only_where_a_run_or_a_range_stands() {
     let db = Db::open(&d, opts.clone()).unwrap();
     assert_eq!(
         db.seal_waits().log_dry_walks,
-        0,
+        u64::from(!common::PAGES_COUNTED),
         "a log beside an empty temp name alone, walked ahead of its replay"
     );
     for b in 0..3 {
@@ -4316,7 +4316,7 @@ fn an_open_refused_for_a_lost_record_removes_no_segment() {
         let mut o = Options {
             sync: SyncPolicy::Always,
             partition_bytes: Some(1 << 30),
-            ..common::options()
+            ..common::files(common::options())
         };
         #[cfg(all(feature = "cipher", target_os = "linux"))]
         if !clear {
@@ -5415,12 +5415,14 @@ fn a_run_an_open_took_is_a_piece_of_the_last_partition() {
     ordered_batch(&mut db, 4);
     db.crash();
     let mut db = Db::open(&d, inline(opts())).unwrap();
-    // The segments by their names, in a data file as in a directory.
+    // The segments by their names, in a data file as in a directory: the
+    // piece made of a run stays in the directory beside the data file, where
+    // the run was.
     let of = |kind: &str| -> Vec<String> {
-        let mut of = match opts().one_file {
-            true => Db::one_names(&d),
-            false => names(&d, kind),
-        };
+        let mut of = names(&d, kind);
+        if opts().one_file {
+            of.extend(Db::one_names(&d));
+        }
         of.retain(|n| n.starts_with(kind) && n.ends_with(".sup"));
         of.sort();
         of

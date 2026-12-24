@@ -119,7 +119,10 @@ form. A wrap or unwrap your service fails is the `create`'s, `open`'s or
 `cipher_rewrap`'s error, naming the step, with the directory as found. The
 store draws a key for each file and makes their ciphers with your
 constructor. It needs no filesystem feature and no
-privilege. `open` refuses a store that
+privilege. It does need a kernel that takes back the pages of a memory file
+(`madvise` with `MADV_REMOVE`, which a sandbox may refuse): where it does
+not, `create` and `open` are refused, a store v0.1.0 opened there included.
+`open` refuses a store that
 is not under the cipher it was given, and a store under a cipher is refused
 where none is given. `supdb::cipher_key_id` reads back the `key_id` of a
 directory without the key, and `supdb::cipher_rewrap` hands a store from

@@ -2134,12 +2134,13 @@ fn trace_room(slack: i64) {
     for v in door_lock(&REGISTRY, "the door's stores under a cipher").iter() {
         let c = v.pager().counts();
         line.push_str(&format!(
-            " | held {} unbacked {} budget {} passes {} stalls {} waited_ms {}",
+            " | held {} unbacked {} budget {} passes {} stalls {} kept {} waited_ms {}",
             mib(c.held),
             mib(v.pager().unbacked()),
             mib(c.budget),
             c.passes,
             c.stalls,
+            c.kept,
             c.waited_us / 1000
         ));
         // Each memory file once, by the name it was first met under.
@@ -7219,7 +7220,7 @@ pub(crate) fn drop_pages_but(path: impl AsRef<Path>, head: u64, from: u64) -> Re
 /// a name of the file it was, goes once its own is durable.
 ///
 /// Whether another file stands at `path`: off Linux every page is written
-/// again where it lies (`written_again`).
+/// again where it lies, but of a file with another name (`made_again`).
 #[cold]
 #[inline(never)]
 pub(crate) fn copy_held(path: impl AsRef<Path>) -> Result<bool> {
@@ -7228,19 +7229,33 @@ pub(crate) fn copy_held(path: impl AsRef<Path>) -> Result<bool> {
         return Ok(false);
     };
     let f = open(&at)?;
-    if cfg!(not(target_os = "linux")) {
-        return written_again(&f, &at).map(|()| false);
-    }
     let tmp = at.with_file_name(tmp);
-    copied_anew(&f, &at, &tmp).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })?;
+    if cfg!(not(target_os = "linux")) {
+        if !made_again(&f, &at, &tmp)? {
+            return Ok(false);
+        }
+    } else {
+        copied_anew(&f, &at, &tmp).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
+    }
     #[cfg(feature = "cipher")]
     if let Behind::Vault(v, name) = behind(path) {
         v.view_anew(&name);
     }
     unguard(path)?;
     Ok(true)
+}
+
+/// `copy_held` where every page is held: `f`, the file at `at`, written again
+/// where it lies, or copied at `tmp` where the file has another name, which
+/// may be a checkpoint's, whose files nothing writes. Whether it was copied.
+fn made_again(f: &File, at: &Path, tmp: &Path) -> Result<bool> {
+    if unshared(at, tmp)? {
+        sync_dir(at.parent().unwrap_or(at))?;
+        return Ok(true);
+    }
+    written_again(f, at).map(|()| false)
 }
 
 /// `f`, the file at `at`, written again where it lies, and synced through
@@ -8085,8 +8100,13 @@ pub(crate) fn len(path: impl AsRef<Path>) -> Result<u64> {
 /// The file at `path` made this name's alone, for a caller about to write it:
 /// one with another name, here or in a directory this store cannot see (a
 /// checkpoint's link, `Db::checkpoint`), is copied at `by`, a temporary name an
-/// open sweeps, and the copy renamed over this one. Nothing under a cipher or
-/// in the store's data file, where a checkpoint is refused or copies out.
+/// open sweeps, and the copy renamed over this one. A copy that fails leaves
+/// nothing at `by`. The file's guard is a name of the store's own (`guard`) and
+/// is no reason to copy; it stands, since it may be the one name the device
+/// has, and goes with the file. Nothing under a cipher, where a checkpoint is
+/// refused, nor in a store kept in one file, which answers for the files of
+/// its data file, whose checkpoint is a copy, and for a run's, a file of the
+/// directory's that a checkpoint may share.
 /// Whether it was copied: an open made before is then of the other file.
 pub(crate) fn unshared(path: &Path, by: &Path) -> Result<bool> {
     match behind(path) {
@@ -8094,12 +8114,21 @@ pub(crate) fn unshared(path: &Path, by: &Path) -> Result<bool> {
         Behind::Plain => {}
         _ => return Ok(false),
     }
-    if std::os::unix::fs::MetadataExt::nlink(&std::fs::symlink_metadata(path)?) == 1 {
+    use std::os::unix::fs::MetadataExt;
+    let at = std::fs::symlink_metadata(path)?;
+    let guards = || {
+        let same = |g: std::fs::Metadata| (g.dev(), g.ino()) == (at.dev(), at.ino());
+        std::fs::symlink_metadata(guard_path(path)).is_ok_and(same)
+    };
+    if at.nlink() == 1 || at.nlink() == 2 && guards() {
         return Ok(false);
     }
     let _ = remove_file(by);
-    copy_synced(path, by)?;
-    rename(by, path)?;
+    copy_synced(path, by)
+        .and_then(|_| rename(by, path))
+        .inspect_err(|_| {
+            let _ = remove_file(by);
+        })?;
     Ok(true)
 }
 
@@ -9540,6 +9569,44 @@ pub(crate) mod tests {
         let syncs = did.iter().filter(|(w, q)| *w == "fdatasync" && *q == p);
         assert_eq!(syncs.count(), 1, "{did:?}");
         assert_eq!(std::fs::read(&p).unwrap(), b"a slot");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A file with a name the store did not give it is copied before it is
+    /// written, and the file under the other name is as it was; one alone, or
+    /// beside its guard, is written where it lies.
+    #[test]
+    fn a_file_with_another_name_is_copied_and_one_beside_its_guard_is_not() {
+        use std::os::unix::fs::MetadataExt;
+        let d = dir("unshared");
+        let (p, by) = (d.join("written"), d.join("copy"));
+        let ino = |p: &Path| std::fs::metadata(p).unwrap().ino();
+        for (guard, other) in [(false, false), (true, false), (false, true), (true, true)] {
+            std::fs::write(&p, b"a run").unwrap();
+            let was = ino(&p);
+            let kept = d.join("theirs");
+            if other {
+                std::fs::hard_link(&p, &kept).unwrap();
+            }
+            if guard {
+                std::fs::hard_link(&p, guard_path(&p)).unwrap();
+            }
+            let time = std::fs::File::options().write(true).open(&p).unwrap();
+            time.set_modified(std::time::UNIX_EPOCH).unwrap();
+            let copied = made_again(&open(&p).unwrap(), &p, &by).unwrap();
+            assert_eq!(copied, other, "{guard} {other}");
+            assert_eq!(ino(&p) != was, other, "{guard} {other}");
+            assert_eq!(std::fs::read(&p).unwrap(), b"a run");
+            assert_eq!(guard_path(&p).exists(), guard, "the guard stands");
+            assert!(!by.exists());
+            if other {
+                let m = std::fs::metadata(&kept).unwrap();
+                assert_eq!((m.ino(), m.mtime()), (was, 0), "theirs was written");
+            }
+            for n in names(&d).unwrap() {
+                std::fs::remove_file(d.join(n)).unwrap();
+            }
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

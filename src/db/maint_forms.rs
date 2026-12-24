@@ -119,7 +119,7 @@ impl Maint {
                 }
                 // The mapping's pages are no seek's now: out of this
                 // process's tables, and out of the cache where it lets
-                // them go.
+                // them go. An index in memory with no file keeps its own.
                 seg.ord.advise_dontneed();
                 if let Some(name) = Db::ord_name_for(&seg.name) {
                     if let Ok(f) = vault::open(self.dir.join(&name)) {

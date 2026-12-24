@@ -2088,7 +2088,8 @@ pub struct Options {
     /// The store's, chosen where it is made: a store opens the way its
     /// manifest says it is kept, whatever this says, and a store of files
     /// is not rewritten. A checkpoint of a store kept so is a store of
-    /// files, each copied out. Under `Encryption::Cipher` the files kept
+    /// files: what the data file holds is copied out, and a run's segment,
+    /// a file of the directory's, is linked as a store of files links it. Under `Encryption::Cipher` the files kept
     /// there are the store's envelopes, a segment's, its ordered index's
     /// and its form file's, each an extent under the name it had in the
     /// directory, and the manifest that lists their places is sealed as a

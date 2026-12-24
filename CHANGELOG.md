@@ -55,6 +55,9 @@ the open, and refuses a newer one by its version.
   those.
 - `Db::open` refuses a store whose two manifest files are gone, and leaves it as
   found. 0.1.0's opened one with the commits its log held.
+- A store under a cipher is refused at `create` and `open` where the kernel does
+  not take back the pages of a memory file (`madvise` with `MADV_REMOVE`), as a
+  sandbox may not. 0.1.0 opened there, and its cache then grew past its budget.
 - `Db::create` and `Db::open` refuse an option out of its bounds, by its name and
   with `ErrorKind::Unsupported`, before they touch the store. 0.1.0 took
   `inline_bytes` over 1,073,741,823, `partition_bytes` under 1 KiB,

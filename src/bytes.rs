@@ -242,7 +242,7 @@ pub trait Bytes {
     /// that a drop of the file's page cache after it can take them: a cache
     /// drop skips a page a mapping holds. The bytes do not change; a later
     /// touch faults the page back from the cache or the file. A no-op where
-    /// there is no mapping.
+    /// there is no mapping, or no file behind it.
     fn advise_dontneed(&self) {}
 
     /// Fetch `len` bytes at `off` in the background, now.
@@ -311,7 +311,8 @@ pub trait Bytes {
     /// streams its inputs once and never again, and the pages it has read
     /// would otherwise stand in the cache as the newest, pushing out what
     /// the readers beside it are using. The bytes do not change; a later
-    /// touch faults the page back. A no-op where there is no mapping.
+    /// touch faults the page back. A no-op where there is no mapping, or no
+    /// file behind it.
     fn advise_dontneed_range(&self, _off: u64, _len: usize) {}
 
     /// The whole pages inside `len` bytes at `off` mapped into this
@@ -519,6 +520,10 @@ pub struct MmapBytes {
     /// Whether the kernel's word on the file's resident pages is one
     /// (`residency_told`).
     told: bool,
+    /// Whether the mapping is memory with no file behind it
+    /// (`from_memory`): what an advice to drop its pages would leave of it
+    /// is zeroes.
+    fileless: bool,
 }
 
 /// Whether the kernel tells this process which pages of the file at `path`
@@ -876,6 +881,16 @@ impl MmapBytes {
             _hold: None,
             authenticated: false,
             told: true,
+            fileless: false,
+        }
+    }
+
+    /// Memory no file is behind, read as a mapped file is, and never told
+    /// to drop its pages: they are the only copy there is.
+    pub(crate) fn from_memory(map: memmap2::Mmap) -> MmapBytes {
+        MmapBytes {
+            fileless: true,
+            ..MmapBytes::from_map(map)
         }
     }
 
@@ -890,6 +905,7 @@ impl MmapBytes {
             _hold: Some(Box::new(held)),
             authenticated: false,
             told: true,
+            fileless: false,
         }
     }
 
@@ -949,6 +965,7 @@ impl MmapBytes {
             _hold: None,
             authenticated: true,
             told: true,
+            fileless: false,
         }
     }
 
@@ -1262,6 +1279,9 @@ impl Bytes for MmapBytes {
             p.forget(off, len);
             return;
         }
+        if self.fileless {
+            return;
+        }
         let Ok(off) = usize::try_from(off) else {
             return;
         };
@@ -1271,8 +1291,9 @@ impl Bytes for MmapBytes {
         if at.is_empty() {
             return;
         }
-        // SAFETY: whole pages inside this read-only shared mapping, and the
-        // advice drops the page-table entries for them and nothing else.
+        // SAFETY: whole pages inside this read-only shared mapping of a
+        // file, and the advice drops the page-table entries for them and
+        // nothing else.
         unsafe {
             libc::madvise(at.start as *mut libc::c_void, at.len(), libc::MADV_DONTNEED);
         }
@@ -1355,6 +1376,9 @@ impl Bytes for MmapBytes {
         Some(pages.iter().filter(|&&p| p).count() as f64 / pages.len() as f64)
     }
     fn advise_dontneed(&self) {
+        if self.fileless {
+            return;
+        }
         #[cfg(target_os = "linux")]
         if self.lend > 0 {
             let base = self.ptr as usize;
@@ -1366,7 +1390,7 @@ impl Bytes for MmapBytes {
             // mapping reads the same bytes after it as before. From the
             // start of the page the bytes begin in, which the mapping holds
             // (`pages_inside`). A paged mapping lends nothing here and is
-            // not advised.
+            // not advised, and neither is memory with no file.
             unsafe {
                 libc::madvise(at.start as *mut libc::c_void, at.len(), libc::MADV_DONTNEED);
             }
@@ -1753,14 +1777,28 @@ mod tests {
 
     /// The kernel answers a process that neither owns a file nor may write
     /// it that every page of it is resident, so such a mapping does not say.
+    /// Run as root, the three files are asked about under another user's ids
+    /// too: a run that is not root holds the owner's case and the stranger's.
     #[cfg(all(target_os = "linux", not(supdb_emulated)))]
     #[test]
     fn residency_is_not_told_of_anothers_file() {
         use std::os::unix::fs::PermissionsExt;
-        let at = std::env::temp_dir().join(format!("supdb-told-{}", std::process::id()));
-        std::fs::create_dir_all(&at).unwrap();
         // SAFETY: a query with no side effect.
         let root = unsafe { libc::geteuid() } == 0;
+        // The files are opened by path under another user's ids, so where a
+        // run's temporary directory is its own alone they are made beside it.
+        let mut base = std::env::temp_dir();
+        let searched = |d: &std::path::Path| {
+            let mode = |d: &std::path::Path| std::fs::metadata(d).unwrap().permissions().mode();
+            d.ancestors().all(|d| mode(d) & 0o001 != 0)
+        };
+        if root && !searched(&base.canonicalize().unwrap()) {
+            base = "/tmp".into();
+            assert!(searched(&base), "premise: a directory any user searches");
+        }
+        let at = base.join(format!("supdb-told-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
         let make = |name: &str, mode: u32| {
             let p = at.join(name);
             std::fs::write(&p, [7u8; 10_000]).unwrap();
