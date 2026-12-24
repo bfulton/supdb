@@ -128,7 +128,7 @@ fn a_forked_child_gives_up_what_was_handed_over() {
     use super::snapshot_ends::{form_swept, hold_frees, threaded};
     let d = std::env::temp_dir().join(format!("supdb-next-fork-given-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
-    let mut db = super::Db::create(&d, threaded()).unwrap();
+    let db = super::Db::create(&d, threaded()).unwrap();
     let sh = db.shared.clone();
     hold_frees(&sh, true);
     form_swept(&sh, super::FREED_HERE);
