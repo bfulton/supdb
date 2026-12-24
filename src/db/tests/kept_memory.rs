@@ -109,8 +109,10 @@ fn the_unsealed_keys_cuts_are_one_a_key_however_many_partitions() {
 #[test]
 fn a_handle_drops_the_copies_of_a_landed_table_at_its_next_read() {
     let dir = scratch("kept-lists");
+    // Told little memory, the store waits for a landing before a second
+    // table freezes, and this one is held.
     let opts = Options {
-        memory_budget: Some(256 << 20),
+        memory_budget: Some(table_ends::ROOM),
         ..Options::default()
     };
     let mut db = Db::create(&dir, opts).unwrap();

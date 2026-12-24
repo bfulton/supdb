@@ -1,12 +1,13 @@
 //! The suite's ordered load alone, for a profile: `size` keys in key order
 //! through `Batch` flushes of a thousand, ending in the `sync` the suite's
-//! load ends in, on one arm; `reps` stores in turn. Prints ops/s a store.
+//! load ends in, on one arm; `reps` stores in turn. Prints ops/s a store, and
+//! nothing of a time under `SUPDB_IDLE_SLEEP=off`, the cost count's.
 //! With `shuffled` the keys come in the shuffled load's order instead, the
 //! suite's permutation and seed (`run::shuffled_load`). `LOAD_TRIM=1`
 //! trims the allocator after each store, as the suite does.
 //!
 //!     load_only <arm> <size> <reps> [shuffled]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::workload::{db_key_into, Payload, Permutation, Rng};
 
@@ -20,6 +21,41 @@ fn idle_said() {
             supdb::db::idle_process_sleeps()
         );
     }
+}
+
+/// A store's load by its batches' times and its rates.
+fn said(arm: &str, rep: usize, size: u64, batches: &[f64], loaded: Duration, all: Duration) {
+    let mut sorted = batches.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let med = sorted[sorted.len() / 2];
+    let slow = batches.iter().filter(|&&b| b > 2.0 * med).count();
+    let slow_sum: f64 = batches.iter().filter(|&&b| b > 2.0 * med).sum();
+    let slow_at: Vec<String> = batches
+        .iter()
+        .enumerate()
+        .filter(|(_, &b)| b > 2.0 * med)
+        .take(16)
+        .map(|(i, b)| format!("{i}:{b:.0}"))
+        .collect();
+    println!(
+        "  batches us: first {:.0} {:.0} {:.0} median {:.0} p90 {:.0} max {:.0}; {} over 2x median summing {:.1} ms",
+        batches.first().copied().unwrap_or(0.0),
+        batches.get(1).copied().unwrap_or(0.0),
+        batches.get(2).copied().unwrap_or(0.0),
+        med,
+        sorted[sorted.len() * 9 / 10],
+        sorted[sorted.len() - 1],
+        slow,
+        slow_sum / 1e3
+    );
+    println!("  slow batches (index:us): {}", slow_at.join(" "));
+    println!(
+        "{arm} rep {rep}: {:.2} M ops/s over the commits, {:.2} M ops/s with the sync ({:.1} ms + {:.1} ms)",
+        size as f64 / loaded.as_secs_f64() / 1e6,
+        size as f64 / all.as_secs_f64() / 1e6,
+        loaded.as_secs_f64() * 1e3,
+        (all - loaded).as_secs_f64() * 1e3
+    );
 }
 
 fn main() {
@@ -70,37 +106,11 @@ fn main() {
         // background work to finish ahead of it.
         e.sync().unwrap();
         let all = t.elapsed();
-        let mut sorted = batches.clone();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let med = sorted[sorted.len() / 2];
-        let slow = batches.iter().filter(|&&b| b > 2.0 * med).count();
-        let slow_sum: f64 = batches.iter().filter(|&&b| b > 2.0 * med).sum();
-        let slow_at: Vec<String> = batches
-            .iter()
-            .enumerate()
-            .filter(|(_, &b)| b > 2.0 * med)
-            .take(16)
-            .map(|(i, b)| format!("{i}:{b:.0}"))
-            .collect();
-        println!(
-            "  batches us: first {:.0} {:.0} {:.0} median {:.0} p90 {:.0} max {:.0}; {} over 2x median summing {:.1} ms",
-            batches.first().copied().unwrap_or(0.0),
-            batches.get(1).copied().unwrap_or(0.0),
-            batches.get(2).copied().unwrap_or(0.0),
-            med,
-            sorted[sorted.len() * 9 / 10],
-            sorted[sorted.len() - 1],
-            slow,
-            slow_sum / 1e3
-        );
-        println!("  slow batches (index:us): {}", slow_at.join(" "));
-        println!(
-            "{arm} rep {rep}: {:.2} M ops/s over the commits, {:.2} M ops/s with the sync ({:.1} ms + {:.1} ms)",
-            size as f64 / loaded.as_secs_f64() / 1e6,
-            size as f64 / all.as_secs_f64() / 1e6,
-            loaded.as_secs_f64() * 1e3,
-            (all - loaded).as_secs_f64() * 1e3
-        );
+        // Under the cost count nobody reads the times, and what it takes to
+        // sort and print them follows them (scripts/cost.sh).
+        if engines::idle_sleep_env() {
+            said(&arm, rep, size, &batches, loaded, all);
+        }
         drop(e);
         let _ = std::fs::remove_dir_all(&dir);
         // `LOAD_TRIM=1`: the allocator trimmed after each store, as the

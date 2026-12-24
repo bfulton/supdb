@@ -257,12 +257,14 @@ fn rmws_of(
 }
 
 /// The engine's defaults with the count's pins (scripts/cost.sh) as
-/// options: every seed the store draws (`SUPDB_HASH_SEED`) and its threads
-/// kept from sleeping (`SUPDB_IDLE_SLEEP=off`), read by the suite.
+/// options: every seed the store draws (`SUPDB_HASH_SEED`), its threads
+/// kept from sleeping (`SUPDB_IDLE_SLEEP=off`) and the memory it is sized by
+/// (`SUPDB_MEMORY_BUDGET`), read by the suite.
 fn pinned() -> Options {
     Options {
         hash_seed: supdb_bench::engines::hash_seed_env(),
         idle_sleep: supdb_bench::engines::idle_sleep_env(),
+        memory_budget: supdb_bench::engines::memory_budget_env(),
         ..Options::default()
     }
 }

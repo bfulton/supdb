@@ -193,16 +193,6 @@ impl Reader {
         }
     }
 
-    // The starvation lesson that shaped `merge_due`: EVERY range that is
-    // over its bound merges in one job, not just the worst. A per-range
-    // merge has to run once per range where the whole-store merge ran once,
-    // so picking a single range per seal starved it -- with sixteen ranges
-    // and one merge in flight, pieces accumulated faster than they were
-    // consumed and a read ended up walking ten of them. That starvation
-    // cost more than the whole-store rewrite it replaced (the canonical read
-    // comparison went from 0.846x to 0.561x), which is the measurement that
-    // produced the rule.
-
     pub(super) fn l0_len(&self) -> usize {
         self.segs().iter().filter(|s| s.level == 0).count()
     }
@@ -345,6 +335,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pieces_ranked(&self) -> (usize, usize) {
+        self.await_landing();
         let _entered = self.entered();
         let (mut ranked, mut n) = (0, 0);
         for s in self.segs().iter().filter(|s| s.level == 0) {
@@ -363,6 +354,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pieces_with_ranks(&self) -> (usize, usize, usize) {
+        self.await_landing();
         let _entered = self.entered();
         let (mut ranked, mut bounded, mut n) = (0, 0, 0);
         for s in self.segs().iter().filter(|s| s.level == 0) {
@@ -406,6 +398,15 @@ impl Reader {
         self.shared.merge_cap_cuts.load(AtomicOrdering::Relaxed)
     }
 
+    /// The times the writers of seals and merges went from holding their
+    /// blocks to holding their records, or back, over the store's life
+    /// (`SegmentWriter::hold_records`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn writer_turns(&self) -> u64 {
+        self.shared.writer_turns.load(AtomicOrdering::Relaxed)
+    }
+
     /// A test's: each merge started from here on ends its outputs ahead
     /// of a key once their records pass `at` bytes, short of the key
     /// section's limit, which it leaves alone (`Emitter::cut`; the table's
@@ -440,6 +441,7 @@ impl Reader {
     /// nothing anywhere said so -- the only symptom was a scan that lost 12%
     /// out of core. A check needs to be able to ask.
     pub fn ords_advised(&self) -> (usize, usize) {
+        self.await_landing();
         let _entered = self.entered();
         (
             self.segs().iter().filter(|s| s.ord.advised()).count(),
@@ -462,6 +464,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpages_advised(&self) -> (usize, usize) {
+        self.await_landing();
         let _entered = self.entered();
         let (mut advised, mut total) = (0, 0);
         for z in self.segs().iter().filter_map(|s| s.z.get()) {
@@ -493,6 +496,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn raw_touches(&self) -> u64 {
+        self.await_landing();
         let _entered = self.entered();
         self.segs()
             .iter()
@@ -514,6 +518,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_raw_heat(&self) -> Vec<(Vec<u8>, u64)> {
+        self.await_landing();
         let _entered = self.entered();
         self.segs()
             .iter()
@@ -534,6 +539,7 @@ impl Reader {
     /// partitions the reads go to, which allocates and pins the state for
     /// its walk, so it is read between passes and not inside one.
     pub fn zpage_heat(&self) -> Vec<ZHeat> {
+        self.await_landing();
         let _entered = self.entered();
         let mut out = Vec::new();
         for seg in self.segs().iter().filter(|s| s.level > 0) {
@@ -571,6 +577,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn piece_bounds(&self) -> Vec<(usize, usize, Vec<u32>)> {
+        self.await_landing();
         let _entered = self.entered();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
@@ -586,6 +593,7 @@ impl Reader {
     }
 
     pub fn zpage_counts(&self) -> ZCounts {
+        self.await_landing();
         let _entered = self.entered();
         let rd = &self.shared.readers;
         let ev = &self.shared.z;
@@ -3016,6 +3024,13 @@ impl Reader {
         // the answer, four a key of the work probe's (`scripts/cost.sh`,
         // read by instruction).
         let entered = self.enter();
+        // In the library's own unit tests every callback through one
+        // pointer, so that they compile the scan once and not a copy for
+        // each closure of a test's.
+        #[cfg(test)]
+        let mut f = f;
+        #[cfg(test)]
+        let f: &mut dyn FnMut(&[u8], &[u8]) = &mut f;
         let r = entered.r.scan_in(from, limit, f);
         entered.finish(r).map_err(crate::Error::from)
     }
@@ -3226,6 +3241,11 @@ impl Reader {
     /// scan's callback does. The cursor copies each value it hands over,
     /// where `scan` lends its callback each value in place: a caller who
     /// can take a scan's values in a callback takes them with no copy.
+    ///
+    /// One given to `std::mem::forget` keeps its state until the handle is
+    /// dropped. Where the cursor was the store's own (`Db::cursor`), that is
+    /// until the store closes, and under a cipher the store keeps in its
+    /// cache what its last write read as well.
     pub fn cursor(&self, from: &[u8], limit: usize) -> Cursor<'_> {
         let entered = self.entered();
         self.note_read(true);
@@ -3254,6 +3274,18 @@ impl Reader {
             .chain(self.frozen())
             .map(|m| page_of(m.key_bytes() + m.value_bytes(), m.len()))
             .fold(page_of(self.state().mean_key_bytes, 1), usize::min)
+    }
+
+    /// `Shared::await_owed_landing` for a look by this handle, unless the
+    /// look is made inside a read of the handle's own -- its callback, or
+    /// while a cursor of it stands. Such a look is of the state the read
+    /// holds, which the landing does not change: a wait would keep the
+    /// read's pin, and what the pin holds, for nothing.
+    #[inline]
+    pub(super) fn await_landing(&self) {
+        if self.depth.get() == 0 {
+            self.shared.await_owed_landing();
+        }
     }
 
     /// `wait` run with nothing of the store's files lent to this handle's

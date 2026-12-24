@@ -271,6 +271,9 @@ struct Super {
 }
 
 impl Super {
+    /// Out of line: an open calls it twice, and beside its own code it is
+    /// neither's gain.
+    #[inline(never)]
     fn decode(buf: &[u8]) -> Option<Super> {
         if buf.len() < SB_BYTES {
             return None;
@@ -282,16 +285,7 @@ impl Super {
         if magic != MAGIC && magic != MAGIC_FNV {
             return None;
         }
-        // FNV-1a over the fields and the magic, exactly as the writer computes
-        // it. Enough to reject a torn or never-written slot.
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for v in f.iter().chain(std::iter::once(&magic)) {
-            for b in v.to_le_bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x1000_0000_01b3);
-            }
-        }
-        if u64::from_le_bytes(buf[SB_FIELDS * 8 + 8..SB_BYTES].try_into().unwrap()) != h {
+        if !Super::holds(buf) {
             return None;
         }
         // The section lengths are taken as `usize` where they size or bound
@@ -316,6 +310,37 @@ impl Super {
             flags: f[crate::format::SB_FLAGS],
         })
     }
+
+    /// FNV-1a over the slot's fields and magic, exactly as the writer
+    /// computes it. Enough to reject a torn or never-written slot.
+    fn holds(buf: &[u8]) -> bool {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in &buf[..SB_FIELDS * 8 + 8] {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        buf[SB_FIELDS * 8 + 8..SB_BYTES] == h.to_le_bytes()
+    }
+}
+
+/// Neither slot of `head` is a checkpoint this reader reads: a slot that
+/// holds under supdb's magic of another version is another release's, and
+/// anything else is damage.
+#[cold]
+#[inline(never)]
+fn no_checkpoint(head: &[u8]) -> Error {
+    for slot in [0, SLOT as usize] {
+        let buf = &head[slot..slot + SB_BYTES];
+        let magic = u64::from_le_bytes(buf[SB_FIELDS * 8..SB_FIELDS * 8 + 8].try_into().unwrap());
+        let version = magic & 0xffff;
+        if magic >> 16 == MAGIC >> 16 && !(7..=8).contains(&version) && Super::holds(buf) {
+            return Error::new(
+                ErrorKind::Unsupported,
+                format!("supdb: the segment is of format {version}, and this reader reads 7 and 8"),
+            );
+        }
+    }
+    corrupt("no valid supdb checkpoint")
 }
 
 /// A key index of the hash its superblock's magic names: a keyed one under
@@ -359,7 +384,7 @@ fn pick_super(head: &[u8], object_len: u64) -> Result<Super> {
         }
         (Some(x), None) => x,
         (None, Some(y)) => y,
-        (None, None) => return Err(corrupt("no valid supdb checkpoint")),
+        (None, None) => return Err(no_checkpoint(head)),
     };
     // A flag is under the FNV, so an unknown one is a newer writer's, about
     // a file this reader would misread: refused, never read past.
@@ -395,6 +420,15 @@ fn pick_super(head: &[u8], object_len: u64) -> Result<Super> {
         if off.checked_add(len).is_none_or(|end| end > sb.high_water) {
             return Err(corrupt(
                 "the superblock names a section past the end of what was written",
+            ));
+        }
+    }
+    // The word of the redo log an open reads: inside the object, or a plan
+    // would name bytes that are nowhere.
+    if let Some((off, len)) = log_probe_range(&sb) {
+        if off.checked_add(len).is_none_or(|end| end > object_len) {
+            return Err(corrupt(
+                "the superblock names a redo log past the end of the object",
             ));
         }
     }
@@ -510,6 +544,77 @@ fn row_len(hdr: &flatindex::Header, sec_len: usize, base: u64) -> Result<usize> 
         Some(end) if end <= sec_len => Ok(n),
         _ => Err(outside()),
     }
+}
+
+/// The extension's places held to the ones the key section's header gives:
+/// a reader that opens by the extension and one that opens by the section
+/// would else read two dictionaries out of one file.
+fn ext_in_place(x: &SuperExt, hdr: &flatindex::Header, sb: &Super) -> Result<()> {
+    let sec_len = sb.key_stored as usize;
+    let (foff, flen) = fence_region(hdr, sec_len)?;
+    let place = |off: usize, len: usize| (sb.key_off.saturating_add(off as u64), len as u64);
+    let row = match hdr.crc_off {
+        0 => 0,
+        _ => row_len(hdr, sec_len, sb.key_off)?,
+    };
+    let same = x.fence == place(foff, flen)
+        && x.dir == place(hdr.dir_off, hdr.nkeys.saturating_mul(4))
+        && x.hash == place(hdr.hash_off, hdr.hash_cap.saturating_mul(8))
+        && x.row == place(hdr.crc_off, row)
+        && x.table_copy
+            .is_none_or(|t| t == (sb.blk_off, sb.blk_stored));
+    match same {
+        true => Ok(()),
+        false => Err(copy_differs("places")),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn copy_differs(what: &str) -> Error {
+    corrupt(&format!(
+        "the superblock extension's {what} are not the key index's own"
+    ))
+}
+
+/// The extension held to the section it copies: its header, and where the
+/// open verifies (`all`) every copy a head reserve holds.
+fn ext_holds<'a, B: Bytes, S: Sect<'a>>(
+    src: &B,
+    sec: S,
+    sb: &Super,
+    x: &SuperExt,
+    all: bool,
+) -> Result<()> {
+    let head = sec.range(0, flatindex::HEADER_BYTES);
+    if head != Some(&x.header[..]) {
+        return Err(copy_differs("header words"));
+    }
+    let hdr = flatindex::Header::parse(&x.header)
+        .ok_or_else(|| corrupt("the superblock extension's header copy does not parse"))?;
+    ext_in_place(x, &hdr, sb)?;
+    if !all {
+        return Ok(());
+    }
+    let copies = [
+        x.fence_copy.map(|(o, n, _)| (o, n, x.fence)),
+        x.row_copy.map(|o| (o, x.row.1, x.row)),
+        x.dir_copy.map(|(o, _)| (o, x.dir.1, x.dir)),
+    ];
+    for (at, len, (off, n)) in copies.into_iter().flatten() {
+        // Of another length it is not used (`SparseBlob::open_with`).
+        if len != n {
+            continue;
+        }
+        in_object(&[(at, len)], src.len())?;
+        let mut copy = crate::bytes::zeroes(len as usize)?;
+        src.read_at(at, &mut copy)?;
+        let from = (off - sb.key_off) as usize;
+        if sec.range(from, from + copy.len()) != Some(&copy[..]) {
+            return Err(copy_differs("copies"));
+        }
+    }
+    Ok(())
 }
 
 /// Sort byte ranges and merge the overlapping and the adjacent.
@@ -707,7 +812,7 @@ fn verify_row_by_piece<B: Bytes>(
 /// a section: the byte order this reader can address, the superblock, and
 /// the redo-log emptiness probe. One function so the two opens cannot
 /// drift on what a valid object is.
-fn open_head<B: Bytes>(src: &B) -> Result<Super> {
+fn open_head<B: Bytes>(src: &B) -> Result<(Super, Option<SuperExt>)> {
     // The zero-copy read path reinterprets an extent array as `&[Ext]`,
     // which is native-endian, while every scalar in the file is written
     // little-endian. On a big-endian target those disagree and the reader
@@ -748,7 +853,8 @@ fn open_head<B: Bytes>(src: &B) -> Result<Super> {
             ));
         }
     }
-    Ok(sb)
+    let ext = decode_super_ext(&head, sb.generation);
+    Ok((sb, ext))
 }
 
 /// How much to check on the way out.
@@ -1005,6 +1111,9 @@ struct SparseIndex {
     dir: Option<Vec<u32>>,
     /// Whether the open planned itself from the superblock extension.
     from_ext: bool,
+    /// The section's header as this reader opened by it, which the first
+    /// piece is held to where a read brings it.
+    head: [u8; flatindex::HEADER_BYTES],
 }
 
 pub struct Blob<B: Bytes> {
@@ -1396,7 +1505,7 @@ impl<B: Bytes> Blob<B> {
     }
 
     pub fn open_with(src: B, opts: BlobOptions) -> crate::Result<Blob<B>> {
-        let sb = open_head(&src)?;
+        let (sb, ext) = open_head(&src)?;
         let opts = opts.for_file(&sb);
         // Known by here: the superblock was refused otherwise (`pick_super`).
         let chunk = crate::format::chunk_of(sb.flags)
@@ -1467,9 +1576,15 @@ impl<B: Bytes> Blob<B> {
             None => MappedBlocks::parse(blk.get(&src)?),
         }
         .ok_or_else(|| corrupt("the block table is not readable"))?;
+        if let (Some(x), true) = (&ext, opts.verify_index) {
+            match key.pieces(&src) {
+                Some(p) => ext_holds(&src, p, &sb, x, false)?,
+                None => ext_holds(&src, key.get(&src)?, &sb, x, true)?,
+            }
+        }
         let verified: Vec<u64> =
             crate::bytes::zeroes((blocks.len() * block::MAX_CHUNK_CRCS).div_ceil(64))?;
-        Ok(Blob {
+        let blob = Blob {
             src,
             open_ahead,
             // The generation of the index *section*, not of the superblock.
@@ -1491,7 +1606,65 @@ impl<B: Bytes> Blob<B> {
             decodes: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             advised_random: std::sync::atomic::AtomicBool::new(false),
-        })
+        };
+        if blob.opts.verify_index {
+            blob.blocks_apart()?;
+        }
+        Ok(blob)
+    }
+
+    /// Whether `[off, off + n)` takes bytes of the key section.
+    fn over_the_keys(&self, off: u64, n: u64) -> bool {
+        let (key, len) = (self.index_offset(), self.index_bytes() as u64);
+        n != 0 && off < key.saturating_add(len) && off.saturating_add(n) > key
+    }
+
+    /// Refuses a file whose key section lies over a block, whose bytes would be
+    /// two things under checksums that hold for both. A row that names bytes
+    /// of the section and whose checksums do not hold there is a damaged row,
+    /// left to the reads of its block, which refuse it. A source that lends
+    /// by the piece is not asked for its table whole.
+    fn blocks_apart(&self) -> Result<()> {
+        let Ok(table) = self.blk_sec() else {
+            return Ok(());
+        };
+        for i in 0..self.blocks.len() {
+            let Some(loc) = self.blocks.get(table, i) else {
+                continue;
+            };
+            if self.over_the_keys(loc.off, loc.stored.into()) && self.row_holds(table, i, loc) {
+                return Err(corrupt("a block lies over the key index"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a checksum of block `i` holds for bytes of the key section its
+    /// row names, or the file has none to ask. A source without those bytes
+    /// at hand holds none: its plan refuses the block (`plan_exts`).
+    #[cold]
+    #[inline(never)]
+    fn row_holds(&self, table: &[u8], i: usize, loc: BlockLoc) -> bool {
+        let end = loc.off.saturating_add(u64::from(loc.stored));
+        let Some(mut raw) = (end <= self.src.len())
+            .then(|| crate::bytes::zeroes::<u8>(loc.stored as usize).ok())
+            .flatten()
+        else {
+            return false;
+        };
+        if self.src.read_at(loc.off, &mut raw).is_err() {
+            return false;
+        }
+        if !self.block_sums {
+            return true;
+        }
+        if !loc.chunk_crc {
+            return block::crc32(&raw) == loc.crc && self.entry_sum(i as u32);
+        }
+        raw.chunks(block::CHUNK)
+            .enumerate()
+            .filter(|&(j, c)| self.over_the_keys(block_at(&loc, j * block::CHUNK), c.len() as u64))
+            .any(|(j, c)| self.blocks.chunk_crc(table, i, j) == Some(block::crc32(c)))
     }
 
     /// The whole key index and its parsed form, or `None` for a sparse
@@ -1593,7 +1766,18 @@ impl<B: Bytes> Blob<B> {
         self.blocks.len()
     }
 
-    /// (generation, milliseconds) of the checkpoint this reader opened.
+    /// The file's bytes outside its key section, the most its blocks take;
+    /// zero for a file with none.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn block_region_most(&self) -> u64 {
+        if self.blocks() == 0 {
+            return 0;
+        }
+        self.src.len().saturating_sub(self.index_bytes() as u64)
+    }
+
+    /// The generation of the checkpoint this reader opened, and when it was
+    /// written, in seconds since the Unix epoch.
     pub fn version(&self) -> (u64, u64) {
         (self.generation, self.timestamp)
     }
@@ -2394,6 +2578,9 @@ impl<B: Bytes> Blob<B> {
             {
                 return Err(short(at, n, self.src.len()));
             }
+            if self.over_the_keys(at, n as u64) {
+                return Err(corrupt("a block lies over the key index"));
+            }
             out.push((at, n as u64));
         }
         Ok(())
@@ -2445,7 +2632,6 @@ impl<B: Bytes> Blob<B> {
                 chunked: false,
                 crc: block::crc32(&[]),
                 chunk_crc: false,
-                solo: false,
             });
         }
         Err(corrupt(&format!(
@@ -3930,7 +4116,7 @@ mod tests {
             "the reference reads what was written"
         );
         assert_eq!(reference, want);
-        let sb = open_head(&SliceBytes(&home[..])).expect("the superblock");
+        let (sb, _) = open_head(&SliceBytes(&home[..])).expect("the superblock");
         let key = (sb.key_off, sb.key_stored);
         for (key_at, rest_at) in [(3usize, 0usize), (0, 5), (4, 4)] {
             let split = Split::new(&raw, key, key_at, rest_at);
@@ -4106,6 +4292,12 @@ fn values_in(exts: &[Ext]) -> u64 {
     exts.iter().map(|e| u64::from(e.records())).sum()
 }
 
+#[cold]
+#[inline(never)]
+fn fence_misnames() -> crate::Error {
+    corrupt("the fence names a key its rank does not hold").into()
+}
+
 /// What a call that names a key answers at a slot of its key's tag whose
 /// record does not read: the key may be the one there.
 #[cold]
@@ -4218,7 +4410,7 @@ impl<B: Bytes> SparseBlob<B> {
     }
 
     pub fn open_with(src: B, opts: BlobOptions) -> crate::Result<SparseBlob<B>> {
-        let sb = open_head(&src)?;
+        let (sb, ext) = open_head(&src)?;
         let opts = opts.for_file(&sb);
         // Known by here: the superblock was refused otherwise (`pick_super`).
         let chunk = crate::format::chunk_of(sb.flags)
@@ -4229,16 +4421,13 @@ impl<B: Bytes> SparseBlob<B> {
                 "the key index is shorter than its header",
             )));
         }
-        // The superblock page whole: a segment's extension, when present,
-        // carries the section header and every offset the open needs, so
-        // nothing below reads the section's own header.
-        let mut page = crate::bytes::zeroes(SUPER.min(src.len()) as usize)?;
-        src.read_at(0, &mut page)?;
-        let ext = decode_super_ext(&page, sb.generation);
-        let hb: Vec<u8> = match &ext {
-            Some(x) => x.header.to_vec(),
+        // A segment's extension, when present, carries the section header
+        // and every offset the open needs, so nothing below reads the
+        // section's own header.
+        let hb = match &ext {
+            Some(x) => x.header,
             None => {
-                let mut hb = vec![0u8; flatindex::HEADER_BYTES];
+                let mut hb = [0u8; flatindex::HEADER_BYTES];
                 src.read_at(sb.key_off, &mut hb)?;
                 hb
             }
@@ -4262,6 +4451,9 @@ impl<B: Bytes> SparseBlob<B> {
             return Err(crate::Error::from(corrupt(
                 "the key index header names a region outside its section",
             )));
+        }
+        if let Some(x) = &ext {
+            ext_in_place(x, &hdr, &sb)?;
         }
         let (foff, flen) = fence_region(&hdr, sec_len)?;
         // The fence: from the head reserve's copy when the writer left one,
@@ -4295,6 +4487,8 @@ impl<B: Bytes> SparseBlob<B> {
         let (toff, tlen) = ext
             .and_then(|x| x.table_copy)
             .unwrap_or((sb.blk_off, sb.blk_stored));
+        // Before its length is a `usize`, which holds less in the browser.
+        in_object(&[(toff, tlen)], src.len())?;
         let blk = Sec::read(&src, toff, tlen as usize)?;
         let blocks = MappedBlocks::parse(blk.get(&src)?)
             .ok_or_else(|| corrupt("the block table is not readable"))?;
@@ -4331,6 +4525,7 @@ impl<B: Bytes> SparseBlob<B> {
                         .collect(),
                     dir,
                     from_ext: ext.is_some(),
+                    head: hb,
                 }),
                 blk,
                 blocks,
@@ -4350,6 +4545,9 @@ impl<B: Bytes> SparseBlob<B> {
         // header, which said where everything is and is held to the verified
         // one, unless the extension supplied it; the fence unless a copy
         // did; and the directory if it is to be resident and no copy was.
+        if sp.blob.opts.verify_index {
+            sp.blob.blocks_apart()?;
+        }
         let mut room = flatindex::Aligned::zeroed(0)?;
         if ext.is_none() && sp.checked(0, flatindex::HEADER_BYTES, &mut room)? != hb {
             return Err(crate::Error::from(corrupt(
@@ -4430,6 +4628,15 @@ impl<B: Bytes> SparseBlob<B> {
                     "key index checksum mismatch in piece {p}"
                 )));
             }
+            // What of the header lies in this piece: all of it in the first,
+            // but where the section begins just short of a page's end.
+            let from = (start(p) - s.off) as usize;
+            if let Some(head) = s.head.get(from..) {
+                let n = held.len().min(head.len());
+                if held[..n] != head[..n] {
+                    return Err(copy_differs("header words"));
+                }
+            }
             Ok(())
         };
         if let Some(sl) = lent {
@@ -4494,6 +4701,9 @@ impl<B: Bytes> SparseBlob<B> {
 
     /// The ranks a range's keys can occupy, at fence granularity: `[r0, r1)`
     /// holds every key in `lo..hi` and at most one stride more at each end.
+    /// Where the fence and not the dictionary's end stops it below `hi`, the
+    /// rank at `r1` is one of them too, for the walk to see that its key is
+    /// none of the range's.
     fn rank_window(&self, lo: &[u8], hi: Option<&[u8]>) -> (usize, usize) {
         let s = self.sp();
         let n = s.hdr.nkeys;
@@ -4502,10 +4712,10 @@ impl<B: Bytes> SparseBlob<B> {
         };
         let r0 = fv.window(lo, n).0;
         let r1 = match hi {
-            Some(h) => fv.window(h, n).1.min(n),
+            Some(h) => fv.window(h, n).1.min(n).max(r0),
             None => n,
         };
-        (r0, r1.max(r0))
+        (r0, (r1 + 1).min(n))
     }
 
     /// Phase one of a range plan: the directory slice for `lo..hi` (`None`
@@ -4513,6 +4723,12 @@ impl<B: Bytes> SparseBlob<B> {
     /// reads nothing to produce.
     pub fn dictionary_plan(&self, lo: &[u8], hi: Option<&[u8]>) -> Vec<(u64, u64)> {
         let s = self.sp();
+        if s.hdr.nkeys == 0 {
+            // For the walk to see the header that says so (`dictionary_walk`).
+            let mut v = vec![(s.off, flatindex::HEADER_BYTES as u64)];
+            round_to_pieces(&mut v, s.off, &s.hdr);
+            return v;
+        }
         let (r0, r1) = self.rank_window(lo, hi);
         if s.dir.is_some() {
             return Vec::new();
@@ -4612,6 +4828,16 @@ impl<B: Bytes> SparseBlob<B> {
         hi: Option<&[u8]>,
         mut f: F,
     ) -> crate::Result<usize> {
+        if self.sp().hdr.nkeys == 0 {
+            // No key by the header this reader opened by, which may be a
+            // copy: said by the section's own, held to it as it is read.
+            self.checked(
+                0,
+                flatindex::HEADER_BYTES,
+                &mut flatindex::Aligned::zeroed(0)?,
+            )?;
+            return Ok(0);
+        }
         let (r0, r1) = self.rank_window(lo, hi);
         let d = self.dir_slice(r0, r1)?;
         let (abs, len, base) = self.record_span(r0, r1, &d)?;
@@ -4622,12 +4848,26 @@ impl<B: Bytes> SparseBlob<B> {
         let buf = self.checked((abs - self.sp().off) as usize, len, &mut room)?;
         let mut out = 0usize;
         let mut prev: Option<&[u8]> = None;
-        for r in r0..r1 {
+        let record = |r: usize| {
             let off = (d[r - r0] as usize)
                 .checked_sub(base)
                 .ok_or_else(|| corrupt("a directory entry points below the planned span"))?;
             let (key, exts, tail, _) = flatindex::parse_record(buf, off)
                 .ok_or_else(|| corrupt("a dictionary record does not decode"))?;
+            Ok::<_, Error>((key, exts, tail))
+        };
+        // The window's last key: the dictionary's, or the one the fence says
+        // is no key of the range's (`rank_window`). One that is stands for
+        // others past it, which would go unsaid. Before any key is handed.
+        if let (Some(h), true) = (hi, r1 > r0 && r1 < self.sp().hdr.nkeys) {
+            if record(r1 - 1)?.0 < h {
+                return Err(fence_misnames());
+            }
+        }
+        // The fence says the window's first key is below `lo`: one that is
+        // not is another rank's, and the keys before it would go unsaid.
+        for r in r0..r1 {
+            let (key, exts, tail) = record(r)?;
             if prev.is_some_and(|p| p >= key) {
                 return Err(crate::Error::from(corrupt(
                     "the dictionary is out of key order",
@@ -4636,6 +4876,9 @@ impl<B: Bytes> SparseBlob<B> {
             prev = Some(key);
             if key < lo {
                 continue;
+            }
+            if r == r0 && r0 > 0 {
+                return Err(fence_misnames());
             }
             if hi.is_some_and(|h| key >= h) {
                 break;
@@ -4893,6 +5136,7 @@ impl Blob<crate::bytes::MmapBytes> {
         };
         let ranges = idx.parsed_ranges(len);
         let crc_off = idx.crc_off;
+        let head = open_head(&self.src)?;
         let sec = self
             .src
             .slice_at(off, len)
@@ -4901,6 +5145,11 @@ impl Blob<crate::bytes::MmapBytes> {
             if !checks.ensure(sec, a, b, |_, _| false) {
                 return Err(crate::Error::from(mismatch(&checks)));
             }
+        }
+        // Behind the header's own checksum, which says which of the two is
+        // damaged.
+        if let (sb, Some(x)) = &head {
+            ext_holds(&self.src, sec, sb, x, false)?;
         }
         let check = std::sync::Arc::new(KeyPieces {
             off,

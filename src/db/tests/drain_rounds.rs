@@ -102,7 +102,7 @@ fn a_drain_whose_rounds_each_drain_a_little_takes_as_many_as_it_needs() {
                 .flatten()
                 .take(1)
                 .collect();
-            m.start_compact(Some(one))?;
+            m.start_compact(Some(one), false)?;
             m.join_compact()
         })?;
         assert_eq!(m.drain_left(), 0);
@@ -114,4 +114,65 @@ fn a_drain_whose_rounds_each_drain_a_little_takes_as_many_as_it_needs() {
     assert_eq!(db.count(b"k059950b").unwrap(), 1);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A piece aligned to no range is due with every range it is over: the
+/// first such piece's alone where the trigger asks, and every such
+/// piece's where a drain does. The ranges are those of a store of the
+/// same keys cut finer, over which each piece of this one is wide.
+#[test]
+fn the_first_wide_pieces_ranges_are_due_and_every_ones_to_a_drain() {
+    let made = |name: &str, partition: usize| {
+        let name = format!("supdb-next-drain-{name}-{}", std::process::id());
+        let d = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&d);
+        let opts = Options {
+            publish_in_background: false,
+            partition_bytes: Some(partition),
+            l0_trigger: 1000,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        for (from, step) in [(0, 1), (1, 40)] {
+            for i in (from..20_000u32).step_by(step) {
+                db.append(format!("k{i:06}").as_bytes(), &[b'a'; 40]);
+            }
+            db.commit().unwrap();
+            if from == 0 {
+                db.flush().unwrap();
+            }
+        }
+        db.seal().unwrap();
+        db.settle().unwrap();
+        (db, d)
+    };
+    let (mut db, d) = made("wide", 128 << 10);
+    let (mut fine, fine_d) = made("fine", 16 << 10);
+    let segs = |db: &mut Db| db.with_maint(|m| Ok(m.segs().to_vec())).unwrap();
+    let (mut parts, mut pieces) = (segs(&mut fine), segs(&mut db));
+    parts.retain(|s| s.level > 0);
+    pieces.retain(|s| s.level == 0);
+    let under = |s: &Seg| -> Vec<Fence> {
+        let met = parts
+            .iter()
+            .filter(|p| fences_overlap(&s.lo, &s.hi, &p.lo, &p.hi));
+        met.map(|p| (p.lo.clone(), p.hi.clone())).collect()
+    };
+    let first = under(&pieces[0]);
+    assert!(
+        pieces.len() > 2 && first.len() > 1 && first.len() < parts.len(),
+        "premise: {} pieces, the first over {} of {}",
+        pieces.len(),
+        first.len(),
+        parts.len()
+    );
+    db.with_maint(|m| {
+        assert_eq!(m.merge_due_in(&parts, 1, false), first);
+        assert_eq!(m.merge_due_in(&parts, 1, true).len(), parts.len());
+        Ok(())
+    })
+    .unwrap();
+    drop((pieces, parts, db, fine));
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&fine_d);
 }

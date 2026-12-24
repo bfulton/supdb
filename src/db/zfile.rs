@@ -188,12 +188,6 @@ pub(super) fn zpg_name_for(seg: &str) -> Option<String> {
     Some(zpg_name(id, end_seq))
 }
 
-/// Whether `name` is one of the form files or a build's temp name:
-/// what a sweep of a store's directory takes for the form's.
-pub(super) fn is_zpg_file(name: &str) -> bool {
-    name.starts_with("zpg-")
-}
-
 /// Why an attach refused a file.
 #[derive(Debug)]
 pub(super) enum Reject {
@@ -7550,8 +7544,9 @@ fn fail_next_writeback(on: bool) {
 /// error read, zero bytes being to the file's end: `sync_file_range` with
 /// both waits, which reports a writeback error the descriptor has not yet
 /// seen as an fsync does, once, and asks the filesystem for no journal
-/// commit and the device for no flush, as an fsync would. Off Linux, where
-/// nothing waits for a range, the file's sync. A test's seam answers an
+/// commit and the device for no flush, as an fsync would. Where nothing
+/// can be trusted to wait for a range, the file's sync
+/// (`File::written_back`). A test's seam answers an
 /// error once (`fail_next_writeback`).
 fn written_back_range(file: &super::vault::File, at: u64, n: u64) -> Result<()> {
     #[cfg(test)]
@@ -7560,7 +7555,7 @@ fn written_back_range(file: &super::vault::File, at: u64, n: u64) -> Result<()> 
             "the form file's writeback was made to fail",
         ));
     }
-    file.written_back(at, n)
+    file.written_back(at, n).map(|_| ())
 }
 
 /// A stride file's writeback waited for and its error read before its

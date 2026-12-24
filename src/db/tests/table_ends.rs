@@ -6,6 +6,12 @@ thread_local! {
     pub(super) static ARENA_TOP: std::cell::Cell<usize> = const { std::cell::Cell::new(ARENA_BLOCKS) };
 }
 
+/// The memory a test's store is told it has (`Options::memory_budget`) where
+/// the test holds a seal's landing, or names a table no seal takes, while
+/// the writer goes on: on a machine with little to spare the writer waits
+/// for that landing. And where what the test asserts needs the room.
+pub(super) const ROOM: u64 = 8 << 30;
+
 /// `ByteArena::top` of an arena this thread makes; see `ARENA_TOP`.
 pub(super) fn arena_top() -> usize {
     ARENA_TOP.with(|t| t.get())
@@ -365,6 +371,11 @@ pub(super) fn replayed_into_several(
     let opts = Options {
         direct_ingest: false,
         seal_bytes: 4 << 20,
+        // The tables below freeze under a hold on every landing, so none
+        // may wait for the room the machine's memory leaves.
+        seal_room: false,
+        frozen_bytes: usize::MAX,
+        memory_budget: Some(ROOM),
         ..of
     };
     let wals = || {
@@ -466,6 +477,7 @@ fn a_pending_slot_keeps_the_logs_an_open_found() {
         direct_ingest: false,
         manifest_pending: true,
         seal_bytes: 1 << 20,
+        memory_budget: Some(ROOM),
         ..Options::default()
     };
     let wals = || {
@@ -542,5 +554,5 @@ fn a_grown_threshold_is_held_under_what_a_table_addresses() {
     let e = Db::create(&dir, shared(4 << 30)).err().expect("refused");
     assert!(e.to_string().contains("shared_table_bytes"), "{e}");
     assert!(!dir.exists(), "a refused create leaves nothing");
-    check_options(&shared(u32::MAX as usize - 1)).unwrap();
+    check_options(&mut shared(u32::MAX as usize - 1)).unwrap();
 }

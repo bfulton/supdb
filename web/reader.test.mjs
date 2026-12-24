@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Module, SupdbReader, openCached, openMemory, openSparse, openSyncHandle } from "./supdb.mjs";
+import { Module, SupdbReader, hostImports, openCached, openMemory, openSparse, openSyncHandle } from "./supdb.mjs";
 
 const [wasmPath] = process.argv.slice(2);
 if (!wasmPath || !existsSync(wasmPath)) {
@@ -33,6 +33,26 @@ for (const file of readdirSync(store).filter((f) => f.endsWith(".sup"))) {
   r.close();
 }
 assert.ok(segment, `no segment of ${store} holds ${LONG} in a block`);
+
+// The module as a page may hold it: its bytes whole, a view of a part of a
+// longer buffer, at its start and past it, and compiled.
+{
+  const big = new Uint8Array(wasm.length + 48);
+  big.set(wasm, 16);
+  const front = new Uint8Array(wasm.length + 48);
+  front.set(wasm, 0);
+  for (const [what, m] of [
+    ["an ArrayBuffer", new Uint8Array(wasm).buffer],
+    ["a view past the start", big.subarray(16, 16 + wasm.length)],
+    ["a view at the start", front.subarray(0, wasm.length)],
+    ["a compiled module", await WebAssembly.compile(wasm)],
+    ["a Response", new Response(wasm, { headers: { "content-type": "application/wasm" } })],
+  ]) {
+    const r = await openMemory(m, segment);
+    assert.ok(r.count(LONG) > 0, what);
+    r.close();
+  }
+}
 
 // A cache that holds what its last plan named and nothing else: what a full
 // one may come to, since it evicts whatever a plan does not name.
@@ -109,9 +129,9 @@ for (const [bytes, opts] of [segment, bare].flatMap((b) =>
   r.close();
 }
 
-// The segment with its key section changed by `change(view, at)`, the section
+// The segment `of` with its key section changed by `change(view, at)`, the section
 // at `at`, and the section's row of checksums taken again over it.
-function forged(change) {
+function forged(change, of = bare) {
   const crc32c = (bytes) => {
     let c = ~0;
     for (const b of bytes) {
@@ -120,7 +140,7 @@ function forged(change) {
     }
     return ~c >>> 0;
   };
-  const bytes = bare.slice();
+  const bytes = of.slice();
   const view = new DataView(bytes.buffer);
   const word = (at) => Number(view.getBigUint64(at, true));
   const slot = word(24) ? 0 : 512;
@@ -169,6 +189,79 @@ function forged(change) {
   }
   assert.equal(r.countFixed(LONG, 4), null);
   r.close();
+}
+
+// A length past 32 bits is damage and never what is left of it in 32: a
+// value's, in a run of values of several lengths, whose cut length leads to
+// the next value all the same.
+{
+  let found = 0;
+  for (const file of readdirSync(store).filter((f) => f.endsWith(".sup"))) {
+    const one = new Uint8Array(readFileSync(join(store, file)));
+    const sound = await openMemory(wasm, one);
+    for (const { keyBytes } of sound.scanCounts("long", 4)) {
+      const lens = sound.lookup(keyBytes).map((v) => v.length);
+      if (`${lens}` !== "6,8") continue;
+      const run = Buffer.concat(sound.lookup(keyBytes).map((v) => Buffer.from([v.length, ...v])));
+      const p = Buffer.from(one).indexOf(run);
+      if (p < 0) continue;
+      found += 1;
+      // Two, and 2^32 beside it, in five bytes: the value's own next two end
+      // where the value did.
+      const r = await openMemory(
+        wasm,
+        forged((view) => [0x82, 0x80, 0x80, 0x80, 0x10].forEach((b, i) => view.setUint8(p + i, b)), one),
+      );
+      assert.throws(() => r.lookup(keyBytes), (e) => e.kind === "Damaged");
+      r.close();
+    }
+    sound.close();
+  }
+  assert.ok(found > 0, "the premise, a key whose uneven values lie in its record");
+}
+
+// And the length of the block table's copy in the head, by the open itself,
+// which a page reaches only past the plan that refuses it.
+{
+  const bytes = segment.slice();
+  const view = new DataView(bytes.buffer);
+  const open = async () => {
+    const seen = {};
+    const host = hostImports(
+      bytes.length,
+      (off, dst) => {
+        assert.ok(off + dst.length <= bytes.length);
+        dst.set(bytes.subarray(off, off + dst.length));
+      },
+      () => seen.exports.memory,
+      (e) => (seen.error = e),
+    );
+    seen.exports = (await WebAssembly.instantiate(wasm, { env: host })).instance.exports;
+    const m = new Module({ exports: seen.exports }, null);
+    const h = seen.exports.supdb_open_host_sparse() >>> 0;
+    return h === 0xffffffff ? m.lastErrorKind() : "opened";
+  };
+  // The extension names the table where the superblock does, as if that were
+  // the copy, and then with a length 2^32 past it.
+  const slot = view.getBigUint64(24, true) ? 0 : 512;
+  const [off, len] = [48, 56].map((w) => view.getBigUint64(slot + w, true));
+  const [at, end] = [1024, 1024 + 20 * 8 + 192];
+  // The format's own sum (docs/layout.md), whose prime is not FNV's.
+  const sum = () => {
+    let h = 0xcbf29ce484222325n;
+    for (const b of bytes.subarray(at, end)) h = BigInt.asUintN(64, (h ^ BigInt(b)) * 0x1000000001b3n);
+    return h;
+  };
+  assert.equal(sum(), view.getBigUint64(end, true), "the sum is as the test takes it");
+  const named = (length) => {
+    view.setBigUint64(at + 80, off, true);
+    view.setBigUint64(at + 88, length, true);
+    view.setBigUint64(end, sum(), true);
+  };
+  named(len);
+  assert.equal(await open(), "opened");
+  named(len + 2n ** 32n);
+  assert.equal(await open(), "Damaged");
 }
 
 // A file in OPFS cut under its reader: the short read is told too.
@@ -282,15 +375,17 @@ function forged(change) {
 // sections, a key -- is an error of its call that says the length, and a
 // reader open in it answers on.
 {
-  // All the memory a module may have, taken: what is left free in it is in
-  // pieces shorter than `least`.
+  // All the memory a module may have, taken, but for pieces shorter than
+  // `least`: two of them left for certain, which the words of an error need.
   const least = 1024;
   const fill = (e) => {
     e.memory.grow(65536 - e.memory.buffer.byteLength / 65536);
+    const words = [0, 1].map(() => e.supdb_alloc(least / 2) >>> 0);
     const held = [];
     for (let n = 1 << 16; n >= least; n /= 2) {
       for (let p; (p = e.supdb_alloc(n) >>> 0) !== 0; ) held.push([p, n]);
     }
+    words.forEach((p) => e.supdb_free(p, least / 2));
     return () => held.forEach(([p, n]) => e.supdb_free(p, n));
   };
   const full = (f, over) =>
@@ -432,12 +527,15 @@ function forged(change) {
   });
   let object = segment;
   let gate = null;
+  let etag = () => null;
+  let refusals = 0;
   // The module comes through the platform's own fetch, which holds it to an
   // `integrity`.
   const platform = globalThis.fetch;
   const module = `data:application/wasm;base64,${Buffer.from(wasm).toString("base64")}`;
   globalThis.fetch = async (url, init) => {
     if (url === "wasm") return platform(module, init);
+    if (url === "page") refusals += 1;
     if (url === "page") return new Response("<html>no such object</html>", { status: 404 });
     if (url === "gone") {
       const e = new Error("gone");
@@ -454,7 +552,10 @@ function forged(change) {
     const part = object.subarray(a, b + 1);
     return new Response(part, {
       status: 206,
-      headers: { "content-range": `bytes ${a}-${a + part.length - 1}/${object.length}` },
+      headers: {
+        "content-range": `bytes ${a}-${a + part.length - 1}/${object.length}`,
+        ...(etag() && { etag: etag() }),
+      },
     });
   };
   await import("./worker.mjs");
@@ -475,6 +576,7 @@ function forged(change) {
 
   // A server's refusal is that, and no damaged object or module.
   assert.match((await open("page", "memory")).message, /page answered 404/);
+  assert.equal(refusals, 1, "asked again");
   assert.match((await open("object", "memory", "page")).message, /page answered 404/);
 
   // A module is compiled where it hashes to the `integrity` given, and not
@@ -524,6 +626,59 @@ function forged(change) {
     assert.equal((await opening).ok?.keys, memory.keys, source);
     assert.equal((await closing).ok, true);
     assert.equal(locked.size, 0, `${source}: a close passed by an open left ${[...locked]}`);
+  }
+
+  // An object republished under its name between two sessions, met by an open
+  // that asks for a page the cache does not hold: the open answers with the
+  // new object. Republished at every request, it is told, and nothing is held.
+  {
+    const other = readdirSync(store)
+      .filter((f) => f.endsWith(".sup"))
+      .map((f) => new Uint8Array(readFileSync(join(store, f))))
+      .find((b) => b.length !== segment.length);
+    const opened = await openMemory(wasm, other);
+    const { keys } = opened;
+    opened.close();
+    assert.notEqual(keys, memory.keys, "the premise, another object");
+    const sparse = () =>
+      ask("open", {
+        wasmUrl: "wasm",
+        indexUrl: "object",
+        source: "sparse",
+        name: "day",
+        budgetBytes: 1 << 20,
+        pageSize: 256,
+      });
+    for (const republished of ["between", "always"]) {
+      assert.equal((await ask("close")).ok, true);
+      files.clear();
+      object = segment;
+      etag = () => '"a"';
+      assert.equal((await sparse()).ok?.keys, memory.keys);
+      assert.equal((await ask("close")).ok, true);
+      // The page of the superblock's second slot, as if it was evicted.
+      const map = new Int32Array(files.get("day.meta").buffer).subarray(7);
+      const slot = map.indexOf(2 + 1);
+      assert.notEqual(slot, -1, "the premise, the page held");
+      map[slot] = 0;
+      object = other;
+      let n = 0;
+      etag = republished === "always" ? () => `"${n++}"` : () => '"b"';
+      const r = await sparse();
+      if (republished === "between") {
+        assert.equal(r.ok?.keys, keys, r.error);
+        assert.equal(locked.size, 2);
+      } else {
+        assert.equal(r.name, "SupdbCacheStale", r.error ?? "opened");
+        assert.equal(locked.size, 0, `a refused open holds ${[...locked]}`);
+        // Once the object rests, the page's next open answers.
+        etag = () => '"b"';
+        assert.equal((await sparse()).ok?.keys, keys);
+      }
+    }
+    assert.equal((await ask("close")).ok, true);
+    object = segment;
+    etag = () => null;
   }
 
   // Any string names a file of its own, none of them a cache's.

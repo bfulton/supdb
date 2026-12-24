@@ -24,9 +24,9 @@
 use super::{
     asleep_seen, close_to_writes, cut_leaving, look_lives, look_stands, publish_over,
     put_where_empty, raise_asleep, release_and_sweep, retire_bumped, retire_in, seq_begin,
-    seq_kept, seq_write_begin, shared_lock, shared_release, stop_over, sweep_quiet_lists,
-    take_waiting, unless_leaving, write_begins, write_is_out, write_nests, write_reads_closed,
-    QuietEnd, QuietList, Readers, RetireList,
+    seq_kept, seq_write_begin, shared_lock, shared_release, shared_unlock, stop_over,
+    sweep_quiet_lists, take_waiting, unless_leaving, write_begins, write_is_out, write_nests,
+    write_reads_closed, QuietEnd, QuietList, Readers, RetireList,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -475,6 +475,16 @@ impl Stripe {
         shared_release(&self.lock, v);
     }
 
+    /// A writer that changes nothing (`MemTable::chain_shared_if` refused):
+    /// the hold, what it covers read as it lies, the word given back as it
+    /// was. How many holds changed the value before this one.
+    fn look(&self) -> u32 {
+        let v = shared_lock(&self.lock);
+        let n = self.held.with(|n| unsafe { *n });
+        shared_unlock(&self.lock, v);
+        n
+    }
+
     /// A reader's copy (`MemTable::lean_read`): the two words by relaxed
     /// loads (`racy_copy_out`'s) inside the sequence lock's read.
     fn copy(&self) -> (u64, u64) {
@@ -531,6 +541,42 @@ fn a_stripe_hold_excludes_another() {
         );
         let (lo, hi) = (s.lo.load(Acquire), s.hi.load(Acquire));
         assert_eq!(lo, hi, "the value as one hold left it");
+    });
+}
+
+/// A stripe given back with nothing changed, beside a writer: what the
+/// hold read lies before the write of the hold after it, which the release
+/// of the unchanged word orders and nothing else does.
+#[test]
+fn a_stripe_given_back_unchanged_has_read_before_the_next_hold_writes() {
+    model(3, || {
+        let s = stripe();
+        let a = s.clone();
+        let wa = loom::thread::spawn(move || a.rewrite(1));
+        let n = s.look();
+        assert!(n <= 1);
+        wa.join().unwrap();
+        assert_eq!(s.look(), 1);
+        assert_eq!(s.lock.load(Acquire), 2, "one hold of the two changed it");
+    });
+}
+
+/// A stripe changed and then held again with nothing changed, beside a
+/// reader: the unchanged word is the change's own number, and a reader that
+/// takes it from the second hold keeps the change.
+#[test]
+fn a_stripe_given_back_unchanged_still_says_what_changed_before_it() {
+    model(3, || {
+        let s = stripe();
+        let r = s.clone();
+        let reader = loom::thread::spawn(move || (seq_begin(&r.lock), r.lo.load(Relaxed)));
+        s.rewrite(1);
+        s.look();
+        let (v, lo) = reader.join().unwrap();
+        assert!(
+            v == 0 || lo == 1,
+            "the word of a change, and the value before it"
+        );
     });
 }
 

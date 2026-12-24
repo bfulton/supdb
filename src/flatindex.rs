@@ -1680,7 +1680,7 @@ fn compact_ext(h: [u8; 4], run: &[u8]) -> Option<Ext> {
     } else {
         let mut p = 0usize;
         for _ in 0..records - 1 {
-            let l = crate::index::get_uvarint(run, &mut p) as usize;
+            let l = crate::index::get_uvarint_len(run, &mut p);
             p = p.checked_add(l)?;
             if p >= len {
                 return None;
@@ -4271,7 +4271,7 @@ mod tests {
 
     #[test]
     fn every_key_is_found_with_its_extents() {
-        let all = corpus(5000);
+        let all = corpus(if cfg!(miri) { 300 } else { 5000 });
         let sec = padded(encode(&refs(&all), 7, None, H, 0, false).expect("encode"));
         let ix = FlatIndex::parse(&sec).expect("parse");
         assert_eq!(ix.len(), all.len());
@@ -4287,7 +4287,8 @@ mod tests {
     /// encoder's bytes, and every key is found.
     #[test]
     fn an_encoder_refused_its_threads_encodes_alone() {
-        let all = corpus(70_000);
+        // Under Miri there is one processor, and the section is the caller's.
+        let all = corpus(if cfg!(miri) { 300 } else { 70_000 });
         let alone = padded(encode(&refs(&all), 7, None, H, 0, false).expect("encode"));
         let threads = std::thread::available_parallelism()
             .map_or(1, |t| t.get())
@@ -4368,7 +4369,7 @@ mod tests {
 
     #[test]
     fn rank_order_matches_key_order() {
-        let all = corpus(1000);
+        let all = corpus(if cfg!(miri) { 200 } else { 1000 });
         let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
         let ix = FlatIndex::parse(&sec).unwrap();
         for (i, (k, e)) in all.iter().enumerate() {
@@ -4389,7 +4390,7 @@ mod tests {
     /// every present key, every gap between keys, and both ends.
     #[test]
     fn the_fence_never_changes_where_a_seek_lands() {
-        for n in [0usize, 1, 17, 64, 65, 5000] {
+        for n in [0usize, 1, 17, 64, 65, if cfg!(miri) { 300 } else { 5000 }] {
             let all = corpus(n);
             let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
             let ix = FlatIndex::parse(&sec).expect("parse");
@@ -4483,6 +4484,10 @@ mod tests {
         for n in [
             1usize, 2, 3, 15, 16, 17, 63, 64, 65, 255, 257, 500, 999, 1025,
         ] {
+            // The larger ones take Miri past its minutes.
+            if cfg!(miri) && n > 257 {
+                continue;
+            }
             let all = corpus(n);
             let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
             let ix = FlatIndex::parse(&sec).unwrap();
@@ -4545,7 +4550,7 @@ mod tests {
 
     #[test]
     fn truncation_never_panics() {
-        let all = corpus(200);
+        let all = corpus(if cfg!(miri) { 20 } else { 200 });
         let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
         for cut in 0..sec.len() {
             if let Some(ix) = FlatIndex::parse(&sec[..cut]) {
@@ -4601,7 +4606,7 @@ struct BlockRec {
     uncompressed: u32,
     cap: u32,
     crc: u32,
-    /// bit 0 solo, bit 1 chunked, bit 2 per-chunk checksums present, bit 3
+    /// bit 0 zero and ignored, bit 1 chunked, bit 2 per-chunk checksums present, bit 3
     /// the entry's own checksum (`ENTRY_SUM`).
     flags: u8,
     _pad: [u8; 7],
@@ -4628,7 +4633,6 @@ impl BlockRec {
             uncompressed: self.uncompressed,
             cap: self.cap,
             crc: self.crc,
-            solo: self.flags & 1 != 0,
             chunked: self.flags & 2 != 0,
             chunk_crc: self.flags & 4 != 0,
         }
@@ -4641,7 +4645,7 @@ impl BlockRec {
             uncompressed: b.uncompressed,
             cap: b.cap,
             crc: b.crc,
-            flags: (b.solo as u8) | ((b.chunked as u8) << 1) | ((b.chunk_crc as u8) << 2),
+            flags: ((b.chunked as u8) << 1) | ((b.chunk_crc as u8) << 2),
             _pad: [0; 7],
         }
     }
@@ -4826,7 +4830,6 @@ mod block_tests {
                 uncompressed: 1000,
                 cap: 4096,
                 chunked: false,
-                solo: false,
                 chunk_crc: true,
                 crc: 7 + i,
             })
@@ -4874,7 +4877,6 @@ mod block_tests {
                 uncompressed: i as u32 * 5,
                 cap: i as u32 * 7,
                 crc: i as u32 * 11,
-                solo: i % 3 == 0,
                 chunked: i % 5 == 0,
             })
             .collect()
@@ -4889,24 +4891,8 @@ mod block_tests {
         for (i, b) in blocks.iter().enumerate() {
             let g = m.get(&sec[..], i).expect("present");
             assert_eq!(
-                (
-                    g.off,
-                    g.stored,
-                    g.uncompressed,
-                    g.cap,
-                    g.crc,
-                    g.solo,
-                    g.chunked
-                ),
-                (
-                    b.off,
-                    b.stored,
-                    b.uncompressed,
-                    b.cap,
-                    b.crc,
-                    b.solo,
-                    b.chunked
-                ),
+                (g.off, g.stored, g.uncompressed, g.cap, g.crc, g.chunked),
+                (b.off, b.stored, b.uncompressed, b.cap, b.crc, b.chunked),
                 "block {i}"
             );
         }
@@ -4928,7 +4914,7 @@ mod block_tests {
             if let Some(m) = MappedBlocks::parse(&d) {
                 for j in 0..m.len().min(200) {
                     if let Some(b) = m.get(&d[..], j) {
-                        std::hint::black_box((b.solo, b.chunked, b.off));
+                        std::hint::black_box((b.chunk_crc, b.chunked, b.off));
                     }
                 }
             }

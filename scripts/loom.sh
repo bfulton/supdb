@@ -32,6 +32,10 @@
 #                     (`seq_kept`), and the writer's test for a hold taken
 #                     gone (`shared_lock`): a torn copy kept, two holds at
 #                     once.
+#   given back        a stripe given back unchanged with a relaxed store
+#                     (`shared_unlock`): the next hold writes beside what
+#                     this one read, and a reader that takes the change's
+#                     number from this hold's word misses the change;
 #   the flag raised   the quiet side's flag a release (`raise_asleep`): the
 #                     wake's pair with no fence on the quiet side, whose
 #                     sweep reads the list empty while the retirement reads
@@ -143,6 +147,8 @@ db::loom_models::a_pin_holds_what_it_read_beside_another_reader
 db::loom_models::two_publishers_retire_each_replaced_state_once
 db::loom_models::a_stripe_reader_never_keeps_a_torn_copy
 db::loom_models::a_stripe_hold_excludes_another
+db::loom_models::a_stripe_given_back_unchanged_has_read_before_the_next_hold_writes
+db::loom_models::a_stripe_given_back_unchanged_still_says_what_changed_before_it
 db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind
 db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind
@@ -168,20 +174,32 @@ run() {
     -- --test-threads=1 > "$log" 2>&1)
 }
 
+# show LOG [REPORT]: what a log says of its failure (scripts/said.py), since a
+# hosted machine's files go with it.
+show() {
+  python3 "$root/scripts/said.py" "$@" >&2
+}
+
 # 1. The tree: every model, by name.
 log="$work/tree.log"
 run "$root" "$root/target/loom" "$log" loom_models::
 tree=$?
 for m in $MODELS; do
   grep -q "^test $m \.\.\. ok$" "$log" || {
-    tail -n 60 "$log" >&2
+    show "$log"
     fail "$m did not pass on the tree ($log)"
   }
 done
-[ "$tree" = 0 ] || fail "the models' run failed ($log)"
+[ "$tree" = 0 ] || {
+  show "$log"
+  fail "the models' run failed ($log)"
+}
 n=$(printf '%s\n' $MODELS | grep -c .)
 ran=$(grep -c '^test db::\(pager::\)\{0,1\}loom_models::.* \.\.\. ok$' "$log")
-[ "$ran" = "$n" ] || fail "$ran models passed and the list names $n: a model not listed here ($log)"
+[ "$ran" = "$n" ] || {
+  show "$log"
+  fail "$ran models passed and the list names $n: a model not listed here ($log)"
+}
 
 # 2. The red inputs: NAME FILE MODEL WORDS, then the text and its mutant on
 # stdin, read by red() below.
@@ -218,15 +236,23 @@ edit.replace(sys.argv[2], a, b.rstrip("\n"))
     code=$?
     # Its own build and not the copy's before it, whose files lay in the
     # same place.
-    [ "$bound" != 1 ] || grep -q "^ *Compiling supdb v" "$rlog" ||
+    [ "$bound" != 1 ] || grep -q "^ *Compiling supdb v" "$rlog" || {
+      show "$rlog"
       fail "the red input $name: the copy was not built ($rlog)"
+    }
     [ "$code" = 0 ] || break
   done
   [ "$code" != 0 ] || fail "the red input $name: $model passed over its mutant ($rlog)"
   grep -q "^test $model \.\.\. FAILED$" "$rlog" ||
-    fail "the red input $name: $model did not run ($rlog)"
+    {
+      show "$rlog"
+      fail "the red input $name: $model did not run ($rlog)"
+    }
   grep -qF "$words" "$rlog" ||
-    fail "the red input $name: $model failed, but not with \"$words\" ($rlog)"
+    {
+      show "$rlog"
+      fail "the red input $name: $model failed, but not with \"$words\" ($rlog)"
+    }
   rm -rf "$copy"
   copy=""
   echo "loom: the red input $name fails $model ($(($(date +%s) - began)) s, $(
@@ -276,6 +302,26 @@ red stripe-hold src/db.rs db::loom_models::a_stripe_hold_excludes_another \
         if (v & 1 == 0 || v & 1 == 1)
             && lock
                 .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
+EOF
+
+red unchanged-hold src/db/memtable.rs \
+  db::loom_models::a_stripe_given_back_unchanged_has_read_before_the_next_hold_writes \
+  "Causality violation" <<'EOF'
+fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v, AtomicOrdering::Release);
+=>
+fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v, AtomicOrdering::Relaxed);
+EOF
+
+red unchanged-word src/db/memtable.rs \
+  db::loom_models::a_stripe_given_back_unchanged_still_says_what_changed_before_it \
+  "the word of a change, and the value before it" <<'EOF'
+fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v, AtomicOrdering::Release);
+=>
+fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v, AtomicOrdering::Relaxed);
 EOF
 
 red owe src/db.rs db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind \

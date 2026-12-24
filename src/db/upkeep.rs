@@ -287,13 +287,13 @@ impl PaceRuns {
 
     /// The odds that the run ends at the commit just noted, as the
     /// runs that ended there and the runs that reached it, each with the
-    /// uniform prior's one and two added; past the longest count kept
-    /// apart, none is known to have ended there.
+    /// uniform prior's one and two added; from the last count, which the
+    /// longer runs share, none is known to have ended there.
     pub(super) fn ends_here(&self) -> (u64, u64) {
         let k = self.len.max(1) as usize;
         let at = k.min(PACE_RUN_HIST) - 1;
         let reached: u64 = self.ended[at..].iter().map(|&n| u64::from(n)).sum();
-        let ended = if k > PACE_RUN_HIST {
+        let ended = if k >= PACE_RUN_HIST {
             0
         } else {
             u64::from(self.ended[at])
@@ -729,6 +729,66 @@ mod pace_runs_tests {
             (1, 3),
             "past the counts kept apart, none ended here"
         );
+    }
+
+    /// Runs longer than the counts kept apart share the last count and
+    /// ended at none known: the commit that comes to it is held no more
+    /// than the ones before and after. A run that ended one short of it is
+    /// known to have.
+    #[test]
+    fn long_runs_are_not_expected_to_end_at_the_last_count() {
+        let after = |runs: [usize; 2], at: usize| {
+            let mut r = PaceRuns::default();
+            for n in runs.into_iter().chain([at]) {
+                for k in 0..n {
+                    r.note(k == 0, true);
+                }
+            }
+            r.hold_pays()
+        };
+        for at in PACE_RUN_HIST - 1..=PACE_RUN_HIST + 1 {
+            assert!(!after([PACE_RUN_HIST + 6; 2], at), "at {at}");
+        }
+        assert!(after([PACE_RUN_HIST - 1; 2], PACE_RUN_HIST - 1));
+    }
+
+    /// The same of a store's commits: after two runs of eighty between
+    /// scans, no commit of the next eighty waits for the whole backlog.
+    #[test]
+    fn a_stores_long_runs_hold_no_commit_for_the_whole_backlog() {
+        let d =
+            std::env::temp_dir().join(format!("supdb-next-pace-long-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut db = Db::create(
+            &d,
+            Options {
+                upkeep: Upkeep::Background(1),
+                sync: SyncPolicy::Explicit,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        for i in 0..2_000u32 {
+            db.put(&i.to_be_bytes(), b"v");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            db.scan(b"", 1, |_, _| ()).unwrap();
+            for k in 1..=80u32 {
+                db.put(&k.to_be_bytes(), b"w");
+                db.commit().unwrap();
+                assert_eq!(db.pace_runs.len, k, "premise: one run a scan");
+                if db.pace_runs.hold_pays() {
+                    held.push(k);
+                }
+            }
+        }
+        assert_eq!(db.pace_runs.ended[PACE_RUN_HIST - 1], 2, "premise");
+        assert_eq!(held, []);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 /// The steps a pass on the upkeep thread reads and settles in where it
@@ -1837,8 +1897,10 @@ impl Db {
     /// counts among them (`Stats`). It loads counters and pins the
     /// published state for the tables it keeps; it takes nothing back from
     /// the background threads, so it can be read beside them, and a read of
-    /// it moves none of the counts.
+    /// it moves none of the counts. It waits for the segment of a flush
+    /// already answered (`Db::flush`).
     pub fn stats(&self) -> Stats {
+        self.await_landing();
         let sh = &self.shared;
         let ld = |a: &AtomicU64| a.load(AtomicOrdering::Relaxed);
         let arr = |a: &[AtomicU64; 16]| {
@@ -1874,6 +1936,11 @@ impl Db {
             heads_beside_copies: ld(&sh.heads_events[2]),
             merges_in_flight: sh.in_merge.load(AtomicOrdering::Acquire),
             merge_in_flight_bytes: sh.in_merge_bytes.load(AtomicOrdering::Acquire),
+            merges_put_off: ld(&sh.merges_put_off),
+            merge_put_off_for: match sh.merge_put_off_for.load(AtomicOrdering::Relaxed) {
+                0 => None,
+                code => Some(code),
+            },
             open_replayed_log_bytes: self.open_replayed[0],
             open_replayed_table_bytes: self.open_replayed[1],
             forms_rebased: ld(&sh.forms_rebased),
@@ -1913,6 +1980,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn level0_facts_walked(&self) -> (u64, u64) {
+        self.await_landing();
         let _entered = self.entered();
         let l0 = self.segs().iter().filter(|s| s.level == 0);
         let (walked, all) = l0.fold((0u64, 0u64), |(w, a), s| {
@@ -1929,6 +1997,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn segments_checked_as_read(&self) -> u64 {
+        self.await_landing();
         let _entered = self.entered();
         self.segs()
             .iter()
@@ -1964,6 +2033,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn key_piece_asks(&self) -> u64 {
+        self.await_landing();
         let _entered = self.entered();
         self.segs()
             .iter()
@@ -2007,8 +2077,9 @@ impl Db {
         self.shared.slot_fell_back
     }
 
-    /// Ordered indexes this open found missing, torn or describing another
-    /// segment and rebuilt from their segments' keys (`Options::ord_durable`).
+    /// Ordered indexes this open made again from their segments' keys: those
+    /// missing, damaged or describing another segment, and those an older
+    /// release wrote, which gave an index its name unsynced.
     pub fn ord_rebuilt(&self) -> u64 {
         self.shared.ord_rebuilt.load(AtomicOrdering::Relaxed)
     }
@@ -2052,6 +2123,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn piece_names(&self) -> Vec<String> {
+        self.await_landing();
         let _op = self.look();
         self.segs()
             .iter()
@@ -2084,6 +2156,7 @@ impl Db {
     /// the store's life, copies given back, and the bytes of the copies
     /// the live segments hold now (`Options::heads_owned`).
     pub fn heads_owned_counts(&self) -> (u64, u64, u64) {
+        self.await_landing();
         let _e = self.r.entered();
         let bytes: usize = self.r.segs().iter().map(|s| s.heads_bytes()).sum();
         (

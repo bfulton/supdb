@@ -65,10 +65,14 @@
 // it: an answer for an object of another length drops the cache and throws
 // `SupdbCacheStale`, before a byte of the answer is kept, and so does one of
 // another version than the first answer to this cache named (its `ETag`).
-// The map does not record the version, and a resumed cache asks the server
-// nothing until a page is missing: an object replaced since the session
-// before by one of the same length, under a reused name, is not seen. Only
-// inside a Web Worker, like every sync access handle.
+// The map records a hash of that version too, so a resumed cache is held to
+// the version its pages are of, and one whose map says none drops them at the
+// first answer that names one. Within a session a server may name it in some
+// of its answers only: a page answered without is taken as of the version the
+// others name. A resumed cache asks the server nothing until a page is
+// missing, though: under a reused name, an object replaced since the session
+// before is answered from the old one's pages until then. Only inside a Web
+// Worker, like every sync access handle.
 
 const PAGE = 1 << 16;
 
@@ -77,12 +81,27 @@ const PAGE = 1 << 16;
 const LANES = 6;
 
 // The map file, in 32-bit words of the machine's order: the page size, the
-// slot count, the object's length in two words and this magic, then for
+// slot count, the object's length in two words, its version's hash in two
+// (`versionHash`; 0 in either is no version known) and this magic, then for
 // each slot the number of the page it holds plus one, or 0 for none. The
 // magic is the head's last word and 0 is no page, so that a map cut short
 // in an empty file reads as no map, or as a map with empty slots.
-const META_MAGIC = 0x53504332; // "SPC2"
-const META_HEAD = 5;
+const META_MAGIC = 0x53504333; // "SPC3"
+const META_HEAD = 7;
+
+/// The version `v` as the two words the map keeps of it, neither of them 0:
+/// a map cut short between them says no version, and never another one.
+function versionHash(v) {
+  let a = 0x811c9dc5;
+  let b = 0x9e3779b9;
+  for (let i = 0; i < v.length; i++) {
+    const c = v.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193);
+    b = Math.imul(b ^ c, 0x85ebca77);
+    b ^= b >>> 13;
+  }
+  return [a >>> 0 || 1, b >>> 0 || 1];
+}
 
 function miss(at, page) {
   const e = new Error(
@@ -95,6 +114,26 @@ function miss(at, page) {
 
 function short(want, off, got) {
   return new Error(`supdb cache: asked ${want} bytes at ${off}, got ${got}`);
+}
+
+/// The file in OPFS that holds the `kind` of what `name` names, made where it
+/// is not there. A URL and a weak ETag hold characters no file's name may, so
+/// the name is escaped. A browser may refuse a name for its length, in words
+/// that do not say which: these do, under the error's own `name`.
+export async function fileNamed(name, kind) {
+  const root = await navigator.storage.getDirectory();
+  const file = `${encodeURIComponent(name)}.${kind}`;
+  try {
+    return await root.getFileHandle(file, { create: true });
+  } catch (cause) {
+    const e = new Error(
+      `supdb: the browser made no file in OPFS of ${file.length} characters for the name ` +
+        `${JSON.stringify(name)}: ${cause?.message ?? cause}`,
+      { cause },
+    );
+    e.name = cause?.name ?? e.name;
+    throw e;
+  }
 }
 
 /// Every byte of `bytes` written to a sync access handle at `at`, or a
@@ -189,19 +228,19 @@ export class CachedBytes {
     c.free = [];
     c.slotOf = new Map();
     c.stale = null;
-    // Whether a page was written to the data file since its last flush.
-    c.unflushed = false;
+    // Whether the pages are a session's before, and so held to the version
+    // the map names for them: to none this server names, where it has none.
+    c.held = false;
+    // The slots written in the data file since its last flush.
+    c.unflushed = [];
     // Whether a page was evicted that the map in the file may still name.
     c.owed = false;
     // Whether a plan is running, and what starts each one that waits.
     c.busy = false;
     c.waiting = [];
 
-    const root = await navigator.storage.getDirectory();
-    // A URL and a weak ETag hold characters no file's name may.
-    const file = encodeURIComponent(name);
-    const dataFile = await root.getFileHandle(`${file}.pages`, { create: true });
-    const metaFile = await root.getFileHandle(`${file}.meta`, { create: true });
+    const dataFile = await fileNamed(name, "pages");
+    const metaFile = await fileNamed(name, "meta");
     try {
       c.data = await dataFile.createSyncAccessHandle();
       c.meta = await metaFile.createSyncAccessHandle();
@@ -247,9 +286,10 @@ export class CachedBytes {
       const bytes = new Uint8Array(this.words.byteLength);
       this.meta.read(bytes, { at: 0 });
       const w = new Uint32Array(bytes.buffer);
-      if (w[0] !== this.ps || w[1] !== this.slots || w[4] !== META_MAGIC) return false;
+      if (w[0] !== this.ps || w[1] !== this.slots || w[6] !== META_MAGIC) return false;
       this.words.set(w);
       this.length = w[2] + w[3] * 2 ** 32;
+      this.held = true;
       for (let s = this.slots - 1; s >= 0; s--) {
         const p = this.slotPage[s];
         if (p > 0) {
@@ -272,7 +312,8 @@ export class CachedBytes {
     w[1] = this.slots;
     w[2] = this.length >>> 0;
     w[3] = Math.floor(this.length / 2 ** 32);
-    w[4] = META_MAGIC;
+    // `w[4]` and `w[5]` are as `resume` or `fetch` left them.
+    w[6] = META_MAGIC;
     writeWhole(this.meta, this.mapBytes, 0);
   }
 
@@ -289,11 +330,24 @@ export class CachedBytes {
     this.owed = false;
   }
 
-  /// The data file flushed where a page was written since its last flush.
+  /// The data file flushed where a page was written since its last flush. A
+  /// flush that fails may have lost those pages, and a later one would not
+  /// say so: they are forgotten, and fetched again where they are asked for.
   settle() {
-    if (this.unflushed) {
+    if (this.unflushed.length === 0) return;
+    const slots = this.unflushed;
+    this.unflushed = [];
+    try {
       this.data.flush();
-      this.unflushed = false;
+    } catch (e) {
+      for (const s of slots) {
+        // One evicted since is free already.
+        if (this.slotPage[s] <= 0) continue;
+        this.slotOf.delete(this.slotPage[s] - 1);
+        this.slotPage[s] = 0;
+        this.free.push(s);
+      }
+      throw e;
     }
   }
 
@@ -344,13 +398,20 @@ export class CachedBytes {
     }
     // One of the same length, by the server's word.
     if (r.version != null) {
-      this.version ??= r.version;
-      if (r.version !== this.version) {
+      const w = this.words;
+      const [a, b] = versionHash(r.version);
+      // The version as this session met it, or as the map a session before
+      // left says it.
+      const other = this.version === undefined ? this.held && (w[4] !== a || w[5] !== b) : r.version !== this.version;
+      if (other) {
         throw this.drop(
-          `its fetcher now answers for version ${r.version}, not ${this.version} (servers that ` +
-            `give one object several ETags need a fetcher with versions: false)`,
+          `its fetcher now answers for version ${r.version}, not ${this.version ?? "the one its pages are of"} ` +
+            `(servers that give one object several ETags need a fetcher with versions: false)`,
         );
       }
+      this.version = r.version;
+      w[4] = a;
+      w[5] = b;
     }
     return r;
   }
@@ -541,7 +602,7 @@ export class CachedBytes {
         pad.set(out, 0);
         out = pad;
       }
-      this.unflushed = true;
+      this.unflushed.push(s);
       writeWhole(this.data, out, s * this.ps);
       this.slotPage[s] = p0 + i + 1;
       this.slotOf.set(p0 + i, s);
