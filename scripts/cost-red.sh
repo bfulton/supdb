@@ -453,6 +453,21 @@ m='<alloc::raw_vec::RawVec<supdb::db::Seg>>::grow_one'
     fail "A: under a toggle, a library monomorph over the engine under its ~ line's bound was not green: $(cat "$R/fx/a35.out")"
 [ "$(diffs a36 toggle "$OWN")" = 1 ] && grep -q 'grow_one (over the engine)' "$R/fx/a36.out" ||
     fail "A: under a toggle, a library monomorph over the engine past its ~ line's bound was not red: $(cat "$R/fx/a36.out")"
+# A closure called through its trait has spaces in its name. A `+` line that
+# names one allows it its gain and no more, and no other closure any.
+c='<<supdb::db::RetireList>::new::{closure#1} as core::ops::function::FnOnce<(u64,)>>::call_once'
+printf '%s\n' 'supdb::db::Reader::read_all' \
+    '+a50,a51,a52: <<supdb::db::RetireList>::new::{closure#1} as core::ops::function::FnOnce>::call_once (over the engine) 2' >"$hot"
+row 4,000,000 'supdb::db::Reader::read_all' >"$R/fx/base"
+{ cat "$R/fx/base"; row 200,000 "$c" "$STD"; } >"$R/fx/a50"
+{ cat "$R/fx/base"; row 300,000 "$c" "$STD"; } >"$R/fx/a51"
+{ cat "$R/fx/base"; row 200,000 "$(echo "$c" | sed 's/closure#1/closure#2/')" "$STD"; } >"$R/fx/a52"
+[ "$(diffs a50 toggle "$OWN")" = 0 ] ||
+    fail "A: a closure called through its trait was not allowed the gain its + line declares: $(cat "$R/fx/a50.out")"
+[ "$(diffs a51 toggle "$OWN")" = 1 ] && grep -q 'HOT GAINED: .*closure#1.*call_once' "$R/fx/a51.out" ||
+    fail "A: a closure called through its trait past its + line's gain was not red"
+[ "$(diffs a52 toggle "$OWN")" = 1 ] && grep -q 'HOT GAINED: .*closure#2.*call_once' "$R/fx/a52.out" ||
+    fail "A: a + line naming one closure allowed another its gain"
 # A `+` line: a gain of five an operation, in the probe that names it.
 of='supdb::db::KeyWord::of'
 { row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 "$of"; row 2,000,000 '__memcmp_avx2_movbe' "$LIBC"; } >"$R/fx/base"
