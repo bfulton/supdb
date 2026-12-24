@@ -9,7 +9,7 @@
 #![cfg(feature = "cipher")]
 #![cfg(target_os = "linux")]
 
-use supdb::{Db, Encryption, Options, StoreCipher};
+use supdb::{Db, Encryption, Options, StoreCipher, ZPages};
 
 mod common;
 use common::{vf, Gcm};
@@ -39,6 +39,9 @@ fn a_cache_of_chunks_far_apart_holds_the_memory_it_says() {
     let opts = Options {
         encryption: Encryption::Cipher(cipher),
         one_file: common::one_file_switch(),
+        // The forms the reads would ask for are files too, held whole until
+        // they are written: without them a settled store writes none.
+        zpages: ZPages::Off,
         ..Options::default()
     };
     let mut db = Db::create(&dir, opts).unwrap();
@@ -51,8 +54,6 @@ fn a_cache_of_chunks_far_apart_holds_the_memory_it_says() {
     }
     db.flush().unwrap();
     db.settle().unwrap();
-    // The store's own work left over is made here: the forms a read asks for
-    // are files too, held whole until they are written.
     let mut at = 1u64;
     let mut read = |db: &mut Db| {
         for _ in 0..1_000 {
@@ -62,31 +63,38 @@ fn a_cache_of_chunks_far_apart_holds_the_memory_it_says() {
                 .unwrap();
             assert_eq!(seen, 200);
         }
-        db.cipher_counts().unwrap().cache
     };
-    // Reads until what the cache holds was brought in by them: twice what it
-    // may hold decrypted with no file written meanwhile, the evictor at rest
-    // under its budget and the cache in use. The counts are read on both
-    // sides of the kernel's, so that nothing moved between.
-    let mut was = read(&mut db);
+    let counts = |db: &Db| db.cipher_counts().unwrap().cache;
+    // Reads until twice what the cache may hold was decrypted for them, bounded
+    // in reads and not by the clock.
+    let was = counts(&db);
+    let mut thousands = 0;
+    while (counts(&db).fills - was.fills) * 4_096 < 2 * CACHE {
+        assert!(thousands < 100, "{was:?}, and then {:?}", counts(&db));
+        read(&mut db);
+        thousands += 1;
+    }
+    // Nothing reads from here, and the evictor comes to rest under its budget.
+    // The counts are read on both sides of the kernel's, so that nothing moved
+    // between.
     let mut seen = None;
-    common::wait_for("a cache filled by reads alone", || {
-        let now = read(&mut db);
-        if now.adopted_bytes != was.adopted_bytes {
-            was = now;
-        }
-        if (now.fills - was.fills) * 4_096 < 2 * CACHE {
-            return false;
-        }
-        let before = db.cipher_counts().unwrap().cache;
+    let quiet = || {
+        let before = counts(&db);
         let held = shmem();
-        let quiet = before == db.cipher_counts().unwrap().cache;
-        if quiet && before.held <= before.budget && before.held > CACHE / 2 {
+        if before == counts(&db) && before.held <= before.budget {
             seen = Some((before, held));
         }
         seen.is_some()
+    };
+    common::wait_for_with(quiet, || {
+        format!(
+            "the cache under its budget, {:?} after {was:?}",
+            counts(&db)
+        )
     });
     let (cache, held) = seen.unwrap();
+    assert_eq!(cache.adopted_bytes, was.adopted_bytes, "premise: {cache:?}");
+    assert!(cache.held > CACHE / 2, "premise: in use: {cache:?}");
     let off = held.abs_diff(cache.held);
     assert!(
         off <= CACHE / 16,
