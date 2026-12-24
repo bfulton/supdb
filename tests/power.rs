@@ -4676,14 +4676,32 @@ fn every_step_of_a_reopen(
     n: usize,
     laid: &mut dyn FnMut(&Path) -> Result<(), String>,
 ) -> Vec<String> {
+    let cuts = every_named_step_of_a_reopen(name, opts, found, from, n, laid, |_, _| true);
+    assert!(cuts.len() > 10, "{name}: the reopen took {cuts:?}");
+    cuts
+}
+
+/// As `every_step_of_a_reopen`, of the calls `named` takes alone, whatever
+/// calls of the store's other threads fall between them in one run and not in
+/// the next: each of them is cut.
+#[cfg(feature = "cipher")]
+fn every_named_step_of_a_reopen(
+    name: &str,
+    opts: &Options,
+    found: &[(String, Vec<u8>)],
+    from: usize,
+    n: usize,
+    laid: &mut dyn FnMut(&Path) -> Result<(), String>,
+    named: fn(&str, &Path) -> bool,
+) -> Vec<String> {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
+    s.count_only(Box::new(named));
     lay(&d, found);
     s.restore(Mode::Drop);
     let before = s.steps();
     reopened_history(&d, opts, &s, from, n);
     let total = s.steps() - before;
-    assert!(total > 10, "{name}: the reopen took {total} steps");
     let mut cuts = Vec::new();
     let mut fails = Vec::new();
     for at in 1..=total + 1 {
@@ -5070,8 +5088,10 @@ fn a_second_reopen_past_a_hole_holds_what_the_life_behind_it_synced_at_every_cut
 /// any step of it -- the manifest slot's write, cut and torn, and its
 /// fdatasync among them -- leaves a store that opens with what it held
 /// and every commit promised since: the slot the open after takes is the
-/// newest that checks, and its place is behind the hole. Held to a count:
-/// cuts were taken before the slot's writes and its fdatasync.
+/// newest that checks, and its place is behind the hole. The slot is written
+/// by another thread, beside the commits, so its own calls are cut once more
+/// by name. Held to a count: cuts were taken before the slot's writes and its
+/// fdatasync.
 #[cfg(feature = "cipher")]
 #[test]
 fn a_publish_after_a_reopen_past_a_hole_holds_the_store_at_every_cut() {
@@ -5080,16 +5100,23 @@ fn a_publish_after_a_reopen_past_a_hole_holds_the_store_at_every_cut() {
     let (made, _, _) = holed_store(NAME, &opts, &[12], 14);
     let found = a_life_after(NAME, &opts, &made, 14, 6);
     SEAL_IN_REOPEN.with(|v| v.set(true));
-    let cuts = every_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut |_| Ok(()));
+    let mut laid = |_: &Path| Ok(());
+    let cuts = every_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut laid);
+    let slot = |_: &str, p: &Path| named(p, "manifest");
+    let slots = every_named_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut laid, slot);
     SEAL_IN_REOPEN.with(|v| v.set(false));
-    let counts = cut_counts(&cuts);
+    let ([log, synced, ..], [.., wrote, named]) = (cut_counts(&cuts), cut_counts(&slots));
+    let counts = [log, synced, wrote, named];
     println!(
-        "{NAME}: {} cuts, before the live log's writes and fdatasyncs and the slot's {counts:?}",
-        cuts.len()
+        "{NAME}: {} cuts and {} of the slot's alone, before the live log's writes and \
+         fdatasyncs and the slot's {counts:?}",
+        cuts.len(),
+        slots.len()
     );
     assert!(
         counts.iter().all(|&c| c > 0),
-        "cuts before the live log's writes and fdatasyncs and the slot's: {counts:?} of {cuts:#?}"
+        "cuts before the live log's writes and fdatasyncs and the slot's: {counts:?} of \
+         {cuts:#?} and {slots:#?}"
     );
 }
 
