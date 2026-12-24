@@ -887,7 +887,7 @@ impl BlockPool {
     }
 
     /// `large` set, for a test of either.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn set_large(&self, on: bool) {
         self.large.store(on, Ordering::Relaxed);
     }
