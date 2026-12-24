@@ -20,7 +20,8 @@
 //! Fewer than `MIN_HISTORY` prior rows, a full window: no band, the row is
 //! not judged, and the gate's last line says so (`Report::not_judged`),
 //! which is not a pass. A row whose passes were held to another minimum
-//! length than its own, or to none, is none of its history (`minimum`).
+//! length than its own, or to none, is none of its history (`minimum`); a cell
+//! the row lacks is looked for in both.
 //!
 //! One thing stands between that rule and a verdict: the machine. A row
 //! is compared to rows of its class, and the class is the CPU model, the
@@ -942,16 +943,9 @@ fn unheld(row: &Row, arm: &str, size: Option<u64>, quantity: &str) -> bool {
 
 /// The rows a row is judged against: those of its class (`of_class`) whose
 /// passes were held to the minimum its own were.
-pub fn history(row: &Row, runs: &Path) -> io::Result<Vec<Row>> {
-    Ok(by_minimum(row, runs)?.0)
-}
-
-/// The rows of a row's class, its history first and then those of the other
-/// minimum.
-fn by_minimum(row: &Row, runs: &Path) -> io::Result<(Vec<Row>, Vec<Row>)> {
-    let of = minimum(row);
-    let all = of_class(row, runs)?;
-    Ok(all.into_iter().partition(|r| minimum(r) == of))
+fn history<'a>(row: &Row, class: &'a [Row]) -> Vec<&'a Row> {
+    let own = minimum(row);
+    class.iter().filter(|r| minimum(r) == own).collect()
 }
 
 /// The minimum length the first rows held to one had, in seconds: they record
@@ -1117,16 +1111,14 @@ fn of_arm_at(arm: &str, size: Option<u64>) -> String {
     format!(" of {arm} at {at}")
 }
 
-pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
-    let (all, other) = by_minimum(row, runs)?;
-    // The rows behind each arm at each rung so far, newest first.
+/// The cells of the last `WINDOW` of `rows`, oldest first, that hold each arm
+/// at each rung, newest row first.
+fn windows<'a>(
+    rows: impl DoubleEndedIterator<Item = &'a Row>,
+) -> Vec<(CellKey, &'a crate::row::Measurement)> {
     let mut behind: HashMap<(String, Option<u64>), usize> = HashMap::new();
-
-    // Prior CIs and medians by key.
-    type Key = CellKey;
-    let mut prior: HashMap<Key, Vec<(f64, f64)>> = HashMap::new();
-    let mut prior_med: HashMap<Key, Vec<f64>> = HashMap::new();
-    for r in all.iter().rev() {
+    let mut out = Vec::new();
+    for r in rows.rev() {
         let series = SeriesArms::of(r);
         let at = |m: &crate::row::Measurement| (series.name(&m.arm), m.size);
         let holds = |m: &&crate::row::Measurement| judged(m) && !m.samples.is_empty();
@@ -1138,22 +1130,36 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
             *n <= WINDOW
         });
         for m in r.measurements.iter().filter(holds) {
-            if !of.contains(&at(m)) {
-                continue;
+            let (arm, size) = at(m);
+            if of.contains(&(arm.clone(), size)) {
+                let k = (m.workload.clone(), arm, size, m.quantity.clone());
+                out.push((k, m));
             }
-            let k = (
-                m.workload.clone(),
-                series.name(&m.arm),
-                m.size,
-                m.quantity.clone(),
-            );
-            let s = Samples::new(m.samples.clone());
-            prior
-                .entry(k.clone())
-                .or_default()
-                .push(s.median_ci(CI_CONF));
-            prior_med.entry(k).or_default().push(s.median());
         }
+    }
+    out
+}
+
+pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
+    let class = of_class(row, runs)?;
+    let all = history(row, &class);
+
+    // Prior CIs and medians by key.
+    let mut prior: HashMap<CellKey, Vec<(f64, f64)>> = HashMap::new();
+    let mut prior_med: HashMap<CellKey, Vec<f64>> = HashMap::new();
+    for (k, m) in windows(all.iter().copied()) {
+        let s = Samples::new(m.samples.clone());
+        prior
+            .entry(k.clone())
+            .or_default()
+            .push(s.median_ci(CI_CONF));
+        prior_med.entry(k).or_default().push(s.median());
+    }
+    // Whether a cell is there is no matter of how long a pass lasted, so what
+    // a row lacks is read from the class's rows of every minimum.
+    let mut held: HashMap<CellKey, usize> = HashMap::new();
+    for (k, _) in windows(class.iter()) {
+        *held.entry(k).or_default() += 1;
     }
 
     let series = SeriesArms::of(row);
@@ -1290,13 +1296,9 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
 
     Ok(Report {
         prior_rows: all.len().min(WINDOW),
-        other_minimum: other.len(),
+        other_minimum: class.len() - all.len(),
         findings,
-        gone: gone(
-            row,
-            &prior.iter().map(|(k, v)| (k.clone(), v.len())).collect(),
-            &TAKEN_AWAY,
-        ),
+        gone: gone(row, &held, &TAKEN_AWAY),
         share,
         ..alone(row)
     })
@@ -2864,8 +2866,8 @@ mod tests {
         assert!(!rep.regressed());
         // Each shape's history is its own rows and no more: twenty rows
         // stand under the directory, ten of each.
-        assert_eq!(history(&numbered, &dir).unwrap().len(), WINDOW);
-        assert_eq!(history(&first, &dir).unwrap().len(), WINDOW);
+        assert_eq!(of_class(&numbered, &dir).unwrap().len(), WINDOW);
+        assert_eq!(of_class(&first, &dir).unwrap().len(), WINDOW);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2944,6 +2946,34 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// A cell the row lacks is named where every row of the class's window
+    /// holds it, whatever minimum they had: ten of another give the cells the
+    /// row has no band, and the one it lacks is gone.
+    #[test]
+    fn a_cell_gone_is_looked_for_in_rows_of_every_minimum() {
+        let (dir, rows) = fixture(WINDOW);
+        let mut new = rows[0].clone();
+        new.utc = "20270101T000000Z".into();
+        new.min_pass_secs = Some(FIRST_MINIMUM);
+        let whole = gate(&new, &dir).unwrap();
+        assert_eq!((whole.prior_rows, whole.other_minimum), (0, WINDOW));
+        assert!(whole.gone.is_empty(), "{:?}", whole.gone);
+        assert_eq!(whole.exit_code(), 3);
+        new.measurements.retain(|m| m.quantity != "p99_us");
+        let r = gate(&new, &dir).unwrap();
+        assert_eq!(r.gone, ["read p99_us of supdb at 10000"]);
+        let none = |f: &Finding| f.verdict == Verdict::InsufficientHistory(0);
+        assert!(!r.findings.is_empty() && r.findings.iter().all(none));
+        assert_eq!(r.exit_code(), 4);
+        // The window is of both kinds together, the newest ten: one of them
+        // that lacks the cell, of the row's own minimum, and none is gone.
+        let mut last = new.clone();
+        last.utc = "20260601T000000Z".into();
+        last.write(&dir).unwrap();
+        assert!(gate(&new, &dir).unwrap().gone.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// What a row wants before it is judged is counted from the engine's cell

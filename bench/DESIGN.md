@@ -1159,8 +1159,9 @@ tenth ([what it can see](EVIDENCE.md#what-the-series-gate-can-see)).
 
 A row is history to another only where the passes of both were held to the
 same [minimum](#the-minimum-pass), or of neither to one: a longer pass writes more, and
-every pass after it on that store reads what it wrote. A cell with fewer than
-ten such rows of its class behind it has no band. A row none
+every pass after it on that store reads what it wrote. A cell the row lacks is
+looked for in the class's last ten of any minimum. A cell with fewer than
+ten rows of its class and its row's minimum behind it has no band. A row none
 of whose engine cells has a band is *not judged*, and `bench gate` says how many
 more it wants and exits 3, as it does where a control withheld an engine cell's verdict. A row with a pass
 killed under its bound fails whatever its cells read, but for a kill in the
