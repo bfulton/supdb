@@ -6328,7 +6328,7 @@ fn one_pass(
             km.width(),
             load_absent::<N>(e.as_mut(), size, &km, plan.batch, payload)
         )?;
-        for threads in absent_threads(&plan.threads) {
+        for threads in absent_threads(&plan.threads, crate::duet::on()) {
             let c0 = counting.begin();
             let got = threaded(
                 e.as_ref(),
@@ -8253,9 +8253,10 @@ enum Op {
     Absent(u64),
 }
 
-/// The thread counts of the reads of absent keys: one, and the plan's.
-fn absent_threads(threads: &[usize]) -> Vec<usize> {
-    let more = threads.iter().copied().filter(|t| *t != 1);
+/// The thread counts of the reads of absent keys: one, and the plan's; one
+/// alone in a duet, whose sides share a CPU.
+fn absent_threads(threads: &[usize], duet: bool) -> Vec<usize> {
+    let more = threads.iter().copied().filter(|t| *t != 1 && !duet);
     std::iter::once(1).chain(more).collect()
 }
 
@@ -11265,6 +11266,16 @@ pub fn full_top(mem_total_kb: u64, record: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// The absent reads are timed on one thread and on each count of the
+    /// plan's, and on one alone in a duet.
+    #[test]
+    fn a_duets_absent_reads_are_one_threads() {
+        assert_eq!(absent_threads(&[1, 2, 3], false), [1, 2, 3]);
+        assert_eq!(absent_threads(&[2, 3], false), [1, 2, 3]);
+        assert_eq!(absent_threads(&[1, 2, 3], true), [1]);
+        assert_eq!(absent_threads(&[2, 3], true), [1]);
+    }
+
     /// The store whose load no clock is on is the one FASTER's log stands
     /// whole in: a timed load pays for its own pages, on both sides.
     #[test]

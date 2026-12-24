@@ -110,12 +110,13 @@ one, at a million keys, durable: YCSB's A 0.76x and 0.69x, B 0.77x and
 and the loads 0.96x and 0.89x in order and 1.03x and 0.99x shuffled
 (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-norecyclelog 1000000
 --passes load,ycsb --reps 4`, at `90c9c0a5c`). The buffered arm keeps none,
-since it writes no log: with one kept a load writes one, 2.02 bytes a byte
-against 1.00 at a hundred thousand keys and 1.54 against 0.99 at a million,
-and its rates are 1.07x-1.11x in order and 1.00x-1.08x shuffled at the first
-and 0.93x-1.01x and 0.97x-1.03x at the second (`bench/scripts/pair.sh
-rocksdb-tuned-nosync rocksdb-tuned-nosync-recycle1 SIZE --passes load`,
-`--reps 9` and `7`, at `90c9c0a5c`).
+since its log is deleted before the kernel writes it back: with one kept a
+load writes it, 2.02 bytes a byte against 1.00 at a hundred thousand keys
+and 1.54 against 0.99 at a million, and its rates are 1.07x-1.11x in order
+and 1.00x-1.08x shuffled at the first and 0.93x-1.01x and 0.97x-1.03x at the
+second (`bench/scripts/pair.sh rocksdb-tuned-nosync
+rocksdb-tuned-nosync-recycle1 SIZE --passes load`, `--reps 9` and `7`, at
+`90c9c0a5c`).
 
 **HyperClockCache** over the LRU cache, sized by itself: points 1.14x-1.36x
 on two and three threads in every sitting, both guarantees, at a hundred

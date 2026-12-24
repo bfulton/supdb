@@ -45,7 +45,7 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
        --out   directory holding runs/ (default: runs)
        --arms  comma-separated subset of the arms (default: all; at ooc the bounded roster);
                `enc` is the stores encrypted at rest beside their plain twins, in the build
-               that holds the encrypted comparators (--no-default-features --features enc)
+               that holds the encrypted comparators (--no-default-features --features enc,cipher)
        --fresh-process  each arm's rep in a process of its own, --one-process all in this one
                (default: fresh at ooc, one in core; see Plan::fresh_process)
        --top   the ladder's top rung in keys (default: quick 300000; full sized to 1.5x memory;

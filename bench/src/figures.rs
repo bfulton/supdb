@@ -781,6 +781,13 @@ pub(crate) fn dash_attr(dash: &str) -> String {
 /// its bound, and of its copy under `LATEST` (`render_ratios`).
 pub const RATIO_FIGURE: &str = "ooc-read-reads_per_s-by-ratio";
 
+/// A store of `size` records of `r`'s shape over `r`'s bound: the
+/// records' bytes, key and value, as the ratio figure's x.
+fn store_to_bound(r: &Row, size: u64) -> f64 {
+    let bound = r.machine.mem_limit_bytes.expect("a bounded row") as f64;
+    size as f64 * (r.keys.key_len() + r.value_size) as f64 / bound
+}
+
 /// The figures of a bounded point read against the store's ratio to its
 /// bound: for each machine and shape of keys and values whose rows at the
 /// newest row's commit reach two ratios or more, every rung of each a
@@ -794,13 +801,6 @@ pub const RATIO_FIGURE: &str = "ooc-read-reads_per_s-by-ratio";
 /// killed an arm in (`runs/killed/`) is read as the others are: its arms
 /// that ran are points, and each kill is drawn at its ratio, marked and
 /// named, so the figure never drops the point that most needs reading.
-/// A store of `size` records of `r`'s shape over `r`'s bound: the
-/// records' bytes, key and value, as the ratio figure's x.
-fn store_to_bound(r: &Row, size: u64) -> f64 {
-    let bound = r.machine.mem_limit_bytes.expect("a bounded row") as f64;
-    size as f64 * (r.keys.key_len() + r.value_size) as f64 / bound
-}
-
 fn render_ratios(bounded: &[Row], out: &Path) -> io::Result<Vec<Rendered>> {
     let mut groups: BTreeMap<String, Vec<&Row>> = BTreeMap::new();
     for r in bounded {
