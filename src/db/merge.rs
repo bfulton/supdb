@@ -55,19 +55,6 @@ pub(super) fn remove_merge_leavings(dir: &Path, taken: &[u64]) {
     }
 }
 
-/// The partitioning merge, run on a background thread.
-///
-/// Every input's keys are walked cheaply, unioned and sorted, then split
-/// into `parts` contiguous ranges; each range is written as one segment
-/// whose fence is its own boundaries, so the result is disjoint and routes
-/// by two comparisons. Values for a key are appended input by input in age
-/// order, which is what keeps a multivalue key's append order intact across
-/// a merge.
-///
-/// The union key list is materialised rather than streamed, because `Blob`
-/// hands out keys through a callback and not an iterator. It is the one
-/// place this milestone spends memory proportional to the store; a
-/// streaming k-way merge is the fix if it ever matters.
 /// Everything a merge needs to know, gathered so the job takes one
 /// argument instead of eight.
 pub(super) struct MergePlan {
@@ -103,6 +90,11 @@ pub(super) struct MergePlan {
     pub(super) zfinish: Option<std::sync::Arc<ZFinish>>,
 }
 
+/// How many ranks of an input a merge's walk passes between two looks at
+/// its ask ahead (`MergeAhead::at`): a few kilobytes of records, against a
+/// window asked half a window ahead.
+pub(super) const AHEAD_EVERY: usize = 64;
+
 /// The merge's second pass asked ahead of itself (`Options::merge_read_ahead_cipher`):
 /// for each input the file offset its asks have reached, moved a window at a
 /// time as the walk's record offset comes within half a window of it
@@ -110,11 +102,6 @@ pub(super) struct MergePlan {
 /// resident (`Blob::willneed_at`), so that in core a pass costs one
 /// residency probe a window and no advice. The asks and their bytes go to
 /// the store's counters at the drop.
-/// How many ranks of an input a merge's walk passes between two looks at
-/// its ask ahead (`MergeAhead::at`): a few kilobytes of records, against a
-/// window asked half a window ahead.
-pub(super) const AHEAD_EVERY: usize = 64;
-
 pub(super) struct MergeAhead {
     /// Each input's two regions the walk reads in rank order, the records
     /// and the directory that places them, by their frontier of asked
@@ -293,6 +280,14 @@ impl Drop for MergeAhead {
     }
 }
 
+/// The partitioning merge, run on a background thread.
+///
+/// Every input's keys are walked cheaply, unioned and sorted, then split
+/// into contiguous ranges; each range is written as one segment whose
+/// fence is its own boundaries, so the result is disjoint and routes by
+/// two comparisons. Values for a key are appended input by input in age
+/// order, which is what keeps a multivalue key's append order intact
+/// across a merge.
 pub(super) fn compact_job(plan: MergePlan) -> Result<MergeOut> {
     // A merge reads its inputs on a thread of its own, with no slot of the
     // reader table: under a cipher it holds the store's cache for them
@@ -1164,8 +1159,6 @@ pub(super) struct Emitter<'a, R: MergeRest> {
     pub(super) opts: &'a SegmentOptions,
     pub(super) sync_every: usize,
     pub(super) inline_max: usize,
-    /// A store kept in one file: each output's index is written ahead of
-    /// the output's sync (`leave`).
     pub(super) pieces: Vec<Piece>,
     pub(super) pi: usize,
     pub(super) r: usize,
@@ -1910,24 +1903,6 @@ pub(super) fn merge_open_inputs<R: MergeRest>(
 
 impl Db {}
 
-/// Where the commit thread's seal time goes. `phase_ns().1` is the sum of
-/// everything `join_seal` does; this says how much of it was waiting for a
-/// seal thread that had not finished when the next seal came due
-/// (`join_wait_ns`, over `blocked_joins` such joins), how much was the
-/// final drain a `flush` performs (`drain_wait_ns`), and how much was
-/// publishing the manifest with its two barriers (`publish_ns`). `joins`
-/// counts seals joined.
-/// `SealWaits` counted where the segment work runs, which may not be the
-/// writer's thread, and the time of each landing and each merge's.
-/// A flush's drain, stamped where its chain crosses a thread or waits
-/// on the device, and printed as one `drainsteps` line on stderr at the
-/// writer's return when `SUPDB_DRAIN_STEPS` is set: microseconds from
-/// the flush's entry to the seal handed over, the seal thread's start,
-/// its segments in place, its fsync done, the segment work's
-/// readable landing begun and done, the seal thread joined, the manifest
-/// published, the drain's decisions done, and the writer back. Off, a
-/// branch per step; what it priced was where a ten-thousand-key drain's
-/// time went between three threads.
 /// This thread's minor faults so far, from `/proc/thread-self/stat`; for
 /// the `finishsteps` line alone.
 // The door (tests/data/door.txt): a /proc read for a trace (G3: Memory).
@@ -2041,6 +2016,15 @@ pub(super) fn finish_steps_on() -> bool {
     switch!("SUPDB_DRAIN_STEPS")
 }
 
+/// A flush's drain, stamped where its chain crosses a thread or waits
+/// on the device, and printed as one `drainsteps` line on stderr at the
+/// writer's return when `SUPDB_DRAIN_STEPS` is set: microseconds from
+/// the flush's entry to the seal handed over, the seal thread's start,
+/// its segments in place, its fsync done, the segment work's
+/// readable landing begun and done, the seal thread joined, the manifest
+/// published, the drain's decisions done, and the writer back. Off, a
+/// branch per step; what it priced was where a ten-thousand-key drain's
+/// time went between three threads.
 pub(super) struct DrainSteps {
     pub(super) on: bool,
     pub(super) epoch: std::time::Instant,
@@ -2120,6 +2104,8 @@ impl DrainSteps {
     }
 }
 
+/// `SealWaits` counted where the segment work runs, which may not be the
+/// writer's thread, and the time of each landing and each merge's.
 #[derive(Default)]
 pub(super) struct SealCounts {
     /// Reads and scans over a store with pieces and no partition made
@@ -2142,6 +2128,10 @@ pub(super) struct SealCounts {
     pub(super) held_landings: AtomicU64,
     pub(super) readable_held: AtomicU64,
     pub(super) looks_held: AtomicU64,
+    /// Retired files whose unlink failed, and those of them owed another
+    /// try (`Maint::unlink_retired`).
+    pub(super) unlinks_failed: AtomicU64,
+    pub(super) unlinks_owed: AtomicU64,
     /// The seal thread's phases, summed over seals: the sort of the frozen
     /// table, the snapshot's build and publish, and the record loop.
     pub(super) seal_sort_ns: AtomicU64,
@@ -2410,12 +2400,19 @@ impl Shared {
     }
 }
 
+/// Where the commit thread's seal time goes. `phase_ns().1` is the sum of
+/// everything `join_seal` does; this says how much of it was waiting for a
+/// seal thread that had not finished when the next seal came due
+/// (`join_wait_ns`, over `blocked_joins` such joins), how much was the
+/// final drain a `flush` performs (`drain_wait_ns`), and how much was
+/// publishing the manifest with its two barriers (`publish_ns`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SealWaits {
     pub join_wait_ns: u64,
     pub drain_wait_ns: u64,
     pub publish_ns: u64,
     pub blocked_joins: u64,
+    /// Seal threads joined, those that had finished among them.
     pub joins: u64,
     /// Manifests written: every publish of the live set.
     pub publishes: u64,

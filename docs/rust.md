@@ -76,9 +76,8 @@ let page = db.scan_page(b"user:", 100, |key, value| { /* one page */ })?;
 A read lends each value where it lies, for the length of the callback. The
 limit of a scan counts keys, each scan reads one state of the store however
 long it is, and it returns the number of keys it handed over. Under
-`Isolation::Dirty` it may miss some of the staged batch, and never a
-committed key, where the writer leaves an ordered load or takes the batch
-back while the scan is under way.
+`Isolation::Dirty` it sees the staged batch as far as it had come when the
+scan began, and keeps what a rollback drops meanwhile.
 
 ## What a store promises
 
@@ -96,6 +95,10 @@ back while the scan is under way.
   from then on, but by a scan of a handle under `Isolation::Dirty` that had
   scanned it while it was staged on an ordered run (`ROADMAP.md`), and
   whether a reopened store holds it is not known until it is reopened.
+- An `Err` of `sync` or `flush` does not say whether the staged batch was
+  committed before it or dropped. A caller that must know calls `commit`
+  before either: an `Err` of that is the batch's, and after its `Ok` an `Err`
+  of the `sync` or the `flush` leaves the batch committed.
 - A failed sync of any of the store's files, a seal that fails, and a
   write that cannot be put back are kept: from then on the store refuses
   every commit, `sync`, `flush` and `settle`, in the failure's own words,
@@ -105,7 +108,7 @@ back while the scan is under way.
   error once more, which the system tells late; the open after it goes on.
 - `Options::sync` says when a commit is durable. `Always`, the default, has
   synced it when the call returns. `EveryN(n)` syncs once in `n` commits, so
-  a machine's crash takes at most the last `n`. `Explicit` promises nothing
+  a machine's crash takes at most the last `n - 1`. `Explicit` promises nothing
   until `sync`, `flush` or `close`, and a crash of the process takes what
   came after the last of those too. Under each, what a crash leaves is a
   prefix of the commits, every one whole.
@@ -129,8 +132,12 @@ back while the scan is under way.
   a torn write does, and so does a cut that takes the headers naming what
   it took.
 - Every data block and every piece of the key index is checksummed: a damaged
-  key index fails the open, and a damaged block fails the read that reaches
-  it, rather than answering wrongly.
+  key index fails the open, and a damaged block fails the first read that
+  reaches it, rather than answering wrongly. Each checksum is verified once
+  while the store is open, not each time the system reads a page in again. So
+  where the device later returns other bytes for a page it gave whole before,
+  with no error, a read may answer a wrong value or miss a key. Under a cipher
+  what is read from a segment is checked each time it is decrypted.
 
 ### Keys
 
@@ -158,9 +165,12 @@ misread it, so a reader refuses the file rather than serving wrong bytes.
 A store is open in one place at a time. A second open, from another process
 or from the same one, fails at once while the first holds the store's
 `LOCK` and the lock on its directory, and both go with the process that holds
-them. The second keeps a second open out where `LOCK` was removed by hand;
-a filesystem that locks no directory, and a store under a cipher, have the
-first alone. A close gives them
+them. The second keeps a second open out where `LOCK` was removed by hand; a
+program that holds the directory locked exclusive (`flock`) keeps the store
+from opening, and one that holds it shared does not: the store then asks for
+that lock again at each log file or run it closes and at each flush, and has
+`LOCK` alone until it gets it. A filesystem that locks
+no directory, and a store under a cipher, have the first alone. A close gives them
 up at once, whether or not a child the process forked still holds a copy of
 its descriptors.
 
@@ -251,7 +261,8 @@ A checkpoint: the store as of the call, made a store of its own at a path
 that does not exist yet. The segments are hard-linked where the path is on
 the store's filesystem and that filesystem has hard links, so it costs a
 flush and takes no space until the live store's merges retire what the two
-share; elsewhere, and from a store kept in one file, they are copied.
+share; elsewhere they are copied, and so is what a store kept in one file
+holds in that file.
 A checkpoint is of a store in the clear: under either encryption it is
 refused.
 

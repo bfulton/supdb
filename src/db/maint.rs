@@ -79,6 +79,7 @@ impl Maint {
             self.one_look(false);
             self.second_look(rx);
             self.sweep_spares();
+            self.unlink_owed();
             self.run_spare_look();
             std::thread::park_timeout(self.poll_floor());
         }
@@ -194,6 +195,20 @@ impl Maint {
         }
     }
 
+    /// The builds at the merges' finishes and the crossing's rewarm waited
+    /// out, holding nothing the cache may be asked for (`Reader::unlent`):
+    /// a build reads its segment through the cache and rests for it to be
+    /// given back, which is a wait for this thread's pin.
+    fn join_z_finishes(&mut self) {
+        let rewarm = self.z_rewarm.take();
+        self.r.unlent(|| {
+            z_finish_wait(&self.shared);
+            if let Some(h) = rewarm {
+                let _ = h.join();
+            }
+        });
+    }
+
     /// What the writer waits for; see `MaintAsk`.
     pub(super) fn answer(&mut self, ask: MaintAsk) -> Result<()> {
         match ask {
@@ -224,8 +239,7 @@ impl Maint {
                         break;
                     }
                 }
-                z_finish_wait(&self.shared);
-                self.z_rewarm_join();
+                self.join_z_finishes();
                 self.z_join_asks();
                 self.z_raw_settle();
                 self.sync_owed_slot(true)
@@ -249,8 +263,7 @@ impl Maint {
             MaintAsk::ZSettle => {
                 self.join_seal(false)?;
                 self.join_compact()?;
-                z_finish_wait(&self.shared);
-                self.z_rewarm_join();
+                self.join_z_finishes();
                 self.z_join_asks();
                 // Every partition given its form file or its reason, one
                 // build at a time, with whatever lands meanwhile landed:
@@ -369,7 +382,10 @@ impl Maint {
             let base = self.opts.l0_trigger.max(1);
             let plans = self.opts.merge_chains()
                 && self.opts.compact()
-                && (reads || writes || self.range_behind(base.saturating_mul(2)));
+                && (reads
+                    || writes
+                    || self.range_behind(base.saturating_mul(2))
+                    || self.odd_behind());
             if plans {
                 self.merge_why.1 = true;
                 self.unasked = self.landed_unasked && !self.seal_landed;
@@ -380,7 +396,7 @@ impl Maint {
                 self.plan_made();
             }
             // Behind every merge that is due.
-            if done.is_ok() && (plans || !self.range_behind(base)) {
+            if done.is_ok() && (plans || !(self.range_behind(base) || self.odd_behind())) {
                 done = self.join_ranges(false).map(|_| ());
             }
         }
@@ -677,7 +693,13 @@ impl Maint {
                 return Some(MAINT_POLL);
             }
         }
-        Some(clock.unwrap_or(IDLE_FOREVER))
+        // An unlink owed is tried again by the turn after the sleep.
+        let owed = self
+            .unlinks_owed
+            .iter()
+            .map(|o| o.at.saturating_duration_since(std::time::Instant::now()))
+            .min();
+        Some(owed.into_iter().chain(clock).min().unwrap_or(IDLE_FOREVER))
     }
 
     /// After a sleep (`fall_asleep`), whatever woke it: the flag down and
@@ -829,10 +851,10 @@ impl Maint {
         let Some(front) = self.sealing.front() else {
             return Ok(());
         };
-        let names = front.readable.placed().cloned().unwrap_or_default();
-        let facts = front.readable.facts.get().cloned().unwrap_or_default();
+        let readable = front.readable.clone();
+        let names = readable.placed().cloned().unwrap_or_default();
         let t = std::time::Instant::now();
-        let segs = self.open_placed(&names, &facts)?;
+        let segs = self.open_placed(&names, &readable)?;
         if let Some(s) = self.sealing.front_mut() {
             s.opened = Some(segs);
         }
@@ -844,21 +866,29 @@ impl Maint {
     }
 
     /// A seal's segments opened, and the directory synced for their names:
-    /// `open_front`'s work.
+    /// `open_front`'s work. Whether their syncs have all returned, so that
+    /// their ordered indexes have their names, is read at each: over many
+    /// segments the syncs return while they are opened.
     fn open_placed(
         &mut self,
         names: &[String],
-        facts: &[Option<(BlockedBloom, Tombs)>],
+        readable: &SealReadable,
     ) -> Result<Vec<std::sync::Arc<Seg>>> {
+        let facts = readable.facts.get().map_or(&[][..], |f| f);
         let mut segs = Vec::with_capacity(names.len());
         for (i, name) in names.iter().enumerate() {
+            let open = if readable.synced() {
+                Seg::open_landed
+            } else {
+                Seg::open_landing
+            };
             // Opened as a segment this process has just written: the key
             // section's checksum row is not read back, and the Bloom and
             // the tombstone flag are the writer's where it has them, not a
             // walk of every record. The walk and the row's check were three
             // quarters of the segment work's time over an ordered load,
             // inside the sync the load ends in.
-            segs.push(std::sync::Arc::new(Seg::open_landing(
+            segs.push(std::sync::Arc::new(open(
                 &self.dir,
                 name,
                 self.advice_random(),
@@ -1112,14 +1142,13 @@ impl Maint {
         // which tells them from the live set by the manifest; one that
         // failed gives back what it wrote, as at its landing.
         for m in std::mem::take(&mut self.compacting) {
-            match m.handle.join() {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => drop(self.merge_failed(m.inputs, &m.taken, m.join, e)),
-                Err(_) => {
-                    let e = std::io::Error::other("compaction thread panicked");
-                    drop(self.merge_failed(m.inputs, &m.taken, m.join, e));
-                }
-            }
+            let e = match m.handle.join() {
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => e,
+                Err(_) => std::io::Error::other("compaction thread panicked"),
+            };
+            let e = self.merge_failed(m.inputs, &m.taken, m.join, e);
+            self.post(e);
         }
         self.join_finishes();
         if self.pending_on()
@@ -1134,6 +1163,9 @@ impl Maint {
             // pending slot, which the open verifies. The state is read
             // inside an operation, as every read of it is.
             let op = self.op();
+            // A slot that fails is kept where it fails (`slot_failed`),
+            // here and below, which is the close's answer
+            // (`Db::close_ended`).
             let _ = self.publish();
             drop(op);
         }
@@ -1155,7 +1187,11 @@ impl Maint {
             self.shared
                 .form_joining
                 .store(true, AtomicOrdering::Release);
-            b.job.join();
+            // A build past its last look at the cancel syncs its file: a
+            // failure of that sync is kept, as one collected is.
+            if let Some(e) = b.job.join() {
+                self.keep_sync_failure(&e);
+            }
         }
         if let Some(s) = self.z_sampling.take() {
             let _ = s.handle.join();
@@ -1337,6 +1373,7 @@ impl Maint {
             has_log,
             retiring_tmps: Vec::new(),
             spares: Vec::new(),
+            unlinks_owed: Vec::new(),
             compacting: Vec::new(),
             merges_refused: Vec::new(),
             merge_unstarted: None,
@@ -1600,10 +1637,17 @@ impl Maint {
     /// have not run: the thread joined, its segments published for readers
     /// if the poll has not done that (`land_readable`), then the durable
     /// landing (`land_durable`). `draining` books the waits as a flush's.
+    ///
+    /// A failure of a seal's own stops the queue and ends this. What a
+    /// landing decides, a merge or a promotion that failed, stops nothing:
+    /// the seals behind are landed all the same, and the first such failure
+    /// is the answer. A seal that lands at the writer's word alone
+    /// (`SealJob::awaits_writer`) may be among them, and this is the word.
     pub(super) fn join_seal(&mut self, draining: bool) -> Result<()> {
         if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
             return Err(self.shared.kept_err());
         }
+        let mut decided = None;
         while let Some(front) = self.sealing.front() {
             let draining = draining || front.draining;
             // Readable first, where the seal has not landed so yet: its
@@ -1631,9 +1675,16 @@ impl Maint {
                 }
                 self.step_front()?;
             }
-            self.land_front(draining)?;
+            self.land_front_whole(draining)?;
+            if let Err(e) = self.landed_decisions() {
+                // A failed sync is kept before anything more is written.
+                if self.keep_sync_failure(&e) {
+                    return Err(e);
+                }
+                decided.get_or_insert(e);
+            }
         }
-        Ok(())
+        decided.map_or(Ok(()), Err)
     }
 
     /// A drain answered once its seal's segments are in place
@@ -1694,15 +1745,15 @@ impl Maint {
     /// The oldest seal in flight landed whole: its thread joined first if
     /// it is still writing, its segments published for readers if the
     /// poll has not done that (`land_readable`), then the durable landing
-    /// (`land_durable`) and the decisions a landing makes. The seal is
-    /// counted out whether the landing succeeds or not, and a failure
+    /// (`land_durable`). The seal is counted out whether the landing
+    /// succeeds or not, and a failure
     /// stops the queue before it is: the writer waits for room in the
     /// frozen list or for the stop, and a count left up for a seal that
     /// will never land would read as a seal in flight to every decision
     /// made against the seals to come (`seals_first_partition`,
     /// `Db::in_flight`).
     /// `draining` books the wait as a flush's.
-    pub(super) fn land_front(&mut self, draining: bool) -> Result<()> {
+    fn land_front_whole(&mut self, draining: bool) -> Result<()> {
         let Some(job) = self.sealing.pop_front() else {
             return Ok(());
         };
@@ -1740,18 +1791,13 @@ impl Maint {
         let names = match joined.and_then(|r| r) {
             Ok(names) => names,
             Err(e) => {
-                // The seal thread failed: before the names were signalled,
-                // and nothing is landed, or at the step that makes the
-                // segments durable after they were published, and they
-                // stay live for readers with their sequence counted
-                // (`land_readable`). The queue stops either way and no
-                // manifest is written from here (`seal_wedged`): the first
-                // version stopped it only for a seal that had not landed,
-                // and the next landing's manifest named the published
-                // segments durable and covered their sequence, a merge's
-                // or a later seal's, over bytes no fsync had covered. The
-                // WAL is not retired: it retires only behind a manifest
-                // that names what covers it.
+                // The seal thread failed: before its segments were in
+                // place, or at a sync of them. Nothing of it is landed,
+                // and readers keep its table. The queue stops and no
+                // manifest is written from here (`seal_wedged`): a later
+                // landing's would cover the seal's sequence over bytes no
+                // fsync had covered. The WAL is not retired: it retires
+                // only behind a manifest that names what covers it.
                 self.stop_seals(&e);
                 self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
                 return Err(e);
@@ -1761,10 +1807,7 @@ impl Maint {
             // What of the readable landing the loop has not come to.
             let opened = match opened {
                 Some(segs) => Ok(segs),
-                None => {
-                    let facts = readable.facts.get().cloned().unwrap_or_default();
-                    self.open_placed(&names, &facts)
-                }
+                None => self.open_placed(&names, &readable),
             };
             if let Err(e) = opened.and_then(|segs| self.land_readable(&names, segs, &table)) {
                 self.stop_seals(&e);
@@ -1794,6 +1837,13 @@ impl Maint {
             room.plan_owed.store(true, AtomicOrdering::Release);
         }
         self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
+        Ok(())
+    }
+
+    /// The oldest seal in flight landed whole (`land_front_whole`), and the
+    /// decisions a landing makes.
+    pub(super) fn land_front(&mut self, draining: bool) -> Result<()> {
+        self.land_front_whole(draining)?;
         self.landed_decisions()
     }
 
@@ -2184,7 +2234,7 @@ impl Maint {
             // A file the open found before the live one is no spare
             // (`RetiringWal::found`).
             if found {
-                let _ = vault::remove_file(old);
+                self.unlink_retired(old);
                 continue;
             }
             // One spare is enough for the common shape, a seal landed
@@ -2209,11 +2259,16 @@ impl Maint {
                     continue;
                 }
             }
-            let _ = vault::remove_file(old);
+            self.unlink_retired(old);
         }
         for tmp in std::mem::take(&mut self.retiring_tmps) {
             self.shared.note_retired(&tmp);
-            let _ = vault::remove_file(tmp);
+            self.unlink_retired(tmp);
+        }
+        // With no turn of its own, the segment work tries what it owes at
+        // the landings that retire something.
+        if self.wake.is_none() {
+            self.unlink_owed();
         }
     }
 
@@ -2931,13 +2986,13 @@ impl Maint {
     /// segment's name, sorted.
     fn retire_seg(&mut self, name: &str, live: &[(u64, u64)]) {
         let _io = self.r.unlend();
-        let _ = vault::remove_file(self.dir.join(name));
+        self.unlink_retired(self.dir.join(name));
         let Some(fields) = zfile::zpg_fields(name) else {
             return;
         };
         let claimed = live.binary_search(&fields).is_ok();
         if !claimed {
-            let _ = vault::remove_file(self.dir.join(Db::ord_name(fields.0, fields.1)));
+            self.unlink_retired(self.dir.join(Db::ord_name(fields.0, fields.1)));
         }
         // A form file is named by the same two fields and claimed by the same
         // test: a promotion keeps them, so the retired name and the live one
@@ -2974,6 +3029,102 @@ impl Maint {
         }
     }
 
+    /// `path`, a file the store has retired -- a log file or a temp name a
+    /// durable manifest covers, a segment, its index or its form file that
+    /// no manifest to come names, a name a failed promotion made --
+    /// unlinked: the one way the segment work lets such a file go. One
+    /// whose unlink fails is counted, and tried again (`unlink_owed`): its
+    /// failure was dropped, and the file stood for the life of the open,
+    /// its room taken with nothing to say so.
+    pub(super) fn unlink_retired(&mut self, path: PathBuf) {
+        if let Err(e) = vault::remove_file(&path) {
+            self.unlink_failed(path, &e);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unlink_failed(&mut self, path: PathBuf, e: &std::io::Error) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return;
+        }
+        SealCounts::add(&self.shared.seal_counts.unlinks_failed, 1);
+        if self.unlinks_owed.len() < UNLINKS_OWED_MOST
+            && !self.unlinks_owed.iter().any(|o| o.path == path)
+        {
+            self.unlinks_owed.push(UnlinkOwed {
+                path,
+                at: std::time::Instant::now() + MERGE_RETRY_FIRST,
+                wait: MERGE_RETRY_FIRST,
+            });
+            self.unlinks_counted();
+        }
+    }
+
+    fn unlinks_counted(&self) {
+        self.shared
+            .seal_counts
+            .unlinks_owed
+            .store(self.unlinks_owed.len() as u64, AtomicOrdering::Relaxed);
+    }
+
+    /// The unlinks owed and due, tried again: at a turn of the segment
+    /// work's loop, or where it has none at a landing (`retire_covered`).
+    #[inline]
+    pub(super) fn unlink_owed(&mut self) {
+        if !self.unlinks_owed.is_empty() {
+            self.unlink_owed_at(std::time::Instant::now());
+        }
+    }
+
+    /// `unlink_owed` as of `now`: the first `UNLINKS_A_TURN` due, in the
+    /// order they were retired. A name a live segment has again -- a
+    /// promotion asks for the same names at each try -- is nobody's to
+    /// remove and is owed no longer.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unlink_owed_at(&mut self, now: std::time::Instant) {
+        if self.unlinks_owed.iter().all(|o| o.at > now) {
+            return;
+        }
+        let live: std::collections::HashSet<PathBuf> = {
+            let _op = self.op();
+            self.segs()
+                .iter()
+                .flat_map(|s| {
+                    [
+                        Some(s.name.clone()),
+                        Db::ord_name_for(&s.name),
+                        zfile::zpg_name_for(&s.name),
+                    ]
+                })
+                .flatten()
+                .map(|n| self.dir.join(n))
+                .collect()
+        };
+        // Nothing is lent here: a turn of the loop is in no operation, and a
+        // landing's (`retire_covered`) has said it holds nothing.
+        let mut tries = UNLINKS_A_TURN;
+        self.unlinks_owed.retain_mut(|o| {
+            if live.contains(&o.path) {
+                return false;
+            }
+            if tries == 0 || o.at > now {
+                return true;
+            }
+            tries -= 1;
+            match vault::remove_file(&o.path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    o.wait = (o.wait * 2).min(MERGE_RETRY_MOST);
+                    o.at = now + o.wait;
+                    true
+                }
+                _ => false,
+            }
+        });
+        self.unlinks_counted();
+    }
+
     /// The form file `name`, which no segment has any more, given a dead
     /// name for the idle tick to unlink, or unlinked here where the segment
     /// work is inline (`retire_seg`).
@@ -2989,7 +3140,7 @@ impl Maint {
                 return;
             }
         }
-        let _ = vault::remove_file(zpg);
+        self.unlink_retired(zpg);
     }
 
     /// A merge is due when any one range has accumulated `l0_trigger`
@@ -3602,10 +3753,10 @@ impl Maint {
     /// by the id and the sequence, which the live old name shares.
     #[cold]
     #[inline(never)]
-    pub(super) fn unlink_promoted(&self, linked: &[(usize, String, String)]) {
+    pub(super) fn unlink_promoted(&mut self, linked: &[(usize, String, String)]) {
         let _io = self.r.unlend();
         for (_, _, new) in linked {
-            let _ = vault::remove_file(self.dir.join(new));
+            self.unlink_retired(self.dir.join(new));
         }
     }
 
@@ -3778,16 +3929,8 @@ impl Maint {
         Ok(Some(named))
     }
 
-    /// Name the live set durably. Everything before this call is a file on
-    /// disk that nothing reaches; everything after it is the store.
-    ///
-    /// Never while a seal is between its phases: the live set then holds
-    /// segments whose seal has not ended, and may yet fail, and a manifest
-    /// naming them covers a sequence the WAL still has to hold. `collect` holds a
-    /// merge's landing back for that window, and the seal's own phase D
-    /// is the only landing that ends it.
-    /// `publish` for a drain's landing: the slot written and the sequence named, the fdatasync owed
-    /// (`sync_owed_slot`).
+    /// `publish` for a drain's landing: the slot written and the sequence
+    /// named, the fdatasync owed (`sync_owed_slot`).
     pub(super) fn publish_unsynced(&mut self) -> Result<()> {
         debug_assert!(
             !self.seal_between_phases(),
@@ -4096,7 +4239,7 @@ impl Maint {
         let _held = checkpoint_claim(&tmp, dest)?;
         let made = self
             .checkpoint_fill(&tmp)
-            .and_then(|()| vault::rename(&tmp, dest));
+            .and_then(|()| vault::rename_dir(&tmp, dest));
         if let Err(e) = made {
             let _ = std::fs::remove_dir_all(&tmp);
             return Err(e);
@@ -4105,8 +4248,8 @@ impl Maint {
         // made so the checkpoint is taken back, under its temp name first,
         // so that `dest` is never part of a store.
         let parent = parent_of(dest);
-        vault::sync_dir(parent).map_err(|e| {
-            if let Err(back) = vault::rename(dest, &tmp) {
+        vault::sync_dir_alone(parent).map_err(|e| {
+            if let Err(back) = vault::rename_dir(dest, &tmp) {
                 let at = dest.display();
                 let what = format!(
                     "{e}; the checkpoint stands at {at}, its name not known durable: it could not \
@@ -4115,7 +4258,7 @@ impl Maint {
                 return vault::reworded(&e, what);
             }
             let _ = std::fs::remove_dir_all(&tmp);
-            let _ = vault::sync_dir(parent);
+            let _ = vault::sync_dir_alone(parent);
             e
         })
     }
@@ -4152,9 +4295,17 @@ impl Maint {
             &[],
             false,
         )?;
-        vault::sync_dir(tmp)
+        vault::sync_dir_alone(tmp)
     }
 
+    /// Name the live set durably. Everything before this call is a file on
+    /// disk that nothing reaches; everything after it is the store.
+    ///
+    /// Never while a seal is between its phases: the live set then holds
+    /// segments whose seal has not ended, and may yet fail, and a manifest
+    /// naming them covers a sequence the WAL still has to hold. `collect` holds a
+    /// merge's landing back for that window, and the seal's own phase D
+    /// is the only landing that ends it.
     pub(super) fn publish(&mut self) -> Result<()> {
         // Nothing is named after a seal failed to make its segments
         // durable, and nothing here asks: the paths that write a manifest

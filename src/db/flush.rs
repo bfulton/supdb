@@ -571,12 +571,6 @@ impl Db {
         went
     }
 
-    /// `table`, a hashed memtable whose every write is committed and
-    /// which the writer writes into no more -- frozen, or handed by a
-    /// `sync` -- written out on a thread of its own and handed to the
-    /// segment work: the WAL rotated, so the table's frames end in the
-    /// file the landing retires, and the table cut at the partitions'
-    /// fences into one piece per range; the second half of `seal`.
     /// A seal's piece laid from the table's copy a batch of records at a
     /// time (`Options::seal_lays_runs`), where every key of it has one
     /// value, no tombstone, and a record `put_one` lays in one piece: the
@@ -730,8 +724,13 @@ impl Db {
         self.seal_table(table, end)
     }
 
-    /// `table`, frozen, written out by a thread of its own as the segments
-    /// that hold what was written below sequence `end_seq`.
+    /// `table`, a hashed memtable whose every write is committed and
+    /// which the writer writes into no more -- frozen, or handed by a
+    /// `sync` -- written out on a thread of its own and handed to the
+    /// segment work, with the log files rotated away from since the last
+    /// seal, which its landing retires. The table is cut at the partitions'
+    /// fences into one piece per range, and the segments made hold what was
+    /// written below sequence `end_seq`; the second half of `seal`.
     #[inline(never)]
     pub(super) fn seal_table(
         &mut self,
@@ -1276,10 +1275,12 @@ impl Db {
     /// level-0 count says so), and what is in memory is not sealed. For an
     /// experiment that wants a store in a known shape before it measures.
     ///
-    /// An `Ok` leaves no range due by its deletes and no merge put off: as
-    /// long as one is and cannot be merged,
-    /// for a full disk or a damaged segment, every settle tries it and
-    /// answers why, and reads, commits and flushes elsewhere go on.
+    /// An `Ok` leaves no range due by its deletes and no merge put off but
+    /// a join of small partitions or a fold of empty ones, which are
+    /// optional and answered to none (`Stats::merges_put_off`). As long as
+    /// another is and cannot be merged, for a full disk or a damaged
+    /// segment, every settle tries it and answers why, and reads, commits
+    /// and flushes elsewhere go on.
     ///
     /// A failure the store keeps (`SyncPolicy`, `Db::lost`) is the answer
     /// of the settle that meets it and of every settle after it until the
@@ -1307,7 +1308,7 @@ impl Db {
         // upkeep, and a touch takes it back from the thread untouched.
         self.join_upkeep();
         self.maint_request(MaintAsk::Settle)?;
-        self.join_ahead();
+        self.r.unlent(|| self.join_ahead());
         // A store under a cipher whose read met a changed byte answers
         // every operation after it, a settle's among them, whatever this
         // one read (`Pager::check`).
@@ -1352,6 +1353,11 @@ impl Db {
     /// names the barrier is for guarded as after a failed barrier of the
     /// writer's own: `Ok` once the guards are durable, the kept failure
     /// where they cannot be made.
+    ///
+    /// An `Err` does not say whether the staged batch was committed before it
+    /// or dropped. A caller that must know calls `commit` before this: an
+    /// `Err` of that is the batch's, and after its `Ok` an `Err` of this
+    /// leaves the batch committed.
     pub fn sync(&mut self) -> crate::Result<()> {
         // With no frames, nothing but a segment holds a commit: the sync's
         // promise is the drain's (`Options::held_frames`).
@@ -1420,7 +1426,7 @@ impl Db {
     /// it handed (`mem_handed`), stops writing into it, and hands the seal
     /// the table itself -- readers go on reading it as the live table,
     /// since no state is published here. A hashed table goes as a seal's
-    /// frozen table does, its WAL rotated for the landing to retire; an
+    /// frozen table does, with the log files closed since the last seal; an
     /// ordered one closes its direct run as `close_direct` does. The table
     /// is replaced by whichever side publishes first: the landing installs
     /// an empty table in its place, or the writer's next write freezes it
@@ -1602,6 +1608,11 @@ impl Db {
     /// the segment or from the log beside it. A copy made file by file
     /// while the store is open is of no one instant, since files are named
     /// and retired under it: `checkpoint` makes one that can be opened.
+    ///
+    /// An `Err` does not say whether the staged batch was committed before it
+    /// or dropped. A caller that must know calls `commit` before this: an
+    /// `Err` of that is the batch's, and after its `Ok` an `Err` of this
+    /// leaves the batch committed.
     pub fn flush(&mut self) -> crate::Result<()> {
         self.flush_as(true)
     }
@@ -1620,6 +1631,7 @@ impl Db {
     /// `flush`'s drain, whose `Ok` makes every commit before it durable.
     fn flush_drain(&mut self, early: bool) -> Result<()> {
         let _op = self.op();
+        self.lock.ask_dir();
         self.shared.drain_steps.stamp(0);
         self.commit_staged()?;
         self.draining = true;
@@ -2348,7 +2360,7 @@ impl Db {
         if !self.fs().cache_used.get() || self.fs().log_gen.get() != cur.gen {
             return false;
         }
-        if self.settle_pending().is_err() {
+        if self.settle_pending().is_err() || self.abandon_forms() {
             return false;
         }
         // Published regardless, every form the writer held became a
@@ -2382,7 +2394,9 @@ impl Db {
                 .collect()
         };
         drop(ctx);
-        let Some(bounds) = bounds else {
+        // Given up in the walk of the bounds, there is nothing to carry.
+        let given_up = self.abandon_forms();
+        let Some(bounds) = bounds.filter(|_| !given_up) else {
             *self.fs().scan_keys.borrow_mut() = None;
             self.fs().snap_added.borrow_mut().clear();
             self.fs().snap_stale.borrow_mut().clear();
@@ -2609,8 +2623,6 @@ impl Db {
         )
     }
 
-    /// Scans through a caller's handle, and those of them
-    /// that took the block path at all.
     /// Blocks materialised by a caller's handle and by the
     /// engine's own; see `Shared::blk_reader`.
     pub fn blocks_built(&self) -> (u64, u64) {

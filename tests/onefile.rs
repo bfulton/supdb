@@ -632,17 +632,17 @@ fn kill(db: Db, d: &Path) -> PathBuf {
 
 #[test]
 fn a_seal_cut_before_its_sync_leaves_room_nobody_names() {
-    a_seal_cut_before_its_sync_leaves_room_nobody_names_in(small, "");
+    a_seal_cut_before_its_slot_leaves_room_nobody_names_in(small, "");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[cfg(feature = "cipher")]
-fn a_seal_cut_before_its_sync_leaves_room_nobody_names_under_a_cipher() {
-    a_seal_cut_before_its_sync_leaves_room_nobody_names_in(sealed_small, "sealed-");
+fn a_seal_cut_before_its_slot_leaves_room_nobody_names_under_a_cipher() {
+    a_seal_cut_before_its_slot_leaves_room_nobody_names_in(sealed_small, "sealed-");
 }
 
-fn a_seal_cut_before_its_sync_leaves_room_nobody_names_in(small: fn(bool) -> Options, tag: &str) {
+fn a_seal_cut_before_its_slot_leaves_room_nobody_names_in(small: fn(bool) -> Options, tag: &str) {
     let root = scratch(&format!("{tag}unsynced"));
     let (d, whole, cut) = (root.join("store"), root.join("whole"), root.join("cut"));
     std::fs::create_dir_all(&d).unwrap();
@@ -658,19 +658,42 @@ fn a_seal_cut_before_its_sync_leaves_room_nobody_names_in(small: fn(bool) -> Opt
     db.zpages_settle().unwrap();
     let before = db.stats().one.unwrap();
     let len_before = std::fs::metadata(d.join("store.one")).unwrap().len();
-    // A seal's segments in place, their sync not begun: the
-    // manifest on the device names nothing of them, and the log holds
-    // their writes.
-    db.hold_seal_sync(true);
+    // A seal's segments in the data file: the manifest on the device names
+    // nothing of them, and the log holds their writes. In the clear held
+    // before their sync; under a cipher they are memory files until then,
+    // and it is their envelopes that are written, held before the slot.
+    let cipher = db.cipher_counts().is_some();
+    let (named, levels) = (Db::one_names(&d), db.levels());
+    if cipher {
+        db.hold_seal_durable(true);
+    } else {
+        db.hold_seal_sync(true);
+    }
     load(&mut db, &mut model, 2000, "b");
-    wait_for("the seal before its sync", || {
-        db.seals_at_landing_hold() > 0
+    wait_for("the seal before its slot", || match cipher {
+        true => db.levels() != levels,
+        false => db.seals_at_landing_hold() > 0,
     });
     assert_eq!(dump(&db), model);
     let paused = db.pause_segment_work();
     copy_files(&d, &whole);
+    let unnamed: Vec<_> = Db::one_names(&d)
+        .into_iter()
+        .filter(|n| !named.contains(n))
+        .filter_map(|n| Some((Db::one_place(&d, &n)?, n)))
+        .filter(|((_, len), _)| *len > 0)
+        .collect();
     drop(paused);
+    let bytes = std::fs::read(whole.join("store.one")).unwrap();
+    assert!(
+        unnamed.iter().any(|((at, len), _)| {
+            let of = bytes.get(*at as usize..(at + len) as usize);
+            of.is_some_and(|b| b.iter().any(|&x| x != 0))
+        }),
+        "premise: the seal's bytes are in the copy: {unnamed:?}"
+    );
     db.hold_seal_sync(false);
+    db.hold_seal_durable(false);
     db.flush().unwrap();
     db.settle().unwrap();
     assert_eq!(dump(&db), model);
@@ -789,9 +812,8 @@ fn a_data_file_beside_no_slot_is_refused_and_a_creations_alone_is_swept_in(
     assert_eq!(listing(&d), before);
     // A store whose creation wrote its data file and whose slots are
     // emptied since -- a creation writes its first slot before it returns,
-    // so no crash leaves this -- has no slot to read, and nothing beside it
-    // that only a slot names: refused as a store from before manifests,
-    // format version 1, which this release does not read, and left as
+    // so no crash leaves this -- has no slot to read: refused by the name of
+    // its log file, laid in pages as a store with slots has it, and left as
     // found.
     let d = scratch(&format!("{tag}no-slot-new"));
     let d = kill(Db::create(&d, small(true)).unwrap(), &d);
@@ -802,6 +824,19 @@ fn a_data_file_beside_no_slot_is_refused_and_a_creations_alone_is_swept_in(
     let e = Db::open(&d, small(true))
         .err()
         .expect("no slot beside an empty data file");
+    assert!(
+        e.to_string().contains("no manifest slot can be read")
+            && e.to_string().contains("wal-00000000"),
+        "{e}"
+    );
+    assert_eq!(listing(&d), before);
+    // With a log not laid in pages it is a store from before manifests, of
+    // format version 1, which this release does not read.
+    let log = d.join("wal-00000000");
+    assert!(log.exists());
+    std::fs::write(log, b"SUPDBWL\x04").unwrap();
+    let before = listing(&d);
+    let e = Db::open(&d, small(true)).err().expect("an older log");
     assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{e}");
     assert!(
         e.to_string().starts_with(&format!(
@@ -1255,8 +1290,7 @@ fn an_index_is_named_by_the_manifest_that_names_its_segment_in(
 }
 
 /// A close lists what was built since the last landing. A form file is
-/// built behind the landing of its segment and rides no sync of that
-/// segment's, so it is in no manifest until the segment work looks for
+/// built behind the landing of its segment and synced by its build, so it is in no manifest until the segment work looks for
 /// what is left over (`Maint::one_look`): on its thread's turn where it
 /// has one, and at its stop, which with the segment work inside the
 /// writer's operations is the only look there is. A store closed
@@ -1304,6 +1338,47 @@ fn a_close_lists_what_was_built_since_the_last_landing_in(small: fn(bool) -> Opt
     );
     assert_eq!(db.ord_rebuilt(), 0);
     assert_eq!(dump(&db), model);
+}
+
+/// A failure of the segment work's is `close`'s answer on both sides of the
+/// settle inside it. Before it, a flush's slot whose sync fails is the
+/// flush's answer or the settle's. Past it, the slot of the close's own look
+/// at the table (`Maint::one_look`), which lists the form files built since
+/// the last landing, is written while the segment work stops, with no call
+/// after it to hear of its failure but this one. Either way the store opens
+/// with every commit.
+#[test]
+fn a_close_answers_a_slot_that_fails_before_its_settle_and_one_past_it() {
+    for past in [false, true] {
+        let d = scratch(&format!("close-answers-{past}"));
+        let opts = || Options {
+            zpages: supdb::ZPages::Always,
+            zpages_min_bytes: 0,
+            scan_block_cache: false,
+            ..small(false)
+        };
+        let mut model = BTreeMap::new();
+        let mut db = Db::create(&d, opts()).unwrap();
+        load(&mut db, &mut model, 4000, "a");
+        if past {
+            db.flush().unwrap();
+            db.settle().unwrap();
+            db.zpages_settle().unwrap();
+            let c = db.stats().one.unwrap();
+            assert!(
+                c.files > c.listed,
+                "premise: form files no manifest lists: {c:?}"
+            );
+        }
+        db.fail_next_slot_sync();
+        let closed = db.close();
+        assert!(
+            matches!(&closed, Err(e) if e.kind() == supdb::ErrorKind::Kept),
+            "past the settle {past}: {closed:?}"
+        );
+        let db = Db::open(&d, opts()).unwrap();
+        assert_eq!(dump(&db), model, "past the settle {past}: reopened");
+    }
 }
 
 /// A place whose first page is not the file the slot listed there is
@@ -1706,8 +1781,8 @@ fn a_partition_written_again_at_its_length_is_not_taken_for_the_older_one() {
 
 /// A seal whose segment's sync -- the sync of the data file through the
 /// segment's own handle, which is the segment's durability in one file --
-/// fails between its readable landing and its manifest: no manifest names
-/// the seal, the queue stops and the failure is kept (`Db::lost`): every
+/// fails before its readable landing: no reader is given the seal and no
+/// manifest names it, the queue stops and the failure is kept (`Db::lost`): every
 /// commit, sync, flush and settle answers it until the store is reopened,
 /// reads go on, and the store a kill
 /// then leaves reopens with every commit, from its log; so does one whose
@@ -1877,104 +1952,62 @@ fn a_look_ahead_of_a_seal_is_made_again_once_the_seal_has_landed() {
 
 /// A sync of the data file through the table's description that fails --
 /// the sync the segment work makes, a while after a file rode with no
-/// other sync to cover it, for the files that ride: ordered indexes and
-/// form files -- lists none of them and is kept, as any failed sync of the
-/// store's files is, and a store killed then reopens as itself, those files
-/// made again where it wants them. The store in the clear alone: under a cipher the
-/// files that ride are envelopes its vault keeps. Linux's: a form build
-/// waits for its file's writeback before it reads it back, and off Linux,
-/// where nothing waits for a range, that wait is the file's own sync
-/// (`vault::File::written_back`), which covers the form file and every
-/// file that rode before it, so no file is left for the table's sync and
-/// the failure asked for is never taken.
-#[cfg(target_os = "linux")]
+/// other sync to cover it, for the ordered indexes that ride -- lists none
+/// of them and is kept, as any failed sync of the store's files is, and a
+/// store killed then reopens as itself, the index made again. The index is
+/// a run of ordered ingest's, whose segment is a file of the directory's
+/// own and whose sync covers nothing of the data file. The store in the
+/// clear alone: under a cipher the files that ride are envelopes its vault
+/// keeps.
 #[test]
 fn a_failed_sync_of_the_tables_description_lists_nothing_it_was_for() {
     let root = scratch("table-sync");
     let (d, killed) = (root.join("store"), root.join("killed"));
     std::fs::create_dir_all(&d).unwrap();
-    // The compact form forced: form files, built after a landing, are the
-    // files that ride with no seal after them. The raw pages are kept
-    // behind the form, since a build whose raw pages are dropped syncs the
-    // data file itself and leaves nothing riding (`Options::zpages_drop_raw`).
-    let small = |b| Options {
-        zpages: supdb::ZPages::Always,
-        zpages_min_bytes: 0,
-        zpages_drop_raw: false,
-        ..small(b)
+    let opts = || Options {
+        one_file: true,
+        publish_in_background: true,
+        ..common::options()
     };
     let mut model = BTreeMap::new();
-    let mut db = Db::create(&d, small(true)).unwrap();
+    let mut db = Db::create(&d, opts()).unwrap();
     db.fail_next_one_sync(false);
-    load(&mut db, &mut model, 2000, "a");
-    db.flush().unwrap();
-    db.settle().unwrap();
-    db.zpages_settle().unwrap();
-    // Reads, for which the files that ride are built; then the store left
-    // idle, which the segment work's sync of the table is for.
-    assert_eq!(dump(&db), model);
-    for k in model.keys().step_by(7) {
-        assert!(value(&db, k).is_some());
+    for i in 0..1000u32 {
+        db.append(&key(i), b"v");
+        model.insert(key(i), b"v".to_vec());
     }
-    // What the store's forms did, for a failure to say: a build that
-    // failed, was declined or synced its own file leaves nothing riding.
-    let forms = |db: &Db| {
-        let z = db.zpage_counts();
-        format!(
-            "forms: builds {} failed {} orphaned {} synced {} attached {}, declined small {} \
-             block-backed {} oversize {} incompressible {} unplaceable {}",
-            z.builds,
-            z.build_failed,
-            z.build_orphaned,
-            z.build_synced,
-            z.attached,
-            z.declined_small,
-            z.declined_block_backed,
-            z.declined_oversize,
-            z.declined_incompressible,
-            z.declined_unplaceable
-        )
-    };
-    // Premise, at the fixture: the form files are built, and the table
-    // holds files no manifest lists. They stay unlisted while the fault
-    // stands, whenever the failed sync comes.
-    let before = db.stats().one.unwrap();
-    assert!(
-        db.zpage_counts().builds > 0 && before.files > before.listed,
-        "premise: form files built and not yet listed: {before:?}, {}",
-        forms(&db)
-    );
-    let listed = before.listed;
+    db.commit().unwrap();
+    db.seal().unwrap();
+    wait_for("the run's index in the table under its name", || {
+        Db::one_names(&d).iter().any(|n| n.ends_with(".oidx"))
+    });
+    // It stays unlisted while the fault stands, whenever the failed sync
+    // comes.
     common::wait_for_with(
         || !db.one_sync_fault_pending(),
         || {
             format!(
-                "the table's sync, failed: {:?}, in flight {:?}, {}",
+                "the table's sync, failed: {:?}, in flight {:?}",
                 db.stats().one,
-                db.in_flight(),
-                forms(&db)
+                db.in_flight()
             )
         },
     );
     // The segment work takes a pause at the head of its loop alone, so a
     // pause it answers is past the look that took the failure, whatever
     // that look would have published.
-    drop(db.pause_segment_work());
+    let paused = db.pause_segment_work();
     let c = db.stats().one.unwrap();
-    assert_eq!(
-        c.listed, listed,
+    assert!(
+        c.listed == 0 && c.files > 0,
         "a failed sync listed what it was for: {c:?}"
     );
-    assert!(
-        c.files > c.listed,
-        "premise: files the failed sync was for: {c:?}"
-    );
-    let paused = db.pause_segment_work();
     copy_files(&d, &killed);
     drop(paused);
     {
-        let k = Db::open(&killed, small(true)).unwrap();
+        let k = Db::open(&killed, opts()).unwrap();
         assert_eq!(dump(&k), model, "reopened after a kill");
+        assert_eq!(k.ord_rebuilt(), 1, "the index no manifest named");
     }
     // Nothing is committed past it, and reads go on.
     db.put(&key(0), b"refused");
@@ -1982,7 +2015,7 @@ fn a_failed_sync_of_the_tables_description_lists_nothing_it_was_for() {
     assert_eq!(e.kind(), supdb::ErrorKind::Kept, "{e}");
     assert_eq!(dump(&db), model);
     let d = kill(db, &d);
-    let db = Db::open(&d, small(true)).unwrap();
+    let db = Db::open(&d, opts()).unwrap();
     assert_eq!(dump(&db), model, "reopened");
 }
 

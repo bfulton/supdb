@@ -1003,18 +1003,18 @@ fn a_barrier_whose_guard_fails_is_kept() {
         );
         db.crash();
         let db = Db::open(&d, common::options()).unwrap();
-        // The open in the same boot guards every log file it lists, a new
-        // entry the sync after it covers, and takes the mark away.
+        // The open in the same boot makes every log file's own entry anew,
+        // which the sync after it covers, so that none is left a guard, and
+        // takes the mark away
+        // (`a_directory_sync_whose_failure_was_kept_is_made_by_the_next_open`
+        // reads the calls).
         assert!(!d.join("dir-lost").exists(), "link {link}: the mark taken");
         let logs = names(&d, "wal-");
         assert!(!logs.is_empty());
         for w in &logs {
-            if w.ends_with(".guard") {
-                continue;
-            }
             assert!(
-                Db::is_guarded(&d.join(w)),
-                "link {link}: {w} guarded by the open after the kept failure"
+                !w.ends_with(".guard") && !Db::is_guarded(&d.join(w)),
+                "link {link}: {w} guarded behind the open"
             );
         }
         assert_eq!(values(&db, &key(1_000 * BATCH)), vec![VALUE.to_vec()]);
@@ -1847,7 +1847,8 @@ fn held_frames_wait(pending: bool) {
     db.sync().unwrap();
     assert_eq!(db.wal_held().dropped, 0);
     db.crash();
-    // What the seal's fsync had not been asked for, a crash may take.
+    // The seal's segments torn, though synced: no slot names them durable, and
+    // so the log has to hold what they do.
     let mut torn = 0;
     for e in std::fs::read_dir(&d).unwrap() {
         let p = e.unwrap().path();
@@ -2386,7 +2387,7 @@ fn a_run_with_no_note_past_a_run_cut_short_is_not_served() {
 fn a_run_with_no_note_and_its_records_torn_is_not_placed_by_its_name() {
     let d = scratch("noteless-torn");
     let mut db = Db::create(&d, torn(buffered())).unwrap();
-    // The first run's seal held between its piece's link and its fsyncs,
+    // The first run's seal held between its piece's syncs and its slot,
     // the second run begun behind it.
     db.hold_seal_durable(true);
     let mut n = 0;
@@ -4053,7 +4054,7 @@ fn an_open_walks_its_log_ahead_only_where_a_run_or_a_range_stands() {
     let db = Db::open(&d, opts.clone()).unwrap();
     assert_eq!(
         db.seal_waits().log_dry_walks,
-        0,
+        u64::from(!common::PAGES_COUNTED),
         "a log beside an empty temp name alone, walked ahead of its replay"
     );
     for b in 0..3 {
@@ -4251,6 +4252,151 @@ fn a_bit_of_a_run_a_later_runs_marker_names_is_refused_or_harmless() {
     assert!(refused > 0 && whole > 0, "premise: damage of both kinds");
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&cut);
+}
+
+/// A segment the slot names is found damaged, in its superblock or its key
+/// section, before a run a crash left is taken into a piece: the refusal
+/// leaves the directory byte for byte as it found it, and the segment put
+/// back, every commit reads.
+#[test]
+fn an_open_refused_for_a_damaged_segment_takes_no_run() {
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        partition_bytes: Some(1 << 30),
+        ..common::files(common::options())
+    };
+    let d = scratch("refused-damaged");
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    ordered_batch(&mut db, 1_000);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    ordered_batch(&mut db, 2_000);
+    assert_eq!(db.runs_unsynced().0, Some(false), "premise: the run");
+    db.crash();
+    assert_eq!(names(&d, "direct-").len(), 1, "premise: the run's file");
+    let segs: Vec<String> = names(&d, "")
+        .into_iter()
+        .filter(|n| n.ends_with(".sup"))
+        .collect();
+    assert_eq!(segs.len(), 1, "premise: a segment the slot names");
+    let file = d.join(&segs[0]);
+    let whole = std::fs::read(&file).unwrap();
+    let k = key(1_000 * BATCH + 7);
+    let in_keys = whole.windows(k.len()).position(|w| w == k).unwrap();
+    // The superblock's page lost, and a byte of a key.
+    for (at, len) in [(0, 4096), (in_keys, 1)] {
+        let mut bad = whole.clone();
+        bad[at..at + len].iter_mut().for_each(|b| *b ^= 1);
+        std::fs::write(&file, &bad).unwrap();
+        let found = files_of(&d);
+        let e = Db::open(&d, opts.clone())
+            .err()
+            .expect("a damaged segment")
+            .to_string();
+        assert!(e.contains("segment"), "{at}: {e}");
+        assert!(files_of(&d) == found, "{at}: the refusal changed files");
+    }
+    std::fs::write(&file, &whole).unwrap();
+    let db = Db::open(&d, opts).unwrap();
+    assert!([1_000, 2_000].iter().all(|&b| holds(&db, b)));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A sealed segment no slot names yet may be the one whole copy of commits
+/// whose log is damaged: an open refused for a run behind them, which says
+/// they were synced, leaves the directory byte for byte as it found it, in
+/// the clear and under a cipher, the log damaged in a byte, or in the clear
+/// cut to its first bytes: under a cipher the frames that say it was synced
+/// are in the same file. The log put back, every commit reads.
+#[test]
+fn an_open_refused_for_a_lost_record_removes_no_segment() {
+    let under = |clear: bool| {
+        #[allow(unused_mut)]
+        let mut o = Options {
+            sync: SyncPolicy::Always,
+            partition_bytes: Some(1 << 30),
+            ..common::files(common::options())
+        };
+        #[cfg(all(feature = "cipher", target_os = "linux"))]
+        if !clear {
+            use common::Gcm;
+            let key = supdb::StoreCipher::new(Gcm::new(&[7; 32]), Gcm::new).key_id(7);
+            o.encryption = supdb::Encryption::Cipher(key);
+        }
+        let _ = clear;
+        o
+    };
+    let ciphers = cfg!(all(feature = "cipher", target_os = "linux"));
+    for clear in [true, false].into_iter().filter(|&c| c || ciphers) {
+        let opts = under(clear);
+        let d = scratch(&format!("refused-lost-{clear}"));
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        ordered_batch(&mut db, 1_000);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let before = names(&d, "");
+        logged_batch(&mut db, 100);
+        // The kill between the segment's name and the slot that says it: the
+        // slots as they stand before the seal, and the log file the seal
+        // retires, put back over a life that sealed and went on.
+        let kept: Vec<_> = files_of(&d)
+            .into_iter()
+            .filter(|(n, _)| n.starts_with("wal-") || n.starts_with("manifest"))
+            .collect();
+        assert!(kept.len() >= 3, "premise: two slots and a log file");
+        db.seal().unwrap();
+        db.settle().unwrap();
+        ordered_batch(&mut db, 2_000);
+        // Under a cipher the log holds a run's commits until it closes, and
+        // its frames are what stands past the damage.
+        assert_eq!(db.runs_unsynced().0, Some(!clear), "premise: the run");
+        db.crash();
+        for (n, bytes) in &kept {
+            // A log file that still stands has gone on.
+            if n.starts_with("wal-") && d.join(n).exists() {
+                continue;
+            }
+            std::fs::write(d.join(n), bytes).unwrap();
+        }
+        let new = names(&d, "").iter().filter(|n| !before.contains(n)).count();
+        assert!(
+            new > usize::from(clear),
+            "premise: a segment no slot names, beside the run in the clear"
+        );
+        let log = names(&d, "wal-").remove(0);
+        let whole = std::fs::read(d.join(&log)).unwrap();
+        let mut flipped = whole.clone();
+        flipped[whole.len() / 2] ^= 1;
+        for bad in [&flipped[..], &whole[..24]]
+            .iter()
+            .take(1 + usize::from(clear))
+        {
+            std::fs::write(d.join(&log), bad).unwrap();
+            let found = files_of(&d);
+            let e = Db::open(&d, opts.clone())
+                .err()
+                .expect("a store with a record lost")
+                .to_string();
+            assert!(
+                e.contains(if clear {
+                    "a record is lost"
+                } else {
+                    "commit is missing"
+                }),
+                "{e}"
+            );
+            assert!(
+                files_of(&d) == found,
+                "{clear}: the refusal changed the directory"
+            );
+        }
+        std::fs::write(d.join(&log), &whole).unwrap();
+        let db = Db::open(&d, opts.clone()).unwrap();
+        assert!([900, 1_000, 2_000].iter().all(|&b| holds(&db, b)));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// A run copied in from another store, where it does not fit: one that
@@ -5268,19 +5414,33 @@ fn a_run_an_open_took_is_a_piece_of_the_last_partition() {
     db.hold_seal_landing(true);
     ordered_batch(&mut db, 4);
     db.crash();
-    let last = |d: &std::path::Path| -> String {
-        let of = names(d, "par-");
-        let open = of.iter().find(|n| n.ends_with("-.sup")).expect("the last");
-        open.split('-').nth(3).unwrap().to_string()
-    };
     let mut db = Db::open(&d, inline(opts())).unwrap();
-    if !opts().one_file {
-        let pieces = names(&d, "pcs-");
-        assert_eq!(pieces.len(), 1, "{pieces:?}");
-        assert_eq!(pieces[0].split('-').nth(3).unwrap(), last(&d), "{pieces:?}");
-        assert!(names(&d, "seg-").is_empty());
-    }
+    // The segments by their names, in a data file as in a directory: the
+    // piece made of a run stays in the directory beside the data file, where
+    // the run was.
+    let of = |kind: &str| -> Vec<String> {
+        let mut of = names(&d, kind);
+        if opts().one_file {
+            of.extend(Db::one_names(&d));
+        }
+        of.retain(|n| n.starts_with(kind) && n.ends_with(".sup"));
+        of.sort();
+        of
+    };
+    let (last, below): (Vec<_>, Vec<_>) =
+        of("par-").into_iter().partition(|n| n.ends_with("-.sup"));
+    assert_eq!((last.len(), below.len()), (1, parts - 1), "premise");
+    let fence = |n: &str| n.split('-').nth(3).unwrap().to_string();
+    let pieces = of("pcs-");
+    assert_eq!(pieces.len(), 1, "{pieces:?}");
+    assert_eq!(fence(&pieces[0]), fence(&last[0]), "{pieces:?}");
+    assert!(of("seg-").is_empty());
     db.settle().unwrap();
+    let after = of("par-");
+    assert!(
+        below.iter().all(|n| after.contains(n)),
+        "a partition below the last was written again: {below:?}, {after:?}"
+    );
     for b in 0..5 {
         assert!(holds(&db, b), "batch {b}");
     }

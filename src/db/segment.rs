@@ -326,9 +326,6 @@ impl BlockedBloom {
         self.maybe_contains_hash(BlockedBloom::hash(kh, key))
     }
 
-    /// `maybe_contains` for a key whose hash (`BlockedBloom::hash`) the
-    /// caller has: a point read through a form file hashes its key once
-    /// for the key table and for this.
     /// `maybe_contains` for a key whose word in the segment's key index
     /// (`Seg::word`) the caller has.
     #[inline]
@@ -344,6 +341,9 @@ impl BlockedBloom {
         prefetch_lines(self.blocks[bi].0.as_ptr() as *const u8, 64);
     }
 
+    /// `maybe_contains` for a key whose hash (`BlockedBloom::hash`) the
+    /// caller has: a point read through a form file hashes its key once
+    /// for the key table and for this.
     #[inline]
     pub(super) fn maybe_contains_hash(&self, h: u64) -> bool {
         let (bi, probes) = self.slots_of(h);
@@ -719,8 +719,6 @@ pub(super) fn out_of_core(opts: &Options, gate: u8) -> bool {
     }
 }
 
-/// `name` no longer being built at its merge's output finish: one entry
-/// taken out, since an output is built once.
 /// A build's end at a merge's finish, returned or unwound, said where it
 /// is dropped: its name taken off the builds in flight, its slot given
 /// back, then whoever waits for a slot or for every build woken
@@ -746,6 +744,8 @@ impl Drop for ZFinishEnd {
     }
 }
 
+/// `name` no longer being built at its merge's output finish: one entry
+/// taken out, since an output is built once.
 pub(super) fn z_finish_release(shared: &Shared, name: &str) {
     let mut names = shared
         .z_finish_names
@@ -792,7 +792,6 @@ pub(super) struct ZReading {
     pub(super) attach_per_file: f64,
 }
 
-/// Waits for every build at a merge's output finish to end.
 /// The form file builder's job, a build or a warm, said ended on its
 /// thread: counted first, so that a turn the wake brings finds it ended
 /// (`ZCounts::job_ends`), then the second form's settle woken
@@ -816,6 +815,8 @@ pub(super) fn spent<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Waits for every build at a merge's output finish to end.
+///
 /// Inline, the look alone where nothing builds; the wait out of line,
 /// woken at each build's end (`Shared::z_finish_wakers`).
 #[inline]
@@ -853,11 +854,15 @@ impl ZJob {
         }
     }
 
-    pub(super) fn join(self) {
-        let _ = match self {
-            ZJob::Build(h) => h.join().map(|_| ()),
-            ZJob::Warm(h) => h.join().map(|_| ()),
-        };
+    /// Joined, with the failure of a build that had one.
+    pub(super) fn join(self) -> Option<std::io::Error> {
+        match self {
+            ZJob::Build(h) => h.join().ok()?.err(),
+            ZJob::Warm(h) => {
+                let _ = h.join();
+                None
+            }
+        }
     }
 }
 
@@ -2064,6 +2069,9 @@ pub(super) const RUN_FAULT_SHORT: u8 = 5;
 /// tail behind its whole pieces, fails having written nothing.
 #[cfg(all(test, feature = "testing"))]
 pub(super) const RUN_FAULT_TAIL: u8 = 6;
+/// The copy of a run's note is refused, the note written
+/// (`SegmentWriter::set_run_start`).
+pub(super) const RUN_FAULT_NOTE: u8 = 7;
 /// The bits of `AlignedWriter::fault` a test's seam sets.
 pub(super) const RUN_FAULT_SEAM: u8 = 0x07;
 /// A test's writeback error is set on the writer (`HelperFault`): every

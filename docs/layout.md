@@ -122,13 +122,13 @@ A number in a name of a log, a spare, a run or a `cov-` range is written with ex
 | `zpg-<id>-<end>.zpg` | `zpg-{id:08}-{end:016}.zpg` | The form file of the segment with the same `id` and `end` (section 9). | extent |
 | `direct-<id>.tmp` | `direct-{id:08}.tmp` | A run of ordered ingest (section 7). An empty file of this name is the next run's spare. | directory |
 | `cov-<a>-<b>` | `cov-{a:016}-{b:016}` | A run that an open took holds the sequences `[a, b)`. Its bytes are in section 7.7. | directory |
-| `seal-<id>.tmp`, `compact-<id>.tmp` | `{id:08}` | A segment before its rename. The open removes it. | extent |
+| `seal-<id>.tmp`, `compact-<id>.tmp` | `{id:08}` | A segment before its rename, or an open's copy of a run whose file has another name (section 7.6). The open removes it. | extent |
 | `seal-held.tmp`, `x-held.tmp` | literal | An open's copy of a file whose pages the kernel keeps, before its rename; the second under a cipher. The open removes it. | directory |
 | `<name>.tmp` | any name above | A file before its rename. The open removes it. | as the name |
 | `zpg-dead-<n>.zpg` | `zpg-dead-{n:08}.zpg` | A retired form file awaiting removal. | extent |
 | `dir-lost` | literal | Marks a failed directory sync. Empty, and in the clear under a cipher too. | directory |
 | `<name>.guard` | any name | A hard link made after a failed directory sync. | directory |
-| `<name>.guard.guard` | any name | A guard caught between its two names, as an open made its entry anew. The open reads it as the guard. | directory |
+| `<name>.guard.guard` | any name | A guarded file caught between its two names, as an open made its entry anew. The open reads it as the guard. | directory |
 | `store.one` | literal | The data file of a store in one file (section 4). In a store of files, the open removes it. | directory |
 | `manifest.prev-<n>` | `{n}` | A spare slot of a manifest shape this release does not write. The open removes it. | directory |
 
@@ -303,7 +303,7 @@ A file that ends in its own CRC-32C, as an ordered index does, has `head_crc` eq
 
 The open also refuses for what it finds in the log (section 5.6) and in a run (sections 7.3 to 7.5).
 
-Every named segment has an ordered index (section 8). A missing ordered index, or one that fails a check of section 8, is not damage: the open builds it again from the segment. A form file (section 9) is optional. A missing form file, or one that fails a check of section 9, is not damage: it is not used, and reads go to the segment.
+Every named segment has an ordered index (section 8). A missing ordered index, or one that fails a check of section 8, is not damage: the open builds it again from the segment, and reads over it in memory where there is no room to write it. A form file (section 9) is optional. A missing form file, or one that fails a check of section 9, is not damage: it is not used, and reads go to the segment.
 
 ### 3.6 What a slot makes live
 
@@ -495,7 +495,7 @@ Each superblock slot holds 16 `u64` fields followed by a magic and a checksum:
 | 48 | 8 | u64 | 6 `blk_off` | Block table offset, a multiple of 8 | Used. |
 | 56 | 8 | u64 | 7 `blk_stored` | `16 + 96·nblocks` | Used. |
 | 64 | 8 | u64 | 8 `blk_uncompressed` | = field 7 | Must equal field 7. |
-| 72 | 8 | u64 | 9 `flags` | Bit 0 (`SB_NO_BLOCK_SUMS`): blocks carry no CRCs. Bits 8-15: the chunk size of the file's chunked blocks (section 6.11) as a power of two, 9 to 16, and 0 for 4096; 12 is not written. 0 with the default `Options::segment`. | Any other bit set, or a chunk size the reader does not know: the segment is refused. |
+| 72 | 8 | u64 | 9 `flags` | Bit 0 (`SB_NO_BLOCK_SUMS`): blocks carry no CRCs. Bits 8-15: the chunk size of the file's chunked blocks (section 6.11) as a power of two, 9 to 16, and 0 for 4096, which has no other form: a reader refuses 12. 0 with the default `Options::segment`. | Any other bit set, or a chunk size the reader does not know: the segment is refused. |
 | 80 | 8 | u64 | 10 | 0 | Ignored. |
 | 88 | 8 | u64 | 11 | 0 | Ignored. |
 | 96 | 8 | u64 | 12 `high_water` | File length | A file shorter than this is refused. |
@@ -898,7 +898,7 @@ A run's records take sequence numbers one each, from the note's `start`, in file
 
 ### 7.6 The run once it joins
 
-When a run closes, or an open resumes it, the file is cut at its last good marker and finished as a segment in place, with generation 1:
+When a run closes, or an open resumes it, the file is cut at its last good marker and finished as a segment in place, with generation 1. A file with another name than its own and its guard's, which may be a checkpoint's, is first copied under `seal-<id>.tmp`, synced and renamed over the run's name, and the copy is finished:
 
 - The superblock page is written whole: slots, extension, the note again at 2048 and 3072, and the word at 2560 where the file had it.
 - The section header is written at 4096. Its `recs_len` covers the whole stream, markers included.
@@ -1182,10 +1182,10 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | segment | Chunk row words past the block's chunks where flag bit 2 is set; past word 0 where bit 3 is; the whole row where neither is | 0 | ignored, under the rule below |
 | segment | Block entry `crc` of a chunked block | CRC of the stored bytes | ignored, under the rule below |
 | run | Marker bytes 0..4 | 0 | checked zero: they identify the marker |
-| run | Marker `named` | Set | used only by the search past the end (section 7.4) |
+| run | Marker `named` | Set | used where a run has no valid note (section 7.3) and by the search past the end (section 7.4) |
 | ordered index | `source` bits 34-63 | 0 | checked zero, as part of the whole word |
 | ordered index | `uniform`, `facts_at`, `facts_len` when unused | 0 | used: 0 means absent |
-| ordered index | Facts `flags` bits 2-63 | 0 | refused if set |
+| ordered index | Facts `flags` bits 2-63 | How many records have no value | used: a count past the keys, or at odds with bit 1, is refused, and the records are read (section 8.1) |
 | ordered index | Facts `row` bits 32-63 | 0 | checked zero, as part of the whole word |
 | form file | Page byte 23 | 0 | checked zero |
 | form file | Page `stored` bits ≥ `groups` | 0 | checked zero |

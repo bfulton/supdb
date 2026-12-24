@@ -119,7 +119,10 @@ form. A wrap or unwrap your service fails is the `create`'s, `open`'s or
 `cipher_rewrap`'s error, naming the step, with the directory as found. The
 store draws a key for each file and makes their ciphers with your
 constructor. It needs no filesystem feature and no
-privilege. `open` refuses a store that
+privilege. It does need a kernel that takes back the pages of a memory file
+(`madvise` with `MADV_REMOVE`, which a sandbox may refuse): where it does
+not, `create` and `open` are refused, a store v0.1.0 opened there included.
+`open` refuses a store that
 is not under the cipher it was given, and a store under a cipher is refused
 where none is given. `supdb::cipher_key_id` reads back the `key_id` of a
 directory without the key, and `supdb::cipher_rewrap` hands a store from
@@ -157,9 +160,10 @@ A file being written is in memory whole until it is sealed into the
 directory, so beside the cache the store holds what it has in flight, a
 seal's or a merge's output (`Options::seal_bytes`, `partition_bytes`). The
 store's own work waits for a cache that has run past its budget, and a read
-of yours waits only for one further past it. What the cache does not count is what any store holds
-in the process: its unsealed writes and the block cache, which has a bound
-of its own (`Options::scan_cache_bytes`).
+of yours waits only for one further past it; while a commit waits for a merge
+to make room for it, it is the other way round. What the cache does not count
+is what any store holds in the process: its unsealed writes and the block
+cache, which has a bound of its own (`Options::scan_cache_bytes`).
 
 The store's keys, and the ciphers made of them, yours included, are held
 in memory left out of a core file and locked out of swap, and zeroed where
@@ -178,7 +182,8 @@ as any store's are.
 
 A file's bytes are checked where they are decrypted. What a change to the
 directory made without the key does, each held by the test named
-(`tests/cipher.rs`, or the `vault` module's own):
+(`tests/cipher.rs`, `tests/durable.rs`, `tests/refused.rs`, or the `vault`
+module's own):
 
 - a byte changed in the marker: the `open` is refused
   (`the_marker_refuses_what_is_not_the_store`);
@@ -205,8 +210,9 @@ directory made without the key does, each held by the test named
   mark past it, is refused
   (`damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher`,
   `a_changed_byte_is_refused_or_is_where_the_log_ends`). The slot says the
-  place in the log where what it covers ends, and an `open` reads nothing
-  before it: a byte changed there changes no answer
+  place in the log where what it covers ends, and an `open` reads no record
+  before it, only page headers: a byte changed in a record there changes no
+  answer
   (`a_sealed_log_with_a_covered_record_changed_opens_whole`);
 - a byte changed in a log file's header: the `open` is refused, the
   directory as found; a header the store wrote for another file, which a
@@ -224,8 +230,9 @@ directory made without the key does, each held by the test named
   (`a_retired_log_put_back_from_another_history_is_not_read`);
 - the empty file `dir-lost`, which is in the clear with no tag and says a
   sync of the directory failed, put there: the next `open` makes the names of
-  the logs and runs anew and syncs the directory, and answers as it would
-  have;
+  the logs, the runs, the slots and the segments a slot does not know durable
+  anew and syncs the directory, and answers as it would have
+  (`a_directory_sync_whose_failure_was_kept_is_made_by_the_next_open`);
 - with a mark you hold (below), another store under the same key put in
   this one's place, and the store taken back to a copy from before the
   mark, or its log cut at a record's end past it: the `open` is refused,

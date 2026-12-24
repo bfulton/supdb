@@ -174,7 +174,20 @@ impl Reader {
     /// The one mark that can stand then is a forgotten cursor's
     /// (`enter_writer`), which nobody steps: the slot goes on holding from
     /// this operation's start, until the next moves it on.
+    ///
+    /// No ask to give the forms up stands past it (`Reader::abandon_forms`):
+    /// a settle that met one stops short and answers `Ok`, for the pass it
+    /// is in to drop what it left unfiled, and in a scan of the writer's
+    /// nobody does. Asked where the upkeep is home: one that is lent is the
+    /// pass's that has it.
     pub(super) fn leave_writer(&self) {
+        debug_assert!(
+            self.depth_plain() != 1 + WRITER_OP
+                || !self.fs_home()
+                || !self.abandon_pending()
+                || std::thread::panicking(),
+            "forms given up in an operation of the writer's, and not dropped at its end"
+        );
         self.leave_by(1 + WRITER_OP, true, false);
     }
 
@@ -1765,10 +1778,11 @@ impl Reader {
     ) -> Vec<Fence> {
         let segs = self.segs();
         let l0 = &segs[segs.partition_point(|s| s.level > 0)..];
-        // The pieces aligned to each partition and the deletes in them, and
-        // the partitions under the pieces aligned to none. Where `parts` are all of them, which
-        // tile the keys, such a piece is over one at least; of fewer, a
-        // piece aligned to one left out is over none.
+        // The pieces aligned to each partition and the deletes they hold,
+        // and the partitions under the pieces aligned to none. Where
+        // `parts` are all of them, which tile the keys, such a piece is
+        // over one at least; of fewer, a piece aligned to one left out is
+        // over none.
         let mut held = vec![(0usize, 0usize); parts.len()];
         let mut wide: Vec<std::ops::Range<usize>> = Vec::new();
         for s in l0 {
@@ -1829,6 +1843,20 @@ impl Reader {
             behind |= pieces >= deep || dead_due(dels, p.blob.keys());
         });
         behind || loose
+    }
+
+    /// Whether a merge is due that no count of pieces or deletes makes due
+    /// (`merge_due_in`): of a piece cut at fences that have moved since, or
+    /// of a partition an older release left holding a deleted key. A landing
+    /// asks it beside `range_behind`, since nothing else plans for one in a
+    /// store at rest; a settle and an open leave these to their landings.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn odd_behind(&self) -> bool {
+        let segs = self.segs();
+        let (parts, l0) = segs.split_at(segs.partition_point(|s| s.level > 0));
+        !parts.is_empty()
+            && (self.bare_due() || l0.iter().any(|s| part_at(parts, &s.lo, &s.hi).is_none()))
     }
 
     /// Whether a store of no partition is due a merge by its deletes, as a

@@ -330,10 +330,6 @@ impl Reader {
 }
 
 impl Db {
-    /// Whether every level-0 piece's fence is some partition's, over a
-    /// segment list `sort_segs` has ordered. Nothing to align to is not
-    /// aligned: before the first partitioning every piece spans the whole
-    /// key space.
     /// The layout of `segs` (`State::layout`) as a publish over `cur`
     /// makes it: a partition keeps its predecessor's -- the one at the
     /// same fences -- when it is that partition, or one a merge rewrote
@@ -390,26 +386,24 @@ impl Db {
         widened
     }
 
+    /// Whether every level-0 piece's fence is some partition's, over a
+    /// segment list `sort_segs` has ordered. Nothing to align to is not
+    /// aligned: before the first partitioning every piece spans the whole
+    /// key space.
     pub(super) fn l0_aligned_of(segs: &[std::sync::Arc<Seg>]) -> bool {
         let np = segs.partition_point(|s| s.level > 0);
         let (parts, l0) = segs.split_at(np);
         !parts.is_empty() && l0.iter().all(|s| part_at(parts, &s.lo, &s.hi).is_some())
     }
 
-    /// The partitions' bytes on disk. A free function over the segments,
-    /// like `mean_key_bytes_of`, because `open` needs it before there is a
-    /// `Db` to ask.
-    /// Whether `b` cuts into the same blocks as `a`: the same fences and
-    /// key count, and the same key at every block's first rank and at the
-    /// last, so each block covers the same range of keys in both. What a
-    /// merge that folds updates into a partition leaves, and what lets a
-    /// block's copy outlive the partition it was built over.
     /// Whether `b`, a partition published over `a`'s fences, cuts the same
     /// blocks: the same key count and the same key at every block's first
     /// rank and at the last. Read from the two ordered indexes where both
     /// hold whole keys in their heads (`OrdIndex::whole_key_at`), the
     /// block's first ranks being the top level's, in memory, and from the
-    /// records otherwise.
+    /// records otherwise. A merge that folds updates into a partition
+    /// leaves the blocks so, and a block's copy may then outlive the
+    /// partition it was built over.
     ///
     /// A key a block of both partitions is, read from the records, for
     /// records of a hundred bytes a read of most of the pages of both, and
@@ -457,6 +451,9 @@ impl Db {
         })
     }
 
+    /// The partitions' bytes on disk. A free function over the segments,
+    /// like `mean_key_bytes_of`, because `open` needs it before there is a
+    /// `Db` to ask.
     pub(super) fn store_bytes_of(dir: &Path, segs: &[std::sync::Arc<Seg>]) -> u64 {
         segs.iter()
             .filter(|s| s.level > 0)
@@ -480,6 +477,7 @@ impl Db {
     /// blocks beside its index. That is inside the tolerance: what it feeds
     /// is a comparison against a crossing that is flat for a factor of three
     /// either side.
+    ///
     /// Free function over the segments, because `open` needs the number
     /// before there is a `Db` to ask. It sorts its segments itself rather
     /// than through `sort_segs`, so an opened store had a zero here and took
@@ -905,6 +903,9 @@ impl Db {
         let mut waited = false;
         let mut by_bytes = false;
         let mut by_pieces = false;
+        // Under a cipher, from the first park to the return: the merges
+        // waited for go ahead of the reads (`pager::Pager::hurry`).
+        let mut hurry = None;
         // Woken at each publish of the segment work's and at a stop of
         // its queue (`Shared::room_wakers`). Entered before the first
         // look and not after it, as the other waits are: the look at the
@@ -936,6 +937,7 @@ impl Db {
             if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
                 return Err(self.keep_wedged());
             }
+            hurry.get_or_insert_with(|| self.shared.pager.as_ref().map(|p| p.hurry()));
             waited = true;
             waiting.count_park();
             let floor = waiting.floor();
@@ -1344,21 +1346,21 @@ impl Db {
         })
     }
 
-    /// A test's: `hold_seal_durable(false)` after `after`, from a thread
-    /// of its own, for a test whose thread is the writer waiting on the
-    /// seal the hold keeps between its phases.
+    /// A test's: `hold_seal_durable(false)` and `hold_seal_sync(false)`
+    /// after `after`, from a thread of its own, for a test whose thread is
+    /// the writer waiting on the seal a hold keeps, or would be were a call
+    /// to be answered under the hold not answered: let go, the test fails at
+    /// its assertion.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
-    pub fn release_seal_durable_after(
-        &self,
-        after: std::time::Duration,
-    ) -> std::thread::JoinHandle<()> {
+    pub fn release_seal_after(&self, after: std::time::Duration) -> std::thread::JoinHandle<()> {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             std::thread::sleep(after);
-            shared
-                .seal_hold
-                .fetch_and(!SEAL_HOLD_DURABLE, AtomicOrdering::AcqRel);
+            shared.seal_hold.fetch_and(
+                !(SEAL_HOLD_DURABLE | SEAL_HOLD_SYNC),
+                AtomicOrdering::AcqRel,
+            );
         })
     }
 
@@ -1653,7 +1655,7 @@ impl Db {
     }
 
     /// A test's: the next seal's directory fsync for its names
-    /// fails, after its segments are published and its sequence counted.
+    /// fails, its segments in place and published to nobody.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_seal_dir_sync(&self) {
@@ -1901,6 +1903,15 @@ impl Db {
         self.fail_log_sync |= FAIL_SYNC_LOOSE;
     }
 
+    /// A test's: the write that chains the live file's header, once nothing
+    /// before the file is loose (`Db::sync_wal`), is refused. Apart from a
+    /// write of the log's frames (`fail_next_wal_write`), which is put back.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn fail_next_wal_header(&mut self) {
+        self.fail_log_sync |= FAIL_CHAIN;
+    }
+
     /// A test's: the next loose rotation is refused the handle it keeps of
     /// the file it closes (`Db::rotate_wal`), as at the process's limit of
     /// open files.
@@ -2031,6 +2042,14 @@ impl Db {
     #[doc(hidden)]
     pub fn short_next_run_write(&mut self) {
         self.run_fault(RUN_FAULT_SHORT);
+    }
+
+    /// A test's: the next run of ordered ingest is refused as it begins,
+    /// its note written in the head and the note's copy not.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn fail_next_run_note(&mut self) {
+        self.run_fault_open = RUN_FAULT_NOTE;
     }
 
     /// A test's: the next fdatasync of the direct run's file (as
@@ -2796,7 +2815,13 @@ impl Db {
             // jobs it never took, a closed run's writer among them, go
             // with the channel's last sender: dropped, they write nothing.
             // SAFETY: as above.
-            MaintHome::Away(a) => drop(unsafe { std::ptr::read(&a.tx) }),
+            // And its handle, ended as it is: a thread nobody detaches or
+            // joins keeps its stack mapped, and a test binary that leaves a
+            // store so at every cut of a history runs out of mappings.
+            MaintHome::Away(a) => unsafe {
+                drop(std::ptr::read(&a.tx));
+                drop(std::ptr::read(&a.handle));
+            },
         }
         // SAFETY: `me` is never dropped, and nothing of the store runs:
         // each field is read here once and closed once.
@@ -2814,6 +2839,9 @@ impl Db {
             }
             drop(std::ptr::read(&me.loose_runs));
             drop(std::ptr::read(&me.drain_run));
+            if let Some(u) = &me.upkeeper {
+                drop(std::ptr::read(&u.handle));
+            }
         }
         me.lock.release();
         // The lock's own descriptions last, `LOCK`'s and the directory's, as
@@ -2834,11 +2862,32 @@ impl Db {
     /// Every thread the store made is joined before close returns, and
     /// before a drop does.
     ///
+    /// Close is the store's last call, and answers what a call after it
+    /// would have: a failure of the segment work's, a merge's or a kept one
+    /// (`ErrorKind::Kept`), met before the flush and the settle or after
+    /// them, while that work stops. An error from the flush or the settle
+    /// leaves the commits as that failure leaves them (`SyncPolicy`); past
+    /// them every commit is durable whatever close answers, and what failed
+    /// is work the next open does again.
+    ///
     /// A handle's read goes on past the close, over the store as it ended.
     /// Its write (`Reader::put`) is refused once the store has closed or
     /// dropped, and from inside the close.
     pub fn close(mut self) -> crate::Result<()> {
-        self.close_inner().map_err(crate::Error::from)
+        self.close_inner()?;
+        self.close_ended()
+    }
+
+    /// The close past its settle: the store dropped, which joins every
+    /// thread of it, and then the failure the segment work left for a call
+    /// after its last one (`Shared::maint_err`), which no call would hear.
+    pub(super) fn close_ended(self) -> crate::Result<()> {
+        let shared = self.shared.clone();
+        drop(self);
+        match shared.take_maint_err() {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn close_inner(&mut self) -> Result<()> {
@@ -3036,8 +3085,6 @@ impl Db {
                     self.opts.zpages_min_bytes(),
                     self.opts.zpages_drop_behind,
                 );
-                plan.rides = self.opts.one_file;
-                plan.sync = self.opts.z_build_syncs(plan.drop_output);
                 plan.ahead = ZBUILD_AHEAD;
                 plan.verify = seg.build_verify(&self.shared.store_checks);
                 plan.group_bytes = zpages::ZGROUP_BYTES;
@@ -3148,6 +3195,14 @@ impl Db {
     pub(super) fn z_sweep<'a>(dir: &Path, live: impl Iterator<Item = &'a str>) -> Result<u64> {
         let claimed: std::collections::HashSet<String> =
             live.filter_map(zfile::zpg_name_for).collect();
+        Db::z_sweep_but(dir, &claimed)
+    }
+
+    /// `z_sweep` of every form file but the `claimed` names.
+    pub(super) fn z_sweep_but(
+        dir: &Path,
+        claimed: &std::collections::HashSet<String>,
+    ) -> Result<u64> {
         let mut removed = 0;
         for name in vault::names(dir)? {
             if matches!(name_kind(&name), Some((Named::Form, _)))

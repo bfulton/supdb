@@ -1147,7 +1147,8 @@ fn live(
         }
         let lost = left[p..].iter().skip(1).filter(|l| !l.failed).count();
         if let SyncPolicy::EveryN(every) = sync {
-            if lost > every as usize {
+            // The n-th of them syncs before it returns.
+            if lost >= every as usize {
                 trail.wrong(&format!("a {end:?} took {lost} commits under {sync:?}"));
             }
         }

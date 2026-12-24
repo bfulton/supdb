@@ -1401,7 +1401,7 @@ fn a_flushed_stores_partitions_are_held_to_its_live_bytes() {
             Options {
                 seal_bytes: 64 << 10,
                 partition_bytes: Some(64 << 10),
-                ..common::options()
+                ..common::files(common::options())
             },
         )
         .unwrap();
@@ -4150,18 +4150,21 @@ fn a_store_at_rest_is_joined_by_nothing() {
         db.flush().unwrap();
         let merged = db.seal_waits().merges - before;
         assert!(merged <= 1, "{what}: {merged} merges of a flush of a key");
-        // And a seal, with every turn of the segment work after it.
+        // And a seal, whose landing and every landing after it plan for
+        // themselves: a settle would land what is in flight and plan
+        // nothing. A chain that never ends is the wait's failure.
         db.append(&name(1), &v);
         db.commit().unwrap();
+        let before = db.seal_waits();
         db.seal().unwrap();
-        db.settle().unwrap();
-        let before = db.seal_waits().merges;
-        for _ in 0..20 {
-            db.commit().unwrap();
-            db.settle().unwrap();
-        }
-        let merged = db.seal_waits().merges - before;
-        assert_eq!(merged, 0, "{what}: merges of a store at rest");
+        let mut quiet = 0;
+        common::wait_for(&format!("{what}: the landings' end"), || {
+            let done = db.seal_waits().plans > before.plans && db.in_flight() == (false, false);
+            quiet = if done { quiet + 1 } else { 0 };
+            quiet >= 20
+        });
+        let merged = db.seal_waits().merges - before.merges;
+        assert!(merged <= 1, "{what}: {merged} merges after a seal of a key");
         assert!(db.levels().0 <= parts, "{what}");
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
@@ -4201,6 +4204,48 @@ fn a_join_is_of_what_one_key_section_holds() {
     assert_eq!(n, 2001);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Where a test cuts a merge's outputs lower than the key section's limit
+/// (`Db::set_merge_cut_bytes`), partitions are joined as far as one such
+/// output holds, and none where it holds no two of them.
+#[test]
+fn a_join_is_of_what_an_output_a_test_cuts_holds() {
+    for (cut, least, most) in [(2 << 10, 40, 41), (40 << 10, 4, 20)] {
+        let d = scratch("join-cut");
+        let mut opts = Options {
+            partition_bytes: Some(4 << 20),
+            join_partitions: false,
+            ..common::options()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for r in 0..40u32 {
+            for i in 0..20 {
+                db.append(format!("key-{r:06}-{i:02}").as_bytes(), &[b'v'; 200]);
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        assert_eq!(db.levels(), (40, 0), "premise");
+        drop(db);
+        opts.join_partitions = true;
+        let mut db = Db::open(&d, opts).unwrap();
+        db.set_merge_cut_bytes(Some(cut));
+        db.append(b"key-999999", b"");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let (parts, l0) = db.levels();
+        assert!(
+            (least..=most).contains(&parts) && l0 == 0,
+            "{cut}: {parts}, {l0}"
+        );
+        let mut n = 0;
+        db.scan(b"", 1 << 20, kv(&mut |_, _| n += 1)).unwrap();
+        assert_eq!(n, 801);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// Small flushes of short keys with no value, whose files are many times

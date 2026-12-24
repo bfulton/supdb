@@ -737,6 +737,7 @@ fn a_checkpoint_of_a_store_whose_flush_is_answered_early_has_every_key() {
                 // before the drain asked leaves nothing to answer early.
                 let early = matches!(sync, Always) || step != 1;
                 db.hold_seal_sync(early);
+                let _release = db.release_seal_after(std::time::Duration::from_secs(30));
                 db.flush().unwrap();
                 let answered = db.seal_waits().drains_early;
                 assert_eq!(answered, u64::from(early), "{tag}: premise");
@@ -774,6 +775,7 @@ fn a_checkpoint_whose_seal_fails_its_sync_answers_the_failure() {
         let mut db = appended(&store, common::options(), 171);
         if flushed {
             db.hold_seal_sync(true);
+            let _release = db.release_seal_after(std::time::Duration::from_secs(30));
             db.fail_next_seal_sync();
             db.flush().unwrap();
             assert_eq!(db.seal_waits().drains_early, 1, "premise");
@@ -791,4 +793,87 @@ fn a_checkpoint_whose_seal_fails_its_sync_answers_the_failure() {
         drop(db);
         std::fs::remove_dir_all(root_of(&store)).unwrap();
     }
+}
+
+/// A checkpoint's files are the checkpoint's own to the end: a run's temp
+/// name whose unlink never landed is a second name of the segment the run
+/// became, which a checkpoint shares by a link, and an open whose newest slot
+/// is damaged takes the slot before it, finds the run under that name and cuts
+/// it back to its last marker to finish it again. What it cuts is a copy where
+/// the file has another name.
+#[test]
+fn a_run_finished_again_by_an_open_leaves_a_checkpoints_segment_as_it_was() {
+    let (d, c) = dirs("run-again");
+    let opts = common::files(Options {
+        partition_on_flush: false,
+        flush_schedules: false,
+        drain_names_partition: false,
+        ..small(false)
+    });
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for i in 0..500u32 {
+        db.append(&key(i), b"run");
+    }
+    db.commit().unwrap();
+    let run = names_of(&d, "direct-")
+        .into_iter()
+        .max_by_key(|n| std::fs::metadata(d.join(n)).unwrap().len())
+        .expect("a run is open");
+    db.checkpoint(&c).unwrap();
+    let want = dump(&db);
+    db.close().unwrap();
+    let seg = seg_names(&d);
+    assert_eq!(seg.len(), 1, "premise: the run is one segment: {seg:?}");
+    assert!(!d.join(&run).exists(), "premise: its temp name went");
+    std::fs::hard_link(d.join(&seg[0]), d.join(&run)).unwrap();
+    let files = || -> Vec<(String, Vec<u8>)> {
+        names_of(&c, "")
+            .into_iter()
+            .map(|n| (n.clone(), std::fs::read(c.join(&n)).unwrap()))
+            .collect()
+    };
+    let shared = std::fs::metadata(c.join(&seg_names(&c)[0])).unwrap().ino();
+    assert_eq!(
+        shared,
+        std::fs::metadata(d.join(&run)).unwrap().ino(),
+        "premise: the checkpoint shares the run's file"
+    );
+    let before = files();
+    // The newest slot damaged, so that the open takes the birth slot.
+    let slot = names_of(&d, "manifest")
+        .into_iter()
+        .max_by_key(|n| {
+            let b = std::fs::read(d.join(n)).unwrap();
+            u64::from_le_bytes(b[9..17].try_into().unwrap())
+        })
+        .unwrap();
+    let mut b = std::fs::read(d.join(&slot)).unwrap();
+    b[25] ^= 0x5a;
+    std::fs::write(d.join(&slot), &b).unwrap();
+    let written = std::fs::metadata(c.join(&seg_names(&c)[0])).unwrap();
+    let written = (written.mtime(), written.mtime_nsec());
+
+    let db = Db::open(&d, opts.clone()).unwrap();
+    assert_eq!(dump(&db), want);
+    drop(db);
+    let now = std::fs::metadata(c.join(&seg_names(&c)[0])).unwrap();
+    assert_eq!(
+        (now.mtime(), now.mtime_nsec()),
+        written,
+        "the checkpoint's segment was written"
+    );
+    assert!(files() == before, "the checkpoint's files changed");
+    assert_eq!(dump(&Db::open(&c, opts).unwrap()), want);
+    let _ = std::fs::remove_dir_all(root_of(&d));
+}
+
+/// The names in `d` that begin with `with`.
+fn names_of(d: &Path, with: &str) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(d)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with(with))
+        .collect();
+    v.sort();
+    v
 }

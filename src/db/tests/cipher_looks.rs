@@ -49,6 +49,44 @@ fn the_forms_word_under_a_cipher_is_a_rest_and_stays_one() {
     }
 }
 
+/// The writer's slot says it holds nothing while a rotation waits on the
+/// directory's barrier, as it does through a sync of the log, so that the
+/// cache gives back beside it.
+#[cfg(feature = "testing")]
+#[test]
+fn a_rotations_barrier_holds_nothing_of_the_cache() {
+    use std::sync::atomic::AtomicU64;
+    let dir = std::env::temp_dir().join(format!("supdb-next-rotation-idle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(3)),
+        direct_ingest: false,
+        publish_in_background: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let told = std::sync::Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+    let seen = told.clone();
+    db.watch_log_sync(Some(std::sync::Arc::new(move |db: &Db| {
+        let idle = db.r.shared.readers.page_is_idle_at(db.r.own());
+        seen[usize::from(idle)].fetch_add(1, AtomicOrdering::Relaxed);
+    })));
+    db.fail_log_sync = WATCH_ROTATION;
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    {
+        let _op = db.op();
+        assert!(!db.r.shared.readers.page_is_idle_at(db.r.own()), "premise");
+        db.wal_dir_unsynced = true;
+        db.rotate_wal().unwrap();
+        assert!(!db.r.shared.readers.page_is_idle_at(db.r.own()), "after");
+    }
+    let told = [0, 1].map(|i| told[i].load(AtomicOrdering::Relaxed));
+    assert_eq!(told, [0, 2], "the barriers of a rotation: holding, idle");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A handle's census window opens under the census gate and is given up
 /// at the first read after the gate returns to raw, in a store under a
 /// cipher as in one in the clear. Under a cipher every read starts out
@@ -1774,6 +1812,434 @@ pub(super) fn nested(deep: u32) {
     DEEPEST.set(DEEPEST.get().max(deep));
 }
 
+/// What the writer's looks have rested is owed over every commit alike, a
+/// quarter of the time that passes taken off it: a commit's bound is one
+/// wait and a share of its work, and a load of small commits has the same
+/// bound and not one wait each.
+#[test]
+fn the_writers_rests_are_owed_over_every_commit() {
+    let ms = std::time::Duration::from_millis;
+    SAID_RESTS.set(Some(SaidRests {
+        work: [ms(12); 2],
+        rest: ms(10),
+        made: 0,
+    }));
+    let mut r = WriterRests::NONE;
+    // Ten a rest, less three for the work ahead of each look.
+    for (owed, spent) in [(0, false), (7, false), (14, false), (21, true)] {
+        r = r.look();
+        assert_eq!((r.owed, r.spent()), (ms(owed), spent));
+        r.rest();
+    }
+    SAID_RESTS.set(None);
+}
+
+/// The writer's fills of the block cache's forms rest for a crowded cache
+/// one wait and a share of the time they work, over all its commits, and
+/// then give the forms up: a reader parked in its scan's callback holds the
+/// cache open past every line, and a commit that writes into every block of
+/// a store of hundreds comes back after so many waits, not one a block, and
+/// the commit after it after none. What a fill did not file no scan takes
+/// for filed: the writer's and a handle's read what was committed, with the
+/// cache open and after, and a later commit's fill files again.
+#[test]
+fn commits_beside_a_crowded_cache_rest_a_share_of_their_time() {
+    const N: u32 = 60_000;
+    let ms = std::time::Duration::from_millis;
+    let val = |i: u32, r: u32| {
+        let mut v = [0u8; 120];
+        for (j, b) in v.chunks_mut(8).enumerate() {
+            let x = u64::from(i * 31 + r).wrapping_add(j as u64 * 0x9E37_79B9);
+            b.copy_from_slice(&(x.wrapping_mul(0x2545_F491_4F6C_DD1D)).to_le_bytes());
+        }
+        v.to_vec()
+    };
+    let dir = std::env::temp_dir().join(format!("supdb-next-crowded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(14).cache_bytes(2 << 20)),
+            upkeep: Upkeep::Inline,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let mut model = std::collections::BTreeMap::new();
+    for i in 0..N {
+        db.put(&rest_key(i), &val(i, 0));
+        model.insert(rest_key(i), val(i, 0));
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let (parked, beside) = (db.reader().unwrap(), db.reader().unwrap());
+    let same = |what: &str,
+                writers: bool,
+                model: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+                db: &Db| {
+        let r: &Reader = if writers { db } else { &beside };
+        let mut want = model.iter();
+        r.scan(b"", usize::MAX, |key, v| {
+            let (wk, wv) = want.next().expect("no key past the last");
+            assert!(
+                key == wk.as_slice() && v == wv.as_slice(),
+                "{what}: {key:?}, {wk:?}"
+            );
+        })
+        .unwrap();
+        assert!(want.next().is_none(), "{what}: a scan cut short");
+    };
+    // Keys written into the store's blocks, one of `step`: a value replaced,
+    // a key made and a key deleted in turn.
+    let mut round = 0;
+    let mut write = |db: &mut Db, work: [u64; 2], rest: u64| {
+        round += 1;
+        for i in (round..N).step_by(40) {
+            match (i / 40) % 3 {
+                0 => {
+                    db.put(&rest_key(i), &val(i, round));
+                    model.insert(rest_key(i), val(i, round));
+                }
+                1 => {
+                    let made = [rest_key(i), vec![b'+']].concat();
+                    db.put(&made, &val(i, round));
+                    model.insert(made, val(i, round));
+                }
+                _ => {
+                    db.delete(&rest_key(i));
+                    model.remove(&rest_key(i));
+                }
+            }
+        }
+        let was = db.cipher_counts().unwrap().cache;
+        SAID_RESTS.set(Some(SaidRests {
+            work: work.map(ms),
+            rest: ms(rest),
+            made: 0,
+        }));
+        db.commit().unwrap();
+        let made = SAID_RESTS.take().unwrap().made;
+        let now = db.cipher_counts().unwrap().cache;
+        (made, now.given_up - was.given_up, model.clone())
+    };
+    let ((inside, entered), (release, go)) =
+        (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+    let holder = std::thread::spawn(move || {
+        let mut first = true;
+        parked
+            .scan(b"", 2, |_, _| {
+                if std::mem::take(&mut first) {
+                    inside.send(()).unwrap();
+                    // Until it is let go, or the test has failed and dropped
+                    // its end.
+                    let _ = go.recv();
+                }
+            })
+            .unwrap();
+    });
+    entered.recv().unwrap();
+    db.scan(b"", usize::MAX, |_, _| ()).unwrap();
+    beside.scan(b"", usize::MAX, |_, _| ()).unwrap();
+    let c = db.cipher_counts().unwrap().cache;
+    assert!(
+        c.held > c.budget + (6 << 20),
+        "premise: past its line: {c:?}"
+    );
+    // Two waits of half the most; one of it; as many as work takes off
+    // three quarters of; and one more than none where the work ahead of the
+    // second look alone takes one off.
+    let cases = [
+        ([0, 0], 10, 2),
+        ([0, 0], 20, 1),
+        ([60, 60], 20, 4),
+        ([200, 0], 20, 2),
+    ];
+    for (n, (work, rest, rests)) in cases.into_iter().enumerate() {
+        db.r.fs().rests.set(WriterRests::NONE);
+        let (made, given_up, model) = write(&mut db, work, rest);
+        assert_eq!((made, given_up), (rests, 1), "{work:?}, {rest}");
+        // The first two begin with the tables the writer's scan made, and
+        // the others make them.
+        if n < 2 {
+            same("held open", true, &model, &db);
+            same("held open, the handle", false, &model, &db);
+        } else {
+            // A commit no scan came before asks for no form.
+            let (made, given_up, _) = write(&mut db, work, rest);
+            assert_eq!((made, given_up), (0, 0), "no reader of the forms");
+            db.scan(b"", 1, |_, _| ()).unwrap();
+        }
+    }
+    // What the last commit rested is owed by the next.
+    let (made, given_up, model) = write(&mut db, [0, 0], 20);
+    assert_eq!((made, given_up), (0, 1), "a commit after one that rested");
+    same("held open, owed", true, &model, &db);
+    // A bounds walk under a fill already given up waits for nothing.
+    let op = db.op();
+    db.r.fs().rests.set(WriterRests::NONE);
+    db.r.fs().abandoned.set(0);
+    let was = db.cipher_counts().unwrap().cache.given_up;
+    SAID_RESTS.set(Some(SaidRests {
+        work: [ms(0); 2],
+        rest: ms(10),
+        made: 0,
+    }));
+    for _ in 0..4 {
+        db.r.bounds_rest();
+    }
+    let made = SAID_RESTS.take().unwrap().made;
+    let given_up = db.cipher_counts().unwrap().cache.given_up - was;
+    assert_eq!((made, given_up), (0, 0), "a walk under a fill given up");
+    db.r.fs().abandoned.set(db.r.not_asked());
+    drop(op);
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    let pager = db.shared.pager.clone().unwrap();
+    crate::bytes::wait_for("the cache to come back", || !pager.crowded());
+    let (_, given_up, model) = write(&mut db, [0, 0], 10);
+    assert_eq!(given_up, 0, "a fill given up with nobody in its way");
+    same("let go", true, &model, &db);
+    same("let go, the handle", false, &model, &db);
+    drop((beside, db));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A commit reads nothing through a cache that is full at the least its
+/// room leaves it for a form's sake: the writer's blocks are given up, no
+/// wait is made, and what it wrote is read by the store and a handle.
+#[test]
+fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-floor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(15)),
+            memory_budget: Some(16 << 20),
+            upkeep: Upkeep::Inline,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    const N: u32 = 200_000;
+    let val = |i: u32, r: u32| -> Vec<u8> {
+        (0..15u64)
+            .flat_map(|j| {
+                (u64::from(i * 31 + r) + j * 0x9E37_79B9)
+                    .wrapping_mul(0x2545_F491_4F6C_DD1D)
+                    .to_le_bytes()
+            })
+            .collect()
+    };
+    for i in 0..N {
+        db.put(&rest_key(i), &val(i, 0));
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let handle = db.reader().unwrap();
+    let pager = db.shared.pager.clone().unwrap();
+    let hold = |on| pager.hold_evictor(on);
+    let counts = || pager.counts();
+    db.scan(b"", usize::MAX, |_, _| ()).unwrap();
+    // Full, with the evictor through with what the scan read.
+    let mut from = 0;
+    crate::bytes::wait_for("a cache full at its floor", || {
+        handle.scan(&rest_key(from), 1_000, |_, _| ()).unwrap();
+        from = (from + 1_000) % N;
+        // The evictor held from the look on: a turn of it begun over what
+        // the scan read gives back under the commit, and the cache is full
+        // no longer.
+        hold(true);
+        let full = pager.pressed() && !pager.crowded();
+        hold(full);
+        full
+    });
+    for i in (0..N).step_by(50) {
+        db.put(&rest_key(i), &val(i, 1));
+    }
+    let (was, put) = (counts(), pager::put_here());
+    db.commit().unwrap();
+    let now = counts();
+    assert!(pager.pressed(), "premise: full through the commit");
+    assert_eq!(
+        pager::put_here(),
+        put,
+        "bytes this thread read for a form's sake"
+    );
+    assert_eq!(now.breaths, was.breaths, "waits");
+    assert_eq!(now.given_up, was.given_up + 1);
+    hold(false);
+    for r in [&*db, &handle] {
+        let mut i = 0;
+        r.scan(b"", usize::MAX, |key, v| {
+            assert!(
+                key == rest_key(i) && v == val(i, u32::from(i % 50 == 0)),
+                "{key:?}"
+            );
+            i += 1;
+        })
+        .unwrap();
+        assert_eq!(i, N);
+    }
+    drop((handle, db));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Forms given up are dropped by the end of the writer's operation that gave
+/// them up, wherever it ends: a fill that fails past the look, a settle for
+/// a handle that does, and a freeze's walk of the bounds. Left to the next
+/// scan of the writer's, its settle stopped at the first look and the scan
+/// walked forms short of the writes after it.
+#[cfg(feature = "testing")]
+#[test]
+fn forms_given_up_are_dropped_wherever_the_writers_operation_ends() {
+    const N: u32 = 20_000;
+    // Alike past what a head holds, so that a walk of the bounds reads the
+    // keys themselves.
+    let key = |i: u32| format!("{:08} alike for the head {:04}", i / 1000, i % 1000).into_bytes();
+    for end in ["fill", "handle", "freeze"] {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-given-{end}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Db::create(
+            &dir,
+            Options {
+                encryption: Encryption::Cipher(vault::tests::cipher(15).cache_bytes(64 << 20)),
+                upkeep: Upkeep::Inline,
+                freeze_settles: true,
+                forms_settle_every: end != "handle",
+                partition_bytes: (end == "freeze").then_some(32 << 10),
+                l0_trigger: 100,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        for i in 0..N {
+            db.put(&key(i), b"old");
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let write = |db: &mut Db, at: u32| {
+            for i in (at..N).step_by(50) {
+                db.put(&key(i), b"new");
+            }
+        };
+        if end == "freeze" {
+            // A piece over every partition.
+            write(&mut db, 0);
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+        // The handle whose scans are what the writer keeps forms for.
+        let beside = db.reader().unwrap();
+        let scan = |r: &Reader, new: u32| {
+            let mut i = 0;
+            r.scan(b"", usize::MAX, |k, v| {
+                let want: &[u8] = if i % 50 < new { b"new" } else { b"old" };
+                assert!(k == key(i) && v == want, "{end}: {k:?} {v:?}");
+                i += 1;
+            })
+            .unwrap();
+            assert_eq!(i, N);
+        };
+        if end != "freeze" {
+            scan(&db, 0);
+            scan(&beside, 0);
+            write(&mut db, 0);
+            db.commit().unwrap();
+        }
+        scan(&beside, 1);
+        scan(&db, 1);
+        let gave = db.shared.abandons.load(AtomicOrdering::Relaxed);
+        match end {
+            "fill" => {
+                write(&mut db, 1);
+                reader_forms::SETTLE_FAILS.set(true);
+                db.commit().unwrap();
+            }
+            "handle" => {
+                write(&mut db, 1);
+                db.commit().unwrap();
+                // Few, and no scan before them: the commit files nothing.
+                for i in (1..N).step_by(500) {
+                    db.put(&key(i), b"new");
+                }
+                db.commit().unwrap();
+                reader_forms::SETTLE_FAILS.set(true);
+                drop(db.reader().unwrap());
+            }
+            _ => {
+                write(&mut db, 1);
+                db.commit().unwrap();
+                // The pieces' bounds the freeze's to walk.
+                {
+                    let _op = db.op();
+                    let pieces = db.r.segs().iter().filter(|s| s.level == 0);
+                    assert!(pieces.map(|p| p.bounds.forget()).count() > 0, "premise");
+                }
+                db.shared.pager.clone().unwrap().press();
+                db.seal().unwrap();
+            }
+        }
+        assert!(
+            !reader_forms::SETTLE_FAILS.take(),
+            "{end}: premise: no settle"
+        );
+        assert_eq!(
+            db.shared.abandons.load(AtomicOrdering::Relaxed),
+            gave + 1,
+            "{end}"
+        );
+        scan(&db, 2);
+        scan(&beside, 2);
+        drop((beside, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A commit that waits for room, which a seal's landing or a merge's makes,
+/// puts what it waits for ahead of the readers of the cache for the length
+/// of its wait and no longer.
+#[cfg(feature = "testing")]
+#[test]
+fn a_commit_waiting_for_room_puts_the_merges_ahead() {
+    let mut db = store_of_keys_sealed_at("hurry", 100, 64 << 10);
+    let (sh, pager) = (db.shared.clone(), db.shared.pager.clone().unwrap());
+    assert_eq!(pager.hurried(), 0);
+    let blocked = |sh: &Shared| sh.seal_counts.blocked_joins.load(AtomicOrdering::Relaxed);
+    let was = blocked(&sh);
+    db.hold_seal_landing(true);
+    let seen = std::thread::scope(|scope| {
+        let looker = scope.spawn(|| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut seen = false;
+            while !seen && std::time::Instant::now() < end {
+                seen = pager.hurried() > 0;
+                std::thread::yield_now();
+            }
+            // The seals let go either way, so that the writer returns.
+            sh.seal_hold
+                .fetch_and(!SEAL_HOLD_LANDING, AtomicOrdering::AcqRel);
+            seen
+        });
+        for i in 0..20_000u32 {
+            db.put(&rest_key(i), &[7; 100]);
+            if i % 100 == 99 {
+                db.commit().unwrap();
+            }
+        }
+        looker.join().unwrap()
+    });
+    assert!(blocked(&sh) > was, "premise: a commit that waited");
+    assert!(seen, "waited behind the readers");
+    assert_eq!(pager.hurried(), 0, "past the wait");
+    db.flush().unwrap();
+    let dir = db.dir.clone();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The census counts a handle's outermost operation and none begun inside
 /// it, whatever the handle's depth carries beside the depth: a read while a
 /// cursor stands, whose store is under a cipher, and one in the callback of
@@ -2202,4 +2668,17 @@ fn a_kept_list_keeps_no_end_from_its_looks() {
     drop(db);
     let dir = format!("supdb-next-keys-kept-looks-{}", std::process::id());
     std::fs::remove_dir_all(std::env::temp_dir().join(dir)).unwrap();
+}
+
+/// Staged keys filed into a handle's list of the unsealed ones are read by no
+/// commit past a merge's landing, by the scans that walk what a rest allows
+/// (`kept_memory` has the same in the clear, and of a seal's landing).
+#[test]
+fn staged_keys_in_a_list_stay_with_who_filed_them_past_a_merge() {
+    let opts = super::kept_memory::merged_by_itself();
+    let db = store_of_keys_with("kept-filed", 3_000, opts);
+    let dir =
+        std::env::temp_dir().join(format!("supdb-next-keys-kept-filed-{}", std::process::id()));
+    super::kept_memory::staged_keys_beneath_a_merge(db, 3_000, |i| rest_key(i as u32));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -213,13 +213,19 @@ fn names(d: &Path) -> Vec<String> {
     v
 }
 
+/// Every file of `d` by its name, with its bytes.
+fn bytes(d: &Path) -> Vec<(String, Vec<u8>)> {
+    let read = |n: String| (n.clone(), std::fs::read(d.join(n)).unwrap());
+    names(d).into_iter().map(read).collect()
+}
+
 /// The calls a store cannot be without, refused for good: `Db::create`
 /// names the one before it has taken a write and leaves nothing a creation
 /// or an open would mistake for a store, and an open of a store made where
 /// the call was served names it in the same words.
 #[test]
 fn a_call_a_store_needs_is_refused_by_name_at_its_creation() {
-    use Calls::{All, SharedMaps};
+    use Calls::{Advice, All, SharedMaps};
     let calls = [
         ("mmap", SharedMaps, libc::ENODEV, false),
         ("flock", All(libc::SYS_flock), libc::ENOSYS, false),
@@ -232,6 +238,8 @@ fn a_call_a_store_needs_is_refused_by_name_at_its_creation() {
             true,
         ),
         ("getrandom", All(libc::SYS_getrandom), libc::ENOSYS, true),
+        ("madvise", Advice(libc::MADV_REMOVE), libc::EOPNOTSUPP, true),
+        ("madvise", Advice(libc::MADV_REMOVE), libc::EINVAL, true),
     ];
     for (form, one_file, cipher) in FORMS {
         for (call, refused, code, ciphers) in calls {
@@ -260,7 +268,7 @@ fn a_call_a_store_needs_is_refused_by_name_at_its_creation() {
             let mut model = Model::new();
             batch(&mut db, &mut model, 0).unwrap();
             drop(db);
-            let before = names(&d);
+            let before = bytes(&d);
             let e = under(refused, code, || Db::open(&d, mk()).err());
             // An open draws no key and may have nothing to sync.
             if let Some(e) = e {
@@ -269,10 +277,10 @@ fn a_call_a_store_needs_is_refused_by_name_at_its_creation() {
                     says.contains(call) && says.contains("a store needs"),
                     "{what}: open: {says}"
                 );
+                assert_eq!(bytes(&d), before, "{what}: the directory as found");
             } else {
                 assert!(["getrandom", "fdatasync"].contains(&call), "{what}: opened");
             }
-            assert_eq!(names(&d).is_empty(), before.is_empty(), "{what}");
             let db = Db::open(&d, mk()).unwrap_or_else(|e| panic!("{what}: open after: {e}"));
             holds(&db, &model, &what);
             drop(db);

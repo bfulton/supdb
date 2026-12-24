@@ -733,6 +733,19 @@ impl OrdIndex {
         Self::over(crate::db::vault::map(path)?, keys, Some(row_crc)).map_err(crate::Error::from)
     }
 
+    /// `open_bound` of an index that has no file, its `bytes` in memory: one an
+    /// open composed and had no room to write.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn open_in_memory(
+        bytes: &[u8],
+        keys: usize,
+        row_crc: u32,
+    ) -> crate::Result<OrdIndex> {
+        Self::over(crate::db::blocks::map_of(bytes)?, keys, Some(row_crc))
+            .map_err(crate::Error::from)
+    }
+
     /// `open` over a mapping already made: out of line, so that the counts
     /// name it whatever opens an index (`scripts/cost-hot.txt`).
     #[inline(never)]

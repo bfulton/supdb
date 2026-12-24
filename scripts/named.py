@@ -25,6 +25,10 @@ rows and figures. `docs/design.md` is also held to its length, WORDS at
 most, and its table "The source by file" to naming each file under `src/`
 once and no file that is gone.
 
+`docs/encryption.md` says under "What a change to the directory does" which
+test holds each line of its list. Each line names one at least, and each test
+it names is a test of a file the words above the list name.
+
 Exit 0 green, 1 red.
 """
 import os
@@ -34,6 +38,7 @@ import sys
 
 DOCS = ("docs/glossary.md", "docs/design.md")
 DESIGN = "docs/design.md"
+ENCRYPTION = "docs/encryption.md"
 WORDS = 6500
 GENERATED = ("bench/runs/", "docs/figures/")
 FENCE = re.compile(r"^(```|~~~).*?^\1[^\n]*$", re.M | re.S)
@@ -43,6 +48,9 @@ IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 ITEM = re.compile(rf"^{IDENT}(::{IDENT})+(\(\))?$")
 ONE = re.compile(rf"^{IDENT}(\(\))?$")
 HOLE = re.compile(r"<[^>]*>|\*|…|\.\.\.")
+HELD = "What a change to the directory does"
+TEST = re.compile(r"#\[test\]\n(?:\s*(?:#\[|//)[^\n]*\n)*\s*fn (\w+)\(")
+TESTLIKE = re.compile(r"^[a-z0-9]+(_[a-z0-9]+){2,}$")
 PATHLIKE = re.compile(r"^[\w./-]*(/|\.(rs|md|sh|py|txt|toml|yml|mjs|json))[\w./-]*$")
 
 
@@ -150,6 +158,25 @@ def check_length(name, text):
     return n, ([f"named: {name}: {n} words, past {WORDS}"] if n > WORDS else [])
 
 
+def check_held(name, text, src):
+    """Each line of the list under HELD names a test, and one of a file the
+    words above the list name: a path, or a module of the source."""
+    m = re.search(rf"^#+ {HELD}\n(.*?)(?=^#|\Z)", text, re.M | re.S)
+    head, *lines = re.split(r"^- ", m.group(1), flags=re.M) if m else [""]
+    if not lines:
+        return [f"named: {name}: no list under \"{HELD}\""]
+    files = [p for s in SPAN.findall(head) for p in ([s] if s in src.rust else src.module(s))]
+    tests = {t for p in files for t in TEST.findall(src.rust[p])}
+    out = []
+    for line in lines:
+        said = [s for s in SPAN.findall(line) if TESTLIKE.match(s)]
+        what = " ".join(line.split())[:60]
+        if not said:
+            out.append(f"named: {name}: no test holds \"{what}\"")
+        out += [f"named: {name}: `{s}` is no test of {', '.join(files)}" for s in said if s not in tests]
+    return out
+
+
 def tracked_source():
     ls = subprocess.run(("git", "ls-files", "-z"), capture_output=True, text=True, check=True)
     files, others = {}, []
@@ -201,6 +228,24 @@ def red():
         if got != want:
             print(f"named red: {what}: {got} lines, not {want}", file=sys.stderr)
             return 1
+    held = f"#### {HELD}\n\nEach held by a test (`src/lib.rs`, or `alpha`'s own):\n\n"
+    tests = Source({"src/lib.rs": "#[test]\nfn it_is_so() {}\nfn it_is_not_one() {}\n",
+                    "src/alpha.rs": "#[test]\n#[cfg(unix)]\nfn that_is_so() {}\n",
+                    "src/beta.rs": "#[test]\nfn it_is_elsewhere() {}\n"})
+    cases = [
+        ("each line held", held + "- one (`it_is_so`);\n- two\n  (`that_is_so`).\n", 0),
+        ("a line that names no test", held + "- one (`it_is_so`);\n- `two`.\n", 1),
+        ("a test of a file the words do not name", held + "- one (`it_is_elsewhere`).\n", 1),
+        ("a function that is no test", held + "- one (`it_is_not_one`).\n", 1),
+        ("a test that is gone beside one that is not", held + "- one (`it_is_so`, `it_was_so_once`).\n", 1),
+        ("no list", held, 1),
+        ("no section", "#### Another\n\n- one (`it_is_so`)\n", 1),
+    ]
+    for what, text, want in cases:
+        got = len(check_held("red", text, tests))
+        if got != want:
+            print(f"named red: {what}: {got} lines, not {want}", file=sys.stderr)
+            return 1
     if check_length("red", "word " * WORDS)[1] or not check_length("red", "word " * (WORDS + 1))[1]:
         print("named red: the length is not held at WORDS", file=sys.stderr)
         return 1
@@ -227,6 +272,11 @@ def main():
         if name == DESIGN:
             words, over = check_length(name, text)
             bad += over + check_table(name, text, src)
+    if os.path.exists(ENCRYPTION):
+        with open(ENCRYPTION, encoding="utf-8") as f:
+            bad += check_held(ENCRYPTION, f.read(), src)
+    else:
+        bad.append(f"named: {ENCRYPTION} is not there")
     for line in bad:
         print(line, file=sys.stderr)
     if not bad:

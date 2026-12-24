@@ -38,7 +38,9 @@ impl Drop for Leaving {
 
 /// The files of the log and the runs an open holds from before it gives
 /// their pages back, at most (`Db::drop_pages`): more than a state's tables
-/// leave, and few beside the descriptors a process has.
+/// leave, a file of each to a table, and few beside the least limit of
+/// descriptors a process is given (256, macOS's), which an open met before
+/// it held any.
 const HEARD_MAX: usize = 16;
 
 impl Db {
@@ -212,10 +214,6 @@ impl Db {
         self.mem_bytes += key.len() + value.len();
     }
 
-    /// Whether the next key could start a direct run: ordered ingest on,
-    /// the memtable empty, nothing of this batch staged before it. A seal
-    /// in flight is no bar -- the run's keys lie above the frozen table's,
-    /// and the run's own close joins the seal first.
     /// The empty live table replaced by an ordered one at a direct run's
     /// start: the writer's own act, carried at once as a freeze is -- the
     /// published forms by the publish (`set_mem_with`), the writer's own
@@ -381,10 +379,11 @@ impl Db {
     /// and before any segment is renamed into place: a `par-` or `pcs-`
     /// file -- names only a store with a manifest writes -- a data file
     /// that holds segments, or under a cipher a segment's envelope, which
-    /// only a slot names, is a store whose manifest is gone; anything else
-    /// is a store from before manifests, of format version 1, which this
-    /// release does not read (`STORE_FORMAT_OLDEST`), refused by `named`,
-    /// the directory the caller named.
+    /// only a slot names, or a log file laid in pages (`Wal::of_slots`), is
+    /// a store whose manifest is gone; anything else is a store from before
+    /// manifests, of format version 1, which this release does not read
+    /// (`STORE_FORMAT_OLDEST`), refused by `named`, the directory the caller
+    /// named.
     pub(super) fn no_slot_refusal(
         dir: &Path,
         named: &Path,
@@ -426,6 +425,14 @@ impl Db {
                 "refused: no manifest slot can be read, beside the envelopes of \
                      segments only a slot names; nothing was removed",
             ));
+        }
+        for n in listed.iter().filter(|n| Db::log_id(n).is_some()) {
+            if Wal::of_slots(&dir.join(n))? {
+                return Ok(err(&format!(
+                    "refused: no manifest slot can be read, beside the log file {n}, of a \
+                     store that had one from its creation; nothing was removed"
+                )));
+            }
         }
         Ok(check_store_format(named, 1).expect_err("version 1 is refused"))
     }
@@ -799,9 +806,7 @@ impl Db {
 
     /// The files `names`, whose pages the kernel keeps, made anew from what
     /// the open read of them (`vault::copy_held`), the manifest's slots before
-    /// the files they are held to, each durable but an
-    /// ordered index, which need not be where it is first written either:
-    /// torn, it is composed again from its segment (`Seg::open_ord`).
+    /// the files they are held to, each durable.
     ///
     /// Whether a copy was made, which may read otherwise than the open read:
     /// off Linux each is written again where it lies, and none is. `heard`'s
@@ -819,21 +824,13 @@ impl Db {
             .partition(|n| MANIFEST_SLOTS.contains(&n.as_str()));
         for name in slots.into_iter().chain(others) {
             let p = dir.join(name);
-            let taken = match vault::copy_held(&p, !name.ends_with(".oidx")) {
-                // Which no step after this syncs, written where it lies.
-                Ok(true) if Db::cov_range(name).is_some() => {
-                    vault::open(&p).and_then(|f| f.sync_data())
+            let taken = vault::copy_held(&p).and_then(|copy| {
+                copied |= copy;
+                match heard.iter_mut().find(|(n, _)| copy && n == name) {
+                    Some((_, f)) => vault::open_rw(&p).map(|new| *f = new),
+                    None => Ok(()),
                 }
-                Ok(true) => Ok(()),
-                Ok(false) => {
-                    copied = true;
-                    match heard.iter_mut().find(|(n, _)| n == name) {
-                        Some((_, f)) => vault::open_rw(&p).map(|new| *f = new),
-                        None => Ok(()),
-                    }
-                }
-                Err(e) => Err(e),
-            };
+            });
             taken.map_err(|e| not_taken(name, &e))?;
         }
         Ok(copied)
@@ -854,17 +851,18 @@ impl Db {
     pub(super) fn pending_whole(
         dir: &Path,
         opts: &Options,
+        in_clear: bool,
         names: &[String],
         kept: &mut Vec<String>,
         heard: &mut Vec<(String, vault::File)>,
     ) -> Result<bool> {
         let mut whole = true;
         // Opened before their pages go, for the open's sync of each
-        // (`sync_pending`), as the log's files are (`drop_pages`). None
-        // under a cipher: an envelope was synced before a slot named it.
+        // (`sync_pending`), as the log's files are (`drop_pages`). Under a
+        // cipher an envelope is synced before a slot names it, and the open
+        // syncs none.
         heard.clear();
-        let clear = vault::under(dir).is_none();
-        for name in names.iter().filter(|_| clear) {
+        for name in names.iter().filter(|_| in_clear) {
             match vault::open(dir.join(name)) {
                 Ok(f) => heard.push((name.clone(), f)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -951,19 +949,6 @@ impl Db {
         format!("cov-{a:016}-{b:016}")
     }
 
-    /// An open's sync of the store's directory. One that fails leaves the
-    /// mark that says so (`vault::DIR_LOST_MARK`): the names the failure was
-    /// for read as there until the machine stops, a sync asked again answers
-    /// `Ok` over them, and the next open makes each anew. The mark itself
-    /// asks for no sync, since past a stop the directory reads as the device
-    /// has it. Where the directory takes no new entry, nothing more is
-    /// promised than without it.
-    pub(super) fn sync_names(dir: &Path) -> Result<()> {
-        vault::sync_dir(dir).inspect_err(|_| {
-            let _ = vault::create(dir.join(vault::DIR_LOST_MARK));
-        })
-    }
-
     pub(super) fn cov_range(name: &str) -> Option<(u64, u64)> {
         let (a, b) = name.strip_prefix("cov-")?.split_once('-')?;
         let (a, b) = (a.parse::<u64>().ok()?, b.parse::<u64>().ok()?);
@@ -987,7 +972,7 @@ impl Db {
                 f.write_all(&note)?;
                 f.sync_data()?;
             }
-            Db::sync_names(dir)?;
+            vault::sync_dir(dir)?;
         }
         Ok(())
     }
@@ -1103,8 +1088,9 @@ impl Db {
     /// The run `id` an open recovered, made a piece where it lies and
     /// named live: over the last range, the whole range before the first
     /// partitioning, at the sequence the manifest covers, which it goes on
-    /// covering. The run's own file is finished as a clean close would
-    /// have finished it (`SegmentWriter::resume_run`), synced, and linked
+    /// covering. The run's own file, or a copy of it where the file has a name
+    /// this store did not give it (`vault::unshared`), is finished as a clean
+    /// close would have finished it (`SegmentWriter::resume_run`), synced, and linked
     /// under the piece's name, and the piece is named in a manifest of
     /// its own before this returns. The temp name is the caller's to
     /// remove, once the run's range is noted: until then an open that
@@ -1133,6 +1119,19 @@ impl Db {
             Some(lo) => format!("pcs-{id:08}-{sealed:016}-{lo}-.sup"),
             None => Db::seg_name(id, sealed),
         };
+        // The finish cuts and writes the file it is given. One with another
+        // name is a segment's already, a checkpoint's perhaps, where the
+        // unlink of the run's name never landed: a copy is finished, and
+        // `held`, which is of the file that was copied, only says that
+        // nothing of it was lost before the copy read it.
+        let copied = vault::unshared(tmp, &dir.join(format!("seal-{id:08}.tmp")))?;
+        let held = match held {
+            Some(h) if copied => {
+                h.sync_all()?;
+                None
+            }
+            h => h,
+        };
         let w = PieceWriter::resume_run(tmp, held, &Db::segment_opts(opts), run, run_start)?;
         // A piece, whose open takes the Bloom the finish composes.
         let (seg, ord, fact) = w.finish_unsynced_from(run, true)?;
@@ -1150,14 +1149,14 @@ impl Db {
         write_ord(dir, &name, &ord)?;
         // A link and not a rename: the temp name stays for the open after
         // a crash here. Nothing stands under the piece's name -- one an
-        // earlier open linked and no manifest named was swept with the
-        // orphans before any run was taken, and a name the manifest has
+        // earlier open linked and no manifest named was removed before any
+        // run was taken, and a name the manifest has
         // is a run this open does not finish -- so a file found there is
         // refused and not replaced.
         // Where links are refused the piece is a copy, synced before it
         // has its name.
         Db::name_run(dir, id, tmp, &name, None)?;
-        Db::sync_names(dir)?;
+        vault::sync_dir(dir)?;
         // What the finish's pass over the keys composed, for this open's
         // own open of the piece (`Seg::open_landed`): the walk held every
         // record to its marker and the finish read the section back for
@@ -1656,7 +1655,7 @@ impl Db {
             // inside them, as it would a log past the end of history.
             if run.is_empty() {
                 vault::remove_emptied(&tmp)?;
-                Db::sync_names(dir)?;
+                vault::sync_dir(dir)?;
                 break;
             }
             let held = heard.iter().position(|(n, _)| tmp.ends_with(n));
@@ -1733,6 +1732,11 @@ impl Db {
         np == 0 || key >= segs[np - 1].lo.as_slice() || self.opts.run_opens_below_fence()
     }
 
+    /// Whether the next key could start a direct run: ordered ingest on,
+    /// the memtable empty, nothing of this batch staged before it. A seal
+    /// in flight is no bar -- the run's keys lie above the frozen table's,
+    /// and seals land in the order handed.
+    ///
     /// Never asked over a shared live table, whose writes go to it before
     /// this is reached (`append_pinned`): a run's ordered table takes the
     /// live one's place, and a handle may be writing the shared one.
@@ -2165,16 +2169,41 @@ impl Db {
             let mut l = std::mem::take(&mut self.shared_local);
             let done = self.r.cond_shared(&mut l, self.r.state(), key, expect, w);
             self.shared_local = l;
-            match done? {
-                CondWrite::Applied => return Ok(true),
-                CondWrite::Refused => return Ok(false),
-                // Asked again of a fresh table, as `write_shared_own` asks.
-                CondWrite::Full => {
-                    self.seal()?;
-                    self.own_seal_hold();
-                }
+            let failed = match done {
+                Ok(CondWrite::Applied) => return Ok(true),
+                Ok(CondWrite::Refused) => return Ok(false),
+                Ok(CondWrite::Full) => None,
+                Err(e) => Some(e),
+            };
+            // Asked again of a fresh table where `write_shared_own` asks: a
+            // refusal already told is no answer of this write's, and a batch
+            // refused stays so, its error the commit's to answer.
+            let told = self.table_told();
+            if let Some(e) = &self.pending_err {
+                return Err(vault::copied(e));
             }
+            if let (Some(e), false) = (failed, told) {
+                return Err(e);
+            }
+            self.seal()?;
+            self.own_seal_hold();
         }
+    }
+
+    /// Whether the refusal the live table keeps (`MemTable::shared_refusal`)
+    /// has been told to a write of the writer's, and from here on it has.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn table_told(&mut self) -> bool {
+        let mem = self.mem();
+        let refused = mem
+            .shared
+            .as_deref()
+            .filter(|_| mem.shared_refusal().is_some());
+        let Some(table) = refused.map(|st| st.uid) else {
+            return false;
+        };
+        std::mem::replace(&mut self.refusal_told, table) == table
     }
 
     /// The hold point of `Reader::hold_own_seals`, in the writer's own
@@ -2248,8 +2277,18 @@ impl Db {
                 return;
             }
             // Full for a block refused: the batch's refusal, not a seal and
-            // a write again into a table that would meet it too.
-            if let Some(e) = self.mem().shared_refusal() {
+            // a write again into a table that would meet it too. Once a
+            // commit or a rollback has answered it for this table, a batch
+            // after takes a table of its own, as past a full one.
+            let told = self.table_told();
+            // A batch refused already is left as it is: a seal would answer
+            // for its commit, and the error put back would no longer say
+            // that it goes with the batch (`pending_refusal`).
+            if self.pending_err.is_some() {
+                self.shared_local = l;
+                return;
+            }
+            if let (Some(e), false) = (self.mem().shared_refusal(), told) {
                 self.shared_local = l;
                 return self.refuse_write(e);
             }
@@ -2354,11 +2393,12 @@ impl Db {
     /// a failure of it does not fail the commit that came before it. It is
     /// answered elsewhere:
     ///
-    /// - By the next `commit`, once, which commits nothing: a seal that
-    ///   failed, or a merge that writes made due and that failed for
-    ///   anything but want of room. So a store with a damaged segment
-    ///   that is due to be merged, and nothing else due, refuses one commit
-    ///   for each seal that lands.
+    /// - By the next `commit`, once, which commits nothing: a seal refused
+    ///   before its table was handed over, for a fresh table or a log file
+    ///   that could not be made, or a merge that writes made due, or a
+    ///   promotion of pieces to partitions, that failed for anything but want
+    ///   of room. So a store with a damaged segment that is due to be merged,
+    ///   and nothing else due, refuses one commit for each seal that lands.
     /// - By no commit, and only by the `settle` or the `flush` that waits
     ///   for it: a merge, or a promotion of pieces to partitions, that
     ///   failed for want of room, which a `flush`, a `settle` or a later
@@ -2662,10 +2702,11 @@ impl Db {
 
     /// A failed commit of an ordered run's batch (`commit_direct`). With
     /// no run open the failure came before any file took a record -- the
-    /// run's file could not be made -- and the batch is dropped as any
-    /// is. With one open, its writer has taken some of the batch, and the
-    /// batch is taken back out of the run (`unwrite_run_batch`); where
-    /// that cannot be done the failure is kept (`Db::lost`). Under a kept
+    /// run could not be begun, and its file is gone (`run_not_begun`) --
+    /// and the batch is dropped as any is. With one open, its writer has
+    /// taken some of the batch, and the batch is taken back out of the run
+    /// (`unwrite_run_batch`); where that cannot be done the failure is kept
+    /// (`Db::lost`). Under a kept
     /// failure, that one or the one the commit met (the run's failed
     /// fdatasync, the log's under a cipher), the run's file and its writer
     /// are left as they stand, and the batch is cut out of the table
@@ -2688,7 +2729,7 @@ impl Db {
             // own failure: that is the one a caller acts on.
             match self.unwrite_run_batch() {
                 Ok(()) => return e,
-                Err(_) => self.keep_lost(e),
+                Err(_) => self.keep(kept_answer(KEPT_RUN, &e)),
             }
         };
         self.cut_run_at_mark();
@@ -2781,17 +2822,23 @@ impl Db {
         let mem = self.r.mem().clone();
         let n = mem.committed_len();
         if n > 0 {
-            // Room for the run's table before anything of it is taken.
+            // Room for the run's table before anything of it is taken. The
+            // first error the wait met is owed once it is over: put back
+            // before, it would be what the wait meets next, without a park.
+            let mut met = None;
             while let Err(e) = self.land_seal() {
                 self.rehold();
                 let room = self.state().frozen.len() < FROZEN_CAP;
                 if !room && self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
                     return Err(e);
                 }
-                self.owe(e);
+                met.get_or_insert(e);
                 if room {
                     break;
                 }
+            }
+            if let Some(e) = met {
+                self.owe(e);
             }
         }
         let mut d = self
@@ -3177,6 +3224,8 @@ impl Db {
                 self.forget_cut_entries();
                 return Ok(());
             }
+            // As `unwrite_run_batch`'s wait.
+            let mut met = None;
             while let Err(e) = self.land_seal() {
                 self.rehold();
                 let room = self.state().frozen.len() < FROZEN_CAP;
@@ -3184,10 +3233,13 @@ impl Db {
                     Db::drop_kept(e);
                     return Err(self.answer_kept());
                 }
-                self.owe(e);
+                met.get_or_insert(e);
                 if room {
                     break;
                 }
+            }
+            if let Some(e) = met {
+                self.owe(e);
             }
             self.r
                 .mem()
@@ -3309,6 +3361,61 @@ impl Db {
         Ok(())
     }
 
+    /// A run's writer over its file, made here or found made ahead, with
+    /// where the run stands said in the head, and the watch of the file. The
+    /// writer is dropped where a step of it fails (`run_not_begun`).
+    #[inline(never)]
+    fn begin_run(
+        &mut self,
+        tmp: &Path,
+        opts: &SegmentOptions,
+        memory_file: bool,
+    ) -> Result<(PieceWriter, Option<vault::Watch>)> {
+        let mut w = PieceWriter::create(tmp, opts, 0, self.opts.inline_bytes)?;
+        // Where each commit syncs, its sync has covered every block.
+        if self.opts.sync != SyncPolicy::Always {
+            w.set_gives_up();
+        }
+        let watch = Db::run_watch(tmp, memory_file)?;
+        w.0.out.fault |= std::mem::take(&mut self.run_fault_open);
+        // Where the run stands in the history: its records take the
+        // sequence numbers from here, one each, as they commit. And
+        // whether everything before it is behind a sync as it begins
+        // -- nothing in the log unsynced, no file of the log or run
+        // that closed loose, no name owed a barrier -- which is what
+        // a sync by policy would find nothing to do for: the open
+        // refuses a gap before a run that says so (`RUN_NOTE_CHAINED`).
+        let chained = !self.owes_sync();
+        w.set_run_start(self.wal.seq, chained, self.run_seed)?;
+        // The table keeps the keys; the writer counts them and the
+        // close reads them from there.
+        w.set_deferred_keys()?;
+        w.set_marks(true);
+        Ok((w, watch))
+    }
+
+    /// `begin_run` failed: the file it made taken back, since no run is
+    /// open to close over it, and the failure answered. A file that took
+    /// bytes is emptied behind a sync before its name goes, as a run with
+    /// nothing committed is (`unwrite_run_batch`): a head that says where
+    /// the run starts is a run to the open, beside the next one, which
+    /// starts at the same sequence. One that cannot be is kept.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn run_not_begun(&mut self, tmp: &Path, e: std::io::Error) -> std::io::Error {
+        let bytes = match vault::len(tmp) {
+            Ok(n) => n > 0,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        };
+        if bytes {
+            if let Err(e) = SegmentWriter::empty_run(tmp) {
+                return self.keep_lost(e);
+            }
+        }
+        let _ = vault::remove_file(tmp);
+        e
+    }
+
     /// `commit_direct` with a batch for the run's file.
     #[inline(always)]
     pub(super) fn commit_run_batch(&mut self) -> Result<()> {
@@ -3354,29 +3461,13 @@ impl Db {
             };
             let mut opts = Db::segment_opts(&self.opts);
             self.shared.job_buffers(&mut opts);
-            let mut w = PieceWriter::create(&tmp, &opts, 0, self.opts.inline_bytes)?;
-            // Where each commit syncs, its sync has covered every block.
-            if self.opts.sync != SyncPolicy::Always {
-                w.set_gives_up();
-            }
             // A run whose file is a memory file until its envelope has no
             // file to watch.
             let memory_file = self.r.mem().after & RUN_LOGGED != 0;
-            let watch = Db::run_watch(&tmp, memory_file)?;
-            // Where the run stands in the history: its records take the
-            // sequence numbers from here, one each, as they commit. And
-            // whether everything before it is behind a sync as it begins
-            // -- nothing in the log unsynced, no file of the log or run
-            // that closed loose, no name owed a barrier -- which is what
-            // a sync by policy would find nothing to do for: the open
-            // refuses a gap before a run that says so (`RUN_NOTE_CHAINED`).
-            let chained = !self.owes_sync();
-            w.set_run_start(self.wal.seq, chained, self.run_seed)?;
-            // The table keeps the keys; the writer counts them and the
-            // close reads them from there.
-            w.set_deferred_keys()?;
-            w.set_marks(true);
-            w.0.out.fault |= std::mem::take(&mut self.run_fault_open);
+            let (w, watch) = match self.begin_run(&tmp, &opts, memory_file) {
+                Ok(made) => made,
+                Err(e) => return Err(self.run_not_begun(&tmp, e)),
+            };
             self.direct = Some(Direct {
                 w,
                 tmp,
@@ -3729,6 +3820,7 @@ impl Db {
 
     /// `close_direct` once the frozen list has room for the run's table.
     pub(super) fn close_direct_with_room(&mut self) -> Result<()> {
+        self.lock.ask_dir();
         // The fresh live table made first, so a block refused leaves the
         // run and its table as they stand.
         let fresh = std::sync::Arc::new(self.fresh_table()?);

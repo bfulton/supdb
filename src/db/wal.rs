@@ -990,6 +990,10 @@ pub(super) const FAIL_SYNC_DIR: u8 = 4;
 pub(super) const WATCH_SYNC_LIVE: u8 = 8;
 /// The handle a loose rotation keeps of the file it closes is refused.
 pub(super) const FAIL_KEEP_LOOSE: u8 = 16;
+/// The write that chains a loose file's header is refused (`Wal::chain`).
+pub(super) const FAIL_CHAIN: u8 = 32;
+/// The watch is told at a rotation's barrier (`Db::rotation_barrier`).
+pub(super) const WATCH_ROTATION: u8 = 64;
 
 /// The most plaintext one sealed log record holds: its length's word.
 #[cfg(feature = "cipher")]
@@ -1011,12 +1015,15 @@ pub(super) const KEPT_PREFIX: &str =
     "the store refuses every commit, sync, flush and settle until it is reopened";
 
 /// What failed, as a kept failure names it: the log's sync or a write of
-/// it that could not be put back (`Db::keep_lost`); a seal's step
+/// it that could not be put back (`Db::keep_lost`); a write of a run of
+/// ordered ingest that could not be (`Db::run_commit_failed`); a seal's step
 /// (`Maint::stop_seals`); a manifest slot's write or fdatasync; any other
 /// sync or barrier, which `vault` marks (`vault::SyncFailed`); and the
 /// segment work's thread, gone (`Db::go_away`).
 pub(super) const KEPT_LOG: &str =
     "the log may not hold what the store acknowledged after a device error";
+pub(super) const KEPT_RUN: &str =
+    "a batch whose write failed could not be taken back out of its run of ordered ingest";
 pub(super) const KEPT_SEAL: &str = "a seal failed to make its segments durable";
 pub(super) const KEPT_SLOT: &str = "a manifest slot failed to be written and synced";
 pub(super) const KEPT_SYNC: &str = "a sync of the store's files failed";
@@ -1378,19 +1385,21 @@ impl Wal {
     }
 
     /// Whether the first log file, or its spare, at `path` holds no frame
-    /// and no word of one: nothing, or zeroes, or a header whose page names
-    /// no durable sequence with zeroes behind it. A header that does not
-    /// check out is a file something was lost from.
+    /// and no word of one: nothing, or zeroes, or a header, a plain log's or
+    /// a sealed one's of either form, whose page names no durable sequence
+    /// with zeroes behind it. A header that does not check out is a file
+    /// something was lost from. A sealed header's key is not asked for: a
+    /// record behind it is no zeroes.
     pub(super) fn holds_nothing(path: &Path) -> Result<bool> {
         let mut f = vault::open(path)?;
         let zero = |b: &[u8]| b.iter().all(|&b| b == 0);
         let mut head = Vec::new();
-        (&mut f)
-            .take(8 + WAL_PAGE_HEAD as u64)
-            .read_to_end(&mut head)?;
-        let fresh = head.starts_with(WAL_HEAD)
-            && wal_page_durable(head.get(8..).unwrap_or_default(), 0, 0) == Some(0);
-        if !fresh && !zero(&head) {
+        (&mut f).take(WAL_PAGE).read_to_end(&mut head)?;
+        let own = Wal::head_len(&head).unwrap_or(0);
+        let rest = head.split_off((own + WAL_PAGE_HEAD).min(head.len()));
+        let fresh =
+            own > 0 && wal_page_durable(head.get(own..).unwrap_or_default(), 0, 0) == Some(0);
+        if !(fresh || zero(&head)) || !zero(&rest) {
             return Ok(false);
         }
         let mut b = vec![0u8; 1 << 16];
@@ -1401,6 +1410,17 @@ impl Wal {
                 _ => return Ok(false),
             }
         }
+    }
+
+    /// Whether the log file at `path` begins with a header that says it is
+    /// laid in pages (`WAL_PAGED`), as this release and v0.1.0 write one and
+    /// no store of format version 1 has: a log of a store with slots.
+    pub(super) fn of_slots(path: &Path) -> Result<bool> {
+        let mut head = Vec::new();
+        vault::open(path)?
+            .take(WAL_MAGIC.len() as u64)
+            .read_to_end(&mut head)?;
+        Ok(Wal::head_len(&head).is_some() && wal_paged(&head))
     }
 
     /// Take a retired file as the new WAL: write a fresh header over its
@@ -2810,13 +2830,18 @@ impl Wal {
     /// descriptor to spare can sync. The byte reaches the device with the
     /// file's next sync, which is what follows it (`Db::sync_wal`).
     ///
-    /// `trace` is a test's (`Db::trace_wal_syncs`), told of the rewrite.
+    /// `trace` is a test's (`Db::trace_wal_syncs`), told of the rewrite, and
+    /// so is `fail` (`Db::fail_next_wal_header`).
     ///
     /// Under a cipher the key is wrapped as of the kind, and the header is
     /// written whole from the kind on, in one write inside its first
     /// sector: a power loss before the sync leaves the loose header or the
     /// chained one, each opening as itself (`Wal::sealed`).
-    pub(super) fn chain(&mut self, trace: &mut Option<Vec<(PathBuf, Option<u64>)>>) -> Result<()> {
+    pub(super) fn chain(
+        &mut self,
+        trace: &mut Option<Vec<(PathBuf, Option<u64>)>>,
+        fail: &mut u8,
+    ) -> Result<()> {
         if !self.loose {
             return Ok(());
         }
@@ -2848,11 +2873,13 @@ impl Wal {
                 at + w.len()
             }
         };
-        let at = WAL_HEAD.len() as u64;
-        if self.fail_next.is_some() {
-            return Err(self.fail_injected(at, &[], 0));
+        if *fail & FAIL_CHAIN != 0 {
+            *fail &= !FAIL_CHAIN;
+            return Err(std::io::Error::other(
+                "injected: the log's header was not written",
+            ));
         }
-        self.file.write_all_at(&head[..n], at)?;
+        self.file.write_all_at(&head[..n], WAL_HEAD.len() as u64)?;
         // The next write into page 0 names no less (`ride`).
         if self.enc.is_none() && self.run_end > 0 && self.paged {
             self.durable = known;
@@ -3431,7 +3458,7 @@ impl Wal {
             any = true;
         }
         if any {
-            Db::sync_names(dir).map_err(|e| {
+            vault::sync_dir(dir).map_err(|e| {
                 vault::reworded(
                     &e,
                     format!(
@@ -4159,7 +4186,8 @@ pub(super) enum RunSpare {
 /// committed so far and this run's records are before it
 /// (`Db::sync_wal`), and the directory with it where no barrier has
 /// promised the temp name yet (`named`, the run's own at its close); one
-/// whose temp name is gone landed durable and needs nothing.
+/// a landing has noted retired (`Shared::note_retired`) is forgotten and
+/// needs nothing.
 pub(super) struct LooseRun {
     pub(super) tmp: PathBuf,
     pub(super) file: vault::Watch,

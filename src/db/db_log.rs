@@ -358,13 +358,14 @@ impl Db {
     /// header says so (`WAL_LOOSE_RUN`), so that a replay which finds the
     /// run short ends the log at that file's start and nowhere inside one.
     pub(super) fn rotate_wal_as(&mut self, after_run: bool) -> Result<()> {
+        self.lock.ask_dir();
         // The store's first log file is named durably before there is a
         // second: a slot that names none needed reads the second with the
         // first gone as the first retired (`Db::log_refusal`). A creation
         // has named it, and an open has where it replayed a frame of the
         // file; the name of one with a header alone it leaves owed.
         if self.wal_id == 0 {
-            self.wal_dir_barrier()?;
+            self.rotation_barrier()?;
         }
         // What the log holds goes to the file it committed under, less
         // what a durable segment has covered: the next file's seed would
@@ -453,8 +454,18 @@ impl Db {
         if loose {
             Ok(())
         } else {
-            self.wal_dir_barrier()
+            self.rotation_barrier()
         }
+    }
+
+    /// `wal_dir_barrier` for a rotation, which waits on the device as
+    /// `sync_wal` does and says that it holds nothing as it does.
+    fn rotation_barrier(&mut self) -> Result<()> {
+        let _io = self.r.unlend();
+        if self.fail_log_sync & WATCH_ROTATION != 0 {
+            self.log_sync_watched();
+        }
+        self.wal_dir_barrier()
     }
 
     /// `sync_wal`'s part for the files and runs left loose, those a landing
@@ -529,7 +540,8 @@ impl Db {
         if !self.loose_wals.is_empty() || !self.loose_runs.is_empty() {
             self.sync_loose()?;
         }
-        self.wal.chain(&mut self.wal_trace)?;
+        self.wal
+            .chain(&mut self.wal_trace, &mut self.fail_log_sync)?;
         // What the log holds written first (`SyncPolicy::Explicit`), less
         // what a durable segment covers, which the commit every caller has
         // just made dropped (`log_commit`): a write that fails is put back,
@@ -647,7 +659,7 @@ impl Db {
         // (`vault::HeldDir::failed_here`).
         let r = if self.fail_log_sync & FAIL_SYNC_DIR != 0 {
             self.fail_log_sync &= !FAIL_SYNC_DIR;
-            self.dir_held.failed_here();
+            self.dir_held.failed_unmarked();
             Err(std::io::Error::other(
                 "injected: the log directory's fsync failed",
             ))
@@ -656,12 +668,12 @@ impl Db {
             .fail_dir_barrier
             .swap(false, AtomicOrdering::AcqRel)
         {
-            self.dir_held.failed_here();
+            self.dir_held.failed_unmarked();
             Err(std::io::Error::other(
                 "the directory's sync failed (injected)",
             ))
         } else {
-            self.dir_held.sync()
+            self.dir_held.sync_unmarked()
         };
         if let Err(e) = r {
             self.guard_names(e)?;
@@ -788,7 +800,7 @@ impl Db {
             );
             // A mark for the next open, made after the failure so that a
             // sync can cover it: in the same boot the names the failure was
-            // for read as there, and that open guards them
+            // for read as there, and that open makes them anew
             // (`vault::DIR_LOST_MARK`). Where the directory takes no new entry
             // either, nothing more is promised than without it.
             if vault::create(self.dir.join(vault::DIR_LOST_MARK)).is_ok() {
