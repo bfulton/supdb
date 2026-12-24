@@ -297,6 +297,43 @@ FASTER's own single operation, supdb's a read and a put no other thread's
 write of the key comes between, and a read and then a write for every other
 arm.
 
+**What the checkpoint does to the pass after it.** The fold-over is a
+constant of FASTER's class (`fold_over_snapshot`), and no option of the open
+or of the checkpoint chooses its other kind, the snapshot, which writes the
+log to a file of its own and leaves the records updated in place. The suite
+measures engines as released, so `faster` keeps the fold-over, and every
+pass begins with a store whose every record is read-only. Two settings
+beside it say what that costs. `faster-nocheckpoint`, opened by name, is
+`faster` whose `sync` does nothing, and so has put its load on no device.
+The snapshot is a scratch build with the one line of `src/core/faster.h`
+changed to `fold_over_snapshot = false`; it is no arm.
+
+Over `faster`, at ten thousand, a hundred thousand, three hundred thousand
+and a million keys, the first of two sittings and one:
+
+| | no checkpoint | the snapshot kind |
+|---|---|---|
+| Ordered load | 5.8, 1.5, 1.3, 1.2 | 1.06, 1.00, 0.96, 0.96 |
+| Shuffled load | 5.5, 1.5, 1.2, 1.2 | 0.99, 1.00, 1.01, 0.98 |
+| Updates beside a reader | 0.8, 1.4, 1.6, 1.6 | 0.8, 1.2, 1.6, 1.5 |
+| The lag sweep's bursts over every key | 1.1, 1.2, 1.4, 1.4 | 1.1, 1.2, 1.4, 1.4 |
+| The same over a hundredth of them | 1.4, 1.2, 1.2, 1.3 | 1.0, 1.1, 1.2, 1.3 |
+
+The point reads, the mixes and the `threads` workloads are level under both
+but for a cell here and there. (`bench/scripts/pair.sh faster
+faster-nocheckpoint SIZE --reps 4 --passes
+load,read,read-threaded,mixes,mixes-scrambled,beside,mixes-threaded,lag`,
+and `bench/scripts/pair_builds.py` over the two builds with the same passes,
+six rounds and four at a million, at `a8854a4aa`.)
+
+The arm's keys are given to FASTER's own hash, which multiplies once an
+element, as eight elements of two bytes. As sixteen of one it reads points
+on one thread slower at every size, the others being 1.09x, 1.05x, 1.03x and
+1.05x at the four sizes above, and loads level, ordered and shuffled
+(`bench/scripts/pair_builds.py`, the two builds at `a8854a4aa` and
+`25f3741c3`, `--arms faster --passes
+load,read,read-threaded,mixes,mixes-scrambled,beside,mixes-threaded`).
+
 A store larger than memory is what FASTER's log is made for -- its tail in
 memory, the rest read from the device with `O_DIRECT`, past the page cache
 -- and it sizes its index and that tail at open and reads nothing of the
@@ -514,6 +551,17 @@ faster at ten thousand to three hundred thousand keys on loads, point reads,
 scans and most mixes, by the most at the smallest, and at a million level
 but for the durable scan on one thread, which is slower, and mix D, which is
 faster ([`EVIDENCE.md`](EVIDENCE.md#rocksdbs-settings-paired)).
+
+Under a memory limit the arms that flush are RocksDB's, since what a kept
+memtable holds is memory the block cache then lacks. With it kept
+`rocksdb-tuned-lz4` is level at three million keys under 1 GiB, where
+nothing presses on the limit, but for a faster mix D. At ten million it
+reads points at 0.67x and 0.81x, scans at 0.81x and 0.74x and runs mix C at
+0.65x and 0.62x, with four to five times the pages read again, and loads in
+order at 0.95x and 1.16x and shuffled at 1.01x and 0.97x
+(`bench/scripts/pair.sh rocksdb-tuned-lz4 rocksdb-tuned-lz4-memtable
+10000000 --bound 1073741824 --reps 2 --ops-div 10 --passes
+load,read,scan,mixes-scrambled,recover`, at `fea643e4c`).
 
 **What is not waited for.** A load's cell ends where the engine's `sync`
 returns, and what the engine still runs there is recorded, for every engine
