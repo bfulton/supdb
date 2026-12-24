@@ -1726,15 +1726,6 @@ impl Db {
         self.shared.open_synced.clone()
     }
 
-    /// A test's: whether a fault set by `fail_next_seal_sync` or
-    /// `fail_next_seal_dir_sync` is still waiting for the sync it fails.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn seal_sync_fault_pending(&self) -> bool {
-        self.shared.fail_seal_sync.load(AtomicOrdering::Acquire)
-            || self.shared.fail_seal_dir_sync.load(AtomicOrdering::Acquire)
-    }
-
     /// A test's: the live log's next write hands the file the first
     /// `after` bytes of what it writes and then fails, as a device error
     /// part way through the write would; at zero, a write that failed

@@ -8337,13 +8337,16 @@ fn a_flush_after_a_failed_presync_is_not_ok_whichever_way_its_seal_lands() {
 /// run's segment, whose trailer no fsync covered. `strict` closes a
 /// flush's run on the seal thread and answers the drain behind its durable
 /// landing (`Options::close_readable_inline` and `drain_answers_readable`
-/// off), whose failure the flush answers; as shipped the writer closes it
+/// off), whose failure the flush answers, in the words of whichever thread
+/// is heard first: the writer's sync of the records, made beside
+/// the seal's, hears of the seal's failure where it comes after. `held`
+/// keeps it until the seal's has failed. As shipped the writer closes it
 /// and the drain is answered with the segment written, its fsync still to
 /// come: held there, the flush answers `Ok`, which the records' own syncs
 /// earned, and the failure behind it is the next call's. It is kept from
 /// then on (`Db::lost`): a write after it is refused, and every commit,
 /// `sync` and `flush` answers it.
-fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
+fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
     eprintln!("ss_run_close_fails: {tag}");
     let d = scratch(&format!("dur-ss-runclose-{tag}"));
     let crash = scratch(&format!("dur-ss-runclose-{tag}-crash"));
@@ -8363,7 +8366,7 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
     let ino = run_ino(&db, &d);
     let synced = db.run_synced_bytes().expect("a run is open");
     db.fail_next_seal_sync();
-    let cause = "a test failed this seal's fsync";
+    let mut cause = "a test failed this seal's fsync";
     let early = by_flush && !strict;
     if early {
         db.hold_seal_sync(true);
@@ -8375,10 +8378,26 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
             db.seals_wedged() && !db.in_flight().0
         });
     } else if by_flush {
-        let e = db
-            .flush()
-            .err()
-            .unwrap_or_else(|| panic!("{tag}: the flush answered Ok over its seal's failure"));
+        db.hold_presync(held);
+        let e = std::thread::scope(|s| {
+            if held {
+                let h = db.reader().unwrap();
+                s.spawn(move || {
+                    wait_for("the seal's failure beside the held presync", || {
+                        h.presync_hold_state().1 && !h.seal_sync_fault_pending()
+                    });
+                    h.hold_presync(false);
+                });
+            }
+            db.flush().err()
+        })
+        .unwrap_or_else(|| panic!("{tag}: the flush answered Ok over its seal's failure"));
+        // One failure of one file, kept in the words of the sync that said
+        // it first, which every answer after gives again.
+        let told = "a sync of this file failed through another description";
+        if e.to_string().contains(told) {
+            cause = told;
+        }
         assert!(
             e.to_string().contains(cause),
             "{tag}: the flush answers its seal's failure: {e}"
@@ -8451,9 +8470,10 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
 
 #[test]
 fn a_runs_close_whose_fsync_failed_is_named_by_no_manifest() {
-    ss_run_close_fails("seal", false, false);
-    ss_run_close_fails("flush", true, true);
-    ss_run_close_fails("flushearly", true, false);
+    ss_run_close_fails("seal", false, false, false);
+    ss_run_close_fails("flush", true, true, false);
+    ss_run_close_fails("flushheld", true, true, true);
+    ss_run_close_fails("flushearly", true, false, false);
 }
 
 // ---------------------------------------------------------------------
