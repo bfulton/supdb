@@ -501,19 +501,6 @@ impl Reader {
         self.shared.trim_begun.load(AtomicOrdering::Acquire)
     }
 
-    /// Whether a step of the upkeep thread's pass is to stop and give
-    /// the forms up, checked where the steps
-    /// loop: an ask found now is noted in `FormsState::abandoned`, and one
-    /// noted before still holds. Two things ask. The writer, where a
-    /// publish kept fewer tables than the look is behind
-    /// (`Db::ask_abandon`), for an ask no scan has made stale -- a stale
-    /// one is cleared. And the pass's own pin, where the tables landed
-    /// since it pinned, each held by nobody but the pass, cost more than
-    /// `Options::upkeep_keep_bytes`: out of core a pass that resolves a
-    /// key a major fault runs for seconds, and the look stays current
-    /// while every table a landing retires waits behind its pin. Only on
-    /// the thread, since the writer's own look drops what was not kept
-    /// for it and its operations pin for one operation.
     /// Whether the writer wants its upkeep back while this pass holds it
     /// (`Options::upkeep_yields`): asked at a pass's steps, so that the
     /// writer waits for a step and not a pass. Off the thread, never.
@@ -570,6 +557,20 @@ impl Reader {
         false
     }
 
+    /// Whether a step of the upkeep thread's pass is to stop and give
+    /// the forms up, checked where the steps
+    /// loop: an ask found now is noted in `FormsState::abandoned`, and one
+    /// noted before still holds. Two things ask. The writer, where a
+    /// publish kept fewer tables than the look is behind
+    /// (`Db::ask_abandon`), for an ask no scan has made stale -- a stale
+    /// one is cleared. And the pass's own pin, where the tables landed
+    /// since it pinned, each held by nobody but the pass, cost more than
+    /// `Options::upkeep_keep_bytes`: out of core a pass that resolves a
+    /// key a major fault runs for seconds, and the look stays current
+    /// while every table a landing retires waits behind its pin. Only on
+    /// the thread, since the writer's own look drops what was not kept
+    /// for it and its operations pin for one operation.
+    ///
     ///
     /// In a store under a cipher every look is a rest as well
     /// (`abandon_slow`), and neither of the two tests a plain store's look
@@ -881,6 +882,8 @@ impl Reader {
         self.drop_blocks();
     }
 
+    /// Every cached block dropped, and the flag that says a write need not
+    /// look.
     pub(super) fn drop_blocks(&self) {
         self.shared.forms_events[0].fetch_add(1, AtomicOrdering::Relaxed);
         self.note_freed(self.fs().cache_bytes.get());
@@ -1054,8 +1057,6 @@ impl Reader {
             .collect()
     }
 
-    /// The canonical form of block `b` of partition `p`, for a
-    /// reader at the table's position; none where the slot is empty.
     /// The log position a canonical form must have been
     /// settled at for this handle to read it, or none where the handle
     /// may not read one at all. A handle with a slot holds the position
@@ -1072,6 +1073,8 @@ impl Reader {
             .load(AtomicOrdering::Acquire)
     }
 
+    /// The canonical form of block `b` of partition `p`, for a
+    /// reader at the table's position; none where the slot is empty.
     pub(super) fn canonical(&self, p: usize, b: usize) -> Option<&Cached> {
         let st = self.state();
         let e = st.forms.get(p)?.get(b)?.load(AtomicOrdering::Acquire);
@@ -1110,8 +1113,6 @@ impl Reader {
         }
     }
 
-    /// The writer installs `form` as block `b` of partition
-    /// `p`'s canonical form, retiring the one it replaces.
     /// A snapshot of the live memtable up to `to`, over this
     /// state, got the cheapest way that is correct: carried forward from
     /// `have` when it is a run of the same state that stops short of
@@ -1468,10 +1469,6 @@ impl Reader {
         }
     }
 
-    /// A scan the block path did not serve, counted for the seals
-    /// (`Shared::scans_merged`): the writer's at every scan, a handle's
-    /// once per commit, by the mark the block path keeps for its own
-    /// count, since a scan takes one path or the other within a state.
     /// Whether this scan takes the merge path with no forms kept
     /// (`Options::scan_forms_off_unreused`), the window's share taken at
     /// its start: forms given up where recent scans' start blocks recur
@@ -1695,6 +1692,10 @@ impl Reader {
         }
     }
 
+    /// A scan the block path did not serve, counted for the seals
+    /// (`Shared::scans_merged`): the writer's at every scan, a handle's
+    /// once per commit, by the mark the block path keeps for its own
+    /// count, since a scan takes one path or the other within a state.
     pub(super) fn note_merged_scan(&self) {
         if self.slot.is_some() {
             let now = (self.state().gen, self.mem().committed_log());
@@ -5297,17 +5298,6 @@ impl Reader {
         Ok(())
     }
 
-    /// PROTOTYPE: bookkeeping after a memtable write, when the block cache
-    /// is on: a rehash renumbers every slot the snapshot and the lists
-    /// hold, a created key joins the list of keys since the snapshot, and
-    /// while any partition has a table the key joins the writes the next
-    /// scan settles.
-    /// PROTOTYPE: a partition's table, made on its first touch: every
-    /// level-0 piece meeting its range walked once against its block
-    /// boundaries, the snapshot walked once, and the keys created since
-    /// the snapshot filed by block. Before this every block's build
-    /// seeked each of those sources from scratch: on one store of three
-    /// million keys, three microseconds of a seven microsecond build.
     /// The layout of the state's partition `seg` is, or its own blob id
     /// for a segment the state does not hold as a partition.
     pub(super) fn layout_of_seg(&self, seg: &Seg) -> u64 {
@@ -5320,6 +5310,12 @@ impl Reader {
             .unwrap_or_else(|| seg.blob.id())
     }
 
+    /// PROTOTYPE: a partition's table, made on its first touch: every
+    /// level-0 piece meeting its range walked once against its block
+    /// boundaries, the snapshot walked once, and the keys created since
+    /// the snapshot filed by block. Before this every block's build
+    /// seeked each of those sources from scratch: on one store of three
+    /// million keys, three microseconds of a seven microsecond build.
     pub(super) fn make_table(
         &self,
         seg: &Seg,

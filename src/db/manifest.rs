@@ -1648,8 +1648,10 @@ pub(super) fn manifest_write_slot_unsynced(
 /// file is there to say the crossing is done, since an open that finds
 /// both files makes nothing and fsyncs no directory before it removes
 /// what the manifest renamed into place stopped naming, and an open
-/// killed between the make and the fsync after it leaves both. `fail` is a test's (`Options::fail_open_dir_sync`):
-/// the fsync after the make fails, where one is made.
+/// killed between the make and the fsync after it leaves both.
+///
+/// `fail` is a test's (`Options::fail_open_dir_sync`): the fsync after the
+/// make fails, where one is made.
 pub(super) fn manifest_make_slots(dir: &Path, fail: bool, settle: bool) -> Result<()> {
     let mut made = false;
     for slot in MANIFEST_SLOTS {
@@ -2162,8 +2164,6 @@ mod store_format {
             .collect()
     }
 
-    /// A closed store of a thousand keys sealed into a segment, with the
-    /// newest of its manifests.
     /// The slot file a manifest of `seq` goes to beside `m`, the store's
     /// newest, as publishes after it would alternate: `m`'s own for a
     /// sequence of `m`'s parity, the other for the next.
@@ -2213,6 +2213,8 @@ mod store_format {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A closed store of a thousand keys sealed into a segment, with the
+    /// newest of its manifests.
     fn a_store(name: &str) -> (PathBuf, Manifest) {
         let d = fresh(name);
         let mut db = Db::create(&d, Options::default()).unwrap();

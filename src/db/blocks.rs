@@ -474,13 +474,6 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
     unsafe { std::alloc::dealloc(p, layout) };
 }
 
-/// What a table's blocks cost while they are out, in the allocator's bytes:
-/// the table's own count, the store's count over every table it has made
-/// and not yet freed, and the table's top, which a block that takes the
-/// table's count to it or past marks the table `full`
-/// (`Reader::room_top`). The top is set once, as the table is made, and
-/// is no bound on what a block may take: the table is sealed at the next
-/// commit, never refused a block.
 /// The ordering of a store-buffering pair's accesses (`Charge::add`,
 /// `Charge::set_top`): sequentially consistent, or relaxed in the bare
 /// copy a litmus runs to show what the ordering is for.
@@ -493,6 +486,13 @@ const fn pair_order<const FENCED: bool>() -> Ordering {
     }
 }
 
+/// What a table's blocks cost while they are out, in the allocator's bytes:
+/// the table's own count, the store's count over every table it has made
+/// and not yet freed, and the table's top, which a block that takes the
+/// table's count to it or past marks the table `full`
+/// (`Reader::room_top`). The top is set once, as the table is made, and
+/// is no bound on what a block may take: the table is sealed at the next
+/// commit, never refused a block.
 #[derive(Debug)]
 pub(crate) struct Charge {
     bytes: AtomicUsize,

@@ -887,6 +887,7 @@ fn a_shared_index_has_the_slots_it_was_asked_for_and_fills_at_half() {
 /// each may load the other's head unwritten and stop, the length one
 /// short with both written, and the next round's inserts carry it on,
 /// so it is read at every round's end.
+///
 /// The rounds of `rounds` whose length was short at their end, the
 /// writers' `advance_shared` fenced or bare (`ADVANCE_BARE`).
 fn advance_rounds(rounds: u64, bare: bool) -> u64 {

@@ -3910,16 +3910,8 @@ impl Maint {
         Ok(Some(named))
     }
 
-    /// Name the live set durably. Everything before this call is a file on
-    /// disk that nothing reaches; everything after it is the store.
-    ///
-    /// Never while a seal is between its phases: the live set then holds
-    /// segments whose seal has not ended, and may yet fail, and a manifest
-    /// naming them covers a sequence the WAL still has to hold. `collect` holds a
-    /// merge's landing back for that window, and the seal's own phase D
-    /// is the only landing that ends it.
-    /// `publish` for a drain's landing: the slot written and the sequence named, the fdatasync owed
-    /// (`sync_owed_slot`).
+    /// `publish` for a drain's landing: the slot written and the sequence
+    /// named, the fdatasync owed (`sync_owed_slot`).
     pub(super) fn publish_unsynced(&mut self) -> Result<()> {
         debug_assert!(
             !self.seal_between_phases(),
@@ -4287,6 +4279,14 @@ impl Maint {
         vault::sync_dir(tmp)
     }
 
+    /// Name the live set durably. Everything before this call is a file on
+    /// disk that nothing reaches; everything after it is the store.
+    ///
+    /// Never while a seal is between its phases: the live set then holds
+    /// segments whose seal has not ended, and may yet fail, and a manifest
+    /// naming them covers a sequence the WAL still has to hold. `collect` holds a
+    /// merge's landing back for that window, and the seal's own phase D
+    /// is the only landing that ends it.
     pub(super) fn publish(&mut self) -> Result<()> {
         // Nothing is named after a seal failed to make its segments
         // durable, and nothing here asks: the paths that write a manifest

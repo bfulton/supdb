@@ -214,10 +214,6 @@ impl Db {
         self.mem_bytes += key.len() + value.len();
     }
 
-    /// Whether the next key could start a direct run: ordered ingest on,
-    /// the memtable empty, nothing of this batch staged before it. A seal
-    /// in flight is no bar -- the run's keys lie above the frozen table's,
-    /// and the run's own close joins the seal first.
     /// The empty live table replaced by an ordered one at a direct run's
     /// start: the writer's own act, carried at once as a freeze is -- the
     /// published forms by the publish (`set_mem_with`), the writer's own
@@ -1145,8 +1141,8 @@ impl Db {
         write_ord(dir, &name, &ord)?;
         // A link and not a rename: the temp name stays for the open after
         // a crash here. Nothing stands under the piece's name -- one an
-        // earlier open linked and no manifest named was swept with the
-        // orphans before any run was taken, and a name the manifest has
+        // earlier open linked and no manifest named was removed before any
+        // run was taken, and a name the manifest has
         // is a run this open does not finish -- so a file found there is
         // refused and not replaced.
         // Where links are refused the piece is a copy, synced before it
@@ -1728,6 +1724,11 @@ impl Db {
         np == 0 || key >= segs[np - 1].lo.as_slice() || self.opts.run_opens_below_fence()
     }
 
+    /// Whether the next key could start a direct run: ordered ingest on,
+    /// the memtable empty, nothing of this batch staged before it. A seal
+    /// in flight is no bar -- the run's keys lie above the frozen table's,
+    /// and the run's own close joins the seal first.
+    ///
     /// Never asked over a shared live table, whose writes go to it before
     /// this is reached (`append_pinned`): a run's ordered table takes the
     /// live one's place, and a handle may be writing the shared one.
@@ -2350,8 +2351,8 @@ impl Db {
     /// answered elsewhere:
     ///
     /// - By the next `commit`, once, which commits nothing: a seal that
-    ///   failed, or a merge that writes made due and that failed for
-    ///   anything but want of room. So a store with a damaged segment
+    ///   failed, or a merge that writes made due, or a promotion of pieces
+    ///   to partitions, that failed for anything but want of room. So a store with a damaged segment
     ///   that is due to be merged, and nothing else due, refuses one commit
     ///   for each seal that lands.
     /// - By no commit, and only by the `settle` or the `flush` that waits

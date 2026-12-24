@@ -3622,8 +3622,6 @@ impl Options {
             && !self.adaptive_shape
     }
 
-    /// How a table's blocks are made, for `MemTable::new`.
-    /// How the store's tables make their blocks, from `pool`, the store's.
     /// The cap a fresh shared live table's values take: `shared_table_bytes`
     /// where it is set, and otherwise the seal's `threshold`.
     pub(super) fn shared_cap(&self, threshold: usize) -> usize {
@@ -4181,6 +4179,7 @@ impl Options {
         }
     }
 
+    /// How the store's tables make their blocks, from `pool`, the store's.
     pub(super) fn block_shape(&self, pool: &TablePool) -> BlockShape {
         BlockShape {
             index_populated: self.index_populated,

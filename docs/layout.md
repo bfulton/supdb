@@ -1179,7 +1179,7 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | run | Marker `named` | Set | used only by the search past the end (section 7.4) |
 | ordered index | `source` bits 34-63 | 0 | checked zero, as part of the whole word |
 | ordered index | `uniform`, `facts_at`, `facts_len` when unused | 0 | used: 0 means absent |
-| ordered index | Facts `flags` bits 2-63 | 0 | refused if set |
+| ordered index | Facts `flags` bits 2-63 | How many records have no value | used: a count past the keys, or at odds with bit 1, is refused, and the records are read (section 8.1) |
 | ordered index | Facts `row` bits 32-63 | 0 | checked zero, as part of the whole word |
 | form file | Page byte 23 | 0 | checked zero |
 | form file | Page `stored` bits ≥ `groups` | 0 | checked zero |

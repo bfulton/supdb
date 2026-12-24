@@ -571,12 +571,6 @@ impl Db {
         went
     }
 
-    /// `table`, a hashed memtable whose every write is committed and
-    /// which the writer writes into no more -- frozen, or handed by a
-    /// `sync` -- written out on a thread of its own and handed to the
-    /// segment work: the WAL rotated, so the table's frames end in the
-    /// file the landing retires, and the table cut at the partitions'
-    /// fences into one piece per range; the second half of `seal`.
     /// A seal's piece laid from the table's copy a batch of records at a
     /// time (`Options::seal_lays_runs`), where every key of it has one
     /// value, no tombstone, and a record `put_one` lays in one piece: the
@@ -732,6 +726,13 @@ impl Db {
 
     /// `table`, frozen, written out by a thread of its own as the segments
     /// that hold what was written below sequence `end_seq`.
+    ///
+    /// A hashed table, whose every write is committed and which the writer
+    /// writes into no more: frozen, or handed by a `sync`. The segments are
+    /// handed to the segment work. The WAL is rotated, so the table's frames
+    /// end in the file the landing retires, and the table is cut at the
+    /// partitions' fences into one piece per range; the second half of
+    /// `seal`.
     #[inline(never)]
     pub(super) fn seal_table(
         &mut self,
@@ -1276,10 +1277,12 @@ impl Db {
     /// level-0 count says so), and what is in memory is not sealed. For an
     /// experiment that wants a store in a known shape before it measures.
     ///
-    /// An `Ok` leaves no range due by its deletes and no merge put off: as
-    /// long as one is and cannot be merged,
-    /// for a full disk or a damaged segment, every settle tries it and
-    /// answers why, and reads, commits and flushes elsewhere go on.
+    /// An `Ok` leaves no range due by its deletes and no merge put off but
+    /// a join of small partitions or a fold of empty ones, which are
+    /// optional and answered to none (`Stats::merges_put_off`). As long as
+    /// another is and cannot be merged, for a full disk or a damaged
+    /// segment, every settle tries it and answers why, and reads, commits
+    /// and flushes elsewhere go on.
     ///
     /// A failure the store keeps (`SyncPolicy`, `Db::lost`) is the answer
     /// of the settle that meets it and of every settle after it until the
@@ -2610,8 +2613,6 @@ impl Db {
         )
     }
 
-    /// Scans through a caller's handle, and those of them
-    /// that took the block path at all.
     /// Blocks materialised by a caller's handle and by the
     /// engine's own; see `Shared::blk_reader`.
     pub fn blocks_built(&self) -> (u64, u64) {

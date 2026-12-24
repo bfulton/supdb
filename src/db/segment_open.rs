@@ -843,10 +843,6 @@ impl Seg {
         Ok(b)
     }
 
-    /// The Bloom for a level-0 piece, whether any of its extents carries
-    /// the tombstone flag and whether any of its records holds no value:
-    /// one walk of the key section for all three, which a piece pays for
-    /// the Bloom anyway.
     /// A level-0 piece's ordered index written again from its keys with the
     /// Bloom and tombstone flags its open walked for (`piece_facts`), so the
     /// next open under `KeyCheck::AtFirstRead` takes them from there: a new
@@ -905,11 +901,12 @@ impl Seg {
     /// index the open rebuilt from its keys, read unverified, is opened
     /// again so. The ordered index itself is checked at the open, as every
     /// open checks it. Out of line of every other open.
-    #[inline(never)]
+    ///
     /// `damage` is where a failure of one of its pieces is kept for the
     /// store (`StoreChecks`), and `carried` the checks the same file's reader
     /// under another name made, a promotion's: taken over, what was
     /// verified and what failed under them stands.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_first_read(
         dir: &Path,
@@ -1041,6 +1038,10 @@ impl Seg {
         Ok(seg)
     }
 
+    /// The Bloom for a level-0 piece, whether any of its extents carries
+    /// the tombstone flag and whether any of its records holds no value:
+    /// one walk of the key section for all three, which a piece pays for
+    /// the Bloom anyway.
     pub(super) fn bloom_and_tombs(
         blob: &Blob<MmapBytes>,
         walk: Walk,

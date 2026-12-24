@@ -4408,13 +4408,13 @@ impl Readers {
 const DELETED: usize = 1 << 30;
 
 impl MemTable {
-    /// The bytes the table's keys and values take in its arenas, for a
-    /// seal that says what its pieces will hold (`vault::expect`).
     /// The store's pool its blocks come from, for a test's refusal.
     pub(super) fn block_pool(&self) -> Option<std::sync::Arc<blocks::BlockPool>> {
         self.vals.src.pool().cloned()
     }
 
+    /// The bytes the table's keys and values take in its arenas, for a
+    /// seal that says what its pieces will hold (`vault::expect`).
     pub(super) fn arena_used(&self) -> usize {
         [&self.keys, &self.vals, &self.vals2]
             .iter()
@@ -6689,8 +6689,6 @@ impl MemTable {
         self.index().map(|idx| (idx, slot_of(hash, idx.mask)))
     }
 
-    /// `probe` for the writer's put: the entry holding `key`, or the vacant
-    /// slot its probe ended at, for `index_insert_at`.
     /// This table's hash of `key`, under the store's seed.
     #[inline(always)]
     pub(super) fn hash(&self, key: &[u8]) -> u64 {
@@ -6710,6 +6708,8 @@ impl MemTable {
         }
     }
 
+    /// `probe` for the writer's put: the entry holding `key`, or the vacant
+    /// slot its probe ended at, for `index_insert_at`.
     pub(super) fn probe_or_vacant(
         &self,
         hash: u64,

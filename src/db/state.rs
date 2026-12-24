@@ -414,8 +414,6 @@ impl Drop for State {
     }
 }
 
-/// What every handle on one store shares: the state, the reader table
-/// the writer frees against, and the mappings' advice mode.
 /// The store-level word that says which form a read takes (`zselect`):
 /// `GATE_RAW`, `GATE_CENSUS` or `GATE_Z`, pinned at the raw form by
 /// `ZPages::Off` and at the compact form by `ZPages::Always`, and moved by
@@ -563,6 +561,8 @@ pub(super) fn z_auto_inert(opts: &Options) -> bool {
     opts.zpages == ZPages::Auto && (!opts.publish_in_background || !cfg!(target_os = "linux"))
 }
 
+/// What every handle on one store shares: the state, the reader table
+/// the writer frees against, and the mappings' advice mode.
 pub(super) struct Shared {
     pub(super) state: crate::sync::AtomicPtr<State>,
     /// The cache a store under a cipher reads its files through

@@ -945,12 +945,12 @@ pub(super) struct FormsState {
     pub(super) over: std::cell::RefCell<Option<SyncedOver>>,
 }
 
-/// The live and the frozen memtables a handle's upkeep was last current
-/// over; see `FormsState::over`.
 /// Writes awaiting their settle, per table they were read from; see
 /// `FormsState::pending_frozen`.
 pub(super) type PendingFrozen = Vec<(std::sync::Arc<MemTable>, Vec<(u32, u32, bool, u32)>)>;
 
+/// The live and the frozen memtables a handle's upkeep was last current
+/// over; see `FormsState::over`.
 pub(super) struct SyncedOver {
     pub(super) mem: std::sync::Weak<MemTable>,
     pub(super) frozen: Vec<std::sync::Weak<MemTable>>,
@@ -1224,8 +1224,6 @@ pub struct Db {
     /// handles (`share`), which is made whole before it is published
     /// (`fresh_table`).
     pub(super) share_flip: std::cell::Cell<bool>,
-    /// Scratch for the run a value would encode as, measured at `append`
-    /// against the inline limit.
     /// An error from leaving order mid-batch, which `append` and `delete`
     /// cannot return: the next `commit` does. Also a rotation's, which
     /// comes after its commit's batch is written and must not be read as

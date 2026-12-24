@@ -1318,8 +1318,6 @@ fn replace_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
     })
 }
 
-/// A store opened with no cipher: refused where the directory is under
-/// one, since its files would read as damage, or as nothing.
 /// The words an open of a store under a cipher is refused with where it is
 /// given none: where the library has the cipher, the option to give; where
 /// it has not, the feature it was built without.
@@ -1331,6 +1329,8 @@ const MARKED_REFUSAL: &str =
     "the store is kept under a cipher, and this build of the library has no cipher: \
      build supdb with its `cipher` feature to open it";
 
+/// A store opened with no cipher: refused where the directory is under
+/// one, since its files would read as damage, or as nothing.
 pub(crate) fn refuse_marked(dir: &Path) -> Result<()> {
     if dir.join(MARKER).exists() {
         return Err(Error::new(ErrorKind::PermissionDenied, MARKED_REFUSAL));
@@ -7944,8 +7944,8 @@ pub(crate) fn sync_made(made: &Path, refused: Error) -> Result<()> {
 }
 
 /// A file's bytes made durable: an fsync of the file through `held`, a
-/// description its caller had of it, or opened for it. The open's, for a pending segment it adopts and that segment's ordered
-/// index, before the slot that names them durable.
+/// description its caller had of it, or opened for it. The open's, for a
+/// pending segment it adopts, before the slot that names it durable.
 pub(crate) fn sync_file(path: impl AsRef<Path>, held: Option<&File>) -> Result<()> {
     door("syncs a file");
     let path = path.as_ref();

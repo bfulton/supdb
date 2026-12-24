@@ -179,7 +179,8 @@ as any store's are.
 
 A file's bytes are checked where they are decrypted. What a change to the
 directory made without the key does, each held by the test named
-(`tests/cipher.rs`, or the `vault` module's own):
+(`tests/cipher.rs`, `tests/durable.rs`, `tests/refused.rs`, or the `vault`
+module's own):
 
 - a byte changed in the marker: the `open` is refused
   (`the_marker_refuses_what_is_not_the_store`);
@@ -226,7 +227,7 @@ directory made without the key does, each held by the test named
 - the empty file `dir-lost`, which is in the clear with no tag and says a
   sync of the directory failed, put there: the next `open` makes the names of
   the logs and runs anew and syncs the directory, and answers as it would
-  have;
+  have (`a_directory_sync_whose_failure_was_kept_is_made_by_the_next_open`);
 - with a mark you hold (below), another store under the same key put in
   this one's place, and the store taken back to a copy from before the
   mark, or its log cut at a record's end past it: the `open` is refused,
