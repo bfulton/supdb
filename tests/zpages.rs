@@ -5250,6 +5250,21 @@ fn a_fill_begins_at_the_step_that_finds_the_room_grown() {
         let c = db.zpage_counts();
         (c.fills, c.fill_looks)
     };
+    // The first `n` bytes of the files brought into the cache, and what of
+    // them it holds.
+    let bring = |n: u64| {
+        let mut left = n;
+        for p in &files {
+            let mut part = std::io::Read::take(std::fs::File::open(p).unwrap(), left);
+            left -= std::io::copy(&mut part, &mut std::io::sink()).unwrap();
+        }
+        cached_of(&files) as u64 * 4096
+    };
+    let held = bring(mib(5));
+    assert!(
+        held >= mib(5) && held + mib(17) < bytes / 2 - mib(1),
+        "premise: {held} bytes held of {bytes}"
+    );
     // The limit is read with the model, once a second.
     inject.set_slack(0);
     wait_secs(&db, 2, 1);
@@ -5257,18 +5272,21 @@ fn a_fill_begins_at_the_step_that_finds_the_room_grown() {
     let (fills, looks) = looked(1, mib(17));
     assert_eq!(fills, 0, "too little");
     assert!(looks > 0, "premise: a look");
-    // Room a little larger, and pages that came in since: enough by a count
-    // of them, which is not taken again before the ten steps are over.
-    let mut left = mib(12);
-    for p in &files {
-        let mut part = std::io::Read::take(std::fs::File::open(p).unwrap(), left);
-        left -= std::io::copy(&mut part, &mut std::io::sink()).unwrap();
-    }
-    let held = cached_of(&files) as u64 * 4096;
-    assert!(held >= mib(12) && held < mib(24), "premise: {held} bytes");
-    assert_eq!(looked(4, mib(18)).0, 0, "no count before its time");
-    // Room enough whatever is held.
-    assert_eq!(looked(1, 1 << 30).0, 1, "the room grown");
+    // Pages that came in since: enough by a count of them, which is not
+    // taken again before the ten steps are over.
+    let since = bring(mib(12));
+    assert!(
+        since + mib(17) > bytes / 2 + mib(1),
+        "premise: {since} held"
+    );
+    assert_eq!(looked(4, mib(17)).0, 0, "no count before its time");
+    // Room enough beside what was held at the look, and not without it.
+    let grown = mib(22);
+    assert!(
+        grown < bytes / 2 && held + grown > bytes / 2 + mib(1),
+        "premise: {held} bytes held of {bytes}"
+    );
+    assert_eq!(looked(1, grown).0, 1, "the room grown");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
