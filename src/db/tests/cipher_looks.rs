@@ -2009,9 +2009,9 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
         // The evictor held from the look on: a turn of it begun over what
         // the scan read gives back under the commit, and the cache is full
         // no longer.
-        pager.hold_evictor(true);
+        db.hold_cipher_evictor(true);
         let full = pager.pressed() && !pager.crowded();
-        pager.hold_evictor(full);
+        db.hold_cipher_evictor(full);
         full
     });
     for i in (0..N).step_by(50) {
@@ -2028,7 +2028,7 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
     );
     assert_eq!(now.breaths, was.breaths, "waits");
     assert_eq!(now.given_up, was.given_up + 1);
-    pager.hold_evictor(false);
+    db.hold_cipher_evictor(false);
     for r in [&*db, &handle] {
         let mut i = 0;
         r.scan(b"", usize::MAX, |key, v| {
