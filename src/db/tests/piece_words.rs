@@ -90,7 +90,7 @@ fn a_read_hands_each_piece_its_own_word() {
     assert!(l0.len() > PLACED_ASKS, "pieces older than the asks reach");
     // Every piece's word of one key is its own.
     let one = key(2_500);
-    let mut seen: Vec<u64> = l0.iter().map(|s| s.key_hash.hash(&one)).collect();
+    let mut seen: Vec<u64> = l0.iter().map(|s| s.key_hash.hash(&one).bits()).collect();
     seen.sort_unstable();
     seen.dedup();
     assert_eq!(seen.len(), l0.len(), "a seed a piece");
@@ -352,7 +352,7 @@ fn each_read_over_pieces_answers_as_the_model() {
         let l0 = st.pieces_over(st.parts, 0);
         assert_eq!((st.parts, l0.len()), (1, 5));
         let one = key(700);
-        let mut seen: Vec<u64> = l0.iter().map(|s| s.key_hash.hash(&one)).collect();
+        let mut seen: Vec<u64> = l0.iter().map(|s| s.key_hash.hash(&one).bits()).collect();
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), 5, "a seed a piece");

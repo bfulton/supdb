@@ -1027,7 +1027,7 @@ impl Seg {
             let (k, exts) = blob
                 .exts_at(rank)
                 .ok_or_else(|| err("segment key walk: a rank the index does not have"))?;
-            bloom.add_word(kh.hash(k));
+            bloom.add_word(kh.hash(k).bits());
             // A record with no value is a delete's, which carries the flag:
             // only a flagged record is asked whether it holds one.
             if exts.iter().any(|e| e.is_tombstone()) {
@@ -1182,7 +1182,7 @@ impl Seg {
     /// The bits of `w`, which is this segment's word and no other's: for
     /// this segment's filter, its slots and its lookup.
     #[inline(always)]
-    pub(super) fn bits(&self, w: SegWord) -> u64 {
+    pub(super) fn bits(&self, w: SegWord) -> flatindex::IndexHash {
         #[cfg(debug_assertions)]
         assert!(
             w.of == self.blob.id(),
@@ -1204,7 +1204,7 @@ impl Seg {
     pub(super) fn filter_may(&self, w: SegWord) -> bool {
         self.bloom
             .as_ref()
-            .is_none_or(|b| b.maybe_contains_word(self.bits(w)))
+            .is_none_or(|b| b.maybe_contains_word(self.bits(w).bits()))
     }
 
     /// `may_hold` for a read that may never look the key up here, the
@@ -1230,7 +1230,7 @@ impl Seg {
     #[inline(always)]
     pub(super) fn prefetch_probe(&self, w: SegWord) {
         match &self.bloom {
-            Some(b) => b.prefetch_word(self.bits(w)),
+            Some(b) => b.prefetch_word(self.bits(w).bits()),
             None => self.prefetch_slot(w),
         }
     }
@@ -1241,7 +1241,7 @@ impl Seg {
     /// without a slot table.
     #[inline(always)]
     pub(super) fn prefetch_slot(&self, w: SegWord) {
-        if let Some(a) = self.slot_addr(self.bits(w)) {
+        if let Some(a) = self.slot_addr(self.bits(w).bits()) {
             prefetch_lines(a as *const u8, crate::flatindex::SLOT_BYTES);
         }
     }

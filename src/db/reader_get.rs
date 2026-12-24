@@ -2192,7 +2192,12 @@ impl Reader {
     /// `had` is that word where the read took it already, with the ask
     /// for the partition's first slot (`Fell`, `Reader::place_at`).
     #[inline(always)]
-    pub(super) fn placed_word(&self, seg: &Seg, key: &[u8], had: Option<SegWord>) -> u64 {
+    pub(super) fn placed_word(
+        &self,
+        seg: &Seg,
+        key: &[u8],
+        had: Option<SegWord>,
+    ) -> crate::flatindex::IndexHash {
         debug_assert!(!seg.below_lo(key) && seg.hi.as_ref().is_none_or(|h| key < h.as_slice()));
         debug_assert!(seg.bloom.is_none(), "a partition carries no filter: each of Seg's three constructors gives a level-1 (`par-`) segment `bloom: None`");
         seg.bits(match had {
