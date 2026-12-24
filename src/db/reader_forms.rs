@@ -3843,13 +3843,8 @@ impl Reader {
         let Some(c) = table.slots[b].take() else {
             return 0;
         };
-        // Whatever was published for the block is not this handle's to
-        // keep current any more: a reader builds it for itself.
-        if retract && self.opts.commit_forms() && self.slot.is_none() {
-            if std::sync::Arc::strong_count(&c) > 1 && !matches!(*c, Cached::Clean) {
-                self.leave_form(p, b, &c);
-            }
-            self.publish_marker(p, b);
+        if retract {
+            self.let_go(p, b, &c);
         }
         let bytes = self.fbytes(&c);
         self.set_cache_bytes(self.fs().cache_bytes.get() - bytes);
@@ -3869,6 +3864,20 @@ impl Reader {
             }
         }
         bytes
+    }
+
+    /// The writer's form of block `b` of partition `p` gone from its table:
+    /// what was published for the block is not the writer's to keep current
+    /// any more, and a reader builds it for itself; and a form a replaced
+    /// state alone keeps is counted (`leave_form`).
+    fn let_go(&self, p: usize, b: usize, form: &std::sync::Arc<Cached>) {
+        if !self.opts.commit_forms() || self.slot.is_some() {
+            return;
+        }
+        if std::sync::Arc::strong_count(form) > 1 && !matches!(**form, Cached::Clean) {
+            self.leave_form(p, b, form);
+        }
+        self.publish_marker(p, b);
     }
 
     /// PROTOTYPE: bring the cache under its budget by shedding built
@@ -3948,9 +3957,7 @@ impl Reader {
                 // form for has none published. This branch once took the
                 // slot and the bytes and nothing else, so a budget alone
                 // left the form standing.
-                if self.opts.commit_forms() && self.slot.is_none() {
-                    self.publish_marker(p, b);
-                }
+                self.let_go(p, b, &c);
                 let bytes = self.fbytes(&c);
                 self.set_cache_bytes(self.fs().cache_bytes.get() - bytes);
                 self.note_freed(bytes);

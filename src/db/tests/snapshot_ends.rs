@@ -1685,6 +1685,68 @@ fn a_form_the_writer_lets_go_of_is_retired_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The shed to a budget lets go of a form of another partition than the one
+/// in hand as it does of one of that partition's own.
+#[test]
+fn a_form_shed_from_another_partition_is_retired_as_well() {
+    let budget = 64 << 20;
+    let (dir, db) = published(
+        "snapshot-ends-shed",
+        Options {
+            partition_bytes: Some(64 << 10),
+            scan_cache_bytes: budget,
+            ..inline()
+        },
+    );
+    let mut db = db;
+    for i in (0..4000u32).step_by(7) {
+        db.put(&i.to_be_bytes(), &[2; 100]);
+    }
+    db.commit().unwrap();
+    sees_all(&db);
+    db.commit().unwrap();
+    let _op = db.op();
+    let kept = || {
+        let bytes = &db.shared.retired_forms.bytes;
+        bytes.load(AtomicOrdering::Relaxed)
+    };
+    let tables = db.fs().tables.borrow();
+    // What readers' walks hold of the second partition, which the state
+    // publishes no more.
+    let walked: Vec<_> = {
+        let second = tables[1].borrow();
+        let slots = &second.as_ref().unwrap().slots;
+        (0..slots.len()).filter_map(|b| slots[b].clone()).collect()
+    };
+    for b in 0..walked.len() {
+        db.publish_marker(1, b);
+    }
+    let of = |forms: &[std::sync::Arc<Cached>]| -> usize {
+        let forms = forms.iter().filter(|f| !matches!(***f, Cached::Clean));
+        forms.map(|f| db.fbytes(f)).sum()
+    };
+    let bytes = of(&walked);
+    assert!(bytes > 0, "premise");
+    let before = kept();
+    let mut held = tables[0].borrow_mut();
+    let t = held.as_mut().unwrap();
+    // No form of the first is published either, nor held but by its table.
+    for b in 0..t.slots.len() {
+        db.publish_marker(0, b);
+    }
+    let own = kept() - before;
+    db.set_cache_bytes(db.fs().cache_bytes.get() + budget);
+    db.shed(0, 0, t);
+    drop(held);
+    let left = tables[1].borrow();
+    assert!(left.as_ref().unwrap().slots.iter().all(|s| s.is_none()));
+    assert_eq!(kept(), before + own + bytes);
+    drop(left);
+    drop((walked, tables, _op));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn sees_all(r: &Reader) {
     assert_eq!(
         r.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap(),
