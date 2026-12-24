@@ -82,6 +82,23 @@ fn idle_said() {
     }
 }
 
+/// Waits until every state a landing replaced is freed. One that another
+/// thread's pin still holds is swept for by each write that ends under the pin,
+/// as many as the clock has them: 3,447 of one count's writes. The looks are
+/// seldom, since they are counted, and each ends in a commit of nothing, whose
+/// end sweeps.
+#[inline(never)]
+fn swept(db: &mut Db) {
+    for _ in 0..3_000 {
+        if db.retired_states() == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        db.commit().unwrap();
+    }
+    panic!("a state a landing replaced was held for a minute");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let keys: u64 = args
@@ -122,10 +139,10 @@ fn main() {
             }
             db.commit().unwrap();
             db.seal().unwrap();
-            // The seal landed before the next piece is written: each write
-            // that ends while a thread's pin holds what a landing retired
-            // sweeps for it, as many as the clock has them.
+            // The seal landed, and what the landing retired freed, before
+            // the next piece is written.
             db.settle().unwrap();
+            swept(&mut db);
         }
         eprintln!("base levels {:?}", db.levels());
         // Dropped, not closed: a close's flush would merge the pieces.
