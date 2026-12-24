@@ -229,6 +229,8 @@ fn write_ord_tmp(
     Ok((f, tmp, name))
 }
 
+#[cold]
+#[inline(never)]
 fn err(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
 }
@@ -246,6 +248,8 @@ fn page_of_no_values() -> std::io::Error {
 
 /// A call refused as asked (`ErrorKind::Refused`): the caller's to change,
 /// with nothing wrong with the store's bytes.
+#[cold]
+#[inline(never)]
 fn misuse(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)
 }
@@ -253,12 +257,16 @@ fn misuse(msg: &str) -> std::io::Error {
 /// The library's own failure (`ErrorKind::Internal`): one of its threads
 /// gone, or a state it should not reach, with nothing wrong with the
 /// store's bytes and nothing the caller asked wrongly.
+#[cold]
+#[inline(never)]
 fn internal(msg: &str) -> std::io::Error {
     std::io::Error::other(msg)
 }
 
 /// Options this release does not make a store under
 /// (`ErrorKind::Unsupported`).
+#[cold]
+#[inline(never)]
 fn unsupported(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Unsupported, msg)
 }
