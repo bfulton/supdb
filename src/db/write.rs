@@ -1612,8 +1612,8 @@ impl Db {
     pub(super) fn max_seg_key(segs: &[std::sync::Arc<Seg>]) -> Vec<u8> {
         let mut best: Vec<u8> = Vec::new();
         for s in segs {
-            if *s.last > *best {
-                best = s.last.to_vec();
+            if *s.cold().last > *best {
+                best = s.cold().last.to_vec();
             }
         }
         best
@@ -2839,7 +2839,7 @@ impl Db {
     /// a run as it would have. The greatest key of the segments, of every
     /// frozen table and of the live one, as the open counts it
     /// (`max_key_of`): a segment's as it was opened or published
-    /// (`Seg::last`), since a last key damaged since would answer a lower
+    /// (`SegCold::last`), since a last key damaged since would answer a lower
     /// one, and a put of a key the store holds would go to a run.
     #[cold]
     #[inline(never)]

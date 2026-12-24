@@ -29,12 +29,17 @@ impl KeysWithin {
 }
 
 impl Seg {
+    /// What no read path asks for (`SegCold`).
+    pub(super) fn cold(&self) -> &SegCold {
+        self.cold.as_deref().expect("made with the segment")
+    }
+
     /// What `old`, the same file's reader before this one, learned of its
     /// records as it was opened or published, carried over: the file may
     /// have been damaged since, and this open read it unverified.
     pub(super) fn learned_from(&mut self, old: &Seg) {
         self.bare = old.bare;
-        self.last.clone_from(&old.last);
+        self.cold = SegCold::new(old.cold().last.clone());
     }
 
     /// What this segment's values alone come to where its keys are of its
@@ -542,13 +547,11 @@ impl Seg {
                 z_drop_noted: std::sync::atomic::AtomicBool::new(false),
                 z_stride_no: std::sync::atomic::AtomicU8::new(0),
                 key0_len,
-                last,
                 slot_ask,
                 key_hash,
                 bloom: Some(bloom),
                 z_rebuilds: std::sync::atomic::AtomicU8::new(0),
-                z_retry: std::sync::Mutex::new(None),
-                z_backoff: AtomicU64::new(0),
+                cold: SegCold::new(last),
                 z_warmed: std::sync::atomic::AtomicBool::new(false),
                 z_ahead_cold: std::sync::atomic::AtomicBool::new(false),
                 heads: std::sync::Mutex::new(None),
@@ -597,13 +600,11 @@ impl Seg {
                 z_drop_noted: std::sync::atomic::AtomicBool::new(false),
                 z_stride_no: std::sync::atomic::AtomicU8::new(0),
                 key0_len,
-                last,
                 slot_ask,
                 key_hash,
                 bloom: None,
                 z_rebuilds: std::sync::atomic::AtomicU8::new(0),
-                z_retry: std::sync::Mutex::new(None),
-                z_backoff: AtomicU64::new(0),
+                cold: SegCold::new(last),
                 z_warmed: std::sync::atomic::AtomicBool::new(false),
                 z_ahead_cold: std::sync::atomic::AtomicBool::new(false),
                 heads: std::sync::Mutex::new(None),
@@ -645,13 +646,11 @@ impl Seg {
             z_drop_noted: std::sync::atomic::AtomicBool::new(false),
             z_stride_no: std::sync::atomic::AtomicU8::new(0),
             key0_len,
-            last,
             slot_ask,
             key_hash,
             bloom: Some(bloom),
             z_rebuilds: std::sync::atomic::AtomicU8::new(0),
-            z_retry: std::sync::Mutex::new(None),
-            z_backoff: AtomicU64::new(0),
+            cold: SegCold::new(last),
             z_warmed: std::sync::atomic::AtomicBool::new(false),
             z_ahead_cold: std::sync::atomic::AtomicBool::new(false),
             heads: std::sync::Mutex::new(None),
@@ -663,11 +662,15 @@ impl Seg {
     /// segment's backoff, which starts at `base_ms` and doubles at each
     /// failure up to an hour.
     pub(super) fn z_schedule_retry(&self, base_ms: u64) {
-        let cur = self.z_backoff.load(AtomicOrdering::Relaxed);
+        let cur = self.cold().z_backoff.load(AtomicOrdering::Relaxed);
         let ms = if cur == 0 { base_ms } else { cur };
-        *self.z_retry.lock().unwrap_or_else(|e| e.into_inner()) =
+        *self
+            .cold()
+            .z_retry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
             Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
-        self.z_backoff.store(
+        self.cold().z_backoff.store(
             ms.saturating_mul(2).min(3_600_000).max(base_ms),
             AtomicOrdering::Relaxed,
         );
@@ -675,7 +678,8 @@ impl Seg {
 
     /// Whether a build that failed may be tried again now.
     pub(super) fn z_retry_due(&self) -> bool {
-        self.z_retry
+        self.cold()
+            .z_retry
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|t| std::time::Instant::now() >= t)
@@ -922,9 +926,9 @@ impl Seg {
                 }
             }
             // The last key again too, through the checks: the store counts
-            // its greatest key from it (`Seg::last`).
+            // its greatest key from it (`SegCold::last`).
             match seg.blob.0.key_at(seg.blob.0.keys() - 1) {
-                Some(last) => seg.last = last.into(),
+                Some(last) => seg.cold = SegCold::new(last.into()),
                 None => {
                     let why = match checks.as_ref().and_then(|c| c.failed()) {
                         Some(p) => format!("key index checksum mismatch in piece {p}"),

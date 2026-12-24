@@ -1050,6 +1050,29 @@ impl SegLazy {
     }
 }
 
+/// What a segment keeps that no read of a key or a range asks for
+/// (`Seg::cold`).
+pub(super) struct SegCold {
+    /// The last key as it read at the open, or as the segment was published:
+    /// the greatest the segment holds, whatever its file has become since
+    /// (`Db::recount_max_key`).
+    pub(super) last: Box<[u8]>,
+    /// When a build that failed is tried again, and the backoff the next
+    /// failure doubles (`Options::zpages_retry_ms`).
+    pub(super) z_retry: std::sync::Mutex<Option<std::time::Instant>>,
+    pub(super) z_backoff: AtomicU64,
+}
+
+impl SegCold {
+    pub(super) fn new(last: Box<[u8]>) -> Option<Box<SegCold>> {
+        Some(Box::new(SegCold {
+            last,
+            z_retry: std::sync::Mutex::new(None),
+            z_backoff: AtomicU64::new(0),
+        }))
+    }
+}
+
 pub(super) struct Seg {
     pub(super) blob: SegBlob,
     /// The identity of this partition's key sequence: its own blob's id,
@@ -1193,10 +1216,6 @@ pub(super) struct Seg {
     /// values alone come to where its keys are one width, as the stride
     /// form asks (`Seg::stride_bytes`).
     pub(super) key0_len: u32,
-    /// The last key as it read at the open, or as the segment was published:
-    /// the greatest the segment holds, whatever its file has become since
-    /// (`Db::recount_max_key`).
-    pub(super) last: Box<[u8]>,
     /// A `pcs-` piece whose first key lies below the low fence its name
     /// gives: a run of ordered ingest a writer before `Db::run_opens_at`
     /// opened below the last partition's fence and laid over it. Found
@@ -1221,10 +1240,11 @@ pub(super) struct Seg {
     /// Form files of this segment built again after a page of one failed a
     /// check, up to `zfile::ZREBUILDS`.
     pub(super) z_rebuilds: std::sync::atomic::AtomicU8,
-    /// When a build that failed is tried again, and the backoff the next
-    /// failure doubles (`Options::zpages_retry_ms`).
-    pub(super) z_retry: std::sync::Mutex<Option<std::time::Instant>>,
-    pub(super) z_backoff: AtomicU64,
+    /// What no read path reads, out of the lines the reads take. Always
+    /// there (`Seg::cold`): an `Option` has no value to spare, and so the
+    /// compiler lays it behind the fields a read touches, where a `Box` alone
+    /// goes before them and leaves `slot_ask` over two lines.
+    pub(super) cold: Option<Box<SegCold>>,
     /// The form file warmed into the page cache by this process, or a
     /// warm of it started (`Options::zpages_warm`).
     pub(super) z_warmed: std::sync::atomic::AtomicBool,
