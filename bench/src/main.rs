@@ -206,9 +206,8 @@ fn pass_limit_arg(a: &Args) -> Result<Option<f64>, String> {
 
 /// The bound an argument names, checked and not yet entered: `None` with
 /// no `--bound`, the bytes otherwise, or the refusal. A bound below
-/// `MIN_BOUND_BYTES` is refused, since the floors cannot run under it,
-/// and it is the known-red input `scripts/ooc.sh --prove-red` proves its
-/// gate on; one that is not a whole number of mebibytes is refused too,
+/// `MIN_BOUND_BYTES` is refused, since the floors cannot run under it; one
+/// that is not a whole number of mebibytes is refused too,
 /// since the row's class names the bound in exact mebibytes
 /// (`Row::class`). Checked before anything is written, so a bad number
 /// never costs the scan floor's file.

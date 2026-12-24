@@ -61,6 +61,56 @@ fn a_bounded_roster_refuses_a_binary_of_no_commit() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A bounded run called from any directory makes its room by the suite's own
+/// script, refuses to run where that failed, and hands on what became of the
+/// run: a kill is 137, and a run that banked no rung is 1, its own 0 included.
+#[test]
+fn a_bounded_run_makes_room_and_hands_on_its_end() {
+    let dir = scratch("ooc-end");
+    let scripts = dir.join("bench/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::copy(script("ooc.sh"), scripts.join("ooc.sh")).unwrap();
+    stub(
+        &scripts.join("target.sh"),
+        &format!("echo '{}'", dir.display()),
+    );
+    let (room, ran) = (dir.join("room"), dir.join("ran"));
+    let banked = "echo 'banked rungs through 1'";
+    for (room_ends, says, ends, want) in [
+        (0, banked, 0, 0),
+        (0, ":", 137, 137),
+        (0, ":", 0, 1),
+        (0, banked, 3, 1),
+        (1, banked, 0, 2),
+    ] {
+        let _ = std::fs::remove_file(&room);
+        let _ = std::fs::remove_file(&ran);
+        stub(
+            &scripts.join("room.sh"),
+            &format!("echo \"$1\" > '{}'; exit {room_ends}", room.display()),
+        );
+        stub(
+            &dir.join("release/bench"),
+            &format!(
+                "[ \"$1\" = stamp ] && {{ echo 'abc1234 rustc 1; x'; exit 0; }}\ntouch '{}'\n{says}\nexit {ends}",
+                ran.display()
+            ),
+        );
+        let out = Command::new("sh")
+            .arg("bench/scripts/ooc.sh")
+            .arg("1073741824")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let (code, _, err) = said(&out);
+        assert_eq!(code, Some(want), "{says}, exit {ends}: {err}");
+        let read_back = std::fs::read_to_string(&room).unwrap_or_default();
+        assert!(read_back.trim_end().ends_with("release/bench"), "{err}");
+        assert_eq!(ran.exists(), room_ends == 0, "{err}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Two builds paired: a quantity a round of either did not measure is named
 /// with the rounds that did, one that is zero in the first build is shown,
 /// and a pairing of nothing is a failure.
