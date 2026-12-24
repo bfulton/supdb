@@ -2544,7 +2544,7 @@ pub(super) fn threaded() -> Options {
 /// The trim thread held at the head of its turn, before it frees or takes an
 /// ask, and standing there once this returns where one runs; or let go.
 pub(super) fn hold_frees(sh: &Shared, on: bool) {
-    let [hold, stands] = &sh.free_hold;
+    let [hold, stands, _] = &sh.free_hold;
     hold.store(on, AtomicOrdering::Release);
     if let Some(t) = sh.trim_thread.get() {
         t.unpark();
@@ -2851,6 +2851,12 @@ fn an_inline_store_frees_its_replaced_states_itself() {
 /// A form of `bytes`, as the count has it, retired with no pin to hold it,
 /// and swept.
 pub(super) fn form_swept(sh: &Shared, bytes: usize) {
+    form_retired(sh, bytes);
+    swept(sh, &sh.retired_forms);
+}
+
+/// A form of `bytes`, by its own word, retired.
+fn form_retired(sh: &Shared, bytes: usize) {
     let form = std::sync::Arc::new(Cached::Wide(WideBlock {
         sorted: Vec::new(),
         seen: 0,
@@ -2863,7 +2869,64 @@ pub(super) fn form_swept(sh: &Shared, bytes: usize) {
     let form = Box::into_raw(Box::new(CanonicalForm { form, bytes, at: 0 }));
     let list = &sh.retired_forms;
     list.push(REACHED_OPEN, sh.readers.bump(), RetiredForm(form));
-    swept(sh, list);
+}
+
+/// The forms no pin holds are not what one costs, however long the thread
+/// that frees them takes: the writer makes copies and publishes forms beside
+/// them, and beside as many that a pin holds it does not.
+#[test]
+fn forms_handed_over_are_no_pins_to_answer_for() {
+    let opts = Options {
+        scan_cache_bytes: 4 << 20,
+        ..threaded()
+    };
+    let (dir, db) = fixture("aside-bound", opts);
+    let sh = db.shared.clone();
+    let counts = || {
+        let list = &sh.retired_forms;
+        let at = |n: &std::sync::atomic::AtomicUsize| n.load(AtomicOrdering::Relaxed);
+        (at(&list.bytes), at(&list.given_bytes))
+    };
+    hold_frees(&sh, true);
+    let slot = sh.readers.claim().unwrap();
+    sh.readers.pin(slot);
+    form_retired(&sh, 1 << 20);
+    form_retired(&sh, 1 << 20);
+    sh.retired_forms.sweep(&sh.readers);
+    assert_eq!(counts(), (2 << 20, 0), "premise: a pin's");
+    assert!(db.r.held_forms_past(), "past the quarter, for a pin");
+    sh.readers.unpin(slot);
+    sh.readers.release(slot);
+    swept(&sh, &sh.retired_forms);
+    assert_eq!(counts(), (2 << 20, 2 << 20), "premise: handed over");
+    assert!(!db.r.held_forms_past(), "for the thread");
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("the frees", || counts() == (0, 0));
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A trim thread that a panic ended is handed nothing more: a sweep frees
+/// what it finds itself, and the close what the thread was handed.
+#[test]
+fn a_trim_thread_gone_by_a_panic_is_handed_nothing() {
+    let (dir, db) = fixture("aside-panic", threaded());
+    let sh = db.shared.clone();
+    sh.free_hold[2].store(true, AtomicOrdering::Release);
+    FORMS_FREED.set(0);
+    form_swept(&sh, FREED_HERE);
+    assert!(sh.trim_thread.get().is_some(), "premise: handed over");
+    crate::bytes::wait_for("the panic", || {
+        !sh.readers.freer.open.load(AtomicOrdering::Acquire)
+    });
+    let before = FORMS_FREED.get();
+    form_swept(&sh, FREED_HERE);
+    assert_eq!(FORMS_FREED.get(), before + 1, "freed where it was found");
+    db.close().unwrap();
+    assert_eq!(FORMS_FREED.get(), 2, "and the first by the close");
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// What is handed over is counted until it is freed, by the bound on the
@@ -2947,7 +3010,7 @@ fn a_look_begun_before_the_frees_leaves_their_refill_to_the_next() {
         sh.trim_begun.load(AtomicOrdering::Acquire) > was
     });
     // Past the frees of its turn, and to stand at the head of the next.
-    let [hold, stands] = &sh.free_hold;
+    let [hold, stands, _] = &sh.free_hold;
     hold.store(true, AtomicOrdering::Release);
     form_swept(&sh, FREED_HERE);
     sh.owe_trim(1);

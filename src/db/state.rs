@@ -1651,9 +1651,10 @@ pub(super) struct Shared {
     pub(super) trim_begun: AtomicU64,
     /// A test's: while the first is set the trim thread stands at the head
     /// of its turn and frees nothing it was handed, to its end where the
-    /// store closes meanwhile; the second says it stands there.
+    /// store closes meanwhile; the second says it stands there; and the
+    /// third ends it there by a panic.
     #[cfg(test)]
-    pub(super) free_hold: [std::sync::atomic::AtomicBool; 2],
+    pub(super) free_hold: [std::sync::atomic::AtomicBool; 3],
     /// What the sweep of the retired snapshots and forms at the end of an
     /// engine thread's operation (`Options::forms_fit_sweep`: the
     /// writer's, the segment work's, the upkeep thread's pass) left
@@ -2179,6 +2180,7 @@ pub(super) fn mono_secs() -> f64 {
 /// would wait on, a commit's among them; and of what was handed over before
 /// a look was asked for, before that look.
 pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, stride: usize) {
+    let _ends = AtUnwind(&shared.readers.freer);
     while !stop.load(AtomicOrdering::Acquire) {
         #[cfg(test)]
         if shared.frees_held(stop) {
@@ -2225,6 +2227,18 @@ pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, s
     }
     #[cfg(test)]
     drop(shared.trim_gate.lock());
+}
+
+/// The trim thread gone by a panic: nothing more is handed to it, and what
+/// was waits for the close.
+struct AtUnwind<'a>(&'a Freer);
+
+impl Drop for AtUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.close(|| ());
+        }
+    }
 }
 
 /// The trim thread in flight: its handle and the flag that stops it.
@@ -2659,6 +2673,8 @@ pub(super) struct RetireList<T> {
     /// What no pin holds, handed over to be freed (`Freer`): out of `len`,
     /// and in `bytes` until it is.
     pub(super) given: crate::sync::AtomicPtr<RetireNode<T>>,
+    /// What of `bytes` is there: garbage, and no pin's to hold.
+    pub(super) given_bytes: AtomicUsize,
     /// The bytes freeing an item gives back, of a list whose items are
     /// handed over (`RetireList::dear`).
     pub(super) cost: fn(&T) -> usize,
@@ -2792,6 +2808,7 @@ impl<T> RetireList<T> {
             weight: |_| 0,
             bytes: Default::default(),
             given: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
+            given_bytes: AtomicUsize::new(0),
             cost: |_| 0,
             part: |_, _, _| {},
             head: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
@@ -2987,7 +3004,7 @@ impl<T> RetireList<T> {
                 return;
             }
         }
-        self.free(first, freer);
+        self.free(first, freer, &AtomicUsize::new(0));
     }
 
     /// Whether freeing the chain from `first` is more than a sweep does
@@ -3007,11 +3024,17 @@ impl<T> RetireList<T> {
     #[cold]
     #[inline(never)]
     pub(super) fn hand(&self, first: *mut RetireNode<T>, freer: &Freer) {
-        let mut last = first;
+        let (mut last, mut bytes) = (first, 0);
         // SAFETY: the caller's chain, off the list, until the splice.
-        while let Some(next) = unsafe { (*last).next.as_mut() } {
-            last = next;
+        unsafe {
+            bytes += (self.weight)(&(*last)._item);
+            while let Some(next) = (*last).next.as_mut() {
+                last = next;
+                bytes += (self.weight)(&(*last)._item);
+            }
         }
+        // Before the thread can free it.
+        self.given_bytes.fetch_add(bytes, AtomicOrdering::Relaxed);
         RetireList::splice_onto(&self.given, first, last);
         freer.given(|| self.free_given());
     }
@@ -3022,13 +3045,15 @@ impl<T> RetireList<T> {
             self.given
                 .swap(std::ptr::null_mut(), AtomicOrdering::SeqCst),
             None,
+            &self.given_bytes,
         );
     }
 
     /// The chain from `p`, which no pin holds, freed, one after another:
     /// what two items hold goes with the later, which has it alone by then
     /// and hands it to `freer` where there is one (`RetireList::part`).
-    fn free(&self, mut p: *mut RetireNode<T>, freer: Option<&Freer>) {
+    /// `of` is the count the bytes come off beside the list's.
+    fn free(&self, mut p: *mut RetireNode<T>, freer: Option<&Freer>, of: &AtomicUsize) {
         let mut room = FREED_HERE;
         while !p.is_null() {
             // SAFETY: made by `push`, taken off the list by one swap, and in
@@ -3042,6 +3067,7 @@ impl<T> RetireList<T> {
             drop(node);
             if bytes > 0 {
                 self.bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
+                of.fetch_sub(bytes, AtomicOrdering::Relaxed);
             }
         }
     }
@@ -3532,7 +3558,10 @@ impl Shared {
     /// store closed meanwhile.
     #[cfg(test)]
     fn frees_held(&self, stop: &std::sync::atomic::AtomicBool) -> bool {
-        let [held, stands] = &self.free_hold;
+        let [held, stands, ends] = &self.free_hold;
+        if ends.load(AtomicOrdering::Acquire) {
+            panic!("{} the trim thread", panics::ASKED.trim_end());
+        }
         while held.load(AtomicOrdering::Acquire) {
             if stop.load(AtomicOrdering::Acquire) {
                 return true;
