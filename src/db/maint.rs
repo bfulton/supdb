@@ -2352,7 +2352,7 @@ impl Maint {
         self.idle_life = life;
         let op = self.op();
         let base = self.opts.l0_trigger.max(1);
-        let done = self.plan_merges(base);
+        let done = self.plan_and_join(base);
         SealCounts::add(&self.shared.seal_counts.plans, 1);
         self.plan_made();
         if let Err(e) = done {
@@ -2606,7 +2606,7 @@ impl Maint {
         let op = self.op();
         if self.opts.compact() && self.opts.merge_chains() && self.range_behind(usize::MAX) {
             self.unasked = !self.seal_landed;
-            let done = self.plan_merges(usize::MAX);
+            let done = self.plan_and_join(usize::MAX);
             self.unasked = false;
             if let Some(e) = done.err().filter(vault::is_sync_failure) {
                 self.post(e);
@@ -3359,6 +3359,19 @@ impl Maint {
             if after <= before || after >= self.merges_room() {
                 break;
             }
+        }
+        Ok(())
+    }
+
+    /// `plan_merges` outside a landing. A plan lands the merges it finds
+    /// ended (`plan_once`), and then looks for what may be joined as their
+    /// landing would have (`collect`): in a store at rest none follows.
+    fn plan_and_join(&mut self, trigger: usize) -> Result<()> {
+        let landed = |m: &Maint| m.shared.seal_counts.merges.load(AtomicOrdering::Relaxed);
+        let before = landed(self);
+        self.plan_merges(trigger)?;
+        if landed(self) != before {
+            self.join_ranges(false)?;
         }
         Ok(())
     }

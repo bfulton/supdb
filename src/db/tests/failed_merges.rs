@@ -1833,6 +1833,65 @@ fn a_range_at_the_trigger_holds_no_join_back() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A merge that has ended may be landed by a plan and not by the landings'
+/// own look: a reader's (`Maint::idle_plan`) or an open's
+/// (`Maint::plan_at_open`) lands it before it reads what is due. What it
+/// emptied is given away then too, since at rest no landing follows.
+#[test]
+fn a_plan_that_lands_a_merge_gives_away_what_it_emptied() {
+    for open in [false, true] {
+        let d = scratch(&format!("plan-lands-{open}"));
+        let mut model = Model::new();
+        let apart = Options {
+            join_partitions: false,
+            partition_on_flush: false,
+            partition_bytes: Some(1 << 20),
+            ..opts()
+        };
+        let mut db = Db::create(&d, apart.clone()).unwrap();
+        for r in 0..4 {
+            write(&mut db, &mut model, r * 100..r * 100 + 10, 0);
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+        assert_eq!(db.levels(), (4, 0), "premise");
+        drop(db);
+        let o = Options {
+            join_partitions: true,
+            ..apart
+        };
+        let mut db = Db::open(&d, o).unwrap();
+        for k in 100..110 {
+            db.delete(&key(k));
+            model.remove(&key(k));
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.with_maint(|m| {
+            // The seal's landing begins the merge its deletes make due.
+            m.join_seal(false)?;
+            assert_eq!((m.compacting.len(), m.l0_len()), (1, 1), "premise");
+            crate::bytes::wait_for("the merge's end", || m.merge_finished());
+            if open {
+                m.plan_at_open();
+            } else {
+                m.idle_life = m.scan_life().wrapping_sub(1);
+                m.idle_plan();
+            }
+            assert_eq!(m.l0_len(), 0, "premise: the plan landed it");
+            let empty = |s: &&std::sync::Arc<Seg>| s.blob.keys() == 0;
+            let left = m.segs().iter().filter(empty).count();
+            assert_eq!(left, 0, "open {open}: an emptied partition stands");
+            let _op = m.op();
+            m.join_compact()
+        })
+        .unwrap();
+        holds(&db, &model, "given away");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Emptied partitions count for no bytes where a join is chosen and where it
 /// is begun: on a filesystem of no links, whose joins are merges, a run of
 /// them longer than an output's bytes in files is joined, and not asked for
