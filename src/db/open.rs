@@ -205,7 +205,9 @@ impl Db {
     /// Creates a store in `dir`, which is absent, empty, or holds a
     /// creation a crash ended before it finished. Any other directory -- a
     /// store, whole or damaged, or files of another -- is refused with
-    /// `ErrorKind::Exists` and left as found.
+    /// `ErrorKind::Exists` and left as found. Options out of their bounds, or
+    /// that do not stand beside each other, are refused with
+    /// `ErrorKind::Unsupported` before anything is made.
     ///
     /// Every file of the store is reached by `dir` for the store's life, so
     /// a relative one is resolved here, against the process's working
@@ -218,7 +220,7 @@ impl Db {
     /// that caller's loop, two moves an operation of the merge probe's.
     #[inline(never)]
     pub fn create(dir: &Path, mut opts: Options) -> crate::Result<Db> {
-        check_options(&opts)?;
+        check_options(&mut opts)?;
         let dir = &std::path::absolute(dir)?;
         hold_seal_under_recs(&mut opts);
         let starts_random = opts.read_advice.starts_random();
@@ -1138,8 +1140,11 @@ impl Db {
     /// A store with one slot file, which the shape before the slots left,
     /// gets the other, the directory fsynced before it is made and after,
     /// before the open removes anything.
+    ///
+    /// Options are refused as `Db::create` refuses them, before the
+    /// directory is read.
     pub fn open(dir: &Path, mut opts: Options) -> crate::Result<Db> {
-        check_options(&opts)?;
+        check_options(&mut opts)?;
         let dir = &std::path::absolute(dir)?;
         // No directory: no store, said as an open says it of an empty one,
         // the system's answer under it, before anything asks the directory
@@ -1540,13 +1545,14 @@ impl Db {
         // write -- so a refusal leaves the directory as found. Nothing in
         // the walk reads what the sweeps take: the log's files, the runs'
         // and the ranges' are none of theirs.
+        let named = Among::of(&live);
         let acts = had_pending
             || upgrade
             || MANIFEST_SLOTS
                 .iter()
                 .any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
             || (held.is_none() && listed.iter().any(|n| n == DIR_LOST_MARK))
-            || on_disk.iter().any(|n| !live.contains(n))
+            || on_disk.iter().any(|n| !named.has(n))
             || listed.iter().any(|n| {
                 (n.starts_with("compact-") || n.starts_with("seal-")) && n.ends_with(".tmp")
             })
@@ -1631,7 +1637,7 @@ impl Db {
         // manifest never landed. The manifest says what is live, so
         // anything else is unreachable and is removed rather than kept.
         for name in &on_disk {
-            if !live.contains(name) {
+            if !named.has(name) {
                 let _ = vault::remove_file(dir.join(name));
             }
         }
@@ -2073,7 +2079,7 @@ impl Db {
         let mut walked = false;
         let mut links: Vec<Option<After>> = Vec::with_capacity(wal_ids.len());
         // The log files the tables the replay filled end in, each with the
-        // sequence the first of them there ends below (`Wal::note_head`).
+        // sequence the first of them there ends below (`Wal::note_heads`).
         #[cfg(feature = "cipher")]
         let mut heads: Vec<(u64, u64)> = Vec::new();
         for (i, &id) in wal_ids.iter().enumerate() {
@@ -2234,7 +2240,7 @@ impl Db {
         }
         #[cfg(feature = "cipher")]
         for (id, end) in heads {
-            Wal::note_head(dir, id, end, log_synced.contains(&id))?;
+            Wal::note_heads(dir, &[id], &log_synced, Some(end))?;
         }
         // The open has decided the store is what it reads: a marker of
         // v0.1.0's layout is written anew as of this one's, before a log
@@ -2576,7 +2582,8 @@ impl Db {
         // from, and otherwise what the headers and the slot say already.
         // Left at those where the open had synced the rest, a store of
         // one commit a life never named one, and a record lost before its
-        // last read as the log's end.
+        // last read as the log's end. A name behind no barrier yet, lost,
+        // takes this header with it.
         let known = if loose_wals.is_empty() && settled {
             from
         } else {
@@ -2585,6 +2592,16 @@ impl Db {
         let mut wal = Wal::open_append(
             &wal_path, wal_id, from, kind, settled, known, after, valid_len,
         )?;
+        // Under a slot that says no place none is noted: a table the replay
+        // fills then ends at the head of the file that holds the next
+        // record (`Wal::note_heads`), which a slot of it leaves standing.
+        #[cfg(feature = "cipher")]
+        if let Some(p) = place {
+            let past = wal_ids.partition_point(|&id| id <= p.id);
+            let found = &wal_ids[past..live_wal.max(past)];
+            Wal::note_heads(dir, found, &log_synced, None)?;
+        }
+        wal.note_begun();
         // So does a live file that holds a header alone: one just made, as
         // in a checkpoint, which holds no log, or one a killed process had
         // made and not yet named durably, which says nothing of it.

@@ -10850,6 +10850,8 @@ fn a_merge_waiting_for_a_build_slot_holds_nothing_of_a_ciphers_cache() {
             o.zpages_ahead_builders = 1;
             o.partition_bytes = Some(1 << 20);
             o.l0_trigger = 1;
+            // The merge is held at its build while the commits go on.
+            o.memory_budget = Some(common::ROOM);
             // The builds ahead at landing by the controller's budget alone:
             // a cache this small is past their line under a cipher from the
             // load on (`Options::zpages_land_cache_pct`).

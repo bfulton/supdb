@@ -196,6 +196,13 @@ impl Ledger {
     fn left_path(&self, size: u64, rep: usize, arm: &str) -> PathBuf {
         self.dir.join(format!("left-{size}-{rep}-{arm}.json"))
     }
+    /// The kill of the arm's memory pass, beside the pass that stood: it does
+    /// not say that the arm's rep is done, as the arm's own kill does.
+    fn memory_kill_path(&self, size: u64, rep: usize, arm: &str) -> PathBuf {
+        self.dir
+            .join(format!("memory-kill-{size}-{rep}-{arm}.json"))
+    }
+
     fn kill_path(&self, size: u64, rep: usize, arm: &str) -> PathBuf {
         self.dir.join(format!("kill-{size}-{rep}-{arm}.json"))
     }
@@ -321,7 +328,16 @@ impl Ledger {
     }
 
     pub fn write_kill(&self, k: &Kill) -> io::Result<()> {
-        write_json(&self.kill_path(k.size, k.rep, &k.arm), k)
+        let path = if k.memory {
+            self.memory_kill_path(k.size, k.rep, &k.arm)
+        } else {
+            self.kill_path(k.size, k.rep, &k.arm)
+        };
+        write_json(&path, k)
+    }
+
+    pub fn read_memory_kill(&self, size: u64, rep: usize, arm: &str) -> io::Result<Option<Kill>> {
+        read_json(&self.memory_kill_path(size, rep, arm))
     }
 
     pub fn read_kill(&self, size: u64, rep: usize, arm: &str) -> io::Result<Option<Kill>> {
@@ -364,8 +380,13 @@ impl Ledger {
     /// finished by the next with no kill lost and none kept twice.
     pub fn forget_rep(&self, size: u64, rep: usize, arms: &[String]) -> io::Result<()> {
         let mut n = self.kept_kills_len(size, rep);
-        for arm in arms {
-            let from = self.kill_path(size, rep, arm);
+        let kills = |a| {
+            [
+                self.kill_path(size, rep, a),
+                self.memory_kill_path(size, rep, a),
+            ]
+        };
+        for from in arms.iter().flat_map(|a| kills(a)) {
             let to = self.kept_kill_path(size, rep, n);
             match std::fs::rename(&from, &to) {
                 Ok(()) => n += 1,
@@ -545,6 +566,7 @@ mod tests {
             cache_bytes: None,
             utc: "now".into(),
             retaken: false,
+            memory: false,
         };
         l.write_kill(&k).unwrap();
         assert_eq!(
@@ -587,6 +609,7 @@ mod tests {
             cache_bytes: Some(2),
             utc: utc.into(),
             retaken: false,
+            memory: false,
         }
     }
 

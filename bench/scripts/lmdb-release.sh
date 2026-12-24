@@ -7,7 +7,7 @@
 # are the crate's own, whose calls and constants the release keeps; its C
 # files are the release's, from LMDB's repository by tag. The two builds are
 # of one binary's arms, so they are paired by alternating the binaries
-# (`scripts/pair_builds.sh`) and not within a process.
+# (`scripts/pair_builds.py`) and not within a process.
 set -eu
 [ $# -eq 1 ] || { echo "usage: lmdb-release.sh VERSION" >&2; exit 2; }
 bench=$(cd "$(dirname "$0")/.." && pwd)

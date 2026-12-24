@@ -117,6 +117,8 @@ pub struct Moved {
     pub cells: usize,
     /// The cells ahead on one machine and behind on the other.
     pub crossed: usize,
+    /// The cells whose verdict is another, a win gone level among them.
+    pub turned: usize,
     pub median: f64,
     pub p90: f64,
     pub most: f64,
@@ -133,6 +135,9 @@ pub fn moved(pairs: &[Pair], kind: Option<Kind>) -> Option<Moved> {
     (!of.is_empty()).then(|| Moved {
         cells: of.len(),
         crossed: of.iter().filter(|p| p.crossed()).count(),
+        turned: (of.iter())
+            .filter(|p| p.here.standing.verdict != p.there.standing.verdict)
+            .count(),
         median: by.median(),
         p90: by.quantile(0.9),
         most: by.max(),
@@ -155,14 +160,16 @@ pub fn share_moved(pairs: &[&Pair]) -> Option<usize> {
 /// Two rows' cells as `bench cells --beside` prints them: how far each kind
 /// moved, and with `list` every cell that crossed.
 pub fn render(pairs: &[Pair], list: bool) -> String {
-    let mut s = String::from("kind                  cells  crossed  moved: median    p90   most\n");
+    let mut s = String::from(
+        "kind                  cells  crossed  another verdict  moved: median    p90   most\n",
+    );
     let kinds = Kind::ALL.iter().map(|k| (k.words(), Some(*k)));
     for (words, kind) in kinds.chain([("All", None)]) {
         if let Some(m) = moved(pairs, kind) {
             let _ = writeln!(
                 s,
-                "{words:<20} {:>6}  {:>7}  {:>13.2}x {:>5.2}x {:>5.2}x",
-                m.cells, m.crossed, m.median, m.p90, m.most
+                "{words:<20} {:>6}  {:>7}  {:>15}  {:>13.2}x {:>5.2}x {:>5.2}x",
+                m.cells, m.crossed, m.turned, m.median, m.p90, m.most
             );
         }
     }
@@ -233,7 +240,15 @@ mod tests {
         assert!(!up.crossed());
         assert!(pair(q, (Won, 2.0), (Lost, 0.5)).crossed());
         assert!(pair(q, (MixedLoss, 0.9), (MixedWin, 1.1)).crossed());
-        assert!(!pair(q, (Won, 2.0), (Level, 1.0)).crossed());
+        let gone = pair(q, (Won, 2.0), (Level, 1.0));
+        assert!(!gone.crossed());
+        let pairs = [gone, up];
+        let m = moved(&pairs, None).unwrap();
+        assert_eq!((m.crossed, m.turned), (0, 1));
+        let said = render(&pairs, false);
+        let line = said.lines().last().unwrap();
+        let of: Vec<&str> = line.split_whitespace().take(4).collect();
+        assert_eq!(of, ["All", "2", "0", "1"]);
         assert!(!pair(q, (Lost, 0.5), (MixedLoss, 0.9)).crossed());
     }
 
@@ -263,6 +278,19 @@ mod tests {
         assert_eq!(text.matches("crossed: ").count(), 1, "{text}");
         assert!(text.contains("durable read p99_us at 10000"), "{text}");
         assert!(!render(&pairs, false).contains("crossed: "));
+    }
+
+    /// The first read behind an open is of the open's kind, and nine cells of
+    /// ten move by no more than the 90th percentile, not the middle one.
+    #[test]
+    fn a_first_read_is_an_open_and_nine_in_ten_are_under_the_p90() {
+        assert_eq!(Kind::of("first_read_us"), Kind::Open);
+        let one = (Verdict::Won, 1.0);
+        let pairs: Vec<Pair> = (1..=11)
+            .map(|n| pair("reads_per_s", (Verdict::Won, f64::from(n)), one))
+            .collect();
+        let m = moved(&pairs, None).unwrap();
+        assert_eq!((m.median, m.p90, m.most), (6.0, 10.0, 11.0));
     }
 
     /// A row beside itself moves nothing and shares every cell that has a

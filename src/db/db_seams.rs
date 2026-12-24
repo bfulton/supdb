@@ -345,13 +345,10 @@ impl Db {
         let parts = &cur.segs[..np_cur];
         segs.iter()
             .take_while(|s| s.level > 0)
-            .map(|seg| {
-                let was = parts.iter().position(|q| q.lo == seg.lo && q.hi == seg.hi);
-                match was {
-                    Some(q) if std::sync::Arc::ptr_eq(&parts[q], seg) => cur.layout[q],
-                    Some(q) if Db::same_blocks(&parts[q], seg, asked, rd) => cur.layout[q],
-                    _ => seg.blob.id(),
-                }
+            .map(|seg| match part_at(parts, &seg.lo, &seg.hi) {
+                Some(q) if std::sync::Arc::ptr_eq(&parts[q], seg) => cur.layout[q],
+                Some(q) if Db::same_blocks(&parts[q], seg, asked, rd) => cur.layout[q],
+                _ => seg.blob.id(),
             })
             .collect()
     }
@@ -393,10 +390,7 @@ impl Db {
     pub(super) fn l0_aligned_of(segs: &[std::sync::Arc<Seg>]) -> bool {
         let np = segs.partition_point(|s| s.level > 0);
         let (parts, l0) = segs.split_at(np);
-        !parts.is_empty()
-            && l0
-                .iter()
-                .all(|s| parts.iter().any(|p| p.lo == s.lo && p.hi == s.hi))
+        !parts.is_empty() && l0.iter().all(|s| part_at(parts, &s.lo, &s.hi).is_some())
     }
 
     /// The partitions' bytes on disk. A free function over the segments,
@@ -1884,6 +1878,15 @@ impl Db {
         self.fail_log_sync |= FAIL_SYNC_LOOSE;
     }
 
+    /// A test's: the next loose rotation is refused the handle it keeps of
+    /// the file it closes (`Db::rotate_wal`), as at the process's limit of
+    /// open files.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn fail_next_loose_wal_handle(&mut self) {
+        self.fail_log_sync |= FAIL_KEEP_LOOSE;
+    }
+
     /// A test's: under a cipher, the record at `record` (from 0) among the
     /// records of the live log's next sealed write fails to be written,
     /// those before it on the file, as a write refused part way through a
@@ -2058,7 +2061,14 @@ impl Db {
     pub fn run_device_synced(&self) -> Option<(u64, u64)> {
         self.direct.as_ref().map(|d| {
             let out = &d.w.0.out;
-            (out.file_synced(), out.flushes.load(AtomicOrdering::Relaxed))
+            let helper = out
+                .helper
+                .as_ref()
+                .map_or(0, |h| h.shared.synced.load(AtomicOrdering::Acquire));
+            (
+                out.synced.max(helper),
+                out.flushes.load(AtomicOrdering::Relaxed),
+            )
         })
     }
 

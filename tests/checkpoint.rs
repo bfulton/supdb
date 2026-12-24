@@ -60,7 +60,7 @@ fn small(background: bool) -> Options {
         partition_bytes: Some(32 << 10),
         l0_trigger: 2,
         publish_in_background: background,
-        ..common::options()
+        ..common::machine_options()
     }
 }
 
@@ -331,9 +331,9 @@ fn a_checkpoint_beside_a_handle_that_writes_is_of_what_stood_at_the_call() {
             scan_block_cache: false,
             upkeep: supdb::Upkeep::Inline,
             direct_ingest: false,
-            ..common::options()
+            ..common::machine_options()
         },
-        common::options(),
+        common::machine_options(),
     ];
     for (shape, o) in shapes.into_iter().enumerate() {
         let o = Options {
@@ -451,7 +451,7 @@ fn a_checkpoint_carries_on_from_the_stores_sequence() {
     let opts = || Options {
         seal_bytes: 16 << 10,
         compact: false,
-        ..common::options()
+        ..common::machine_options()
     };
     let mut db = Db::create(&d, opts()).unwrap();
     for round in 0..4u32 {
@@ -504,12 +504,40 @@ fn a_checkpoint_carries_on_from_the_stores_sequence() {
     let _ = std::fs::remove_dir_all(root_of(&d));
 }
 
+/// The stores here read the memory of the machine (`machine_options`): the
+/// room a table is given (`room_top`) is the reading's, less what this
+/// process holds, or none where the others hold too much, and never the one
+/// a stated memory gives, which nothing is taken off. A store told a memory
+/// reads none.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_stores_here_read_the_machines_memory() {
+    let top = |name: &str, o: Options| {
+        let (d, _) = dirs(name);
+        let db = Db::create(&d, o).unwrap();
+        let census = db.memory_census();
+        let top = census.iter().find(|(k, _)| k == "room_top").map(|t| t.1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(root_of(&d));
+        top
+    };
+    let stated = top("room-stated", common::options());
+    let room = Some(common::ROOM / 3);
+    assert_eq!(stated, room, "the room of a stated memory");
+    assert_ne!(top("room-read", small(true)), stated, "the memory is read");
+    assert_ne!(
+        top("room-read-inline", small(false)),
+        stated,
+        "the memory is read"
+    );
+}
+
 #[test]
 fn a_checkpoint_of_an_empty_store_is_an_empty_store() {
     let (d, c) = dirs("empty");
-    let mut db = Db::create(&d, common::options()).unwrap();
+    let mut db = Db::create(&d, common::machine_options()).unwrap();
     db.checkpoint(&c).unwrap();
-    let mut ck = Db::open(&c, common::options()).unwrap();
+    let mut ck = Db::open(&c, common::machine_options()).unwrap();
     assert_eq!(dump(&ck), Vec::new());
     ck.append(b"k", b"v");
     ck.commit().unwrap();

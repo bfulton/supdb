@@ -1,27 +1,42 @@
 # Encryption
 
-A published segment is encrypted by its envelope, and a live store is kept
-under a key by the kernel or by a cipher the caller supplies. Supdb ships no
-cipher. [The usage guide](rust.md) covers everything else.
+Supdb keeps data under a key in three ways, and ships no cipher: the kernel
+or the caller supplies it. [The usage guide](rust.md) covers everything else.
+
+| | a published segment | a live store, `Encryption::Kernel` | a live store, `Encryption::Cipher` |
+|---|---|---|---|
+| encrypts | one finished file, in an envelope | the store's directory, by Linux's file encryption | every file of the store, by a cipher of yours |
+| authenticates | yes | no | yes |
+| hides file names | the name is yours | yes | those that would show keys |
+| hides file sizes | no | no | no |
+| plaintext in memory | what a reader has read, bounded by `ReadOptions::keep_bytes` | the kernel's page cache | a cache the store bounds |
+| a copy of the files | stays ciphertext | is plaintext while the kernel holds the key | stays ciphertext |
+| needs | nothing | Linux, and ext4 or f2fs with `encrypt` on | Linux, and the `cipher` feature |
+
+A live store takes one of the last two, and is refused when it is opened the
+other way.
 
 ## An encrypted segment
 
 A segment published encrypted, and read at the plain file's speed:
 
-```rust
-use supdb::crypt::{self, EncryptOptions, Encrypted};
+```rust,no_run
+use supdb::crypt::{self, Aead, EncryptOptions, Encrypted};
 use supdb::{Blob, MmapBytes};
 
-// `key` is your cipher behind `supdb::crypt::Aead`: supdb ships none.
-// `examples/crypt.rs` is the adapter for AES-256-GCM.
-let mut out = std::fs::File::create("./day.sup.enc")?;
-// Safety: neither file is cut short or written while it is mapped.
-let plain = unsafe { MmapBytes::open(path) }?;
-crypt::encrypt(&plain, &mut out, &key, &EncryptOptions::default())?;
+fn publish(path: &std::path::Path, key: impl Aead) -> supdb::Result<()> {
+    // `key` is your cipher behind `supdb::crypt::Aead`: supdb ships none.
+    // `examples/crypt.rs` is the adapter for AES-256-GCM.
+    let mut out = std::fs::File::create("./day.sup.enc")?;
+    // Safety: neither file is cut short or written while it is mapped.
+    let plain = unsafe { MmapBytes::open(path) }?;
+    crypt::encrypt(&plain, &mut out, &key, &EncryptOptions::default())?;
 
-let stored = unsafe { MmapBytes::open(std::path::Path::new("./day.sup.enc")) }?;
-let seg = Blob::open(Encrypted::open(stored, key)?)?;   // a wrong key fails here
-seg.read_all(b"term", |v| { /* a borrow, as from the plain file */ })?;
+    let stored = unsafe { MmapBytes::open(std::path::Path::new("./day.sup.enc")) }?;
+    let seg = Blob::open(Encrypted::open(stored, key)?)?;   // a wrong key fails here
+    seg.read_all(b"term", |v| { /* a borrow, as from the plain file */ })?;
+    Ok(())
+}
 ```
 
 A reader decrypts each part of the file once, the first time a read touches
@@ -37,11 +52,10 @@ cache holds plaintext.
 
 The envelope hides the file's bytes and refuses any change to them: a byte
 altered, a part moved or taken from another file, a file cut short. Written
-with `crypt::encrypt_for` and a name of yours for the object (its path, its
-URL), it opens only where the reader names the same one
-(`Encrypted::open_for`, and `{ context }` in the browser), so another
-object's envelope under the same key is refused in its place; written with
-none, any envelope under the key reads as the object. It does not hide the
+with `crypt::encrypt_for` and a name of yours for the object, its path or its
+URL, it opens only where the reader gives the same name (`Encrypted::open_for`,
+or `{ context }` in the browser). Written without one, any envelope under the
+key opens in the object's place. It does not hide the
 file's length, and an older envelope of the same name served whole in place
 of a newer one is still a valid envelope. It covers a finished file; a live
 store takes a key in one of two other ways, below. The `supdb::crypt` module
@@ -49,20 +63,21 @@ docs have the layout and how many files one key should be used for.
 
 ## An encrypted store
 
-A live store is kept under a key one of two ways, and `Options::encryption`
-says which: `Encryption::None`, the default, `Encryption::Kernel` or
-`Encryption::Cipher`. Under the kernel's:
+`Options::encryption` says how: `Encryption::None`, the default,
+`Encryption::Kernel` or `Encryption::Cipher`.
 
 ### Under the kernel's encryption
 
-```rust
+```rust,no_run
 use supdb::{Db, DirKey, Encryption, Options};
 
-let opts = Options {
-    encryption: Encryption::Kernel(DirKey::new(key_bytes)),   // 32 bytes, yours to keep
-    ..Options::default()
-};
-let mut db = Db::create(std::path::Path::new("./store"), opts)?;
+fn create(key_bytes: [u8; 32]) -> supdb::Result<Db> {
+    let opts = Options {
+        encryption: Encryption::Kernel(DirKey::new(key_bytes)),   // 32 bytes, yours to keep
+        ..Options::default()
+    };
+    Db::create(std::path::Path::new("./store"), opts)
+}
 ```
 
 The kernel encrypts the store's directory (Linux's file encryption): every
@@ -77,89 +92,103 @@ against whoever can read the files while the kernel holds the key
 (`supdb::dirkey::lock` gives it up, and nothing else does: not the store's
 close, nor a refused `create` or `open`): on a machine others use, close the
 directory to them as well
-([who can read a store's files](rust.md#who-can-read-a-stores-files)). The
-`supdb::dirkey` module docs have the rest.
+([who can read a store's files](rust.md#who-can-read-a-stores-files)). For as
+long as the kernel holds the key, the directory also opens with
+`Encryption::None`. The `supdb::dirkey` module docs have the rest.
 
 ### Under a cipher you supply
 
-Under a cipher you supply, which needs the crate's `cipher` feature:
+It needs the crate's `cipher` feature:
 
 ```toml
 [dependencies]
 supdb = { git = "https://github.com/bfulton/supdb", features = ["cipher"] }
 ```
 
-```rust
+```rust,no_run
+use supdb::crypt::Aead;
 use supdb::{Db, Encryption, Options, StoreCipher};
 
-// `Gcm` is your cipher behind `supdb::crypt::Aead`, as for an envelope:
-// once under your key, and as the constructor of one from a key the store
-// draws. `cache_bytes` is the plaintext the store may hold in memory.
-let cipher = StoreCipher::new(Gcm::new(&my_key), Gcm::new)
-    .key_id(1)
-    .cache_bytes(4 << 30);
-let opts = Options {
-    encryption: Encryption::Cipher(cipher),
-    ..Options::default()
-};
-let mut db = Db::create(std::path::Path::new("./store"), opts)?;
+fn create<A>(my_key: [u8; 32], gcm: fn(&[u8; 32]) -> A) -> supdb::Result<Db>
+where
+    A: Aead + Send + Sync + 'static,
+{
+    // `gcm` makes your cipher from a key, as for an envelope: called here with
+    // your key, and by the store with each key it draws. `cache_bytes` is the
+    // plaintext the store may hold in memory.
+    let cipher = StoreCipher::new(gcm(&my_key), gcm)
+        .key_id(1)
+        .cache_bytes(4 << 30);
+    let opts = Options {
+        encryption: Encryption::Cipher(cipher),
+        ..Options::default()
+    };
+    Db::create(std::path::Path::new("./store"), opts)
+}
 ```
 
 Everything the store writes to its directory is sealed and authenticated:
-the segments, the log and the manifest. What that hides is the store's
-contents. It does not hide how many files there are and how large each is,
-the size of each commit, how many records the store has taken, how many
-times a manifest was published, the store's id, or your name for your key.
-A segment's file goes under a name of the store's own making, where a plain
-store's carries the first bytes of keys. Your cipher wraps one key, the
-store's own, at `create` and unwraps it at each `open`, so your key can be
-slow to reach or kept elsewhere: it is a `supdb::crypt::KeyWrap`, which
-any `Aead` is, and which a key service implements with a wrap of its own
-form. A wrap or unwrap your service fails is the `create`'s, `open`'s or
-`cipher_rewrap`'s error, naming the step, with the directory as found. The
-store draws a key for each file and makes their ciphers with your
-constructor. It needs no filesystem feature and no
-privilege. `open` refuses a store that
-is not under the cipher it was given, and a store under a cipher is refused
-where none is given. `supdb::cipher_key_id` reads back the `key_id` of a
-directory without the key, and `supdb::cipher_rewrap` hands a store from
-one of your keys to another by rewriting that one wrapped key, beside an
-open store too; one v0.1.0 made and no later release has opened has to be
-closed first. The marker's writers take turns by a lock on the store's
-directory (`flock`), which whoever can read the directory can take too: a
-rewrap that finds it held for some seconds answers an error, with the
-marker as it was. That is not
-a revocation: the store's own key does not change, so whoever holds the old
-key and an earlier copy of the marker (a backup, a snapshot) can still read
-the store, what it writes later included.
+the segments and what is built from them, the log and the manifest. A
+segment's name in the clear would carry the first bytes of keys, so a
+segment, its ordered index and its form file go under a token instead. The
+log, the manifest's slots, the lock and the marker (`supdb.cipher`) keep
+their names, so a listing shows how many files there are, their sizes and
+how far the log has rotated. The log's page headers show how many records the
+store has taken, its records the size of each commit, a manifest slot how many
+times one was published, and the marker the store's id and the `key_id`.
 
-The cipher is in your process, so the kernel's page cache cannot hold the
-store's plaintext, and the store keeps a cache of its own: a chunk of a
-file is decrypted where it is first read, borrowed from in place as a
-plain store borrows from the page cache, and given back once the cache is
-past `cache_bytes` and the chunk has not been read lately. A store runs in
-the cache it is given whatever its size, at the rate of its misses, and an
-`open` decrypts what an open reads of each file, not the store. Unset, the
-cache follows the room: the memory the process may use, less what the
-process itself holds and a margin, read again as the store runs. What the
-store holds in plaintext is memory the kernel cannot take back, as it can
-take back a plain store's page cache, so the store gives way itself as the
-process grows. Where the store's memory is stated (`Options::memory_budget`),
-the cache is that less a margin, whatever the process holds. A size you set is held whatever the process does beside it,
-except while one read holds more than it: what a read is lent stays until
-the read ends or rests, and a key's values are read in one piece, so a key
-whose values outrun the cache holds it past its size for that read. A scan,
-a range, a prefix or a cursor made outside any other read rests by the bytes
-of the records it passes, deleted ones among them: four mebibytes between
-two rests, or eight where its keys are so few that no key section is read to
-tell, and at the least one key.
-A file being written is in memory whole until it is sealed into the
-directory, so beside the cache the store holds what it has in flight, a
-seal's or a merge's output (`Options::seal_bytes`, `partition_bytes`). The
-store's own work waits for a cache that has run past its budget, and a read
-of yours waits only for one further past it. What the cache does not count is what any store holds
-in the process: its unsealed writes and the block cache, which has a bound
-of its own (`Options::scan_cache_bytes`).
+**Keys.** Your cipher wraps one key, the store's own, at `create` and
+unwraps it at each `open`, so your key can be slow to reach or kept
+elsewhere: it is a `supdb::crypt::KeyWrap`, which any `Aead` is, and which a
+key service implements with a wrap of its own form. A wrap or unwrap your
+service fails is the `create`'s, `open`'s or `cipher_rewrap`'s error, naming
+the step, with the directory as found. The store draws a key for each file
+and makes their ciphers with your constructor. It derives the key of each wrap
+and of each manifest slot by HKDF-SHA-256, from code of the crate's own: the
+library links no cryptographic crate.
+
+`open` refuses a store that is not under the cipher it was given, and a
+store under a cipher is refused where none is given. `supdb::cipher_key_id`
+reads back the `key_id` of a directory without the key.
+
+**Changing your key.** `supdb::cipher_rewrap` hands a store from one of your
+keys to another by rewriting that one wrapped key. That is not a revocation:
+the store's own key does not change, so whoever holds the old key and an
+earlier copy of the marker (a backup, a snapshot) can still read the store,
+what it writes later included. It runs beside an open store too, but a store
+v0.1.0 made and no later release has opened has to be closed first. The marker's
+writers take turns by a lock on the store's directory (`flock`), which whoever
+can read the directory can take: a rewrap that finds it held for some seconds
+answers an error, with the marker as it was.
+
+**The cache.** The cipher is in your process, so the kernel's page cache cannot
+hold the store's plaintext, and the store keeps a cache of its own: a chunk of a
+file is decrypted where it is first read, borrowed from in place as a plain
+store borrows from the page cache, and given back once the cache is past
+`cache_bytes` and the chunk has not been read lately. A store runs in the cache
+it is given whatever its size, at the rate of its misses, and an `open` decrypts
+what an open reads of each file, not the store. Unset, the cache follows the
+room: the memory the process may use, less what the process itself holds and a
+margin, read again as the store runs. What the store holds in plaintext is
+memory the kernel cannot take back, as it can take back a plain store's page
+cache, so the store gives way itself as the process grows. Where the store's
+memory is stated (`Options::memory_budget`), the cache is that less a margin,
+whatever the process holds. A size you set is held whatever the process does
+beside it, except while one read holds more than it: what a read is lent stays
+until the read ends or rests, and a key's values are read in one piece, so a key
+whose values outrun the cache holds it past its size for that read. A scan or a
+cursor made outside any other read rests by the bytes of the records it passes,
+deleted ones among them: four mebibytes between two rests, or eight where its
+keys are so few that no key section is read to tell, and at the least one key. A
+file being
+written is in memory whole until it is sealed into the directory, so beside the
+cache the store holds what it has in flight, a seal's or a merge's output
+(`Options::seal_bytes`, `partition_bytes`). The store's own work waits for a
+cache that has run past its budget, and a read of yours waits only for one
+further past it. What the cache does not count is what any store holds in the
+process: its unsealed writes and the [block
+cache](glossary.md#the-standard-terms), merged results of scans, which has a
+budget of its own (`Options::scan_cache_bytes`).
 
 The store's keys, and the ciphers made of them, yours included, are held
 in memory left out of a core file and locked out of swap, and zeroed where
@@ -176,57 +205,29 @@ as any store's are.
 
 #### What a change to the directory does
 
-A file's bytes are checked where they are decrypted. What a change to the
-directory made without the key does, each held by the test named
-(`tests/cipher.rs`, or the `vault` module's own):
+A file's bytes are checked where they are decrypted. This is what a change made
+to the directory without the key does. A refused `open` leaves the directory as
+found. `tests/cipher.rs` and the `vault` module's tests hold each row.
 
-- a byte changed in the marker: the `open` is refused
-  (`the_marker_refuses_what_is_not_the_store`);
-- a byte changed in a segment or its ordered index: the read that first
-  wants it answers with an error, and so does every read and every write
-  after it; one
-  changed in a form file takes that form out of service and the store reads
-  the segment instead (`a_changed_byte_is_refused_or_is_where_the_log_ends`,
-  `a_changed_byte_in_a_form_file_takes_the_form_out_of_service_and_not_the_store`);
-- a segment's ordered index, or another segment's envelope, put under a
-  segment's name: its first chunk fails its check; a segment put under its
-  index's name fails there, and the index is made again from the segment
-  (`a_file_in_another_kinds_place_fails_its_check`);
-- a byte changed in the newer manifest slot: the `open` takes the older
-  slot, as after a torn write, and opens as the state it names, or is
-  refused where the log no longer reaches back to it
-  (`a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused`);
-  in the byte that says the slot's version it may read as a newer
-  release's store, and the `open` is refused for that;
-- a byte changed in a log record past what the newest slot covers: the
-  `open` is refused where a page's header names the commit, and otherwise
-  -- the last commit synced -- the log ends before that record, as at a
-  torn write, and the store opens as a state it acknowledged, or, under a
-  mark past it, is refused
-  (`damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher`,
-  `a_changed_byte_is_refused_or_is_where_the_log_ends`). The slot says the
-  place in the log where what it covers ends, and an `open` reads nothing
-  before it: a byte changed there changes no answer
-  (`a_sealed_log_with_a_covered_record_changed_opens_whole`);
-- a byte changed in a log file's header: the `open` is refused, the
-  directory as found; a header the store wrote for another file, which a
-  crash at a rotation leaves, reads as a log with nothing in it
-  (`a_changed_byte_in_a_logs_header_is_refused`,
-  `a_loose_log_chained_in_place_opens_either_side_of_the_write`);
-- a log file put back from a history the store left behind after a cut of
-  it: the slot's place holds the tag of the last record it covers, every
-  record's tag covers the one before it, and each log file's header holds
-  the tag of the last record sealed before the file, so the `open` is
-  refused, the directory as found
-  (`a_log_file_from_another_history_after_a_cut_is_refused`,
-  `a_log_file_from_another_history_behind_its_own_is_refused`); one from
-  before the slot's place is not read
-  (`a_retired_log_put_back_from_another_history_is_not_read`);
-- with a mark you hold (below), another store under the same key put in
-  this one's place, and the store taken back to a copy from before the
-  mark, or its log cut at a record's end past it: the `open` is refused,
-  the directory as found
-  (`a_store_behind_the_mark_or_another_store_is_refused`).
+| What is changed | What the store does |
+|---|---|
+| a byte of the marker | the `open` is refused |
+| a byte of a segment's envelope header | the `open` is refused |
+| a byte of a segment's or ordered index's chunk | the read that first wants it is an error, and so is every read and write after it; where the `open` itself reads an index's chunk, the index is made again from the segment |
+| a byte of a form file | the form goes out of service, and reads go to the segment |
+| an index, or another segment, put under a segment's name | its first chunk fails its check |
+| a segment put under its index's name | the check fails, and the index is made again |
+| a byte of the newer manifest slot | the `open` takes the older slot, as after a torn write, or is refused where [a file it needs is gone](rust.md#damage) |
+| a slot's version byte, raised | the `open` is refused, as of a newer release's store |
+| a byte of a log record the newest slot covers | nothing: the slot says the place in the log where what it covers ends, and the `open` reads nothing before it |
+| a byte of a log record past that, which a page's header names as durable | the `open` is refused |
+| a byte of a log record no header names yet | the log ends before it, as at a torn write, or the `open` is refused where a mark names more |
+| a byte of a log file's header | the `open` is refused |
+| a log file from a history the store left behind | the `open` is refused: each record's tag covers the one before it, a file's header holds the tag of the last record before the file, and a slot the tag of the last record it covers. A file from before the slot's place is not read |
+| the store replaced by another under the same key, or taken back to before a mark you hold, or its log cut before it | the `open` is refused |
+
+A log header the store wrote for another file, which a crash at a rotation
+leaves, reads as a log with nothing in it.
 
 #### A mark you hold
 
@@ -241,62 +242,45 @@ reads the id without the key.
 
 #### What is not detected
 
-What is not detected:
-
 - without a mark, the store taken back to an earlier state of itself: the
   directory put back from an older copy, or the log cut at a record's end.
   A log page's header names what was durable under a checksum anyone can
   compute, so rewriting one gains nothing such a cut does not;
-- with a mark, another history of the same store: a mark names a store and
-  a sequence, not which history reached it. Where the store went on from an
-  earlier state of itself -- an older copy, or a crash or a cut that took
-  commits no sync had covered -- any copy of the history it left that stands
-  past the mark opens under it, whichever marks the opens between were
-  given. A mark taken after every sync, the newest kept, narrows that to the
-  copies past the newest sync, and does not close it;
-- a copy of a running process resumed twice from one snapshot of a
-  virtual machine: on Linux 6.11 and later, whose vDSO gives each log
-  record's nonce eight bytes of the kernel's generator, two copies repeat
-  a nonce only where those bytes agree too, and in the moment before the
-  kernel handles the hypervisor's word of the copy (vmgenid), which a
-  hypervisor that maps its clock page (`/dev/vmclock0`) closes. On an
-  older kernel with no clock page, the two copies can seal under each
-  other's nonces under the key of the log file live at the snapshot and
-  under no other key; and where the hypervisor gives no word of the copy
-  at all, the salts and keys the two copies draw next can repeat too.
+- with a mark, another history of the same store. A mark names a store and a
+  sequence, not which history reached it. Where the store went on from an
+  earlier state of itself (an older copy, or a crash or a cut that took commits
+  no sync had covered), any copy of the history it left that stands past the
+  mark opens under it. A mark taken after every sync, the newest kept, narrows
+  that to the copies past the newest sync, and does not close it;
+- a virtual machine's snapshot resumed twice while the store runs: the two
+  copies may then encrypt different records under one nonce.
+  - On Linux 6.11 or later each log record's nonce takes eight bytes from the
+    kernel's generator, so two copies repeat one only if those bytes agree, or
+    in the moment before the kernel hears of the copy (vmgenid). A hypervisor
+    that maps its clock page (`/dev/vmclock0`) closes that moment.
+  - On an older kernel with no clock page the copies can repeat nonces under the
+    key of the log file live at the snapshot, and under no other.
+  - Where the hypervisor gives no word of the copy, the salts and keys drawn
+    next can repeat too.
 
 #### Versions
 
 A store made by v0.1.0 opens, and its marker is written anew at that open,
-after which v0.1.0 refuses it by the marker's version. A build refuses a
+after which v0.1.0 refuses it, as "not the marker of a store under a cipher":
+the marker's length moved, and v0.1.0 reads that first. This build refuses a
 marker of a version it does not read, by name, before it touches anything.
 An envelope names its version the same way, and is refused the same way.
 
 #### What it costs
 
-What it costs beside the cipher: an ordered load is written to the log as
-well as to its segment, and it is Linux only. Every option a store in the
-clear runs with, a store under a cipher runs with, the compact form's
-controller under `ZPages::Auto` among them; `ZPages::Always` builds the
-compact form there as anywhere, in either of its layouts. One mechanism
-that reads a file as its mapping lies does not act under a cipher: the
-copy of the ordered index's heads is not made. And `Db::checkpoint` is
-refused, under a cipher as under `Encryption::Kernel`, before it touches
-the store or the destination. `Db::cipher_counts` says what
-the cache holds, has decrypted and has given back. `cargo run --release
---features cipher --example cipher_store` has the adapter and opens a store under a cache
-smaller than it, and the `supdb::db::vault` module docs have the layout,
-the keys and what is and is not refused.
+Beside the cipher's own time, an ordered load is written to the log as well as
+to its segment, and the copy of the ordered index's heads is not made.
+`Options::key_check` does nothing: each chunk is authenticated as it is
+decrypted, so no key index is checked apart.
+`Db::checkpoint` is refused, as it is under `Encryption::Kernel`, before it
+touches the store or the destination. `Db::cipher_counts` says what
+the cache holds, has decrypted and has given back.
 
-### Which of the two
-
-Which of the two a store wants: `Encryption::Kernel` keeps the kernel's
-page cache and every read path as it is, on ext4 or f2fs with `encrypt`
-on; it does not authenticate, and the files read as plaintext to whatever
-can read them while the kernel holds the key. `Encryption::Cipher` goes
-wherever Linux does, authenticates, leaves files that are ciphertext
-wherever they are copied, and reads through a cache you size. It is one or
-the other: a store under both would encrypt every byte twice for nothing,
-so the option takes one, and a store kept one way is refused when it is
-opened the other. An encrypted directory opens with `Encryption::None` too
-for as long as the kernel holds its key.
+`cargo run --release --features cipher --example cipher_store` has the adapter
+and opens a store under a cache smaller than it. The `supdb::db::vault` module
+docs have the layout, the keys, and what is and is not refused.

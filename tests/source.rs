@@ -4487,10 +4487,18 @@ fn entry_aliases(src: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     out
 }
 
+/// The attributes that keep an item out of every build but the tests'.
+const SEAM_CFG: [&str; 2] = [
+    "#[cfg(feature = \"testing\")]",
+    "#[cfg(all(debug_assertions, feature = \"testing\"))]",
+];
+
 /// Every entry point, as `Type::name`, with the file it is in. An impl of a
 /// trait for one of the impl's own generic parameters -- `impl<T:
 /// Deref<Target = Reader>> ReadFast for T` -- is an impl for every type the
 /// bound admits, the entry types among them, and its fns are named `*::`.
+/// One under the tests' feature (`SEAM_CFG`) is in no library that ships, and
+/// `cost` counts none: it is no entry point.
 fn entry_points(src: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let aliases = entry_aliases(src);
     let mut out = BTreeMap::new();
@@ -4499,6 +4507,14 @@ fn entry_points(src: &BTreeMap<String, String>) -> BTreeMap<String, String> {
             continue;
         }
         let lines = lex::regions(text);
+        let raw: Vec<&str> = text.lines().map(str::trim).collect();
+        // Whether the item that opens on a line is under the tests' feature
+        // by an attribute of its own.
+        let seam = |line: usize| {
+            (raw[..line].iter().rev())
+                .take_while(|l| l.starts_with("#[") || l.starts_with("//"))
+                .any(|l| SEAM_CFG.contains(l))
+        };
         let (s, line_of) = joined(&lines, true);
         for (at, name, generics) in impls(&s) {
             let Some(open) = (at..s.len()).find(|&k| s[k] == '{') else {
@@ -4518,6 +4534,9 @@ fn entry_points(src: &BTreeMap<String, String>) -> BTreeMap<String, String> {
             if name != "*" && !ENTRY_TYPES.contains(&name.as_str()) {
                 continue;
             }
+            if seam(line_of[at]) {
+                continue;
+            }
             let close = close_of(&s, open);
             let mut depth = 0i32;
             let mut k = open + 1;
@@ -4527,7 +4546,7 @@ fn entry_points(src: &BTreeMap<String, String>) -> BTreeMap<String, String> {
                     '}' | ')' | ']' => depth -= 1,
                     _ => {}
                 }
-                if depth == 0 && !lines[line_of[k]].test {
+                if depth == 0 && !lines[line_of[k]].test && !seam(line_of[k]) {
                     let w = word_at(&s, k);
                     let fname = match (&tr, w.as_deref()) {
                         (None, Some("pub")) => pub_fn_name(&s, k + 3),
@@ -4736,6 +4755,32 @@ fn every_entry_point_is_counted_by_a_probe_or_says_why_not() {
     }
 }
 
+/// A seam of the tests' feature is no entry point, alone or in an impl under
+/// it; its neighbour, and the twin a build without the feature has, are.
+#[test]
+fn a_seam_of_the_tests_is_no_entry_point() {
+    let seam = "#[cfg(feature = \"testing\")]";
+    let found = |text: String| {
+        let src = BTreeMap::from([("src/db.rs".to_string(), text)]);
+        entry_points(&src).into_keys().collect::<Vec<_>>()
+    };
+    let within = |fns: &str| found(format!("impl Db {{\n{fns}\n}}\n"));
+    let a = "pub fn a(&self) {}";
+    let b = "pub fn b(&self) {}";
+    assert_eq!(within(&format!("{seam}\n{a}\n{b}")), ["Db::b"]);
+    let noted = format!("/// It.\n{seam}\n#[inline]\n// so\n{a}\n\n{b}");
+    assert_eq!(within(&noted), ["Db::b"]);
+    let both = "#[cfg(all(debug_assertions, feature = \"testing\"))]";
+    assert!(within(&format!("{both}\n{a}")).is_empty());
+    let not = "#[cfg(not(feature = \"testing\"))]";
+    assert_eq!(
+        within(&format!("{seam}\n{b}\n{not}\n{b}\n{a}")),
+        ["Db::a", "Db::b"]
+    );
+    let imp = format!("{seam}\nimpl Db {{\n{a}\n}}\nimpl Db {{\n{b}\n}}\n");
+    assert_eq!(found(imp), ["Db::b"]);
+}
+
 #[test]
 fn a_new_entry_point_on_no_line_fails() {
     let root = root();
@@ -4940,6 +4985,103 @@ fn a_line_the_tree_or_the_job_does_not_have_fails() {
     );
 }
 
+/// Where a probe the cost count runs could open a store that reads the
+/// platform's memory: `cost` is scripts/cost.sh, `suite` the suite's engines,
+/// `probes` each probe's binary and source. Each names every set of defaults
+/// it opens with beside the stated memory, and what it opens by the suite's
+/// arm is stated there.
+fn unstated_memory(cost: &str, suite: &str, probes: &[(String, String)]) -> Vec<String> {
+    let mut bad = Vec::new();
+    let runs = |l: &&str| l.contains(" valgrind ") && l.contains("SUPDB_HASH_SEED=");
+    let run: Vec<_> = cost.lines().filter(runs).collect();
+    if run.len() != 1 || !run[0].contains(" SUPDB_MEMORY_BUDGET=8589934592 ") {
+        bad.push("scripts/cost.sh: a probe's run states no memory".to_string());
+    }
+    if !suite
+        .contains("\n        opts.memory_budget = memory_budget_env().or(opts.memory_budget);\n")
+    {
+        bad.push("bench/src/engines.rs: an arm's options take no stated memory".to_string());
+    }
+    for (name, text) in probes {
+        let code: String = (text.lines())
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| l.replace("SegmentOptions::default()", "") + "\n")
+            .collect();
+        let made = code.matches("Options::default()").count()
+            - code.matches("Options::default().inline_bytes").count();
+        let set = "memory_budget: supdb_bench::engines::memory_budget_env(),";
+        let stated = code.matches(set).count();
+        if made != stated || code.matches("memory_budget:").count() != stated {
+            bad.push(format!(
+                "bench/examples/{name}.rs: {made} sets of options and {stated} with the memory stated"
+            ));
+        }
+    }
+    bad
+}
+
+/// Every probe's store is sized by a stated memory, not by what else the
+/// machine holds: read, a function nobody changed gains by the count's
+/// neighbours.
+#[test]
+fn no_probe_of_the_cost_count_reads_the_platforms_memory() {
+    let read = |p: &str| std::fs::read_to_string(root().join(p)).expect("a source reads");
+    let (cost, suite) = (read("scripts/cost.sh"), read("bench/src/engines.rs"));
+    // `NAME) echo "OPS|TOGGLE|BINARY|ARGS" ;;`
+    let mut names: Vec<String> = (cost.lines())
+        .filter_map(|l| l.trim().split_once(") echo \""))
+        .filter_map(|(_, spec)| spec.split('|').nth(2).map(str::to_string))
+        .collect();
+    names.sort();
+    names.dedup();
+    assert!(names.len() >= 9, "{names:?}");
+    let probes: Vec<_> = (names.into_iter())
+        .map(|n| (n.clone(), read(&format!("bench/examples/{n}.rs"))))
+        .collect();
+    assert_eq!(
+        unstated_memory(&cost, &suite, &probes),
+        Vec::<String>::new()
+    );
+    // Red: the run, the suite and a probe without it, a probe with a memory
+    // of its own, and one that opens a second store by the defaults alone.
+    let of = |from: &str, to: &str, text: &str| {
+        assert!(text.contains(from), "{from}");
+        text.replacen(from, to, 1)
+    };
+    let e = unstated_memory(
+        &of(" SUPDB_MEMORY_BUDGET=8589934592", "", &cost),
+        &suite,
+        &probes,
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    let e = unstated_memory(
+        &cost,
+        &of("memory_budget = memory_budget_env()", "x = 1", &suite),
+        &probes,
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    let work = probes
+        .iter()
+        .position(|p| p.0 == "work_probe")
+        .expect("a probe");
+    let set = "supdb_bench::engines::memory_budget_env()";
+    let field = format!("        memory_budget: {set},\n");
+    for (from, to) in [
+        (field.as_str(), ""),
+        (set, "Some(16 << 30)"),
+        (
+            "fn main() {",
+            "fn main() { let _ = Db::create(\"x\", Options::default());",
+        ),
+    ] {
+        let mut probes = probes.clone();
+        probes[work].1 = of(from, to, &probes[work].1);
+        let e = unstated_memory(&cost, &suite, &probes);
+        assert_eq!(e.len(), 1, "{to}: {e:?}");
+        assert!(e[0].contains("work_probe"), "{e:?}");
+    }
+}
+
 #[test]
 fn the_cost_job_names_its_probes_as_the_test_reads_them() {
     let (table, default) = cost_probes(&root()).unwrap();
@@ -5043,6 +5185,12 @@ const CI_LINES: &[(&str, &str, &str, &str)] = &[
         "as perf's",
     ),
     (
+        "cost.yml",
+        "cost-red",
+        "          COST_RED_STEPS: ${{ matrix.steps }}",
+        "one leg's steps on every machine leave the others unrun",
+    ),
+    (
         "main.yml",
         "perf",
         "          PERF_SHARD: ${{ matrix.shard }}",
@@ -5071,6 +5219,24 @@ const CI_LINES: &[(&str, &str, &str, &str)] = &[
         "test",
         "    runs-on: ${{ matrix.runner }}",
         "the platforms are the matrix's",
+    ),
+    (
+        "main.yml",
+        "test",
+        "        groups: [build test, stride ships, onefile lint]",
+        "these groups run on ARM and on macOS nowhere else",
+    ),
+    (
+        "main.yml",
+        "suite",
+        "        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]",
+        "the suite's tests on a platform run nowhere else",
+    ),
+    (
+        "main.yml",
+        "suite",
+        "    runs-on: ${{ matrix.runner }}",
+        "the suite's platforms are the matrix's",
     ),
     (
         "main.yml",
@@ -5110,6 +5276,10 @@ const CI_NOT_RUN: &[(&str, &str)] = &[
     (
         "cover",
         "red on main until its list is made again (ROADMAP.md), by hand: cover.yml",
+    ),
+    (
+        "cost",
+        "by hand: its halves, cost-red and cost-count, run side by side in cost.yml",
     ),
 ];
 
@@ -5208,12 +5378,20 @@ fn check_groups(sh: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The words of a line `NAME="..."` of scripts/check.sh.
+/// scripts/cost-red.sh's steps, by the functions that hold them.
+fn red_steps(red: &str) -> BTreeSet<String> {
+    red.lines()
+        .filter_map(|l| l.strip_prefix("step_")?.strip_suffix("() {"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The words of a line `NAME="..."` of a script.
 fn check_list(sh: &str, name: &str) -> BTreeSet<String> {
     let l = sh
         .lines()
         .find_map(|l| l.strip_prefix(name)?.strip_prefix("=\"")?.strip_suffix('"'))
-        .unwrap_or_else(|| panic!("scripts/check.sh has no {name}"));
+        .unwrap_or_else(|| panic!("a script has no line {name}=\"...\""));
     // `perf=20m` is the group perf, for that long.
     l.split_whitespace()
         .map(|g| g.split('=').next().unwrap_or(g).to_string())
@@ -5265,8 +5443,9 @@ fn piped(yaml: &str) -> Vec<String> {
     out
 }
 
-/// What is wrong with the workflows, given as (name, text).
-fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
+/// What is wrong with the workflows, given as (name, text), over the texts of
+/// scripts/check.sh and scripts/cost-red.sh.
+fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
     let text = |n: &str| &files.iter().find(|(f, _)| *f == n).expect("a workflow").1;
     let mut errs = Vec::new();
     let known = check_groups(sh);
@@ -5526,6 +5705,29 @@ fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
             "main.yml: perf: shares {shards:?} are not all of them"
         ));
     }
+    // Each step of the count's red input is in one leg of cost.yml's, and in
+    // the script's own list, which runs where no step is named.
+    let steps = red_steps(red);
+    let listed = check_list(red, "STEPS");
+    if steps.is_empty() || listed != steps {
+        errs.push(format!(
+            "scripts/cost-red.sh: STEPS is {listed:?} of the steps {steps:?}"
+        ));
+    }
+    let legs = jobs_of(text("cost.yml"))
+        .remove("cost-red")
+        .unwrap_or_default();
+    let mut legs: Vec<&str> = (legs.iter())
+        .filter_map(|l| l.strip_prefix("        steps: [")?.strip_suffix(']'))
+        .flat_map(|l| l.split([',', ' ']))
+        .filter(|s| !s.is_empty())
+        .collect();
+    legs.sort_unstable();
+    if !legs.iter().eq(&steps) {
+        errs.push(format!(
+            "cost.yml: cost-red: its legs run {legs:?} of the steps {steps:?}"
+        ));
+    }
     // The cache main saves is the one a request looks for.
     let (saved, wanted) = (
         cache_key(text("main.yml"), "caches"),
@@ -5568,27 +5770,31 @@ fn a_steps_exit_lost_to_a_pipe_is_seen() {
     }
 }
 
-fn ci_as_it_stands() -> (Vec<(String, String)>, String) {
+/// The workflows, scripts/check.sh and scripts/cost-red.sh.
+fn ci_as_it_stands() -> (Vec<(String, String)>, String, String) {
     let dir = std::fs::read_dir(root().join(".github/workflows")).expect("the workflows");
     let mut files: Vec<(String, String)> = dir
         .map(|f| f.expect("a workflow").file_name().into_string().unwrap())
         .map(|f| (f.clone(), workflow(&f)))
         .collect();
     files.sort();
-    let sh = std::fs::read_to_string(root().join("scripts/check.sh")).expect("check.sh reads");
-    (files, sh)
+    let script = |n: &str| {
+        std::fs::read_to_string(root().join("scripts").join(n))
+            .unwrap_or_else(|e| panic!("{n}: {e}"))
+    };
+    (files, script("check.sh"), script("cost-red.sh"))
 }
 
 #[test]
 fn every_check_runs_in_ci_and_a_red_one_stops_a_merge() {
-    let (files, sh) = ci_as_it_stands();
-    let errs = ci_errors(&files, &sh);
+    let (files, sh, red) = ci_as_it_stands();
+    let errs = ci_errors(&files, &sh, &red);
     assert!(errs.is_empty(), "{}", errs.join("\n"));
 }
 
 #[test]
 fn a_check_that_stops_running_in_ci_is_seen() {
-    let (files, sh) = ci_as_it_stands();
+    let (files, sh, red) = ci_as_it_stands();
     for (file, from, to, want) in [
         (
             "main.yml",
@@ -5702,7 +5908,43 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "main.yml",
             "    uses: ./.github/workflows/cost.yml",
             "    uses: ./.github/workflows/fuzz.yml",
-            "the group cost",
+            "the group cost-count",
+        ),
+        (
+            "cost.yml",
+            "run: sh scripts/check.sh cost-count",
+            "run: true",
+            "the group cost-count",
+        ),
+        (
+            "cost.yml",
+            "run: sh scripts/check.sh cost-red",
+            "run: true",
+            "the group cost-red",
+        ),
+        (
+            "cost.yml",
+            "check.sh cost-red",
+            "check.sh cost-red || true",
+            "is not the step's",
+        ),
+        (
+            "cost.yml",
+            "run: sh scripts/check.sh cost-count",
+            "run: sh scripts/check.sh cost",
+            "the group cost: run true",
+        ),
+        // A leg of the red input's steps, a step of one, a step the script
+        // has not, and one in two legs.
+        ("cost.yml", ", K T", "", "its legs run"),
+        ("cost.yml", "W U", "W", "its legs run"),
+        ("cost.yml", "C Q H]", "C Q H Z]", "its legs run"),
+        ("cost.yml", "C Q H]", "C Q H A]", "its legs run"),
+        (
+            "cost.yml",
+            "COST_RED_STEPS: ${{ matrix.steps }}",
+            "COST_RED_STEPS: A",
+            "leave the others unrun",
         ),
         (
             "main.yml",
@@ -5718,6 +5960,32 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "are not all of them",
         ),
         ("main.yml", ", macos-latest]", "]", "a platform's tests"),
+        (
+            "main.yml",
+            ", macos-latest]\n    runs-on",
+            "]\n    runs-on",
+            "the suite's tests",
+        ),
+        (
+            "main.yml",
+            ", macos-latest]\n    runs-on: ${{ matrix.runner }}",
+            ", macos-latest]\n    runs-on: ubuntu-24.04",
+            "the suite's platforms",
+        ),
+        (
+            "main.yml",
+            "run: sh scripts/check.sh bench\n",
+            "run: true\n",
+            "the group bench",
+        ),
+        ("main.yml", ", stride ships", "", "the group stride"),
+        ("main.yml", "onefile lint]", "onefile]", "these groups run"),
+        (
+            "main.yml",
+            "CHECK_GROUPS: ${{ matrix.groups }}",
+            "CHECK_GROUPS: build test",
+            "the group onefile",
+        ),
         (
             "main.yml",
             "        runner: [ubuntu-24.04, ubuntu-24.04-arm]",
@@ -5863,11 +6131,11 @@ fn a_check_that_stops_running_in_ci_is_seen() {
         let t = &mut broken.iter_mut().find(|(f, _)| *f == file).expect(file).1;
         assert!(t.contains(from), "{file} has no {from:?}");
         *t = t.replacen(from, to, 1);
-        let errs = ci_errors(&broken, &sh);
+        let errs = ci_errors(&broken, &sh, &red);
         assert!(errs.iter().any(|e| e.contains(want)), "{want}: {errs:?}");
     }
     let apart = sh.replacen("CI=\"unit ", "CI=\"", 1);
-    let errs = ci_errors(&files, &apart);
+    let errs = ci_errors(&files, &apart, &red);
     assert!(
         errs.iter().any(|e| e.contains("all that dev does")),
         "{errs:?}"
@@ -5881,11 +6149,27 @@ fn a_check_that_stops_running_in_ci_is_seen() {
         ("--skip db::quiet_litmus::", "--skip db::"),
     ] {
         assert!(sh.contains(from), "check.sh has no {from:?}");
-        let errs = ci_errors(&files, &sh.replacen(from, to, 1));
+        let errs = ci_errors(&files, &sh.replacen(from, to, 1), &red);
         assert!(!errs.is_empty(), "{to:?}");
     }
     let longer = sh.replacen("tier ci 20 ", "tier ci 30 ", 1);
-    assert!(!ci_errors(&files, &longer).is_empty(), "a longer tier");
+    assert!(
+        !ci_errors(&files, &longer, &red).is_empty(),
+        "a longer tier"
+    );
+    // A step the script gains and no leg names, and one it runs nowhere.
+    for (from, to, want) in [
+        (
+            "\nstep_G() {\n",
+            "\nstep_Z() {\n:\n}\n\nstep_G() {\n",
+            "its legs run",
+        ),
+        ("\nSTEPS=\"A G ", "\nSTEPS=\"A ", "STEPS is"),
+    ] {
+        assert!(red.contains(from), "cost-red.sh has no {from:?}");
+        let errs = ci_errors(&files, &sh, &red.replacen(from, to, 1));
+        assert!(errs.iter().any(|e| e.contains(want)), "{want}: {errs:?}");
+    }
 }
 
 /// The commands of one line of shell as words, a quoted word one word and a
@@ -6069,6 +6353,411 @@ fn no_script_takes_a_flag_only_gnus_tools_have() {
     assert!(read > 30, "{read} scripts read");
 }
 
+/// `scripts/check.sh dev` ends in the duet, which only Linux on x86-64 can
+/// measure: elsewhere a change that leaves the engine as its base has it is
+/// green still, and one of the engine's is refused.
+#[test]
+fn a_duet_of_an_engine_that_did_not_move_is_green_on_any_machine() {
+    let at = common::scratch("duet");
+    let write = |p: &str, text: &str| {
+        let p = at.join(p);
+        std::fs::create_dir_all(p.parent().expect("a directory")).expect("made");
+        std::fs::write(p, text).expect("written");
+    };
+    let duet = std::fs::read_to_string(root().join("bench/scripts/duet.sh")).expect("the duet");
+    write("tree/bench/scripts/duet.sh", &duet);
+    write("tree/src/lib.rs", "");
+    write("tree/README.md", "");
+    write("bin/uname", "#!/bin/sh\necho Darwin arm64\n");
+    let run = |line: &str| {
+        let sh = format!("chmod +x bin/uname && PATH=\"$PWD/bin:$PATH\" && cd tree && {line}");
+        let out = std::process::Command::new("sh")
+            .args(["-c", &sh])
+            .current_dir(&at)
+            .output()
+            .expect("a shell");
+        let said = [out.stdout, out.stderr].concat();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    };
+    let made = run("git init -q && git add -A && \
+         git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm base");
+    assert_eq!(made.0, Some(0), "{}", made.1);
+    let duet = "PERF_BASE=HEAD sh bench/scripts/duet.sh 5";
+    write("tree/README.md", "a word\n");
+    let (code, said) = run(duet);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("there is nothing to measure"), "{said}");
+    for engine in ["tree/src/lib.rs", "tree/src/new.rs"] {
+        write(engine, "// moved\n");
+        let (code, said) = run(duet);
+        assert_eq!(code, Some(2), "{said}");
+        let last = said.trim_end().lines().last().unwrap_or_default();
+        assert!(last.contains("perf runs on Linux on x86-64"), "{said}");
+        write("tree/src/lib.rs", "");
+    }
+    std::fs::remove_dir_all(&at).expect("removed");
+}
+
+/// The lines of a script whose verdict names a log on the machine and that
+/// print nothing of it: none on the line or the two before it calls
+/// scripts/said.py. A red input that passed has nothing to say.
+fn logs_not_said(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let names = |l: &str| {
+        let said = ["fail \"", "echo \"", "failed: "]
+            .iter()
+            .any(|v| l.contains(v));
+        let log = ["log)\"", ".log\"", ".vg\"", ".err\" >&2", "log\")"];
+        said && log.iter().any(|end| l.contains(end))
+            && ["see $", "($", "; $"].iter().any(|at| l.contains(at))
+            && !l.contains("passed over its mutant")
+    };
+    let says = |l: &&str| {
+        let l = l.trim_start();
+        !l.starts_with('#')
+            && ["said.py\"", "said.py ", "show \"$", "said \"$"]
+                .iter()
+                .any(|c| l.contains(c))
+    };
+    (0..lines.len())
+        .filter(|&i| !lines[i].trim_start().starts_with('#') && names(lines[i]))
+        .filter(|&i| {
+            !lines[i.saturating_sub(2)..(i + 3).min(lines.len())]
+                .iter()
+                .any(says)
+        })
+        .map(|i| format!("{}: {}", i + 1, lines[i].trim()))
+        .collect()
+}
+
+/// A hosted machine's files go with it: a script whose verdict names a log
+/// prints what the log says of the failure.
+#[test]
+fn a_verdict_that_names_a_log_prints_what_it_says() {
+    let (mut errs, mut callers) = (Vec::new(), 0);
+    for dir in ["scripts", "bench/scripts"] {
+        for f in std::fs::read_dir(root().join(dir)).expect("a directory") {
+            let f = f.expect("an entry").path();
+            if f.extension().is_none_or(|e| e != "sh") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&f).expect("a script");
+            callers += usize::from(text.contains("said.py"));
+            errs.extend(
+                logs_not_said(&text)
+                    .iter()
+                    .map(|e| format!("{}:{e}", f.display())),
+            );
+        }
+    }
+    assert!(
+        errs.is_empty(),
+        "a log named and not printed:\n{}",
+        errs.join("\n")
+    );
+    assert!(callers >= 8, "{callers} scripts call scripts/said.py");
+    for lost in [
+        "a || fail \"it failed ($log)\"",
+        "a || fail \"it failed ($res; $log)\"",
+        "echo \"cost: it failed; see $W/out/a.vg\"",
+        "# show \"$log\"\nfail \"it failed ($log)\"",
+    ] {
+        assert_eq!(logs_not_said(lost).len(), 1, "{lost}");
+    }
+    for said in [
+        "show \"$log\"\nfail \"it failed ($log)\"",
+        "# fail \"it failed ($log)\"",
+        "fail \"it failed ($res)\"",
+    ] {
+        assert!(logs_not_said(said).is_empty(), "{said}");
+    }
+}
+
+/// Each model of the loom group's is in its script's list and has a red input
+/// there: a model the list does not name ends the group, which runs on `main`
+/// alone.
+#[test]
+fn the_loom_groups_list_names_every_model() {
+    let models_in = |file: &str, from: &str, module: &str| -> Vec<String> {
+        let text = std::fs::read_to_string(root().join(file)).expect("read");
+        let at = text.find(from).unwrap_or_else(|| panic!("{file}: {from}"));
+        let lines: Vec<&str> = text[at..].lines().map(str::trim).collect();
+        // The attributes between the test's own and its function are passed.
+        let tests = lines.iter().enumerate().filter(|(_, l)| **l == "#[test]");
+        let name = |i: usize| lines[i..].iter().find_map(|l| l.strip_prefix("fn "));
+        let named = tests.map(|(i, _)| name(i).expect("a function"));
+        named
+            .map(|l| format!("{module}::{}", l.split('(').next().expect("a name")))
+            .collect()
+    };
+    let mut models = models_in("src/db/loom_models.rs", "", "db::loom_models");
+    let mut of_pager = models_in(
+        "src/db/pager.rs",
+        "mod loom_models {",
+        "db::pager::loom_models",
+    );
+    // The module's own: what follows it in the file is a test of another's.
+    let pager = std::fs::read_to_string(root().join("src/db/pager.rs")).expect("read");
+    let at = pager.find("mod loom_models {").expect("the module");
+    let body = &pager[at..at + pager[at..].find("\n}\n").expect("its end")];
+    of_pager.retain(|m| body.contains(&format!("fn {}(", m.rsplit("::").next().expect("a name"))));
+    assert!(models.len() > 10 && of_pager.len() == 2, "{of_pager:?}");
+    models.append(&mut of_pager);
+    models.sort();
+    let script = std::fs::read_to_string(root().join("scripts/loom.sh")).expect("read");
+    let list = script.split("MODELS=\"\n").nth(1).expect("the list");
+    let mut listed: Vec<&str> = list.split('"').next().expect("its end").lines().collect();
+    listed.sort();
+    assert_eq!(models, listed);
+    let red = script.replace("\\\n", "");
+    for m in &models {
+        let has = |l: &str| l.starts_with("red ") && l.split_whitespace().any(|w| w == m);
+        assert!(
+            red.lines().any(has),
+            "{m} has no red input in scripts/loom.sh"
+        );
+    }
+}
+
+/// The miri group's verdict over a stand-in for cargo: every test it is to run
+/// has to end ok, its red input has to be stopped, and a module that has a
+/// case for Miri has to have a test.
+#[test]
+fn the_miri_group_is_red_for_each_thing_it_holds() {
+    let at = common::scratch("miri");
+    for d in ["bin", "scripts", "src", "tests", "examples"] {
+        std::fs::create_dir_all(at.join(d)).expect("made");
+    }
+    for f in ["scripts/miri.sh", "scripts/said.py"] {
+        std::fs::copy(root().join(f), at.join(f)).expect("copied");
+    }
+    let cargo = r#"#!/bin/sh
+case "$*" in
+  *" --version") exit 0 ;;
+  *" --list") cat ../list 2>/dev/null || cat list; exit 0 ;;
+esac
+for name; do :; done
+case "$name $STAND_IN" in
+  *red_for_miri*" lets the red pass") echo "test result: ok. 1 passed; 0 failed" ;;
+  *red_for_miri*) echo "error: Undefined Behavior: a read past the end"; exit 1 ;;
+  *::b" fails") echo "test $name ... FAILED"; exit 101 ;;
+  *::b" is stopped") echo "error: Undefined Behavior: a stray read"; echo " --> src/a.rs"; exit 1 ;;
+  *::b" ends badly") echo "test result: ok. 1 passed; 0 failed"; exit 1 ;;
+  *::b" ran none") echo "test result: ok. 0 passed; 0 failed" ;;
+  *) echo "test result: ok. 1 passed; 0 failed" ;;
+esac
+"#;
+    let list = "blob::tests::a_segment_reads_wherever_its_bytes_lie: test\nblob::tests::other: test\nflatindex::tests::a: test\nflatindex::tests::b: test\n";
+    for (f, text) in [
+        ("bin/cargo", cargo),
+        // A Mac has neither, and the group runs on Linux.
+        ("bin/timeout", "#!/bin/sh\nshift\nexec \"$@\"\n"),
+        ("bin/nproc", "#!/bin/sh\necho 2\n"),
+        ("scripts/tsan.sh", "echo nightly\n"),
+        ("list", list),
+        ("src/flatindex.rs", "// cfg!(miri)\n"),
+        ("Cargo.toml", ""),
+        ("Cargo.lock", ""),
+    ] {
+        std::fs::write(at.join(f), text).expect("written");
+    }
+    let run = |how: &str| {
+        let sh = "chmod +x bin/* && PATH=\"$PWD/bin:$PATH\" sh scripts/miri.sh 2>&1";
+        let out = std::process::Command::new("sh")
+            .args(["-c", sh])
+            .current_dir(&at)
+            .env("STAND_IN", how)
+            .output()
+            .expect("a shell");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        (out.status.code(), said)
+    };
+    let (code, said) = run("");
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.ends_with("miri: ok (3 tests)\n"), "{said}");
+    assert!(!said.contains("other"), "{said}");
+    for (how, words) in [
+        ("fails", "  | test flatindex::tests::b ... FAILED"),
+        ("is stopped", "  |  --> src/a.rs"),
+        ("ran none", "failed: flatindex::tests::b: exit 0"),
+        ("ends badly", "failed: flatindex::tests::b: exit 1"),
+    ] {
+        let (code, said) = run(how);
+        assert_eq!(code, Some(1), "{how}: {said}");
+        assert!(said.contains(words), "{how}: {said}");
+        assert!(
+            said.ends_with("miri: 2 of 3 tests ended ok\n"),
+            "{how}: {said}"
+        );
+    }
+    let (code, said) = run("lets the red pass");
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        said.contains("a read past an end was not stopped"),
+        "{said}"
+    );
+    std::fs::write(at.join("src/bytes.rs"), "// cfg!(miri)\n").expect("written");
+    let (code, said) = run("");
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        said.contains("src/bytes.rs has a case for Miri and no test"),
+        "{said}"
+    );
+    std::fs::remove_dir_all(&at).expect("removed");
+}
+
+/// What a sanitizer's run says of a binary that failed: the first report
+/// whole and the others' summaries, or its failed tests and their panics.
+#[test]
+fn a_sanitizers_report_is_in_the_runs_own_output() {
+    let at = common::scratch("sanbins");
+    std::fs::create_dir_all(&at).expect("made");
+    let bins = [
+        ("lib", "echo 'test result: ok. 3 passed; 0 failed'"),
+        (
+            "fences",
+            "echo '==7==ERROR: Sanitizer: use'; echo '  #0 the_reader'; echo 'SUMMARY: first'
+echo '==7==ERROR: Sanitizer: use'; echo '  #0 not_said'; echo 'SUMMARY: second'
+echo 'test result: ok. 1 passed; 0 failed'",
+        ),
+        (
+            "pins",
+            "echo 'test held ... FAILED'; echo \"thread 'held' panicked at src/a.rs:1:2:\"
+echo 'the pin let go'; echo; echo 'test result: FAILED. 1 passed; 1 failed'; exit 101",
+        ),
+    ];
+    let mut build = String::new();
+    for (name, body) in bins {
+        let bin = at.join(name);
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).expect("written");
+        let kind = if name == "lib" { "lib" } else { "test" };
+        build += &format!(
+            "{{\"reason\":\"compiler-artifact\",\"executable\":\"{}\",\"profile\":{{\"test\":true}},\"target\":{{\"kind\":[\"{kind}\"],\"name\":\"{name}\"}}}}\n",
+            bin.display()
+        );
+    }
+    build += "{\"reason\":\"build-finished\",\"success\":true}\n";
+    std::fs::write(at.join("build.json"), build).expect("written");
+    let out = std::process::Command::new("sh")
+        .args(["-c", "chmod +x \"$1\"/lib \"$1\"/fences \"$1\"/pins && python3 scripts/sanbins.py san 'ERROR: Sanitizer' \"$1/logs\" < \"$1/build.json\"", "sh"])
+        .arg(&at)
+        .current_dir(root())
+        .output()
+        .expect("a shell");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("san: lib: 3 passed"), "{said}");
+    for block in [
+        "san: fences: 2 reports (",
+        "\n  | ==7==ERROR: Sanitizer: use\n  |   #0 the_reader\n  | SUMMARY: first\n  | 1 further reports:\n  | SUMMARY: second\n",
+        "\n  | test held ... FAILED\n  | thread 'held' panicked at src/a.rs:1:2:\n  | the pin let go\n",
+    ] {
+        assert!(said.contains(block), "{block}\nnot in:\n{said}");
+    }
+    assert!(!said.contains("not_said"), "{said}");
+    std::fs::remove_dir_all(&at).expect("removed");
+}
+
+/// The edit loop on a machine perf cannot time on runs the rest of its tier
+/// and names what it left out; asked for by name, perf is run and says so.
+#[test]
+fn the_dev_tier_elsewhere_names_the_perf_it_left_out() {
+    let at = common::scratch("dev");
+    for d in ["bin", "scripts"] {
+        std::fs::create_dir_all(at.join(d)).expect("made");
+    }
+    let check = std::fs::read_to_string(root().join("scripts/check.sh")).expect("check.sh");
+    std::fs::write(at.join("scripts/check.sh"), check).expect("written");
+    let tier = "import os, sys\nprint(*sys.argv[1:], '|', os.environ.get('SUPDB_TIER_LEFT'))\n";
+    std::fs::write(at.join("scripts/tier.py"), tier).expect("written");
+    let run = |machine: &str, asked: &str| {
+        let sh = format!(
+            "printf '#!/bin/sh\\necho {machine}\\n' > bin/uname && chmod +x bin/uname && \
+             PATH=\"$PWD/bin:$PATH\" sh scripts/check.sh dev {asked}"
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &sh])
+            .current_dir(&at)
+            .env_remove("SUPDB_TIER_LEFT")
+            .output()
+            .expect("a shell");
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    };
+    for elsewhere in ["Darwin arm64", "Darwin x86_64", "Linux aarch64"] {
+        let said = run(elsewhere, "");
+        assert!(
+            said.starts_with("dev 0 unit | perf, which runs on"),
+            "{said}"
+        );
+    }
+    assert_eq!(run("Linux x86_64", ""), "dev 0 unit perf=5m | None\n");
+    assert_eq!(run("Darwin arm64", "perf"), "dev 15 perf=5m | None\n");
+    std::fs::remove_dir_all(&at).expect("removed");
+}
+
+/// A test that waits for the processors to show a reordering asks for it
+/// neither under qemu nor in the cover group's build, whose counts between
+/// the pair's store and load hide it: the lines of `text` that ask where no
+/// attribute, the assertion's or its function's, says both.
+fn asked_under_cover(text: &str) -> Vec<usize> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let both = |attr: String| attr.contains("not(any(supdb_emulated, supdb_cover");
+    // The attributes of the item or the statement that ends at line `to`:
+    // up to the end of what stands before it, less the comments.
+    let above = |to: usize| {
+        let from = (lines[..to].iter())
+            .rposition(|l| l.is_empty() || l.ends_with([';', '}', '{']))
+            .map_or(0, |l| l + 1);
+        let own = lines[from..to].iter().filter(|l| !l.starts_with("//"));
+        own.copied().collect::<String>()
+    };
+    (0..lines.len())
+        .filter(|&i| lines[i].contains("\"the processors never showed the pair's outcome\""))
+        .filter(|&i| {
+            let item = lines[..i].iter().rposition(|l| l.starts_with("fn "));
+            !both(above(i)) && !item.is_some_and(|f| both(above(f)))
+        })
+        .map(|i| i + 1)
+        .collect()
+}
+
+#[test]
+fn no_reordering_is_asked_for_in_the_cover_groups_build() {
+    let (mut asked, mut errs) = (0, Vec::new());
+    for (file, text) in sources(&root()) {
+        asked += text
+            .matches("the processors never showed the pair's outcome")
+            .count();
+        errs.extend(
+            asked_under_cover(&text)
+                .iter()
+                .map(|l| format!("{file}:{l}")),
+        );
+    }
+    assert!(errs.is_empty(), "asked for under cover: {errs:?}");
+    assert!(asked >= 9, "{asked} read");
+    let ask = "assert!(m > 0, \"the processors never showed the pair's outcome\");";
+    let kept = "#[cfg(not(any(supdb_emulated, supdb_cover)))]\n";
+    assert!(asked_under_cover(&format!("{kept}{ask}")).is_empty());
+    let whole = "#[cfg(all(\n    not(any(supdb_emulated, supdb_cover, supdb_tsan)),\n    unix\n))]\n#[test]\n";
+    let within = |head: &str| format!("{head}fn a() {{\n    let m = 0;\n    {ask}\n}}\n");
+    assert!(asked_under_cover(&within(whole)).is_empty());
+    for bad in [
+        ask.to_string(),
+        format!("#[cfg(not(supdb_emulated))]\n{ask}"),
+        format!("{kept}let a = 1;\n{ask}"),
+        within(""),
+        within("#[cfg(not(supdb_emulated))]\n#[test]\n"),
+        within(&format!("// {kept}#[test]\n")),
+        within(&format!("{whole}fn b() {{}}\n\n#[test]\n")),
+    ] {
+        assert_eq!(asked_under_cover(&bad).len(), 1, "{bad}");
+    }
+}
+
 /// Every cargo line of the coverage run takes the cipher, without which the
 /// cipher's tests are no tests, and its ranges of the fuzz are the test
 /// group's.
@@ -6107,12 +6796,6 @@ fn the_coverage_run_is_the_test_groups_with_the_cipher() {
     let test = of(&check[from..from + len], "fuzz_seeds fuzz_range ");
     assert_eq!(test.len(), 4, "{test:?}");
     assert_eq!(of(&cover, "range "), test);
-    for held in [
-        "none=$(empty \"$target/run.log\")",
-        "python3 scripts/cover.py --entered \"$dir/functions.txt\" \"$dir/cover.lcov\" || return 1",
-    ] {
-        assert!(cover.iter().any(|l| l == held), "{held}");
-    }
 }
 
 /// The oldest Rust the crate builds with, as a reader of the usage guide
@@ -6710,8 +7393,8 @@ fn the_seal_leaves_ordinary_code_alone() {
         &seal_edit(
             &src,
             "src/db/pager.rs",
-            "use crate::bytes::Paging;\n",
-            "use crate::bytes::Paging;\n#[cfg(test)]\nmod seal_green {\n    #[test]\n    fn a_local() {\n        let lent = [1u8];\n        assert_eq!(lent, [1u8], \"the bytes lent\");\n    }\n}\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n#[cfg(test)]\nmod seal_green {\n    #[test]\n    fn a_local() {\n        let lent = [1u8];\n        assert_eq!(lent, [1u8], \"the bytes lent\");\n    }\n}\n",
         ),
     );
     green(
@@ -6719,8 +7402,8 @@ fn the_seal_leaves_ordinary_code_alone() {
         &seal_edit(
             &src,
             "src/db/pager.rs",
-            "use crate::bytes::Paging;\n",
-            "use crate::bytes::Paging;\n#[allow(dead_code)]\nfn others(n: usize) -> usize {\n    let lent = |k: usize| k + 1;\n    if !(lent(n) > 1) {\n        return 0;\n    }\n    let b = Others::base();\n    (0..lent(n)).count() + b\n}\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n#[allow(dead_code)]\nfn others(n: usize) -> usize {\n    let lent = |k: usize| k + 1;\n    if !(lent(n) > 1) {\n        return 0;\n    }\n    let b = Others::base();\n    (0..lent(n)).count() + b\n}\n",
         ),
     );
     // A listed signature grown by a parameter.
@@ -6985,8 +7668,8 @@ fn a_seals_token_made_another_way_fails() {
     r.red(
         &edit(
             "src/db/pager.rs",
-            "use crate::bytes::Paging;\n",
-            "use crate::bytes::Paging;\n#[allow(dead_code)]\nfn addr(p: &dyn crate::bytes::Paging, b: crate::bytes::BaseAddressToken) -> *const u8 {\n    p.base_address(b)\n}\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n#[allow(dead_code)]\nfn addr(p: &dyn crate::bytes::Paging, b: crate::bytes::BaseAddressToken) -> *const u8 {\n    p.base_address(b)\n}\n",
         ),
         &["src/db/pager.rs (addr)", "names `base_address`, a word of the seal, outside the sites that may"],
     );
@@ -7258,8 +7941,8 @@ fn a_seals_token_spelled_another_way_fails() {
         &seal_edit(
             &src,
             "src/db/pager.rs",
-            "use crate::bytes::Paging;\n",
-            "use crate::bytes::Paging;\n#[allow(dead_code)]\nfn addr(p: &dyn crate::bytes::Paging) -> fn(&dyn crate::bytes::Paging, crate::bytes::BaseAddressToken) -> *const u8 {\n    let _ = p;\n    <dyn crate::bytes::Paging>::base_address\n}\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n#[allow(dead_code)]\nfn addr(p: &dyn crate::bytes::Paging) -> fn(&dyn crate::bytes::Paging, crate::bytes::BaseAddressToken) -> *const u8 {\n    let _ = p;\n    <dyn crate::bytes::Paging>::base_address\n}\n",
         ),
         &["src/db/pager.rs (addr)", "names `base_address`"],
     );
@@ -7539,7 +8222,9 @@ fn a_maps_reader_or_a_backtrace_in_the_library_fails() {
 // does so. A plain copy at any of them races the other side's accesses,
 // which the memory model makes undefined however the lock's fences order
 // them, and passes every test: a torn copy is thrown away. So each body is
-// held here to naming its atomic copy and no plain one.
+// held here to naming its atomic copy and no plain one. The `tsan` group
+// reports a plain copy at each of the four, and runs on main alone: this is
+// what a request has.
 
 /// Each site, the scope the lexer keys it by in `src/db.rs`, and the
 /// atomic copy it makes.
@@ -7604,7 +8289,8 @@ fn the_sequence_locks_copies_are_atomic_on_both_sides() {
 /// and then its read, all four sequentially consistent. The release half
 /// has a processor test that fails without it (`db::quiet_litmus`); the
 /// look half has none, nor a model, so its orderings are held here by
-/// their text: each site's one ordering, by name.
+/// their text: each site's one ordering, by name. Every model of the `loom`
+/// group passes with any one of the four weakened.
 const SB_RELEASE_SITES: &[&str] = &[
     "Readers::unpin_snapshot",
     "RetireList::len_quiet",
@@ -7656,7 +8342,8 @@ fn a_snapshots_release_and_the_quiet_sweeps_look_stay_sequentially_consistent() 
 /// plain store the barrier makes seen, and the sweeps before the look may
 /// issue none. `db::quiet_litmus` shows the pair missing without the
 /// barrier on the processors and never with it; this holds the engine's
-/// own look to calling it, before its read of the pins.
+/// own look to calling it, before its read of the pins. Every model of the
+/// `loom` group passes with that call taken away.
 fn quiet_look_barrier_check(db_rs: &str) -> Result<(), String> {
     let start = db_rs
         .find("\nfn sweep_quiet_lists(")

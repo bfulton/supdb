@@ -20,20 +20,21 @@ use crate::row::{Guarantee, Row};
 use crate::run::{FLOOR_ARM, VALUE_SIZE};
 use crate::stats::{Samples, CI_CONF};
 use crate::Scale;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const INK: &str = "#1b1b1b";
-const BLUE: &str = "#1f5fa8";
+pub(crate) const INK: &str = "#1b1b1b";
+pub(crate) const BLUE: &str = "#1f5fa8";
 const ORANGE: &str = "#d9730d";
 const GREEN: &str = "#12a085";
 const MAGENTA: &str = "#b8327a";
-const GREY: &str = "#8c8c8c";
-const RULE: &str = "#c8c8c8";
-const MUTED: &str = "#6b6b6b";
-const FONT: &str = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
+pub(crate) const GREY: &str = "#8c8c8c";
+pub(crate) const RULE: &str = "#c8c8c8";
+pub(crate) const MUTED: &str = "#6b6b6b";
+pub(crate) const FONT: &str =
+    "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
 
 const W: f64 = 760.0;
 const H: f64 = 420.0;
@@ -43,7 +44,7 @@ const TOP: f64 = 88.0;
 const BOTTOM: f64 = 48.0;
 
 /// How an arm is drawn: its engine's colour, and a dash.
-fn style(arm: &str) -> (&'static str, &'static str) {
+pub(crate) fn style(arm: &str) -> (&'static str, &'static str) {
     match arm {
         "supdb" | "supdb-nosync" | "supdb-ingest" | "supdb-held" | "supdb-heldnoframes"
         | "supdb-heldpart" => (BLUE, ""),
@@ -74,10 +75,13 @@ fn is_a_curve(arm: &str, arms: &[String]) -> bool {
 }
 
 /// The comparator's name as a reader knows it.
-fn pretty(arm: &str) -> &'static str {
+pub(crate) fn pretty(arm: &str) -> &'static str {
     match arm {
         "supdb" => "supdb",
         "supdb-nozpages" => "supdb (no compact form)",
+        "supdb-zpages" => "supdb (compact form)",
+        "supdb-zpagesrecordraw" => "supdb (record-coded form)",
+        "supdb-zstrideforced" => "supdb (stride form)",
         "supdb-noadvice" => "supdb (no advice)",
         "supdb-nocache" => "supdb (no block cache)",
         "supdb-forms" => "supdb (forms at ingest)",
@@ -132,6 +136,8 @@ fn workload_noun(w: &str) -> &'static str {
         "heldout" => "Reads of the held-out keys",
         "heldout-latency" => "Reads of the held-out keys, each timed",
         "read-cold" => "Point reads, cold: every core's caches walked over before each 256 gets, each key read once",
+        crate::absent::WORKLOAD => "Point reads of keys the store does not hold",
+        crate::memory::WORKLOAD => "What the engine holds in memory",
         "scan" => "Ordered scans",
         "scan-mixed" => "Ordered scans on the store the mixes leave",
         "scan-lag" => "Ordered scans against merge lag",
@@ -370,28 +376,49 @@ pub fn render_all(runs: &Path, out: &Path, scale: Scale) -> io::Result<Vec<Rende
     }
     written.extend(render_overview(runs, scale, out)?);
     if scale == Scale::Ooc {
-        // The ratio figure reads the rows a bound killed beside the banked
-        // ones: a ratio the roster did not fit is drawn as the kill it is.
-        let mut ratio_rows = latest.clone();
-        if let Ok(rd) = std::fs::read_dir(runs.join(crate::row::KILLED_DIR).join(scale.as_str())) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.extension().and_then(|s| s.to_str()) != Some("json") {
-                    continue;
-                }
-                let r = Row::read(&p)?;
-                let c = r.class();
-                match ratio_rows.get(&c) {
-                    Some(have) if have.utc >= r.utc => {}
-                    _ => {
-                        ratio_rows.insert(c, r);
-                    }
-                }
-            }
-        }
+        let ratio_rows = bounded_rows(runs, scale)?;
         written.extend(render_ratios(&ratio_rows, out)?);
     }
     Ok(written)
+}
+
+/// The bounded rows of `scale` the ratio figure is of, the newest first: for
+/// each machine and shape of keys and values, every row at the commit of the
+/// newest, since a class's sizes may each be a row of their own. The rows a
+/// bound killed an arm in are read beside the banked ones: a ratio the
+/// roster did not fit is drawn as the kill it is.
+fn bounded_rows(runs: &Path, scale: Scale) -> io::Result<Vec<Row>> {
+    let mut files: Vec<(PathBuf, bool)> = Vec::new();
+    for (dir, killed) in [
+        (runs.to_path_buf(), false),
+        (runs.join(crate::row::KILLED_DIR), true),
+    ] {
+        if let Ok(rd) = std::fs::read_dir(dir.join(scale.as_str())) {
+            let paths = rd.flatten().map(|e| e.path());
+            let rows = paths.filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"));
+            files.extend(rows.map(|p| (p, killed)));
+        }
+    }
+    // A row's file is named by when it was measured.
+    files.sort_by(|a, b| b.0.file_name().cmp(&a.0.file_name()));
+    let mut newest: BTreeMap<String, String> = BTreeMap::new();
+    let mut out = Vec::new();
+    for (p, killed) in files {
+        let r = Row::read(&p)?;
+        let refused = !killed
+            && !(crate::gate::empty_phases(&r).is_empty()
+                && crate::gate::short_passes(&r).is_empty());
+        if refused || r.machine.mem_limit_bytes.is_none() {
+            continue;
+        }
+        let of = newest
+            .entry(r.class_unbounded())
+            .or_insert_with(|| r.sha.clone());
+        if *of == r.sha {
+            out.push(r);
+        }
+    }
+    Ok(out)
 }
 
 /// The rows of `scale` a class is read by, handed to `each` class by
@@ -643,7 +670,7 @@ fn overview_of(row: &Row, family: (&str, &str)) -> Option<String> {
         esc(&format!(
             "One thread, {}-byte values. Commits are durable: {} each in the loads, {}. Across: keys in the store. Median of {reps} rounds, and its interval.",
             row.value_size,
-            of_a_commit(row.commits.load, "put"),
+            of_a_commit(row.commits.load, "new key"),
             if family.0 == crate::ycsb::FAMILY {
                 format!("{} in YCSB", of_a_commit(row.commits.ycsb, "write"))
             } else {
@@ -742,7 +769,7 @@ pub(crate) fn of_a_commit(n: u64, what: &str) -> String {
 }
 
 /// A stroke's dash as an attribute, or nothing for a whole line.
-fn dash_attr(dash: &str) -> String {
+pub(crate) fn dash_attr(dash: &str) -> String {
     if dash.is_empty() {
         String::new()
     } else {
@@ -756,9 +783,10 @@ pub const RATIO_FIGURE: &str = "ooc-read-reads_per_s-by-ratio";
 
 /// The figures of a bounded point read against the store's ratio to its
 /// bound: for each machine and shape of keys and values whose rows at the
-/// newest row's commit reach two ratios or more, the newest row of each
-/// bound, every rung of each a
-/// point at its records' bytes over the bound, one curve per arm, into
+/// newest row's commit reach two ratios or more, every rung of each a
+/// point at its records' bytes over the bound, the newest row's where two
+/// hold one, and a line joining the rungs of one row and no others, since
+/// two rows may be of two machines, into
 /// `out/<class without the bound>/`. The newest suite-shaped set's figure
 /// takes a copy under `LATEST`, and the same machine's rows of values that
 /// do not compress (`/c0`) theirs beside it, suffixed `-c0`, so the README
@@ -773,36 +801,27 @@ fn store_to_bound(r: &Row, size: u64) -> f64 {
     size as f64 * (r.keys.key_len() + r.value_size) as f64 / bound
 }
 
-fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<Rendered>> {
+fn render_ratios(bounded: &[Row], out: &Path) -> io::Result<Vec<Rendered>> {
     let mut groups: BTreeMap<String, Vec<&Row>> = BTreeMap::new();
-    for r in latest.values() {
-        if r.machine.mem_limit_bytes.is_some() {
-            groups.entry(r.class_unbounded()).or_default().push(r);
-        }
-    }
-    // A figure is of one tree: the rows at the newest row's commit alone.
-    for rows in groups.values_mut() {
-        let newest = rows
-            .iter()
-            .max_by_key(|r| r.utc.clone())
-            .map(|r| r.sha.clone())
-            .expect("a group has a row");
-        rows.retain(|r| r.sha == newest);
+    for r in bounded {
+        groups.entry(r.class_unbounded()).or_default().push(r);
     }
     let mut written = Vec::new();
     let mut drawn: BTreeMap<String, (String, Rendered)> = BTreeMap::new();
     for (group, rows) in &groups {
-        let mut arms: BTreeMap<String, Vec<(f64, Point)>> = BTreeMap::new();
+        let mut arms: BTreeMap<String, Vec<At>> = BTreeMap::new();
+        // The row each arm's rung is taken from: the newest that holds it.
+        let mut held: BTreeSet<(String, u64, u64)> = BTreeSet::new();
         let mut kills: Vec<(String, f64, String)> = Vec::new();
-        for r in rows {
+        for (of, r) in rows.iter().enumerate() {
             let run = reps_run(r);
+            let bound = r.machine.mem_limit_bytes.expect("a bounded row");
+            let mut here: Vec<(String, u64, u64)> = Vec::new();
             for k in &r.killed {
-                let ratio = store_to_bound(r, k.size);
-                if !kills
-                    .iter()
-                    .any(|(a, x, _)| *a == k.arm && (x - ratio).abs() < 1e-9)
-                {
-                    kills.push((k.arm.clone(), ratio, k.after()));
+                let at = (k.arm.clone(), bound, k.size);
+                if !held.contains(&at) && !here.contains(&at) {
+                    kills.push((k.arm.clone(), store_to_bound(r, k.size), k.after()));
+                    here.push(at);
                 }
             }
             for m in r.measurements.iter().filter(|m| {
@@ -811,23 +830,29 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
                     && !prices_a_mechanism(&m.arm)
             }) {
                 let Some(size) = m.size else { continue };
-                let ratio = store_to_bound(r, size);
-                arms.entry(m.arm.clone()).or_default().push((
-                    ratio,
-                    Point::new(size, &m.samples, run[&(m.arm.as_str(), size)]),
-                ));
+                let at = (m.arm.clone(), bound, size);
+                if held.contains(&at) {
+                    continue;
+                }
+                arms.entry(m.arm.clone()).or_default().push(At {
+                    ratio: store_to_bound(r, size),
+                    point: Point::new(size, &m.samples, run[&(m.arm.as_str(), size)]),
+                    row: of,
+                });
+                here.push(at);
             }
+            held.extend(here);
         }
         let ratios: Vec<f64> = arms
             .values()
             .flatten()
-            .map(|(x, _)| *x)
+            .map(|a| a.ratio)
             .chain(kills.iter().map(|(_, x, _)| *x))
             .collect();
         let distinct = ratios
             .iter()
             .map(|x| (x * 100.0).round() as u64)
-            .collect::<std::collections::BTreeSet<_>>();
+            .collect::<BTreeSet<_>>();
         if distinct.len() < 2 {
             continue;
         }
@@ -836,11 +861,11 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
             .max_by_key(|r| r.utc.clone())
             .expect("a group has a row");
         let order = arm_order(arms.keys());
-        let mut curves: Vec<(String, Vec<(f64, Point)>)> = order
+        let mut curves: Vec<(String, Vec<At>)> = order
             .iter()
             .filter_map(|a| {
                 arms.remove(a).map(|mut pts| {
-                    pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    pts.sort_by(|a, b| a.ratio.total_cmp(&b.ratio));
                     (a.clone(), pts)
                 })
             })
@@ -891,6 +916,22 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
     Ok(written)
 }
 
+/// A rung of the ratio figure: its store over its bound, what was read there,
+/// and which of the group's rows it is of.
+struct At {
+    ratio: f64,
+    point: Point,
+    row: usize,
+}
+
+/// An arm's rungs a row at a time, each row's in the order of the ratio.
+fn by_row(pts: &[At]) -> Vec<Vec<&At>> {
+    let rows: BTreeSet<usize> = pts.iter().map(|a| a.row).collect();
+    rows.iter()
+        .map(|r| pts.iter().filter(|a| a.row == *r).collect())
+        .collect()
+}
+
 /// One figure of a bounded read against the store's ratio to its bound:
 /// the ratio on a log axis ticked at one, two, five and ten and their
 /// decades, the rate linear from zero, a curve per arm labelled at its
@@ -900,19 +941,19 @@ fn ratio_figure(
     newest: &Row,
     group: &str,
     drawn_rows: &[&Row],
-    curves: &[(String, Vec<(f64, Point)>)],
+    curves: &[(String, Vec<At>)],
     kills: &[(String, f64, String)],
 ) -> (String, String) {
     let xs: Vec<f64> = curves
         .iter()
-        .flat_map(|(_, p)| p.iter().map(|(x, _)| *x))
+        .flat_map(|(_, p)| p.iter().map(|a| a.ratio))
         .chain(kills.iter().map(|(_, x, _)| *x))
         .collect();
     let xmin = xs.iter().copied().fold(f64::INFINITY, f64::min);
     let xmax = xs.iter().copied().fold(0.0, f64::max);
     let ymax = curves
         .iter()
-        .flat_map(|(_, p)| p.iter().map(|(_, p)| p.hi))
+        .flat_map(|(_, p)| p.iter().map(|a| a.point.hi))
         .fold(0.0f64, f64::max)
         .max(1e-9);
     let (ytop, yticks) = nice_axis(ymax);
@@ -926,8 +967,8 @@ fn ratio_figure(
         curves
             .iter()
             .find(|(a, _)| a == arm)
-            .and_then(|(_, p)| p.iter().find(|(r, _)| (r - xmax).abs() < 1e-9))
-            .map(|(_, p)| p.reps())
+            .and_then(|(_, p)| p.iter().find(|a| (a.ratio - xmax).abs() < 1e-9))
+            .map(|a| a.point.reps())
     };
     let mut parts = Vec::new();
     if let Some(m) = at("supdb") {
@@ -960,18 +1001,18 @@ fn ratio_figure(
     // The bounds the rows ran under and the divisors their counts were
     // divided by (`Plan::at_rung`), each as the rows record it.
     let rows = drawn_rows.len();
-    let bounds: std::collections::BTreeSet<u64> = drawn_rows
+    let bounds: BTreeSet<u64> = drawn_rows
         .iter()
         .filter_map(|r| r.machine.mem_limit_bytes)
         .map(|b| b >> 20)
         .collect();
-    let divisors: std::collections::BTreeSet<u64> = drawn_rows
+    let divisors: BTreeSet<u64> = drawn_rows
         .iter()
         .flat_map(|r| &r.measurements)
         .filter(|m| m.workload == crate::run::AUDIT_WORKLOAD && m.quantity == "ops_div")
         .flat_map(|m| m.samples.iter().map(|d| *d as u64))
         .collect();
-    let list = |set: &std::collections::BTreeSet<u64>| {
+    let list = |set: &BTreeSet<u64>| {
         set.iter()
             .map(u64::to_string)
             .collect::<Vec<_>>()
@@ -1008,6 +1049,13 @@ fn ratio_figure(
         LEFT - 62.0,
         esc(&provenance)
     );
+    if rows > 1 {
+        let _ = writeln!(
+            s,
+            r#"<text x="{LEFT}" y="{}" font-size="11" fill="{MUTED}">A line joins the sizes of one row; two rows may be of two machines of the class.</text>"#,
+            TOP - 8.0
+        );
+    }
     let _ = writeln!(
         s,
         r#"<line x1="{LEFT}" y1="{}" x2="{}" y2="{}" stroke="{RULE}" stroke-width="1"/>
@@ -1067,46 +1115,49 @@ fn ratio_figure(
     );
     for (arm, pts) in curves {
         let (col, _) = style(arm);
-        if pts.len() < 2 {
-            continue;
+        for of in by_row(pts).iter().filter(|of| of.len() > 1) {
+            let hi = of.iter().map(|a| (a.ratio, a.point.hi));
+            let lo = of.iter().rev().map(|a| (a.ratio, a.point.lo));
+            let mut d = String::new();
+            for (i, (r, v)) in hi.chain(lo).enumerate() {
+                let op = if i == 0 { "M" } else { "L" };
+                let _ = write!(d, "{op}{:.1},{:.1} ", x(r), y(v));
+            }
+            d.push('Z');
+            let _ = writeln!(s, r#"<path d="{d}" fill="{col}" fill-opacity="0.10"/>"#);
         }
-        let mut d = String::new();
-        for (i, (r, p)) in pts.iter().enumerate() {
-            let _ = write!(
-                d,
-                "{}{:.1},{:.1} ",
-                if i == 0 { "M" } else { "L" },
-                x(*r),
-                y(p.hi)
-            );
-        }
-        for (r, p) in pts.iter().rev() {
-            let _ = write!(d, "L{:.1},{:.1} ", x(*r), y(p.lo));
-        }
-        d.push('Z');
-        let _ = writeln!(s, r#"<path d="{d}" fill="{col}" fill-opacity="0.10"/>"#);
     }
     let mut labels: Vec<(f64, String, &str)> = Vec::new();
     for (arm, pts) in curves {
         let (col, dash) = style(arm);
-        let mut d = String::new();
-        for (i, (r, p)) in pts.iter().enumerate() {
-            let _ = write!(
-                d,
-                "{}{:.1},{:.1} ",
-                if i == 0 { "M" } else { "L" },
-                x(*r),
-                y(p.median)
-            );
-        }
         let dash_attr = dash_attr(dash);
         let width = if arm.starts_with("supdb") { 2.0 } else { 1.6 };
-        let _ = writeln!(
-            s,
-            r#"<path d="{d}" fill="none" stroke="{col}" stroke-width="{width}" stroke-linejoin="round" stroke-linecap="round"{dash_attr}/>"#
-        );
-        if let Some((_, last)) = pts.last() {
-            labels.push((y(last.median), pretty(arm).to_string(), col));
+        for of in by_row(pts) {
+            let mut d = String::new();
+            for (i, a) in of.iter().enumerate() {
+                let op = if i == 0 { "M" } else { "L" };
+                let _ = write!(d, "{op}{:.1},{:.1} ", x(a.ratio), y(a.point.median));
+            }
+            if of.len() > 1 {
+                let _ = writeln!(
+                    s,
+                    r#"<path d="{d}" fill="none" stroke="{col}" stroke-width="{width}" stroke-linejoin="round" stroke-linecap="round"{dash_attr}/>"#
+                );
+            }
+            for a in of {
+                let _ = writeln!(
+                    s,
+                    r#"<line x1="{0:.1}" y1="{1:.1}" x2="{0:.1}" y2="{2:.1}" stroke="{col}" stroke-width="1"/>
+<circle cx="{0:.1}" cy="{3:.1}" r="3" fill="{col}"/>"#,
+                    x(a.ratio),
+                    y(a.point.lo),
+                    y(a.point.hi),
+                    y(a.point.median)
+                );
+            }
+        }
+        if let Some(last) = pts.last() {
+            labels.push((y(last.point.median), pretty(arm).to_string(), col));
         }
     }
     labels.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -1797,6 +1848,23 @@ fn message(
         "kept_memory_bytes_per_byte" => "anonymous bytes kept per byte".to_string(),
         "held_disk_bytes_per_byte" => "file growth under the hold per byte".to_string(),
         "held_memory_bytes_per_byte" => "anonymous growth under the hold per byte".to_string(),
+        q if crate::gate::is_memory(q) => {
+            // The page cache is read as a phase ends, and across the mix
+            // (`memory`).
+            let (what, point) = q.split_once("_bytes_").unwrap_or((q, ""));
+            let what = match (what, point) {
+                ("cache", "mix") => "page cache of its files at its most across",
+                ("cache", _) => "page cache of its files after",
+                _ => "anonymous bytes at their peak across",
+            };
+            let phase = match point {
+                "load" => "the load",
+                "read" => "the point reads",
+                "scan" => "the scans",
+                _ => "mix A",
+            };
+            format!("{what} {phase}")
+        }
         q => match (
             q.strip_prefix(READ_AMPLIFICATION),
             crate::run::threads_of(q),
@@ -1891,7 +1959,7 @@ fn nice_axis(max: f64) -> (f64, Vec<f64>) {
     (top, ticks)
 }
 
-fn si(v: f64) -> String {
+pub(crate) fn si(v: f64) -> String {
     if v == 0.0 {
         return "0".into();
     }
@@ -1913,7 +1981,7 @@ fn si(v: f64) -> String {
     format!("{s}{suf}")
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -1941,7 +2009,7 @@ fn write_index(out: &Path, written: &[Rendered]) -> io::Result<()> {
 /// the rungs hold different counts, the range of counts and the range of
 /// the intervals' coverage, so no caption names one arm's count for all.
 fn reps_said(row: &Row, workload: &str, quantity: &str, curves: &[Curve]) -> String {
-    let counts: std::collections::BTreeSet<usize> = row
+    let counts: BTreeSet<usize> = row
         .measurements
         .iter()
         .filter(|m| m.workload == workload && m.quantity == quantity)
@@ -1994,7 +2062,7 @@ mod tests {
             .iter()
             .filter(|m| m.workload == w && m.quantity == q)
             .map(|m| m.arm.clone())
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         assert!(arms.len() >= 2, "{arms:?}");
@@ -2048,6 +2116,25 @@ mod tests {
         use crate::engines::{ARMS, OOC_ARMS};
         for arm in ARMS.iter().chain(OOC_ARMS.iter()) {
             assert_ne!(pretty(arm), "?", "{arm} has no name in a legend");
+        }
+    }
+
+    /// A figure of what is held says the moment it was read at: the peak
+    /// across a phase, the page cache as one ends, and its most across the
+    /// mix.
+    #[test]
+    fn a_figure_of_memory_names_the_moment_it_was_read_at() {
+        for (quantity, words) in [
+            ("anon_peak_bytes_load", "at their peak across the load"),
+            ("anon_peak_bytes_mix", "at their peak across mix A"),
+            ("cache_bytes_load", "page cache of its files after the load"),
+            ("cache_bytes_read", "of its files after the point reads"),
+            ("cache_bytes_scan", "of its files after the scans"),
+            ("cache_bytes_mix", "of its files at its most across mix A"),
+        ] {
+            let g = Guarantee::Durable;
+            let (_, said) = message(crate::memory::WORKLOAD, g, quantity, &[], 10_000, true);
+            assert!(said.contains(words), "{quantity}: {said}");
         }
     }
 
@@ -2128,13 +2215,7 @@ mod tests {
             }
         }
         assert!(at("rocksdb-nosync") < at("zz-retired"));
-        assert_eq!(
-            order.len(),
-            order
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-        );
+        assert_eq!(order.len(), order.iter().collect::<BTreeSet<_>>().len());
     }
 
     /// Two classes' rows under one scale: every class gets its figures, and
@@ -2166,6 +2247,7 @@ mod tests {
                 scale: Scale::Quick,
                 machine,
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
@@ -2341,6 +2423,7 @@ mod tests {
                 scale: Scale::Ooc,
                 machine,
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
@@ -2383,6 +2466,18 @@ mod tests {
             b.guarantee = Guarantee::Buffered;
             b.samples = vec![9.0e9; 3];
             r.measurements.push(b);
+            // A memory pass killed there, which is no kill of the arm.
+            r.memory_killed = vec![crate::row::Kill {
+                arm: "supdb".to_string(),
+                size: 10_000_000,
+                rep: 1,
+                after_phase: None,
+                rss_bytes: None,
+                cache_bytes: None,
+                utc: utc.to_string(),
+                retaken: false,
+                memory: true,
+            }];
             std::fs::write(&path, serde_json::to_string(&r).unwrap()).unwrap();
         }
         // Ten times the bound at the same commit, where the bound killed
@@ -2398,6 +2493,7 @@ mod tests {
             cache_bytes: None,
             utc: "20260102T050000Z".to_string(),
             retaken: false,
+            memory: false,
         }];
         killed.write(&runs).unwrap();
         assert!(runs
@@ -2410,12 +2506,17 @@ mod tests {
         let latest = out.join(LATEST).join(format!("{RATIO_FIGURE}.svg"));
         let c0 = out.join(LATEST).join(format!("{RATIO_FIGURE}-c0.svg"));
         let text = std::fs::read_to_string(&latest).unwrap();
+        // Three rows of a size each: a mark for each arm's rung, and no line
+        // from one row, and so from one machine, to another.
+        let lines = |t: &str| t.matches("stroke-linejoin").count();
+        assert_eq!((text.matches("<circle").count(), lines(&text)), (5, 0));
         assert!(
             text.contains(
                 "3 rows · bounds 110, 553, 1106 MiB · counts divided by 10, 18 · bbbbbbb"
             ),
             "{text}"
         );
+        assert!(text.contains("may be of two machines"), "{text}");
         // A durable figure: the buffered arm beside it in the rows is not
         // drawn.
         assert!(!text.contains(pretty("lmdb-nosync")), "{text}");
@@ -2424,9 +2525,30 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("supdb killed after scan_2t"), "{text}");
+        assert_eq!(text.matches("killed").count(), 2, "{text}");
         assert!(text.contains(">10×<"), "{text}");
         assert!(text.contains(">1×<") && text.contains(">2×<"), "{text}");
         assert!(std::fs::read_to_string(&c0).unwrap().contains("/c0"));
+        // Another size under a bound that has a row, in a row of its own: both
+        // are drawn. The row that holds both sizes is newer than either, and
+        // joins them.
+        let mut small = row("20260102T060000Z", "bbbbbbb", 1106, 0.5, 8.0e5);
+        for m in &mut small.measurements {
+            m.size = Some(3_000_000);
+        }
+        small.write(&runs).unwrap();
+        render_all(&runs, &out, Scale::Ooc).unwrap();
+        let text = std::fs::read_to_string(&latest).unwrap();
+        assert_eq!((text.matches("<circle").count(), lines(&text)), (7, 0));
+        let mut both = row("20260102T070000Z", "bbbbbbb", 1106, 0.5, 6.5e5);
+        both.measurements.extend(small.measurements.clone());
+        let both = both.write(&runs).unwrap();
+        render_all(&runs, &out, Scale::Ooc).unwrap();
+        let text = std::fs::read_to_string(&latest).unwrap();
+        assert_eq!((text.matches("<circle").count(), lines(&text)), (7, 2));
+        std::fs::remove_file(both).unwrap();
+        std::fs::remove_file(runs.join("ooc").join(small.file_name())).unwrap();
+        render_all(&runs, &out, Scale::Ooc).unwrap();
         // Of long keys, the ratio is of the records' bytes, the key's 64
         // with the value's hundred: 10,000,000 records of 164 bytes over
         // 110 MiB.
@@ -2498,6 +2620,7 @@ mod tests {
                 scale: Scale::Full,
                 machine,
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
@@ -2611,6 +2734,7 @@ mod tests {
             scale: Scale::Quick,
             machine,
             killed: vec![],
+            memory_killed: vec![],
             cold_refused: vec![],
             cut: vec![],
             pass_limit_secs: None,
@@ -2702,6 +2826,7 @@ mod tests {
                 scale: Scale::Quick,
                 machine: crate::env::capture(),
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
@@ -2726,12 +2851,12 @@ mod tests {
         // hundred writes at a time.
         assert!(!svg.contains("YCSB"));
         // And what a commit holds is said, as the row was run.
-        assert!(svg.contains(": 1,000 puts each in the loads, 100 updates in the mixes."));
+        assert!(svg.contains(": 1,000 new keys each in the loads, 100 updates in the mixes."));
         let mut one = whole(None);
         one.commits.mix = 1;
         assert!(overview(&one)
             .unwrap()
-            .contains(": 1,000 puts each in the loads, 1 update in the mixes."));
+            .contains(": 1,000 new keys each in the loads, 1 update in the mixes."));
         // A band and a curve an engine a panel.
         assert_eq!(svg.matches("<path").count(), 2 * 3 * 8);
         for (workload, _, _) in overview_panels(mixes) {
@@ -2744,7 +2869,7 @@ mod tests {
         // in part the mixes.
         let both = overview(&whole_of(&[ycsb, mixes], None)).unwrap();
         assert!(both.contains("YCSB A, half updates, ops/s") && !both.contains("Mix A"));
-        assert!(both.contains(": 1,000 puts each in the loads, 1 write in YCSB."));
+        assert!(both.contains(": 1,000 new keys each in the loads, 1 write in YCSB."));
         let part = whole_of(&[ycsb, mixes], Some(("ycsb1-B", "lmdb", 30_000)));
         assert_eq!(overview(&part).unwrap(), svg);
         // The newest whole row of each shape of key has its overview, at one
@@ -2821,6 +2946,7 @@ mod tests {
                 scale: Scale::Quick,
                 machine,
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,

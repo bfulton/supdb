@@ -136,7 +136,7 @@ fn options(one_file: bool, n: u8) -> Options {
     Options {
         one_file,
         encryption,
-        ..common::options()
+        ..common::machine_options()
     }
 }
 

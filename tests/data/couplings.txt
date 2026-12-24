@@ -94,6 +94,7 @@ src/db.rs	Wal::begin	vault::OLD_FORM	test	1	stays	tests of the sealed log's plac
 src/db.rs	Wal::note_place_sealed	vault::OLD_FORM	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	Wal::note_place_sealed	vault::Place	code	1	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
 src/db.rs	Wal::note_place_sealed	vault::under	code	1	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
+src/db.rs	Wal::note_begun_sealed	vault::under	code	1	S6	the head of the log file the store begins, or an open goes on in, is noted for the slots that come to need it first: a slot says no place in a file it retires
 src/db.rs	Wal::place_here	vault::NO_LINK	code	1	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
 src/db.rs	Wal::place_here	vault::Place	code	2	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
 src/db.rs	Wal::replay	vault::Place	code	1	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
@@ -160,6 +161,7 @@ src/db.rs	Direct::<item>	run logged	code	1	S4 (conditional; else stays)	Direct.l
 src/db.rs	Emitter::<item>	MergeRest/NoRest	code	2	R4	the emitter takes the walk's rest, for the wait an output's envelope is (MergeRest::unheld)
 src/db.rs	Emitter::enter	vault::expect	code	1	S6	a merge's output said to the store's cache where it is opened (vault::expect); the door's call, nothing for a plain store
 src/db.rs	Encryption::<item>	cipher	code	2	stays	the public mode enum
+src/db.rs	<item>	cipher	code	2	stays	the row of merge_read_ahead_cipher among the bounds of the numbers (src/db/bounds.rs): its name and its field
 src/db.rs	Encryption::<item>	crypt	code	1	stays	the public mode enum
 src/db.rs	Encryption::<item>	dirkey	code	2	stays	the public mode enum
 src/db.rs	Encryption::<item>	vault::StoreCipher	code	1	stays	the public mode enum
@@ -487,6 +489,7 @@ src/lib.rs	<item>	item used from an encryption module	code	10	stays	the crate ro
 src/lib.rs	<item>	pager	code	1	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
 src/lib.rs	<item>	use of an encryption module	code	2	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
 src/lib.rs	mod crypt	crypt	code	1	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
+src/not_lent.rs	<item>	crypt	code	1	stays	the path of docs/encryption.md, whose examples rustdoc compiles here; no item of the encryption side is named
 src/ordindex.rs	InMemory::<item>	paged	test	1	stays	a test of the reader over the seam's Paging
 src/ordindex.rs	OrdIndex::head_absent	piecewise/ASK_PIECES	code	1	stays	the lazy top's assertion for a map read by the piece (the ordered index's skip is left, g1.md change 2)
 src/ordindex.rs	OrdIndex::mapped_heads	piecewise/ASK_PIECES	code	1	stays	no heads lent from a mapping read by the piece (R2's dispatch)
@@ -626,12 +629,12 @@ src/db.rs	Emitter::rest_output	vault::persist_one	code	1	S6	vault::persist_one
 src/db.rs	Entered::look	attn/rest word	code	1	stays	the handle bit (ATTN_PAGED) at a read's end
 src/db.rs	manifest_parse_with	vault::plain_name	code	1	stays	a name the manifest hands back is held to the door's plain-name test before it is joined to the store's directory (db::open, Seg::open_full, the orphan sweep, retire_seg), so a slot written by anyone who can write the directory cannot name a file above or beside the store
 src/db/vault.rs	Vault::sweep_as	kind of form file	code	2	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
-src/db.rs	Wal::note_head	sealed log/manifest	code	1	S6	where the replay begins another table under a cipher, the head of the log file it begins in is noted as the place the slot that covers the table before it says: a slot says no place in a file it retires
-src/db.rs	Wal::note_head	vault::Place	code	1	S6	where the replay begins another table under a cipher, the head of the log file it begins in is noted as the place the slot that covers the table before it says: a slot says no place in a file it retires
-src/db.rs	Wal::note_head	vault::under	code	1	S6	where the replay begins another table under a cipher, the head of the log file it begins in is noted as the place the slot that covers the table before it says: a slot says no place in a file it retires
+src/db.rs	Wal::note_heads	sealed log/manifest	code	1	S6	where the replay begins another table under a cipher, the head of the log file it begins in is noted as the place the slot that covers the table before it says: a slot says no place in a file it retires
+src/db.rs	Wal::note_heads	vault::under	code	1	S6	where the replay begins another table under a cipher, the head of the log file it begins in is noted as the place the slot that covers the table before it says: a slot says no place in a file it retires
 src/db.rs	a_log_replayed_into_several_tables_is_found_from_each_ones_slot	cipher	test	2	stays	a log under a cipher replayed into several tables, found again from the slot of each: the test names the store's cipher and the place it asks for
 src/db.rs	a_log_replayed_into_several_tables_is_found_from_each_ones_slot	crypt	test	2	stays	a log under a cipher replayed into several tables, found again from the slot of each: the test names the store's cipher and the place it asks for
 src/db.rs	a_log_replayed_into_several_tables_is_found_from_each_ones_slot	vault::tests	test	1	stays	a log under a cipher replayed into several tables, found again from the slot of each: the test names the store's cipher and the place it asks for
 src/db.rs	a_log_replayed_into_several_tables_is_found_from_each_ones_slot	vault::under	test	1	stays	a log under a cipher replayed into several tables, found again from the slot of each: the test names the store's cipher and the place it asks for
-src/db.rs	a_file_closed_at_the_slots_place_leaves_the_place_said	vault::under	test	1	stays	a log file closed at the very end the slot says the place at: the test asks the vault for the place
+src/db.rs	the_heads_of_the_log_files_are_known_to_the_slots	vault::under	test	1	stays	the head of each log file, as the store under a cipher notes it for its slots and as an open reads it back
+src/db.rs	a_log_file_a_power_cut_left_empty_hands_the_place_to_the_next	vault::under	test	1	stays	a test of the slots' places, which asks the store's vault what a slot would say
 src/db.rs	bound_pieces_of	pager	code	1	stays	a walk of a table's bounds asks once whether the store has a cache, and rests before each key it reads where it has

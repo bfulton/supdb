@@ -11,11 +11,13 @@ use supdb_bench::{engines, gate, run};
 
 /// The cells of the engine's a run of today's suite records at one rung, as
 /// (workload, quantity) with a thread count out of the name: the default
-/// arm's and the held arm's, which between them make every pass a row makes.
+/// arm's, the buffered arm's, which a crash can take batches from, and the
+/// held arm's where FASTER builds. Between them they make every pass a row
+/// makes, on every host.
 fn todays() -> BTreeSet<(String, String, bool)> {
     let out = std::env::temp_dir().join(format!("supdb-next-roster-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
-    let mut arms = vec!["supdb"];
+    let mut arms = vec!["supdb", "supdb-ingest"];
     arms.extend(engines::ARMS.iter().filter(|a| **a == "supdb-heldnoframes"));
     let status = Command::new(env!("CARGO_BIN_EXE_bench"))
         .args(["run", "--scale", "quick", "--reps", "1", "--top", "10000"])
@@ -28,6 +30,10 @@ fn todays() -> BTreeSet<(String, String, bool)> {
     assert!(status.success(), "{status}");
     let row = rows(&out.join("quick")).remove(0);
     let _ = std::fs::remove_dir_all(&out);
+    // Linux alone says a process's anonymous bytes.
+    let untold = (["load", "read", "scan", "mix"].iter())
+        .filter(|_| !cfg!(target_os = "linux"))
+        .map(|p| ("memory".into(), format!("anon_peak_bytes_{p}"), false));
     row.measurements
         .iter()
         .filter(|m| m.size.is_some())
@@ -40,6 +46,7 @@ fn todays() -> BTreeSet<(String, String, bool)> {
                 threads.is_some_and(|n| n > 1),
             )
         })
+        .chain(untold)
         .collect()
 }
 

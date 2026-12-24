@@ -79,7 +79,9 @@
 //!   made from inside a read's callback, or while a [`Cursor`] of the handle
 //!   stands, answers what it would outside one. It reads under the
 //!   isolation, and at the state and the commit, the outermost read began
-//!   under. A scan made from inside a scan's callback merges the store's
+//!   under. A handle that writes there (`Reader::put`) moves its own reads:
+//!   those it begins after the write, until the outermost read ends, are of
+//!   the store as it stood at the write. A scan made from inside a scan's callback merges the store's
 //!   sources and takes nothing from the scans' block cache, so a key costs
 //!   it more than it costs the same scan made outside.
 //! - `Reader::snapshot`, `release` and `set_isolation`, called there, are

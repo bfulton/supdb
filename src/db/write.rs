@@ -509,7 +509,8 @@ impl Db {
         on_disk: &[String],
         listed: &[String],
     ) -> Result<()> {
-        let unnamed: Vec<&String> = on_disk.iter().filter(|n| !live.contains(n)).collect();
+        let named = Among::of(live);
+        let unnamed: Vec<&String> = on_disk.iter().filter(|n| !named.has(n)).collect();
         if unnamed.is_empty() {
             return Ok(());
         }
@@ -837,7 +838,7 @@ impl Db {
                 let Some(key) = key.filter(|k| !there && Db::name_takes(n, k)) else {
                     continue;
                 };
-                there = Blob::open(vault::map(dir.join(n))?)?.lookup(key).is_some();
+                there = Db::segment_holds(dir, n, key)?;
             }
             if there {
                 held.push((a, b, key.unwrap_or_default().to_vec()));
@@ -863,6 +864,30 @@ impl Db {
             }
         }
         Ok(held)
+    }
+
+    /// Whether segment `name` holds `key`, by the pieces of its key section
+    /// that the lookup reads, each checked: the store's own open of the
+    /// segment checks the rest, or does not, as `Options::key_check` has it.
+    fn segment_holds(dir: &Path, name: &str, key: &[u8]) -> Result<bool> {
+        let refused = |e: crate::Error| Seg::refused(dir, name, e.into());
+        let unchecked = crate::BlobOptions {
+            verify_index: false,
+            ..Default::default()
+        };
+        let mut blob = Blob::open_with(vault::map(dir.join(name))?, unchecked).map_err(refused)?;
+        let checks = blob
+            .check_as_read(crate::BlobOptions::default(), None)
+            .map_err(refused)?;
+        let found = blob.lookup(key).is_some();
+        match checks.and_then(|c| c.failed()) {
+            Some(p) => Err(Seg::refused(
+                dir,
+                name,
+                err(&format!("key index checksum mismatch in piece {p}")),
+            )),
+            None => Ok(found),
+        }
     }
 
     /// The run `id` an open recovered, made a piece where it lies and
@@ -1557,13 +1582,8 @@ impl Db {
     pub(super) fn max_seg_key(segs: &[std::sync::Arc<Seg>]) -> Vec<u8> {
         let mut best: Vec<u8> = Vec::new();
         for s in segs {
-            let b = s.raw();
-            if b.keys() > 0 {
-                if let Some(k) = b.key_at(b.keys() - 1) {
-                    if k > best.as_slice() {
-                        best = k.to_vec();
-                    }
-                }
+            if *s.last > *best {
+                best = s.last.to_vec();
             }
         }
         best
@@ -1988,9 +2008,12 @@ impl Db {
 
     /// Start a transaction: appends, puts and deletes staged until `Txn::commit`
     /// applies them as one batch. It borrows the store mutably, so no other
-    /// write can interleave with it and no read can observe it half-applied.
+    /// write can interleave with it. A read under `Isolation::Latest` or
+    /// `Isolation::Snapshot` sees all of it or none. One under
+    /// `Isolation::Dirty`, on another thread, sees what is staged when it
+    /// begins, which may be some of the transaction's writes and not others.
     ///
-    /// Neither holds in a store whose handles write its live table
+    /// None of this holds in a store whose handles write its live table
     /// (`Options::shared_writers`, or a table shared on demand), which
     /// stages nothing (`Db::commit`): the transaction's writes land one by
     /// one, among the handles', and a crash may keep some of them.
@@ -2788,20 +2811,14 @@ impl Db {
     /// a run of ordered ingest -- the batch staged again in order goes to
     /// a run as it would have. The greatest key of the segments, of every
     /// frozen table and of the live one, as the open counts it
-    /// (`max_key_of`).
+    /// (`max_key_of`): a segment's as it was opened or published
+    /// (`Seg::last`), since a last key damaged since would answer a lower
+    /// one, and a put of a key the store holds would go to a run.
     #[cold]
     #[inline(never)]
     pub(super) fn recount_max_key(&mut self) {
         let st = self.state();
-        let mut best: Vec<u8> = Vec::new();
-        for s in st.segs.iter() {
-            let b = s.raw();
-            if let Some(k) = b.keys().checked_sub(1).and_then(|i| b.key_at(i)) {
-                if k > best.as_slice() {
-                    best = k.to_vec();
-                }
-            }
-        }
+        let mut best = Db::max_seg_key(&st.segs);
         for t in st.frozen.iter().chain(std::iter::once(&st.mem)) {
             for e in (0..t.len()).map(|i| t.entry(i)) {
                 let k = t.key_of(e);
@@ -2996,6 +3013,11 @@ impl Db {
     /// `commit_direct` with a batch for the run's file.
     #[inline(always)]
     pub(super) fn commit_run_batch(&mut self) -> Result<()> {
+        // A failure the run's helper met is kept from here, as one of the
+        // log's is, before a byte of the batch is written.
+        if self.direct.as_ref().is_some_and(|d| d.w.0.helper_told()) {
+            return Err(self.run_helper_failed());
+        }
         if self.direct.is_none() {
             // In the file made ahead where it is ready (`Options::run_spare`):
             // its name is behind a directory sync already, so the run asks
@@ -3034,6 +3056,10 @@ impl Db {
             let mut opts = Db::segment_opts(&self.opts);
             self.shared.job_buffers(&mut opts);
             let mut w = PieceWriter::create(&tmp, &opts, 0, self.opts.inline_bytes)?;
+            // Where each commit syncs, its sync has covered every block.
+            if self.opts.sync != SyncPolicy::Always {
+                w.set_gives_up();
+            }
             // A run whose file is a memory file until its envelope has no
             // file to watch.
             let memory_file = self.r.mem().after & RUN_LOGGED != 0;
@@ -3230,20 +3256,28 @@ impl Db {
         let mem: &MemTable = self.r.mem();
         mem.commit(self.wkey.writing());
         if mapped > 0 {
-            // The blocks the file holds whole and synced given up, their
-            // records read through the run's mapping from here on: its
-            // length published first, so a reader that finds a block gone
-            // finds the bytes. Synced, since a page the device refuses is
-            // clean and may leave the cache, and a block given up above it
-            // was its records' other copy. And only of a batch that is
+            // The blocks the device has taken whole given up, their records
+            // read through the run's mapping from here on: its length
+            // published first, so a reader that finds a block gone finds
+            // the bytes. A reader is given bytes from memory, or from a
+            // file whose sync, or whose waited-for writeback, has returned
+            // `Ok`: a page the device refuses is clean and may leave the
+            // cache, and a block given up above it was its records' other
+            // copy. And only of a batch that is
             // committed: a failure cuts the file back to the commit before
             // (`unwrite_run_batch`), and a reader of the batch staged reads
             // it in its blocks.
             let shared: &Shared = &self.r.shared;
             let d = self.direct.as_ref().expect("opened above");
-            // Never back, where the helper's extent no longer counts.
-            let gone = mem.run_flushed.load(AtomicOrdering::Relaxed);
-            let held = mapped.min(d.w.file_synced()).max(gone);
+            let held = if due {
+                // The sync above returned, over all the file held.
+                debug_assert!(mapped <= d.w.file_taken());
+                mapped
+            } else {
+                // Never back, where the helper's extent no longer counts.
+                let gone = mem.run_flushed.load(AtomicOrdering::Relaxed);
+                mapped.min(d.w.file_taken()).max(gone)
+            };
             mem.set_run_flushed(held);
             let n = mem.recycle_stream(self.wkey.writing(), held, &shared.readers);
             shared
@@ -3345,6 +3379,15 @@ impl Db {
             SealCounts::add(&self.shared.seal_counts.run_names, 1);
         }
         Ok(())
+    }
+
+    /// The failure the open run's helper stored, kept (`run_failed`).
+    #[cold]
+    #[inline(never)]
+    fn run_helper_failed(&mut self) -> std::io::Error {
+        let d = self.direct.as_mut().expect("the caller found its helper");
+        let e = d.w.0.helper_failed().expect("the caller found its failure");
+        self.run_failed(e)
     }
 
     /// A failed sync of the run's file: a write's failure is the answer,
@@ -3464,6 +3507,7 @@ impl Db {
                     file,
                     named: d.named,
                     failed: None,
+                    helper: d.w.0.helper_word(),
                 }),
                 None => {
                     debug_assert!(
@@ -3480,6 +3524,7 @@ impl Db {
                             file,
                             named: d.named,
                             failed: None,
+                            helper: d.w.0.helper_word(),
                         }),
                         Err(e) => {
                             let _ = self.keep_lost(e);

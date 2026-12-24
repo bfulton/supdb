@@ -96,8 +96,8 @@ pub enum KeyCheck {
     AtOpen,
     /// Each piece at the first read that touches it, through the segment's
     /// reader (`blob::Blob::check_as_read`), and the pieces the open
-    /// itself reads at the open: a segment's header and its first key. A
-    /// read that meets a piece that fails its word is answered with the
+    /// itself reads at the open: a segment's header, its first key and its
+    /// last. A read that meets a piece that fails its word is answered with the
     /// damage, and so is every read of the store after it until the store
     /// is opened again, since a piece that failed stays failed; the read
     /// does not answer from the damaged bytes, nor take them for an absent
@@ -175,9 +175,6 @@ pub(super) const ZPAGES_RETRY_MS: u64 = 60_000;
 /// the field, under `testing`.
 pub(super) const ZPAGES_MIN_BYTES: usize = zfile::ZMIN_RECS;
 
-/// The least a partition's bytes are taken as (`Options::partition_bytes`).
-pub(super) const PARTITION_LEAST: usize = 1 << 10;
-
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -203,7 +200,8 @@ pub struct Options {
     /// raising this changes nothing there. Under a bound on memory a table
     /// is sealed once its blocks reach the top its room gives it
     /// (`Options::room_top`), with `SEAL_CAP_FLOOR` of records in it or
-    /// more.
+    /// more. Whatever is asked, a table is full with a gibibyte of records, a
+    /// quarter of what one segment's may take.
     pub seal_bytes: usize,
     /// The share of the store's bytes the memtable may reach
     /// before a commit seals, as a cap on `seal_threshold` rather than a
@@ -300,7 +298,12 @@ pub struct Options {
     /// the scan cache grows, the store's own memtables and block cache, what
     /// idle handles hold of it (`scan_cache_bytes`) among it. For a
     /// caller that knows its memory better than the platform says, and for
-    /// a measurement that has to read the same in two runs.
+    /// a measurement that has to read the same in two runs. At least 16 MiB,
+    /// and an open refuses less: what a table may hold before it is sealed
+    /// comes out of it, and each merge rewrites a partition for the share of
+    /// one such table that falls in it, so under a small budget the cost of
+    /// writing a store grows faster than the store. It sizes what the store
+    /// keeps and is no ceiling on what the process takes.
     pub memory_budget: Option<u64>,
     /// How many overlapping level-0 segments a range takes before a
     /// partitioning merge, 4 by default.
@@ -313,9 +316,10 @@ pub struct Options {
     /// Whether `flush` partitions what it sealed before it returns, on by
     /// default. Partitioning leaves every later read touching one segment
     /// instead of a Bloom check on each of several overlapping ones, at the
-    /// price of a second pass over what was just sealed inside the flush. Off,
-    /// the flush promotes what it can by link and leaves the rest to the
-    /// background merges, which start once a range holds `l0_trigger` pieces.
+    /// price of rewriting, inside the flush, every partition that a new write
+    /// falls in, however few the writes. Off, the flush promotes what it can
+    /// by link and leaves the rest to a merge in the background, which it
+    /// starts, or which starts when the one already running lands.
     pub partition_on_flush: bool,
     /// The store's open fixes glibc's mmap threshold for the process at
     /// this many bytes (`mallopt(M_MMAP_THRESHOLD)`), where zero leaves the
@@ -373,8 +377,11 @@ pub struct Options {
     /// the records alone: `supdb-cipherautoaheadflat`.
     #[doc(hidden)]
     pub merge_ahead_shares: bool,
-    /// The I/O class of the seal and merge threads: `Normal`, the default, or
-    /// `Low`, the kernel's best-effort class at its lowest level (Linux only).
+    /// The I/O priority of the seal and merge threads: `Normal`, the default,
+    /// leaves them the process's, and `Low` asks for the lowest level of the
+    /// best-effort class, which a scheduler that weighs levels serves after
+    /// the store's other threads' requests and never starves. Linux only,
+    /// and nothing under a scheduler that weighs none.
     pub background_io: BackgroundIo,
     /// The bytes a segment's writer streams between fdatasyncs, so its dirty
     /// pages leave in slices rather than in one flush at the end. Zero, the
@@ -1166,13 +1173,19 @@ pub struct Options {
     /// Runs of values up to this many bytes, 256 by default, are stored
     /// inline in the index record rather than in a block, so a point read of
     /// such a key touches the hash slot and the record and nothing else. Zero
-    /// stores every value in a block.
+    /// stores every value in a block. No more than 1,073,741,823, a quarter
+    /// of what a segment's records may take, since a merge ends a partition
+    /// where one more run of this size could take it past that; an open
+    /// refuses a larger one.
     pub inline_bytes: usize,
     /// Target bytes per partition: how many partitions the first partitioning
     /// cuts, and how many keys one holds before a merge splits it. 64 MiB by
-    /// default; `None` takes `seal_bytes`. Taken as 1 KiB where it is less:
-    /// a partition is a file, and a store of partitions of a few bytes is
-    /// one of a file for every key.
+    /// default; `None` takes `seal_bytes`, or 1 KiB where that is less, and an
+    /// open refuses less than 1 KiB. A partition is a file, an index and a
+    /// mapping, and a seal whose keys touch every partition writes a piece for
+    /// each, so partitions much smaller than the default are for small stores:
+    /// the first partitioning cuts no more than one for each thousand keys, or
+    /// 4,096 where that is more.
     pub partition_bytes: Option<usize>,
     /// How reads advise the kernel about the segment mappings (`ReadAdvice`);
     /// `Adaptive` by default.
@@ -1933,7 +1946,8 @@ pub struct Options {
     /// FASTER updates a record in its mutable region. The write is still
     /// logged, so whatever keeps a copy of the key's values reads its chain
     /// again, and it is charged to the seal's count as the log's entry, the
-    /// one thing it grows. The writer's own reads are the only ones that
+    /// one thing it grows: once a few of the log's files have closed behind
+    /// the table it is sealed, whatever it counts. The writer's own reads are the only ones that
     /// may see the bytes while it writes them. So a put overwrites only
     /// while no handle the caller made is live (`Db::put_pinned`), and
     /// appends beside one; a handle is claimed only with nothing staged
@@ -1975,7 +1989,12 @@ pub struct Options {
     pub shared_writers: bool,
     /// Under `shared_writers`: the bytes of values a fresh
     /// shared live table takes before a write finds it full; zero takes
-    /// the seal's threshold, a share of the store (`seal_max_pct`).
+    /// the seal's threshold, a share of the store (`seal_max_pct`). The
+    /// table's index is made whole for it, its pages touched
+    /// (`index_populated`): a quarter of the cap in bytes, up to half of it
+    /// for the power of two (`shared_index_slots`), taken before the first
+    /// key. No more than 4,294,967,294, since the table's records are named
+    /// by thirty-two-bit offsets.
     #[doc(hidden)]
     pub shared_table_bytes: usize,
     /// Under `shared_writers`: the slots a shared table's index
@@ -4193,11 +4212,13 @@ impl Options {
 }
 
 impl Options {
-    /// The most bytes a partition's file is to hold (`partition_bytes`).
+    /// The most bytes a partition's file is to hold: what the caller says
+    /// (`partition_bytes`), and where it says nothing the seal's, no less
+    /// than the least a caller may say.
     pub(super) fn partition_limit(&self) -> usize {
         self.partition_bytes
             .unwrap_or(self.seal_bytes)
-            .max(PARTITION_LEAST)
+            .max(bounds::PARTITION_LEAST as usize)
     }
 
     /// The store's kept mappings for its pieces' own buffers, where it

@@ -35,10 +35,12 @@ fn under(n: u8) -> Options {
 
 /// The engine's options as the tests' switches have them: the store's
 /// envelopes files of its data file under `SUPDB_TEST_ONEFILE=1`
-/// (`Options::one_file`), and files of the directory otherwise.
+/// (`Options::one_file`), and files of the directory otherwise; and the
+/// memory stated, as in `common::options`.
 fn base() -> Options {
     Options {
         one_file: common::one_file_switch(),
+        memory_budget: Some(common::ROOM),
         ..Options::default()
     }
 }
@@ -2213,7 +2215,7 @@ fn a_read_in_a_forked_child_is_refused_and_its_parents_reads_stand() {
         }))
         .is_ok();
         // SAFETY: as above.
-        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        unsafe { common::leave_child(if ok { 0 } else { 1 }) };
     }
     assert!(child > 0, "no child");
     whole(&r);
@@ -2433,7 +2435,7 @@ fn the_last_handle_dropped_in_a_forked_child_ends() {
         unsafe { libc::alarm(20) };
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(r))).is_ok();
         // SAFETY: as above.
-        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        unsafe { common::leave_child(if ok { 0 } else { 1 }) };
     }
     assert!(child > 0, "no child");
     let mut status = 0;

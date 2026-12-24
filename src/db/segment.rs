@@ -1193,6 +1193,10 @@ pub(super) struct Seg {
     /// values alone come to where its keys are one width, as the stride
     /// form asks (`Seg::stride_bytes`).
     pub(super) key0_len: u32,
+    /// The last key as it read at the open, or as the segment was published:
+    /// the greatest the segment holds, whatever its file has become since
+    /// (`Db::recount_max_key`).
+    pub(super) last: Box<[u8]>,
     /// A `pcs-` piece whose first key lies below the low fence its name
     /// gives: a run of ordered ingest a writer before `Db::run_opens_at`
     /// opened below the last partition's fence and laid over it. Found
@@ -1250,36 +1254,36 @@ pub(super) struct Seg {
 /// run of disjoint partition ranges, which is what the merge cuts its one
 /// key list by.
 pub(super) fn resolve_fences(parts: &[Fence], pieces: &[Fence], given: &[Fence]) -> Vec<Fence> {
-    let mut fences: Vec<Fence> = parts
+    let mut taken = vec![false; parts.len()];
+    for (lo, hi) in given {
+        taken[fences_met(parts, lo, hi)].fill(true);
+    }
+    // A piece over one partition, which is every piece cut at the standing
+    // fences, reaches into no other and grows nothing.
+    let wide: Vec<_> = pieces
         .iter()
-        .filter(|p| {
-            given
-                .iter()
-                .any(|(lo, hi)| fences_overlap(lo, hi, &p.0, &p.1))
-        })
-        .cloned()
+        .map(|(lo, hi)| fences_met(parts, lo, hi))
+        .filter(|r| r.len() > 1)
         .collect();
     loop {
         let mut grew = false;
-        for (plo, phi) in pieces {
-            if !fences
-                .iter()
-                .any(|(lo, hi)| fences_overlap(plo, phi, lo, hi))
-            {
-                continue;
-            }
-            for p in parts {
-                if fences_overlap(plo, phi, &p.0, &p.1) && !fences.contains(p) {
-                    fences.push(p.clone());
-                    grew = true;
-                }
+        for r in &wide {
+            let over = &mut taken[r.clone()];
+            if over.contains(&true) && over.contains(&false) {
+                over.fill(true);
+                grew = true;
             }
         }
         if !grew {
             break;
         }
     }
-    fences.sort_by(|a, b| a.0.cmp(&b.0));
+    let fences: Vec<Fence> = parts
+        .iter()
+        .zip(&taken)
+        .filter(|(_, t)| **t)
+        .map(|(p, _)| p.clone())
+        .collect();
     debug_assert!(
         fences
             .windows(2)
@@ -1732,6 +1736,87 @@ mod merge_fences {
         (lo.as_bytes().to_vec(), hi.map(|h| h.as_bytes().to_vec()))
     }
 
+    /// The searches of a tiling answer what a walk of it does, for every
+    /// range over it: aligned to one tile, over several, inside one, at the
+    /// ends, open on either side, and empty; and the ranges a merge's own
+    /// resolve to are the walk's.
+    #[test]
+    fn a_search_of_the_fences_answers_what_a_walk_of_them_does() {
+        // The walk `resolve_fences` stands for: the partitions the given
+        // ranges meet, grown by every piece until none reaches another.
+        fn walked(parts: &[Fence], pieces: &[Fence], given: &[Fence]) -> Vec<Fence> {
+            let meet = |a: &Fence, b: &Fence| fences_overlap(&a.0, &a.1, &b.0, &b.1);
+            let mut on: Vec<bool> = parts
+                .iter()
+                .map(|p| given.iter().any(|g| meet(g, p)))
+                .collect();
+            loop {
+                let was = on.clone();
+                for pc in pieces {
+                    let over: Vec<bool> = parts.iter().map(|p| meet(pc, p)).collect();
+                    if (0..on.len()).any(|i| on[i] && over[i]) {
+                        (0..on.len()).for_each(|i| on[i] |= over[i]);
+                    }
+                }
+                if was == on {
+                    let kept = parts.iter().zip(on).filter(|(_, on)| *on);
+                    return kept.map(|(p, _)| p.clone()).collect();
+                }
+            }
+        }
+        let bound = |i: usize| vec![b'k', 2 * i as u8];
+        let (mut grew, mut held) = (0, 0);
+        for n in 1..=7usize {
+            // `n` ranges tiling the keys, and the same with one missing, as
+            // a merge's fences may be.
+            let tiles: Vec<Fence> = (0..n)
+                .map(|i| {
+                    let lo = if i == 0 { Vec::new() } else { bound(i) };
+                    (lo, (i + 1 < n).then(|| bound(i + 1)))
+                })
+                .collect();
+            for gone in 0..=n {
+                let mut parts = tiles.clone();
+                if gone < n {
+                    parts.remove(gone);
+                }
+                let mut asked: Vec<Fence> = Vec::new();
+                for a in 0..=2 * n as u8 + 1 {
+                    let lo = if a == 0 { Vec::new() } else { vec![b'k', a] };
+                    asked.push((lo.clone(), None));
+                    asked.extend(
+                        (a.max(1)..=2 * n as u8 + 1).map(|b| (lo.clone(), Some(vec![b'k', b]))),
+                    );
+                }
+                for (lo, hi) in &asked {
+                    let met = fences_met(&parts, lo, hi);
+                    let walk = |p: &Fence| fences_overlap(lo, hi, &p.0, &p.1);
+                    let by_walk: Vec<usize> =
+                        (0..parts.len()).filter(|&i| walk(&parts[i])).collect();
+                    assert_eq!(met.collect::<Vec<_>>(), by_walk, "{lo:?} {hi:?} {parts:?}");
+                    let at = parts.iter().position(|p| p.0 == *lo && p.1 == *hi);
+                    assert_eq!(part_at(&parts, lo, hi), at, "{lo:?} {hi:?} {parts:?}");
+                    held += at.is_some() as usize;
+                }
+                // Two given ranges and three pieces at a time, along the
+                // list and back.
+                let at = |i: usize| asked[i % asked.len()].clone();
+                for i in 0..asked.len() {
+                    let given = [at(i), at(i * 7 + 3)];
+                    let pieces = [at(i * 5 + 1), at(i * 11 + 2), at(i * 3)];
+                    let want = walked(&parts, &pieces, &given);
+                    grew += (want.len() > walked(&parts, &[], &given).len()) as usize;
+                    assert_eq!(
+                        resolve_fences(&parts, &pieces, &given),
+                        want,
+                        "{given:?} {pieces:?}"
+                    );
+                }
+            }
+        }
+        assert!(grew > 20 && held > 20, "the premise: {grew} {held}");
+    }
+
     /// A given range that stands resolves to itself; one a landing old,
     /// over a range two partitions tile since, resolves to the two; a
     /// piece over more ranges than the given grows the set to them; and
@@ -1778,6 +1863,80 @@ pub(super) fn fences_overlap(
     let below = b_hi.as_ref().is_some_and(|h| a_lo >= h.as_slice());
     let above = a_hi.as_ref().is_some_and(|h| h.as_slice() <= b_lo);
     !below && !above
+}
+
+/// What stands over a range of keys, `[lo, hi)`, an open one `None`.
+pub(super) trait Ranged {
+    fn lo(&self) -> &[u8];
+    fn hi(&self) -> Option<&[u8]>;
+}
+
+impl Ranged for Fence {
+    fn lo(&self) -> &[u8] {
+        &self.0
+    }
+    fn hi(&self) -> Option<&[u8]> {
+        self.1.as_deref()
+    }
+}
+
+impl Ranged for std::sync::Arc<Seg> {
+    fn lo(&self) -> &[u8] {
+        &self.lo
+    }
+    fn hi(&self) -> Option<&[u8]> {
+        self.hi.as_deref()
+    }
+}
+
+/// The ranges of `sorted` that `[lo, hi)` meets (`fences_overlap`), as the
+/// run of them it is: `sorted` holds disjoint ranges in key order, as the
+/// partitions and a merge's fences are. Two searches, for the walks a plan
+/// or a landing makes over every segment, which asked every range of each
+/// segment and grew with the square of the partitions. An empty fence is
+/// never handed to a compare (`Seg::below_lo`).
+pub(super) fn fences_met<R: Ranged>(
+    sorted: &[R],
+    lo: &[u8],
+    hi: &Option<Vec<u8>>,
+) -> std::ops::Range<usize> {
+    let from = match lo.is_empty() {
+        true => 0,
+        false => sorted.partition_point(|f| f.hi().is_some_and(|h| h <= lo)),
+    };
+    let met = sorted[from..].partition_point(|f| match hi {
+        Some(h) => f.lo().is_empty() || h.as_slice() > f.lo(),
+        None => true,
+    });
+    from..from + met
+}
+
+/// The partition of `parts` at exactly these fences, if one is: `parts`
+/// are a state's partitions, in key order and no two opening at one key.
+pub(super) fn part_at<R: Ranged>(parts: &[R], lo: &[u8], hi: &Option<Vec<u8>>) -> Option<usize> {
+    let i = match lo.is_empty() {
+        true => 0,
+        false => parts.partition_point(|p| p.lo().is_empty() || p.lo() < lo),
+    };
+    parts
+        .get(i)
+        .is_some_and(|p| p.lo().len() == lo.len() && p.lo() == lo && p.hi() == hi.as_deref())
+        .then_some(i)
+}
+
+/// `names` to ask for a name among them by a search.
+pub(super) struct Among<'a>(Vec<&'a str>);
+
+impl<'a> Among<'a> {
+    pub(super) fn of(names: &'a [String]) -> Among<'a> {
+        let mut v: Vec<&str> = names.iter().map(String::as_str).collect();
+        v.sort_unstable();
+        Among(v)
+    }
+
+    pub(super) fn has(&self, name: &str) -> bool {
+        self.0.binary_search(&name).is_ok()
+    }
 }
 
 /// Partitions first, by fence; then the level-0 pieces by fence, and over
@@ -1830,10 +1989,15 @@ pub(super) fn sort_segs(segs: &mut [std::sync::Arc<Seg>]) -> bool {
     }
     debug_assert!(
         {
+            // Each piece with every one behind it, or past a few hundred,
+            // which a debug build's landing asks of all of them each time,
+            // with the next.
             let l0 = &segs[np..];
+            let far = if l0.len() > 256 { 1 } else { l0.len() };
             l0.iter().enumerate().all(|(i, a)| {
                 l0[i + 1..]
                     .iter()
+                    .take(far)
                     .all(|b| a.seq <= b.seq || !fences_overlap(&a.lo, &a.hi, &b.lo, &b.hi))
             })
         },

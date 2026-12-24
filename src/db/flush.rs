@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// The room a seal asks for a piece of `share` of its table's bytes in
+/// `keys` keys, in a store kept in one file: a quarter over for what a
+/// segment adds and sixteen bytes a key of its index, and for its head and
+/// its tail as much as the piece again, two pages at the least and sixteen
+/// at the most: sixteen whatever the piece, a table sealed into thousands of
+/// pieces of a page or two asked sixteen for each it held open.
+fn piece_room(share: u64, keys: u64) -> u64 {
+    share + share / 4 + keys * 16 + share.clamp(8 << 10, 64 << 10)
+}
+
 /// `cut_ranges` over a seal's table: `mem` in `order`, or `stream`, the
 /// copy of it the seal writes from. A function of its own, handed what the
 /// seal's walk of the keys reads: a closure over it in the seal's body kept
@@ -1047,10 +1057,11 @@ impl Db {
             };
             // In a store kept in one file each piece is given the room it
             // will fill, its share of the table's bytes by its keys with a
-            // quarter over for what a segment adds, so that a piece is not
-            // moved for outgrowing the room its first write took; what it
-            // does not fill goes back where its writer lets go. Nothing
-            // asked of a store of files, nor of one under a cipher.
+            // quarter over for what a segment adds (`piece_room`), so that a
+            // piece is not moved for outgrowing the room its first write
+            // took; what it does not fill goes back where its writer lets
+            // go. Nothing asked of a store of files, nor of one under a
+            // cipher.
             let said = match vault::one_under(&dir) {
                 Some(_) => mem.arena_used() as u64,
                 None => 0,
@@ -1090,7 +1101,7 @@ impl Db {
                     if said != 0 {
                         let keys = (at - start) as u64;
                         let share = said / order.len().max(1) as u64 * keys;
-                        vault::expect(tmp.as_path(), share + share / 4 + keys * 16 + (64 << 10));
+                        vault::expect(tmp.as_path(), piece_room(share, keys));
                     }
                     let t_recs = std::time::Instant::now();
                     // Every key of the piece one value inline and no
@@ -1536,13 +1547,19 @@ impl Db {
         Ok(())
     }
 
-    /// Commit, seal, and wait for the segment: the full drain, for a caller
-    /// entering a read-heavy phase. `seal` alone leaves the frozen memtable
-    /// readable until an eventual join, which is right for a writer that
-    /// keeps committing and wrong for one that stops: the ext-kv adapter
-    /// sealed without draining and every scan walked the 550k-key frozen
-    /// table for the rest of the phase -- the same artifact the seal was
-    /// supposed to remove, back through the side door.
+    /// Commit what is staged, and return once everything committed is in
+    /// partitions. It waits for a merge that is already running, then
+    /// rewrites each partition the new writes fall in; keys above every
+    /// partition become partitions of their own with nothing rewritten. Its
+    /// time therefore depends on how many partitions that is, not on how much
+    /// was written: a few writes scattered over the whole key range rewrite
+    /// the whole store.
+    ///
+    /// It is not needed for durability, which `commit` gives under
+    /// `SyncPolicy::Always` and `sync` under the others. It is for a caller
+    /// about to read a lot, whose reads then look in one segment each. With
+    /// `Options::partition_on_flush` off it writes the new data alone and
+    /// leaves the rewriting to a merge in the background.
     ///
     /// What the open replayed from the log is in the drain's segment like
     /// any other commit, and while the log holds frames no sync covered,
@@ -2807,5 +2824,22 @@ impl Db {
             .retired
             .found_taken
             .load(AtomicOrdering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::piece_room;
+
+    /// A piece's room is a quarter over it and its keys' index, and past
+    /// that as much as the piece again, two pages at the least and sixteen
+    /// at the most.
+    #[test]
+    fn a_piece_asks_for_room_of_its_own_size() {
+        const KIB: u64 = 1 << 10;
+        assert_eq!(piece_room(0, 0), 8 * KIB);
+        assert_eq!(piece_room(4 * KIB, 10), (4 + 1 + 8) * KIB + 160);
+        assert_eq!(piece_room(16 * KIB, 100), (16 + 4 + 16) * KIB + 1600);
+        assert_eq!(piece_room(1024 * KIB, 0), (1024 + 256 + 64) * KIB);
     }
 }

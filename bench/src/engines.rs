@@ -25,6 +25,7 @@
 //!     handles write a key at a time.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[path = "dense.rs"]
 mod dense;
@@ -344,6 +345,15 @@ pub trait Engine {
     fn settle(&mut self) -> Res<()> {
         Ok(())
     }
+    /// Wait, once settled, until the engine starts nothing more of its own:
+    /// for supdb the form files its controller has begun or goes on to
+    /// begin, which `settle` leaves to it. Answers the last part of the
+    /// wait, in which nothing was going: what it took to know. Refused where
+    /// a job neither ends nor is followed by another. Nothing, for an engine
+    /// whose `settle` leaves nothing to come.
+    fn rest(&mut self) -> Res<Duration> {
+        Ok(Duration::ZERO)
+    }
     /// A probe's step and never the suite's (`SUPDB_MIX_FOLD`): what the
     /// writes since the load left over the store folded into it -- for
     /// supdb the memtable sealed, the merges joined and the compact form
@@ -529,6 +539,35 @@ pub trait Engine {
     /// an engine with no rewrite of its own (LMDB, FASTER).
     fn rewrites(&self) -> Option<u64> {
         None
+    }
+
+    /// What the engine has done on its own since its store opened, by name,
+    /// each a count that only grows: what a line of `line` is marked with
+    /// where one moved. supdb's seals joined, partition merges landed, the
+    /// microseconds its writer waited and its controller's switches of
+    /// layout (`Db::seal_waits`, `Db::upkeep_counts`, `Db::zpage_counts`);
+    /// RocksDB's flushes,
+    /// compactions and stalled microseconds (its `cfstats` and `dbstats`).
+    /// Read once a second beside a timed pass, so it takes nothing from the
+    /// writer. Empty for an engine that starts no work of its own (LMDB,
+    /// FASTER).
+    fn marks(&self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
+
+    /// What stands over the store now, by name, each a level and not a
+    /// count: the data not yet folded into the store's settled shape, and
+    /// for supdb the layout its partitions are read in. Read where `marks`
+    /// is, and again once the engine has settled.
+    fn standing(&self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
+
+    /// Delete a batch of keys and commit it under the arm's guarantee: the
+    /// shrink of the moving workload (`moves`), which an engine that does
+    /// not answer cannot run.
+    fn delete_batch(&mut self, _keys: &[&[u8]]) -> Res<()> {
+        Err(format!("{} deletes nothing here", self.name()))
     }
 
     /// The entries the engine holds in its in-memory write buffers rather
@@ -2109,6 +2148,32 @@ impl Policy {
         Policy {
             zpages_prefetch: true,
             ..Policy::cache64_tofit_zstride()
+        }
+    }
+
+    /// `supdb-zpages`: the default with the block-coded form forced, and
+    /// nothing else moved: its cache, its budget and the drop of the raw
+    /// pages stay the engine's.
+    fn zpages_forced() -> Policy {
+        Policy {
+            zpages: true,
+            ..Policy::default()
+        }
+    }
+
+    /// `supdb-zpagesrecordraw`: the same with the record coding.
+    fn zpages_record_raw_forced() -> Policy {
+        Policy {
+            zrawtails: true,
+            ..Policy::zpages_forced()
+        }
+    }
+
+    /// `supdb-zstrideforced`: the same with the stride form.
+    fn zstride_forced() -> Policy {
+        Policy {
+            zstride: Some(supdb::ZStride::Forced),
+            ..Policy::zpages_forced()
         }
     }
 
@@ -4097,6 +4162,24 @@ impl Supdb {
         Supdb::with_policy(path, Policy::cache64_tofit_zpages())
     }
 
+    /// The default with one layout forced on every partition, for the choice
+    /// it makes to be read against (`moves`): `supdb-zpages`, and beside it
+    /// `supdb-zpagesrecordraw` and `supdb-zstrideforced`. The raw form
+    /// alone is `supdb-nozpages`.
+    pub fn create_zpages_forced(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::zpages_forced())
+    }
+
+    /// `supdb-zpagesrecordraw`: the record coding forced.
+    pub fn create_zpages_record_raw_forced(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::zpages_record_raw_forced())
+    }
+
+    /// `supdb-zstrideforced`: the stride form forced.
+    pub fn create_zstride_forced(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::zstride_forced())
+    }
+
     /// `supdb-cache64tofitzpages` with the stride form forced beside the
     /// block form (`Options::zpages_stride` at `ZStride::Forced`),
     /// `supdb-cache64tofitzstride`: the block cache's reads of a stride
@@ -4897,10 +4980,11 @@ impl Supdb {
         // for it.
         let mut opts = opts;
         // The count's pins (scripts/cost.sh), from the environment it runs
-        // the probes under: every seed the store draws, and its threads kept
-        // from sleeping with no deadline.
+        // the probes under: every seed the store draws, its threads kept
+        // from sleeping with no deadline, and the memory it is sized by.
         opts.hash_seed = hash_seed_env();
         opts.idle_sleep = idle_sleep_env();
+        opts.memory_budget = memory_budget_env().or(opts.memory_budget);
         // The shapes a store under a cipher is priced against itself in:
         // an ordered load through the log with no run, the shape before,
         // and the compact form's controller on, the shape not shipped.
@@ -6408,6 +6492,15 @@ impl Engine for Supdb {
         if self.zpages_auto && self.zpages_buildeager {
             return "supdb-nocacheautozpageseager";
         }
+        if self.zpages && self.block_cache {
+            return if zstride {
+                "supdb-zstrideforced"
+            } else if self.zrawtails {
+                "supdb-zpagesrecordraw"
+            } else {
+                "supdb-zpages"
+            };
+        }
         if self.zpages && zstride {
             return if self.zpages_prefetch {
                 "supdb-nocachezstrideprefetch"
@@ -7313,6 +7406,55 @@ impl Engine for Supdb {
             w.joins + w.merges
         })
     }
+    /// `formless_reads` and `formless_scans` are what the gate sent to the
+    /// form files and a partition had none for. What the gate serves raw the
+    /// engine counts nowhere: it is the operations less the forms' own.
+    ///
+    /// The stall is the writer's: its waits on a seal, those the frozen
+    /// tables' bytes made it wait among them (`SealWaits::frozen_byte_wait_ns`
+    /// is a part of `join_wait_ns`), and its commits' holds for the upkeep
+    /// thread. The waits to take the upkeep back are in neither, since a
+    /// scan makes them too and they are counted together.
+    fn marks(&self) -> Vec<(&'static str, u64)> {
+        let Some(db) = self.db.as_ref() else {
+            return Vec::new();
+        };
+        let w = db.seal_waits();
+        let z = db.zpage_counts();
+        vec![
+            ("flushes", w.joins),
+            ("merges", w.merges),
+            ("stall_us", w.join_wait_ns / 1000 + db.upkeep_counts()[5]),
+            ("to_compact", z.sel_installs),
+            ("to_raw", z.sel_exit_e1 + z.sel_exit_e2 + z.sel_exit_e3),
+            ("form_reads", z.reads),
+            ("formless_reads", z.rawserves + z.fallbacks),
+            ("stride_reads", z.stride_reads),
+            ("form_scans", z.scans),
+            ("formless_scans", z.raw_scans),
+        ]
+    }
+    fn standing(&self) -> Vec<(&'static str, u64)> {
+        let Some(db) = self.db.as_ref() else {
+            return Vec::new();
+        };
+        let z = db.zpage_counts();
+        vec![
+            ("unsealed_keys", db.unsealed_keys() as u64),
+            ("pieces", db.levels().1 as u64),
+            ("partitions", z.partitions),
+            ("form_files", z.form_files),
+            ("stride_files", z.stride_files),
+            ("phase", u64::from(z.phase)),
+        ]
+    }
+    fn delete_batch(&mut self, keys: &[&[u8]]) -> Res<()> {
+        let db = self.db.as_mut().ok_or("db closed")?;
+        for k in keys {
+            db.delete(k);
+        }
+        db.commit().map_err(|e| e.to_string())
+    }
     fn background(&self) -> Vec<(&'static str, u64)> {
         self.db.as_ref().map_or_else(Vec::new, |db| {
             let (seal, merge) = db.in_flight();
@@ -7419,6 +7561,44 @@ impl Engine for Supdb {
         }
         Ok(())
     }
+    /// The counts say what is going and what was begun: a build's job, a
+    /// warm, a sample, a merge's own builds, a seal, a merge. The controller
+    /// is at rest once none is going and none of them has moved for
+    /// `RESTS_AFTER`. A layout held from the start has no controller, and its
+    /// form files are made by `sync`.
+    fn rest(&mut self) -> Res<Duration> {
+        let Some(db) = self.db.as_ref() else {
+            return Ok(Duration::ZERO);
+        };
+        if db.options().zpages != supdb::ZPages::Auto || db.zpage_counts().auto_inert != 0 {
+            return Ok(Duration::ZERO);
+        }
+        let mut seen = None;
+        let mut since = Instant::now();
+        loop {
+            let (z, w, going) = (db.zpage_counts(), db.seal_waits(), db.in_flight());
+            let begun = [z.build_starts, z.warm_starts, z.samples, z.finish_starts];
+            let taken = [z.build_collected, z.warm_collected, z.samples_collected];
+            let forms = [u64::from(z.phase), z.partitions, z.form_files];
+            let at = (begun, taken, forms, z.finish_live, w.joins, w.merges, going);
+            if seen != Some(at) {
+                seen = Some(at);
+                since = Instant::now();
+            }
+            let ended = begun[..3] == taken && z.finish_live == 0 && going == (false, false);
+            let still = since.elapsed();
+            if ended && still >= RESTS_AFTER {
+                return Ok(still);
+            }
+            if still >= STUCK_AFTER {
+                return Err(format!(
+                    "the store's own work has stood still for {} s: {at:?}",
+                    still.as_secs()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     fn compact(&mut self) -> Res<()> {
         if let Some(db) = self.db.as_mut() {
             db.flush().map_err(|e| e.to_string())?;
@@ -7450,6 +7630,17 @@ impl Engine for Supdb {
         dir_size(&self.path)
     }
 }
+
+/// How long a store's own work stands still before it is at rest
+/// (`Supdb::rest`): past the two looks, a second apart, that the controller
+/// takes before it leaves the raw form in memory
+/// (`zselect::FITS_TO_SUSPECT_TICKS`), the most it waits for between two of
+/// its steps toward a build with no reads coming.
+const RESTS_AFTER: Duration = Duration::from_secs(3);
+
+/// How long one job of a store's stands before a run is refused for it: a
+/// form file is seconds of a builder's time.
+const STUCK_AFTER: Duration = Duration::from_secs(300);
 
 // ---------------------------------------------------------------- rocksdb --
 
@@ -8768,6 +8959,42 @@ impl Engine for Rocks {
             .unwrap_or_default();
         rocks_stall_counts(&text)
     }
+    fn marks(&self) -> Vec<(&'static str, u64)> {
+        let text = self
+            .db
+            .property_value("rocksdb.cfstats-no-file-histogram")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        // Level 0's jobs are the flushes, and every other job a compaction.
+        let all = rocks_comp_count(&text).unwrap_or(0);
+        let flushes = rocks_comp_count_of(&text, "L0").unwrap_or(0);
+        vec![
+            ("flushes", flushes),
+            ("merges", all.saturating_sub(flushes)),
+            ("stall_us", self.write_stall_us().unwrap_or(0)),
+        ]
+    }
+    fn standing(&self) -> Vec<(&'static str, u64)> {
+        let int = |p: &str| self.db.property_int_value(p).ok().flatten().unwrap_or(0);
+        vec![
+            ("unsealed_keys", self.memtable_entries().unwrap_or(0)),
+            ("l0_files", int("rocksdb.num-files-at-level0")),
+            (
+                "pending_bytes",
+                int("rocksdb.estimate-pending-compaction-bytes"),
+            ),
+        ]
+    }
+    fn delete_batch(&mut self, keys: &[&[u8]]) -> Res<()> {
+        let mut b = rocksdb::WriteBatch::default();
+        for k in keys {
+            b.delete(k);
+        }
+        let mut wo = rocksdb::WriteOptions::default();
+        wo.set_sync(self.sync);
+        self.db.write_opt(b, &wo).map_err(|e| e.to_string())
+    }
     fn rewrites(&self) -> Option<u64> {
         let text = self
             .db
@@ -8828,7 +9055,16 @@ fn rocks_stall_counts(text: &str) -> Vec<(&'static str, u64)> {
 /// writes, none with a space in it), or none where there is no such row.
 #[cfg(feature = "rocksdb")]
 fn rocks_comp_count(text: &str) -> Option<u64> {
-    let row = text.lines().find(|l| l.trim_start().starts_with("Sum "))?;
+    rocks_comp_count_of(text, "Sum")
+}
+
+/// The same field of the first row named `of`: `L0`, whose jobs are the
+/// flushes and the compactions within level 0, or `Sum`.
+#[cfg(feature = "rocksdb")]
+fn rocks_comp_count_of(text: &str, of: &str) -> Option<u64> {
+    let row = text
+        .lines()
+        .find(|l| l.split_whitespace().next() == Some(of))?;
     let f: Vec<&str> = row.split_whitespace().collect();
     f.len().checked_sub(6).and_then(|i| f[i].parse().ok())
 }
@@ -9181,6 +9417,14 @@ impl Engine for Lmdb {
         self.appended += appended;
         Ok(())
     }
+    fn delete_batch(&mut self, keys: &[&[u8]]) -> Res<()> {
+        self.txn = None;
+        let mut w = self.env.write_txn().map_err(|e| e.to_string())?;
+        for k in keys {
+            self.db.delete(&mut w, k).map_err(|e| e.to_string())?;
+        }
+        w.commit().map_err(|e| e.to_string())
+    }
     fn ordered_load(&mut self, on: bool) -> Res<()> {
         self.ordered = on;
         Ok(())
@@ -9417,14 +9661,35 @@ fn shared_index_slots() -> usize {
 /// values: at twice the records it is twice the bytes of FASTER's index for
 /// the same store (32 MiB against 16 at three hundred thousand keys), and
 /// at four times it would be four. A store whose size the pass did not say
-/// takes the default of a million keys, as FASTER's arm does.
+/// takes the default of a million keys, as FASTER's arm does, and one whose
+/// records come to more takes the most the option may be.
 fn shared_table_bytes() -> usize {
     let keys = match sizing().keys {
         0 => 1 << 20,
         n => n,
     };
     let record = (8 + 16 + 8 + FASTER_VALUE as u64).div_ceil(8) * 8;
-    (keys * record * 2) as usize
+    (keys * record * 2).min(u32::MAX as u64 - 1) as usize
+}
+
+/// The buckets of FASTER's index under a bound: one to two keys, down to a
+/// power of two.
+fn faster_table(keys: u64) -> u64 {
+    let half = (keys / 2).max(1024);
+    if half.is_power_of_two() {
+        half
+    } else {
+        half.next_power_of_two() / 2
+    }
+}
+
+/// The bytes of FASTER's index for `keys` under a bound, and the least `arm`
+/// takes whatever its index: its two overflow pages and its smallest log,
+/// and as much as that log again for a read cache.
+pub fn faster_least(arm: &str, keys: u64) -> (u64, u64) {
+    let logs = 1 + u64::from(arm == FASTER_CACHED);
+    let least = FASTER_OVERFLOW + logs * (FASTER_HEAD_PAGES + 2) * FASTER_PAGE;
+    (faster_table(keys) * FASTER_BUCKET, least)
 }
 
 /// FASTER's sizes for a store of `keys` keys: its hash index's buckets, the
@@ -9454,7 +9719,6 @@ fn shared_table_bytes() -> usize {
 /// is refused rather than sized into a store that cannot hold its own
 /// minimum.
 pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
-    const BUCKET: u64 = 64;
     const PAGE: u64 = FASTER_PAGE;
     const HEAD_PAGES: u64 = FASTER_HEAD_PAGES;
     const FRACTION: f64 = 0.9;
@@ -9467,15 +9731,9 @@ pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
         let log = (keys * record * 4).div_ceil(gib).max(1) * gib;
         return Ok((table, log, FRACTION));
     };
-    let half = (keys / 2).max(1024);
-    let table = if half.is_power_of_two() {
-        half
-    } else {
-        half.next_power_of_two() / 2
-    };
-    const OVERFLOW_PAGES: u64 = 2 * (1 << 20) * BUCKET;
+    let table = faster_table(keys);
     let left = bound
-        .checked_sub(table * BUCKET + OVERFLOW_PAGES + bound / 8)
+        .checked_sub(table * FASTER_BUCKET + FASTER_OVERFLOW + bound / 8)
         .ok_or_else(|| format!("a bound of {bound} bytes leaves FASTER no log beside its index"))?;
     let pages = left / PAGE;
     // At least two mutable pages beside the read-only ones.
@@ -9511,9 +9769,13 @@ fn faster_cache_sizes((table, log, _): (u64, u64, f64)) -> Res<((u64, u64, f64),
     Ok(((table, left * FASTER_PAGE, mutable), cache * FASTER_PAGE))
 }
 
-/// A page of FASTER's log, and the read-only ones it needs.
+/// A page of FASTER's log, and the read-only ones it needs, which stand beside
+/// two mutable ones at the least; a bucket of its index, and the two pages of
+/// overflow buckets the index opens with.
 const FASTER_PAGE: u64 = 32 << 20;
 const FASTER_HEAD_PAGES: u64 = 4;
+const FASTER_BUCKET: u64 = 64;
+const FASTER_OVERFLOW: u64 = 2 * (1 << 20) * FASTER_BUCKET;
 
 #[cfg(faster)]
 mod faster_ffi {
@@ -9618,6 +9880,17 @@ unsafe impl Send for FasterHandle {}
 unsafe impl Sync for FasterHandle {}
 
 const FASTER_VALUE: usize = 100;
+
+/// FASTER's arm with a read cache.
+pub const FASTER_CACHED: &str = "faster-readcache";
+
+const NO_FASTER: &str =
+    "FASTER's C++ store is built on Linux x86-64 alone, under the feature faster";
+
+/// Why this build has no `arm`, one of FASTER's, or none where it has it.
+pub fn not_built(arm: &str) -> Option<&'static str> {
+    (arm.starts_with("faster") && !cfg!(faster)).then_some(NO_FASTER)
+}
 
 /// Whether `arm` takes records of `key` and `value` bytes: every arm but
 /// FASTER's, whose binding is built for the suite's 16-byte keys and
@@ -10376,6 +10649,9 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-nocacheordread"
         | "supdb-cursor"
         | "supdb-nocachezpages"
+        | "supdb-zpages"
+        | "supdb-zpagesrecordraw"
+        | "supdb-zstrideforced"
         | "supdb-nocachezpagesnodrop"
         | "supdb-nocachezpagesnowarm"
         | "supdb-nocachezpagesnomemo"
@@ -10608,6 +10884,14 @@ pub fn idle_sleep_env() -> bool {
     std::env::var_os("SUPDB_IDLE_SLEEP").is_none_or(|v| v != "off")
 }
 
+/// The memory every store of the process is sized by, stated in bytes, from
+/// `SUPDB_MEMORY_BUDGET` (`Options::memory_budget`, scripts/cost.sh). `None`
+/// where unset, and each store reads the platform's.
+pub fn memory_budget_env() -> Option<u64> {
+    let v = std::env::var("SUPDB_MEMORY_BUDGET").ok()?;
+    Some(v.parse().expect("SUPDB_MEMORY_BUDGET is a count of bytes"))
+}
+
 /// The reads a light form takes before its conversion for
 /// `supdb-densefrom`, from `CONVREADS`: 128 where unset, the value the
 /// experiment measured (`Options::forms_convert_reads`), so that unset
@@ -10729,6 +11013,26 @@ pub fn left_out(key: usize, value: usize) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Why `arm` has no store of one of `rungs` keys under a bound of so many
+/// bytes, or none where it has each. FASTER's arms are the ones given their
+/// memory before they open (`faster_sizes`), the index sized to the keys, and
+/// of the log's a read cache takes its part (`faster_cache_sizes`).
+pub fn no_room(arm: &str, rungs: &[u64], bound: Option<u64>) -> Option<String> {
+    if !arm.starts_with("faster") {
+        return None;
+    }
+    let cached = arm == FASTER_CACHED && bound.is_some();
+    let why = |keys: &u64| {
+        let sizes = faster_sizes(*keys, bound);
+        let e = match sizes {
+            Ok(of) if cached => faster_cache_sizes(of).err()?,
+            of => of.err()?,
+        };
+        Some(format!("at {keys} keys {e}"))
+    };
+    rungs.iter().find_map(why)
+}
+
 /// Why FASTER's arm, the one `takes_record` leaves out, cannot take a
 /// record of `key` and `value` bytes.
 pub fn why_not(key: usize, value: usize) -> String {
@@ -10799,6 +11103,9 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-nocacheordread" => supdb_arm(Supdb::create_nocache_ordread, dir)?,
         "supdb-cursor" => Box::new(SupdbCursor::create(dir)?),
         "supdb-nocachezpages" => supdb_arm(Supdb::create_nocache_zpages, dir)?,
+        "supdb-zpages" => supdb_arm(Supdb::create_zpages_forced, dir)?,
+        "supdb-zpagesrecordraw" => supdb_arm(Supdb::create_zpages_record_raw_forced, dir)?,
+        "supdb-zstrideforced" => supdb_arm(Supdb::create_zstride_forced, dir)?,
         "supdb-nocachezpagesnodrop" => supdb_arm(Supdb::create_nocache_zpages_nodrop, dir)?,
         "supdb-nocachezpagesnowarm" => supdb_arm(Supdb::create_nocache_zpages_nowarm, dir)?,
         "supdb-nocachezpagesnomemo" => supdb_arm(Supdb::create_nocache_zpages_nomemo, dir)?,
@@ -11787,10 +12094,9 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             n => n,
         })),
         #[cfg(not(faster))]
-        "faster" | "faster-readcache" | "faster-smallpages" => return Err(
-            "faster: FASTER's C++ store is built on Linux x86-64 alone, under the feature faster"
-                .into(),
-        ),
+        "faster" | "faster-readcache" | "faster-smallpages" => {
+            return Err(format!("{arm}: {NO_FASTER}"))
+        }
         other => return Err(format!("no such arm: {other}")),
     })
 }
@@ -12913,6 +13219,127 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A `Supdb` on the default's options but for what `change` makes of
+    /// them, over an empty store.
+    fn supdb_with(dir: &Path, change: impl FnOnce(&mut supdb::Options)) -> Supdb {
+        let _ = std::fs::remove_dir_all(dir);
+        let mut e = Supdb::create(dir).unwrap();
+        let mut o = e.db.take().unwrap().options().clone();
+        std::fs::remove_dir_all(dir).unwrap();
+        change(&mut o);
+        e.db = Some(supdb::Db::create(dir, o).unwrap());
+        e
+    }
+
+    /// The stall mark is the writer's waits, each counted once: a wait on a
+    /// seal that the frozen tables' bytes made, which the engine books under
+    /// both names, and a commit's hold for the upkeep thread.
+    #[test]
+    fn the_stall_mark_is_each_wait_of_the_writer_once() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-stall-{}", std::process::id()));
+        let stall = |e: &Supdb| e.marks().iter().find(|m| m.0 == "stall_us").unwrap().1;
+        let val = [7u8; 400];
+        let write = |e: &mut Supdb, from: u64, n: u64| {
+            let keys: Vec<Vec<u8>> = (from..from + n)
+                .map(|i| format!("{:016}", i.wrapping_mul(7919) % 1_000_003).into_bytes())
+                .collect();
+            let items: Vec<(&[u8], &[u8])> = keys.iter().map(|k| (&k[..], &val[..])).collect();
+            e.write_batch(&items).unwrap();
+        };
+        // One table frozen at a time, its seal's landing held for a while.
+        let mut e = supdb_with(&root.join("frozen"), |o| {
+            o.seal_bytes = 1 << 20;
+            o.seal_max_pct = 0;
+            o.frozen_bytes = 1;
+        });
+        let hold = Instant::now() + Duration::from_millis(300);
+        e.db.as_ref().unwrap().hold_seal_landing_until(hold);
+        let waits = |e: &Supdb| e.db.as_ref().unwrap().seal_waits();
+        for i in 0.. {
+            assert!(i < 1_000, "no commit waited on the frozen bytes");
+            write(&mut e, i * 100, 100);
+            if waits(&e).frozen_byte_waits > 0 {
+                break;
+            }
+        }
+        let w = waits(&e);
+        assert!(w.frozen_byte_wait_ns > 1_000_000, "{w:?}");
+        assert_eq!(e.db.as_ref().unwrap().upkeep_counts()[5], 0, "none held");
+        assert_eq!(stall(&e), w.join_wait_ns / 1_000);
+        // Commits beside scans, which hold for the thread that files them.
+        let mut e = supdb_with(&root.join("held"), |_| {});
+        for i in 0..20 {
+            write(&mut e, i * 1_000, 1_000);
+        }
+        e.sync().unwrap();
+        let held = |e: &Supdb| e.db.as_ref().unwrap().upkeep_counts()[5];
+        for i in 0.. {
+            assert!(i < 1_000, "no commit held for the upkeep thread");
+            e.range(b"0", 20_000).unwrap();
+            for j in 0..3 {
+                write(&mut e, (i * 3 + j) * 1_000, 1_000);
+            }
+            if held(&e) > 0 {
+                break;
+            }
+        }
+        assert_eq!(stall(&e), waits(&e).join_wait_ns / 1_000 + held(&e));
+        drop(e);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The end of a long run is after the form files the controller builds
+    /// by itself: those it begins on once the store has settled are waited
+    /// for, however long one takes, and the wait that finds it at rest is
+    /// not in the seconds the settle took.
+    #[test]
+    fn a_run_ends_once_the_controller_has_built_what_it_wants() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-rest-{}", std::process::id()));
+        // Loaded far within its budget, the store wants no form file.
+        let inject = std::sync::Arc::new(supdb::ZInject::new());
+        inject.set_budget(8 << 30);
+        let mut e = supdb_with(&root, |o| {
+            o.zpages_inject = Some(inject.clone());
+            o.partition_bytes = Some(4 << 20);
+        });
+        let plan = crate::run::Plan::new(crate::Scale::Full, Vec::new(), 250_000, 1);
+        let payload = crate::workload::Payload::new(plan.value_size, plan.compress, 0xE1);
+        crate::long::load(&mut e, 250_000, &plan, &payload).unwrap();
+        let counts = |e: &Supdb| e.db.as_ref().unwrap().zpage_counts();
+        let at = counts(&e);
+        assert!(at.build_starts == 0 && at.partitions > 2, "{at:?}");
+        // Near its budget, its partitions' files are built ahead of any
+        // need, the first of them held for longer than a store at rest is
+        // looked at.
+        e.db.as_ref().unwrap().hold_zpage_build(true);
+        inject.set_budget(48 << 20);
+        let lifted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (h, lift) = (e.db.as_ref().unwrap().reader().unwrap(), lifted.clone());
+        let lifter = std::thread::spawn(move || {
+            std::thread::sleep(RESTS_AFTER + Duration::from_secs(1));
+            lift.store(true, std::sync::atomic::Ordering::SeqCst);
+            h.hold_zpage_build(false);
+        });
+        let mut end = crate::long::End::default();
+        let t = Instant::now();
+        crate::long::end(&mut e, &root, &|| None, &mut end).unwrap();
+        let took = t.elapsed().as_secs_f64();
+        assert!(
+            lifted.load(std::sync::atomic::Ordering::SeqCst),
+            "it ended over a build"
+        );
+        lifter.join().unwrap();
+        let z = counts(&e);
+        assert_eq!(z.build_starts, z.build_collected, "{z:?}");
+        assert_eq!(z.prebuilt, z.partitions, "every partition's, ahead: {z:?}");
+        assert!(
+            end.settle_secs + RESTS_AFTER.as_secs_f64() <= took,
+            "{end:?} {took}"
+        );
+        drop(e);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A store whose flushes are held to 2 MB a second, sized for ten
     /// thousand keys and given sixty thousand, fills its 64 KiB buffers
     /// faster than it flushes them and stalls its writer: the time it held
@@ -13658,7 +14085,7 @@ mod tests {
         for line in [
             format!("| RocksDB | {} |", rocks.unwrap().1),
             format!("| LMDB | {}, ", lmdb_version().unwrap()),
-            format!("`{faster}`"),
+            format!("[{faster}](https://github.com/microsoft/FASTER/commit/{faster}),"),
         ] {
             assert!(said.contains(&line), "{line}");
         }
@@ -16158,6 +16585,92 @@ mod tests {
         }
         drop(base);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An arm has no room where any rung's store has none, and it is named;
+    /// one that takes its memory as it goes is never refused for it.
+    #[test]
+    fn an_arm_has_room_for_every_rung_or_none() {
+        let (quarter, five) = (Some(256 << 20), Some(1280 << 20));
+        let rungs = [3_000_000, 10_000_000];
+        assert_eq!(no_room("faster", &rungs, five), None);
+        assert_eq!(no_room("faster", &rungs, None), None);
+        assert_eq!(no_room("supdb", &rungs, quarter), None);
+        let why = no_room("faster", &rungs, quarter).unwrap();
+        assert!(why.starts_with("at 3000000 keys a bound of"), "{why}");
+        let last = no_room("faster", &[1_000, 100_000_000], five).unwrap();
+        assert!(last.starts_with("at 100000000 keys"), "{last}");
+        // The arm with a read cache wants the room of two logs, and has all
+        // it asks where nothing bounds it.
+        let between = Some(768 << 20);
+        assert_eq!(no_room("faster", &rungs[1..], between), None);
+        let why = no_room("faster-readcache", &rungs[1..], between).unwrap();
+        assert!(why.contains("leave none for a read cache"), "{why}");
+        assert_eq!(no_room("faster-readcache", &rungs, five), None);
+        assert_eq!(no_room("faster-readcache", &rungs, None), None);
+    }
+
+    /// Each arm that forces a layout is the default but for the options that
+    /// name the layout, read off the options the engine is opened with, so
+    /// that a line of `moves` prices the layout and not a cache or a budget
+    /// moved with it.
+    #[test]
+    fn each_forced_layout_is_the_default_but_for_the_layout() {
+        let lines = |arm: &str| -> Vec<String> {
+            let shape = shape_of(arm).unwrap_or_else(|| panic!("{arm} opens no shape"));
+            // The options, and then what the suite's own wrapper keeps, of
+            // which one says that the arm's reads are held to its form.
+            let (options, wrapper) = shape.split_once(" } | ").expect("options and wrapper");
+            assert!(wrapper.contains(" zpages "), "{wrapper}");
+            let wrapper = wrapper.replace(" zpages true", " zpages false");
+            let of = options.split(", ").chain([wrapper.as_str()]);
+            of.map(str::to_string).collect()
+        };
+        let base = lines("supdb");
+        for (arm, moves) in [
+            ("supdb-nozpages", &["zpages: Off"][..]),
+            (
+                "supdb-zpages",
+                &[
+                    "zpages: Always",
+                    "zpages_stride: Off",
+                    "zpages_stride_room: false",
+                ],
+            ),
+            (
+                "supdb-zpagesrecordraw",
+                &[
+                    "zpages: Always",
+                    "zpages_raw_tails: true",
+                    "zpages_stride: Off",
+                    "zpages_stride_room: false",
+                ],
+            ),
+            (
+                "supdb-zstrideforced",
+                &["zpages: Always", "zpages_stride_room: false"],
+            ),
+        ] {
+            let mine = lines(arm);
+            assert_eq!(mine.len(), base.len(), "{arm}");
+            let mut moved: Vec<&str> = (mine.iter().zip(&base))
+                .filter(|(m, b)| m != b)
+                .map(|(m, _)| m.as_str())
+                .collect();
+            moved.sort_unstable();
+            assert_eq!(moved, moves, "{arm}");
+            assert_eq!(guarantee(arm), guarantee("supdb"), "{arm}");
+            let root = std::env::temp_dir().join(format!(
+                "supdb-bench-forcedlayout-{arm}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let e = open(arm, &root, 1).unwrap();
+            assert_eq!(e.name(), arm);
+            drop(e);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     /// The stride form's arms are each another arm's policy with one field
