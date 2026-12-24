@@ -53,9 +53,9 @@ pub(super) struct AlignedWriter {
     /// hashing, once the layout has said.
     pub(super) ahead: u64,
     /// Bytes the thread waits for the writeback of at a time, for a run
-    /// whose table gives its blocks up behind them (`RUN_BACK`); zero for
-    /// none, as from the finish on (`end_waits`). The thread then starts at
-    /// two of these, and is handed the hashing at `ahead` as any is.
+    /// whose table gives its blocks up behind them (`RUN_BACK`): its thread
+    /// starts at two of these, and is handed the hashing at `ahead` as any is.
+    /// Zero for no such waits, as from the finish on (`end_waits`).
     pub(super) back: u64,
     /// The pool the run's table takes its blocks from, for a run that gives
     /// them up (`set_gives_up`): the helper keeps the next ones there.
@@ -1198,12 +1198,12 @@ impl HelperShared {
     }
 
     /// The blocks the run's table takes next, put in its pool before the
-    /// writer comes to them, whose commits would else make each a step at a
-    /// time. Two are kept ready from `RUN_STOCKS_FROM` on, since the thread's
-    /// waits for the device last longer than a block. A block the table was
-    /// given back it takes before any of these (`ByteArena::block_at`), so
-    /// where the device keeps up with the writer no more than those two are
-    /// made.
+    /// writer comes to them, whose commits would else make them. Two are kept
+    /// ready from `RUN_STOCKS_FROM` on, since a wait of the thread's for the
+    /// device can last longer than the writer takes to fill one. A block the
+    /// table was given back it takes before any of these
+    /// (`ByteArena::block_at`), so where the device keeps up with the writer
+    /// no more than those two are made.
     pub(super) fn stock(&self, landed: u64) {
         let Some(pool) = &self.stock else { return };
         if landed < RUN_STOCKS_FROM {

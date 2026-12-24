@@ -1956,6 +1956,14 @@ pub(super) const STREAM_SHIFT: u32 = 21;
 /// What of a fresh block of a record stream is given its pages in one call
 /// (`ByteArena::pages_to`).
 pub(super) const STREAM_STEP: usize = 64 << 10;
+/// How far before its block's end a record stream's writer makes the next
+/// block, where that is one page and so one wait (`ByteArena::next_ahead`). A
+/// commit that ends a block ends a write piece too, and pays for its write: a
+/// quarter of a piece before, the wait falls to a commit of its own. With both
+/// in one, the longest commits of a load were 17 to 38% longer than
+/// eee5b8bca's on AMD's processors (`PERF_BASE=eee5b8bca sh
+/// bench/scripts/duet.sh all supdb-ingest:load:100000` at 8a6784210).
+pub(super) const STREAM_AHEAD: usize = 256 << 10;
 /// A streamed table reading its keys in place marks an entry whose key is a copy in `keys` after all -- one that
 /// straddles two of the stream's blocks, or sits past two gigabytes of the
 /// run -- by this bit in its key offset, which no stream offset below it
@@ -2036,8 +2044,12 @@ pub(super) struct ArenaTail {
     /// The tail's block: its logical start.
     pub(super) block_start: usize,
     /// `reserve_contig` alone: where the pages of the tail's block end that
-    /// need no making, its end for a block used before.
+    /// need no making, or before them where the next block is to be made
+    /// (`ByteArena::next_ahead`).
     pub(super) ready: usize,
+    /// `reserve_contig` alone: all of the tail's block has its pages, being
+    /// one page or used before.
+    pub(super) whole: bool,
     /// `reserve_contig` alone: the blocks mapped fresh that the tail has not
     /// entered yet.
     pub(super) fresh: Vec<usize>,
@@ -2459,13 +2471,12 @@ impl ByteArena {
             t.block_start = b << self.shift;
             t.block_end = t.block_start + self.block_len();
             t.next_block = b + 1;
-            t.ready = match t.fresh.iter().position(|&f| f == b) {
-                Some(i) => {
-                    t.fresh.swap_remove(i);
-                    t.block_start
-                }
-                None => t.block_end,
-            };
+            let fresh = t.fresh.iter().position(|&f| f == b);
+            t.whole = fresh.is_none();
+            if let Some(i) = fresh {
+                t.fresh.swap_remove(i);
+            }
+            t.ready = t.block_start;
             t.at = t.block_start + left.min(self.block_len());
             self.pages_to(t);
             if left <= self.block_len() {
@@ -2484,19 +2495,65 @@ impl ByteArena {
         if t.at <= t.ready {
             return;
         }
-        let step = Self::step(t);
-        t.ready = step.end;
-        if !self.src.mapped || self.block_len() < blocks::MAP_FROM || step.is_empty() {
+        let ahead = self.ahead_at(t);
+        if t.at > ahead && t.ready <= ahead {
+            self.next_ahead(t);
+        }
+        if !t.whole {
+            let step = Self::step(t);
+            t.ready = step.end;
+            if !self.src.mapped || self.block_len() < blocks::MAP_FROM || step.is_empty() {
+                return;
+            }
+            let p = self.blocks[t.block_start >> self.shift].load(AtomicOrdering::Relaxed);
+            // SAFETY: inside the tail's block, and past every range reserved
+            // in it before this one (`step`), so nobody's bytes yet.
+            t.whole = unsafe { self.make(p, step.start - t.block_start..step.end - t.block_start) };
+        }
+        if t.whole {
+            t.ready = if t.at > ahead { t.block_end } else { ahead };
+        }
+    }
+
+    /// Where in the tail's block the next one is made: `STREAM_AHEAD` before
+    /// its end where that is one page, and at its end, by the reservation that
+    /// runs into it, where it comes a step at a time.
+    fn ahead_at(&self, t: &ArenaTail) -> usize {
+        if self.src.large(self.block_len()) {
+            t.block_end - STREAM_AHEAD
+        } else {
+            t.block_end
+        }
+    }
+
+    /// Writer: the block after the tail's made, and its one page with it. One
+    /// refused is asked for again at the tail's block's end, whose
+    /// reservation answers for it.
+    fn next_ahead(&self, t: &mut ArenaTail) {
+        let b = t.next_block;
+        if b >= self.top || !self.blocks[b].load(AtomicOrdering::Acquire).is_null() {
             return;
         }
-        let p = self.blocks[t.block_start >> self.shift].load(AtomicOrdering::Relaxed);
-        let first = (step.start == t.block_start).then(std::time::Instant::now);
-        // SAFETY: inside the tail's block, and past every range reserved
-        // in it before this one (`step`), so nobody's bytes yet.
-        unsafe { blocks::populate_write(p.add(step.start - t.block_start), step.len()) };
-        if first.is_some_and(|at| self.src.came_whole(p, self.block_len(), at.elapsed())) {
-            t.ready = t.block_end;
+        let Ok(p) = self.block_at(t, b) else {
+            return;
+        };
+        // SAFETY: a block just made, which the tail has not come to.
+        if t.fresh.last() == Some(&b) && unsafe { self.make(p, 0..STREAM_STEP) } {
+            t.fresh.pop();
         }
+    }
+
+    /// Writer: the pages of `at` in the block at `p` made, and whether all of
+    /// the block's came with its first.
+    ///
+    /// # Safety
+    ///
+    /// `at` is inside the block, and holds nobody's bytes.
+    unsafe fn make(&self, p: *mut u8, at: std::ops::Range<usize>) -> bool {
+        let first = (at.start == 0).then(std::time::Instant::now);
+        // SAFETY: the caller's.
+        unsafe { blocks::populate_write(p.add(at.start), at.len()) };
+        first.is_some_and(|since| self.src.came_whole(p, self.block_len(), since.elapsed()))
     }
 
     /// The pages `pages_to` makes for a tail past `ready`: from there to the
@@ -2545,8 +2602,9 @@ impl ByteArena {
         // microseconds at its first touch.
         let p = match t.free.pop() {
             Some(p) => p,
-            // Freed by `Drop`. One of the pool's is in memory already: a
-            // run's helper puts the next ones there (`HelperShared::stock`).
+            // Freed by `Drop`. One of the pool's is taken to be in memory
+            // (`Source::alloc_told`): a run's helper puts the next ones there
+            // (`HelperShared::stock`).
             // A run that filled its first block is taken to fill the next; the
             // first may hold a few records and no more.
             None => {
@@ -2623,7 +2681,7 @@ impl ByteArena {
             t.block_end = t.block_start + self.block_len();
             t.next_block = b + 1;
             // The tail has been through it.
-            t.ready = t.block_end;
+            (t.ready, t.whole) = (t.block_end, true);
         }
         t.at = to;
     }

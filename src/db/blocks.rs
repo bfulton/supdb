@@ -710,7 +710,7 @@ impl Source {
         let Some(pool) = self.pool.as_ref().filter(|_| maps(len, self.mapped)) else {
             return Ok((self.alloc(len, false)?, true));
         };
-        let large = whole && len >= HUGE && pool.large();
+        let large = whole && self.large(len);
         self.ask(if large { BY_HUGE } else { BY_MAP })?;
         let (p, fresh) = match pool.take(len) {
             Some(p) => (p, false),
@@ -728,6 +728,12 @@ impl Source {
             c.add(len);
         }
         Ok((p, fresh))
+    }
+
+    /// Whether a writer that maps a block of `len` bytes to fill it takes a
+    /// huge page for it (`BlockPool::large`).
+    pub(crate) fn large(&self, len: usize) -> bool {
+        len >= HUGE && maps(len, self.mapped) && self.pool.as_ref().is_some_and(|pool| pool.large())
     }
 
     /// Whether all of `p`, a block of `len` bytes mapped fresh, came into

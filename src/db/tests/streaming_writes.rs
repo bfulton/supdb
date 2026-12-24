@@ -301,7 +301,15 @@ fn a_helper_started_for_its_waits_makes_no_block_for_a_run_of_a_few_records() {
     // it none for.
     out.helper.as_ref().expect("a helper runs").unpark();
     crate::bytes::wait_for("the run's next blocks", || pool.counts().0 > 0);
+    let shared = out.helper.as_ref().expect("a helper runs").shared.clone();
     out.helper.as_mut().expect("a helper runs").stop();
+    // Off and on again, the pool holds none, and a thread told to stop makes
+    // none for it.
+    pool.set_on(false);
+    pool.set_on(true);
+    let made = pool.made();
+    shared.stock(out.written);
+    assert_eq!(pool.made(), made, "a block for a run that ended");
 }
 
 /// A store's run maps its table's second block fresh, and starts no thread
@@ -327,6 +335,9 @@ fn a_run_of_unsynced_commits_finds_its_next_block_made() {
         };
         opts.segment.helper_fault = Some(fault.clone());
         let mut db = Db::create(&dir, opts).unwrap();
+        // The writer's blocks a step at a time, whatever this processor is.
+        let pool = db.shared.block_pool.clone().expect("the store's pool");
+        pool.set_large(false);
         let mut key = 0u64;
         let mut grow = |db: &mut Db, to: u64| {
             while db.run_written_and_held().is_none_or(|(w, _)| w < to) {
@@ -354,9 +365,11 @@ fn a_run_of_unsynced_commits_finds_its_next_block_made() {
         assert!(out.written < 2 * BLOCK, "{name}: the premise");
         assert!(out.helper.is_none(), "{name}: a thread for the second");
         grow(&mut db, 2 * BLOCK);
-        let pool = db.shared.block_pool.clone().expect("the store's pool");
         if made {
-            crate::bytes::wait_for("the next two", || pool.made() == 2);
+            // Past the making, and held there: a block made while the writer
+            // takes the first of the two would be a third.
+            crate::bytes::wait_for("the helper at its wait", || fault.at_wait());
+            assert_eq!(pool.made(), 2, "{name}: the next two");
         }
         grow(&mut db, 3 * BLOCK + STREAM_STEP as u64);
         assert_eq!(tail(&db), (3, true), "{name}: the fourth block");
