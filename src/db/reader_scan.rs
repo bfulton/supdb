@@ -2299,8 +2299,26 @@ impl Reader {
         let mem_ix = fr_ix + st.frozen.len();
         // The newest-first pass tombstones require, and what it found of
         // each source it probed.
+        let mem_counted = || {
+            let l = mem
+                .get_with(hash, key, self.len_bound.get())
+                .map(|e| mem.look(e))?;
+            Some(match &l.copy {
+                Some(c) => (c.0.len() as u64, c.1),
+                None => mem.chain_counted(hash, key, l.e, self.wm()),
+            })
+        };
+        // The live table's, once.
+        let mut counted = None;
         let (start, probed) = if tombs {
-            self.tomb_pass(st, l0, key, kw, hash, mem_empty, &words)
+            if !mem_empty {
+                counted = Some(mem_counted());
+            }
+            if matches!(counted, Some(Some((_, true)))) {
+                (mem_ix, Probed::default())
+            } else {
+                self.tomb_below::<true>(st, l0, key, kw, &words, Probed::default())
+            }
         } else {
             (0, Probed::default())
         };
@@ -2349,27 +2367,14 @@ impl Reader {
             }
         }
         if mem_ix >= start && !mem_empty {
-            let got = match probed.mem {
-                Some(got) => got,
-                None => mem
-                    .get_with(hash, key, self.len_bound.get())
-                    .map(|e| mem.look(e)),
-            };
-            if let Some(l) = got {
-                let (live, tomb) = match &l.copy {
-                    Some(c) => (c.0.len(), c.1),
-                    None => {
-                        let (live, tomb) = mem.live_chain(l.e, self.wm());
-                        (live.len(), tomb)
-                    }
-                };
+            if let Some((live, tomb)) = counted.unwrap_or_else(mem_counted) {
                 // A tombstone ends the key here: also one a handle's write
                 // of the key laid in a shared table after the read asked
                 // whether the store had any.
                 if tomb {
                     n = 0;
                 }
-                n += live as u64;
+                n += live;
             }
         }
         Ok(n)

@@ -1957,7 +1957,6 @@ impl Reader {
         words: &PieceWords,
     ) -> (usize, Probed<'s>) {
         let mem = &*st.mem;
-        let fr_ix = 1 + l0.len();
         let mut probed = Probed::default();
         if !mem_empty {
             let got = mem
@@ -1966,9 +1965,26 @@ impl Reader {
             let masked = got.as_ref().is_some_and(|l| mem.look_tomb(l, self.wm()));
             probed.mem = Some(got);
             if masked {
-                return (fr_ix + st.frozen.len(), probed);
+                return (1 + l0.len() + st.frozen.len(), probed);
             }
         }
+        self.tomb_below::<false>(st, l0, key, kw, words, probed)
+    }
+
+    /// `tomb_pass` below the live table, for a read (`COUNT` false) and for
+    /// a count, which reads no value and so walks no long chain of a frozen
+    /// table for its tombstone.
+    #[inline(always)]
+    pub(super) fn tomb_below<'s, const COUNT: bool>(
+        &self,
+        st: &'s State,
+        l0: &[std::sync::Arc<Seg>],
+        key: &[u8],
+        kw: Option<KeyWord>,
+        words: &PieceWords,
+        mut probed: Probed<'s>,
+    ) -> (usize, Probed<'s>) {
+        let fr_ix = 1 + l0.len();
         // The frozen tables newest first: the newest holding a tombstone is
         // the cut.
         for (i, fr) in st.frozen.iter().enumerate().rev() {
@@ -1976,7 +1992,15 @@ impl Reader {
             if let Some(slot) = probed.frozen.get_mut(i) {
                 *slot = Some(got);
             }
-            if got.is_some_and(|e| fr.has_tomb(e, SEE_ALL)) {
+            let tomb = |e: Entry<'_>| {
+                if COUNT {
+                    fr.chain_counted(Reader::frozen_hash(fr, key, kw), key, e, SEE_ALL)
+                        .1
+                } else {
+                    fr.has_tomb(e, SEE_ALL)
+                }
+            };
+            if got.is_some_and(tomb) {
                 return (fr_ix + i, probed);
             }
         }

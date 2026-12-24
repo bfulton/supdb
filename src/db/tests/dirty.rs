@@ -19,6 +19,14 @@ pub(super) enum At {
     /// The writer with a dropped batch's key put back in the live table and
     /// not yet logged again (`MemTable::unlink_staged`).
     HeadBack,
+    /// A count between a key's head and what the entry keeps of its chain
+    /// (`MemTable::count_kept`).
+    CountHead,
+    /// The same count between what it read and its look at the head again.
+    CountRead,
+    /// The writer with a write in its key's entry and not yet in the log
+    /// (`MemTable::write`).
+    Counted,
     /// The writer with a commit's batch lent to the upkeep and not yet
     /// synced (`Db::commit`).
     BeforeSync,

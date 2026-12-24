@@ -587,6 +587,10 @@ mod shared_table;
 mod put_index;
 
 #[cfg(test)]
+#[path = "db/tests/count_kept.rs"]
+mod count_kept;
+
+#[cfg(test)]
 #[path = "db/tests/dirty.rs"]
 mod dirty;
 #[cfg(test)]
