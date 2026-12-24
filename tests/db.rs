@@ -11876,6 +11876,55 @@ fn a_light_form_converts_on_the_upkeep_thread_and_not_over_a_burst() {
     }
 }
 
+/// A light form over records that come to more than a form holds is not made
+/// a copy by the fill on the upkeep thread, which finds a copy of the block
+/// has no room and leaves it its deltas, read as the model has them. Every record holds forty
+/// kibibytes, so a block's sixty-four come past a form's two mebibytes, and
+/// one block takes a key a round, which leaves it a light form, beside a write
+/// into a block with no form, which has the fill walk the table.
+#[test]
+fn a_light_form_over_more_than_a_form_holds_stays_deltas() {
+    let d = scratch("convert-over-room");
+    let opts = Options {
+        seal_bytes: 1 << 26,
+        partition_bytes: Some(1 << 26),
+        scan_block_cache: true,
+        // A light form converts only while the gate is at the raw form.
+        zpages: supdb::ZPages::Auto,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let mut m = ScanModel::default();
+    let key = |k: u32| format!("key-{k:05}");
+    for k in 0..640u32 {
+        m.append(&mut db, &key(k), &format!("{k:040960}"));
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    m.flushed();
+    assert_eq!(db.levels(), (1, 0), "one partition of ten blocks");
+    m.check_one(&db, key(0).as_bytes(), 70, "clean");
+    let passes = db.upkeep_counts()[0];
+    let before = (db.forms_events()[13], db.stats().settle_converted);
+    for round in 0..6u32 {
+        m.append(&mut db, &key(66 + round * 9), &format!("u{round}"));
+        m.append(&mut db, &key((3 + round) * 64 + 5), "fresh");
+        db.commit().unwrap();
+        db.settle().unwrap();
+    }
+    assert!(
+        db.upkeep_counts()[0] > passes,
+        "premise: the thread's passes"
+    );
+    let after = (db.forms_events()[13], db.stats().settle_converted);
+    let kinds = db.block_cache_kinds();
+    assert_eq!(after.1, before.1, "premise: the settle converted none");
+    assert!(after.0 > before.0, "premise: the fill took a light form");
+    // Clean, sparse, copies, wide: the block and the six beside it.
+    assert_eq!(kinds, (0, 7, 0, 0), "deltas, and no copy");
+    m.check(&db, "a block of more than a form holds");
+}
+
 /// A settle that converts the form its batch takes to the dense count
 /// leaves the fill its walk of the tables (`Options::settle_convert_fills`),
 /// as the patch that left a form at the dense count had: the walk is where
