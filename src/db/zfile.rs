@@ -10604,6 +10604,8 @@ pub struct ZInject {
     /// room's reading: the reading fed back with what the store's own
     /// seals make (`set_room_piece`).
     pub room_piece: AtomicU64,
+    /// The margin of the budget set (`set_margin`).
+    pub margin: AtomicU64,
 }
 
 #[cfg(feature = "testing")]
@@ -10633,6 +10635,7 @@ impl Default for ZInject {
             room_others: AtomicU64::new(0),
             room_kernel: AtomicU64::new(0),
             room_piece: AtomicU64::new(0),
+            margin: AtomicU64::new(0),
         }
     }
 }
@@ -10663,6 +10666,16 @@ impl ZInject {
 
     pub fn set_slack(&self, bytes: u64) {
         self.slack.store(bytes, Ordering::Release);
+    }
+
+    /// What the budget set leaves out of the limit for the margin, nothing
+    /// where it is not set (`zselect::Budget::margin`).
+    pub fn set_margin(&self, bytes: u64) {
+        self.margin.store(bytes, Ordering::Release);
+    }
+
+    pub(crate) fn margin(&self) -> u64 {
+        self.margin.load(Ordering::Acquire)
     }
 
     /// The seal's room read as a group limited at `limit` bytes, the
@@ -10983,6 +10996,9 @@ impl ZInject {
         match *self {}
     }
     pub(crate) fn slack(&self) -> Option<u64> {
+        match *self {}
+    }
+    pub(crate) fn margin(&self) -> u64 {
         match *self {}
     }
     pub(crate) fn budget(&self) -> Option<u64> {

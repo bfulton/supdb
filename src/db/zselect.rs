@@ -2970,6 +2970,20 @@ impl Budget {
         Budget { kernel, ..self }
     }
 
+    /// What a page cache that holds none of the store yet may be asked to
+    /// take in: the budget and its margin, under the limit less the
+    /// anonymous memory. The margin keeps a form that stands from being
+    /// priced as held where the kernel gives pages of it up; an ask that
+    /// goes into it costs no page but one asked for beside it. The budget
+    /// alone where the platform counts no page cache against the limit.
+    pub fn cold_room(&self) -> u64 {
+        if self.cache.is_none() {
+            return self.budget;
+        }
+        let most = self.limit.saturating_sub(self.anon);
+        self.budget.saturating_add(self.margin).min(most)
+    }
+
     /// The group's unused memory less the margin: its limit less its
     /// anonymous memory, its page cache and the margin, `None` where the
     /// cache is not known. The budget's shares price what the form files
@@ -3646,6 +3660,35 @@ mod tests {
             },
         );
         assert_eq!(asked, FILL_RANGES * FILL_RANGE);
+    }
+
+    /// A cold cache may be asked into the margin, not past the limit less
+    /// the anonymous memory, and only where the platform counts one.
+    #[test]
+    fn a_cold_caches_room_is_the_budget_and_its_margin() {
+        let mb = |n: u64| n << 20;
+        let b = Budget::of(mb(500), mb(20), None);
+        assert_eq!((b.budget, b.margin), (mb(430), mb(50)));
+        assert_eq!(b.cold_room(), mb(430), "no cache counted");
+        let c = Budget {
+            cache: Some(0),
+            ..b
+        };
+        assert_eq!(c.cold_room(), mb(480));
+        // Shared memory stays taken out.
+        let shared = Budget {
+            budget: mb(330),
+            ..c
+        };
+        assert_eq!(shared.cold_room(), mb(380));
+        // The budget at nothing, the margin partly taken.
+        let short = Budget {
+            cache: Some(0),
+            ..Budget::of(mb(500), mb(470), None)
+        };
+        assert_eq!((short.budget, short.cold_room()), (0, mb(30)));
+        let stated = Budget::stated(mb(500), mb(20));
+        assert_eq!(stated.cold_room(), stated.budget, "a stated memory");
     }
 
     #[test]
