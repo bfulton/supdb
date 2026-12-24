@@ -736,10 +736,12 @@ impl Reader {
     /// The builder `a` told to stop and joined, its forms dropped, and its
     /// panic answered.
     pub(super) fn end_builder(&self, mut a: Ahead) -> Option<ThreadPanic> {
+        // Asked before the stop, on which a builder may end at once.
+        let ran = a.handle.as_ref().is_some_and(|h| !h.is_finished());
         a.stop
             .store(AHEAD_STOP, std::sync::atomic::Ordering::Relaxed);
         let h = a.handle.take()?;
-        if !h.is_finished() {
+        if ran {
             self.shared.forms_events[2].fetch_add(1, AtomicOrdering::Relaxed);
         }
         self.builder_joined(h).err()
