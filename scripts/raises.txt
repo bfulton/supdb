@@ -589,3 +589,8 @@ tests/data/couplings.txt	src/db.rs vault/pager method test	2	4	cipher_looks: the
 tests/data/couplings.txt	src/db.rs vault::tests test	35	37	cipher_looks: the writer's rests and a commit's wait beside a crowded cache, by the cache's own counts
 tests/data/couplings.txt	src/db.rs vault::unshared code	0	1	a run's file with a checkpoint's name beside its own is copied before an open finishes it (Db::finish_run)
 tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident test	73	75	a form file gone before its envelope has its name is one more case of the envelopes that fail (an_envelope_that_fails_leaves_no_file)
+tests/data/door.txt	allow src/db.rs SegmentWriter::walk_run_in	0	1	the allow SegmentWriter::walk_run held, moved with its body into the function that takes the file open, for a path of the caller's
+tests/data/unreached.txt	src/db.rs impl SegmentWriter::fn walk_run_in	0	1	the line SegmentWriter::walk_run held, moved with its body into the function that takes the file open
+tests/data/couplings.txt	src/db.rs vault::open_given code	0	1	a file of the caller's is opened by the name the caller gives it, however long (SegmentWriter::recover_direct)
+tests/data/couplings.txt	src/db.rs vault::rename_dir code	0	2	a checkpoint's directory takes the name the caller gives it, however long, in place of two calls of vault::rename
+tests/data/door.txt	thread src/db/loom_models.rs *	0	7	the models of the upkeep's lend park and wake threads of loom's, by which a wake that is missed is found; in the loom build alone
