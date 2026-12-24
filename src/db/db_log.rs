@@ -790,7 +790,7 @@ impl Db {
             );
             // A mark for the next open, made after the failure so that a
             // sync can cover it: in the same boot the names the failure was
-            // for read as there, and that open guards them
+            // for read as there, and that open makes them anew
             // (`vault::DIR_LOST_MARK`). Where the directory takes no new entry
             // either, nothing more is promised than without it.
             if vault::create(self.dir.join(vault::DIR_LOST_MARK)).is_ok() {

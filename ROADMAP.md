@@ -828,11 +828,11 @@ such citation to its commit.
   declared.
 - [ ] **What a guard does not cover.** A failed directory barrier on the
   writer's path is made good by guards (`vault::guard`) and the writes go
-  on, or the store leaves `dir-lost` for the next open to guard and sync.
-  The segment work's own directory fsyncs, a seal's landing and the rename
-  shape's publish, stop the seal queue where they fail and leave `dir-lost`:
-  every write stays durable, the store takes none until it is reopened, and
-  that open makes the names anew. Done when those names are guarded, a cipher's
+  on, or the store leaves `dir-lost` for the next open, which makes the names
+  anew. The segment work's own directory fsyncs, a seal's landing and the
+  rename shape's publish, stop the seal queue where they fail and leave
+  `dir-lost` as well: every write stays durable, and the store takes none
+  until it is reopened. Done when those names are guarded, a cipher's
   envelopes and a promotion's renames included, and the store goes on
   writing, with a test at each crash window the guard adds.
 - [ ] **A one-file build's reads bounded to its own extent.** In the one
