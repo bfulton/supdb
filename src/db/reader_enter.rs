@@ -2239,3 +2239,8 @@ pub(super) const TABLES_AT_THE_FLOORS: u64 = 3;
 /// different quantity, and three halves taken from it moved the full
 /// records' seal by a tenth at three hundred thousand keys.
 pub(super) const DATA_PER_FILE: (u64, u64) = (5, 7);
+
+/// The most a segment is taken to hold by the word its file gives for it
+/// (`Seg::data`): past any file's, and far enough under a `u64` that a sum
+/// over a store's segments does not pass one.
+pub(super) const DATA_MOST: u64 = 1 << 48;

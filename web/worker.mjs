@@ -8,12 +8,12 @@
 //
 // The shape is: one asynchronous step at startup (download the object into
 // OPFS -- or, for the cached source, fetch only what the open plans), then
-// every query after that is synchronous inside the worker, except that the
-// cached source's point reads want an `ensure` first: the module plans the
-// ranges, the ensure awaits fetching them, and the read itself is
-// synchronous as ever. The await lives here, never inside wasm.
+// every query after that is synchronous inside the worker, except that a read
+// over a cache is planned first: the module plans the ranges, an `ensure`
+// awaits fetching them, and the read itself is synchronous as ever. The await
+// lives here, never inside wasm.
 
-import { openSyncHandle, openMemory, openCached, openSparse, fetchIntoOpfs } from "./supdb.mjs";
+import { openSyncHandle, openMemory, openCached, openSparse, fetchIntoOpfs, removeFromOpfs } from "./supdb.mjs";
 import { CachedBytes, httpRangeFetcher } from "./cache.mjs";
 import { decryptingFetcher, decryptObject, importKey } from "./crypt.mjs";
 
@@ -78,6 +78,7 @@ async function open({ wasmUrl, indexUrl, name, source, budgetBytes, pageSize, pr
       name,
       fetcher: ranged(),
       budgetBytes,
+      ...(pageSize ? { pageSize } : {}),
     });
     reader = await openCached(wasmBytes, cache);
     return {
@@ -129,7 +130,24 @@ function fnv32(values) {
   return { count: n, hash: h >>> 0 };
 }
 
-const plain = (rows) => rows.map(({ key, count }) => ({ key, count }));
+// The end of the range that holds `key` alone, as its start is `key`.
+function after(key) {
+  const k = typeof key === "string" ? new TextEncoder().encode(key) : key;
+  const end = new Uint8Array(k.length + 1);
+  end.set(k);
+  return end;
+}
+
+// `read(reader)` once what `plan(reader)` awaits is resident, in one message:
+// a page's next message may come after another's plan has evicted it.
+async function over(plan, read) {
+  const r = reader;
+  await plan(r);
+  return read(r);
+}
+const ofKey = (key, read) => over((r) => r.ensure([key]), read);
+const ofRange = (lo, hi, read) => over((r) => r.ensureDict(lo, hi), read);
+const ofValues = (key, read) => over((r) => r.ensureDictValues(key, after(key)), read);
 
 // `open`, with nothing held where it fails.
 async function openWhole(args) {
@@ -157,27 +175,26 @@ const ops = {
   keys: () => reader.keys,
   indexBytes: () => reader.indexBytes,
   generation: () => reader.generation,
-  lookup: ({ key }) =>
-    reader.lookup(key).map((v) => Array.from(v)),
-  lookupHash: ({ key }) => fnv32(reader.lookup(key)),
+  lookup: ({ key }) => ofKey(key, (r) => r.lookup(key).map((v) => Array.from(v))),
+  lookupHash: ({ key }) => ofKey(key, (r) => fnv32(r.lookup(key))),
+  readConcat: ({ key }) => ofKey(key, (r) => r.readConcat(key)),
   count: ({ key }) => reader.count(key),
   countFixed: ({ key, width }) => reader.countFixed(key, width),
   storedBytes: ({ key }) => reader.storedBytes(key),
-  // Rows cross the worker boundary as text and count: `keyBytes` is the
-  // key and is what a caller passes back to a lookup -- the text form of a
-  // byte key does not survive the round trip -- and the text is what a
-  // caller compares against a fixture's text rows.
-  scanCounts: ({ from, limit }) => plain(reader.scanCounts(from, limit)),
-  scanCountsFixed: ({ from, limit, width }) =>
-    plain(reader.scanCountsFixed(from, limit, width)),
-  // The plan, and the plan-then-fetch that makes reads miss-proof.
+  // Rows of `{ key, keyBytes, count }`: `keyBytes` is the key, and what a
+  // caller passes back to a lookup, and `key` its text, for display.
+  scanCounts: ({ from, limit }) => reader.scanCounts(from, limit),
+  scanCountsFixed: ({ from, limit, width }) => reader.scanCountsFixed(from, limit, width),
+  // The plan, and what fetches it ahead of the reads: each read above
+  // ensures what it reads itself, since another message's plan may evict
+  // what an `ensure` of a page's own fetched.
   planRanges: ({ keys }) => reader.planRanges(keys),
   ensure: async ({ keys }) => {
     await reader.ensure(keys);
     return true;
   },
   // The dictionary by range, for the sparse source.
-  dictCounts: ({ lo, hi }) => plain(reader.dictCounts(lo, hi ?? null)),
+  dictCounts: ({ lo, hi }) => ofRange(lo, hi ?? null, (r) => r.dictCounts(lo, hi ?? null)),
   ensureDict: async ({ lo, hi }) => {
     await reader.ensureDict(lo, hi ?? null);
     return true;
@@ -186,10 +203,19 @@ const ops = {
     await reader.ensureDictValues(lo, hi ?? null);
     return true;
   },
-  dictReadHash: ({ key }) => {
-    const r = reader.dictReadConcat(key);
-    return { count: r.count, hash: fnv32([r.bytes]).hash };
-  },
+  dictReadConcat: ({ key }) => ofValues(key, (r) => r.dictReadConcat(key)),
+  dictReadHash: ({ key }) =>
+    ofValues(key, (r) => {
+      const { count, bytes } = r.dictReadConcat(key);
+      return { count, hash: fnv32([bytes]).hash };
+    }),
+  // What `name` keeps in the origin's storage, for a version gone by: its
+  // cache, or the object downloaded whole. Whether there was any.
+  remove: ({ name }) =>
+    inTurn(async () => {
+      const cached = await CachedBytes.remove(name);
+      return (await removeFromOpfs(name)) || cached;
+    }),
   cacheStats: () =>
     cache && {
       ...cache.stats,
@@ -215,7 +241,7 @@ self.onmessage = async (e) => {
   try {
     const fn = ops[op];
     if (!fn) throw new Error(`supdb worker: no operation ${op}`);
-    if (!reader && !["open", "close", "cacheStats"].includes(op)) {
+    if (!reader && !["open", "close", "cacheStats", "remove"].includes(op)) {
       throw new Error(`supdb worker: ${op} with no object open`);
     }
     self.postMessage({ id, ok: await fn(args ?? {}) });

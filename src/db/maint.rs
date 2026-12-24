@@ -79,6 +79,7 @@ impl Maint {
             self.one_look(false);
             self.second_look(rx);
             self.sweep_spares();
+            self.unlink_owed();
             self.run_spare_look();
             std::thread::park_timeout(self.poll_floor());
         }
@@ -194,6 +195,20 @@ impl Maint {
         }
     }
 
+    /// The builds at the merges' finishes and the crossing's rewarm waited
+    /// out, holding nothing the cache may be asked for (`Reader::unlent`):
+    /// a build reads its segment through the cache and rests for it to be
+    /// given back, which is a wait for this thread's pin.
+    fn join_z_finishes(&mut self) {
+        let rewarm = self.z_rewarm.take();
+        self.r.unlent(|| {
+            z_finish_wait(&self.shared);
+            if let Some(h) = rewarm {
+                let _ = h.join();
+            }
+        });
+    }
+
     /// What the writer waits for; see `MaintAsk`.
     pub(super) fn answer(&mut self, ask: MaintAsk) -> Result<()> {
         match ask {
@@ -224,8 +239,7 @@ impl Maint {
                         break;
                     }
                 }
-                z_finish_wait(&self.shared);
-                self.z_rewarm_join();
+                self.join_z_finishes();
                 self.z_join_asks();
                 self.z_raw_settle();
                 self.sync_owed_slot(true)
@@ -249,8 +263,7 @@ impl Maint {
             MaintAsk::ZSettle => {
                 self.join_seal(false)?;
                 self.join_compact()?;
-                z_finish_wait(&self.shared);
-                self.z_rewarm_join();
+                self.join_z_finishes();
                 self.z_join_asks();
                 // Every partition given its form file or its reason, one
                 // build at a time, with whatever lands meanwhile landed:
@@ -677,7 +690,13 @@ impl Maint {
                 return Some(MAINT_POLL);
             }
         }
-        Some(clock.unwrap_or(IDLE_FOREVER))
+        // An unlink owed is tried again by the turn after the sleep.
+        let owed = self
+            .unlinks_owed
+            .iter()
+            .map(|o| o.at.saturating_duration_since(std::time::Instant::now()))
+            .min();
+        Some(owed.into_iter().chain(clock).min().unwrap_or(IDLE_FOREVER))
     }
 
     /// After a sleep (`fall_asleep`), whatever woke it: the flag down and
@@ -1112,14 +1131,13 @@ impl Maint {
         // which tells them from the live set by the manifest; one that
         // failed gives back what it wrote, as at its landing.
         for m in std::mem::take(&mut self.compacting) {
-            match m.handle.join() {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => drop(self.merge_failed(m.inputs, &m.taken, m.join, e)),
-                Err(_) => {
-                    let e = std::io::Error::other("compaction thread panicked");
-                    drop(self.merge_failed(m.inputs, &m.taken, m.join, e));
-                }
-            }
+            let e = match m.handle.join() {
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => e,
+                Err(_) => std::io::Error::other("compaction thread panicked"),
+            };
+            let e = self.merge_failed(m.inputs, &m.taken, m.join, e);
+            self.post(e);
         }
         self.join_finishes();
         if self.pending_on()
@@ -1134,6 +1152,9 @@ impl Maint {
             // pending slot, which the open verifies. The state is read
             // inside an operation, as every read of it is.
             let op = self.op();
+            // A slot that fails is kept where it fails (`slot_failed`),
+            // here and below, which is the close's answer
+            // (`Db::close_ended`).
             let _ = self.publish();
             drop(op);
         }
@@ -1155,7 +1176,11 @@ impl Maint {
             self.shared
                 .form_joining
                 .store(true, AtomicOrdering::Release);
-            b.job.join();
+            // A build past its last look at the cancel syncs its file: a
+            // failure of that sync is kept, as one collected is.
+            if let Some(e) = b.job.join() {
+                self.keep_sync_failure(&e);
+            }
         }
         if let Some(s) = self.z_sampling.take() {
             let _ = s.handle.join();
@@ -1337,6 +1362,7 @@ impl Maint {
             has_log,
             retiring_tmps: Vec::new(),
             spares: Vec::new(),
+            unlinks_owed: Vec::new(),
             compacting: Vec::new(),
             merges_refused: Vec::new(),
             merge_unstarted: None,
@@ -2184,7 +2210,7 @@ impl Maint {
             // A file the open found before the live one is no spare
             // (`RetiringWal::found`).
             if found {
-                let _ = vault::remove_file(old);
+                self.unlink_retired(old);
                 continue;
             }
             // One spare is enough for the common shape, a seal landed
@@ -2209,11 +2235,16 @@ impl Maint {
                     continue;
                 }
             }
-            let _ = vault::remove_file(old);
+            self.unlink_retired(old);
         }
         for tmp in std::mem::take(&mut self.retiring_tmps) {
             self.shared.note_retired(&tmp);
-            let _ = vault::remove_file(tmp);
+            self.unlink_retired(tmp);
+        }
+        // With no turn of its own, the segment work tries what it owes at
+        // the landings that retire something.
+        if self.wake.is_none() {
+            self.unlink_owed();
         }
     }
 
@@ -2931,13 +2962,13 @@ impl Maint {
     /// segment's name, sorted.
     fn retire_seg(&mut self, name: &str, live: &[(u64, u64)]) {
         let _io = self.r.unlend();
-        let _ = vault::remove_file(self.dir.join(name));
+        self.unlink_retired(self.dir.join(name));
         let Some(fields) = zfile::zpg_fields(name) else {
             return;
         };
         let claimed = live.binary_search(&fields).is_ok();
         if !claimed {
-            let _ = vault::remove_file(self.dir.join(Db::ord_name(fields.0, fields.1)));
+            self.unlink_retired(self.dir.join(Db::ord_name(fields.0, fields.1)));
         }
         // A form file is named by the same two fields and claimed by the same
         // test: a promotion keeps them, so the retired name and the live one
@@ -2974,6 +3005,102 @@ impl Maint {
         }
     }
 
+    /// `path`, a file the store has retired -- a log file or a temp name a
+    /// durable manifest covers, a segment, its index or its form file that
+    /// no manifest to come names, a name a failed promotion made --
+    /// unlinked: the one way the segment work lets such a file go. One
+    /// whose unlink fails is counted, and tried again (`unlink_owed`): its
+    /// failure was dropped, and the file stood for the life of the open,
+    /// its room taken with nothing to say so.
+    pub(super) fn unlink_retired(&mut self, path: PathBuf) {
+        if let Err(e) = vault::remove_file(&path) {
+            self.unlink_failed(path, &e);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unlink_failed(&mut self, path: PathBuf, e: &std::io::Error) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return;
+        }
+        SealCounts::add(&self.shared.seal_counts.unlinks_failed, 1);
+        if self.unlinks_owed.len() < UNLINKS_OWED_MOST
+            && !self.unlinks_owed.iter().any(|o| o.path == path)
+        {
+            self.unlinks_owed.push(UnlinkOwed {
+                path,
+                at: std::time::Instant::now() + MERGE_RETRY_FIRST,
+                wait: MERGE_RETRY_FIRST,
+            });
+            self.unlinks_counted();
+        }
+    }
+
+    fn unlinks_counted(&self) {
+        self.shared
+            .seal_counts
+            .unlinks_owed
+            .store(self.unlinks_owed.len() as u64, AtomicOrdering::Relaxed);
+    }
+
+    /// The unlinks owed and due, tried again: at a turn of the segment
+    /// work's loop, or where it has none at a landing (`retire_covered`).
+    #[inline]
+    pub(super) fn unlink_owed(&mut self) {
+        if !self.unlinks_owed.is_empty() {
+            self.unlink_owed_at(std::time::Instant::now());
+        }
+    }
+
+    /// `unlink_owed` as of `now`: the first `UNLINKS_A_TURN` due, in the
+    /// order they were retired. A name a live segment has again -- a
+    /// promotion asks for the same names at each try -- is nobody's to
+    /// remove and is owed no longer.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unlink_owed_at(&mut self, now: std::time::Instant) {
+        if self.unlinks_owed.iter().all(|o| o.at > now) {
+            return;
+        }
+        let live: std::collections::HashSet<PathBuf> = {
+            let _op = self.op();
+            self.segs()
+                .iter()
+                .flat_map(|s| {
+                    [
+                        Some(s.name.clone()),
+                        Db::ord_name_for(&s.name),
+                        zfile::zpg_name_for(&s.name),
+                    ]
+                })
+                .flatten()
+                .map(|n| self.dir.join(n))
+                .collect()
+        };
+        // Nothing is lent here: a turn of the loop is in no operation, and a
+        // landing's (`retire_covered`) has said it holds nothing.
+        let mut tries = UNLINKS_A_TURN;
+        self.unlinks_owed.retain_mut(|o| {
+            if live.contains(&o.path) {
+                return false;
+            }
+            if tries == 0 || o.at > now {
+                return true;
+            }
+            tries -= 1;
+            match vault::remove_file(&o.path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    o.wait = (o.wait * 2).min(MERGE_RETRY_MOST);
+                    o.at = now + o.wait;
+                    true
+                }
+                _ => false,
+            }
+        });
+        self.unlinks_counted();
+    }
+
     /// The form file `name`, which no segment has any more, given a dead
     /// name for the idle tick to unlink, or unlinked here where the segment
     /// work is inline (`retire_seg`).
@@ -2989,7 +3116,7 @@ impl Maint {
                 return;
             }
         }
-        let _ = vault::remove_file(zpg);
+        self.unlink_retired(zpg);
     }
 
     /// A merge is due when any one range has accumulated `l0_trigger`
@@ -3602,10 +3729,10 @@ impl Maint {
     /// by the id and the sequence, which the live old name shares.
     #[cold]
     #[inline(never)]
-    pub(super) fn unlink_promoted(&self, linked: &[(usize, String, String)]) {
+    pub(super) fn unlink_promoted(&mut self, linked: &[(usize, String, String)]) {
         let _io = self.r.unlend();
         for (_, _, new) in linked {
-            let _ = vault::remove_file(self.dir.join(new));
+            self.unlink_retired(self.dir.join(new));
         }
     }
 

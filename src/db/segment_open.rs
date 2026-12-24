@@ -429,15 +429,30 @@ impl Seg {
         vault::reworded(&e, format!("segment {}: {e}", vault::shown(dir, name)))
     }
 
-    pub(super) fn open_full(
-        dir: &Path,
-        name: &str,
-        random: bool,
-        advise_ord: bool,
-        verify: bool,
-        row: KeyRow,
-        facts: Option<(BlockedBloom, Tombs)>,
-    ) -> Result<Seg> {
+    /// Whether segment `name`, which a slot names, reads as one: mapped, its
+    /// superblock and its key section's checksum row held, its first and last
+    /// keys in the range its name gives, and nothing written, its ordered
+    /// index not asked for. The row is held where the open holds it and,
+    /// `removes`, where a read would, what is about to go being the one other
+    /// copy; whether it was is the answer.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn check(dir: &Path, name: &str, opts: &Options, removes: bool) -> Result<bool> {
+        let row = match opts.key_check {
+            KeyCheck::AtFirstRead if !removes => KeyRow::Known,
+            KeyCheck::Never => KeyRow::Known,
+            _ => KeyRow::Verify,
+        };
+        Seg::map(dir, name, opts.segment.checksums, row)?;
+        if !Db::holds_keys_of(dir, name, Db::name_fits) {
+            return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
+        }
+        Ok(row == KeyRow::Verify)
+    }
+
+    /// Segment `name` mapped and its superblock read, `verify` and
+    /// `row` as `open` has them.
+    fn map(dir: &Path, name: &str, verify: bool, row: KeyRow) -> Result<Blob<MmapBytes>> {
         let src = vault::map(dir.join(name)).map_err(|e| {
             // A manifest naming a segment that is not on disk is a damaged
             // store, not a missing file, and saying so is the difference
@@ -453,8 +468,7 @@ impl Seg {
                 vault::context(e, &format!("segment {shown}"))
             }
         })?;
-        let file_len = crate::bytes::Bytes::len(&src);
-        let blob = Blob::open_with(
+        Blob::open_with(
             src,
             crate::blob::BlobOptions {
                 verify_checksums: verify,
@@ -462,7 +476,20 @@ impl Seg {
                 ..Default::default()
             },
         )
-        .map_err(|e| Seg::refused(dir, name, std::io::Error::from(e)))?;
+        .map_err(|e| Seg::refused(dir, name, std::io::Error::from(e)))
+    }
+
+    pub(super) fn open_full(
+        dir: &Path,
+        name: &str,
+        random: bool,
+        advise_ord: bool,
+        verify: bool,
+        row: KeyRow,
+        facts: Option<(BlockedBloom, Tombs)>,
+    ) -> Result<Seg> {
+        let blob = Seg::map(dir, name, verify, row)?;
+        let file_len = crate::bytes::Bytes::len(blob.source());
         // A plain segment opened outside a phase of point reads keeps
         // the kernel's default advice, which reads around a fault; a
         // paged mapping's envelope is opened advised for reads far
@@ -484,7 +511,8 @@ impl Seg {
         }
         let data = blob
             .payload_bytes()
-            .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0);
+            .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0)
+            .min(DATA_MOST);
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
         let first = blob.key_at(0);
         let last = blob
@@ -1026,7 +1054,7 @@ impl Seg {
             let (k, exts) = blob
                 .exts_at(rank)
                 .ok_or_else(|| err("segment key walk: a rank the index does not have"))?;
-            bloom.add_word(kh.hash(k));
+            bloom.add_word(kh.hash(k).bits());
             // A record with no value is a delete's, which carries the flag:
             // only a flagged record is asked whether it holds one.
             if exts.iter().any(|e| e.is_tombstone()) {
@@ -1181,7 +1209,7 @@ impl Seg {
     /// The bits of `w`, which is this segment's word and no other's: for
     /// this segment's filter, its slots and its lookup.
     #[inline(always)]
-    pub(super) fn bits(&self, w: SegWord) -> u64 {
+    pub(super) fn bits(&self, w: SegWord) -> flatindex::IndexHash {
         #[cfg(debug_assertions)]
         assert!(
             w.of == self.blob.id(),
@@ -1203,7 +1231,7 @@ impl Seg {
     pub(super) fn filter_may(&self, w: SegWord) -> bool {
         self.bloom
             .as_ref()
-            .is_none_or(|b| b.maybe_contains_word(self.bits(w)))
+            .is_none_or(|b| b.maybe_contains_word(self.bits(w).bits()))
     }
 
     /// `may_hold` for a read that may never look the key up here, the
@@ -1229,7 +1257,7 @@ impl Seg {
     #[inline(always)]
     pub(super) fn prefetch_probe(&self, w: SegWord) {
         match &self.bloom {
-            Some(b) => b.prefetch_word(self.bits(w)),
+            Some(b) => b.prefetch_word(self.bits(w).bits()),
             None => self.prefetch_slot(w),
         }
     }
@@ -1240,7 +1268,7 @@ impl Seg {
     /// without a slot table.
     #[inline(always)]
     pub(super) fn prefetch_slot(&self, w: SegWord) {
-        if let Some(a) = self.slot_addr(self.bits(w)) {
+        if let Some(a) = self.slot_addr(self.bits(w).bits()) {
             prefetch_lines(a as *const u8, crate::flatindex::SLOT_BYTES);
         }
     }

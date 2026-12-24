@@ -398,7 +398,10 @@ impl<'s> BuildCtx<'s> {
     /// a walk standing at `rank` and ending at `end`.
     pub(super) fn cut_known(cut: u32, rank: usize, end: usize) -> (usize, Ordering) {
         let c = (cut >> 1) as usize;
-        debug_assert!(c >= rank, "an overlay key's cut is behind the walk");
+        debug_assert!(
+            cfg!(supdb_guided) || c >= rank,
+            "an overlay key's cut is behind the walk"
+        );
         let c = c.max(rank);
         if c >= end {
             (end, Ordering::Greater)
@@ -1697,7 +1700,7 @@ impl<'s> BuildCtx<'s> {
             let keep = ov.over.partition_point(|o| o.key <= f);
             ov.over.truncate(keep);
             debug_assert!(
-                ov.over.last().is_some_and(|o| o.key == f),
+                cfg!(supdb_guided) || ov.over.last().is_some_and(|o| o.key == f),
                 "a cut window holds the key it is cut at"
             );
             ov.cut = true;

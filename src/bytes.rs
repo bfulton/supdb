@@ -186,6 +186,9 @@ pub trait Bytes {
     /// they lie, and a record lent anywhere else does not read. A source
     /// that lends whole is held to that by the open, which copies a section
     /// lent otherwise.
+    ///
+    /// A range of the key section such a source declines is read as damage:
+    /// nothing copies it by `read_at` in its place.
     fn piecewise(&self) -> bool {
         false
     }

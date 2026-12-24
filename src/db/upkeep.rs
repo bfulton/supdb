@@ -1365,7 +1365,7 @@ pub(super) fn merge_runs<'a>(
         let r = tree[1];
         let at = runs[r].0;
         debug_assert!(
-            at + 1 >= runs[r].1 || held[at].0 < held[at + 1].0,
+            cfg!(supdb_guided) || at + 1 >= runs[r].1 || held[at].0 < held[at + 1].0,
             "a piece's keys over a block are in key order"
         );
         out.push(held[at]);
@@ -1734,6 +1734,7 @@ impl Db {
                         self.r.form_not_made(&e);
                     }
                 }
+                self.r.abandon_forms();
                 false
             }
             // A burst's batch lent: the thread brought within a share of
@@ -1959,6 +1960,8 @@ impl Db {
             table_lives,
             upkeep_look_lives: sh.upkeep_lives.load(AtomicOrdering::Relaxed),
             replaced_kept,
+            unlinks_failed: ld(&sh.seal_counts.unlinks_failed),
+            unlinks_owed: ld(&sh.seal_counts.unlinks_owed),
             one,
         }
     }

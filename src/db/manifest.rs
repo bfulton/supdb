@@ -1066,6 +1066,22 @@ pub(super) fn manifest_encode_as(
     manifest_encode_body(seq, covered_seq, names, pending, format, 0, 0, false)
 }
 
+/// docs/layout.md 3.2 gives the bits of a slot's `checks` their numbers, and
+/// a reader written from it takes them by those.
+#[cfg(test)]
+#[test]
+fn the_document_numbers_the_bits_of_checks() {
+    let doc = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/layout.md");
+    let doc = std::fs::read_to_string(doc).unwrap();
+    for (name, bit) in [
+        ("MANIFEST_CLEAN", MANIFEST_CLEAN),
+        ("MANIFEST_HAS_LOG", MANIFEST_HAS_LOG),
+    ] {
+        let said = format!("Bit {} (`{name}`):", bit.trailing_zeros());
+        assert!(bit.is_power_of_two() && doc.contains(&said), "no {said}");
+    }
+}
+
 /// `manifest_encode_as` with the log file the slot needs behind the format
 /// word (`Manifest::needs_log`), where a format is recorded: zero is
 /// the store's first. A reader from before the word stops at the

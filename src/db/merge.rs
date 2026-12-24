@@ -2092,6 +2092,10 @@ pub(super) struct SealCounts {
     pub(super) held_landings: AtomicU64,
     pub(super) readable_held: AtomicU64,
     pub(super) looks_held: AtomicU64,
+    /// Retired files whose unlink failed, and those of them owed another
+    /// try (`Maint::unlink_retired`).
+    pub(super) unlinks_failed: AtomicU64,
+    pub(super) unlinks_owed: AtomicU64,
     /// The seal thread's phases, summed over seals: the sort of the frozen
     /// table, the snapshot's build and publish, and the record loop.
     pub(super) seal_sort_ns: AtomicU64,

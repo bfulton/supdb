@@ -1,9 +1,12 @@
-//! A crashed store holds no descriptor of the process's.
+//! A crashed store holds no descriptor of the process's, and no stack of a
+//! thread that has ended.
 //!
 //! `Db::crash` stands for a process's death, and a dead process holds no
 //! descriptor: no log file, no lock file left open, no description of the
 //! directory for a write-back error to be recorded against. The count is
-//! the process's (`/proc/self/fd`), so the binary is this test's own.
+//! the process's (`/proc/self/fd`), so the binary is this test's own. The
+//! stacks are for the tests' sake: a binary that crashes a store at every cut
+//! of a history has a bound on its mappings.
 #![cfg(target_os = "linux")]
 
 use supdb::{Db, Options, SyncPolicy};
@@ -24,8 +27,17 @@ fn held() -> Vec<String> {
     v
 }
 
+/// The guard pages the process has mapped, one below each thread's stack.
+fn guards() -> usize {
+    std::fs::read_to_string("/proc/self/maps")
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains(" ---p "))
+        .count()
+}
+
 #[test]
-fn a_crashed_store_holds_no_descriptor() {
+fn a_crashed_store_holds_no_descriptor_and_no_ended_threads_stack() {
     let base = || Options {
         seal_bytes: 4 << 10,
         partition_bytes: Some(8 << 10),
@@ -125,4 +137,20 @@ fn a_crashed_store_holds_no_descriptor() {
         }
         let _ = std::fs::remove_dir_all(&d);
     }
+    const KILLS: usize = 40;
+    let d = common::scratch_name("crashfds-stacks");
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = Db::create(&d, base()).unwrap();
+    let before = guards();
+    for i in 0..KILLS {
+        db.append(format!("k{i:05}").as_bytes(), b"a value");
+        db.commit().unwrap();
+        db.crash();
+        db = Db::open(&d, base()).unwrap();
+    }
+    // The C library keeps some for the threads to come.
+    let more = guards().saturating_sub(before);
+    assert!(more < KILLS / 2, "{more} stacks more past {KILLS} crashes");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }

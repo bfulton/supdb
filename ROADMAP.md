@@ -811,14 +811,6 @@ such citation to its commit.
 
 ### Correctness and durability
 
-- [ ] **A run's batch that cannot be taken back, kept in its own words.** A
-  commit on an open run whose write the device or the writer refuses takes
-  its batch back out of the run (`Db::unwrite_run_batch`); where that fails
-  the commit's error is kept under the log's words, "the log may not hold
-  what the store acknowledged after a device error" (`KEPT_LOG`, through
-  `Db::keep_lost`), whatever the commit's error was and though no sync of a
-  log failed. Done when it is kept in words that say a write could not be
-  put back, as `docs/rust.md` names the case, and a test reads them.
 - [ ] **A refused creation's put back cut short.** `put_back` removes the
   names a creation made one at a time, then gives the lock back, then looks
   whether the directory is empty and removes it. A death or a failed remove
@@ -851,14 +843,24 @@ such citation to its commit.
   by another within `ONE_RIDE_WAIT`, held to by
   `tests/onefile.rs::a_failed_sync_of_the_tables_description_lists_nothing_it_was_for`
   reading the listing after it.
+- [ ] **An open of a killed buffered store writes its log to the device.**
+  What the open replays is made durable before it returns, and pages it is to
+  trust are given back first, which writes back the dirty ones. Done when
+  `recover open_ms` of supdb-ingest reads level with main, or the loss is
+  declared.
 - [ ] **What a guard does not cover.** A failed directory barrier on the
   writer's path is made good by guards (`vault::guard`) and the writes go
   on, or the store leaves `dir-lost` for the next open to guard and sync.
-  The segment work's own directory fsyncs, a seal's landing and the rename
-  shape's publish, stop the seal queue where they fail instead: every write
-  stays durable and the store takes none until it is reopened. Done when
-  those are guarded and the store goes on writing, with a test at each crash
-  window the guard adds.
+  The segment work's own directory fsyncs, a seal's and a promotion's, stop
+  the seal queue where they fail: nothing of the seal is published or named
+  by a manifest, every write stays in the log, and the store takes none
+  until it is reopened. Done when those names are guarded, a cipher's
+  envelopes and a promotion's renames included, and the store goes on
+  writing, with a test at each crash window the guard adds.
+- [ ] **A pending segment's name after a failed directory sync.** The open
+  after a store left `dir-lost` makes the names of its logs and runs anew and
+  not those of the segments a slot names pending (`Options::manifest_pending`,
+  off). Done when that loop makes them too, or the option is gone.
 - [ ] **A one-file build's reads bounded to its own extent.** In the one
   data file a build's reads through a mapping are read around and ahead by
   the kernel past its own file into the next, so a second build ahead reads
@@ -1231,6 +1233,27 @@ such citation to its commit.
   `b3a043dc`). Done when each lead a comparator holds in those rows has its
   pairing, and the scrambled E leads over ids under both policies.
   Design: `docs/measurements.md`, "Beside LMDB over random ids".
+- [ ] **The wait for the device at the reopening of a store that synced
+  nothing.** An open after a process's death writes what the dead process
+  left of its log to the device, reads it back and syncs it before it
+  answers, so a store killed with nothing synced reopens slower than it
+  must, most on a slow disk. Sealing the replayed table as the open ends,
+  and resting nothing on the log until that seal's slot lands, would take
+  the wait out of the open. What it has to keep: a commit an earlier life
+  synced is named by the life after it, or one damaged record reads as the
+  log's end. A log file replayed so is relied on by nothing again, since a
+  block whose first write failed may read as zeroes after a rewrite and a
+  good fsync: the log goes on in a new file. Every word that says a sync
+  covered something (a page header, `Db::cipher_mark`, `WAL_CHAINED`) starts
+  from the slot's place or what the walk found named, whichever is greater.
+  The directory is fsynced before the first slot. A commit whose sync is due
+  has the seal made before it logs its batch. An open that takes a run keeps
+  the whole of today's step, as `SyncPolicy::Always` does and a log too
+  small to be worth a segment. Done when `supdb-ingest:recover`, shuffled,
+  reads no slower from ten thousand keys to three hundred thousand than an
+  open that takes the log from the page cache, with a power cut at each step
+  between the open and the slot, and a changed bit in a synced commit's
+  record after a life that synced nothing refused.
 - [ ] **An open after a crash, priced by its parts.** An open that finds a
   merge held at its landing by the crash costs over half again an open of
   the same store with no slot synced and nothing checked; folding the check

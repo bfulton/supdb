@@ -1307,7 +1307,7 @@ impl Db {
         // upkeep, and a touch takes it back from the thread untouched.
         self.join_upkeep();
         self.maint_request(MaintAsk::Settle)?;
-        self.join_ahead();
+        self.r.unlent(|| self.join_ahead());
         // A store under a cipher whose read met a changed byte answers
         // every operation after it, a settle's among them, whatever this
         // one read (`Pager::check`).
@@ -1620,6 +1620,7 @@ impl Db {
     /// `flush`'s drain, whose `Ok` makes every commit before it durable.
     fn flush_drain(&mut self, early: bool) -> Result<()> {
         let _op = self.op();
+        self.lock.ask_dir();
         self.shared.drain_steps.stamp(0);
         self.commit_staged()?;
         self.draining = true;
@@ -2348,7 +2349,7 @@ impl Db {
         if !self.fs().cache_used.get() || self.fs().log_gen.get() != cur.gen {
             return false;
         }
-        if self.settle_pending().is_err() {
+        if self.settle_pending().is_err() || self.abandon_forms() {
             return false;
         }
         // Published regardless, every form the writer held became a

@@ -905,6 +905,9 @@ impl Db {
         let mut waited = false;
         let mut by_bytes = false;
         let mut by_pieces = false;
+        // Under a cipher, from the first park to the return: the merges
+        // waited for go ahead of the reads (`pager::Pager::hurry`).
+        let mut hurry = None;
         // Woken at each publish of the segment work's and at a stop of
         // its queue (`Shared::room_wakers`). Entered before the first
         // look and not after it, as the other waits are: the look at the
@@ -936,6 +939,7 @@ impl Db {
             if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
                 return Err(self.keep_wedged());
             }
+            hurry.get_or_insert_with(|| self.shared.pager.as_ref().map(|p| p.hurry()));
             waited = true;
             waiting.count_park();
             let floor = waiting.floor();
@@ -2796,7 +2800,13 @@ impl Db {
             // jobs it never took, a closed run's writer among them, go
             // with the channel's last sender: dropped, they write nothing.
             // SAFETY: as above.
-            MaintHome::Away(a) => drop(unsafe { std::ptr::read(&a.tx) }),
+            // And its handle, ended as it is: a thread nobody detaches or
+            // joins keeps its stack mapped, and a test binary that leaves a
+            // store so at every cut of a history runs out of mappings.
+            MaintHome::Away(a) => unsafe {
+                drop(std::ptr::read(&a.tx));
+                drop(std::ptr::read(&a.handle));
+            },
         }
         // SAFETY: `me` is never dropped, and nothing of the store runs:
         // each field is read here once and closed once.
@@ -2814,6 +2824,9 @@ impl Db {
             }
             drop(std::ptr::read(&me.loose_runs));
             drop(std::ptr::read(&me.drain_run));
+            if let Some(u) = &me.upkeeper {
+                drop(std::ptr::read(&u.handle));
+            }
         }
         me.lock.release();
         // The lock's own descriptions last, `LOCK`'s and the directory's, as
@@ -2834,11 +2847,32 @@ impl Db {
     /// Every thread the store made is joined before close returns, and
     /// before a drop does.
     ///
+    /// Close is the store's last call, and answers what a call after it
+    /// would have: a failure of the segment work's, a merge's or a kept one
+    /// (`ErrorKind::Kept`), met before the flush and the settle or after
+    /// them, while that work stops. An error from the flush or the settle
+    /// leaves the commits as that failure leaves them (`SyncPolicy`); past
+    /// them every commit is durable whatever close answers, and what failed
+    /// is work the next open does again.
+    ///
     /// A handle's read goes on past the close, over the store as it ended.
     /// Its write (`Reader::put`) is refused once the store has closed or
     /// dropped, and from inside the close.
     pub fn close(mut self) -> crate::Result<()> {
-        self.close_inner().map_err(crate::Error::from)
+        self.close_inner()?;
+        self.close_ended()
+    }
+
+    /// The close past its settle: the store dropped, which joins every
+    /// thread of it, and then the failure the segment work left for a call
+    /// after its last one (`Shared::maint_err`), which no call would hear.
+    pub(super) fn close_ended(self) -> crate::Result<()> {
+        let shared = self.shared.clone();
+        drop(self);
+        match shared.take_maint_err() {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn close_inner(&mut self) -> Result<()> {
@@ -3036,8 +3070,6 @@ impl Db {
                     self.opts.zpages_min_bytes(),
                     self.opts.zpages_drop_behind,
                 );
-                plan.rides = self.opts.one_file;
-                plan.sync = self.opts.z_build_syncs(plan.drop_output);
                 plan.ahead = ZBUILD_AHEAD;
                 plan.verify = seg.build_verify(&self.shared.store_checks);
                 plan.group_bytes = zpages::ZGROUP_BYTES;
