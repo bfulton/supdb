@@ -54,8 +54,8 @@ fn round_of(v: &[u8]) -> u32 {
 fn a_scans_forms_keep_their_blocks_while_it_reads_them() {
     let (mut db, d) = fixture("form-blocks-pin", Upkeep::Inline, 0);
     let h = db.reader().unwrap();
-    let mut round = 1;
-    for _ in 0..3 {
+    for first in [1, 101, 201] {
+        let mut round = first;
         // Twice, so that the handle scans forms the writer published.
         for _ in 0..2 {
             write(&mut db, round);
@@ -81,7 +81,6 @@ fn a_scans_forms_keep_their_blocks_while_it_reads_them() {
         .unwrap();
         assert_eq!(n, KEYS);
         assert!(waited > 0, "premise: something waits for the scan");
-        round += 1;
     }
     let held = db.shared.own().formed().expect("forms were built").bytes();
     assert!(held.mapped > 0, "premise: of the pool's blocks");

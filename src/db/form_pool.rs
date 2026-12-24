@@ -901,7 +901,8 @@ mod tests {
     /// holds what its `Vec` does, so no two have a byte in common.
     #[test]
     fn a_buffer_holds_what_a_vec_does() {
-        let pool: Pool = Some(FormPool::new());
+        let of = FormPool::new();
+        let pool: Pool = Some(of.clone());
         let mut seed = 0x9e37_79b9_7f4a_7c15;
         let made = |i| (FormBuf::new(pool.clone().filter(|_| i % 6 > 0)), Vec::new());
         let mut all: Vec<_> = (0..24).map(made).collect();
@@ -957,7 +958,8 @@ mod tests {
         for (b, v) in &all {
             assert_eq!(**b, **v);
         }
-        let pool = pool.expect("made above");
+        drop(pool);
+        let pool = of;
         let used = pool
             .cut
             .iter()
@@ -970,6 +972,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&pool), 1, "every buffer let the pool go");
     }
 
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
     fn blocks(pool: &Pool, n: usize, size: usize) -> Vec<FormBuf<u8>> {
         let mut out: Vec<_> = (0..n).map(|_| FormBuf::with_capacity(size, pool)).collect();
         for b in &mut out {

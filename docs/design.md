@@ -728,7 +728,7 @@ The browser reader is under `web/` and the suite under `bench/`.
 | `src/db/manifest.rs`, `src/db/open.rs` | the manifest, and a store's open |
 | `src/db/state.rs`, `src/db/handle.rs`, `src/db/txn.rs`, `src/db/forked.rs` | the published state, the two handles, a transaction, a fork |
 | `src/db/reader_enter.rs`, `src/db/reader_get.rs`, `src/db/reader_scan.rs` | reads |
-| `src/db/block_cache.rs`, `src/db/reader_forms.rs`, `src/db/build.rs`, `src/db/ahead.rs` | the block cache and what builds it |
+| `src/db/block_cache.rs`, `src/db/reader_forms.rs`, `src/db/build.rs`, `src/db/ahead.rs`, `src/db/form_pool.rs` | the block cache, its buffers and builds |
 | `src/db/write.rs`, `src/db/flush.rs` | writes, commits and runs; seals and checkpoints |
 | `src/db/upkeep.rs` | the upkeep thread |
 | `src/db/db_seams.rs` | work handed over, and the tests' seams |
@@ -742,5 +742,4 @@ The browser reader is under `web/` and the suite under `bench/`.
 | `src/db/dirkey.rs` | a store's directory under the kernel's key |
 | `src/db/onefile.rs` | a store's segments in one file |
 | `src/db/blocks.rs` | where the engine's large memory blocks come from |
-| `src/db/form_pool.rs` | the forms' buffers, and the store's pool of them |
 | `src/db/loom_models.rs` | the models of the lock-free protocols |

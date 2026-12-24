@@ -600,3 +600,5 @@ tests/data/door.txt	allow src/db.rs RunWalk::doubted	0	1	an open maps a run's fi
 tests/data/couplings.txt	src/db.rs cipher test	110	112	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options
 tests/data/couplings.txt	src/db.rs crypt test	62	64	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options
 tests/data/couplings.txt	src/db.rs vault::tests test	41	42	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options
+tests/data/door.txt	cfgout src/db.rs FormPool::resident_bytes	0	1	where no kernel is asked what of the forms' pool is resident, every mapped byte of it is the answer (blocks::mapped_resident_bytes)
+tests/data/hidden.txt	Options::form_pool	0	1	the arm that prices the store's own pool of the forms' buffers against the allocator's (supdb-noformpool)
