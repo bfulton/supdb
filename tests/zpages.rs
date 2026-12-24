@@ -6264,11 +6264,6 @@ fn every_crash_window_of_a_form_file_is_survived_at_open() {
             .collect();
         left.sort();
         assert_eq!(left, case.left, "{}: what the open left", case.name);
-        assert!(
-            !work.join(&stray_seg).exists(),
-            "{}: an unnamed segment is swept",
-            case.name
-        );
         // The reads are right whatever the open found, and served raw
         // where it found nothing it could use.
         check(&db, &model, &probe, case.name);
@@ -6281,8 +6276,14 @@ fn every_crash_window_of_a_form_file_is_survived_at_open() {
             assert_eq!(c.reads + c.counts, 0, "{}: {c:?}", case.name);
         }
         // A settle leaves the store whole: one form file, under the live
-        // name, and nothing else of the form's in the directory.
+        // name, and nothing else of the form's in the directory, nor a
+        // segment nothing names.
         db.zpages_settle().unwrap();
+        assert!(
+            !work.join(&stray_seg).exists(),
+            "{}: an unnamed segment is swept",
+            case.name
+        );
         let c = db.zpage_counts();
         assert_eq!(
             (c.form_files, c.partitions, c.damaged),

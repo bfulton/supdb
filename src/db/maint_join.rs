@@ -73,9 +73,11 @@ impl Maint {
     /// directory for it alone (`Options::run_spare`). A sync that fails
     /// leaves no spare and no file, and is kept as any failed sync of the
     /// store's files is (`keep_sync_failure`; `tests/everysync.rs` fails
-    /// the sync itself, `tests/runlog.rs` one injected in its place).
+    /// the sync itself, `tests/runlog.rs` one injected in its place). None
+    /// where the seals have stopped: no run begins in such a store.
     pub(super) fn run_spare_look(&mut self) {
         if !self.opts.run_spare
+            || self.seals_stopped
             || !self
                 .shared
                 .spare_run_first

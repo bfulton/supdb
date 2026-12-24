@@ -459,15 +459,14 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_hold_rename: bool,
-    /// A test's: the open's fdatasync of the manifest slot it takes fails,
-    /// as a device error would, before the open has changed anything; the
-    /// error names the inode of the file the sync was for.
+    /// A test's: the fdatasync of the manifest slot the open takes fails, as
+    /// a device error would, whether the open makes it or the segment work
+    /// behind it (`SlotsRead`), before anything is removed; the error names
+    /// the inode of the file the sync was for.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fail_open_slot_sync: bool,
-    /// A test's: the open's fdatasync of the manifest slot it does not
-    /// take fails, as a device error would, before the open has changed
-    /// anything; the error names the inode of the file the sync was for.
+    /// A test's: the same of the manifest slot the open does not take.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fail_open_other_slot_sync: bool,

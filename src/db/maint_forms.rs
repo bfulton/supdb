@@ -356,7 +356,8 @@ impl Maint {
             let _op = self.op();
             self.segs().iter().map(|s| s.name.clone()).collect()
         };
-        let swept = Db::z_sweep(&self.dir, names.iter().map(String::as_str))?;
+        let listed = vault::names(&self.dir)?;
+        let swept = Db::z_sweep(&self.dir, &listed, names.iter().map(String::as_str));
         zfile::ZEvents::add(&self.shared.z.swept, swept);
         Ok(())
     }

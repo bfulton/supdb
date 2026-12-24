@@ -1059,6 +1059,7 @@ const CHANGES_NOTHING: &[(&str, &str)] = &[
     ("lstat64", "reads a file's attributes"),
     ("fstatat64", "reads a file's attributes"),
     ("statx", "reads a file's attributes"),
+    ("statvfs", "reads what room a file system has left"),
     ("getrusage", "reads the process's counts"),
     (
         "getpwuid_r",

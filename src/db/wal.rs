@@ -2856,10 +2856,13 @@ impl Wal {
     /// record of its syncs (`Db::open_synced_files`), and `traced` the
     /// same by each file's id with its length, for a test's trace
     /// (`Db::trace_wal_syncs`). A sync that fails fails the open, in
-    /// words that name the file.
+    /// words that name the file. The directory's left out where not
+    /// `named`: the open's own to make, once it has begun the file its
+    /// frames go to and one sync covers both names.
     pub(super) fn sync_replayed(
         dir: &Path,
         ids: &[u64],
+        named: bool,
         done: &mut Vec<u64>,
         synced: &mut Vec<String>,
         traced: &mut Vec<(u64, u64)>,
@@ -2886,18 +2889,25 @@ impl Wal {
             traced.push((id, vault::len(&path)?));
             any = true;
         }
-        if any {
-            vault::sync_dir(dir).map_err(|e| {
-                vault::reworded(
-                    &e,
-                    format!(
-                        "the open could not make durable the directory that names the log \
-                         it read back: {e}"
-                    ),
-                )
-            })?;
-            synced.push(".".into());
+        if any && named {
+            Wal::name_replayed(dir, synced)?;
         }
+        Ok(())
+    }
+
+    /// The directory synced for the names of the log files an open read
+    /// back (`sync_replayed`).
+    pub(super) fn name_replayed(dir: &Path, synced: &mut Vec<String>) -> Result<()> {
+        vault::sync_dir(dir).map_err(|e| {
+            vault::reworded(
+                &e,
+                format!(
+                    "the open could not make durable the directory that names the log it \
+                     read back: {e}"
+                ),
+            )
+        })?;
+        synced.push(".".into());
         Ok(())
     }
 

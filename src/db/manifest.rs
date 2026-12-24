@@ -859,6 +859,80 @@ impl SlotChoice {
     }
 }
 
+/// The slot files as an open read them, each owed an fdatasync before
+/// anything is unlinked on the word of the slot taken and before any slot is
+/// written. A process kill leaves the page cache whole, so the slot taken may
+/// be a publish whose fdatasync never ran, and the other slot the only
+/// manifest on the device -- or a publish into the other torn in the cache
+/// over a record the device holds whole. The other is owed one whatever it
+/// read as -- torn, older, or newer and passed over for pending segments that
+/// did not read whole -- since a power cut would otherwise hand the next open
+/// what the device holds of it, which may be a state this open passed over,
+/// naming what is swept. Each through the descriptor its read opened; a slot
+/// file that was not there is not made.
+///
+/// Paid by the open where it unlinks or writes anything itself, and
+/// otherwise by the segment work's thread before all else it does
+/// (`Maint::open_left`), since a sync of a clean file is still a flush of the
+/// device and an open waited out two. Nothing rests on either until then:
+/// what this life commits is in a log every slot either may be keeps, and no
+/// file leaves the directory.
+#[derive(Default)]
+pub(super) struct SlotsRead {
+    pub(super) files: [Option<vault::File>; 2],
+    /// The slot the open took, and the sequence it holds.
+    pub(super) taken: usize,
+    pub(super) seq: u64,
+    /// A test's: the fdatasync of the slot taken fails, and of the other
+    /// (`Options::fail_open_slot_sync`, `Options::fail_open_other_slot_sync`).
+    pub(super) fail: [bool; 2],
+}
+
+impl SlotsRead {
+    /// Whether a sync is owed.
+    pub(super) fn owed(&self) -> bool {
+        self.files.iter().any(Option::is_some)
+    }
+
+    /// Each fdatasynced, the slot taken first, and none owed after; the
+    /// sequence the slot taken holds put in `synced`, which has it per slot
+    /// file. None owed after a failure too: a second sync of a file answers
+    /// `Ok` over the pages the first one's failure marked clean.
+    pub(super) fn sync(&mut self, dir: &Path, synced: &mut [u64; 2]) -> Result<()> {
+        if !self.owed() {
+            return Ok(());
+        }
+        let mut files = std::mem::take(&mut self.files);
+        for (s, fail, what) in [
+            (self.taken, self.fail[0], "its manifest slot"),
+            (
+                1 - self.taken,
+                self.fail[1],
+                "the manifest slot it did not take",
+            ),
+        ] {
+            let Some(f) = files[s].take() else {
+                continue;
+            };
+            // A test's failure stands in for the fdatasync's own, inside
+            // the call that records the ones that return; the file it
+            // was for named by its inode, so a test can tell the slot
+            // taken from the other.
+            let failed = if fail {
+                Some(err(&format!(
+                    "a test failed the open's fdatasync of {what} (inode {})",
+                    f.ino()?
+                )))
+            } else {
+                None
+            };
+            vault::sync_slot(&f, dir.join(MANIFEST_SLOTS[s]), failed)?;
+        }
+        synced[self.taken] = synced[self.taken].max(self.seq);
+        Ok(())
+    }
+}
+
 #[cfg(feature = "testing")]
 /// A test's view of one manifest slot write the segment work is about to
 /// make (`Db::watch_slot_writes`).
@@ -899,19 +973,6 @@ pub type SlotWatch = std::sync::Arc<dyn Fn(&SlotWrite) + Send + Sync>;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub type LogSyncWatch = std::sync::Arc<dyn Fn(&Db) + Send + Sync>;
-
-/// Every spare in `dir` removed, at open: the shape before the slots
-/// linked the manifest a publish replaced under a spare name,
-/// `manifest.prev-` and a number, for its segment work to unlink when
-/// idle, and a store it left closed or crashed before that may hold one.
-pub(super) fn sweep_manifest_spares(dir: &Path) -> Result<()> {
-    for name in vault::names(dir)? {
-        if name.starts_with("manifest.prev-") {
-            let _ = vault::remove_file(dir.join(name));
-        }
-    }
-    Ok(())
-}
 
 /// A manifest's bytes: the header, then the covered sequence and the
 /// names, each with its flag byte -- `MANIFEST_PENDING` for the names in

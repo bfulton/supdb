@@ -27,6 +27,7 @@ impl Maint {
     pub(super) fn run(mut self: Box<Self>, rx: std::sync::mpsc::Receiver<MaintJob>) {
         self.wake = Some(std::thread::current());
         let _ = self.shared.maint_thread.set(std::thread::current());
+        self.open_left();
         // A store opened with pieces and no partition is shaped now.
         self.shape_if_read(true);
         loop {
@@ -1130,6 +1131,8 @@ impl Maint {
             needs_log,
             retiring_tmps: Vec::new(),
             spares: Vec::new(),
+            slots_read: SlotsRead::default(),
+            tail: None,
             compacting: Vec::new(),
             merges_refused: Vec::new(),
             refused: Vec::new(),
@@ -3334,6 +3337,43 @@ impl Maint {
             }
         }
         self.needs_log
+    }
+
+    /// What the open left to this thread, before any job of this life's: the
+    /// slots it read made durable (`SlotsRead`), and then what it found that
+    /// nothing names unlinked, which the slot a power cut would bring back
+    /// may name; and the last log file's tail past its last batch cut, where
+    /// the open began the next (`tail`). A sync that fails is kept as a
+    /// publish's is (`slot_failed`), and everything found stays for the open
+    /// after. Nothing in a store the tests' crash has ended.
+    pub(super) fn open_left(&mut self) {
+        if self.shared.life.dead() {
+            return;
+        }
+        if let Err(e) = self.slots_read_synced() {
+            self.slot_failed(e);
+            self.spares.clear();
+            self.tail = None;
+            return;
+        }
+        self.sweep_spares();
+        // Of no batch that committed, and read by nothing: behind no sync,
+        // since the walk of the file ends where this puts its end whether a
+        // power cut takes the cut or leaves it.
+        if let Some((path, len)) = self.tail.take() {
+            let _ = vault::open_write(&path).and_then(|f| f.set_len(len));
+        }
+    }
+
+    /// The slots the open read fdatasynced where they are still owed it
+    /// (`SlotsRead`), and the store's record of it kept.
+    pub(super) fn slots_read_synced(&mut self) -> Result<()> {
+        let mut synced = [0u64; 2];
+        self.slots_read.sync(&self.dir, &mut synced)?;
+        for (seq, to) in synced.iter().zip(&self.shared.slot_synced) {
+            to.fetch_max(*seq, AtomicOrdering::Release);
+        }
+        Ok(())
     }
 
     /// A manifest slot's write or fdatasync failed: kept (`stop_seals_as`).

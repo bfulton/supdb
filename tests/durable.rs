@@ -4830,11 +4830,12 @@ fn a_header_an_open_writes_beside_an_unsynced_closed_file_is_loose() {
 /// flush whose manifest covers every frame; killed with a closed file the
 /// manifest covers still beside the live one, as a kill between the
 /// manifest's sync and the file's removal leaves it -- or whose replayed
-/// frames the open synced itself, cutting a torn tail off them, reopens to
-/// a log nothing is owed: a sync and a flush after it issue no fdatasync
-/// of the log beyond the open's own, which the trace begins with where the
-/// open cut a tail and nowhere else. (A commit of nothing under `Always`
-/// syncs the log whatever was replayed.)
+/// frames the open synced itself, cutting a torn tail off them or, under
+/// `Always`, beginning the next file behind it, reopens to a log nothing is
+/// owed: a sync and a flush after it issue no fdatasync of the log beyond
+/// the open's own, which the trace begins with where a tail was torn and
+/// nowhere else. (A commit of nothing under `Always` syncs the log whatever
+/// was replayed.)
 #[test]
 fn a_reopen_with_nothing_replayed_owes_its_log_no_sync() {
     for (tag, how) in [
@@ -4846,11 +4847,24 @@ fn a_reopen_with_nothing_replayed_owes_its_log_no_sync() {
             "killed beside a covered closed file, the live header lost",
             4,
         ),
+        ("killed with a torn tail, the next file begun", 5),
     ] {
         let d = scratch(&format!("dur-reopen-clean-{how}"));
-        for opts in [buffered(), base()] {
+        for mut opts in [buffered(), base()] {
+            // The tail is cut by an open whose segment work is the writer's,
+            // and stands behind a file of the open's own under any other,
+            // which only `Always` has it sync.
+            match how {
+                2 => opts.publish_in_background = false,
+                5 if !matches!(opts.sync, SyncPolicy::Always) => continue,
+                _ => {}
+            }
             let _ = std::fs::remove_dir_all(&d);
-            let life1 = if how >= 3 { rotating() } else { buffered() };
+            let life1 = if how == 3 || how == 4 {
+                rotating()
+            } else {
+                buffered()
+            };
             let mut db = Db::create(&made(&d), life1).unwrap();
             put_batch(&mut db, 'a', 100);
             if how == 0 {
@@ -4860,7 +4874,7 @@ fn a_reopen_with_nothing_replayed_owes_its_log_no_sync() {
                 db.flush().unwrap();
                 db.settle().unwrap();
                 killed(db, &d);
-            } else if how == 2 {
+            } else if how == 2 || how == 5 {
                 put_batch(&mut db, 'b', 100);
                 killed(db, &d);
                 let wal = d.join("wal-00000000");
@@ -4915,6 +4929,13 @@ fn a_reopen_with_nothing_replayed_owes_its_log_no_sync() {
                     vec![(live.clone(), Some(0))],
                     "{tag}: the open's cut of the lost header synced the live file empty"
                 );
+            } else if how == 5 {
+                let torn = std::fs::canonicalize(d.join("wal-00000000")).unwrap();
+                assert!(
+                    matches!(&at_open[..], [(p, Some(n))] if *p == torn && *n > written),
+                    "{tag}: the open synced the file it replayed and no other: {at_open:?}"
+                );
+                assert_eq!(live.file_name().unwrap(), "wal-00000001", "{tag}");
             } else {
                 assert_eq!(at_open, vec![], "{tag}: the open synced nothing");
             }
@@ -5588,12 +5609,15 @@ fn a_zeroed_older_log_file_before_a_chained_one_is_refused_as_damage_under_a_cip
     a_zero_older_file_before_a_chained_one("cipher", under_cipher());
 }
 
-/// A kill with batch `b` unsynced and a torn batch behind it: the open cuts
-/// the tail off and fdatasyncs the live file, which makes `b` durable and
-/// is the trace's first record; the sync after it issues nothing more, and
-/// a power cut that keeps what the syncs covered -- the open's included,
-/// and only because the trace records it -- reads both batches back.
-fn a_sync_after_a_reopen_that_cut_a_torn_tail(tag: &str, opts: Options) {
+/// A kill with batch `b` unsynced and a torn batch behind it. An open that
+/// begins the next log file behind the torn one syncs nothing (`cuts`
+/// false): the sync after it covers the torn file, whose frames the replay
+/// read, then chains the new file's header and syncs it. One that cuts the
+/// tail off fdatasyncs the live file, which makes `b` durable and is the
+/// trace's first record, and the sync after it issues nothing more. A power
+/// cut that keeps what the syncs covered -- the open's included, and only
+/// because the trace records it -- reads both batches back.
+fn a_sync_after_a_reopen_past_a_torn_tail(tag: &str, opts: Options, cuts: bool) {
     let d = scratch(&format!("dur-reopen-torn-{tag}"));
     let crash = scratch(&format!("dur-reopen-torn-{tag}-cut"));
     let one = life_one(&d, opts.clone());
@@ -5607,17 +5631,48 @@ fn a_sync_after_a_reopen_that_cut_a_torn_tail(tag: &str, opts: Options) {
     let mut db = life_two(&d, opts.clone());
     let at_open = db.wal_syncs_traced();
     let (live, _, written) = db.wal_durable();
-    assert_eq!(
-        at_open,
-        vec![(live, Some(written))],
-        "{tag}: the open's cut synced the live file"
-    );
-    db.sync().unwrap();
-    assert_eq!(
-        db.wal_syncs_traced(),
-        at_open,
-        "{tag}: nothing more owed after the open's sync"
-    );
+    if cuts {
+        assert_eq!(
+            at_open,
+            vec![(live, Some(written))],
+            "{tag}: the open's cut synced the live file"
+        );
+        db.sync().unwrap();
+        assert_eq!(
+            db.wal_syncs_traced(),
+            at_open,
+            "{tag}: nothing more owed after the open's sync"
+        );
+    } else {
+        assert_eq!(at_open, vec![], "{tag}: the open synced none of its log");
+        assert_eq!(
+            live.file_name().unwrap(),
+            "wal-00000001",
+            "{tag}: the open went on in a file of its own"
+        );
+        assert!(
+            db.wal_unsynced(),
+            "{tag}: the torn file, which the replay read, is owed a sync"
+        );
+        db.sync().unwrap();
+        let traced: Vec<(String, bool)> = db
+            .wal_syncs_traced()
+            .iter()
+            .map(|(p, len)| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                (name, len.is_some())
+            })
+            .collect();
+        assert_eq!(
+            traced,
+            [
+                ("wal-00000000".to_string(), true),
+                ("wal-00000001".to_string(), false),
+                ("wal-00000001".to_string(), true),
+            ],
+            "{tag}: the torn file synced, then the new one chained, then synced"
+        );
+    }
     copy_live(&db, &d, &crash);
     power_cut_logs(&crash, &[&one, &db.wal_syncs_traced()], WAL_HEAD, &[]);
     drop(db);
@@ -5625,7 +5680,7 @@ fn a_sync_after_a_reopen_that_cut_a_torn_tail(tag: &str, opts: Options) {
     every_key_of(
         &db,
         &[('a', 100), ('b', 100)],
-        &format!("{tag}: sync after a reopen that cut a torn tail"),
+        &format!("{tag}: sync after a reopen past a torn tail"),
     );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
@@ -5634,7 +5689,16 @@ fn a_sync_after_a_reopen_that_cut_a_torn_tail(tag: &str, opts: Options) {
 
 #[test]
 fn a_reopen_that_cuts_a_torn_tail_makes_the_replayed_writes_durable() {
-    a_sync_after_a_reopen_that_cut_a_torn_tail("plain", buffered());
+    let inline = Options {
+        publish_in_background: false,
+        ..buffered()
+    };
+    a_sync_after_a_reopen_past_a_torn_tail("inline", inline, true);
+}
+
+#[test]
+fn a_sync_after_a_reopen_past_a_torn_tail_covers_the_file_that_holds_it() {
+    a_sync_after_a_reopen_past_a_torn_tail("plain", buffered(), false);
 }
 
 #[cfg(target_os = "linux")]
@@ -5645,7 +5709,7 @@ fn a_reopen_that_cuts_a_torn_tail_makes_the_replayed_writes_durable_under_a_ciph
         sync: SyncPolicy::EveryN(u32::MAX),
         ..under_cipher()
     };
-    a_sync_after_a_reopen_that_cut_a_torn_tail("cipher", o);
+    a_sync_after_a_reopen_past_a_torn_tail("cipher", o, true);
 }
 
 /// A sync whose fdatasync of a loose file fails returns before it rewrites
@@ -10701,7 +10765,8 @@ fn os_page_cache_kept_unwritten(path: &Path) -> Option<bool> {
     Some(v[0] & 1 != 0)
 }
 
-/// An open makes both slots durable as the page cache holds them before
+/// An open, or its store's thread before all else it does (`SlotsRead`),
+/// makes both slots durable as the page cache holds them before
 /// anything can write over either: the slot it takes, which a process kill
 /// may have left in the page cache alone, and the other, which a kill may
 /// have left torn in the cache over a record the device still holds whole.
@@ -10748,7 +10813,7 @@ fn an_open_syncs_its_slot(tag: &str, base: Options) {
     let before = [0, 1].map(|j| os_page_unwritten(&d.join(OS_SLOTS[j])));
     let from = Db::trace_dir_io(&d, true).len();
     let db = Db::open(&d, opts.clone()).unwrap();
-    let calls = osl_calls(&d, from);
+    let calls = osl_slots_synced(&d, from);
     Db::trace_dir_io(&d, false);
     // The calls: an fdatasync of each slot file that returned.
     for slot in OS_SLOTS {
@@ -10795,7 +10860,7 @@ fn an_open_syncs_its_slot(tag: &str, base: Options) {
             assert_eq!(
                 after,
                 [Some(false), Some(false)],
-                "{tag}: both slots (the open took {}) are on the device once the open has returned",
+                "{tag}: both slots (the open took {}) are on the device once each is synced",
                 OS_SLOTS[newest]
             );
         }
@@ -10816,7 +10881,7 @@ fn an_open_syncs_its_slot(tag: &str, base: Options) {
             assert_eq!(
                 after,
                 [Some(false), Some(false)],
-                "{tag}: both slots (the open took {}) are on the device once the open has returned",
+                "{tag}: both slots (the open took {}) are on the device once each is synced",
                 OS_SLOTS[newest]
             );
         }
@@ -11057,6 +11122,29 @@ fn os_files(d: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// What a store answers once its thread's fdatasync of a slot the open read
+/// has failed: a settle, then a commit, a sync and a flush, each the same
+/// failure. The first, and the store dropped.
+fn os_kept_failure(mut db: Db, tag: &str) -> String {
+    let first = db
+        .settle()
+        .expect_err("the settle behind an open whose slot's fdatasync failed")
+        .to_string();
+    db.put(b"after", b"v");
+    for (what, answer) in [
+        ("commit", db.commit()),
+        ("sync", db.sync()),
+        ("flush", db.flush()),
+    ] {
+        let e = answer
+            .err()
+            .unwrap_or_else(|| panic!("{tag}: the {what} after a failed fdatasync of a slot"))
+            .to_string();
+        assert_eq!(e, first, "{tag}: the {what}'s answer");
+    }
+    first
+}
+
 /// A process killed between a merge's or a promotion's slot write and its
 /// fdatasync: the slot in the page cache names fewer files than the slot
 /// before it, and the files it no longer names -- the merge's inputs, the
@@ -11064,8 +11152,11 @@ fn os_files(d: &Path) -> BTreeMap<String, Vec<u8>> {
 /// the publish. The open takes that slot, and makes it durable before it
 /// sweeps those files: swept first, a power cut or a failed sync before
 /// the slot's fdatasync leaves the device's other slot naming files that
-/// are gone. A failed fdatasync there (`Options::fail_open_slot_sync`) is
-/// the open's answer, and the directory is left as the open found it.
+/// are gone. A failed fdatasync there (`Options::fail_open_slot_sync`)
+/// leaves the directory as the open found it, but for the log file it may
+/// have begun: the open's answer under a cipher, and in the clear, where the
+/// store's thread makes that sync behind the open (`SlotsRead`), every answer
+/// of the store from the moment it failed.
 fn an_open_whose_slot_sync_fails(tag: &str, base: Options) {
     // A store of files: it lists the files the open removes.
     let base = common::files(base);
@@ -11171,6 +11262,7 @@ fn an_open_whose_slot_sync_fails(tag: &str, base: Options) {
             ..reopen.clone()
         },
     ) {
+        Ok(db) if !under => os_kept_failure(db, tag),
         Ok(_) => panic!("{tag}: the open answered Ok over a failed fdatasync of its slot"),
         Err(e) => e.to_string(),
     };
@@ -11186,7 +11278,7 @@ fn an_open_whose_slot_sync_fails(tag: &str, base: Options) {
         std::fs::metadata(k.join(OS_SLOTS[slot])).unwrap().ino()
     };
     assert!(
-        refused.ends_with(&format!("(inode {ino})")),
+        refused.contains(&format!("(inode {ino})")),
         "{tag}: the open's fdatasync was not for the slot it took, {} (inode {ino}): {refused}",
         OS_SLOTS[slot]
     );
@@ -11194,18 +11286,39 @@ fn an_open_whose_slot_sync_fails(tag: &str, base: Options) {
     // Nothing removed, changed or made: under a cipher too, where the
     // envelopes neither slot names -- a crash's leftovers whichever slot
     // the device holds -- are swept only once the slot taken is durable.
+    // But for a log file of the open's own, in the clear.
     let gone: Vec<_> = found.keys().filter(|n| !left.contains_key(*n)).collect();
     let changed: Vec<_> = found
         .iter()
         .filter(|(n, b)| left.get(*n).is_some_and(|l| l != *b))
         .map(|(n, _)| n)
         .collect();
-    let made: Vec<_> = left.keys().filter(|n| !found.contains_key(*n)).collect();
+    let made: Vec<_> = left
+        .keys()
+        .filter(|n| !found.contains_key(*n) && (under || !n.starts_with("wal-")))
+        .collect();
     assert!(
         gone.is_empty() && changed.is_empty() && made.is_empty(),
         "{tag}: the open that failed its slot's fdatasync changed the directory: removed \
          {gone:?}, changed {changed:?}, made {made:?}"
     );
+    // A power cut there: the device never took the publish, and holds its slot
+    // torn. The slot before it is the store, and every file it names stands.
+    if !under {
+        let cut = scratch(&format!("os-opensync-{tag}-cut"));
+        copy_closed(&k, &cut);
+        std::fs::write(cut.join(OS_SLOTS[slot]), os_torn(&bytes, seq)).unwrap();
+        let failures = os_check_all(
+            &[(
+                cut.clone(),
+                "a power cut after the slot's sync failed".into(),
+            )],
+            &model,
+            &reopen,
+        );
+        assert!(failures.is_empty(), "{tag}: {failures:?}");
+        let _ = std::fs::remove_dir_all(&cut);
+    }
     // The control: the open that succeeds removes files the slot before
     // the publish names (`named`), the ones a power cut before the slot's
     // fdatasync would have left that slot without, so the failed open had
@@ -12620,8 +12733,8 @@ fn an_open_removes_the_log_files_after_the_end_it_replayed_to() {
 }
 
 /// A store that recycled its log killed with a spare standing, then
-/// opened recycling none: the spare is nobody's pool and the open removes
-/// it, once it has decided the store is what it reads.
+/// opened recycling none: the spare is nobody's pool and is removed behind
+/// the open, once it has decided the store is what it reads.
 #[test]
 fn an_open_that_recycles_no_log_removes_the_spare_it_finds() {
     let d = scratch("oo-spare");
@@ -12650,7 +12763,7 @@ fn an_open_that_recycles_no_log_removes_the_spare_it_finds() {
     }
     db.crash();
     assert!(!spares(&d).is_empty(), "premise: the kill leaves the spare");
-    let db = Db::open(
+    let mut db = Db::open(
         &d,
         Options {
             recycle_wal: false,
@@ -12658,6 +12771,7 @@ fn an_open_that_recycles_no_log_removes_the_spare_it_finds() {
         },
     )
     .unwrap();
+    db.settle().unwrap();
     assert!(
         spares(&d).is_empty(),
         "an open that recycles nothing removes the spare: {:?}",
@@ -13703,6 +13817,21 @@ fn osl_calls(d: &Path, from: usize) -> Vec<(&'static str, PathBuf)> {
         .collect()
 }
 
+/// `osl_calls`, once each slot file has been fdatasynced since `from`: an
+/// open leaves that to the store's thread, before all else that thread does,
+/// where the store has one and is in the clear (`SlotsRead`).
+fn osl_slots_synced(d: &Path, from: usize) -> Vec<(&'static str, PathBuf)> {
+    wait_for("both slot files fdatasynced", || {
+        let calls = osl_calls(d, from);
+        OS_SLOTS.iter().all(|s| {
+            calls
+                .iter()
+                .any(|(what, p)| *what == "sync_slot" && *p == d.join(s))
+        })
+    });
+    osl_calls(d, from)
+}
+
 /// The file names of `d` whose bytes differ, are gone or were made against
 /// `found`.
 fn osl_changed(found: &BTreeMap<String, Vec<u8>>, d: &Path) -> Vec<String> {
@@ -13785,7 +13914,7 @@ fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
     // The reopen, the slot written torn passed over.
     let from = Db::trace_dir_io(&k, true).len();
     let mut db = Db::open(&k, opts.clone()).expect("the kill state opens");
-    let calls = osl_calls(&k, from);
+    let calls = osl_slots_synced(&k, from);
     db.hold_merge_landing(true);
     db.hold_seal_landing(true);
     assert_eq!(
@@ -13869,9 +13998,9 @@ fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
             "{tag}: {s} fdatasynced before the first slot was written: {later:?}"
         );
     }
-    // The second sync's failure is the open's answer, and the open that
-    // gives it has removed and written nothing; the failure names the
-    // inode of the slot the open did not take.
+    // The second sync's failure is the open's answer, or the store's where
+    // its thread makes the sync, and nothing has been removed or written
+    // then; the failure names the inode of the slot the open did not take.
     let found = os_files(&k2);
     let from2 = Db::trace_dir_io(&k2, true).len();
     let refused = match Db::open(
@@ -13881,6 +14010,7 @@ fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
             ..opts.clone()
         },
     ) {
+        Ok(db) if !common::is_cipher(&base) => os_kept_failure(db, tag),
         Ok(_) => panic!("{tag}: the open answered Ok over a failed fdatasync of its other slot"),
         Err(e) => e.to_string(),
     };
@@ -13893,12 +14023,15 @@ fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
         std::fs::metadata(k2.join(OS_SLOTS[b])).unwrap().ino()
     };
     assert!(
-        refused.ends_with(&format!("(inode {ino})")),
+        refused.contains(&format!("(inode {ino})")),
         "{tag}: the sync that failed was not of the slot the open passed over, {} (inode \
          {ino}): {refused}",
         OS_SLOTS[b]
     );
-    let changed = osl_changed(&found, &k2);
+    let changed: Vec<String> = osl_changed(&found, &k2)
+        .into_iter()
+        .filter(|n| found.contains_key(n) || !n.starts_with("wal-"))
+        .collect();
     assert!(
         changed.is_empty(),
         "{tag}: the open that failed its other slot's fdatasync changed the directory: \
@@ -13918,6 +14051,23 @@ fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
         "{tag}: the record holds the taken slot's fdatasync and not the failed one: \
          {failed_calls:?}"
     );
+    // A power cut there, the device holding the owed publish whole in the slot
+    // whose sync failed: every file it names stands.
+    if !common::is_cipher(&base) {
+        let cut = scratch(&format!("osl-torn-{tag}-fail-cut"));
+        copy_closed(&k2, &cut);
+        std::fs::write(cut.join(OS_SLOTS[b]), &whole).unwrap();
+        let failures = os_check_all(
+            &[(
+                cut.clone(),
+                "a power cut after the other slot's sync failed".into(),
+            )],
+            &at_kill,
+            &opts,
+        );
+        assert!(failures.is_empty(), "{tag}: {failures:?}");
+        let _ = std::fs::remove_dir_all(&cut);
+    }
     // The control: the open that succeeds removes something here (what
     // the owed publish named), so the failed open had something to leave.
     drop(Db::open(&k2, opts.clone()).expect("the kill state opens"));
@@ -16615,6 +16765,9 @@ fn an_open_reads_each_slot_once(tag: &str, base: Options) {
     let (d, opts, model) = oc_store(&format!("slots-{tag}"), base);
     let from = Db::trace_dir_io(&d, true).len();
     let db = Db::open(&d, opts).unwrap();
+    wait_for("both slot files made durable", || {
+        oc_calls(&d, from, "sync_slot").len() >= 2
+    });
     let mut read = oc_calls(&d, from, "read_slot");
     read.sort();
     assert_eq!(
@@ -19190,8 +19343,9 @@ fn damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher() {
 /// as of their own file's id and fail as this file's, so the store opens
 /// with every commit it acknowledged. No store makes such a spare (every
 /// spare is older than the life it is recycled into, and names less), so
-/// the test builds it, as a liar; a check not tied to the file's life, or
-/// a header counted without its check, reads those pages as this file's
+/// the test builds it, as a liar, over the spare a seal of this life left:
+/// one an open finds is never recycled. A check not tied to the file's life,
+/// or a header counted without its check, reads those pages as this file's
 /// and refuses an honest store.
 #[test]
 fn a_spare_from_another_life_names_nothing_in_the_log_it_becomes() {
@@ -19218,29 +19372,50 @@ fn a_spare_from_another_life_names_nothing_in_the_log_it_becomes() {
         wal_ahead_bytes: 0,
         ..base()
     };
-    drop(Db::create(&d, opts.clone()).unwrap());
-    let spare = d.join("spare-00000000");
-    assert!(spare.exists(), "premise: the store made its spare");
     assert!(
         liar.len() > 4 * CUT_PAGE && liar.starts_with(b"SUPDBWL\x14"),
         "premise: a paged liar"
     );
-    std::fs::write(&spare, &liar).unwrap();
-    let mut db = Db::open(&d, opts.clone()).unwrap();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let spare = || -> Option<PathBuf> {
+        std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                name.starts_with("spare-")
+            })
+    };
     let mut batches = Vec::new();
     let mut i = 0;
-    // Until the spare is the live log, and a page into it.
-    while !(db.wal_durable().0.ends_with("wal-00000001") && db.wal_durable().2 > CUT_PAGE as u64) {
+    let mut write = |db: &mut Db| {
         let b = (char::from_u32(0x400 + i).unwrap(), 5);
-        put_batch(&mut db, b.0, b.1);
+        put_batch(db, b.0, b.1);
         batches.push(b);
         i += 1;
         assert!(i < 2000, "premise: a rotation took the spare");
+    };
+    // Past the spare the creation made, to one a seal's landing left.
+    let first = db.wal_durable().0;
+    while db.wal_durable().0 == first {
+        write(&mut db);
     }
-    let live = std::fs::read(db.wal_durable().0).unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    std::fs::write(spare().expect("premise: a retired log kept"), &liar).unwrap();
+    // Until that spare is the live log, and a page into it.
+    let second = db.wal_durable().0;
+    while db.wal_durable().0 == second || db.wal_durable().2 <= CUT_PAGE as u64 {
+        write(&mut db);
+    }
+    let (live, _, written) = db.wal_durable();
+    let live = std::fs::read(live).unwrap();
+    let past = (written as usize).next_multiple_of(CUT_PAGE);
     assert!(
-        live.len() >= liar.len().min(16 << 10),
-        "premise: the recycled log kept the liar's pages"
+        live.len() == liar.len() && past < live.len() && live[past..] == liar[past..],
+        "premise: the recycled log kept the liar's pages: {} of {} from {past}",
+        live.len(),
+        liar.len()
     );
     let crash = scratch("dur-liar-cut");
     copy_live(&db, &d, &crash);
@@ -20685,8 +20860,8 @@ fn rounds(db: &mut Db, from: u32, n: u32) -> Vec<Result<(), String>> {
 /// the settle that lands it answers the refusal, nothing of what it wrote
 /// stays, and no later settle or flush plans it again until its inputs
 /// change, when it is planned and refused again. The data stays whole and
-/// readable throughout, and an open sweeps the temp names a seal or a
-/// merge left.
+/// readable throughout, and the temp names a seal or a merge left are swept
+/// behind an open.
 #[test]
 fn a_merge_past_the_limit_is_refused_once_until_its_inputs_change() {
     for bg in [false, true] {
@@ -20770,7 +20945,10 @@ fn merge_refused(opts: Options, name: &str) {
         std::fs::write(d.join("compact-00009999.tmp"), b"left").unwrap();
         std::fs::write(d.join("seal-00009998.tmp"), b"left").unwrap();
     }
-    let db = Db::open(&d, opts).unwrap();
+    let mut db = Db::open(&d, opts).unwrap();
+    // Through whatever the store's thread does first, a merge of the same
+    // inputs planned anew in this life and refused again included.
+    let _ = db.settle();
     assert_eq!(temps(&d), Vec::<String>::new(), "the open left a temp name");
     let mut got = Vec::new();
     db.read_all(b"k00007", vf(&mut |v| got.push(v.to_vec())))

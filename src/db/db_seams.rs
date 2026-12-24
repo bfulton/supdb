@@ -2952,25 +2952,29 @@ impl Db {
         z_retire_cell(&self.shared, &self.dir, seg).is_some()
     }
 
-    /// The form files in `dir` that none of the segments named `live`
-    /// claims, the dead names of retired ones, and the temp names of builds
-    /// that did not finish, removed; how many. Called where nothing is
-    /// building: at open, and by the segment work at the end of
-    /// `zpages_settle` (`Maint::z_sweep_settled`), the one side that starts
-    /// builds.
-    pub(super) fn z_sweep<'a>(dir: &Path, live: impl Iterator<Item = &'a str>) -> Result<u64> {
+    /// The form files among `names`, a listing of `dir`, that none of the
+    /// segments named `live` claims, the dead names of retired ones, and the
+    /// temp names of builds that did not finish, removed; how many. Called
+    /// where nothing is building: at open, over the open's own listing, and
+    /// by the segment work at the end of `zpages_settle`
+    /// (`Maint::z_sweep_settled`), the one side that starts builds.
+    pub(super) fn z_sweep<'a>(
+        dir: &Path,
+        names: &[String],
+        live: impl Iterator<Item = &'a str>,
+    ) -> u64 {
         let claimed: std::collections::HashSet<String> =
             live.filter_map(zfile::zpg_name_for).collect();
         let mut removed = 0;
-        for name in vault::names(dir)? {
-            if zfile::is_zpg_file(&name)
-                && !claimed.contains(&name)
-                && vault::remove_file(dir.join(&name)).is_ok()
+        for name in names {
+            if zfile::is_zpg_file(name)
+                && !claimed.contains(name)
+                && vault::remove_file(dir.join(name)).is_ok()
             {
                 removed += 1;
             }
         }
-        Ok(removed)
+        removed
     }
 
     /// Under `ZPages::Always`, every live partition given a form file

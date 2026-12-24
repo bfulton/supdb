@@ -4803,7 +4803,9 @@ fn a_crash_before_the_manifest_lands_keeps_the_pre_merge_store() {
         std::fs::copy(d2.join(name), d.join(name)).unwrap();
     }
 
-    let db = Db::open(&d, common::files(small_opts(2))).unwrap();
+    let mut db = Db::open(&d, common::files(small_opts(2))).unwrap();
+    // Unlinked behind the open, by the store's own thread.
+    db.settle().unwrap();
     let after: Vec<String> = std::fs::read_dir(&d)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -10958,7 +10960,7 @@ fn a_settles_conversion_leaves_the_fill_its_walk() {
 /// A manifest publish under the shape before the slots kept the manifest
 /// it replaced linked under a spare name, for the segment work's idle tick
 /// to unlink; a store a crash left with one is opened as if it were not
-/// there, and the open removes it.
+/// there, and the segment work removes it behind the open.
 #[test]
 fn an_open_sweeps_a_manifest_spare_a_crash_left() {
     let d = scratch("manifest-spare");
@@ -10988,7 +10990,8 @@ fn an_open_sweeps_a_manifest_spare_a_crash_left() {
     }
     std::fs::write(d.join("manifest.prev-77"), b"stale").unwrap();
     assert_eq!(spares(&d).len(), 1, "premise: the spare is there");
-    let db = Db::open(&d, opts).unwrap();
+    let mut db = Db::open(&d, opts).unwrap();
+    db.settle().unwrap();
     assert_eq!(
         spares(&d),
         Vec::<String>::new(),
@@ -17811,11 +17814,12 @@ fn a_segment_the_manifest_does_not_name_is_swept_and_its_wal_replayed() {
         );
     }
 
-    let db = Db::open(&d, common::files(wal_arm())).unwrap();
-    for name in &moved {
-        assert!(!d.join(name).exists(), "{name} is swept at open");
-    }
+    let mut db = Db::open(&d, common::files(wal_arm())).unwrap();
     assert_eq!(db.segments(), 0, "nothing the manifest names");
+    db.settle().unwrap();
+    for name in &moved {
+        assert!(!d.join(name).exists(), "{name} is swept behind the open");
+    }
     let r = db.reader().unwrap();
     for (key, want) in &model {
         assert_eq!(
@@ -25487,9 +25491,10 @@ fn a_second_open_of_a_store_is_refused_until_the_first_is_gone() {
     let mut db = Db::open(&d, opts()).unwrap();
     assert_eq!(db.count(b"k00500").unwrap(), 1);
     assert_eq!(db.count(b"k99999").unwrap(), 1);
+    db.settle().unwrap();
     assert!(
         !d.join("seg-00000000000000ff.sup").exists(),
-        "the open that took the lock swept the orphan"
+        "the store the open that took the lock made swept the orphan"
     );
     db.append(b"k99998", b"before the crash");
     db.commit().unwrap();

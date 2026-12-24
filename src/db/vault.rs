@@ -6661,6 +6661,24 @@ pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
     }
 }
 
+/// The bytes the file system a store's directory is on has left for this
+/// process, where the system says: what an open asks before it leaves what it
+/// would unlink to its store's thread.
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn room_left(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    door("asks a file system's room");
+    let real = under(dir).map_or_else(|| dir.to_path_buf(), |v| v.real_dir().to_path_buf());
+    let path = std::ffi::CString::new(real.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a zeroed `statvfs` is one for the call to fill, and `path` is a
+    // C string that outlives the call.
+    unsafe {
+        let mut fs: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(path.as_ptr(), &mut fs) == 0)
+            .then(|| (fs.f_bavail as u64).saturating_mul(fs.f_frsize as u64))
+    }
+}
+
 /// `std::fs::remove_dir`: a directory a creation made, given back empty
 /// when the creation is refused (`Db::create`).
 pub(crate) fn remove_dir(path: impl AsRef<Path>) -> Result<()> {

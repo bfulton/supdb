@@ -186,6 +186,7 @@ const DOOR: &[&str] = &[
     "remove_dir",
     "names",
     "len",
+    "room_left",
     "exists",
     "is_file",
     "read",

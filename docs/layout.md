@@ -128,6 +128,8 @@ The last sequence has literals only and no offset. The container always gives th
 | `store.one` | literal | The data file of a store in one file (section 4). In a store of files, the open removes it. | directory |
 | `manifest.prev-*` | prefix | A spare slot of a manifest shape this release does not write. The open removes it. | directory |
 
+A file the open removes may stand for a moment after the open has returned: the store unlinks it once both manifest slots are on the device.
+
 A name in the "extent" column is a file in format 4. In format 5 it is an extent of `store.one`, found through the manifest's table (section 3.4). Everything else is a file of the directory in both formats.
 
 ### 2.2 A fence in a name

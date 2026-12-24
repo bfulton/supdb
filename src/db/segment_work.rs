@@ -1144,6 +1144,13 @@ pub(super) struct Maint {
     /// Files retired for the idle tick to unlink, off the path of whoever
     /// waits for the landing that retired them.
     pub(super) spares: Vec<PathBuf>,
+    /// The slots the open read, owed their fdatasync before this work's
+    /// first act (`Maint::open_left`).
+    pub(super) slots_read: SlotsRead,
+    /// The last log file the open replayed and the length its walk took of
+    /// it, where this life's frames went to a file of their own and what
+    /// stands past that length is still to be cut (`Maint::open_left`).
+    pub(super) tail: Option<(PathBuf, u64)>,
     /// A merge a flush that does not partition started in the background:
     /// collected at the first commit after it finishes, where a merge the
     /// seals start waits for the next seal, since a store that has stopped

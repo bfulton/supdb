@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// The room a file system has left under which an open unlinks what nothing
+/// names itself, before it returns, and does not leave it to the segment
+/// work: a gibibyte, past what a seal and the merge behind it write.
+const OPEN_ROOM: u64 = 1 << 30;
+
+/// The log files an open leaves standing before it goes on in the last of
+/// them and begins no other (`Db::open`): a store killed again and again
+/// before its first seal adds one a life until here, and every open walks
+/// each.
+const OPEN_LOGS: usize = 8;
+
 impl Db {
     /// The new live WAL for a rotation: a recycled retiree when the pool
     /// has one, else a fresh file -- never over the live file's own name,
@@ -131,6 +142,21 @@ impl Db {
             .or_else(|| name.strip_prefix("par-"))
             .or_else(|| name.strip_prefix("pcs-"))?;
         rest.strip_suffix(".sup")?.split('-').nth(i)?.parse().ok()
+    }
+
+    /// The id in the name of any file a segment of the store has or had:
+    /// its own, its temp name's, its ordered index's or its form file's, and
+    /// the run's it was. The digits after the kind, whatever follows them.
+    pub(super) fn made_id(name: &str) -> Option<u64> {
+        let (kind, rest) = name.split_once('-')?;
+        if !matches!(
+            kind,
+            "seg" | "par" | "pcs" | "seal" | "compact" | "direct" | "ord" | "zpg"
+        ) {
+            return None;
+        }
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        rest[..digits].parse().ok()
     }
 
     /// A segment's ordered index is named by the two fields a promotion
@@ -964,7 +990,7 @@ impl Db {
     /// Open from the directory alone. A segment the manifest names is
     /// complete: the manifest is written after the segment's fsync, and a
     /// segment under its final name that the manifest does not name may be
-    /// one a seal renamed into place and never synced, swept here. The WAL
+    /// one a seal renamed into place and never synced, and is swept. The WAL
     /// replays whatever outlived the last seal, torn tail tolerated. A
     /// directory with no segments and only a WAL is a store killed before
     /// its first seal, and it opens -- the brief's P-E. An open is also how
@@ -985,14 +1011,29 @@ impl Db {
     /// that is neither a log's nor zeroes over its first sector is refused.
     ///
     /// The manifest slots are read out of the page cache too, and both
-    /// are fdatasynced as the open found them before it removes any file
-    /// the slot it takes does not name -- under a cipher, an envelope
-    /// neither slot names included -- or writes over either slot: the slot
-    /// it takes, and the other, which a process kill part way through a
-    /// publish into it may have left torn in the cache over a record the
+    /// are fdatasynced as the open found them before any file the slot it
+    /// takes does not name is removed -- under a cipher, an envelope
+    /// neither slot names included -- or either slot is written over: the
+    /// slot it takes, and the other, which a process kill part way through
+    /// a publish into it may have left torn in the cache over a record the
     /// device holds whole. An fdatasync of each small file, through the
-    /// descriptor it was read through, of nothing where it was already on
-    /// the device; a slot file that is not there is not made.
+    /// descriptor it was read through; a slot file that is not there is not
+    /// made.
+    ///
+    /// No caller waits for either where the segment work has a thread
+    /// (`Options::publish_in_background`), in a store of files in the
+    /// clear: the thread syncs both slots before anything else it does, and
+    /// then removes what nothing names. A sync there that fails is the
+    /// answer of the store's next commit, `sync`, `flush` and `settle` and
+    /// of every one after, as a publish's is, with every file left as the
+    /// open found it. The open syncs them itself, and answers that failure,
+    /// where it takes a run or writes a slot, and removes what it found
+    /// itself where the file system is short of room.
+    ///
+    /// Where the log's last file ends in a batch that never committed, or in
+    /// room a writer kept ahead of its commits, what this life commits goes
+    /// to a new file behind it, and the same thread cuts the old one to its
+    /// last commit.
     ///
     /// The open removes and writes nothing until the slot it takes is held
     /// to the directory, and refuses, with every file left as it found it,
@@ -1112,7 +1153,7 @@ impl Db {
         // version 2 or 1, gets both slots rewritten in this version below,
         // since a reader of those versions skips a slot it cannot parse for
         // one it can, and would take the older state for the store.
-        let (mut slots, mut slot_files) = manifest_read_all(dir)?;
+        let (mut slots, slot_files) = manifest_read_all(dir)?;
         // Every slot's version, the older one's too: a slot a newer release
         // wrote is refused whichever slot is the newest, before anything
         // below changes the directory.
@@ -1171,17 +1212,16 @@ impl Db {
                 && slot_files[1 - manifest.slot]
                     .as_ref()
                     .is_some_and(|f| f.len().is_ok_and(|n| n > 0)));
-        // Both slots made durable as the page cache holds them before
-        // anything below unlinks a file the slot read does not name or
-        // writes over the other slot: a process kill leaves the page cache
-        // whole, so the slot read may be a publish whose fdatasync never
-        // ran, and the other slot the only manifest on the device -- or a
-        // publish into the other torn in the cache over a record the device
-        // holds whole. An fdatasync each, of nothing where a slot is clean.
+        // Both slots owed an fdatasync before anything unlinks a file the slot
+        // read does not name or writes over the other (`SlotsRead`). Paid here
+        // where the segment work is the writer's own, and by a store whose
+        // slot says more than which segments are live: under a cipher which
+        // envelopes are anyone's, and in one file which room is free.
         // From here the slot read is the one a publish keeps off
         // (`Maint::slot`); with no manifest read, none is durable and the
         // first publish writes the first slot.
         let mut slot = SlotChoice::NONE;
+        slot.landed(manifest.slot);
         // Per slot file, the sequence an fdatasync here covered: a test's
         // record of what the open made durable (`Shared::slot_synced`).
         let mut synced = [0u64; 2];
@@ -1192,45 +1232,15 @@ impl Db {
         // (`Options::tear_open_slot_write`), whichever write is first.
         let mut tear = opts.tear_open_slot_write();
         let take = std::mem::take::<bool>;
-        {
-            let m = &manifest;
-            // The slot taken, and the other whatever it read as -- torn,
-            // older, or newer and passed over for pending segments that did
-            // not read whole -- since a power cut would otherwise hand the
-            // next open what the device holds of it, which may be a state
-            // this open passed over, naming what it sweeps. Each through the
-            // descriptor its read opened; a slot file that is not there is
-            // not made.
-            for (s, fail, what) in [
-                (m.slot, opts.fail_open_slot_sync(), "its manifest slot"),
-                (
-                    1 - m.slot,
-                    opts.fail_open_other_slot_sync(),
-                    "the manifest slot it did not take",
-                ),
-            ] {
-                let path = dir.join(MANIFEST_SLOTS[s]);
-                let Some(f) = slot_files[s].take() else {
-                    continue;
-                };
-                // A test's failure stands in for the fdatasync's own, inside
-                // the call that records the ones that return; the file it
-                // was for named by its inode, so a test can tell the slot
-                // taken from the other.
-                let failed = if fail {
-                    Some(err(&format!(
-                        "a test failed the open's fdatasync of {what} (inode {})",
-                        f.ino()?
-                    )))
-                } else {
-                    None
-                };
-                vault::sync_slot(&f, &path, failed)?;
-            }
-            slot.landed(m.slot);
-            synced[m.slot] = m.seq;
+        let mut slots_read = SlotsRead {
+            files: slot_files,
+            taken: manifest.slot,
+            seq: manifest.seq,
+            fail: [opts.fail_open_slot_sync(), opts.fail_open_other_slot_sync()],
+        };
+        if !opts.publish_in_background || held.is_some() || store_format_in_one(manifest.format) {
+            slots_read.sync(dir, &mut synced)?;
         }
-        drop(slot_files);
         // A store kept in one file says so in the slot taken
         // (`STORE_FORMAT_ONE`), whatever the options say: its data file
         // opened and its table made what the slot lists, before the
@@ -1387,28 +1397,47 @@ impl Db {
         // once for all that follows: one whose markers name a commit the
         // walk does not reach is refused with the others.
         let mut run_walks = Db::run_refusals(dir, &listed, sealed, &live)?;
+        // What a crash or a failure left that nothing names, and so nothing
+        // reads. Orphans: the segments of a merge or a seal whose manifest
+        // never landed. The temp names of one that never finished: each is
+        // renamed into place when its file is whole. And a data file beside a
+        // store of files: a creation's that never wrote its manifest, or what
+        // a store made over this one left; one that holds anything beside no
+        // slot was refused above.
+        let strays: Vec<PathBuf> = on_disk
+            .iter()
+            .filter(|n| !live.contains(n))
+            .chain(listed.iter().filter(|n| {
+                (n.starts_with("compact-") || n.starts_with("seal-")) && n.ends_with(".tmp")
+            }))
+            .map(|n| dir.join(n))
+            .chain(
+                (one.is_none()
+                    && listed
+                        .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
+                        .is_ok())
+                .then(|| dir.join(onefile::NAME)),
+            )
+            .collect();
         // What the replay below would refuse, decided here, before the
         // open removes or writes anything: the log walked dry wherever
-        // something stands to go or to be written before the replay --
-        // a run to take, an orphan or a temp name to sweep, a slot to
-        // write -- so a refusal leaves the directory as found. Nothing in
-        // the walk reads what the sweeps take: the log's files, the runs'
-        // and the ranges' are none of theirs.
+        // something is to go or to be written before the replay -- a run to
+        // take, a slot to write -- so a refusal leaves the directory as
+        // found. Nothing in the walk reads what the sweeps take: the log's
+        // files, the runs' and the ranges' are none of theirs.
+        let runs_stand = Db::runs_stand(dir, &listed);
         let acts = had_pending
             || upgrade
             || MANIFEST_SLOTS
                 .iter()
                 .any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
             || (held.is_none() && listed.iter().any(|n| n == DIR_LOST_MARK))
-            || on_disk.iter().any(|n| !live.contains(n))
-            || listed.iter().any(|n| {
-                (n.starts_with("compact-") || n.starts_with("seal-")) && n.ends_with(".tmp")
-            })
-            || (one.is_none()
-                && listed
-                    .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
-                    .is_ok())
+            || (runs_stand && !strays.is_empty())
             || held.as_ref().is_some_and(|h| h.vault().sweep_due());
+        // The slots durable before the first of either.
+        if acts || runs_stand {
+            slots_read.sync(dir, &mut synced)?;
+        }
         // An open's sync of what it replays is the policy's: under
         // `SyncPolicy::Always` a handle reads as committed only what is
         // durable, so the open returns with what it replayed durable;
@@ -1426,6 +1455,7 @@ impl Db {
             &run_walks,
             held.is_some(),
             acts,
+            runs_stand,
             slot_link,
             expect_seq,
             sync_replays.then_some(&mut replays),
@@ -1441,6 +1471,7 @@ impl Db {
         Wal::sync_replayed(
             dir,
             &replays,
+            true,
             &mut log_synced,
             &mut open_synced,
             &mut wal_opened,
@@ -1477,34 +1508,19 @@ impl Db {
         if let Some(h) = &held {
             h.vault().sweep()?;
         }
-        // Orphans: files a crash left behind from a merge or a seal whose
-        // manifest never landed. The manifest says what is live, so
-        // anything else is unreachable and is removed rather than kept.
-        for name in &on_disk {
-            if !live.contains(name) {
-                let _ = vault::remove_file(dir.join(name));
+        // What nothing names, removed before a run is taken, whose piece is
+        // linked under a name an orphan may hold, and before a slot is
+        // written. Where the open does neither, which is every open of a
+        // store killed beside a seal or a merge and no run, it waits for the
+        // replay to decide the store is what it reads, with everything else
+        // such an open removes (`behind`).
+        let mut behind: Vec<PathBuf> = Vec::new();
+        if acts || runs_stand {
+            for p in &strays {
+                let _ = vault::remove_file(p);
             }
-        }
-        // And the temp names of a seal or a merge a crash or a failure left:
-        // each is renamed into place when its file is whole, so one that
-        // stands under its temp name is nobody's.
-        for name in &listed {
-            let temp = (name.starts_with("compact-") || name.starts_with("seal-"))
-                && name.ends_with(".tmp");
-            if temp {
-                let _ = vault::remove_file(dir.join(name));
-            }
-        }
-        // A data file beside a store of files is nobody's: a creation's
-        // that never wrote its manifest, or what a store made over this
-        // one left. One that holds anything beside no slot was refused
-        // above.
-        if one.is_none()
-            && listed
-                .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
-                .is_ok()
-        {
-            let _ = vault::remove_file(dir.join(onefile::NAME));
+        } else {
+            behind = strays;
         }
         if had_pending || upgrade {
             // Every name durable now, in a slot of this version; and the
@@ -1627,7 +1643,7 @@ impl Db {
         // open has taken the store, so a refused open leaves them as it
         // found them, and the next run's id is reserved past theirs, so
         // the file the segment work makes for it is not one of them.
-        let mut empty_tmps: Vec<(u64, PathBuf)> = Vec::new();
+        let mut empty_tmps: Vec<PathBuf> = Vec::new();
         let mut noteless: Vec<PathBuf> = Vec::new();
         // The log's bytes this open walks, the runs' files and the WAL's
         // valid frames (`Stats::open_replayed_log_bytes`).
@@ -1635,7 +1651,7 @@ impl Db {
         for (id, tmp) in direct_tmps {
             let tmp_len = vault::len(&tmp);
             if tmp_len.as_ref().is_ok_and(|n| *n == 0) {
-                empty_tmps.push((id, tmp));
+                empty_tmps.push(tmp);
                 continue;
             }
             replay_log_bytes += tmp_len.unwrap_or(0);
@@ -1717,6 +1733,7 @@ impl Db {
             Wal::sync_replayed(
                 dir,
                 &chain,
+                true,
                 &mut log_synced,
                 &mut open_synced,
                 &mut wal_opened,
@@ -1814,10 +1831,8 @@ impl Db {
         }
         (slot, synced) = (slots.slot, slots.synced);
         let mut wal_ids: Vec<u64> = Vec::new();
-        // Every spare the open finds, and log files after the one the log
-        // ended at: removed once the open has decided the store is what
-        // it reads, with everything else it removes.
-        let mut spare_extra: Vec<PathBuf> = Vec::new();
+        // The log files after the one the log ended at: removed once the
+        // open has decided the store is what it reads.
         let mut wal_later: Vec<u64> = Vec::new();
         for name in &listed {
             if let Some(id) = name.strip_prefix("wal-").filter(|r| !r.ends_with(".aside")) {
@@ -1838,7 +1853,7 @@ impl Db {
                 // a durable earlier one wrote, whose frames verify under no
                 // later id. A removal a cut loses leaves a spare the next
                 // open removes again.
-                spare_extra.push(dir.join(name));
+                behind.push(dir.join(name));
             }
         }
         wal_ids.sort_unstable();
@@ -2023,6 +2038,36 @@ impl Db {
         // A store behind the mark the caller holds, where no walk ahead of
         // the replay was made to say so (`log_named_past_runs`).
         Wal::behind_mark(from, expect_seq)?;
+        // A test's liar: the open leaves the live log's tail past where its
+        // walk ended, so that this life appends behind it (`KEEP_TAIL`).
+        #[cfg(test)]
+        let keep_tail = KEEP_TAIL.with(|k| k.get());
+        #[cfg(not(test))]
+        let keep_tail = 0u8;
+        // Whether the live file holds anything past its last commit: a batch
+        // that never committed, or the room a writer keeps ahead of its end.
+        // Left where it stands with a file of its own begun behind it, as a
+        // rotation begins one, this life's frames follow the walk's end all
+        // the same: a walk ends a file at its last whole batch, whatever
+        // stands behind, and the segment work cuts it at leisure
+        // (`Maint::tail`). Cut off here it costs a sync, and the freeing of
+        // what it cuts, which of a file written again in place is megabytes.
+        // Cut off here still where the segment work is the writer's own;
+        // under a cipher, whose next file says which record it follows; where
+        // the log ended at the file's own start, whose records every open
+        // after would end at again; where the file holds no header; and where
+        // as many files stand as an open leaves (`OPEN_LOGS`).
+        let torn = wal_ids
+            .get(live_wal)
+            .copied()
+            .filter(|&id| vault::len(Db::wal_path(dir, id)).is_ok_and(|len| len > valid_len));
+        let begins = torn.is_some()
+            && keep_tail == 0
+            && opts.publish_in_background
+            && held.is_none()
+            && !log_ended
+            && valid_len > 0
+            && wal_ids.len() < OPEN_LOGS;
         // What the replay applied it read back, out of the page cache as
         // readily as off the device. Under `SyncPolicy::Always` it is made
         // durable here, each file it applied a frame of and the directory
@@ -2031,22 +2076,19 @@ impl Db {
         // commits as committed, and the life after a power cut must too.
         // Nothing where the walk ahead of the replay synced them already,
         // or where nothing was applied; and not the file the log ends in
-        // where a torn tail stands behind its last commit, which is cut
-        // off below and synced there, once.
+        // where a torn tail behind its last commit is cut off below, and
+        // synced there, once.
         if sync_replays {
-            let torn = wal_ids
-                .get(live_wal)
-                .copied()
-                .filter(|&id| vault::len(Db::wal_path(dir, id)).is_ok_and(|len| len > valid_len));
             let replayed: Vec<u64> = wal_ids
                 .iter()
                 .zip(&applied)
-                .filter(|&(&id, &a)| a && Some(id) != torn)
+                .filter(|&(&id, &a)| a && (begins || Some(id) != torn))
                 .map(|(&id, _)| id)
                 .collect();
             Wal::sync_replayed(
                 dir,
                 &replayed,
+                !begins,
                 &mut log_synced,
                 &mut open_synced,
                 &mut wal_opened,
@@ -2082,7 +2124,7 @@ impl Db {
             .zip(&replayed_commits)
             .filter(|&(id, _)| !log_synced.contains(id))
             .fold(0u32, |n, (_, &c)| n.saturating_add(c));
-        let loose_wals: Vec<PathBuf> = (0..live_wal.min(applied.len()))
+        let loose_wals: Vec<PathBuf> = (0..(live_wal + usize::from(begins)).min(applied.len()))
             .filter(|&i| unsynced(i))
             .map(|i| Db::wal_path(dir, wal_ids[i]))
             .collect();
@@ -2103,8 +2145,8 @@ impl Db {
         } else {
             mem
         };
-        for p in &spare_extra {
-            let _ = vault::remove_file(p);
+        if !wal_later.is_empty() {
+            slots_read.sync(dir, &mut synced)?;
         }
         for &later in &wal_later {
             vault::remove_file(Db::wal_path(dir, later))?;
@@ -2117,21 +2159,26 @@ impl Db {
         if !wal_later.is_empty() {
             vault::sync_dir(dir)?;
         }
-        // The same for ordered indexes, which outlive their segment by a
-        // crash window at either end: written before a seal's rename, and
-        // still there after a merge unlinks its inputs. A promotion renames
-        // a segment but keeps the id and end-sequence its index is named by,
-        // so the live set below still claims it.
-        // Spares a publish under the shape before the slots left for an
-        // idle sweep that never ran.
-        sweep_manifest_spares(dir)?;
+        // Ordered indexes no live segment claims go with what nothing names:
+        // an index outlives its segment by a crash window at either end,
+        // written before a seal's rename, and still there after a merge
+        // unlinks its inputs. A promotion renames a segment but keeps the id
+        // and end-sequence its index is named by, so the live set below still
+        // claims it. And so do the spares a publish under the shape before
+        // the slots linked the manifest it replaced under, for an idle sweep
+        // that never ran. The listing holds each: one this open wrote since is
+        // a live segment's.
         let live_ord: std::collections::HashSet<String> =
             live.iter().filter_map(|n| Db::ord_name_for(n)).collect();
-        for name in vault::names(dir)? {
-            if name.starts_with("ord-") && !live_ord.contains(&name) {
-                let _ = vault::remove_file(dir.join(name));
-            }
-        }
+        behind.extend(
+            listed
+                .iter()
+                .filter(|n| {
+                    (n.starts_with("ord-") && !live_ord.contains(*n))
+                        || n.starts_with("manifest.prev-")
+                })
+                .map(|n| dir.join(n)),
+        );
         // And the same for form files, under either option: one a live segment
         // claims stays, since a store that ran without the option may run
         // with it again and finds the file whole, and every other is a
@@ -2143,7 +2190,7 @@ impl Db {
         let zev = zfile::ZEvents::default();
         zfile::ZEvents::add(
             &zev.swept,
-            Db::z_sweep(dir, live.iter().map(String::as_str))?,
+            Db::z_sweep(dir, &listed, live.iter().map(String::as_str)),
         );
         // Where the store starts. `Random` starts advised and never moves;
         let starts_random = opts.read_advice.starts_random();
@@ -2229,6 +2276,7 @@ impl Db {
         // the next open walks none (`MANIFEST_CLEAN`).
         if bare_walked > 0 && bare_found == 0 {
             mseq += 1;
+            slots_read.sync(dir, &mut synced)?;
             let to = slot.write_shape(dir, mseq, sealed, (needs_log, true), &live, false)?;
             synced[to] = mseq;
         }
@@ -2289,14 +2337,14 @@ impl Db {
             .iter()
             .zip(&file_ends)
             .rev()
-            .skip(1)
+            .skip(usize::from(!begins))
             .map(|(&id, &end)| RetiringWal {
                 path: Db::wal_path(dir, id),
                 end,
                 found: true,
             })
             .collect();
-        let wal_id = wal_ids.last().copied().unwrap_or(0);
+        let wal_id = wal_ids.last().copied().unwrap_or(0) + u64::from(begins);
         let wal_path = Db::wal_path(dir, wal_id);
         // A batch that never committed is cut off before anything is
         // appended behind it: left in place, its records would sit in front
@@ -2308,23 +2356,15 @@ impl Db {
         // killed process rotated into has its name behind no barrier
         // (`rotate_wal`), and the cut's sync says its frames are durable.
         let mut cut_named = false;
-        // A test's liar: the open leaves the live log's tail past where its
-        // walk ended, so that this life appends behind it (`KEEP_TAIL`).
-        #[cfg(test)]
-        let keep_tail = KEEP_TAIL.with(|k| k.get());
-        #[cfg(not(test))]
-        let keep_tail = 0u8;
-        if let Ok(len) = vault::len(&wal_path) {
-            if len > valid_len && keep_tail == 0 {
-                let f = vault::open_write(&wal_path)?;
-                f.set_len(valid_len)?;
-                wal_opened.push((wal_id, f.sync_data().map(|()| valid_len)?));
-                cut = true;
-                if live_wal < applied.len() && unsynced(live_wal) {
-                    vault::sync_dir(dir)?;
-                    open_synced.push(".".into());
-                    cut_named = true;
-                }
+        if torn.is_some() && !begins && keep_tail == 0 {
+            let f = vault::open_write(&wal_path)?;
+            f.set_len(valid_len)?;
+            wal_opened.push((wal_id, f.sync_data().map(|()| valid_len)?));
+            cut = true;
+            if live_wal < applied.len() && unsynced(live_wal) {
+                vault::sync_dir(dir)?;
+                open_synced.push(".".into());
+                cut_named = true;
             }
         }
         // The live file ends where its walk did, and a cut that put its end
@@ -2334,6 +2374,7 @@ impl Db {
         // anything this life writes (`vault::LogCipher::by_nonce`).
         debug_assert!(
             keep_tail > 1
+                || begins
                 || vault::len(&wal_path).map_or(true, |n| n <= valid_len)
                     && (!cut || wal_opened.last() == Some(&(wal_id, valid_len))),
             "the live log appended from where its walk ended, its cut synced"
@@ -2347,14 +2388,18 @@ impl Db {
         };
         // What the live file holds needs no sync where the replay applied
         // none of its frames, or the open synced it: above, or at its torn
-        // tail's cut just now.
-        let settled = cut || live_wal >= applied.len() || !unsynced(live_wal);
+        // tail's cut just now. Nor does a file begun here, which holds none.
+        let settled = begins || cut || live_wal >= applied.len() || !unsynced(live_wal);
         // And the directory that names the files it replayed and did not
         // sync: a file a killed process rotated into had its name behind
         // no barrier (`rotate_wal`), and the first sync by policy, which
         // makes its frames durable, owes its name the same (`sync_wal`).
-        let replayed_dir_owed =
-            (0..applied.len()).any(|i| unsynced(i) && !(cut_named && i == live_wal));
+        // And so does a file begun here, as a rotation's does, but where one
+        // sync of the directory is owed now for the names of the files the
+        // replay read, and carries it.
+        let names_now = begins && sync_replays && applied.contains(&true);
+        let replayed_dir_owed = (begins && !names_now)
+            || (0..applied.len()).any(|i| unsynced(i) && !(cut_named && i == live_wal));
         // The live file goes on after the last record its walk kept; a file
         // with no header yet takes the link the history before it ends at.
         // So does the file the log ended at, which is cut to its header:
@@ -2375,18 +2420,27 @@ impl Db {
             named.max(sealed),
             after,
         )?;
+        if names_now {
+            if let Err(e) = Wal::name_replayed(dir, &mut open_synced) {
+                let _ = vault::remove_file(&wal_path);
+                return Err(e.into());
+            }
+        }
         if let Some((cap, frames)) = wal_hold(&opts) {
             wal.set_hold(cap, frames);
         }
         if let Some((ahead, cap)) = wal_ahead(&opts) {
             wal.set_ahead(ahead, cap);
         }
+        // Past every id a file found here is named by, live or not: the ones
+        // nothing names are unlinked behind this open (`behind`), and a file
+        // of this life's under such a name would go with them.
         let mut next_seg = seg_ids
             .iter()
-            .map(|&(n, _)| n + 1)
-            .chain(empty_tmps.iter().map(|&(n, _)| n + 1))
+            .map(|&(n, _)| n)
+            .chain(listed.iter().filter_map(|n| Db::made_id(n)))
             .max()
-            .unwrap_or(0);
+            .map_or(0, |n| n.saturating_add(1));
         // The next run's id reserved and its file left to the segment
         // work's first turn (`Maint::run_spare_look`): made here it would
         // put a sync of the directory on every open. None under a cipher,
@@ -2764,7 +2818,14 @@ impl Db {
         .paged_bits()
         .writer_rests()
         .tallied();
-        let maint = MaintHome::Here(Box::new(Maint::new(
+        // What this open found that nothing names, unlinked by the segment
+        // work's thread before anything else it does: an inode freed is a walk
+        // of its cached pages, a quarter of a millisecond a megabyte. In the
+        // open instead where the work is the writer's own, and where the file
+        // system is short of room: what a seal left when it ran out is then
+        // what the first commits need.
+        behind.extend(empty_tmps);
+        let mut maint = Maint::new(
             r.maint_reader()?,
             dir,
             sealed,
@@ -2772,7 +2833,20 @@ impl Db {
             mseq,
             slot,
             needs_log,
-        )?));
+        )?;
+        maint.spares = behind;
+        maint.slots_read = slots_read;
+        maint.tail = torn
+            .filter(|_| begins)
+            .map(|id| (Db::wal_path(dir, id), valid_len));
+        if !maint.spares.is_empty()
+            && (!r.opts.publish_in_background
+                || vault::room_left(dir).is_none_or(|n| n < OPEN_ROOM))
+        {
+            maint.slots_read_synced()?;
+            maint.sweep_spares();
+        }
+        let maint = MaintHome::Here(Box::new(maint));
         let direct_inline = Db::direct_inline_of(&r.opts);
         let mut db = Db {
             dir_held: vault::hold_dir(dir)?,
@@ -2871,10 +2945,6 @@ impl Db {
         db.start_trimmer();
         if db.opts.malloc_mmap_threshold > 0 {
             heap::set_mmap_threshold(db.opts.malloc_mmap_threshold);
-        }
-        // The files the last life made ahead of runs that never began.
-        for (_, tmp) in empty_tmps {
-            let _ = vault::remove_file(&tmp);
         }
         // What the replay laid into the one writer's table, sealed before
         // the store is handed out: the freeze makes the next table the

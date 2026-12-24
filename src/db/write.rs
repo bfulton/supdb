@@ -893,6 +893,16 @@ impl Db {
         }
     }
 
+    /// Whether a run of ordered ingest stands in the directory, or a range
+    /// a run's piece holds. A temp name that holds nothing is no run but the
+    /// file made ahead of the next one (`Options::run_spare`).
+    pub(super) fn runs_stand(dir: &Path, listed: &[String]) -> bool {
+        listed.iter().any(|n| {
+            Db::cov_range(n).is_some()
+                || (n.starts_with("direct-") && !vault::len(dir.join(n)).is_ok_and(|l| l == 0))
+        })
+    }
+
     /// Where runs of ordered ingest stand, or ranges a run's piece holds,
     /// the open takes them into pieces, writes their ranges and removes
     /// their files as it walks the log (`fill_runs`), before the replay
@@ -902,13 +912,12 @@ impl Db {
     /// the covered ones passed over, and the log's frames to the first
     /// that fails; and the open refuses here, the directory as found, where
     /// a header names a commit past where that walk ends. Nothing to do
-    /// where no run or range stands, or no header names past the slot; and
-    /// a temp name that holds nothing is no run but the file made ahead of
-    /// the next one (`Options::run_spare`), which the open leaves as found
-    /// until it has taken the store. A store that never took a run has one
-    /// from its first open, and a walk made for it read the whole log
-    /// twice at every open after a crash. Answers whether the walk was
-    /// made (`SealWaits::log_dry_walks`).
+    /// where no run or range stands (`runs_stand`) and the open writes
+    /// nothing before its replay, or no header names past the slot. A store
+    /// that never took a run has the empty file made ahead of one from its
+    /// first open, and a walk made for it read the whole log twice at every
+    /// open after a crash. Answers whether the walk was made
+    /// (`SealWaits::log_dry_walks`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn log_named_past_runs(
         dir: &Path,
@@ -918,16 +927,12 @@ impl Db {
         walks: &RunWalks,
         sealed_floor: bool,
         acts: bool,
+        runs: bool,
         slot_link: Option<(u64, vault::Link)>,
         mark: Option<u64>,
         mut replays: Option<&mut Vec<u64>>,
     ) -> Result<bool> {
-        let acted = acts
-            || listed.iter().any(|n| {
-                Db::cov_range(n).is_some()
-                    || (n.starts_with("direct-") && !vault::len(dir.join(n)).is_ok_and(|l| l == 0))
-            });
-        if !acted {
+        if !(acts || runs) {
             return Ok(false);
         }
         let mut chain: Vec<u64> = listed
