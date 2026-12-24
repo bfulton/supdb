@@ -118,6 +118,43 @@ fn a_close_does_not_wait_out_a_settle() {
     });
 }
 
+/// An ask that stands when the writer drops the forms stands after it: a
+/// writer that found no scan worth its forms made it once, and no pass has
+/// marked the store given up until a scan (`Db::unscanned_look`).
+#[test]
+fn a_drop_puts_back_the_ask_it_stood_over() {
+    let d = std::env::temp_dir().join(format!("supdb-next-drop-over-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Background(1),
+        sync: SyncPolicy::Explicit,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..20_000 {
+        db.put(&key(k), b"loaded");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.scan(&key(0), 10, |_, _| ()).unwrap();
+    // Held between passes, the upkeep out: nothing answers the ask.
+    db.shared.upkeep_hold_at.store(1, AtomicOrdering::Release);
+    for k in 0..1000 {
+        db.put(&key(k), b"written");
+    }
+    db.commit().unwrap();
+    assert!(!db.fs_home(), "premise: the upkeep is lent");
+    let op = db.op();
+    let scans = db.shared.scans_all();
+    db.shared.abandon_at.store(scans, AtomicOrdering::Release);
+    assert!(db.bring_fs_home_to_drop().is_none());
+    assert_eq!(db.shared.abandon_at.load(AtomicOrdering::Relaxed), scans);
+    drop(op);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A publish that asks for the forms leaves the ask of a writer waiting to
 /// drop them all: its own goes stale at the next scan, and that one's not.
 #[test]

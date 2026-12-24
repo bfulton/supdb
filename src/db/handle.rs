@@ -3173,16 +3173,18 @@ impl Reader {
         if self.fs_home() {
             return None;
         }
-        // Over an ask of a publish's (`Db::ask_abandon`), whose forms go
-        // here with the rest.
+        // Over an ask that stood (`Db::ask_abandon`, `Db::unscanned_look`),
+        // which is put back after: its forms go here with the rest, but
+        // the mark a pass that hears it leaves (`Shared::outran_at`) is
+        // still to be made.
         let ask = &self.shared.abandon_at;
-        ask.store(DROP_ASKED, AtomicOrdering::Release);
+        let stood = ask.swap(DROP_ASKED, AtomicOrdering::AcqRel);
         let unwound = self.bring_fs_home();
         // Withdrawn by the one that made it: a pass that found it leaves it
         // for a pass begun before the upkeep is home.
         let _ = ask.compare_exchange(
             DROP_ASKED,
-            u64::MAX,
+            stood,
             AtomicOrdering::AcqRel,
             AtomicOrdering::Relaxed,
         );
