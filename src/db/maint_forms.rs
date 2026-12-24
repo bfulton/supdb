@@ -3997,8 +3997,8 @@ impl Maint {
     /// of the one before, whose outputs' files are attached a tick later,
     /// and read as they stood the form's ranges ended with the first merge
     /// of a chain. Nothing is asked where there is no range, or where the
-    /// forms as they stand with the pieces beside them are past the budget
-    /// -- the outputs are then built in the block form, which is the way
+    /// forms as they stand with the pieces beside them do not fit the budget
+    /// (`zselect::stride_fits`) -- the outputs are then built in the block form, which is the way
     /// out of the stride form that costs no build of its own. Elsewhere
     /// what a build on this thread asks (`z_stride_ask_now`), of every
     /// output.
