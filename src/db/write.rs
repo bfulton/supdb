@@ -2523,7 +2523,7 @@ impl Db {
             // first commit after it finishes, and before the maintenance for
             // the seal's reason above.
             if self.flush_merge_finished() {
-                tail!(self.with_maint(|m| m.join_finished()));
+                tail!(self.with_maint(|m| m.and_join(Maint::join_finished)));
             }
             let lent = if background {
                 self.finish_hand()

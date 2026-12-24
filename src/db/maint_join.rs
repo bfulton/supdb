@@ -280,10 +280,10 @@ impl Maint {
 
     /// The ranges that hold no key given to neighbours where a settle landed
     /// the last merge that was due, and no small partition joined, which is
-    /// a landing's to ask for. Not where a join or a fold failed before,
-    /// which no settle makes again.
+    /// a landing's to ask for. One that failed keeps its inputs from it for
+    /// its while, as from a landing.
     pub(super) fn fold_emptied(&mut self) -> Result<()> {
-        if self.joins_now() && !self.failing.iter().any(|f| f.join) {
+        if self.joins_now() {
             self.fold_ranges(false)?;
         }
         Ok(())
@@ -342,7 +342,7 @@ impl Maint {
         let due = self.promotion_due.take();
         let made = self.promote(renames, &gone, (0, 0));
         self.promotion_due = due;
-        // One that failed is no settle's to make again.
+        // One that failed is no settle's to make again in its while.
         for f in self.failing.iter_mut().filter(|f| f.inputs.contains(&fold)) {
             f.join = true;
         }
@@ -1068,6 +1068,26 @@ impl Maint {
         let now = std::time::Instant::now();
         for f in &mut self.failing {
             f.until = now;
+        }
+    }
+
+    /// The joins and folds that failed, by their inputs, and until when each
+    /// is kept out: taken before `end_the_wait`, for `joins_wait_on`.
+    pub(super) fn joins_waiting(&self) -> Vec<(Vec<String>, std::time::Instant)> {
+        let joins = self.failing.iter().filter(|f| f.join);
+        joins.map(|f| (f.inputs.clone(), f.until)).collect()
+    }
+
+    /// The joins and folds of `waits` that still stand kept out as they were:
+    /// a settle ends every wait for the merges it owes, which may take the
+    /// same inputs, and asks for none of these.
+    pub(super) fn joins_wait_on(&mut self, waits: Vec<(Vec<String>, std::time::Instant)>) {
+        for (inputs, until) in waits {
+            for f in self.failing.iter_mut().filter(|f| f.join) {
+                if f.inputs == inputs {
+                    f.until = f.until.max(until);
+                }
+            }
         }
     }
 
