@@ -448,6 +448,8 @@ struct Counts {
     streamed: AtomicU64,
     dropped_units: AtomicU64,
     dropped_bytes: AtomicU64,
+    /// Units whose pages the kernel would not take back (`Paged::free`).
+    kept: AtomicU64,
 }
 
 /// How far under its budget a cache counts as full (`Pager::pressed`): what
@@ -493,7 +495,7 @@ pub struct PagerCounts {
     /// Reads that waited for a unit's pages to be gone.
     pub waits: u64,
     /// Passes of the evictor, and those that found nothing to give back
-    /// with the cache over its budget.
+    /// with the cache over its budget or whose pages the kernel kept.
     pub passes: u64,
     pub stalls: u64,
     /// What the evictor's passes waited for the readers before them, in
@@ -902,9 +904,11 @@ impl Pager {
 
     /// The error the system refused the evictor's thread with, if it did: a
     /// cache that gives nothing back is the store held in memory, which no
-    /// store is opened over.
+    /// store is opened over. Nor is one opened over a cache whose memory the
+    /// kernel does not take back (`gives_back`).
     pub(crate) fn started(&self) -> Result<()> {
-        lock(&self.refused).take().map_or(Ok(()), Err)
+        lock(&self.refused).take().map_or(Ok(()), Err)?;
+        gives_back()
     }
 
     /// The budget and the two lines past it. A fixed budget's lines are
@@ -1566,7 +1570,8 @@ impl Pager {
     /// where the cache is over its budget, units from the hand until what
     /// the marked hold covers what it is over by and a little more; the
     /// readers waited out once for all of them, and whichever were not
-    /// taken back meanwhile given back. False when nothing was marked.
+    /// taken back meanwhile given back. False when nothing was marked, or
+    /// the kernel kept what was.
     #[cfg(feature = "cipher")]
     fn pass(&self) -> bool {
         let (mut marked, dropped) = self.mark_dropped();
@@ -1590,7 +1595,15 @@ impl Pager {
         } else if marked.is_empty() {
             return false;
         }
+        let kept = self.counts.kept.load(Ordering::Relaxed);
         self.give(&marked);
+        if self.counts.kept.load(Ordering::Relaxed) != kept {
+            // The kernel would not take a unit's pages, and asked again at
+            // once it would not again: the evictor waits as for nothing to
+            // give back.
+            Counts::bump(&self.counts.stalls);
+            return false;
+        }
         true
     }
 
@@ -1676,13 +1689,16 @@ impl Pager {
             .fetch_max(waited, Ordering::Relaxed);
         for (f, u) in marked {
             let freed = f.free(*u);
+            // This pass's word, whether or not the unit went: one a reader
+            // took back is the budget's where a later pass takes it.
+            let dropped = f.dropping[*u].swap(false, Ordering::Relaxed);
             if freed > 0 {
                 self.freed_era.fetch_max(era, Ordering::Relaxed);
                 Counts::bump(&self.counts.evicted_units);
                 self.counts
                     .evicted_bytes
                     .fetch_add(freed, Ordering::Relaxed);
-                if f.dropping[*u].swap(false, Ordering::Relaxed) {
+                if dropped {
                     Counts::bump(&self.counts.dropped_units);
                     self.counts
                         .dropped_bytes
@@ -1922,7 +1938,7 @@ pub(crate) struct Paged {
     /// The units a drop of the file's pages has asked the evictor to give
     /// back (`Paged::forget`, `Pager::mark_dropped`).
     drop_asked: Box<[AtomicBool]>,
-    /// The units marked for a drop and not yet given back, for the count
+    /// The units the pass under way marked for a drop, for the count
     /// of what drops gave back (`PagerCounts::dropped_units`).
     dropping: Box<[AtomicBool]>,
     back: OnceLock<Back>,
@@ -2207,8 +2223,9 @@ impl Paged {
         if p.mapped != 0 {
             // Nothing is in it yet: pages the mapping came with, a locked
             // one's, go now, since no chunk's going would take them.
+            // Kept, they are pages of zeroes the fills write over.
             // SAFETY: the whole of the mapping just made, lent to nobody.
-            unsafe { give_back(p.base, p.mapped) };
+            let _ = unsafe { give_back(p.base, p.mapped) };
         }
         trace_back(label, &back);
         let _ = p.back.set(back);
@@ -2341,22 +2358,13 @@ impl Paged {
         let Some(back) = self.back.get() else {
             return;
         };
-        let ps = page_size();
-        let from = back.hdr.stored_off(first as u64) as usize / ps * ps;
-        let to = (back.hdr.stored_off(last as u64) as usize + self.chunk_len(last) + TAG)
-            .min(back.map.len());
-        if to <= from {
-            return;
-        }
+        let at = pages_of(back.stored_at(first, last, self.chunk_len(last)));
         // SAFETY: an advice over pages of the envelope's mapping.
-        unsafe {
-            libc::madvise(
-                back.map.as_ptr().add(from).cast_mut().cast(),
-                to - from,
-                libc::MADV_WILLNEED,
-            );
+        let rc =
+            unsafe { libc::madvise(at.start as *mut libc::c_void, at.len(), libc::MADV_WILLNEED) };
+        if rc == 0 {
+            self.pager.counts.together.fetch_add(1, Ordering::Relaxed);
         }
-        self.pager.counts.together.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The first and the last of chunks `c..=b` that are not here, where
@@ -2546,7 +2554,10 @@ impl Paged {
     }
 
     /// Unit `u`'s pages given back, unless a reader took the unit back
-    /// since it was marked. The bytes given back.
+    /// since it was marked. The bytes given back: none too where the kernel
+    /// keeps the pages, whose chunks then stay as the mark left them,
+    /// present and counted, for a read or a later pass. A refusal is of the
+    /// whole unit, which lies in one mapping: nothing of it went.
     #[cfg(feature = "cipher")]
     fn free(&self, u: usize) -> u64 {
         if self.unit[u]
@@ -2575,7 +2586,12 @@ impl Paged {
             // has been waited out, and none is lent from them until the
             // unit is `LIVE` again. The pages and the file's store behind
             // them go, and read as zeroes until filled again.
-            unsafe { give_back(self.base.add(a), b - a) };
+            let went = unsafe { give_back(self.base.add(a), b - a) };
+            if went.is_err() {
+                Counts::bump(&self.pager.counts.kept);
+                self.unit[u].store(LIVE, Ordering::SeqCst);
+                return 0;
+            }
             if guard_on() {
                 // SAFETY: the pages just given back, of this mapping.
                 unsafe { libc::mprotect(self.base.add(a).cast(), b - a, libc::PROT_NONE) };
@@ -3625,24 +3641,66 @@ const fn pager_traced() -> bool {
 /// refuses to take (`EINVAL`), as every page of a process under
 /// `mlockall(MCL_FUTURE)` is: they are unlocked for it and locked again as
 /// each comes back, so that the caller's lock holds for what is there and
-/// the budget holds too.
+/// the budget holds too. The refusal, where the kernel keeps them all the
+/// same.
 ///
 /// # Safety
 /// `at..at + len` is whole pages of a shared, writable mapping of a memory
 /// file, and nothing reads them until they are filled again.
 #[cfg(feature = "cipher")]
-unsafe fn give_back(at: *mut u8, len: usize) {
+unsafe fn give_back(at: *mut u8, len: usize) -> Result<()> {
     #[cfg(target_os = "linux")]
     // SAFETY: the caller's.
     unsafe {
-        if libc::madvise(at.cast(), len, libc::MADV_REMOVE) != 0 {
-            libc::munlock(at.cast(), len);
-            libc::madvise(at.cast(), len, libc::MADV_REMOVE);
-            libc::mlock2(at.cast(), len, libc::MLOCK_ONFAULT as _);
+        let remove = || {
+            #[cfg(test)]
+            if let Some(code) = KEPT.get() {
+                return Err(Error::from_raw_os_error(code));
+            }
+            match libc::madvise(at.cast(), len, libc::MADV_REMOVE) {
+                0 => Ok(()),
+                _ => Err(Error::last_os_error()),
+            }
+        };
+        match remove() {
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                libc::munlock(at.cast(), len);
+                remove()?;
+                libc::mlock2(at.cast(), len, libc::MLOCK_ONFAULT as _);
+                Ok(())
+            }
+            went => went,
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (at, len);
+    {
+        let _ = (at, len);
+        Ok(())
+    }
+}
+
+/// Whether the kernel takes back the memory of a memory file, asked of a
+/// page of one: a cache whose pages it keeps is the store held in memory,
+/// whatever its budget, and no store is opened over one.
+#[cfg(feature = "cipher")]
+fn gives_back() -> Result<()> {
+    let len = page_size();
+    let mem = memfile()?;
+    mem.set_len(len as u64)?;
+    let at = super::vault::mapped(map_shared(&mem, len))?;
+    // SAFETY: the mapping just made, whole, written and given up here alone.
+    let went = unsafe {
+        at.write_volatile(1);
+        let went = give_back(at, len);
+        libc::munmap(at.cast(), len);
+        went
+    };
+    went.map_err(|e| {
+        super::vault::wanted(
+            e,
+            "the memory of a memory file given back (madvise with MADV_REMOVE) for its cache",
+        )
+    })
 }
 
 // ---------------------------------------------------------------- secrets --
@@ -4376,6 +4434,9 @@ thread_local! {
     /// A test's: the next cache this thread makes asks for an evictor whose
     /// stack no system has the room for.
     pub(crate) static REFUSE_EVICTOR: Cell<bool> = const { Cell::new(false) };
+    /// A test's: the kernel keeps the pages this thread gives back, with
+    /// this answer (`give_back`).
+    static KEPT: Cell<Option<i32>> = const { Cell::new(None) };
 }
 
 /// A test's: the thread that comes here while `seam` is asked for (1)
@@ -4726,6 +4787,57 @@ mod tests {
         assert_eq!(pager.counts().passes, 0, "the premise");
     }
 
+    /// Pages the kernel will not take back stay what they are: their chunks
+    /// present and counted, read as before, and locked by nobody; the
+    /// evictor does not ask again at once, and gives them back once the
+    /// kernel takes them.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn pages_the_kernel_keeps_stay_present_and_counted() {
+        let dir = scratch("kept");
+        let bytes = plain(2 * unit_chunks() * CHUNK, 4);
+        envelope(&dir.join("e"), &bytes, 9);
+        for code in [libc::EOPNOTSUPP, libc::EINVAL] {
+            let pager = Pager::new(u64::MAX);
+            pager.stop();
+            let p = sparse(&pager, &dir.join("e"), 9);
+            let whole = || {
+                let _h = pager.hold();
+                assert_eq!(read(&p, 0, bytes.len()).as_deref(), Some(&bytes[..]));
+            };
+            whole();
+            pager.set_budget(0);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    KEPT.set(Some(code));
+                    assert!(gives_back().is_err(), "the premise");
+                    assert!(!pager.pass(), "a pass that gave nothing back");
+                });
+            });
+            assert_eq!(pager.held(), bytes.len() as u64, "counted still");
+            assert_eq!(p.present_bytes(), bytes.len() as u64);
+            assert_eq!(resident(&p), p.mapped, "the premise: the pages are there");
+            assert!(!has_flag(p.base, "lo"), "locked by the cache");
+            let c = pager.counts();
+            assert_eq!((c.evicted_units, c.stalls), (0, 1), "{c:?}");
+            whole();
+            assert_eq!(pager.counts().fills, c.fills, "nothing decrypted again");
+            // Where the kernel takes them: marked unread, then given back.
+            while pager.held() > 0 {
+                assert!(pager.pass());
+            }
+            assert_eq!(resident(&p), 0);
+            whole();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bytes of a view's mapping that are in memory.
+    #[cfg(not(supdb_emulated))]
+    fn resident(p: &Paged) -> usize {
+        crate::db::blocks::resident_of(p.base, p.mapped)
+    }
+
     /// Whether the kernel has `vm_flag` on the mapping that holds `at`.
     fn has_flag(at: *const u8, vm_flag: &str) -> bool {
         let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
@@ -4767,7 +4879,6 @@ mod tests {
         let bytes = plain(3 * unit_chunks() * CHUNK, 9);
         envelope(&dir.join("e"), &bytes, 27);
         let pager = Pager::new(1 << 40);
-        let resident = |p: &Paged| crate::db::blocks::resident_of(p.base, p.mapped);
         // SAFETY: a setting of the process's own.
         let rc = unsafe { libc::mlockall(libc::MCL_FUTURE) };
         assert_eq!(rc, 0, "{}", Error::last_os_error());
@@ -5123,6 +5234,14 @@ mod tests {
         crate::bytes::wait_for("the range back in the kernel's cache", || {
             p.resident(1_000_000, 1_000_000) == 1.0
         });
+        // A read of several chunks asks for them in one piece.
+        p.forget(1_000_000, 1_000_000);
+        assert!(p.resident(1_100_000, 800_000) < 0.05, "the premise");
+        p.ask_together(1_000_000 / CHUNK, 1_999_999 / CHUNK);
+        assert_eq!(pager.counts().together, 1, "the kernel took the ask");
+        crate::bytes::wait_for("what the read asked for", || {
+            p.resident(1_000_000, 1_000_000) == 1.0
+        });
         // And as a merge reads it: what a stream maps and asks for.
         assert!(p.populate(1_000_000, 1_000_000));
         let hold = pager.hold();
@@ -5220,6 +5339,35 @@ mod tests {
         assert_eq!(pager.dropped.load(Ordering::SeqCst), 0, "nothing asked");
         pager.pass();
         assert_eq!(pager.held(), len as u64, "nothing given back");
+    }
+
+    /// A unit a drop asked for and a reader took back is given back later
+    /// for the budget, and counted so: the drop gave nothing back.
+    #[test]
+    fn a_unit_taken_back_from_a_drop_is_the_budgets_when_it_goes() {
+        let dir = scratch("dropthenbudget");
+        let bytes = plain(unit_chunks() * CHUNK, 4);
+        envelope(&dir.join("e"), &bytes, 9);
+        let pager = Pager::new(u64::MAX);
+        pager.stop();
+        let p = sparse(&pager, &dir.join("e"), 9);
+        let h = pager.hold();
+        assert!(p.ensure(0, bytes.len()));
+        p.forget(0, bytes.len());
+        let (marked, _) = pager.mark_dropped();
+        assert_eq!(marked.len(), 1, "the drop's unit marked");
+        assert!(p.ensure(0, bytes.len()), "and taken back");
+        drop(h);
+        pager.give(&marked);
+        assert_eq!(pager.counts().evicted_units, 0, "the premise");
+        pager.set_budget(0);
+        while pager.held() > 0 {
+            assert!(pager.pass());
+        }
+        let c = pager.counts();
+        assert_eq!((c.evicted_units, c.dropped_units), (1, 0), "{c:?}");
+        assert_eq!((c.dropped_bytes, p.given_bytes()), (0, bytes.len() as u64));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A paged mapping and a mapped file over the same plaintext say alike

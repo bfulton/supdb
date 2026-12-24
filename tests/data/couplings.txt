@@ -587,7 +587,7 @@ src/db.rs	a_store_whose_evictor_is_refused_is_refused	crypt	test	2	stays	an open
 src/db.rs	a_store_whose_evictor_is_refused_is_refused	pager	test	3	stays	an open under a cipher whose cache's evictor the system refuses a thread
 src/db.rs	a_store_whose_evictor_is_refused_is_refused	vault::tests	test	1	stays	an open under a cipher whose cache's evictor the system refuses a thread
 src/db.rs	opts	vault::tests	test	1	stays	the sealed log's open: a look past a hole in the live log, held to what it found before a later life appended (cipher_holes)
-src/db/pager.rs	the_child_reads_through_a_cache_of_locked_pages	path out of the encryption modules	test	1	stays	the test of a locked cache counts its mapping's resident bytes by the blocks module's count (blocks::resident_of)
+src/db/pager.rs	resident	path out of the encryption modules	test	1	stays	the test of a locked cache counts its mapping's resident bytes by the blocks module's count (blocks::resident_of)
 src/db/vault.rs	LogCipher::by_nonce_whole_each	log record	test	2	stays	the look past a hole by one scan, and the scan before it kept as a test's seam (OLD_LOOK) for the store a writer from before it made
 src/db/vault.rs	Vault::log_begin_v2	log record	test	2	stays	a test's seam: a log file begun in the sealed form with no link
 src/db/vault.rs	a_look_past_a_hole_finds_what_it_found_before_later_lives_appended	log record	test	5	stays	the look past a hole by one scan, and the scan before it kept as a test's seam (OLD_LOOK) for the store a writer from before it made

@@ -225,7 +225,7 @@ fn bytes(d: &Path) -> Vec<(String, Vec<u8>)> {
 /// the call was served names it in the same words.
 #[test]
 fn a_call_a_store_needs_is_refused_by_name_at_its_creation() {
-    use Calls::{All, SharedMaps};
+    use Calls::{Advice, All, SharedMaps};
     let calls = [
         ("mmap", SharedMaps, libc::ENODEV, false),
         ("flock", All(libc::SYS_flock), libc::ENOSYS, false),
@@ -238,6 +238,8 @@ fn a_call_a_store_needs_is_refused_by_name_at_its_creation() {
             true,
         ),
         ("getrandom", All(libc::SYS_getrandom), libc::ENOSYS, true),
+        ("madvise", Advice(libc::MADV_REMOVE), libc::EOPNOTSUPP, true),
+        ("madvise", Advice(libc::MADV_REMOVE), libc::EINVAL, true),
     ];
     for (form, one_file, cipher) in FORMS {
         for (call, refused, code, ciphers) in calls {
