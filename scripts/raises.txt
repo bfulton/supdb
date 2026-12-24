@@ -576,3 +576,4 @@ tests/data/couplings.txt	src/db.rs vault::HELD code	0	1	the temp name a held fil
 tests/data/door.txt	allow src/db.rs RunWalk::doubted	0	1	an open maps a run's file for its last marker, which says what of it a sync covered
 tests/data/sleeps.txt	tests/cipher.rs a_copy_beside_a_store_that_goes_on_is_of_one_moment	0	1	paces a directory's steps against copies made beside it in real time, so that a copy is overtaken in its middle
 tests/data/couplings.txt	src/db.rs cipher code	30	32	the row of merge_read_ahead_cipher among the bounds of the numbers (src/db/bounds.rs): its name and its field
+tests/data/cost-entries.txt	Db::drop_loose_wal_files	0	1	a test seam that drops the handles kept of the loose log files, so that a sync opens one by its name (tests/durable.rs), at no key, entry, block or step of an operation

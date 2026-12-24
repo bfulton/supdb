@@ -466,3 +466,4 @@ Reader::plan_waits_and_retired_from_handle	-	a test seam that reads the plan hol
 Db::pieces_widened	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::piece_names	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::live_ordered	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::drop_loose_wal_files	-	a test seam that drops the handles kept of the loose log files, so that a sync opens one by its name (tests/durable.rs), at no key, entry, block or step of an operation
