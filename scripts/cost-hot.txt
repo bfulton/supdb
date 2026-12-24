@@ -239,7 +239,8 @@ scan_at_probe::scans
 # Declared gains (`+probe,probe: path GAIN`), instructions an operation: what
 # a change adds to a function in the probes named, for something worth more.
 # The function is held as if its base had counted that much more, so it still
-# fails where it gains past it. Two lines on one function add up. A line the
+# fails where it gains past it. Two lines on one function of one probe add up,
+# and the later says so (` adds`). A line the
 # base's list has as well is spent and allows nothing more: the gain is in the
 # base's count by then. One on a function that takes the place of another of its
 # type is its growth past that one, not its whole count. Any later change may remove it. A line is written once
@@ -344,7 +345,7 @@ scan_at_probe::scans
 # batch is committed: a commit with no sync of its own asks how far the helper
 # thread synced and whether it failed, and a batch is held to the section's limit
 # with its marker. 16 instructions a commit of 1,000 keys synced, 41 not.
-+load_durable,commit_durable: supdb::db::Db::commit_direct 0.0160
++load_durable,commit_durable: supdb::db::Db::commit_direct 0.0160 adds
 +load_buffered,commit_buffered: supdb::db::Db::commit_direct 0.0407
 # A write that failed part way is told to the run's writer, which then refuses
 # every later sync, mark and finish: 7 a sync.
@@ -373,7 +374,7 @@ scan_at_probe::scans
 # line (`Fetched::give_back`), which takes them out of every compressed read:
 # the compiler places the scan's loop anew. Reads, counts and scans together
 # cost less.
-+work: supdb::db::Reader::scan 0.8425
++work: supdb::db::Reader::scan 0.8425 adds
 # A store's file is opened without following a link in its place, and so by an
 # open that takes flags: 26 instructions a file, in a function of its own.
 +merge: supdb::bytes::MmapBytes::open_store 0.02
@@ -423,12 +424,11 @@ scan_at_probe::scans
 +shared_rmw: supdb::db::Reader::rmw 5
 +shared_rmw_resized: supdb::db::Reader::rmw 34
 # An open takes what it trusts from the device and not from the page cache: it
-# lists the directory, reads each name's fields, counts the pages the cache
-# holds of each file and makes anew one it cannot drop. Once an open.
-+merge: supdb::db::vault::File::cached_pages 0.221
+# lists the directory, reads each name's fields, drops each file's pages and
+# counts what the cache holds of it after. Once an open.
++merge: supdb::db::vault::File::cached_pages 0.112
 +merge: supdb::db::Db::from_device 0.0112
-+merge: supdb::db::vault::copied_anew 0.0168
-+merge: supdb::db::vault::taken 0.0131
++merge: supdb::db::vault::taken 0.0235
 +merge: supdb::db::vault::names 0.0119
 +merge: supdb::db::Db::id_named 0.0384
 +merge: supdb::db::Db::name_field 0.0325
@@ -487,7 +487,7 @@ scan_at_probe::scans
 +land_many: supdb::db::CopyBuild::new 0.184
 +land_many: supdb::db::BuildCtx::built 1.16
 +land_many: supdb::db::BuildCtx::copy_from_deltas 0.00748
-+land_many: supdb::db::BuildCtx::copy_from_deltas::{closure#2}::{closure#0} 0.243
++land_many: supdb::db::BuildCtx::copy_from_deltas::{closure#2}::{closure#0} 0.243 adds
 +land_many: supdb::blob::Blob::values_at_pieces::{closure#0} 0.504
 +land_many: supdb::db::BlockTable::snap_at 0.997
 +land_many: supdb::db::Reader::build_settled 0.00784
@@ -523,47 +523,35 @@ scan_at_probe::scans
 +land_many: supdb::db::Reader::list_built_bytes 0.0557
 +land_many: supdb::db::Reader::held_bytes 0.00566
 +land_many: supdb::db::Reader::drop_blocks 0.0032
-# The allocator's own work, by what the frees and the aligned blocks of this
-# probe lie beside: functions of the C library, no more calls of the first
-# (81,044 where they were 81,129) and 54 more of the second.
-+land_many: _int_free_merge_chunk 5.48
-+land_many: _int_memalign 2.31
 # The copy a read-modify-write makes of the old value before it is written over
 # (`Replaced::keep`): what the lines of `Reader::rmw` above say of the copy, in
 # the C library's own row.
 +shared_rmw: __memcpy_avx_unaligned_erms 22.22
 +shared_rmw_appended: __memcpy_avx_unaligned_erms 8.18
-# An open gives back what it does not trust by ranges, and asks after each how
-# many of its pages the cache still holds (`vault::taken`,
-# `vault::File::cached_pages`). Once an open and a file.
-+merge: supdb::db::vault::File::cached_pages 0.336
-+merge: supdb::db::vault::File::in_memory 0.0243
-+merge: supdb::db::vault::File::written_back 0.038
-+merge: supdb::db::vault::taken 0.0765
 # The fixed work of a run (opens, seals, commits of a batch, files: the checks
 # of an open's options and manifest, the fields asked of a file, the arms that
 # keep a failure) counts more in each of these, from under a hundred
 # instructions to some thousands over the whole of a probe. They are sums, and
 # no cause of any one was read.
 +commit_buffered: std::sys::fs::unix::try_statx 0.0337
-+commit_buffered: supdb::bytes::store_open 0.0103
++commit_buffered: supdb::bytes::store_open 0.0103 adds
 +commit_buffered: supdb::db::AlignedWriter::landed 0.00728
-+commit_buffered: supdb::db::Db::commit_direct 0.00798
++commit_buffered: supdb::db::Db::commit_direct 0.00798 adds
 +commit_durable: std::sys::fs::unix::try_statx 0.00337
 +commit_durable: supdb::db::AlignedWriter::landed 0.00765
 +commit_durable: supdb::db::AlignedWriter::stream_hash 0.00629
-+commit_durable: supdb::db::Db::commit_direct 0.0107
-+commit_durable: supdb::db::SegmentWriter::sync 0.00234
++commit_durable: supdb::db::Db::commit_direct 0.0107 adds
++commit_durable: supdb::db::SegmentWriter::sync 0.00234 adds
 +land: std::sys::fs::symlink_metadata 0.0345
 +land: std::sys::fs::unix::try_statx 0.0337
 +land: supdb::db::ByteArena::grow_tail 0.0013
 +land: supdb::db::Maint::cover_inputs 0.00839
 +land: supdb::db::Maint::dir_sync 0.00235
-+land: supdb::db::Maint::promote_ranges 0.000728
++land: supdb::db::Maint::promote_ranges 0.000728 adds
 +land: supdb::db::MemTable::new_with 0.00194
 +land: supdb::db::Reader::drop_blocks 0.000798
-+land: supdb::db::Reader::held_bytes 0.000657
-+land: supdb::db::Reader::merge_due_in 0.0149
++land: supdb::db::Reader::held_bytes 0.000657 adds
++land: supdb::db::Reader::merge_due_in 0.0149 adds
 +land: supdb::db::Reader::settle_room 0.000728
 +land: supdb::db::Reader::start_ahead 0.00092
 +land: supdb::db::manifest_encode_body 0.000909
@@ -576,11 +564,11 @@ scan_at_probe::scans
 +land_many: supdb::flatindex::MappedBlocks::parse 0.092
 +load_buffered: supdb::bytes::store_open 0.0561
 +load_buffered: supdb::db::Db::create 0.016
-+load_buffered: supdb::db::Db::create::{closure#6} 0.147
++load_buffered: supdb::db::Db::create::{closure#6} 0.147 adds
 +load_buffered: supdb::db::Reader::merge_due_in 0.0119
 +load_buffered: supdb::db::check_options 0.0565
 +load_buffered: supdb::db::fenced_fields 0.0387
-+load_durable: supdb::db::Db::commit_direct 0.0119
++load_durable: supdb::db::Db::commit_direct 0.0119 adds
 +load_durable: supdb::db::Db::create::{closure#6} 0.0149
 +merge: supdb::db::manifest_parse_with 0.0139
 +read: supdb::blob::Blob::read_all_fixed_hashed 0.00564

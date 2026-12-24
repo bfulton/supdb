@@ -593,6 +593,19 @@ if grep -q '^cipher = \[\]' "$HEAD_TREE/Cargo.toml"; then
 fi
 status=0
 : >"$W/out/seen"
+# The list's lines that bound a function or take it out, each of a function its
+# probes' binaries have. One with no probe's name is of the probes counted
+# whole together, and is asked for in a run of them all.
+set --
+for p in $PROBES; do
+    spec=$(probe "$p")
+    b=$(echo "$spec" | cut -d'|' -f3)
+    [ -s "$W/out/syms.$b" ] || nm -C "$BIN/head/$b" >"$W/out/syms.$b" || exit 2
+    mode=whole
+    [ -z "$(echo "$spec" | cut -d'|' -f2)" ] && [ "$WHOLE" = 1 ] || mode=toggle
+    set -- "$@" "$p=$mode=$W/out/syms.$b"
+done
+python3 "$ROOT/scripts/cost-diff.py" gone "$ROOT/scripts/cost-hot.txt" "$@" || status=1
 # The list as the base has it, whose declared gains are in its count
 # (scripts/cost-diff.py); empty where it had none.
 : >"$W/out/base.hot"
