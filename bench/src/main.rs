@@ -150,11 +150,18 @@ long   passes of minutes, read by the second (DESIGN.md, Long passes), each a pr
        --show  print a row's tables, and with --figures draw its figures into DIR
        --row   run what this row lacks of --runs, which the same binary wrote on a machine
                of the same class
-gate   compares ROW to the last ten rows of its class and scale under runs/ (--runs, default runs);
-       exits 1 if any quantity is worse than every one of them, or if the row carries a pass
-       killed under its bound; 3, not judged, where no engine cell had ten prior rows of its
-       class or a control withheld an engine cell's verdict, which is no pass; 2 where the
-       row could not be read
+gate   compares each cell of ROW to the last ten rows of its class and scale under runs/ (--runs,
+       default runs) that hold its arm at its size; exits 4 where the row is no whole
+       measurement: a cold cell refused in every rep, a pass that did nothing or was under the
+       minimum, a cell of the engine's all ten hold and it lacks, or less than its run was asked
+       for; else 1 if any quantity is worse than every one of the ten, or if the row carries a
+       pass killed under its bound or mixes that ran under a limit; 3, not judged, where no
+       engine cell had ten prior rows of its class or a control withheld an engine cell's
+       verdict, which is no pass; 2 where the row could not be read
+       --cut   the row is some of a run's sizes or arms by plan: the cells of an arm at a size
+               it holds nothing of are not missed
+       --pass-limit with --cut, the limit in seconds its mixes were to run under, which then
+               fails nothing
 figures draws every figure for the latest row of each class at --scale (default full) into
        --out (default figures), from --runs (default runs)
 cells  where the engine stands against each comparator, from the rows the figures are drawn
