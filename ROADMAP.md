@@ -1000,6 +1000,10 @@ Work on what holds the engine, not on the engine itself.
   file it concerns.
 - **A budget for the wasm module's size.** Done when `web/build.sh` fails past a
   declared size.
+- **FASTER's fetched sources are named by their pin alone.** git ignores them, so
+  an edit of them by hand is in a binary whose stamp does not say it. Done when
+  `bench/scripts/faster.sh` records a hash of what it fetched and
+  `bench/build.rs` and `bench/scripts/pair.sh` hold the sources to it.
 
 ### The source
 
