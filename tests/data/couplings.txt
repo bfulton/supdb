@@ -526,3 +526,7 @@ src/db/vault.rs	an_envelope_that_fails_leaves_no_file	seg/ord/form ident	test	10
 src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	cipher	test	4	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
 src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	crypt	test	2	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
 src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	vault::tests	test	1	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
+src/db.rs	Db::room_of	cipher	code	1	stays	what others hold of a store's room leaves shared memory out where its plaintext may be in it, which the platform's reading does not tell apart (Db::room_of)
+src/db.rs	Db::room_of	crypt	code	2	stays	what others hold of a store's room leaves shared memory out where its plaintext may be in it, which the platform's reading does not tell apart (Db::room_of)
+src/db.rs	Db::settle	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	Maint::join_z_finishes	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
