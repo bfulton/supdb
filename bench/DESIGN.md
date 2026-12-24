@@ -248,6 +248,11 @@ of the last-level cache, and its bursts a burst where every other arm's follow
 scans. The step brings every arm to the state the arm with no scans already
 begins in, and [`EVIDENCE.md`](EVIDENCE.md) has what it moves.
 
+`scan-mixed` has two shapes on `supdb-nocache` at the small rungs: a rep whose
+segments the first family left merged into the partitions reads several times
+one with a sealed segment still beside them, and which of the two a rep meets
+is where the last merge fell ([the count](EVIDENCE.md#the-two-shapes-of-scan-mixed)).
+
 A row from before the families had these names calls them `ycsb-A..F` and
 `ycsbs-A..F`, and is read under these (`Row::read`): the cells are the same.
 

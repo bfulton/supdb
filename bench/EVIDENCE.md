@@ -451,6 +451,23 @@ reps (`python3 bench/scripts/pass_length.py cost
 bench/runs/quick/20261204T190351Z-f22b2fc.json`). A `full` row pays the same up to
 300,000 keys and little above, and an `ooc` row almost nothing.
 
+### The two shapes of scan-mixed
+
+`supdb-nocache` has no block cache, and at ten thousand keys its threaded scans
+after the mixes read at one of two rates. What separates the reps is the sealed
+segments not yet merged into the partitions (`pieces`) when the scans begin, in
+60 reps of `SUPDB_MIX_COUNTERS=1 SUPDB_SCAN_COUNTERS=1 bench run --scale quick
+--arms supdb-nocache --bottom 10000 --top 10000 --reps 60 --passes
+load,mixes,scan-mixed`, at `6065181f`:
+
+| segments beside the partitions | reps | M entries/s, two threads | three threads |
+|---|---|---|---|
+| none | 5 | 132-216 | 259-296 |
+| one to three | 55 | 13-38 | 20-56 |
+
+The table is no part of it: it holds at most 150 keys in every rep of either
+kind.
+
 ### The limit on a mix, counted
 
 A run may cap how long a mix makes its operations (`bench run --pass-limit
