@@ -222,46 +222,104 @@ fn a_stopped_build_of_a_release_puts_the_lock_file_back() {
     }
 }
 
-/// A pairing by hand is of the tree's own binary, or of one the caller names,
-/// and its head file has the binary's stamp first.
+/// A pairing by hand is of the tree's own binary, or of one the caller names;
+/// its head file has the binary's stamp first; and a second sitting's binary is
+/// the first's, wherever the tree has gone since.
 #[test]
 fn a_pairing_by_hand_is_of_the_trees_binary_or_a_named_one() {
     let dir = scratch("byhand");
-    let head = Command::new("git").args(["rev-parse", "HEAD"]).output();
-    let head = said(&head.unwrap()).1.trim().to_string();
-    let run = |sha: &str, named: bool| {
+    // A tree of its own, whose commits and edits are this test's.
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(tree.join("bench/scripts")).unwrap();
+    std::fs::create_dir_all(tree.join("src")).unwrap();
+    std::fs::write(tree.join("src/lib.rs"), "one").unwrap();
+    let pair = tree.join("bench/scripts/pair.sh");
+    std::fs::copy(script("pair.sh"), &pair).unwrap();
+    stub(
+        &tree.join("bench/scripts/target.sh"),
+        &format!("echo '{}'", dir.join("target").display()),
+    );
+    let git = |args: &[&str]| {
+        let who = [
+            "user.name=t",
+            "user.email=t@localhost",
+            "commit.gpgsign=false",
+        ];
+        let mut c = Command::new("git");
+        c.current_dir(&tree)
+            .args(who.iter().flat_map(|w| ["-c", w]));
+        let (code, out, err) = said(&c.args(args).output().unwrap());
+        assert_eq!(code, Some(0), "{args:?}: {err}");
+        out.trim().to_string()
+    };
+    let commit = || {
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "x", "--allow-empty"]);
+        git(&["rev-parse", "HEAD"])
+    };
+    git(&["init", "-q"]);
+    let one = commit();
+    let head = dir.join("out/a-vs-b-1-head.txt");
+    let run = |sha: &str, named: bool, resume: bool| {
         let at = dir.join("target/release/bench");
-        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-        stub(
-            &at,
-            &format!(
-                "case $1 in stamp) echo '{sha} rustc; flags';; *) echo '1 quantities: x';; esac"
-            ),
-        );
+        let stamp = match sha {
+            "" => "exit 2".to_string(),
+            _ => format!("echo '{sha} rustc; flags'"),
+        };
+        let text = format!("case $1 in stamp) {stamp};; *) echo '1 quantities: x';; esac");
+        stub(&at, &text);
         let mut c = Command::new("sh");
-        c.arg(script("pair.sh")).args(["a", "b", "1"]);
+        c.arg(&pair).args(["a", "b", "1"]);
         c.env("OUT", dir.join("out"));
-        c.env("CARGO_TARGET_DIR", dir.join("target"));
-        c.env_remove("BIN");
+        c.env_remove("BIN").env_remove("RESUME");
         if named {
             c.env("BIN", &at);
         }
-        let out = said(&c.output().unwrap());
-        let _ = std::fs::remove_file(&at);
-        out
+        if resume {
+            c.env("RESUME", "1");
+        }
+        said(&c.output().unwrap())
     };
     let first = || {
-        let text = std::fs::read_to_string(dir.join("out/a-vs-b-1-head.txt")).unwrap();
+        let text = std::fs::read_to_string(&head).unwrap();
         text.lines().next().unwrap().to_string()
     };
-    let (code, _, err) = run("0000000", false);
-    assert_eq!(code, Some(2), "{err}");
-    assert!(err.contains("is of 0000000"), "{err}");
+    let stamped = |sha: &str| format!("{sha} rustc; flags");
+    let refused = |sha: &str, named, resume, why: &str| {
+        let (code, _, err) = run(sha, named, resume);
+        assert_eq!(code, Some(2), "{sha}: {err}");
+        assert!(err.contains(why), "{sha}: {err}");
+    };
+    let runs = |sha: &str, named, resume| {
+        let (code, _, err) = run(sha, named, resume);
+        assert_eq!(code, Some(0), "{sha}: {err}");
+    };
+    let dirty = format!("{one}-dirty");
+    refused("0000000", false, false, "is of 0000000");
+    refused(&dirty, false, false, "build it, or name it");
+    refused("", false, false, "is of no stamp: ");
     assert!(!dir.join("out").exists());
-    for (sha, named) in [(head.as_str(), false), ("0000000", true)] {
-        let (code, _, err) = run(sha, named);
-        assert_eq!(code, Some(0), "{err}");
-        assert_eq!(first(), format!("{sha} rustc; flags"));
+    // One the caller names is what the head file says of it.
+    for sha in ["0000000", &dirty] {
+        runs(sha, true, false);
+        assert_eq!(first(), stamped(sha));
     }
+    runs("", true, false);
+    assert!(first().starts_with("no stamp: "), "{}", first());
+    runs(&one, false, false);
+    assert_eq!(first(), stamped(&one));
+    // Taken up at a later commit: the first sitting's binary and no other.
+    let two = commit();
+    assert_ne!(one, two);
+    runs(&one, false, true);
+    runs(&one, true, true);
+    for named in [false, true] {
+        refused(&two, named, true, &format!("under way is of {one}"));
+    }
+    assert_eq!(first(), stamped(&one));
+    // The tree's own binary beside sources edited since.
+    std::fs::write(tree.join("src/lib.rs"), "two").unwrap();
+    refused(&two, false, false, "sources are edited since");
+    runs(&two, true, false);
     std::fs::remove_dir_all(&dir).unwrap();
 }
