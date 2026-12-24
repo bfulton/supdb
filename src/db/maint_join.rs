@@ -68,6 +68,47 @@ fn join_run(sizes: &[Option<u64>], cap: u64) -> Option<std::ops::Range<usize>> {
     best
 }
 
+/// What `join_run` picks a join from: each partition's file's bytes, `None`
+/// for one that is not under `small`, that a piece lies over, or that has no
+/// neighbour it may be joined with. None (0) for one of no key: what a
+/// merge's cut goes by is the file, and not the keys and values in it, of
+/// which a file of short ones is many times the bytes.
+///
+/// `held` answers from memory, 0 for a partition of no key and `None` for one
+/// kept out. The pieces are placed and the files asked only where two side by
+/// side pass it, which over many partitions of a full size is never.
+fn join_sizes<'a, R: Ranged>(
+    parts: &[R],
+    pieces: impl Iterator<Item = (&'a [u8], &'a Option<Vec<u8>>)>,
+    small: u64,
+    held: impl Fn(usize, &R) -> Option<u64>,
+    file: impl Fn(&R) -> Option<u64>,
+) -> Vec<Option<u64>> {
+    let under = |bytes: u64| bytes == 0 || bytes < small;
+    let mut may: Vec<Option<u64>> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| held(i, p).filter(|&b| under(b)))
+        .collect();
+    if !may.windows(2).any(|w| w[0].is_some() && w[1].is_some()) {
+        return Vec::new();
+    }
+    for (lo, hi) in pieces {
+        may[fences_met(parts, lo, hi)].fill(None);
+    }
+    let size = |(i, p): (usize, &R)| {
+        let near = |j: usize| may.get(j).is_some_and(|m| m.is_some());
+        if !(near(i + 1) || (i > 0 && near(i - 1))) {
+            return None;
+        }
+        match may[i]? {
+            0 => Some(0),
+            _ => file(p).map(|b| b.max(1)).filter(|&b| b < small),
+        }
+    };
+    parts.iter().enumerate().map(size).collect()
+}
+
 /// The partitions a merge from every key is cut into, of the `asked` its
 /// bytes come to at the size a partition is asked to be: no more than one
 /// for each thousand of its `keys`, the fewest a later merge leaves a
@@ -109,42 +150,14 @@ impl Maint {
         let held: u64 = segs[..np].iter().map(|p| p.data).sum();
         let least = most.min(SEAL_CAP_FLOOR as u64);
         let small = (held / JOIN_PARTS).clamp(least / JOIN_SMALL, most / JOIN_SMALL);
-        // Whether each may be joined, by what is in memory: the pieces are
-        // placed over them last, and only where two side by side are small.
-        let mut may: Vec<bool> = segs[..np]
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                (i + 1 < np || last)
-                    && (p.blob.keys() == 0 || p.data < small)
-                    && !out.contains(&p.name)
-            })
-            .collect();
-        if !may.windows(2).any(|w| w[0] && w[1]) {
-            return Ok(false);
-        }
-        for s in &segs[np..] {
-            may[fences_met(&segs[..np], &s.lo, &s.hi)].fill(false);
-        }
-        // Each partition's file's bytes where it and a neighbour may be,
-        // none for one of no key: what a merge's cut goes by, and not its
-        // keys and values, of which a file of short ones is many times the
-        // bytes.
-        let sizes: Vec<Option<u64>> = segs[..np]
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let beside = (i > 0 && may[i - 1]) || may.get(i + 1) == Some(&true);
-                if !(may[i] && beside) {
-                    return None;
-                }
-                if p.blob.keys() == 0 {
-                    return Some(0);
-                }
-                let bytes = vault::len(self.dir.join(&p.name)).ok()?;
-                (bytes < small).then_some(bytes.max(1))
-            })
-            .collect();
+        let (parts, pieces) = segs.split_at(np);
+        let pieces = pieces.iter().map(|s| (s.lo.as_slice(), &s.hi));
+        let held = |i: usize, p: &std::sync::Arc<Seg>| {
+            let may = (i + 1 < np || last) && !out.contains(&p.name);
+            may.then(|| if p.blob.keys() == 0 { 0 } else { p.data.max(1) })
+        };
+        let file = |p: &std::sync::Arc<Seg>| vault::len(self.dir.join(&p.name)).ok();
+        let sizes = join_sizes(parts, pieces, small, held, file);
         if !sizes.windows(2).any(|w| w[0].is_some() && w[1].is_some()) {
             return Ok(false);
         }
@@ -1261,6 +1274,82 @@ mod join_runs {
         }
         assert!(most <= 24, "{most} partitions");
         assert!(written <= 7 * 10_000, "{written} written");
+    }
+
+    /// What a landing finds to join is what a plain look finds, every piece
+    /// asked of every partition: over drawn stores, of partitions empty,
+    /// under the bound, at it and over it, in memory and in their files, some
+    /// kept out, under pieces cut at the partitions' fences and at others.
+    #[test]
+    fn what_may_be_joined_is_what_a_plain_look_finds() {
+        const SMALL: u64 = 100;
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let (mut met, mut none, mut at, mut wide) = (0, 0, 0, 0);
+        for round in 0..20_000 {
+            let n = below(9) as usize;
+            // Partition `i` is from key 2i to 2i + 2, the ends open.
+            let cut = |k: usize| vec![b'a' + k as u8];
+            let range = |a: usize, b: usize| -> Fence {
+                let lo = if a == 0 { Vec::new() } else { cut(a) };
+                (lo, (b < 2 * n).then(|| cut(b)))
+            };
+            let parts: Vec<Fence> = (0..n).map(|i| range(2 * i, 2 * i + 2)).collect();
+            let sizes = [0, 1, 50, SMALL - 1, SMALL, SMALL + 1];
+            let mut drawn = || match below(8) {
+                0 => None,
+                d => sizes.get(d as usize - 1).copied().or(Some(1)),
+            };
+            let held: Vec<Option<u64>> = (0..n).map(|_| drawn()).collect();
+            let file: Vec<Option<u64>> = (0..n).map(|_| drawn()).collect();
+            let mut pieces: Vec<Fence> = Vec::new();
+            for _ in 0..below(3) * u64::from(n > 0) {
+                let a = below(2 * n as u64) as usize;
+                let b = a + 1 + below((2 * n - a) as u64) as usize;
+                wide += usize::from(b - a > 2);
+                pieces.push(range(a, b));
+            }
+            let pick = |i: usize| {
+                let (h, p) = (held[i]?, &parts[i]);
+                let over = |s: &Fence| fences_overlap(&s.0, &s.1, &p.0, &p.1);
+                if pieces.iter().any(over) || (h != 0 && h >= SMALL) {
+                    return None;
+                }
+                match h {
+                    0 => Some(0),
+                    _ => file[i].filter(|&b| b < SMALL).map(|b| b.max(1)),
+                }
+            };
+            let plain: Vec<Option<u64>> = (0..n).map(pick).collect();
+            // One with no neighbour to join is as one that may not be.
+            let paired = |s: &[Option<u64>]| -> Vec<Option<u64>> {
+                let is = |i: usize| s.get(i).is_some_and(|b| b.is_some());
+                let keep = |i: usize| s[i].filter(|_| is(i + 1) || (i > 0 && is(i - 1)));
+                (0..s.len()).map(keep).collect()
+            };
+            let index = |p: &Fence| parts.iter().position(|q| q == p).unwrap();
+            let over = pieces.iter().map(|s| (s.0.as_slice(), &s.1));
+            let mut got = join_sizes(&parts, over, SMALL, |i, _| held[i], |p| file[index(p)]);
+            if got.is_empty() {
+                none += 1;
+                got.resize(n, None);
+            }
+            let plain = paired(&plain);
+            assert_eq!(
+                paired(&got),
+                plain,
+                "round {round}: {held:?} in memory, {file:?} in files, under {pieces:?}"
+            );
+            met += usize::from(plain.iter().any(|s| s.is_some()));
+            at += usize::from(held.contains(&Some(SMALL)));
+        }
+        let counts = [met, none, at, wide];
+        assert!(counts.iter().all(|&c| c > 1_000), "premise: {counts:?}");
     }
 
     /// A join takes no more partitions than its mappings may be, and the
