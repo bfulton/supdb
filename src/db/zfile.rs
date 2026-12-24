@@ -16352,6 +16352,93 @@ mod tests {
         }
     }
 
+    /// A page changed after its check may give a changed byte: never a panic,
+    /// and never an error, whichever byte it is and whatever is asked. One
+    /// page of each shape, its header, its directory and the bytes after them,
+    /// and bytes from the rest of it, each changed four ways under every read.
+    #[test]
+    fn no_byte_of_a_page_that_changed_after_its_check_is_a_panic_or_an_error() {
+        let mut rng = Rng(5);
+        let noise: Vec<Rec> = (0..600)
+            .map(|i| (format!("{i:016}").into_bytes(), vec![rng.bytes(124)], false))
+            .collect();
+        for (name, recs, coding, raw) in [
+            ("sweep-block", suite(1200, 9), ZCODING_BLOCK, false),
+            ("sweep-stored", noise, ZCODING_BLOCK, false),
+            ("sweep-rec", suite(1200, 9), ZCODING_RECORD, false),
+            ("sweep-raw", suite(1200, 9), ZCODING_RECORD, true),
+            ("sweep-shapes", shapes(), ZCODING_BLOCK, false),
+            ("sweep-shapes-raw", shapes(), ZCODING_RECORD, true),
+        ] {
+            let mut c = Changed::new(Fixture::with_shape(name, recs, 1 << 20, coding, raw));
+            let (first, count) = (c.first, c.count);
+            let mut damaged = 0;
+            let bytes = (0..320).chain((320..ZPAGE).step_by(19));
+            for at in bytes {
+                for flip in [0x01u8, 0x04, 0x40, 0xff] {
+                    c.set(at, c.good(at) ^ flip);
+                    for read in 0..9 {
+                        for rank in [first, first + count / 3, first + count - 1] {
+                            let what = format!("{name}: byte {at} ^ {flip:#x}, read {read}");
+                            let (memo, zfile, raw) = (&c.fx.memo, &c.zfile, &c.fx.blob);
+                            let key = &c.fx.recs[rank].0;
+                            let mut v = |_: &[u8]| ();
+                            let mut kv = |_: &[u8], _: &[u8]| ();
+                            let r = match read {
+                                0 => zfile.read_all(memo, raw, key, &mut v).map(|_| ()),
+                                1 => zfile.values_at(memo, raw, rank, &mut v).map(|_| ()),
+                                2 => zfile
+                                    .scan_at(memo, raw, rank, count + 2, &mut kv)
+                                    .map(|_| ()),
+                                3 => {
+                                    let _ = (zfile.count(memo, key), zfile.seek(memo, key));
+                                    let _ = zfile.owner_span(key);
+                                    let _ = zfile.key_at_into(memo, rank, &mut Vec::new());
+                                    Ok(())
+                                }
+                                4 => {
+                                    let mut cur = ZCursor::at(memo, zfile, raw, rank);
+                                    (0..6).try_for_each(|_| {
+                                        let _ = cur.key();
+                                        let r = cur.values(&mut v).map(|_| ());
+                                        cur.advance();
+                                        r
+                                    })
+                                }
+                                5 => ZCursor::at(memo, zfile, raw, first)
+                                    .walk_until(Some(key), count + 2, &mut kv)
+                                    .map(|_| ()),
+                                6 => ZCursor::at(memo, zfile, raw, rank)
+                                    .walk_until(None, 4, &mut kv)
+                                    .map(|_| ()),
+                                7 => match ZCursor::seek(memo, zfile, raw, key) {
+                                    Ok(mut cur) => cur.walk_until(None, 2, &mut kv).map(|_| ()),
+                                    Err(_) => Ok(()),
+                                },
+                                _ => {
+                                    let mut cur = ZCursor::unplaced(memo, zfile, raw);
+                                    let _ = cur.skip_to(key);
+                                    let _ = cur.key();
+                                    Ok(())
+                                }
+                            };
+                            if let Err(e) = r {
+                                panic!("{what}: {e}");
+                            }
+                        }
+                        if c.zfile.damaged() {
+                            damaged += 1;
+                            c.fresh();
+                            c.set(at, c.good(at) ^ flip);
+                        }
+                    }
+                }
+                c.set(at, c.good(at));
+            }
+            assert!(damaged > 1000, "{name}: {damaged} changes met as damage");
+        }
+    }
+
     #[test]
     fn a_verified_page_that_changes_underneath_is_never_answered_absent() {
         // Bit rot after the first decode: the page is read as verified, so
