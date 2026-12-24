@@ -1193,6 +1193,14 @@ fn a_reads_rest_waits_for_a_cache_another_reader_holds() {
     // The other handle first: a handle made over a backlog settles it
     // where it is made.
     let g = db.reader().unwrap();
+    // The writer's rests cost it nothing here, so that no fill of a commit's
+    // is given up, however far behind the evictor is: the forms would go with
+    // it, and the scan have none to settle the backlog into.
+    SAID_RESTS.set(Some(SaidRests {
+        work: [std::time::Duration::ZERO; 2],
+        rest: std::time::Duration::ZERO,
+        made: 0,
+    }));
     for (c, i) in (0..n).step_by(60).enumerate() {
         db.append(&key(i), &val(i, 1));
         if c % 100 == 99 {
@@ -1217,7 +1225,13 @@ fn a_reads_rest_waits_for_a_cache_another_reader_holds() {
         unfiled + 200 >= written,
         "{unfiled} of the backlog's {written} writes left for the scan to settle"
     );
+    SAID_RESTS.set(None);
     let pager = db.shared.pager.clone().expect("a store under a cipher");
+    assert_eq!(
+        pager.counts().given_up,
+        0,
+        "premise: forms for the scan to settle into"
+    );
     let first = key(n - 1);
     std::thread::scope(|s| {
         // The other reader, inside its callback until the channel's

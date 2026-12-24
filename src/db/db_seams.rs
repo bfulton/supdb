@@ -736,10 +736,15 @@ impl Reader {
     /// The builder `a` told to stop and joined, its forms dropped, and its
     /// panic answered.
     pub(super) fn end_builder(&self, mut a: Ahead) -> Option<ThreadPanic> {
+        let h = a.handle.take();
+        // Before the word, which the thread may hear and end by at once.
+        let ran = h.as_ref().is_some_and(|h| !h.is_finished());
         a.stop
             .store(AHEAD_STOP, std::sync::atomic::Ordering::Relaxed);
-        let h = a.handle.take()?;
-        if !h.is_finished() {
+        let h = h?;
+        #[cfg(feature = "testing")]
+        hold_wait(|| self.shared.ahead_hold.load(AtomicOrdering::Acquire) && !h.is_finished());
+        if ran {
             self.shared.forms_events[2].fetch_add(1, AtomicOrdering::Relaxed);
         }
         self.builder_joined(h).err()
@@ -2288,7 +2293,8 @@ impl Db {
     /// A test's: while `on`, a builder ahead waits with the first forms it
     /// has built in hand and none sent, so that the scan that started it
     /// returns with none of them installed, whichever thread runs first. A
-    /// builder that is stopped or whose store is crashed waits no longer.
+    /// builder that is stopped or whose store is crashed waits no longer; and
+    /// whoever stops it goes on once it has ended.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_ahead(&self, on: bool) {
