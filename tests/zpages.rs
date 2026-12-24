@@ -16476,6 +16476,20 @@ fn the_controller_serves_the_hottest_partition_raw_within_the_budget() {
         let hot = keys_of_partition(&db, &model, 2);
         let heat = |db: &Db| heat_up(db, &hot, 100_000);
         if on {
+            // A snapshot held across the release and the way back, which
+            // keeps the form file the release takes out: it serves again,
+            // and no file is mapped a second time beside it.
+            let holds = db.reader().unwrap();
+            holds.set_isolation(supdb::Isolation::Snapshot);
+            let starts = || {
+                std::fs::read_to_string("/proc/self/maps")
+                    .unwrap()
+                    .lines()
+                    .filter(|l| l.contains(dir.to_str().unwrap()) && l.contains("zpg-"))
+                    .filter(|l| l.split_ascii_whitespace().nth(2) == Some("00000000"))
+                    .count()
+            };
+            let mapped = starts();
             // The release share of the budget filled by the form files
             // themselves: no room for a raw partition.
             inject.set_budget(total * 100 / 75 + 1);
@@ -16665,6 +16679,8 @@ fn the_controller_serves_the_hottest_partition_raw_within_the_budget() {
                 "{what}: the way back: {c:?}"
             );
             check(&r, &model, &hot, &format!("{what}: served again"));
+            check(&holds, &model, &hot, &format!("{what}: a snapshot's"));
+            assert_eq!(starts(), mapped, "{what}: one mapping a form file");
         } else {
             inject.set_budget(total * 4);
             for _ in 0..3 {

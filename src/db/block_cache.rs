@@ -896,7 +896,7 @@ pub(super) struct WideBlock {
     /// (`FORM_RUN_MAX`, `form_room`), so no count of walks buys a copy.
     pub(super) heavy: bool,
     /// Wide, and `heavy`, because the handle had no room for a form
-    /// (`Reader::no_room`): built once it has (`Reader::room_now`).
+    /// (`Reader::short_of_room`): built once it has (`Reader::room_now`).
     pub(super) short: bool,
 }
 

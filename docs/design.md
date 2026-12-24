@@ -370,10 +370,9 @@ outputs of a merge beside its inputs, until it lands; the log and one
 retired file of it; and a compact form where one is built, which is a second
 copy.
 
-**A held snapshot** keeps every file, table and version that was retired
-after it was taken, until it is released. Rewriting the store under a
-snapshot therefore keeps the old store as well, in memory for what was in
-tables and on disk for what was in files. The writer never waits for it.
+**A held snapshot** keeps the files, tables and versions it reads until its
+release: rewriting the store keeps the old one beside the new, and rewriting
+it again keeps no more.
 
 These are derived from the code. What the suite measures of them is
 `device_read_bytes_per_op`, `device_bytes_per_byte` over the ordered load,
@@ -479,9 +478,11 @@ and merges, each by one compare-and-swap.
 Memory is reclaimed by epochs. A reader pins before each operation by
 recording the current epoch in its own slot of a reader table. A publisher
 that replaces something bumps the epoch, and frees what it replaced once no
-reader is pinned before the bump. Neither side waits for the other: a pin
-holds memory and nothing else. Only a cipher's cache waits for readers,
-before it frees plaintext it lent them.
+reader pinned before the bump reaches it. Neither side waits for the other:
+a pin holds memory alone, a snapshot's nothing published after it. Past a
+quarter of the cache's budget in replaced forms a pin holds, the writer
+publishes none. Only a cipher's cache waits for readers, before it frees
+plaintext it lent them.
 
 The pin and the publisher's sweep are each a store and then a load of the
 other side's word, the store-buffering shape, ordered by sequentially

@@ -103,9 +103,14 @@ impl Reader {
             asked: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            upto: std::cell::Cell::new(u64::MAX),
+            reaching: std::cell::Cell::new(false),
+            look_slot: std::cell::Cell::new(None),
+            moved_pin: std::cell::Cell::new(None),
             moved: std::cell::Cell::new(None),
             moved_under: std::cell::RefCell::new(Vec::new()),
             cursors: std::cell::Cell::new(0),
+            cursor_upto: std::cell::Cell::new(false),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),
@@ -170,9 +175,14 @@ impl Reader {
                 asked: std::cell::Cell::new(Isolation::Dirty),
                 page_snap: std::cell::Cell::new(false),
                 snap_owed: std::cell::Cell::new(false),
+                upto: std::cell::Cell::new(u64::MAX),
+                reaching: std::cell::Cell::new(false),
+                look_slot: std::cell::Cell::new(None),
+                moved_pin: std::cell::Cell::new(None),
                 moved: std::cell::Cell::new(None),
                 moved_under: std::cell::RefCell::new(Vec::new()),
                 cursors: std::cell::Cell::new(0),
+                cursor_upto: std::cell::Cell::new(false),
                 held: AtomicPtr::new(std::ptr::null_mut()),
                 wm: std::cell::Cell::new(SEE_ALL),
                 opts: self.opts.clone(),
@@ -313,9 +323,14 @@ impl Reader {
             asked: std::cell::Cell::new(Isolation::Latest),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            upto: std::cell::Cell::new(u64::MAX),
+            reaching: std::cell::Cell::new(false),
+            look_slot: std::cell::Cell::new(None),
+            moved_pin: std::cell::Cell::new(None),
             moved: std::cell::Cell::new(None),
             moved_under: std::cell::RefCell::new(Vec::new()),
             cursors: std::cell::Cell::new(0),
+            cursor_upto: std::cell::Cell::new(false),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),
@@ -2859,6 +2874,11 @@ impl Db {
     ///
     /// Every thread the store made is joined before close returns, and
     /// before a drop does.
+    ///
+    /// A store gives the memory it freed back to the system through the C
+    /// library's allocator (`malloc_trim`, on Linux with glibc), as it runs
+    /// and once more here. The whole process shares that allocator: while
+    /// it gives pages back, another thread's `malloc` or `free` may wait.
     ///
     /// A handle's read goes on past the close, over the store as it ended.
     /// Its write (`Reader::put`) is refused once the store has closed or

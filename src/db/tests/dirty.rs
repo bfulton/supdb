@@ -16,6 +16,12 @@ pub(super) enum At {
     /// A read under `Isolation::Dirty` between the write log's length and
     /// the write it names (`MemTable::written_at`).
     LogRead,
+    /// The writer with a dropped batch's key put back in the live table and
+    /// not yet logged again (`MemTable::unlink_staged`).
+    HeadBack,
+    /// The writer with a commit's batch lent to the upkeep and not yet
+    /// synced (`Db::commit`).
+    BeforeSync,
 }
 
 type Look = (At, Box<dyn FnOnce()>);
@@ -35,7 +41,7 @@ pub(super) fn look(at: At) {
     }
 }
 
-fn set_look(at: At, look: impl FnOnce() + 'static) {
+pub(super) fn set_look(at: At, look: impl FnOnce() + 'static) {
     LOOK.with(|l| *l.borrow_mut() = Some((at, Box::new(look))));
 }
 
@@ -291,4 +297,82 @@ fn a_dirty_read_does_not_wait_for_a_writer_that_panicked() {
     reader.join().unwrap();
     db.crash();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A read under `Isolation::Dirty` begun while the writer drops a batch from
+/// the table where it lies answers every key with what was committed or what
+/// was staged: at each key put back, where the log's last entry names a key
+/// whose newest chunk is older than other keys' committed ones, or one that
+/// holds none.
+#[test]
+fn a_dirty_read_begun_while_a_batch_is_dropped_reads_every_committed_key() {
+    let keys = [&b"a"[..], b"b", b"c", b"d", b"new"];
+    for last in keys {
+        let name = String::from_utf8_lossy(last).into_owned();
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-dirty-drop-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            direct_ingest: false,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        // One key's committed value in a segment, the others' in the table.
+        db.append(b"d", b"old");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        for k in &keys[..3] {
+            db.append(k, b"old");
+        }
+        // Enough beside them that the batch is not weighed over it.
+        db.append(b"zz", &[b'v'; 4000]);
+        db.commit().unwrap();
+        let dirty = db.reader().unwrap();
+        dirty.set_isolation(Isolation::Dirty);
+        for k in keys.iter().filter(|&&k| k != last).chain([&last]) {
+            db.put(k, b"staged");
+        }
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        fn again(dirty: Reader, seen: std::rc::Rc<std::cell::Cell<u32>>) {
+            set_look(At::HeadBack, move || {
+                seen.set(seen.get() + 1);
+                let mut scan = Vec::new();
+                dirty
+                    .scan(b"", usize::MAX, |k, v| {
+                        scan.push((k.to_vec(), v.to_vec()));
+                    })
+                    .unwrap();
+                for k in [&b"a"[..], b"b", b"c", b"d", b"new"] {
+                    let mut point = Vec::new();
+                    dirty.read_all(k, |v| point.push(v.to_vec())).unwrap();
+                    let scan: Vec<_> = scan
+                        .iter()
+                        .filter(|(at, _)| at == k)
+                        .map(|(_, v)| v.clone())
+                        .collect();
+                    let n = dirty.count(k).unwrap();
+                    // Each read by itself: the next may begin a key later.
+                    assert!(n == 1 || (n == 0 && k == b"new"), "{k:?}: {n} counted");
+                    for got in [&point, &scan] {
+                        let sound = match got.as_slice() {
+                            [v] => v == b"staged" || (v == b"old" && k != b"new"),
+                            [] => k == b"new",
+                            _ => false,
+                        };
+                        assert!(sound, "{k:?}: {got:?}");
+                    }
+                }
+                again(dirty, seen);
+            });
+        }
+        again(dirty, seen.clone());
+        db.rollback().unwrap();
+        LOOK.with(|l| l.borrow_mut().take());
+        assert_eq!(seen.get(), 5, "premise: a look at each key put back");
+        assert_eq!(db.seal_waits().tables_remade, 0, "premise: where it lies");
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

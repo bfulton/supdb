@@ -1684,7 +1684,8 @@ impl Reader {
     /// cut and whether the record there is its key, in key order, each
     /// seek from the rank before it (`Options::rebase_recuts_sparse`).
     /// False where a key resolves outside the block, which the same
-    /// boundaries rule out and a form is dropped for all the same; the
+    /// boundaries rule out and a form is dropped for all the same, or where
+    /// a published one may not be copied (`copy_refused`); the
     /// form is this table's own afterwards, a published one copied first.
     pub(super) fn recut_sparse(
         &self,
@@ -1692,6 +1693,9 @@ impl Reader {
         b: usize,
         form: &mut std::sync::Arc<Cached>,
     ) -> bool {
+        if std::sync::Arc::strong_count(form) > 1 && self.copy_refused(self.fbytes(form)) {
+            return false;
+        }
         let Cached::Sparse(sb) = std::sync::Arc::make_mut(form) else {
             return false;
         };
@@ -2743,7 +2747,11 @@ impl Reader {
         // ask was 44 instructions a read of the read pass for nothing.
         // Without them D read 0.90-0.95x and the scrambled D 0.95-0.97x at
         // three hundred thousand keys.
-        let tombs = st.has_tombstones() || (!mem_empty && self.unbounded());
+        let tombs = if BELOW {
+            st.older_tombstones()
+        } else {
+            st.has_tombstones() || (!mem_empty && self.unbounded())
+        };
         let mut words = PieceWords::unasked();
         words.ask_all(l0, key);
         if !part_z && tombs {
@@ -3271,6 +3279,11 @@ impl Reader {
     /// where `scan` lends its callback each value in place: a caller who
     /// can take a scan's values in a callback takes them with no copy.
     ///
+    /// A cursor left standing keeps in memory and on disk what it reads, as
+    /// a snapshot does (`snapshot`), the store's replacements of it beside
+    /// it. Made inside another operation of this handle's and kept past it,
+    /// it keeps everything the store replaces meanwhile.
+    ///
     /// One given to `std::mem::forget` keeps its state until the handle is
     /// dropped. Where the cursor was the store's own (`Db::cursor`), that is
     /// until the store closes, and under a cipher the store keeps in its
@@ -3281,6 +3294,7 @@ impl Reader {
         self.read_begins::<true>(true);
         let view = self.view();
         self.cursor_made();
+        self.cursor_ends();
         let stamped = self.zcensus_lapse();
         Cursor {
             r: self,

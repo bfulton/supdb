@@ -107,6 +107,21 @@ pub struct Reader {
     /// says at once (`Reader::snapshot_settle`) is owed to the outermost
     /// operation's end (`leave_by`).
     pub(super) snap_owed: std::cell::Cell<bool>,
+    /// The end of what this handle's snapshot holds, as its slot says it
+    /// (`Slot::upto`), or its cursors where it holds none (`cursor_upto`):
+    /// `u64::MAX` where the handle has neither, or a snapshot with no end
+    /// (`Reader::pin_at`).
+    pub(super) upto: std::cell::Cell<u64>,
+    /// Whether the handle looks at a word a publish replaces in place under
+    /// a pin of its own (`Reader::reach`), and the slot of that pin: claimed
+    /// at the first such look of a handle that holds a snapshot, and kept
+    /// for the handle's life.
+    pub(super) reaching: std::cell::Cell<bool>,
+    pub(super) look_slot: std::cell::Cell<Option<usize>>,
+    /// Where `moved` is a snapshot, the epoch it is pinned at and its end,
+    /// for its slot to stand at from the operation's end
+    /// (`Reader::move_to`, `Reader::snapshot_ends`).
+    pub(super) moved_pin: std::cell::Cell<Option<(u64, u64)>>,
     /// What this handle's reads are to see from here on, where its caller
     /// said so from inside one of its operations (`snapshot`, `release`,
     /// `set_isolation` in a read's callback or while a cursor stands):
@@ -133,6 +148,10 @@ pub struct Reader {
     /// call is in progress or a cursor walks its next page, and nothing
     /// otherwise (`RESTED`).
     pub(super) cursors: std::cell::Cell<u32>,
+    /// Whether the end the handle's pin has (`upto`) is of the cursors that
+    /// stand (`Reader::cursor_ends`) and not of a snapshot: the last of them
+    /// to go takes it away.
+    pub(super) cursor_upto: std::cell::Cell<bool>,
     /// The state pinned by `snapshot`, or null: what `state` answers
     /// instead of the writer's latest while it is held. An atomic only
     /// so the handle is `Send`; one thread touches it.
@@ -1167,6 +1186,12 @@ pub struct Db {
     /// table at both holds a put no commit has covered over a value one
     /// had, which a rollback cannot give back (`Db::drop_staged`).
     pub(super) in_place_at: (u64, u64),
+    /// The epoch past the live table a dropped batch had made again last
+    /// (`Db::drop_staged`), zero for none: no other is made again while a
+    /// pin from before it that reaches the live table stands, or a read in
+    /// progress beside a writer that drops batches would keep a table for
+    /// each.
+    pub(super) remade_at: u64,
     /// What the overwrites of the batch being staged wrote over, where the
     /// log builds no frames (`Undo`).
     pub(super) undo: Undo,
@@ -1230,12 +1255,24 @@ pub struct Db {
     /// staged behind it (`Db::share`, `Db::note_dropped`): the commit that
     /// looked answers that failure itself (`share_look_failed`).
     pub(super) look_dropped: bool,
+    /// `max_key` is to be looked at before a run of ordered ingest is
+    /// judged against it (`refresh_max_key`): it is short of the store's
+    /// greatest key (`max_key_short`) or may be past it (`max_key_high`).
+    pub(super) max_key_stale: bool,
+    /// The key that is `max_key` was a dropped batch's, and may be in no
+    /// source: counted again where a run could open next, since until then
+    /// a greatest key too high costs a put its tombstone and nothing else.
+    pub(super) max_key_high: bool,
+    /// `max_key` as the open run of ordered ingest found it, every key of
+    /// which raised it: what it is again where a run is dropped with
+    /// nothing committed (`Db::drop_staged_run`).
+    pub(super) max_key_below: Vec<u8>,
     /// A shared table has been frozen since `max_key` was last brought up
-    /// to the store (`refresh_max_key`): a handle's write, and the
+    /// to the store: a handle's write, and the
     /// writer's own into a shared table, moves no `max_key`, so the keys
     /// such a table took are counted into it before the next run of
     /// ordered ingest is judged against it.
-    pub(super) max_key_stale: bool,
+    pub(super) max_key_short: bool,
     /// Whether the writer's last look found a shared table and no handle
     /// that writes, so that the work since it was done beside none
     /// (`share_look`): the rent is counted from the look that first finds
@@ -1414,12 +1451,16 @@ pub struct Db {
     /// The batch `Hand::File` files is the first after a scan, whose
     /// builds the scans after it are left (`Options::forms_settle_builds_filed`).
     pub(super) upkeep_file_first: bool,
-    /// The store's lock, the last field so that it is the last thing the
-    /// close gives up: `Drop` joins every thread that writes the directory
-    /// and the fields before this one drop after it, and a second open
-    /// that took the lock while any of them still wrote would write beside
-    /// them.
+    /// The store's lock, past every other field of the store's so that it is
+    /// the last thing the close gives up: `Drop` joins every thread that
+    /// writes the directory and the fields before this one drop after it,
+    /// and a second open that took the lock while any of them still wrote
+    /// would write beside them.
     pub(super) lock: StoreLock,
+    /// Last, so that it goes when everything the store owned has gone, the
+    /// lock included: a trim takes as long as the free memory is large, and
+    /// a second open waits for none of it.
+    pub(super) trim_at_close: TrimAtClose,
 }
 
 /// A store's lock: `LOCK` in its directory, held under an exclusive
@@ -2021,7 +2062,7 @@ impl Cursor<'_> {
             Some(e) => {
                 // Counted out before its end, which then reads the calls
                 // in progress as they are (`Reader::cursors`).
-                self.r.cursors.set(self.r.cursors.get() - 1);
+                self.r.cursor_gone();
                 e.finish_apart(r).inspect_err(|_| self.bufs.items.clear())
             }
             None => r,
@@ -2071,7 +2112,7 @@ impl Drop for Cursor<'_> {
         // A cursor dropped before its end: counted out before the guard's
         // drop ends its read (`Cursor::end`).
         if self.entered.is_some() {
-            self.r.cursors.set(self.r.cursors.get() - 1);
+            self.r.cursor_gone();
         }
         CursorBufs::give(std::mem::take(&mut self.bufs));
     }
@@ -2264,9 +2305,8 @@ impl Drop for Reader {
         // own hold their tables only while the writer's upkeep is lent
         // (`FormsCell`).
         if self.counted {
-            self.set_cache_bytes(0);
             self.give_copies_back();
-            self.memo_freed();
+            self.leave_forms();
         }
         if let Some(slot) = self.pin_slot {
             self.shared.readers.release(slot);
@@ -2319,6 +2359,9 @@ impl Drop for Reader {
             // Nor any compact page, which only a handle that counts its own
             // clears (`zfootprint_track`).
             self.own().zcpages.store(0, AtomicOrdering::Relaxed);
+            self.shared.readers.release(slot);
+        }
+        if let Some(slot) = self.look_slot.get() {
             self.shared.readers.release(slot);
         }
         // Behind the slot, which the evictor may be waiting for.

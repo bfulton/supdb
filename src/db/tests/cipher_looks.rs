@@ -129,6 +129,9 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         encryption: Encryption::Cipher(vault::tests::cipher(14)),
         zpages: ZPages::Off,
         direct_ingest: false,
+        // On its thread the segment work merges the partition of deletes
+        // away beside the walks.
+        publish_in_background: false,
         ..Options::default()
     };
     let key = |k: usize| format!("key-{k:05}").into_bytes();
@@ -165,6 +168,7 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         gen: cur.gen + 1,
         forms_gen: cur.gen + 1,
         lives: cur.lives,
+        born: 0,
         replaced: std::sync::Mutex::new(Vec::new()),
         mean_key_bytes: cur.mean_key_bytes,
         store_bytes: cur.store_bytes,

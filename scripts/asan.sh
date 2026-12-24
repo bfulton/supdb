@@ -86,6 +86,7 @@ python3 scripts/sanbins.py asan "ERROR: AddressSanitizer" "$work/logs" \
   "lib::db::pager::tests::pairs::*=$litmus" \
   "lib::db::room_order::*=$litmus" \
   "resident=it measures what the allocator's trim returns, and the sanitizer has its own allocator" \
+  "trims=$trim" \
   "db::a_cache_kept_to_fit_gives_the_allocator_back*=$trim" \
   "db::the_segment_work_goes_on_while_a_trim_is_in_progress=$trim" \
   "power=$cuts" "everysync=$cuts" "zpages=$long" \

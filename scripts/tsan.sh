@@ -190,6 +190,7 @@ python3 scripts/sanbins.py tsan "WARNING: ThreadSanitizer: " "$work/logs" \
   "lib::db::pager::tests::pairs::*=$litmus" \
   "lib::db::room_order::*=$litmus" \
   "resident=it measures what the allocator's trim returns, and the sanitizer has its own allocator" \
+  "trims=$trim" \
   "db::a_cache_kept_to_fit_gives_the_allocator_back*=$trim" \
   "db::the_segment_work_goes_on_while_a_trim_is_in_progress=$trim" \
   "lock::a_forked_childs_copy_of_a_store_is_refused_and_takes_nothing_of_its_parents=$fork" \

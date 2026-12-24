@@ -227,6 +227,7 @@ impl Db {
         }
         if frozen.shared.is_some() {
             self.max_key_stale = true;
+            self.max_key_short = true;
             // A shared table's writes are in no log and took no number of
             // the store's sequence as they were made, so the table takes
             // one at its freeze: its seal then ends past every seal before
@@ -421,6 +422,7 @@ impl Db {
                 .collect(),
             gen: cur.gen + 1,
             forms_gen: cur.gen + 1,
+            born: 0,
             lives: cur.lives,
             replaced: std::sync::Mutex::new(Vec::new()),
             mean_key_bytes: cur.mean_key_bytes,
@@ -448,7 +450,7 @@ impl Db {
     /// for the next.
     pub(super) fn fresh_table(&self) -> Result<MemTable> {
         let shared = self.opts.shared_writers || self.share_next;
-        let t = self.opts.table_of(
+        let mut t = self.opts.table_of(
             shared,
             &self.shared.table_pool,
             self.shared.shared_cap.load(AtomicOrdering::Relaxed),
@@ -459,13 +461,14 @@ impl Db {
         // Where it begins in the log: nothing is staged when a table is
         // made, so every record past this number is the new table's.
         t.from.store(self.wal.seq, AtomicOrdering::Relaxed);
+        t.born = self.shared.readers.birth();
         t.recs_bound
             .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
         // One made as the store closes takes no write: none of the store's
         // seals would come for it.
         if shared && self.shared.ended.load(AtomicOrdering::Relaxed) {
             t.closed.store(true, AtomicOrdering::Relaxed);
-            t.settled.store(true, AtomicOrdering::Relaxed);
+            t.mark_settled();
         }
         // The table the writer installs for its handles, made whole here,
         // before anyone else has it.
@@ -879,9 +882,11 @@ impl Db {
             // it holds every entry: an entry it lacked would be a key the
             // segment never wrote, so a short one is sorted past.
             let have = mem.snaps.best().filter(|h| {
-                let whole = h.ents.len() == mem.len() && h.side.is_empty() && h.fresh.is_empty();
+                let whole = h.side.is_empty()
+                    && h.fresh.is_empty()
+                    && mem.all_held(h.ents.iter().map(|e| e.frozen));
                 debug_assert!(
-                    whole,
+                    whole || mem.entries_held() < mem.len(),
                     "a frozen table's snapshot holds every entry of it once"
                 );
                 whole
@@ -2064,7 +2069,7 @@ impl Db {
             table.shared_whole(),
             "a closed shared table's length short of its claimed entries"
         );
-        table.settled.store(true, AtomicOrdering::Release);
+        table.mark_settled();
         let hold = &self.shared.shared_grace_hold;
         if hold.load(AtomicOrdering::Acquire) & 4 != 0 {
             hold.fetch_or(8, AtomicOrdering::AcqRel);
@@ -2169,6 +2174,7 @@ impl Db {
                 .collect(),
             gen: cur.gen + 1,
             forms_gen: cur.gen + 1,
+            born: 0,
             lives: cur.lives + 1,
             replaced: std::sync::Mutex::new(cur.replaced_after(Some(&cur.mem), from)),
             mean_key_bytes: cur.mean_key_bytes,
@@ -2225,9 +2231,16 @@ impl Db {
         cur_p: *mut State,
         p: *mut State,
     ) -> bool {
+        // Taken before the publish, so that whoever loads the state reads
+        // this epoch or a later one after (`Readers::close_at`).
+        let born = shared.readers.birth();
+        // SAFETY: the caller's alone until the swap below publishes it.
+        unsafe { (*p).born = born };
         if !publish_over(&shared.state, cur_p, p) {
             return false;
         }
+        #[cfg(test)]
+        super::reader_enter::after_publish();
         if let Some(keep) = Db::replaced_from(opts, shared) {
             // SAFETY: just published by this call, whose caller is pinned.
             unsafe { &*p }.drop_replaced_before(keep.from);
@@ -2357,6 +2370,9 @@ impl Db {
             Db::resolve_auto_cache(opts, platform),
             AtomicOrdering::Relaxed,
         );
+        let most = Db::trim_most_of(Some(limit));
+        shared.trim_most.store(most, AtomicOrdering::Relaxed);
+        shared.trim.lock().unwrap_or_else(|e| e.into_inner()).least = most / 4;
         for pool in [&shared.block_pool, &shared.piece_pool]
             .into_iter()
             .flatten()
@@ -2367,6 +2383,14 @@ impl Db {
             room.reach.store(0, AtomicOrdering::Relaxed);
         }
         shared.mem_limit.store(limit, AtomicOrdering::Relaxed);
+    }
+
+    /// `Shared::trim_most` under `limit` of memory: none where nothing bounds
+    /// it.
+    pub(super) fn trim_most_of(limit: Option<u64>) -> usize {
+        limit
+            .filter(|l| *l < u64::MAX)
+            .map_or(0, |l| (l / 16) as usize)
     }
 
     /// `Shared::seal_div` for these options.
@@ -2554,6 +2578,7 @@ impl Db {
                 frozen: cur.frozen.clone(),
                 gen: cur.gen + 1,
                 forms_gen: cur.gen + 1,
+                born: 0,
                 lives: cur.lives + 1,
                 replaced: std::sync::Mutex::new(cur.replaced_after(Some(&cur.mem), from)),
                 mean_key_bytes: cur.mean_key_bytes,
@@ -2760,7 +2785,7 @@ impl Db {
     }
 
     /// The sweeps at an operation's end answered from the remembered pin
-    /// without a walk of the reader table (`Readers::oldest_for`).
+    /// without a walk of the reader table (`Readers::pins_for`).
     pub fn sweep_shortcuts(&self) -> u64 {
         self.r
             .shared

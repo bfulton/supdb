@@ -556,6 +556,7 @@ impl Db {
                 frozen: Vec::new(),
                 gen: 1,
                 forms_gen: 1,
+                born: 0,
                 lives: 0,
                 replaced: std::sync::Mutex::new(Vec::new()),
                 mean_key_bytes,
@@ -571,11 +572,12 @@ impl Db {
                 layout,
             };
             let frozen_bytes = Db::resolve_frozen_bytes(&opts, sized);
+            let trim_most = Db::trim_most_of(sized.budget(&opts).map(|b| b.limit));
             let shared = std::sync::Arc::new(Shared {
                 state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
                 pager: held.as_ref().map(|h| h.vault().pager().clone()),
                 readers: Readers::new(opts.asym_pins),
-                retired: RetireList::new(),
+                retired: RetireList::of_states(),
                 raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
                 advice: std::sync::atomic::AtomicU8::new(if starts_random {
                     ADVICE_FAR
@@ -583,7 +585,8 @@ impl Db {
                     0
                 }),
                 near: Default::default(),
-                retired_forms: RetireList::new(),
+                retired_forms: RetireList::of_forms(),
+                forms_over: AtomicUsize::new(0),
                 retired_snaps: RetireList::new(),
                 snap_builds: AtomicU64::new(0),
                 snap_stood: AtomicU64::new(0),
@@ -811,6 +814,7 @@ impl Db {
                 auto_cache_bytes: block_pool
                     .3
                     .floored(&opts, Db::resolve_auto_cache(&opts, sized)),
+                trim_most: AtomicUsize::new(trim_most),
                 tables_refusals: AtomicU64::new(0),
                 cache_bindings: AtomicU64::new(0),
                 cache_growths: AtomicU64::new(0),
@@ -843,11 +847,17 @@ impl Db {
                 blocks_walked: AtomicU64::new(0),
                 trim_refills: std::sync::atomic::AtomicBool::new(false),
                 refill_due: std::sync::atomic::AtomicBool::new(false),
-                trim_floor: AtomicUsize::new(0),
+                trim: std::sync::Mutex::new(Trim {
+                    least: trim_most / 4,
+                    ..Trim::default()
+                }),
                 trims: AtomicU64::new(0),
                 room_trim_asks: AtomicU64::new(0),
                 trim_returned: AtomicU64::new(0),
                 trim_for_room: std::sync::atomic::AtomicBool::new(false),
+                trim_for_quiet: std::sync::atomic::AtomicBool::new(false),
+                handles_freed: AtomicUsize::new(0),
+                own_most: AtomicUsize::new(0),
                 trim_looks: AtomicU64::new(0),
                 trim_ns: AtomicU64::new(0),
                 fit_swept: AtomicUsize::new(0),
@@ -914,9 +924,14 @@ impl Db {
                 asked: std::cell::Cell::new(Isolation::Dirty),
                 page_snap: std::cell::Cell::new(false),
                 snap_owed: std::cell::Cell::new(false),
+                upto: std::cell::Cell::new(u64::MAX),
+                reaching: std::cell::Cell::new(false),
+                look_slot: std::cell::Cell::new(None),
+                moved_pin: std::cell::Cell::new(None),
                 moved: std::cell::Cell::new(None),
                 moved_under: std::cell::RefCell::new(Vec::new()),
                 cursors: std::cell::Cell::new(0),
+                cursor_upto: std::cell::Cell::new(false),
                 held: AtomicPtr::new(std::ptr::null_mut()),
                 wm: std::cell::Cell::new(SEE_ALL),
                 opts,
@@ -951,6 +966,7 @@ impl Db {
             // the `Db` it returns.
             let wkey = unsafe { WriterKey::new() };
             let direct_inline = Db::direct_inline_of(&r.opts);
+            let trim_at_close = TrimAtClose::new(r.opts.forms_trim_bytes);
             let mut db = Db {
                 dir_held: vault::hold_dir(dir)?,
                 r,
@@ -968,11 +984,13 @@ impl Db {
                 open_replayed: [0; 2],
                 puts_in_place: 0,
                 in_place_at: (u64::MAX, u64::MAX),
+                remade_at: 0,
                 undo: Undo {
                     on: undo_on,
                     ..Undo::default()
                 },
                 run_seed: None,
+                trim_at_close,
                 direct: None,
                 mem_handed: None,
                 read_mode: (0, 0, true),
@@ -987,6 +1005,9 @@ impl Db {
                 share_wrote: false,
                 look_dropped: false,
                 max_key_stale: false,
+                max_key_high: false,
+                max_key_below: Vec::new(),
+                max_key_short: false,
                 share_quiet: false,
                 share_flip: std::cell::Cell::new(false),
                 pending_err: None,
@@ -2715,6 +2736,7 @@ impl Db {
             frozen: Vec::new(),
             gen: 1,
             forms_gen: 1,
+            born: 0,
             lives: 0,
             replaced: std::sync::Mutex::new(Vec::new()),
             mean_key_bytes,
@@ -2730,15 +2752,17 @@ impl Db {
             layout,
         };
         let frozen_bytes = Db::resolve_frozen_bytes(&opts, sized);
+        let trim_most = Db::trim_most_of(sized.budget(&opts).map(|b| b.limit));
         let shared = std::sync::Arc::new(Shared {
             state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
             readers,
-            retired: RetireList::new(),
+            retired: RetireList::of_states(),
             raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
             advice: std::sync::atomic::AtomicU8::new(if starts_random { ADVICE_FAR } else { 0 }),
             near: Default::default(),
-            retired_forms: RetireList::new(),
+            retired_forms: RetireList::of_forms(),
+            forms_over: AtomicUsize::new(0),
             retired_snaps: RetireList::new(),
             snap_builds: AtomicU64::new(0),
             snap_stood: AtomicU64::new(0),
@@ -2968,6 +2992,7 @@ impl Db {
             auto_cache_bytes: block_pool
                 .3
                 .floored(&opts, Db::resolve_auto_cache(&opts, sized)),
+            trim_most: AtomicUsize::new(trim_most),
             tables_refusals: AtomicU64::new(0),
             cache_bindings: AtomicU64::new(0),
             cache_growths: AtomicU64::new(0),
@@ -3000,11 +3025,17 @@ impl Db {
             blocks_walked: AtomicU64::new(0),
             trim_refills: std::sync::atomic::AtomicBool::new(false),
             refill_due: std::sync::atomic::AtomicBool::new(false),
-            trim_floor: AtomicUsize::new(0),
+            trim: std::sync::Mutex::new(Trim {
+                least: trim_most / 4,
+                ..Trim::default()
+            }),
             trims: AtomicU64::new(0),
             room_trim_asks: AtomicU64::new(0),
             trim_returned: AtomicU64::new(0),
             trim_for_room: std::sync::atomic::AtomicBool::new(false),
+            trim_for_quiet: std::sync::atomic::AtomicBool::new(false),
+            handles_freed: AtomicUsize::new(0),
+            own_most: AtomicUsize::new(0),
             trim_looks: AtomicU64::new(0),
             trim_ns: AtomicU64::new(0),
             fit_swept: AtomicUsize::new(0),
@@ -3069,9 +3100,14 @@ impl Db {
             asked: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            upto: std::cell::Cell::new(u64::MAX),
+            reaching: std::cell::Cell::new(false),
+            look_slot: std::cell::Cell::new(None),
+            moved_pin: std::cell::Cell::new(None),
             moved: std::cell::Cell::new(None),
             moved_under: std::cell::RefCell::new(Vec::new()),
             cursors: std::cell::Cell::new(0),
+            cursor_upto: std::cell::Cell::new(false),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts,
@@ -3103,6 +3139,7 @@ impl Db {
             (needs_log, manifest.has_log),
         )?));
         let direct_inline = Db::direct_inline_of(&r.opts);
+        let trim_at_close = TrimAtClose::new(r.opts.forms_trim_bytes);
         let mut db = Db {
             dir_held: vault::hold_dir(dir)?,
             r,
@@ -3120,11 +3157,13 @@ impl Db {
             open_replayed: [replay_log_bytes, (filled_bytes + mem_bytes) as u64],
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
+            remade_at: 0,
             undo: Undo {
                 on: undo_on,
                 ..Undo::default()
             },
             run_seed: None,
+            trim_at_close,
             direct: None,
             mem_handed: None,
             read_mode: (0, 0, true),
@@ -3139,6 +3178,9 @@ impl Db {
             share_wrote: false,
             look_dropped: false,
             max_key_stale: false,
+            max_key_high: false,
+            max_key_below: Vec::new(),
+            max_key_short: false,
             share_quiet: false,
             share_flip: std::cell::Cell::new(false),
             pending_err: None,

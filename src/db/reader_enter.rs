@@ -3,6 +3,19 @@
 
 use super::*;
 
+/// One of the cursors whose handle's pin has an end counted out, `left`
+/// still standing (`Reader::cursor_gone`): whether the pin has no end from
+/// here, so that what a publish replaces in place in the state it holds may
+/// be followed under it. The last one's going takes the end out of the slot
+/// first; one before it leaves the end to those that stand.
+pub(super) fn cursor_end_gone(rd: &Readers, s: &Slot, left: u32) -> bool {
+    if left > 0 {
+        return false;
+    }
+    rd.reopen_at(s);
+    true
+}
+
 impl Reader {
     /// Whether this handle still ends its reads through the checks of the
     /// pieces its store's open left to its reads (`ATTN_LAZY`); false once
@@ -11,6 +24,49 @@ impl Reader {
     #[doc(hidden)]
     pub fn reads_end_through_checks(&self) -> bool {
         self.attn.get() & ATTN_LAZY != 0
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's turn right after this thread publishes a state, before
+    /// anything else its publisher does (`Db::swap_state`).
+    pub(super) static AFTER_PUBLISH: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// A test's turn, once, right before a snapshot this thread takes
+    /// loads its state (`Reader::snapshot`).
+    pub(super) static BEFORE_LOAD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn after_publish() {
+    // Taken out for the call, whose own publishes find nothing.
+    let f = AFTER_PUBLISH.with(|b| b.borrow_mut().take());
+    if let Some(mut f) = f {
+        f();
+        AFTER_PUBLISH.with(|b| *b.borrow_mut() = Some(f));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn before_snapshots_load() {
+    let f = BEFORE_LOAD.with(|b| b.borrow_mut().take());
+    if let Some(f) = f {
+        f();
+    }
+}
+
+/// A look of a snapshot's handle at a word a publish replaces in place,
+/// under a pin of its own (`Reader::reach`), given up at the drop.
+pub(super) struct Reach<'a>(Option<&'a Reader>);
+
+impl Drop for Reach<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(r) = self.0 {
+            r.reach_end();
+        }
     }
 }
 
@@ -1075,7 +1131,17 @@ impl Reader {
     #[inline(never)]
     pub(super) fn move_to(&self, isolation: Isolation) {
         debug_assert!(self.slot.is_some() && self.depth.get() > 0);
+        // A state published since the snapshot the operation may have begun
+        // under, which the snapshot's end is short of: taken away until the
+        // operation's end, where the move is made the handle's.
+        let rd = &self.shared.readers;
+        if self.moved.get().is_none() && self.upto.get() != u64::MAX {
+            rd.reopen_at(self.own());
+        }
+        let pin = rd.pin_ahead();
         let p = self.shared.state.load(AtomicOrdering::Acquire);
+        self.moved_pin
+            .set((isolation == Isolation::Snapshot).then(|| rd.pin_past(pin)));
         // SAFETY: inside an operation of this handle's its slot is pinned
         // from the operation's start, or from the snapshot it began under,
         // before this state was published: not freed under this handle.
@@ -1268,6 +1334,11 @@ impl Reader {
                 self.asked.set(Isolation::Snapshot);
                 self.snap_owed.set(was != Isolation::Snapshot);
                 self.leave_by(by, census, true);
+                if was == Isolation::Snapshot {
+                    // From the pin and the end of the snapshot the
+                    // operation began under to those of the one it is now.
+                    self.snapshot_ends();
+                }
             }
             (Isolation::Snapshot, _) => {
                 self.leave_by(by, census, true);
@@ -1298,6 +1369,34 @@ impl Reader {
             self.cursor_made_marked();
         }
         self.cursors.set(self.cursors.get() + 1);
+    }
+
+    /// A cursor that is its handle's one operation in progress stands for as
+    /// long as its caller likes, over the state it was made at, as a
+    /// snapshot does: the handle's pin is given an end as a snapshot's is
+    /// (`snapshot_ends`), so that it holds nothing published after. Every
+    /// operation begun while it stands reads what the cursor reads, or
+    /// moves the handle, which takes the end away (`move_to`). Not where the
+    /// handle holds a snapshot, whose end stands, nor for a cursor made
+    /// while anything else is in progress: a second cursor reads under the
+    /// first's end, or beside a move under none.
+    pub(super) fn cursor_ends(&self) {
+        if self.slot.is_some() && self.depth.get() == 1 && self.upto.get() == u64::MAX {
+            self.snapshot_ends();
+            self.cursor_upto.set(true);
+        }
+    }
+
+    /// A cursor counted out, before its read ends (`cursors`). The last of
+    /// those that stand takes away the end the first gave the handle's pin,
+    /// before the unpin, so that the slot's next pin is found with none.
+    pub(super) fn cursor_gone(&self) {
+        let left = self.cursors.get() - 1;
+        self.cursors.set(left);
+        if self.cursor_upto.get() && cursor_end_gone(&self.shared.readers, self.own(), left) {
+            self.cursor_upto.set(false);
+            self.upto.set(u64::MAX);
+        }
     }
 
     #[cold]
@@ -1342,8 +1441,9 @@ impl Reader {
 
     /// Hold the store as it is now -- the segments, the memtables and
     /// the last commit -- for every read until `release`. A snapshot
-    /// held keeps what the writer replaces after it in memory and holds
-    /// nothing else: the writer never waits for it. Called on a `Db`,
+    /// held keeps what it reads, the writer's replacements of it beside
+    /// it, and nothing that was made after it and replaced since; and the
+    /// writer never waits for it. Called on a `Db`,
     /// whose reads are the writer's own and see all it wrote, this holds
     /// nothing: take a handle (`Db::reader`).
     ///
@@ -1351,11 +1451,9 @@ impl Reader {
     /// write's, or while a cursor stands), the snapshot reads as of its
     /// taking, as one taken outside does: the store and the last commit at
     /// the call, for every read begun after it. The operation it was taken
-    /// inside goes on as it began. Its pin is the operation's, which is
-    /// older, so it keeps in memory, for as long as it is held, every
-    /// state the writer replaced between the operation's start and the
-    /// snapshot as well: the price of a snapshot that never leaves what
-    /// the operation walks unpinned.
+    /// inside goes on as it began, and until it ends the handle keeps what
+    /// the operation walks and what was made since beside the snapshot;
+    /// from there the snapshot alone.
     pub fn snapshot(&self) {
         let Some(slot) = self.slot else { return };
         if self.isolation_now() == Isolation::Snapshot {
@@ -1363,8 +1461,9 @@ impl Reader {
         }
         // Inside an operation of this handle's the slot is pinned from the
         // operation's start, which holds the state it took and every state
-        // published since: the snapshot's pin is that one, and the
-        // snapshot is the handle's at the operation's end (`move_to`).
+        // published since: the snapshot stands on that pin until the
+        // operation's end, which makes it the handle's and moves the pin up
+        // to it (`move_to`, `snapshot_ends`).
         // Pinned again here, at the epoch of a publish since, the slot
         // held nothing of the operation's own state, which the next sweep
         // freed under it.
@@ -1372,6 +1471,8 @@ impl Reader {
             return self.move_to(Isolation::Snapshot);
         }
         self.shared.readers.pin_at(self.own());
+        #[cfg(test)]
+        before_snapshots_load();
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         self.held.store(p, AtomicOrdering::Relaxed);
         // SAFETY: pinned above, so not freed under this handle.
@@ -1385,6 +1486,98 @@ impl Reader {
         self.snapshot_settle(slot);
     }
 
+    /// The snapshot this handle holds is given its end (`Slot::upto`): the
+    /// state it holds is loaded, no operation of the handle's is in
+    /// progress, and what is published from here on is not the
+    /// snapshot's.
+    ///
+    /// What the handle follows after this, and why each is held:
+    ///
+    /// - the state (`held`), its segments, its tables and its forms' slots:
+    ///   published before the end;
+    /// - what a word of that state holds, which a publish replaces in place
+    ///   while the state is the current one -- a published form
+    ///   (`State::forms`), the scan snapshot (`State::snap`): published at
+    ///   any time, so looked at only under a pin of its own, an ordinary
+    ///   read's (`reach`), for as long as it takes to clone the `Arc` the
+    ///   word leads to;
+    /// - what a word of one of its segments or tables holds, replaced in
+    ///   place too -- a form file (`Seg::z`), a copy of the heads, a table's
+    ///   index, its run's mapping, a recycled block or range: read with
+    ///   nothing said, and retired as published when its segment or table
+    ///   was (`Seg::born`, `MemTable::born`), which is before the end where
+    ///   the snapshot reaches it;
+    /// - the current state, where a call inside an operation moves the
+    ///   handle to it: loaded with the end taken away (`move_to`), which
+    ///   stands until the operation ends.
+    pub(super) fn snapshot_ends(&self) {
+        let (rd, s) = (&self.shared.readers, self.own());
+        self.upto.set(match self.moved_pin.take() {
+            // Taken inside the operation that has just ended, whose pin the
+            // slot stands at with no end: what waits past the snapshot has
+            // nobody else to sweep it in a store at rest.
+            Some((epoch, upto)) => {
+                move_and_sweep(rd, s, (epoch, upto), &self.shared.quiet_lists());
+                upto
+            }
+            None => rd.close_at(s),
+        });
+    }
+
+    /// Before a look at a word a publish replaces in place in the state this
+    /// handle holds: where the handle holds a snapshot that has an end, a
+    /// pin at the epoch as it stands, in a slot of its own, for as long as
+    /// the guard stands. An ordinary read's pin, which ends as one does:
+    /// what was replaced under it is the quiet sweep's
+    /// (`sweep_quiet_lists`). Nothing for any other handle, whose own pin
+    /// has no end. No callback runs under it, so that a snapshot's scan
+    /// holds what is replaced beside it for no longer than a load.
+    #[inline(always)]
+    pub(super) fn reach(&self) -> Reach<'_> {
+        if self.upto.get() == u64::MAX {
+            return Reach(None);
+        }
+        self.reach_begin();
+        Reach(Some(self))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn reach_begin(&self) {
+        debug_assert!(!self.reaching.get(), "one look at a time");
+        let rd = &self.shared.readers;
+        let i = self.look_slot.get().unwrap_or_else(|| {
+            // Kept for the handle's life. None only past more slots than
+            // memory holds (`GROWN_CHUNKS`).
+            let i = rd.claim().expect("a reader's slot for a look");
+            self.shared.write_counts.reach(i);
+            // It is lent nothing of the store's files.
+            rd.page_set_at(&rd.slots[i], u64::MAX);
+            self.look_slot.set(Some(i));
+            i
+        });
+        rd.pin_at(&rd.slots[i]);
+        self.reaching.set(true);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn reach_end(&self) {
+        self.reaching.set(false);
+        if let Some(i) = self.look_slot.get() {
+            let rd = &self.shared.readers;
+            rd.unpin_at(&rd.slots[i]);
+        }
+    }
+
+    /// Whether the handle may follow a word a publish replaces in place in
+    /// the state it holds. The loads of the scan snapshot, of a canonical
+    /// form and of a marker assert it; every other stands under a `reach`
+    /// of its own.
+    pub(super) fn reaches(&self) -> bool {
+        self.upto.get() == u64::MAX || self.reaching.get()
+    }
+
     /// What a snapshot held outside any operation of its handle's says of
     /// itself: to the quiet sweep's look (`sweep_quiet_lists`), a pin of no
     /// read in flight (`WriteCount`); to the store's cache of plaintext (`Slot::page`),
@@ -1395,6 +1588,7 @@ impl Reader {
     #[inline(never)]
     pub(super) fn snapshot_settle(&self, slot: usize) {
         self.snap_owed.set(false);
+        self.snapshot_ends();
         self.shared.write_counts[slot]
             .snapshot
             .store(true, AtomicOrdering::SeqCst);
@@ -1450,8 +1644,18 @@ impl Reader {
         if self.depth.get() > 0 {
             return self.move_to(Isolation::Latest);
         }
-        self.held
-            .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
+        let held = self
+            .held
+            .swap(std::ptr::null_mut(), AtomicOrdering::Relaxed);
+        // The forms of a state that is no longer the current one, which go
+        // with it: as many bytes as this release may free of the
+        // allocator's at once, its tables' blocks being the store's own.
+        // SAFETY: the pin stands, and the snapshot's state under it.
+        let forms = if held.is_null() || held == self.shared.state.load(AtomicOrdering::Relaxed) {
+            0
+        } else {
+            unsafe { &*held }.forms_bytes.load(AtomicOrdering::Relaxed)
+        };
         self.isolation.set(Isolation::Latest);
         self.asked.set(Isolation::Latest);
         self.snap_owed.set(false);
@@ -1460,6 +1664,8 @@ impl Reader {
             // The count the idle took back, for the unpin to take.
             pager::debug_pinned(true);
         }
+        // The slot's own goes with the unpin (`Readers::unpin_snapshot`).
+        self.upto.set(u64::MAX);
         // Before the unpin: from here the slot's pin is an operation's.
         self.shared.write_counts[slot]
             .snapshot
@@ -1472,6 +1678,14 @@ impl Reader {
         // Forms given up under the snapshot are free now, and nobody else
         // may look: the store's threads sleep on this release.
         self.shared.trim_swept();
+        if forms > 0 {
+            if forms >= self.opts.forms_trim_bytes {
+                start_trimmer(&self.shared, &self.opts);
+            }
+            if self.fs_home() {
+                self.freed(forms);
+            }
+        }
         // After the unpin: the slot's pin says it all again.
         if snap {
             self.shared.readers.page_set_at(self.own(), 0);
@@ -1629,7 +1843,7 @@ impl Reader {
             mem.shared_whole(),
             "a settled shared table's length short of its claimed entries"
         );
-        if !mem.settled.swap(true, AtomicOrdering::AcqRel) {
+        if mem.mark_settled() {
             self.shared.share_idle[1].fetch_add(1, AtomicOrdering::Relaxed);
         }
     }
@@ -1865,10 +2079,10 @@ impl Reader {
 
     /// Whether any source can end a key's older values. False for a store
     /// nothing was ever deleted from, which lets every read skip the
-    /// newest-first pass tombstones require. True over a shared table,
-    /// where a handle's put may lay one while the scan that asks runs.
+    /// newest-first pass tombstones require. True over a shared table of
+    /// records (`MemTable::tombs`).
     pub(super) fn has_tombstones(&self) -> bool {
-        self.state().has_tombstones() || self.mem().records
+        self.state().has_tombstones()
     }
 
     /// Whether a read asks its sources for a tombstone, newest first, before
@@ -2045,6 +2259,11 @@ impl State {
 
     pub(super) fn has_tombstones(&self) -> bool {
         self.segs_tombs || self.mem.tombs() > 0 || self.frozen.iter().any(|f| f.tombs() > 0)
+    }
+
+    /// `has_tombstones` of the sources below the live table.
+    pub(super) fn older_tombstones(&self) -> bool {
+        self.segs_tombs || self.frozen.iter().any(|f| f.tombs() > 0)
     }
 
     /// `replaced` for the state that replaces this one, with `old`, the

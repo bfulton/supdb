@@ -10772,11 +10772,12 @@ fn trim_lock() -> std::sync::MutexGuard<'static, ()> {
 /// (`Options::forms_trim_bytes`): the trim thread gives back the free
 /// pages once the handles have freed a stride's worth of forms and the
 /// allocator holds that much more free than it did after the last trim.
-/// Kept to fit it trims. Nothing asks with a stride of zero, with a
-/// stride beyond what the burst frees, or when the forms are not kept to
-/// fit: the thread takes up no request in any of those, which is counted
+/// Kept to fit it trims, and not kept to fit too, by the segment work's own
+/// look (`Maint::trim_ask`). Nothing asks with a stride of zero or with a
+/// stride beyond what the burst frees: the thread takes up no request in
+/// either, which is counted
 /// and not waited out. (The allocator's own half of the stride is
-/// `trim_due`'s unit test, since what an allocator holds free is the
+/// `Trim`'s unit tests', since what an allocator holds free is the
 /// whole process's and these tests share one.) Only where the allocator
 /// can say what it holds free.
 #[test]
@@ -10816,34 +10817,34 @@ fn a_cache_kept_to_fit_gives_the_allocator_back_the_pages_its_sheds_freed() {
         (0, 0),
         "a stride past what is freed asks for nothing"
     );
-    assert_eq!(
-        run(false, 1, false),
-        (0, 0),
-        "not kept to fit, nothing asks"
+    let (begun, trims) = run(false, 1, true);
+    assert!(
+        begun > 0 && trims > 0,
+        "not kept to fit, the segment work's look asks: {begun} asked, {trims} made"
     );
 }
 
 /// Forms given up while a read may be walking their published copies are
-/// free only once that read has ended, and the trim is asked for then: with
-/// a snapshot held across the giving up nothing is asked, the bytes counted
-/// as waiting, and its release asks. Asked at the giving up,
-/// the trim looks at memory not free yet, and nothing asks again. However
-/// the pin goes: the snapshot released, released inside a callback or under
-/// a standing cursor, dropped with its handle, or a cursor's own with no
-/// snapshot, which the store's threads look at again until it has gone.
+/// free only once that read has ended, and the trim is asked for then: under
+/// a pin with no end, a cursor's made inside a callback and kept past it,
+/// the bytes are counted as waiting, and the store's threads look again
+/// until it has gone. Asked at the giving up, the trim looks at memory not
+/// free yet, and nothing asks again. A snapshot, and a cursor made in no
+/// other operation, walk no published copy at rest: under one the trim is
+/// asked at the giving up.
 #[test]
 fn forms_given_up_under_a_pin_are_trimmed_once_it_goes() {
-    for end in ["release", "callback", "cursor", "drop", "plain cursor"] {
-        given_up_under_a_pin(end);
+    for pin in ["snapshot", "cursor", "cursor kept past a callback"] {
+        given_up_under_a_pin(pin);
     }
 }
 
-fn given_up_under_a_pin(end: &str) {
+fn given_up_under_a_pin(pin: &str) {
     if !Db::trim_supported() {
         return;
     }
     let _trims = trim_lock();
-    let d = scratch(&format!("trim-after-{}", end.replace(' ', "-")));
+    let d = scratch(&format!("trim-after-{}", pin.replace(' ', "-")));
     let mut db = Db::create(
         &d,
         Options {
@@ -10872,14 +10873,14 @@ fn given_up_under_a_pin(end: &str) {
     db.settle().unwrap();
     assert!(db.block_cache_bytes() > 0, "forms are kept");
     let watch = db.reader().unwrap();
-    let mut cursor = None;
-    if end != "plain cursor" {
-        held.snapshot();
-    }
-    if end.ends_with("cursor") {
-        let mut c = held.cursor(b"", usize::MAX);
-        assert!(c.next_value().unwrap().is_some());
-        cursor = Some(c);
+    let cursor = std::cell::Cell::new(None);
+    match pin {
+        "snapshot" => held.snapshot(),
+        "cursor" => cursor.set(Some(held.cursor(b"", usize::MAX))),
+        _ => {
+            let made = &mut |_: &[u8], _: &[u8]| cursor.set(Some(held.cursor(b"", usize::MAX)));
+            held.scan(b"", 1, kv(made)).unwrap();
+        }
     }
     let begun = db.forms_trims_begun();
     db.add_upkeep_wait(3_600_000_000_000);
@@ -10889,41 +10890,20 @@ fn given_up_under_a_pin(end: &str) {
     db.settle().unwrap();
     assert!(db.upkeep_outran(), "the forms were given up");
     assert_eq!(db.block_cache_bytes(), 0);
-    assert!(
-        db.forms_waiting_trim() > 0,
-        "the snapshot's pin holds the published copies"
-    );
-    // The store at rest, its threads asleep on the snapshot: the release
-    // asks itself, or nobody does.
-    if end != "plain cursor" {
-        let c = idle(&watch);
-        wait_for("the store asleep on the snapshot", || {
-            let n = idle(&watch);
-            n.sleeps + n.clock_sleeps > c.sleeps + c.clock_sleeps
+    if pin == "cursor kept past a callback" {
+        let looks = idle(&watch).floor_looks;
+        wait_for("the store looking again beside the cursor", || {
+            idle(&watch).floor_looks > looks
         });
-    }
-    match end {
-        "release" => held.release(),
-        "callback" => {
-            held.scan(b"", 1, kv(&mut |_, _| held.release())).unwrap();
-        }
-        "cursor" => held.release(),
-        _ => {}
-    }
-    if end.ends_with("cursor") {
-        assert!(db.forms_waiting_trim() > 0, "{end}: the cursor stands");
-    }
-    drop(cursor);
-    if end == "drop" {
-        drop(held);
-    }
-    if end != "plain cursor" {
-        assert_eq!(db.forms_waiting_trim(), 0, "{end}: the release asked");
+        assert!(db.forms_waiting_trim() > 0, "{pin}: it holds the copies");
+        assert_eq!(db.forms_trims_begun(), begun, "{pin}: and none is asked");
+        drop(cursor.take());
     }
     wait_past("the trim the freed forms asked for", begun, || {
         db.forms_trims_begun()
     });
-    assert_eq!(db.forms_waiting_trim(), 0, "{end}: asked once");
+    assert_eq!(db.forms_waiting_trim(), 0, "{pin}: asked once");
+    drop(cursor);
 }
 
 /// Forms given up by a pass whose state a landing has replaced: the
@@ -11245,10 +11225,9 @@ fn a_block_shed_from_any_partition_takes_its_published_form_with_it() {
 }
 
 /// The sweep at an operation's end that a handle's pin holds remembers
-/// the pin (`Readers::oldest_for`): under a snapshot held, a
-/// flush's landing retires the state before it and the writer's scans
-/// after a commit retire snapshots, and each waits for that pin, so the
-/// sweep at every operation's end finds it. The first finds it by a walk
+/// the pin (`Readers::pins_for`): under a snapshot held, a
+/// flush's landing retires the state before it, which waits for that pin,
+/// so the sweep at every operation's end finds it. The first finds it by a walk
 /// of the reader table and remembers the slot; the ends after read that
 /// slot and walk no more -- the shortcut count moves by about one an
 /// operation and the walk count by a few. The pin released, the next
@@ -11300,9 +11279,8 @@ fn a_sweep_a_pin_holds_remembers_the_pin() {
             hits >= ops / 2 && walks <= ops / 4,
             "{name}: the ends read the remembered pin: {hits} shortcuts, {walks} walks over {ops} operations"
         );
-        let held = db.retired_waiting();
         assert!(
-            held.0 + held.1 > 0,
+            db.retired_states() > 0,
             "{name}: the pin held nothing back, so nothing tested the sweep"
         );
         r.release();
@@ -11850,6 +11828,9 @@ fn the_store_is_short_of_memory_while_its_raw_form_exceeds_the_budget() {
         let opts = Options {
             seal_bytes: 64 << 10,
             partition_bytes: Some(256 << 10),
+            // Past what the look at what is resident asks for
+            // (`Maint::trim_ask`), which starts the thread too.
+            forms_trim_bytes: 1 << 40,
             forms_fit_when_short: on,
             zpages: supdb::ZPages::Off,
             zpages_inject: Some(inject.clone()),
@@ -30146,6 +30127,8 @@ fn a_store_the_writer_stopped_sleeps_and_frees_a_held_state_at_the_holders_leave
         // seal thread's trailer, which a run whose commits are all synced
         // owes only off the inline close (`a_failed_presync_is_the_flushs_answer`).
         close_readable_inline: false,
+        // No look at what is resident, whose clock is a deadline too.
+        forms_trim_bytes: 0,
         ..common::options()
     };
     let auto = opts.zpages == supdb::ZPages::Auto
@@ -30917,13 +30900,14 @@ fn a_sweep_holding_the_list_across_a_quiet_look_frees_what_it_kept() {
 /// segment work asleep, so where the store holds what a plan would merge
 /// -- a piece over its partitions -- the work sleeps with a deadline of
 /// the plan's look and makes it, and with the piece merged away it sleeps
-/// with none. Under the raw form alone (`ZPages::Off`) and with the look
+/// with none. Under the raw form alone (`ZPages::Off`) and with the looks
 /// at memory taken off, nothing else gives it a deadline.
 #[test]
 fn a_store_with_pieces_keeps_the_idle_plans_clock() {
     let opts = Options {
         zpages: supdb::ZPages::Off,
         forms_fit_when_short: false,
+        forms_trim_bytes: 0,
         ..common::options()
     };
     let (d, mut db, h) = store_at_rest("idle-plan", opts);
@@ -31064,13 +31048,15 @@ fn a_commit_wakes_the_upkeep_thread_asleep() {
 /// the segment work sleeps where no controller runs to be woken by the
 /// reads the look's word is for (`Maint::clock_due`): under the raw form
 /// alone (`ZPages::Off`), a store of partitions at rest sleeps with that
-/// look's deadline, and with the look taken off it sleeps with none.
+/// look's deadline, and with the look taken off it sleeps with none. The
+/// look at what is resident (`forms_trim_bytes`) is off in both.
 #[test]
 fn a_store_with_no_controller_keeps_the_memory_looks_clock() {
     for short in [true, false] {
         let opts = Options {
             zpages: supdb::ZPages::Off,
             forms_fit_when_short: short,
+            forms_trim_bytes: 0,
             ..common::options()
         };
         let (d, db, h) = store_at_rest(&format!("idle-short-{short}"), opts);

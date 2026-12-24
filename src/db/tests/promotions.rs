@@ -887,6 +887,7 @@ mod a_last_key_that_does_not_read {
             let op = db.op();
             if shared {
                 db.max_key_stale = true;
+                db.max_key_short = true;
             } else {
                 db.recount_max_key();
             }

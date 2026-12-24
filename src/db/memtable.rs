@@ -5,11 +5,67 @@ use super::*;
 
 /// One commit's write-log length, entry count and watermark, which a
 /// reader on another thread takes as one: see `MemTable::committed_at`.
-#[derive(Default)]
 pub(super) struct CommitMark {
-    pub(super) log: AtomicUsize,
-    pub(super) len: AtomicUsize,
-    pub(super) wm: AtomicU64,
+    pub(super) log: crate::sync::AtomicUsize,
+    pub(super) len: crate::sync::AtomicUsize,
+    pub(super) wm: crate::sync::AtomicU64,
+}
+
+/// The last commit's mark and the one before it, written in turn, and the
+/// count of the commits, which names the one written last. Of its own, for
+/// the model that holds its order (`loom_models`).
+pub(super) struct CommitMarks {
+    marks: [CommitMark; 2],
+    count: crate::sync::AtomicU64,
+}
+
+impl CommitMarks {
+    pub(super) fn new() -> CommitMarks {
+        let none = || CommitMark {
+            log: crate::sync::AtomicUsize::new(0),
+            len: crate::sync::AtomicUsize::new(0),
+            wm: crate::sync::AtomicU64::new(0),
+        };
+        CommitMarks {
+            marks: [none(), none()],
+            count: crate::sync::AtomicU64::new(0),
+        }
+    }
+
+    /// The commits marked so far.
+    #[inline(always)]
+    pub(super) fn count(&self) -> u64 {
+        self.count.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Writer: a commit's three quantities, into the mark the last commit
+    /// did not write, and only then named: whoever takes them finds in the
+    /// table all that was stored before this call.
+    #[inline(always)]
+    pub(super) fn put(&self, log: usize, len: usize, wm: u64) {
+        let n = self.count() + 1;
+        let m = &self.marks[(n & 1) as usize];
+        m.log.store(log, AtomicOrdering::Release);
+        m.len.store(len, AtomicOrdering::Release);
+        m.wm.store(wm, AtomicOrdering::Release);
+        self.count.store(n, AtomicOrdering::Release);
+    }
+
+    /// The last commit's three quantities, all of one commit
+    /// (`MemTable::committed_at`).
+    #[inline(always)]
+    pub(super) fn take(&self) -> (usize, usize, u64) {
+        loop {
+            let n = self.count.load(AtomicOrdering::Acquire);
+            let m = &self.marks[(n & 1) as usize];
+            let log = m.log.load(AtomicOrdering::Acquire);
+            let len = m.len.load(AtomicOrdering::Acquire);
+            let wm = m.wm.load(AtomicOrdering::Acquire);
+            if self.count.load(AtomicOrdering::Relaxed) == n {
+                return (log, len, wm);
+            }
+        }
+    }
 }
 
 /// The memtable, built so that an append allocates nothing per key or per
@@ -96,9 +152,6 @@ pub(super) struct StoreBytes {
     /// a memo is what it is.
     pub(super) memos: AtomicU64,
     pub(super) memos_most: AtomicU64,
-    /// Of memos given back to the allocator at their handles' drops, the
-    /// bytes since the trim thread was last asked (`Reader::memo_freed`).
-    pub(super) memos_freed: AtomicUsize,
     /// The pools of given-back blocks: the tables' and the pieces'.
     pub(super) pools: [std::sync::OnceLock<std::sync::Arc<blocks::BlockPool>>; 2],
 }
@@ -870,6 +923,11 @@ pub(super) struct MemTable {
     /// a lookup there is a binary search, never a probe.
     pub(super) entries: Slab<MemEntry>,
     pub(super) ordered: bool,
+    /// The epoch the table was made at, before any state named it, where
+    /// its maker says (`Db::fresh_table`), and zero where not: a snapshot
+    /// whose end is short of it (`Slot::upto`) reaches nothing of the
+    /// table's, so what the table replaces in itself waits for no such pin.
+    pub(super) born: u64,
     /// What a commit of the run does after its batch is in the run's file
     /// (`Db::commit_direct`): `RUN_LOGGED` for a store under a cipher,
     /// whose run is a memory file and whose commits are made durable by
@@ -943,17 +1001,28 @@ pub(super) struct MemTable {
     pub(super) vals: ByteArena,
     /// Tombstone chunks pushed so far. Non-zero is what tells a read that
     /// this memtable can end a key's older values; zero lets it skip the
-    /// check entirely.
+    /// check entirely. A shared table of records counts one more until it
+    /// is settled (`mark_settled`): a handle's put may lay one while the
+    /// scan that asks runs. A dropped batch's are taken off once its chains
+    /// are put back and marked (`unlink_staged`), so a read that finds them
+    /// gone reads a chain without them.
     pub(super) tombs: AtomicUsize,
     /// The last commit's three quantities: the write log's length, the
     /// entry count, and the value arena's tail, a chunk at or past which
-    /// is a write no commit has covered. Two marks written in turn, and
-    /// `mark` counting the commits and so naming the one written last:
-    /// see `commit` and `committed_at`.
-    pub(super) marks: [CommitMark; 2],
-    pub(super) mark: AtomicU64,
+    /// is a write no commit has covered: see `commit` and `committed_at`.
+    pub(super) marks: CommitMarks,
+    /// The entries dropped batches brought, whose heads a rollback put back
+    /// at no chunk (`unlink_staged`). A later write of such a key takes
+    /// nothing off, so it is no less than the entries that hold none; zero
+    /// says that every entry holds one.
+    pub(super) unwritten: AtomicUsize,
+    /// The bytes rollbacks left in the table for nothing it holds: the
+    /// batches' chunks, the keys they brought with their entries, and
+    /// every word they logged (`unlink_staged`).
+    pub(super) hole_bytes: AtomicUsize,
     /// Indexes a rebuild replaced, each with the epoch it was retired at,
-    /// freed once no reader is pinned before that epoch. Writer-only.
+    /// freed once no pin older than that epoch reaches the table
+    /// (`Readers::oldest_reaching`). Writer-only.
     pub(super) retired: WriterOnly<Vec<(u64, Box<Index>)>>,
     /// Every write, in order: the entry's number, with the high bit set
     /// when the write made the entry. What a handle reads to learn the
@@ -1214,7 +1283,8 @@ impl TableLocal {
     /// Read where a reuse was refused instead, a batch's ranges were always
     /// tagged after the reading that would have freed them, and the table
     /// grew by a fresh range for every other put with nothing pinned.
-    pub(super) fn retire(&mut self, off: usize, len: usize, rd: &Readers) {
+    /// `born` is the table's (`MemTable::born`).
+    pub(super) fn retire(&mut self, off: usize, len: usize, rd: &Readers, born: u64) {
         self.retired.push((off, len));
         if self.retired.len() >= RECYCLE_BATCH {
             let tag = rd.bump();
@@ -1226,7 +1296,7 @@ impl TableLocal {
             // refused reuse instead, before the bump of ranges made ready
             // after it, reused a pinned reader's bytes on the strength of a
             // reading from before its pin.
-            self.oldest = rd.oldest_pinned();
+            self.oldest = rd.oldest_reaching(born);
             self.tags.push_back(tag);
             if self.tags.len() > RECYCLE_KEEP / RECYCLE_BATCH / 2 {
                 self.tags.pop_front();
@@ -1859,6 +1929,16 @@ pub(super) const TOMB_LEN: u32 = u32::MAX;
 /// A chunk: the previous chunk's offset, the value's length, the value.
 pub(super) const CHUNK_HDR: usize = 12;
 
+/// What an entry takes of its table beside its key and its chunks: itself,
+/// and its slot in an index no more than half full.
+const ENTRY_LAID: usize = std::mem::size_of::<MemEntry>() + 16;
+/// A write's word in the log.
+const LOGGED: usize = 4;
+/// The entries without a chunk a table may hold past as many as hold one:
+/// a store that drops small batches makes its table again no oftener than
+/// once for so many keys.
+pub(super) const HOLLOW_FREE: usize = 64;
+
 pub(super) struct MemEntry {
     /// The high half of the key's hash: what the index derives a slot
     /// and its tag from, and what a rebuild reinserts by. The low half
@@ -1868,7 +1948,8 @@ pub(super) struct MemEntry {
     pub(super) key_off: u32,
     pub(super) klen: u16,
     /// Offset+1 of this key's newest chunk in `vals`, stored after the
-    /// chunk's bytes; 0 = no chunk yet, which no published entry has.
+    /// chunk's bytes; 0 = no chunk, which of the published entries only a
+    /// key a dropped batch brought has (`MemTable::unlink_staged`).
     pub(super) head: AtomicU64,
     pub(super) count: AtomicU32,
 }
@@ -2515,12 +2596,24 @@ impl ByteArena {
     /// that loaded a block's pointer before it was nulled is pinned at an
     /// epoch below the one the block was retired under, and the block's
     /// memory is reused only past every such pin, so nothing a reader can
-    /// hold moves under it.
-    pub(super) fn recycle_below(&self, w: Writing<'_>, off: usize, rd: &Readers) -> usize {
-        self.tail.with(w, |t| self.recycle_tail(t, off, rd))
+    /// hold moves under it. `born` is the table's (`MemTable::born`).
+    pub(super) fn recycle_below(
+        &self,
+        w: Writing<'_>,
+        off: usize,
+        rd: &Readers,
+        born: u64,
+    ) -> usize {
+        self.tail.with(w, |t| self.recycle_tail(t, off, rd, born))
     }
 
-    pub(super) fn recycle_tail(&self, t: &mut ArenaTail, off: usize, rd: &Readers) -> usize {
+    pub(super) fn recycle_tail(
+        &self,
+        t: &mut ArenaTail,
+        off: usize,
+        rd: &Readers,
+        born: u64,
+    ) -> usize {
         let last = (off >> self.shift).min(t.block_start >> self.shift);
         let mut taken = 0usize;
         let retired = &mut t.retired;
@@ -2547,7 +2640,7 @@ impl ByteArena {
             }
         }
         if !retired.is_empty() {
-            let oldest = rd.oldest_pinned();
+            let oldest = rd.oldest_reaching(born);
             let free = &mut t.free;
             retired.retain(|&(tag, p)| {
                 if tag <= oldest {
@@ -3529,6 +3622,21 @@ impl<T> Slab<T> {
         Ok(())
     }
 
+    /// Writer: room for the next `n` pushes, as `room` makes it for one.
+    pub(super) fn room_for(&self, _: Writing<'_>, n: usize) -> std::io::Result<()> {
+        let at = self.len.load(AtomicOrdering::Relaxed);
+        let last = (at + n.max(1) - 1) >> SLAB_SHIFT;
+        if last >= SLAB_BLOCKS {
+            return Err(past_a_table());
+        }
+        for b in at >> SLAB_SHIFT..=last {
+            if self.blocks[b].load(AtomicOrdering::Relaxed).is_null() {
+                self.grow(b)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Writer: whether the next push begins a block the slab has not made,
     /// or cannot, the tests `room` makes: for a caller with something to do past the
     /// block's making, which it does out of its line (`MemTable::log_block`).
@@ -3640,8 +3748,8 @@ impl<T> Drop for Slab<T> {
 
 /// A store's reader table as its cache of plaintext asks of it
 /// (`pager::Grace`): the cache marks what it means to give back, moves the
-/// epoch on, and gives back once no reader is pinned before the move --
-/// the rule a retired state is freed by. Weak, since the cache is held by
+/// epoch on, and gives back once no reader is pinned before the move,
+/// whatever end its pin has. Weak, since the cache is held by
 /// the segments the shared state holds.
 #[cfg(feature = "cipher")]
 pub(super) struct PagerGrace(pub(super) std::sync::Weak<Shared>);
@@ -3662,10 +3770,10 @@ impl pager::Grace for PagerGrace {
 /// life and pins by storing the epoch it observed there; the writer
 /// bumps the epoch when it publishes a structure that replaces another,
 /// tags the replaced one with the new epoch, and frees it once no slot
-/// holds an older epoch, so a reader that pinned before the publish keeps
-/// what it may still be walking. Readers store and the writer scans;
-/// neither locks, and neither ever waits for the other -- a reader that
-/// holds a pin only holds memory.
+/// holds an older epoch with an end that reaches it, so a reader that
+/// pinned before the publish keeps what it may still be walking. Readers
+/// store and the writer scans; neither locks, and neither ever waits for
+/// the other -- a reader that holds a pin only holds memory.
 ///
 /// The pin's store and the sweep's reads of the slots order against each
 /// other as a Dekker pair: a pinner stores its epoch and reads the epoch
@@ -3700,6 +3808,80 @@ pub(crate) struct Readers {
     /// walks of the table the sweeps made.
     pub(super) block_hits: AtomicU64,
     pub(super) block_walks: AtomicU64,
+}
+
+/// The pins a sweep judges what was retired by, as one walk of the slots
+/// read them (`Readers::walk_pins_at`).
+pub(super) struct Pins {
+    /// The lowest epoch pinned with no end (`Slot::upto`), and its slot:
+    /// `u64::MAX` and `usize::MAX` where there is none.
+    pub(super) oldest: u64,
+    pub(super) at: usize,
+    /// The snapshots' pins found, each with the epoch it is pinned at, the
+    /// end of what it holds, and its slot.
+    pub(super) closed: Vec<(u64, u64, usize)>,
+}
+
+impl Pins {
+    pub(super) fn open(oldest: u64, at: usize) -> Pins {
+        Pins {
+            oldest,
+            at,
+            closed: Vec::new(),
+        }
+    }
+
+    /// Slot `i`'s pin taken in, its epoch and its end. Two words, which a
+    /// snapshot's release and the slot's next pin may change between the
+    /// two reads: what is judged was replaced before either is read
+    /// (`RetireList::sweep`), so a pin made since holds none of it, and one
+    /// that stood before both reads is read as it stands, or as its walk
+    /// or its release has left it, with no end.
+    #[inline(always)]
+    pub(super) fn take(&mut self, i: usize, s: &Slot) {
+        let v = s.epoch.load(AtomicOrdering::SeqCst);
+        if v != 0 && v < self.oldest {
+            match s.upto.load(AtomicOrdering::SeqCst) {
+                u64::MAX => (self.oldest, self.at) = (v, i),
+                upto => self.take_closed(v, upto, i),
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_closed(&mut self, epoch: u64, upto: u64, i: usize) {
+        self.closed.push((epoch, upto, i));
+    }
+
+    /// The pin that can reach what was published at `born` and retired at
+    /// `retired`, by its slot and epoch, or none: one pinned before the
+    /// retirement, whose end is not short of the publish.
+    #[inline]
+    pub(super) fn holds(&self, born: u64, retired: u64) -> Option<(usize, u64)> {
+        if self.oldest < retired {
+            return Some((self.at, self.oldest));
+        }
+        self.closed
+            .iter()
+            .find(|&&(epoch, upto, _)| epoch < retired && born <= upto)
+            .map(|&(epoch, _, at)| (at, epoch))
+    }
+
+    /// Whether no pin without an end holds what was retired at `retired`.
+    #[inline]
+    pub(super) fn ended(&self, retired: u64) -> bool {
+        self.oldest >= retired
+    }
+
+    /// The lowest epoch pinned that reaches what was published at `born`.
+    pub(super) fn oldest_reaching(&self, born: u64) -> u64 {
+        self.closed
+            .iter()
+            .filter(|c| born <= c.1)
+            .map(|c| c.0)
+            .fold(self.oldest, u64::min)
+    }
 }
 
 /// Register this process for `membarrier`'s expedited private command,
@@ -3760,6 +3942,17 @@ pub(super) struct Slot {
     /// reads, or an operation of the writer or the segment work while it
     /// waits for another thread (`Reader::unlent`).
     pub(super) page: crate::sync::AtomicU64,
+    /// The end of what this slot's pin holds: nothing published at an
+    /// epoch past it is the pin's, though it be retired after it
+    /// (`Pins::holds`). `u64::MAX` is a pin with no end, an ordinary read's,
+    /// which pins first and loads what it walks after, so that what it
+    /// holds may be published past the epoch it is pinned at. A snapshot
+    /// loads its state once, and sets this to the epoch after the load
+    /// (`Readers::close_at`); a word that is replaced in place in what it
+    /// holds it looks at under another slot's pin (`Reader::reach`), and
+    /// where it is moved inside an operation it takes the end away first
+    /// (`Readers::reopen_at`).
+    pub(super) upto: crate::sync::AtomicU64,
     /// The handle's statistics, on this line rather than on the store's
     /// shared words: every scan through a handle bumped seven to
     /// thirteen shared counters and every form it took two more, and
@@ -3769,9 +3962,6 @@ pub(super) struct Slot {
     /// by the accessors, which sum the slots.
     pub(super) scans: AtomicU64,
     pub(super) blockpath: AtomicU64,
-    /// Reads and scans this handle made over a store with pieces and no
-    /// partition (`Options::adaptive_shape`).
-    pub(super) unshaped: AtomicU64,
     pub(super) takes: AtomicU64,
     pub(super) tried: AtomicU64,
     pub(super) hit: AtomicU64,
@@ -3913,9 +4103,9 @@ impl Slot {
         Slot {
             epoch: crate::sync::AtomicU64::new(0),
             page: crate::sync::AtomicU64::new(0),
+            upto: crate::sync::AtomicU64::new(u64::MAX),
             scans: AtomicU64::new(0),
             blockpath: AtomicU64::new(0),
-            unshaped: AtomicU64::new(0),
             takes: AtomicU64::new(0),
             tried: AtomicU64::new(0),
             hit: AtomicU64::new(0),
@@ -3989,7 +4179,10 @@ impl Slot {
 // multiply where it is a shift, an instruction at every pin and unpin of
 // every read. What the layout is for is that no
 // other thread writes a slot's lines, which the lines a handle owns keep
-// as one did; the first line's sixteen words were full at the seventh
+// as one did; and the count of the reads of a store with no partition is
+// there too, a word of a path out of line, for the end of a snapshot's pin
+// (`upto`), which every sweep reads beside the pin; the first line's
+// sixteen words were full at the seventh
 // second-form counter, the second's at the census's third sum, the
 // third's at the cursor's first count, the fourth's at its steps. The
 // size is pinned so that a counter added moves it here and not in a
@@ -4150,7 +4343,7 @@ impl<T> Grown<T> {
     }
 
     /// `get` past the first array, out of line: inline, the sweeps that ask
-    /// for the slot they last found pinned carried it (`Readers::oldest_for`,
+    /// for the slot they last found pinned carried it (`Readers::pins_for`,
     /// a commit's recycling of the record stream).
     #[cold]
     #[inline(never)]
@@ -4319,19 +4512,101 @@ impl Readers {
         self.epoch.fetch_add(1, AtomicOrdering::SeqCst) + 1
     }
 
-    /// The oldest epoch a reader is pinned at, or `u64::MAX` when none
-    /// is: nothing retired at an epoch at or below it can still be
-    /// walked. One walk of the table, and one barrier, for a whole sweep;
-    /// asking per item walked it once an item.
-    pub(super) fn oldest_pinned(&self) -> u64 {
+    /// The epoch a thing about to be published is published at: one no
+    /// snapshot taken before this call ends at or past, so that it holds
+    /// nothing of the thing's (`Readers::close_at`), and one every reader
+    /// that finds the thing published reads, or a later one.
+    pub(super) fn birth(&self) -> u64 {
+        self.bump()
+    }
+
+    /// The oldest epoch a reader that can reach something published at
+    /// `born` or later is pinned at, or `u64::MAX` when none is: of what
+    /// was published from `born` on, nothing retired at an epoch at or
+    /// below it can still be walked. One walk of the table, and one
+    /// barrier, for a whole sweep; asking per item walked it once an item.
+    pub(super) fn oldest_reaching(&self, born: u64) -> u64 {
         self.sync_pins();
-        self.walk_pins()
+        self.walk_pins(born)
+    }
+
+    /// The end of what `s`'s pin holds set at the epoch as it stands
+    /// (`Slot::upto`), which is answered: called by a snapshot once it has
+    /// loaded its state, and holding nothing else. What it reaches by that
+    /// state was published before it: each thing's epoch of publishing was
+    /// taken before the publish (`Readers::birth`), the publish came before
+    /// the load that found it, and this read of the epoch comes after, so
+    /// it reads that epoch or a later one.
+    pub(super) fn close_at(&self, s: &Slot) -> u64 {
+        let e = self.epoch.load(AtomicOrdering::SeqCst);
+        s.upto.store(e, AtomicOrdering::SeqCst);
+        e
+    }
+
+    /// The end of what `s`'s pin holds taken away, before its reader, inside
+    /// an operation, loads a state that may have been published past it
+    /// (`Reader::move_to`). By the pin's own protocol: the store, and the
+    /// epoch read after it. Where that reads the epoch from before a
+    /// retirement's bump, the store came before the sweep's read of it, and
+    /// the sweep finds a pin with no end; where it reads the bump, what the
+    /// bump retired was replaced already, and the load after finds what
+    /// replaced it. The pin itself stands throughout, at an epoch no later
+    /// than any of this.
+    pub(super) fn reopen_at(&self, s: &Slot) {
+        s.upto.store(u64::MAX, AtomicOrdering::SeqCst);
+        let _ = self.epoch.load(AtomicOrdering::SeqCst);
+    }
+
+    /// Whether a caller's handle is pinned with no end, inside an operation
+    /// or with a cursor at rest: what is replaced now in what the state
+    /// holds would wait for it. Relaxed: what it is asked for frees nothing.
+    #[cold]
+    pub(super) fn a_caller_stands(&self) -> bool {
+        self.slots.iter().skip(ENGINE_SLOTS).any(|s| {
+            !matches!(s.epoch.load(AtomicOrdering::Relaxed), 0 | u64::MAX)
+                && s.upto.load(AtomicOrdering::Relaxed) == u64::MAX
+        })
+    }
+
+    /// The epoch a state about to be loaded is to be pinned at
+    /// (`move_up_at`): read before the load, so that whatever retires the
+    /// state is tagged past it.
+    pub(super) fn pin_ahead(&self) -> u64 {
+        self.epoch.load(AtomicOrdering::SeqCst)
+    }
+
+    /// `pin`, and the end of what a snapshot of the state loaded since
+    /// `pin_ahead` holds, read after the load as `close_at` reads it.
+    pub(super) fn pin_past(&self, pin: u64) -> (u64, u64) {
+        (pin, self.epoch.load(AtomicOrdering::SeqCst))
+    }
+
+    /// `s`, pinned from no later than `pin` and with no end, made the pin of
+    /// a snapshot alone. Two stores, and whichever of the words a sweep
+    /// finds moved, what it reads holds all the snapshot reaches: the old
+    /// epoch is before the new one, and no end is past every end.
+    pub(super) fn move_up_at(&self, s: &Slot, (pin, upto): (u64, u64)) {
+        s.upto.store(upto, AtomicOrdering::SeqCst);
+        s.epoch.store(pin, AtomicOrdering::SeqCst);
+    }
+
+    /// Whether the pin a sweep found holding an item published at `born`
+    /// stands as it stood: `by`'s slot pinned at `at`, and its end not
+    /// short of the item. Relaxed, as the remembered pin's look is
+    /// (`pins_for`): a stale reading keeps what could go, until the next
+    /// sweep, and frees nothing.
+    #[inline]
+    pub(super) fn stands(&self, by: usize, at: u64, born: u64) -> bool {
+        self.slots.get(by).is_some_and(|s| {
+            s.epoch.load(AtomicOrdering::Relaxed) == at
+                && s.upto.load(AtomicOrdering::Relaxed) >= born
+        })
     }
 
     /// The oldest epoch a reader could still hold a borrow into one of the
     /// store's files from: each slot's `page` where it has set one, and
     /// its pin otherwise. What a store's cache of plaintext waits out
-    /// (`PagerGrace`); `oldest_pinned` is what a retired state waits out,
+    /// (`PagerGrace`); `pins_for` is what a retired state waits out,
     /// which a snapshot holds and a file's reader need not.
     ///
     /// A slot not pinned holds nothing. One pinned holds from its pin, or
@@ -4406,10 +4681,10 @@ impl Readers {
         pager::debug_pinned(true);
     }
 
-    /// `oldest_pinned` for a sweep whose lowest tag is `lowest`: where the
+    /// The pins a sweep whose lowest tag is `lowest` judges by: where the
     /// sweep fences for the pins (`asym`), the slots are read once without
-    /// the barrier first, and a pin seen at an epoch below every tag means
-    /// the sweep frees nothing whatever the barrier would show, so none is
+    /// the barrier first, and a pin with no end (`Slot::upto`) seen at an
+    /// epoch below every tag means the sweep frees nothing whatever the barrier would show, so none is
     /// issued -- a reader that pins and reads for a while, the upkeep
     /// thread's pass over the state a landing replaced, is the common
     /// case, and the writer's every operation asks at its end while a
@@ -4418,7 +4693,7 @@ impl Readers {
     /// of a hundred thousand puts. The answer without the barrier is
     /// trusted only to say no: a pin it sees may be gone, which frees
     /// nothing early; a pin it misses is the barrier's to find.
-    pub(super) fn oldest_for(&self, lowest: u64) -> u64 {
+    pub(super) fn pins_for(&self, lowest: u64) -> Pins {
         // The pin the last walk found below every tag, still there: no
         // pin since is below it, no tag since is at or below it, so the
         // answer is the one that walk gave and nothing it did not free is
@@ -4431,23 +4706,28 @@ impl Readers {
         // the array alone keeps this look the compare it was.
         if let Some(slot) = self.slots.first().get(at) {
             let epoch = self.block_epoch.load(AtomicOrdering::Relaxed);
-            if epoch < lowest && slot.epoch.load(AtomicOrdering::Relaxed) == epoch {
+            if epoch < lowest
+                && slot.epoch.load(AtomicOrdering::Relaxed) == epoch
+                && slot.upto.load(AtomicOrdering::Relaxed) == u64::MAX
+            {
                 self.block_hits.fetch_add(1, AtomicOrdering::Relaxed);
-                return epoch;
+                return Pins::open(epoch, at);
             }
         }
-        self.oldest_walk(lowest)
+        self.pins_walk(lowest)
     }
 
-    /// `oldest_for` where the remembered pin does not answer: the walk of
+    /// `pins_for` where the remembered pin does not answer: the walk of
     /// every slot, behind the barrier where the plain walk frees nothing,
-    /// and the lowest pin it finds remembered. Out of line, so that the
-    /// remembered pin's answer saves no register for it.
+    /// and the lowest pin with no end it finds remembered: a snapshot's is
+    /// remembered by what it holds (`RetireNode::by`), since it holds some
+    /// of a list and not the rest. Out of line, so that the remembered
+    /// pin's answer saves no register for it.
     #[inline(never)]
-    pub(super) fn oldest_walk(&self, lowest: u64) -> u64 {
-        let (oldest, at) = if self.asym {
+    pub(super) fn pins_walk(&self, lowest: u64) -> Pins {
+        let pins = if self.asym {
             let seen = self.walk_pins_at();
-            if seen.0 < lowest {
+            if seen.oldest < lowest {
                 seen
             } else {
                 self.sync_pins();
@@ -4461,17 +4741,19 @@ impl Readers {
         // list's tags: a sweep of another list, whose tags are all above
         // it, is answered by it next. Cleared only where no slot was pinned
         // at all.
-        if oldest == u64::MAX {
+        if pins.oldest == u64::MAX {
             self.block_slot.store(usize::MAX, AtomicOrdering::Relaxed);
         } else {
-            self.block_epoch.store(oldest, AtomicOrdering::Relaxed);
-            self.block_slot.store(at, AtomicOrdering::Relaxed);
+            self.block_epoch.store(pins.oldest, AtomicOrdering::Relaxed);
+            self.block_slot.store(pins.at, AtomicOrdering::Relaxed);
         }
-        oldest
+        pins
     }
 
-    /// The lowest pinned epoch over every slot, as the slots read now.
-    pub(super) fn walk_pins(&self) -> u64 {
+    /// The lowest pinned epoch over every slot whose pin reaches `born`, as
+    /// the slots read now: a slot's pin first and its end after, as
+    /// `Pins::take` reads them.
+    pub(super) fn walk_pins(&self, born: u64) -> u64 {
         // Its own loop, of the epochs alone: through `walk_pins_at` the
         // slot each was found in lived past the loop for the chunks' walk,
         // a select a slot more than the loop that drops it
@@ -4479,12 +4761,12 @@ impl Readers {
         let mut low = u64::MAX;
         for s in self.slots.first() {
             let v = s.epoch.load(AtomicOrdering::SeqCst);
-            if v != 0 && v < low {
+            if v != 0 && v < low && s.upto.load(AtomicOrdering::SeqCst) >= born {
                 low = v;
             }
         }
         if self.slots.grew() {
-            low = low.min(self.walk_past_epochs());
+            low = low.min(self.walk_past_epochs(born));
         }
         low
     }
@@ -4492,45 +4774,35 @@ impl Readers {
     /// `walk_pins` over the chunks past the first array.
     #[cold]
     #[inline(never)]
-    pub(super) fn walk_past_epochs(&self) -> u64 {
-        self.walk_past().0
+    pub(super) fn walk_past_epochs(&self, born: u64) -> u64 {
+        let mut pins = Pins::open(u64::MAX, usize::MAX);
+        self.walk_past(&mut pins);
+        pins.oldest_reaching(born)
     }
 
-    /// `walk_pins` with the slot it was found in; `usize::MAX` as the
-    /// slot where no slot is pinned.
-    pub(super) fn walk_pins_at(&self) -> (u64, usize) {
-        let mut low = (u64::MAX, usize::MAX);
+    /// Every pin a sweep is to judge by, as the slots read now.
+    pub(super) fn walk_pins_at(&self) -> Pins {
+        let mut pins = Pins::open(u64::MAX, usize::MAX);
         // The first array as a slice, as the table was before it grew:
         // through the chained iterator every slot of the walk paid for the
         // chain's state, a third of an instruction a commit of the load
-        // (`scripts/cost.sh`, `Readers::oldest_walk`).
+        // (`scripts/cost.sh`, `Readers::pins_walk`).
         for (i, s) in self.slots.first().iter().enumerate() {
-            let v = s.epoch.load(AtomicOrdering::SeqCst);
-            if v != 0 && v < low.0 {
-                low = (v, i);
-            }
+            pins.take(i, s);
         }
         if self.slots.grew() {
-            let past = self.walk_past();
-            if past.0 < low.0 {
-                low = past;
-            }
+            self.walk_past(&mut pins);
         }
-        low
+        pins
     }
 
     /// `walk_pins_at` over the chunks past the first array.
     #[cold]
     #[inline(never)]
-    pub(super) fn walk_past(&self) -> (u64, usize) {
-        let mut low = (u64::MAX, usize::MAX);
+    pub(super) fn walk_past(&self, pins: &mut Pins) {
         for (i, s) in self.slots.iter().enumerate().skip(self.slots.first().len()) {
-            let v = s.epoch.load(AtomicOrdering::SeqCst);
-            if v != 0 && v < low.0 {
-                low = (v, i);
-            }
+            pins.take(i, s);
         }
-        low
     }
 
     /// A slot for a reader handle's life: one of the first array's
@@ -4578,6 +4850,9 @@ impl Readers {
 
     pub(super) fn release(&self, slot: usize) {
         self.slots[slot].page.store(0, AtomicOrdering::SeqCst);
+        self.slots[slot]
+            .upto
+            .store(u64::MAX, AtomicOrdering::SeqCst);
         self.slots[slot].epoch.store(0, AtomicOrdering::SeqCst);
     }
 
@@ -4650,7 +4925,7 @@ impl Readers {
         }
     }
 
-    /// Release suffices: a sweep's `oldest_pinned` wants the unpin to
+    /// Release suffices: a sweep's read of the pins wants the unpin to
     /// come after the reads it ends, and nothing here waits on it. A
     /// handle's leave sweeps nothing after it, and so trusts nothing to
     /// its read of a retire list (`quiet_litmus`): what a handle's read
@@ -4676,15 +4951,23 @@ impl Readers {
     /// The pair is held by `quiet_litmus`'s release case, its two halves
     /// and nothing between; the sequentially consistent clear of the
     /// snapshot's flag before this unpin is not relied on.
+    ///
+    /// The end goes first, so that the slot's next pin has none until its
+    /// own snapshot sets it: under the last one's, a sweep would free what
+    /// the next had loaded and was published past it.
     pub(super) fn unpin_snapshot(&self, s: &Slot) {
         pager::debug_pinned(false);
+        s.upto.store(u64::MAX, AtomicOrdering::SeqCst);
         s.epoch.store(u64::MAX, AtomicOrdering::SeqCst);
     }
 
     /// Whether a pin older than `below` stands that is no snapshot's,
     /// `snapshot` saying of a slot whether its pin is (`WriteCount`'s
     /// flag, set after a snapshot's pin and cleared before its unpin): a
-    /// read in flight that may hold something retired before `below`. Its
+    /// read in flight that may hold something retired before `below`. A
+    /// snapshot's is none though it has no end (`Readers::reopen_at`): the
+    /// operation that took it away sweeps at its own (`move_and_sweep`,
+    /// `release_and_sweep`). Its
     /// reads of the pins are sequentially consistent, after the push of
     /// everything it looks past (`RetireList::push`): the other half of the
     /// pair a snapshot's release makes (`Readers::unpin_snapshot`). What
@@ -4710,7 +4993,7 @@ impl Readers {
 /// over a value: one word says that there is a tombstone, which every read
 /// asks, and how many keys may be left without a value, which a scan under
 /// a cipher asks (`Reader::rest_keys`).
-const DELETED: usize = 1 << 30;
+pub(super) const DELETED: usize = 1 << 30;
 
 impl MemTable {
     /// The bytes the table's keys and values take in its arenas, for a
@@ -4822,6 +5105,7 @@ impl MemTable {
                 Slab::new(src(blocks::FOR_SLAB))
             },
             ordered: false,
+            born: 0,
             after: 0,
             stream: false,
             stream_compact: false,
@@ -4847,8 +5131,9 @@ impl MemTable {
             keys: ByteArena::new(src(blocks::FOR_ARENA)).ending_at(1 << 32),
             vals: ByteArena::new(src(blocks::FOR_ARENA).huge(huge)),
             tombs: AtomicUsize::new(0),
-            marks: Default::default(),
-            mark: AtomicU64::new(0),
+            marks: CommitMarks::new(),
+            unwritten: AtomicUsize::new(0),
+            hole_bytes: AtomicUsize::new(0),
             from: AtomicU64::new(0),
             full: std::sync::atomic::AtomicBool::new(false),
             recs_bound: AtomicUsize::new(usize::MAX),
@@ -4899,6 +5184,7 @@ impl MemTable {
             st.lazy_len = lazy_len;
         }
         m.records = records;
+        m.tombs = AtomicUsize::new(usize::from(records));
         m.rewrites = records && in_place;
         Ok(m)
     }
@@ -5086,6 +5372,7 @@ impl MemTable {
             charge: charge.clone(),
             entries: Slab::new(src(blocks::FOR_SLAB)),
             ordered: true,
+            born: 0,
             after: 0,
             stream: true,
             stream_compact: compact,
@@ -5106,8 +5393,9 @@ impl MemTable {
             keys: ByteArena::new(src(blocks::FOR_ARENA)).ending_at(KEYS_BIAS as usize),
             vals: ByteArena::with_shift(STREAM_SHIFT, src(blocks::FOR_ARENA)),
             tombs: AtomicUsize::new(0),
-            marks: Default::default(),
-            mark: AtomicU64::new(0),
+            marks: CommitMarks::new(),
+            unwritten: AtomicUsize::new(0),
+            hole_bytes: AtomicUsize::new(0),
             from: AtomicU64::new(0),
             full: std::sync::atomic::AtomicBool::new(false),
             recs_bound: AtomicUsize::new(usize::MAX),
@@ -5375,6 +5663,17 @@ impl MemTable {
         self.vals.prefetch(off as usize, bytes);
     }
 
+    /// The shared table takes no write from here on, its writers waited
+    /// out (`settled`): what it holds of tombstones is what they laid.
+    /// Whether this call settled it.
+    pub(super) fn mark_settled(&self) -> bool {
+        let first = !self.settled.swap(true, AtomicOrdering::AcqRel);
+        if first && self.records {
+            self.tombs.fetch_sub(1, AtomicOrdering::Release);
+        }
+        first
+    }
+
     pub(super) fn key_bytes(&self) -> usize {
         self.keys.used()
     }
@@ -5384,7 +5683,7 @@ impl MemTable {
     }
 
     pub(super) fn tombs(&self) -> usize {
-        self.tombs.load(AtomicOrdering::Relaxed)
+        self.tombs.load(AtomicOrdering::Acquire)
     }
 
     /// The most keys of the table a delete may have left without a value: of
@@ -5431,21 +5730,14 @@ impl MemTable {
         self.entries.truncate(w, n);
     }
 
-    /// Writer: what is written is committed. The quantities go into the
-    /// mark the last commit did not write, and only then does `mark` name
-    /// it.
+    /// Writer: what is written is committed.
     pub(super) fn commit(&self, w: Writing<'_>) {
         // A shared table's every write is visible as it lands: no mark.
         if self.shared.is_some() {
             return;
         }
         let (log, len, wm) = self.staged_at(w);
-        let n = self.mark.load(AtomicOrdering::Relaxed) + 1;
-        let m = &self.marks[(n & 1) as usize];
-        m.log.store(log, AtomicOrdering::Release);
-        m.len.store(len, AtomicOrdering::Release);
-        m.wm.store(wm, AtomicOrdering::Release);
-        self.mark.store(n, AtomicOrdering::Release);
+        self.marks.put(log, len, wm);
     }
 
     /// Writer: the three quantities a commit made now would mark
@@ -5475,10 +5767,10 @@ impl MemTable {
     /// them: a handle that took a commit's log length and the watermark
     /// before it settled that commit's writes into its blocks under a
     /// watermark that hid them, read on past them in the log, and kept
-    /// the old values for the rest of the state. The mark `mark` names
+    /// the old values for the rest of the state. The mark the count names
     /// was finished before it was named, and it is written again only
     /// by the commit after next, which names the other one first: so a
-    /// read that finds `mark` unmoved across its loads read one commit.
+    /// read that finds the count unmoved across its loads read one commit.
     /// A reader never waits on the writer; it goes round again only when
     /// two commits landed inside its three loads.
     pub(super) fn committed_at(&self) -> (usize, usize, u64) {
@@ -5494,16 +5786,7 @@ impl MemTable {
         if self.shared.is_some() {
             return (self.len(), usize::MAX, SEE_ALL);
         }
-        loop {
-            let n = self.mark.load(AtomicOrdering::Acquire);
-            let m = &self.marks[(n & 1) as usize];
-            let log = m.log.load(AtomicOrdering::Acquire);
-            let len = m.len.load(AtomicOrdering::Acquire);
-            let wm = m.wm.load(AtomicOrdering::Acquire);
-            if self.mark.load(AtomicOrdering::Relaxed) == n {
-                return (log, len, wm);
-            }
-        }
+        self.marks.take()
     }
 
     /// Where the writes made so far end, the staged ones with them: the log
@@ -5520,7 +5803,10 @@ impl MemTable {
     /// so every write below the length lies below the watermark, and none
     /// above but that one, which only its own key shows. An entry the count
     /// takes in of a write not yet logged holds no chunk below the
-    /// watermark, and reads as a key the table does not have. An ordered
+    /// watermark, and reads as a key the table does not have. And while a
+    /// batch is dropped where it lies (`unlink_staged`), the last entry may
+    /// be one put back at an older chunk than another key's committed one,
+    /// or at none: the watermark is never short of the commit's. An ordered
     /// table's entries are its log, and hide a write by the count alone; a
     /// shared table's reads are unbounded, as they are under `Latest`.
     ///
@@ -5545,7 +5831,7 @@ impl MemTable {
             super::dirty::look(super::dirty::At::LogRead);
             if n > 0 {
                 let (id, _) = self.log_at(n - 1);
-                let wm = MemTable::head(self.entry(id)) + 1;
+                let wm = MemTable::head(self.entry(id)).wrapping_add(1).max(at.2);
                 let len = self.len();
                 if self.log.len() == n {
                     return (n, len, wm);
@@ -5831,11 +6117,8 @@ impl MemTable {
     /// writes are charged toward the seal as the store charges them
     /// (`Db::append_pinned`, `put_pinned`, `delete`): each entry the last
     /// commit counted, its chain below that commit's watermark, oldest
-    /// first. What a rollback leaves the store reading (`Db::drop_staged`):
-    /// a table is never written again below what a reader may hold of it
-    /// (`Slab::truncate`), and a handle under `Isolation::Dirty` holds
-    /// every staged entry and chunk, so the batch is dropped by leaving
-    /// the table that holds it and not by cutting it out.
+    /// first. What a dropped batch leaves the store reading where it is not
+    /// taken out of the table that holds it (`Db::drop_staged`).
     ///
     /// A put is made again as its delete and its append, which read as it
     /// does, and never through `put`: a second caller takes `put` out of
@@ -5858,7 +6141,7 @@ impl MemTable {
         );
         debug_assert!(!fresh.ordered && fresh.shared.is_none() && fresh.is_empty());
         let (_, len, wm) = self.committed_at();
-        let mut bytes = 0;
+        let (mut bytes, mut puts) = (0, 0);
         let mut offs: Vec<u64> = Vec::new();
         for id in 0..len.min(self.len()) {
             let e = self.entry(id);
@@ -5872,7 +6155,7 @@ impl MemTable {
                 at = self.chunk_prev(at);
             }
             debug_assert!(
-                !offs.is_empty(),
+                !offs.is_empty() || self.unwritten.load(AtomicOrdering::Relaxed) > 0,
                 "an entry a commit counted holds a chunk of it"
             );
             let hash = fresh.hash(key);
@@ -5889,14 +6172,184 @@ impl MemTable {
                     fresh.room(w.by_ref(), key.len(), MemTable::DELETE_BYTES, rd)?;
                     fresh.delete(w.by_ref(), hash, key, rd);
                     bytes += key.len() + 16;
+                    let above = if i > 0 { offs[i - 1] } else { NO_CHUNK };
+                    puts += usize::from(self.under_its_value(at, above));
                 }
             }
         }
+        // A put's tombstone made again by a delete is counted as a put's.
+        let tombs = fresh.tombs.load(AtomicOrdering::Relaxed);
+        fresh
+            .tombs
+            .store(tombs - puts * (DELETED - 1), AtomicOrdering::Relaxed);
         // Every write laid here is one a commit covered: marked so, before
         // any reader has the table, or a handle would read none of it and
         // the next drop would copy nothing.
         fresh.commit(w);
         Ok(bytes)
+    }
+
+    /// Writer: every write past the last commit's mark taken out of the
+    /// chains where it lies, and the mark moved past what it leaves
+    /// (`Db::drop_staged`). For each entry the log names past the mark, the
+    /// head goes back to the newest chunk below the commit's watermark, and
+    /// the count of its values with it, which a count of a frozen table's
+    /// key takes from the entry. Nothing is written over: a handle under
+    /// `Isolation::Dirty` may hold any of the entries and chunks, and they
+    /// stay as they are, a hole in the arenas the next batch begins past.
+    ///
+    /// The entries put back are then logged again, as writes are: every
+    /// form, snapshot and list made of the table is current to a position
+    /// of the log and reads again the keys logged past it, so one that
+    /// took a staged value -- the writer's own, or a copy of the chains
+    /// under a handle that reads what is staged -- is corrected as it is
+    /// for any write.
+    ///
+    /// The heads first, then the log's length, then the mark, each stored
+    /// with a release. A read takes its commit's mark before a head: under
+    /// a mark from before this one the hole's chunks are at or past its
+    /// watermark, and under this one or a later one the head it finds is
+    /// one put back, or a later write's over it. So no read asks anything
+    /// more.
+    ///
+    /// An entry the batch made keeps its number and its place in the index,
+    /// with no chunk: the table says nothing of its key, neither a value
+    /// nor a tombstone, and the older sources answer. A later write of the
+    /// key finds it. What takes the table's entries for keys it holds asks
+    /// `unwritten` (`entries_held`, `slots_in_key_order`).
+    ///
+    /// The greatest key the batch brought, for the caller's own greatest;
+    /// `Err`, with nothing changed, where the log cannot be given room.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unlink_staged(&self, mut w: Writing<'_>) -> std::io::Result<Option<&[u8]>> {
+        debug_assert!(
+            !self.ordered && !self.stream && self.shared.is_none() && !self.log_range,
+            "the one writer's hashed table"
+        );
+        let (log, len, wm) = self.committed_at();
+        let end = self.log_len();
+        self.log.room_for(w.by_ref(), end - log)?;
+        let mut greatest: Option<&[u8]> = None;
+        let mut hole = self.vals.tail(w.by_ref()) - wm as usize;
+        let (mut tombs, mut deletes) = (0, 0);
+        for i in log..end {
+            let (id, _) = self.log_at(i);
+            let e = self.fat(id);
+            let mut at = e.chain_head();
+            if at == NO_CHUNK || at < wm {
+                // Put back at an earlier write of the batch.
+                continue;
+            }
+            let (mut values, mut ended) = (0, false);
+            let mut above = NO_CHUNK;
+            while at != NO_CHUNK && at >= wm {
+                let tomb = self.is_tomb(at);
+                tombs += usize::from(tomb);
+                deletes += usize::from(tomb && !self.under_its_value(at, above));
+                ended |= tomb;
+                values += u32::from(!ended);
+                above = at;
+                at = self.chunk_prev(at);
+            }
+            let count = if ended {
+                // The batch ended the key's values, so the entry's count is
+                // of the batch's alone.
+                let (mut n, mut c) = (0, at);
+                while c != NO_CHUNK && !self.is_tomb(c) {
+                    n += 1;
+                    c = self.chunk_prev(c);
+                }
+                n
+            } else {
+                e.count.load(AtomicOrdering::Relaxed) - values
+            };
+            e.count.store(count, AtomicOrdering::Relaxed);
+            e.head.store(at.wrapping_add(1), AtomicOrdering::Release);
+            #[cfg(test)]
+            super::dirty::look(super::dirty::At::HeadBack);
+            if id >= len {
+                debug_assert_eq!(at, NO_CHUNK, "a key no commit wrote");
+                let key = self.key_of(Entry::fat(e));
+                hole += ENTRY_LAID + key.len();
+                greatest = greatest.max(Some(key));
+                self.unwritten.fetch_add(1, AtomicOrdering::Release);
+            }
+            self.log_write(w.by_ref(), id, false);
+        }
+        hole += LOGGED * (self.log_len() - log);
+        self.hole_bytes.fetch_add(hole, AtomicOrdering::Relaxed);
+        self.commit(w);
+        // The deletes it is sure of, and the rest from the puts while there
+        // are any: a delete an append of its key followed at once lies as a
+        // put does and was counted as a delete, so what stays counted as
+        // deletes is no fewer than there are (`deleted`).
+        let was = self.tombs.load(AtomicOrdering::Relaxed);
+        let held = was / DELETED + was % DELETED;
+        assert!(
+            was / DELETED >= deletes && held >= tombs && tombs >= deletes,
+            "a tombstone laid and not counted: {held} held, {tombs} dropped, {deletes} deletes"
+        );
+        let left = held - tombs;
+        let deleted = (was / DELETED - deletes).min(left);
+        let now = deleted * DELETED + (left - deleted);
+        self.tombs.store(now, AtomicOrdering::Release);
+        Ok(greatest)
+    }
+
+    /// Whether the tombstone at `at` lies right under a value, the chunk at
+    /// `above`, the next of its chain, as a put lays the two
+    /// (`push_tomb_chunk`): its key was not left without a value.
+    fn under_its_value(&self, at: u64, above: u64) -> bool {
+        above == at + CHUNK_HDR as u64 && !self.is_tomb(above)
+    }
+
+    /// Whether the hole a rollback would leave (`unlink_staged`), with the
+    /// ones before it, would outweigh what the last commit left written:
+    /// the table is made again instead (`copy_committed`), which costs no
+    /// more than the batches that left the holes did. By the bytes of the
+    /// chunks, the entries and the log's words together: a batch of many
+    /// new keys leaves few bytes of values. The keys' own bytes are counted
+    /// once their batch is dropped.
+    ///
+    /// And by number: a scan walks every entry in its range, so the entries
+    /// that hold nothing stay as many as the ones that do, and
+    /// `HOLLOW_FREE` more.
+    pub(super) fn outweighed(&self, w: Writing<'_>) -> bool {
+        let laid = |log: usize, len: usize, vals: usize| LOGGED * log + ENTRY_LAID * len + vals;
+        let (log, len, wm) = self.committed_at();
+        let left = laid(log, len, wm as usize);
+        let hole = laid(self.log_len(), self.len(), self.vals.tail(w)) - left;
+        let holes = self.hole_bytes.load(AtomicOrdering::Relaxed);
+        let gone = self.unwritten.load(AtomicOrdering::Relaxed);
+        hole + holes > left.saturating_sub(holes)
+            || gone + self.len() - len > len.saturating_sub(gone) + HOLLOW_FREE
+    }
+
+    /// The entries that hold a chunk, which are all of them but where a
+    /// rollback left one without (`unwritten`).
+    pub(super) fn entries_held(&self) -> usize {
+        let n = self.len();
+        if self.unwritten.load(AtomicOrdering::Acquire) == 0 {
+            return n;
+        }
+        (0..n).filter(|&i| self.holds(i)).count()
+    }
+
+    /// Whether entry `id` holds a chunk (`unwritten`).
+    fn holds(&self, id: usize) -> bool {
+        MemTable::head(self.entry(id)) != NO_CHUNK
+    }
+
+    /// Whether `slots`, each entry named at most once, are the entries that
+    /// hold a chunk and no others (`entries_held`): as many, and in a table
+    /// a rollback may have left an entry without one in, each asked, since
+    /// one such named for one that holds a chunk leaves the count equal.
+    #[inline(never)]
+    pub(super) fn all_held(&self, mut slots: impl ExactSizeIterator<Item = u32>) -> bool {
+        slots.len() == self.entries_held()
+            && (self.unwritten.load(AtomicOrdering::Acquire) == 0
+                || slots.all(|i| self.holds(i as usize)))
     }
 
     /// Writer: a new entry, its key and first chunk written, published by
@@ -6186,7 +6639,7 @@ impl MemTable {
     /// read of the table for the whole list, since a read of it is a
     /// sweep, with the barrier a sweep issues.
     pub(super) fn reclaim(&self, w: Writing<'_>, rd: &Readers) {
-        let oldest = rd.oldest_pinned();
+        let oldest = rd.oldest_reaching(self.born);
         self.retired.with(w, |r| r.retain(|(tag, _)| oldest < *tag));
     }
 
@@ -6414,7 +6867,8 @@ impl MemTable {
             return 0;
         }
         debug_assert!(self.run_flushed.load(AtomicOrdering::Relaxed) >= written);
-        self.vals.recycle_below(w, (written - base) as usize, rd)
+        self.vals
+            .recycle_below(w, (written - base) as usize, rd, self.born)
     }
 
     /// `stream` only: the record stream and where it ends.
@@ -6613,7 +7067,7 @@ impl MemTable {
             // SAFETY: `old` was published by this table and is owned by
             // it until freed here or in `Drop`.
             let old = unsafe { Box::from_raw(old) };
-            let oldest = rd.oldest_pinned();
+            let oldest = rd.oldest_reaching(self.born);
             self.retired_runs.with(w, |r| {
                 r.push((tag, old));
                 r.retain(|(t, _)| oldest < *t);
@@ -6630,6 +7084,18 @@ impl MemTable {
         self.chunk_len(off) == TOMB_LEN
     }
 
+    /// What `slots_in_key_order` sorts, of a table a dropped batch may have
+    /// left an entry without a chunk in: a key only such a batch wrote is
+    /// none of the table's.
+    #[cold]
+    #[inline(never)]
+    fn held_prefixes(&self, n: usize, recs: &mut blocks::BigVec<(u64, u64, u32)>) {
+        for i in (0..n).filter(|&i| self.holds(i)) {
+            let (a, b) = key_prefix(self.key_of(self.entry(i)));
+            recs.push((a, b, i as u32));
+        }
+    }
+
     /// Every entry in key order: an LSD radix sort over the keys' first
     /// sixteen bytes as two words, the sort the scan snapshot uses, then a
     /// comparison sort inside each run of equal prefixes, which the
@@ -6644,9 +7110,14 @@ impl MemTable {
         let n = self.len();
         let mut recs: blocks::BigVec<(u64, u64, u32)> =
             blocks::BigVec::with_capacity(n, blocks::Site::SortRecs, mapped);
-        for i in 0..n {
-            let (a, b) = key_prefix(self.key_of(self.entry(i)));
-            recs.push((a, b, i as u32));
+        // Asked once a table and not once a key.
+        if self.unwritten.load(AtomicOrdering::Acquire) == 0 {
+            for i in 0..n {
+                let (a, b) = key_prefix(self.key_of(self.entry(i)));
+                recs.push((a, b, i as u32));
+            }
+        } else {
+            self.held_prefixes(n, &mut recs);
         }
         let mut scratch = blocks::BigVec::new(blocks::Site::SortScratch, mapped);
         radix_by_prefix(&mut recs, &mut scratch);
@@ -7366,7 +7837,7 @@ impl MemTable {
         shared_release(c.lock, v);
         if let (true, Some(rd)) = (drops, rd) {
             if let Some((off, len)) = self.lone_write(head) {
-                l.retire(off, len, rd);
+                l.retire(off, len, rd, self.born);
             }
         }
         Ok(true)
@@ -7474,7 +7945,7 @@ impl MemTable {
         shared_release(c.lock, v);
         if let (true, Some(rd)) = (drops, rd) {
             if let Some((off, len)) = self.lone_write(head) {
-                l.retire(off, len, rd);
+                l.retire(off, len, rd, self.born);
             }
         }
         SharedRmw::Whole(true)
@@ -7981,12 +8452,13 @@ impl MemTable {
                 }
             }
         });
-        // The count says only that there is a tombstone (`tombs`), and a word
-        // every put stores to is a line every writer's core takes.
+        // The count says only that there is a tombstone, past the one a
+        // shared table begins with (`tombs`), and a word every put stores to
+        // is a line every writer's core takes.
         match w {
             SharedWrite::Append(_) => {}
             SharedWrite::Put(_) => {
-                if self.tombs.load(AtomicOrdering::Relaxed) == 0 {
+                if self.tombs.load(AtomicOrdering::Relaxed) < 2 {
                     self.tombs.fetch_add(1, AtomicOrdering::Relaxed);
                 }
             }

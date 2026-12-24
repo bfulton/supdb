@@ -477,8 +477,16 @@ impl Reader {
     /// the option off) is asked nothing, and one whose thread is gone is
     /// asked in vain.
     pub(super) fn note_freed(&self, bytes: usize) {
+        if self.opts.forms_to_fit || self.fits_short() {
+            self.freed(bytes);
+        }
+    }
+
+    /// `note_freed` whatever the forms are kept to: what a snapshot's
+    /// release frees too (`Reader::release`).
+    pub(super) fn freed(&self, bytes: usize) {
         let stride = self.opts.forms_trim_bytes;
-        if !(self.opts.forms_to_fit || self.fits_short()) || stride == 0 || bytes == 0 {
+        if stride == 0 || bytes == 0 {
             return;
         }
         let total = self.fs().freed.get() + bytes;
@@ -544,26 +552,24 @@ impl Reader {
         }
     }
 
-    /// A caller's handle's memo let go with it, and what the allocator has
-    /// of it counted over every handle's toward a look at what it holds
-    /// free, as `note_freed` counts a handle's forms: the pages of a handle
-    /// dropped are free in the arenas of threads that may read no more.
-    pub(super) fn memo_freed(&self) {
-        let (freed, stride) = (self.zmemo.let_go(), self.opts.forms_trim_bytes);
-        if freed == 0 || stride == 0 {
+    /// A caller's handle's forms and its memo gone with it. Their bytes are counted over
+    /// every handle that goes, and once they are half of a trim's stride
+    /// the segment work is woken to look (`Maint::trim_ask`), where it
+    /// sleeps: what a dead thread's arena holds nothing takes again. Freed
+    /// before they are counted, and counted before the sleep is read, which
+    /// is the sleeper's order the other way about (`Maint::fall_asleep`).
+    pub(super) fn leave_forms(&self) {
+        let bytes = self.fs().cache_bytes.get() + self.zmemo.let_go();
+        if bytes == 0 {
             return;
         }
-        let since = &self.shared.own().memos_freed;
-        // Asked at a quarter of the stride: the look trims at a stride of its
-        // own, and what it finds short stands beside what is not asked for.
-        if since.fetch_add(freed, AtomicOrdering::Relaxed) + freed < stride / 4 {
-            return;
-        }
-        since.store(0, AtomicOrdering::Relaxed);
-        start_trimmer(&self.shared, &self.opts);
-        self.shared.trim_wanted.store(true, AtomicOrdering::Release);
-        if let Some(t) = self.shared.trim_thread.get() {
-            t.unpark();
+        drop(std::mem::take(&mut *self.fs().tables.borrow_mut()));
+        self.set_cache_bytes(0);
+        self.shared
+            .handles_freed
+            .fetch_add(bytes, AtomicOrdering::SeqCst);
+        if self.shared.handles_freed_due(self.opts.forms_trim_bytes) {
+            self.shared.owe();
         }
     }
 
@@ -1004,6 +1010,9 @@ impl Reader {
                     self.shared.forms_events[11].fetch_add(1, AtomicOrdering::Relaxed);
                     continue;
                 }
+                if self.held_forms_past() {
+                    continue;
+                }
                 // The form as built, current to the builder's commit, is
                 // every handle's at that position; this handle's copy is
                 // spliced below, which makes it its own.
@@ -1101,16 +1110,26 @@ impl Reader {
             .load(AtomicOrdering::Acquire)
     }
 
+    /// The scan snapshot published in `st`, or null: a word a publish
+    /// replaces in place, so a snapshot's handle loads it with the end of
+    /// its pin taken away (`reach`).
+    #[inline(always)]
+    pub(super) fn snap_of(&self, st: &State) -> *mut Snapshot {
+        debug_assert!(self.reaches(), "a form followed past the snapshot's end");
+        st.snap.load(AtomicOrdering::Acquire)
+    }
+
     pub(super) fn canonical(&self, p: usize, b: usize) -> Option<&Cached> {
+        debug_assert!(self.reaches(), "a form followed past the snapshot's end");
         let st = self.state();
         let e = st.forms.get(p)?.get(b)?.load(AtomicOrdering::Acquire);
         if e.is_null() {
             return None;
         }
         // SAFETY: a canonical form is freed only with its state or, once
-        // replaced, past every reader pinned at or before the
-        // replacement, and this handle is pinned for the operation or is
-        // the writer's own, which frees nothing while it reads.
+        // replaced, past every pin older than the replacement that has no
+        // end, and this handle's is one (`reaches`, asserted by the load)
+        // or it is the writer's own, which frees nothing while it reads.
         let e = unsafe { &*e };
         // A form published past the position this read is at holds
         // writes the read must not see: the block is the reader's own to
@@ -1263,12 +1282,14 @@ impl Reader {
         if !self.opts.share_snapshot {
             return None;
         }
-        let p = self.state().snap.load(AtomicOrdering::Acquire);
+        let _reach = self.reach();
+        let p = self.snap_of(self.state());
         if p.is_null() {
             return None;
         }
         // SAFETY: published into the state this handle has pinned, and a
-        // swap frees what it replaces only past every reader pinned then.
+        // swap frees what it replaces only past every pin with no end,
+        // which `_reach` makes this one.
         Some(unsafe {
             std::sync::Arc::increment_strong_count(p);
             std::sync::Arc::from_raw(p as *const Snapshot)
@@ -1286,8 +1307,9 @@ impl Reader {
         if !self.opts.share_snapshot {
             return false;
         }
+        let _reach = self.reach();
         let st = self.state();
-        let mut cur = st.snap.load(AtomicOrdering::Acquire);
+        let mut cur = self.snap_of(st);
         loop {
             if !cur.is_null() {
                 // SAFETY: as in `adopt_snapshot`.
@@ -1318,6 +1340,7 @@ impl Reader {
                         retire_bumped(
                             &self.shared.readers,
                             &self.shared.retired_snaps,
+                            REACHED_OPEN,
                             RetiredSnap(cur),
                         );
                         self.shared.owe();
@@ -1334,8 +1357,8 @@ impl Reader {
         }
     }
 
-    /// The snapshots a publish replaced, freed past every
-    /// reader pinned before the swap, as the canonical forms are. Called
+    /// The snapshots a publish replaced, freed past every pin that
+    /// follows a word replaced in place, as the canonical forms are. Called
     /// by whichever handle retired one rather than by the writer alone:
     /// a store between seals never reaches the writer's sweep, and a
     /// retired snapshot holds the key bytes of everything unsealed. A
@@ -1347,9 +1370,7 @@ impl Reader {
         }
         // Replaced in the state; one is dropped, and so freed, once every
         // handle that could be between the load and the clone has left.
-        self.shared
-            .retired_snaps
-            .sweep(|low| self.shared.readers.oldest_for(low));
+        self.shared.retired_snaps.sweep(&self.shared.readers);
     }
 
     /// The replaced states no pinned reader can still be walking.
@@ -1358,9 +1379,7 @@ impl Reader {
     // instructions of every read's end.
     #[inline(never)]
     pub(super) fn sweep_retired_states(&self) {
-        self.shared
-            .retired
-            .sweep(|low| self.shared.readers.oldest_for(low));
+        self.shared.retired.sweep(&self.shared.readers);
     }
 
     /// The form files taken out of their cells that no pinned reader can
@@ -1373,9 +1392,7 @@ impl Reader {
         if self.shared.retired_z.len() == 0 {
             return;
         }
-        self.shared
-            .retired_z
-            .sweep(|low| self.shared.readers.oldest_for(low));
+        self.shared.retired_z.sweep(&self.shared.readers);
     }
 
     /// Free the replaced canonical forms no pinned reader can
@@ -1392,9 +1409,7 @@ impl Reader {
         self.shared.readers.bump();
         // Replaced by the writer and unreachable since; one is dropped,
         // and so freed, once every reader that could hold it has left.
-        self.shared
-            .retired_forms
-            .sweep(|low| self.shared.readers.oldest_for(low));
+        self.shared.retired_forms.sweep(&self.shared.readers);
         self.shared.trim_swept();
     }
 
@@ -1472,8 +1487,10 @@ impl Reader {
             return;
         }
         match (self.counted, self.slot) {
-            (true, Some(_)) => {
-                self.own().unshaped.fetch_add(1, AtomicOrdering::Relaxed);
+            (true, Some(slot)) => {
+                self.shared.write_counts[slot]
+                    .unshaped
+                    .fetch_add(1, AtomicOrdering::Relaxed);
             }
             _ => SealCounts::add(&self.shared.seal_counts.unshaped, 1),
         }
@@ -1702,6 +1719,7 @@ impl Reader {
                 }
             }
         }
+        self.shared.forms_over.store(0, AtomicOrdering::Relaxed);
     }
 
     /// The blocks a scan of `seen` entries walked, counted toward what the
@@ -1811,6 +1829,7 @@ impl Reader {
         let Some(slot) = st.forms.get(p).and_then(|f| f.get(b)) else {
             return;
         };
+        debug_assert!(self.reaches(), "a form followed past the snapshot's end");
         let cur = slot.load(AtomicOrdering::Acquire);
         // SAFETY: as in `canonical`.
         if !cur.is_null() && matches!(*unsafe { &*cur }.form, Cached::Wide(_)) {
@@ -1855,6 +1874,8 @@ impl Reader {
         if !self.opts.commit_forms_build || !self.fs().dirty_any.get() {
             return true;
         }
+        let past = self.held_forms_past();
+        let mut owed = false;
         let tables = self.fs().tables.borrow();
         for (p, cell) in tables.iter().enumerate() {
             let mut held = cell.borrow_mut();
@@ -1863,17 +1884,70 @@ impl Reader {
                 if !t.dirty[b] {
                     continue;
                 }
-                t.dirty[b] = false;
-                match t.slots[b].as_ref() {
-                    Some(form) if !matches!(**form, Cached::Wide(_)) => {
-                        self.publish_form(p, b, form, at)
-                    }
+                let form = t.slots[b]
+                    .as_ref()
+                    .filter(|f| !matches!(***f, Cached::Wide(_)));
+                // A form past the bound is still owed, for the first
+                // publish within it. A block with none is owed no more
+                // than its marker.
+                t.dirty[b] = past && form.is_some();
+                owed |= t.dirty[b];
+                match form {
+                    Some(form) if !past => self.publish_form(p, b, form, at),
                     _ => self.publish_marker(p, b),
                 }
             }
         }
-        self.fs().dirty_any.set(false);
+        self.fs().dirty_any.set(owed);
+        self.shared.forms_over.store(0, AtomicOrdering::Relaxed);
         true
+    }
+
+    /// Whether the forms kept for pins alone come to more than a quarter of
+    /// the cache's budget, as given or as the store opened with and not as
+    /// it has grown since into room that comes and goes
+    /// (`grow_auto_budget`): the replaced ones that wait, and, where a
+    /// caller's pin stands that will hold them, the published ones the
+    /// writer has replaced in its own table since its last publish
+    /// (`Shared::forms_over`), which that publish retires. Past it nothing
+    /// is made beside a form a pin may hold: a pass drops the block it
+    /// would copy to write into (`copy_refused`), or whose clean form the
+    /// write would grow; a publish marks a block and leaves its form owed;
+    /// no fill builds; and a scan of the writer's walks a block with no
+    /// form from its sources (`short_of_room`). So a pin that stands, a
+    /// cursor's or a long scan's, costs that and the forms it found,
+    /// however long it stands beside commits, and nobody waits for it.
+    pub(super) fn held_forms_past(&self) -> bool {
+        let auto = self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
+        let most = self.opts.scan_cache_bytes.max(auto) / 4;
+        let retired = self
+            .shared
+            .retired_forms
+            .bytes
+            .load(AtomicOrdering::Relaxed);
+        let over = self.shared.forms_over.load(AtomicOrdering::Relaxed);
+        most > 0
+            && retired + over > most
+            && (retired > most || self.shared.readers.a_caller_stands())
+    }
+
+    /// A form of the writer's about to be replaced by a copy of `bytes`
+    /// while the state, or a reader, holds it: refused past the bound
+    /// (`held_forms_past`), and counted toward it otherwise. A caller's
+    /// handle's copies are its own share's.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn copy_refused(&self, bytes: usize) -> bool {
+        if self.slot.is_some() || !self.opts.commit_forms() {
+            return false;
+        }
+        if self.held_forms_past() {
+            return true;
+        }
+        self.shared
+            .forms_over
+            .fetch_add(bytes, AtomicOrdering::Relaxed);
+        false
     }
 
     /// The forms published for a handle just claimed, when
@@ -2103,7 +2177,8 @@ impl Reader {
         st.forms_bytes.fetch_add(bytes, AtomicOrdering::Relaxed);
         if !old.is_null() {
             // SAFETY: as in `canonical`; the pointee is read only to
-            // count its bytes out, and freed past every pinned reader.
+            // count its bytes out, and freed by a sweep past its retirement
+            // below.
             let old_bytes = unsafe { &*old }.bytes;
             st.forms_bytes.fetch_sub(old_bytes, AtomicOrdering::Relaxed);
             // A reader pinned before the bump may have loaded it before
@@ -2115,6 +2190,7 @@ impl Reader {
             retire_bumped(
                 &self.shared.readers,
                 &self.shared.retired_forms,
+                REACHED_OPEN,
                 RetiredForm(old),
             );
             self.shared.owe();
@@ -2198,6 +2274,7 @@ impl Reader {
             .partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key));
         let seg = self.segs()[..np].get(at)?;
         let (b, _) = self.cache_owner_of(seg, key, 0);
+        let _reach = self.reach();
         Some(match self.canonical(at, b)? {
             Cached::Clean => "clean",
             Cached::Sparse(_) => "sparse",
@@ -2246,6 +2323,7 @@ impl Reader {
         let _e = self.entered();
         let st = self.state();
         let (mut recorded, mut len, mut cap) = (0, 0, 0);
+        let _reach = self.reach();
         for slot in st.forms.iter().flat_map(|f| f.iter()) {
             let p = slot.load(AtomicOrdering::Acquire);
             if p.is_null() {
@@ -2368,9 +2446,10 @@ impl Reader {
         if *g != gen || mine.frozen_copied() {
             return false;
         }
-        let p = st.snap.load(AtomicOrdering::Acquire);
+        let _reach = self.reach();
+        let p = self.snap_of(st);
         // SAFETY: as in `adopt_snapshot`: published into the state this
-        // handle has pinned, and freed only past every reader pinned then.
+        // handle has pinned, and freed only past every pin with no end.
         !p.is_null() && unsafe { &*p }.frozen_copied()
     }
 
@@ -3030,6 +3109,9 @@ impl Reader {
             if b >= table.slots.len() || table.slots[b].is_some() || table.is_unbuildable(b) {
                 continue;
             }
+            if self.held_forms_past() {
+                return;
+            }
             if let Err(e) = table.snap_at(self, seg, unsealed) {
                 self.form_not_made(&e);
                 return;
@@ -3345,6 +3427,9 @@ impl Reader {
                                 && self.shared.zgate.is_raw()))
                 ) && !table.is_unbuildable(b);
                 if dense {
+                    if self.held_forms_past() {
+                        return false;
+                    }
                     // The writer's wait yields; a posted commit does not.
                     let state = self.shared.upkeep.state.load(AtomicOrdering::Acquire);
                     let yielding =
@@ -3442,6 +3527,9 @@ impl Reader {
                 } else if table.is_unbuildable(b) {
                     whole = false;
                     continue;
+                }
+                if self.held_forms_past() {
+                    return false;
                 }
                 self.shared.forms_events[6].fetch_add(1, AtomicOrdering::Relaxed);
                 let t_build = std::time::Instant::now();
@@ -3597,17 +3685,32 @@ impl Reader {
         true
     }
 
-    /// `no_room` asked again for a block walked for want of room, at one
-    /// walk in `SHARE_TURNS`, which the sum over the handles is made at. The
-    /// build that takes the room asks as any build does, so the turn it was
-    /// given at is left for it: an ask of the turn after would refuse it.
+    /// `short_of_room` asked again for a block walked for want of room: by a
+    /// caller's handle at one walk in `SHARE_TURNS`, which the sum over the
+    /// handles is made at. The build that takes the room asks as any build
+    /// does, so the turn it was given at is left for it: an ask of the turn
+    /// after would refuse it. The writer has no share, and counts no turn.
     pub(super) fn room_now(&self) -> bool {
-        let turn = self.fs().short_turns.get() + 1;
-        self.fs().short_turns.set(turn);
-        if turn < SHARE_TURNS {
-            return false;
+        if self.counted {
+            let turn = self.fs().short_turns.get() + 1;
+            self.fs().short_turns.set(turn);
+            if turn < SHARE_TURNS {
+                return false;
+            }
         }
-        !self.no_room()
+        !self.short_of_room()
+    }
+
+    /// Whether a block about to be built is walked from its sources
+    /// instead: a caller's handle with no room of its share (`no_room`),
+    /// the writer past what may stand beside the forms pins hold
+    /// (`held_forms_past`).
+    pub(super) fn short_of_room(&self) -> bool {
+        if self.counted {
+            self.no_room()
+        } else {
+            self.slot.is_none() && self.held_forms_past()
+        }
     }
 
     /// Whether an engine's handle's cache is within the budget given, or the
@@ -4954,6 +5057,10 @@ impl Reader {
         let Cached::Sparse(sb) = &*form else {
             return;
         };
+        // Past the slot's and the one here, the state's or a reader's.
+        if std::sync::Arc::strong_count(&form) > 2 && self.copy_refused(self.fbytes(&form)) {
+            return;
+        }
         let np = self.segs().partition_point(|s| s.level > 0);
         let src = Sources {
             seg: &self.segs()[at],
@@ -5076,6 +5183,9 @@ impl Reader {
             && !same
             && table.pieces.is_empty()
             && self.frozen().is_empty();
+        // The chain's head ahead of its first walk, for the check below.
+        #[cfg(debug_assertions)]
+        let head = lone.then(|| MemTable::head(from.entry(slot as usize)));
         let masked = (tombs || lone)
             && slot != u32::MAX
             && from.live_offs_into(from.entry(slot as usize), &mut offs, from_wm);
@@ -5107,11 +5217,25 @@ impl Reader {
                 run.extend_from_slice(&(v.len() as u32).to_le_bytes());
                 run.extend_from_slice(v);
             }
+            #[cfg(test)]
+            super::table_ends::lone_run_made(key);
             // A lone key's run held to what the sources' walk makes of it,
             // in a checked build: the claim is that no older source holds
-            // the key, and the walk is what would find one.
+            // the key, and the walk is what would find one. Not another
+            // thread's handle's under `Isolation::Dirty`, whose two walks of
+            // the chain have a write between them wherever the writer stages
+            // one -- the writer's own handle and the upkeep's are under it
+            // too, and are held -- and not of a chain whose head moved
+            // meanwhile: the upkeep files a batch while its commit syncs,
+            // and a sync that fails puts the batch's heads back
+            // (`MemTable::unlink_staged`).
             #[cfg(debug_assertions)]
-            if lone && !masked && refused == 0 {
+            if lone
+                && !masked
+                && refused == 0
+                && (self.slot.is_none()
+                    || (from_wm != SEE_ALL && self.isolation.get() != Isolation::Dirty))
+            {
                 let mut check: Vec<u8> = Vec::new();
                 let ctx = self.build_ctx();
                 let ov = Overlay {
@@ -5141,9 +5265,10 @@ impl Reader {
                     None::<(usize, &mut PartReader<'_>)>,
                     src,
                 )?;
-                debug_assert_eq!(
-                    *run, check,
-                    "a lone key's run from its chain disagrees with the sources' walk"
+                debug_assert!(
+                    *run == check || head != Some(MemTable::head(from.entry(slot as usize))),
+                    "a lone key's run from its chain disagrees with the sources' walk: \
+                     {run:?}, {check:?}"
                 );
             }
         } else {
@@ -5261,6 +5386,10 @@ impl Reader {
         }
         let before = table.slots[b].as_ref().map_or(0, |c| self.fbytes(c));
         let was_clean = matches!(table.slots[b].as_deref(), Some(Cached::Clean));
+        if was_clean && self.slot.is_none() && self.held_forms_past() {
+            self.unlist(at, b, table);
+            return Ok(());
+        }
         let mut bloated = false;
         let mut dense = false;
         // The shared clean form is not a clone of anything.
@@ -5268,6 +5397,10 @@ impl Reader {
             .as_ref()
             .is_some_and(|a| std::sync::Arc::strong_count(a) > 1 && !matches!(**a, Cached::Clean));
         if cloned {
+            if self.copy_refused(before) {
+                self.unlist(at, b, table);
+                return Ok(());
+            }
             self.shared
                 .forms_cloned
                 .fetch_add(1, AtomicOrdering::Relaxed);
@@ -5622,7 +5755,9 @@ impl Reader {
     /// the kernel where the store is out of core (`Reader::blocks_willneed`),
     /// the
     /// form materialized from the sources and the snapshot, counted by its
-    /// kind, and its bytes listed and shed against the budget.
+    /// kind, and its bytes listed and shed against the budget. In a
+    /// snapshot's scan at the published forms' position, the published one
+    /// in its place (`Reader::adopt_form`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_slot(
         &self,
@@ -5635,6 +5770,14 @@ impl Reader {
         unsealed: &Snapshot,
     ) -> Result<()> {
         let seg = src.seg;
+        if let Some(form) = self.adopt_form(pi, b) {
+            self.count_takes(1);
+            let bytes = self.fbytes(&form);
+            table.slots[b] = Some(form);
+            self.list_built_bytes(pi, b, table, bytes);
+            self.shed(pi, b, table);
+            return Ok(());
+        }
         let lo = b * CACHE_BLOCK;
         let hi = ((b + 1) * CACHE_BLOCK).min(seg.blob.keys());
         if self.blocks_willneed(seg) {
