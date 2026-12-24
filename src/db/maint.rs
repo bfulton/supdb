@@ -1703,7 +1703,7 @@ impl Maint {
             // what is covered whichever the open takes is what stood
             // before this landing.
             self.note_covered(covered_before);
-            self.retire_covered();
+            self.retire_covered(covered_before);
             SealCounts::add(
                 &self.shared.seal_counts.publish_ns,
                 tp.elapsed().as_nanos() as u64,
@@ -1903,8 +1903,8 @@ impl Maint {
         }
         // This seal's WAL and temp name, retired now that the manifest
         // names the segments that cover them -- durably, the seal's thread
-        // having returned; the ones the open left are covered by the first
-        // landing after it. Under the pending shape they wait for the next
+        // having returned -- and with them the ones the open left whose
+        // records it covers. Under the pending shape they wait for the next
         // publish, whose slot names the segments durable (`retire_covered`):
         // a slot that still says pending with the WAL gone would leave the
         // open's fallback nothing to replay.
@@ -1916,7 +1916,7 @@ impl Maint {
             }));
         self.retiring_tmps.extend(tmp);
         if (!self.pending_on() || self.pending.is_empty()) && self.slot_sync_due.is_none() {
-            self.retire_covered();
+            self.retire_covered(self.covered_seq);
         }
         SealCounts::add(
             &self.shared.seal_counts.seal_ns,
@@ -1926,21 +1926,21 @@ impl Maint {
     }
 
     /// The WAL files and temp names a durable manifest covers, retired:
-    /// one WAL kept as the spare where the writer recycles one.
-    pub(super) fn retire_covered(&mut self) {
+    /// one WAL kept as the spare where the writer recycles one. `covered`
+    /// is the sequence the slot on the device covers with segments that are
+    /// on the device too: a file the open left whose records end past it
+    /// (`RetiringWal::end`) is their one copy still, and waits for a later
+    /// landing.
+    pub(super) fn retire_covered(&mut self, covered: u64) {
         let _io = self.r.unlend();
+        let (gone, waits): (Vec<_>, Vec<_>) = std::mem::take(&mut self.retiring_wals)
+            .into_iter()
+            .partition(|w| w.end <= covered);
+        self.retiring_wals = waits;
         for RetiringWal {
-            path: old,
-            end,
-            found,
-        } in std::mem::take(&mut self.retiring_wals)
+            path: old, found, ..
+        } in gone
         {
-            debug_assert!(
-                end <= self.covered_seq,
-                "a log file retires ahead of the seal that covers it: {} ends at {end}, the live set covers {}",
-                old.display(),
-                self.covered_seq
-            );
             self.shared.note_retired(&old);
             // A file the open found before the live one is no spare
             // (`RetiringWal::found`).
@@ -3177,7 +3177,7 @@ impl Maint {
         self.shared
             .manifest_seq
             .store(self.manifest_seq, AtomicOrdering::Release);
-        self.slot_sync_due = Some(f);
+        self.slot_sync_due = Some((f, self.covered_seq));
         Ok(())
     }
 
@@ -3235,7 +3235,7 @@ impl Maint {
     /// may take, so it leaves the hold's count.
     pub(super) fn sync_owed_slot(&mut self, held: bool) -> Result<()> {
         let _io = self.r.unlend();
-        if let Some(f) = self.slot_sync_due.take() {
+        if let Some((f, covered)) = self.slot_sync_due.take() {
             if held {
                 seal_hold_wait(&self.shared, SEAL_HOLD_OWED_SLOT);
             } else if self.shared.seal_hold.load(AtomicOrdering::Relaxed) & SEAL_HOLD_OWED_SLOT != 0
@@ -3253,7 +3253,7 @@ impl Maint {
             self.slot.landed(slot);
             self.slot_unsynced = false;
             self.slot_synced(slot, self.manifest_seq);
-            self.retire_covered();
+            self.retire_covered(covered);
         }
         Ok(())
     }
@@ -3548,7 +3548,7 @@ impl Maint {
             // Every name durable now, on the device: what waited for
             // it retires.
             self.pending.clear();
-            self.retire_covered();
+            self.retire_covered(self.covered_seq);
         }
         Ok(())
     }

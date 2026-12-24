@@ -1270,8 +1270,9 @@ pub(super) struct Maint {
     /// While it is owed it is `slot.next()` and of `manifest_seq`, since
     /// every write of a slot or bump of the sequence takes it first
     /// (`write_slot`) and every move of `slot` follows such a write; a
-    /// publish before that sync writes the same slot, over it.
-    pub(super) slot_sync_due: Option<vault::File>,
+    /// publish before that sync writes the same slot, over it. With the
+    /// sequence it covers, which the retirement behind it asks.
+    pub(super) slot_sync_due: Option<(vault::File, u64)>,
     /// Whether the newest slot written is not known durable: written and
     /// its fdatasync owed (`slot_sync_due`), failed, or not reached. Set at
     /// every slot's write and cleared where `slot` lands, so that a merge

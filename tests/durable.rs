@@ -8689,6 +8689,91 @@ fn a_seal_whose_fsync_failed_is_not_named_durable_by_the_close() {
     ss_pending_close("inline", true);
 }
 
+/// Under `Options::manifest_pending` the first landing after an open names
+/// the segments that cover the logs the open found pending, before their
+/// fsync. The found logs hold the one copy of those records on the device
+/// until it returns, so they stand past that landing: a power cut there
+/// tears the segments, the open after it takes the slot before, and every
+/// commit is replayed. The next publish, which names the segments durable,
+/// retires them.
+#[test]
+fn a_log_an_open_found_stands_until_a_slot_names_what_covers_it_durable() {
+    let d = scratch("dur-ss-found-pending");
+    let cut = scratch("dur-ss-found-pending-cut");
+    let opts = Options {
+        seal_bytes: 32 << 10,
+        manifest_pending: true,
+        // A store of files: the pending shape, which one_file refuses.
+        ..common::files(base())
+    };
+    let mut model = SsModel::new();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    // High to low, so that the log holds them; past a rotation, and the
+    // seal that would retire the first file never landed.
+    db.hold_seal_landing(true);
+    let mut k = 5000u32;
+    let mut batches_past = 0;
+    while batches_past < 3 {
+        for _ in 0..100 {
+            k -= 1;
+            ss_put(&mut db, &mut model, &ss_key(k), "v");
+        }
+        db.commit().unwrap();
+        batches_past += u32::from(db.seal_waits().wal_rotations > 0);
+    }
+    db.crash();
+    let first = d.join("wal-00000000");
+    assert_eq!(
+        wal_names(&d),
+        ["wal-00000000", "wal-00000001"],
+        "premise: the kill left two log files"
+    );
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    db.hold_seal_durable(true);
+    db.seal().unwrap();
+    wait_for("the piece's publish and its pending slot", || {
+        db.levels().1 >= 1 && ss_newest(&d).is_some_and(|(_, _, n)| n.iter().any(|(_, p)| *p))
+    });
+    let pending: Vec<String> = ss_newest(&d)
+        .unwrap()
+        .2
+        .into_iter()
+        .filter(|(_, p)| *p)
+        .map(|(n, _)| n)
+        .collect();
+    // The power cut, once the landing's turn has ended, whose last step is
+    // the retirement: no fsync of the segments had returned.
+    copy_live(&db, &d, &cut);
+    for n in &pending {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(cut.join(n))
+            .unwrap();
+        f.write_all_at(&[0u8; 4096], 8192).unwrap();
+    }
+    let after = Db::open(&cut, opts.clone())
+        .unwrap_or_else(|e| panic!("the store refused its acknowledged commits: {e}"));
+    ss_check(
+        &after,
+        &model,
+        "opened after a power cut at the pending landing",
+    );
+    drop(after);
+    // Named durable, the segments are what holds the records.
+    db.hold_seal_durable(false);
+    ss_put(&mut db, &mut model, &ss_key(5000), "v");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    wait_for("the found log's retirement", || !first.exists());
+    ss_check(&db, &model, "after the retirement");
+    drop(db);
+    for p in [&d, &cut] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
 /// A run's commit whose sync fails and is kept (`Db::lost`) -- the run's
 /// fdatasync, or under a cipher the log's, which is the run's durability
 /// there -- then a write the run cannot take: the run closes into a seal
