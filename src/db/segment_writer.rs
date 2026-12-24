@@ -2009,10 +2009,14 @@ impl KeySource for RunWalk {
 /// the segment is made again from the input.
 // One forward pass: values are packed into blocks in the order they arrive,
 // each key gets one extent, and the end of the pass writes the block table,
-// the key section and both superblock slots. Nothing is read back or
-// appended to. A second writer of a format fails as a second reader does,
-// by a file that opens and answers differently: `tests/segwriter.rs` holds
-// what it writes to what a reader answers.
+// the key section and both superblock slots. That is the plain case. A run
+// past what an extent's length holds is cut into several (`end_cut`), a
+// writer that holds its records reads them back for its finish
+// (`hold_records`), `row_for` reads back the pieces of the key section no
+// helper hashed, and `resume_run` goes on in a file it is given. A second
+// writer of a format fails as a second reader does, by a file that opens and
+// answers differently: `tests/segwriter.rs` holds what it writes to what a
+// reader answers.
 pub struct SegmentWriter {
     pub(super) out: AlignedWriter,
     /// File offset the next write lands at. Data starts after the header

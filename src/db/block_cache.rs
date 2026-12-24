@@ -648,10 +648,6 @@ pub(super) fn prefetch_form(form: &Cached) {
     }
 }
 
-/// A copy's claim to be its block's records answers for the key sequence of
-/// the partition its build read and no other (`KeySeq`): the walk's start takes the entry by its rank on
-/// that answer alone (`Reader::splice_run`'s compare covers the patch, so no
-/// store state the tests build tells the two apart there).
 /// A scan that ends at a key walks a page at a time and stops in the page
 /// its end is in: what it walks past the end is counted, since its answer is
 /// the same however far it goes on.

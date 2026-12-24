@@ -3859,6 +3859,10 @@ fn a_loss_told_to_another_party_past_an_opens_drop_is_told_to_the_store_too() {
                 let ok = match Db::open(&d, again.clone()) {
                     Err(e) => {
                         assert!(inside, "{tag}: {e}");
+                        // The open that refuses has removed nothing: the
+                        // segment stands.
+                        let there = names(&d);
+                        assert!(!beside || segment(), "{tag}: premise: {there:?}");
                         answers[0] += 1;
                         false
                     }

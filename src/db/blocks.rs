@@ -490,9 +490,10 @@ const fn pair_order<const FENCED: bool>() -> Ordering {
 /// the table's own count, the store's count over every table it has made
 /// and not yet freed, and the table's top, which a block that takes the
 /// table's count to it or past marks the table `full`
-/// (`Reader::room_top`). The top is set once, as the table is made, and
-/// is no bound on what a block may take: the table is sealed at the next
-/// commit, never refused a block.
+/// (`Options::room_top`). The top is set as the table is made and again
+/// where the room is read again (`room_reread`), and is no bound on what a
+/// block may take: the table is sealed at the next commit, never refused a
+/// block.
 #[derive(Debug)]
 pub(crate) struct Charge {
     bytes: AtomicUsize,

@@ -2362,6 +2362,7 @@ pub struct SealWaits {
     pub drain_wait_ns: u64,
     pub publish_ns: u64,
     pub blocked_joins: u64,
+    /// Seal threads joined, those that had finished among them.
     pub joins: u64,
     /// Manifests written: every publish of the live set.
     pub publishes: u64,

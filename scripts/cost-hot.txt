@@ -334,7 +334,8 @@ scan_at_probe::scans
 # The walk of a landing's bounds compiled into its callers: what
 # `table_bounds`' closure and `rank_before_publish` have more,
 # `bound_pieces_of`'s closure and `complete_forms` have less, over the same
-# calls.
+# calls. Of `land_many`'s `drop_glue`, 0.095 is of this, and 0.696 is a sum over
+# the whole of the probe that no cause was read for.
 +land: supdb::db::BuildCtx::table_bounds 13
 +land: supdb::db::Maint::rank_before_publish 0.056
 +land_many: core::ptr::drop_glue (over the engine) 0.79
@@ -602,8 +603,7 @@ scan_at_probe::scans
 +land_many: supdb::db::CopyBuild::push 2.02
 +land_many: supdb::db::CopyBuild::new 0.184
 +land_many: supdb::db::BuildCtx::built 1.16
-+land_many: supdb::db::BuildCtx::copy_from_deltas 0.00748
-+land_many: supdb::db::BuildCtx::copy_from_deltas::{closure#2}::{closure#0} 0.243
++land_many: supdb::db::BuildCtx::copy_from_deltas 0.25048
 +land_many: supdb::blob::Blob::values_at_pieces::{closure#0} 0.504
 +land_many: supdb::db::BlockTable::snap_at 0.997
 +land_many: supdb::db::Reader::build_settled 0.00784
@@ -683,8 +683,7 @@ scan_at_probe::scans
 +land_many: supdb::db::MemTable::new_with 0.00388
 +land_many: supdb::flatindex::MappedBlocks::parse 0.092
 +load_buffered: supdb::bytes::store_open 0.0561
-+load_buffered: supdb::db::Db::create 0.016
-+load_buffered: supdb::db::Db::create::{closure#6} 0.147
++load_buffered: supdb::db::Db::create 0.163
 +load_buffered: supdb::db::Reader::merge_due_in 0.0119
 +load_buffered: supdb::db::check_options 0.0565
 +load_buffered: supdb::db::fenced_fields 0.0387
@@ -775,8 +774,7 @@ scan_at_probe::scans
 +merge: supdb::db::Db::drop_pages 0.0116
 +merge: supdb::db::Db::open::{closure#20} 0.0102
 +merge: supdb::db::WriterOp::drop 0.0871
-+merge: supdb::db::name_kind 0.0505
-+merge: supdb::db::name_kind::{closure#2} 0.239
++merge: supdb::db::name_kind 0.2895
 +merge: supdb::db::numbered 0.0251
 +merge: supdb::db::vault::drop_pages_but 0.0114
 +merge: supdb::flatindex::PieceChecks::verify 0.584

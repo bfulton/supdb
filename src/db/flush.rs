@@ -1426,7 +1426,7 @@ impl Db {
     /// it handed (`mem_handed`), stops writing into it, and hands the seal
     /// the table itself -- readers go on reading it as the live table,
     /// since no state is published here. A hashed table goes as a seal's
-    /// frozen table does, its WAL rotated for the landing to retire; an
+    /// frozen table does, with the log files closed since the last seal; an
     /// ordered one closes its direct run as `close_direct` does. The table
     /// is replaced by whichever side publishes first: the landing installs
     /// an empty table in its place, or the writer's next write freezes it

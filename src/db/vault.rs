@@ -8087,7 +8087,8 @@ pub(crate) fn sync_made(made: &Path, refused: Error) -> Result<()> {
 
 /// A file's bytes made durable: an fsync of the file through `held`, a
 /// description its caller had of it, or opened for it. The open's, for a
-/// pending segment it adopts, before the slot that names it durable.
+/// pending segment it adopts, before the slot that names it durable, and for
+/// a range's note, before the run it stands for is removed.
 pub(crate) fn sync_file(path: impl AsRef<Path>, held: Option<&File>) -> Result<()> {
     door("syncs a file");
     let path = path.as_ref();
