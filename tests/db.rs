@@ -11084,22 +11084,13 @@ fn given_up_beside_a_landing(case: Landed) {
         ask(&mut db);
         assert!(db.upkeep_outran(), "the commit gave them up");
     }
-    let ended = r.upkeep_passes_ended();
     db.hold_upkeep_pinned(false);
     if !during {
-<<<<<<< HEAD
         // By the pass and any for the commits made beside it: one that ended
         // after the landing would drop what it carried.
         wait_for("the forms given up", || {
             db.upkeep_outran() && db.upkeep_at_rest()
         });
-=======
-        wait_for("the forms given up", || db.upkeep_outran());
-        if !writers {
-            // The pass drops what a landing carried as it ends.
-            wait_past("the pass's end", ended, || r.upkeep_passes_ended());
-        }
->>>>>>> 49238f4bdad0d299453a97500cd5ad48bab1a47b
         db.hold_landing_swap(false);
         wait_past("the frozen table's landing", landed, || db.tables_landed());
         assert!(db.forms_in_states().0 > 0, "the landing carried the forms");
