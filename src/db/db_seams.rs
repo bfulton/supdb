@@ -451,17 +451,22 @@ impl Db {
         })
     }
 
-    /// The partitions' bytes on disk. A free function over the segments,
-    /// like `mean_key_bytes_of`, because `open` needs it before there is a
-    /// `Db` to ask.
-    pub(super) fn store_bytes_of(dir: &Path, segs: &[std::sync::Arc<Seg>]) -> u64 {
-        segs.iter()
-            .filter(|s| s.level > 0)
-            .filter_map(|s| vault::len(dir.join(&s.name)).ok())
-            .sum()
+    /// The partitions' file bytes, asked of the filesystem, and their key and
+    /// value bytes, which `seal_threshold` takes the store by.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn sized_bytes(&self) -> (u64, u64) {
+        let _e = self.entered();
+        let st = self.state();
+        let file = (st.segs.iter().filter(|s| s.level > 0))
+            .filter_map(|s| vault::len(self.dir.join(&s.name)).ok())
+            .sum();
+        (file, st.data_bytes)
     }
 
-    /// `store_bytes_of` in key and value bytes rather than file bytes.
+    /// The partitions' key and value bytes, rather than their files' bytes.
+    /// A free function over the segments, like `mean_key_bytes_of`, because
+    /// `open` needs it before there is a `Db` to ask.
     pub(super) fn data_bytes_of(segs: &[std::sync::Arc<Seg>]) -> u64 {
         segs.iter().filter(|s| s.level > 0).map(|s| s.data).sum()
     }
@@ -3226,6 +3231,14 @@ impl Db {
     pub(super) fn z_sweep<'a>(dir: &Path, live: impl Iterator<Item = &'a str>) -> Result<u64> {
         let claimed: std::collections::HashSet<String> =
             live.filter_map(zfile::zpg_name_for).collect();
+        Db::z_sweep_but(dir, &claimed)
+    }
+
+    /// `z_sweep` of every form file but the `claimed` names.
+    pub(super) fn z_sweep_but(
+        dir: &Path,
+        claimed: &std::collections::HashSet<String>,
+    ) -> Result<u64> {
         let mut removed = 0;
         for name in vault::names(dir)? {
             if matches!(name_kind(&name), Some((Named::Form, _)))

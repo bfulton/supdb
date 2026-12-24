@@ -952,12 +952,19 @@ fn a_range_of_deleted_keys_is_merged_without_a_flush() {
 /// range a merge of its own, before a key of it is deleted: its options, its
 /// partitions' bytes and its count of keys.
 fn store_of_ranges(d: &std::path::Path) -> (Db, Options, u64, u32) {
+    store_of_ranges_capped(d, 1, true)
+}
+
+/// The same, a merge taking ranges up to `cap` bytes, and the segment work
+/// on a thread of its own where `thread`.
+fn store_of_ranges_capped(d: &std::path::Path, cap: u64, thread: bool) -> (Db, Options, u64, u32) {
     const N: u32 = 20_000;
     let o = Options {
         seal_bytes: 1 << 20,
         partition_bytes: Some(1 << 20),
         l0_trigger: 4,
-        merge_bytes_cap: 1,
+        merge_bytes_cap: cap,
+        publish_in_background: thread,
         merge_parallel: 1,
         merge_parallel_quiet: 0,
         ..common::options()
@@ -1022,6 +1029,34 @@ fn a_settle_leaves_no_range_due_by_its_deletes() {
     assert!(after >= merges + 4, "a merge a range: {}", after - merges);
     db.settle().unwrap();
     assert_eq!(db.seal_waits().merges, after);
+    let mut left = 0;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| left += 1)).unwrap();
+    assert_eq!(left, n / 10);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The ranges the deletes emptied are given to their neighbours by a settle
+/// whose first join lands the last merge that was due, as by one that merges
+/// more: here one merge takes every range.
+#[test]
+fn a_settle_folds_what_the_merge_it_lands_emptied() {
+    let d = scratch("dead-one-merge");
+    let cap = Options::default().merge_bytes_cap;
+    // The segment work on this thread, so that the settle lands the merge and
+    // no look of the segment work's own, which joins what it emptied
+    // (`Maint::collect`).
+    let (mut db, _, _, n) = store_of_ranges_capped(&d, cap, false);
+    let (merges, before) = (db.seal_waits().merges, db.levels().0);
+    delete_below(&mut db, n / 10 * 9);
+    db.settle().unwrap();
+    assert_eq!(db.seal_waits().merges, merges + 1, "premise: one merge");
+    let parts = db.levels().0;
+    assert!(
+        before >= 5 && parts <= 3,
+        "{before}, then {:?}",
+        db.partition_ranges()
+    );
     let mut left = 0;
     db.scan(b"", usize::MAX, kv(&mut |_, _| left += 1)).unwrap();
     assert_eq!(left, n / 10);
@@ -1401,6 +1436,7 @@ fn a_flushed_stores_partitions_are_held_to_its_live_bytes() {
             Options {
                 seal_bytes: 64 << 10,
                 partition_bytes: Some(64 << 10),
+                // Partitions are measured by their files (`partition_files`).
                 ..common::files(common::options())
             },
         )
@@ -4150,18 +4186,21 @@ fn a_store_at_rest_is_joined_by_nothing() {
         db.flush().unwrap();
         let merged = db.seal_waits().merges - before;
         assert!(merged <= 1, "{what}: {merged} merges of a flush of a key");
-        // And a seal, with every turn of the segment work after it.
+        // And a seal, whose landing and every landing after it plan for
+        // themselves: a settle would land what is in flight and plan
+        // nothing. A chain that never ends is the wait's failure.
         db.append(&name(1), &v);
         db.commit().unwrap();
+        let before = db.seal_waits();
         db.seal().unwrap();
-        db.settle().unwrap();
-        let before = db.seal_waits().merges;
-        for _ in 0..20 {
-            db.commit().unwrap();
-            db.settle().unwrap();
-        }
-        let merged = db.seal_waits().merges - before;
-        assert_eq!(merged, 0, "{what}: merges of a store at rest");
+        let mut quiet = 0;
+        common::wait_for(&format!("{what}: the landings' end"), || {
+            let done = db.seal_waits().plans > before.plans && db.in_flight() == (false, false);
+            quiet = if done { quiet + 1 } else { 0 };
+            quiet >= 20
+        });
+        let merged = db.seal_waits().merges - before.merges;
+        assert!(merged <= 1, "{what}: {merged} merges after a seal of a key");
         assert!(db.levels().0 <= parts, "{what}");
         drop(db);
         let _ = std::fs::remove_dir_all(&d);

@@ -2234,6 +2234,17 @@ pub(super) enum Layout {
 /// it moves them to a file beside the segment (`HeldBlocks`).
 pub(super) const HOLD_BLOCKS: usize = 16 << 20;
 
+/// The names tried for a file of held blocks, where others' stand.
+const HOLD_NAMES: usize = 64;
+
+/// The files made for held blocks in this process, each one's number.
+pub(super) static SPILLS: AtomicU64 = AtomicU64::new(0);
+
+/// The name the `n`th file of held blocks is made under, beside `seg`.
+pub(super) fn held_name(seg: &Path, n: u64) -> std::path::PathBuf {
+    seg.with_file_name(format!(".blocks-{}-{n}", std::process::id()))
+}
+
 /// What a records-first writer does as the blocks it holds grow: one
 /// answer, so that no writer both turns and has a file of blocks.
 #[derive(Default)]
@@ -2278,30 +2289,46 @@ impl HeldBlocks {
         self.count == 0
     }
 
-    pub(super) fn hold(&mut self, block: Vec<u8>) -> Result<()> {
+    /// `forks` is the writer's own (`AlignedWriter::forks`): a forked
+    /// child's copy shares the file, and writes nothing to it.
+    pub(super) fn hold(&mut self, block: Vec<u8>, forks: u64) -> Result<()> {
         self.bytes += block.len();
         self.count += 1;
         self.mem.push(block);
-        if self.bytes > HOLD_BLOCKS && self.file_made() {
-            self.spill()?;
+        if self.bytes > HOLD_BLOCKS && (self.file.is_some() || !matches!(self.holds, Holds::All)) {
+            if forks != forked::forks_now() {
+                return Err(forked::refusal());
+            }
+            if self.file_made() {
+                self.spill()?;
+            }
         }
         Ok(())
     }
 
     /// Whether the blocks have a file: the one there is, or one made here in
     /// the segment's directory, under a short name of its own, since the
-    /// segment's may be as long as a name can be. Where none can be made the
-    /// blocks stay in memory, and none is asked for again.
+    /// segment's may be as long as a name can be. A file that stands under
+    /// it is another's and is left alone, the next name taken. Where none
+    /// can be made the blocks stay in memory, and none is asked for again.
     #[cold]
     #[inline(never)]
     fn file_made(&mut self) -> bool {
-        static SPILLS: AtomicU64 = AtomicU64::new(0);
         if let Holds::Beside(seg) = &self.holds {
-            let n = SPILLS.fetch_add(1, AtomicOrdering::Relaxed);
-            let name = seg.with_file_name(format!(".blocks-{}-{n}", std::process::id()));
-            self.file = vault::create_rw(&name)
-                .and_then(|f| vault::remove_file(&name).map(|()| f))
-                .ok();
+            for _ in 0..HOLD_NAMES {
+                let name = held_name(seg, SPILLS.fetch_add(1, AtomicOrdering::Relaxed));
+                let made = vault::create_rw_new(&name);
+                if made
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+                {
+                    continue;
+                }
+                self.file = made
+                    .and_then(|f| vault::remove_file(&name).map(|()| f))
+                    .ok();
+                break;
+            }
             self.holds = Holds::All;
         }
         self.file.is_some()
@@ -2316,8 +2343,8 @@ impl HeldBlocks {
         let (mut at, mut crc) = (self.spilled, self.spilled_crc);
         for b in &self.mem {
             f.write_all_at(b, at)?;
-            at += b.len() as u64;
             crc = block::crc32_resume(crc, b);
+            at += b.len() as u64;
         }
         self.spilled = at;
         self.spilled_crc = crc;
@@ -2326,7 +2353,8 @@ impl HeldBlocks {
         Ok(())
     }
 
-    /// Every block written to `out`, in the order they were held.
+    /// Every block written to `out`, in the order they were held; refused
+    /// where the file gives back other bytes than were written to it.
     fn write_to(self, out: &mut AlignedWriter) -> Result<()> {
         if let Some(f) = &self.file {
             let mut buf = vec![0u8; 1 << 20];
@@ -3719,6 +3747,10 @@ impl SegmentWriter {
     #[cold]
     #[inline(never)]
     fn hold_records(&mut self) -> Result<()> {
+        debug_assert!(
+            self.pending_blocks.file.is_none(),
+            "the blocks of a writer that holds the smaller part are in memory"
+        );
         let most = (self.held_least() as u64 / 4).max(4096);
         let from = self.section_at + flatindex::HEADER as u64;
         let recs = (self.pos - from) as usize;
@@ -4368,7 +4400,7 @@ impl SegmentWriter {
             // outweigh the records; `off` is set when it is written, and
             // nothing reads the row before then. A writer that marks keeps
             // its records where its markers name them.
-            let mut held = self.pending_blocks.hold(bytes);
+            let mut held = self.pending_blocks.hold(bytes, self.out.forks);
             self.count_held(0);
             if held.is_ok()
                 && matches!(self.pending_blocks.holds, Holds::Smaller)

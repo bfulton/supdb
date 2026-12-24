@@ -211,7 +211,9 @@ impl Maint {
     /// The segments `ready`, every piece of each verified, opened again
     /// on the plain mapping with what their open found (the Bloom and the
     /// tombstone flags, a partition's record with no value) and published
-    /// in their places. A segment whose open fails keeps its checks for
+    /// in their places. A segment whose open fails, or whose directory does
+    /// not ascend, which the checked reads ask a window at a time and the
+    /// plain ones do not (`Blob::scan_pieces`), keeps its checks for
     /// the open's life (`SegLazy::no_return`), and so does every one of a
     /// return whose rank before the publish fails: a failure is kept, and
     /// a return tried again at every turn reopens its segments each time
@@ -247,7 +249,7 @@ impl Maint {
                 self.opts.segment.checksums,
                 facts,
             ) {
-                Ok(mut seg) => {
+                Ok(mut seg) if seg.blob.0.directory_ascends() => {
                     seg.learned_from(old);
                     seg.ord_rebuilt = old.ord_rebuilt;
                     // The fences the open gave it and not its name's again:
@@ -280,7 +282,7 @@ impl Maint {
                     segs[si] = std::sync::Arc::new(seg);
                     returned += 1;
                 }
-                Err(_) => {
+                _ => {
                     if let Some(l) = old.lazy.as_deref() {
                         l.no_return.store(true, AtomicOrdering::Relaxed);
                     }

@@ -1814,10 +1814,11 @@ impl Reader {
     ) -> Vec<Fence> {
         let segs = self.segs();
         let l0 = &segs[segs.partition_point(|s| s.level > 0)..];
-        // The pieces aligned to each partition and the deletes in them, and
-        // the partitions under the pieces aligned to none. Where `parts` are all of them, which
-        // tile the keys, such a piece is over one at least; of fewer, a
-        // piece aligned to one left out is over none.
+        // The pieces aligned to each partition and the deletes they hold,
+        // and the partitions under the pieces aligned to none. Where
+        // `parts` are all of them, which tile the keys, such a piece is
+        // over one at least; of fewer, a piece aligned to one left out is
+        // over none.
         let mut held = vec![(0usize, 0usize); parts.len()];
         let mut wide: Vec<std::ops::Range<usize>> = Vec::new();
         for s in l0 {

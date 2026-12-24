@@ -539,7 +539,6 @@ impl Db {
                 opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
             );
             let mean_key_bytes = 0;
-            let store_bytes = 0;
             let data_bytes = 0;
             let l0_aligned = false;
             let segs_tombs = false;
@@ -582,7 +581,6 @@ impl Db {
                 lives: 0,
                 replaced: std::sync::Mutex::new(Vec::new()),
                 mean_key_bytes,
-                store_bytes,
                 data_bytes,
                 l0_aligned,
                 parts,
@@ -1188,7 +1186,7 @@ impl Db {
     /// whole is fsynced, and the directory, before the open writes the slot naming it durable.
     /// A store with one slot file, which the shape before the slots left,
     /// gets the other, the directory fsynced before it is made and after,
-    /// before the open removes anything.
+    /// before a segment is removed.
     ///
     /// Options are refused as `Db::create` refuses them, before the
     /// directory is read.
@@ -1626,6 +1624,18 @@ impl Db {
         // and the ranges' are none of theirs.
         let sweeps = held.as_ref().is_some_and(|h| h.vault().sweep_due());
         let named = Among::of(&live);
+        // The ordered indexes and the form files the slot's segments claim:
+        // any other goes, as a temp name does (below).
+        let claimed: std::collections::HashSet<String> = live
+            .iter()
+            .flat_map(|n| [Db::ord_name_for(n), zfile::zpg_name_for(n)])
+            .flatten()
+            .collect();
+        let goes = |n: &str| match name_kind(n) {
+            Some((Named::Temp, _)) => true,
+            Some((Named::Index | Named::Form, _)) => !claimed.contains(n),
+            _ => false,
+        };
         let acts = had_pending
             || upgrade
             || !kept.is_empty()
@@ -1634,9 +1644,7 @@ impl Db {
                 .any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
             || listed.iter().any(|n| n == vault::DIR_LOST_MARK)
             || on_disk.iter().any(|n| !named.has(n))
-            || listed
-                .iter()
-                .any(|n| matches!(name_kind(n), Some((Named::Temp, _))))
+            || listed.iter().any(|n| goes(n))
             || (one.is_none()
                 && listed
                     .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
@@ -1671,6 +1679,30 @@ impl Db {
             Ok((ranges, runs, replays, dry_walked))
         };
         let mut walked = walk(acts)?;
+        // The temp names, nobody's whatever the slot says, which may hold the
+        // last room of the disk: removed ahead of the first step that needs
+        // room, the copies below among them. A seal's, a merge's, an ordered
+        // index's and a form file's, each renamed into place once its file is
+        // whole, and a form file put by to be removed. An envelope's, which no
+        // listing of a store under a cipher has, goes with them.
+        //
+        // A retired log file and a stray data file go once the directory's
+        // entries are durable (`manifest_make_slots`, below): what took their
+        // place may stand in the page cache alone. The segments no slot names,
+        // their indexes and their form files go once those the slot names
+        // check out, and a run's file once its piece is durable.
+        let nobodys: Vec<&String> = listed
+            .iter()
+            .filter(|n| match name_kind(n) {
+                Some((Named::Temp, _)) => true,
+                Some((Named::Index, _)) => n.ends_with(".tmp"),
+                Some((Named::Form, id)) => id.is_none() || n.ends_with(".tmp"),
+                _ => false,
+            })
+            .collect();
+        if !kept.is_empty() {
+            vault::remove_temps(dir, nobodys.iter().copied())?;
+        }
         // The files whose pages the kernel keeps, copied now that nothing is
         // left to refuse. A copy takes the file's guard with it, a name of the
         // file it was. What the open decided on is read again from the
@@ -1691,10 +1723,15 @@ impl Db {
                 return Err(crate::Error::from(err(
                     "refused: what the manifest's slots name read otherwise once the files the \
                      kernel keeps in memory were copied; the copies stand in their places, \
-                     and nothing was removed",
+                     and nothing of the store's was removed",
                 )));
             }
-            walked = walk(acts)?;
+            // A refusal from here on comes after the temp names went.
+            walked = walk(acts).map_err(|e| {
+                let words = e.to_string();
+                let was = "nothing was removed";
+                vault::reworded(&e, words.replace(was, "nothing of the store's was removed"))
+            })?;
         }
         let (ranges, mut run_walks, replays, dry_walked) = walked;
         // What the walk found the replay will apply is made durable here,
@@ -1713,6 +1750,14 @@ impl Db {
             &mut open_synced,
             &mut wal_opened,
         )?;
+        // From here the open removes and writes, and what is nobody's goes
+        // first, but for what went ahead of the copies above.
+        if kept.is_empty() {
+            vault::remove_temps(dir, nobodys.iter().copied())?;
+        }
+        let form = |n: &&&String| matches!(name_kind(n), Some((Named::Form, _)));
+        let forms_gone = nobodys.iter().filter(form);
+        let forms_gone = forms_gone.filter(|n| !vault::exists(dir.join(n))).count() as u64;
         // The last life kept a directory failure it could not guard, or a sync
         // of the directory failed that no guard answers
         // (`vault::DIR_LOST_MARK`): the names, seen here in the kernel's
@@ -1748,12 +1793,19 @@ impl Db {
             listed.retain(|n| n != vault::DIR_LOST_MARK);
         }
         // The store is what the slot taken names: from here the open
-        // removes what nothing names and writes what it owes.
+        // removes the segments nothing names and writes what it owes.
         // A slot file made where a life under the shape before the slots
         // left one, the directory fsynced before it is made and after,
-        // before anything is removed: the first fsync is what makes that
+        // before a segment is removed: the first fsync is what makes that
         // life's renames durable before the file is there to say they are.
         manifest_make_slots(dir, opts.fail_open_dir_sync(), true)?;
+        // The retired log files (`spare_extra`, below), where the log has been
+        // walked, ahead of what needs room from here.
+        for n in listed.iter().filter(|_| dry_walked) {
+            if Db::spare_id(n).is_some() {
+                let _ = vault::remove_file(dir.join(n));
+            }
+        }
         // A name an earlier open linked to a run it finished and named in no
         // slot, before the run is taken again below: the run's temp name is
         // the same file. But one that is all that says where its run starts
@@ -1782,14 +1834,6 @@ impl Db {
             }
         }
         let unnamed: Vec<String> = unnamed.into_iter().cloned().collect();
-        // And the temp names of a seal or a merge a crash or a failure left:
-        // each is renamed into place when its file is whole, so one that
-        // stands under its temp name is nobody's.
-        for name in &listed {
-            if matches!(name_kind(name), Some((Named::Temp, _))) {
-                let _ = vault::remove_file(dir.join(name));
-            }
-        }
         // A data file beside a store of files is nobody's: a creation's
         // that never wrote its manifest, or what a store made over this
         // one left. One that holds anything beside no slot was refused
@@ -1892,11 +1936,9 @@ impl Db {
         // whose unlink a crash came before, a build that never finished, or a
         // file left by a store that was `Always` and is not. Nothing else
         // removes them.
-        let live_ord: std::collections::HashSet<String> =
-            live.iter().filter_map(|n| Db::ord_name_for(n)).collect();
         let stray: Vec<String> = vault::names(dir)?
             .into_iter()
-            .filter(|n| matches!(name_kind(n), Some((Named::Index, _))) && !live_ord.contains(n))
+            .filter(|n| matches!(name_kind(n), Some((Named::Index, _))) && !claimed.contains(n))
             .collect();
         let mut checked: Vec<String> = Vec::new();
         let removes = sweeps || run_held || !unnamed.is_empty();
@@ -1921,10 +1963,7 @@ impl Db {
             let _ = vault::remove_file(dir.join(name));
         }
         let zev = zfile::ZEvents::default();
-        zfile::ZEvents::add(
-            &zev.swept,
-            Db::z_sweep(dir, live.iter().map(String::as_str))?,
-        );
+        zfile::ZEvents::add(&zev.swept, forms_gone + Db::z_sweep_but(dir, &claimed)?);
         // The runs of ordered ingest a crash left under their temp names.
         // A run's records up to its last commit marker are the batches
         // that were acknowledged, rewritten as a piece over the last range
@@ -2447,10 +2486,15 @@ impl Db {
         for (id, end) in heads {
             Wal::note_heads(dir, &[id], &log_synced, Some(end))?;
         }
-        // The open has decided the store is what it reads: a marker of
-        // v0.1.0's layout is written anew as of this one's, before a log
-        // file is cut, removed or written. A slot of
-        // this layout may be written before it, which a build of that
+        // The open has decided the store is what it reads: the retired log
+        // files go, ahead of what needs room below, where no walk ahead of the
+        // replay had them go before.
+        for p in &spare_extra {
+            let _ = vault::remove_file(p);
+        }
+        // And a marker of v0.1.0's layout is written anew as of this one's,
+        // before a log file the replay read is cut, removed or written. A slot
+        // of this layout may be written before it, which a build of that
         // release passes over or refuses.
         if let Some(v) = vault::under(dir) {
             v.finish_open()?;
@@ -2488,9 +2532,6 @@ impl Db {
         } else {
             mem
         };
-        for p in &spare_extra {
-            let _ = vault::remove_file(p);
-        }
         for &later in wal_later.iter().rev() {
             vault::remove_emptied(&Db::wal_path(dir, later))?;
         }
@@ -2795,7 +2836,6 @@ impl Db {
         // The pool starts empty (the spares, above).
         let spare_wal: *mut PathBuf = std::ptr::null_mut();
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
-        let store_bytes = Db::store_bytes_of(dir, &segs);
         let data_bytes = Db::data_bytes_of(&segs);
         let segs_tombs = segs.iter().any(|s| s.tombs);
         let segs_bare = segs.iter().any(|s| s.level > 0 && s.bare);
@@ -2838,7 +2878,6 @@ impl Db {
             lives: 0,
             replaced: std::sync::Mutex::new(Vec::new()),
             mean_key_bytes,
-            store_bytes,
             data_bytes,
             l0_aligned,
             parts,

@@ -35,6 +35,10 @@ const JOIN_PARTS: u64 = 4096;
 /// for each such step from its first partition to a small one's bound.
 const JOIN_FAN: u64 = 4;
 
+/// The most partitions one join takes: a merge maps each of its inputs, and
+/// the ordered index of each, a second time while it runs, and a process has
+/// a limit of mappings. The rest are joined by the joins after it.
+const JOIN_MOST: usize = 1024;
 /// The most small partitions left side by side whatever their sizes: a run
 /// of more is joined though no stretch of it holds `JOIN_FAN` times its
 /// largest, so that the count has a bound no sizes escape.
@@ -51,8 +55,9 @@ fn joined(fences: Vec<Fence>) -> Vec<Fence> {
 
 /// The run of neighbours a join takes of `sizes`, the partitions' bytes in
 /// key order, `None` for one that may not be joined: the longest whose sum
-/// is `JOIN_FAN` times its largest and no more than `cap`. Where there is
-/// none, the longest under `cap` of a run of more than `JOIN_RUN_MOST`.
+/// is `JOIN_FAN` times its largest and no more than `cap`, up to `JOIN_MOST`
+/// of them. Where there is none, the longest under both of a run of more
+/// than `JOIN_RUN_MOST`.
 fn join_run(sizes: &[Option<u64>], cap: u64) -> Option<std::ops::Range<usize>> {
     let mut best: Option<std::ops::Range<usize>> = None;
     let mut long: Option<std::ops::Range<usize>> = None;
@@ -77,7 +82,7 @@ fn join_run(sizes: &[Option<u64>], cap: u64) -> Option<std::ops::Range<usize>> {
             };
             sum += s;
             most = most.max(*s);
-            if sum > cap {
+            if sum > cap || j - i >= JOIN_MOST {
                 break;
             }
             if many && j > i && j + 1 - i > long.as_ref().map_or(0, ExactSizeIterator::len) {
@@ -92,6 +97,62 @@ fn join_run(sizes: &[Option<u64>], cap: u64) -> Option<std::ops::Range<usize>> {
         }
     }
     best.or(long)
+}
+
+/// What `join_run` picks a join from: each partition's file's bytes, `None`
+/// for one that is not under `small`, that a piece lies over, or that has no
+/// neighbour it may be joined with. None (0) for one of no key: what a
+/// merge's cut goes by is the file, and not the keys and values in it, of
+/// which a file of short ones is many times the bytes.
+///
+/// `held` answers a partition's bytes from memory, 0 for one of no key, and
+/// `free` whether one that is small is kept out of no join. The pieces are
+/// placed and the files asked only where two side by side pass both, which
+/// over many partitions of a full size is never.
+fn join_sizes<'a, R: Ranged>(
+    parts: &[R],
+    pieces: impl Iterator<Item = (&'a [u8], &'a Option<Vec<u8>>)>,
+    small: u64,
+    held: impl Fn(&R) -> u64,
+    free: impl Fn(usize, &R) -> bool,
+    file: impl Fn(&R) -> Option<u64>,
+) -> Vec<Option<u64>> {
+    let under = |bytes: u64| bytes == 0 || bytes < small;
+    let mut may: Vec<bool> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| under(held(p)) && free(i, p))
+        .collect();
+    if !may.windows(2).any(|w| w[0] && w[1]) {
+        return Vec::new();
+    }
+    for (lo, hi) in pieces {
+        may[fences_met(parts, lo, hi)].fill(false);
+    }
+    let size = |(i, p): (usize, &R)| {
+        let near = |j: usize| may.get(j) == Some(&true);
+        if !(may[i] && (near(i + 1) || (i > 0 && near(i - 1)))) {
+            return None;
+        }
+        match held(p) {
+            0 => Some(0),
+            _ => file(p).map(|b| b.max(1)).filter(|&b| b < small),
+        }
+    };
+    parts.iter().enumerate().map(size).collect()
+}
+
+/// The keys an output of `pb` bytes holds, of a merge's `keys` in `bytes`:
+/// all of them where the bytes are no more, which the quotient rounds under
+/// where they are as many.
+fn output_keys(pb: usize, bytes: u64, keys: usize) -> usize {
+    let per_key = (bytes as f64 / keys.max(1) as f64).max(1.0);
+    let held = (pb as f64 / per_key) as usize;
+    if bytes <= pb as u64 {
+        held.max(keys)
+    } else {
+        held
+    }
 }
 
 /// A partition as the folding of empty ranges reads it.
@@ -160,11 +221,7 @@ impl Maint {
     /// stands. And it leaves fewer partitions than it took
     /// (`start_compact`), so the joins that landings start end.
     pub(super) fn join_ranges(&mut self, last: bool) -> Result<bool> {
-        if !(self.opts.join_partitions() && self.opts.compact() && self.opts.promote())
-            || !self.compacting.is_empty()
-            || !self.sealing.is_empty()
-            || self.seal_between_phases()
-        {
+        if !self.joins_now() {
             return Ok(false);
         }
         // Empty ones that no link can fold are merged below, as the small
@@ -178,34 +235,15 @@ impl Maint {
         let held: u64 = segs[..np].iter().map(|p| p.data).sum();
         let least = most.min(SEAL_CAP_FLOOR as u64);
         let small = (held / JOIN_PARTS).clamp(least / JOIN_SMALL, most / JOIN_SMALL);
-        // Whether each may be joined, by what is in memory.
-        let under = self.under_pieces();
-        let may: Vec<bool> = segs[..np]
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                (p.blob.keys() == 0 || p.data < small) && self.may_join(i, last, &out, &under)
-            })
-            .collect();
-        // Each partition's file's bytes where it and a neighbour may be,
-        // none for one of no key: what a merge's cut goes by, and not its
-        // keys and values, of which a file of short ones is many times the
-        // bytes.
-        let sizes: Vec<Option<u64>> = segs[..np]
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let beside = (i > 0 && may[i - 1]) || may.get(i + 1) == Some(&true);
-                if !(may[i] && beside) {
-                    return None;
-                }
-                if p.blob.keys() == 0 {
-                    return Some(0);
-                }
-                let bytes = vault::len(self.dir.join(&p.name)).ok()?;
-                (bytes < small).then_some(bytes.max(1))
-            })
-            .collect();
+        let (parts, pieces) = segs.split_at(np);
+        let pieces = pieces.iter().map(|s| (s.lo.as_slice(), &s.hi));
+        let held = |p: &std::sync::Arc<Seg>| match p.blob.keys() {
+            0 => 0,
+            _ => p.data.max(1),
+        };
+        let free = |i: usize, _: &std::sync::Arc<Seg>| self.may_join(i, last, &out);
+        let file = |p: &std::sync::Arc<Seg>| self.join_bytes(p).ok();
+        let sizes = join_sizes(parts, pieces, small, held, free, file);
         // What one output holds: a partition's target, and the key section's
         // limit, or a test's below it, as a merge cuts at it, since a file
         // holds its records.
@@ -230,20 +268,33 @@ impl Maint {
         Ok(folded || !self.compacting.is_empty())
     }
 
+    /// Whether a join may begin: no seal or merge is in flight.
+    fn joins_now(&self) -> bool {
+        self.opts.join_partitions()
+            && self.opts.compact()
+            && self.opts.promote()
+            && self.compacting.is_empty()
+            && self.sealing.is_empty()
+            && !self.seal_between_phases()
+    }
+
+    /// The ranges that hold no key given to neighbours where a settle landed
+    /// the last merge that was due, and no small partition joined, which is
+    /// a landing's to ask for. Not where a join or a fold failed before,
+    /// which no settle makes again.
+    pub(super) fn fold_emptied(&mut self) -> Result<()> {
+        if self.joins_now() && !self.failing.iter().any(|f| f.join) {
+            self.fold_ranges(false)?;
+        }
+        Ok(())
+    }
+
     /// Whether the partition at `i` may be given another range, or merged
-    /// for its size: no piece lies over it, no failed step keeps it out,
-    /// and it is not the last where `last` leaves that one as it is.
-    fn may_join(
-        &self,
-        i: usize,
-        last: bool,
-        out: &std::collections::HashSet<String>,
-        under: &[bool],
-    ) -> bool {
+    /// for its size, where no piece lies over it: no failed step keeps it
+    /// out, and it is not the last where `last` leaves that one as it is.
+    fn may_join(&self, i: usize, last: bool, out: &std::collections::HashSet<String>) -> bool {
         let segs = self.segs();
-        (last || segs.get(i + 1).is_some_and(|s| s.level > 0))
-            && !out.contains(&segs[i].name)
-            && !under[i]
+        (last || segs.get(i + 1).is_some_and(|s| s.level > 0)) && !out.contains(&segs[i].name)
     }
 
     /// Whether a piece lies over each partition, in key order: two searches
@@ -273,7 +324,7 @@ impl Maint {
             .map(|i| {
                 let beside = empty(i) || empty(i + 1) || (i > 0 && empty(i - 1));
                 match empty(i) {
-                    _ if !(beside && self.may_join(i, last, &out, &under)) => Fold::Stays,
+                    _ if !(beside && !under[i] && self.may_join(i, last, &out)) => Fold::Stays,
                     true => Fold::Empty,
                     false => Fold::Takes,
                 }
@@ -296,6 +347,16 @@ impl Maint {
             f.join = true;
         }
         Ok(matches!(made?, Promotion::Made))
+    }
+
+    /// What a segment brings to a join, where one is chosen and where it is
+    /// begun: its file's bytes, and none where it holds no key, since nothing
+    /// of it is written.
+    fn join_bytes(&self, s: &Seg) -> Result<u64> {
+        match s.blob.keys() {
+            0 => Ok(0),
+            _ => vault::len(self.dir.join(&s.name)),
+        }
     }
 
     /// The next run's file made, where the writer has reserved its id and
@@ -595,7 +656,16 @@ impl Maint {
         // the records cut, and a length that cannot be read answered here:
         // counted as no bytes, it left the cut off and the merge met the
         // writer's refusal.
-        let bytes = inputs_bytes(&self.dir, &inputs, |p| vault::len(p))?;
+        // A join's are counted as it was chosen by.
+        let among = Among::of(&inputs);
+        let bytes = if join {
+            let mut taken = self.segs().iter().filter(|s| among.has(&s.name));
+            taken.try_fold(0, |sum, s| {
+                Ok::<_, std::io::Error>(sum + self.join_bytes(s)?)
+            })?
+        } else {
+            inputs_bytes(&self.dir, &inputs, |p| vault::len(p))?
+        };
         let parts = match &fences {
             Some(f) => f.len(),
             None => (bytes as usize).div_ceil(pb).max(1),
@@ -616,7 +686,6 @@ impl Maint {
             );
         }
         let began = self.merge_trace.then(std::time::Instant::now);
-        let among = Among::of(&inputs);
         let live_keys: usize = self
             .segs()
             .iter()
@@ -667,7 +736,7 @@ impl Maint {
         // target, and the merge that writes an output holds its values in
         // memory until it finishes.
         let floor = ((PART_FLOOR as f64 / per_key) as usize).clamp(1, 1_000);
-        let max_keys = ((pb as f64 / per_key) as usize)
+        let max_keys = output_keys(pb, bytes, live_keys)
             .max(floor)
             .min(recs_keys.max(1));
         // A join is of what one output holds, by the count the output is
@@ -1415,6 +1484,118 @@ mod join_runs {
         assert!(written <= 7 * 10_000, "{written} written");
     }
 
+    /// What a landing finds to join is what a plain look finds, every piece
+    /// asked of every partition: over drawn stores, of partitions empty,
+    /// under the bound, at it and over it, in memory and in their files, some
+    /// kept out, under pieces cut at the partitions' fences and at others.
+    #[test]
+    fn what_may_be_joined_is_what_a_plain_look_finds() {
+        const SMALL: u64 = 100;
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let (mut met, mut none, mut at, mut wide) = (0, 0, 0, 0);
+        for round in 0..20_000 {
+            let n = below(9) as usize;
+            // Partition `i` is from key 2i to 2i + 2, the ends open.
+            let cut = |k: usize| vec![b'a' + k as u8];
+            let range = |a: usize, b: usize| -> Fence {
+                let lo = if a == 0 { Vec::new() } else { cut(a) };
+                (lo, (b < 2 * n).then(|| cut(b)))
+            };
+            let parts: Vec<Fence> = (0..n).map(|i| range(2 * i, 2 * i + 2)).collect();
+            let sizes = [0, 1, 50, SMALL - 1, SMALL, SMALL + 1];
+            let mut drawn = || match below(8) {
+                0 => None,
+                d => sizes.get(d as usize - 1).copied().or(Some(1)),
+            };
+            let held: Vec<Option<u64>> = (0..n).map(|_| drawn()).collect();
+            let file: Vec<Option<u64>> = (0..n).map(|_| drawn()).collect();
+            let mut pieces: Vec<Fence> = Vec::new();
+            for _ in 0..below(3) * u64::from(n > 0) {
+                let a = below(2 * n as u64) as usize;
+                let b = a + 1 + below((2 * n - a) as u64) as usize;
+                wide += usize::from(b - a > 2);
+                pieces.push(range(a, b));
+            }
+            let pick = |i: usize| {
+                let (h, p) = (held[i]?, &parts[i]);
+                let over = |s: &Fence| fences_overlap(&s.0, &s.1, &p.0, &p.1);
+                if pieces.iter().any(over) || (h != 0 && h >= SMALL) {
+                    return None;
+                }
+                match h {
+                    0 => Some(0),
+                    _ => file[i].filter(|&b| b < SMALL).map(|b| b.max(1)),
+                }
+            };
+            let plain: Vec<Option<u64>> = (0..n).map(pick).collect();
+            // One with no neighbour to join is as one that may not be.
+            let paired = |s: &[Option<u64>]| -> Vec<Option<u64>> {
+                let is = |i: usize| s.get(i).is_some_and(|b| b.is_some());
+                let keep = |i: usize| s[i].filter(|_| is(i + 1) || (i > 0 && is(i - 1)));
+                (0..s.len()).map(keep).collect()
+            };
+            let index = |p: &Fence| parts.iter().position(|q| q == p).unwrap();
+            let over = pieces.iter().map(|s| (s.0.as_slice(), &s.1));
+            let bytes = |p: &Fence| held[index(p)].unwrap_or(0);
+            let free = |i: usize, _: &Fence| held[i].is_some();
+            let mut got = join_sizes(&parts, over, SMALL, bytes, free, |p| file[index(p)]);
+            if got.is_empty() {
+                none += 1;
+                got.resize(n, None);
+            }
+            let plain = paired(&plain);
+            assert_eq!(
+                paired(&got),
+                plain,
+                "round {round}: {held:?} in memory, {file:?} in files, under {pieces:?}"
+            );
+            met += usize::from(plain.iter().any(|s| s.is_some()));
+            at += usize::from(held.contains(&Some(SMALL)));
+        }
+        let counts = [met, none, at, wide];
+        assert!(counts.iter().all(|&c| c > 1_000), "premise: {counts:?}");
+    }
+
+    /// An output takes every key of inputs that are no more than its bytes,
+    /// to the byte: a join chosen by `join_run` under that cap is begun.
+    #[test]
+    fn an_output_takes_every_key_of_inputs_of_its_bytes() {
+        for keys in 1..20_000usize {
+            for pb in [64 << 10, 1 << 20, 3_333_333] {
+                for bytes in [pb - 1, pb] {
+                    let held = output_keys(pb, bytes as u64, keys);
+                    assert!(
+                        held >= keys,
+                        "{held} of {keys} keys in {bytes} bytes of {pb}"
+                    );
+                }
+                assert!(output_keys(pb, 2 * pb as u64, keys) < keys.max(2));
+            }
+        }
+    }
+
+    /// A join takes no more partitions than its mappings may be, and the
+    /// joins of a store of many tiny ones still leave few.
+    #[test]
+    fn a_join_takes_no_more_partitions_than_a_bound() {
+        let mut sizes = vec![Some(4_500); 20_000];
+        let mut joins = 0;
+        while let Some(r) = join_run(&sizes, 64 << 20) {
+            assert!(r.len() <= 1_024, "{} partitions in one join", r.len());
+            let sum: u64 = sizes[r.clone()].iter().flatten().sum();
+            sizes.splice(r, [Some(sum)]);
+            joins += 1;
+        }
+        assert!(sizes.len() <= 24, "{} partitions left", sizes.len());
+        assert!(joins <= 40, "{joins} joins");
+    }
+
     /// Sizes no stretch of which holds four times its largest are left at
     /// sixteen and joined at seventeen, as far as the cap lets one join go,
     /// and a partition that may not be joined ends the count.
@@ -1490,7 +1671,7 @@ mod join_runs {
         let mut sizes = vec![Some(0); N];
         sizes[N / 2] = Some(1);
         let t = std::time::Instant::now();
-        assert_eq!(join_run(&sizes, 100), Some(0..N / 2));
+        assert_eq!(join_run(&sizes, 100), Some(0..JOIN_MOST));
         assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
     }
 

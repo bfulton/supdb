@@ -88,7 +88,7 @@ impl Bytes for Copying {
 type Model = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
 
 /// A segment in each of seven shapes: the default; every value in blocks;
-/// compressed; 512-byte blocks; checksums off; compact records off; and
+/// compressed, as one stream and as chunks; 512-byte blocks; checksums off; compact records off; and
 /// 512-byte blocks as a seal's writer lays them, most ahead of the
 /// key section.
 /// Each holds the empty key and a run of `0xff`, runs of none, a few and
@@ -133,11 +133,13 @@ fn shapes() -> Vec<(Vec<u8>, Model)> {
             for _ in 0..n {
                 let len = match (fixed, splitmix(&mut r) % 20) {
                     (true, _) => 8,
+                    (false, 0) if shape == 2 => 9000,
                     (false, 0) => 3000,
                     (false, 1) => 0,
                     _ => 8 + (splitmix(&mut r) % 120) as usize,
                 };
-                let v: Vec<u8> = (0..len).map(|_| splitmix(&mut r) as u8).collect();
+                let some = if shape == 2 { 3 } else { 255 };
+                let v: Vec<u8> = (0..len).map(|_| splitmix(&mut r) as u8 & some).collect();
                 w.value(&v);
                 vs.push(v);
             }
@@ -146,6 +148,20 @@ fn shapes() -> Vec<(Vec<u8>, Model)> {
         }
         w.finish(1).unwrap();
         let b = std::fs::read(&path).unwrap();
+        let (mut stream, mut chunked) = (0, 0);
+        for i in 0..blocks_of(&b) {
+            let row = &b[block_row(&b, i)..][..32];
+            match (row[24] & 2 != 0, row[8..12] != row[12..16]) {
+                (true, _) => chunked += 1,
+                (false, true) => stream += 1,
+                (false, false) => (),
+            }
+        }
+        assert_eq!(
+            (stream > 0, chunked > 0),
+            (shape == 2, shape == 2),
+            "premise: shape {shape} has {stream} blocks of one stream and {chunked} of chunks"
+        );
         assert_eq!(
             key_section(&b).0 > 4096,
             matches!(shape, 1 | 6),
@@ -190,6 +206,362 @@ fn forge_ext_header(b: &mut [u8], f: impl FnOnce(&mut [u8])) {
     f(&mut b[at + 160..at + 160 + flatindex::HEADER_BYTES]);
     let h = fnv(&b[at..at + n - 8]);
     b[at + n - 8..at + n].copy_from_slice(&h.to_le_bytes());
+}
+
+/// A segment of `m`'s keys whose longest run kept in its record is of
+/// `inline` bytes, in blocks of 64 KiB, or as `set` has it.
+fn written(name: &str, m: &Model, inline: usize, set: impl FnOnce(&mut SegmentWriter)) -> Vec<u8> {
+    let dir = common::scratch(name);
+    let path = dir.join("segment.supdb");
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+    w.set_inline_max(inline);
+    set(&mut w);
+    for (k, vs) in m {
+        w.begin(k).unwrap();
+        for v in vs {
+            w.value(v);
+        }
+        w.end().unwrap();
+    }
+    w.finish(1).unwrap();
+    let b = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    b
+}
+
+/// Where the record at `rank` begins in `b`, and where its extents do.
+fn record_at(b: &[u8], rank: usize) -> (usize, usize) {
+    let (ko, _) = key_section(b);
+    let h = flatindex::Header::parse(&b[ko..]).unwrap();
+    let dir = ko + h.dir_off + rank * 4;
+    let at = ko + h.recs_off + u32::from_le_bytes(b[dir..dir + 4].try_into().unwrap()) as usize;
+    let klen = u16::from_le_bytes(b[at..at + 2].try_into().unwrap()) as usize;
+    (at, (at + 4 + klen).next_multiple_of(4))
+}
+
+/// The record at `rank` given the extents `exts`, five words each, in the
+/// place of what it had.
+fn set_exts(b: &mut [u8], rank: usize, exts: &[[u32; 5]]) {
+    let (at, e_at) = record_at(b, rank);
+    b[at + 2..at + 4].copy_from_slice(&(exts.len() as u16).to_le_bytes());
+    for (i, w) in exts.iter().flatten().enumerate() {
+        b[e_at + i * 4..][..4].copy_from_slice(&w.to_le_bytes());
+    }
+}
+
+/// What every reader of `b` makes of `k`: each way there is to read it named
+/// where it is not refused, with the bytes handed out. A reader that refuses
+/// the open refuses them all.
+fn taken(b: &[u8], k: &[u8]) -> Vec<(String, u64)> {
+    fn of<B: Bytes>(name: &str, blob: &Blob<B>, k: &[u8], out: &mut Vec<(String, u64)>) {
+        let mut n = 0u64;
+        let mut say = |what: &str, ok: bool, n: &mut u64| {
+            if ok {
+                out.push((format!("{name}: {what}"), *n));
+            }
+            *n = 0;
+        };
+        let r = blob.read_all(k, vf(&mut |v| n += v.len() as u64)).is_ok();
+        say("read_all", r, &mut n);
+        let r = blob.values_at(blob.seek(k), vf(&mut |v| n += v.len() as u64));
+        say("values_at", r.is_ok(), &mut n);
+        let r = blob.scan_at(0, usize::MAX, kv(&mut |_, v| n += v.len() as u64));
+        say("scan_at", r.is_ok(), &mut n);
+        let r = blob.scan(b"", usize::MAX, kv(&mut |_, v| n += v.len() as u64));
+        say("scan", r.is_ok(), &mut n);
+    }
+    let mut out = Vec::new();
+    for verify_index in [true, false] {
+        let opts = supdb::blob::BlobOptions {
+            verify_index,
+            ..Default::default()
+        };
+        if let Ok(blob) = Blob::open_with(SliceBytes(b), opts) {
+            of(&format!("lent, {verify_index}"), &blob, k, &mut out);
+        }
+        if let Ok(blob) = Blob::open_with(Copying(b.to_vec()), opts) {
+            of(&format!("copied, {verify_index}"), &blob, k, &mut out);
+        }
+    }
+    out
+}
+
+/// A record whose extents name its bytes again and again is refused by every
+/// read of it, in its tail and in a block: thirty thousand bytes handed out
+/// ten million for one key, and a merge kept them.
+#[test]
+fn a_record_hands_out_none_of_its_bytes_twice() {
+    let m: Model = [
+        (b"a".to_vec(), vec![vec![1u8; 50_000]]),
+        (b"k".to_vec(), vec![vec![2u8; 30_000]]),
+    ]
+    .into();
+    let good = written("hostile-twice", &m, 40_000, |_| ());
+    assert_eq!(taken(&good, b"k").len(), 16, "premise: read by every way");
+    let long = 80_000;
+    assert!(taken(&good, b"k")
+        .iter()
+        .all(|t| [30_000, long].contains(&t.1)));
+    let inline = supdb::index::Ext::INLINE;
+    let one = 1 | supdb::index::Ext::FIXED;
+    let (_, e_at) = record_at(&good, 0);
+    let a: Vec<u32> = (good[e_at..e_at + 20].chunks(4))
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    assert_eq!((a[0], a[2]), (0, 50_000), "premise: a's run is in a block");
+    let of_a = [a[0], a[1], a[2], a[3], a[4]];
+    let part = |off: u32| [a[0], off, 100, 0, one];
+    for (what, exts) in [
+        ("its tail", vec![[inline, 0, 10_000, 0, one]; 1_001]),
+        ("a block", vec![of_a; 2]),
+        ("a block out of order", vec![part(100), part(0)]),
+        ("a block's part", vec![part(0), part(99)]),
+    ] {
+        let mut b = good.clone();
+        set_exts(&mut b, 1, &exts);
+        forge_row(&mut b);
+        assert_eq!(taken(&b, b"k"), [], "{what}");
+        let sparse = SparseBlob::open(SliceBytes(&b)).unwrap();
+        let walked = sparse.dictionary_walk(b"k", None, |_: &[u8], _: &_, _: &[u8]| true);
+        assert!(walked.is_err(), "{what}: the sparse reader");
+    }
+    // Side by side they are as a cut run's are.
+    let mut b = good.clone();
+    set_exts(&mut b, 1, &[part(0), part(100)]);
+    forge_row(&mut b);
+    let sizes: Vec<u64> = taken(&b, b"k").iter().map(|t| t.1).collect();
+    assert!(sizes[0] == 200 && sizes[1] == 200, "{sizes:?}");
+}
+
+/// Two keys that name the same bytes: a walk over both is refused, whether
+/// the bytes are a block's, the record's own or its neighbour's, so that no
+/// scan hands out more than its file holds.
+#[test]
+fn a_scan_hands_out_no_bytes_for_two_keys() {
+    let run = |b: u8, n: usize| (0..n).map(|_| vec![b; 1_000]).collect::<Vec<_>>();
+    let m: Model = [
+        (b"a".to_vec(), vec![vec![1u8; 50_000]]),
+        (b"b".to_vec(), vec![vec![2u8; 50_000]]),
+        (b"c".to_vec(), run(3, 20)),
+        (b"d".to_vec(), run(4, 20)),
+        (b"e".to_vec(), run(5, 4)),
+    ]
+    .into();
+    let good = written("hostile-shared", &m, 40_000, |_| ());
+    let total = 50_000 * 2 + 20_000 * 2 + 4_000;
+    let scans = |b: &[u8]| -> Vec<(String, u64)> {
+        let mut t = taken(b, b"e");
+        t.retain(|t| t.0.contains("scan"));
+        t
+    };
+    assert_eq!(scans(&good).len(), 8);
+    assert!(scans(&good).iter().all(|t| t.1 == total), "premise");
+
+    // One run of a block named by two keys.
+    let mut b = good.clone();
+    let (_, from) = record_at(&b, 0);
+    let (_, to) = record_at(&b, 1);
+    b.copy_within(from..from + 20, to);
+    forge_row(&mut b);
+    assert_eq!(scans(&b), [], "a block's");
+
+    // A record that ends past where the next begins: the directory names
+    // `d` inside `c`'s run, at bytes that are a record of their own.
+    let mut b = good.clone();
+    let (at_d, _) = record_at(&b, 3);
+    let inside = at_d - 8;
+    let e_at = record_at(&b, 4).0;
+    b.copy_within(e_at..e_at + 12, inside - 4_000);
+    let (ko, _) = key_section(&b);
+    let h = flatindex::Header::parse(&b[ko..]).unwrap();
+    let word = ko + h.dir_off + 3 * 4;
+    let off = (inside - 4_000 - ko - h.recs_off) as u32;
+    b[word..word + 4].copy_from_slice(&off.to_le_bytes());
+    forge_row(&mut b);
+    assert_eq!(scans(&b), [], "the next record's");
+    let walks = |b: &[u8]| {
+        let sparse = SparseBlob::open(SliceBytes(b)).unwrap();
+        let walk = sparse.dictionary_walk(b"", None, |_: &[u8], _: &_, _: &[u8]| true);
+        walk.map_err(|e| e.to_string())
+    };
+    assert_eq!(walks(&good), Ok(5));
+    let says = walks(&b).expect_err("the reader by ranges");
+    assert!(says.contains("runs on into the next"), "{says}");
+    for rank in [2, 3] {
+        let blob = Blob::open(SliceBytes(&b)).unwrap();
+        let read = blob.values_at(rank, vf(&mut |_| ()));
+        assert_eq!(read.is_err(), rank == 2, "rank {rank}");
+        assert_eq!(blob.exts_at_full(rank).is_none(), rank == 2, "rank {rank}");
+    }
+
+    // One record named by two ranks, which the open of a reader that holds
+    // the section whole refuses.
+    let mut b = good.clone();
+    let word = ko + h.dir_off + 4 * 4;
+    b.copy_within(word - 4..word, word);
+    forge_row(&mut b);
+    let says = Blob::open(SliceBytes(&b))
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(says.contains("before or over the last"), "{says}");
+    let says = walks(&b).expect_err("the reader by ranges");
+    assert!(says.contains("before or over the last"), "{says}");
+
+    // A long record named by two ranks: refused by the walk of a reader whose
+    // open verified nothing, from the first of the segment's records.
+    let m: Model = [(b"c".to_vec(), run(3, 20)), (b"d".to_vec(), run(4, 20))].into();
+    let mut b = written("hostile-long", &m, 40_000, |_| ());
+    let (ko, _) = key_section(&b);
+    let word = ko + flatindex::Header::parse(&b[ko..]).unwrap().dir_off;
+    b.copy_within(word..word + 4, word + 4);
+    forge_row(&mut b);
+    let opts = supdb::blob::BlobOptions {
+        verify_index: false,
+        ..Default::default()
+    };
+    let blob = Blob::open_with(SliceBytes(&b), opts).unwrap();
+    assert!(blob.scan_at(0, 2, kv(&mut |_, _| ())).is_err());
+}
+
+/// A block of one LZ4 stream longer than a chunk, which no writer makes, is
+/// refused by every read of it: a stream is decoded whole for each key that
+/// names a part of it, so a long one of many keys was decoded for all of
+/// them again and again.
+#[test]
+fn a_block_of_one_stream_longer_than_a_chunk_is_refused() {
+    let m: Model = (0..40u32)
+        .map(|i| (format!("k{i:02}").into_bytes(), vec![vec![i as u8; 1_500]]))
+        .collect();
+    let good = written("hostile-stream", &m, 0, |w| {
+        w.set_compress(true);
+        w.set_chunk_bytes(64 << 10).unwrap();
+    });
+    assert_eq!(blocks_of(&good), 1, "premise");
+    let row = block_row(&good, 0);
+    assert_eq!(good[row + 24] & 2, 0, "premise: of one stream");
+    assert_ne!(good[row + 8..row + 12], good[row + 12..row + 16], "premise");
+    assert_eq!(taken(&good, b"k07").len(), 16, "premise: read by every way");
+    let flags = u64::from_le_bytes(good[72..80].try_into().unwrap());
+    assert_ne!(flags & 0xff00, 0, "premise: a chunk of its own size");
+    let mut b = good.clone();
+    set_super(&mut b, 9, flags & !0xff00);
+    forge_super(&mut b);
+    assert!(Blob::open(SliceBytes(&b)).is_ok());
+    assert_eq!(taken(&b, b"k07"), []);
+}
+
+/// A run's values are as many as its extent says: a prefixed run of two said
+/// to hold one, three or none is refused by its read in the compact record
+/// and in the full one, and a run of bytes that says none is no record.
+#[test]
+fn a_run_of_other_values_than_its_count_is_refused() {
+    let m: Model = [(b"k".to_vec(), vec![b"one".to_vec(), b"three".to_vec()])].into();
+    for compact in [true, false] {
+        let good = {
+            let dir = common::scratch("hostile-count");
+            let path = dir.join("segment.supdb");
+            let opts = SegmentOptions {
+                compact_records: compact,
+                ..SegmentOptions::default()
+            };
+            let mut w = SegmentWriter::create(&path, &opts).unwrap();
+            w.set_inline_max(64);
+            w.begin(b"k").unwrap();
+            m[&b"k"[..]].iter().for_each(|v| w.value(v));
+            w.end().unwrap();
+            w.finish(1).unwrap();
+            let b = std::fs::read(&path).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            b
+        };
+        let (_, e_at) = record_at(&good, 0);
+        let at = e_at + if compact { 2 } else { 16 };
+        assert_eq!(good[at..at + 2], [2, 0], "premise: the count's place");
+        assert_eq!(taken(&good, b"k").len(), 16);
+        for n in [0u8, 1, 3, 4] {
+            let mut b = good.clone();
+            b[at] = n;
+            forge_row(&mut b);
+            assert_eq!(taken(&b, b"k"), [], "{n} of 2, compact: {compact}");
+            if n == 0 {
+                let blob = Blob::open(SliceBytes(&b)).unwrap();
+                assert!(blob.count(b"k").is_err(), "compact: {compact}");
+                let sparse = SparseBlob::open(SliceBytes(&b)).unwrap();
+                let walk = sparse.dictionary_walk(b"", None, |_: &[u8], _: &_, _: &[u8]| true);
+                assert!(walk.is_err(), "compact: {compact}");
+            }
+        }
+    }
+}
+
+/// A checksum row said to begin ahead of what it covers is refused at the
+/// open: the bytes past it were read under no checksum at all, though the
+/// open had verified the section.
+#[test]
+fn a_checksum_row_ahead_of_the_content_is_refused() {
+    let m: Model = (0..40u32)
+        .map(|i| {
+            (
+                vec![b'a' + (i / 26) as u8, b'a' + (i % 26) as u8],
+                vec![vec![7u8; 8]],
+            )
+        })
+        .collect();
+    let good = written("hostile-row", &m, 64, |_| ());
+    let (ko, co) = key_section(&good);
+    let h = flatindex::Header::parse(&good[ko..]).unwrap();
+    assert!(h.fence_n > 0, "premise: a fence");
+    let offs = (h.fence_n + 1) * 4;
+    let keys_at = ko + h.fence_offs_off + offs - 4;
+    let keys = u32::from_le_bytes(good[keys_at..keys_at + 4].try_into().unwrap()) as usize;
+    // The section again past the end of the file, one of its regions copied
+    // to be the last of it, and the row `short` bytes ahead of that one's end.
+    let moved = |word: usize, from: usize, n: usize, short: usize| {
+        let mut sec = good[ko..ko + co].to_vec();
+        sec.resize(sec.len().next_multiple_of(8), 0);
+        let at = sec.len();
+        sec.extend_from_within(from..from + n);
+        sec.resize(sec.len().next_multiple_of(4), 0);
+        let row_at = sec.len() - short;
+        sec[word..word + 8].copy_from_slice(&(at as u64).to_le_bytes());
+        sec[160..168].copy_from_slice(&(row_at as u64).to_le_bytes());
+        let mut b = good.clone();
+        b.resize(b.len().next_multiple_of(4096), 0);
+        let to = b.len();
+        let row = flatindex::checksum_row(&sec[..row_at], flatindex::PIECE_SHIFT, to as u64);
+        sec.resize(row_at + row.len().max(short), 0);
+        sec[row_at..row_at + row.len()].copy_from_slice(&row);
+        b.extend_from_slice(&sec);
+        for (word, v) in [(3, to), (4, sec.len()), (5, sec.len()), (12, b.len())] {
+            set_super(&mut b, word, v as u64);
+        }
+        b[1024..1024 + supdb::blob::SX_BYTES].fill(0);
+        forge_super(&mut b);
+        b
+    };
+    for (what, word, from, n, short) in [
+        ("the hash", 72, h.hash_off, h.hash_cap * 8, 4),
+        ("the directory", 80, h.dir_off, h.nkeys * 4, 4),
+        ("the records", 88, h.recs_off, h.recs_cap, 4),
+        ("the fence's keys", 120, h.fence_offs_off, offs + keys, 4),
+        ("the fence", 120, h.fence_offs_off, offs + keys, 4 + keys),
+    ] {
+        let short = short.next_multiple_of(4);
+        let whole = moved(word, from, n, 0);
+        assert_eq!(taken(&whole, b"aa").len(), 16, "premise: {what} last");
+        let b = moved(word, from, n, short);
+        for all in [true, false] {
+            let opts = supdb::blob::BlobOptions {
+                verify_index: all,
+                ..Default::default()
+            };
+            let lent = Blob::open_with(SliceBytes(&b), opts);
+            assert!(lent.is_err(), "a row ahead of the end of {what}, {all}");
+            let copied = Blob::open_with(Copying(b.clone()), opts);
+            assert!(copied.is_err(), "a row ahead of the end of {what}, {all}");
+        }
+    }
 }
 
 /// The key section's row computed again over the section as it stands.
@@ -345,6 +717,53 @@ fn every_reader_answers_every_pristine_shape() {
             assert_eq!(v, Verdict::Answered, "shape {i}: {reader}");
         }
     }
+}
+
+/// The reader by ranges reads what the whole reader reads, and refuses what
+/// it refuses, at the words only one of them needs: a records' length short
+/// of the region's, whose last record is then past it; a copy of a head
+/// reserve past the object, which the open does not read; and a fence's copy
+/// of another length than the fence, which neither reads and no plan names.
+#[test]
+fn the_reader_by_ranges_and_the_whole_one_take_the_same_files() {
+    let (b, m) = &shapes()[0];
+    let (ko, _) = key_section(b);
+    let ext_word = |b: &mut [u8], word: usize, v: u64| {
+        b[1024 + 8 * word..1032 + 8 * word].copy_from_slice(&v.to_le_bytes());
+        forge_ext_header(b, |_| ());
+    };
+    let walked = |b: &[u8]| -> supdb::Result<usize> {
+        SparseBlob::open(SliceBytes(b))?.dictionary_counts(b"", None, |_: &[u8], _: u64| true)
+    };
+    let keys = m.values().filter(|v| !v.is_empty()).count();
+    let whole = |b: &[u8]| blob_verdict(Blob::open(SliceBytes(b)), m);
+
+    let mut short = b.clone();
+    let len = u64::from_le_bytes(short[ko + 96..ko + 104].try_into().unwrap()) - 1;
+    short[ko + 96..ko + 104].copy_from_slice(&len.to_le_bytes());
+    forge_ext_header(&mut short, |h| {
+        h[96..104].copy_from_slice(&len.to_le_bytes())
+    });
+    forge_row(&mut short);
+    assert_eq!(whole(&short), Verdict::Answered);
+    assert_eq!(walked(&short).unwrap(), keys);
+
+    let mut past = b.clone();
+    ext_word(&mut past, 16, 1 << 50);
+    assert_eq!(whole(&past), Verdict::Refused);
+    assert!(walked(&past).is_err(), "a copy past the object");
+
+    let mut other = b.clone();
+    ext_word(&mut other, 12, 1 << 50);
+    ext_word(&mut other, 13, 7);
+    assert_eq!(whole(&other), Verdict::Answered);
+    assert_eq!(walked(&other).unwrap(), keys);
+    let plan = supdb::blob::open_sparse_ranges(&other[..4096], other.len() as u64).unwrap();
+    let fence = ko as u64 + u64::from_le_bytes(other[ko + 120..ko + 128].try_into().unwrap());
+    assert!(
+        plan.iter().any(|&(at, n)| at <= fence && fence < at + n),
+        "the plan names the fence the open reads: {plan:?}"
+    );
 }
 
 /// A key index's hash and its superblock's magic are written together: a
@@ -583,12 +1002,69 @@ fn forge_block_at(b: &mut [u8], i: usize, off: usize) {
     }
 }
 
-/// A block and the key section that take the same bytes, each under checksums
-/// that hold, are two readings of one file: refused, by the open that
-/// verifies or by the plan. A row damaged to the same place, whose checksums
-/// do not hold there, costs its own block and not the file. The four orders a
-/// writer leaves open: the section alone, blocks behind it, ahead of it, and
-/// on both sides.
+/// `b`, whose blocks `over` a reader is to refuse by their place: every
+/// reader opens it, whether or not its open verifies the key section; every
+/// key that names one of those blocks is refused by its read, its plan and
+/// a scan from it; and every other key is answered.
+fn refused_by_place(name: &str, b: &[u8], m: &Model, over: impl Fn(usize) -> bool) {
+    fn hold<B: Bytes>(name: &str, blob: &Blob<B>, m: &Model, over: &dyn Fn(usize) -> bool) {
+        let mut refused = 0;
+        for (rank, (k, want)) in m.iter().enumerate() {
+            let (key, exts, _) = blob.exts_at_full(rank).unwrap();
+            assert_eq!(key, k, "{name}");
+            let is = (exts.iter()).any(|e| !e.is_inline() && over(e.block as usize));
+            let mut got = Vec::new();
+            let read = blob.read_all(k, vf(&mut |v| got.push(v.to_vec())));
+            let scan = blob.scan_at(rank, 1, kv(&mut |_, _| ()));
+            if is {
+                refused += 1;
+                let says = read.expect_err(name).to_string();
+                assert!(says.contains("lies over the key index"), "{name}: {says}");
+                assert!(blob.ranges_for(k).is_err(), "{name}: the plan");
+                assert!(scan.is_err(), "{name}: a scan");
+            } else {
+                read.unwrap_or_else(|e| panic!("{name}: {k:02x?}: {e}"));
+                assert_eq!(got, *want, "{name}");
+                blob.ranges_for(k).unwrap();
+            }
+        }
+        assert!(refused > 0, "{name}: no key names one");
+    }
+    let opts = |verify_index| supdb::blob::BlobOptions {
+        verify_index,
+        ..Default::default()
+    };
+    for all in [true, false] {
+        let lent = Blob::open_with(SliceBytes(b), opts(all)).unwrap();
+        hold(&format!("{name}, lent, {all}"), &lent, m, &over);
+        let copied = Blob::open_with(Copying(b.to_vec()), opts(all)).unwrap();
+        hold(&format!("{name}, copied, {all}"), &copied, m, &over);
+    }
+    let sparse = SparseBlob::open(SliceBytes(b)).unwrap();
+    let mut walked = 0;
+    sparse
+        .dictionary_walk(
+            b"",
+            None,
+            |_: &[u8], exts: &[supdb::index::Ext], _: &[u8]| {
+                let is = (exts.iter()).any(|e| !e.is_inline() && over(e.block as usize));
+                assert_eq!(
+                    sparse.ranges_for_exts(exts).is_err(),
+                    is,
+                    "{name}: by ranges"
+                );
+                walked += usize::from(is);
+                true
+            },
+        )
+        .unwrap();
+    assert!(walked > 0, "{name}: by ranges, no key names one");
+}
+
+/// A block and the key section that take the same bytes, under checksums that
+/// hold there or under none that do: the block's reads fail, by its place
+/// alone, and the rest of the file is read. The four orders a writer leaves
+/// open: the section alone, blocks behind it, ahead of it, and on both sides.
 #[test]
 fn a_block_over_the_key_section_is_refused_and_every_order_of_them_opens() {
     let dir = common::scratch("hostile-orders");
@@ -654,46 +1130,148 @@ fn a_block_over_the_key_section_is_refused_and_every_order_of_them_opens() {
                 if off + stored > good.len() || off < table + 16 + n * 96 && off + stored > table {
                     continue;
                 }
-                let mut forged = good.clone();
-                forge_block_at(&mut forged, b, off);
-                hold(
-                    &format!("overlap shape{i} block {b} at {off}"),
-                    i,
-                    &forged,
-                    m,
-                    true,
-                );
+                for holds in [true, false] {
+                    let mut forged = good.clone();
+                    let name = format!("overlap shape{i} block {b} at {off} ({holds})");
+                    if holds {
+                        forge_block_at(&mut forged, b, off);
+                    } else {
+                        let at = block_row(good, b);
+                        forged[at..at + 8].copy_from_slice(&(off as u64).to_le_bytes());
+                    }
+                    refused_by_place(&name, &forged, m, |id| id == b);
+                    hold(&name, i, &forged, m, false);
+                }
             }
-            if i == 4 {
-                // With no checksum to ask, the row is all there is.
-                continue;
-            }
-            let mut damaged = good.clone();
-            let at = block_row(good, b);
-            damaged[at..at + 8].copy_from_slice(&(ko as u64 + 256).to_le_bytes());
-            let whole = Blob::open(SliceBytes(&damaged)).expect("one block's damage");
-            assert!(SparseBlob::open(SliceBytes(&damaged)).is_ok());
-            let refused = m.keys().filter(|k| whole.ranges_for(k).is_err()).count();
-            assert!(
-                (1..m.len()).contains(&refused),
-                "shape {i} block {b}: {refused} plans refused"
-            );
-            hold(&format!("moved shape{i} block {b}"), i, &damaged, m, false);
         }
         // The section said to run on over the blocks behind it.
-        if i != 4 && (0..n).any(|b| place(b) >= ko + len) {
+        if (0..n).any(|b| place(b) >= ko + len) {
             let mut forged = good.clone();
             let first = (0..n).map(place).filter(|&p| p >= ko + len).min().unwrap();
             for word in [4, 5] {
                 set_super(&mut forged, word, (first + 1 - ko) as u64);
             }
             forge_super(&mut forged);
-            for (reader, v, _) in every_reader(&forged, m) {
-                assert_eq!(v, Verdict::Refused, "shape {i}, a longer section: {reader}");
-            }
+            let name = format!("shape {i}, a longer section");
+            refused_by_place(&name, &forged, m, |b| place(b) == first);
         }
     }
     assert_eq!(orders.len(), 4, "the premise, every order: {orders:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The bytes a reader took, and nothing lent.
+struct Counted<'a>(&'a [u8], &'a std::sync::atomic::AtomicU64);
+
+impl Bytes for Counted<'_> {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        self.1.fetch_add(dst.len() as u64, Ordering::Relaxed);
+        SliceBytes(self.0).read_at(off, dst)
+    }
+}
+
+/// An open reads the file a few times over at most, whatever its block table
+/// says: a table of two thousand rows, each naming most of the file and the
+/// key section with it, costs what one row does.
+#[test]
+fn an_open_reads_no_block_a_table_names() {
+    let (good, _) = &shapes()[1];
+    let mut read = Vec::new();
+    for rows in [1usize, 2000] {
+        let mut b = good.clone();
+        b.resize(b.len().next_multiple_of(8), 0);
+        let (at, stored) = (b.len(), (good.len() - 4096) as u32);
+        b.extend(0x4B4C_4253u32.to_le_bytes());
+        b.extend(32u32.to_le_bytes());
+        b.extend((rows as u64).to_le_bytes());
+        for _ in 0..rows {
+            b.extend(4096u64.to_le_bytes());
+            for w in [stored, stored, stored, 0xdead_beef] {
+                b.extend(w.to_le_bytes());
+            }
+            b.extend([0u8; 8]);
+        }
+        let len = b.len();
+        for (word, v) in [(6, at), (7, 16 + 32 * rows), (8, 16 + 32 * rows), (12, len)] {
+            set_super(&mut b, word, v as u64);
+        }
+        forge_super(&mut b);
+        let n = std::sync::atomic::AtomicU64::new(0);
+        assert_eq!(Blob::open(Counted(&b, &n)).unwrap().blocks(), rows);
+        let whole = n.swap(0, Ordering::Relaxed);
+        SparseBlob::open(Counted(&b, &n)).unwrap();
+        let sparse = n.load(Ordering::Relaxed);
+        assert!(
+            whole.max(sparse) <= 2 * len as u64,
+            "{whole}, {sparse} of {len}"
+        );
+        read.push(whole.max(sparse));
+    }
+    assert!(read[1] - read[0] <= 2000 * 32 + 4096, "{read:?}");
+}
+
+/// A block's own checksum word is one a reader does not always ask: of a
+/// chunked block it is ignored, and past a row's sixteen chunks a plain
+/// block's bytes have no other. A block over the key section is refused with
+/// that word wrong as with it right.
+#[test]
+fn a_block_over_the_key_section_is_refused_whichever_checksum_its_reads_ask() {
+    let dir = common::scratch("hostile-asked");
+    let mut r = 7;
+    let few: Vec<u8> = (0..20_000).map(|_| splitmix(&mut r) as u8 & 3).collect();
+    let long: Vec<u8> = (0..100_000).map(|_| splitmix(&mut r) as u8).collect();
+    for (name, v, compress) in [
+        ("chunked", &few, true),
+        ("a long plain block", &long, false),
+    ] {
+        let path = dir.join("segment.supdb");
+        let opts = SegmentOptions {
+            block_size: 256 << 10,
+            ..SegmentOptions::default()
+        };
+        let mut w = SegmentWriter::create(&path, &opts).unwrap();
+        w.set_inline_max(64);
+        w.set_compress(compress);
+        let m: Model = [
+            (b"a".to_vec(), vec![b"inline".to_vec()]),
+            (b"b".to_vec(), vec![v.clone()]),
+        ]
+        .into();
+        for (k, vs) in &m {
+            w.begin(k).unwrap();
+            w.value(&vs[0]);
+            w.end().unwrap();
+        }
+        w.finish(1).unwrap();
+        let mut b = std::fs::read(&path).unwrap();
+        assert_eq!(blocks_of(&b), 1);
+        let row = block_row(&b, 0);
+        assert_eq!(b[row + 24] & 2 != 0, compress, "{name}");
+        let at = u64::from_le_bytes(b[row..row + 8].try_into().unwrap()) as usize;
+        let n = u32::from_le_bytes(b[row + 8..row + 12].try_into().unwrap()) as usize;
+        // The block's bytes again past the end of the file, its row naming
+        // them there, and the key section said to run on over them.
+        let there = b.len();
+        b.extend_from_within(at..at + n);
+        b[row..row + 8].copy_from_slice(&(there as u64).to_le_bytes());
+        if compress {
+            b[row + 20..row + 24].fill(0);
+        }
+        if b[row + 24] & 8 != 0 {
+            let sum = common::crc32c_from(0, &b[row..row + 32]).to_le_bytes();
+            b[row + 32..row + 36].copy_from_slice(&sum);
+        }
+        let (ko, _) = key_section(&b);
+        let len = b.len();
+        for (word, to) in [(4, len - ko), (5, len - ko), (12, len)] {
+            set_super(&mut b, word, to as u64);
+        }
+        forge_super(&mut b);
+        refused_by_place(name, &b, &m, |_| true);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

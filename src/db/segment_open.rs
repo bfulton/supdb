@@ -549,9 +549,19 @@ impl Seg {
                 return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
             }
         }
-        let (mut ord, ord_rebuilt) =
-            Seg::open_ord(dir, name, &oname, &blob, random, row == KeyRow::Landing)
-                .map_err(|e| Seg::refused(dir, name, e))?;
+        let (mut ord, ord_rebuilt) = {
+            let ends = (first.unwrap_or_default(), last);
+            Seg::open_ord(
+                dir,
+                name,
+                &oname,
+                &blob,
+                ends,
+                random,
+                row == KeyRow::Landing,
+            )
+        }
+        .map_err(|e| Seg::refused(dir, name, e))?;
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
@@ -769,7 +779,8 @@ impl Seg {
     }
 
     /// The segment's ordered index, mapped, and whether it had to be
-    /// rebuilt: an index missing, damaged, describing another segment or
+    /// rebuilt: an index missing, damaged, describing another segment, of a
+    /// prefix that is not its `(first_key, last_key)`'s (`of_ends`) or
     /// named unsynced -- what a power cut before the name was durable
     /// leaves, an orphan a crashed merge left under an id handed out again,
     /// or an older release's (`ordindex::SOURCE_SYNCED`) -- is composed again from the
@@ -783,12 +794,16 @@ impl Seg {
         name: &str,
         oname: &str,
         blob: &Blob<MmapBytes>,
+        (first_key, last_key): (&[u8], &[u8]),
         random: bool,
         landing: bool,
     ) -> Result<(crate::ordindex::OrdIndex, bool)> {
         let path = dir.join(oname);
         let row = key_row_crc(blob)?;
-        let at = |p: &Path| crate::ordindex::OrdIndex::open_bound(p, blob.keys(), row);
+        let at = |p: &Path| {
+            crate::ordindex::OrdIndex::open_bound(p, blob.keys(), row)
+                .and_then(|ord| ord.of_ends(first_key, last_key))
+        };
         // The temp name first: the seal's thread takes the one away as it
         // gives the other.
         let found = if landing {
@@ -875,10 +890,14 @@ impl Seg {
     /// file renamed over the old, as an open's rebuild of an index is.
     ///
     /// Where there is no room to write it (`ord_written`) the next open walks
-    /// for the facts again.
-    pub(super) fn write_facts(dir: &Path, name: &str, seg: &Seg) -> Result<()> {
+    /// for the facts again, and the index is handed back for this one.
+    pub(super) fn write_facts(
+        dir: &Path,
+        name: &str,
+        seg: &Seg,
+    ) -> Result<Option<crate::ordindex::IndexBytes>> {
         let Some(bloom) = seg.bloom.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
         let blob = &seg.blob.0;
         let b = Seg::ord_builder(blob, Walk::WriteFacts)?;
@@ -891,20 +910,27 @@ impl Seg {
         // (`ordindex::SOURCE_AT`), or the open after refuses it.
         let ord =
             crate::ordindex::with_facts(b.finish_bound_in(row), &piece_facts(bloom, tombs, row));
-        Seg::ord_written(dir, name, &ord).map(|_| ())
+        Ok((!Seg::ord_written(dir, name, &ord)?).then_some(ord))
     }
 
     /// The ordered index taken again from its file, as the open takes it,
     /// once the open has written it again from this piece's keys
     /// (`write_facts`) over one it took that was another piece's: counted
-    /// as rebuilt (`Db::ord_rebuilt`).
-    pub(super) fn retake_ord(&mut self, dir: &Path, name: &str, advise_ord: bool) -> Result<()> {
+    /// as rebuilt (`Db::ord_rebuilt`). From `unwritten` where there was no
+    /// room for it, the file being the other piece's still.
+    pub(super) fn retake_ord(
+        &mut self,
+        dir: &Path,
+        name: &str,
+        advise_ord: bool,
+        unwritten: Option<crate::ordindex::IndexBytes>,
+    ) -> Result<()> {
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
-        let mut ord = crate::ordindex::OrdIndex::open_bound(
-            &dir.join(oname),
-            self.blob.0.keys(),
-            key_row_crc(&self.blob.0)?,
-        )?;
+        let (keys, row) = (self.blob.0.keys(), key_row_crc(&self.blob.0)?);
+        let mut ord = match unwritten {
+            Some(b) => crate::ordindex::OrdIndex::open_in_memory(&b, keys, row)?,
+            None => crate::ordindex::OrdIndex::open_bound(&dir.join(oname), keys, row)?,
+        };
         if let Some(first) = self.blob.0.key_at(0) {
             ord.learn_prefix(first);
         }
@@ -956,11 +982,13 @@ impl Seg {
             let mut seg =
                 Seg::open_full(dir, name, false, advise_ord, verify, KeyRow::Verify, None)?;
             seg.ord_rebuilt |= rebuilt;
+            let mut unwritten = None;
             if walked {
-                Seg::write_facts(dir, name, &seg).map_err(|e| Seg::refused(dir, name, e))?;
+                unwritten =
+                    Seg::write_facts(dir, name, &seg).map_err(|e| Seg::refused(dir, name, e))?;
             }
             if misbound && !seg.ord_rebuilt {
-                seg.retake_ord(dir, name, advise_ord)
+                seg.retake_ord(dir, name, advise_ord, unwritten)
                     .map_err(|e| Seg::refused(dir, name, e))?;
             }
             if random {

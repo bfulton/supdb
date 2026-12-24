@@ -205,7 +205,6 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         lives: cur.lives,
         replaced: std::sync::Mutex::new(Vec::new()),
         mean_key_bytes: cur.mean_key_bytes,
-        store_bytes: cur.store_bytes,
         data_bytes: cur.data_bytes,
         l0_aligned: cur.l0_aligned,
         parts: cur.parts,

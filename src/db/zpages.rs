@@ -5446,7 +5446,7 @@ mod tests {
                 for _ in 0..k {
                     if rng.below(3) == 0 {
                         exts.push(Ext {
-                            block: rng.below(1000) as u32,
+                            block: (200 * exts.len() + rng.below(200)) as u32,
                             off: rng.below(65_536) as u32,
                             len: 1 + rng.below(200) as u32,
                             last: 0,

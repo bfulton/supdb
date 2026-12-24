@@ -1444,6 +1444,17 @@ fn disk_name(token: &Token, kind: Kind) -> String {
 #[cfg(feature = "cipher")]
 const ENVELOPE_TMP: &str = ".tmp";
 
+/// Whether `name` is one an envelope stands under while it is written
+/// (`persist_form`) or copied (`copy_held`): a crash's where an open finds
+/// it, and nobody's.
+#[cfg(feature = "cipher")]
+fn envelope_temp(name: &str) -> bool {
+    name == HELD_ENVELOPE
+        || name
+            .strip_suffix(ENVELOPE_TMP)
+            .is_some_and(|n| disk_parse(n).is_some())
+}
+
 /// The token and kind an envelope's name carries, or nothing for a name
 /// that is not one.
 #[cfg(feature = "cipher")]
@@ -4440,14 +4451,7 @@ impl Vault {
         };
         // The marker's temp name and a stray data file are counted only
         // as due: `swept` counts the envelopes.
-        // The temporary name is a writer's while the writer holds the
-        // marker's exclusion: a rewrap beside this open is between its
-        // write and its rename. Where another holds it the name is left to
-        // the next open.
-        let mut due = match marker_excl_now(&self.real)? {
-            Some(_excl) => usize::from(gone(&self.real.join(format!("{MARKER}.tmp")))),
-            None => 0,
-        };
+        let mut due = self.sweep_marker_temp(&gone)?;
         // A data file beside a store that is not kept in one is nobody's:
         // a creation's that never wrote its manifest. One that holds
         // anything beside no slot was refused before this
@@ -4460,11 +4464,7 @@ impl Vault {
         let mut swept = 0;
         for entry in std::fs::read_dir(&self.real)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
-            let temp = name.strip_suffix(ENVELOPE_TMP);
-            if name == HELD_ENVELOPE || temp.is_some_and(|n| disk_parse(n).is_some()) {
-                // An envelope a crash came while it was written under its
-                // temp name (`persist_form`), or copied under another
-                // (`copy_held`): nobody's.
+            if envelope_temp(&name) {
                 if gone(&self.real.join(&name)) {
                     swept += 1;
                 }
@@ -4488,6 +4488,36 @@ impl Vault {
         }
         Counts::add(&self.counts.swept, swept as u64);
         Ok(swept)
+    }
+
+    /// The marker's temp name handed to `gone`: how many it answered for.
+    fn sweep_marker_temp(&self, gone: &dyn Fn(&Path) -> bool) -> Result<usize> {
+        // The temporary name is a writer's while the writer holds the
+        // marker's exclusion: a rewrap beside this open is between its
+        // write and its rename. Where another holds it the name is left to
+        // the next open.
+        Ok(match marker_excl_now(&self.real)? {
+            Some(_excl) => usize::from(gone(&self.real.join(format!("{MARKER}.tmp")))),
+            None => 0,
+        })
+    }
+
+    /// The part of `sweep` that rests on no slot's word: the temp names an
+    /// envelope is written under (`envelope_temp`) and the marker's, removed ahead
+    /// of what the open writes.
+    #[cold]
+    #[inline(never)]
+    fn sweep_temps(&self) -> Result<()> {
+        self.sweep_marker_temp(&|p| std::fs::remove_file(p).is_ok())?;
+        let mut swept = 0;
+        for entry in std::fs::read_dir(&self.real)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if envelope_temp(&name) && std::fs::remove_file(self.real.join(&name)).is_ok() {
+                swept += 1;
+            }
+        }
+        Counts::add(&self.counts.swept, swept);
+        Ok(())
     }
 
     // -- the manifest ----------------------------------------------------
@@ -6905,13 +6935,23 @@ pub(crate) fn expect(path: impl AsRef<Path>, bytes: u64) {
 /// segment writer's path is its caller's, and the engine's own are temp
 /// names.
 pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
+    make_rw(path.as_ref(), false)
+}
+
+/// `create_rw` of a file that is not there: one that stands under the name
+/// is an error, and is left as it is.
+pub(crate) fn create_rw_new(path: impl AsRef<Path>) -> Result<File> {
+    make_rw(path.as_ref(), true)
+}
+
+fn make_rw(path: &Path, new: bool) -> Result<File> {
     door("creates a file");
-    let path = path.as_ref();
     let plain = |p: &Path| {
         store_open(
             OpenOptions::new()
                 .read(true)
                 .create(true)
+                .create_new(new)
                 .write(true)
                 .truncate(true),
             p,
@@ -8142,6 +8182,21 @@ fn len_plain(path: &Path) -> Result<u64> {
         return Err(crate::bytes::not_of_a_store(path, "no regular file"));
     }
     Ok(m.len())
+}
+
+/// The temp names a crash left in a store's directory, removed: `temps`, of
+/// its listing, and those no listing of a store under a cipher has
+/// (`Vault::sweep_temps`). One that stays is left to the next
+/// open.
+pub(crate) fn remove_temps<'a>(dir: &Path, temps: impl Iterator<Item = &'a String>) -> Result<()> {
+    for name in temps {
+        let _ = remove_file(dir.join(name));
+    }
+    #[cfg(feature = "cipher")]
+    if let Some(v) = under(dir) {
+        return v.sweep_temps();
+    }
+    Ok(())
 }
 
 /// The names of the files in a store's directory, as `std::fs::read_dir`

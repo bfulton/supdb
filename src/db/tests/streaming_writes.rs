@@ -1072,6 +1072,7 @@ fn a_records_first_writers_blocks_are_held_to_a_bound() {
             );
         }
         let spilled = w.pending_blocks.spilled;
+        assert_eq!(w.turns, 0, "a caller's writer holds its blocks");
         w.finish(1).unwrap();
         (path, most, spilled)
     };
@@ -1142,6 +1143,48 @@ fn a_records_first_writers_blocks_are_held_to_a_bound() {
         matches!(own.0.pending_blocks.holds, Holds::Smaller),
         "a store's writer spills"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file that stands under the name the held blocks' would take is left as
+/// it is: the blocks go to one of another name, and to none where every name
+/// tried is taken.
+#[test]
+fn a_file_of_the_held_blocks_name_is_left_alone() {
+    let dir = fresh("held-name");
+    const VALUE: usize = 1 << 20;
+    // Past what the other tests of this process may number meanwhile.
+    for standing in [2, 256] {
+        let sub = dir.join(standing.to_string());
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = sub.join("s.sup");
+        let from = SPILLS.load(AtomicOrdering::Relaxed);
+        let names: Vec<_> = (from..from + standing)
+            .map(|n| held_name(&path, n))
+            .collect();
+        for n in &names {
+            std::fs::write(n, b"another's").unwrap();
+        }
+        let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+        w.set_inline_max(256);
+        for i in 0..17u32 {
+            w.put_one(format!("key-{i:08}").as_bytes(), &[i as u8; VALUE])
+                .unwrap();
+        }
+        assert_eq!(w.pending_blocks.file.is_some(), standing == 2);
+        w.finish(1).unwrap();
+        for n in &names {
+            assert_eq!(std::fs::read(n).unwrap(), b"another's", "{n:?}");
+        }
+        assert_eq!(
+            std::fs::read_dir(&sub).unwrap().count() as u64,
+            standing + 1
+        );
+        let blob =
+            crate::blob::Blob::open(crate::bytes::MmapBytes::open_store(&path).unwrap()).unwrap();
+        blob.read_all(b"key-00000003", |v| assert!(v == [3u8; VALUE]))
+            .unwrap();
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
