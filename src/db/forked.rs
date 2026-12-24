@@ -100,7 +100,7 @@ pub(super) fn refusal() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
         "refused: this store was opened by the process this one was forked from, which has it \
-         open: a child opens a store itself, once its parent has closed it",
+         open: a child that is to open a store is forked once its parent has closed every one",
     )
 }
 

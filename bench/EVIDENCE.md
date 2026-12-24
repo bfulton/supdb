@@ -627,22 +627,22 @@ losses](DESIGN.md#acceptable-losses).
   one the bytes written rise with the store again (`ROADMAP.md`). The recoveries at
   thirty million keys, after the ordered load and after the shuffled one,
   are the rows that read what the price is.
-- **The durable shuffled recovery's two syncs.** Under
-  `SyncPolicy::Always` an open returns with what it replayed durable: the
-  frames a dead process left are read back out of the page cache, a
-  handle of the opened store reads them as committed, and so the open
-  fdatasyncs each log file it replayed a frame of and fsyncs the
-  directory that names them before it returns. The ordered recovery makes
-  both syncs already, where it takes its run, and a buffered arm's open
-  makes neither: its policy promises a commit at a sync, and what its open
-  replayed is promised there. Counted at the call, the durable arm's
+- **The recovery's syncs.** Under every `SyncPolicy` an open returns with
+  what it replayed durable: the frames a dead process left are read back
+  out of the page cache, a handle of the opened store reads them as
+  committed, and so the open fdatasyncs each log file it replayed a frame
+  of and fsyncs the directory that names them before it returns. The
+  ordered recovery makes both syncs already, where it takes its run. A
+  durable arm's log is on the device by then; a buffered arm's is as dirty
+  as its load left it, and the open waits for all of it. Counted at the call, the durable arm's
   sixteen opens of `strace -f -c -e trace=fsync,fdatasync bench ab --arms
   supdb,supdb --size 10000 --passes recover --reps 3` make 336
   fdatasyncs and 112 fsyncs at `8b555395` and 328 and 104 with `src/` as
   of `f0b9bbb6`, the commit before: one of each more for each of the
   eight shuffled opens, on a file its commits had synced already. What it
-  buys: no reader of a store opened under `Always` reads a commit a power
-  cut can still take.
+  buys: no reader of an opened store reads a commit a power cut can still
+  take, and an open tells damage to a commit a sync covered from the log's
+  end.
 - **The held log's scan after a lent burst.** The held arm lends a
   burst of its own writer's to the upkeep thread and never files it by a
   commit (`Options::held_bursts_lend`), so the scan pass straight after a

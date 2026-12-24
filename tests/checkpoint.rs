@@ -60,7 +60,7 @@ fn small(background: bool) -> Options {
         partition_bytes: Some(32 << 10),
         l0_trigger: 2,
         publish_in_background: background,
-        ..common::options()
+        ..common::machine_options()
     }
 }
 
@@ -159,6 +159,41 @@ fn a_checkpoint_reads_what_the_store_read_at_the_call_and_is_a_store_of_its_own(
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(root_of(&d));
     }
+}
+
+/// A checkpoint opened beside its live store, which has every file of both
+/// mapped, copies none: each ordered index is the live store's file before
+/// the open and after it, and none is made again.
+#[test]
+fn a_checkpoint_opened_beside_its_store_shares_every_ordered_index_still() {
+    let (d, c) = dirs("shares-indexes");
+    let opts = common::files(small(true));
+    let mut db = a_store_with_everything(&d, opts.clone());
+    db.checkpoint(&c).unwrap();
+    let ords = |at: &Path| {
+        let mut v = Vec::new();
+        for e in std::fs::read_dir(at).unwrap() {
+            let e = e.unwrap();
+            let n = e.file_name().into_string().unwrap();
+            if n.starts_with("ord-") {
+                v.push((n, e.metadata().unwrap().ino()));
+            }
+        }
+        v.sort();
+        v
+    };
+    let linked = ords(&c);
+    let live = ords(&d);
+    assert!(linked.len() >= 2, "premise: {linked:?}");
+    assert!(linked.iter().all(|o| live.contains(o)), "{linked:?}");
+    let ck = Db::open(&c, opts).unwrap();
+    assert_eq!(dump(&ck), dump(&db));
+    assert_eq!(ck.ord_rebuilt(), 0);
+    assert_eq!(ords(&c), linked, "opened");
+    drop(ck);
+    assert_eq!(ords(&c), linked, "and closed");
+    drop(db);
+    let _ = std::fs::remove_dir_all(root_of(&d));
 }
 
 #[test]
@@ -331,9 +366,9 @@ fn a_checkpoint_beside_a_handle_that_writes_is_of_what_stood_at_the_call() {
             scan_block_cache: false,
             upkeep: supdb::Upkeep::Inline,
             direct_ingest: false,
-            ..common::options()
+            ..common::machine_options()
         },
-        common::options(),
+        common::machine_options(),
     ];
     for (shape, o) in shapes.into_iter().enumerate() {
         let o = Options {
@@ -451,7 +486,7 @@ fn a_checkpoint_carries_on_from_the_stores_sequence() {
     let opts = || Options {
         seal_bytes: 16 << 10,
         compact: false,
-        ..common::options()
+        ..common::machine_options()
     };
     let mut db = Db::create(&d, opts()).unwrap();
     for round in 0..4u32 {
@@ -504,12 +539,46 @@ fn a_checkpoint_carries_on_from_the_stores_sequence() {
     let _ = std::fs::remove_dir_all(root_of(&d));
 }
 
+/// The stores here read the memory of the machine (`machine_options`): the
+/// room a table is given (`room_top`) is the reading's, less what this
+/// process holds, or none where the others hold too much, and never the one
+/// a stated memory gives, which nothing is taken off. A store that read no
+/// memory at all gives no top either, and is told apart by its count of
+/// readings.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_stores_here_read_the_machines_memory() {
+    let top = |name: &str, o: Options| {
+        let (d, _) = dirs(name);
+        let db = Db::create(&d, o).unwrap();
+        let census = db.memory_census();
+        let get = |name: &str| census.iter().find(|(k, _)| k == name).map(|t| t.1);
+        // A census leaves a nought out.
+        assert!(
+            get("room_reads_n").is_some(),
+            "{name}: a room was read: {census:?}"
+        );
+        let top = get("room_top").unwrap_or(0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(root_of(&d));
+        top
+    };
+    let stated = top("room-stated", common::options());
+    assert_eq!(stated, common::ROOM / 3, "the room of a stated memory");
+    assert_ne!(top("room-read", small(true)), stated, "the memory is read");
+    assert_ne!(
+        top("room-read-inline", small(false)),
+        stated,
+        "the memory is read"
+    );
+}
+
 #[test]
 fn a_checkpoint_of_an_empty_store_is_an_empty_store() {
     let (d, c) = dirs("empty");
-    let mut db = Db::create(&d, common::options()).unwrap();
+    let mut db = Db::create(&d, common::machine_options()).unwrap();
     db.checkpoint(&c).unwrap();
-    let mut ck = Db::open(&c, common::options()).unwrap();
+    let mut ck = Db::open(&c, common::machine_options()).unwrap();
     assert_eq!(dump(&ck), Vec::new());
     ck.append(b"k", b"v");
     ck.commit().unwrap();
@@ -630,4 +699,96 @@ fn a_checkpoint_is_durable_once_it_returns() {
     assert_eq!(dump(&ck), at_call);
     drop(ck);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A store of a thousand keys, appended and committed durably: in key
+/// order, which a run of ordered ingest takes, or out of it, which the
+/// table does.
+fn appended(d: &Path, opts: Options, step: u32) -> Db {
+    let mut db = Db::create(d, opts).unwrap();
+    for n in 0..1000 {
+        let i = n * step % 1000;
+        db.append(&key(i), format!("v{i}").as_bytes());
+    }
+    db.commit().unwrap();
+    db
+}
+
+/// A checkpoint's drain is whole where a flush's would be answered with its
+/// table still frozen and its segment's sync owed: made in the flush's
+/// place, and made after a flush answered so.
+#[test]
+fn a_checkpoint_of_a_store_whose_flush_is_answered_early_has_every_key() {
+    use supdb::SyncPolicy::{Always, EveryN};
+    for sync in [Always, EveryN(100)] {
+        for one_file in [false, true] {
+            for step in [1, 171] {
+                let tag = format!("early-{sync:?}-{one_file}-{step}");
+                let opts = || Options {
+                    sync,
+                    one_file,
+                    ..common::options()
+                };
+                let (beside, _) = dirs(&format!("{tag}-flush"));
+                let mut db = appended(&beside, opts(), step);
+                // A run with a commit no sync covered yet is owed one, and
+                // its drain is whole in any case. Held before its sync
+                // where the drain is answered early: a seal that ended
+                // before the drain asked leaves nothing to answer early.
+                let early = matches!(sync, Always) || step != 1;
+                db.hold_seal_sync(early);
+                db.flush().unwrap();
+                let answered = db.seal_waits().drains_early;
+                assert_eq!(answered, u64::from(early), "{tag}: premise");
+                db.hold_seal_sync(false);
+                let dest = root_of(&beside).join("checkpoint");
+                let after = db.checkpoint(&dest);
+                assert!(after.is_ok(), "{tag}: after a flush: {after:?}");
+                let c = Db::open(&dest, opts()).unwrap();
+                assert_eq!(dump(&c), dump(&db), "{tag}: after a flush");
+                drop((c, db));
+
+                let (store, dest) = dirs(&tag);
+                let mut db = appended(&store, opts(), step);
+                let made = db.checkpoint(&dest);
+                assert!(made.is_ok(), "{tag}: {made:?}");
+                assert_eq!(db.seal_waits().drains_early, 0, "{tag}");
+                let c = Db::open(&dest, opts()).unwrap();
+                assert_eq!(dump(&c).len(), 1000, "{tag}");
+                assert_eq!(dump(&c), dump(&db), "{tag}");
+                drop((c, db));
+                std::fs::remove_dir_all(root_of(&store)).unwrap();
+                std::fs::remove_dir_all(root_of(&beside)).unwrap();
+            }
+        }
+    }
+}
+
+/// A checkpoint whose segment's sync fails answers that failure, as every
+/// call after it does, and makes nothing: where its own drain meets it, and
+/// where a flush before it was answered first.
+#[test]
+fn a_checkpoint_whose_seal_fails_its_sync_answers_the_failure() {
+    for flushed in [false, true] {
+        let (store, dest) = dirs(&format!("early-failed-{flushed}"));
+        let mut db = appended(&store, common::options(), 171);
+        if flushed {
+            db.hold_seal_sync(true);
+            db.fail_next_seal_sync();
+            db.flush().unwrap();
+            assert_eq!(db.seal_waits().drains_early, 1, "premise");
+            db.hold_seal_sync(false);
+        } else {
+            db.fail_next_seal_sync();
+        }
+        let made = db.checkpoint(&dest).unwrap_err().to_string();
+        assert!(made.contains("a test failed this seal's fsync"), "{made}");
+        let again = db.commit().unwrap_err().to_string();
+        assert_eq!(made, again, "the kept failure");
+        assert!(!dest.exists(), "nothing at the checkpoint's path");
+        assert_eq!(std::fs::read_dir(root_of(&store)).unwrap().count(), 1);
+        assert_eq!(dump(&db).len(), 1000, "the table answers");
+        drop(db);
+        std::fs::remove_dir_all(root_of(&store)).unwrap();
+    }
 }

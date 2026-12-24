@@ -20,7 +20,8 @@ pub enum Isolation {
     /// Each read sees the writer's staged batch too: what the store's own
     /// reads see, the read-your-writes contract `Db::read_all` set. Each
     /// read and each scan sees the batch as far as it had come when the
-    /// read began, however long it is and whatever is staged meanwhile. A
+    /// read began, however long it is and whatever is staged meanwhile; one
+    /// that began before a rollback keeps the batch that it dropped. A
     /// read made inside another's callback is of what that one is of, as
     /// under any isolation.
     Dirty,
@@ -254,11 +255,18 @@ pub struct Reader {
     /// a bit each, decided once: `ATTN_CENSUS` for a counted handle of a
     /// store under `Auto` where the controller runs, `ATTN_PAGED` for a
     /// handle of a store under a cipher. Zero for a read under `Off` or
-    /// `Always` in the clear, which pays one load and a branch for it.
+    /// `Always` in the clear, which pays one load and a branch for it, but
+    /// for `ATTN_LISTS`, which no start looks at (`Reader::looks_at_start`).
     /// A cell, since `ATTN_LAZY` goes once every segment's pieces are
     /// verified (`Reader::lazy_end`), where the handle's reads return to
     /// the code of a store that verified at its open.
     pub(super) attn: std::cell::Cell<u8>,
+    /// The generation of a state at which an outermost operation of this
+    /// handle ends with nothing to do behind the two bytes: under
+    /// `ATTN_LISTS` alone, the one it last looked over its orders of the
+    /// unsealed keys at. `LISTS_LOOK`, no state's, where there is anything
+    /// else (`Reader::lists_looked`), so that the end asks this and no more.
+    pub(super) lists_at: std::cell::Cell<u64>,
 }
 
 /// `Reader::attn`'s census bit, and `Reader::attn_open`'s open window.
@@ -270,6 +278,10 @@ pub(super) const ATTN_OPEN: u8 = 1;
 /// is under one: every test of it reads a constant there, and the branch
 /// behind it is removed.
 pub(super) const ATTN_PAGED: u8 = 2;
+
+/// What the end of an outermost operation has work for beside the lists
+/// (`ATTN_LISTS`): a census window that counts it, and the cache's looks.
+pub(super) const ATTN_ENDS: u8 = ATTN_COUNTING | ATTN_PAGED;
 
 /// Whether `attn` holds `ATTN_PAGED`: never in a build without the cipher
 /// (`cipher`), where no store is paged and the question folds away.
@@ -287,6 +299,17 @@ pub(super) const ATTN_COUNTING: u8 = 4;
 /// open verified every section, or that was created, has neither bit, and
 /// pays nothing for the check at first read.
 pub(super) const ATTN_LAZY: u8 = 8;
+/// The handle keeps an order of unsealed keys (`FormsState::scan_keys`,
+/// `FormsState::nested_keys`), in both, from the scan that makes the first
+/// (`Reader::keeps_list`), which every scan inside a scan is inside. Its
+/// operations begin as they did, and the outermost ends with a compare of
+/// two generations (`Reader::lists_stand`), which says whether the store has
+/// moved on: then a list of the state it left goes (`Reader::lists_end`). A
+/// handle's with a slot alone, since the writer's own is kept current by its
+/// commits; one that keeps none has neither bit and pays nothing.
+pub(super) const ATTN_LISTS: u8 = 16;
+/// `Reader::lists_at` of no state: the end looks (`Reader::leave_slow`).
+pub(super) const LISTS_LOOK: u64 = u64::MAX;
 
 /// How long a turn of the segment work verifies pieces ahead of the reads
 /// (`Maint::key_check_step`), a batch of `KEY_CHECK_BATCH` at a time: short
@@ -725,8 +748,12 @@ pub(super) struct FormsState {
     /// step stops where it is, every caller up to the pass returns, and
     /// the forms are given up where nothing is borrowed
     /// (`Reader::abandon_forms`), the pass's end at the latest, so that
-    /// tables a step left half-settled never go back to the writer.
+    /// tables a step left half-settled never go back to the writer. The
+    /// writer's own word where its fill gives up (`Reader::writer_rest`).
     pub(super) abandoned: std::cell::Cell<u64>,
+    /// What the writer's own looks have rested and worked at one end of its
+    /// log (`Reader::writer_rest`).
+    pub(super) rests: std::cell::Cell<WriterRests>,
     /// `Options::scan_forms_off_unreused`: the start blocks of recent
     /// scans, direct-mapped; the window's scans and the ones whose start
     /// a recent scan's was; and whether this handle keeps no forms.
@@ -967,6 +994,7 @@ impl FormsState {
             dirty_any: std::cell::Cell::new(false),
             tables_complete: std::cell::Cell::new(false),
             abandoned: std::cell::Cell::new(u64::MAX),
+            rests: std::cell::Cell::new(WriterRests::NONE),
             reuse_ghost: std::cell::RefCell::new(Vec::new()),
             reuse: std::cell::Cell::new((0, 0)),
             forms_off: std::cell::Cell::new(false),
@@ -1056,6 +1084,16 @@ impl FormsCell {
     }
 }
 
+/// A log file a size rotation closed with frames no sync has covered
+/// (`Db::rotate_wal_as`), and the description it was written through, kept to
+/// its sync (`Db::sync_wal`): a writeback error recorded on the file is told
+/// once to the descriptions open then, and one opened after the last of them
+/// closed may be told nothing.
+pub(super) struct LooseWal {
+    pub(super) path: PathBuf,
+    pub(super) file: vault::File,
+}
+
 pub struct Db {
     pub(super) r: Reader,
     /// The store's writer as a value, lent to every write of its tables'
@@ -1075,20 +1113,17 @@ pub struct Db {
     pub(super) wal: Wal,
     pub(super) wal_id: u64,
     /// WAL files a size rotation closed (`Options::seal_rotates_wal` off),
-    /// each synced whole before the next was started, and handed to the
-    /// next seal's job: every record in them is below that seal's end, so
-    /// its durable landing's manifest covers them.
+    /// each synced whole before the next was started or listed in
+    /// `loose_wals` as well, and handed to the next seal's job: every
+    /// record in them is below that seal's end, so its durable landing's
+    /// manifest covers them.
     pub(super) closed_wals: Vec<PathBuf>,
     /// The files size rotations closed with frames the policy had not
-    /// synced (`rotate_wal`): synced by the first sync by policy after
-    /// them, ahead of the live file, unless a landing retires them first.
-    pub(super) loose_wals: Vec<PathBuf>,
-    /// The description each loose file of this process's was written
-    /// through, kept to its sync (`sync_wal`): a writeback error recorded
-    /// on the file is told once to the descriptions open then, and one
-    /// opened after the last of them closed may be told nothing. Files a
-    /// previous process left (the open's) have none, and are opened.
-    pub(super) loose_wal_files: Vec<(PathBuf, vault::File)>,
+    /// synced (`rotate_wal`), which is all that ever puts one here: an open
+    /// leaves none, having synced what it replayed. Synced by the first
+    /// sync by policy after them, ahead of the live file, unless a landing
+    /// retires them first.
+    pub(super) loose_wals: Vec<LooseWal>,
     /// The runs of ordered ingest that closed with commits no sync had
     /// covered (`LooseRun`), oldest first: synced by the first sync by
     /// policy after them, as the loose files are.
@@ -1252,14 +1287,14 @@ pub struct Db {
     /// with no run open.
     pub(super) run_fault_open: u8,
     /// A rotated WAL whose directory entry has not been made durable: owed
-    /// by a loose rotation to the first sync by policy, so nothing is
+    /// by a loose rotation, and by nothing an open found, to the first sync
+    /// by policy, so nothing is
     /// acknowledged into a file a crash could lose the name of
     /// (`Db::wal_dir_barrier`); a barrier that failed is kept
     /// (`Db::lost`) and not retried.
     pub(super) wal_dir_unsynced: bool,
     /// Commits written since the last barrier, for `SyncPolicy::EveryN`,
-    /// and before the first the commits the open replayed from files of
-    /// the log it did not sync (`Db::open`): read back is not synced.
+    /// or since the open, which leaves none it replayed unsynced.
     pub(super) unsynced: u32,
     /// The sequence below which every commit was durable when a `flush` or
     /// a `sync` last returned, and before the first the caller's own word
@@ -1300,10 +1335,13 @@ pub struct Db {
     /// The seal `hand_seal` hands next is a drain's whose answer will be
     /// asked early (`SealJob::early_hint`), read and cleared by it.
     pub(super) hand_early: bool,
+    /// The drain under way may be answered with its segments' sync owed
+    /// (`Options::drain_answers_readable`): read while `draining` alone.
+    pub(super) drain_early: bool,
     /// The drain's own seal of a hashed table was named the store's first
     /// partition (`seals_first_partition`), so that nothing stands beside
     /// it once it lands -- no piece, no merge -- and the drain can be
-    /// answered at its readable landing (`Options::drain_syncs_beside`).
+    /// answered early (`Options::drain_syncs_beside`).
     pub(super) drain_first: bool,
     /// The upkeep thread, once a commit has had something
     /// for it; see `Upkeep::Background`.
@@ -1388,6 +1426,14 @@ pub struct Db {
 /// still open.
 pub(super) struct StoreLock {
     pub(super) file: vault::File,
+    /// The store's directory, under a `flock` of its own where its
+    /// filesystem has one (`hold_dir`): it excludes a second open where the
+    /// name `LOCK` was removed under the first and made again. Given up
+    /// before `LOCK`, so whoever holds `LOCK` finds it free.
+    pub(super) dir: Option<vault::File>,
+    /// Whether that `flock` is still to be had, another program holding the
+    /// directory locked shared when it was asked for (`ask_dir`).
+    pub(super) dir_owed: bool,
     /// The process that took the lock.
     pub(super) pid: u32,
 }
@@ -1416,6 +1462,8 @@ impl StoreLock {
                 Ok(()) if !vault::is_at(&f, &path)? => continue,
                 Ok(()) => {
                     return Ok(StoreLock {
+                        dir: None,
+                        dir_owed: false,
                         file: f,
                         pid: std::process::id(),
                     })
@@ -1423,6 +1471,32 @@ impl StoreLock {
                 Err(e) => return Err(StoreLock::refusal(dir, e)),
             }
         }
+    }
+
+    /// The directory held with its `LOCK`, for the life of a store in the
+    /// clear. Not under a cipher, where a `flock` on the directory is what
+    /// the writers of its marker take turns by (`vault::marker_excl`).
+    pub(super) fn hold_dir(&mut self, dir: &Path) -> Result<()> {
+        if let Some((f, held)) = vault::lock_dir(dir)? {
+            self.dir_owed = !held;
+            self.dir = Some(f);
+        }
+        Ok(())
+    }
+
+    /// The directory's lock asked for again where another program had it
+    /// shared: at each log file and each run closed, and each flush.
+    #[inline]
+    pub(super) fn ask_dir(&mut self) {
+        if self.dir_owed {
+            self.ask_owed_dir();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask_owed_dir(&mut self) {
+        self.dir_owed = self.dir.as_ref().is_some_and(|d| d.try_lock().is_err());
     }
 
     pub(super) fn refusal(dir: &Path, e: std::fs::TryLockError) -> std::io::Error {
@@ -1448,6 +1522,8 @@ impl StoreLock {
     pub(super) fn stand_in(&self) -> Result<StoreLock> {
         Ok(StoreLock {
             file: self.file.try_clone()?,
+            dir: None,
+            dir_owed: false,
             pid: 0,
         })
     }
@@ -1456,13 +1532,23 @@ impl StoreLock {
     /// a taker waiting to lock the unlinked file finds it is no longer the
     /// name's and takes the name's (`take`).
     pub(super) fn unlink(&self, dir: &Path) -> Result<()> {
+        self.release_dir();
         vault::remove_file(dir.join(StoreLock::NAME))
     }
 
     /// The lock given up with its descriptor left open, as a process's
     /// death gives it up: what `Db::crash` leaves.
     pub(super) fn release(&self) {
+        self.release_dir();
         let _ = self.file.unlock();
+    }
+}
+
+impl StoreLock {
+    fn release_dir(&self) {
+        if let Some(d) = &self.dir {
+            let _ = d.unlock();
+        }
     }
 }
 
@@ -1956,7 +2042,9 @@ impl Cursor<'_> {
 /// look inside it rests where nothing else is in progress
 /// (`Reader::outermost`) and not inside a read's callback. The slot holds
 /// meanwhile, where it said it holds nothing (`Slot::page`), however the
-/// walk ends.
+/// walk ends; and there, where the cache is far past its budget, the page
+/// waits a little for it first, as a scan does between two walks
+/// (`Reader::paged_begin`).
 pub(super) struct PageHold<'a> {
     r: &'a Reader,
     alone: bool,
@@ -1967,8 +2055,8 @@ impl<'a> PageHold<'a> {
     #[inline(never)]
     pub(super) fn of(r: &'a Reader) -> PageHold<'a> {
         let alone = r.depth.get() & RESTED != 0 && r.only_cursors();
-        if alone {
-            r.shared.readers.page_back_at(r.own());
+        if let Some(p) = r.shared.pager.as_ref().filter(|_| alone) {
+            r.paged_begin(p, true);
         }
         r.cursors.set(r.cursors.get() - 1);
         PageHold { r, alone }
@@ -2045,7 +2133,7 @@ impl<'a> Entered<'a> {
         let rd = self.r;
         std::mem::forget(self);
         let r = if rd.attn.get() != 0
-            && rd.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED | ATTN_LAZY) != 0
+            && rd.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED | ATTN_LAZY | ATTN_LISTS) != 0
         {
             rd.end_slow(r)
         } else {
@@ -2061,6 +2149,92 @@ impl<'a> Entered<'a> {
 /// and as far under the marks (`MARKS`) as thirty-one of them nested, a
 /// carry into a mark being read as one: a commit that seals is two deep.
 pub(super) const WRITER_OP: u32 = 1 << 24;
+
+/// What the writer's own fills have rested for the cache of a store under a
+/// cipher and not yet worked off (`Reader::writer_rest`): over all its
+/// commits, since a bound of each commit's own left a load of small ones to
+/// rest as often as it committed.
+#[derive(Clone, Copy)]
+pub(super) struct WriterRests {
+    /// The end of the last rest, or the last look.
+    last: Option<std::time::Instant>,
+    pub(super) owed: std::time::Duration,
+}
+
+/// A test's word for how long this thread's looks have worked and rested, in
+/// place of the clock's, and the rests they made.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) struct SaidRests {
+    /// The work ahead of the second look, and ahead of each after it.
+    pub(super) work: [std::time::Duration; 2],
+    pub(super) rest: std::time::Duration,
+    pub(super) made: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SAID_RESTS: std::cell::Cell<Option<SaidRests>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl WriterRests {
+    pub(super) const NONE: WriterRests = WriterRests {
+        last: None,
+        owed: std::time::Duration::ZERO,
+    };
+
+    /// The most that may be owed: one of the waits a look makes, whole
+    /// (`pager::Pager::breathe_unless`), so that a cache that comes back at
+    /// once, again and again, ends no fill.
+    pub(super) const MOST: std::time::Duration = std::time::Duration::from_millis(20);
+
+    /// The time that works off a rest, in rests: over any stretch the
+    /// writer rests one wait and a fifth of the stretch at the most.
+    pub(super) const SHARE: u32 = 4;
+
+    /// A look: a share of the time since the last rest taken off.
+    pub(super) fn look(self) -> WriterRests {
+        let (last, worked) = self.stretch(false);
+        WriterRests {
+            last,
+            owed: self.owed.saturating_sub(worked / Self::SHARE),
+        }
+    }
+
+    /// The rest just made, owed.
+    pub(super) fn rest(&mut self) {
+        let (last, rested) = self.stretch(true);
+        self.last = last;
+        self.owed += rested;
+    }
+
+    /// Now, and the time since the last look or rest ended, which was a
+    /// `rest` or work.
+    #[cfg_attr(not(test), allow(unused_variables))] // read by a test's word
+    fn stretch(&self, rest: bool) -> (Option<std::time::Instant>, std::time::Duration) {
+        let now = std::time::Instant::now();
+        #[cfg(test)]
+        if let Some(mut said) = SAID_RESTS.get() {
+            let long = match rest {
+                true => said.rest,
+                false => said.work[usize::from(said.made > 1)],
+            };
+            said.made += u32::from(rest);
+            SAID_RESTS.set(Some(said));
+            return (Some(now), long);
+        }
+        (
+            Some(now),
+            self.last.map_or_else(Default::default, |t| now - t),
+        )
+    }
+
+    /// Whether no rest is left to take.
+    pub(super) fn spent(&self) -> bool {
+        self.owed >= Self::MOST
+    }
+}
 
 /// The depth past which a handle is given no further cursor: cursors take
 /// no stack, and one forgotten takes nothing at all, so their number has no
@@ -3052,7 +3226,12 @@ impl Reader {
     /// before the call: a scan holds the writes that returned before it
     /// began.
     pub(super) fn mem_len(&self) -> usize {
-        self.mem().len_written().min(self.len_bound.get())
+        // Its bound and not the length, which a cut may have brought below
+        // it since (`MemTable::truncate_entries`).
+        match self.len_bound.get() {
+            MemTable::ALL => self.mem().len_written(),
+            n => n,
+        }
     }
 
     /// The commit this handle's upkeep is at -- log length, entries and

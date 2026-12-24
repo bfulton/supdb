@@ -730,6 +730,10 @@ struct More {
     serial_index: bool,
     full_records: bool,
     block: Option<usize>,
+    /// Runs past this many bytes in blocks, of 128 bytes where `block`
+    /// draws none: segments whose blocks outweigh their records, whose
+    /// writers hold the records (`Db::writer_turns`).
+    out_of_line: Option<usize>,
     /// `KeyCheck::Never`, on both stores.
     unchecked: bool,
 }
@@ -758,6 +762,8 @@ impl More {
             full_records: r.chance(15),
             block: r.chance(25).then(|| [512, 4 << 10][r.below(2)]),
             unchecked: r.chance(15),
+            // The last draw, so that every other is what it was.
+            out_of_line: r.chance(25).then(|| [1, 16, 48][r.below(3)]),
         }
     }
 }
@@ -1261,6 +1267,10 @@ fn opts(c: &Cfg) -> Options {
     o.segment.compact_records = !m.full_records;
     if let Some(n) = m.block {
         o.segment.block_size = n;
+    }
+    if let Some(n) = m.out_of_line {
+        o.inline_bytes = n;
+        o.segment.block_size = m.block.unwrap_or(128);
     }
     if m.unchecked {
         o.key_check = supdb::KeyCheck::Never;
@@ -2328,6 +2338,20 @@ fn handle_rmw(d: &mut Db, h: &Reader, k: &[u8], v: &[u8]) -> supdb::Result<Vec<V
     Err(std::io::Error::other("a handle's read-modify-write refused past every commit").into())
 }
 
+/// A write of the log that failed behind a commit is answered by the next,
+/// which commits nothing of its own: `staged` made again, and dropped.
+fn answered_once(d: &mut Db, staged: &[Op]) -> Result<(), String> {
+    for op in staged {
+        make(op, d);
+    }
+    match d.commit() {
+        Err(e) if e.to_string().contains("injected") => Ok(()),
+        other => Err(format!(
+            "a log write that failed behind a commit was answered by the next as {other:?}"
+        )),
+    }
+}
+
 /// `ZFUZZ_ROLLBACK`: what is staged dropped on both stores, one of three
 /// ways, and counted in `rolled` (`Stats::rolled`). The model takes
 /// nothing, except where a commit made to fail answered `Ok` on a store
@@ -2392,20 +2416,18 @@ fn drop_batch(
                         // again, which the model does not take a second
                         // time.
                         if !armed {
-                            for op in staged.iter() {
-                                make(op, d);
-                            }
-                            match d.commit() {
-                                Err(e) if e.to_string().contains("injected") => {}
-                                other => {
-                                    return Err(format!(
-                                        "a log write that failed behind a commit was answered by the next as {other:?}"
-                                    ))
-                                }
-                            }
+                            answered_once(d, staged)?;
                         }
                     }
-                    Err(e) if e.to_string().contains("injected") => {}
+                    Err(e) if e.to_string().contains("injected") => {
+                        // The run's write was the commit's, and the run
+                        // closed behind it: the header that says what the
+                        // log stands past took the log's failure, which
+                        // the next commit answers as above.
+                        if run_took && !armed {
+                            answered_once(d, staged)?;
+                        }
+                    }
                     Err(e) => return Err(format!("a commit under a failed log write: {e}")),
                 }
             }
@@ -4028,10 +4050,17 @@ struct Stats {
     /// summed over the store's opens: what
     /// says a run under `ZFUZZ_KEEPONE` reached the path it is for.
     abandons: u64,
+    /// Partitions left with no key whose range a neighbour took
+    /// (`Db::ranges_given`), summed as `abandons` is.
+    given: u64,
     /// The outputs either store's merges ended ahead of a key short of
     /// the limit (`Db::merge_cap_cuts`), summed as `abandons` is: what says
     /// a run under `ZFUZZ_OPTVARY` reached the cut.
     cuts: u64,
+    /// The times a segment's writer went from holding its blocks to holding
+    /// its records or back (`Db::writer_turns`), summed as `cuts` is, over
+    /// both stores' opens.
+    turns: u64,
     /// The times either store's own cache budget bound
     /// (`Options::scan_cache_auto`), summed as `abandons` is: what says a
     /// run under `ZFUZZ_AUTOCACHE` reached the binding.
@@ -4351,9 +4380,11 @@ fn bank(st: &mut Stats, (z, dz): (&Db, &std::path::Path), (r, dr): (&Db, &std::p
     for (d, dir) in [(z, dz), (r, dr)] {
         st.abandons += d.stats().upkeep_abandons;
         st.cuts += d.merge_cap_cuts();
+        st.turns += d.writer_turns();
         st.bindings += d.stats().reader.cache_bindings;
         st.beside += d.seal_waits().merges_beside;
         st.owed += d.seal_waits().drains_owed;
+        st.given += d.ranges_given();
         st.recuts += d.stats().forms_recut;
         count_tailed(st, d, dir);
         count_point(st, d);
@@ -4572,7 +4603,9 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         returned: 0,
         routed: 0,
         abandons: 0,
+        given: 0,
         cuts: 0,
+        turns: 0,
         bindings: 0,
         beside: 0,
         owed: 0,
@@ -4633,6 +4666,9 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     let mut roll_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0004);
     // And the steps of the segment work failed, apart from them all.
     let mut seal_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0006);
+    // And the ranges deleted whole, apart from them all: wide enough to
+    // leave partitions with no key, whose ranges go to a neighbour.
+    let mut wide_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0009);
     // What the seed holds and does beside its steps.
     let mut beside = Beside {
         rng: Rng::new(seed ^ 0x5AA2_E0D3_0000_0007),
@@ -4653,6 +4689,14 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         }
         if staged.is_empty() {
             placed = z.puts_in_place();
+        }
+        if wide_rng.chance(1) {
+            let ends = [0, 1].map(|_| &pool[wide_rng.below(pool.len())]);
+            let (lo, hi) = (ends[0].min(ends[1]).clone(), ends[0].max(ends[1]).clone());
+            let keys: Vec<Vec<u8>> = model.range(lo..hi).map(|(k, _)| k.clone()).collect();
+            for k in keys {
+                write(Op::Delete(k), &mut staged, &mut z, &mut r);
+            }
         }
         let k = pool[rng.below(pool.len())].clone();
         if let Some(s) = &cfg.stride {
@@ -5632,13 +5676,17 @@ fn run_range() {
         (Vec::new(), 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut recuts = 0u64;
     let mut cuts = 0u64;
+    let mut turns = 0u64;
     let mut point = [0u64; 18];
     let mut heads = [0u64; 2];
     let mut held = [0u64; 2];
     let mut reads = [0u64; 3];
     let mut frameless = 0u64;
+    // Of those, the ones that own their tables: a seed that shares drops
+    // no batch and fails no step, since a shared table stages nothing.
+    let mut frameless_asked = 0u64;
     let mut held_due = 0u64;
-    let (mut unpartitioned, mut owed) = (0u64, 0u64);
+    let (mut unpartitioned, mut owed, mut given) = (0u64, 0u64, 0u64);
     let mut in_place = [0u64; 2];
     let mut share = [0u64; 7];
     let mut cond = [0u64; 7];
@@ -5667,6 +5715,7 @@ fn run_range() {
         let drawn = seed_draws(seed, want_cache).0;
         if !drawn.held_frames {
             frameless += 1;
+            frameless_asked += u64::from(!shares(&drawn));
         }
         if !drawn.flush_partitions {
             unpartitioned += 1;
@@ -5688,9 +5737,11 @@ fn run_range() {
                 reopens += s.reopens;
                 abandons += s.abandons;
                 cuts += s.cuts;
+                turns += s.turns;
                 bindings += s.bindings;
                 beside += s.beside;
                 owed += s.owed;
+                given += s.given;
                 evicted += s.evicted;
                 fills += s.fills;
                 one += s.one;
@@ -5750,7 +5801,7 @@ fn run_range() {
         }
     }
     eprintln!(
-        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, merge cuts {cuts}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, seal pieces laid {}, log frames dropped {} spilled {}, held logs with no frames {frameless}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
+        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, merge cuts {cuts}, writers turned {turns}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, seal pieces laid {}, log frames dropped {} spilled {}, held logs with no frames {frameless}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
         heads[0],
         heads[1],
         point[0],
@@ -5783,8 +5834,11 @@ fn run_range() {
         paged[0], paged[1], paged[2], paged[3]
     );
     eprintln!(
-        "seeds {from}..{to}: flushes that do not partition {unpartitioned} seeds, drains that left a merge in flight owed {owed}"
+        "seeds {from}..{to}: flushes that do not partition {unpartitioned} seeds, drains that left a merge in flight owed {owed}, empty ranges given to a neighbour {given}"
     );
+    if bad.is_empty() && ran >= 24 && given == 0 {
+        bad.push(format!("no empty range went to a neighbour in {ran} seeds"));
+    }
     eprintln!(
         "seeds {from}..{to}: cursors read past a commit {}, transactions committed {} aborted {}, checkpoints scanned {}, checks through a handle of the staged batch {}",
         aside[0], aside[1], aside[2], aside[3], aside[4]
@@ -5814,6 +5868,14 @@ fn run_range() {
     {
         bad.push(format!(
             "no point part, key hit or cursor step of a form file in {ran} seeds: {forms:?}"
+        ));
+    }
+    // A range that drew runs out of line and whose writers never went from
+    // holding their blocks to holding their records tested no segment with
+    // its blocks ahead of its key section.
+    if bad.is_empty() && ran >= GATE_SEEDS && env_flag("ZFUZZ_OPTVARY") && turns == 0 {
+        bad.push(format!(
+            "no segment's writer turned to holding its records in {ran} seeds"
         ));
     }
     // A range that drew flushes that do not partition and never had one
@@ -5887,15 +5949,16 @@ fn run_range() {
             .map(|(k, (n, u))| format!("{} {n} (unreached {u})", k.step))
             .collect();
         eprintln!(
-            "seeds {from}..{to}: steps of the segment work failed and answered: {}; a seal's in a seed with no frames, taken back to the flush ahead: {frameless_steps}; a slot's in a seed with no frames, of another publish than the batch's seal in neither store, one, both: {slots_back:?}",
+            "seeds {from}..{to}: steps of the segment work failed and answered: {}; a seal's in a seed with no frames, taken back to the flush ahead: {frameless_steps}, asked of {frameless_asked} seeds; a slot's in a seed with no frames, of another publish than the batch's seal in neither store, one, both: {slots_back:?}",
             steps.join(", ")
         );
         // Each kind failed and answered, in a range of the gate's length.
-        // And a seal's, in every seed whose held log builds no frames.
-        let frameless_due = frameless_steps < frameless;
+        // And a seal's, in every seed whose held log builds no frames and
+        // that shares no table.
+        let frameless_due = frameless_steps < frameless_asked;
         if bad.is_empty() && ran >= GATE_SEEDS && (seal_steps.contains(&0) || frameless_due) {
             bad.push(format!(
-                "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds, or none of a seal in one of {frameless} seeds with no frames ({frameless_steps}): {}",
+                "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds, or none of a seal in one of the {frameless_asked} seeds with no frames asked for one ({frameless_steps}): {}",
                 steps.join(", ")
             ));
         }

@@ -190,6 +190,12 @@ tree() {
     (cd "$1" && git rm -r -q --cached bench && rm -rf bench && git checkout "$of_suite" -- bench) >&2 \
       || { echo "pair-gate: the bench/ of $3 would not take the place of $2's" >&2; return 2; }
   fi
+  # git answers 0 to a checkout that found no object for a file and left it
+  # out, so the tree is held to its index.
+  git -C "$1" diff --quiet >&2 || {
+    echo "pair-gate: files are missing from the checkout of $2 with the bench/ of $3; a clone made with --filter lacks them, and git fetch --refetch --no-filter brings them" >&2
+    return 2
+  }
   if [ "$2" = HEAD ]; then
     top=$(git rev-parse --show-toplevel) || return 2
     for f in $ENGINE; do
@@ -326,6 +332,16 @@ CARGO
   built "a base beside another build" "$(gate --build-base "$A" base)" base base
   built "a head beside another build" "$(gate --build-head "$A" "$r/head")" head base
   rm "$R/.git/worktrees"
+  # A checkout that left a file out and answered 0 is no tree, whichever of
+  # the two it was.
+  for left in "--detach|src/lib.rs" "-- bench|bench/src/suite.txt"; do
+    printf '#!/bin/sh\n"%s" "$@"\nst=$?\ncase "$*" in *checkout*"%s"*) [ "$1" = -C ] && cd "$2"; rm -f "%s" ;; esac\nexit $st\n' \
+      "$(command -v git)" "${left%%|*}" "${left#*|}" > "$r/bin/git" && chmod +x "$r/bin/git" || exit 2
+    got=$(gate --build-base "$A" head)
+    [ $? -eq 2 ] && [ -z "$got" ] && grep -q "files are missing from the checkout" "$r/err" \
+      || { echo "pair-gate self-test: a tree without its ${left#*|} was built ($got)" >&2; fails=1; }
+    rm "$r/bin/git"
+  done
   # A base whose suite calls what the head's engine no longer has, too.
   rm "$R/bench/needs-head" && : > "$R/bench/needs-base" && echo "engine base" > "$R/src/lib.rs" && echo "suite old" > "$R/bench/src/suite.txt" && ci old || exit 2
   O=$(git -C "$R" rev-parse HEAD)

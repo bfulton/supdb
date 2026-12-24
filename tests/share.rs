@@ -28,7 +28,16 @@ fn options() -> Options {
         share_on_write: true,
         partition_bytes: Some(4 << 10),
         direct_puts: true,
-        ..common::options()
+        ..common::machine_options()
+    }
+}
+
+/// `options` with the memory stated: for a test that holds a landing while
+/// the writer goes on.
+fn stated() -> Options {
+    Options {
+        memory_budget: Some(common::ROOM),
+        ..options()
     }
 }
 
@@ -342,6 +351,11 @@ fn no_builder_is_started_ahead_over_a_shared_table() {
 
 fn stood_down(name: &str, o: Options) {
     let _w = Watchdog::arm("the stood-down test waited a minute");
+    // It holds a landing while the writer freezes: the memory is stated.
+    let o = Options {
+        memory_budget: Some(common::ROOM),
+        ..o
+    };
     // Under the stride switch the compact form is forced, a store read out
     // of core, where no builder is started ahead at all: the variant is
     // then the test above.
@@ -865,7 +879,7 @@ fn a_store_that_logs_its_writes_shares_nothing() {
             "durable",
             Options {
                 share_on_write: true,
-                ..common::options()
+                ..common::machine_options()
             },
         ),
         (
@@ -873,7 +887,7 @@ fn a_store_that_logs_its_writes_shares_nothing() {
             Options {
                 sync: SyncPolicy::Explicit,
                 share_on_write: true,
-                ..common::options()
+                ..common::machine_options()
             },
         ),
         (
@@ -1478,7 +1492,7 @@ fn a_run_of_ordered_ingest_opens_only_above_the_keys_handles_wrote() {
     let _w = Watchdog::arm("the run above a handle's keys waited a minute");
     for landed in [false, true] {
         let (d, mut db, mut model) =
-            loaded(if landed { "above-landed" } else { "above" }, options());
+            loaded(if landed { "above-landed" } else { "above" }, stated());
         db.flush().unwrap();
         db.settle().unwrap();
         let r = db.reader().unwrap();
@@ -1557,7 +1571,7 @@ fn a_put_over_a_handles_key_above_the_writers_replaces_it() {
     let _w = Watchdog::arm("the put over a handle's keys waited a minute");
     for landed in [false, true] {
         let name = if landed { "put-landed" } else { "put-frozen" };
-        let (d, mut db, mut model) = loaded(name, options());
+        let (d, mut db, mut model) = loaded(name, stated());
         let r = db.reader().unwrap();
         for i in 0..50 {
             let k = format!("zz-{i:05}").into_bytes();
@@ -1596,7 +1610,7 @@ fn a_put_over_a_handles_key_above_the_writers_replaces_it() {
 #[test]
 fn a_run_begun_after_a_shared_table_is_not_served_without_it() {
     let _w = Watchdog::arm("the crash past a shared table waited a minute");
-    let (d, mut db, mut model) = loaded("crash", options());
+    let (d, mut db, mut model) = loaded("crash", stated());
     db.flush().unwrap();
     db.settle().unwrap();
     let durable = model.clone();

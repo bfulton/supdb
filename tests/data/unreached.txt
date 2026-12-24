@@ -976,12 +976,8 @@ src/index.rs	impl PartialEq<[Ext]>for Exts<'_>::fn eq	2	untested
 src/index.rs	fn each_value	1	untested
 src/index.rs	impl Extents::fn as_slice	1	untested
 src/ordindex.rs	impl OrdIndex::fn over	5	untested
-src/ordindex.rs	impl Builder::fn finish_from	2	untested
 src/ordindex.rs	impl Builder::fn is_empty	2	untested
 src/ordindex.rs	impl Builder::fn len	2	untested
-src/ordindex.rs	impl Composer::fn finish	2	untested
-src/ordindex.rs	impl Composer::fn finish_bound	2	untested
-src/ordindex.rs	impl Composer::fn new	2	untested
 src/ordindex.rs	impl Default for Builder::fn default	2	untested
 src/ordindex.rs	fn facts_span	1	untested
 src/ordindex.rs	impl OrdIndex::fn floor_stride	1	untested

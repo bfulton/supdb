@@ -16,6 +16,13 @@ use std::time::Instant;
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::workload::{db_key_into, KeyDist, KeyGen, Payload, Permutation, Rng};
 
+/// The key a phase reads by, at the start of a page. libc's compare takes a
+/// longer path, four instructions, where the low bits of its two addresses
+/// or together near a page's end; from here the key adds none of them, so
+/// the cost count (`scripts/cost.sh`) does not follow how deep the stack is.
+#[repr(align(4096))]
+struct PageStart([u8; 16]);
+
 /// The process's sleeps said at its end: its stores' threads kept from
 /// sleeping by the suite (`engines::idle_sleep_env`, scripts/cost.sh), and
 /// the count held to none.
@@ -25,6 +32,25 @@ fn idle_said() {
             "supdb-idle off=1 sleeps={}",
             supdb::db::idle_process_sleeps()
         );
+    }
+}
+
+/// The engine's count of that name, none for an engine without it.
+fn count(e: &dyn engines::Engine, name: &str) -> f64 {
+    let counts = e.counters();
+    counts.iter().find(|c| c.0 == name).map_or(0.0, |c| c.1)
+}
+
+/// Waits for the segment of the sync just answered, so that every scan
+/// timed is of segments and none of the table the sync answered over: no
+/// key left unsealed, and no replaced state left for the scans to look at,
+/// one of which the thread that published the segment holds until its pass
+/// ends. Each reading of the counts frees what it can.
+fn landed(e: &dyn engines::Engine, arm: &str) {
+    let from = Instant::now();
+    while count(e, "unsealed_keys") + count(e, "retired_states") > 0.0 {
+        assert!(from.elapsed().as_secs() < 120, "{arm}: no landing");
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
@@ -67,10 +93,11 @@ fn main() {
             let perm = Permutation::new(size, 0x5EED);
             let mut vrng = Rng::new(0xE1);
             let mut buf = Batch::with_capacity(1000, payload.value_size());
-            let mut kb = [0u8; 16];
+            let mut place = PageStart([0; 16]);
+            let kb = &mut place.0;
             for i in 0..size {
-                db_key_into(perm.at(i), &mut kb);
-                buf.push(&kb, payload.get(&mut vrng));
+                db_key_into(perm.at(i), kb);
+                buf.push(kb, payload.get(&mut vrng));
                 if buf.len() == 1000 {
                     buf.flush(e.as_mut()).unwrap();
                 }
@@ -78,14 +105,20 @@ fn main() {
             buf.flush(e.as_mut()).unwrap();
             e.sync().unwrap();
             e.sync().unwrap();
+            landed(e.as_ref(), arm);
             let mut g = KeyGen::new(KeyDist::Uniform, size, 0x1A7);
             let mut ns: Vec<u64> = Vec::with_capacity(scans as usize);
             for _ in 0..scans {
-                db_key_into(g.next(), &mut kb);
+                db_key_into(g.next(), kb);
                 let t = Instant::now();
-                e.range(&kb, len).unwrap();
+                e.range(kb, len).unwrap();
                 ns.push(t.elapsed().as_nanos() as u64);
             }
+            assert_eq!(
+                count(e.as_ref(), "unsealed_keys"),
+                0.0,
+                "{arm}: scans of a table"
+            );
             let sum: u64 = ns.iter().sum();
             let mut sorted = ns.clone();
             sorted.sort_unstable();

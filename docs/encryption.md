@@ -157,9 +157,10 @@ A file being written is in memory whole until it is sealed into the
 directory, so beside the cache the store holds what it has in flight, a
 seal's or a merge's output (`Options::seal_bytes`, `partition_bytes`). The
 store's own work waits for a cache that has run past its budget, and a read
-of yours waits only for one further past it. What the cache does not count is what any store holds
-in the process: its unsealed writes and the block cache, which has a bound
-of its own (`Options::scan_cache_bytes`).
+of yours waits only for one further past it; while a commit waits for a merge
+to make room for it, it is the other way round. What the cache does not count
+is what any store holds in the process: its unsealed writes and the block
+cache, which has a bound of its own (`Options::scan_cache_bytes`).
 
 The store's keys, and the ciphers made of them, yours included, are held
 in memory left out of a core file and locked out of swap, and zeroed where
@@ -222,6 +223,10 @@ directory made without the key does, each held by the test named
   `a_log_file_from_another_history_behind_its_own_is_refused`); one from
   before the slot's place is not read
   (`a_retired_log_put_back_from_another_history_is_not_read`);
+- the empty file `dir-lost`, which is in the clear with no tag and says a
+  sync of the directory failed, put there: the next `open` makes the names of
+  the logs and runs anew and syncs the directory, and answers as it would
+  have;
 - with a mark you hold (below), another store under the same key put in
   this one's place, and the store taken back to a copy from before the
   mark, or its log cut at a record's end past it: the `open` is refused,

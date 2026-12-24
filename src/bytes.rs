@@ -186,6 +186,9 @@ pub trait Bytes {
     /// they lie, and a record lent anywhere else does not read. A source
     /// that lends whole is held to that by the open, which copies a section
     /// lent otherwise.
+    ///
+    /// A range of the key section such a source declines is read as damage:
+    /// nothing copies it by `read_at` in its place.
     fn piecewise(&self) -> bool {
         false
     }
@@ -813,7 +816,10 @@ impl MmapBytes {
     pub(crate) fn open_store(path: &std::path::Path) -> Result<MmapBytes> {
         let file = store_open(std::fs::OpenOptions::new().read(true), path)?;
         // SAFETY: the store's contract, above.
-        Ok(MmapBytes::from_map(unsafe { memmap2::Mmap::map(&file)? }))
+        match unsafe { memmap2::Mmap::map(&file) } {
+            Ok(map) => Ok(MmapBytes::from_map(map)),
+            Err(e) => Err(crate::db::vault::unmapped(&file, e)),
+        }
     }
 
     /// A mapping already made, under the contract `open` takes.

@@ -65,7 +65,6 @@ Options::merge_parallel_quiet	arm	supdb-quiet0
 Options::merge_plan_idle	arm	supdb-ingestnoidleplan, supdb-noidleplan
 Options::merge_read_ahead_cipher	arm	supdb-cipherautomergeapart
 Options::one_file	arm	supdb-cipheronefile, supdb-ingestcipherautoonefile
-Options::ord_durable	arm	supdb-ingestoidxsync, supdb-oidxsync
 Options::out_of_core_installed	arm	supdb-oocz
 Options::point_via_ord	arm	supdb-nocacheordread
 Options::publish_in_background	arm	supdb-ingestinline, supdb-inlinemaint

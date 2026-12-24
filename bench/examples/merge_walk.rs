@@ -58,12 +58,14 @@ fn shuffle(order: &mut [u64]) {
 }
 
 /// The engine's defaults with the count's pins (scripts/cost.sh) as
-/// options: every seed the store draws (`SUPDB_HASH_SEED`) and its threads
-/// kept from sleeping (`SUPDB_IDLE_SLEEP=off`), read by the suite.
+/// options: every seed the store draws (`SUPDB_HASH_SEED`), its threads
+/// kept from sleeping (`SUPDB_IDLE_SLEEP=off`) and the memory it is sized by
+/// (`SUPDB_MEMORY_BUDGET`), read by the suite.
 fn pinned() -> Options {
     Options {
         hash_seed: supdb_bench::engines::hash_seed_env(),
         idle_sleep: supdb_bench::engines::idle_sleep_env(),
+        memory_budget: supdb_bench::engines::memory_budget_env(),
         ..Options::default()
     }
 }
@@ -120,8 +122,11 @@ fn main() {
             }
             db.commit().unwrap();
             db.seal().unwrap();
+            // The seal landed before the next piece is written: each write
+            // that ends while a thread's pin holds what a landing retired
+            // sweeps for it, as many as the clock has them.
+            db.settle().unwrap();
         }
-        db.settle().unwrap();
         eprintln!("base levels {:?}", db.levels());
         // Dropped, not closed: a close's flush would merge the pieces.
         drop(db);

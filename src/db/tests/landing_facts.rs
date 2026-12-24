@@ -31,13 +31,13 @@ fn the_writers_facts_are_the_walks() {
         facts.1,
         Tombs {
             any: true,
-            bare: true
+            dels: 455
         },
         "keys ended with a tombstone, some with no value"
     );
     let (seg, ord) = w.finish_unsynced().unwrap();
     drop(seg);
-    write_ord_unsynced(&dir, &name, &ord).unwrap();
+    write_ord(&dir, &name, &ord).unwrap();
     std::fs::rename(&tmp, dir.join(&name)).unwrap();
     let walked = Seg::open(
         &dir,
@@ -54,7 +54,7 @@ fn the_writers_facts_are_the_walks() {
     // the blob finds, for keys it holds and keys it does not: a hint
     // aimed anywhere else would pass every check of what reads answer.
     for k in ["key-00000001", "key-00004999", "nope", "key-99999999"] {
-        let w = walked.key_hash.hash(k.as_bytes());
+        let w = walked.key_hash.hash(k.as_bytes()).bits();
         assert!(
             walked.slot_ask[0] != 0,
             "a segment's index has a slot table"
@@ -68,7 +68,7 @@ fn the_writers_facts_are_the_walks() {
     // word starts a walk that meets a vacant slot first at most keys.
     for i in 0..5000u32 {
         let key = format!("key-{i:08}");
-        let w = walked.key_hash.hash(key.as_bytes());
+        let w = walked.key_hash.hash(key.as_bytes()).bits();
         let tag = ((w >> 56) | 1) & 0xff;
         let [base, mask] = walked.slot_ask;
         let mut s = walked.slot_addr(w).expect("a slot table") - base;
@@ -86,8 +86,33 @@ fn the_writers_facts_are_the_walks() {
             s = (s + crate::flatindex::SLOT_BYTES) & (mask * crate::flatindex::SLOT_BYTES);
         }
     }
-    assert_eq!((walked.tombs, walked.bare), (handed.tombs, handed.bare));
+    assert_eq!(
+        (walked.tombs, walked.bare, walked.dels),
+        (handed.tombs, handed.bare, handed.dels)
+    );
     assert!(walked.bare, "the walk found the records with no value");
+    // The ordered index's facts keep how many such records there are. A
+    // word no writer writes is no facts, and the records are read.
+    let facts = piece_facts(
+        handed.bloom.as_ref().unwrap(),
+        Tombs { any: true, dels: 3 },
+        0,
+    );
+    let read = |word: u64| {
+        let mut f = facts.clone();
+        f[16..24].copy_from_slice(&word.to_le_bytes());
+        let body = f.len() - 4;
+        let crc = crate::block::crc32(&f[..body]);
+        f[body..].copy_from_slice(&crc.to_le_bytes());
+        stored_facts(&f, 5000).map(|f| (f.1.any, f.1.dels))
+    };
+    assert_eq!(facts[16..24], (3u64 | 3 << 2).to_le_bytes());
+    assert_eq!(read(3 | 3 << 2), Some((true, 3)));
+    assert_eq!(read(2 | 5000 << 2), Some((false, 5000)));
+    assert_eq!(read(3), None);
+    assert_eq!(read(1), Some((true, 0)));
+    assert_eq!(read(1 | 3 << 2), None);
+    assert_eq!(read(3 | 5001 << 2), None);
     assert_eq!(
         walked.bloom.as_ref().unwrap().blocks,
         handed.bloom.as_ref().unwrap().blocks,
@@ -123,7 +148,7 @@ fn the_hash_halves_agree() {
             let k = k.as_bytes();
             assert_eq!(
                 BlockedBloom::hash(&kh, k),
-                BlockedBloom::finalize(kh.hash(k)),
+                BlockedBloom::finalize(kh.hash(k).bits()),
                 "{}",
                 String::from_utf8_lossy(k)
             );
@@ -133,7 +158,7 @@ fn the_hash_halves_agree() {
         for k in &keys {
             by_key.insert(&kh, k.as_bytes());
         }
-        let hashes: Vec<u64> = keys.iter().map(|k| kh.hash(k.as_bytes())).collect();
+        let hashes: Vec<u64> = keys.iter().map(|k| kh.hash(k.as_bytes()).bits()).collect();
         let by_hash = BlockedBloom::from_key_words(&hashes);
         assert_eq!(by_key.blocks, by_hash.blocks, "inserted by key and by word");
         for n in [0usize, 1, 15, 16, 17, 40, 5000] {
@@ -264,5 +289,43 @@ fn a_slots_syncs_are_the_callers_where_their_thread_is_refused() {
             "refused {refuse}"
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The barrier before the first slot to say that a log stands is made
+/// through the segment work's own description of the directory: a sync of
+/// it that another party's description reported as failed is heard here,
+/// and no slot is written.
+#[cfg(all(feature = "cipher", target_os = "linux"))]
+#[test]
+fn a_first_slot_to_say_a_log_stands_hears_of_a_directory_sync_that_failed() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-log-said-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        publish_in_background: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let slots = || MANIFEST_SLOTS.map(|n| std::fs::read(dir.join(n)).ok());
+    db.with_maint(|m| {
+        // As in a store whose slot does not say it, a checkpoint among them.
+        m.has_log = false;
+        m.publish()
+    })
+    .unwrap();
+    let was = slots();
+    vault::mark_failed_dir(&dir);
+    let e = db
+        .with_maint(|m| {
+            m.has_log = false;
+            m.publish()
+        })
+        .unwrap_err();
+    let heard = "a sync of this directory failed through another description";
+    assert!(e.to_string().contains(heard), "{e}");
+    assert!(slots() == was, "a slot was written");
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -154,7 +154,7 @@ jobs:
   perf:
     # The engine at the run's head against its base: every test of the
     # duet's order (bench/scripts/duet.py), shared by twelve machines, each
-    # building both. ci.yml runs the first twenty minutes of the same order.
+    # building both. ci.yml runs twenty minutes of the same order.
     # The base is the last commit this workflow passed at, or the dispatch's.
     runs-on: ubuntu-24.04
     # A share took 20 to 47 minutes of measuring, and the builds three.
@@ -351,8 +351,21 @@ jobs:
     # thrown away, and the sanitizer does. The group's red inputs run
     # first, in a copy of the tree, and each has to be reported: a plain
     # copy at the lean read, and a read of a freed box.
+    strategy:
+      fail-fast: false
+      matrix:
+        # What each machine builds and runs, in scripts/sanbins.py's words: the
+        # red inputs, a binary, half the tests of the one named before `1/2`,
+        # and `but` for every binary no other leg names, which a new file of
+        # tests is one of. tests/source.rs holds them to every binary once.
+        leg: [red db 1/2 durable, db 2/2 cipher lib, but cipher db durable lib]
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    # In run 51398609215 one machine took 5 minutes over the red inputs, 16 to
+    # build every binary and 56 over the tests, two binaries at a time: db 32
+    # of them, durable 14, cipher 13 and lib 10. So a leg needs at most 39 if
+    # db's halves are alike, 54 if one is all of it, and less by what it does
+    # not build. The machine of run 51430782402 took three fifths of that.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -366,15 +379,26 @@ jobs:
       - name: The sanitizer's nightly
         run: sh scripts/tsan.sh --install
       - name: The tests under the sanitizer
+        env:
+          SAN_LEG: ${{ matrix.leg }}
         run: sh scripts/check.sh tsan
 
   asan:
     # The engine's tests under AddressSanitizer: what a reader may still
     # hold is freed only past every pin, and a read of freed memory passes a
     # test wherever its bytes still stand. The group's red input, a read of
-    # a freed box, runs first and has to be reported.
+    # a freed box, runs first on each machine and has to be reported.
+    strategy:
+      fail-fast: false
+      matrix:
+        # As the tsan job's.
+        leg: [db durable, but db durable]
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    # In run 51398609215 one machine took 22 minutes to build every binary and
+    # 29 over the tests, two binaries at a time: db 21 of them, durable 7. So
+    # a leg needs at most 44, and less by what it does not build. The machine
+    # of run 51430782402 took three fifths of that.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -387,7 +411,31 @@ jobs:
       - name: The sanitizer's nightly
         run: sh scripts/tsan.sh --install
       - name: The tests under the sanitizer
+        env:
+          SAN_LEG: ${{ matrix.leg }}
         run: sh scripts/check.sh asan
+
+  miri:
+    # The tests of the key index, of the block decoder and of a segment's
+    # reads under Miri, a process a test:
+    # an access the language does not allow passes a test wherever the
+    # machine does what was meant. The red input, a read past an end, runs
+    # first and has to be stopped.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain rust-toolchain.toml names, the one the local gate runs
+      # under; no workflow names a version or a channel of its own.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      # The nightly the tsan job installs, named once, in its script.
+      - name: The nightly, and Miri for it
+        run: sh scripts/tsan.sh --install && sh scripts/miri.sh --install
+      - name: The tests under Miri
+        run: sh scripts/check.sh miri
 
   loom:
     # The reader table's pins, the state pointer's publish and a shared
@@ -395,7 +443,12 @@ jobs:
     # (src/sync.rs), each model's red input -- the mutant that breaks what
     # it holds -- required to fail first.
     runs-on: ubuntu-24.04
-    timeout-minutes: 80
+    # In run 51430782402 the tree's models took 7 minutes with their build. Of
+    # the 24 red copies the first builds the library, and each after it what
+    # its mutant touched: 3 minutes and a third of one by the three timed, on
+    # four cores. That is 18 in all, and 30 on a machine as slow as the one of
+    # run 51398609215.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -588,5 +641,10 @@ jobs:
 
   fuzz:
     uses: ./.github/workflows/fuzz.yml
+    with:
+      minutes: '30'
+
+  guided:
+    uses: ./.github/workflows/guided.yml
     with:
       minutes: '30'
