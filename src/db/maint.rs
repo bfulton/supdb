@@ -1774,18 +1774,13 @@ impl Maint {
         let names = match joined.and_then(|r| r) {
             Ok(names) => names,
             Err(e) => {
-                // The seal thread failed: before the names were signalled,
-                // and nothing is landed, or at the step that makes the
-                // segments durable after they were published, and they
-                // stay live for readers with their sequence counted
-                // (`land_readable`). The queue stops either way and no
-                // manifest is written from here (`seal_wedged`): the first
-                // version stopped it only for a seal that had not landed,
-                // and the next landing's manifest named the published
-                // segments durable and covered their sequence, a merge's
-                // or a later seal's, over bytes no fsync had covered. The
-                // WAL is not retired: it retires only behind a manifest
-                // that names what covers it.
+                // The seal thread failed: before its segments were in
+                // place, or at a sync of them. Nothing of it is landed,
+                // and readers keep its table. The queue stops and no
+                // manifest is written from here (`seal_wedged`): a later
+                // landing's would cover the seal's sequence over bytes no
+                // fsync had covered. The WAL is not retired: it retires
+                // only behind a manifest that names what covers it.
                 self.stop_seals(&e);
                 self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
                 return Err(e);

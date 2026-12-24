@@ -1346,21 +1346,21 @@ impl Db {
         })
     }
 
-    /// A test's: `hold_seal_durable(false)` after `after`, from a thread
-    /// of its own, for a test whose thread is the writer waiting on the
-    /// seal the hold keeps between its phases.
+    /// A test's: `hold_seal_durable(false)` and `hold_seal_sync(false)`
+    /// after `after`, from a thread of its own, for a test whose thread is
+    /// the writer waiting on the seal a hold keeps, or would be were a call
+    /// to be answered under the hold not answered: let go, the test fails at
+    /// its assertion.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
-    pub fn release_seal_durable_after(
-        &self,
-        after: std::time::Duration,
-    ) -> std::thread::JoinHandle<()> {
+    pub fn release_seal_after(&self, after: std::time::Duration) -> std::thread::JoinHandle<()> {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             std::thread::sleep(after);
-            shared
-                .seal_hold
-                .fetch_and(!SEAL_HOLD_DURABLE, AtomicOrdering::AcqRel);
+            shared.seal_hold.fetch_and(
+                !(SEAL_HOLD_DURABLE | SEAL_HOLD_SYNC),
+                AtomicOrdering::AcqRel,
+            );
         })
     }
 
@@ -1655,7 +1655,7 @@ impl Db {
     }
 
     /// A test's: the next seal's directory fsync for its names
-    /// fails, after its segments are published and its sequence counted.
+    /// fails, its segments in place and published to nobody.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_seal_dir_sync(&self) {

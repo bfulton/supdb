@@ -14604,7 +14604,7 @@ fn a_reader_under_latest_sees_the_commit_of_a_key_it_settled_uncommitted() {
 /// shuffled one takes. A piece with a tombstone cannot be a partition as
 /// it is, so that flush publishes twice and still leaves one partition.
 /// The publishes are counted once the segment work is settled: a durable
-/// flush is answered at its seal's readable landing, and the seal's slot
+/// flush is answered with its seal's segments written, and the seal's slot
 /// follows (`Options::drain_answers_readable`).
 #[test]
 fn a_first_flush_seals_the_partition_in_one_publish() {
@@ -19498,7 +19498,7 @@ fn a_handle_adopts_no_snapshot_past_its_commit() {
     db.commit().unwrap();
 }
 
-/// Reader handles across seals whose segments land before their fsyncs:
+/// Reader handles across seals whose segments land before their slots:
 /// every value of a key once and in order, through point reads and scans,
 /// before the landing, in the window between the phases -- held open at
 /// each seal -- and after it, and a handle never sees fewer values of a key
@@ -23351,7 +23351,7 @@ fn a_handed_tables_log_is_retired_at_its_landing_and_replays_before_it() {
         db.commit().unwrap();
         db.flush().unwrap();
         // The slot that names the partition written: a durable flush is
-        // answered at its seal's readable landing, before that slot, and
+        // answered with its seal's segments written, before that slot, and
         // the manifest saved below as the state after the flush was the
         // empty store's once, beside the whole binary, which no log
         // replays onto.
@@ -24332,10 +24332,10 @@ fn a_closed_wal_outlives_a_seal_between_its_phases_and_a_crash_there() {
     holds_all(&db, &want, "after the reopen's seal");
 }
 
-/// A flush lands its seal readable before the seal's fsyncs, as the
-/// poll does, rather than joining the seal's thread first: held between
+/// A flush lands its seal readable once the seal's fsyncs have returned, as
+/// the poll does, rather than joining the seal's thread first: held between
 /// its phases, the seal's table is already retired and its segment
-/// published to a handle while the flush still waits for the fsyncs.
+/// published to a handle while the flush still waits for the seal's end.
 /// Joined whole, the flush published nothing until the hold lifted. On
 /// both arms of the segment work, and with every key read back after.
 /// A strict flush waits out the hold (`Options::drain_answers_readable`
@@ -24962,6 +24962,9 @@ fn a_payload_word_of_the_most_there_is_overflows_no_sum() {
             db.flush().unwrap();
         }
         db.settle().unwrap();
+        let left = common::seg_names(&d);
+        let still: Vec<_> = segs.iter().filter(|s| left.contains(s)).collect();
+        assert!(still.is_empty(), "no merge folded {still:?}");
         m.check(&db, "folded");
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&d);
@@ -25327,7 +25330,7 @@ fn a_synced_runs_drain_closes_on_the_writer_and_waits_for_no_sync() {
         drain_load(&mut db, &keys);
         db.fail_next_presync();
         db.hold_seal_durable(true);
-        let release = db.release_seal_durable_after(std::time::Duration::from_secs(30));
+        let release = db.release_seal_after(std::time::Duration::from_secs(30));
         db.flush().unwrap();
         let w = db.seal_waits();
         db.hold_seal_durable(false);
@@ -28451,7 +28454,7 @@ fn direct_temps(d: &std::path::Path) -> Vec<PathBuf> {
 }
 
 /// A flush whose writes were all durable before it -- every commit synced
-/// -- is answered once its seal is readable (`Options::drain_answers_readable`):
+/// -- does not wait for its seal's end (`Options::drain_answers_readable`):
 /// with the seal held between its phases (`Db::hold_seal_durable`), where a
 /// strict flush waits for the release, the flush returns, a handle reads
 /// every key, and the seal is still in flight. The store's drop then lands
@@ -28472,7 +28475,7 @@ fn a_durable_flush_is_answered_at_its_seals_readable_landing() {
         drain_load(&mut db, &keys);
         db.hold_seal_durable(true);
         // The release a strict flush would wait for, late enough to tell.
-        let _release = db.release_seal_durable_after(std::time::Duration::from_secs(30));
+        let _release = db.release_seal_after(std::time::Duration::from_secs(30));
         let t = std::time::Instant::now();
         db.flush().unwrap();
         assert!(
@@ -28541,7 +28544,7 @@ fn a_durable_flush_is_answered_at_its_seals_readable_landing() {
         // and a seal whose fsync ended first would be landed whole by the
         // loop and the drain answered the strict way.
         db.hold_seal_durable(true);
-        let durable = db.release_seal_durable_after(std::time::Duration::from_secs(30));
+        let durable = db.release_seal_after(std::time::Duration::from_secs(30));
         db.flush().unwrap();
         release.join().unwrap();
         db.hold_seal_durable(false);
@@ -28584,6 +28587,7 @@ fn a_copy_of_the_directory_after_an_answered_flush_opens_with_every_key() {
             let mut db = Db::create(&d, opts.clone()).unwrap();
             drain_load(&mut db, &keys);
             db.hold_seal_sync(true);
+            let _release = db.release_seal_after(std::time::Duration::from_secs(30));
             db.flush().unwrap();
             assert_eq!(db.seal_waits().drains_early, 1, "{tag}");
             assert!(db.in_flight().0, "{tag}: the seal waits at its sync");
@@ -28630,6 +28634,7 @@ fn a_durable_flush_is_answered_before_its_segments_sync() {
                 .collect();
             assert_eq!(synced.len(), usize::from(ordered), "{tag}: a run");
             db.hold_seal_sync(true);
+            let _release = db.release_seal_after(std::time::Duration::from_secs(30));
             db.flush().unwrap();
             assert_eq!(db.seal_waits().drains_early, 1, "{tag}");
             assert!(db.in_flight().0, "{tag}: the seal waits at its sync");
@@ -28688,10 +28693,10 @@ fn a_durable_flush_is_answered_before_its_segments_sync() {
     }
 }
 
-/// A machine's crash after a flush answered at its seal's readable landing
+/// A machine's crash after a flush answered with its seal's segments written
 /// may take whatever that seal had not made durable -- its trailer, its
 /// names, its segment's pages -- and nothing the flush covers: every commit
-/// was synced before it. Built: the seal held between its phases, the
+/// was synced before it. Built: the seal held before its syncs, the
 /// store crashed, and what the seal wrote taken back -- a direct run's file
 /// cut to the length its last synced commit left, a memtable's segment torn
 /// in half. The reopen finds every key.
@@ -28723,11 +28728,12 @@ fn a_crash_after_a_flush_answered_at_readable_keeps_every_commit() {
             usize::from(ordered),
             "a run is the ordered load's"
         );
-        db.hold_seal_durable(true);
+        db.hold_seal_sync(true);
+        let _release = db.release_seal_after(std::time::Duration::from_secs(30));
         db.flush().unwrap();
         assert_eq!(db.seal_waits().drains_early, 1);
         assert!(db.in_flight().0);
-        // Held for good: the crashed store's seal thread never syncs.
+        // Held at the crash: the seal's thread never syncs.
         db.crash();
         if ordered {
             for (p, n) in &synced {
@@ -28849,7 +28855,7 @@ fn a_flush_owed_anything_waits_for_its_seals_fsync() {
         // whose fsync ends before the segment work reads the flush's ask
         // is landed whole, and the drain answered the strict way.
         db.hold_seal_durable(true);
-        let release = db.release_seal_durable_after(std::time::Duration::from_secs(30));
+        let release = db.release_seal_after(std::time::Duration::from_secs(30));
         db.flush().unwrap();
         assert_eq!(db.seal_waits().drains_early, 1);
         db.hold_seal_durable(false);
@@ -28878,8 +28884,8 @@ fn a_flush_owed_anything_waits_for_its_seals_fsync() {
 }
 
 /// A buffered flush -- its commits synced by no policy -- pays the log's
-/// sync beside its seal and is answered at the seal's readable landing
-/// (`Options::drain_syncs_beside`): with the seal held between its phases,
+/// sync beside its seal and is answered with the seal's segments written
+/// (`Options::drain_syncs_beside`): with the seal held before its syncs,
 /// where the strict drain waits for the release and its slot, the flush
 /// returns, the log is synced to its end and a handle reads every key. The
 /// drop then lands the seal whole, and the reopen finds the partition and
@@ -28905,8 +28911,8 @@ fn a_buffered_flush_syncs_its_log_beside_its_seal_and_answers_readable() {
         synced < written,
         "the load left its frames unsynced: {synced} of {written}"
     );
-    db.hold_seal_durable(true);
-    let _release = db.release_seal_durable_after(std::time::Duration::from_secs(30));
+    db.hold_seal_sync(true);
+    let _release = db.release_seal_after(std::time::Duration::from_secs(30));
     let t = std::time::Instant::now();
     db.flush().unwrap();
     assert!(
@@ -28916,7 +28922,7 @@ fn a_buffered_flush_syncs_its_log_beside_its_seal_and_answers_readable() {
     );
     let w = db.seal_waits();
     assert_eq!((w.drains_early, w.drains_beside), (1, 1), "{w:?}");
-    assert!(db.in_flight().0, "the seal is between its phases");
+    assert!(db.in_flight().0, "the seal waits at its sync");
     let (_, synced, written) = db.wal_durable();
     assert_eq!(synced, written, "the log synced to its end");
     let r = db.reader().unwrap();
@@ -28944,12 +28950,13 @@ fn a_buffered_flush_syncs_its_log_beside_its_seal_and_answers_readable() {
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     drain_load(&mut db, &keys);
-    db.hold_seal_durable(true);
+    db.hold_seal_sync(true);
+    let _release = db.release_seal_after(std::time::Duration::from_secs(30));
     db.flush().unwrap();
     assert_eq!(db.seal_waits().drains_early, 1);
     assert!(db.in_flight().0);
     let (wal, synced, _) = db.wal_durable();
-    // Held for good: the crashed store's seal thread never syncs.
+    // Held at the crash: the seal's thread never syncs.
     db.crash();
     let f = std::fs::OpenOptions::new().write(true).open(&wal).unwrap();
     f.set_len(synced).unwrap();
@@ -29033,7 +29040,7 @@ fn a_drain_the_beside_sync_cannot_answer_pays_nothing_beside() {
         // answer early, and the count read 0 once beside the whole binary.
         let held_flush = |db: &mut Db| {
             db.hold_seal_durable(true);
-            let release = db.release_seal_durable_after(std::time::Duration::from_secs(30));
+            let release = db.release_seal_after(std::time::Duration::from_secs(30));
             db.flush().unwrap();
             let w = db.seal_waits();
             db.hold_seal_durable(false);

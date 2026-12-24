@@ -31,7 +31,9 @@
 //! its changes since the sync passed through, and each file's length its
 //! synced one or its present one, each 512-byte sector of it from the
 //! synced bytes, the present ones, the ones a write since the sync left
-//! there and another wrote over, or zeros past the synced length. A file
+//! there and another wrote over, or zeros past the synced length: drawn
+//! for each sector, for each page, or as a prefix, all but one page, the
+//! whole file or none of it. A file
 //! whose last name went since its directory's sync is laid the same way,
 //! from its bytes as its name went.
 //!
@@ -69,7 +71,17 @@
 //! one; nor zeros inside the synced length, which a file cut short and
 //! written again can read after a crash. A page a failed sync lost and a
 //! mapping then wrote is told from one not written by its bytes, so one
-//! given the same bytes again reads as lost. The name of a watched directory in its parent is
+//! given the same bytes again reads as lost.
+//!
+//! In two ways a directory here is kinder than a device's. A failed sync of
+//! one loses nothing: its next good sync covers every name that stands,
+//! where a kernel may drop the names and answer that sync `Ok`, so a test
+//! of what the store keeps of such a failure leaves the names out itself
+//! (`skip`). And a tear lays a directory as one of the states it passed
+//! through, as a journal does, where ext4 without one can keep the later of
+//! two new names and lose the earlier.
+//!
+//! The name of a watched directory in its parent is
 //! outside the session and stands through every cut, and a watch is begun
 //! over a tree at rest: a name made or removed as it begins is not the
 //! layer's to have seen. `tests/kernel.rs`
@@ -80,6 +92,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, OsString};
+use std::os::fd::AsRawFd;
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirEntryExt;
@@ -2487,17 +2500,39 @@ impl Session {
 
     /// The pages of the watched directories' files that read otherwise than
     /// the device holds them, for a sync or a writeback that failed: each
-    /// file's name and the page's place in it.
+    /// file's name and the page's place in it. A file a live store retires
+    /// behind the listing is passed over.
     pub fn lost_and_read(&self) -> Vec<(String, u64)> {
+        self.lost_and_read_past(|| {})
+    }
+
+    /// `lost_and_read`, with `listed` called between the listing and the
+    /// first file's open.
+    pub fn lost_and_read_past(&self, listed: impl FnOnce()) -> Vec<(String, u64)> {
         let roots = self.with(|s| s.roots.clone());
         let mut found = Vec::new();
-        for p in roots.iter().flat_map(|r| std::fs::read_dir(r).unwrap()) {
-            let p = p.unwrap().path();
-            let Some(id) = id_of(&p) else { continue };
+        let files: Vec<PathBuf> = roots
+            .iter()
+            .flat_map(|r| std::fs::read_dir(r).unwrap())
+            .map(|p| p.unwrap().path())
+            .collect();
+        listed();
+        for p in files {
+            // One open for the file's identity and its bytes, so that both
+            // are of one file whatever the name comes to name.
+            let mut f = match std::fs::File::open(&p) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => panic!("{}: {e}", p.display()),
+            };
+            let Some(id) = id_of_fd(f.as_raw_fd()) else {
+                continue;
+            };
             let Some((synced, lost)) = self.with(|s| s.lossy.get(&id).cloned()) else {
                 continue;
             };
-            let now = std::fs::read(&p).unwrap();
+            let mut now = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut now).unwrap();
             let device = past_loss(&synced, &lost, now.clone(), false);
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
             found.extend(
@@ -2784,12 +2819,69 @@ fn lay_at(
 
 const SECTOR: usize = 512;
 
+const PAGE: usize = 4096;
+
+/// What of a file's sectors that differ from their synced bytes a tear
+/// gives as they stand: a device writes files and extents, and a file it
+/// took whole beside one it took nothing of is a state sectors drawn each
+/// on its own never make.
+enum Given {
+    /// Each sector on its own.
+    Sectors,
+    /// Each page whole or not, by its number.
+    Pages(Vec<bool>),
+    /// Those below this one.
+    Below(usize),
+    /// Every page but this one.
+    But(usize),
+}
+
+impl Given {
+    /// One drawn for a file, half of them by the sector, and whether its
+    /// length is the present one, where the pattern says.
+    fn drawn(synced: &[u8], present: &[u8], r: &mut Rng) -> (Given, Option<bool>) {
+        let to = synced.len().max(present.len());
+        let (sectors, pages) = (to.div_ceil(SECTOR), to.div_ceil(PAGE));
+        let page = |b: &[u8], p: usize| -> Vec<u8> {
+            let from = (p * PAGE).min(b.len());
+            b[from..(from + PAGE).min(b.len())].to_vec()
+        };
+        match r.below(8) {
+            0 => {
+                let of = (0..pages).map(|_| r.below(2) == 0).collect();
+                (Given::Pages(of), None)
+            }
+            1 => (Given::Below(r.below(sectors + 1)), Some(true)),
+            2 => {
+                let differ: Vec<usize> = (0..pages)
+                    .filter(|&p| page(synced, p) != page(present, p))
+                    .collect();
+                (Given::But(differ[r.below(differ.len())]), Some(true))
+            }
+            3 => match r.below(2) == 0 {
+                true => (Given::Below(sectors), Some(true)),
+                false => (Given::Below(0), Some(false)),
+            },
+            _ => (Given::Sectors, None),
+        }
+    }
+
+    fn gives(&self, sector: usize, r: &mut Rng) -> bool {
+        match self {
+            Given::Sectors => r.below(2) == 0,
+            Given::Pages(of) => of[sector / (PAGE / SECTOR)],
+            Given::Below(n) => sector < *n,
+            Given::But(p) => sector / (PAGE / SECTOR) != *p,
+        }
+    }
+}
+
 /// One state of a file between its synced bytes and its present ones.
 fn tear(synced: &[u8], present: &[u8], over: &[Over], r: &mut Rng) -> Vec<u8> {
-    let len = if r.below(2) == 0 {
-        synced.len()
-    } else {
-        present.len()
+    let (given, whole) = Given::drawn(synced, present, r);
+    let len = match whole.unwrap_or_else(|| r.below(2) == 0) {
+        true => present.len(),
+        false => synced.len(),
     };
     let mut out = vec![0u8; len];
     let at = |b: &[u8], i: usize| -> Vec<u8> {
@@ -2805,21 +2897,16 @@ fn tear(synced: &[u8], present: &[u8], over: &[Over], r: &mut Rng) -> Vec<u8> {
         let a = at(synced, i);
         let b = at(present, i);
         let between: Vec<&Over> = over.iter().filter(|o| o.1 == i / SECTOR).collect();
-        let pick = if !between.is_empty() && r.below(3) == 0 {
+        let by_sector = matches!(given, Given::Sectors);
+        let pick = if by_sector && !between.is_empty() && r.below(3) == 0 {
             between[r.below(between.len())].2.clone()
         } else if a == b {
             a
-        } else if i >= synced.len() {
-            // Past the synced length: the present bytes or none.
-            if r.below(2) == 0 {
-                b
-            } else {
-                vec![0u8; SECTOR]
-            }
-        } else if r.below(2) == 0 {
-            a
-        } else {
+        } else if given.gives(i / SECTOR, r) {
             b
+        } else {
+            // Its synced bytes, which past the synced length are none.
+            a
         };
         let n = (len - i).min(SECTOR);
         out[i..i + n].copy_from_slice(&pick[..n]);

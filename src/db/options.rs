@@ -2090,7 +2090,7 @@ pub struct Options {
     /// directory, and the manifest that lists their places is sealed as a
     /// slot is (`vault::Vault::one`); `supdb-cipheronefile` and
     /// `supdb-ingestcipherautoonefile` are those arms. Refused beside the manifest's shape that
-    /// names a segment before its sync (`manifest_pending`), which the
+    /// names a segment before its seal is done (`manifest_pending`), which the
     /// room's reuse rests on. Off; `supdb-onefile` is the arm.
     #[doc(hidden)]
     pub one_file: bool,

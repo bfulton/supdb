@@ -1595,6 +1595,7 @@ fn a_look_inside_a_read_does_not_wait_for_a_landing() {
         }
         db.commit().unwrap();
         db.hold_seal_sync(true);
+        let _release = db.release_seal_after(std::time::Duration::from_secs(30));
         db.flush().unwrap();
         assert_eq!(db.seal_waits().drains_early, 1, "premise: {encrypted}");
         let r = db.reader().unwrap();
@@ -1669,6 +1670,7 @@ fn a_look_inside_another_handles_read_gets_its_landing() {
     }
     db.commit().unwrap();
     db.hold_seal_sync(true);
+    let _release = db.release_seal_after(std::time::Duration::from_secs(30));
     db.flush().unwrap();
     assert_eq!(db.seal_waits().drains_early, 1, "premise");
     let (outer, inner) = (db.reader().unwrap(), db.reader().unwrap());

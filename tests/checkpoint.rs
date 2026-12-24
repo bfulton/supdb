@@ -737,6 +737,7 @@ fn a_checkpoint_of_a_store_whose_flush_is_answered_early_has_every_key() {
                 // before the drain asked leaves nothing to answer early.
                 let early = matches!(sync, Always) || step != 1;
                 db.hold_seal_sync(early);
+                let _release = db.release_seal_after(std::time::Duration::from_secs(30));
                 db.flush().unwrap();
                 let answered = db.seal_waits().drains_early;
                 assert_eq!(answered, u64::from(early), "{tag}: premise");
@@ -774,6 +775,7 @@ fn a_checkpoint_whose_seal_fails_its_sync_answers_the_failure() {
         let mut db = appended(&store, common::options(), 171);
         if flushed {
             db.hold_seal_sync(true);
+            let _release = db.release_seal_after(std::time::Duration::from_secs(30));
             db.fail_next_seal_sync();
             db.flush().unwrap();
             assert_eq!(db.seal_waits().drains_early, 1, "premise");

@@ -7667,8 +7667,8 @@ fn ss_named_by_no_manifest(d: &Path, piece: &str, why: &str) {
     );
 }
 
-/// A seal whose directory fsync fails at its readable landing has its
-/// segments published and its sequence counted, and the seal queue
+/// A seal whose directory fsync fails before its readable landing has its
+/// segments in place, published to nobody, and the seal queue
 /// stops; a merge in flight across it, whose outputs were written and
 /// their directory fsynced before the seal renamed its piece into place,
 /// must not then land a manifest that names the piece or covers its
@@ -8266,6 +8266,7 @@ fn ss_failed_presync(tag: &str, both: bool, pending: bool) {
     }
     let dd = d.clone();
     let lifter = std::thread::spawn(move || {
+        let _lifted = LiftPresync(&h);
         wait_for("the run's segment published", || {
             both || h.levels() != (0, 0)
         });
@@ -8442,6 +8443,7 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
     let early = by_flush && !strict;
     if early {
         db.hold_seal_sync(true);
+        let _release = db.release_seal_after(std::time::Duration::from_secs(30));
         db.flush()
             .unwrap_or_else(|e| panic!("{tag}: the flush waited for its segment's fsync: {e}"));
         assert_eq!(db.seal_waits().drains_early, 1, "{tag}");
@@ -8455,6 +8457,7 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
             if held {
                 let h = db.reader().unwrap();
                 s.spawn(move || {
+                    let _lifted = LiftPresync(&h);
                     wait_for("the seal's failure beside the held presync", || {
                         h.presync_hold_state().1 && !h.seal_sync_fault_pending()
                     });
@@ -9184,6 +9187,7 @@ fn a_sync_after_an_answered_seals_directory_fsync_failed_answers_it() {
     // The loop leaves the seal to the flush's ask (`SealJob::early_hint`),
     // so the directory's fsync comes after the answer.
     db.hold_seal_sync(true);
+    let _release = db.release_seal_after(std::time::Duration::from_secs(30));
     db.fail_next_seal_dir_sync();
     db.flush().unwrap();
     assert_eq!(
@@ -11069,8 +11073,8 @@ fn a_publish_after_a_drains_owed_slot_never_overwrites_the_last_durable_slot_und
 }
 
 /// The arms that write the slots another way: a seal's slot written
-/// pending at its readable landing and synced by the helper beside its
-/// fsync (`manifest_pending`), plain and under a cipher, after which the
+/// pending at its readable landing, its segments synced, and synced by the
+/// helper (`manifest_pending`), plain and under a cipher, after which the
 /// slot the helper made durable is the one the next publish keeps off;
 /// and the seal's publish made inline (`publish_in_background` off).
 #[test]
@@ -14730,10 +14734,11 @@ fn oo_dirty(path: &Path) {
     f.write_all_at(&b[..b.len().min(4096)], 0).unwrap();
 }
 
-/// A process killed between a seal's pending slot and its fsync leaves the
-/// seal's segments whole in the page cache and synced by nobody -- the kill
-/// taken, as it may be, before the sync helper's directory fsync, so the
-/// segments' names are no more durable than their bytes. The open after
+/// A process killed between a seal's pending slot and its durable landing
+/// leaves the seal's segments whole in the page cache, and the open after it
+/// knows of no sync of theirs: what it reads back it takes as synced by
+/// nobody, the names no more durable than the bytes, the kill taken, as it
+/// may be, before the sync helper's directory fsync. The open after
 /// it reads them whole and writes a slot naming them durable, which covers
 /// the log frames that are the commits' only durable copy. A power cut
 /// after that open loses whatever of the segments and of every file's name
@@ -17708,6 +17713,17 @@ fn ps_watchdog(
         }
         true
     })
+}
+
+/// The presync's hold (`Reader::hold_presync`) lifted as the thread that is
+/// to lift it ends, a wait of its that failed included, so that the flush
+/// the writer is held in returns and the test says what failed.
+struct LiftPresync<'a>(&'a Reader);
+
+impl Drop for LiftPresync<'_> {
+    fn drop(&mut self) {
+        self.0.hold_presync(false);
+    }
 }
 
 /// Waits, from a test's thread, for the writer's presync to be waiting
