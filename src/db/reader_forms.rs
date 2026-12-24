@@ -3285,7 +3285,9 @@ impl Reader {
             (&bytes.writers, &bytes.cache_grants[0], 2)
         };
         let grant = || grant.load(AtomicOrdering::Relaxed);
-        let near = held.load(AtomicOrdering::Relaxed) + bytes.cache_seed() as usize > grant();
+        // At half a step: a reading leaves a whole one, and asked at that the
+        // room was read at every block built.
+        let near = held.load(AtomicOrdering::Relaxed) + bytes.cache_seed() as usize / 2 > grant();
         if own > 0 && near && grant() < own {
             let left = self.shared.budget(&self.opts).map_or(0, |b| b.budget);
             if left >= steps * bytes.cache_seed() {

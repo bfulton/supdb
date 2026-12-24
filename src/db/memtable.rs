@@ -283,8 +283,8 @@ impl StoreBytes {
         coming
     }
 
-    /// The step a block cache is first granted of its part, and the nearest
-    /// to its grant it comes before it asks for more.
+    /// The step a block cache is first granted of its part; it asks for
+    /// more where half of one is left of its grant.
     pub(super) fn cache_seed(&self) -> u64 {
         self.cache_floor.load(AtomicOrdering::Relaxed) as u64 / 16
     }

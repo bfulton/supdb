@@ -329,6 +329,23 @@ fn a_cache_with_nothing_to_be_granted_asks_for_nothing() {
         own.handles.fetch_sub(grants[1], at);
         own.tables.fetch_sub(tables - seed, at);
     }
+    // From nothing, and with room to spare, a cache that grows a block at a
+    // time asks once a half step of its first and not once a block.
+    for (which, r, count) in [
+        ("the writer's", &db.r, &own.writers),
+        ("the handles'", &handle, &own.handles),
+    ] {
+        own.cache_grants.iter().for_each(|g| g.store(0, at));
+        let r0 = reads();
+        for _ in 0..32 {
+            count.fetch_add(seed / 32, at);
+            let _e = r.entered();
+            r.cache_budget();
+        }
+        let grown = reads() - r0;
+        assert!((1..=3).contains(&grown), "{which}: {grown} readings a step");
+        count.fetch_sub(32 * (seed / 32), at);
+    }
     drop(handle);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
