@@ -113,7 +113,8 @@ impl Seg {
     /// store's mappings of them unmapped, then the files' clean pages
     /// dropped. Neither changes a byte, and a later read of the raw form
     /// reads them back from the file, which both files' syncs have made the
-    /// device's.
+    /// device's. An index with no file (`OrdIndex::open_in_memory`) keeps its
+    /// memory.
     pub(super) fn drop_raw_pages(&self, dir: &Path, ev: &zfile::ZEvents) {
         self.blob.advise_dontneed();
         self.ord.advise_dontneed();

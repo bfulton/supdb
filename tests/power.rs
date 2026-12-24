@@ -8843,6 +8843,105 @@ fn an_open_after_the_segment_works_failed_directory_sync_makes_the_names_anew() 
     }
 }
 
+/// Holds a scan from every key of the first `commits` commits (`write`), and
+/// from right behind each, to what those hold.
+fn scans_from_every_key(db: &Db, commits: usize, what: &str) {
+    let want: std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>> = written(0..commits)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (key(i), v))
+        .filter(|(_, v)| !v.is_empty())
+        .collect();
+    assert!(want.len() > 30, "{what}: premise: {} keys", want.len());
+    for k in want.keys() {
+        for from in [k.clone(), [k.as_slice(), b"\0"].concat()] {
+            let mut got: std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>> =
+                std::collections::BTreeMap::new();
+            db.scan(
+                &from,
+                usize::MAX,
+                common::kv(&mut |k: &[u8], v: &[u8]| {
+                    got.entry(k.to_vec()).or_default().push(v.to_vec())
+                }),
+            )
+            .unwrap();
+            let want: std::collections::BTreeMap<_, _> = want
+                .range(from.clone()..)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            assert!(
+                got == want,
+                "{what}: a scan from {:?} answers {} keys of {}",
+                String::from_utf8_lossy(&from),
+                got.len(),
+                want.len()
+            );
+        }
+    }
+}
+
+/// An ordered index held in memory, its open having had no room to write it,
+/// keeps its bytes where the store drops its raw form's pages behind the
+/// compact one: scans of the raw form after the drop answer every key.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ordered_index_in_memory_outlives_the_drop_of_the_raw_pages() {
+    let name = "ord-memory-drop";
+    let opts = Options {
+        zpages: supdb::ZPages::Always,
+        zpages_min_bytes: 0,
+        zpages_drop_raw: true,
+        ..no_runs(common::files(base()))
+    };
+    let d = scratch(name);
+    let mut db = Db::create(
+        &d,
+        Options {
+            zpages: supdb::ZPages::Off,
+            ..opts.clone()
+        },
+    )
+    .unwrap();
+    for c in 0..12 {
+        write(&mut db, c);
+        db.commit().unwrap();
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.close().unwrap();
+    let ords: Vec<String> = names(&d)
+        .into_iter()
+        .filter(|n| n.starts_with("ord-"))
+        .collect();
+    assert!(!ords.is_empty(), "premise: {:?}", names(&d));
+    for n in &ords {
+        std::fs::remove_file(d.join(n)).unwrap();
+    }
+    let s = cutfs::watch(&[&d]);
+    s.fault(Box::new(|w, p| {
+        (w.contains("write") && named(p, "ord-")).then_some(libc::ENOSPC)
+    }));
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    assert_eq!(db.ord_rebuilt(), ords.len() as u64);
+    assert!(
+        !names(&d).iter().any(|n| n.starts_with("ord-")),
+        "premise: none has a file: {:?}",
+        names(&d)
+    );
+    s.fault(Box::new(|_, _| None));
+    db.zpages_settle().unwrap();
+    let c = db.zpage_counts();
+    assert!(
+        c.raw_dropped >= ords.len() as u64,
+        "premise: each partition's raw pages dropped: {c:?}"
+    );
+    db.zgate_set(0);
+    scans_from_every_key(&db, 12, name);
+    gone(db, &opts);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// An ordered index an open composes again and has no room to write refuses no
 /// store: the open reads over the index in memory, leaves nothing of the file,
 /// and the next one, with room, writes it. With the segments' keys checked at
@@ -8895,6 +8994,7 @@ fn an_open_with_no_room_for_an_ordered_index_reads_over_one_in_memory() {
             Vec::<String>::new(),
             "{name}: nothing is left of it"
         );
+        scans_from_every_key(&db, 12, name);
         gone(db, &opts);
         holds_a_prefix(&d, &opts, 12, 12).unwrap_or_else(|e| panic!("{name}: {e}"));
         s.fault(Box::new(|_, _| None));
