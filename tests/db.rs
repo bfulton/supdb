@@ -31200,3 +31200,74 @@ mod empty_slots {
         db.close().unwrap();
     }
 }
+
+/// A key whose slot of a level-0 piece's hash table names no record is damage
+/// to a read and a count of it, in a store with a delete as in one with none,
+/// and never the older value a partition holds.
+#[test]
+fn a_damaged_slot_of_a_piece_beside_a_delete_answers_no_older_value() {
+    for with_delete in [false, true] {
+        let d = scratch("slot-beside-delete");
+        let opts = Options {
+            key_check: supdb::KeyCheck::Never,
+            // The test damages a segment by its name.
+            ..common::files(Options::default())
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for k in 0..200u32 {
+            db.append(format!("key-{k:05}").as_bytes(), b"old");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let settled = common::seg_names(&d);
+        // Out of order, so that they are a memtable's.
+        for k in (50..60u32).rev() {
+            db.append(format!("key-{k:05}").as_bytes(), b"new");
+        }
+        if with_delete {
+            db.delete(b"key-00100");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        wait_for("the piece", || db.levels().1 == 1);
+        db.crash();
+        let pieces: Vec<String> = common::seg_names(&d)
+            .into_iter()
+            .filter(|n| !settled.contains(n))
+            .collect();
+        assert_eq!(pieces.len(), 1, "premise: one piece: {pieces:?}");
+        let path = d.join(&pieces[0]);
+        let key = b"key-00055";
+        let mut b = std::fs::read(&path).unwrap();
+        let blob = supdb::Blob::open(supdb::VecBytes(b.clone())).unwrap();
+        let key_off = blob.index_offset() as usize;
+        let hdr = supdb::flatindex::Header::parse(&b[key_off..]).unwrap();
+        let tag = ((blob.key_hash().unwrap().hash(key) >> 56) | 1) << 56;
+        assert_eq!(blob.count(key).unwrap(), 1, "premise: the piece holds it");
+        for s in b[key_off + hdr.hash_off..][..hdr.hash_cap * 8]
+            .as_chunks_mut::<8>()
+            .0
+        {
+            let was = u64::from_le_bytes(*s);
+            if was != 0 && was >> 56 == tag >> 56 {
+                *s = (tag | 0xffff_fff0).to_le_bytes();
+            }
+        }
+        std::fs::write(&path, &b).unwrap();
+        let db = Db::open(&d, opts).unwrap();
+        assert_eq!(db.levels().1, 1, "premise: the piece stands");
+        for r in [db.read_all(key, common::vf(&mut |_| {})), db.count(key)] {
+            let e = r.expect_err("the damage answered");
+            assert!(
+                e.to_string().contains("does not read"),
+                "{with_delete}: {e}"
+            );
+        }
+        if with_delete {
+            assert_eq!(db.count(b"key-00100").unwrap(), 0, "the delete holds");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

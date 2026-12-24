@@ -3698,3 +3698,88 @@ fn a_superblock_naming_a_chunk_size_is_believed_or_refused() {
         }
     }
 }
+
+/// A key whose slot of the hash table a source by the piece declines is
+/// damage to a read of it, and not a key that is not there.
+#[test]
+fn a_slot_that_is_not_lent_is_damage_and_not_no_key() {
+    let path = common::scratch("slot-unlent").join("segment.supdb");
+    let want = build_opts(&path, 300, false, 256, false);
+    let bytes = std::fs::read(&path).unwrap();
+    let whole = Blob::open(VecBytes(bytes.clone())).expect("open whole");
+    let key_off = whole.index_offset() as usize;
+    let hdr = supdb::flatindex::Header::parse(&bytes[key_off..]).expect("the header");
+    let (key, _) = &want[200];
+    let h = whole.key_hash().expect("a key index").hash(key);
+    // The slot that names the key's record.
+    let dir = key_off + hdr.dir_off + 200 * 4;
+    let rec = u64::from(u32::from_le_bytes(bytes[dir..dir + 4].try_into().unwrap()));
+    let slots = bytes[key_off + hdr.hash_off..][..hdr.hash_cap * 8]
+        .as_chunks::<8>()
+        .0;
+    let slot = slots
+        .iter()
+        .position(|s| {
+            let s = u64::from_le_bytes(*s);
+            s != 0 && s >> 56 == ((h >> 56) | 1) && (s & ((1 << 56) - 1)) == rec
+        })
+        .expect("the key's slot");
+    let opts = BlobOptions {
+        verify_index: false,
+        ..BlobOptions::default()
+    };
+    let at = (key_off + hdr.hash_off + slot * 8) as u64;
+    let blob = Blob::open_with(Piecewise::refusing(bytes, 64, at), opts).expect("open");
+    for e in [
+        blob.read_all(key, |_| panic!("a value")),
+        blob.count(key),
+        blob.count_hashed(key, h),
+    ] {
+        let e = e.expect_err("a slot not lent answers no key");
+        assert!(e.to_string().contains("does not read"), "{e}");
+    }
+}
+
+/// A scan from any rank past the last key hands out nothing, over a source
+/// that lends whole, one that copies and one by the piece.
+#[test]
+fn a_scan_from_the_most_a_rank_can_be_is_empty() {
+    let path = common::scratch("rank-most").join("segment.supdb");
+    build(&path, 300, false);
+    let bytes = std::fs::read(&path).unwrap();
+    fn none<B: Bytes>(blob: &Blob<B>) {
+        for rank in [300, usize::MAX / 4 + 1, usize::MAX] {
+            for limit in [1, usize::MAX] {
+                assert_eq!(
+                    blob.scan_at(rank, limit, |_, _| panic!("a key")).unwrap(),
+                    0
+                );
+            }
+        }
+    }
+    none(&Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).unwrap());
+    none(&Blob::open(Copying(bytes.clone())).unwrap());
+    none(&Blob::open(Piecewise::new(bytes, 4080)).unwrap());
+}
+
+/// A key section whose header places its checksum row past its end is refused
+/// in those words by every reader, and names no piece.
+#[test]
+fn a_row_outside_its_section_is_named_and_not_a_piece() {
+    let path = common::scratch("row-outside").join("segment.supdb");
+    build(&path, 300, false);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let key_off = Blob::open(VecBytes(bytes.clone())).unwrap().index_offset() as usize;
+    bytes[key_off + 160] ^= 1;
+    for said in [
+        refusal(Blob::open(VecBytes(bytes.clone()))),
+        refusal(Blob::open(Copying(bytes.clone()))),
+        refusal(Blob::open(Piecewise::new(bytes.clone(), 4080))),
+    ] {
+        let said = said.expect("opened");
+        assert!(
+            said.contains("a checksum row outside its section"),
+            "{said}"
+        );
+    }
+}

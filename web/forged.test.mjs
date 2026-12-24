@@ -226,6 +226,30 @@ for (const [i, bytes] of objects.entries()) {
 }
 if (!keysOf.some((k) => k.length > 100)) fail("no segment holds a hundred keys", -1);
 
+// A record whose inline run is said to start so far past it that 32 bits wrap
+// to the bytes before it: a walk from its key says so, and hands out no other
+// bytes as the key's. Walked from every key, since a walk's loop for such
+// records is left at the first of another kind.
+let wrapped = 0;
+for (const bytes of objects) {
+  const v = new DataView(bytes.buffer);
+  for (let at = 4096; at + 20 <= bytes.length && wrapped < 100; at += 4) {
+    // One inline extent of values of one width: its block, its offset past
+    // the extents, its length, a word, and a count under the width's bit.
+    const fixed = v.getUint32(at + 16, true) >>> 30 === 1;
+    if (v.getUint32(at, true) !== 0xffffffff || v.getUint32(at + 4, true) !== 0 || !fixed) continue;
+    const b = bytes.slice();
+    new DataView(b.buffer).setUint32(at + 4, 0xffffffff - 20 - 7, true);
+    const r = await openMemory(wasm, b);
+    let said = 0;
+    for (let k = 0; k < r.keys; k++) said += r.exports.supdb_guided_scan(r.handle, k) >>> 0 === 0xffffffff;
+    if (said !== 1) fail(`a run that wraps is refused at ${said} keys and not at its own`, -1);
+    r.close();
+    wrapped++;
+  }
+}
+if (!wrapped) fail("no record to wrap", -1);
+
 for (let n = Number(first); n < Number(first) + Number(count); n++) {
   state = BigInt(n) << 20n;
   const i = under(objects.length);

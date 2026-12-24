@@ -541,7 +541,7 @@ fn in_object(v: &[(u64, u64)], object_len: u64) -> Result<()> {
 /// bytes at object offset `base`, once the row is held inside the section:
 /// a row offset past it is a damaged word, refused before it is summed.
 fn row_len(hdr: &flatindex::Header, sec_len: usize, base: u64) -> Result<usize> {
-    let outside = || corrupt("the key index names a checksum row outside its section");
+    let outside = || corrupt(ROW_OUTSIDE);
     if hdr.crc_off > sec_len {
         return Err(outside());
     }
@@ -551,6 +551,29 @@ fn row_len(hdr: &flatindex::Header, sec_len: usize, base: u64) -> Result<usize> 
         _ => Err(outside()),
     }
 }
+
+/// Whether a section at file offset `off` has its extents aligned where it is
+/// lent as the file lays it out. One written after a head reserve of an odd
+/// length has not, and is copied.
+fn lies_aligned(off: u64) -> bool {
+    off.is_multiple_of(std::mem::align_of::<Ext>() as u64)
+}
+
+/// A key section that fails its checksum row, as the verifiers name it: the
+/// piece `p`, or `usize::MAX` for a row that is not there to hold it to.
+#[cold]
+#[inline(never)]
+fn piece_fails(p: usize, sec_len: usize, crc_off: usize, shift: u32, base: u64) -> Error {
+    if p != usize::MAX {
+        return corrupt(&format!("key index checksum mismatch in piece {p}"));
+    }
+    match crc_off.checked_add(flatindex::checksum_row_len(crc_off, shift, base)) {
+        Some(end) if end <= sec_len => corrupt("the key index's checksum row does not read"),
+        _ => corrupt(ROW_OUTSIDE),
+    }
+}
+
+const ROW_OUTSIDE: &str = "the key index names a checksum row outside its section";
 
 /// The extension's places held to the ones the key section's header gives:
 /// a reader that opens by the extension and one that opens by the section
@@ -704,7 +727,7 @@ impl Sec {
         }
         if src
             .slice_at(off, len)
-            .is_some_and(|sl| flatindex::placed_as_in_file(sl, off))
+            .is_some_and(|sl| flatindex::placed_as_in_file(sl, off) && lies_aligned(off))
         {
             return Ok(Sec::Lent { off, len });
         }
@@ -811,7 +834,7 @@ fn verify_row_by_piece<B: Bytes>(
         return Ok(());
     }
     flatindex::verify_pieces_in(sec, crc_off, shift, base)
-        .map_err(|p| corrupt(&format!("key index checksum mismatch in piece {p}")))
+        .map_err(|p| piece_fails(p, sec.size(), crc_off, shift, base))
 }
 
 /// Everything `Blob::open` and `SparseBlob::open` check before either reads
@@ -1143,7 +1166,7 @@ pub struct Blob<B: Bytes> {
     open_ahead: (u64, u64),
     /// Which reader this is, for the thread's scratch: the decoded span it
     /// remembers is this reader's or nobody's.
-    id: u64,
+    id: ReaderId,
     /// The chunk size of the file's compressed blocks, as its superblock
     /// says it (`format::chunk_of`).
     chunk: usize,
@@ -1220,7 +1243,10 @@ impl Fetched {
 /// The longest run whose read leaves its buffers with the thread. A run
 /// past it is most of what was fetched and decoded for it, so the buffers
 /// serve no other key, and kept they would hold the longest run each thread
-/// ever read for as long as the thread lives.
+/// ever read for as long as the thread lives. A longer buffer a short run
+/// leaves, out of a longer block, serves the block's other keys: it goes with
+/// its reader (`ReaderId`), or at the next read the thread makes through
+/// another.
 const SCRATCH_KEEPS: usize = 1 << 20;
 
 thread_local! {
@@ -1238,6 +1264,40 @@ thread_local! {
 
 /// Reader ids, one per open.
 static NEXT_BLOB_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A reader's id, which takes what the thread that drops it holds of its
+/// blocks past `SCRATCH_KEEPS`.
+struct ReaderId(u64);
+
+impl ReaderId {
+    fn next() -> ReaderId {
+        ReaderId(NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed))
+    }
+}
+
+impl Drop for ReaderId {
+    fn drop(&mut self) {
+        // A thread at its own end has given its buffers back.
+        let _ = SCRATCH.try_with(|s| s.trim(|id| id != self.0));
+    }
+}
+
+impl Scratch {
+    /// The buffers past `SCRATCH_KEEPS` given back, but for those of a reader
+    /// `keep` answers for.
+    fn trim(&self, keep: impl Fn(u64) -> bool) {
+        let raw = self.raw.take();
+        if raw.buf.capacity() <= SCRATCH_KEEPS || raw.of.is_some_and(|(id, _)| keep(id)) {
+            self.raw.set(raw);
+        }
+        let dec = self.dec.take();
+        if dec.capacity() <= SCRATCH_KEEPS || self.dec_at.get().is_some_and(|at| keep(at.0)) {
+            self.dec.set(dec);
+        } else {
+            self.dec_at.set(None);
+        }
+    }
+}
 
 /// What a derived file that copies a segment's records (a form file of the z
 /// form, `db::zpages`) binds itself to, as the segment says it of itself:
@@ -1281,6 +1341,18 @@ pub struct ZSource {
     /// How the segment's key index hashes a key (`Blob::key_hash`), which a
     /// form file's filter of its keys hashes by.
     pub key_hash: flatindex::KeyHash,
+}
+
+/// `off` bytes past `at`, a place in a section: past every section's end where
+/// a word of 32 bits does not hold the sum.
+#[inline(always)]
+fn run_at(at: usize, off: u32) -> usize {
+    if cfg!(target_pointer_width = "64") {
+        return at + off as usize;
+    }
+    // The run's own length on top may wrap: its end is then below its start,
+    // and no slice.
+    at.checked_add(off as usize).unwrap_or(usize::MAX)
 }
 
 /// The walk of the common record -- one extent, inline, fixed width -- for
@@ -1352,7 +1424,7 @@ macro_rules! walk_fixed {
                     break;
                 }
                 (
-                    e_at + 20 + word(4) as usize,
+                    run_at(e_at + 20, word(4)),
                     word(8) as usize,
                     (count & !(Ext::TOMBSTONE | Ext::FIXED)) as usize,
                 )
@@ -1498,6 +1570,21 @@ macro_rules! indexed {
     };
 }
 
+/// Whether the values of `width` bytes that `runs` hold, run after run, each
+/// stand at or past the one before it as bytes.
+fn ascend(runs: &[&[u8]], width: usize) -> bool {
+    let of = |r: &[u8]| match width {
+        4 => (r.as_chunks::<4>().0).is_sorted_by_key(|v| u32::from_be_bytes(*v)),
+        8 => (r.as_chunks::<8>().0).is_sorted_by_key(|v| u64::from_be_bytes(*v)),
+        _ => r.chunks_exact(width).is_sorted(),
+    };
+    runs.iter().all(|r| of(r))
+        && runs.windows(2).all(|w| {
+            let last = w[0].chunks_exact(width).next_back();
+            last.is_none_or(|last| w[1].get(..width).is_none_or(|next| last <= next))
+        })
+}
+
 impl<B: Bytes> Blob<B> {
     /// Whether this file's blocks carry checksums: false for a file its
     /// writer wrote with `SegmentOptions::checksums` off, which says so in
@@ -1570,9 +1657,13 @@ impl<B: Bytes> Blob<B> {
                         },
                     );
                     if let Err(p) = verdict {
-                        return Err(crate::Error::from(corrupt(&format!(
-                            "key index checksum mismatch in piece {p}"
-                        ))));
+                        return Err(crate::Error::from(piece_fails(
+                            p,
+                            sec.len(),
+                            idx.crc_off,
+                            idx.piece_shift,
+                            sb.key_off,
+                        )));
                     }
                 }
             }
@@ -1607,7 +1698,7 @@ impl<B: Bytes> Blob<B> {
             block_sums: sb.flags & crate::format::SB_NO_BLOCK_SUMS == 0,
             opts,
             verified: verified.into_iter().map(AtomicU64::new).collect(),
-            id: NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            id: ReaderId::next(),
             chunk,
             decodes: AtomicU64::new(0),
             #[cfg(debug_assertions)]
@@ -1750,7 +1841,7 @@ impl<B: Bytes> Blob<B> {
     /// caller can be; the field stays, the decode scratch is keyed by it.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn id(&self) -> u64 {
-        self.id
+        self.id.0
     }
 
     pub fn keys(&self) -> usize {
@@ -2677,13 +2768,13 @@ impl<B: Bytes> Blob<B> {
     /// it is this reader's.
     fn dec_at(&self) -> Option<(u32, usize, usize)> {
         SCRATCH.with(|s| match s.dec_at.get() {
-            Some((id, b, lo, hi)) if id == self.id => Some((b, lo, hi)),
+            Some((id, b, lo, hi)) if id == self.id.0 => Some((b, lo, hi)),
             _ => None,
         })
     }
 
     fn set_dec_at(&self, at: Option<(u32, usize, usize)>) {
-        SCRATCH.with(|s| s.dec_at.set(at.map(|(b, lo, hi)| (self.id, b, lo, hi))));
+        SCRATCH.with(|s| s.dec_at.set(at.map(|(b, lo, hi)| (self.id.0, b, lo, hi))));
     }
 
     /// Verify only the chunks `lo..hi` of a block actually touches.
@@ -2834,7 +2925,10 @@ impl<B: Bytes> Blob<B> {
             if b > un || un > raw.len().saturating_mul(block::LZ4_MAX_RATIO) {
                 return Err(corrupt("extent runs past its block"));
             }
-            let mut dec = SCRATCH.with(|s| s.dec.take());
+            let mut dec = SCRATCH.with(|s| {
+                s.trim(|id| id == self.id.0);
+                s.dec.take()
+            });
             // What the buffer holds when the callback is called: what it
             // is put back under.
             let mut held = None;
@@ -2905,10 +2999,13 @@ impl<B: Bytes> Blob<B> {
         lent: &'b mut Option<Fetched>,
     ) -> Result<&'b [u8]> {
         let (at, n) = (block_at(&loc, span.start), span.len());
-        let held = lent.insert(SCRATCH.with(|s| s.raw.take()));
+        let held = lent.insert(SCRATCH.with(|s| {
+            s.trim(|id| id == self.id.0);
+            s.raw.take()
+        }));
         let skip = held
             .of
-            .filter(|&(id, from)| id == self.id && from <= at)
+            .filter(|&(id, from)| id == self.id.0 && from <= at)
             .and_then(|(_, from)| usize::try_from(at - from).ok())
             .filter(|&skip| skip.checked_add(n).is_some_and(|end| end <= held.buf.len()));
         if let Some(skip) = skip {
@@ -2920,7 +3017,7 @@ impl<B: Bytes> Blob<B> {
         if !loc.chunked {
             self.verify::<true>(id, loc, &held.buf, span.start, span.start, span.end)?;
         }
-        held.of = Some((self.id, at));
+        held.of = Some((self.id.0, at));
         Ok(&held.buf)
     }
 
@@ -3059,12 +3156,19 @@ impl<B: Bytes> Blob<B> {
         indexed!(self, |_sec, idx| Some(idx.key_hash()), None)
     }
 
-    /// `lookup` for a key whose index hash the caller has taken.
-    pub fn lookup_hashed(&self, key: &[u8], h: u64) -> Option<Exts<'_>> {
-        let Some((sec, idx)) = self.flat() else {
-            return self.lookup(key);
-        };
-        idx.lookup_full_hashed(sec, key, h).map(|(e, _)| e)
+    /// Whether a key whose index hash the caller has taken is deleted here:
+    /// `None` for a key this segment does not hold, and `Some(false)` where a
+    /// record or a slot that may be the key's does not read, which the read of
+    /// its values answers as damage.
+    #[cfg(not(target_family = "wasm"))]
+    #[inline]
+    pub(crate) fn tomb_hashed(&self, key: &[u8], h: u64) -> Option<bool> {
+        let tomb = |exts: &[Ext], _: &[u8]| exts.iter().any(|e| e.is_tombstone());
+        indexed!(
+            self,
+            |sec, idx| idx.with_lookup_or(sec, key, h, tomb, || Some(false)),
+            None
+        )
     }
 
     /// The key index's slot table as an address and a mask
@@ -3168,10 +3272,12 @@ impl<B: Bytes> Blob<B> {
     /// How many values two keys' ascending fixed-width runs have in common:
     /// a two-pointer walk over the runs where they lie, comparing `width`
     /// bytes at a time and copying nothing: the kernel an earlier comparison
-    /// found missing. Each key's extents must be fixed runs of `width` in
-    /// ascending value order (postings are) and the source must lend its
-    /// bytes; anything else falls back to decoding both lists, so the
-    /// answer is right either way and only the speed differs.
+    /// found missing. That walk is for lists of fixed runs of `width` that
+    /// ascend as bytes, as postings do -- integers in big-endian order --
+    /// over a source that lends its bytes. Any other lists are decoded, and
+    /// sorted where they do not ascend, so the answer is right either way and
+    /// only the speed differs: of a value a list holds several times, as many
+    /// are in common as the list with the fewer holds.
     pub fn intersect_fixed(&self, a: &[u8], b: &[u8], width: usize) -> crate::Result<u64> {
         let both = self.with_key(a, &mut |ea, ta| {
             let n = self.with_key(b, &mut |eb, tb| {
@@ -3194,11 +3300,13 @@ impl<B: Bytes> Blob<B> {
             self.fixed_runs(ea, ta, width)?,
             self.fixed_runs(eb, tb, width)?,
         ) {
-            (w, Some(ra), Some(rb)) if w > 0 => (ra, rb),
+            (w, Some(ra), Some(rb)) if w > 0 && ascend(&ra, w) && ascend(&rb, w) => (ra, rb),
             _ => {
                 let (mut va, mut vb) = (Vec::new(), Vec::new());
                 self.read_exts(ea, ta, |v| va.push(v.to_vec()))?;
                 self.read_exts(eb, tb, |v| vb.push(v.to_vec()))?;
+                va.sort_unstable();
+                vb.sort_unstable();
                 let (mut i, mut j, mut n) = (0, 0, 0u64);
                 while i < va.len() && j < vb.len() {
                     match va[i].cmp(&vb[j]) {
@@ -3825,11 +3933,13 @@ impl<B: Bytes> Blob<B> {
             // so a word read is one load: the count word was read as four
             // bytes and reassembled, nine instructions for one.
             let want = limit.saturating_sub(seen).min(nkeys.saturating_sub(rank));
-            let words = dir
-                .get(rank * 4..(rank + want) * 4)
-                .unwrap_or(&[])
-                .as_chunks::<4>()
-                .0;
+            // Past the last key `want` is 0, and the rank any number.
+            let words = match want {
+                0 => &[],
+                _ => dir.get(rank * 4..(rank + want) * 4).unwrap_or(&[]),
+            }
+            .as_chunks::<4>()
+            .0;
             walk_fixed!(
                 recs,
                 true,
@@ -4541,7 +4651,7 @@ impl<B: Bytes> SparseBlob<B> {
                 opts,
                 verified: verified.into_iter().map(AtomicU64::new).collect(),
                 open_ahead: (0, 0),
-                id: NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed),
+                id: ReaderId::next(),
                 chunk,
                 decodes: AtomicU64::new(0),
                 #[cfg(debug_assertions)]
@@ -4605,7 +4715,7 @@ impl<B: Bytes> SparseBlob<B> {
         let at = s.off + rel as u64;
         let lent = src
             .slice_at(at, len)
-            .filter(|sl| flatindex::placed_as_in_file(sl, at));
+            .filter(|sl| flatindex::placed_as_in_file(sl, at) && lies_aligned(s.off));
         if s.crcs.is_empty() {
             return match lent {
                 Some(sl) => Ok(sl),

@@ -3255,9 +3255,21 @@ impl SegmentWriter {
     /// a copy of the fence, so a sparse open whose first probe is that
     /// generous needs no second round trip. Must be set before the first
     /// key: changed after it, `finish` refuses. Costs `bytes` of file
-    /// whether or not they fill.
+    /// whether or not they fill, rounded up to a multiple of eight: the key
+    /// section starts where the reserve ends, and is read where it lies.
     pub fn set_head_reserve(&mut self, bytes: usize) {
+        let bytes = bytes
+            .checked_next_multiple_of(flatindex::SECTION_ALIGN)
+            .unwrap_or(bytes);
         self.late |= self.mode.is_some() && bytes != self.head_reserve;
+        self.head_reserve = bytes;
+    }
+
+    /// A test's: the reserve as given, rounded to nothing, as the writers of
+    /// earlier releases left it.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn set_head_reserve_unrounded(&mut self, bytes: usize) {
         self.head_reserve = bytes;
     }
 

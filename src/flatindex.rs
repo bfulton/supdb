@@ -3179,7 +3179,9 @@ impl FlatIndex {
 
     /// `with_lookup_hashed`, with `unread` asked at a slot of the key's tag
     /// whose record does not read, which may be the key's: `Some` is the
-    /// answer, and `None` goes on to the next slot.
+    /// answer, and `None` goes on to the next slot. A slot that does not read
+    /// itself, as one a source by the piece declines, ends the probe with its
+    /// answer, since what lies past it is not known.
     #[inline]
     pub(crate) fn with_lookup_or<'a, R, S: Sect<'a>>(
         &self,
@@ -3194,7 +3196,9 @@ impl FlatIndex {
         let tag = ((h >> 56) | 1) & 0xff;
         let mut s = first_slot(h, self.mask);
         for _ in 0..self.hash_cap {
-            let packed = hash.u64_at(s * SLOT)?;
+            let Some(packed) = hash.u64_at(s * SLOT) else {
+                return unread();
+            };
             if packed == 0 {
                 return None;
             }

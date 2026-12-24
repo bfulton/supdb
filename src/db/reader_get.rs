@@ -1954,18 +1954,20 @@ impl Reader {
             if !seg.tombs {
                 continue;
             }
-            let exts = match words.held(l0.len() - 1 - i, seg, key) {
+            // A piece whose record for the key does not read is held: the
+            // value pass or the count asks it, and answers the damage.
+            let tomb = match words.held(l0.len() - 1 - i, seg, key) {
                 None => None,
-                Some(w) => seg.raw().lookup_hashed(key, seg.bits(w)),
+                Some(w) => seg.raw().tomb_hashed(key, seg.bits(w)),
             };
             if i < 64 {
-                if exts.is_some() {
+                if tomb.is_some() {
                     probed.held |= 1 << i;
                 } else {
                     probed.absent |= 1 << i;
                 }
             }
-            if exts.is_some_and(|exts| exts.iter().any(|e| e.is_tombstone())) {
+            if tomb == Some(true) {
                 return (1 + i, probed);
             }
         }
