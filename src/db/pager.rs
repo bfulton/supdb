@@ -35,7 +35,7 @@
 //!
 //! What the cache holds is counted by the page (`Paged::pages`): a chunk
 //! read far from any other is the two pages it lies in, and counted by its
-//! own bytes a cache of such chunks held nearly twice what it was told.
+//! own bytes a cache of such chunks holds more memory than it was told.
 //!
 //! A reader holds what it was lent for the length of its operation, and
 //! nothing says where in the mapping that is. So a unit is given back in
