@@ -376,6 +376,9 @@ pub struct Report {
     /// does not (`gone`): each fails the row, since a cell that is not
     /// there is worse than no window and would be named by nothing else.
     pub gone: Vec<String>,
+    /// Where the row holds less than its run was asked for
+    /// (`Row::falls_short`): each fails the row, whatever it does hold.
+    pub unfinished: Vec<String>,
     /// The limit the row's mixes ran under, where it had one
     /// (`Row::pass_limit_secs`), with the passes it cut: a row whose
     /// mixes stopped at a limit is no row of the series, and fails.
@@ -427,12 +430,14 @@ impl Report {
 
     /// Whether the row is no whole measurement, whatever its cells read: a
     /// cold cell refused in every rep, a pass that did nothing or did not last
-    /// its minimum, or an engine cell the series holds and the row lacks.
+    /// its minimum, an engine cell the series holds and the row lacks, or a
+    /// size or a rep its run was asked for and did not reach.
     pub fn partial(&self) -> bool {
         !self.cold_refused_every_rep.is_empty()
             || !self.empty.is_empty()
             || !self.short.is_empty()
             || !self.gone.is_empty()
+            || !self.unfinished.is_empty()
     }
 
     /// A floor or a comparator below its window is the machine, never the
@@ -705,6 +710,11 @@ impl Report {
                 self.gone.len(),
                 if self.gone.len() == 1 { "" } else { "s" },
                 self.gone.join("; ")
+            ));
+        }
+        for short in &self.unfinished {
+            out.push_str(&format!(
+                "UNFINISHED: the row falls short of what its run was asked for: {short}\n"
             ));
         }
         if let Some((limit, cut)) = self.limited {
@@ -1175,6 +1185,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
             &prior.iter().map(|(k, v)| (k.clone(), v.len())).collect(),
             &TAKEN_AWAY,
         ),
+        unfinished: row.falls_short(),
         limited: row.pass_limit_secs.map(|l| (l, row.cut.len())),
         share,
     })
@@ -1345,6 +1356,37 @@ mod tests {
             commits: Default::default(),
             fresh_process: None,
             measurements: vec![m("reads_per_s", "reads/s", reads), m("p99_us", "µs", p99)],
+        }
+    }
+
+    /// A row that holds fewer reps than its run was asked for is no whole
+    /// measurement, whether its cells were judged or not and cut by plan or
+    /// not, and one that holds them all is.
+    #[test]
+    fn a_row_short_of_what_its_run_was_asked_for_ends_4() {
+        let (dir, rows) = fixture(MIN_HISTORY);
+        let mut new = rows[0].clone();
+        new.utc = "20270101T000000Z".into();
+        let reps = new.measurements[0].samples.len();
+        let mut asked = |reps| {
+            new.asked = Some(crate::row::Asked {
+                bottom: 10_000,
+                top: 10_000,
+                reps,
+            });
+            [gate(&new, &dir), gate_cut(&new, &dir, None)].map(Result::unwrap)
+        };
+        for r in asked(reps) {
+            assert_ne!(r.exit_code(), 4, "{}", r.render());
+        }
+        for r in asked(reps + 1) {
+            assert_eq!(r.exit_code(), 4);
+            assert!(r.failed() && r.gone.is_empty());
+            let said = r.render();
+            assert!(
+                said.contains("UNFINISHED: ") && said.contains("reps asked for"),
+                "{said}"
+            );
         }
     }
 

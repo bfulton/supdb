@@ -835,9 +835,6 @@ fn cmd_gate(a: Args) -> i32 {
     match judged {
         Ok(rep) => {
             print!("{}", rep.render());
-            for short in row.falls_short() {
-                println!("falls short of what its run was asked for: {short}");
-            }
             rep.exit_code()
         }
         Err(e) => {
