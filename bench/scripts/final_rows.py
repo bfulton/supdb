@@ -201,6 +201,11 @@ WRITES = {
 }
 
 
+# What no arm is held to the reps of: a rep may leave a snapshot's hold out,
+# and a run's own record is of no pass.
+NO_PASS = "snapshot-hold", "bound-start"
+
+
 def written(arm, passes, limit):
     """The workloads the passes of a plan write for an arm: FASTER and
     RocksDB's PlainTable scan nothing, FASTER opens nothing after a crash and
@@ -238,7 +243,7 @@ def short_of(found, arms, rungs, passes, limit):
     # is held to what it holds at any rung.
     of = {a: written(a, passes, limit) for a in arms if not a.startswith("supdb-v0")}
     for a, _, w in reps:
-        if a.startswith("supdb-v0"):
+        if a.startswith("supdb-v0") and w not in NO_PASS:
             of.setdefault(a, set()).add(w)
     dead = {(k["arm"], k["size"]) for k in found.get("killed", []) if not k.get("retaken")}
     said = {(k["arm"], k["size"], "memory") for k in found.get("memory_killed", [])}
@@ -744,6 +749,8 @@ def self_test():
     cell = {"arm": "supdb-v0", "size": 1, "workload": "read", "quantity": "ops_1t", "samples": [1.0] * 3}
     v0 = lambda *ms: short_of({"asked": {"reps": 3}, "measurements": ms}, ["supdb-v0"], [1, 2], ["load"], None)
     assert v0() == [] and v0(cell, {**cell, "size": 2}) == []
+    for w in NO_PASS:
+        assert v0({**cell, "workload": w, "samples": [1.0]}) == [], w
     assert v0(cell) == ["it has 0 of 3 reps of read of supdb-v0 at 2"]
     assert v0(cell, {**cell, "size": 2, "samples": [1.0]}) == ["it has 1 of 3 reps of read of supdb-v0 at 2"]
     # What each arm writes of a plan, as a run of every arm wrote it.
