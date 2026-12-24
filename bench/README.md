@@ -95,7 +95,7 @@ A cell is one measure of one workload at one size against one competitor. It is 
 
 <!-- printed: what chance decides -->
 
-How much of this is chance shows between two arms that do the same work: Supdb, and Supdb with its second layout off, in memory, where none is built. Of 345 rates and latencies between them the rule calls 21 won or lost and another 185 a mixed win or loss. The cells of an arm's round move together: taken a round at a time, all rates at once, the first stands at 0.93x to 1.04x of the second. So a verdict rests on its rounds, and many cells that agree are not as many pieces of evidence.
+How much of this is chance shows between two arms that do the same work: Supdb, and Supdb with its second layout off, in memory, where none is built. Of 345 rates and latencies between them the rule calls 21 won or lost and another 185 a mixed win or loss. The cells of an arm's round move together: taken a round at a time, one repetition at one size with all its rates at once, the first stands at 0.81x to 1.14x of the second. So a verdict rests on its rounds, and many cells that agree are not as many pieces of evidence.
 
 <!-- /printed -->
 

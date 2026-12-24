@@ -1773,7 +1773,7 @@ fn chance(rows: &[Row]) -> Result<String, String> {
         "How much of this is chance shows between two arms that do the same work: Supdb, and Supdb \
          with its second layout off, in memory, where none is built. Of {} rates and latencies \
          between them the rule calls {} won or lost and another {} a mixed win or loss. The cells of an arm's round move together: \
-         taken a round at a time, all rates at once, the first stands at {:.2}x to {:.2}x of the \
+         taken a round at a time, one repetition at one size with all its rates at once, the first stands at {:.2}x to {:.2}x of the \
          second. So a verdict rests on its rounds, and many cells that agree are not as many pieces \
          of evidence.",
         count(cells.len()),
@@ -1784,8 +1784,9 @@ fn chance(rows: &[Row]) -> Result<String, String> {
     ))
 }
 
-/// One arm's rates over another's a round at a time: the geometric mean over
-/// every rate both hold in as many samples as the row's rounds, but those
+/// One arm's rates over another's a round at a time, a round being one rep of
+/// each arm at one size: the geometric mean over every rate both hold at that
+/// size in as many samples as the row's rounds, but those
 /// that are no cell (`cells::diagnostic`): a rate offered is alike by its
 /// offer.
 fn rounds_beside(r: &Row, a: &str, b: &str) -> Vec<f64> {
@@ -1801,10 +1802,14 @@ fn rounds_beside(r: &Row, a: &str, b: &str) -> Vec<f64> {
             .collect()
     };
     let (a, b) = (rates(a), rates(b));
-    (0..reps)
-        .filter_map(|i| {
+    let sizes: BTreeSet<Option<u64>> = a.keys().map(|k| k.2).collect();
+    sizes
+        .into_iter()
+        .flat_map(|size| (0..reps).map(move |i| (size, i)))
+        .filter_map(|(size, i)| {
             let by: Vec<f64> = a
                 .iter()
+                .filter(|(k, _)| k.2 == size)
                 .filter_map(|(k, mine)| Some(mine[i] / b.get(k)?[i]))
                 .collect();
             Factor::of(&by).map(|f| f.mean)
@@ -4989,6 +4994,27 @@ mod tests {
         );
         assert!(said.contains(" at 1.00x to 2.00x of the second."), "{said}");
         assert!(chance(&[bounded]).is_err());
+    }
+
+    /// A round is of one size: two sizes whose rounds lean opposite ways are
+    /// two rounds each, and are not averaged into none.
+    #[test]
+    fn a_round_is_of_one_size() {
+        let mut ms = Vec::new();
+        for size in [10_000, 30_000] {
+            for arm in ["supdb", "supdb-nozpages"] {
+                ms.push((arm, Durable, "read", "reads_per_s", size, 1.0));
+            }
+        }
+        let mut r = row(&ms);
+        r.measurements[0].samples = vec![2.0, 1.0, 1.0];
+        r.measurements[2].samples = vec![0.5, 1.0, 1.0];
+        assert_eq!(
+            rounds_beside(&r, "supdb", "supdb-nozpages"),
+            [2.0, 1.0, 1.0, 0.5, 1.0, 1.0]
+        );
+        let said = chance(&[r]).unwrap();
+        assert!(said.contains(" at 0.50x to 2.00x of the second."), "{said}");
     }
 
     /// The rounds of two equal arms are read by the rates that are cells: the
