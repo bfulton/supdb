@@ -1721,6 +1721,7 @@ impl<'a> CodedRec<'a> {
 }
 
 pub const REC_CUT: ZError = ZError::Walk("a coded record does not parse");
+const PREFIX_PAST: ZError = ZError::Walk("a coded record's prefix is longer than the first head");
 
 pub fn coded_rec(payload: &[u8], count: usize, i: usize) -> Result<CodedRec<'_>, ZError> {
     if i >= count || count > ZMAX_COUNT || payload.len() < 2 * count {
@@ -1912,9 +1913,7 @@ pub fn check_coded_group(
         let r = coded_rec(payload, count, i)?;
         ulen = ulen.checked_add(r.ulen).ok_or(REC_CUT)?;
         if !coded_key_into(head0, &r, &mut cur) {
-            return Err(ZError::Walk(
-                "a coded record's prefix is longer than the first head",
-            ));
+            return Err(PREFIX_PAST);
         }
         if i == 0 && first.is_some_and(|f| f != cur.as_slice()) {
             return Err(ZError::Walk("the first key is not the one named for it"));
@@ -1935,8 +1934,8 @@ pub fn check_coded_group(
 
 /// The key of a coded record, `head_i[4..]`, compared with `key` without
 /// assembling it: the part the shared prefix holds, then the suffix's. The
-/// prefix is within the first head: the caller has checked it, as
-/// `check_coded_group` has for every record of a verified group.
+/// prefix is within the first head: the caller has checked it, whatever
+/// `check_coded_group` found of the group when its page was first read.
 pub fn cmp_coded_key(head0: &[u8], r: &CodedRec<'_>, key: &[u8]) -> Ordering {
     let a = &head0[r.plen.min(4)..r.plen];
     let b = &r.suffix[4usize.saturating_sub(r.plen)..];
@@ -1963,6 +1962,11 @@ pub fn record_group_seek(payload: &[u8], count: usize, key: &[u8]) -> Result<Gro
             payload[2 * index],
             payload[2 * index + 1],
         ]));
+        // Of a page verified once whose bytes have changed since, as the
+        // walks of a coded group ask it.
+        if r.plen > head0.len() {
+            return Err(PREFIX_PAST);
+        }
         match cmp_coded_key(head0, &r, key) {
             Ordering::Less => {}
             Ordering::Equal => {
@@ -5729,6 +5733,13 @@ mod tests {
         refused(&p, "a prefix past the first head");
         let mut b = GroupBuf::new();
         assert!(decode_record(&p, count, 2, &mut b).is_err());
+        // By a byte, of a record that parses: only its prefix is wrong.
+        let head0 = coded_first(&payload, count).unwrap().0.len();
+        p[plen_at] = head0 as u8 + 1;
+        let r = coded_rec(&p, count, 2).expect("premise: it parses");
+        assert!(r.plen > head0, "premise");
+        let sought = record_group_seek(&p, count, b"0000000000000003");
+        assert!(sought.is_err(), "sought to {sought:?}");
         // An image length that is not whole words, and one the tail passes.
         let mut p = payload.clone();
         let (_, _, ulen_at, _) = fields_of(&payload, 1);
