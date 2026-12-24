@@ -133,6 +133,59 @@ pub fn meet() {
     SPUN_US.fetch_add(crate::run::thread_cpu_us() - cpu, SeqCst);
 }
 
+/// The clock of what lasts a few turns on the CPU, a load, one of its
+/// commits and an open: the time since it was started and, in a duet, less
+/// what this thread waited for the CPU since. The sides take turns of about
+/// four milliseconds, so by the clock on the wall what lasts a little longer
+/// than a turn waits out a whole one of the other's, and one part in twenty
+/// more of work can read as twice the time. A wait for the device or for
+/// another thread is no wait for the CPU, and stays.
+#[derive(Clone, Copy)]
+pub struct Clock {
+    at: Instant,
+    waited: Option<Duration>,
+}
+
+impl Clock {
+    // The count is read inside the clock at both ends, so that a turn lost
+    // between the two is left in the time and never taken out of the work.
+    pub fn start() -> Clock {
+        let at = Instant::now();
+        let waited = on().then(waited);
+        Clock { at, waited }
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        let waits = self.waited.map_or(Duration::ZERO, |w| waited() - w);
+        self.at.elapsed().saturating_sub(waits)
+    }
+}
+
+/// How long this thread has been able to run and had no CPU, by the kernel's
+/// count.
+fn waited() -> Duration {
+    use std::os::unix::fs::FileExt as _;
+    thread_local! {
+        static COUNT: std::fs::File = std::fs::File::open("/proc/thread-self/schedstat")
+            .expect("the kernel's count of a thread's waits for the CPU");
+    }
+    let mut line = [0u8; 96];
+    let n = COUNT
+        .with(|f| f.read_at(&mut line, 0))
+        .expect("the kernel's count of a thread's waits for the CPU");
+    let line = String::from_utf8_lossy(&line[..n]);
+    waited_in(&line).unwrap_or_else(|| panic!("the kernel counts no waits: {line:?}"))
+}
+
+/// The second of `schedstat`'s three: the nanoseconds a thread was on the CPU,
+/// those it waited for it, and its turns. A thread that reads its own is in
+/// one, so none is a kernel that does not count.
+fn waited_in(line: &str) -> Option<Duration> {
+    let mut of = line.split_ascii_whitespace().map(|w| w.parse::<u64>().ok());
+    let (_ran, waited, turns) = (of.next()??, of.next()??, of.next()??);
+    (turns > 0).then(|| Duration::from_nanos(waited))
+}
+
 /// This side has made the pass it is in; whether the other has too.
 pub fn made() -> bool {
     let Some(d) = duet() else { return true };
@@ -242,5 +295,67 @@ mod tests {
         let t = Instant::now();
         meet();
         assert!(t.elapsed().as_secs() < 5, "slept to the next round's time");
+    }
+
+    /// Two sides that each work for forty milliseconds on one CPU: by the
+    /// wall each has the other's turns too, by the clock its own work.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_clock_of_a_side_is_less_the_others_turns() {
+        const WORK_US: u64 = 40_000;
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        // SAFETY: a set of CPUs is bits, none of them set.
+        let mut may: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: this thread's own set, read into one of the size it is told.
+        assert_eq!(unsafe { libc::sched_getaffinity(0, size, &mut may) }, 0);
+        let cpu = (0..libc::CPU_SETSIZE as usize)
+            // SAFETY: a CPU a set has a bit for.
+            .find(|c| unsafe { libc::CPU_ISSET(*c, &may) })
+            .expect("a CPU this thread may have");
+        let page = page("clock");
+        let side = |side: usize| {
+            thread_is(&page, side);
+            // SAFETY: as above.
+            let mut one: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            // SAFETY: a CPU a set has a bit for.
+            unsafe { libc::CPU_SET(cpu, &mut one) };
+            // SAFETY: a set on the stack, of the size it is told.
+            assert_eq!(unsafe { libc::sched_setaffinity(0, size, &one) }, 0);
+            meet();
+            let (clock, wall) = (Clock::start(), Instant::now());
+            let had = crate::run::thread_cpu_us();
+            while crate::run::thread_cpu_us() - had < WORK_US {
+                std::hint::spin_loop();
+            }
+            (clock.elapsed(), wall.elapsed())
+        };
+        let of = std::thread::scope(|s| {
+            let a = s.spawn(|| side(0));
+            let b = s.spawn(|| side(1));
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        let work = Duration::from_micros(WORK_US);
+        for (clock, wall) in of {
+            assert!(wall > work.mul_f64(1.3), "no turn was the other's: {of:?}");
+            assert!(clock >= work, "less than its work: {of:?}");
+            assert!(clock < wall.mul_f64(0.8), "with the other's turns: {of:?}");
+        }
+    }
+
+    #[test]
+    fn a_kernel_that_counts_no_waits_is_told_from_a_thread_that_had_none() {
+        let ns = |n| Some(Duration::from_nanos(n));
+        assert_eq!(waited_in("5003 4202 7\n"), ns(4202));
+        assert_eq!(waited_in("5003 0 1\n"), ns(0));
+        for none in ["0 0 0\n", "5003 4202\n", "5003 - 7\n", ""] {
+            assert_eq!(waited_in(none), None, "{none:?}");
+        }
+    }
+
+    /// Outside a duet the clock is the wall's.
+    #[test]
+    fn a_clock_outside_a_duet_takes_nothing_out() {
+        assert!(!on());
+        assert!(Clock::start().waited.is_none());
     }
 }

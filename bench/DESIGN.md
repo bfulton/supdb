@@ -898,6 +898,14 @@ of its turn on the CPU and then wait out a whole one of the other's, and a
 load of two turns would read a third slower for what was done before its
 clock.
 
+A load, each of its commits and an open last a few turns or less, and the
+clock of each is less what its thread waited for the CPU, able to run, by the
+kernel's own count (`/proc/thread-self/schedstat`). By the wall an open a
+little longer than a turn waits out a whole one of the other side's, and one
+part in twenty more of work can read as twice the time. What the thread waits
+for the device or for another thread is in the time. A pass of two hundred
+milliseconds or more has the turns of both in it and is timed by the wall.
+
 - **A test** is an arm, a pass and a size, run alone, so that one that failed
   can be run first. A run is one rep of it, without the machine's floors.
 - **One suite** is over both engines: the head's, or the base's where the
