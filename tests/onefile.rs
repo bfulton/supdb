@@ -1298,6 +1298,47 @@ fn a_close_lists_what_was_built_since_the_last_landing_in(small: fn(bool) -> Opt
     assert_eq!(dump(&db), model);
 }
 
+/// A failure of the segment work's is `close`'s answer on both sides of the
+/// settle inside it. Before it, a flush's slot whose sync fails is the
+/// flush's answer or the settle's. Past it, the slot of the close's own look
+/// at the table (`Maint::one_look`), which lists the form files built since
+/// the last landing, is written while the segment work stops, with no call
+/// after it to hear of its failure but this one. Either way the store opens
+/// with every commit.
+#[test]
+fn a_close_answers_a_slot_that_fails_before_its_settle_and_one_past_it() {
+    for past in [false, true] {
+        let d = scratch(&format!("close-answers-{past}"));
+        let opts = || Options {
+            zpages: supdb::ZPages::Always,
+            zpages_min_bytes: 0,
+            scan_block_cache: false,
+            ..small(false)
+        };
+        let mut model = BTreeMap::new();
+        let mut db = Db::create(&d, opts()).unwrap();
+        load(&mut db, &mut model, 4000, "a");
+        if past {
+            db.flush().unwrap();
+            db.settle().unwrap();
+            db.zpages_settle().unwrap();
+            let c = db.stats().one.unwrap();
+            assert!(
+                c.files > c.listed,
+                "premise: form files no manifest lists: {c:?}"
+            );
+        }
+        db.fail_next_slot_sync();
+        let closed = db.close();
+        assert!(
+            matches!(&closed, Err(e) if e.kind() == supdb::ErrorKind::Kept),
+            "past the settle {past}: {closed:?}"
+        );
+        let db = Db::open(&d, opts()).unwrap();
+        assert_eq!(dump(&db), model, "past the settle {past}: reopened");
+    }
+}
+
 /// A place whose first page is not the file the slot listed there is
 /// refused by the slot's own row (`One::on_device`), in the words a
 /// missing file is refused in, before a segment is opened: what an open

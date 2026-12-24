@@ -2814,11 +2814,32 @@ impl Db {
     /// Every thread the store made is joined before close returns, and
     /// before a drop does.
     ///
+    /// Close is the store's last call, and answers what a call after it
+    /// would have: a failure of the segment work's, a merge's or a kept one
+    /// (`ErrorKind::Kept`), met before the flush and the settle or after
+    /// them, while that work stops. An error from the flush or the settle
+    /// leaves the commits as that failure leaves them (`SyncPolicy`); past
+    /// them every commit is durable whatever close answers, and what failed
+    /// is work the next open does again.
+    ///
     /// A handle's read goes on past the close, over the store as it ended.
     /// Its write (`Reader::put`) is refused once the store has closed or
     /// dropped, and from inside the close.
     pub fn close(mut self) -> crate::Result<()> {
-        self.close_inner().map_err(crate::Error::from)
+        self.close_inner()?;
+        self.close_ended()
+    }
+
+    /// The close past its settle: the store dropped, which joins every
+    /// thread of it, and then the failure the segment work left for a call
+    /// after its last one (`Shared::maint_err`), which no call would hear.
+    pub(super) fn close_ended(self) -> crate::Result<()> {
+        let shared = self.shared.clone();
+        drop(self);
+        match shared.take_maint_err() {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn close_inner(&mut self) -> Result<()> {

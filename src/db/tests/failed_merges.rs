@@ -289,6 +289,50 @@ fn a_store_of_no_partitions_over_a_damaged_piece_goes_on_committing() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A merge in flight past the close's settle, which the segment work joins
+/// as it stops, that fails is the close's answer: no call comes after it.
+/// Every commit stays, and one that ends whole is no answer.
+#[test]
+fn a_close_answers_a_merge_that_fails_past_its_settle() {
+    for damaged in [true, false] {
+        let d = scratch(&format!("close-{damaged}"));
+        let mut model = Model::new();
+        let laying = || Options {
+            l0_trigger: 100,
+            ..opts()
+        };
+        let mut db = Db::create(&d, laying()).unwrap();
+        for round in 0..2 {
+            write(&mut db, &mut model, 0..600, round);
+            landed(&mut db);
+        }
+        let bad = live(&db).pop().unwrap();
+        drop(db);
+        if damaged {
+            damage(&d, &bad);
+        }
+        let mut db = Db::open(&d, opts()).unwrap();
+        db.scan(b"", 1, |_, _| ()).unwrap();
+        db.with_maint(|m| {
+            m.idle_plan();
+            assert_eq!(m.compacting.len(), 1, "premise: a merge in flight");
+            Ok(())
+        })
+        .unwrap();
+        // The close from its settle's answer on.
+        let closed = db.close_ended();
+        if damaged {
+            let e = closed.expect_err("the merge's failure").to_string();
+            assert!(e.contains(&bad), "{e}");
+        } else {
+            closed.unwrap();
+            let db = Db::open(&d, opts()).unwrap();
+            holds(&db, &model, "reopened");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A flush that leaves the merges to the background answers a range it
 /// can schedule none for, since an input of it is refused.
 #[test]

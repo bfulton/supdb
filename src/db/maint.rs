@@ -1075,14 +1075,13 @@ impl Maint {
         // which tells them from the live set by the manifest; one that
         // failed gives back what it wrote, as at its landing.
         for m in std::mem::take(&mut self.compacting) {
-            match m.handle.join() {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => drop(self.merge_failed(m.inputs, &m.taken, e)),
-                Err(_) => {
-                    let e = std::io::Error::other("compaction thread panicked");
-                    drop(self.merge_failed(m.inputs, &m.taken, e));
-                }
-            }
+            let e = match m.handle.join() {
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => e,
+                Err(_) => std::io::Error::other("compaction thread panicked"),
+            };
+            let e = self.merge_failed(m.inputs, &m.taken, e);
+            self.post(e);
         }
         self.join_finishes();
         if self.pending_on()
@@ -1097,6 +1096,9 @@ impl Maint {
             // pending slot, which the open verifies. The state is read
             // inside an operation, as every read of it is.
             let op = self.op();
+            // A slot that fails is kept where it fails (`slot_failed`),
+            // here and below, which is the close's answer
+            // (`Db::close_ended`).
             let _ = self.publish();
             drop(op);
         }
@@ -1118,7 +1120,11 @@ impl Maint {
             self.shared
                 .form_joining
                 .store(true, AtomicOrdering::Release);
-            b.job.join();
+            // A build past its last look at the cancel syncs its file: a
+            // failure of that sync is kept, as one collected is.
+            if let Some(e) = b.job.join() {
+                self.keep_sync_failure(&e);
+            }
         }
         if let Some(s) = self.z_sampling.take() {
             let _ = s.handle.join();

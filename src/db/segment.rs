@@ -849,11 +849,15 @@ impl ZJob {
         }
     }
 
-    pub(super) fn join(self) {
-        let _ = match self {
-            ZJob::Build(h) => h.join().map(|_| ()),
-            ZJob::Warm(h) => h.join().map(|_| ()),
-        };
+    /// Joined, with the failure of a build that had one.
+    pub(super) fn join(self) -> Option<std::io::Error> {
+        match self {
+            ZJob::Build(h) => h.join().ok()?.err(),
+            ZJob::Warm(h) => {
+                let _ = h.join();
+                None
+            }
+        }
     }
 }
 

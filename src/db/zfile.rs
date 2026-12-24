@@ -7840,8 +7840,8 @@ impl BuildPlan {
 /// build and loop the rebuild.
 ///
 /// The file is written to `out` with `.tmp` appended, in pieces, the
-/// resident part and the trailer last, and renamed into place, unsynced: a
-/// derived file the store regenerates. The raw records are dropped from the
+/// resident part and the trailer last, synced and renamed into place
+/// (`name_built`). The raw records are dropped from the
 /// page cache behind the walk, a window at a time, where the plan says so.
 ///
 /// A partition is declined, with no file written, for a record region
