@@ -1,6 +1,6 @@
 //! What the first scan after a burst beside point reads costs, with the scans
-//! and the whole read after it: the price of a burst left for the next scan
-//! to file (`supdb::Options::bursts_stand_down`).
+//! and the whole read after it: the price of a burst left for the next scans
+//! to file or build again (`supdb::Options::bursts_stand_down`).
 //!
 //!   first_scan SIZE ROUNDS PCT[,PCT...] ARM...
 //!
@@ -11,10 +11,11 @@
 //! random, a thousand a commit with a thousand uniform point reads after
 //! each; and straight after it two thousand scans of a hundred entries from
 //! random keys, each timed, and one read of the whole store. The writer's
-//! own handle makes every read, or, with `FIRST_SCAN_HANDLE=1`, the handle a
-//! reading thread would hold (`Engine::thread_reader`), which looks at the
-//! last commit before the reads that follow it. Not for LMDB, which holds a
-//! thread to one read transaction.
+//! own handle makes every read; with `FIRST_SCAN_HANDLE=points` the point
+//! reads go through the handle a reading thread would hold
+//! (`Engine::thread_reader`), which looks at the last commit before the
+//! reads that follow it, and with `FIRST_SCAN_HANDLE=all` the scans as well.
+//! Neither is for LMDB, which holds a thread to one read transaction.
 //!
 //! A line a burst as it ends, and then each arm's medians over the rounds:
 //! the burst with its point reads, in milliseconds a thousand writes; the
@@ -41,9 +42,11 @@ const COLUMNS: [&str; 6] = [
     "whole ms",
 ];
 
-/// The reads, through the writer's own handle or through another.
+/// The reads, through the writer's own handle or through another, which may
+/// make the scans as well as the point reads.
 struct Reads {
     handle: Option<Box<dyn ThreadReader>>,
+    scans: bool,
 }
 
 impl Reads {
@@ -61,8 +64,8 @@ impl Reads {
     }
     fn range(&mut self, e: &mut dyn Engine, from: &[u8]) -> usize {
         match &mut self.handle {
-            Some(h) => h.range(from, ENTRIES).unwrap(),
-            None => e.range(from, ENTRIES).unwrap(),
+            Some(h) if self.scans => h.range(from, ENTRIES).unwrap(),
+            _ => e.range(from, ENTRIES).unwrap(),
         }
     }
     /// The store read whole, in milliseconds.
@@ -78,7 +81,7 @@ impl Reads {
 }
 
 /// One ARM's store loaded and taken through the bursts: a line for each.
-fn round(arm: &str, size: u64, pcts: &[f64], by_handle: bool, seed: u64) -> Vec<[f64; 6]> {
+fn round(arm: &str, size: u64, pcts: &[f64], by: &str, seed: u64) -> Vec<[f64; 6]> {
     let dir = std::env::temp_dir().join(format!("first-scan-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -98,7 +101,8 @@ fn round(arm: &str, size: u64, pcts: &[f64], by_handle: bool, seed: u64) -> Vec<
     e.sync().unwrap();
     e.settle().unwrap();
     let mut reads = Reads {
-        handle: by_handle.then(|| (e.thread_reader().unwrap())().unwrap()),
+        handle: (by != "writer").then(|| (e.thread_reader().unwrap())().unwrap()),
+        scans: by == "all",
     };
     reads.whole(e.as_mut(), size);
     reads.whole(e.as_mut(), size);
@@ -162,13 +166,14 @@ fn main() {
         .map(|p| p.parse().expect("PCT"))
         .collect();
     let arms = &args[3..];
-    let by_handle = std::env::var("FIRST_SCAN_HANDLE").is_ok_and(|v| v == "1");
+    let by = std::env::var("FIRST_SCAN_HANDLE").unwrap_or("writer".into());
+    assert!(["writer", "points", "all"].contains(&by.as_str()), "{by}");
     // An arm's lines, by burst and by round.
     let mut rows = vec![vec![Vec::new(); pcts.len()]; arms.len()];
     for r in 0..rounds {
         for i in 0..arms.len() {
             let a = (r + i) % arms.len();
-            let bursts = round(&arms[a], size, &pcts, by_handle, 11 + r as u64);
+            let bursts = round(&arms[a], size, &pcts, &by, 11 + r as u64);
             for (p, row) in bursts.into_iter().enumerate() {
                 line(&format!("round {r}"), &arms[a], pcts[p], &row);
                 rows[a][p].push(row);

@@ -3451,7 +3451,7 @@ impl Reader {
         self.scan_tick(1, t);
         if use_cache && moved {
             let t = self.tick_start();
-            self.settle_pending()?;
+            self.settle_or_drop()?;
             self.scan_tick(2, t);
         }
         let t = self.tick_start();

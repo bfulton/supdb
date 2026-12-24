@@ -1677,13 +1677,15 @@ pub struct Options {
     #[doc(hidden)]
     pub upkeep_pace_bursts_bp: usize,
 
-    /// A burst beside point reads and no scan stops being filed into the
-    /// forms once it has gone on for longer than such a stretch does
-    /// (`PointRuns`), and so does every commit after it until the next scan:
-    /// the forms are a scan's, and kept current through point reads they
-    /// cost every commit and serve nobody. That scan pays for what was left,
-    /// and the commits after it file again. Off, a burst is filed until the
-    /// writes since the last scan pass two stores' worth (`reads_around`):
+    /// A burst beside other handles' point reads and no scan stops being
+    /// filed into the forms once it has gone on for longer than such a
+    /// stretch does (`PointRuns`), and so does every commit after it until
+    /// the next scan: the forms are a scan's, and kept current through point
+    /// reads they cost every commit and serve nobody. The scans after it pay
+    /// for what was left, by filing it or, past a share of the store, by
+    /// building again what they meet (`Reader::settle_or_drop`), and the
+    /// commits file again. Off, a burst is filed until the writes since the
+    /// last scan pass two stores' worth (`reads_around`):
     /// `supdb-nostanddown`, `supdb-ingestnostanddown`.
     #[doc(hidden)]
     pub bursts_stand_down: bool,

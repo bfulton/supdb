@@ -3542,6 +3542,39 @@ impl Reader {
         self.settle_pending_more()
     }
 
+    /// The writes a scan finds unfiled, filed (`settle_pending`), or where
+    /// they are past a `BACKLOG_PART`th of the store's keys everything they
+    /// would be filed into dropped (`forms_drop_all`): the scans build the
+    /// blocks they meet over the writes as they stand. A burst left for its
+    /// next scan leaves so many (`Options::bursts_stand_down`), and so does a
+    /// long stretch between one handle's scans. Filing a write to every key
+    /// of a million takes a third of a second, and building the blocks one
+    /// scan meets takes twenty milliseconds.
+    pub(super) fn settle_or_drop(&self) -> Result<()> {
+        let fs = self.fs();
+        let left = fs.pending.borrow().len()
+            + fs.pending_frozen
+                .borrow()
+                .iter()
+                .map(|(_, writes)| writes.len())
+                .sum::<usize>();
+        if left <= BACKLOG_MIN || !self.opts.bursts_stand_down {
+            return self.settle_pending();
+        }
+        let keys: usize = self
+            .segs()
+            .iter()
+            .filter(|s| s.level > 0)
+            .map(|s| s.blob.keys())
+            .sum();
+        if left <= keys / BACKLOG_PART {
+            return self.settle_pending();
+        }
+        self.stop_ahead();
+        self.forms_drop_all();
+        Ok(())
+    }
+
     /// `settle_pending` for a later step of one pass (`Options::upkeep_yields`):
     /// the blocks it files into join the first step's list rather than
     /// replace it.

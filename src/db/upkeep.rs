@@ -310,8 +310,18 @@ impl PaceRuns {
 /// The commits a burst files beside point reads before it stands down.
 pub(super) const POINT_RUN_MIN: u32 = 4;
 
-/// A burst's commits that a point read came before and no scan did, for
-/// where the burst stands its filing down (`Options::bursts_stand_down`):
+/// What a scan files of the writes it finds unfiled (`Reader::settle_or_drop`):
+/// this many whatever the store holds, and past them one in `BACKLOG_PART` of
+/// its keys. A write costs a third to a half of a microsecond to file at a
+/// million keys and the store's every block 70 ms to build again, so the two
+/// come to the same at a sixth of the keys where the scans go on to read the
+/// whole store, and at fewer where they read a part of it.
+pub(super) const BACKLOG_MIN: usize = 4096;
+pub(super) const BACKLOG_PART: usize = 16;
+
+/// A burst's commits that another handle's point read came before and no
+/// scan did, for where the burst stands its filing down
+/// (`Options::bursts_stand_down`):
 /// those since the last scan, and those of the last stretch a scan ended.
 #[derive(Default)]
 pub(super) struct PointRuns {
@@ -1743,12 +1753,13 @@ impl Db {
     /// A burst's commit noted against the reads since the one before
     /// (`Options::bursts_stand_down`), and the store told where the filing
     /// stands down at it: for this commit and every one after it, a small
-    /// one too, until the next scan (`Shared::scans_far`).
+    /// one too, until the next scan (`Shared::scans_far`). The point reads
+    /// are the other handles': the writer's own keep it from its next commit
+    /// while the thread files, so its commits find the thread caught up.
     #[inline(never)]
     pub(super) fn stand_down(&mut self) {
         let scans = self.shared.scans_all();
-        let points =
-            self.shared.mode_points.load(AtomicOrdering::Relaxed) + self.r.mode_note.points.get();
+        let points = self.shared.mode_points.load(AtomicOrdering::Relaxed);
         if self.point_runs.note(scans, points) && !self.shared.stood_down() {
             self.shared.stood_at.store(scans, AtomicOrdering::Release);
         }

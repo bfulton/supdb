@@ -15252,24 +15252,26 @@ fn a_buffered_bursts_batches_are_paced_within_a_share_and_filed_over_it() {
     run("paced-burst-default-over", bp, 0, 401, false);
 }
 
-/// A burst beside point reads and no scan is filed for four commits and then
-/// left for the next scan (`Options::bursts_stand_down`), whichever handle
-/// reads the points and whether or not the commits sync: those commits hold
-/// for the upkeep thread no more, and a commit too small to be a burst's
-/// does not take the filing up. A scan does, and the burst after it stands
-/// down only past twice the commits that scan ended. A burst with no point
-/// read beside it never stands down, nor does any with the option off. Every
-/// key reads as written throughout, through the writer and through a handle.
+/// A burst beside another handle's point reads and no scan is filed for four
+/// commits and then left for the next scans (`Options::bursts_stand_down`),
+/// whether or not the commits sync: those commits hold for the upkeep thread
+/// no more, and a commit too small to be a burst's does not take the filing
+/// up. A scan does, and the burst after it stands down only past twice the
+/// commits that scan ended. A burst with no point read beside it, or with the
+/// writer's own alone, never stands down, nor does any with the option off.
+/// Every key reads as written throughout, through the writer and through a
+/// handle.
 #[test]
 fn a_burst_beside_point_reads_stands_down_until_a_scan() {
-    let run = |name: &str, sync: supdb::SyncPolicy, on: bool, by_handle: bool| {
+    let run = |name: &str, sync: supdb::SyncPolicy, option: bool, by_handle: bool| {
+        let on = option && by_handle;
         let d = scratch(name);
         let mut db = Db::create(
             &d,
             Options {
                 sync,
                 upkeep: supdb::Upkeep::Background(1),
-                bursts_stand_down: on,
+                bursts_stand_down: option,
                 partition_bytes: Some(256 << 10),
                 seal_max_pct: 0,
                 ..common::options()
@@ -15371,8 +15373,108 @@ fn a_burst_beside_point_reads_stands_down_until_a_scan() {
         for (reads, by_handle) in [("writer", false), ("handle", true)] {
             run(&format!("stand-{policy}-{reads}"), sync, true, by_handle);
         }
-        run(&format!("stand-{policy}-off"), sync, false, false);
+        run(&format!("stand-{policy}-off"), sync, false, true);
     }
+}
+
+/// A scan that finds more left unfiled than one in sixteen of the store's
+/// keys, and more than 4,096 writes, drops the forms and builds the blocks it
+/// meets (`Options::bursts_stand_down`); one that finds fewer files them, and
+/// so does every scan with the option off, which leaves none so many. Every
+/// key reads as written, through the writer and through a handle with forms
+/// of its own, at that scan and at the one after it.
+#[test]
+fn a_scan_after_a_long_stretch_left_unfiled_builds_its_blocks_again() {
+    let run = |name: &str, on: bool, stretches: &[(u32, bool)]| {
+        let d = scratch(name);
+        let mut db = Db::create(
+            &d,
+            Options {
+                sync: supdb::SyncPolicy::EveryN(u32::MAX),
+                upkeep: supdb::Upkeep::Background(1),
+                bursts_stand_down: on,
+                partition_bytes: Some(256 << 10),
+                seal_max_pct: 0,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let keys = 20_000u32;
+        let key = |k: u32| format!("key-{k:06}").into_bytes();
+        let mut want: Vec<String> = vec!["0".into(); keys as usize];
+        for k in 0..keys {
+            db.append(&key(k), b"0");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let live = db.reader().unwrap();
+        // Read whole in short scans, which walk the blocks' forms.
+        let check = |r: &Reader, want: &[String], when: &str| {
+            for from in (0..keys).step_by(100) {
+                let mut k = from;
+                r.scan(
+                    &key(from),
+                    100,
+                    kv(&mut |_, v| {
+                        assert_eq!(v, want[k as usize].as_bytes(), "{name}: key {k} {when}");
+                        k += 1;
+                    }),
+                )
+                .unwrap();
+                assert_eq!(k, from + 100, "{name}: every key {when}");
+            }
+        };
+        for _ in 0..2 {
+            check(&db, &want, "before");
+            check(&live, &want, "before, through a handle");
+        }
+        let mut n = 0u32;
+        for &(commits, drops) in stretches {
+            for _ in 0..commits {
+                let k = n * 7919 % keys;
+                let mut got = Vec::new();
+                live.read_all(&key(k), vf(&mut |v| got.push(v.to_vec())))
+                    .unwrap();
+                assert_eq!(got, [want[k as usize].as_bytes()], "{name}: key {k}");
+                for _ in 0..400 {
+                    let k = n * 61 % keys;
+                    want[k as usize] = format!("w{n}");
+                    db.put(&key(k), want[k as usize].as_bytes());
+                    n += 1;
+                }
+                db.commit().unwrap();
+            }
+            for (r, by) in [(&db as &Reader, "the writer"), (&live, "a handle")] {
+                let given_up = || db.stats().forms_drops[8];
+                let before = given_up();
+                r.scan(&key(0), 1, kv(&mut |_, _| {})).unwrap();
+                assert_eq!(
+                    given_up() - before,
+                    u64::from(drops),
+                    "{name}: {commits} commits, then a scan by {by}"
+                );
+                for when in ["at once", "again"] {
+                    check(r, &want, &format!("{when}, after {commits}, by {by}"));
+                }
+                assert_eq!(
+                    given_up() - before,
+                    u64::from(drops),
+                    "{name}: once, by {by}"
+                );
+            }
+        }
+        drop(live);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    };
+    // Filed for four commits, then for twice the stretch a scan ended: 1,600
+    // writes left, 9,600, and 6,400.
+    run("backlog-on", true, &[(8, false), (40, true), (96, true)]);
+    run(
+        "backlog-off",
+        false,
+        &[(8, false), (40, false), (96, false)],
+    );
 }
 
 /// Bursts large enough to stand down (`Options::bursts_stand_down`), with
