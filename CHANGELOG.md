@@ -166,6 +166,9 @@ the open, and refuses a newer one by its version.
 - With `ReadAdvice::Prefetch`, a scan asks for the values it walks and not for
   as many keys of every segment.
 - A scan no longer fails for a damaged block elsewhere in the partition.
+- A read through a compact form's page that changed on the device after the page
+  was checked is answered from the segment. It could answer an error each time, or
+  panic, over a segment that still held the value.
 
 ## 0.1.0 (2026-12-03)
 

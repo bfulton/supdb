@@ -77,7 +77,7 @@ struct Segment {
 
 /// The records of the segment at `path` as images, each held to the bytes
 /// the writer's own encoder makes of the record the reader reads back, and
-/// the pages `fill_group` builds over them, each decoded and held to its
+/// the pages `fill_page` builds over them, each decoded and held to its
 /// images and to the check a reader's first decode makes.
 fn check_segment(path: &Path) -> Segment {
     let src = unsafe { MmapBytes::open(path) }.unwrap();
@@ -6993,6 +6993,67 @@ fn flip_page(path: &Path, p: usize, all: &[Vec<u8>]) -> Vec<Vec<u8>> {
     f.read_exact_at(&mut b, at).unwrap();
     f.write_at(&[b[0] ^ 0x40], at).unwrap();
     keys_in_page(path, p, all)
+}
+
+/// A page changes after this process has checked it -- it left memory and the
+/// device gave it back with one byte another -- so that a record's run no
+/// longer reads. The read is the segment's to answer, which holds the value
+/// still: the caller gets it and no error, and the form file leaves service.
+#[test]
+fn a_page_that_changes_after_its_check_costs_a_read_its_form_and_no_error() {
+    use std::os::unix::fs::FileExt;
+    let dir = scratch("changed-page");
+    let o = || {
+        forced_files(|o| {
+            o.zpages_stride = ZStride::Off;
+            o.zpages_eager = false;
+        })
+    };
+    let mut db = Db::create(&dir, o()).unwrap();
+    let model = ordered_load(&mut db, 3000, 0xC4A9);
+    db.zpages_settle().unwrap();
+    db.close().unwrap();
+    let file = form_files(&dir).remove(0);
+    let good = std::fs::read(&file).unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+    // A record's run header and its value, where a page holds them as they
+    // are: a hundred bytes, one value of a fixed width.
+    let (mut tried, header) = (0, |v: &[u8]| [&[100, 0, 1, 0x40], v].concat());
+    for (k, v) in &model {
+        let want = header(&v[0]);
+        let Some(at) = good.windows(want.len()).position(|w| w == want) else {
+            continue;
+        };
+        tried += 1;
+        if tried > 4 {
+            break;
+        }
+        for scan in [false, true] {
+            let db = Db::open(&dir, o()).unwrap();
+            check(&db, &model, std::slice::from_ref(k), "as built");
+            let before = db.zpage_counts();
+            assert_eq!((before.fallbacks, before.damaged), (0, 0), "{before:?}");
+            assert!(before.reads > 0, "{before:?}");
+            // The count of the run's values: none.
+            f.write_at(&[0], at as u64 + 2).unwrap();
+            // A handle of its own, which holds no group of the page decoded.
+            let r = db.reader().unwrap();
+            if scan {
+                let mut got = Vec::new();
+                r.scan(k, 1, kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))))
+                    .unwrap();
+                assert_eq!(got, [(k.clone(), v[0].clone())]);
+            } else {
+                assert_eq!(&read_vec(&r, k), v);
+            }
+            assert_eq!(db.zpage_counts().damaged, 1);
+            check(&r, &model, std::slice::from_ref(k), "after");
+            drop(r);
+            drop(db);
+            f.write_at(&[1], at as u64 + 2).unwrap();
+        }
+    }
+    assert!(tried > 0, "no record's header lies in a page as it is");
 }
 
 /// A page that fails its first decode takes the form file out of service, and

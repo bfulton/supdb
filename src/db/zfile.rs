@@ -582,6 +582,43 @@ fn coded_record_to<F: FnMut(&[u8], &[u8])>(
     Ok(true)
 }
 
+/// What a read hands each value to, as `ZFile::mend` takes one.
+type Values<'a> = dyn FnMut(&[u8]) + 'a;
+
+/// How the segment is asked for the record a page did not give.
+#[derive(Clone, Copy)]
+enum Whose<'a> {
+    Key(&'a [u8]),
+    Rank(usize),
+}
+
+/// `ZFile::mend` for record `i` of a coded group, at `rank` in the partition,
+/// where `coded_record_to` refused its values.
+#[cold]
+#[inline(never)]
+fn mend_coded(
+    zfile: &ZFile,
+    p: usize,
+    raw: &Blob<MmapBytes>,
+    (g, i): (&CodedGroup<'_>, usize),
+    rank: usize,
+    f: &mut dyn FnMut(&[u8], &[u8]),
+) -> crate::Result<u64> {
+    let (mut key, mut other, mut scratch) = (Vec::new(), Vec::new(), GroupBuf::new());
+    // The key is the record's, as the values before the refusal had it.
+    if let Ok(r) = coded_rec(g.payload, g.count, i) {
+        coded_key_into(g.head0, &r, &mut key);
+    }
+    zfile.mend(
+        p,
+        &mut |count| {
+            let _ = coded_record_to(raw, g, i, &mut other, &mut scratch, &mut |_, v| count(v));
+        },
+        &mut |v| raw.values_at(rank, v),
+        &mut |v| f(&key, v),
+    )
+}
+
 /// A position in a covered partition (3.10), for the merge that walks a
 /// partition a key at a time beside the pieces over it
 /// (`Reader::scan_merged`): the entry the rank falls in, its group held in
@@ -798,6 +835,10 @@ impl<'a> ZCursor<'a> {
         if !c.open_at(&entry, j) {
             return Err(ZSeek::Fallback);
         }
+        if c.gstart >= c.end {
+            c.out_of_place();
+            return Err(ZSeek::Fallback);
+        }
         // A raw-tail coded group opened in place is sought over its heads
         // (`record_group_seek`), its position a record index; a decoded one
         // by the walk of its records, its position a byte offset. The first
@@ -872,6 +913,16 @@ impl<'a> ZCursor<'a> {
         self.end = self.zfile.nkeys;
         self.page_end = self.zfile.nkeys;
         self.off = 0;
+    }
+
+    /// A group whose place in its page is not one the page's first check let
+    /// through -- past its entry's records, or not where the walk stands: the
+    /// page changed after that check. It leaves service and the cursor falls.
+    #[cold]
+    #[inline(never)]
+    fn out_of_place(&mut self) {
+        self.zfile.fail(self.page);
+        self.fall();
     }
 
     /// Group `j` of entry `entry`'s page opened as the cursor's group, at
@@ -1201,6 +1252,10 @@ impl<'a> ZCursor<'a> {
         {
             if let Some(entry) = self.zfile.fence.entry(self.eidx, self.zfile.nkeys as u32) {
                 if self.open_at(&entry, self.gidx + 1) && !matches!(self.group, Group::Raw) {
+                    if self.rank != self.gstart || self.rank >= self.end {
+                        self.out_of_place();
+                        return;
+                    }
                     self.place();
                 }
                 return;
@@ -1336,13 +1391,20 @@ impl<'a> ZCursor<'a> {
         if !self.open_at(&entry, j) || matches!(self.group, Group::Raw) {
             return;
         }
+        // The group the directory names for the rank holds it, unless the page
+        // changed after its first check.
+        let Some(into) = (self.rank.checked_sub(self.gstart)).filter(|_| self.rank < self.end)
+        else {
+            self.out_of_place();
+            return;
+        };
         if matches!(self.group, Group::Coded(..)) {
             // The position in a group read in place is the record's index.
-            self.off = self.rank - self.gstart;
+            self.off = into;
             self.place();
             return;
         }
-        for _ in self.gstart..self.rank {
+        for _ in 0..into {
             // A group decoded in part is decoded on where the record to
             // step over does not lie whole in it yet.
             while self.part.is_some() && record_key_next(self.group(), self.off).is_none() {
@@ -1403,7 +1465,7 @@ impl<'a> ZCursor<'a> {
                 let mut key = Vec::new();
                 let mut scratch = GroupBuf::new();
                 let read = match CodedGroup::open(payload, count) {
-                    Ok(g) => coded_record_to(
+                    Ok(g) => match coded_record_to(
                         self.raw(),
                         &g,
                         self.off,
@@ -1413,7 +1475,21 @@ impl<'a> ZCursor<'a> {
                             n += 1;
                             f(v);
                         },
-                    )?,
+                    ) {
+                        Ok(read) => read,
+                        Err(_) => {
+                            let at = (&g, self.off);
+                            return mend_coded(
+                                self.zfile,
+                                self.page,
+                                self.raw(),
+                                at,
+                                self.rank,
+                                &mut |_, v| f(v),
+                            )
+                            .map_err(std::io::Error::from);
+                        }
+                    },
                     Err(_) => false,
                 };
                 if read {
@@ -1428,6 +1504,11 @@ impl<'a> ZCursor<'a> {
             Group::Page(_) | Group::Buf(_) | Group::Memo(..) => {
                 match parse_record(self.group(), self.off) {
                     Some((_, exts, tail, _)) => (self.raw().read_exts_inline(&exts, tail, &mut *f))
+                        .or_else(|_| {
+                            let (at, group) = (Whose::Rank(self.rank), self.group());
+                            let f = &mut |_: &[u8], v: &[u8]| f(v);
+                            (self.zfile).mend_record(self.page, group, self.off, self.raw(), at, f)
+                        })
                         .map_err(std::io::Error::from),
                     None => {
                         // The first decode walked every record of the group
@@ -1640,9 +1721,15 @@ impl<'a> ZCursor<'a> {
                                     }
                                 }
                             }
-                            if !coded_record_to(raw, &g, i, &mut self.keybuf, &mut self.buf, f)? {
-                                damaged = true;
-                                break;
+                            match coded_record_to(raw, &g, i, &mut self.keybuf, &mut self.buf, f) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    damaged = true;
+                                    break;
+                                }
+                                Err(_) => {
+                                    mend_coded(self.zfile, self.page, raw, (&g, i), rank, f)?;
+                                }
                             }
                             i += 1;
                             rank += 1;
@@ -1716,8 +1803,13 @@ impl<'a> ZCursor<'a> {
                             }
                         }
                     }
-                    self.raw()
-                        .read_exts_inline(&exts, tail, &mut |v: &[u8]| f(k, v))?;
+                    if (self.raw())
+                        .read_exts_inline(&exts, tail, &mut |v: &[u8]| f(k, v))
+                        .is_err()
+                    {
+                        let at = Whose::Rank(rank);
+                        (self.zfile).mend_record(self.page, group, off, self.raw(), at, f)?;
+                    }
                     off += len;
                     rank += 1;
                     n += 1;
@@ -1930,6 +2022,10 @@ impl<'a> ZCursor<'a> {
                 .is_some_and(|k| k.cmp(until) != KeyOrder::Greater);
         if !held {
             if !self.open_at(&entry, j) {
+                return None;
+            }
+            if self.gstart >= self.end {
+                self.out_of_place();
                 return None;
             }
             self.rank = self.gstart;
@@ -4504,6 +4600,68 @@ impl ZFile {
         self.gate.fetch_or(GATE_DAMAGED, Ordering::Relaxed);
     }
 
+    /// The rest of a read of one record of page `p` whose values did not read:
+    /// the record parsed and a run of it is no run, which is the page changed
+    /// after its first check, or a block of the segment damaged. The segment's
+    /// own record says which. `raw` reads it, and where it reads, its values
+    /// are the answer and the page leaves service; where it does not, its
+    /// error is the answer, the one a store with no form gives, and the form
+    /// stays. `again` makes the refused read once more over the same bytes,
+    /// for how many values `f` was handed before the refusal: the segment's
+    /// are handed over from that one on, so none comes twice. How many `f`
+    /// has had in all.
+    #[cold]
+    #[inline(never)]
+    fn mend(
+        &self,
+        p: usize,
+        again: &mut dyn FnMut(&mut Values<'_>),
+        raw: &mut dyn FnMut(&mut Values<'_>) -> crate::Result<u64>,
+        f: &mut Values<'_>,
+    ) -> crate::Result<u64> {
+        let mut had = 0u64;
+        again(&mut |_| had += 1);
+        let mut at = 0u64;
+        raw(&mut |v| {
+            at += 1;
+            if at > had {
+                f(v);
+            }
+        })?;
+        self.fail(p);
+        Ok(at.max(had))
+    }
+
+    /// `mend` for the record at `off` of a decoded group, which it parses
+    /// again: what the hot path holds of the record stays in registers there.
+    #[cold]
+    #[inline(never)]
+    fn mend_record(
+        &self,
+        p: usize,
+        group: &[u8],
+        off: usize,
+        raw: &Blob<MmapBytes>,
+        whose: Whose<'_>,
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> crate::Result<u64> {
+        let record = parse_record(group, off);
+        let key = record.as_ref().map_or(&[][..], |(k, ..)| k);
+        self.mend(
+            p,
+            &mut |count| {
+                if let Some((_, exts, tail, _)) = &record {
+                    let _ = raw.read_exts(exts, tail, count);
+                }
+            },
+            &mut |v| match whose {
+                Whose::Key(key) => raw.read_all(key, v),
+                Whose::Rank(rank) => raw.values_at(rank, v),
+            },
+            &mut |v| f(key, v),
+        )
+    }
+
     /// The file's gate (`ZFile::gate`): zero for a block file in service.
     #[inline]
     fn gate_word(&self) -> u8 {
@@ -5124,9 +5282,14 @@ impl ZFile {
                 page,
                 decoded,
             } => match parse_record(opened.bytes(), off) {
-                Some((_, exts, tail, _)) => raw
-                    .read_exts(&exts, tail, &mut *f)
-                    .map(|n| ZRead::Served { n, decoded }),
+                Some((_, exts, tail, _)) => match raw.read_exts(&exts, tail, &mut *f) {
+                    Ok(n) => Ok(ZRead::Served { n, decoded }),
+                    Err(_) => {
+                        let f = &mut |_: &[u8], v: &[u8]| f(v);
+                        self.mend_record(page, opened.bytes(), off, raw, Whose::Key(key), f)
+                            .map(|n| ZRead::Served { n, decoded })
+                    }
+                },
                 None => {
                     // The first decode walked every record whole: a group
                     // changed under the mapping, the page out of service.
@@ -5407,10 +5570,16 @@ impl ZFile {
                     let want = (limit - out.seen).min(gend.saturating_sub(rank));
                     let from = rank.saturating_sub(gstart);
                     for i in from..from + want {
-                        if !coded_record_to(raw, &g, i, &mut key, buf, f)? {
-                            self.fail(p);
-                            out.end = ScanEnd::Fallback;
-                            return Ok(());
+                        match coded_record_to(raw, &g, i, &mut key, buf, f) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                self.fail(p);
+                                out.end = ScanEnd::Fallback;
+                                return Ok(());
+                            }
+                            Err(_) => {
+                                mend_coded(self, p, raw, (&g, i), rank, f)?;
+                            }
                         }
                         out.seen += 1;
                         rank += 1;
@@ -5478,7 +5647,12 @@ impl ZFile {
                                 out.end = ScanEnd::Fallback;
                                 return Ok(());
                             };
-                            raw.read_exts_inline(&exts, tail, &mut |v: &[u8]| f(k, v))?;
+                            if raw
+                                .read_exts_inline(&exts, tail, &mut |v: &[u8]| f(k, v))
+                                .is_err()
+                            {
+                                self.mend_record(p, group, off, raw, Whose::Rank(rank), f)?;
+                            }
                             off += len;
                         }
                     }
@@ -5598,9 +5772,14 @@ impl ZFile {
                 page,
                 decoded,
             } => match parse_record(opened.bytes(), off) {
-                Some((_, exts, tail, _)) => raw
-                    .read_exts_inline(&exts, tail, &mut *f)
-                    .map(|n| ZRead::Served { n, decoded }),
+                Some((_, exts, tail, _)) => match raw.read_exts_inline(&exts, tail, &mut *f) {
+                    Ok(n) => Ok(ZRead::Served { n, decoded }),
+                    Err(_) => {
+                        let f = &mut |_: &[u8], v: &[u8]| f(v);
+                        self.mend_record(page, opened.bytes(), off, raw, Whose::Rank(rank), f)
+                            .map(|n| ZRead::Served { n, decoded })
+                    }
+                },
                 None => {
                     // The first decode walked every record whole: a group
                     // changed under the mapping, the page out of service.
@@ -13867,9 +14046,10 @@ mod tests {
     /// (`walk_fixed`'s `left`). The end is the group's count, held under
     /// its page's entry and the partition's keys, and a group's bytes hold
     /// exactly its records, so no store's walk can tell the two bounds
-    /// from one. The test lowers the end by hand: a run bounded by the
-    /// limit alone hands over the group's next records, and the walk as
-    /// written moves on to the next group three records in.
+    /// from one. The test sets the rank by hand to three short of the end,
+    /// at the group's first record: a run bounded by the limit alone hands
+    /// over the group's next records, and the walk as written moves on to
+    /// the next group three records in.
     #[test]
     fn a_walk_hands_over_no_record_past_its_groups_end() {
         let fx = Fixture::new("walk-end", suite(1200, 43), 256);
@@ -13882,7 +14062,7 @@ mod tests {
         let memo = ZMemo::new();
         let mut cur = ZCursor::at(&memo, &zfile, &fx.blob, 0);
         assert_eq!((cur.rank, cur.end), (0, c0), "opened whole");
-        cur.end = 3;
+        cur.rank = c0 - 3;
         let mut keys: Vec<Vec<u8>> = Vec::new();
         let (got, _) = cur
             .walk_until(None, 5, &mut |k: &[u8], _: &[u8]| keys.push(k.to_vec()))
@@ -15774,6 +15954,514 @@ mod tests {
         // The form file is out of service, and what it is asked verifies nothing.
         assert_eq!(zfile.count(&fx.memo, &fx.recs[0].0), ZRead::Out);
         assert_eq!(zfile.verified_pages(), 0);
+    }
+
+    /// A fixture's form file whose bytes a test changes under the mapping, and
+    /// the first page of it that holds records: a page read as verified, so a
+    /// byte changed in it meets no CRC.
+    struct Changed {
+        fx: Fixture,
+        zfile: ZFile,
+        file: std::fs::File,
+        good: Vec<u8>,
+        /// The page, the rank of its first record and its record count.
+        page: usize,
+        first: usize,
+        count: usize,
+    }
+
+    impl Changed {
+        fn new(fx: Fixture) -> Changed {
+            let zfile = fx.zfile();
+            let e = (0..zfile.fence.len())
+                .find(|&e| zfile.fence.page(e) != Some(ZNOPAGE))
+                .expect("a page of records");
+            let entry = zfile.fence.entry(e, zfile.nkeys as u32).unwrap();
+            let (page, first) = (entry.page as usize, entry.first_rank as usize);
+            let count = entry.count as usize;
+            let good = std::fs::read(&fx.out).unwrap();
+            let file = OpenOptions::new().write(true).open(&fx.out).unwrap();
+            let mut c = Changed {
+                fx,
+                zfile,
+                file,
+                good,
+                page,
+                first,
+                count,
+            };
+            c.fresh();
+            c
+        }
+
+        /// The page as it was built, attached anew and verified by a read.
+        fn fresh(&mut self) {
+            let at = self.page * ZPAGE;
+            self.file
+                .write_all_at(&self.good[at..at + ZPAGE], at as u64)
+                .unwrap();
+            // The memo off, as every test of a page that changes has it.
+            self.zfile = self.fx.attach_nomemo().unwrap();
+            let rec = &self.fx.recs[self.first];
+            assert_eq!(
+                z_values(&self.fx.memo, &self.zfile, &self.fx.blob, &rec.0).as_ref(),
+                Some(&rec.1),
+            );
+            assert!(bit(&self.zfile.verified, self.page) && !self.zfile.damaged());
+        }
+
+        fn good(&self, at: usize) -> u8 {
+            self.good[self.page * ZPAGE + at]
+        }
+
+        fn set(&self, at: usize, to: u8) {
+            let at = (self.page * ZPAGE + at) as u64;
+            self.file.write_all_at(&[to], at).unwrap();
+        }
+
+        /// Where the page's group `j` lies in it: its payload's offset, and
+        /// its first record and record count.
+        fn group(&self, j: usize) -> (usize, usize, usize) {
+            let page = &self.good[self.page * ZPAGE..(self.page + 1) * ZPAGE];
+            let view = page_view(page).unwrap();
+            let (g, payload) = (view.group(j).unwrap(), view.payload(j).unwrap());
+            let at = payload.as_ptr() as usize - page.as_ptr() as usize;
+            (at, usize::from(g.first), usize::from(g.count))
+        }
+    }
+
+    /// Records of keys whose length is no multiple of four, one value each,
+    /// as the suite's values are.
+    fn odd_keys(n: usize) -> Vec<Rec> {
+        let mut recs = suite(n, 71);
+        for (i, r) in recs.iter_mut().enumerate() {
+            r.0 = format!("odd-{i:013}").into_bytes();
+        }
+        assert_eq!(recs[0].0.len() % 4, 1);
+        recs
+    }
+
+    #[test]
+    fn a_coded_records_prefix_past_the_first_head_is_damage_in_a_page_that_changed() {
+        // A record's head is the first record's to a length and a suffix, and
+        // the length is a byte of the page. A page read again from the device
+        // after its check may give it changed: the seek over the heads sliced
+        // the first head by it and took the process down.
+        for (name, raw) in [("prefix-raw", true), ("prefix-lz4", false)] {
+            let fx = Fixture::with_shape(name, odd_keys(1200), 256, ZCODING_RECORD, raw);
+            let mut c = Changed::new(fx);
+            let (at, gfirst, count) = c.group(0);
+            assert!(count > 2 && count <= c.count, "{name}: a group of records");
+            for i in 1..count {
+                let slot = at + 2 * i;
+                let rec = at + usize::from(u16::from_le_bytes([c.good(slot), c.good(slot + 1)]));
+                let head0 = 4 + c.fx.recs[c.first].0.len();
+                assert!(usize::from(c.good(rec)) <= head0, "{name}: a prefix length");
+                let key = c.fx.recs[c.first + gfirst + i].0.clone();
+                for read in 0..4 {
+                    c.fresh();
+                    c.set(rec, head0 as u8 + 1);
+                    let (memo, zfile, raw) = (&c.fx.memo, &c.zfile, &c.fx.blob);
+                    match read {
+                        0 => assert_eq!(z_values(memo, zfile, raw, &key), None, "{name} {i}"),
+                        1 => assert_eq!(zfile.count(memo, &key), ZRead::Fallback, "{name} {i}"),
+                        2 => assert_eq!(zfile.seek(memo, &key), ZSeek::Fallback, "{name} {i}"),
+                        _ if !raw_tail_group_of(&c) => continue,
+                        _ => assert!(ZCursor::seek(memo, zfile, raw, &key).is_err()),
+                    }
+                    assert!(zfile.damaged(), "{name}: record {i}, read {read}");
+                }
+            }
+        }
+    }
+
+    /// Whether the page's first group is one a cursor reads in place.
+    fn raw_tail_group_of(c: &Changed) -> bool {
+        let page = &c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE];
+        let view = page_view(page).unwrap();
+        raw_tail_group(
+            view.payload(0).unwrap(),
+            usize::from(view.group(0).unwrap().count),
+        )
+    }
+
+    #[test]
+    fn a_group_that_is_not_where_its_page_said_is_damage_to_a_cursor() {
+        // The directory says which record a group begins at, and the header
+        // how many the page holds. A cursor's place is its rank less the one,
+        // under the other: changed after the page's check, the difference
+        // went below zero, or the position stood past its group's end.
+        for (name, coding, raw) in [
+            ("place-block", ZCODING_BLOCK, false),
+            ("place-raw", ZCODING_RECORD, true),
+        ] {
+            let mut c = Changed::new(Fixture::with_shape(name, odd_keys(1200), 256, coding, raw));
+            let groups = page_view(&c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE])
+                .unwrap()
+                .groups();
+            // Every bit of the header and the directory; the ranks a cursor
+            // is put at, and the walk from there over the page's end.
+            let mut fell = 0;
+            for at in 0..crate::db::zpages::ZHDR + groups * 12 {
+                for bit in 0..8 {
+                    for start in [c.first, c.first + c.count / 2, c.first + c.count - 1] {
+                        c.fresh();
+                        c.set(at, c.good(at) ^ (1 << bit));
+                        let mut cur = ZCursor::at(&c.fx.memo, &c.zfile, &c.fx.blob, start);
+                        for rank in start..c.first + c.count + 2 {
+                            assert_eq!(cur.rank(), rank, "{name}: byte {at} bit {bit}");
+                            assert!(cur.key().is_some(), "{name}: byte {at} bit {bit}");
+                            cur.values(&mut |_: &[u8]| ()).unwrap();
+                            cur.advance();
+                        }
+                        fell += usize::from(cur.fell_back());
+                    }
+                }
+            }
+            assert!(fell > 0, "{name}: no change was met as damage");
+        }
+    }
+
+    #[test]
+    fn a_group_past_its_pages_records_is_damage_to_a_seek() {
+        // The header's count and the last group's first both changed: the
+        // group begins past what the fence gives the page.
+        for (name, coding, raw) in [
+            ("past-block", ZCODING_BLOCK, false),
+            ("past-raw", ZCODING_RECORD, true),
+        ] {
+            let mut c = Changed::new(Fixture::with_shape(name, odd_keys(1200), 256, coding, raw));
+            let page = &c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE];
+            let last = page_view(page).unwrap().groups() - 1;
+            assert!(last > 0 && c.count + 2 < 256, "{name}");
+            let key = c.fx.recs[c.first + c.count - 1].0.clone();
+            for skip in [false, true] {
+                c.fresh();
+                // The low byte of each, both under 256: the header's count at
+                // its twelfth byte, the group's first at its entry's start.
+                c.set(12, c.count as u8 + 2);
+                let entry = crate::db::zpages::ZHDR + crate::db::zpages::ZDIR_ENTRY * last;
+                c.set(entry, c.count as u8 + 1);
+                let (memo, zfile, raw) = (&c.fx.memo, &c.zfile, &c.fx.blob);
+                if skip {
+                    assert_eq!(ZCursor::unplaced(memo, zfile, raw).skip_to(&key), None);
+                } else {
+                    assert!(ZCursor::seek(memo, zfile, raw, &key).is_err());
+                }
+                assert!(zfile.damaged(), "{name}: skip {skip}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_that_moves_under_a_cursor_gives_no_record_another_rank() {
+        // The page changes while a cursor stands in its first group: the
+        // second is said to begin a record later or earlier than the first
+        // one ended. Its records are not the ranks the walk has come to.
+        for (name, coding, raw) in [
+            ("moved-block", ZCODING_BLOCK, false),
+            ("moved-raw", ZCODING_RECORD, true),
+        ] {
+            let mut c = Changed::new(Fixture::with_shape(name, odd_keys(1200), 256, coding, raw));
+            let (_, second, _) = c.group(1);
+            let at = crate::db::zpages::ZHDR + crate::db::zpages::ZDIR_ENTRY;
+            assert_eq!(usize::from(c.good(at)), second, "{name}: the entry's first");
+            for to in [second - 1, second + 1] {
+                c.fresh();
+                let mut cur = ZCursor::at(&c.fx.memo, &c.zfile, &c.fx.blob, c.first);
+                c.set(at, to as u8);
+                for (rank, rec) in c.fx.recs.iter().enumerate().skip(c.first).take(c.count) {
+                    assert_eq!(cur.key(), Some(&rec.0[..]), "{name}: {rank}");
+                    cur.advance();
+                }
+                assert!(cur.fell_back() && c.zfile.damaged(), "{name}: to {to}");
+            }
+        }
+    }
+
+    #[test]
+    fn values_handed_over_before_a_refusal_do_not_come_twice() {
+        // The run's flag for one width gone, its bytes read as lengths and
+        // values: some are handed over before one runs past the end. What was
+        // handed stands, a changed byte's doing; the segment's values go on
+        // from there, and the count returned is what the caller was given.
+        let mut rng = Rng(81);
+        let mut recs = suite(600, 82);
+        let mut seven: Vec<Vec<u8>> = (0..7).map(|_| rng.bytes(9)).collect();
+        seven[0].copy_from_slice(&[0, 1, 0xa1, 0, 1, 0xb1, 0, 0, 0x7f]);
+        let mut one = rng.bytes(9);
+        one[..4].copy_from_slice(&[0, 1, 0xc1, 0x7f]);
+        recs[1].1 = seven.clone();
+        recs[2].1 = vec![one];
+        for (name, coding, raw) in [
+            ("twice-block", ZCODING_BLOCK, false),
+            ("twice-rec", ZCODING_RECORD, false),
+            ("twice-raw", ZCODING_RECORD, true),
+        ] {
+            let mut c = Changed::new(Fixture::with_shape(name, recs.clone(), 256, coding, raw));
+            assert!(c.first == 0 && c.count > 2);
+            for rank in [1usize, 2] {
+                let run = c.fx.recs[rank].1.concat();
+                let page = &c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE];
+                let at = page.windows(run.len()).position(|w| w == run).unwrap() - 1;
+                for read in 0..5 {
+                    c.fresh();
+                    c.set(at, c.good(at) ^ 0x40);
+                    let got = every_read(&c, rank, read).unwrap();
+                    let want: Vec<Vec<u8>> = if rank == 1 {
+                        // Six values, as many as the parse walks the lengths
+                        // of, and the segment's seventh.
+                        let none = Vec::new;
+                        vec![
+                            none(),
+                            vec![0xa1],
+                            none(),
+                            vec![0xb1],
+                            none(),
+                            none(),
+                            seven[6].clone(),
+                        ]
+                    } else {
+                        vec![Vec::new(), vec![0xc1]]
+                    };
+                    assert_eq!(got, want, "{name}: rank {rank}, read {read}");
+                    assert!(c.zfile.damaged(), "{name}: rank {rank}, read {read}");
+                }
+            }
+        }
+    }
+
+    /// Every read of the record at `rank` through the form, each handing over
+    /// the values it was given: by key, by rank, a scan and a cursor's two.
+    fn every_read(c: &Changed, rank: usize, read: usize) -> Result<Vec<Vec<u8>>> {
+        let (memo, zfile, raw) = (&c.fx.memo, &c.zfile, &c.fx.blob);
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        let n = match read {
+            0 => match zfile.read_all(memo, raw, &c.fx.recs[rank].0, &mut |v: &[u8]| {
+                got.push(v.to_vec())
+            })? {
+                ZRead::Served { n, .. } => Some(n),
+                other => {
+                    assert_eq!(other, ZRead::Fallback);
+                    Some(raw.read_all(&c.fx.recs[rank].0, |v: &[u8]| got.push(v.to_vec()))?)
+                }
+            },
+            1 => match zfile.values_at(memo, raw, rank, &mut |v: &[u8]| got.push(v.to_vec()))? {
+                ZRead::Served { n, .. } => Some(n),
+                other => {
+                    assert_eq!(other, ZRead::Fallback);
+                    Some(raw.values_at(rank, |v: &[u8]| got.push(v.to_vec()))?)
+                }
+            },
+            2 => {
+                let out = zfile.scan_at(memo, raw, rank, 1, &mut |_: &[u8], v: &[u8]| {
+                    got.push(v.to_vec())
+                })?;
+                if out.seen == 0 {
+                    assert_eq!(out.end, ScanEnd::Fallback);
+                    raw.values_at(rank, |v: &[u8]| got.push(v.to_vec()))?;
+                }
+                None
+            }
+            3 => Some(
+                ZCursor::at(memo, zfile, raw, rank).values(&mut |v: &[u8]| got.push(v.to_vec()))?,
+            ),
+            _ => {
+                let mut cur = ZCursor::at(memo, zfile, raw, rank);
+                let (n, _) =
+                    cur.walk_until(None, 1, &mut |_: &[u8], v: &[u8]| got.push(v.to_vec()))?;
+                assert_eq!(n, 1);
+                None
+            }
+        };
+        if let Some(n) = n {
+            assert_eq!(n as usize, got.len(), "the count the read returned");
+        }
+        Ok(got)
+    }
+
+    #[test]
+    fn a_run_a_changed_page_cuts_is_the_segments_to_answer_and_no_error() {
+        // The record parses and its run does not read: a count of none over
+        // bytes, or a length past the run's end. The second is met
+        // with values handed over already, and none of them comes twice.
+        let mut rng = Rng(77);
+        let recs: Vec<Rec> = (0..900)
+            .map(|i| {
+                let vals = match i % 2 {
+                    0 => (0..7).map(|_| rng.bytes(9)).collect(),
+                    _ => (0..7).map(|j| rng.bytes(5 + j)).collect(),
+                };
+                (format!("run-{i:013}").into_bytes(), vals, false)
+            })
+            .collect();
+        for (name, coding, raw) in [
+            ("run-block", ZCODING_BLOCK, false),
+            ("run-rec", ZCODING_RECORD, false),
+            ("run-raw", ZCODING_RECORD, true),
+        ] {
+            let fx = Fixture::with_shape(name, recs.clone(), 1 << 20, coding, raw);
+            let mut c = Changed::new(fx);
+            let (first, count) = (c.first, c.count);
+            for rank in [first, first + 1] {
+                let vals = c.fx.recs[rank].1.clone();
+                // The bytes of the record's third value where they lie in the
+                // page, stored as they are: its length is the byte before.
+                let page = &c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE];
+                let third = page
+                    .windows(vals[2].len())
+                    .position(|w| w == vals[2])
+                    .expect("noise is stored as it is");
+                let run = if rank == first {
+                    // The compact header before the run: its record count.
+                    third - 2 * vals[0].len() - 2
+                } else {
+                    third - 1
+                };
+                let to = if rank == first { 0 } else { 0x7f };
+                for read in 0..5 {
+                    c.fresh();
+                    assert_eq!(
+                        every_read(&c, rank, read).unwrap(),
+                        vals,
+                        "{name}: as built"
+                    );
+                    c.set(run, to);
+                    let got = every_read(&c, rank, read)
+                        .unwrap_or_else(|e| panic!("{name}: rank {rank} read {read}: {e}"));
+                    assert_eq!(got, vals, "{name}: rank {rank}, read {read}");
+                    assert!(c.zfile.damaged(), "{name}: rank {rank}, read {read}");
+                }
+            }
+            assert!(count > 2);
+        }
+    }
+
+    #[test]
+    fn a_record_the_segment_does_not_read_either_is_its_error_and_the_form_stays() {
+        // The page's record and the segment's own damaged alike: the segment
+        // answers no better, so its error is the read's, as with no form at
+        // all, and the form is not blamed for it.
+        for (name, coding, raw) in [
+            ("both-block", ZCODING_BLOCK, false),
+            ("both-raw", ZCODING_RECORD, true),
+        ] {
+            let mut c = Changed::new(Fixture::with_shape(name, odd_keys(1200), 256, coding, raw));
+            let rank = c.first + 1;
+            // The record count of the one value's run in the segment.
+            let (key, value) = (c.fx.recs[rank].0.clone(), c.fx.recs[rank].1[0].clone());
+            let seg = std::fs::read(&c.fx.seg).unwrap();
+            let at = seg.windows(value.len()).position(|w| w == value).unwrap() - 2;
+            assert_eq!(seg[at], 1, "one value");
+            let f = OpenOptions::new().write(true).open(&c.fx.seg).unwrap();
+            f.write_all_at(&[0], at as u64).unwrap();
+            assert!(c.fx.blob.read_all(&key, |_: &[u8]| ()).is_err());
+            // The page's own count: the byte whose change alone the reads
+            // refuse.
+            let mut met = [0; 5];
+            for at in c.group(0).0..ZPAGE {
+                if c.good(at) != 1 {
+                    continue;
+                }
+                for (read, met) in met.iter_mut().enumerate() {
+                    c.fresh();
+                    c.set(at, 0);
+                    // Another byte's change is met before the values are, as
+                    // the page's damage.
+                    if every_read(&c, rank, read).is_err() && !c.zfile.damaged() {
+                        *met += 1;
+                    }
+                }
+            }
+            assert!(met.iter().all(|&n| n > 0), "{name}: {met:?}");
+        }
+    }
+
+    /// A page changed after its check may give a changed byte: never a panic,
+    /// and never an error, whichever byte it is and whatever is asked. One
+    /// page of each shape, its header, its directory and the bytes after them,
+    /// and bytes from the rest of it, each changed four ways under every read.
+    #[test]
+    fn no_byte_of_a_page_that_changed_after_its_check_is_a_panic_or_an_error() {
+        let mut rng = Rng(5);
+        let noise: Vec<Rec> = (0..600)
+            .map(|i| (format!("{i:016}").into_bytes(), vec![rng.bytes(124)], false))
+            .collect();
+        for (name, recs, coding, raw) in [
+            ("sweep-block", suite(1200, 9), ZCODING_BLOCK, false),
+            ("sweep-stored", noise, ZCODING_BLOCK, false),
+            ("sweep-rec", suite(1200, 9), ZCODING_RECORD, false),
+            ("sweep-raw", suite(1200, 9), ZCODING_RECORD, true),
+            ("sweep-shapes", shapes(), ZCODING_BLOCK, false),
+            ("sweep-shapes-raw", shapes(), ZCODING_RECORD, true),
+        ] {
+            let mut c = Changed::new(Fixture::with_shape(name, recs, 1 << 20, coding, raw));
+            let (first, count) = (c.first, c.count);
+            let mut damaged = 0;
+            let bytes = (0..320).chain((320..ZPAGE).step_by(19));
+            for at in bytes {
+                for flip in [0x01u8, 0x04, 0x40, 0xff] {
+                    c.set(at, c.good(at) ^ flip);
+                    for read in 0..9 {
+                        for rank in [first, first + count / 3, first + count - 1] {
+                            let what = format!("{name}: byte {at} ^ {flip:#x}, read {read}");
+                            let (memo, zfile, raw) = (&c.fx.memo, &c.zfile, &c.fx.blob);
+                            let key = &c.fx.recs[rank].0;
+                            let mut v = |_: &[u8]| ();
+                            let mut kv = |_: &[u8], _: &[u8]| ();
+                            let r = match read {
+                                0 => zfile.read_all(memo, raw, key, &mut v).map(|_| ()),
+                                1 => zfile.values_at(memo, raw, rank, &mut v).map(|_| ()),
+                                2 => zfile
+                                    .scan_at(memo, raw, rank, count + 2, &mut kv)
+                                    .map(|_| ()),
+                                3 => {
+                                    let _ = (zfile.count(memo, key), zfile.seek(memo, key));
+                                    let _ = zfile.owner_span(key);
+                                    let _ = zfile.key_at_into(memo, rank, &mut Vec::new());
+                                    Ok(())
+                                }
+                                4 => {
+                                    let mut cur = ZCursor::at(memo, zfile, raw, rank);
+                                    (0..6).try_for_each(|_| {
+                                        let _ = cur.key();
+                                        let r = cur.values(&mut v).map(|_| ());
+                                        cur.advance();
+                                        r
+                                    })
+                                }
+                                5 => ZCursor::at(memo, zfile, raw, first)
+                                    .walk_until(Some(key), count + 2, &mut kv)
+                                    .map(|_| ()),
+                                6 => ZCursor::at(memo, zfile, raw, rank)
+                                    .walk_until(None, 4, &mut kv)
+                                    .map(|_| ()),
+                                7 => match ZCursor::seek(memo, zfile, raw, key) {
+                                    Ok(mut cur) => cur.walk_until(None, 2, &mut kv).map(|_| ()),
+                                    Err(_) => Ok(()),
+                                },
+                                _ => {
+                                    let mut cur = ZCursor::unplaced(memo, zfile, raw);
+                                    let _ = cur.skip_to(key);
+                                    let _ = cur.key();
+                                    Ok(())
+                                }
+                            };
+                            if let Err(e) = r {
+                                panic!("{what}: {e}");
+                            }
+                        }
+                        if c.zfile.damaged() {
+                            damaged += 1;
+                            c.fresh();
+                            c.set(at, c.good(at) ^ flip);
+                        }
+                    }
+                }
+                c.set(at, c.good(at));
+            }
+            assert!(damaged > 1000, "{name}: {damaged} changes met as damage");
+        }
     }
 
     #[test]
