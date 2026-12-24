@@ -143,6 +143,9 @@ WHOLE=0
 [ $# -ne 0 ] || WHOLE=1
 GET='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get'
 SCAN='supdb_bench::engines::supdb_range'
+# The keys of a buffered store counted, in the load and in the commits: `probe`
+# says why so few, and `run` refuses a size at which the load meets the device.
+BUFFERED=10000
 WB='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::write_batch'
 probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces and all
     case $1 in
@@ -163,15 +166,15 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     # memory once the device has it, so past that the device says at which
     # commit each goes, which block the next takes and which records are read
     # from the file, and one tree counted against itself is red. So a store of
-    # the buffered arm's takes 10,000 keys here, whose file stays under the
+    # the buffered arm's takes `BUFFERED` keys, whose file stays under the
     # lower of the two to its close, and `run` refuses a count in which the
     # helper started. The load is of six such stores, for its slack; the
     # commits' is of one, whose count is the same to the instruction, where a
     # second store meets the heap the first one left. The durable arm syncs
     # every commit itself, and counts the blocks' leaving.
-    load_buffered) echo "60000||load_only|supdb-ingest 10000 6" ;;
+    load_buffered) echo "$((6 * BUFFERED))||load_only|supdb-ingest $BUFFERED 6" ;;
     commit_durable) echo "100000|$WB|load_only|supdb 100000 1" ;;
-    commit_buffered) echo "10000|$WB|load_only|supdb-ingest 10000 1" ;;
+    commit_buffered) echo "$BUFFERED|$WB|load_only|supdb-ingest $BUFFERED 1" ;;
     work) echo "300000||work_probe|100000 whole" ;;
     # Two probes of keys behind a namespace of forty-eight bytes, whose
     # partitions' names carry fences past what a directory takes: the point
@@ -527,7 +530,7 @@ run() { # side name
     # durable load, or the name looked for here is no longer the thread's.
     helper=$(grep -c 'WriterHelper>::spawn' "$W/out/$side.$name.self" || true)
     if [ "$name" = load_buffered ] && [ "$helper" != 0 ]; then
-        echo "cost: $side load_buffered started the segment writer's helper thread, so its count follows the device: load fewer keys a store, here and in commit_buffered"
+        echo "cost: $side load_buffered started the segment writer's helper thread, so its count follows the device, and commit_buffered's with it: lower BUFFERED"
         exit 2
     fi
     if [ "$name" = load_durable ] && [ "$helper" = 0 ]; then

@@ -4,7 +4,7 @@
 #
 #   sh scripts/cost-red.sh
 #
-# Twelve steps, each a fact about the job and not about the engine:
+# Thirteen steps, each a fact about the job and not about the engine:
 #   A. the comparator (scripts/cost-diff.py) over made-up counts: a hot
 #      function that gains while the total stands still is red; a total that
 #      gains in no hot function is green; a side whose toggle collected
@@ -115,9 +115,9 @@
 #      where the segment writer's helper thread starts: exit 2, the thread
 #      named, and no count of the head's. And with the thread's name in it
 #      another: exit 2 over the durable load, in which it starts.
-# S, B, T and C count the point read alone, U the scan, K the ordered load
-# and Q the shared table, and all seven build in the count's own target, at its fixed path
-# (scripts/cost.sh), which keeps RocksDB built from one run to the next.
+# S, B, W, T and C count the point read alone, U the scan, K the ordered load,
+# Q the shared table and H a load of either arm, and all nine build in the
+# count's own target, at its fixed path (scripts/cost.sh), which keeps RocksDB built from one run to the next.
 # Everything else is made under COST_RED_DIR (default
 # $TMPDIR/supdb-cost-red-PID) and removed at the end, pass or fail.
 # COST_RED_STEPS (default `A G R V S B W U K T C Q H`) runs the steps it names, in the order
@@ -967,7 +967,7 @@ helper() { # name old new probe said
     [ "$st" = 2 ] && grep -q "$5" "$R/$1.log" || fail "H: $1: the job exited $st"
     [ ! -e "$R/w/out/head.$4.self" ] || fail "H: $1: the head was counted all the same"
 }
-helper H1 'load_only|supdb-ingest 10000 6' 'load_only|supdb-ingest 100000 1' load_buffered \
+helper H1 'BUFFERED=10000' 'BUFFERED=100000' load_buffered \
     "base load_buffered started the segment writer's helper thread"
 helper H2 "grep -c 'WriterHelper>::spawn'" "grep -c 'NoSuchThread>::spawn'" load_durable \
     "base load_durable names no start of the segment writer's helper thread"
