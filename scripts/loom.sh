@@ -83,6 +83,10 @@
 #   a take back       the sweep after it gone (`RetireList::take_back`): the
 #                     leave's sweep found the list in the take's hands and
 #                     left its part, and the item it held stands;
+#   the birth         an item taken back whatever it was retired as published
+#                     at (`RetireList::take_back`): retired again by its
+#                     later owner's birth it is past the end of the snapshot
+#                     that reads it, and the next sweep frees it;
 #   a close           the flag relaxed and the bump relaxed at a scan's close
 #                     (`close_to_writes`): a write that read the table open
 #                     beside a close that read its pin out. The flag
@@ -200,6 +204,7 @@ db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
 db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind
 db::loom_models::a_leave_that_reads_no_list_beside_another_leaves_nothing_behind
 db::loom_models::an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind
+db::loom_models::an_item_a_later_owner_asks_for_is_held_for_the_readers_of_the_first
 db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for
@@ -585,6 +590,13 @@ red take-back src/db.rs db::loom_models::an_item_taken_back_beside_a_leaves_swee
         }
         let _ = pins;
         found
+EOF
+
+red birth src/db.rs db::loom_models::an_item_a_later_owner_asks_for_is_held_for_the_readers_of_the_first \
+  "Causality violation: Concurrent read and write accesses" <<'EOF'
+if found.is_none() && n.born == born && want(&n._item) {
+=>
+if found.is_none() && n.born <= born && want(&n._item) {
 EOF
 
 red close src/db.rs db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for \

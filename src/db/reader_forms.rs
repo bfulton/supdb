@@ -27,6 +27,30 @@ thread_local! {
     pub(super) static DIRTY_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// A test's: the blocks this thread has made tables for.
     pub(super) static BLOCKS_TABLED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The next install of a part of the builder ahead's that fails here, at
+    /// making the partition's table or at its bounds, as a read of the
+    /// segment that failed would.
+    pub(super) static INSTALL_FAILS: std::cell::Cell<Option<InstallStep>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The steps of an install that read the partition's segment
+/// (`Reader::table_ahead`).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum InstallStep {
+    Table,
+    Bounds,
+}
+
+/// A test's failure of `step`, if the next is to fail (`INSTALL_FAILS`).
+#[cfg(test)]
+fn install_fails_at(step: InstallStep) -> Result<()> {
+    if INSTALL_FAILS.get() != Some(step) {
+        return Ok(());
+    }
+    INSTALL_FAILS.set(None);
+    Err(std::io::Error::other("a test's install"))
 }
 
 /// Where a table stood or stands, `at`, by what names it, `of`, in whose
@@ -586,9 +610,9 @@ impl Reader {
     /// Forms given up that a landing had carried into the state it
     /// published meanwhile (`State::carry_published`), dropped from there
     /// too: the giving up drops from the state its pass is pinned to. For
-    /// the thread at its pass's end, inside the operation: a landing past
-    /// this look is the next pass's, which the next commit lends, since a
-    /// writer files nothing itself with the store outrun.
+    /// the thread at its pass's end, inside the operation, and for a commit
+    /// that keeps the upkeep (`Db::answer_ask`): a landing past this look is
+    /// the next pass's, which the next commit lends, or that commit's own.
     pub(super) fn give_up_carried(&self) {
         if !self.shared.outran() {
             return;
@@ -653,21 +677,6 @@ impl Reader {
         self.shared.trim_begun.load(AtomicOrdering::Acquire)
     }
 
-    /// Whether a step of the upkeep thread's pass is to stop and give
-    /// the forms up, checked where the steps
-    /// loop: an ask found now is noted in `FormsState::abandoned`, and one
-    /// noted before still holds. Three things ask. The writer, where it
-    /// drops every form the pass makes and waits for it to end
-    /// (`Reader::bring_fs_home_to_drop`). The writer, where a
-    /// publish kept fewer tables than the look is behind
-    /// (`Db::ask_abandon`), for an ask no scan has made stale -- a stale
-    /// one is cleared. And the pass's own pin, where the tables landed
-    /// since it pinned, each held by nobody but the pass, cost more than
-    /// `Options::upkeep_keep_bytes`: out of core a pass that resolves a
-    /// key a major fault runs for seconds, and the look stays current
-    /// while every table a landing retires waits behind its pin. Only on
-    /// the thread, since the writer's own look drops what was not kept
-    /// for it and its operations pin for one operation.
     /// Whether the writer wants its upkeep back while this pass holds it
     /// (`Options::upkeep_yields`): asked at a pass's steps, so that the
     /// writer waits for a step and not a pass. Off the thread, never.
@@ -688,6 +697,29 @@ impl Reader {
     /// due by it whatever its commit added to the log.
     pub(super) fn fill_deferred(&self) -> bool {
         self.understudy && self.shared.upkeep.state.load(AtomicOrdering::Acquire) & LEND_POSTED != 0
+    }
+
+    /// Whether a commit waits for the thread to file its writes
+    /// (`Db::hold_within`): asked by the fill before each block it builds,
+    /// which leaves the rest of the fill owed, so that the commit waits for
+    /// a block's build and the pass over its own writes.
+    pub(super) fn commit_waits(&self) -> bool {
+        self.understudy && self.shared.upkeep.paced.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Whether the fill stops before the block it would build next, for a
+    /// commit that waits: counted, and owed to the next pass as one a posted
+    /// commit put off is (`fill_deferred`).
+    fn fill_left(&self) -> bool {
+        Reader::upkeep_held(&self.shared, 64);
+        if !self.commit_waits() {
+            return false;
+        }
+        self.shared
+            .fill_deferred
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        self.fs().fill_owed.set(true);
+        true
     }
 
     /// Whether the writer wants its upkeep back while this pass's fill
@@ -724,6 +756,21 @@ impl Reader {
         false
     }
 
+    /// Whether a step of the upkeep thread's pass is to stop and give
+    /// the forms up, checked where the steps
+    /// loop: an ask found now is noted in `FormsState::abandoned`, and one
+    /// noted before still holds. Three things ask. The writer, where it
+    /// drops every form the pass makes and waits for it to end
+    /// (`Reader::bring_fs_home_to_drop`). The writer, where a
+    /// publish kept fewer tables than the look is behind
+    /// (`Db::ask_abandon`), for an ask no scan has made stale -- a stale
+    /// one is cleared. And the pass's own pin, where the tables landed
+    /// since it pinned, each held by nobody but the pass, cost more than
+    /// `Options::upkeep_keep_bytes`: out of core a pass that resolves a
+    /// key a major fault runs for seconds, and the look stays current
+    /// while every table a landing retires waits behind its pin. Only on
+    /// the thread, since the writer's own look drops what was not kept
+    /// for it and its operations pin for one operation.
     ///
     /// In a store under a cipher every look is a rest as well
     /// (`abandon_slow`), and neither of the two tests a plain store's look
@@ -1078,6 +1125,8 @@ impl Reader {
         self.drop_blocks();
     }
 
+    /// PROTOTYPE: every cached block dropped, and the flag that says a
+    /// write need not look.
     pub(super) fn drop_blocks(&self) {
         self.shared.forms_events[0].fetch_add(1, AtomicOrdering::Relaxed);
         self.note_freed(self.fs().cache_bytes.get());
@@ -1109,13 +1158,16 @@ impl Reader {
         self.fs().keep_frozen(Vec::new());
     }
 
-    pub(super) fn install_ahead(&self, unsealed: &Snapshot) -> Result<()> {
+    /// What the builder ahead has posted, put into the tables, with the keys
+    /// written since spliced in. A part that cannot be put there is counted
+    /// (`form_not_made`) and its blocks are left to the walks.
+    pub(super) fn install_ahead(&self, unsealed: &Snapshot) {
         let mut ahead = self.fs().ahead.borrow_mut();
         let Some(a) = ahead.as_mut() else {
-            return Ok(());
+            return;
         };
         if a.done.get() || !a.posted.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            return Ok(());
+            return;
         }
         let np = self.segs().partition_point(|s| s.level > 0);
         let l0 = &self.segs()[np..];
@@ -1151,20 +1203,21 @@ impl Reader {
             let seg = &self.segs()[pi];
             let tables = self.fs().tables.borrow();
             let mut held = tables[pi].borrow_mut();
-            if held.is_none() {
-                *held = Some(self.make_table(seg, l0, unsealed)?);
-                self.fs().cache_used.set(true);
-            }
-            let table = held.as_mut().expect("just made");
-            if table.snap_gen != self.fs().snap_gen.get() {
-                table.resnap(seg, unsealed, self.fs().snap_gen.get());
-            }
-            table.snap_at(self, seg, unsealed)?;
+            let table = match self.table_ahead(&mut held, seg, l0, unsealed) {
+                Ok(t) => t,
+                // The part goes and the install goes on: whoever installs
+                // answers for what it reads, and what else the builder made
+                // is told of once.
+                Err(e) => {
+                    self.form_not_made(&e);
+                    continue;
+                }
+            };
             for AheadForm {
                 block: b,
                 bytes,
                 form,
-                bounds,
+                bounds: (lo, hi),
             } in built.forms
             {
                 let b = b as usize;
@@ -1204,7 +1257,6 @@ impl Reader {
                 if past_all {
                     continue;
                 }
-                let (lo, hi) = bounds.unwrap_or_else(|| self.block_bounds(seg, b));
                 let (lo, hi) = (lo.as_deref(), hi.as_deref());
                 if since.meets(lo, hi) {
                     for i in since.range(lo, hi) {
@@ -1242,7 +1294,31 @@ impl Reader {
                 join_builder(h);
             }
         }
-        Ok(())
+    }
+
+    /// The table the builder's forms of `seg` go into, made where there is
+    /// none, with its bounds over `unsealed`.
+    fn table_ahead<'t>(
+        &self,
+        held: &'t mut Option<BlockTable>,
+        seg: &Seg,
+        l0: &[std::sync::Arc<Seg>],
+        unsealed: &Snapshot,
+    ) -> Result<&'t mut BlockTable> {
+        if held.is_none() {
+            #[cfg(test)]
+            install_fails_at(InstallStep::Table)?;
+            *held = Some(self.make_table(seg, l0, unsealed)?);
+            self.fs().cache_used.set(true);
+        }
+        let table = held.as_mut().expect("just made");
+        if table.snap_gen != self.fs().snap_gen.get() {
+            table.resnap(seg, unsealed, self.fs().snap_gen.get());
+        }
+        #[cfg(test)]
+        install_fails_at(InstallStep::Bounds)?;
+        table.snap_at(self, seg, unsealed)?;
+        Ok(table)
     }
 
     /// An empty canonical forms table over `segs`: a slot per
@@ -1258,8 +1334,6 @@ impl Reader {
             .collect()
     }
 
-    /// The canonical form of block `b` of partition `p`, for a
-    /// reader at the table's position; none where the slot is empty.
     /// The log position a canonical form must have been
     /// settled at for this handle to read it, or none where the handle
     /// may not read one at all. A handle with a slot holds the position
@@ -1285,6 +1359,8 @@ impl Reader {
         st.snap.load(AtomicOrdering::Acquire)
     }
 
+    /// The canonical form of block `b` of partition `p`, for a
+    /// reader at the table's position; none where the slot is empty.
     pub(super) fn canonical(&self, p: usize, b: usize) -> Option<&Cached> {
         debug_assert!(self.reaches(), "a form followed past the snapshot's end");
         let st = self.state();
@@ -1324,11 +1400,6 @@ impl Reader {
         }
     }
 
-    /// The writer installs `form` as block `b` of partition
-    /// `p`'s canonical form, retiring the one it replaces.
-    /// This state's published snapshot, cloned. Called under
-    /// a pin, which is what holds the pointee across the clone: a swap
-    /// beside it retires the old reference rather than dropping it.
     /// A snapshot of the live memtable up to `to`, over this
     /// state, got the cheapest way that is correct: carried forward from
     /// `have` when it is a run of the same state that stops short of
@@ -1444,6 +1515,9 @@ impl Reader {
         }
     }
 
+    /// This state's published snapshot, cloned. Called under
+    /// a pin, which is what holds the pointee across the clone: a swap
+    /// beside it retires the old reference rather than dropping it.
     pub(super) fn adopt_snapshot(&self) -> Option<std::sync::Arc<Snapshot>> {
         if !self.opts.share_snapshot {
             return None;
@@ -1673,10 +1747,6 @@ impl Reader {
         }
     }
 
-    /// A scan the block path did not serve, counted for the seals
-    /// (`Shared::scans_merged`): the writer's at every scan, a handle's
-    /// once per commit, by the mark the block path keeps for its own
-    /// count, since a scan takes one path or the other within a state.
     /// Whether this scan takes the merge path with no forms kept
     /// (`Options::scan_forms_off_unreused`), the window's share taken at
     /// its start: forms given up where recent scans' start blocks recur
@@ -1941,6 +2011,10 @@ impl Reader {
         }
     }
 
+    /// A scan the block path did not serve, counted for the seals
+    /// (`Shared::scans_merged`): the writer's at every scan, a handle's
+    /// once per commit, by the mark the block path keeps for its own
+    /// count, since a scan takes one path or the other within a state.
     pub(super) fn note_merged_scan(&self) {
         if self.slot.is_some() {
             let now = (self.state().gen, self.mem().committed_log());
@@ -2413,6 +2487,8 @@ impl Reader {
         }
     }
 
+    /// The writer installs `form` as block `b` of partition
+    /// `p`'s canonical form, retiring the one it replaces.
     pub(super) fn publish_form(
         &self,
         p: usize,
@@ -3242,7 +3318,7 @@ impl Reader {
                 return Err(self.snapshot_refused());
             };
             let unsealed: &Snapshot = unsealed;
-            self.install_ahead(unsealed)?;
+            self.install_ahead(unsealed);
             // The first batch after a scan filed in the commit leaves the
             // blocks it filed into with no form to the first walk that
             // meets them, which builds a block over its filed keys as it
@@ -3723,6 +3799,9 @@ impl Reader {
                     if yielding {
                         continue;
                     }
+                    if self.fill_left() {
+                        return false;
+                    }
                     let t_total = std::time::Instant::now();
                     // From the form itself where it can be: every delta's
                     // run is in it, resolved, so the copy is a merge of the
@@ -3813,6 +3892,9 @@ impl Reader {
                 } else if table.is_unbuildable(b) {
                     whole = false;
                     continue;
+                }
+                if self.fill_left() {
+                    return false;
                 }
                 self.shared.forms_events[6].fetch_add(1, AtomicOrdering::Relaxed);
                 let t_build = std::time::Instant::now();
@@ -6092,17 +6174,6 @@ impl Reader {
         Ok(())
     }
 
-    /// PROTOTYPE: bookkeeping after a memtable write, when the block cache
-    /// is on: a rehash renumbers every slot the snapshot and the lists
-    /// hold, a created key joins the list of keys since the snapshot, and
-    /// while any partition has a table the key joins the writes the next
-    /// scan settles.
-    /// PROTOTYPE: a partition's table, made on its first touch: every
-    /// level-0 piece meeting its range walked once against its block
-    /// boundaries, the snapshot walked once, and the keys created since
-    /// the snapshot filed by block. Before this every block's build
-    /// seeked each of those sources from scratch: on one store of three
-    /// million keys, three microseconds of a seven microsecond build.
     /// The layout of the state's partition `seg` is, or its own blob id
     /// for a segment the state does not hold as a partition.
     pub(super) fn layout_of_seg(&self, seg: &Seg) -> u64 {
@@ -6112,6 +6183,12 @@ impl Reader {
             .unwrap_or_else(|| seg.blob.id())
     }
 
+    /// PROTOTYPE: a partition's table, made on its first touch: every
+    /// level-0 piece meeting its range walked once against its block
+    /// boundaries, the snapshot walked once, and the keys created since
+    /// the snapshot filed by block. Before this every block's build
+    /// seeked each of those sources from scratch: on one store of three
+    /// million keys, three microseconds of a seven microsecond build.
     pub(super) fn make_table(
         &self,
         seg: &Seg,

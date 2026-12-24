@@ -528,6 +528,12 @@ such citation to its commit.
   foreground's faults leave of the device, and builds finished as the load
   writes. Done when the pass's rate and p99 are level with every comparator
   or ahead, with the load and the passes after it no slower.
+- [ ] **The rewarm's ask leaves the budget's margin.** The rewarm after a
+  lull in the scans asks for cold form files into the budget and leaves its
+  margin (`Maint::z_rewarm_look`), where the crossing's first ask takes it
+  (`zselect::Budget::cold_room`). Done when a scan pass after a lull, with
+  the form files between the limit less the margin and the limit, is timed
+  with both, and the better one stands.
 - [ ] **The full rewrite of a store ten times its bound at the writer's
   pace.** Under a bound the writer waits on the merges once the pieces
   standing cost more than a table's share (`Db::pieces_over`;

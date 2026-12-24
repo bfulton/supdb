@@ -818,9 +818,9 @@ same_as_head U
 # scan, on no line of the list.
 copy "$R/h"
 edit "$R/h/src/db.rs" \
-    'fn install_ahead(&self, unsealed: &Snapshot) -> Result<()> {
+    'fn install_ahead(&self, unsealed: &Snapshot) {
 ' \
-    'fn install_ahead(&self, unsealed: &Snapshot) -> Result<()> {
+    'fn install_ahead(&self, unsealed: &Snapshot) {
         if std::hint::black_box(&self.shared.pager).is_some() {
             std::hint::black_box(());
         }

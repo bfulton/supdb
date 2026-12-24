@@ -814,10 +814,42 @@ fn an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind() {
             r.unpin(slot);
             l.sweep(&*r);
         });
-        let back = list.take_back(&*rd, |&v| v == 1);
+        let back = list.take_back(&*rd, 0, |&v| v == 1);
         leaver.join().unwrap();
         assert!(matches!(back, None | Some(1)), "{back:?}");
         assert_eq!(list.len(), 0, "an item left behind past every pin");
+    });
+}
+
+/// What an older segment gave up, asked for by the one returned in its place
+/// (`z_take_back`, `Seg::own_heads`) and given up again from there, beside a
+/// snapshot's read of it: the snapshot's pin ends before the second was
+/// published and holds what was retired as published before that end, so
+/// the item stays with the birth it waits under, or is freed by its last
+/// pin's leave, and never while the read stands.
+#[test]
+fn an_item_a_later_owner_asks_for_is_held_for_the_readers_of_the_first() {
+    model(3, || {
+        let w = World::new(1);
+        let slot = w.claim();
+        let p = w.make();
+        let first = w.readers.birth();
+        w.readers.pin(slot);
+        w.readers.close_at(&w.readers.slots[slot]);
+        retire_in(&w.readers, &w.retired, first, Gone(p));
+        assert_eq!(w.retired.len(), 1, "premise: the snapshot holds it");
+        let second = w.readers.birth();
+        let (r, walked) = (w.clone(), p as usize);
+        let reader = loom::thread::spawn(move || {
+            read(walked as *mut Payload);
+            r.leave(slot);
+        });
+        if let Some(back) = w.retired.take_back(&w.readers, second, |_| true) {
+            retire_in(&w.readers, &w.retired, second, back);
+        }
+        reader.join().unwrap();
+        w.retired.sweep(&w.readers);
+        assert_eq!(w.retired.len(), 0, "an item left behind past every pin");
     });
 }
 

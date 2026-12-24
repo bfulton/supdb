@@ -64,6 +64,11 @@ pub(super) struct Lend {
     /// Whoever waits for the end of a pass, woken by the thread when it
     /// puts the upkeep back.
     pub(super) waiter: crate::sync::AtomicPtr<std::thread::Thread>,
+    /// Whether a commit held to the pace waits (`Db::hold_within`), for the
+    /// thread's fill, which stops for it (`Reader::commit_waits`): it waits
+    /// for writes to be filed, which the next pass does. A waiter of any
+    /// other kind waits for a pass's end, its fill with it.
+    pub(super) paced: std::sync::atomic::AtomicBool,
     /// A pass that panicked -- a debug assertion in the maintenance, in
     /// the checked profile -- for the writer to raise when it takes the
     /// upkeep back, rather than wait on a thread that has none to give.
@@ -101,7 +106,8 @@ pub(super) struct Lend {
     /// For a measurement: passes that found another table live than the
     /// one their commit named, and filed nothing.
     pub(super) skipped: AtomicU64,
-    /// Passes cut short at `UpkeepTo::cap` and re-posted.
+    /// Passes cut short for a writer that wants the upkeep back
+    /// (`Options::upkeep_yields`) and re-posted.
     pub(super) partial: AtomicU64,
     /// The thread's parks, its sleeps with no deadline, and the commits
     /// that woke it from one (`Db::idle_counts`).
@@ -235,6 +241,14 @@ pub(super) const UPKEEP_ALERT: std::time::Duration = std::time::Duration::from_m
 /// the writer's next update pays for.
 pub(super) const UPKEEP_ALERT_POLL_US: u32 = 200;
 pub(super) const UPKEEP_WAKE_WRITES: usize = 256;
+/// How long a commit waits for the thread to come within the backlog it is
+/// held to, where the thread trails by no more than `PACE_SHARES` of it: the
+/// commit then goes on, and the next one waits in its turn.
+pub(super) const PACE_WAIT_MOST: std::time::Duration = std::time::Duration::from_millis(50);
+/// How many times over the backlog a commit is held to the thread may trail
+/// for the commit to go on after `PACE_WAIT_MOST`. Past it a commit waits
+/// for the thread however long that is.
+pub(super) const PACE_SHARES: u64 = 4;
 /// How long the upkeep thread finds nothing lent to file before it sleeps
 /// until a lend or a post wakes it (`LEND_ASLEEP`).
 pub(super) const UPKEEP_IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1344,17 +1358,13 @@ impl Reader {
         // skipped it: most passes of a dense burst, a landing every few
         // milliseconds.
         let ran = self.state().lives == to.lives;
-        // A pass reads at most `to.cap` writes of the live log past where
-        // it has read, and settles at most that many of the frozen tables'
-        // carried writes, and the thread takes the rest in its next pass
-        // at once: a reader waits for at most one pass, so a pass is
-        // bounded by what a reader may wait for.
-        // The bound is applied where the position is known -- in the log
-        // read and the frozen settle -- and not computed here: a first
-        // version compared the handle's position against the commit's
-        // generation, took a landing between the two for a position of
-        // zero, and re-posted a pass that read nothing seventy thousand
-        // times in one burst.
+        // The pass reads the live log to the commit's position and settles
+        // what the frozen tables carry, with no bound on how many writes that
+        // is: a writer that wants the upkeep back waits for that, and for one
+        // block of the fill after it (`Reader::fill_wanted`). Under
+        // `Options::upkeep_yields` it waits for one step, and what the pass
+        // left is the writer's own. The position is asked where it is known,
+        // in the log read and the frozen settle.
         let mut whole = true;
         if ran {
             Reader::upkeep_held(&self.shared, 8);
@@ -1956,12 +1966,9 @@ impl Db {
         if pace && self.upkeep_hand == Hand::Lend {
             // A syncing batch's filing held for where a scan is the likelier
             // next, the backlog bound otherwise (`PaceRuns::hold_pays`).
-            let within = if self.pace_runs.hold_pays() {
-                0
-            } else {
-                share.max(batch as u64)
-            };
-            self.upkeep_hand = Hand::Pace(within);
+            let most = share.max(batch as u64);
+            let within = if self.pace_runs.hold_pays() { 0 } else { most };
+            self.upkeep_hand = Hand::Pace(within, most.saturating_mul(PACE_SHARES));
         }
     }
 
@@ -2016,8 +2023,8 @@ impl Db {
             // the store of the writer before the next batch is committed,
             // so the thread files behind the writer and the backlog never
             // grows past the share (`Options::upkeep_pace_syncs_bp`).
-            Hand::Pace(within) => {
-                self.hold_within(within);
+            Hand::Pace(within, most) => {
+                self.hold_within(within, most);
                 true
             }
             Hand::Hold => {
@@ -2030,10 +2037,15 @@ impl Db {
     /// The forms given up here, where they are asked for by want of scans
     /// (`unscanned_look`) and the commit keeps the upkeep itself: level 2
     /// lends nothing once they stand down, and a thread that ended, or was
-    /// refused, answers no ask.
+    /// refused, answers no ask. Copies of them that a landing publishes after
+    /// are dropped by the next commit here, which has no pass to do it.
     fn answer_ask(&mut self) {
+        if self.shared.outran() {
+            self.give_up_carried();
+            return;
+        }
         let scans = self.shared.scans_all();
-        if self.unscanned.asked != Some(scans) || self.shared.outran() {
+        if self.unscanned.asked != Some(scans) {
             return;
         }
         self.take_back_upkeep();
@@ -2056,16 +2068,24 @@ impl Db {
     /// met rather than when the thread has nothing left, so the two
     /// stay side by side and the passes stay long. A pass says it is met
     /// once it has filed and published, ahead of its fill
-    /// (`Lend::tell_filed`), so that no commit waits while the store's
-    /// forms are built.
-    pub(super) fn hold_within(&mut self, within: u64) {
+    /// (`Lend::tell_filed`), and a fill under way stops for the commit that
+    /// waits (`Reader::commit_waits`), so that no commit waits while the
+    /// store's forms are built.
+    ///
+    /// A pass over the writes alone can be long too, on a machine with other
+    /// work for the thread's core: past `PACE_WAIT_MOST` the commit goes on
+    /// where the thread trails by at most `most`.
+    pub(super) fn hold_within(&mut self, within: u64, most: u64) {
         let t = std::time::Instant::now();
         let lend = &self.shared.upkeep;
+        lend.paced
+            .store(self.upkeep_behind() > within, AtomicOrdering::Relaxed);
         // Asked again once this thread is named the waiter
         // (`tell_and_take`).
         while self.upkeep_behind() > within
             && !lend.caught_up_or_home(std::thread::current())
             && self.upkeep_behind() > within
+            && (self.upkeep_behind() > most || t.elapsed() < PACE_WAIT_MOST)
         {
             if self
                 .upkeeper
@@ -2081,6 +2101,7 @@ impl Db {
             self.r
                 .unlent(|| std::thread::park_timeout(std::time::Duration::from_millis(1)));
         }
+        lend.paced.store(false, AtomicOrdering::Relaxed);
         lend.holds.fetch_add(1, AtomicOrdering::Relaxed);
         lend.say_held(t);
     }
@@ -2746,9 +2767,9 @@ impl Db {
     pub fn forms_in_states(&self) -> (usize, bool) {
         let _e = self.entered();
         let mut retired = false;
-        self.shared
-            .retired
-            .census(|s| retired |= s.forms_bytes.load(AtomicOrdering::Relaxed) > 0);
+        self.shared.retired.census(&self.shared.readers, |s| {
+            retired |= s.forms_bytes.load(AtomicOrdering::Relaxed) > 0;
+        });
         (
             self.state().forms_bytes.load(AtomicOrdering::Relaxed),
             retired,
@@ -2762,6 +2783,16 @@ impl Db {
     pub fn forms_waiting_trim(&self) -> usize {
         let owed = self.shared.trim_owed.load(AtomicOrdering::Acquire);
         (owed - self.shared.trim_asked.load(AtomicOrdering::Relaxed)) as usize
+    }
+
+    /// The bytes of forms given up that a trim was asked for once no copy
+    /// of them stood (`Shared::trim_asked`): for a test, which cannot tell
+    /// that trim from the segment work's own among those begun
+    /// (`Reader::forms_trims_begun`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn forms_trim_asked(&self) -> u64 {
+        self.shared.trim_asked.load(AtomicOrdering::Acquire)
     }
 
     /// A test's: the writer has waited `ns` nanoseconds more for the

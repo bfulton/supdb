@@ -614,7 +614,6 @@ impl Maint {
             };
             if self.shared.zgate.load() != gate
                 || !(suspect || self.zsel.phase() == zselect::Phase::Fits)
-                || self.z_ask_pending
                 || self.z_conv_waits
             {
                 return false;

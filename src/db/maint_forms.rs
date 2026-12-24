@@ -98,8 +98,8 @@ impl Maint {
     /// A few partitions a look, every turn of the loop.
     pub(super) fn z_heads_look(&mut self) {
         // The copies given back at an earlier look, freed past the readers
-        // pinned before it: here and nowhere else, before this look pins,
-        // and whatever the gate reads now.
+        // that could hold them: before this look pins, and whatever the gate
+        // reads now.
         if self.shared.retired_heads.len() > 0 {
             self.shared.retired_heads.sweep(&self.shared.readers);
         }
@@ -4797,13 +4797,15 @@ impl Maint {
     /// store, before any install.
     ///
     /// The kernel reads whatever it is asked for, so what is asked is held to
-    /// the budget (`AskRoom`): the form files on disk first, the raw pages
-    /// of the partitions without one in what those leave, and one partition
-    /// where the budget is under any. Past it the records of a partition
+    /// what the cache can hold (`AskRoom`): the form files on disk first,
+    /// the budget's margin with it (`zselect::Budget::cold_room`), the raw
+    /// pages of the partitions without one in what those leave of the
+    /// budget, and one partition where the room is under any. Past it the
+    /// records of a partition
     /// with a form file are dropped as the others' are, and its file is left
     /// to the reads.
     pub(super) fn z_cross(&self) {
-        let mut room = AskRoom::new(self.z_budget());
+        let mut room = AskRoom::new(self.z_cold_room());
         let (mut n, mut asked, mut live) = (0u64, 0u64, 0u64);
         {
             let _op = self.op();
@@ -4825,6 +4827,9 @@ impl Maint {
                     bare.push(s);
                 }
             }
+            // The records are asked for beside a load that may still be
+            // writing: into the budget and none of its margin.
+            room.budget = self.z_budget();
             // First the raw pages of the partitions with no form file to
             // ask for, where the cache has let their records go
             // (`Options::zpages_cross_asks_raw`): their reads are the raw
@@ -5111,6 +5116,15 @@ impl Maint {
             .inject()
             .and_then(|i| i.budget())
             .or_else(|| self.shared.budget(&self.opts).map(|b| b.budget))
+    }
+
+    /// The room for form files a crossing asks for (`Budget::cold_room`):
+    /// the seam's budget and margin where a test has set them.
+    fn z_cold_room(&self) -> Option<u64> {
+        if let Some((b, i)) = self.opts.inject().and_then(|i| Some((i.budget()?, i))) {
+            return Some(b + i.margin());
+        }
+        self.shared.budget(&self.opts).map(|b| b.cold_room())
     }
 
     /// What a reading leaves the store (`Db::room_of`), followed where it is

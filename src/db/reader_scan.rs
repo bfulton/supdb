@@ -198,7 +198,7 @@ impl Reader {
         }
         {
             let t = self.tick_start();
-            self.install_ahead(unsealed)?;
+            self.install_ahead(unsealed);
             self.scan_tick(5, t);
         }
         // A reader handle whose watermark is the commit the
@@ -1508,7 +1508,8 @@ impl Reader {
         // retirement to leave.
         let mut retf = FormTally::default();
         let (mut retf_n, mut retf_shared) = (0u64, 0u64);
-        self.shared.retired_forms.census(|rf| {
+        let rd = &self.shared.readers;
+        self.shared.retired_forms.census(rd, |rf| {
             retf_n += 1;
             // SAFETY: held by the list until a sweep drops it.
             let cf = unsafe { &*rf.0 };
@@ -1534,7 +1535,7 @@ impl Reader {
         mems.extend(st.replaced().iter().map(|m| (3, m.clone())));
         let mut rets = FormTally::default();
         let mut rets_n = 0u64;
-        self.shared.retired.census(|b| {
+        self.shared.retired.census(rd, |b| {
             rets_n += 1;
             if !b.forms_moved.load(AtomicOrdering::Relaxed) {
                 for slot in b.forms.iter().flat_map(|f| f.iter()) {
@@ -1562,7 +1563,7 @@ impl Reader {
                     .map(|m| (4, m.clone())),
             );
         });
-        self.shared.retired_snaps.census(|rs| {
+        self.shared.retired_snaps.census(rd, |rs| {
             if seen.snaps.insert(rs.0 as usize) {
                 // SAFETY: the list holds the reference it was published with.
                 unsafe { &*rs.0 }.census(&mut seen, &mut snaps[2]);

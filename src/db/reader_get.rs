@@ -1765,28 +1765,33 @@ impl Reader {
         (owner / CACHE_BLOCK, ((rank as u32) << 1) | same as u32)
     }
 
-    /// `Blob::key_at` for the block cache, the key copied into `out`:
-    /// whether the rank holds one. Through the form file where `zc` says
-    /// so (`ZFile::key_at_into`, counted as a walk's parts are) and through
-    /// the door otherwise.
     /// The keys that bound block `b` of `seg` for a splice (`BlockBounds`):
     /// the block's first record's key, or the lower fence for the first
     /// block, and the next block's first record's key, or the upper fence
     /// past the last.
-    pub(super) fn block_bounds(&self, seg: &Seg, b: usize) -> BlockBounds {
-        let lo = if b == 0 {
-            (!seg.lo.is_empty()).then(|| seg.lo.clone())
-        } else {
-            let mut k = Vec::new();
-            self.cache_key_at(seg, b * CACHE_BLOCK, &mut k).then_some(k)
+    pub(super) fn block_bounds(&self, seg: &Seg, b: usize) -> Result<BlockBounds> {
+        let lo = match b {
+            0 => (!seg.lo.is_empty()).then(|| seg.lo.clone()),
+            _ => self.block_key(seg, b)?,
         };
+        let hi = self.block_key(seg, b + 1)?;
+        Ok((lo, hi.or_else(|| seg.hi.clone())))
+    }
+
+    /// The key block `b` of `seg` begins at, or none past the last block. A
+    /// rank the segment has whose key does not read is damage, and never the
+    /// segment's end: a block bounded so would take the writes of every
+    /// block after it.
+    fn block_key(&self, seg: &Seg, b: usize) -> Result<Option<Vec<u8>>> {
+        let rank = b * CACHE_BLOCK;
+        if rank >= seg.blob.keys() {
+            return Ok(None);
+        }
         let mut k = Vec::new();
-        let hi = if self.cache_key_at(seg, (b + 1) * CACHE_BLOCK, &mut k) {
-            Some(k)
-        } else {
-            seg.hi.clone()
-        };
-        (lo, hi)
+        match self.cache_key_at(seg, rank, &mut k) {
+            true => Ok(Some(k)),
+            false => Err(err("block cache: a rank did not resolve")),
+        }
     }
 
     /// Whether a bounds walk places boundaries by their heads
@@ -1795,6 +1800,10 @@ impl Reader {
         (self.opts.bounds_by_heads, &self.shared.asks)
     }
 
+    /// `Blob::key_at` for the block cache, the key copied into `out`:
+    /// whether the rank holds one. Through the form file where `zc` says
+    /// so (`ZFile::key_at_into`, counted as a walk's parts are) and through
+    /// the door otherwise.
     pub(super) fn cache_key_at(&self, seg: &Seg, rank: usize, out: &mut Vec<u8>) -> bool {
         if let Some(z) = self.zc(seg) {
             let r = z.key_at_into(&self.zmemo, rank, out);
@@ -4215,8 +4224,6 @@ impl Reader {
         Ok(snap)
     }
 
-    /// PROTOTYPE: every cached block dropped, and the flag that says a
-    /// write need not look.
     /// PROTOTYPE: the writes since this handle last looked, from the
     /// memtable's log: the keys created since the snapshot, for filing,
     /// and every write's key, for settling into the block it landed in
