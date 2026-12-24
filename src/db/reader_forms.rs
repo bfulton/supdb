@@ -1339,6 +1339,9 @@ impl Reader {
     // instructions of every read's end.
     #[inline(never)]
     pub(super) fn sweep_retired_states(&self) {
+        if self.shared.readers.blocks(&self.shared.retired) {
+            return;
+        }
         self.shared
             .retired
             .sweep(|low| self.shared.readers.oldest_for(low));
@@ -1351,7 +1354,8 @@ impl Reader {
     // instructions of every read's end.
     #[inline(never)]
     pub(super) fn sweep_retired_z(&self) {
-        if self.shared.retired_z.len() == 0 {
+        let z = &self.shared.retired_z;
+        if z.len() == 0 || self.shared.readers.blocks(z) {
             return;
         }
         self.shared

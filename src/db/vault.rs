@@ -1291,7 +1291,12 @@ fn marker_excl_now(dir: &Path) -> Result<Option<OsFile>> {
 /// The marker `bytes` written whole and durable: under a temporary name,
 /// synced, renamed into place, and the directory synced. By a creation,
 /// in a directory that holds no store yet, or under `marker_excl`.
+///
+/// The directory is opened before the rename: a rewrap runs beside the open
+/// store, whose own syncs of the directory may be told of the write that lost
+/// the new name, and an open made after that is told of nothing.
 fn write_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
+    let d = OsFile::open(dir)?;
     let tmp = dir.join(format!("{MARKER}.tmp"));
     {
         let mut f = create_plain(&tmp)?;
@@ -1299,7 +1304,8 @@ fn write_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
         f.sync_all().map_err(|e| wanted(e, SYNCS))?;
     }
     std::fs::rename(&tmp, dir.join(MARKER))?;
-    let d = OsFile::open(dir)?;
+    #[cfg(all(test, target_os = "linux"))]
+    tests::marker_named(dir);
     d.sync_all().map_err(|e| wanted(e, DIR_SYNCS))
 }
 
@@ -7866,6 +7872,27 @@ pub(crate) fn len(path: impl AsRef<Path>) -> Result<u64> {
     }
 }
 
+/// The file at `path` made this name's alone, for a caller about to write it:
+/// one with another name, here or in a directory this store cannot see (a
+/// checkpoint's link, `Db::checkpoint`), is copied at `by`, a temporary name an
+/// open sweeps, and the copy renamed over this one. Nothing under a cipher or
+/// in the store's data file, where a checkpoint is refused or copies out.
+/// Whether it was copied: an open made before is then of the other file.
+pub(crate) fn unshared(path: &Path, by: &Path) -> Result<bool> {
+    match behind(path) {
+        Behind::Fitted(p) => return unshared(&p, by),
+        Behind::Plain => {}
+        _ => return Ok(false),
+    }
+    if std::os::unix::fs::MetadataExt::nlink(&std::fs::symlink_metadata(path)?) == 1 {
+        return Ok(false);
+    }
+    let _ = remove_file(by);
+    copy_synced(path, by)?;
+    rename(by, path)?;
+    Ok(true)
+}
+
 /// The length of a file of the directory's own. What is no regular file --
 /// a link, a pipe -- has none, as it has no open (`store_open`): a pipe's
 /// reads as zero, which in a run's place said that it held nothing.
@@ -8916,6 +8943,38 @@ pub(crate) mod tests {
         through.join().unwrap();
     }
 
+    /// Directories to move aside, each once, as soon as a marker has its
+    /// name in them (`write_marker`): from, and to.
+    static MARKER_MOVES: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+
+    pub(super) fn marker_named(dir: &Path) {
+        let mut m = MARKER_MOVES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = m.iter().position(|(from, _)| from == dir) {
+            let (from, to) = m.swap_remove(i);
+            std::fs::rename(from, to).unwrap();
+        }
+    }
+
+    /// The sync of a marker's name goes through an open of the directory
+    /// made before the name was: with the directory moved aside between the
+    /// two, an open made after the rename finds none.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_markers_name_is_synced_through_an_open_from_before_it() {
+        let real = dir("marker-open");
+        drop(Vault::create(&real, &cipher(1)).unwrap());
+        let aside = real.with_extension("aside");
+        MARKER_MOVES
+            .lock()
+            .unwrap()
+            .push((real.clone(), aside.clone()));
+        rewrap(&real, &cipher(1), &cipher(2)).unwrap();
+        assert!(!real.exists(), "the directory was not moved");
+        std::fs::rename(&aside, &real).unwrap();
+        assert_eq!(key_id(&real).unwrap(), Some(2));
+        let _ = std::fs::remove_dir_all(&real);
+    }
+
     /// Unlinks to fail: of the files in a directory whose names hold a
     /// word, so many of them.
     pub(crate) static UNLINK_FAILS: Mutex<Vec<(PathBuf, &str, usize)>> = Mutex::new(Vec::new());
@@ -9664,7 +9723,7 @@ pub(crate) mod tests {
             }
             Ok(())
         }
-        let hooks: [(&str, EnvelopeHook); 4] = [
+        let hooks: [(&str, EnvelopeHook); 5] = [
             ("segment", |_, n| full(n, "")),
             ("index", |_, n| full(n, ".o.tmp")),
             ("form", |_, n| full(n, ".z.tmp")),
@@ -9672,6 +9731,11 @@ pub(crate) mod tests {
                 if n.ends_with(".o.tmp") {
                     v.files().remove("ord-1.oidx").expect("premise: the index");
                 }
+                Ok(())
+            }),
+            // The one file with no envelope yet: the form.
+            ("form gone", |v, _| {
+                v.files().retain(|_, e| e.disk.is_some());
                 Ok(())
             }),
         ];
@@ -9696,7 +9760,8 @@ pub(crate) mod tests {
                 put(&d.join("par-1.sup"), &b"a segment ".repeat(100));
                 put(&d.join("ord-1.oidx"), &b"an index ".repeat(100));
                 let pairs = pair("par-1.sup", Some("ord-1.oidx"));
-                let form = what == "form";
+                let form = what.starts_with("form");
+                let gone = what.ends_with("gone");
                 if form {
                     v.persist(&pairs, false).unwrap();
                     put(&d.join("zpg-1.zpg"), &b"a form file ".repeat(100));
@@ -9704,16 +9769,21 @@ pub(crate) mod tests {
                 let persist = || match form {
                     true => v
                         .persist_form("par-1.sup", "zpg-1.zpg", None)
-                        .map(|(made, _)| assert!(made)),
+                        .map(|(made, _)| assert_eq!(made, !gone, "{tag}")),
                     false => v.persist(&pairs, false).map(drop),
                 };
                 let before = envelopes();
                 *ENVELOPE_HOOK.lock().unwrap() = Some((real.clone(), hook));
                 let r = persist();
                 *ENVELOPE_HOOK.lock().unwrap() = None;
-                if what == "gone" {
+                if gone {
                     r.unwrap();
-                    assert_eq!(envelopes().len(), 1, "{tag}: {:?}", envelopes());
+                    assert_eq!(
+                        envelopes().len(),
+                        1 + usize::from(form),
+                        "{tag}: {:?}",
+                        envelopes()
+                    );
                 } else {
                     let e = r.expect_err(&tag);
                     assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{tag}: {e}");

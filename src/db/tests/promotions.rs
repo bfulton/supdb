@@ -168,6 +168,67 @@ fn a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush() {
     }
 }
 
+/// A promotion whose own slot fails its sync is published and kept as
+/// failed: the names it linked and the ones they replace both stand, since
+/// either slot may be the one the device holds, and the store opens whole on
+/// each.
+#[test]
+fn a_promotion_whose_slot_fails_keeps_both_names_and_opens_on_either_slot() {
+    for newest in [true, false] {
+        let d = std::env::temp_dir().join(format!(
+            "supdb-next-promote-slot-{newest}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let o = Options {
+            one_file: false,
+            ..opts()
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        piece(&mut db, 0);
+        db.flush().unwrap();
+        piece(&mut db, 200);
+        piece(&mut db, 400);
+        assert_eq!(db.levels(), (1, 2), "premise");
+        let before = live(&db);
+        db.fail_next_slot_sync();
+        let e = db.flush().expect_err("the promotion's slot failed");
+        assert_eq!(e.kind(), crate::ErrorKind::Kept, "{e}");
+        assert_eq!(db.levels(), (3, 0), "premise: published: {e}");
+        let after = live(&db);
+        assert_ne!(after, before, "premise: names given");
+        let on_disk = named(&db.dir, false);
+        for n in before.iter().chain(&after) {
+            assert!(on_disk.contains(n), "{n} is gone: {on_disk:?}");
+        }
+        db.put(b"later", b"v");
+        assert!(db.commit().is_err(), "a commit after a kept failure");
+        drop(db);
+        if !newest {
+            let slot = MANIFEST_SLOTS
+                .iter()
+                .map(|n| d.join(n))
+                .max_by_key(|p| {
+                    let b = std::fs::read(p).unwrap();
+                    u64::from_le_bytes(b[9..17].try_into().unwrap())
+                })
+                .unwrap();
+            let mut b = std::fs::read(&slot).unwrap();
+            b[25] ^= 0x5a;
+            std::fs::write(&slot, &b).unwrap();
+        }
+        let db = Db::open(&d, o).unwrap();
+        for k in 0..600 {
+            let mut got = Vec::new();
+            db.read_all(&key(k), |v| got.push(v.to_vec())).unwrap();
+            assert_eq!(got, [b"v"], "key {k}, newest slot {newest}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 type Model = std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
 
 /// `keys` appended with `v`, committed and sealed, a failure the segment
