@@ -1243,45 +1243,57 @@ fn medians<'a>(
         })
 }
 
-/// What a crash's recovery costs on the largest store the rows reopen: the
-/// open with the page cache dropped, the durable default against each
+/// What a crash's recovery costs on the largest store the rows reopen, loaded
+/// in order and loaded in random order where the row has both: the open with the page cache dropped, the durable default against each
 /// engine by its fastest durable configuration in the same row, one that is
 /// in no count too, and where
 /// several rows reopen it, of the one the default is slowest in: a loss is
 /// told against what is to be beaten.
 fn reopen(rows: &[Row]) -> Result<String, String> {
+    let loads = [
+        ("recover", "in order"),
+        ("recover-shuffled", "in random order"),
+    ];
     let all =
-        |r| medians(r, "recover", "cold_open_ms").filter(|(_, g, _, _)| *g == Guarantee::Durable);
+        |r, load| medians(r, load, "cold_open_ms").filter(|(_, g, _, _)| *g == Guarantee::Durable);
     let top = rows
         .iter()
-        .flat_map(all)
+        .flat_map(|r| loads.iter().flat_map(move |(w, _)| all(r, w)))
         .map(|(_, _, z, _)| z)
         .max()
         .ok_or("no row reopens a store after a crash")?;
-    let fastest = |r, of: &dyn Fn(&str) -> bool| {
-        all(r)
+    let fastest = |r, load, of: &dyn Fn(&str) -> bool| {
+        all(r, load)
             .filter(|(a, _, z, _)| *z == top && of(a))
             .map(|(_, _, _, v)| v)
             .reduce(f64::min)
     };
-    let (row, mine) = rows
+    let own = |r, load| fastest(r, load, &|a| a == OWN[0]);
+    let (row, _) = rows
         .iter()
-        .filter_map(|r| Some((r, fastest(r, &|a| a == OWN[0])?)))
+        .flat_map(|r| loads.iter().filter_map(move |(w, _)| Some((r, own(r, w)?))))
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .ok_or("the default reopens no store at the top")?;
-    let theirs: Vec<String> = ENGINES
+    let said: Vec<String> = loads
         .iter()
-        .filter_map(|(e, _)| {
-            let v = fastest(row, &|a| made_by(a) == Some(e))?;
-            Some(format!("{} ms for {e}", figure(v)))
+        .filter_map(|(load, order)| {
+            let mine = own(row, load)?;
+            let theirs: Vec<String> = ENGINES
+                .iter()
+                .filter_map(|(e, _)| {
+                    let v = fastest(row, load, &|a| made_by(a) == Some(e))?;
+                    Some(format!("{} ms for {e}", figure(v)))
+                })
+                .collect();
+            let (mine, theirs) = (figure(mine), listed(&theirs));
+            Some(format!("loaded {order}, in {mine} ms, against {theirs}"))
         })
         .collect();
     Ok(format!(
-        "The largest store reopened after a crash holds {} keys. With a cold cache Supdb opened it \
-         in {} ms on the machine it was measured on, against {}.",
+        "The largest store reopened after a crash holds {} keys. With a cold cache Supdb opened \
+         it, on the machine it was measured on, {}.",
         keys(top),
-        figure(mine),
-        listed(&theirs)
+        said.join("; and ")
     ))
 }
 
@@ -6042,7 +6054,24 @@ mod tests {
         assert_eq!(
             reopen(std::slice::from_ref(&r)).unwrap(),
             "The largest store reopened after a crash holds 3M keys. With a cold cache Supdb \
-             opened it in 248 ms on the machine it was measured on, against 5.0 ms for RocksDB and 1.2 ms for LMDB."
+             opened it, on the machine it was measured on, loaded in order, in 248 ms, against \
+             5.0 ms for RocksDB and 1.2 ms for LMDB."
+        );
+        // The store loaded in random order is told beside it.
+        let mut both = r.clone();
+        both.measurements.extend(
+            row(&[
+                ("supdb", Durable, "recover-shuffled", q, 3_000_000, 382.0),
+                ("lmdb", Durable, "recover-shuffled", q, 3_000_000, 1.5),
+            ])
+            .measurements,
+        );
+        let said = reopen(&[both]).unwrap();
+        assert!(
+            said.contains("loaded in order, in 248 ms, against 5.0 ms for RocksDB")
+                && said
+                    .ends_with("; and loaded in random order, in 382 ms, against 1.5 ms for LMDB."),
+            "{said}"
         );
         // One that prices a setting, and is in no count, is a configuration.
         let mut small = r.clone();

@@ -240,7 +240,7 @@ Every kind of rate or latency lost under a memory limit, the farthest behind fir
 
 <!-- printed: the open after a crash -->
 
-The largest store reopened after a crash holds 3M keys. With a cold cache Supdb opened it in 248 ms on the machine it was measured on, against 9.3 ms for RocksDB and 1.6 ms for LMDB.
+The largest store reopened after a crash holds 3M keys. With a cold cache Supdb opened it, on the machine it was measured on, loaded in order, in 248 ms, against 9.3 ms for RocksDB and 1.6 ms for LMDB; and loaded in random order, in 382 ms, against 9.6 ms for RocksDB and 1.5 ms for LMDB.
 
 <!-- /printed -->
 
