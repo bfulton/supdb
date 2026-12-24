@@ -685,6 +685,11 @@ pub(super) struct FormsState {
     /// PROTOTYPE: bytes the built blocks hold, kept exact at every build,
     /// eviction and drop, for the budget.
     pub(super) cache_bytes: std::cell::Cell<usize>,
+    /// The bytes this cache was last granted to hold, zero for none past the
+    /// store's own budget, and what it lacks of them, which is its part of
+    /// `StoreBytes::unfilled`.
+    pub(super) granted_to: std::cell::Cell<usize>,
+    pub(super) unfilled: std::cell::Cell<usize>,
     /// Bytes of forms this handle has freed since the segment work's
     /// thread was last asked to look at the allocator
     /// (`Options::forms_trim_bytes`).
@@ -1000,6 +1005,8 @@ impl FormsState {
             snap_refused: std::cell::Cell::new(None),
             cache_used: std::cell::Cell::new(false),
             cache_bytes: std::cell::Cell::new(0),
+            granted_to: std::cell::Cell::new(0),
+            unfilled: std::cell::Cell::new(0),
             freed: std::cell::Cell::new(0),
             scan_tick: std::cell::Cell::new(0),
             shed_seed: std::cell::Cell::new(0x9E37_79B9_7F4A_7C15),
@@ -2266,6 +2273,7 @@ impl Drop for Reader {
         if self.counted {
             self.set_cache_bytes(0);
             self.give_copies_back();
+            self.grant_to(0);
             self.memo_freed();
         }
         if let Some(slot) = self.pin_slot {
@@ -3139,6 +3147,10 @@ impl Reader {
             .own()
             .writers
             .fetch_sub(gone, AtomicOrdering::Relaxed);
+        self.shared
+            .own()
+            .unfilled
+            .fetch_sub(half.unfilled.get(), AtomicOrdering::Relaxed);
         drop(half);
         let _e = self.entered();
         self.forms_drop_all(false);

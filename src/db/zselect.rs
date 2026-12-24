@@ -949,9 +949,9 @@ pub struct Model {
     /// it: the store's own refaults are in it, and none are subtracted, since
     /// the counter does not say whose they are.
     pub refault_rate: f64,
-    /// The cache budget `B`, bytes: the limit less the anonymous memory less
-    /// the margin, and no more than the machine has available less the
-    /// margin (`Budget::within_available`).
+    /// The cache budget `B`, bytes: the limit less the anonymous memory,
+    /// the shared memory and the margin, and no more than the machine has
+    /// available less the margin (`Budget::within_available`).
     pub budget: u64,
 }
 
@@ -2805,6 +2805,27 @@ pub fn margin(limit: u64) -> u64 {
     (limit / 20).max((64 << 20).min(limit / 10))
 }
 
+/// What a store's own files hold of the memory where they are memory files,
+/// whose pages the kernel cannot take back: none for a store whose files are
+/// the page cache's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemFiles {
+    /// The pages the store's reads go through, which a partition's part of
+    /// the budget pays for already.
+    pub held: u64,
+    /// What the files in their writers' hands are to hold.
+    pub announced: u64,
+    /// Of `announced`, what is not written yet, and so in no reading of the
+    /// shared memory.
+    pub coming: u64,
+}
+
+/// The step a block cache's budget grows by: an eighth of the budget
+/// `page` read now, and no less than an eighth of the cache's `own`.
+pub fn grow_step(page: u64, own: u64) -> u64 {
+    (page / 8).max(own / 8).max(1)
+}
+
 /// The least of a stated memory a store's plaintext is given, and the block
 /// caches' share before they grow: an eighth.
 pub fn stated_least(memory: u64) -> u64 {
@@ -2866,14 +2887,42 @@ impl Budget {
         Budget { gives, ..self }
     }
 
+    /// The budget of a store whose own files are memory files (`files`,
+    /// read before this reading was): with the pages its reads go through
+    /// given back to it, which are of the shared memory taken out
+    /// (`with_shmem`) and which its files' part of the budget pays for; and
+    /// without what is still to be written. A memory stated reads no shared
+    /// memory, and is charged what its writers announced.
+    pub fn beside(self, files: MemFiles) -> Budget {
+        let signed = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        let budget = match self.shmem {
+            Some(shmem) => {
+                let taken = self.anon.saturating_add(self.margin).saturating_add(shmem);
+                (signed(self.limit) - signed(taken))
+                    .min(signed(self.budget))
+                    .saturating_add(signed(files.held))
+                    .saturating_sub(signed(files.coming))
+            }
+            None => signed(self.budget) - signed(files.announced),
+        };
+        let budget = u64::try_from(budget).unwrap_or(0);
+        Budget { budget, ..self }
+    }
+
     /// The budget with the group's file pages read beside it.
     pub fn with_cache(self, cache: Option<u64>) -> Budget {
         Budget { cache, ..self }
     }
 
-    /// The budget with the shared memory charged read beside it.
+    /// The budget with the shared memory charged read beside it, and out of
+    /// it: memory files' pages, whoever's, which no page of a file can have.
     pub fn with_shmem(self, shmem: Option<u64>) -> Budget {
-        Budget { shmem, ..self }
+        let budget = self.budget.saturating_sub(shmem.unwrap_or(0));
+        Budget {
+            shmem,
+            budget,
+            ..self
+        }
     }
 
     /// The budget with the group's usage read beside it: the kernel's
@@ -3594,6 +3643,52 @@ mod tests {
         assert_eq!(g.within_available(Some(10 << 20)).budget, 0);
         // A kernel that does not say leaves the budget.
         assert_eq!(g.within_available(None), g);
+    }
+
+    /// The memory files a store has in hand are out of what its caches may
+    /// grow into: the shared memory charged, but for the pages its reads go
+    /// through, and what is announced and not written; bytes written move
+    /// from the one to the other and leave the room as it was.
+    #[test]
+    fn memory_files_are_out_of_the_room() {
+        const M: u64 = 1 << 20;
+        let b = Budget::of(1000 * M, 300 * M, None);
+        let room = 1000 * M - 300 * M - margin(1000 * M);
+        assert_eq!(b.budget, room, "the premise");
+        let files = |coming: u64| MemFiles {
+            held: 64 * M,
+            announced: 50 * M,
+            coming,
+        };
+        let at = |shmem: u64, coming: u64| b.with_shmem(Some(shmem)).beside(files(coming)).budget;
+        assert_eq!(at(64 * M, 0), room, "the reads' pages are the partitions'");
+        assert_eq!(at(64 * M, 50 * M), room - 50 * M);
+        assert_eq!(at(84 * M, 30 * M), room - 50 * M, "written, once");
+        assert_eq!(at(114 * M, 0), room - 50 * M);
+        assert_eq!(at(2000 * M, 0), 0, "past the limit");
+        // The machine's available has the shared memory out of it already.
+        let tight = b
+            .with_shmem(Some(114 * M))
+            .within_available(Some(100 * M + margin(1000 * M)));
+        assert_eq!(tight.beside(files(10 * M)).budget, 154 * M);
+        // A memory stated reads no shared memory.
+        let stated = Budget::stated(1000 * M, 300 * M);
+        assert_eq!(stated.beside(files(10 * M)).budget, stated.budget - 50 * M);
+        // Another program's, beside a store whose files are the page
+        // cache's: out whole, and none is the budget as it was.
+        let b = Budget::of(3500 * M, 400 * M, None);
+        assert_eq!(
+            b.with_shmem(Some(0)),
+            Budget {
+                shmem: Some(0),
+                ..b
+            }
+        );
+        assert_eq!(b.with_shmem(None), b);
+        assert_eq!(
+            b.with_shmem(Some(2224 * M)).budget,
+            3500 * M - 400 * M - 2224 * M - margin(3500 * M)
+        );
     }
 
     #[test]

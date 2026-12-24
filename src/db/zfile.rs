@@ -11562,7 +11562,8 @@ fn group_budget(
     total: u64,
 ) -> Option<Budget> {
     let mut limit = total;
-    // The group with the least left under its limit, and what is left.
+    // The group with the least left under its limit, its shared memory out
+    // of it, and what its anonymous memory alone leaves.
     let mut least: Option<(u64, &Path, Budget)> = None;
     for at in dir.ancestors().take_while(|d| d.starts_with(mount)) {
         let stat = || read(&at.join("memory.stat"));
@@ -11591,7 +11592,11 @@ fn group_budget(
         if let Some((anon, cache, shmem, refaults)) = stat {
             let left = own_limit.saturating_sub(anon);
             let refaults = least.as_ref().map_or(refaults, |(_, _, b)| b.refaults);
-            if least.as_ref().is_none_or(|(l, _, _)| left < *l) {
+            let free = |left: u64, shmem: Option<u64>| left.saturating_sub(shmem.unwrap_or(0));
+            if least
+                .as_ref()
+                .is_none_or(|(l, _, b)| free(left, shmem) < free(*l, b.shmem))
+            {
                 let b = Budget::of(own_limit, anon, refaults)
                     .with_cache(cache)
                     .with_shmem(shmem);
@@ -11618,8 +11623,7 @@ fn group_budget(
     Some(Budget {
         kernel,
         cache: b.cache,
-        shmem: b.shmem,
-        ..Budget::of(limit, limit.saturating_sub(left), b.refaults)
+        ..Budget::of(limit, limit.saturating_sub(left), b.refaults).with_shmem(b.shmem)
     })
 }
 
@@ -12087,6 +12091,8 @@ mod tests {
             let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
             let b = budget_from(&files_of(&files), false).unwrap();
             assert_eq!((b.cache, b.shmem), (Some(5), Some(6)));
+            let left = (b.limit - b.anon).saturating_sub(super::super::zselect::margin(b.limit));
+            assert_eq!(b.budget, left.saturating_sub(6), "shared memory is out");
             (b.limit, b.anon)
         };
         for v1 in [false, true] {

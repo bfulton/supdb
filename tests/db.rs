@@ -9807,8 +9807,17 @@ fn a_handles_grant_of_the_records_place_is_beside_the_others_forms() {
     for (i, h) in handles.iter().enumerate() {
         let was = grants();
         let others = handles[0].block_cache_bytes() * i;
+        // The first has its grant, and what it has not filled of it is
+        // out of the second's place.
+        let lack = (handles[0].cache_place(raw).3 - others) * i;
+        inject.set_budget(raw + lack as u64);
         h.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
         assert!(grants() > was, "handle {i} took the place");
+        eprintln!(
+            "DBG {i} {:?} own {} others {others}",
+            h.cache_place(raw),
+            h.block_cache_bytes()
+        );
         let (place, _, _, budget) = h.cache_place(raw);
         let own = h.block_cache_bytes();
         assert!(own > 256 << 10, "handle {i} built: {own}");

@@ -1317,11 +1317,12 @@ pub struct Options {
     /// Where the cache passes the store's own budget, the budget grows into
     /// the room the partitions leave of the page cache's, instead of binding
     /// (`Reader::grow_auto_budget`): the controller's budget -- the group's
-    /// limit less its anonymous memory and the margin, which counts the
-    /// cache it has already -- less what the partitions' raw forms or form
-    /// files take (`settle_room_bytes`), read again at every crossing, and
-    /// the budget binds only once that room is under an eighth of what it
-    /// already allows. An eighth of the limit bound at three million keys
+    /// limit less its anonymous and its shared memory and the margin, which
+    /// counts the cache it has already -- less what the partitions' raw
+    /// forms or form files take (`settle_room_bytes`) and what another cache
+    /// was granted and has not filled. It grows by an eighth of that budget
+    /// at a time, the room read again at every crossing, and binds only once
+    /// the room is under an eighth of what it already allows. An eighth of the limit bound at three million keys
     /// under 1.25 GiB, where the store and a cache of its own size fit:
     /// after the lag sweep's full rewrite the pass's working set was 388 MB
     /// of forms against a budget of 160, and the bound cache shed what the
@@ -1342,7 +1343,9 @@ pub struct Options {
     /// once the unserved partitions' key sections are given up -- the page
     /// cache's budget and the cache it already counts, less the ordered
     /// indexes and the served partitions' form files -- where a copy of
-    /// every block of those partitions fits in it. The room
+    /// every block of those partitions fits in it. It is granted by the
+    /// same steps, and never to a store whose files are memory files, whose
+    /// pages make no place. The room
     /// (`scan_cache_auto_room`) reserves the whole raw form beside the
     /// cache, and a block's copy stands in for its records for every scan:
     /// at three million keys under 1 GiB the lag sweep's full rewrite bound
