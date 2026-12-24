@@ -8,11 +8,16 @@ use std::time::{Duration, Instant};
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::workload::{db_key_into, KeyDist, KeyGen, Payload, Rng};
 
+/// A counter's name and the one an older engine gives it: `scripts/cost.sh`
+/// builds this probe over its base's engine as well as over the head's.
+const RENAMED: (&str, &str) = ("zpage_form_files_at_end", "zpage_form files_at_end");
+
 /// A counter by its name: zero of an engine that counts nothing, and a panic
 /// for a name not among an engine's counters, which a count renamed would
 /// otherwise read as none.
 fn get(c: &[(&'static str, f64)], n: &str) -> f64 {
-    match c.iter().find(|(m, _)| *m == n) {
+    let named = |m: &str| m == n || (n == RENAMED.0 && m == RENAMED.1);
+    match c.iter().find(|(m, _)| named(m)) {
         Some((_, v)) => *v,
         None if !c.iter().any(|(m, _)| *m == "segments") => 0.0,
         None => panic!("read_only: the engine has no counter named {n}"),

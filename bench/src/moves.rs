@@ -236,22 +236,27 @@ pub(crate) fn did(l: &Line, size: u64, secs: f64) -> Result<(), String> {
 
 /// Refuses a pass under a limit whose phases were not in the state they are
 /// named for, by its group's own counts: `small-reads` is of a store in
-/// memory, so it reads back no more than twice the store's records, which no
-/// layout's files are over and a store past its memory passes many times;
-/// and `reads` is of one past its limit, so it reads some of it back.
-pub(crate) fn in_state(l: &Line, size: u64, record: u64) -> Result<(), String> {
+/// memory, so it reads back no more than the store's files once, which a store
+/// past its memory does many times over; and `reads`, `scans` and
+/// `reads-again` are of one past its limit, so each reads some of it back. The
+/// other three are held to nothing: `grow` and `shrink` go from the one state
+/// to the other, and the merges of the deletes go on into `small-again`. What
+/// each read back is in the row's table.
+pub(crate) fn in_state(l: &Line) -> Result<(), String> {
     let back = l
         .refaulted_bytes()
         .ok_or("its group's memory was not read at each phase")?;
+    // The greater of the files as the first phase began and ended: a form
+    // file is written in it.
+    let files = l.phases.iter().take(2).map(|p| p.files).max().unwrap_or(0);
     for ((name, _), back) in PHASES.iter().zip(back) {
-        let records = small(size) * record;
-        if *name == PHASES[0].0 && back > 2 * records {
+        if *name == PHASES[0].0 && back > files {
             return Err(format!(
-                "{name} read {back} bytes back into a memory the first store, {records} bytes of \
-                 records, was to fit in"
+                "{name} read {back} bytes back into a memory the first store, {files} bytes of \
+                 files, was to fit in"
             ));
         }
-        if *name == "reads" && back == 0 {
+        if ["reads", "scans", "reads-again"].contains(name) && back == 0 {
             return Err(format!(
                 "{name} read nothing back, so its store is not past the limit"
             ));
@@ -594,6 +599,7 @@ pub(crate) mod tests {
                 before: l.asked,
                 ahead: matches!(does, Does::Grows | Does::Shrinks).then_some(990),
                 memory: None,
+                files: [40, 50, 900][i.min(2)] * crate::bound::page_size(),
                 counts: counts.clone(),
             });
             let a = &mut l.asked;
@@ -619,7 +625,6 @@ pub(crate) mod tests {
     /// A limited pass is of a first store in memory and a grown one past it.
     #[test]
     fn a_limited_pass_out_of_its_state_is_refused() {
-        let page = crate::bound::page_size();
         let of = |back: [u64; 7]| {
             let mut l = good(|_| [0; 5]);
             let mut held = Taken::default();
@@ -628,17 +633,20 @@ pub(crate) mod tests {
                 held.refaults += back;
             }
             l.memory = Some(held);
-            in_state(&l, 1_200, 116)
+            in_state(&l)
         };
-        // A hundred keys of 116 bytes: three pages of records, six at most.
-        assert!(3 * page >= 100 * 116);
-        let most = 2 * 100 * 116 / page;
-        assert_eq!(of([most, 0, 9, 9, 9, 0, 0]), Ok(()));
-        let why = of([most + 1, 0, 9, 9, 9, 0, 0]).unwrap_err();
+        // The first phase's store ends it at fifty pages of files.
+        assert_eq!(of([50, 0, 9, 9, 9, 0, 0]), Ok(()));
+        let why = of([51, 0, 9, 9, 9, 0, 0]).unwrap_err();
         assert!(why.starts_with("small-reads read "), "{why}");
-        let why = of([0, 9, 0, 9, 9, 0, 0]).unwrap_err();
-        assert!(why.starts_with("reads read nothing back"), "{why}");
-        let why = in_state(&good(|_| [0; 5]), 1_200, 116).unwrap_err();
+        for past in [2, 3, 4] {
+            let mut back = [9; 7];
+            back[past] = 0;
+            let why = of(back).unwrap_err();
+            let said = format!("{} read nothing back", PHASES[past].0);
+            assert!(why.starts_with(&said), "{why}");
+        }
+        let why = in_state(&good(|_| [0; 5])).unwrap_err();
         assert!(why.contains("was not read"), "{why}");
     }
 

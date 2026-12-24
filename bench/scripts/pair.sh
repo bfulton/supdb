@@ -31,8 +31,9 @@
 # other, for a pairing a restart cut between its sittings: a sitting is
 # half an hour against a comparator at ten million keys, and the machine
 # these run on has been restarted inside the second more than once. The
-# head file is then left as the first run wrote it, so the binary has to
-# be the one that run used (`BIN`), which is the caller's to hold.
+# head file is then left as the first run wrote it, and a binary of another
+# stamp than the one it names is refused: once the tree has moved on, the
+# first run's is named with `BIN`.
 set -u
 SETS=""
 while [ $# -gt 0 ]; do
@@ -52,19 +53,36 @@ fi
 OUT=${OUT:-pairs}
 NAME=${NAME:-$A-vs-$B}
 [ -x "$BIN" ] || { echo "pair.sh: no bench binary at $BIN (cargo build --release)" >&2; exit 2; }
-# The binary's own commit, which a figure is cited at: one the script chose
-# is the tree's, and one the caller gave is whatever the head file says.
-stamp=$("$BIN" stamp | head -1)
-head=$(git -C "$HERE" rev-parse HEAD)
-case "$stamp" in
-  "$head"*) ;;
-  *) [ -n "$GIVEN" ] || {
-    echo "pair.sh: $BIN is of $stamp and the tree is at $head: build it, or name it with BIN" >&2
+# The binary's own commit, which a figure is cited at. A second sitting's is
+# the first's; else one the script chose is the tree's, of no edited source,
+# and one the caller gave is whatever the head file says. A binary from before
+# the stamp says none.
+stamp=$("$BIN" stamp 2>/dev/null | head -1)
+[ -n "$stamp" ] || stamp="no stamp: $BIN"
+kept=
+[ "${RESUME:-}" != 1 ] || [ ! -s "$OUT/$NAME-$SIZE-head.txt" ] || kept=$(head -1 "$OUT/$NAME-$SIZE-head.txt")
+if [ -n "$kept" ]; then
+  [ "$stamp" = "$kept" ] || {
+    echo "pair.sh: the pairing under way is of $kept and $BIN is of $stamp: name the first one's binary with BIN" >&2
     exit 2
-  } ;;
-esac
+  }
+elif [ -z "$GIVEN" ]; then
+  head=$(git -C "$HERE" rev-parse HEAD) || exit 2
+  edited=$(git -C "$HERE/.." status --porcelain -uno -- src Cargo.toml bench/src bench/Cargo.toml) || exit 2
+  case "$stamp" in
+    "$head "*) ;;
+    *)
+      echo "pair.sh: $BIN is of $stamp and the tree is at $head: build it, or name it with BIN" >&2
+      exit 2
+      ;;
+  esac
+  [ -z "$edited" ] || {
+    echo "pair.sh: $BIN is of $head and the tree's sources are edited since: commit and build, or name it with BIN" >&2
+    exit 2
+  }
+fi
 mkdir -p "$OUT"
-if [ "${RESUME:-}" != 1 ] || [ ! -s "$OUT/$NAME-$SIZE-head.txt" ]; then
+if [ -z "$kept" ]; then
   { echo "$stamp"; git -C "$HERE" rev-parse --short HEAD; git -C "$HERE" status --short; echo "set:$SETS"; } > "$OUT/$NAME-$SIZE-head.txt"
 fi
 UNSET="-u GLIBC_TUNABLES -u MALLOC_ARENA_MAX"

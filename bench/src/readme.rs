@@ -2731,7 +2731,7 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
             }
             a => {
                 let lacks = rows.iter().filter(|r| counts(r));
-                if let Some(why) = lacks.filter_map(cells::rocksdb_missing).next() {
+                if let Some(why) = lacks.flat_map(cells::rocksdb_missing).map(|w| w.1).next() {
                     return Err(why);
                 }
                 return Err(format!("the README has no words for the comparator {a}"));
@@ -3203,7 +3203,8 @@ fn expected(what: &str, band: &Band) -> Result<(Vec<&'static str>, &'static str,
     })
 }
 
-/// How a row is taken again: the command, from the suite's directory.
+/// How a row is taken again: the command, from the suite's directory, with
+/// the arm that stands for RocksDB today beside a row's that had it not.
 fn again(r: &Row) -> Result<String, String> {
     let (lo, hi) = rungs(&[r])?;
     let mut c = match r.machine.mem_limit_bytes {
@@ -3231,6 +3232,13 @@ fn again(r: &Row) -> Result<String, String> {
     };
     let arms: BTreeSet<&str> = r.measurements.iter().map(|m| m.arm.as_str()).collect();
     let mut arms: Vec<&str> = arms.into_iter().filter(|a| *a != "floor").collect();
+    if r.machine.mem_limit_bytes.is_none() {
+        for (stands, beside) in cells::rocksdb_in(r) {
+            if arms.contains(&stands) && !arms.contains(&beside) {
+                arms.push(beside);
+            }
+        }
+    }
     let turn = |a: &str| roster.iter().position(|b| *b == a);
     arms.sort_by_key(|a| turn(a).unwrap_or(usize::MAX));
     let _ = write!(c, " --arms {}", arms.join(","));
@@ -3323,7 +3331,8 @@ fn claims(said: &[Said], named: &Named, band: &Band) -> Result<String, String> {
          | The README's passage | Rows | Expect |\n|---|---|---|{lines}\n\n\
          Each row is of the commit its name ends in.{here} The time is of its timed passes alone, without \
          what lies between them, nor the first round of a run in memory, which is not recorded. The disk is what the run asks \
-         to find free.\n\n\
+         to find free. A row in memory is taken again with the RocksDB that keeps its memory \
+         table beside the one it holds, since that is the one the suite now counts there.\n\n\
          | | Row | Machine | Taken again by | Timed passes | Disk |\n|---|---|---|---|---|---|{takes}"
     ))
 }
@@ -3521,7 +3530,7 @@ fn read_named(text: &str, dir: &Path) -> Result<Named, String> {
             .iter()
             .map(|p| {
                 let r = Row::read(&dir.join(p)).map_err(|e| format!("{p}: {e}"))?;
-                if let Some(why) = cells::rocksdb_unstood(&r) {
+                if let Some((_, why)) = cells::rocksdb_unstood(&r).into_iter().next() {
                     return Err(why);
                 }
                 Ok((p.trim_start_matches("bench/").to_string(), r))
@@ -4109,6 +4118,7 @@ mod tests {
             after_phase: None,
             rss_bytes: None,
             cache_bytes: None,
+            shared_bytes: None,
             utc: String::new(),
             retaken: false,
             memory: true,
@@ -4502,7 +4512,7 @@ mod tests {
         ];
         let old = row(&ms);
         let mut new = row(&ms);
-        new.utc = "20270101T000000Z".into();
+        new.rocksdb_keeps = true;
         let most = |r: &Row| bytes_per_byte(std::slice::from_ref(r), "RocksDB", ("load", q), 0);
         assert_eq!((most(&old), most(&new)), (Some(5.0), Some(3.0)));
         let read = |r: &Row| {
@@ -4547,7 +4557,7 @@ mod tests {
         let says = "writes its memory tables to files at the end";
         assert!(buffers(&old).contains(says));
         let mut new = row(&ms);
-        new.utc = "20270101T000000Z".into();
+        new.rocksdb_keeps = true;
         assert!(!buffers(&new).contains(says));
     }
 
@@ -4588,7 +4598,7 @@ mod tests {
         let reads = |arm| (arm, Durable, "read", "reads_per_s", 10_000, 1.0);
         let named = |arm| {
             let mut r = row(&[reads("supdb"), reads("rocksdb-tuned"), reads(arm)]);
-            r.utc = "20270101T000000Z".into();
+            r.rocksdb_keeps = true;
             let path = r.write(&dir).unwrap();
             let path = path.strip_prefix(&dir).unwrap().display().to_string();
             let text: String = ["rows", "ids", "numbered", "first-version", "band"]
@@ -5673,7 +5683,7 @@ mod tests {
                 .filter(|m| !gone.contains(&m.0))
                 .collect();
             let mut r = row(&of);
-            r.utc = "20270101T000000Z".into();
+            r.rocksdb_keeps = true;
             if let Some(b) = buffer {
                 r.measurements.push(Measurement {
                     workload: crate::run::AUDIT_WORKLOAD.into(),
@@ -5832,7 +5842,7 @@ mod tests {
                 .collect();
             let mut r = row(&all);
             r.machine.mem_total_kb = 3 << 20;
-            r.utc = "20261225T000000Z".into();
+            r.rocksdb_keeps = true;
             r.sha = "of another commit".into();
             r
         };
@@ -5859,7 +5869,7 @@ mod tests {
             ("supdb", Durable, "read", "reads_per_s", 10_000, 2.0),
             ("lmdb", Durable, "read", "reads_per_s", 10_000, 1.0),
         ]);
-        r.utc = "20261225T180759Z".into();
+        r.rocksdb_keeps = true;
         let mut faster = r.measurements[0].clone();
         faster.arm = "faster".into();
         let stands = |a: &&str| a.starts_with("rocksdb");
@@ -6336,7 +6346,9 @@ mod tests {
     /// of the same row: one count, read two ways.
     #[test]
     fn the_first_versions_share_is_what_bench_cells_counts() {
-        let cells = cells::of_runs(&here().join(cells::FIRST_RUNS), crate::Scale::Quick).unwrap();
+        let cells = cells::of_runs(&here().join(cells::FIRST_RUNS), crate::Scale::Quick)
+            .unwrap()
+            .cells;
         let sh = cells::shares(&cells).unwrap();
         assert!(sh.ran < sh.cells, "the premise: cells it cannot run");
         assert_eq!(
@@ -6443,6 +6455,14 @@ mod tests {
             let named: BTreeSet<&str> = said.rsplit(' ').next().unwrap().split(',').collect();
             let mut held: BTreeSet<&str> = r.measurements.iter().map(|m| &m.arm[..]).collect();
             held.remove("floor");
+            // And the RocksDB that stands in memory today, beside its twin.
+            if r.machine.mem_limit_bytes.is_none() {
+                for arm in ["rocksdb-tuned-memtable", "rocksdb-tuned-nosync-memtable"] {
+                    if held.contains(arm.trim_end_matches("-memtable")) {
+                        held.insert(arm);
+                    }
+                }
+            }
             assert_eq!(named, held, "{row}");
         }
         let first = again(&Row::read(&here().join(FIRST)).unwrap()).unwrap();

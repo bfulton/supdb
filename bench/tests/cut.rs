@@ -63,6 +63,7 @@ fn a_mix_past_the_limit_is_cut_and_named_in_the_row() {
     let limit = 0.05;
     let row = row_under(Some(limit), "on");
     assert_eq!(row.pass_limit_secs, Some(limit));
+    assert!(row.rocksdb_keeps, "this build's RocksDB keeps its memtable");
     assert!(
         row.cut
             .iter()

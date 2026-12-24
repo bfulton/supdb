@@ -38,7 +38,8 @@ FENCE = re.compile(r"^[ \t]*((`|~)\2{2,})(?!\2)[^\n]*\n(?:.*?\n)??[ \t]*\1\2*[ \
 # A span runs over a line's end and not over a blank line.
 SPAN = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\1(?!`)", re.S)
 # An item's dash behind a sentence's end, where only a line's start makes it one.
-RUN_ON = re.compile(r"[.)] +-\s+(?=(\S[^\n]{0,40}))")
+# What closes the sentence may stand in emphasis, a quote or a bracket.
+RUN_ON = re.compile(r"[.?!:][*_\"')]* +-\s+(?=(\S[^\n]{0,40}))")
 HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$", re.M)
 
 
@@ -150,7 +151,9 @@ def red():
         ("a list", "- One. Two.\n- `three`. Four.\n", 0),
         ("a list run together", "- One. Two. - Three. Four. - `five`. Six.\n", 2),
         ("an item's dash at a line's end", "- One. -\nTwo.\n", 1),
+        ("an item behind bold, a quote, a colon and a question", "**A.** - B: - \"C.\" - D? - E\n", 4),
         ("a dash in code, in a sentence and in a sum", "`a. - b` one - two (3 - 4)\n", 0),
+        ("a dash behind a bracket", "It is f(x) - 4. Sizes (GB) - as read.\n", 0),
     ]
     for what, text, want in lists:
         got = len(run_on("a/y.md", text))

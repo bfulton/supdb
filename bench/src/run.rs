@@ -2449,9 +2449,10 @@ pub fn run(
     // directory where there is one, or the ledger's for a run taken up,
     // whose row is the row its first sitting began.
     let resumed = resume.is_some();
-    let (utc, sha, rustc, mut resumptions, ledger, passes_only) = match resume {
+    let (utc, first_machine, sha, rustc, mut resumptions, ledger, passes_only) = match resume {
         Some(r) => (
             r.head.utc,
+            r.head.machine,
             r.head.sha,
             r.head.rustc,
             r.head.resumptions,
@@ -2477,6 +2478,7 @@ pub fn run(
             };
             (
                 utc,
+                machine.clone(),
                 sha().to_string(),
                 rustc().to_string(),
                 Vec::new(),
@@ -2569,7 +2571,7 @@ pub fn run(
                     sha: sha.clone(),
                     rustc: rustc.clone(),
                     build: build_of(&plan.arms)?,
-                    machine: machine.clone(),
+                    machine: first_machine.clone(),
                     plan: plan.clone(),
                     resumptions: resumptions.clone(),
                 })
@@ -2628,21 +2630,6 @@ pub fn run(
         }
     }
 
-    // A run taken up in one process past its warmup warms this process too: a
-    // round at the rung it takes up at, whose passes nothing records.
-    if let Some((size, rep, _)) = todo.first().filter(|t| resumed && first == 0 && t.1 > 0) {
-        let map_gb = lmdb_map_gb(*size, plan.keys.key_len() + plan.value_size);
-        for arm in &plan.arms {
-            let dir = root.join(format!("{arm}-{size}-again"));
-            one_pass(arm, &dir, *size, map_gb, plan, &payload, None)?;
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-        log(&format!(
-            "{:>7}s  size {size:>9}  a round unrecorded before rep {rep} (warmup)",
-            started.elapsed().as_secs()
-        ));
-    }
-
     let unbounded = memory::CacheGroup::default();
     let mut banked = true;
     for &size in &rungs {
@@ -2666,6 +2653,22 @@ pub fn run(
             }
         }
         let map_gb = lmdb_map_gb(size, plan.keys.key_len() + plan.value_size);
+        // A rung taken up in one process past its warmup warms this process
+        // too: a round whose passes nothing records.
+        let up = todo.iter().find(|t| t.0 == size);
+        if let Some((_, rep, _)) = up.filter(|t| resumed && first == 0 && t.1 > 0) {
+            for arm in &plan.arms {
+                let dir = root.join(format!("{arm}-{size}-again"));
+                let one = one_pass(arm, &dir, size, map_gb, plan, &payload, None)?;
+                let _ = std::fs::remove_dir_all(&dir);
+                log(&format!(
+                    "{:>7}s  size {size:>9}  a round unrecorded before rep {rep} (warmup)  \
+                     {arm:<15} load {:>10.0} ops/s",
+                    started.elapsed().as_secs(),
+                    one.load_ops_s
+                ));
+            }
+        }
         for rep in first..=plan.reps {
             // The kills of the rep's earlier takes, cut and taken again
             // (`Ledger::forget_rep`): the row's whatever this take does.
@@ -2736,9 +2739,10 @@ pub fn run(
                             k.after(),
                             match (k.rss_bytes, k.cache_bytes) {
                                 (Some(r), Some(c)) => format!(
-                                    ", the group at {} MB anon and {} MB cache there",
+                                    ", the group at {} MB anon, {} MB cache and {} MB shared there",
                                     r >> 20,
-                                    c >> 20
+                                    c >> 20,
+                                    k.shared_bytes.unwrap_or(0) >> 20
                                 ),
                                 _ => String::new(),
                             },
@@ -2927,7 +2931,7 @@ pub fn run(
                 &utc,
                 &sha,
                 &rustc,
-                &machine,
+                &first_machine,
                 plan,
                 &s,
                 &killed,
@@ -2969,7 +2973,7 @@ pub fn run(
         &utc,
         &sha,
         &rustc,
-        &machine,
+        &first_machine,
         plan,
         &s,
         &killed,
@@ -3063,6 +3067,7 @@ fn row_of(
             ycsb: 1,
         },
         fresh_process: Some(plan.fresh_process),
+        rocksdb_keeps: engines::ARMS_EVERYWHERE.contains(&"rocksdb-tuned-memtable"),
     }
 }
 
@@ -3971,6 +3976,7 @@ impl PhaseTrace {
             phase,
             rss_bytes: stat.map(|s| s.rss),
             cache_bytes: stat.map(|s| s.cache),
+            shared_bytes: stat.map(|s| s.shmem),
         };
         if let Ok(text) = serde_json::to_string(&mark) {
             let _ = std::fs::write(&self.file, text);
@@ -3991,13 +3997,20 @@ impl PhaseTrace {
     }
 }
 
-/// The phase a pass last finished, with the group's `rss` and `cache` at
-/// its end where the pass was bounded.
+/// `bound::for_memory`, or a kill the seam makes in the limit's place
+/// (`KILL_AFTER`).
+pub(crate) fn killed_for_memory(before: Option<u64>, after: Option<u64>) -> bool {
+    std::env::var_os(KILL_AFTER).is_some() || crate::bound::for_memory(before, after)
+}
+
+/// The phase a pass last finished, with the group's `rss`, `cache` and
+/// `shmem` at its end where the pass was bounded.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PhaseMark {
     pub phase: String,
     pub rss_bytes: Option<u64>,
     pub cache_bytes: Option<u64>,
+    pub shared_bytes: Option<u64>,
 }
 
 /// Takes the readings around a bounded pass's phases, and nothing for
@@ -5339,33 +5352,29 @@ fn pass_in_child(
     if let Some(g) = &group {
         g.join_before_exec(&mut cmd);
     }
+    let kills = || group.as_ref().and_then(|g| g.bound().memory_kills());
+    let before = kills();
     let status = cmd
         .status()
         .map_err(|e| format!("spawning the pass's process: {e}"))?;
     let _ = std::fs::remove_file(&spec_path);
     let mark = PhaseTrace::take(dir);
-    // The group's own figures where the trace left none, read before the
-    // group goes with `group`'s drop.
-    let group_stat = group.as_ref().and_then(|g| g.stat().ok());
     if !status.success() {
         let _ = std::fs::remove_file(&out);
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt as _;
-            if status.signal() == Some(9) {
+            if status.signal() == Some(9) && killed_for_memory(before, kills()) {
                 return Ok(PassOutcome::Killed(Kill {
                     arm: arm.to_string(),
                     size,
                     rep,
                     after_phase: mark.as_ref().map(|m| m.phase.clone()),
-                    rss_bytes: mark
-                        .as_ref()
-                        .and_then(|m| m.rss_bytes)
-                        .or(group_stat.map(|s| s.rss)),
-                    cache_bytes: mark
-                        .as_ref()
-                        .and_then(|m| m.cache_bytes)
-                        .or(group_stat.map(|s| s.cache)),
+                    // None in its first phase: a group whose process has
+                    // died holds none of what it died of.
+                    rss_bytes: mark.as_ref().and_then(|m| m.rss_bytes),
+                    cache_bytes: mark.as_ref().and_then(|m| m.cache_bytes),
+                    shared_bytes: mark.as_ref().and_then(|m| m.shared_bytes),
                     utc: crate::row::utc_now(),
                     retaken: false,
                     memory: false,
@@ -5413,6 +5422,7 @@ fn with_memory(
                 after_phase: mark.as_ref().map(|m| m.phase.clone()),
                 rss_bytes: mark.as_ref().and_then(|m| m.rss_bytes),
                 cache_bytes: mark.as_ref().and_then(|m| m.cache_bytes),
+                shared_bytes: mark.as_ref().and_then(|m| m.shared_bytes),
                 utc: crate::row::utc_now(),
                 retaken: false,
                 memory: true,
@@ -8298,6 +8308,20 @@ pub fn holm(ps: &[f64], alpha: f64) -> Vec<bool> {
         held[i] = true;
     }
     held
+}
+
+/// The share of the quantities a pairing of `n` pairs marks where nothing
+/// differs: how often a coin's split is under `SIGN_ALPHA`, which is less than
+/// that at any count of pairs, since only so many splits there are.
+pub fn coin_marks(n: usize) -> f64 {
+    let once = |up: usize| -> f64 {
+        let ways = (0..up).fold(1f64, |c, i| c * (n - i) as f64 / (i + 1) as f64);
+        ways / 2f64.powi(n as i32)
+    };
+    (0..=n)
+        .filter(|up| sign_p(*up, n) < SIGN_ALPHA)
+        .map(once)
+        .sum()
 }
 
 /// Two-sided sign test: the chance of a split at least this lopsided from
@@ -11584,6 +11608,17 @@ mod tests {
         }
     }
 
+    /// What a coin marks is under one in twenty at every count of pairs: none
+    /// below six, two splits of sixty-four at six, and at sixteen the four at
+    /// each end.
+    #[test]
+    fn a_coin_marks_what_its_splits_allow() {
+        assert_eq!(coin_marks(5), 0.0);
+        assert_eq!(coin_marks(6), 2.0 / 64.0);
+        assert_eq!(coin_marks(16), 2.0 * (1.0 + 16.0 + 120.0 + 560.0) / 65536.0);
+        assert!((1..60).all(|n| coin_marks(n) < SIGN_ALPHA));
+    }
+
     /// What a pass records of itself is no quantity a pairing marks.
     #[test]
     fn a_pairings_records_are_told_from_its_quantities() {
@@ -14442,6 +14477,7 @@ mod tests {
             asked: None,
             commits: Default::default(),
             fresh_process: None,
+            rocksdb_keeps: false,
             measurements: ms,
         };
         assert_eq!(crate::gate::short_passes(&row), Vec::<String>::new());

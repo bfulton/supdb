@@ -379,10 +379,10 @@ pub struct Report {
     /// Where the row holds less than its run was asked for
     /// (`Row::falls_short`): each fails the row, whatever it does hold.
     pub unfinished: Vec<String>,
-    /// Why the row is not counted against RocksDB, where it is not
-    /// (`cells::rocksdb_missing`): it fails the row, but for one cut by its
-    /// arms that holds none of RocksDB at all.
-    pub without_rocksdb: Option<String>,
+    /// Why a guarantee of the row's counts nothing against RocksDB, where it
+    /// should (`cells::rocksdb_missing`): each fails the row, but for one of
+    /// some arms by plan that holds none of RocksDB there at all.
+    pub without_rocksdb: Vec<String>,
     /// The limit the row's mixes ran under, where it had one
     /// (`Row::pass_limit_secs`), with the passes it cut: a row whose
     /// mixes stopped at a limit is no row of the series, and fails.
@@ -442,7 +442,7 @@ impl Report {
             || !self.short.is_empty()
             || !self.gone.is_empty()
             || !self.unfinished.is_empty()
-            || self.without_rocksdb.is_some()
+            || !self.without_rocksdb.is_empty()
     }
 
     /// A floor or a comparator below its window is the machine, never the
@@ -722,7 +722,7 @@ impl Report {
                 "UNFINISHED: the row falls short of what its run was asked for: {short}\n"
             ));
         }
-        if let Some(why) = &self.without_rocksdb {
+        for why in &self.without_rocksdb {
             out.push_str(&format!("WITHOUT ROCKSDB: {why}\n"));
         }
         if let Some((limit, cut)) = self.limited {
@@ -989,7 +989,7 @@ fn arm_of(series: &str) -> &str {
 pub fn gate_cut(row: &Row, runs: &Path, asked: Option<f64>) -> io::Result<Report> {
     let mut report = gate(row, runs)?;
     report.limited = report.limited.filter(|(secs, _)| Some(*secs) != asked);
-    report.without_rocksdb = crate::cells::rocksdb_unstood(row);
+    report.without_rocksdb = told(crate::cells::rocksdb_unstood(row));
     let ran: std::collections::HashSet<String> = row
         .measurements
         .iter()
@@ -999,6 +999,12 @@ pub fn gate_cut(row: &Row, runs: &Path, asked: Option<f64>) -> io::Result<Report
     let ran = |cell: &str| ran.iter().any(|r| cell.ends_with(r));
     report.gone.retain(|cell| ran(cell));
     Ok(report)
+}
+
+/// What a row lacks of RocksDB, without the guarantee, which the arm's name
+/// tells.
+fn told(of: Vec<(crate::row::Guarantee, String)>) -> Vec<String> {
+    of.into_iter().map(|(_, why)| why).collect()
 }
 
 /// An arm at a rung, as a cell gone ends (`gone`).
@@ -1195,7 +1201,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
             &TAKEN_AWAY,
         ),
         unfinished: row.falls_short(),
-        without_rocksdb: crate::cells::rocksdb_missing(row),
+        without_rocksdb: told(crate::cells::rocksdb_missing(row)),
         limited: row.pass_limit_secs.map(|l| (l, row.cut.len())),
         share,
     })
@@ -1365,6 +1371,7 @@ mod tests {
             asked: None,
             commits: Default::default(),
             fresh_process: None,
+            rocksdb_keeps: false,
             measurements: vec![m("reads_per_s", "reads/s", reads), m("p99_us", "µs", p99)],
         }
     }
@@ -1409,6 +1416,7 @@ mod tests {
         let with = |arms: &[&str]| {
             let mut new = rows[0].clone();
             new.utc = "20270101T000000Z".into();
+            new.rocksdb_keeps = true;
             for arm in arms {
                 let mut m = new.measurements[0].clone();
                 m.arm = arm.to_string();
@@ -1735,6 +1743,7 @@ mod tests {
                 asked: None,
                 commits: Default::default(),
                 fresh_process: None,
+                rocksdb_keeps: false,
                 measurements: vec![
                     q("scan", "supdb", "entries_per_s", "entries/s", scan_supdb),
                     q("scan", "lmdb", "entries_per_s", "entries/s", scan_lmdb),
@@ -1843,6 +1852,7 @@ mod tests {
                 asked: None,
                 commits: Default::default(),
                 fresh_process: None,
+                rocksdb_keeps: false,
                 measurements: vec![q("supdb", 100.0), q("lmdb", lmdb)],
             }
         };
@@ -1880,6 +1890,7 @@ mod tests {
             after_phase: Some("memory_load".into()),
             rss_bytes: None,
             cache_bytes: None,
+            shared_bytes: None,
             utc: "u".into(),
             retaken: false,
             memory: true,
@@ -1955,6 +1966,7 @@ mod tests {
             after_phase: None,
             rss_bytes: None,
             cache_bytes: None,
+            shared_bytes: None,
             utc: "u".into(),
             retaken: false,
             memory: true,
@@ -2099,6 +2111,7 @@ mod tests {
             after_phase: Some("load".into()),
             rss_bytes: None,
             cache_bytes: None,
+            shared_bytes: None,
             utc: "u".into(),
             retaken,
             memory: false,

@@ -24,7 +24,7 @@
 //! more (`Engine::rest`), and what the device wrote for that is the bytes
 //! owed.
 
-use crate::bound::Bound;
+use crate::bound::{self, Bound};
 use crate::engines::{self, Batch, Engine};
 use crate::env::{self, DeviceWrites};
 use crate::line::{Line, Timed};
@@ -120,8 +120,11 @@ impl LongRow {
                 format!("one read in {} timed", r.every),
             ]
         };
-        match of(self).iter().zip(&of(other)).find(|(a, b)| a != b) {
-            Some((a, b)) => Err(format!("the row is of {a} and this sitting of {b}")),
+        if let Some((a, b)) = of(self).iter().zip(&of(other)).find(|(a, b)| a != b) {
+            return Err(format!("the row is of {a} and this sitting of {b}"));
+        }
+        match crate::ledger::other_disk(&self.machine, &other.machine) {
+            Some(why) => Err(format!("the row's {why}")),
             None => Ok(()),
         }
     }
@@ -149,10 +152,10 @@ pub struct LongRun {
     /// load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub killed_past: Option<String>,
-    /// What the killed run's group held as it last finished something, or as
-    /// it died: the process's own bytes and the page cache.
+    /// What the killed run's group held as it was last seen alive, `LOOK` or
+    /// so before it died; none with no limit, or where it was not seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub killed_holding: Option<(u64, u64)>,
+    pub killed_holding: Option<Held>,
     pub line: Line,
     /// The times the store was read through before the pass, outside the
     /// clock (`run::rewarm`): one before a mix, as the suite's are.
@@ -163,6 +166,16 @@ pub struct LongRun {
     /// them has a limit (`Bound::room_above`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_above: Option<u64>,
+}
+
+/// The bytes a run's group held: the process's own, the page cache of its
+/// files, and the shared memory, which is where a store under a cipher keeps
+/// the files it is writing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub own: u64,
+    pub cache: u64,
+    pub shared: u64,
 }
 
 /// The end of a run: the device's count at the pass's start, once the
@@ -275,14 +288,16 @@ pub fn sitting(
     runs: u32,
     bound: Option<&Bound>,
 ) -> Result<(), String> {
-    let root = std::env::temp_dir().join(format!("supdb-bench-long-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("supdb-bench-{}-long", std::process::id()));
     std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     let mut plan = Plan::new(Scale::Full, arms.to_vec(), row.size, row.machine.cpus);
     plan.keys = row.keys;
     plan.value_size = row.value_size;
     plan.compress = row.compress;
     let made = (|| {
-        engines::check_matched(arms, &root)?;
+        // An arm this build is without is named in the row (`cannot`).
+        let built = arms.iter().filter(|a| engines::not_built(a).is_none());
+        engines::check_matched(&built.cloned().collect::<Vec<_>>(), &root)?;
         row.idle_bytes.extend(idle_bytes(&root, IDLE_SECS)?);
         let mut n = 0;
         for turn in 0..runs {
@@ -393,17 +408,21 @@ fn said(r: &LongRun) -> String {
 
 /// How a killed run ended, in words.
 pub fn death(r: &LongRun) -> String {
-    let held = r.killed_holding.map_or(String::new(), |(own, cache)| {
-        let mb = |b: u64| b >> 20;
+    let held = r.killed_holding.map_or(String::new(), |h| {
+        let shared = match h.shared >> 20 {
+            0 => String::new(),
+            mb => format!(" and {mb} of shared memory"),
+        };
         format!(
-            ", holding {} MiB of its own and {} of page cache",
-            mb(own),
-            mb(cache)
+            ", last seen holding {} MiB of its own and {} of page cache{shared}",
+            h.own >> 20,
+            h.cache >> 20
         )
     });
     let when = match (r.killed_past.as_deref(), r.killed_after) {
         (Some(PASSED), _) => "as its engine settled, its pass done".into(),
         (Some(LOADED), None) => "after its load".into(),
+        (Some(READ_THROUGH), None) => "after its store was read through".into(),
         (Some(what), Some(s)) if ![LOADED, READ_THROUGH].contains(&what) => {
             format!("{s:.0} s in, past {what}")
         }
@@ -463,11 +482,35 @@ const LOADED: &str = "load";
 const READ_THROUGH: &str = "read-through";
 const PASSED: &str = "pass";
 
-/// Whether a run that died of SIGKILL died of its limit: the kernel counted a
-/// kill in its group, or keeps no such count. One it did not count is some
-/// other's kill, and no result of the engine's.
-fn of_its_limit(counted: Option<u64>) -> bool {
-    counted != Some(0)
+/// Between two looks at a run's process, each of which reads its group's
+/// memory.
+const LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Waits for `child` to end: its status, and what `group` held at the last
+/// look that found it alive and no kill counted. A reading once it is dead is
+/// of a group its bytes have left.
+fn ended(
+    child: &mut std::process::Child,
+    group: Option<&Bound>,
+    before: Option<u64>,
+) -> std::io::Result<(std::process::ExitStatus, Option<Held>)> {
+    let mut held = None;
+    loop {
+        let now = group.and_then(|g| g.stat().ok()).map(|s| Held {
+            own: s.rss,
+            cache: s.cache,
+            shared: s.shmem,
+        });
+        let dying = group.and_then(Bound::memory_kills) != before;
+        if let Some(status) = child.try_wait()? {
+            return Ok((status, held));
+        }
+        // A process that has yet to join its group holds nothing in it.
+        if !dying && now.is_some_and(|h| h.own > 0) {
+            held = now;
+        }
+        std::thread::sleep(LOOK);
+    }
 }
 
 fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, String> {
@@ -488,9 +531,11 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
     if let Some(g) = &group {
         g.join_before_exec(&mut cmd);
     }
-    let status = cmd
-        .status()
-        .map_err(|e| format!("spawning the run's process: {e}"))?;
+    let limited = spec.plan.bound.as_ref();
+    let kills = limited.and_then(Bound::memory_kills);
+    let mut child = (cmd.spawn()).map_err(|e| format!("spawning the run's process: {e}"))?;
+    let (status, held) = ended(&mut child, limited, kills)
+        .map_err(|e| format!("waiting for the run's process: {e}"))?;
     let began = std::fs::metadata(began(&spec.dir)).and_then(|m| m.modified());
     let killed_after = (began.ok()).and_then(|t| Some(t.elapsed().ok()?.as_secs_f64()));
     let _ = std::fs::remove_dir_all(&spec.dir);
@@ -499,12 +544,8 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
         use std::os::unix::process::ExitStatusExt as _;
         // The seam's kill stands for the limit's, with a limit or none.
         let seam = std::env::var_os(run::KILL_AFTER).is_some();
-        let counted = group.as_ref().and_then(|g| g.bound().limit_kills());
-        let limit = bound.is_some() && of_its_limit(counted);
+        let limit = limited.is_some_and(|g| bound::for_memory(kills, g.memory_kills()));
         if status.signal() == Some(9) && (limit || seam) {
-            let held = group.as_ref().and_then(|g| g.stat().ok());
-            let held = held.map(|s| (s.rss, s.cache));
-            let marked = mark.as_ref().and_then(|m| m.rss_bytes.zip(m.cache_bytes));
             // The line, where the pass had ended.
             let line = std::fs::read_to_string(&spec.out).ok();
             let line = line.and_then(|t| serde_json::from_str::<LongRun>(&t).ok());
@@ -516,7 +557,7 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
                 killed: true,
                 killed_after,
                 killed_past: mark.map(|m| m.phase),
-                killed_holding: marked.or(held),
+                killed_holding: held,
                 rewarms: line.as_ref().map_or(0, |r| r.rewarms),
                 line: line.map(|r| r.line).unwrap_or_default(),
                 end: End::default(),
@@ -837,7 +878,7 @@ fn did_its_work(r: &LongRun, made: u64, spec: &Spec) -> Result<(), String> {
         moves::did(l, spec.size, spec.secs)
             .and_then(|()| moves::served(l, &r.arm))
             .and_then(|()| match spec.plan.bound {
-                Some(_) => moves::in_state(l, spec.size, spec.plan.value_size as u64 + 16),
+                Some(_) => moves::in_state(l),
                 None => Ok(()),
             })
     } else {
@@ -983,8 +1024,7 @@ pub(crate) mod tests {
         assert_eq!(why("supdb-heldpart", &both, MIX_A), None);
     }
 
-    /// A kill is said by what the run had finished, and one the kernel did not
-    /// make for the limit is none of the limit's.
+    /// A kill is said by what the run had finished and what it held.
     #[test]
     fn a_kill_is_said_by_what_was_done() {
         let of = |past: Option<&str>, after| {
@@ -1000,7 +1040,22 @@ pub(crate) mod tests {
         assert_eq!(of(Some("grow"), Some(9.0)), said("9 s in, past grow"));
         let settling = said("as its engine settled, its pass done");
         assert_eq!(of(Some(PASSED), Some(9.0)), settling);
-        assert!(of_its_limit(Some(1)) && of_its_limit(None) && !of_its_limit(Some(0)));
+        assert_eq!(
+            of(Some(READ_THROUGH), None),
+            said("after its store was read through")
+        );
+        // What it held, and the shared memory where there was any.
+        let mut r = run_of("supdb", MIX_A, 1, &[]);
+        let mib = |own: u64, cache: u64, shared: u64| Held {
+            own: own << 20,
+            cache: cache << 20,
+            shared: shared << 20,
+        };
+        r.killed_holding = Some(mib(3, 4, 0));
+        let held = "last seen holding 3 MiB of its own and 4 of page cache";
+        assert_eq!(death(&r), said(&format!("in its load, {held}")));
+        r.killed_holding = Some(mib(3, 4, 5));
+        assert!(death(&r).ends_with(&format!("{held} and 5 of shared memory")));
     }
 
     fn spec_of(r: &LongRun, secs: f64) -> Spec {
@@ -1411,10 +1466,12 @@ pub(crate) mod tests {
     /// thing.
     #[test]
     fn a_row_takes_only_runs_of_its_own_shape() {
-        let row = row_of(Vec::new());
+        let mut row = row_of(Vec::new());
+        row.machine.device = Some("one".into());
+        row.machine.filesystem = Some("one".into());
         assert_eq!(row.takes(&row.clone()), Ok(()));
         type Moves = fn(&mut LongRow);
-        let moves: [Moves; 9] = [
+        let moves: [Moves; 11] = [
             |r| r.sha = "f".into(),
             |r| r.build = "f".into(),
             |r| r.size += 1,
@@ -1424,6 +1481,8 @@ pub(crate) mod tests {
             |r| r.secs += 1.0,
             |r| r.every += 1,
             |r| r.machine.mem_limit_bytes = Some(1 << 28),
+            |r| r.machine.device = Some("another".into()),
+            |r| r.machine.filesystem = Some("another".into()),
         ];
         for (i, m) in moves.iter().enumerate() {
             let mut other = row.clone();

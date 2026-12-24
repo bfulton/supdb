@@ -131,20 +131,14 @@ TODAY = {
 }
 
 
-def keeps_from():
-    """The day the RocksDB that keeps its memtable stands from, of the rule
-    the counts are by (`cells::rocksdb_in`)."""
-    rule = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../src/cells.rs")
-    return re.search(r'ROCKSDB_KEEPS_FROM: &str = "(\w+)"', open(rule).read())[1]
-
-
 def rocksdb_of(row, keeps, present):
     """The arm that stands for RocksDB where `keeps` or its twin that flushes
-    does: the first in memory and from its day, else the other. A row that
-    holds the other alone is drawn by neither, and refused."""
+    does, by the rule the counts are by (`cells::rocksdb_in`): the first in
+    memory in a row of a build that has it, else the other. A row that holds
+    the other alone is drawn by neither, and refused."""
     flushes = keeps.removesuffix("-memtable")
     in_memory = row["machine"].get("mem_limit_bytes") is None
-    stands, other = (keeps, flushes) if in_memory and row["utc"] >= keeps_from() else (flushes, keeps)
+    stands, other = (keeps, flushes) if in_memory and row.get("rocksdb_keeps") else (flushes, keeps)
     if other in present and stands not in present:
         raise SystemExit(f"{row['utc']} holds {other} and not {stands}, which stands for RocksDB")
     return stands

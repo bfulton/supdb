@@ -26,8 +26,9 @@
 //! between them, and the row records where each later sitting began
 //! (`row::Resumption`).
 //!
-//! What a resume holds the run to is in `refusal`: the binary's stamp,
-//! and the machine's class, the bound in it. The plan is the ledger's
+//! What a resume holds the run to is in `refusal`: the binary's stamp, the
+//! machine's class, the bound in it, and the stores' device and filesystem.
+//! The plan is the ledger's
 //! own, since a plan that changed is another run.
 
 use crate::row::{ColdRefused, Cut, Kill, MachineInfo, Measurement, Resumption};
@@ -98,17 +99,24 @@ pub fn refusal(
             "the ledger's class is {was} and this machine's is {now}; a row is one class"
         ));
     }
-    // One class holds hosts of several devices, and a rate waits for one.
+    let other = other_disk(&head.machine, machine);
+    other.map(|why| format!("the ledger's {why}"))
+}
+
+/// How the stores of a sitting on `now` would be on another disk than those of
+/// one on `was`, or none: one class holds hosts of several devices, and a rate
+/// waits for one.
+pub fn other_disk(was: &MachineInfo, now: &MachineInfo) -> Option<String> {
     for (what, was, now) in [
-        ("device", &head.machine.device, &machine.device),
-        ("filesystem", &head.machine.filesystem, &machine.filesystem),
+        ("device", &was.device, &now.device),
+        ("filesystem", &was.filesystem, &now.filesystem),
     ] {
         // A ledger from before the field says none.
         if was.is_some() && was != now {
             let of = |x: &Option<String>| x.clone().unwrap_or_else(|| "none that is read".into());
             let (was, now) = (of(was), of(now));
             return Some(format!(
-                "the ledger's stores were on {what} {was} and these are on {now}; a row is one {what}"
+                "stores were on {what} {was} and these are on {now}; a row is one {what}"
             ));
         }
     }
@@ -593,6 +601,7 @@ mod tests {
             after_phase: Some("load".into()),
             rss_bytes: Some(1),
             cache_bytes: None,
+            shared_bytes: None,
             utc: "now".into(),
             retaken: false,
             memory: false,
@@ -636,6 +645,7 @@ mod tests {
             after_phase: Some("load".into()),
             rss_bytes: Some(1),
             cache_bytes: Some(2),
+            shared_bytes: None,
             utc: utc.into(),
             retaken: false,
             memory: false,

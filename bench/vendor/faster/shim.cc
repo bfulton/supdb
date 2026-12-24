@@ -9,8 +9,8 @@
 // is its C++ store, the one an in-process Rust arm can link.
 //
 // What the arm asks of it, and how:
-// - Keys hash with FASTER's own byte hash (`FasterHash::compute` over the
-//   16 bytes), as its own byte-keyed samples do.
+// - Keys hash with FASTER's own hash (`FasterHash::compute`), the 16 bytes as
+//   eight elements of two, as its own tests hash 16-bit elements.
 // - Values carry a generation word ahead of the 100 bytes: an in-place
 //   update (`PutAtomic`) locks it, copies and moves it on, and a read of a
 //   record in the mutable region (`GetAtomic`) retries while it is locked

@@ -13,10 +13,11 @@
 //! the slowest of those timed.
 //!
 //! An operation belongs to the second it ends in, but for a read that is not
-//! timed, which is counted in the second it begins in. A second in which nothing
-//! ended is there with none, so a stall is a gap in the line and not a line
-//! with fewer seconds. The counts are read as the first call past a second's
-//! end returns, and once for each second a stall covered.
+//! timed: that looks at no clock, and is counted in the second of the last call
+//! that was. A second in which nothing ended is there with none, so a stall is a
+//! gap in the line and not a line with fewer seconds. The counts are read as the
+//! first call past a second's end returns, and once for each second a stall
+//! covered.
 
 use crate::bound::{page_size, Bound};
 use crate::engines::{Engine, Features, ReaderOpener, Res, ZState};
@@ -105,6 +106,9 @@ pub struct Phase {
     /// The engine's own counts (`Engine::marks`) by then.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub counts: BTreeMap<String, u64>,
+    /// The bytes of the store's files by then (`Engine::size_bytes`).
+    #[serde(default)]
+    pub files: u64,
     /// The group's memory by then, under a limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Taken>,
@@ -338,6 +342,7 @@ impl<'a> Timed<'a> {
         self.pace = None;
         self.ended();
         let counts = self.counts();
+        let files = self.e.size_bytes();
         let memory = self.taken();
         self.line.phases.push(Phase {
             name: name.into(),
@@ -345,6 +350,7 @@ impl<'a> Timed<'a> {
             before: self.line.asked,
             ahead: None,
             counts,
+            files,
             memory,
         });
         at

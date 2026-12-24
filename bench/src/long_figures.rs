@@ -617,9 +617,9 @@ pub fn tables(row: &LongRow) -> String {
     let _ = writeln!(
         s,
         "\n| workload | a commit survives | arm | run | mean a second | median second | worst | under half the mean | \
-         longest idle s | slowest timed call ms | device GB | owed GB | settled s | flushes | merges | stalled s | layout switches | \
+         longest idle s | slowest timed call ms | device GB | owed GB | settled s | flushes | merges | stalled s | layout switches | partitions moved | \
          inserts done s | counts read s |\n\
-         |---|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"
+         |---|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"
     );
     let mut runs: Vec<&LongRun> = row.runs.iter().collect();
     let first = |w: &str| row.runs.iter().position(|r| r.workload == w);
@@ -647,14 +647,14 @@ pub fn tables(row: &LongRow) -> String {
         let end = &r.end;
         let wrote = end.device_stop.zip(end.device_start);
         let slowest = r.line.slowest_us.iter().fold(0.0f64, |a, b| a.max(*b));
-        let switched = grew(MARKS[3].0).map(|a| {
-            let rest = MARKS[4..].iter().filter_map(|m| grew(m.0));
-            a + rest.sum::<u64>()
-        });
+        // The store's own turns, and the partitions that changed form, which
+        // one turn of the store makes many of.
+        let turns = [MARKS[3].0, MARKS[5].0].map(grew);
+        let switched = turns[0].map(|a| a + turns[1].unwrap_or(0));
         let _ = writeln!(
             s,
             "| {} | {until} | {} | {} | {:.0} | {} | {} | {:.1}% | {} | {:.1} | {} | {} | {:.1} | {} | {} | \
-             {} | {} | {} | {:.1} |",
+             {} | {} | {} | {} | {:.1} |",
             r.workload,
             r.arm,
             r.run,
@@ -671,6 +671,7 @@ pub fn tables(row: &LongRow) -> String {
             n(grew("merges")),
             grew("stall_us").map_or("-".into(), |u| format!("{:.1}", u as f64 / 1e6)),
             n(switched),
+            n(grew(MARKS[4].0)),
             (r.line.inserts_ended).map_or("-".into(), |at| format!("{at:.0}")),
             r.line.sampling_secs
         );
@@ -712,6 +713,24 @@ pub fn tables(row: &LongRow) -> String {
                 f.map_or("-".into(), |f| format!("{f:.2}x"))
             );
         }
+        let back = |r: &&&LongRun| r.line.refaulted_bytes().is_some();
+        for (i, r) in moving.iter().filter(back).enumerate() {
+            if i == 0 {
+                let _ = writeln!(
+                    s,
+                    "\nWhat each phase read back in after the limit had taken it, in megabytes:\n\n\
+                     | arm | run | {} |\n|---|--:|{}",
+                    names.join(" | "),
+                    "--:|".repeat(names.len())
+                );
+            }
+            let back = r.line.refaulted_bytes().unwrap_or_default();
+            let back: Vec<String> = back
+                .iter()
+                .map(|b| format!("{:.1}", *b as f64 / 1e6))
+                .collect();
+            let _ = writeln!(s, "| {} | {} | {} |", r.arm, r.run, back.join(" | "));
+        }
     }
     s
 }
@@ -750,6 +769,8 @@ pub fn render(row: &LongRow, out: &Path) -> Result<Vec<PathBuf>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bound::page_size;
+    use crate::line::Taken;
     use crate::long::tests::{phased, row_of, run_of};
 
     /// A mark that came in few seconds is a tick each, one that came in more
@@ -1027,18 +1048,37 @@ mod tests {
         late.line.secs = 2.25;
         late.line.phases[1].at = 1.25;
         // Every kind of switch is in the count of them.
-        for (kind, _) in &MARKS[3..] {
-            late.line.marks.insert(kind.to_string(), vec![0, 1]);
+        for ((kind, _), n) in MARKS[3..].iter().zip([1, 5, 2]) {
+            late.line.marks.insert(kind.to_string(), vec![0, n]);
         }
         let mut row = row_of(vec![moves_of("supdb", 1, &[1_000, 40], 1.0), late]);
         row.secs = 1.0;
         let said = tables(&row);
+        assert!(!said.contains("read back in"), "with no limit: {said}");
+        // Under a limit, what each phase read back.
+        let mut limited = row.clone();
+        let l = &mut limited.runs[1].line;
+        let read = |pages| {
+            Some(Taken {
+                refaults: pages,
+                ..Taken::default()
+            })
+        };
+        l.phases[0].memory = read(0);
+        l.phases[1].memory = read(5_000_000 / page_size());
+        l.memory = read(45_000_000 / page_size());
+        let table = tables(&limited);
+        assert!(table.contains("read back in"), "{table}");
+        let line = table.lines().last().unwrap();
+        assert!(line.starts_with("| supdb-nozpages | 1 | "), "{line}");
+        assert_eq!(line.matches('|').count(), 5, "{line}");
+        assert!(line.ends_with(" 40.0 |"), "{line}");
         let of = |l: &&str| l.starts_with("| moves |") && l.contains("| supdb-nozpages |");
         let switched = said
             .lines()
             .find(of)
-            .map(|l| l.split('|').rev().nth(3).unwrap().trim());
-        assert_eq!(switched, Some("3"), "{said}");
+            .map(|l| l.split('|').rev().skip(3).take(2).map(str::trim).collect());
+        assert_eq!(switched, Some(vec!["5", "3"]), "{said}");
         assert!(said.contains("| supdb | 1 | 1k | 40 | 0.0 | - |"), "{said}");
         assert!(
             said.contains("| supdb-nozpages | 1 | 400 | 40 | 0.2 | 1.58x |"),

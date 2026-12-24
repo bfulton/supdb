@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(feature = "lmdb")]
+use supdb_bench::bound::{Bound, Want};
 use supdb_bench::long::{self, LongRow};
 use supdb_bench::{moves, run};
 
@@ -183,55 +185,138 @@ fn a_sitting_that_fails_leaves_the_runs_it_made() {
     }
 }
 
+/// One run under a limit at a time on a machine, which a second is refused for.
+static LIMITED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether this host has cgroup v1's memory controller to make a limit with
+/// (`tests/bound_isolation.rs`): one of v2 is bounded by whoever starts a run,
+/// and there these tests say that they made none.
+fn v1_memory_controller() -> bool {
+    let of = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let v1 = |l: &str| (l.split(':').nth(1)).is_some_and(|c| c.split(',').any(|c| c == "memory"));
+    of.lines().any(v1)
+}
+
+/// The moving store under its limit: each phase began with its memory read,
+/// the grown one was read back from the disk, and the kernel's count of the
+/// group's kills is there to be read. The store is LMDB's, which holds next to
+/// nothing of its own, so that no engine's memory decides what the test reads.
+#[cfg(feature = "lmdb")]
+#[test]
+fn the_moving_store_outgrows_its_limit() {
+    if !v1_memory_controller() {
+        eprintln!("no cgroup v1 memory controller here: the store is not moved under a limit");
+        return;
+    }
+    let _alone = LIMITED.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Dir::new("limited");
+    let out = dir.0.join("runs");
+    let args = [
+        "--workloads",
+        "moves",
+        "--arms",
+        "lmdb",
+        "--size",
+        "2400000",
+    ];
+    let more = [
+        "--bound",
+        "268435456",
+        "--secs",
+        "1",
+        "--runs",
+        "1",
+        "--out",
+    ];
+    let args = [&args[..], &more[..], &[out.to_str().unwrap()]].concat();
+    let (code, stdout, err) = bench(&args, &dir.0);
+    assert_eq!(code, Some(0), "{err}");
+    let (_, row) = row_at(&stdout);
+    let l = &row.runs[0].line;
+    assert_eq!(l.phases.len(), 7);
+    for p in &l.phases {
+        assert!(p.memory.is_some_and(|m| m.charge > 0), "{}", p.name);
+    }
+    assert!(l.phases[2].files > 268435456, "{}", l.phases[2].files);
+    // The count a run's kill is told by is there to be read.
+    let run = Bound::enter(256 << 20, Want::Limit).unwrap();
+    let pass = run.pass(1).unwrap();
+    assert_eq!(pass.bound().memory_kills(), Some(0));
+    let back = l.refaulted_bytes().unwrap();
+    assert!(back[2] > 0 && back[0] <= l.phases[1].files, "{back:?}");
+    assert!(stdout.contains("What each phase read back in"), "{stdout}");
+}
+
 /// A run that is killed is in the row with what it had finished, and one
 /// killed as its engine settles keeps the line of its pass.
 #[test]
 fn a_killed_run_says_what_it_had_finished() {
     let dir = Dir::new("killed");
-    let out = dir.0.join("runs");
-    let base = ["--secs", "1", "--runs", "1", "--out", out.to_str().unwrap()];
-    // Under a limit too, where this host has cgroup v1's memory controller
-    // to make one with (`tests/bound_isolation.rs`).
-    let of = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    let v1 = |l: &str| (l.split(':').nth(1)).is_some_and(|c| c.split(',').any(|c| c == "memory"));
-    let limited = of.lines().any(v1);
-    let more = |w| {
-        let size = if w == "moves" { "60000" } else { "20000" };
-        ["--arms", "supdb", "--workloads", w, "--size", size]
+    // Each sitting in a directory of its own, so that several run at once:
+    // the ten seconds each counts its device idle are most of the test.
+    let sitting = |of: &str, args: &[&str], at: &str| {
+        let own = dir.0.join(of);
+        std::fs::create_dir_all(&own).unwrap();
+        let out = own.join("runs");
+        let base = ["--secs", "1", "--runs", "1", "--arms", "supdb"];
+        let args = [&base[..], &["--out", out.to_str().unwrap()], args].concat();
+        killed(&args, &own, at)
     };
-    for (w, past, seconds, begun) in [
-        ("updates-uniform", "load", 0, false),
-        ("updates-uniform", "read-through", 0, false),
-        ("updates-uniform", "pass", 1, true),
-        ("moves", "grow", 0, true),
-    ] {
-        let args = [&base[..], &more(w)[..], &["--no-limit"]].concat();
-        let (code, stdout, err) = killed(&args, &dir.0, &format!("supdb:{past}:1"));
-        assert_eq!(code, Some(137), "{w} {past}: {err}");
-        let (_, row) = row_at(&stdout);
-        let r = &row.runs[0];
-        assert!(r.killed && r.killed_past.as_deref() == Some(past), "{err}");
-        assert_eq!(r.line.ops.len(), seconds, "{w} {past}");
-        assert_eq!(r.killed_after.is_some(), begun, "{w} {past}");
-        assert!(err.contains("killed under its limit"), "{err}");
+    let updates = ["--workloads", "updates-uniform", "--size", "20000"];
+    let moving = ["--workloads", "moves", "--size", "60000"];
+    std::thread::scope(|s| {
+        for (w, past, seconds, begun) in [
+            (&updates, "load", 0, false),
+            (&updates, "read-through", 0, false),
+            (&updates, "pass", 1, true),
+            (&moving, "grow", 0, true),
+        ] {
+            let sitting = &sitting;
+            s.spawn(move || {
+                let args = [&w[..], &["--no-limit"]].concat();
+                let (code, stdout, err) = sitting(past, &args, &format!("supdb:{past}:1"));
+                assert_eq!(code, Some(137), "{past}: {err}");
+                let (_, row) = row_at(&stdout);
+                let r = &row.runs[0];
+                assert!(r.killed && r.killed_past.as_deref() == Some(past), "{err}");
+                assert_eq!(r.line.ops.len(), seconds, "{past}");
+                assert_eq!(r.killed_after.is_some(), begun, "{past}");
+                assert!(err.contains("killed under its limit"), "{err}");
+                let through = err.contains("after its store was read through");
+                assert_eq!(through, past == "read-through", "{err}");
+                assert_eq!(r.killed_holding, None, "with no limit there is no group");
+            });
+        }
+        // Another run's kill is not this one's.
+        s.spawn(|| {
+            let (code, _, err) = sitting("another", &updates, "supdb:load:2");
+            assert_eq!(code, Some(0), "{err}");
+        });
+    });
+    if !v1_memory_controller() {
+        eprintln!("no cgroup v1 memory controller here: no run was made under a limit");
+        return;
     }
-    if limited {
-        let limit = [&more("updates-uniform")[..], &["--bound", "268435456"]].concat();
-        let args = [&base[..], &limit].concat();
-        let (code, stdout, err) = killed(&args, &dir.0, "supdb:pass:1");
-        assert_eq!(code, Some(137), "{err}");
-        let r = &row_at(&stdout).1.runs[0];
-        let (own, cache) = r.killed_holding.expect("what its group held");
-        assert!(own > 0 && own + cache <= 256 << 20, "{own} {cache}");
-        assert!(err.contains(" MiB of its own and "), "{err}");
-        // Each phase began, and the line ended, with its memory read.
-        assert!(r.line.memory_start.is_some_and(|m| m.charge > 0));
-        assert!(r.line.memory.is_some_and(|m| m.charge > 0));
-    }
-    // Another run's kill is not this one's.
-    let args = [&base[..], &more("updates-uniform")[..]].concat();
-    let (code, _, err) = killed(&args, &dir.0, "supdb:load:2");
-    assert_eq!(code, Some(0), "{err}");
+    let _alone = LIMITED.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = ["--bound", "268435456"];
+    let args = [&updates[..], &limit].concat();
+    let (code, stdout, err) = sitting("limited", &args, "supdb:pass:1");
+    assert_eq!(code, Some(137), "{err}");
+    let r = &row_at(&stdout).1.runs[0];
+    let h = r.killed_holding.expect("what its group held");
+    // Its own bytes alone: the page cache may be all the device's.
+    assert!(h.own > 1 << 20 && h.own + h.cache <= 256 << 20, "{h:?}");
+    assert!(err.contains(", last seen holding "), "{err}");
+    // The line began and ended with its memory read.
+    assert!(r.line.memory_start.is_some_and(|m| m.charge > 0));
+    assert!(r.line.memory.is_some_and(|m| m.charge > 0));
+    // One that dies in its load is seen before it does.
+    let args = ["--workloads", "updates-uniform", "--size", "1000000"];
+    let args = [&args[..], &limit].concat();
+    let (code, stdout, err) = sitting("in-load", &args, "supdb:load:1");
+    assert_eq!(code, Some(137), "{err}");
+    let r = &row_at(&stdout).1.runs[0];
+    assert!(r.killed_holding.is_some_and(|h| h.own > 1 << 20), "{r:?}");
 }
 
 /// A run under a limit carries the room the groups above its own had left as
@@ -313,6 +398,8 @@ fn a_flag_that_is_no_number_is_refused() {
     refused(&["--bound", "1000000"], "is below the");
     refused(&["--bound", "289406977"], "whole number of mebibytes");
     refused(&["--workloads", "moves"], "outgrows its limit");
+    refused(&["--workload", "moves"], "bench long takes no --workload");
+    refused(&["--arms", "lmdb"], "--arms is given twice");
     refused(&["--workloads", "moves", "--no-limit"], "--secs 0");
     for flag in ["--size", "--value-size", "--runs", "--every"] {
         for flags in [&[flag, "1e6"][..], &[flag, "-1"], &[flag]] {
