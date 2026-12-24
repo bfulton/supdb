@@ -2663,6 +2663,50 @@ fn aligned_for_extents(payload: &[u8]) -> bool {
     (payload.as_ptr() as usize).is_multiple_of(std::mem::align_of::<Ext>())
 }
 
+/// A stored payload at `coff` of its page that cannot be parsed where it lies:
+/// the page's damage where its own offset is not of whole words, which the
+/// builder writes and a first check holds it to; the source's where it is.
+#[cold]
+fn misaligned(coff: u16) -> Fail {
+    if usize::from(coff).is_multiple_of(std::mem::align_of::<Ext>()) {
+        Fail::Misaligned
+    } else {
+        Fail::Check(ZError::Header("a payload does not begin at a whole word"))
+    }
+}
+
+/// How many values `exts` say they hold, `tail` the inline runs' bytes, or
+/// `None` where a run says otherwise: none over bytes, values of one width
+/// the run's length is not a multiple of, or, of an inline run of many, a last
+/// one that does not end where the run does. A read of the values finds each
+/// for itself; a count reads nothing else.
+#[inline]
+fn count_of(exts: &[Ext], tail: &[u8]) -> Option<u64> {
+    let mut n = 0u64;
+    for e in exts {
+        let records = e.records();
+        let holds = if records == 0 {
+            e.len == 0
+        } else if e.is_fixed() {
+            e.fixed_width().is_some_and(|w| w > 0)
+        } else if e.block == Ext::INLINE {
+            let end = e.off as usize + e.len as usize;
+            tail.get(..end).is_some_and(|run| {
+                let mut at = e.off as usize + e.last as usize;
+                let last = crate::index::get_uvarint(run, &mut at);
+                (end - at.min(end)) as u64 == last
+            })
+        } else {
+            true
+        };
+        if !holds {
+            return None;
+        }
+        n += u64::from(records);
+    }
+    Some(n)
+}
+
 /// A group opened: its bytes, the index in the page of its first record,
 /// its record count, and whether a decode was made.
 type Open<'a> = (&'a [u8], usize, usize, bool);
@@ -2703,7 +2747,7 @@ pub(super) fn first_decode<'a>(
         .ok_or(Fail::Check(ZError::Header("no such group in the page")))?;
     let payload = view.payload(j).ok_or(Fail::Check(ZError::Length))?;
     if g.stored && !aligned_for_extents(payload) {
-        return Err(Fail::Misaligned);
+        return Err(misaligned(g.coff));
     }
     let group = decode_group_with(&view, j, buf, own)?;
     check_group(group, &view, j, entry)?;
@@ -2771,7 +2815,7 @@ pub(super) fn verified_group_in<'a>(
         .ok_or(Fail::Check(ZError::Header("no such group in the page")))?;
     let payload = view.payload(j).ok_or(Fail::Check(ZError::Length))?;
     if g.stored && !aligned_for_extents(payload) {
-        return Err(Fail::Misaligned);
+        return Err(misaligned(g.coff));
     }
     let group = decode_group_with(view, j, buf, own)?;
     Ok((group, usize::from(g.first), usize::from(g.count), !g.stored))
@@ -5442,11 +5486,10 @@ impl ZFile {
                 off,
                 page,
                 decoded,
-            } => match parse_record(opened.bytes(), off) {
-                Some((_, exts, _, _)) => ZRead::Served {
-                    n: exts.iter().map(|e| u64::from(e.records())).sum(),
-                    decoded,
-                },
+            } => match parse_record(opened.bytes(), off)
+                .and_then(|(_, exts, tail, _)| count_of(&exts, tail))
+            {
+                Some(n) => ZRead::Served { n, decoded },
                 None => {
                     self.fail(page);
                     ZRead::Fallback
@@ -16678,6 +16721,82 @@ mod tests {
         );
         assert_eq!((n.unwrap(), &got), (Some(7), vals));
         assert!(zfile.damaged());
+    }
+
+    #[test]
+    fn a_count_a_changed_page_gives_is_held_to_the_runs_bytes() {
+        // Asked first of the page: a count of none over bytes; one the run's
+        // length is no multiple of; and, where each value has its own length,
+        // any count but the run's.
+        for (name, coding, raw) in NOISE_SHAPES {
+            let mut c = noise_page(&format!("count-{name}"), coding, raw);
+            let mut tried = [0; 2];
+            for rank in refusable(&c) {
+                let (key, vals, _) = c.fx.recs[rank].clone();
+                let (first, one) = (at_in_page(&c, &vals[0]), rank % 2 == 0);
+                let at = if one { first - 2 } else { first - 3 };
+                if c.good(at) != 7 {
+                    continue;
+                }
+                tried[rank % 2] += 1;
+                let run: usize = vals.iter().map(|v| v.len()).sum();
+                for to in 0..=8u8 {
+                    c.fresh();
+                    c.set(at, to);
+                    let got = c.zfile.count(&c.fx.memo, &key);
+                    let holds = match to {
+                        0 => false,
+                        _ if one => run % usize::from(to) == 0,
+                        _ => to == 7,
+                    };
+                    if holds {
+                        assert_eq!(served(got), u64::from(to), "{name}: {rank}, {to}");
+                    } else {
+                        assert_eq!(got, ZRead::Fallback, "{name}: {rank}, {to}");
+                    }
+                    assert_eq!(c.zfile.damaged(), !holds, "{name}: {rank}, {to}");
+                }
+            }
+            assert!(tried.iter().all(|&n| n > 0), "{name}: {tried:?}");
+        }
+        // The rule of an extent of the longer form, which no parse holds.
+        let e = |len, records| Ext {
+            block: 0,
+            off: 0,
+            len,
+            last: 0,
+            count: records | Ext::FIXED,
+        };
+        assert_eq!(count_of(&[e(12, 3), e(8, 2)], &[]), Some(5));
+        assert_eq!(count_of(&[e(12, 3), e(8, 3)], &[]), None);
+        assert_eq!(count_of(&[e(0, 3)], &[]), None);
+        assert_eq!(count_of(&[e(0, 0)], &[]), Some(0));
+    }
+
+    #[test]
+    fn a_stored_group_off_its_word_is_its_pages_damage() {
+        // The group's offset in the page changed by one: no source lends it,
+        // and it stayed in service, asked again at every read.
+        let mut rng = Rng(0x1e4d);
+        let mut recs: Vec<Rec> = (0..600)
+            .map(|_| (rng.bytes(16), vec![rng.bytes(100)], false))
+            .collect();
+        recs.sort();
+        let fx = Fixture::with_shape("off-word", recs, 1 << 20, ZCODING_BLOCK, false);
+        let mut c = Changed::new(fx);
+        let page = &c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE];
+        let view = page_view(page).unwrap();
+        let j = (0..view.groups())
+            .find(|&j| view.group(j).unwrap().stored)
+            .expect("noise is stored");
+        let (at, first, _) = c.group(j);
+        let coff = crate::db::zpages::ZHDR + j * crate::db::zpages::ZDIR_ENTRY + 2;
+        assert_eq!(usize::from(c.good(coff)), at % 256);
+        c.fresh();
+        c.set(coff, c.good(coff) + 1);
+        let key = &c.fx.recs[c.first + first].0;
+        assert_eq!(z_values(&c.fx.memo, &c.zfile, &c.fx.blob, key), None);
+        assert!(c.zfile.damaged());
     }
 
     /// Every read of the record at `rank` through the form, each handing over
