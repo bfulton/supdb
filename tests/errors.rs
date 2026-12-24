@@ -641,3 +641,58 @@ fn a_copy_passes_over_a_temporary_name_that_went_and_no_other() {
     let _ = std::fs::remove_dir_all(&from);
     let _ = std::fs::remove_dir_all(&to);
 }
+
+/// The names and the numbers a caller across an interface is given a kind
+/// by: each kind's name is its variant's, in every form it is written in,
+/// and its number the place it has held since it was added, which only a new
+/// kind's end of the list extends.
+#[test]
+fn every_kind_keeps_its_name_and_its_number() {
+    let kinds = [
+        (ErrorKind::Io, "Io"),
+        (ErrorKind::Damaged, "Damaged"),
+        (ErrorKind::Exists, "Exists"),
+        (ErrorKind::NoStore, "NoStore"),
+        (ErrorKind::Locked, "Locked"),
+        (ErrorKind::Refused, "Refused"),
+        (ErrorKind::Unsupported, "Unsupported"),
+        (ErrorKind::WrongKey, "WrongKey"),
+        (ErrorKind::Kept, "Kept"),
+        (ErrorKind::Internal, "Internal"),
+    ];
+    for (n, (kind, name)) in kinds.into_iter().enumerate() {
+        assert_eq!(kind.name(), name);
+        assert_eq!(
+            (format!("{kind}"), format!("{kind:?}")),
+            (name.into(), name.into())
+        );
+        assert_eq!(kind.code(), n as u32, "{name}");
+    }
+}
+
+/// A caller's own `io::Error` made the library's, as `?` makes it: the kinds
+/// that say the machine had no room or stopped a call are the system's with
+/// no code under them, a kind the library makes no error of is the library's
+/// own, and the error comes back out as it went in.
+#[test]
+fn an_error_with_no_code_is_answered_by_the_kind_it_was_made_with() {
+    use std::io::ErrorKind as K;
+    for (made, kind) in [
+        (K::StorageFull, ErrorKind::Io),
+        (K::OutOfMemory, ErrorKind::Io),
+        (K::WriteZero, ErrorKind::Io),
+        (K::Interrupted, ErrorKind::Io),
+        (K::DirectoryNotEmpty, ErrorKind::Io),
+        (K::Other, ErrorKind::Internal),
+        (K::BrokenPipe, ErrorKind::Internal),
+    ] {
+        let e = supdb::Error::from(std::io::Error::new(made, "the words"));
+        assert_eq!((e.kind(), e.raw_os_error()), (kind, None), "{made:?}");
+        assert_eq!(
+            format!("{e:?}"),
+            format!("Error {{ kind: {kind:?}, words: \"the words\" }}")
+        );
+        let back = e.into_io();
+        assert_eq!((back.kind(), back.to_string()), (made, "the words".into()));
+    }
+}

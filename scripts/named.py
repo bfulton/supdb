@@ -54,6 +54,18 @@ TESTLIKE = re.compile(r"^[a-z0-9]+(_[a-z0-9]+){2,}$")
 PATHLIKE = re.compile(r"^[\w./-]*(/|\.(rs|md|sh|py|txt|toml|yml|mjs|json))[\w./-]*$")
 
 
+def lines_with(name, text):
+    """The lines of `text` that hold `name`, which are the ones a pattern
+    of it is searched for in: over a whole file it tries every line."""
+    out, at = [], text.find(name)
+    while at >= 0:
+        end = text.find("\n", at)
+        end = len(text) if end < 0 else end
+        out.append(text[text.rfind("\n", 0, at) + 1:end])
+        at = text.find(name, end)
+    return "\n".join(out)
+
+
 class Source:
     """The tracked source: its paths, its text, and the Rust under it."""
 
@@ -73,7 +85,7 @@ class Source:
             rf"\b(?:fn|struct|enum|trait|const|static|type|mod|union)\s+{n}\b"
             rf"|^\s*(?:pub(?:\([^)]*\))?\s+)?{n}\s*:"
             + (rf"|^\s*{n}\s*(?:,|\(|\{{|=|$)" if name[:1].isupper() else ""),
-            text,
+            lines_with(name, text),
             re.M,
         )
 
@@ -96,7 +108,7 @@ class Source:
                 return f"`{seg}` is defined in no file of {where}"
             # What follows a module is in its file; what follows a type is
             # in a file that defines the type or has an impl of it.
-            scope = mods if mods else [p for p in self.rust if p in here or impls.search(self.rust[p])]
+            scope = mods if mods else [p for p in self.rust if p in here or impls.search(lines_with(seg, self.rust[p]))]
         return None
 
     def holds(self, span):

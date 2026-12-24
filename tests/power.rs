@@ -1383,6 +1383,7 @@ fn every_step_under_always_reopens_to_what_returned() {
         now[0] > at[0] && now[1] > at[1],
         "premise: an index rebuilt after a dropped cut and after a torn one: {at:?} to {now:?}"
     );
+    // Looked at in the directory, so of a store of files alone.
     assert!(
         common::one_file_switch() || ORD_WHOLE.with(|c| c.get()) > 0,
         "premise: an index under its name after a cut"
