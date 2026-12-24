@@ -1,5 +1,8 @@
 # What a duet's builds have over the shipped profile (scripts/duet.sh): every
-# function starts on a cache line, so that one no edit touched lies in its
-# lines alike in both builds.
+# function starts at a multiple of 16 bytes, so that over the link orders
+# (scripts/cc-layouts.sh) one function, and each loop in it, lies in its cache
+# lines in each of four ways. Started on a cache line it lay in one way in every
+# order, and a loop that a change to other code of its function had moved read
+# as that change's cost in every run.
 [target.x86_64-unknown-linux-gnu]
-rustflags = ["-Cllvm-args=-align-all-functions=6"]
+rustflags = ["-Cllvm-args=-align-all-functions=4"]
