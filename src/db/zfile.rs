@@ -871,10 +871,10 @@ impl<'a> ZCursor<'a> {
             }
         };
         c.rank = c.gstart + index;
+        c.off = off;
         if c.rank >= c.end.get() {
             c.next_group();
         } else {
-            c.off = off;
             c.place();
         }
         Ok(c)
@@ -1253,8 +1253,20 @@ impl<'a> ZCursor<'a> {
 
     /// The position at the end of a group: the next group of the same
     /// page where there is one, opened at its first record, else the
-    /// entry the rank falls in.
+    /// entry the rank falls in. The records of the group before end where
+    /// its bytes do, `off` past the last of them, or its page says of its
+    /// groups what it did not when it was checked.
     fn next_group(&mut self) {
+        if matches!(self.group, Group::Page(_) | Group::Buf(_) | Group::Memo(..)) {
+            let len = match &self.part {
+                Some(part) => part.ulen(),
+                None => self.group().len(),
+            };
+            if self.off != len {
+                self.out_of_place();
+                return;
+            }
+        }
         // A stride position's end is the run's (`stride_load`), so it comes
         // here only past the run, to the load that makes it the end; asked
         // as the block groups' range of the tag (`Group`), one test for the
@@ -1605,6 +1617,7 @@ impl<'a> ZCursor<'a> {
         }
         self.rank += 1;
         if self.rank >= self.end.get() {
+            self.off = self.next;
             self.next_group();
             return;
         }
@@ -1919,6 +1932,7 @@ impl<'a> ZCursor<'a> {
                     return Ok((n, KeyOrder::Greater));
                 }
                 self.want = (limit - n).saturating_add(self.ahead);
+                self.off = off;
                 self.next_group();
                 continue;
             }
@@ -2220,6 +2234,7 @@ impl<'a> ZCursor<'a> {
                         return KeyOrder::Greater;
                     }
                     if rank >= end {
+                        self.off = off;
                         self.next_group();
                         continue;
                     }
@@ -5098,11 +5113,17 @@ impl ZFile {
             return Locate::Fallback;
         };
         let j = view.group_of_index(rank - first);
-        let Some((opened, gfirst, _, decoded)) =
+        let Some((opened, gfirst, count, decoded)) =
             self.open_group(memo, &entry, j, buf, Some(&view), false, true)
         else {
             return Locate::Fallback;
         };
+        // The group the directory names for the rank holds it, unless the page
+        // changed after its first check.
+        if rank.wrapping_sub(first + gfirst) >= count {
+            self.fail(p);
+            return Locate::Fallback;
+        }
         let mut off = 0usize;
         for _ in first + gfirst..rank {
             let Some((_, next)) = record_key_next(opened.bytes(), off) else {
@@ -5628,6 +5649,13 @@ impl ZFile {
                     out.end = ScanEnd::Fallback;
                     return Ok(());
                 };
+                // The group holds the rank, unless the page changed after its
+                // first check.
+                if rank.wrapping_sub(first + gfirst) >= count {
+                    self.fail(p);
+                    out.end = ScanEnd::Fallback;
+                    return Ok(());
+                }
                 if matches!(opened, Opened::Coded(_)) {
                     // A raw-tail coded group read where it lies: the
                     // records from the one the rank names, each handed
@@ -5753,6 +5781,12 @@ impl ZFile {
                     }
                     out.seen += 1;
                     rank += 1;
+                }
+                // The group's records end where its bytes do.
+                if rank == gstart + count && off != group.len() {
+                    self.fail(p);
+                    out.end = ScanEnd::Fallback;
+                    return Ok(());
                 }
                 j += 1;
             }
@@ -16164,6 +16198,66 @@ mod tests {
         )
     }
 
+    /// The records from `start` to `to` by a read through the form, the
+    /// segment's where the form says it cannot: a cursor stepped, its walk, a
+    /// scan, and each record by its rank.
+    fn from_rank(
+        c: &Changed,
+        start: usize,
+        to: usize,
+        read: usize,
+    ) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
+        let (memo, zfile, raw) = (&c.fx.memo, &c.zfile, &c.fx.blob);
+        let mut got: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+        let mut kv = |k: &[u8], v: &[u8]| match got.last_mut() {
+            Some(last) if last.0 == k => last.1.push(v.to_vec()),
+            _ => got.push((k.to_vec(), vec![v.to_vec()])),
+        };
+        match read {
+            0 => {
+                let mut cur = ZCursor::at(memo, zfile, raw, start);
+                for rank in start..to {
+                    assert_eq!(cur.rank(), rank);
+                    let key = cur.key().unwrap().to_vec();
+                    cur.values(&mut |v: &[u8]| kv(&key, v)).unwrap();
+                    cur.advance();
+                }
+            }
+            1 => {
+                let mut cur = ZCursor::at(memo, zfile, raw, start);
+                let (n, _) = cur.walk_until(None, to - start, &mut kv).unwrap();
+                assert_eq!(n, to - start);
+            }
+            2 => {
+                let out = zfile
+                    .scan_at(memo, raw, start, to - start, &mut kv)
+                    .unwrap();
+                assert!(out.seen == to - start || out.end == ScanEnd::Fallback);
+                raw.scan_at(start + out.seen, to - start - out.seen, &mut kv)
+                    .unwrap();
+            }
+            _ => {
+                for rank in start..to {
+                    let mut key = Vec::new();
+                    if !matches!(
+                        zfile.key_at_into(memo, rank, &mut key),
+                        ZRead::Served { .. }
+                    ) {
+                        key = raw.key_at(rank).unwrap().to_vec();
+                    }
+                    let mut v = |v: &[u8]| kv(&key, v);
+                    if !matches!(
+                        zfile.values_at(memo, raw, rank, &mut v).unwrap(),
+                        ZRead::Served { .. }
+                    ) {
+                        raw.values_at(rank, v).unwrap();
+                    }
+                }
+            }
+        }
+        got
+    }
+
     #[test]
     fn a_group_that_is_not_where_its_page_said_is_damage_to_a_cursor() {
         // The directory says which record a group begins at, and the header
@@ -16178,22 +16272,33 @@ mod tests {
             let groups = page_view(&c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE])
                 .unwrap()
                 .groups();
-            // Every bit of the header and the directory; the ranks a cursor
-            // is put at, and the walk from there over the page's end.
-            let mut fell = 0;
-            for at in 0..crate::db::zpages::ZHDR + groups * 12 {
+            // Every bit of the header and the directory; the ranks a read
+            // begins at, and the walk from there over the page's end.
+            let (mut fell, step) = (0, crate::db::zpages::ZDIR_ENTRY);
+            for at in 0..crate::db::zpages::ZHDR + groups * step {
                 for bit in 0..8 {
                     for start in [c.first, c.first + c.count / 2, c.first + c.count - 1] {
-                        c.fresh();
-                        c.set(at, c.good(at) ^ (1 << bit));
-                        let mut cur = ZCursor::at(&c.fx.memo, &c.zfile, &c.fx.blob, start);
-                        for rank in start..c.first + c.count + 2 {
-                            assert_eq!(cur.rank(), rank, "{name}: byte {at} bit {bit}");
-                            assert!(cur.key().is_some(), "{name}: byte {at} bit {bit}");
-                            cur.values(&mut |_: &[u8]| ()).unwrap();
-                            cur.advance();
+                        for read in 0..4 {
+                            c.fresh();
+                            c.set(at, c.good(at) ^ (1 << bit));
+                            let got = from_rank(&c, start, c.first + c.count + 2, read);
+                            let want = &c.fx.recs[start..c.first + c.count + 2];
+                            let same = got.len() == want.len()
+                                && (got.iter().zip(want))
+                                    .all(|(g, w)| (&g.0, &g.1) == (&w.0, &w.1));
+                            // A read placed inside a compressed group by the
+                            // rank its page says the group begins at: nothing
+                            // of the group says another, short of its end.
+                            let entry = at.checked_sub(crate::db::zpages::ZHDR + step);
+                            let first = entry.is_some_and(|e| e % step < 2);
+                            let placed = start > c.first || read == 3;
+                            assert!(
+                                same || (!raw && first && placed),
+                                "{name}: byte {at} bit {bit}, from {}, read {read}",
+                                start - c.first
+                            );
+                            fell += usize::from(c.zfile.damaged());
                         }
-                        fell += usize::from(cur.fell_back());
                     }
                 }
             }

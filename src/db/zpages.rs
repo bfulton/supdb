@@ -674,6 +674,11 @@ fn view_with(page: &[u8], checked: bool) -> Result<PageView<'_>, ZError> {
         }
         at += 2 + klen;
     }
+    // A group's records take their ranks from its first, and nothing stands
+    // before the first group's to hold it to; nor does a second begin there.
+    if v.entry_raw(0).0 != 0 || (groups > 1 && v.entry_raw(1).0 == 0) {
+        return bad("the first group is not the one that begins at the page's first record");
+    }
     if !checked {
         return Ok(v);
     }
@@ -1703,10 +1708,11 @@ pub fn coded_rec(payload: &[u8], count: usize, i: usize) -> Result<CodedRec<'_>,
     if i >= count || count > ZMAX_COUNT || payload.len() < 2 * count {
         return Err(REC_CUT);
     }
-    let mut at = usize::from(u16::from_le_bytes([payload[2 * i], payload[2 * i + 1]]));
-    if at < 2 * count {
+    let begins = usize::from(u16::from_le_bytes([payload[2 * i], payload[2 * i + 1]]));
+    if begins < 2 * count {
         return Err(REC_CUT);
     }
+    let mut at = begins;
     let plen = get_var(payload, &mut at).ok_or(REC_CUT)?;
     let slen = get_var(payload, &mut at).ok_or(REC_CUT)?;
     let suffix = payload.get(at..at + slen).ok_or(REC_CUT)?;
@@ -1735,6 +1741,11 @@ pub fn coded_rec(payload: &[u8], count: usize, i: usize) -> Result<CodedRec<'_>,
         return Err(ZError::Walk(
             "a coded group's first record is not stored whole",
         ));
+    }
+    // It lies straight after the table of offsets, an entry a record, which
+    // is the one place the group itself says how many it holds.
+    if i == 0 && begins != 2 * count {
+        return Err(ZError::Walk("a coded group is not of the page's count"));
     }
     Ok(r)
 }
