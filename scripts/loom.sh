@@ -588,11 +588,18 @@ EOF
 red chill src/db.rs db::loom_models::a_forms_block_is_one_hands_at_a_time \
   "Causality violation" <<'EOF'
         idle.sort_unstable();
-        for run in
+        for run in idle.chunk_by(|a, b| a + size == *b) {
+            pages(run[0], run.len() * size);
+        }
+        // The highest first, so that the lowest is the next taken.
+        idle.reverse();
+        self.with(|f| f.cold.extend_from_slice(&idle));
 =>
+        self.with(|f| f.cold.extend_from_slice(&idle));
         idle.sort_unstable();
-        self.with(|f| f.cold.append(&mut idle.clone()));
-        for run in
+        for run in idle.chunk_by(|a, b| a + size == *b) {
+            pages(run[0], run.len() * size);
+        }
 EOF
 
 red slab src/db.rs db::loom_models::a_slab_is_given_up_or_taken_of_never_both \

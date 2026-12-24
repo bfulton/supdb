@@ -48,9 +48,12 @@ const SIZES: [usize; 19] = {
     out
 };
 
-/// The parts' lengths, two a doubling, for a buffer too small for a block.
-const PARTS: [usize; 14] = [
-    64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144,
+/// The parts' lengths, four a doubling as the blocks' from 64 bytes, for a
+/// buffer too small for a block: a sparse form of a delta or two is of three
+/// buffers of tens of bytes.
+const PARTS: [usize; 30] = [
+    16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024,
+    1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144,
 ];
 
 /// The class of the blocks parts are cut from, and their length, which such
@@ -635,8 +638,8 @@ enum Whose {
 impl<T: Copy> FormBuf<T> {
     const SIZE: usize = {
         let size = std::mem::size_of::<T>();
-        // A part of `PARTS`' second starts at a multiple of thirty-two.
-        assert!(size > 0 && std::mem::align_of::<T>() <= 32);
+        // A part of `PARTS`' second starts at a multiple of sixteen.
+        assert!(size > 0 && std::mem::align_of::<T>() <= 16);
         size
     };
 
@@ -1076,7 +1079,7 @@ mod tests {
             let mut all = Vec::new();
             for i in 0..6000 {
                 let size = PARTS[next(&mut seed) % PARTS.len()];
-                let mut b = FormBuf::<u8>::with_capacity(size - next(&mut seed) % 30, &pool);
+                let mut b = FormBuf::<u8>::with_capacity(size - next(&mut seed) % 16, &pool);
                 assert_eq!(b.capacity(), size);
                 b.extend_from_slice(&vec![i as u8; size]);
                 all.push((b, i as u8));
@@ -1122,7 +1125,7 @@ mod tests {
         let pool = Some(p.clone());
         let mut b = FormBuf::<u8>::with_capacity(SIZES[3], &pool);
         assert!(b.pool.is_none(), "the allocator's");
-        assert!(FormBuf::<u8>::with_capacity(64, &pool).pool.is_none());
+        assert!(FormBuf::<u8>::with_capacity(PARTS[0], &pool).pool.is_none());
         b.extend_from_slice(&[7; 1 << 20]);
         assert!(b.iter().all(|&x| x == 7));
         assert_eq!((p.look(), p.release()), (0, 0));

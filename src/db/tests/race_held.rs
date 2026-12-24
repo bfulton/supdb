@@ -1328,11 +1328,15 @@ fn an_empty_slot_over_keys_fails_the_check() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// `BuildCtx::copy_from_deltas`'s: the copy it is about to return.
+/// `BuildCtx::copy_from_deltas`'s: the copy it is about to return, and the
+/// room its buffers have past that of buffers made for what they hold, whose
+/// blocks are of the pool's lengths.
 pub(super) fn copied_from_deltas(fit: bool, blk: &CachedBlock) {
-    let slack = (blk.keys.capacity() - blk.keys.len())
-        + (blk.vals.capacity() - blk.vals.len())
-        + (blk.ents.capacity() - blk.ents.len()) * std::mem::size_of::<[u32; 4]>();
+    fn slack<T: Copy>(b: &FormBuf<T>) -> usize {
+        let made = b.beside::<T>(b.len()).capacity();
+        (b.capacity() - made) * std::mem::size_of::<T>()
+    }
+    let slack = slack(&blk.keys) + slack(&blk.vals) + slack(&blk.ents);
     DELTA_COPIES.with(|c| c.borrow_mut().push((fit, slack)));
 }
 
