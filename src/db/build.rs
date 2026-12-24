@@ -1600,7 +1600,7 @@ impl<'s> BuildCtx<'s> {
             let (cut, at) = if o.cut != u32::MAX {
                 BuildCtx::cut_known(o.cut, rank, hi)
             } else {
-                pr.cut(rank, hi, o.key)
+                cut_reads(src.seg, pr.cut(rank, hi, o.key))?
             };
             let same = cut < hi && at == Ordering::Equal;
             if same && blocks && !pr.run_fits(cut, &mut left) {
@@ -1996,8 +1996,10 @@ impl<'s> BuildCtx<'s> {
     }
     /// The first rank in `rank..end` whose key is not below `uk`, or `end`,
     /// with how that rank's key compares to `uk` -- `Equal` for the key
-    /// itself, `Greater` for a key past it or a rank that does not resolve,
-    /// which sorts as "not less" the way the seek's damage rule has it.
+    /// itself, `Greater` for a key past it, and `Less`, which no cut is, for
+    /// a rank whose record does not read, which sorts as "not less" the way
+    /// the seek's damage rule has it and whose caller answers the damage
+    /// (`cut_reads`).
     ///
     /// Searched over the ordered index's heads for the window -- sixty-four
     /// eight-byte heads in eight lines, hot after the block's first build
@@ -2030,11 +2032,30 @@ impl<'s> BuildCtx<'s> {
             Some(true) => ((r, Ordering::Equal), false),
             Some(false) => ((r, Ordering::Greater), false),
             None => {
-                let at = seg.raw().key_at(r).map_or(Ordering::Greater, |k| k.cmp(uk));
+                let at = seg.raw().key_at(r).map_or(Ordering::Less, |k| k.cmp(uk));
                 ((r, at), true)
             }
         }
     }
+}
+
+/// A cut found in `seg` (`BuildCtx::cut_at`, `Reader::cache_cut`), or the
+/// damage where the record it stands at does not read: a key put before that
+/// record may belong after it.
+#[inline]
+pub(super) fn cut_reads(seg: &Seg, cut: (usize, Ordering)) -> Result<(usize, Ordering)> {
+    if cut.1 == Ordering::Less {
+        lost_at(seg, cut.0)?;
+    }
+    Ok(cut)
+}
+
+/// The damage of the record at `rank` of `seg`, where a walk read no key and
+/// `rank` is not past the last one.
+#[cold]
+#[inline(never)]
+pub(super) fn lost_at(seg: &Seg, rank: usize) -> Result<()> {
+    (seg.raw().ends_at(rank)).map_err(|e| vault::context(e, "segment scan read"))
 }
 
 /// The bytes of the runs a record's extents name.
@@ -2227,7 +2248,7 @@ impl<'a> PartReader<'a> {
         }
         let want = self.want_for(end - rank);
         let Some(c) = self.cursor_at(rank, want) else {
-            let (cut, at) = self.rd.cache_cut(self.seg, rank, end, key);
+            let (cut, at) = cut_reads(self.seg, self.rd.cache_cut(self.seg, rank, end, key))?;
             if cut > rank {
                 self.rd.cache_scan(self.seg, rank, cut - rank, f)?;
             }
@@ -2375,7 +2396,20 @@ pub(super) enum PartVals<'a, 'b> {
 }
 
 impl PWalk<'_> {
-    /// The key at the position, `None` past the partition's end.
+    /// The damage where the position has no key and is not past the
+    /// partition's end: asked wherever the walk is placed or moved, so that
+    /// `key` is `None` at the end alone.
+    #[inline]
+    pub(super) fn stands(&self) -> Result<()> {
+        match self {
+            PWalk::Raw { key: Some(_), .. } => Ok(()),
+            PWalk::Raw { seg, rank, .. } => lost_at(seg, *rank),
+            PWalk::Z(c) if c.key().is_some() => Ok(()),
+            PWalk::Z(c) => c.ends().map_err(|e| vault::context(e, "segment scan read")),
+        }
+    }
+
+    /// The key at the position, `None` past the partition's end (`stands`).
     pub(super) fn key(&self) -> Option<&[u8]> {
         match self {
             PWalk::Raw { key, .. } => *key,

@@ -26570,3 +26570,271 @@ fn a_key_beside_a_record_no_page_holds_is_absent_by_the_fence() {
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The record of `keys[lost]` in the segment `seg` made one that does not
+/// read, by its word of the directory, which names a place past the records.
+/// The directory is found by the places of three records, one behind another;
+/// `keys` are the segment's, or as many as go round `lost`.
+fn lose_record(seg: &Path, keys: &[Vec<u8>], lost: usize) {
+    use std::os::unix::fs::FileExt;
+    let bytes = std::fs::read(seg).unwrap();
+    let place = |r: usize| {
+        let at = bytes.windows(keys[r].len()).position(|w| w == keys[r]);
+        at.expect("premise: the segment holds the key") as u32
+    };
+    let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+    let mid = lost.max(1);
+    let (a, b, c) = (place(mid - 1), place(mid), place(mid + 1));
+    let slots: Vec<usize> = (4..bytes.len() - 8)
+        .step_by(4)
+        .filter(|&i| {
+            word(i).wrapping_sub(word(i - 4)) == b - a && word(i + 4).wrapping_sub(word(i)) == c - b
+        })
+        .collect();
+    // Records of one length lie alike wherever they stand; the first of them
+    // is the one named lowest.
+    assert!(slots.len() == 1 || lost == 0, "premise: one directory");
+    let slot = slots.into_iter().min_by_key(|&i| word(i)).unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(seg).unwrap();
+    f.write_all_at(
+        &0xffff_fff0u32.to_le_bytes(),
+        (slot - 4 * (mid - lost)) as u64,
+    )
+    .unwrap();
+}
+
+/// The one segment of `dir`, a partition or a piece, whose bytes hold `key`.
+fn segment_with(dir: &Path, partition: bool, key: &[u8]) -> PathBuf {
+    let held: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            n.starts_with("par-") == partition && n.ends_with(".sup")
+        })
+        .filter(|p| {
+            let b = std::fs::read(p).unwrap();
+            b.windows(key.len()).any(|w| w == key)
+        })
+        .collect();
+    assert_eq!(held.len(), 1, "premise: one segment holds the key");
+    held[0].clone()
+}
+
+/// Where the lost record of `a_scan_over_a_lost_record_is_an_error` lies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lost {
+    Partition,
+    BesidePieces,
+    Piece,
+}
+
+/// A key whose record does not read is damage to every scan that comes to it,
+/// never the end of its segment's keys: in a partition a form file serves,
+/// where no page holds the record and the raw form is asked for it, and in one
+/// it does not; under level-0 pieces and with none; in a piece; damaged under
+/// an open store and before an open that checks no key.
+#[test]
+fn a_scan_over_a_lost_record_is_an_error() {
+    const N: usize = 4000;
+    const LOST: usize = 2000;
+    let mut keys: Vec<Vec<u8>> = (0..N).map(|i| format!("key{i:09}").into_bytes()).collect();
+    // A key no page of a form file has room for.
+    let mut rng = Rng(9);
+    keys[LOST].extend((0..6000).map(|_| rng.next() as u8));
+    for zpages in [ZPages::Always, ZPages::Off] {
+        for check in [supdb::KeyCheck::AtOpen, supdb::KeyCheck::Never] {
+            for lost in [Lost::Partition, Lost::BesidePieces, Lost::Piece] {
+                let what = format!("{zpages:?} {check:?} {lost:?}");
+                let dir = scratch("lost-record");
+                let opts = || {
+                    forced_files(|o| {
+                        o.zpages = zpages;
+                        o.zpages_eager = true;
+                        o.key_check = check;
+                        o.l0_trigger = 64;
+                        o.merge_plan_idle = false;
+                    })
+                };
+                let mut db = Db::create(&dir, opts()).unwrap();
+                // In a piece's case the partition holds every other key.
+                for k in keys
+                    .iter()
+                    .skip(usize::from(lost == Lost::Piece))
+                    .step_by(if lost == Lost::Piece { 2 } else { 1 })
+                {
+                    db.append(k, &[7u8; 100]);
+                }
+                db.commit().unwrap();
+                db.flush().unwrap();
+                db.settle().unwrap();
+                if zpages == ZPages::Always {
+                    db.zpages_settle().unwrap();
+                    assert!(!form_files(&dir).is_empty(), "premise, {what}");
+                }
+                if lost != Lost::Partition {
+                    let piece = keys.iter().step_by(2);
+                    for k in piece.take(if lost == Lost::Piece { N } else { 500 }) {
+                        db.append(k, &[8u8; 100]);
+                    }
+                    db.commit().unwrap();
+                    // A piece under the trigger stays one.
+                    db.seal().unwrap();
+                    db.settle().unwrap();
+                }
+                let levels = db.reader().unwrap().levels();
+                assert_eq!(levels.1 > 0, lost != Lost::Partition, "premise, {what}");
+                let lose = || match lost {
+                    Lost::Piece => {
+                        let held: Vec<Vec<u8>> = keys.iter().step_by(2).cloned().collect();
+                        lose_record(&segment_with(&dir, false, &keys[LOST]), &held, LOST / 2);
+                    }
+                    _ => lose_record(&segment_with(&dir, true, &keys[LOST]), &keys, LOST),
+                };
+                // An open walks a piece's keys under every check, and refuses it.
+                if check == supdb::KeyCheck::Never && lost != Lost::Piece {
+                    // A close would merge the piece.
+                    db.crash();
+                    lose();
+                    db = Db::open(&dir, opts()).unwrap();
+                } else {
+                    lose();
+                }
+                let r = db.reader().unwrap();
+                assert_eq!(r.levels().1 > 0, lost != Lost::Partition, "{what}");
+                // From the start, from the lost key itself, and short of it.
+                for (from, most) in [(0, 2 * N), (LOST - 3, 10), (LOST, 5)] {
+                    let mut n = 0;
+                    let got = r.scan(&keys[from], most, kv(&mut |_, _| n += 1));
+                    let e = got.expect_err(&format!("{what} from {from}: {n} values and no error"));
+                    assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{what}: {e}");
+                }
+                let mut n = 0;
+                r.scan(&keys[LOST - 5], 3, kv(&mut |_, _| n += 1)).unwrap();
+                assert!(n >= 3, "{what}: a scan that ends before it is whole");
+                drop(r);
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+/// A scan that crosses into a partition whose first record does not read is an
+/// error, beside pieces cut at the partitions' fences and pieces that are not.
+/// By the raw form alone: a form file that holds the record reads it whole.
+#[test]
+fn a_scan_into_a_partition_whose_first_record_is_lost_is_an_error() {
+    let keys: Vec<Vec<u8>> = (0..4000)
+        .map(|i| format!("key{i:09}").into_bytes())
+        .collect();
+    // The partitions hold the first five seals' keys, the piece the sixth's.
+    let below: Vec<Vec<u8>> = (0..keys.len())
+        .filter(|i| i % 6 != 5)
+        .map(|i| keys[i].clone())
+        .collect();
+    for aligned in [true, false] {
+        let what = format!("aligned {aligned}");
+        let dir = scratch("lost-first");
+        let opts = forced_files(|o| {
+            o.zpages = ZPages::Off;
+            o.partition_bytes = Some(64 << 10);
+            o.seal_bytes = 64 << 20;
+            o.l0_trigger = 5;
+            o.direct_ingest = false;
+            o.merge_plan_idle = false;
+        });
+        let mut db = Db::create(&dir, opts).unwrap();
+        // Five seals reach the trigger. A sixth cut while the partitioning
+        // they start is held has no fence to split at; one cut after it
+        // has landed is split at them.
+        db.hold_merge_start(!aligned);
+        for round in 0..6usize {
+            for k in keys.iter().skip(round).step_by(6) {
+                db.append(k, &[7u8; 100]);
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            if aligned && round == 4 {
+                db.settle().unwrap();
+                assert!(db.levels().0 > 1 && db.levels().1 == 0, "premise, {what}");
+            }
+        }
+        if !aligned {
+            common::wait_for("the sixth seal beside the partitioning held", || {
+                db.stats().merges_in_flight == 1 && db.levels() == (0, 6)
+            });
+            db.hold_merge_start(false);
+        }
+        db.settle().unwrap();
+        let (parts, pieces) = db.levels();
+        assert!(parts > 1 && pieces > 0, "premise, {what}: {parts} {pieces}");
+        assert_eq!(db.pieces_aligned(), aligned, "premise, {what}");
+        let last = segment_with(&dir, true, below.last().unwrap());
+        let held = std::fs::read(&last).unwrap();
+        let first = below.partition_point(|k| !held.windows(k.len()).any(|w| w == k));
+        assert!(first > 0, "premise, {what}");
+        lose_record(&last, &below[first..], 0);
+        let r = db.reader().unwrap();
+        let mut n = 0;
+        let got = r.scan(&below[first - 5], keys.len(), kv(&mut |_, _| n += 1));
+        let e = got.expect_err(&format!("{what}: {n} values and no error"));
+        assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{what}: {e}");
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// An unsealed key cut against a lost record it belongs after is not handed
+/// over before it, by a scan whose limit it reaches.
+#[test]
+fn a_key_past_a_lost_record_is_not_handed_over_in_its_place() {
+    const LOST: usize = 2000;
+    let mut keys: Vec<Vec<u8>> = (0..4000)
+        .map(|i| format!("key{i:09}").into_bytes())
+        .collect();
+    let mut rng = Rng(9);
+    keys[LOST].extend((0..6000).map(|_| rng.next() as u8));
+    for zpages in [ZPages::Always, ZPages::Off] {
+        for cache in [true, false] {
+            let what = format!("{zpages:?} cache {cache}");
+            let dir = scratch("lost-cut");
+            let opts = forced_files(|o| {
+                o.zpages = zpages;
+                o.zpages_eager = true;
+                o.scan_block_cache = cache;
+            });
+            let mut db = Db::create(&dir, opts).unwrap();
+            for k in &keys {
+                db.append(k, &[7u8; 100]);
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+            if zpages == ZPages::Always {
+                db.zpages_settle().unwrap();
+            }
+            // Its head is the lost key's, so only the record tells them apart.
+            let mut past = keys[LOST].clone();
+            past.push(b'~');
+            db.append(&past, b"past");
+            db.commit().unwrap();
+            lose_record(&segment_with(&dir, true, &keys[LOST]), &keys, LOST);
+            let r = db.reader().unwrap();
+            for turn in 0..4 {
+                let mut got = Vec::new();
+                let read = r.scan(&keys[LOST - 2], 3, kv(&mut |k, _| got.push(k.to_vec())));
+                assert!(
+                    read.is_err(),
+                    "{what}, turn {turn}: {} keys, the last past the lost one: {}",
+                    got.len(),
+                    got.last() == Some(&past)
+                );
+            }
+            drop(r);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}

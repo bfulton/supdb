@@ -1764,11 +1764,13 @@ impl Reader {
                 // The walk reaches the limit or the partition's end, cut
                 // where the next unsealed key falls inside it. A rank that
                 // does not resolve sorts as "not less", the rule the seek
-                // uses, so damage widens the cut rather than moving it.
+                // uses, and the cut that lands on one is the damage.
                 let end = rank.saturating_add(limit - seen).min(keys);
                 let next = unsealed.peek(mc);
                 let (bound, at_bound) = match next {
-                    Some((uk, _)) if end > rank => self.part_cut_z(seg, rank, end, uk),
+                    Some((uk, _)) if end > rank => {
+                        cut_reads(seg, self.part_cut_z(seg, rank, end, uk))?
+                    }
                     _ => (end, Ordering::Greater),
                 };
                 if bound > rank {
@@ -2036,7 +2038,7 @@ impl Reader {
         // what every scan did, and paid a cursor per piece in the store
         // at the seek and a compare per piece per key.
         let routed = self.state().l0_aligned;
-        let seek_l0 = |pi: usize, from: &[u8]| -> Vec<Cur> {
+        let seek_l0 = |pi: usize, from: &[u8]| -> Result<Vec<Cur>> {
             let pieces = if routed {
                 self.pieces_over(np, pi)
             } else {
@@ -2047,11 +2049,11 @@ impl Reader {
                 .filter(|s| s.may_reach(from))
                 .map(|s| {
                     let rank = s.ord.seek(s.cursor_from(from), |r| s.raw().key_at(r));
-                    Cur {
-                        seg: s,
-                        rank,
-                        key: s.raw().key_at(rank),
+                    let key = s.raw().key_at(rank);
+                    if key.is_none() {
+                        lost_at(s, rank)?;
                     }
+                    Ok(Cur { seg: s, rank, key })
                 })
                 .collect()
         };
@@ -2067,6 +2069,7 @@ impl Reader {
         while pi < np {
             let s = &parts[pi];
             let w = self.pwalk_seek(s, s.cursor_from(from));
+            w.stands()?;
             let has = w.key().is_some();
             pw = Some(w);
             if has || routed {
@@ -2076,7 +2079,7 @@ impl Reader {
             pi += 1;
             self.scan_enter(pi);
         }
-        let mut l0: Vec<Cur> = seek_l0(pi.min(np), from);
+        let mut l0: Vec<Cur> = seek_l0(pi.min(np), from)?;
         let tombs = self.cuts();
         let mut scratch: Vec<usize> = Vec::new();
         let mut seen = 0usize;
@@ -2090,12 +2093,15 @@ impl Reader {
                 padv = false;
                 if let Some(w) = pw.as_mut() {
                     w.advance();
+                    w.stands()?;
                 }
                 while !routed && pw.as_ref().is_some_and(|w| w.key().is_none()) && pi + 1 < np {
                     pi += 1;
                     self.scan_enter(pi);
                     self.pwalk_close(pw.take());
-                    pw = Some(self.pwalk_at(&parts[pi], 0));
+                    let w = self.pwalk_at(&parts[pi], 0);
+                    w.stands()?;
+                    pw = Some(w);
                 }
             }
             if routed {
@@ -2106,8 +2112,10 @@ impl Reader {
                     pi += 1;
                     self.scan_enter(pi);
                     self.pwalk_close(pw.take());
-                    pw = Some(self.pwalk_at(&parts[pi], 0));
-                    l0 = seek_l0(pi, parts[pi].lo.as_slice());
+                    let w = self.pwalk_at(&parts[pi], 0);
+                    w.stands()?;
+                    pw = Some(w);
+                    l0 = seek_l0(pi, parts[pi].lo.as_slice())?;
                 }
             }
             let nc = l0.len();
@@ -2206,6 +2214,9 @@ impl Reader {
                     }
                     c.rank += 1;
                     c.key = c.seg.raw().key_at(c.rank);
+                    if c.key.is_none() {
+                        lost_at(c.seg, c.rank)?;
+                    }
                 }
             }
             if let Some(sk) = snap.filter(|_| in_unsealed) {

@@ -182,7 +182,7 @@ impl SnapBounds {
                 .get(i)
                 .ok_or_else(|| err("block cache: a snapshot bound did not resolve"))?;
             let same = if via_z {
-                let (c, at) = rd.cache_cut(seg, r, keys, k);
+                let (c, at) = cut_reads(seg, rd.cache_cut(seg, r, keys, k))?;
                 r = c;
                 r < keys && at == Ordering::Equal
             } else {
@@ -190,7 +190,13 @@ impl SnapBounds {
                 r < keys
                     && match seg.ord.whole_key_at(r, &mut kbuf) {
                         Some(w) => w == k,
-                        None => seg.raw().key_at(r) == Some(k),
+                        None => {
+                            let at = seg.raw().key_at(r);
+                            if at.is_none() {
+                                lost_at(seg, r)?;
+                            }
+                            at == Some(k)
+                        }
                     }
             };
             self.cuts[i].store(((r as u32) << 1) | same as u32, AtomicOrdering::Relaxed);
