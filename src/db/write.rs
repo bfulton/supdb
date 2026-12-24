@@ -901,12 +901,7 @@ impl Db {
         // The finish cuts and writes the file it is given. One with another
         // name is a segment's already, a checkpoint's perhaps, where the
         // unlink of the run's name never landed: a copy is finished.
-        if vault::shared(tmp)? {
-            let at = dir.join(format!("seal-{id:08}.tmp"));
-            let _ = vault::remove_file(&at);
-            vault::copy_synced(tmp, &at)?;
-            vault::rename(&at, tmp)?;
-        }
+        vault::unshared(tmp, &dir.join(format!("seal-{id:08}.tmp")))?;
         let w = PieceWriter::resume_run(tmp, &Db::segment_opts(opts), run, run_start)?;
         // A piece, whose open takes the Bloom the finish composes.
         let (seg, ord, fact) = w.finish_unsynced_from(run, true)?;

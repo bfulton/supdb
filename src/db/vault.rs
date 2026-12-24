@@ -7448,18 +7448,23 @@ pub(crate) fn len(path: impl AsRef<Path>) -> Result<u64> {
     }
 }
 
-/// Whether the file at `path` has a name beside this one, in this directory
-/// or another: a checkpoint's link (`Db::checkpoint`) is out of this store's
-/// sight. Never so of a file under a cipher or in the store's data file, which
-/// a checkpoint refuses and copies out.
-pub(crate) fn shared(path: &Path) -> Result<bool> {
+/// The file at `path` made this name's alone, for a caller about to write it:
+/// one with another name, here or in a directory this store cannot see (a
+/// checkpoint's link, `Db::checkpoint`), is copied at `by`, a temporary name an
+/// open sweeps, and the copy renamed over this one. Nothing under a cipher or
+/// in the store's data file, where a checkpoint is refused or copies out.
+pub(crate) fn unshared(path: &Path, by: &Path) -> Result<()> {
     match behind(path) {
-        Behind::Fitted(p) => shared(&p),
-        Behind::Plain => {
-            Ok(std::os::unix::fs::MetadataExt::nlink(&std::fs::symlink_metadata(path)?) > 1)
-        }
-        _ => Ok(false),
+        Behind::Fitted(p) => return unshared(&p, by),
+        Behind::Plain => {}
+        _ => return Ok(()),
     }
+    if std::os::unix::fs::MetadataExt::nlink(&std::fs::symlink_metadata(path)?) == 1 {
+        return Ok(());
+    }
+    let _ = remove_file(by);
+    copy_synced(path, by)?;
+    rename(by, path)
 }
 
 /// The length of a file of the directory's own. What is no regular file --
@@ -9186,10 +9191,9 @@ pub(crate) mod tests {
                 }
                 Ok(())
             }),
-            ("form gone", |v, n| {
-                if n.ends_with(".z.tmp") {
-                    v.files().remove("zpg-1.zpg").expect("premise: the form");
-                }
+            // The one file with no envelope yet: the form.
+            ("form gone", |v, _| {
+                v.files().retain(|_, e| e.disk.is_some());
                 Ok(())
             }),
         ];
