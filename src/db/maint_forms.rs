@@ -2154,12 +2154,14 @@ impl Maint {
                     })
                 })
                 .collect();
+            let dropped: std::collections::HashSet<&Path> = asked
+                .iter()
+                .filter(|a| a.drops() && !a.is_in())
+                .map(|a| a.seg.as_path())
+                .collect();
             for s in self.segs().iter() {
                 beside += s.ord.resident_share() * s.ord.file_bytes() as f64;
-                let dropped = asked
-                    .iter()
-                    .any(|a| a.drops() && !a.is_in() && a.seg == self.dir.join(&s.name));
-                if !dropped {
+                if !dropped.contains(self.dir.join(&s.name).as_path()) {
                     let (hash, records) = s.foot();
                     beside += s.records_resident() * hash.saturating_add(records) as f64;
                 }
