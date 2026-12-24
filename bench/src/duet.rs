@@ -81,6 +81,48 @@ impl Duet {
     }
 }
 
+/// How many heaps `scatter` moves beside the first: as many as threads may
+/// allocate at once in an engine of one store.
+const HEAPS: usize = 8;
+
+/// Moves every block this process allocates from here on, by none to some
+/// four thousand bytes, as the number of the run says (`BENCH_DUET_RUN`),
+/// which both sides are given alike. Where a block lies in its lines and its
+/// page is otherwise what the blocks before it made it, the same in every run
+/// of one build and another in the next build's, whose path is longer or which
+/// keeps a field more: one engine's point reads were seven in a hundred apart
+/// on one CPU model for that alone. The multiples of the golden ratio's
+/// fraction fill a page evenly after any count of runs.
+pub fn scatter() {
+    let Ok(run) = std::env::var("BENCH_DUET_RUN") else {
+        return;
+    };
+    let run: u32 = run.parse().expect("BENCH_DUET_RUN is a run's number");
+    let place = (f64::from(run) * 0.618_033_988_749_895).fract() * 256.0;
+    // Past a page, since a smaller block may be one that was given back, which
+    // moves nothing.
+    let bytes = 4096 + place as usize * 16;
+    // The compiler leaves out a block that nothing is done with.
+    let give_up = || std::mem::forget(std::hint::black_box(Vec::<u8>::with_capacity(bytes)));
+    // A thread allocates in a heap of its own, and one that ends leaves its
+    // heap to the next: these are at one moment all alive, so each has one.
+    let all = std::sync::Barrier::new(HEAPS);
+    std::thread::scope(|s| {
+        let threads = [(); HEAPS].map(|()| {
+            s.spawn(|| {
+                give_up();
+                all.wait();
+            })
+        });
+        // To their ends, by when they have given back what they had of the
+        // first heap.
+        for t in threads {
+            t.join().expect("a thread that takes a block");
+        }
+    });
+    give_up();
+}
+
 /// Whether this process is one side of a duet.
 pub fn on() -> bool {
     duet().is_some()
@@ -239,6 +281,67 @@ mod tests {
         let options = std::fs::File::options().read(true).write(true).open(&path);
         std::fs::remove_file(&path).unwrap();
         options.unwrap()
+    }
+
+    /// Two processes of one run have a block at one place of its page, on the
+    /// thread that asked for it and on every one that comes later, as many at
+    /// once as `HEAPS`; another run's have it elsewhere.
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn a_run_says_where_a_block_lies_on_every_thread() {
+        let name = "duet::tests::a_run_says_where_a_block_lies_on_every_thread";
+        if std::env::var_os("BENCH_DUET_RUN").is_some() {
+            let block = |bytes| std::hint::black_box(Vec::<u8>::with_capacity(bytes));
+            // Room given back before, a piece of every size up to a page, each
+            // between two blocks that stand: what fits one moves nothing.
+            let blocks: Vec<_> = (0..512)
+                .map(|i| block(if i % 2 == 0 { i * 8 } else { 16 }))
+                .collect();
+            let odd = |(i, b)| (i % 2 == 1).then_some(b);
+            let _stand: Vec<_> = blocks.into_iter().enumerate().filter_map(odd).collect();
+            scatter();
+            let place = || {
+                let block = block(5000);
+                block.as_ptr() as usize % 4096
+            };
+            let here = place();
+            let all = std::sync::Barrier::new(HEAPS);
+            let later = std::thread::scope(|s| {
+                let threads = [(); HEAPS].map(|()| {
+                    s.spawn(|| {
+                        let place = place();
+                        all.wait();
+                        place
+                    })
+                });
+                threads.map(|t| t.join().unwrap())
+            });
+            println!("\nplaces {here} {later:?}");
+            return;
+        }
+        let of = |run: &str| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("BENCH_DUET_RUN", run)
+                .output()
+                .unwrap();
+            let said = String::from_utf8(out.stdout).unwrap();
+            let line = said.lines().find_map(|l| l.strip_prefix("places "));
+            line.unwrap_or_else(|| panic!("{said}"))
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse().ok())
+                .collect::<Vec<usize>>()
+        };
+        // The first run's place, and two others': 48 bytes past it and 2,528.
+        let [first, again, near, far] = ["00", "00", "34", "01"].map(of);
+        assert_eq!(first.len(), 1 + HEAPS);
+        assert_eq!(first, again);
+        for other in [near, far] {
+            assert!(
+                first.iter().zip(&other).all(|(a, b)| a != b),
+                "{first:?} {other:?}"
+            );
+        }
     }
 
     /// Whichever side comes last, both leave a round once both have slept,

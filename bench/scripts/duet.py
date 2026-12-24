@@ -196,7 +196,8 @@ def judged(q):
 def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
     """One process of each of `bins` (base, head): {quantity: [log ratio]}.
 
-    Run `i` says which starts first, and which takes which place.
+    Run `i` says which starts first, which takes which place, and where the
+    blocks of both lie in memory (`duet::scatter`).
     """
     first, places = i % 2, (0, 1) if i // 2 % 2 else (1, 0)
     arm, passes, size = test.split(":")
@@ -210,13 +211,22 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
         for side in (first, 1 - first):
             d = os.path.join(root, str(places[side]))
             os.makedirs(os.path.join(d, "tmp"))
-            args = [bins[side], "run", "--scale", "quick", "--reps", str(reps)]
+            # Started by a path as long as the other's, since the length of its
+            # own path moves nearly every block a process allocates.
+            started = os.path.join(d, "bench")
+            os.symlink(bins[side], started)
+            args = [started, "run", "--scale", "quick", "--reps", str(reps)]
             args += ["--min-pass-ms", str(pass_ms), "--arms", arm, "--top", size]
             args += ["--bottom", size, "--passes", passes, "--out", d]
             with open(os.path.join(d, "err"), "wb") as err:
                 procs[side] = subprocess.Popen(
                     ["taskset", "-c", str(cpu)] + args,
-                    env=dict(env, TMPDIR=os.path.join(d, "tmp"), BENCH_DUET=f"{page}:{places[side]}"),
+                    env=dict(
+                        env,
+                        TMPDIR=os.path.join(d, "tmp"),
+                        BENCH_DUET=f"{page}:{places[side]}",
+                        BENCH_DUET_RUN=str(i),
+                    ),
                     stdout=subprocess.DEVNULL,
                     stderr=err,
                 )
@@ -904,6 +914,13 @@ def self_test():
         # Every run of it is said, in both of its sittings.
         lines = re.findall(r"^ +scan entries_per_s by run:((?: -10\.0%)+)$", said, re.M)
         assert [len(line.split()) for line in lines] == [18, 12, 18, 12], said
+        # Both sides are started by paths of one length, whatever the lengths of
+        # their own, and are told the run's number.
+        by_path = [stand_in(name, "1e4 / len(a[0])") for name in ("p", "p" * 80)]
+        assert run(by_path, "supdb:scan:10000", 0, 0) == {"scan entries_per_s": [0.0, 0.0]}
+        numbered = stand_in("numbered", "100 + int(os.environ['BENCH_DUET_RUN'])")
+        assert run([numbered] * 2, "supdb:scan:10000", 0, 7) == {"scan entries_per_s": [0.0, 0.0]}
+        assert math.isclose(run([a, numbered], "supdb:scan:10000", 0, 7)["scan entries_per_s"][0], math.log(1.07))
         # The same rate on more CPU is slower, and on less is not.
         lean, busy = stand_in("lean", 100, cpu=10.0), stand_in("busy", 100, cpu=11.0)
         code, said = go(lean, busy, "supdb:scan:10000", cpu=True)
