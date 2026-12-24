@@ -1372,17 +1372,7 @@ pub(super) fn manifest_image(
             if let Some(places) = &places {
                 out.extend_from_slice(places);
             }
-            // The place the slot says is in no log file that it retires, but
-            // for one said exactly: the very end of a file, which the files
-            // after it hold no record past.
-            debug_assert!(
-                v.place_for(covered_seq)
-                    .is_none_or(|p| p.id >= needs_log || p.exact),
-                "a slot that needs wal-{needs_log:08} on says the log's place at {covered_seq} \
-                 as {:?}",
-                v.place_for(covered_seq)
-            );
-            v.seal_manifest(seq, &out, &files, covered_seq)
+            v.seal_manifest(seq, &out, &files, covered_seq, needs_log)
         }
         // A store kept in one file: its own format version, and behind
         // the manifest the place of each segment it names and of the
@@ -2398,8 +2388,13 @@ mod store_format {
             "{e}"
         );
         // Not resumed, which is where the file is cut.
-        let resumed =
-            SegmentWriter::resume_run(&run, &Db::segment_opts(&Options::default()), &walk, None);
+        let resumed = SegmentWriter::resume_run(
+            &run,
+            None,
+            &Db::segment_opts(&Options::default()),
+            &walk,
+            None,
+        );
         assert!(resumed.is_err(), "a run with a commit missing was resumed");
         drop(walk);
         assert_eq!(

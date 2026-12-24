@@ -238,6 +238,8 @@ struct Sess {
     /// Called outside the layer's lock as a sync begins, before its step
     /// is counted or its fault asked (`Session::before_sync`).
     before_sync: Option<Hook>,
+    /// The roots stand as an overlay mount's (`Session::overlay`).
+    overlay: bool,
     /// The writes whose writeback fails, and the errors recorded on files.
     writeback: Option<WbFault>,
     wb: HashMap<Id, WbRecord>,
@@ -253,6 +255,9 @@ struct Sess {
     lossy: HashMap<Id, (u64, Vec<u8>, Vec<u8>)>,
     /// Whether an ask for a file's pages gives back none.
     keeps: bool,
+    /// The answer to every `flock` of a file whose path ends so
+    /// (`Session::refuse_lock`).
+    no_lock: Option<(&'static str, i32)>,
     /// The bytes each sync in flight read as it began, by file, with its
     /// ticket: a sync that began before a failure covers what it read.
     inflight: HashMap<Id, Vec<(u64, Vec<u8>)>>,
@@ -959,7 +964,11 @@ fn lose(sid: usize, fd: c_int, e: i32) {
 /// or a writeback error no description has been told of where `fd` was
 /// opened after it (`WbRecord`), told once.
 fn owed_error(s: &mut Sess, fd: c_int, id: Id, what: &str) -> Option<i32> {
-    if let Some(i) = s.owed.iter().position(|&(o, x, _)| o == fd && x == id) {
+    if let Some(i) = s
+        .owed
+        .iter()
+        .position(|&(o, x, _)| x == id && (o == fd || same_description(o, fd)))
+    {
         let (_, _, e) = s.owed.remove(i);
         // Told once to the description: its dups are told by this report
         // too.
@@ -984,6 +993,22 @@ fn owed_error(s: &mut Sess, fd: c_int, id: Id, what: &str) -> Option<i32> {
     Some(libc::EIO)
 }
 
+/// The session's hook called as the sync `what` of `fd` begins
+/// (`Session::before_sync`).
+fn begins(fd: c_int, what: &str) {
+    let early = enter(|| {
+        let p = fd_path(fd)?;
+        let sid = find(&p)?;
+        let st = state();
+        let h = st.sessions.get(sid)?.as_ref()?.before_sync.clone()?;
+        Some((h, p))
+    })
+    .flatten();
+    if let Some((h, p)) = early {
+        h(what, &p);
+    }
+}
+
 /// A `sync_file_range`. With a wait (`SYNC_FILE_RANGE_WAIT_BEFORE` or
 /// `_AFTER`) it is a step named `sync_file_range` that reads the file's
 /// writeback error as an `fsync` does: a rule's failure of it loses what a
@@ -1004,6 +1029,9 @@ fn on_range(fd: c_int, flags: c_uint, real: impl FnOnce() -> c_long) -> c_long {
     } else {
         "writeback"
     };
+    if waits {
+        begins(fd, what);
+    }
     let at = enter(|| {
         let p = fd_path(fd)?;
         let sid = find(&p)?;
@@ -1014,9 +1042,18 @@ fn on_range(fd: c_int, flags: c_uint, real: impl FnOnce() -> c_long) -> c_long {
     let Some((sid, fault)) = at else {
         return real();
     };
+    let overlay = |s: &mut Sess| s.overlay;
+    if waits
+        && enter(|| state().sessions.get_mut(sid)?.as_mut().map(overlay)).flatten() == Some(true)
+    {
+        return 0;
+    }
     if let Some(e) = fault {
         if waits {
-            lose(sid, fd, e);
+            // A system without the call says so and touches nothing.
+            if e != libc::ENOSYS && e != libc::EINVAL {
+                lose(sid, fd, e);
+            }
             return failed(e);
         }
         enter(|| {
@@ -1072,17 +1109,7 @@ fn on_sync(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
 
 /// `on_sync` up to the answer the call returns with.
 fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
-    let early = enter(|| {
-        let p = fd_path(fd)?;
-        let sid = find(&p)?;
-        let st = state();
-        let h = st.sessions.get(sid)?.as_ref()?.before_sync.clone()?;
-        Some((h, p))
-    })
-    .flatten();
-    if let Some((h, p)) = early {
-        h(what, &p);
-    }
+    begins(fd, what);
     let at = enter(|| {
         let p = fd_path(fd)?;
         let sid = find(&p)?;
@@ -1488,15 +1515,41 @@ fn move_dir(s: &mut Sess, from: &Path, to: &Path) {
 /// # Safety
 /// libc's `close`. Where a writeback error is recorded on the file and this
 /// is its last description, the record goes with it (`WbFault`, line 4). What
-/// the descriptor was owed goes with it wherever anything is watched: the
+/// the descriptor was owed goes with it wherever anything is watched, or to
+/// a descriptor left of the same description, a `dup` made since: the
 /// next file opened is given its number, and is owed nothing.
 #[no_mangle]
 pub unsafe extern "C" fn close(fd: c_int) -> c_int {
     if ACTIVE.load(Ordering::Acquire) != 0 {
         enter(|| {
-            for s in state().sessions.iter_mut().flatten() {
+            let mut st = state();
+            let owed = |s: &Sess| {
+                s.owed.iter().any(|&(o, _, _)| o == fd)
+                    || s.wb.values().any(|r| r.open_at.contains(&fd))
+            };
+            let dup = if st.sessions.iter().flatten().any(owed) {
+                std::fs::read_dir("/proc/self/fd")
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
+                    .find(|&o| o != fd && same_description(o, fd))
+            } else {
+                None
+            };
+            for s in st.sessions.iter_mut().flatten() {
+                for at in 0..s.owed.len() {
+                    if let ((o, id, e), Some(d)) = (s.owed[at], dup) {
+                        if o == fd && !s.owed.iter().any(|&(o, x, _)| o == d && x == id) {
+                            s.owed.push((d, id, e));
+                        }
+                    }
+                }
                 s.owed.retain(|&(o, _, _)| o != fd);
                 for r in s.wb.values_mut() {
+                    if r.open_at.contains(&fd) {
+                        r.open_at.extend(dup);
+                    }
                     r.open_at.retain(|&o| o != fd);
                 }
             }
@@ -1582,21 +1635,6 @@ pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int {
 }
 
 /// # Safety
-/// libc's `fstatfs`: a watched file stands on a device, whatever the
-/// filesystem the test's directory is on.
-#[no_mangle]
-pub unsafe extern "C" fn fstatfs(fd: c_int, st: *mut libc::statfs) -> c_int {
-    // SAFETY: the system call of the function's own contract.
-    let rc = unsafe { libc::syscall(libc::SYS_fstatfs, fd, st) } as c_int;
-    let watched = || enter(|| find(&fd_path(fd)?)).flatten().is_some();
-    if rc == 0 && ACTIVE.load(Ordering::Acquire) != 0 && watched() {
-        // SAFETY: the caller's buffer, which the call filled.
-        unsafe { (*st).f_type = libc::EXT4_SUPER_MAGIC };
-    }
-    rc
-}
-
-/// # Safety
 /// libc's `syncfs`: a sync of the directory it is asked through, and of
 /// nothing else here, which is less than the call promises.
 #[no_mangle]
@@ -1615,6 +1653,32 @@ pub unsafe extern "C" fn sync_file_range(fd: c_int, at: i64, len: i64, flags: c_
     ret_int(on_range(fd, flags, || unsafe {
         libc::syscall(libc::SYS_sync_file_range, fd, at, len, flags)
     }))
+}
+
+/// # Safety
+/// libc's `fstatfs`: a watched file stands on a device, whatever the
+/// filesystem the test's directory is on, or on an overlay mount
+/// (`Session::overlay`).
+#[no_mangle]
+pub unsafe extern "C" fn fstatfs(fd: c_int, st: *mut libc::statfs) -> c_int {
+    // SAFETY: the system call of the function's own contract.
+    let rc = unsafe { libc::syscall(libc::SYS_fstatfs, fd, st) } as c_int;
+    if rc == 0 && ACTIVE.load(Ordering::Acquire) != 0 {
+        let on = enter(|| {
+            let sid = find(&fd_path(fd)?)?;
+            state().sessions.get_mut(sid)?.as_ref().map(|s| s.overlay)
+        });
+        if let Some(overlay) = on.flatten() {
+            let stands_on = if overlay {
+                libc::OVERLAYFS_SUPER_MAGIC
+            } else {
+                libc::EXT4_SUPER_MAGIC
+            };
+            // SAFETY: the caller's buffer, which the call filled.
+            unsafe { (*st).f_type = stands_on };
+        }
+    }
+    rc
 }
 
 /// # Safety
@@ -1728,7 +1792,7 @@ pub unsafe extern "C" fn posix_fadvise(fd: c_int, at: i64, len: i64, advice: c_i
     let kept = enter(|| {
         let (p, id) = (fd_path(fd)?, id_of_fd(fd)?);
         let sid = find(&p)?;
-        step(sid, "dropped", &p);
+        step(sid, &format!("dropped({at},{len})"), &p);
         let mut st = state();
         let s = st.sessions.get_mut(sid).and_then(|s| s.as_mut())?;
         if s.keeps {
@@ -1907,6 +1971,25 @@ pub unsafe extern "C" fn linkat(
 }
 
 /// # Safety
+/// libc's `flock`.
+#[no_mangle]
+pub unsafe extern "C" fn flock(fd: c_int, op: c_int) -> c_int {
+    if ACTIVE.load(Ordering::Acquire) != 0 {
+        let refused = enter(|| {
+            let p = fd_path(fd)?;
+            let sid = find(&p)?;
+            let (end, e) = state().sessions.get(sid)?.as_ref()?.no_lock?;
+            p.to_string_lossy().ends_with(end).then_some(e)
+        });
+        if let Some(e) = refused.flatten() {
+            return ret_int(failed(e));
+        }
+    }
+    // SAFETY: the system call of the function's own contract.
+    ret_int(unsafe { libc::syscall(libc::SYS_flock, fd, op) })
+}
+
+/// # Safety
 /// libc's `rmdir`.
 #[no_mangle]
 pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
@@ -2050,12 +2133,14 @@ pub fn watch(roots: &[&Path]) -> Session {
             in_flight: None,
             returned: None,
             before_sync: None,
+            overlay: false,
             writeback: None,
             wb: HashMap::new(),
             after_sync: None,
             torn: Vec::new(),
             lossy: HashMap::new(),
             keeps: false,
+            no_lock: None,
             inflight: HashMap::new(),
             owed: Vec::new(),
             syncs: 0,
@@ -2215,9 +2300,23 @@ impl Session {
         self.with(|s| s.skip = Some(f));
     }
 
+    /// The session's files as an overlay mount gives them: `fstatfs` names
+    /// the filesystem, and a waited `sync_file_range` answers `0` with
+    /// nothing written, since the pages are another inode's.
+    pub fn overlay(&self) {
+        self.with(|s| s.overlay = true);
+    }
+
     /// From here an ask for a file's pages gives back none.
     pub fn keep_pages(&self) {
         self.with(|s| s.keeps = true);
+    }
+
+    /// From here a `flock` of a file whose path ends in `end` is refused
+    /// with `e`, as a filesystem with none refuses it. No step: a lock
+    /// changes nothing a cut would lay back.
+    pub fn refuse_lock(&self, end: &'static str, e: i32) {
+        self.with(|s| s.no_lock = Some((end, e)));
     }
 
     /// A rule naming calls to fail as a device would.
@@ -2274,6 +2373,36 @@ impl Session {
     /// The calls the rule failed.
     pub fn faults(&self) -> u64 {
         self.with(|s| s.faults)
+    }
+
+    /// The pages of the watched directories' files that read otherwise than
+    /// the device holds them, for a sync or a writeback that failed: each
+    /// file's name and the page's place in it.
+    pub fn lost_and_read(&self) -> Vec<(String, u64)> {
+        let roots = self.with(|s| s.roots.clone());
+        let mut found = Vec::new();
+        for p in roots.iter().flat_map(|r| std::fs::read_dir(r).unwrap()) {
+            let p = p.unwrap().path();
+            let Some(id) = id_of(&p) else { continue };
+            let Some((synced, lost)) =
+                self.with(|s| s.lossy.get(&id).map(|(_, a, b)| (a.clone(), b.clone())))
+            else {
+                continue;
+            };
+            let now = std::fs::read(&p).unwrap();
+            let device = past_loss(&synced, &lost, now.clone(), false);
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            found.extend(
+                (0..now.len())
+                    .step_by(4096)
+                    .filter(|&i| {
+                        let page = i..(i + 4096).min(now.len());
+                        now[page.clone()] != device[page]
+                    })
+                    .map(|i| (name.clone(), i as u64)),
+            );
+        }
+        found
     }
 
     /// The syncs the rule took as not made.

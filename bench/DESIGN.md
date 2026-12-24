@@ -525,6 +525,8 @@ comparator wins is an open target in `ROADMAP.md`.
 - **The last sync's commits under one barrier a sync.** Damage among the
   commits of the very last sync before a crash reads as a torn tail, not as
   damage. It buys the durable ordered load a second sync it does not make.
+  A store reopened under `EveryN` or `Explicit` reads damage among the commits
+  it replayed so too, until a commit stands behind its first sync.
 - **The durable ordered load's drain.** Supdb's `sync` makes the run's
   segment and ordered index before it answers, a share of the load's time at
   small sizes. It buys the reads after it, which answer from a routed
@@ -888,6 +890,13 @@ of each pass, and neither ends it before both have made theirs
 (`src/duet.rs`). What the host takes from one it takes from the other, and
 the ratio of their rates stands. The method is that of Bulej et al., *Duet
 Benchmarking* (2020), with one CPU for their two.
+
+Both leave their meeting alike: once both have come they sleep to one moment
+and wake by turns, one first in one round and the other in the next. The side
+that came last, were it to go straight on, would start its clock with the rest
+of its turn on the CPU and then wait out a whole one of the other's, and a
+load of two turns would read a third slower for what was done before its
+clock.
 
 - **A test** is an arm, a pass and a size, run alone, so that one that failed
   can be run first. A run is one rep of it, without the machine's floors.

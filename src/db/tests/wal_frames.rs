@@ -365,6 +365,36 @@ fn a_recycled_file_is_headed_before_it_is_named() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A file begun while an older one is still loose says so, though the one
+/// closed for it held nothing a sync had not covered: a power cut that
+/// takes the older file's tail leaves a gap before the new one.
+#[test]
+fn a_file_begun_past_an_older_loose_one_is_loose() {
+    let dir = std::env::temp_dir().join(format!(
+        "supdb-next-loose-past-empty-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        sync: SyncPolicy::EveryN(u32::MAX),
+        direct_ingest: false,
+        ..Default::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    db.rotate_wal().unwrap();
+    assert!(!db.log_unsynced() && db.loose_wals.len() == 1, "premise");
+    db.rotate_wal().unwrap();
+    assert!(db.wal.loose, "the third file, the first unsynced");
+    db.sync().unwrap();
+    assert!(!db.wal.loose, "the sync covered every file before it");
+    db.rotate_wal().unwrap();
+    assert!(!db.wal.loose, "and nothing is loose after it");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An open of v0.1.0's sealed log cuts the frames it holds back to their
 /// last whole batch (`wal_whole_end`), a pass of checksums over every one
 /// of them, only where a record may stand past where the log's records

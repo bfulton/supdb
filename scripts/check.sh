@@ -70,8 +70,8 @@
 #            the first again with the block cache on and the options
 #            varied, and the first two with the store's partitions asked to change
 #            form as they run (ZFUZZ_CONVERT), each failing a range in
-#            which none left the stride form.
-#            The test group's binaries, so it builds nothing of its own. Its
+#            which none left the stride form. Its binaries are onefile's,
+#            built by whichever of the two runs first. Its
 #            own group because a switch that only a hand ran checked nothing
 #            between two hand runs: the adaptations it made of other tests,
 #            and the stride form under threads and under a checkpoint, ran
@@ -89,13 +89,14 @@
 #            form forced, and with the key sections checked as they are
 #            read (ZFUZZ_KEYCHECK), each failing a range in which no store
 #            kept a file in its data file, the last also one that left no
-#            segment on its checks. The test group's binaries. Its
+#            segment on its checks. The stride group's binaries. Its
 #            own group for the stride group's reason: a switch only a
 #            hand ran holds nothing between two hand runs
 #   lint     clippy at -D warnings, for this host and for the macOS target,
-#            each with the cipher and without, and for the library as it
-#            ships, without the tests' seams and reading no environment
-#            (scripts/shipped/clippy.toml), with its cipher and without;
+#            each with the cipher and without, for the library over musl, and
+#            for the library as it ships, without the tests' seams and
+#            reading no environment (scripts/shipped/clippy.toml), with its
+#            cipher and without;
 #            and for the developer command (supdev/), both targets;
 #            rustdoc both ways; the format
 #            gate, on Linux the door (scripts/door: the
@@ -180,7 +181,13 @@
 #            under a toggle alone, or not in the probes the line names)
 #            (scripts/cost-diff.py). Not in the
 #            default set: it builds the suite's probes twice more and runs
-#            them under callgrind, most of an hour, and needs valgrind
+#            them under callgrind, more than an hour, and needs valgrind
+#   cost-red, cost-count
+#            the cost group in its halves, which CI runs side by side
+#            (.github/workflows/cost.yml): the red input, or the steps of it
+#            COST_RED_STEPS names, and the count, which says where its red
+#            input runs. The count's green stands only where every step of
+#            the red input passed too
 #   pair     the suite at HEAD against the suite at the base scripts/base.sh
 #            decides, PAIR_BASE the explicit override: two builds of the
 #            bench alternated a process at a time, two sittings with the
@@ -237,15 +244,16 @@
 #            tree, the lean read's copy made plain again and a read of a
 #            freed box) first. The sequence lock's copies
 #            are a race no other check sees: a torn copy is thrown away and
-#            every test passes. Not in the default set: it needs a nightly
-#            toolchain with rust-src, where alone the sanitizer is, and
-#            builds the standard library twice over
+#            every test passes. SAN_LEG names the part of it one machine
+#            runs (scripts/sanbins.py), as CI's legs do (main.yml). Not in the
+#            default set: it needs a nightly toolchain with rust-src, where
+#            alone the sanitizer is, and builds the standard library twice over
 #   asan     the same tests under AddressSanitizer (scripts/asan.sh): every
 #            test binary but the ones it names with their reasons, failing a
 #            report (a read of freed memory, or past an allocation's end), a
 #            failed test and a binary that ran none, its red input (a read
-#            of a freed box) first. Not in the default set: it needs the
-#            tsan group's nightly
+#            of a freed box) first. SAN_LEG is as the tsan group's. Not in the
+#            default set: it needs that group's nightly
 #   miri     the tests of the key index, of the block decoder and of a
 #            segment's reads under Miri (scripts/miri.sh): those of each
 #            module in which one has a case for it, a process a test, failing
@@ -503,6 +511,13 @@ supdev_tests() {
   cargo test --profile checked --no-fail-fast --manifest-path supdev/Cargo.toml \
     --target-dir target/supdev
 }
+cost_count() {
+  # What a store in the clear pays, counted against the base.
+  base=$(SUPDB_BASE="${COST_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
+  echo "cost: the base is $base"
+  # shellcheck disable=SC2086
+  sh scripts/cost.sh "$base" ${COST_PROBES:-} || exit 1
+}
 
 for g in $groups; do
   case "$g" in
@@ -699,6 +714,11 @@ for g in $groups; do
         cargo clippy --release --all-targets --manifest-path supdev/Cargo.toml \
           --target-dir target/supdev --target "$mac" -- -D warnings
       fi
+      # The library over musl, whose calls and constants in the `libc` crate
+      # are fewer than glibc's: no other check compiles it so.
+      say "lint: musl"
+      cargo clippy --release --lib --target x86_64-unknown-linux-musl -- -D warnings
+      cargo clippy --release --lib --features cipher --target x86_64-unknown-linux-musl -- -D warnings
       sh scripts/fmt.sh --check
       # The crate's docs, built with rustdoc's warnings denied: a link from
       # a public item's doc to a private one, or to a name that is gone,
@@ -849,10 +869,17 @@ for g in $groups; do
       # The red input first: a count that has not failed where it must
       # has earned no verdict on the head.
       sh scripts/cost-red.sh || exit 1
-      base=$(SUPDB_BASE="${COST_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
-      echo "cost: the base is $base"
-      # shellcheck disable=SC2086
-      sh scripts/cost.sh "$base" ${COST_PROBES:-} || exit 1
+      cost_count
+      ;;
+    cost-red)
+      say "cost-red"
+      sh scripts/cost-red.sh || exit 1
+      ;;
+    cost-count)
+      say "cost-count"
+      echo "cost: the red input is not run here: it is the group cost-red," \
+        "whose steps CI runs in the jobs beside this one (.github/workflows/cost.yml)"
+      cost_count
       ;;
     pair)
       say "pair"
@@ -1059,7 +1086,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac

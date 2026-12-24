@@ -245,8 +245,8 @@ pub(super) const AHEAD_RESIDENT_PCT: u32 = 90;
 /// against the pass after it, counts the pass twice.
 pub(super) const PACE_READ_WEIGHT: u64 = 2;
 
-/// The longest run of commits between scans `PaceRuns` keeps apart; the
-/// runs longer than this share its last count.
+/// The counts `PaceRuns` keeps of the runs between scans, by their commits:
+/// the last is shared by the runs of this many and more.
 pub(super) const PACE_RUN_HIST: usize = 64;
 
 /// The runs of syncing commits between scans, for the syncing pace's
@@ -287,13 +287,13 @@ impl PaceRuns {
 
     /// The odds that the run ends at the commit just noted, as the
     /// runs that ended there and the runs that reached it, each with the
-    /// uniform prior's one and two added; past the longest count kept
-    /// apart, none is known to have ended there.
+    /// uniform prior's one and two added; from the last count, which the
+    /// longer runs share, none is known to have ended there.
     pub(super) fn ends_here(&self) -> (u64, u64) {
         let k = self.len.max(1) as usize;
         let at = k.min(PACE_RUN_HIST) - 1;
         let reached: u64 = self.ended[at..].iter().map(|&n| u64::from(n)).sum();
-        let ended = if k > PACE_RUN_HIST {
+        let ended = if k >= PACE_RUN_HIST {
             0
         } else {
             u64::from(self.ended[at])
@@ -729,6 +729,88 @@ mod pace_runs_tests {
             (1, 3),
             "past the counts kept apart, none ended here"
         );
+    }
+
+    /// Runs longer than the counts kept apart share the last count and
+    /// ended at none known: the commit that comes to it is held no more
+    /// than the ones before and after. A run that ended one short of it is
+    /// known to have.
+    #[test]
+    fn long_runs_are_not_expected_to_end_at_the_last_count() {
+        let after = |runs: [usize; 2], at: usize| {
+            let mut r = PaceRuns::default();
+            for n in runs.into_iter().chain([at]) {
+                for k in 0..n {
+                    r.note(k == 0, true);
+                }
+            }
+            r.hold_pays()
+        };
+        for at in PACE_RUN_HIST - 1..=PACE_RUN_HIST + 1 {
+            assert!(!after([PACE_RUN_HIST + 6; 2], at), "at {at}");
+        }
+        assert!(after([PACE_RUN_HIST - 1; 2], PACE_RUN_HIST - 1));
+    }
+
+    /// The same of a store's syncing commits: after two runs of eighty
+    /// between scans, the commits of the next eighty return while the
+    /// thread's pass is held, since each holds for no more than the batches
+    /// that may stand unfiled, which are more than the eighty.
+    #[test]
+    fn a_stores_long_runs_hold_no_commit_for_the_whole_backlog() {
+        let d =
+            std::env::temp_dir().join(format!("supdb-next-pace-long-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut db = Db::create(
+            &d,
+            Options {
+                upkeep: Upkeep::Background(1),
+                sync: SyncPolicy::Always,
+                upkeep_pace_syncs_bp: 10_000,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        for i in 0..2_000u32 {
+            db.put(&i.to_be_bytes(), b"v");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        // A commit that waits for the pass is let go after a minute, and told.
+        let (done, told) = std::sync::mpsc::channel::<()>();
+        let watch = std::thread::spawn({
+            let shared = db.shared.clone();
+            move || {
+                let late = told
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .is_err();
+                Db::set_hold_bit(&shared.upkeep_hold_at, 1, false);
+                late
+            }
+        });
+        let mut held = Vec::new();
+        for run in 0..3 {
+            db.scan(b"", 1, |_, _| ()).unwrap();
+            db.hold_upkeep_pass(run == 2);
+            for k in 1..=80u32 {
+                db.put(&k.to_be_bytes(), b"w");
+                let holds = |db: &Db| db.shared.upkeep.holds.load(AtomicOrdering::Relaxed);
+                let before = holds(&db);
+                db.commit().unwrap();
+                assert_eq!(db.pace_runs.len, k, "premise: one run a scan");
+                assert_eq!(holds(&db) - before, 1, "commit {k} is paced");
+                if db.pace_runs.hold_pays() {
+                    held.push(k);
+                }
+            }
+        }
+        assert!(db.upkeep_behind() >= 80, "premise: the pass was held");
+        done.send(()).unwrap();
+        assert!(!watch.join().unwrap(), "a commit waited for the pass");
+        assert_eq!(db.pace_runs.ended[PACE_RUN_HIST - 1], 2, "premise");
+        assert_eq!(held, []);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 /// The steps a pass on the upkeep thread reads and settles in where it

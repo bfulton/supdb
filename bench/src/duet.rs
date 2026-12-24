@@ -1,6 +1,8 @@
 //! Two builds run as a duet on one CPU: each waits for the other where a
-//! pass starts, and neither ends a pass before both have made theirs, so
-//! that what the host takes from one it takes from the other. `BENCH_DUET`
+//! pass's clock starts, and neither ends a pass before both have made
+//! theirs, so that what the host takes from one it takes from the other. A
+//! pass made of whole stores built again until its time is up makes as many
+//! on either side (`both`). `BENCH_DUET`
 //! is `FILE:SIDE`, a zeroed page both map and 0 or 1. Without it, nothing.
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::OnceLock;
@@ -22,7 +24,26 @@ pub fn spun_us() -> u64 {
 
 const WAIT: Duration = Duration::from_secs(60);
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: the side this thread is, in place of the process's.
+    static OF_THREAD: std::cell::Cell<Option<&'static Duet>> = const { std::cell::Cell::new(None) };
+}
+
+/// A test's: this thread is side `side` of a duet over `file`'s page.
+#[cfg(test)]
+pub(crate) fn thread_is(file: &std::fs::File, side: usize) {
+    // SAFETY: a page made for the two sides, which only `word` reads and
+    // writes, as atomics.
+    let page = unsafe { memmap2::MmapMut::map_mut(file) }.expect("the page");
+    OF_THREAD.set(Some(Box::leak(Box::new(Duet { page, side }))));
+}
+
 fn duet() -> Option<&'static Duet> {
+    #[cfg(test)]
+    if let Some(d) = OF_THREAD.get() {
+        return Some(d);
+    }
     static D: OnceLock<Option<Duet>> = OnceLock::new();
     D.get_or_init(|| {
         let v = std::env::var("BENCH_DUET").ok()?;
@@ -43,11 +64,20 @@ fn duet() -> Option<&'static Duet> {
 
 impl Duet {
     /// `kind` 0: the passes a side has started. 1: the last it has made.
+    /// 2 and 3: its answer to an even and an odd ask of `both`, the ask's
+    /// number over a bit that says whether it had enough. 4 and 5: when it
+    /// came to an even and an odd round of `meet`.
     fn word(&self, kind: usize, side: usize) -> &AtomicU64 {
         let at = (kind * 2 + side) * 64;
         assert!(at + 8 <= self.page.len());
         // SAFETY: in the page, eight-aligned, and touched as an atomic alone.
         unsafe { &*(self.page.as_ptr().add(at) as *const AtomicU64) }
+    }
+
+    /// When a side came to `round`, a slot a round in turn: the other side
+    /// may have left this one, and come to the next, before its time is read.
+    fn came(&self, round: u64, side: usize) -> &AtomicU64 {
+        self.word(4 + (round % 2) as usize, side)
     }
 }
 
@@ -56,15 +86,49 @@ pub fn on() -> bool {
     duet().is_some()
 }
 
-/// Waits for the other side at a pass's start.
+/// How long both sides sleep once both have come, and how much longer the
+/// one that is not to go first: more than the kernel lets a timer slip (50
+/// microseconds), and less than a turn on the CPU.
+const REST_NS: u64 = 1_000_000;
+const TURN_NS: u64 = 200_000;
+
+/// The clock both processes read.
+fn now_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a clock read into a timespec on the stack.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// Waits for the other side at a pass's start, and leaves with it. Were the
+/// side that came last to go straight on, it would have what is left of its
+/// turn on the CPU and then wait a whole turn of the other's with its clock
+/// running, while the other's clock starts with that turn: a load of two
+/// turns read a third slower for what its side did before the clock. So once
+/// both are here both sleep to one moment, which leaves neither owed any CPU,
+/// and each wakes to a turn of its own, one first in one round and the other
+/// in the next.
 pub fn meet() {
     let Some(d) = duet() else { return };
-    let round = d.word(0, d.side).fetch_add(1, SeqCst) + 1;
     let cpu = crate::run::thread_cpu_us();
+    let round = d.word(0, d.side).load(SeqCst) + 1;
+    d.came(round, d.side).store(now_ns(), SeqCst);
+    d.word(0, d.side).store(round, SeqCst);
     let t = Instant::now();
     while d.word(0, 1 - d.side).load(SeqCst) < round {
         assert!(t.elapsed() < WAIT, "the duet's other side never came");
         std::thread::yield_now();
+    }
+    let last = d
+        .came(round, 0)
+        .load(SeqCst)
+        .max(d.came(round, 1).load(SeqCst));
+    let at = last + REST_NS + (round + d.side as u64) % 2 * TURN_NS;
+    while let Some(left @ 1..) = at.checked_sub(now_ns()) {
+        std::thread::sleep(Duration::from_nanos(left));
     }
     SPUN_US.fetch_add(crate::run::thread_cpu_us() - cpu, SeqCst);
 }
@@ -75,4 +139,108 @@ pub fn made() -> bool {
     let round = d.word(0, d.side).load(SeqCst);
     d.word(1, d.side).store(round, SeqCst);
     d.word(1, 1 - d.side).load(SeqCst) >= round
+}
+
+/// Whether both sides have had enough, asked by both after each store of a
+/// pass that builds one again until its time is up: the answer is the same on
+/// either side, so both build as many. The side that asks first keeps the CPU
+/// busy until the other does: were it to sleep, or to build a store more, the
+/// other's last stretch would be timed with the CPU to itself or beside
+/// another's work, and the first to end by a hair would read a fifth faster.
+pub fn both(enough: bool) -> bool {
+    let Some(d) = duet() else { return enough };
+    let last = |side| {
+        d.word(2, side)
+            .load(SeqCst)
+            .max(d.word(3, side).load(SeqCst))
+            >> 1
+    };
+    let ask = last(d.side) + 1;
+    // A slot an ask in turn, since the other side, answered, may be at its
+    // next before this one has read the answer.
+    let kind = 2 + (ask % 2) as usize;
+    d.word(kind, d.side)
+        .store(ask << 1 | u64::from(enough), SeqCst);
+    let cpu = crate::run::thread_cpu_us();
+    let t = Instant::now();
+    let theirs = loop {
+        let said = d.word(kind, 1 - d.side).load(SeqCst);
+        if said >> 1 == ask {
+            break said & 1 == 1;
+        }
+        assert!(t.elapsed() < WAIT, "the duet's other side never answered");
+        std::hint::spin_loop();
+    };
+    SPUN_US.fetch_add(crate::run::thread_cpu_us() - cpu, SeqCst);
+    enough && theirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page of zeroes for the two sides.
+    fn page(tag: &str) -> std::fs::File {
+        let path = std::env::temp_dir().join(format!("supdb-{tag}-{}", std::process::id()));
+        std::fs::write(&path, [0u8; 4096]).unwrap();
+        let options = std::fs::File::options().read(true).write(true).open(&path);
+        std::fs::remove_file(&path).unwrap();
+        options.unwrap()
+    }
+
+    /// Whichever side comes last, both leave a round once both have slept,
+    /// and by turns: the side whose turn it is not leaves that much later.
+    /// The bounds are the least a sleep lasts, so no load makes them false.
+    #[test]
+    fn the_sides_leave_their_meeting_rested_and_by_turns() {
+        let page = page("meet");
+        let side = |side: usize| {
+            thread_is(&page, side);
+            (0..8)
+                .map(|round| {
+                    // Each side is the last in two rounds of four, of either turn.
+                    if (round / 2) % 2 == side {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let came = now_ns();
+                    meet();
+                    (came, now_ns())
+                })
+                .collect::<Vec<_>>()
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(|| side(0));
+            let b = s.spawn(|| side(1));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let mut later = [0; 2];
+        for (a, b) in a.iter().zip(&b) {
+            let both = a.0.max(b.0) + REST_NS;
+            assert!(
+                a.1 >= both && b.1 >= both,
+                "a side left before both had slept: {a:?} {b:?}"
+            );
+            later[0] += u32::from(a.1 >= both + TURN_NS);
+            later[1] += u32::from(b.1 >= both + TURN_NS);
+        }
+        assert!(
+            later[0] >= 4 && later[1] >= 4,
+            "one side's turn alone: {later:?}"
+        );
+    }
+
+    /// The other side at its next round already when this one looks for the
+    /// time it came to this one, which it still finds.
+    #[test]
+    fn a_side_reads_the_time_of_the_round_it_is_in() {
+        thread_is(&page("round"), 0);
+        let d = duet().unwrap();
+        let now = now_ns();
+        d.came(1, 1).store(now, SeqCst);
+        d.came(2, 1).store(now + 10_000_000_000, SeqCst);
+        d.word(0, 1).store(2, SeqCst);
+        let t = Instant::now();
+        meet();
+        assert!(t.elapsed().as_secs() < 5, "slept to the next round's time");
+    }
 }

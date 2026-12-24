@@ -616,8 +616,8 @@ pub(super) struct MemTable {
     /// replaced by a larger one when the file outgrows it; the one
     /// replaced is retired under the readers' epoch as an index is.
     pub(super) run: AtomicPtr<RunMap>,
-    /// The length of the run's file its mapping is read below: what a sync
-    /// of it covered, of batches that are committed. Behind it alone are
+    /// The length of the run's file its mapping is read below: what the
+    /// device has taken of it, of batches that are committed. Behind it alone are
     /// blocks given up.
     pub(super) run_flushed: AtomicU64,
     pub(super) retired_runs: WriterOnly<Vec<(u64, Box<RunMap>)>>,
@@ -1946,9 +1946,10 @@ impl Index {
 /// hold it. Offsets are logical, block number times the block size plus
 /// the place inside, so an offset finds its block with a shift.
 pub(super) const ARENA_SHIFT: u32 = 22;
-/// A recycled record stream's block: a
-/// megabyte, the writer's piece, so the ring the stream runs in is a few
-/// megabytes whatever the run grows to. The arena addresses `ARENA_BLOCKS`
+/// A recycled record stream's block: a megabyte, the writer's piece. A block
+/// is used again once the device has taken what it held, so the stream runs
+/// in a few of them where the device keeps up with the writer, and in as
+/// many as it takes where it does not, to the run's seal. The arena addresses `ARENA_BLOCKS`
 /// of them, four gigabytes of one run.
 pub(super) const STREAM_SHIFT: u32 = 20;
 /// A streamed table reading its keys in place marks an entry whose key is a copy in `keys` after all -- one that
@@ -6080,7 +6081,8 @@ impl MemTable {
     }
 
     /// Writer, `stream` with `recycle`, once a commit: the stream's
-    /// blocks wholly below the file's `written` bytes, synced, given up, their
+    /// blocks wholly below the file's `written` bytes, which the device has
+    /// taken (`AlignedWriter::file_taken`), given up, their
     /// records read through the run's mapping from here on
     /// (`ByteArena::recycle_below`), the mapping covering `written` and
     /// `run_flushed` published at it first. Returns the blocks taken.

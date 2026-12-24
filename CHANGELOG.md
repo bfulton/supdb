@@ -96,13 +96,13 @@ the open, and refuses a newer one by its version.
 - A program that depends on the crate no longer builds a shared library beside
   it.
 - Browser: 0.1.0's module does not read a segment this release writes. Deploy the
-  new `supdb.wasm` before publishing one. A segment of a version the module does
-  not know is `Unsupported`, where it was `Damaged`.
+  new `supdb.wasm` before publishing one.
 - Browser: `fetchIntoOpfs` keeps an object as `<escaped name>.object`, where 0.1.0
   kept it under `name`. The old file is left for the page to remove, and the
   browser's cache starts afresh.
-- Browser: a cache throws `SupdbCacheStale` for an object replaced by one of
-  another length or another `ETag`; `versions: false` leaves the `ETag` out.
+- Browser: a cache throws `SupdbCacheStale` for an object of another length than it
+  kept, or of another `ETag` than its first answer since the page opened;
+  `versions: false` leaves the `ETag` out.
 - Browser: `generation` is the whole number, and an error past 2^53. The module's
   `supdb_generation` returns a `u64`.
 - Browser: an answer or an object the module has no memory for is an `Io` error,
@@ -128,6 +128,8 @@ the open, and refuses a newer one by its version.
 - A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
   raised that far, reads back from a store under a cipher, where it read as
   absent.
+- Threads that read a store under a cipher past its cache's bound read what its
+  files hold. A read could answer that a good file was damaged, or zeroes.
 - A batch of more than one memtable addresses is refused at its `commit`, where
   it panicked. One whose keys pass what a segment's key section holds is sealed
   in several segments, where the store acknowledged it and then sealed nothing
@@ -145,7 +147,8 @@ the open, and refuses a newer one by its version.
   refuses a store with no log file, and damage to a commit that a later write
   knew was durable.
 - A read or a scan under `Isolation::Dirty` is of one moment, the staged batch as
-  far as it had come.
+  far as it had come. Where the writer leaves an ordered load meanwhile, it may
+  miss some of the batch.
 - Browser: a slot offset past 32 bits is refused, as natively, where it was cut.
 - Browser: an S3 key may hold any characters, but no segment `.` or `..`.
 - A scan made inside another scan's callback, through the same handle, no longer

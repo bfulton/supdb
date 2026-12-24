@@ -736,6 +736,14 @@ pub(crate) fn not_of_a_store(path: &std::path::Path, what: &str) -> std::io::Err
     )
 }
 
+/// The flag under which an open waits for nobody (`store_open`). Miri knows
+/// no such flag and refuses the open: it runs the reads of a segment, which
+/// a test writes to a file of its own first.
+#[cfg(all(unix, not(miri)))]
+const UNWAITED: libc::c_int = libc::O_NONBLOCK;
+#[cfg(all(unix, miri))]
+const UNWAITED: libc::c_int = 0;
+
 /// A file of a store opened by `how`: what every open of one by its name
 /// goes through, a creation's included.
 ///
@@ -755,9 +763,7 @@ pub(crate) fn store_open(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // Miri opens nothing with O_NONBLOCK.
-        let unwaiting = if cfg!(miri) { 0 } else { libc::O_NONBLOCK };
-        let file = match how.custom_flags(libc::O_NOFOLLOW | unwaiting).open(path) {
+        let file = match how.custom_flags(libc::O_NOFOLLOW | UNWAITED).open(path) {
             Ok(f) => f,
             Err(e) => {
                 return Err(match e.raw_os_error() {

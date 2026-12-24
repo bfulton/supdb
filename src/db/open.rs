@@ -1247,7 +1247,7 @@ impl Db {
         // version 2 or 1, gets both slots rewritten in this version below,
         // since a reader of those versions skips a slot it cannot parse for
         // one it can, and would take the older state for the store.
-        Db::from_device(dir)?;
+        let mut heard = Db::from_device(dir)?;
         let (mut slots, mut slot_files) = manifest_read_all(dir)?;
         // Every slot's version, the older one's too: a slot a newer release
         // wrote is refused whichever slot is the newest, before anything
@@ -1867,6 +1867,7 @@ impl Db {
                         next,
                         upto,
                         &mut runs,
+                        &mut heard,
                         &mut run_walks,
                         &mut covs,
                         &mut live,
@@ -2079,7 +2080,7 @@ impl Db {
         let mut walked = false;
         let mut links: Vec<Option<After>> = Vec::with_capacity(wal_ids.len());
         // The log files the tables the replay filled end in, each with the
-        // sequence the first of them there ends below (`Wal::note_head`).
+        // sequence the first of them there ends below (`Wal::note_heads`).
         #[cfg(feature = "cipher")]
         let mut heads: Vec<(u64, u64)> = Vec::new();
         for (i, &id) in wal_ids.iter().enumerate() {
@@ -2240,7 +2241,7 @@ impl Db {
         }
         #[cfg(feature = "cipher")]
         for (id, end) in heads {
-            Wal::note_head(dir, id, end, log_synced.contains(&id))?;
+            Wal::note_heads(dir, &[id], &log_synced, Some(end))?;
         }
         // The open has decided the store is what it reads: a marker of
         // v0.1.0's layout is written anew as of this one's, before a log
@@ -2582,7 +2583,8 @@ impl Db {
         // from, and otherwise what the headers and the slot say already.
         // Left at those where the open had synced the rest, a store of
         // one commit a life never named one, and a record lost before its
-        // last read as the log's end.
+        // last read as the log's end. A name behind no barrier yet, lost,
+        // takes this header with it.
         let known = if loose_wals.is_empty() && settled {
             from
         } else {
@@ -2591,6 +2593,16 @@ impl Db {
         let mut wal = Wal::open_append(
             &wal_path, wal_id, from, kind, settled, known, after, valid_len,
         )?;
+        // Under a slot that says no place none is noted: a table the replay
+        // fills then ends at the head of the file that holds the next
+        // record (`Wal::note_heads`), which a slot of it leaves standing.
+        #[cfg(feature = "cipher")]
+        if let Some(p) = place {
+            let past = wal_ids.partition_point(|&id| id <= p.id);
+            let found = &wal_ids[past..live_wal.max(past)];
+            Wal::note_heads(dir, found, &log_synced, None)?;
+        }
+        wal.note_begun();
         // So does a live file that holds a header alone: one just made, as
         // in a checkpoint, which holds no log, or one a killed process had
         // made and not yet named durably, which says nothing of it.
