@@ -2355,7 +2355,7 @@ impl Db {
     /// answered elsewhere:
     ///
     /// - By the next `commit`, once, which commits nothing: a seal that
-    ///   failed, or a merge that writes made due and that failed for
+    ///   could not begin, or a merge that writes made due and that failed for
     ///   anything but want of room. So a store with a damaged segment
     ///   that is due to be merged, and nothing else due, refuses one commit
     ///   for each seal that lands.
