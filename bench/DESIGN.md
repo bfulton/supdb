@@ -891,6 +891,13 @@ of each pass, and neither ends it before both have made theirs
 the ratio of their rates stands. The method is that of Bulej et al., *Duet
 Benchmarking* (2020), with one CPU for their two.
 
+Both leave their meeting alike: once both have come they sleep to one moment
+and wake by turns, one first in one round and the other in the next. The side
+that came last, were it to go straight on, would start its clock with the rest
+of its turn on the CPU and then wait out a whole one of the other's, and a
+load of two turns would read a third slower for what was done before its
+clock.
+
 - **A test** is an arm, a pass and a size, run alone, so that one that failed
   can be run first. A run is one rep of it, without the machine's floors.
 - **One suite** is over both engines: the head's, or the base's where the
