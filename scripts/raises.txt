@@ -600,3 +600,7 @@ tests/data/couplings.txt	src/db.rs cipher test	110	114	as many merges and form f
 tests/data/couplings.txt	src/db.rs crypt test	62	66	as many merges and form files' builds write at once as the memory holds where their files are memory files: two tests name the store's cipher in their options
 tests/data/couplings.txt	src/db.rs vault::tests test	41	43	as many merges and form files' builds write at once as the memory holds where their files are memory files: two tests name the store's cipher in their options
 tests/data/door.txt	allow src/db.rs RunWalk::doubted	0	1	an open maps a run's file for its last marker, which says what of it a sync covered
+tests/data/couplings.txt	src/db.rs cipher test	114	118	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
+tests/data/couplings.txt	src/db.rs crypt test	66	70	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
+tests/data/couplings.txt	src/db.rs pager test	52	55	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
+tests/data/couplings.txt	src/db.rs vault::tests test	43	45	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache

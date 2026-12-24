@@ -273,6 +273,13 @@ src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	cipher	test	4	st
 src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	crypt	test	2	stays	cipher_looks: the close's joins under a cipher, the cache read through its own handle past the store
 src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	pager	test	9	stays	cipher_looks: the close's joins under a cipher, the cache read through its own handle past the store
 src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	vault::tests	test	1	stays	cipher_looks: the close's joins under a cipher, the cache read through its own handle past the store
+src/db.rs	a_store_does_not_end_on_its_caches_evictor	cipher	test	2	stays	cipher_looks: a store dropped while the evictor asks its reader table
+src/db.rs	a_store_does_not_end_on_its_caches_evictor	crypt	test	2	stays	cipher_looks: a store dropped while the evictor asks its reader table
+src/db.rs	a_store_does_not_end_on_its_caches_evictor	pager	test	3	stays	cipher_looks: a store dropped while the evictor asks its reader table
+src/db.rs	a_store_does_not_end_on_its_caches_evictor	vault::tests	test	1	stays	cipher_looks: a store dropped while the evictor asks its reader table
+src/db.rs	a_store_ends_with_its_last_handle_in_a_forked_child	cipher	test	2	stays	cipher_looks: a store's end in a forked child, by its last handle
+src/db.rs	a_store_ends_with_its_last_handle_in_a_forked_child	crypt	test	2	stays	cipher_looks: a store's end in a forked child, by its last handle
+src/db.rs	a_store_ends_with_its_last_handle_in_a_forked_child	vault::tests	test	1	stays	cipher_looks: a store's end in a forked child, by its last handle
 src/db.rs	a_form_built_before_its_segments_envelope_is_written_after_it	cipher	test	4	stays	cipher_looks: a form built while its segment's envelope waits at the persist gate, owed to the segment's persist, read through the vault's counts
 src/db.rs	a_form_built_before_its_segments_envelope_is_written_after_it	crypt	test	2	stays	cipher_looks: a form built while its segment's envelope waits at the persist gate, owed to the segment's persist, read through the vault's counts
 src/db.rs	a_form_built_before_its_segments_envelope_is_written_after_it	envelope	test	2	stays	cipher_looks: a form built while its segment's envelope waits at the persist gate, owed to the segment's persist, read through the vault's counts
