@@ -1715,9 +1715,6 @@ impl<B: Bytes> Blob<B> {
             #[cfg(debug_assertions)]
             advised_random: std::sync::atomic::AtomicBool::new(false),
         };
-        if blob.opts.verify_index {
-            blob.blocks_apart()?;
-        }
         Ok(blob)
     }
 
@@ -1725,54 +1722,6 @@ impl<B: Bytes> Blob<B> {
     fn over_the_keys(&self, off: u64, n: u64) -> bool {
         let (key, len) = (self.index_offset(), self.index_bytes() as u64);
         n != 0 && off < key.saturating_add(len) && off.saturating_add(n) > key
-    }
-
-    /// Refuses a file whose key section lies over a block, whose bytes would be
-    /// two things under checksums that hold for both. A row that names bytes
-    /// of the section and whose checksums do not hold there is a damaged row,
-    /// left to the reads of its block, which refuse it. A source that lends
-    /// by the piece is not asked for its table whole.
-    fn blocks_apart(&self) -> Result<()> {
-        let Ok(table) = self.blk_sec() else {
-            return Ok(());
-        };
-        for i in 0..self.blocks.len() {
-            let Some(loc) = self.blocks.get(table, i) else {
-                continue;
-            };
-            if self.over_the_keys(loc.off, loc.stored.into()) && self.row_holds(table, i, loc) {
-                return Err(corrupt("a block lies over the key index"));
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether a checksum of block `i` holds for bytes of the key section its
-    /// row names, or the file has none to ask. A source without those bytes
-    /// at hand holds none: its plan refuses the block (`plan_exts`).
-    #[cold]
-    #[inline(never)]
-    fn row_holds(&self, table: &[u8], i: usize, loc: BlockLoc) -> bool {
-        let end = loc.off.saturating_add(u64::from(loc.stored));
-        let Some(mut raw) = (end <= self.src.len())
-            .then(|| crate::bytes::zeroes::<u8>(loc.stored as usize).ok())
-            .flatten()
-        else {
-            return false;
-        };
-        if self.src.read_at(loc.off, &mut raw).is_err() {
-            return false;
-        }
-        if !self.block_sums {
-            return true;
-        }
-        if !loc.chunk_crc {
-            return block::crc32(&raw) == loc.crc && self.entry_sum(i as u32);
-        }
-        raw.chunks(block::CHUNK)
-            .enumerate()
-            .filter(|&(j, c)| self.over_the_keys(block_at(&loc, j * block::CHUNK), c.len() as u64))
-            .any(|(j, c)| self.blocks.chunk_crc(table, i, j) == Some(block::crc32(c)))
     }
 
     /// The whole key index and its parsed form, or `None` for a sparse
@@ -2683,9 +2632,6 @@ impl<B: Bytes> Blob<B> {
             {
                 return Err(short(at, n, self.src.len()));
             }
-            if self.over_the_keys(at, n as u64) {
-                return Err(corrupt("a block lies over the key index"));
-            }
             out.push((at, n as u64));
         }
         Ok(())
@@ -2708,6 +2654,10 @@ impl<B: Bytes> Blob<B> {
             }
         };
         match found {
+            // By its place alone, whatever checksums hold there: such bytes
+            // would be two things, and to ask a checksum of each row at the
+            // open is to read the file once a row.
+            Some(loc) if self.over_the_keys(loc.off, loc.stored.into()) => over_keys(),
             Some(loc) => Ok(loc),
             None => self.no_block(id),
         }
@@ -4439,6 +4389,13 @@ fn values_in(exts: &[Ext]) -> u64 {
     exts.iter().map(|e| u64::from(e.records())).sum()
 }
 
+/// The answer to a block whose row names bytes of the key section.
+#[cold]
+#[inline(never)]
+fn over_keys<R>() -> Result<R> {
+    Err(corrupt("a block lies over the key index"))
+}
+
 #[cold]
 #[inline(never)]
 fn fence_misnames() -> crate::Error {
@@ -4686,9 +4643,6 @@ impl<B: Bytes> SparseBlob<B> {
         // header, which said where everything is and is held to the verified
         // one, unless the extension supplied it; the fence unless a copy
         // did; and the directory if it is to be resident and no copy was.
-        if sp.blob.opts.verify_index {
-            sp.blob.blocks_apart()?;
-        }
         let mut room = flatindex::Aligned::zeroed(0)?;
         if ext.is_none() && sp.checked(0, flatindex::HEADER_BYTES, &mut room)? != hb {
             return Err(crate::Error::from(corrupt(
@@ -4922,7 +4876,11 @@ impl<B: Bytes> SparseBlob<B> {
         let (start, end) = if monotone {
             (
                 d[0] as usize,
-                if r1 < h.nkeys { d[m] as usize } else { h.recs_cap },
+                if r1 < h.nkeys {
+                    d[m] as usize
+                } else {
+                    h.recs_cap
+                },
             )
         } else {
             // An index updated in place after these keys were written holds
@@ -4930,7 +4888,10 @@ impl<B: Bytes> SparseBlob<B> {
             // lowest record named through the region's end: wide, and still
             // every byte the walk reads. A write-once segment and a
             // rewritten index never take this arm.
-            (d[..m].iter().copied().min().unwrap_or(0) as usize, h.recs_cap)
+            (
+                d[..m].iter().copied().min().unwrap_or(0) as usize,
+                h.recs_cap,
+            )
         };
         if end < start || end > h.recs_cap {
             return Err(corrupt(
