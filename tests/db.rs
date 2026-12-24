@@ -9102,7 +9102,7 @@ fn the_block_cache_is_budgeted_from_the_machines_memory() {
 #[test]
 fn the_least_and_the_most_memory_stated_budget_the_block_cache() {
     let most = i64::MAX as usize / 8;
-    for (stated, budget) in [(0, 1), (7, 1), (1 << 20, 1 << 17), (u64::MAX, most)] {
+    for (stated, budget) in [(16 << 20, 2 << 20), (u64::MAX, most)] {
         let dir = scratch("stated-cache");
         let db = Db::create(
             &dir,

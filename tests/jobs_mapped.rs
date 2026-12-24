@@ -145,8 +145,8 @@ fn a_jobs_large_arrays_are_mapped_and_go_with_the_job() {
         "every mapping a job made went with the job"
     );
     // The same life in a room the tables come into reach of: the piece's
-    // two are mappings, and go with the job. Of a limit whose tenth is held
-    // back, a top of sixteen megabytes, and in reach from four.
+    // two are mappings, and go with the job. Of a limit whose eighth is held
+    // back, a top of fifteen megabytes, and in reach from four.
     let mb = |x: u64| x << 20;
     let (_, near, read_near, kept_near) = life("mapped-near", Some((mb(120), mb(54), mb(6))));
     // The run of ordered ingest is no table's blocks, so its piece is
