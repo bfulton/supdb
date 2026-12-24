@@ -152,6 +152,10 @@ pub(super) struct StoreBytes {
     /// The bytes of the canonical forms the writer replaced that wait for a
     /// pin (`Shared::retired_forms`).
     pub(super) forms_kept: std::sync::Arc<AtomicUsize>,
+    /// Of `forms_kept`, what the last sweep left waiting, and so what a pin
+    /// held: what was retired since goes at the next sweep, or is held and
+    /// found so.
+    pub(super) forms_held: AtomicUsize,
     /// The bytes of the published forms the writer's table has replaced
     /// with copies of its own and no publish has retired yet: what a pass
     /// has made beside what stands, counted with the retired ones against
@@ -324,11 +328,14 @@ impl StoreBytes {
         self.by_owner().iter().map(|(_, n)| n).sum()
     }
 
-    /// The canonical forms that stand beside the writer's cache: the ones
-    /// only pins keep, and the ones being made.
-    pub(super) fn forms_beside(&self) -> usize {
-        self.forms_kept.load(AtomicOrdering::Relaxed)
-            + self.forms_over.load(AtomicOrdering::Relaxed)
+    /// What the canonical forms beside the writer's cache take of its
+    /// budget: the ones a sweep found held by pins, up to the quarter of
+    /// `own` that `Reader::held_forms_past` holds those to, and the ones
+    /// being made. Not the ones that wait for a sweep: a form the cache has
+    /// shed is one of them until it comes, and counted, each shed would ask
+    /// for another.
+    pub(super) fn forms_beside(&self, own: usize) -> usize {
+        self.forms_held.load(AtomicOrdering::Relaxed).min(own / 4)
             + self.forms_made.load(AtomicOrdering::Relaxed)
     }
 

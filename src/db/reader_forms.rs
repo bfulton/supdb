@@ -1569,7 +1569,11 @@ impl Reader {
     pub(super) fn sweep_retired_forms(&self) {
         self.sweep_retired_snaps();
         self.sweep_retired_z();
+        let held = &self.shared.own().forms_held;
         if self.shared.retired_forms.len() == 0 {
+            if held.load(AtomicOrdering::Relaxed) != 0 {
+                held.store(0, AtomicOrdering::Relaxed);
+            }
             self.shared.trim_swept();
             return;
         }
@@ -1577,6 +1581,8 @@ impl Reader {
         // Replaced by the writer and unreachable since; one is dropped,
         // and so freed, once every reader that could hold it has left.
         self.shared.retired_forms.sweep(&self.shared.readers);
+        let kept = self.shared.own().forms_kept.load(AtomicOrdering::Relaxed);
+        held.store(kept, AtomicOrdering::Relaxed);
         self.shared.trim_swept();
     }
 
@@ -3994,13 +4000,20 @@ impl Reader {
     /// without what the handle's has grown to. A caller's asks its share.
     #[inline(always)]
     pub(super) fn cache_within_own(&self) -> bool {
-        let own = match self.opts.scan_cache_bytes {
+        let own = self.cache_own();
+        !self.counted
+            && self.fs().cache_bytes.get() + self.shared.own().forms_beside(own) <= own
+            && self.opts.memory_budget.is_none()
+    }
+
+    /// The store's own budget for the block cache, before it has grown: the
+    /// one given, or an eighth of the memory.
+    #[inline(always)]
+    pub(super) fn cache_own(&self) -> usize {
+        match self.opts.scan_cache_bytes {
             0 => self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed),
             given => given,
-        };
-        !self.counted
-            && self.fs().cache_bytes.get() + self.shared.own().forms_beside() <= own
-            && self.opts.memory_budget.is_none()
+        }
     }
 
     /// What the other callers' handles hold in built blocks, bytes; and to a
@@ -4009,7 +4022,7 @@ impl Reader {
     /// (`StoreBytes::forms_beside`).
     pub(super) fn others_bytes(&self) -> usize {
         if !self.counted {
-            return self.shared.own().forms_beside();
+            return self.shared.own().forms_beside(self.cache_own());
         }
         self.shared
             .own()

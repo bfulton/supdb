@@ -444,7 +444,8 @@ impl Reader {
         let budget = self.whole_budget();
         let own = &self.shared.table_pool.3;
         let past = || {
-            let held = own.writers.load(AtomicOrdering::Relaxed) + own.forms_beside();
+            let beside = own.forms_beside(self.cache_own());
+            let held = own.writers.load(AtomicOrdering::Relaxed) + beside;
             budget > 0 && held > budget
         };
         let none_made = || FormsMade {
