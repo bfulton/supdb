@@ -396,13 +396,19 @@ impl Seg {
     }
 
     /// Whether segment `name`, which a slot names, reads as one: mapped, its
-    /// superblock and, unless `opts` checks none, its key section's checksum
-    /// row held, and nothing written, its ordered index not asked for.
+    /// superblock and its key section's checksum row held, and nothing
+    /// written, its ordered index not asked for. The row is held where the
+    /// open holds it and, `removes`, where a read would, what is about to go
+    /// being the one other copy; whether it was is the answer.
     #[cold]
     #[inline(never)]
-    pub(super) fn check(dir: &Path, name: &str, opts: &Options) -> Result<()> {
-        let verify_index = opts.key_check != KeyCheck::Never;
-        Seg::map(dir, name, opts.segment.checksums, verify_index).map(|_| ())
+    pub(super) fn check(dir: &Path, name: &str, opts: &Options, removes: bool) -> Result<bool> {
+        let row = match opts.key_check {
+            KeyCheck::AtOpen => true,
+            KeyCheck::AtFirstRead => removes,
+            KeyCheck::Never => false,
+        };
+        Seg::map(dir, name, opts.segment.checksums, row).map(|_| row)
     }
 
     /// Segment `name` mapped and its superblock read, `verify` and

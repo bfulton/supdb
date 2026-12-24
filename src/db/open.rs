@@ -1800,9 +1800,17 @@ impl Db {
         // slots that name them, and an envelope neither slot names is
         // nobody's and goes here, with a temp name of the marker's that a
         // creation's crash or a rewrap left.
-        if sweeps || !unnamed.is_empty() {
+        //
+        // And before a run is taken into a piece below, so that an open
+        // refused for a segment the slot names leaves the run as it found it.
+        // What is verified here is not verified again where it is opened.
+        let mut checked: Vec<String> = Vec::new();
+        let removes = sweeps || !unnamed.is_empty();
+        if removes || listed.iter().any(|n| Db::run_id(n).is_some()) {
             for name in &live {
-                Seg::check(dir, name, &opts)?;
+                if Seg::check(dir, name, &opts, removes)? {
+                    checked.push(name.clone());
+                }
                 #[cfg(feature = "cipher")]
                 if let Some(h) = &opening {
                     h.rest();
@@ -2472,11 +2480,12 @@ impl Db {
                 Some(fact) => {
                     Seg::open_landed(dir, name, starts_random, advise_ord, checks, Some(fact))?
                 }
-                // A pending segment the open read back whole a moment ago,
-                // its key section verified by that read: opened as one this
-                // process has read, under every check (`Seg::open`'s
-                // `verify_index`), so that nothing checks it again.
-                None if pending_read.iter().any(|n| n == name) => {
+                // A segment the open checked, or a pending one it read back
+                // whole, a moment ago, its key section verified by that
+                // read: opened as one this process has read, under every
+                // check (`Seg::open`'s `verify_index`), so that nothing
+                // checks it again.
+                None if pending_read.iter().chain(&checked).any(|n| n == name) => {
                     Seg::open_full(dir, name, starts_random, advise_ord, checks, false, None)?
                 }
                 None => {
