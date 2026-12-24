@@ -8316,8 +8316,9 @@ impl Rocks {
     /// Tuning" sets it. In core the cache is RocksDB's lock-free one, and
     /// one retired log is kept to be written over, each by a pairing
     /// (`EVIDENCE.md`). The write side is RocksDB's own, its memtables
-    /// flushed and its compactions waited out at `sync` (see `with`). Not a tuning contest: one stated
-    /// configuration a reader can recognise as a deployment.
+    /// flushed and its compactions waited out at `sync` (see `with`). Not a
+    /// tuning contest: one stated configuration a reader can recognise as a
+    /// deployment.
     pub fn create_tuned(path: &Path) -> Res<Rocks> {
         Rocks::with(path, RocksShape::TUNED)
     }
@@ -8688,8 +8689,8 @@ fn rocks_said(arm: &str, bound: Option<u64>) -> Res<String> {
 
 /// What each arm of `arms` was opened with that its store does not ship:
 /// `rocks_said` of a RocksDB arm, or why it could not be read, and of a
-/// FASTER arm the pages it asks for and how its keys are hashed. What the row records (`Row::opened`), an arm with
-/// nothing to say left out.
+/// FASTER arm the pages it asks for and how its keys are hashed. What the
+/// row records (`Row::opened`), an arm with nothing to say left out.
 pub fn opened_with(arms: &[String], bound: Option<u64>) -> Vec<(String, String)> {
     let mut said = rocksdb_settings(arms, bound);
     said.extend(

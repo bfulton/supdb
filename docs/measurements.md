@@ -913,6 +913,47 @@ in flight, and the raw files within the group's room.
 The committed rows hold every cell against each comparator. Here is what they do
 not say: why a cell stands where it does, and a shape they do not hold.
 
+### Beside RocksDB and LMDB in memory
+
+What one read costs each engine at a million keys, over the store its ordered
+load leaves: a point read, a scan of a hundred entries, and a scan of fifty after
+the updates of mixes B, A and F, whose hot keys are adjacent. The instructions,
+the loads and stores and the misses of a 48 KiB first-level cache are
+callgrind's; the time is of one run without it.
+
+| | Supdb | LMDB | RocksDB, memtable kept | RocksDB, flushed |
+|---|---|---|---|---|
+| Point read, instructions | 546 | 2,064 | 10,257 | 10,102 |
+| loads and stores | 225 | 817 | 5,570 | 5,583 |
+| first-level misses | 4 | 20 | 36 | 36 |
+| nanoseconds | 333 | 1,022 | 2,865 | 2,935 |
+| Scan of 100, instructions | 8,190 | 17,260 | 136,371 | 141,963 |
+| loads and stores | 3,297 | 7,206 | 79,213 | 82,312 |
+| first-level misses | 219 | 224 | 279 | 317 |
+| nanoseconds | 2,538 | 3,407 | 13,286 | 14,093 |
+| Scan of 50 after the updates, instructions | 4,152 | 9,774 | 577,738 | 657,547 |
+| loads and stores | 1,821 | 4,073 | 301,954 | 342,823 |
+| first-level misses | 80 | 82 | 1,298 | 1,391 |
+| nanoseconds | 846 | 1,199 | 64,043 | 69,846 |
+
+RocksDB's own counters say what the instructions are spent on, here with the
+memtable kept. A point read compares 20 keys. A scan of a hundred seeks 3 sorted
+sources and compares 215 keys, two an entry. After the updates a scan of fifty
+steps over 313 entries, takes 264 steps in a memtable, seeks a source 83 times
+and compares 1,974 keys.
+
+The instructions give the direction of each factor and not its size. RocksDB
+takes 19, 17 and 139 times Supdb's and 9, 5 and 76 times the time; LMDB 3.8, 2.1
+and 2.4 times and 3.1, 1.3 and 1.4. On the scan of a hundred the three miss the
+first level about as often, so what a miss costs is a like part of each and the
+instructions are the rest.
+
+`valgrind --tool=callgrind --cache-sim=yes --collect-atstart=no
+--toggle-collect='read_cost::measured' target/release/examples/read_cost ARM
+1000000 get 20000`, and `scan 2000` and `mix 2000`, and each without valgrind, at
+`804436a97`. RocksDB's counters are on in its columns, and the example links
+RocksDB without the suite's optimisation across its files.
+
 ### Beside FASTER in memory
 
 On one thread the point mixes trail FASTER for three reasons, each found by
