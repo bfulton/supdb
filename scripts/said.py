@@ -5,8 +5,9 @@ machine's files go with it, so what they say is printed.
     python3 scripts/said.py --self-test
 
 REPORT is the text a report begins with, a sanitizer's or Miri's. Where the
-log has one, the first is printed whole, from its first line to its end, and
-the further ones by their SUMMARY lines. Where it has none, the tests that
+log has one, the first is printed whole, from its first line to its end, behind
+the words of the panics ahead of it, which a fuzzer's report of an abort does
+not repeat, and the further ones by their SUMMARY lines. Where it has none, the tests that
 failed and each panic's words; where no test did, the log from its first
 `error`, and its last lines where it has none. At most LINES of a log, each
 cut at WIDTH characters, and set in, so that no line of a log reads as the
@@ -68,6 +69,9 @@ def said(text, report=None):
     """The lines of `text` that say what failed."""
     lines = text.splitlines()
     out = report_of(lines, report) if report else []
+    if out:
+        ahead = next(i for i, line in enumerate(lines) if report in line)
+        out = [*failures(lines[:ahead])[:LINES], *out]
     if not out:
         out = failures(lines)[:LINES]
     if not out:
@@ -95,6 +99,10 @@ def self_test():
     assert go("error: Undefined Behavior: x\n --> a\nerror: aborting due to 1 previous error\nb\n", "error: Undefined")[-1:] == [
         "error: aborting due to 1 previous error"
     ]
+    # The panic a fuzzer's report of an abort comes after.
+    fuzz = "thread '<unnamed>' (7) panicked at a.rs:1:2:\nsparse and whole\nnote: run with\n"
+    dead = "==7== ERROR: libFuzzer: deadly signal\n    #0 f\nSUMMARY: libFuzzer: deadly signal\n"
+    assert go("#1 NEW\n" + fuzz + dead, "ERROR: ") == [*fuzz.splitlines()[:2], *dead.splitlines()]
     # No report: the tests that failed and why.
     panic = "thread 'b' (7) panicked at src/a.rs:1:2:\nassertion failed\n  left: 1\nnote: run with\n"
     fail = f"test a ... ok\ntest b ... FAILED\n---- b stdout ----\n\n{panic}\nfailures:\n    b\n"

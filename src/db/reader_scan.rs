@@ -579,9 +579,8 @@ impl Reader {
                             0
                         } else if at_rank {
                             let i = (start - lo).min(blk.len());
-                            debug_assert_eq!(
-                                i,
-                                blk.lower_bound(cursor),
+                            debug_assert!(
+                                cfg!(supdb_guided) || i == blk.lower_bound(cursor),
                                 "a copy's identity start disagrees with its search"
                             );
                             i

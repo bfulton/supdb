@@ -143,19 +143,31 @@ for t in $targets; do
     fail "$t: the red input, over the tree ($log)"
   }
   # A life of a store is a few hundred bytes of edits, and says so from the
-  # start.
+  # start. `Db::crash` never frees the store it ends, which comes to
+  # gigabytes over a long run, so a process makes so many runs and the next
+  # goes on from its corpus.
   more=
-  [ "$t" = store ] && more="-len_control=0 -max_len=400"
-  # shellcheck disable=SC2086
-  "$bin" "$out/$t" "$root/fuzz/corpus/$t" $more -max_total_time=$((minutes * 60)) \
-    -rss_limit_mb=3000 -timeout=60 -print_final_stats=1 -artifact_prefix="$out/$t-" >"$log" 2>&1 || {
-    show "$log" "ERROR: "
-    fail "$t: red ($log; the input is beside it)"
-  }
-  runs=$(sed -n 's/^stat::number_of_executed_units: *//p' "$log")
-  from=$(sed -n 's/.*INITED cov: \([0-9]*\) .*/\1/p' "$log")
-  to=$(sed -n 's/.*DONE  *cov: \([0-9]*\) .*/\1/p' "$log")
-  [ "${runs:-0}" -gt 0 ] || {
+  [ "$t" = store ] && more="-len_control=0 -max_len=400 -runs=4000"
+  end=$(($(date +%s) + minutes * 60))
+  runs=0 from=
+  while left=$((end - $(date +%s))) && [ "$left" -gt 0 ]; do
+    # shellcheck disable=SC2086
+    "$bin" "$out/$t" "$root/fuzz/corpus/$t" $more -max_total_time="$left" \
+      -rss_limit_mb=3000 -timeout=60 -print_final_stats=1 -artifact_prefix="$out/$t-" >"$log" 2>&1 || {
+      show "$log" "ERROR: "
+      # The input goes with the log, since a hosted machine's files do not.
+      for f in "$out/$t"-*; do
+        [ -f "$f" ] && echo "guided: ${f##*/}, in base64: $(base64 -w0 "$f" | head -c 30000)" >&2
+      done
+      fail "$t: red ($log; the input is beside it)"
+    }
+    made=$(sed -n 's/^stat::number_of_executed_units: *//p' "$log")
+    [ "${made:-0}" -gt 0 ] || break
+    runs=$((runs + made))
+    from=${from:-$(sed -n 's/.*INITED cov: \([0-9]*\) .*/\1/p' "$log")}
+    to=$(sed -n 's/.*DONE  *cov: \([0-9]*\) .*/\1/p' "$log")
+  done
+  [ "$runs" -gt 0 ] || {
     show "$log"
     fail "$t: did not run: no input ($log)"
   }

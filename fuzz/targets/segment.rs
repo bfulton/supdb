@@ -26,6 +26,7 @@ fn splitmix(s: &mut u64) -> u64 {
 const RANKS: usize = 600;
 
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
+type Counts = Vec<(Vec<u8>, u64)>;
 
 #[derive(PartialEq, Debug)]
 struct Said {
@@ -34,7 +35,7 @@ struct Said {
     gets: Vec<Option<Vec<Vec<u8>>>>,
     counts: Vec<Option<u64>>,
     scan: Option<Pairs>,
-    scan_counts: Option<Vec<(Vec<u8>, u64)>>,
+    scan_counts: Option<Counts>,
 }
 
 fn said<B: Bytes>(b: &Blob<B>, probes: &[Vec<u8>]) -> Said {
@@ -80,9 +81,16 @@ fn said<B: Bytes>(b: &Blob<B>, probes: &[Vec<u8>]) -> Said {
     }
     let mut p: Pairs = Vec::new();
     let mut total = 0usize;
+    let mut each: Counts = Vec::new();
     let scan = b
         .scan(b"", n, |k: &[u8], v: &[u8]| {
             total += k.len() + v.len();
+            let full = each.len() >= 4096;
+            match each.last_mut().filter(|e| e.0 == k) {
+                Some(e) => e.1 += 1,
+                None if !full => each.push((k.to_vec(), 1)),
+                None => {}
+            }
             if p.len() < 4096 && total < 4 << 20 {
                 p.push((k.to_vec(), v.to_vec()))
             }
@@ -97,6 +105,31 @@ fn said<B: Bytes>(b: &Blob<B>, probes: &[Vec<u8>]) -> Said {
         })
         .ok()
         .map(|_| c);
+    // What a stored byte comes to at the most, and no byte twice.
+    let size = b.source().len() as usize;
+    assert!(
+        total <= 256 * size,
+        "a scan hands out {total} bytes of {size}"
+    );
+    // One reader's walks against each other: what one reads whole the other
+    // counts, the keys of no value aside.
+    if scan.is_some() {
+        let Some(mut counted) = scan_counts.clone() else {
+            panic!("a scan reads the keys that a count of them refuses");
+        };
+        counted.retain(|c| c.1 > 0);
+        // One key of two ranks side by side, which the order of the keys does
+        // not rule out in a forged file, is one to the scan's callback.
+        counted.dedup_by(|b, a| {
+            let same = a.0 == b.0;
+            a.1 += if same { b.1 } else { 0 };
+            same
+        });
+        assert!(
+            each == counted,
+            "a scan and its counts: {each:02x?} {counted:02x?}"
+        );
+    }
     if probes.len() > 1 {
         let _ = b.intersect_fixed(&probes[0], &probes[1], 8);
     }
@@ -181,7 +214,7 @@ fn sparse<B: Bytes>(s: &SparseBlob<B>, probes: &[Vec<u8>]) -> Result<Vec<(Vec<u8
 
 fn seeds(dir: &std::path::Path) {
     std::fs::create_dir_all(dir).unwrap();
-    for shape in 0..10u64 {
+    for shape in 0..11u64 {
         let path = dir.join(format!("seg-{shape}"));
         let opts = SegmentOptions {
             block_size: if shape == 3 { 512 } else { 4096 },
@@ -193,14 +226,16 @@ fn seeds(dir: &std::path::Path) {
         w.set_inline_max(if shape == 1 || shape == 6 { 0 } else { 64 });
         w.set_compress(shape == 2 || shape == 6);
         let mut r = 0x5eed ^ shape;
-        let n = [40, 40, 40, 40, 40, 40, 40, 1, 300, 0][shape as usize];
+        let n = [40, 40, 40, 40, 40, 40, 40, 1, 300, 0, 12][shape as usize];
         let mut keys: Vec<Vec<u8>> = (0..n)
             .map(|i| {
                 let pad = (splitmix(&mut r) % 24) as usize;
                 format!("k{i:05}{}", "x".repeat(pad)).into_bytes()
             })
             .collect();
-        if n > 1 {
+        // The last of records a scan's own loop walks alone.
+        let common = shape == 10;
+        if n > 1 && !common {
             keys.extend([Vec::new(), vec![0xff; 33]]);
         }
         keys.sort();
@@ -208,11 +243,12 @@ fn seeds(dir: &std::path::Path) {
         for k in keys {
             w.begin(&k).unwrap();
             let n = match splitmix(&mut r) % 10 {
+                _ if common => 1,
                 0 => 0,
                 1 => 12,
                 _ => 1 + (splitmix(&mut r) % 3) as usize,
             };
-            let fixed = splitmix(&mut r) % 4 == 0;
+            let fixed = splitmix(&mut r) % 4 == 0 || common;
             for _ in 0..n {
                 let len = match (fixed, splitmix(&mut r) % 20) {
                     (true, _) => 8,
