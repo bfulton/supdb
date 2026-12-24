@@ -26800,6 +26800,52 @@ fn a_scan_into_a_partition_whose_first_record_is_lost_is_an_error() {
     }
 }
 
+/// A piece's keys above the last one of the partition it lies over are walked
+/// before the next partition is: a record of theirs that does not read is an
+/// error there, and no end of the piece.
+#[test]
+fn a_lost_record_of_a_piece_past_its_partition_is_an_error() {
+    let dir = scratch("lost-past");
+    let opts = forced_files(|o| {
+        o.zpages = ZPages::Off;
+        o.partition_bytes = Some(64 << 10);
+        o.l0_trigger = 64;
+        o.merge_plan_idle = false;
+    });
+    let mut db = Db::create(&dir, opts).unwrap();
+    let keys: Vec<Vec<u8>> = (0..4000)
+        .map(|i| format!("key{i:09}").into_bytes())
+        .collect();
+    for k in &keys {
+        db.append(k, &[7u8; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // Three keys between the first partition's last and the second's first.
+    let fence = db.partition_ranges()[0].hi.clone().expect("premise: two");
+    let at = keys.partition_point(|k| *k < fence);
+    let past: Vec<Vec<u8>> = [&b"~a"[..], &[b"~b", &[b'x'; 500][..]].concat(), b"~c"]
+        .map(|t| [keys[at - 1].as_slice(), t].concat())
+        .into();
+    for k in &past {
+        db.append(k, &[8u8; 100]);
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    assert!(db.levels().1 > 0 && db.pieces_aligned(), "premise");
+    let r = db.reader().unwrap();
+    let from = &keys[at - 2];
+    assert_eq!(scan_or_damage(&r, from, 10).unwrap().len(), 10);
+    lose_record(&segment_with(&dir, false, &past[1]), &past, 1);
+    assert_eq!(scan_or_damage(&r, from, 3).unwrap().len(), 3);
+    assert!(scan_or_damage(&r, from, 10).is_none());
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An unsealed key cut against a lost record it belongs after is not handed
 /// over before it, by a scan whose limit it reaches.
 #[test]
