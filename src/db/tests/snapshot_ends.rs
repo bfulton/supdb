@@ -2707,22 +2707,14 @@ fn a_commit_frees_no_replaced_segments_itself() {
     assert!(much(&seg), "premise: much");
     let of = vec![vec![seg.clone()], vec![seg]];
     assert_eq!(holds_past_a_commit(&mut db, of), [1], "with the second");
-    // One of two holds goes over with its first state, beside one that is
-    // the first's alone, and the other with the second.
-    let (a, b) = (replaced_seg(&mut db, 4000), replaced_seg(&mut db, 600));
-    let both = vec![vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]];
-    let c = replaced_seg(&mut db, 4000);
-    let of = both.into_iter().map(|mut s| {
-        s.push(c.clone());
-        s
-    });
-    let mut of: Vec<_> = of.collect();
-    // Alone in the first state swept, whichever that is.
-    let (d, e) = (replaced_seg(&mut db, 4000), replaced_seg(&mut db, 4000));
-    of[0].push(d);
-    of[1].push(e);
-    drop((a, b, c));
-    assert_eq!(holds_past_a_commit(&mut db, of), [2, 2, 2, 1, 1]);
+    // The state in the middle holds nothing alone, and is swept past one that
+    // does from either end: what it shares goes over with it.
+    let both = [(); 2].map(|()| replaced_seg(&mut db, 4000));
+    let mut of = vec![both.to_vec(), both.to_vec(), both.to_vec()];
+    of[0].push(replaced_seg(&mut db, 4000));
+    of[2].push(replaced_seg(&mut db, 4000));
+    drop(both);
+    assert_eq!(holds_past_a_commit(&mut db, of), [3, 3, 1, 1]);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
