@@ -600,6 +600,27 @@ mod copy_build_tests {
             let stride: usize = entries[0].0.len() + entries[0].1[0].len();
             assert_eq!(packed.vals.len(), entries.len() * stride);
         }
+        // Walked from every entry on, for every count: what the accessors
+        // read there, an entry with no value no key of the count.
+        for c in [&plain, &packed] {
+            for i in 0..=want.len() {
+                for most in (0..=want.len() + 1).chain([usize::MAX]) {
+                    let (mut keys, mut pairs) = (0, Vec::new());
+                    for (k, vs) in &want[i..] {
+                        if keys >= most {
+                            break;
+                        }
+                        pairs.extend(vs.iter().map(|v| (k.clone(), v.clone())));
+                        keys += usize::from(!vs.is_empty());
+                    }
+                    let mut got = Vec::new();
+                    let n = c.walk(i, most, &mut |k: &[u8], v: &[u8]| {
+                        got.push((k.to_vec(), v.to_vec()));
+                    });
+                    assert_eq!((n, got), (keys, pairs), "from {i}, {most} at the most");
+                }
+            }
+        }
         // Unpacked, the stream is the three buffers the plain build made,
         // byte for byte; and a search answers alike in either shape.
         let mut un = packed.clone();

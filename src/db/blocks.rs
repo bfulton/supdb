@@ -426,11 +426,11 @@ fn out_of_memory() -> std::io::Error {
 /// the TLB on every CPU the process runs on, an IPI beside a thread on
 /// another core. `MADV_POPULATE_WRITE` does it in one call where the
 /// kernel has it, and a store of a zero on each page does it where not;
-/// the bytes stay zero either way.
+/// zeroed bytes stay zero either way.
 ///
 /// # Safety
-/// `[p, p + len)` is a writable mapping of zeroed bytes nobody else reads
-/// or writes yet.
+/// `[p, p + len)` is a writable mapping nobody else reads or writes yet,
+/// and none of its bytes is one anybody wrote and still wants.
 pub(crate) unsafe fn populate_write(p: *mut u8, len: usize) {
     #[cfg(target_os = "linux")]
     {
@@ -442,7 +442,7 @@ pub(crate) unsafe fn populate_write(p: *mut u8, len: usize) {
     }
     let mut off = 0;
     while off < len {
-        // SAFETY: inside the caller's range, a zero over a zero.
+        // SAFETY: inside the caller's range, over a byte nobody wants.
         unsafe { std::ptr::write_volatile(p.add(off), 0) };
         off += 4096;
     }

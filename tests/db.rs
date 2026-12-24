@@ -29038,6 +29038,19 @@ fn idle(h: &Reader) -> supdb::db::IdleWakes {
     h.idle_counts()
 }
 
+/// Whether the segment work's loop is asleep now: it has gone to sleep once
+/// more than it has woken, a look again at the floor being counted among its
+/// wakes. That it slept once says less: on a slow machine it went quiet beside
+/// the writes, the flush woke it, and a read that finds it awake wakes nobody.
+fn loop_asleep(c: &supdb::db::IdleWakes) -> bool {
+    c.sleeps + c.clock_sleeps + c.floor_looks > c.wakes
+}
+
+/// `loop_asleep`, and the upkeep thread too.
+fn both_asleep(c: &supdb::db::IdleWakes) -> bool {
+    loop_asleep(c) && c.upkeep_sleeps > c.upkeep_wakes
+}
+
 /// A store at rest, written, flushed and read, with its threads asleep:
 /// the segment work's loop asleep and the upkeep thread too, waited for by
 /// their counts. Returns the handle the test reads through.
@@ -29062,10 +29075,10 @@ fn store_at_rest(name: &str, mut opts: Options) -> (PathBuf, Db, Reader) {
     h.scan(&0u32.to_be_bytes(), 100, kv(&mut |_, _| n += 1))
         .unwrap();
     assert_eq!(n, 100);
-    wait_for("the store's threads asleep", || {
-        let c = idle(&h);
-        c.sleeps + c.clock_sleeps > 0 && c.upkeep_sleeps > 0
-    });
+    wait_for_with(
+        || both_asleep(&idle(&h)),
+        || format!("the store's threads asleep: {:?}", idle(&h)),
+    );
     (d, db, h)
 }
 
@@ -29107,12 +29120,20 @@ fn an_idle_store_sleeps_until_woken() {
         "the upkeep thread turned with nothing lent"
     );
     if auto {
+        // The wake that the stretch allows the loop may be its last act.
+        wait_for_with(
+            || loop_asleep(&idle(&h)),
+            || format!("the loop asleep before the read: {:?}", idle(&h)),
+        );
+        let b = idle(&h);
         let mut got = Vec::new();
         h.read_all(&7u32.to_be_bytes(), vf(&mut |v| got.push(v.to_vec())))
             .unwrap();
         assert_eq!(got, vec![b"value".to_vec()]);
-        wait_for("the read's wake", || idle(&h).read_wakes > b.read_wakes);
-        wait_for("the loop out of its sleep", || idle(&h).wakes > b.wakes);
+        wait_for_with(
+            || idle(&h).read_wakes > b.read_wakes && idle(&h).wakes > b.wakes,
+            || format!("the read's wake: {b:?} then {:?}", idle(&h)),
+        );
     }
     // The segment work answers after its sleeps: a flush is its to land.
     db.flush().unwrap();
@@ -29368,10 +29389,9 @@ fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
             ..common::options()
         };
         let (d, db, h) = a_stopped_store(&format!("stopped-{what}"), opts, false);
-        let asleep = |c: &supdb::db::IdleWakes| c.sleeps + c.clock_sleeps > c.wakes;
         let first = idle(&h);
         for _ in 0..3 {
-            wait_for("the loop asleep before a scan", || asleep(&idle(&h)));
+            wait_for("the loop asleep before a scan", || loop_asleep(&idle(&h)));
             let was = idle(&h);
             let mut n = 0;
             h.scan(b"", 100, kv(&mut |_, _| n += 1)).unwrap();
@@ -29383,7 +29403,7 @@ fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
             );
             wait_for("a sleep past a scan after the stop", || {
                 let c = idle(&h);
-                asleep(&c) && c.wakes - was.wakes >= c.read_wakes - was.read_wakes
+                loop_asleep(&c) && c.wakes - was.wakes >= c.read_wakes - was.read_wakes
             });
         }
         // The controller runs on Linux alone (`z_auto_inert`): elsewhere no
