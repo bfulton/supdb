@@ -4,7 +4,7 @@
 #
 #   sh scripts/cost-red.sh
 #
-# Fourteen steps, each a fact about the job and not about the engine:
+# Fifteen steps, each a fact about the job and not about the engine:
 #   A. the comparator (scripts/cost-diff.py) over made-up counts: a hot
 #      function that gains while the total stands still is red; a total that
 #      gains in no hot function is green; a side whose toggle collected
@@ -126,9 +126,15 @@
 #      libc's compare, and with the caller's TMPDIR alone let in some length
 #      of that does; at that length the count's own environment holds that
 #      probe, and a key at a page's start holds with the caller's.
+#   D. the job's merge probe, which opens a store a round, over a scratch copy
+#      whose count of a file's cached pages (`vault::File::cached_pages`) maps
+#      it to be read, against HEAD: exit 1, `cost: RED`, and the gain reported
+#      in the copy an open makes of a file whose pages will not go. valgrind
+#      reads the head of a file mapped so, and the count then finds it held:
+#      mapped with no access, the opens counted are the opens a store makes.
 # S, B, W, T and C count the point read alone, U the scan, K the ordered load,
-# Q the shared table, H a load of either arm and E the scan, and all ten build in the
-# count's own target, at its fixed path (scripts/cost.sh), which keeps RocksDB
+# Q the shared table, H a load of either arm, E the scan and D the merge, and
+# all eleven build in the count's own target, at its fixed path (scripts/cost.sh), which keeps RocksDB
 # built from one run to the next. Everything else is made under COST_RED_DIR (default
 # $TMPDIR/supdb-cost-red-PID) and removed at the end, pass or fail.
 # COST_RED_STEPS (default every step, in the order of STEPS below) runs the
@@ -845,6 +851,21 @@ echo "cost-red: K ok"
 rm -rf "$R/h"
 }
 
+step_D() {
+same_as_head D
+# D. An open whose drops the count's own instrument undoes.
+copy "$R/h"
+edit "$R/h/src/db/vault.rs" 'libc::PROT_NONE' 'libc::PROT_READ'
+st=$(job "$R/h" D merge)
+if anchored; then echo "cost-red: D's edit applies"; rm -rf "$R/h"; return 0; fi
+shown D
+[ "$st" = 1 ] || fail "D: the job exited $st over opens that copy what they had dropped"
+tail -1 "$R/D.log" | grep -qx 'cost: RED' || fail "D: the verdict line is not cost: RED"
+grep -q 'HOT GAINED: supdb::db::vault::copied_anew ' "$R/D.log" || fail "D: the gain was not reported in the copy"
+echo "cost-red: D ok"
+rm -rf "$R/h"
+}
+
 step_C() {
 same_as_head C
 # C. The probe changed and the engine not.
@@ -1068,7 +1089,7 @@ echo "cost-red: E ok"
 
 # Every step, the quick ones first. tests/source.rs holds this list to the
 # steps above, and the legs of .github/workflows/cost.yml to both.
-STEPS="A G R V S B W U K T C Q H E"
+STEPS="A G R V S B W U K T C Q H E D"
 # The steps with no edit of the tree have nothing to anchor.
 anchored && default="V B W U K T C Q" || default=$STEPS
 for step in ${COST_RED_STEPS:-$default}; do

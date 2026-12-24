@@ -423,12 +423,11 @@ scan_at_probe::scans
 +shared_rmw: supdb::db::Reader::rmw 5
 +shared_rmw_resized: supdb::db::Reader::rmw 34
 # An open takes what it trusts from the device and not from the page cache: it
-# lists the directory, reads each name's fields, counts the pages the cache
-# holds of each file and makes anew one it cannot drop. Once an open.
-+merge: supdb::db::vault::File::cached_pages 0.221
+# lists the directory, reads each name's fields, drops each file's pages and
+# counts what the cache holds of it after. Once an open.
++merge: supdb::db::vault::File::cached_pages 0.112
 +merge: supdb::db::Db::from_device 0.0112
-+merge: supdb::db::vault::copied_anew 0.0168
-+merge: supdb::db::vault::taken 0.0131
++merge: supdb::db::vault::taken 0.0235
 +merge: supdb::db::vault::names 0.0119
 +merge: supdb::db::Db::id_named 0.0384
 +merge: supdb::db::Db::name_field 0.0325
@@ -533,13 +532,6 @@ scan_at_probe::scans
 # the C library's own row.
 +shared_rmw: __memcpy_avx_unaligned_erms 22.22
 +shared_rmw_appended: __memcpy_avx_unaligned_erms 8.18
-# An open gives back what it does not trust by ranges, and asks after each how
-# many of its pages the cache still holds (`vault::taken`,
-# `vault::File::cached_pages`). Once an open and a file.
-+merge: supdb::db::vault::File::cached_pages 0.336
-+merge: supdb::db::vault::File::in_memory 0.0243
-+merge: supdb::db::vault::File::written_back 0.038
-+merge: supdb::db::vault::taken 0.0765
 # The fixed work of a run (opens, seals, commits of a batch, files: the checks
 # of an open's options and manifest, the fields asked of a file, the arms that
 # keep a failure) counts more in each of these, from under a hundred
