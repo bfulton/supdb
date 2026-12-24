@@ -1080,7 +1080,7 @@ counts() { # script probe directory pad -> the listing, by function, at $e/said
         'supdb_bench::engines::supdb_range' "/tmp/supdb-cost/red-$2" supdb-nocachezstride 100000 1) ||
         { python3 "$ROOT/scripts/said.py" "$e/run.vg"; fail "E: the probe did not run"; }
     callgrind_annotate --auto=no --inclusive=no --threshold=100 "$e/run.out" |
-        grep -E '^ *[0-9,]+ \(' | grep -v -e 'PROGRAM TOTALS' -e '/malloc/malloc\.c:' >"$e/said"
+        grep -E '^ *[0-9,]+ \(' | grep -v -e 'PROGRAM TOTALS' -e '/malloc/malloc\.c:' -e '/malloc/arena\.c:' >"$e/said"
     grep -q 'supdb' "$e/said" || fail "E: the listing names nothing of the engine's"
 }
 compare() { grep '__memcmp' "$e/said" || true; }
