@@ -25,7 +25,8 @@ reads slower has a second sitting of its own runs, GAP seconds or more after
 the first, and fails if it reads slower there too. The clock stops the run
 between two processes, and the test it cuts has no verdict; a second sitting
 owed is held past the clock, until a test has failed. Exit 1 where a test is
-slower, 2 where one did not run or none came to its end. A test that ends with
+slower, 2 where one did not run, none came to its end, or a second sitting
+did not measure in more than half its runs what was slower in the first. A test that ends with
 LOOKS spent and a rate not settled fails nothing: it is printed with the loss
 its runs do not rule out and the one they do.
 
@@ -290,6 +291,12 @@ def flipped(runs):
     return sum(n for at, n in ways.items() if at <= sum(units)) / 2 ** len(units)
 
 
+def look(runs):
+    """Student's t of the last look that many runs came to: a rate that a run
+    did not measure is judged by the fewer."""
+    return LOOKS[max(n for n in LOOKS if n <= len(runs))]
+
+
 def verdict(q, runs, of=0):
     """`slower`, `clear` or None (not settled) from a mean log ratio a run, of
     `of` runs made: what half of them or more did not measure is not settled."""
@@ -302,7 +309,9 @@ def verdict(q, runs, of=0):
             return "clear"
         # One that is not the same at every run has to be more by the signs.
         return "slower" if max(runs) - min(runs) < 0.002 or flipped(runs) < CHANCE else None
-    slow, clear = LOOKS[len(runs)]
+    if len(runs) < min(LOOKS):
+        return None
+    slow, clear = look(runs)
     off = max(statistics.stdev(runs), SPREAD) / math.sqrt(len(runs))
     if mean <= -LEAST and mean + slow * off < 0 and flipped(runs) < CHANCE:
         return "slower"
@@ -320,13 +329,16 @@ def ruled_out(q, runs):
     """
     if COUNTS.search(q):
         return None
-    clear = LOOKS[len(runs)][1]
+    if len(runs) < min(LOOKS):
+        return None
+    clear = look(runs)[1]
     off = max(statistics.stdev(runs), SPREAD) / math.sqrt(len(runs))
     return clear * off - statistics.fmean(runs)
 
 
 def again(sample, slow, over=lambda: False):
-    """The second sitting: {quantity: (mean, runs)} of `slow` slower there too.
+    """The second sitting: {quantity: (mean, runs)} of `slow` slower there too,
+    and those of them it did not measure in more than half its runs.
     Each is judged to its end, or to the next look past the clock (`over`) once
     one has failed."""
     got = {q: [] for q in slow}
@@ -347,7 +359,8 @@ def again(sample, slow, over=lambda: False):
                     left.discard(q)
             if not left or (held and over()):
                 break
-    return held
+    thin = {q for q in left if 2 * len(got[q]) <= i + 1}
+    return held, thin
 
 
 class Lengths:
@@ -612,19 +625,23 @@ def perf(a, sample=run, pause=time.sleep):
     passed = []
     bare = []
     owed = []
+    # Slower in one sitting, and not measured in the next.
+    unheld = []
 
     def sit_again():
         since, test, slow = owed.pop(0)
         pause(max(0, since + a.gap - time.time()))
         at, ran = time.time(), {}
-        held = again(runs_of(test, ran), slow, over)
+        held, thin = again(runs_of(test, ran), slow, over)
         slower.extend((test, q, v) for q, v in held.items())
-        if not held:
+        unheld.extend((test, q) for q in sorted(thin))
+        if not held and not thin:
             once.append((test, slow))
         cells = ", ".join(f"{q} {shown(test, q, m)} over {n} runs" for q, (m, n) in held.items())
-        word = "SLOWER" if held else "not again"
+        cells = ", ".join(filter(None, [cells, *(f"{q} not measured" for q in sorted(thin))]))
+        word = "SLOWER" if held else "DID NOT RUN" if thin else "not again"
         print(f"{word:11} {test}  second sitting, {time.time() - at:.0f} s: {cells or 'level'}", flush=True)
-        by_run(ran, slow)
+        by_run(ran, [q for q in slow if q in ran])
 
     for n, test in enumerate(tests):
         # A test is passed over for one that may fit, and never for none.
@@ -720,6 +737,10 @@ def perf(a, sample=run, pause=time.sleep):
         return 2
     if slower:
         return 1
+    for test, q in unheld:
+        print(f"perf: slower in one sitting and not measured in the next: {test} {q}", file=sys.stderr)
+    if unheld:
+        return 2
     # Last, so that a green run is read by what it judged.
     # Every test is one of the three: what the clock gave no end, cut in its
     # runs, passed over or not begun, is counted by what it lacks.
@@ -800,7 +821,7 @@ def self_test():
     assert verdict("load handed_bytes_per_byte", [0.0] * 5 + [-0.02] * 3) == "clear"
     assert verdict("load handed_bytes_per_byte", [-0.005, -0.009] * 4) == "clear"
     # One that half the runs or more did not measure has no verdict, in either
-    # sitting, and a second sitting without it at all is no failure of its own.
+    # sitting, and the second says so of it.
     kept = "snapshot-hold kept_disk_bytes_per_byte"
 
     def at(some):
@@ -809,14 +830,20 @@ def self_test():
     for some, first, second in (({0}, None, {}), (range(4), None, {}), (range(max(LOOKS)), "slower", {kept: (-0.1, 8)})):
         assert settle(at(some), lambda: False)[0][kept][0] == first, some
         rests = {(i + max(LOOKS) // 2) % max(LOOKS) for i in some}
-        got = again(at(rests), [kept])
+        got, thin = again(at(rests), [kept])
+        assert thin == (set() if second else {kept}), (some, thin)
         assert {q: (round(m, 9), n) for q, (m, n) in got.items()} == second, (some, got)
-    assert again(at(()), [kept]) == {}
+    assert again(at(()), [kept]) == ({}, {kept})
+    # A rate some runs lack is judged by those that have it.
+    assert [look([0.0] * n) for n in (18, 24, 27)] == [LOOKS[18], LOOKS[18], LOOKS[27]]
+    some = lambda i: {"a ops_per_s": [0.0]} | ({"b ops_per_s": [-0.1 + i % 2 / 100]} if i % 10 else {})
+    assert settle(some, lambda: False)[0]["b ops_per_s"][::2] == ("slower", 24)
+    assert not verdict("a ops_per_s", [-0.1] * 7, 8) and ruled_out("a ops_per_s", [-0.1] * 7) is None
     # Every rate slower in both sittings is named, the slowest to say so too;
     # past the clock the first to fail ends it.
     mixed = lambda i: {"a ops_per_s": [-0.1], "b ops_per_s": [0.02 if i % 40 in range(20, 23) else -0.1], "c ops_per_s": [0.0]}
-    assert sorted(again(mixed, ["a ops_per_s", "b ops_per_s", "c ops_per_s"])) == ["a ops_per_s", "b ops_per_s"]
-    assert list(again(mixed, ["a ops_per_s", "b ops_per_s", "c ops_per_s"], lambda: True)) == ["a ops_per_s"]
+    assert sorted(again(mixed, ["a ops_per_s", "b ops_per_s", "c ops_per_s"])[0]) == ["a ops_per_s", "b ops_per_s"]
+    assert list(again(mixed, ["a ops_per_s", "b ops_per_s", "c ops_per_s"], lambda: True)[0]) == ["a ops_per_s"]
     # The CPU of every thread is taken, and has a rate's rule where it is judged.
     assert judged("scan cpu_us_per_op") and judged("scan cpu_us_per_op_3t")
     assert not judged("beside-rewrite cpu_us_per_op") and not judged("lag-burst cpu_us_per_op_upd1pct")
@@ -994,6 +1021,19 @@ def self_test():
 
         code, said = go(a, b, "supdb:scan:10000", sample=stretch)
         assert code == 0 and "slower in one sitting and not in the next: supdb:scan:10000" in said, said
+        # What the second sitting does not measure is not green.
+        for second in ((0, 1), ()):
+            ran.clear()
+
+            def seen(bins, test, cpu, i):
+                ran.append(i)
+                has = len(ran) <= 8 or len(ran) - 9 in second
+                return {"scan entries_per_s": [0.0]} | ({kept: [-0.1]} if has else {})
+
+            code, said = go(a, b, "supdb:scan:10000", sample=seen)
+            assert code == 2 and "DID NOT RUN supdb:scan:10000  second sitting" in said, said
+            assert f"not measured in the next: supdb:scan:10000 {kept}" in said and "level" not in said, said
+            assert "and not in the next" not in said, said
         five = lambda *_: {"scan entries_per_s": [rng.gauss(-0.05, 0.02)]}
         assert sum(go(a, b, "supdb:scan:10000", sample=five)[0] for _ in range(50)) == 50
         # A rate not settled is named beside one that was slower.
