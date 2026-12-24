@@ -541,9 +541,13 @@ impl Room {
     /// nothing is taken out twice and the constant enters the writer's
     /// wait alone; and the loop closes the right way: pieces standing
     /// raise the others, the top falls, the allowance falls, and the
-    /// writer waits sooner.
-    pub(super) fn pieces(&self, pieces: usize, held: u64, top: usize) {
-        let allow = usize::try_from(top as u64 / self.piece_bytes.max(1)).unwrap_or(usize::MAX);
+    /// writer waits sooner. Of a stated memory, whose owners are counted
+    /// without the pieces, `part` is theirs whatever is left the tables:
+    /// a cache that filled took the allowance with the tops, and a commit
+    /// waited for every piece standing to be merged beside its scans.
+    pub(super) fn pieces(&self, pieces: usize, held: u64, top: usize, part: u64) {
+        let allow = (top as u64).max(part) / self.piece_bytes.max(1);
+        let allow = usize::try_from(allow).unwrap_or(usize::MAX);
         self.piece_allow.store(allow, AtomicOrdering::Relaxed);
         if pieces < self.lo_pieces.load(AtomicOrdering::Relaxed) {
             self.lo_pieces.store(pieces, AtomicOrdering::Relaxed);
@@ -783,8 +787,19 @@ pub(super) fn room_regrant(
 ) {
     let landings = &shared.seal_counts.publishes;
     let platform = Platform::Unread(&shared.table_pool.3);
-    opts.room_for(&shared.table_pool, &live.charge, segs, landings, platform);
-    live.charge.moved();
+    let Some(room) = shared.table_pool.2.as_ref() else {
+        return;
+    };
+    // What a merge's cuts take is the landings' to say, which walk every
+    // piece for it, and moves with nothing a cache takes.
+    let reserve = room.reserve.load(AtomicOrdering::Relaxed);
+    room.ordered(&mut || {
+        let landings = landings.load(AtomicOrdering::Relaxed);
+        let pieces = pieces_standing(segs);
+        let top = opts.room_top(&shared.table_pool, reserve, landings, pieces, platform);
+        live.charge.set_room(top, reserve);
+        live.charge.moved();
+    });
 }
 
 /// How a table's blocks are made, mapped from the kernel and unmapped at

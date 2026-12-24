@@ -276,48 +276,118 @@ fn a_cache_of_a_stated_memory_keeps_to_its_grant_and_asks_for_more() {
 }
 
 /// A cache at its grant asks for more only where a grant would take it past
-/// being asked again: with under two steps left (`StoreBytes::cache_seed`) no
-/// call reads the room, and with them one does. A reading for a cache moves
-/// the live table's top, and leaves the next commit an ask to look.
+/// being asked again: under so many steps left (`StoreBytes::cache_seed`), two
+/// for the writer's and four for the handles', whose part is of what the
+/// writer's leaves, no call reads the room, and with them one does. A reading
+/// for a cache moves the live table's top, and leaves the next commit an ask
+/// to look.
 #[test]
 fn a_cache_with_nothing_to_be_granted_asks_for_nothing() {
     let dir = fresh("cache-asks");
     let opts = Options {
-        memory_budget: Some(64 << 20),
+        memory_budget: Some(256 << 20),
         ..Options::default()
     };
     let mut db = Db::create(&dir, opts).unwrap();
     db.append(b"key", b"value");
     db.commit().unwrap();
+    let handle = db.reader().unwrap();
     let sh = db.r.shared.clone();
     let (own, at) = (sh.own(), AtomicOrdering::Relaxed);
     let reads = || sh.table_pool.2.as_ref().unwrap().reads.load(at);
-    let seed = own.cache_seed();
-    let left = || sh.budget(&db.r.opts).unwrap().budget;
-    let grant = own.cache_grants[0].load(at);
-    // The writer's cache said to hold its grant, and the tables the rest.
-    own.writers.fetch_add(grant, at);
-    let rest = usize::try_from(left() - seed * 3 / 2).unwrap();
-    own.tables.fetch_add(rest, at);
-    assert!(left() >= seed && left() < 2 * seed, "the premise");
-    let op = db.op();
-    let r0 = reads();
-    for _ in 0..100 {
-        db.r.cache_budget();
+    let seed = own.cache_seed() as usize;
+    let left = || sh.budget(&db.r.opts).unwrap().budget as usize;
+    let charge = || {
+        let _op = db.op();
+        &db.mem().charge
+    };
+    for (which, r, steps) in [("the writer's", &db.r, 2), ("the handles'", &handle, 4)] {
+        // The cache said to hold its grant, the writer's a quarter of its
+        // part, and the tables all but a little less than the steps.
+        let grants = [4 * seed, own.cache_grants[1].load(at)];
+        own.cache_grants[0].store(grants[0], at);
+        own.writers.fetch_add(grants[0], at);
+        own.handles.fetch_add(grants[1], at);
+        let tables = left() - (steps * seed - seed / 2);
+        own.tables.fetch_add(tables, at);
+        let ask = |times: u32| {
+            let _e = r.entered();
+            for _ in 0..times {
+                r.cache_budget();
+            }
+        };
+        let r0 = reads();
+        ask(100);
+        assert_eq!(reads(), r0, "{which}: asked for what it cannot have");
+        own.tables.fetch_sub(seed, at);
+        charge().asked();
+        assert!(!charge().full(), "{which}: the premise: nothing asked");
+        ask(100);
+        assert_eq!(reads(), r0 + 1, "{which}: one reading for a grant");
+        assert!(charge().full(), "{which}: the commit is to look");
+        own.writers.fetch_sub(grants[0], at);
+        own.handles.fetch_sub(grants[1], at);
+        own.tables.fetch_sub(tables - seed, at);
     }
-    assert_eq!(reads(), r0, "asked for what it cannot have");
-    own.tables.fetch_sub(seed as usize, at);
-    let charge = &db.mem().charge;
-    charge.asked();
-    assert!(!charge.full(), "the premise: nothing asked");
-    for _ in 0..100 {
-        db.r.cache_budget();
+    drop(handle);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The pieces a stated memory allows to stand are of the statement, and
+/// never of what the caches leave the tables: with the tables' top at nothing
+/// and a merge in flight that does not land, the writer goes on past pieces
+/// it had been allowed, where it waited for every one of them to be merged.
+#[test]
+fn a_cache_that_takes_a_stated_room_leaves_the_pieces_their_allowance() {
+    const MEMORY: u64 = 64 << 20;
+    let dir = fresh("piece-share");
+    let opts = Options {
+        memory_budget: Some(MEMORY),
+        seal_bytes: 1 << 20,
+        seal_max_pct: 0,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let sh = db.r.shared.clone();
+    let room = sh.table_pool.2.as_ref().unwrap();
+    let mut n = 0u32;
+    let mut seal = |db: &mut Db| {
+        for _ in 0..1000 {
+            n = n.wrapping_add(2_654_435_761);
+            db.append(&n.to_be_bytes(), &[7; 100]);
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+    };
+    seal(&mut db);
+    db.settle().unwrap();
+    db.hold_merge_landing(true);
+    let at = AtomicOrdering::Relaxed;
+    sh.own().handles.fetch_add(MEMORY as usize, at);
+    let landed = sh.seal_counts.publishes.load(at);
+    let (done, over) = std::sync::mpsc::channel();
+    let go = sh.clone();
+    let end = std::thread::spawn(move || {
+        // A writer that waits is let go for the test to fail and not hang.
+        let late = over.recv_timeout(std::time::Duration::from_secs(20));
+        Db::set_hold(&go.merge_hold, MERGE_HOLD_LANDING, false);
+        late.is_err()
+    });
+    let mut in_flight = false;
+    for _ in 0..12 {
+        seal(&mut db);
+        in_flight |= sh.in_merge.load(AtomicOrdering::Acquire) > 0;
     }
-    assert_eq!(reads(), r0 + 1, "one reading for a grant");
-    assert!(charge.full(), "the commit is to look at its new top");
-    drop(op);
-    own.writers.fetch_sub(grant, at);
-    own.tables.fetch_sub(rest - seed as usize, at);
+    let _ = done.send(());
+    assert!(!end.join().unwrap(), "a seal waited for the merges");
+    assert!(in_flight, "the premise: a merge in flight");
+    assert!(sh.seal_counts.publishes.load(at) > landed);
+    assert_eq!(room.top.load(at), 0, "the premise: no room for a table");
+    let pieces = MEMORY / 8 / room.piece_bytes;
+    assert_eq!(room.piece_allow.load(at) as u64, pieces);
+    sh.own().handles.fetch_sub(MEMORY as usize, at);
+    db.settle().unwrap();
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

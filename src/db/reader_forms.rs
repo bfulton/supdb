@@ -3276,18 +3276,19 @@ impl Reader {
     #[inline(never)]
     fn granted(&self, own: usize) -> usize {
         let bytes = self.shared.own();
-        let (held, grant) = if self.counted {
-            (&bytes.handles, &bytes.cache_grants[1])
+        // A grant is half of what is left, the writer's cache's first and the
+        // handles' of the rest: under so many steps left, a reading would
+        // leave the grant as near as it was, and be asked for at every call.
+        let (held, grant, steps) = if self.counted {
+            (&bytes.handles, &bytes.cache_grants[1], 4)
         } else {
-            (&bytes.writers, &bytes.cache_grants[0])
+            (&bytes.writers, &bytes.cache_grants[0], 2)
         };
         let grant = || grant.load(AtomicOrdering::Relaxed);
         let near = held.load(AtomicOrdering::Relaxed) + bytes.cache_seed() as usize > grant();
         if own > 0 && near && grant() < own {
             let left = self.shared.budget(&self.opts).map_or(0, |b| b.budget);
-            // Half of what is left is granted: under two steps a reading would
-            // leave the grant as near as it was, and be asked at every call.
-            if left >= 2 * bytes.cache_seed() {
+            if left >= steps * bytes.cache_seed() {
                 let st = self.state();
                 room_regrant(&self.opts, &self.shared, &st.mem, &st.segs);
             }
