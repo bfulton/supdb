@@ -411,10 +411,11 @@ partition's form file is compact or stride, and where memory is left over
 the partitions whose reads cost the most are served raw
 (`Options::zpages_hot_raw`).
 
-A form file carries the identity of its segment, and every page's checksum
-is mixed with it. A page is checked before its first decode, since LZ4
-decodes damaged input into plausible bytes. A page that fails takes the form
-file out of service, and the read goes to the raw form.
+A form file carries its segment's identity, mixed into every page's checksum.
+A page is checked once, before its first decode: LZ4 decodes damaged input
+into plausible bytes. If it fails, the file leaves service and the raw form
+answers. One that changes later can answer a wrong value, or a present key
+as absent.
 
 ### How a form is chosen
 
