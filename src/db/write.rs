@@ -903,31 +903,44 @@ impl Db {
     }
 
     /// Whether the segment `name` reads whole, everything its own checksums
-    /// cover: opened, and every value read through its block's checksum; if
-    /// not, what was wrong first. `None` for one that opens and whose blocks
-    /// carry none, of which that cannot be said. A segment another release
-    /// made is the error.
+    /// cover: opened with its key section's checksum row read, every key
+    /// walked, the first and last held to the range its name gives, and every
+    /// value read through its block's checksum; if not, what was wrong first.
+    /// `None` for one that opens and whose blocks carry none, of which that
+    /// cannot be said. A segment another release made is the error. Nothing
+    /// is written: an open asks this before it has decided, so not through
+    /// `Seg::open`, which makes a damaged ordered index again.
     fn reads_whole(dir: &Path, name: &str) -> Result<Option<Result<()>>> {
-        let seg = match Seg::open(
-            dir,
-            name,
-            false,
-            false,
-            true,
-            KeyCheck::AtOpen,
-            &Default::default(),
-        ) {
+        let opened = vault::map(dir.join(name))
+            .and_then(|m| Blob::open_with(m, Default::default()).map_err(std::io::Error::from))
+            .map_err(|e| Seg::refused(dir, name, e));
+        let blob = match opened {
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return Err(e),
             Err(e) => return Ok(Some(Err(e))),
-            Ok(seg) if !seg.raw().block_checksums() => return Ok(None),
-            Ok(seg) => seg,
+            Ok(blob) => blob,
         };
+        let keys = key_row_crc(&blob).and_then(|_| blob.for_each_record_key(|_| {}));
+        if keys.is_err() {
+            return Ok(Some(keys.map(|_| ())));
+        }
+        // A place a power cut left with what it held before may be another
+        // segment, whole.
+        if !Db::holds_keys_of(dir, name, Db::name_fits) {
+            return Ok(Some(Err(Seg::refused(
+                dir,
+                name,
+                err(segment_open::OUT_OF_RANGE),
+            ))));
+        }
+        if !blob.block_checksums() {
+            return Ok(None);
+        }
         // The limit is a bound the walk never reaches, well under the
         // sum a rank is added to. By the piece under a cipher, whose
         // segments the whole walk refuses: refused, every pending slot
         // read as torn and the slot before it, whose log the pending
         // slot's landing had retired, taken for the store.
-        let walk = seg.raw().scan_either(0, u32::MAX as usize, &mut |_, _| {});
+        let walk = blob.scan_either(0, u32::MAX as usize, &mut |_, _| {});
         Ok(Some(walk.map(|_| ())))
     }
 

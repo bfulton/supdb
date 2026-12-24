@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// What is said of a segment whose keys are not of the range its name gives.
+pub(super) const OUT_OF_RANGE: &str =
+    "it holds keys outside the range its name gives, as another segment's file does";
+
 /// The keys of a segment on their way into an ordered index, counted
 /// against the bytes its records hold (`Seg::keys_within`).
 pub(super) struct KeysWithin {
@@ -513,9 +517,7 @@ impl Seg {
                 }
             }
             if row == KeyRow::Verify || !Db::holds_keys_of(dir, name, Db::name_fits) {
-                let why = "it holds keys outside the range its name gives, \
-                           as another segment's file does";
-                return Err(Seg::refused(dir, name, err(why)));
+                return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
             }
         }
         let (mut ord, ord_rebuilt) =
