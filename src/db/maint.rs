@@ -453,12 +453,7 @@ impl Maint {
             IdleCounts::add(&self.shared.idle.held);
             seal_hold_wait(&self.shared, SEAL_HOLD_IDLE);
         }
-        if self.open_plan.is_some_and(|t| now >= t)
-            && !self.shared.maint_stop.load(AtomicOrdering::Acquire)
-        {
-            self.open_plan = None;
-            self.plan_at_open();
-        }
+        self.open_look(now);
         if !self.idle_now() {
             self.quiet_looks = 0;
             return;
@@ -569,7 +564,7 @@ impl Maint {
             && self.z_rewarm.is_none()
             && self.spares.is_empty()
             && self.retiring_tmps.is_empty()
-            && self.open_plan.is_none())
+            && (stopped || self.open_plan.is_none()))
         {
             return false;
         }
@@ -2427,6 +2422,23 @@ impl Maint {
             parts = now;
         }
         Ok(())
+    }
+
+    /// The merges the store was opened with begun, where that is due
+    /// (`open_plan`). As the idle plan (`idle_plan`), not while a seal is
+    /// between its phases, since a promotion the plan makes writes a
+    /// manifest, which would name the seal's segments before they are
+    /// durable; a later look asks again.
+    pub(super) fn open_look(&mut self, now: std::time::Instant) {
+        if !self.open_plan.is_some_and(|t| now >= t)
+            || self.shared.maint_stop.load(AtomicOrdering::Acquire)
+            || self.compacting.len() >= self.merges_room()
+            || self.seal_between_phases()
+        {
+            return;
+        }
+        self.open_plan = None;
+        self.plan_at_open();
     }
 
     /// The ranges a store was opened with that are due by their deletes:

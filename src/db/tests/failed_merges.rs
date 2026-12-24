@@ -1343,15 +1343,54 @@ fn a_settle_merges_the_deletes_of_a_store_of_no_partition() {
 #[test]
 fn a_store_that_owes_its_opens_merges_is_not_idle() {
     let (d, mut db) = due_and_unmerged("dead-owed-open", MERGE_BYTES_CAP);
-    let mut idle = |owed: bool| {
+    let mut idle = |owed: bool, stopped: bool| {
         db.with_maint(|m| {
             m.open_plan = owed.then(|| std::time::Instant::now() + MERGE_RETRY_MOST);
-            Ok(m.idle_now())
+            let was = std::mem::replace(&mut m.seals_stopped, stopped);
+            let idle = m.idle_now();
+            m.seals_stopped = was;
+            Ok(idle)
         })
         .unwrap()
     };
-    assert!(idle(false), "premise: nothing else is owed");
-    assert!(!idle(true));
+    assert!(idle(false, false), "premise: nothing else is owed");
+    assert!(!idle(true, false));
+    assert!(idle(true, true), "a stopped store begins none");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The merges a store was opened with wait while a seal's segments are
+/// published and not durable: what they publish would name those.
+#[test]
+fn an_opens_merges_wait_for_a_seal_between_its_phases() {
+    let (d, mut db) = due_and_unmerged("dead-open-between", MERGE_BYTES_CAP);
+    let look = |db: &mut Db| {
+        db.with_maint(|m| {
+            let now = std::time::Instant::now();
+            m.open_plan = Some(now);
+            m.open_look(now);
+            Ok((m.open_plan.is_none(), m.compacting.len()))
+        })
+        .unwrap()
+    };
+    db.hold_seal_durable(true);
+    db.append(&key(50), b"v");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    crate::bytes::wait_for("the seal between its phases", || {
+        db.commit().unwrap();
+        db.with_maint(|m| Ok(m.seal_between_phases())).unwrap()
+    });
+    assert_eq!(look(&mut db), (false, 0), "begun beside the seal");
+    // Its durable landing begins none in its place.
+    refuse_a_merge(&db);
+    db.hold_seal_durable(false);
+    landed(&mut db);
+    assert!(!db.in_flight().1, "premise: none begun");
+    assert_eq!(look(&mut db), (true, 1), "begun past it");
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (6, 0));
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
