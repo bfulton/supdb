@@ -3892,20 +3892,16 @@ impl Reader {
         // A grant is half of what is left, the writer's cache's first and the
         // handles' of the rest: under so many steps left, a reading would
         // leave the grant as near as it was, and be asked for at every call.
-        let (held, grant, steps) = if self.counted {
-            (&bytes.handles, &bytes.cache_grants[1], 4)
+        // The forms beside the writer's cache are of its grant too.
+        let (held, beside, grant, steps) = if self.counted {
+            (&bytes.handles, 0, &bytes.cache_grants[1], 4)
         } else {
-            (&bytes.writers, &bytes.cache_grants[0], 2)
+            let beside = bytes.forms_beside(own);
+            (&bytes.writers, beside, &bytes.cache_grants[0], 2)
         };
         let grant = || grant.load(AtomicOrdering::Relaxed);
         // At half a step: a reading leaves a whole one, and asked at that the
         // room was read at every block built.
-        // The forms beside the writer's cache are of its grant too.
-        let beside = if self.counted {
-            0
-        } else {
-            bytes.forms_beside(own)
-        };
         let held = held.load(AtomicOrdering::Relaxed) + beside;
         let near = held + bytes.cache_seed() as usize / 2 > grant();
         if own > 0 && near && grant() < own {
