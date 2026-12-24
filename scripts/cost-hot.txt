@@ -395,3 +395,18 @@ scan_at_probe::scans
 # open that takes flags: 26 instructions a file, in a function of its own.
 +merge: supdb::bytes::MmapBytes::open_store 0.02
 +land: supdb::bytes::MmapBytes::open_store 0.0105
+# What a scan says it walked, once a scan, so that forms nobody scans can be
+# told and given up: a price of about a thousandth for what pays the wait back.
++scan: supdb::db::Reader::scan 11.13
++scan: supdb::db::Reader::say_walked 0.311
++scan_long: supdb::db::Reader::scan 12.97
++scan_long: supdb::db::Reader::say_walked 4.921
++land: supdb::db::Reader::scan 0.0011
+# Once a state replaced and once a hand of the upkeep: a trim is owed for the
+# published copies a state held, and asked once none stands; an ask for want
+# of scans is answered where the commit keeps the forms.
++land: supdb::db::Shared::trim_swept 0.0053
++land: supdb::db::retire_state 0.001
++land_many: supdb::db::Shared::trim_swept 0.0105
++commit_durable: supdb::db::Db::finish_hand 0.0011
++commit_buffered: supdb::db::Db::finish_hand 0.0011
