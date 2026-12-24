@@ -681,6 +681,35 @@ fn the_builds_time_is_reported_to_the_selector() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A store at rest that keeps the form files of a form it left wakes to
+/// retire them: a sleep with no deadline would keep them for good.
+#[test]
+fn a_store_at_rest_wakes_to_retire_the_form_files_it_kept() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-zretire-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        publish_in_background: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let MaintHome::Here(m) = &mut db.maint else {
+        panic!("the segment work is the writer's here");
+    };
+    assert_eq!(m.clock_due(), None, "the premise: nothing else is due");
+    let hour = std::time::Duration::from_secs(3600);
+    let at = m.z_now() + hour;
+    m.zsel = zselect::ZSelect::retaining(at);
+    let due = m.clock_due().expect("a deadline");
+    assert!(
+        due <= hour && due >= at.saturating_sub(m.z_now()),
+        "{due:?}"
+    );
+    m.zsel = zselect::ZSelect::retaining(std::time::Duration::ZERO);
+    assert_eq!(m.clock_due(), Some(std::time::Duration::ZERO));
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A build at a merge's finish that panics gives its slot back as it
 /// unwinds (`ZFinishEnd`): the count of builds in flight is back to
 /// nothing, its name off the list, the wait for every build ends, and

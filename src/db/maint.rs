@@ -686,7 +686,8 @@ impl Maint {
     /// partitions to weigh; and the idle plan's look for a scan
     /// (`Options::merge_plan_idle`), where the store holds what a plan
     /// would merge -- pieces, or a partition due by itself
-    /// (`Reader::bare_due`). A scan asks nothing of the segment work: a
+    /// (`Reader::bare_due`); and the retiring of the form files kept since
+    /// the form was left (`ZSelect::retires_at`). A scan asks nothing of the segment work: a
     /// question at a scan's count was two to four instructions a scan by
     /// `cost`, and a store that holds nothing a plan merges has nothing
     /// for a scan to start. None where nothing is.
@@ -710,10 +711,8 @@ impl Maint {
                     .map(|t| SHORT_LOOK_PERIOD.saturating_sub(t.elapsed()))
             })
             .flatten();
-        match (plan, short) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let retire = (self.zsel.retires_at()).map(|at| at.saturating_sub(self.z_now()));
+        [plan, short, retire].into_iter().flatten().min()
     }
 
     /// `poll_floor` for the second form's settle, which waits for the
