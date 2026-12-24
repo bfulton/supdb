@@ -483,13 +483,23 @@ fn find(p: &Path) -> Option<usize> {
     session_of(&state(), p)
 }
 
+/// Whether a call is one of those an open gives a file's cached pages back
+/// by. They are no steps where no rule says what is (`Session::count_only`):
+/// a cut before one leaves what a cut before the call after it leaves, and
+/// how many there are is the kernel's to say, by the pages it has written
+/// out, so that a call behind them would be a step of one number in one life
+/// and of another in the next, and a matrix of cuts by number would miss it.
+fn an_ask(what: &str) -> bool {
+    what.starts_with("dropped") || what == "sync_file_range"
+}
+
 /// A step of session `sid`: counted, trailed, and the cut taken first
 /// where it falls here.
 fn step(sid: usize, what: &str, p: &Path) -> Option<i32> {
     let (cut, fault) = {
         let mut st = state();
         let s = st.sessions.get_mut(sid).and_then(|s| s.as_mut())?;
-        let counted = s.counted.as_mut().is_none_or(|f| f(what, p));
+        let counted = s.counted.as_mut().map_or(!an_ask(what), |f| f(what, p));
         s.steps += u64::from(counted);
         if s.trail.len() >= TRAIL {
             s.trail.drain(..TRAIL / 2);

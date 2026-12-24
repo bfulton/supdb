@@ -1716,9 +1716,8 @@ impl Wal {
             id,
             paged,
             durable,
-            // What the walk ended at: this process has synced none of it, and
-            // its first sync of the log covers all of it, this file's
-            // commits and those of a file before it.
+            // What the walk ended at, which the open that walked it made
+            // durable: this file's commits and those of a file before it.
             handed: seq.max(durable),
             #[cfg(feature = "cipher")]
             laid: Vec::new(),
@@ -2349,8 +2348,12 @@ impl Wal {
             };
             self.laid.clear();
             let end = if self.paged {
-                let (end, laid) =
-                    wal_lay(&mut self.laid, written, &self.sealed, self.id, self.durable);
+                let names = self.durable;
+                debug_assert!(
+                    names >= self.named.1,
+                    "a sealed log's headers never name less than they did"
+                );
+                let (end, laid) = wal_lay(&mut self.laid, written, &self.sealed, self.id, names);
                 pages += laid;
                 end
             } else {
@@ -2573,7 +2576,7 @@ impl Wal {
     }
 
     /// Under a cipher, this file's own head noted, where the store begins it
-    /// or an open goes on in it (`note_taken`), and again once a sync has covered it.
+    /// or an open goes on in it (`note_taken`).
     #[inline]
     pub(super) fn note_begun(&self) {
         #[cfg(feature = "cipher")]
@@ -2588,6 +2591,25 @@ impl Wal {
     pub(super) fn note_taken(&mut self, synced: bool) {
         self.head_synced = synced && self.written > self.head;
         self.note_begun();
+        if self.head_synced {
+            Wal::note_synced(&self.path);
+        }
+    }
+
+    /// Under a cipher, the log file at `path` synced, noted for the slots
+    /// (`vault::Vault::note_log_synced`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_synced(path: &Path) {
+        #[cfg(feature = "cipher")]
+        {
+            let id = path.file_name().and_then(|n| Db::log_id(n.to_str()?));
+            if let (Some(v), Some(id)) = (path.parent().and_then(vault::under), id) {
+                v.note_log_synced(id);
+            }
+        }
+        #[cfg(not(feature = "cipher"))]
+        let _ = path;
     }
 
     #[cfg(feature = "cipher")]
@@ -2613,11 +2635,11 @@ impl Wal {
         );
         self.file.plain().sync_data_at(&self.path, self.written)?;
         self.synced = self.written;
-        // Said again to the slots that may come to say this file's head: a
-        // header lost past here is no power cut's (`Db::log_refusal`).
+        // Said to the slots that come to say a place in this file: a header
+        // lost past here is no power cut's (`Db::log_refusal`).
         #[cfg(feature = "cipher")]
         if !std::mem::replace(&mut self.head_synced, true) {
-            self.note_begun();
+            Wal::note_synced(&self.path);
         }
         // What a page begun from here names: every commit handed to this
         // file is on the device, and its only caller syncs every file
@@ -2654,7 +2676,8 @@ impl Wal {
     }
 
     /// The header of page `page` of this file, naming `names`. Every header
-    /// laid in a file after its first is made here, and none names less
+    /// laid in a file after its first is made here, but those of the pages a
+    /// sealed record begins (`Wal::write_sealed`), and none names less
     /// than one before it did: page 0's is written again while the file
     /// ends in it, and one that named less would take back the only word
     /// that what was named had been on the device.
@@ -3407,7 +3430,7 @@ impl Wal {
             any = true;
         }
         if any {
-            vault::sync_dir(dir).map_err(|e| {
+            Db::sync_names(dir).map_err(|e| {
                 vault::reworded(
                     &e,
                     format!(

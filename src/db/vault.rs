@@ -4495,6 +4495,13 @@ impl Vault {
         lock(&self.places).heads.insert(head.id, head);
     }
 
+    /// The log file `id` synced by this process, for every place in it and
+    /// its head, noted before or after: a slot written from here says so
+    /// (`Place::synced`).
+    pub(crate) fn note_log_synced(&self, id: u64) {
+        lock(&self.places).synced.insert(id);
+    }
+
     /// A test's: the place a slot that covers up to `covered` and needs the
     /// log from the file `needs_log` on would say. Its one caller is a Linux
     /// test's.
@@ -4729,8 +4736,9 @@ pub(crate) struct Place {
     /// was taken for or one above it. A log that held commits below it in
     /// the process then (`Wal::spill`) may write them behind the place.
     pub(crate) exact: bool,
-    /// Whether a sync of the file had returned when the place was taken: a
-    /// power cut after that does not take the file's header.
+    /// Whether a sync of the file had returned when the slot was written, of
+    /// a place a slot says, or when the place was taken: a power cut after
+    /// that does not take the file's header.
     pub(crate) synced: bool,
 }
 
@@ -4805,6 +4813,9 @@ struct Places {
     /// The head of each log file a slot may come to need, by its id
     /// (`Vault::note_head`).
     heads: std::collections::BTreeMap<u64, Place>,
+    /// The log files a sync of this process's has covered
+    /// (`Vault::note_log_synced`), of those a slot may come to need.
+    synced: std::collections::BTreeSet<u64>,
 }
 
 #[cfg(feature = "cipher")]
@@ -4838,9 +4849,10 @@ impl Places {
             self.said = s;
         }
         self.heads.retain(|&id, _| id >= needs_log);
+        self.synced.retain(|&id| id >= needs_log);
         let place = self.of(covered)?;
         if place.id >= needs_log {
-            return Some(place);
+            return Some(self.with_sync(place));
         }
         let head = self.heads.range(needs_log..).next().map(|(_, h)| h);
         debug_assert!(
@@ -4848,13 +4860,21 @@ impl Places {
             "{head:?} is the first head noted from file {needs_log} on, and does not follow \
              {place:?}, which a slot covers to {covered}"
         );
-        Some(
-            head.filter(|h| h.tag == place.tag)
-                .map_or(place, |&head| Place {
-                    exact: place.exact,
-                    ..head
-                }),
-        )
+        Some(head.filter(|h| h.tag == place.tag).map_or(place, |&head| {
+            self.with_sync(Place {
+                exact: place.exact,
+                ..head
+            })
+        }))
+    }
+
+    /// `p`, on the device where a sync of its file since it was noted says
+    /// so.
+    fn with_sync(&self, p: Place) -> Place {
+        Place {
+            synced: p.synced || self.synced.contains(&p.id),
+            ..p
+        }
     }
 }
 
@@ -5816,6 +5836,16 @@ impl File {
         match self.kept() {
             Kept::Os(f) => f.set_len(len),
             Kept::Ext(x) => x.set_len(len),
+        }
+    }
+
+    /// The names the file has in its filesystem; none for a file of a
+    /// store's data file, whose table holds it.
+    pub(crate) fn links(&self) -> Result<Option<u64>> {
+        use std::os::unix::fs::MetadataExt;
+        match self.kept() {
+            Kept::Os(f) => Ok(Some(f.metadata()?.nlink())),
+            Kept::Ext(_) => Ok(None),
         }
     }
 
@@ -7240,8 +7270,10 @@ pub(crate) fn guard_path(path: &Path) -> PathBuf {
 pub(crate) const GUARD_SUFFIX: &str = ".guard";
 
 /// The empty file a store leaves where it kept a directory failure it could
-/// not guard (`Db::guard_names`): the next open makes an entry anew for every
-/// log file and run temp name it lists, syncs the directory and removes it.
+/// not guard (`Db::guard_names`), or where an open's own sync of the directory
+/// failed (`Db::sync_names`): the next open makes an entry anew for every log
+/// file, run temp name and range's note it lists, syncs the directory and
+/// removes it.
 pub(crate) const DIR_LOST_MARK: &str = "dir-lost";
 
 /// A second directory entry made for the file at `path`, a hard link
@@ -7343,6 +7375,24 @@ fn unguard(path: &Path) -> Result<()> {
     gs.swap_remove(i);
     GUARDED.store(gs.len(), Ordering::Relaxed);
     Ok(())
+}
+
+/// The file at `path`, which holds what the store's history does not,
+/// emptied and synced and then removed: its name may come back at a power
+/// cut that loses the removal, and holds nothing then. One that has another
+/// name than its guard is removed as it stands, since its bytes are that
+/// name's too: a copy of the store made by links.
+#[cold]
+#[inline(never)]
+pub(crate) fn remove_emptied(path: &Path) -> Result<()> {
+    unguard(path)?;
+    let f = open_write(path)?;
+    if f.links()? == Some(1) {
+        f.set_len(0)?;
+        f.sync_data()?;
+    }
+    drop(f);
+    remove_file(path)
 }
 
 /// `std::fs::rename`.
@@ -8567,6 +8617,26 @@ pub(crate) mod tests {
         let e = e.expect("mapped a file that may not be read");
         assert_eq!(e.raw_os_error(), Some(libc::EACCES), "{e}");
         assert!(!e.to_string().contains(MAPS), "{e}");
+    }
+
+    /// `remove_emptied` takes the bytes of a file with one name, which a
+    /// handle still open on it reads as gone, and leaves those of a file
+    /// something else names too: a copy of the store made by links.
+    #[test]
+    fn a_file_removed_emptied_keeps_the_bytes_another_name_holds() {
+        let p = std::env::temp_dir().join(format!("supdb-next-emptied-{}", std::process::id()));
+        let kept = p.with_extension("kept");
+        std::fs::write(&p, b"bytes").unwrap();
+        let held = std::fs::File::open(&p).unwrap();
+        remove_emptied(&p).unwrap();
+        assert!(!p.exists());
+        assert_eq!(held.metadata().unwrap().len(), 0, "one name: emptied");
+        std::fs::write(&p, b"bytes").unwrap();
+        std::fs::hard_link(&p, &kept).unwrap();
+        remove_emptied(&p).unwrap();
+        assert!(!p.exists());
+        assert_eq!(std::fs::read(&kept).unwrap(), b"bytes", "another's");
+        std::fs::remove_file(&kept).unwrap();
     }
 
     /// A name past what a directory takes stands there under its kind,

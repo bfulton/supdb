@@ -1919,15 +1919,6 @@ impl Db {
         self.fail_log_sync |= FAIL_KEEP_LOOSE;
     }
 
-    /// A test's: the store keeps no handle of a log file a rotation left
-    /// loose, as where the process had no descriptor left to keep one by
-    /// (`rotate_wal_as`), so the next sync by policy opens it by its name.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn drop_loose_wal_files(&mut self) {
-        self.loose_wal_files.clear();
-    }
-
     /// A test's: under a cipher, the record at `record` (from 0) among the
     /// records of the live log's next sealed write fails to be written,
     /// those before it on the file, as a write refused part way through a
@@ -2821,7 +2812,7 @@ impl Db {
         unsafe {
             drop(std::ptr::read(&me.dir_held));
             drop(std::ptr::read(&me.wal.file));
-            drop(std::ptr::read(&me.loose_wal_files));
+            drop(std::ptr::read(&me.loose_wals));
             // The runs of ordered ingest: the one open, its writer's file
             // and the thread that syncs beside it, which stops without a
             // sync (`WriterHelper::stop`), and those closed loose.

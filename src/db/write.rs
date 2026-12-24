@@ -916,6 +916,19 @@ impl Db {
         format!("cov-{a:016}-{b:016}")
     }
 
+    /// An open's sync of the store's directory. One that fails leaves the
+    /// mark that says so (`vault::DIR_LOST_MARK`): the names the failure was
+    /// for read as there until the machine stops, a sync asked again answers
+    /// `Ok` over them, and the next open makes each anew. The mark itself
+    /// asks for no sync, since past a stop the directory reads as the device
+    /// has it. Where the directory takes no new entry, nothing more is
+    /// promised than without it.
+    pub(super) fn sync_names(dir: &Path) -> Result<()> {
+        vault::sync_dir(dir).inspect_err(|_| {
+            let _ = vault::create(dir.join(vault::DIR_LOST_MARK));
+        })
+    }
+
     pub(super) fn cov_range(name: &str) -> Option<(u64, u64)> {
         let (a, b) = name.strip_prefix("cov-")?.split_once('-')?;
         let (a, b) = (a.parse::<u64>().ok()?, b.parse::<u64>().ok()?);
@@ -939,7 +952,7 @@ impl Db {
                 f.write_all(&note)?;
                 f.sync_data()?;
             }
-            vault::sync_dir(dir)?;
+            Db::sync_names(dir)?;
         }
         Ok(())
     }
@@ -1109,7 +1122,7 @@ impl Db {
         // Where links are refused the piece is a copy, synced before it
         // has its name.
         Db::name_run(dir, id, tmp, &name, None)?;
-        vault::sync_dir(dir)?;
+        Db::sync_names(dir)?;
         // What the finish's pass over the keys composed, for this open's
         // own open of the piece (`Seg::open_landed`): the walk held every
         // record to its marker and the finish read the section back for
@@ -1607,8 +1620,8 @@ impl Db {
             // and a cut that lost the removal would bring the run back
             // inside them, as it would a log past the end of history.
             if run.is_empty() {
-                vault::remove_file(&tmp)?;
-                vault::sync_dir(dir)?;
+                vault::remove_emptied(&tmp)?;
+                Db::sync_names(dir)?;
                 break;
             }
             let held = heard.iter().position(|(n, _)| tmp.ends_with(n));

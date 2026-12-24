@@ -1079,6 +1079,16 @@ impl FormsCell {
     }
 }
 
+/// A log file a size rotation closed with frames no sync has covered
+/// (`Db::rotate_wal_as`), and the description it was written through, kept to
+/// its sync (`Db::sync_wal`): a writeback error recorded on the file is told
+/// once to the descriptions open then, and one opened after the last of them
+/// closed may be told nothing.
+pub(super) struct LooseWal {
+    pub(super) path: PathBuf,
+    pub(super) file: vault::File,
+}
+
 pub struct Db {
     pub(super) r: Reader,
     /// The store's writer as a value, lent to every write of its tables'
@@ -1107,12 +1117,7 @@ pub struct Db {
     /// leaves none, having synced what it replayed. Synced by the first
     /// sync by policy after them, ahead of the live file, unless a landing
     /// retires them first.
-    pub(super) loose_wals: Vec<PathBuf>,
-    /// The description each loose file of this process's was written
-    /// through, kept to its sync (`sync_wal`): a writeback error recorded
-    /// on the file is told once to the descriptions open then, and one
-    /// opened after the last of them closed may be told nothing.
-    pub(super) loose_wal_files: Vec<(PathBuf, vault::File)>,
+    pub(super) loose_wals: Vec<LooseWal>,
     /// The runs of ordered ingest that closed with commits no sync had
     /// covered (`LooseRun`), oldest first: synced by the first sync by
     /// policy after them, as the loose files are.

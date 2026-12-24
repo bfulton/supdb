@@ -4382,16 +4382,14 @@ fn damage_a_header_names_is_refused_beside_an_empty_temp_name_and_nothing_touche
 /// What an open replays is named by the log's headers as soon as this life
 /// has made it durable: damage in a commit synced before a reopen is
 /// refused once one commit stands behind the sync that covered it, as it is
-/// without the reopen. Under `Always` the open itself is that sync; under
-/// `EveryN` the first `sync` is, with nothing written since the open, or the
-/// open where it synced the log to cut a torn tail.
+/// without the reopen. The open itself is that sync, under every policy.
 #[test]
 fn damage_in_a_commit_replayed_and_synced_is_refused_past_one_commit() {
     let count = SyncPolicy::EveryN(u32::MAX);
-    for (what, reopened, syncs) in [
-        ("always", SyncPolicy::Always, false),
-        ("by count", count, true),
-        ("torn tail", count, true),
+    for (what, reopened) in [
+        ("always", SyncPolicy::Always),
+        ("by count", count),
+        ("torn tail", count),
     ] {
         let d = scratch("named-replayed");
         let opts = |sync| Options {
@@ -4421,9 +4419,6 @@ fn damage_in_a_commit_replayed_and_synced_is_refused_past_one_commit() {
         if what == "torn tail" {
             let is = std::fs::read(&log).unwrap().len();
             assert!(is < was, "premise: the open cut the tail");
-        }
-        if syncs {
-            db.sync().unwrap();
         }
         db.put(&key(1_000), &VALUE);
         db.commit().unwrap();

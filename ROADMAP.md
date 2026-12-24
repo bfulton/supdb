@@ -832,11 +832,12 @@ such citation to its commit.
   removal is decided under the lock, and a test cuts the put back at each
   remove and runs a second creator across its end.
 - [ ] **One walk of the log at an open over a run.** Where a run of
-  ordered ingest stands beside a log whose page headers name past the
-  slot, the open walks the log three times: touching nothing, to hold the
-  headers to where the history ends before it takes the run
+  ordered ingest stands beside a log, the open walks the log three times:
+  touching nothing, to decide which of the runs left are the store's and to
+  hold the page headers to where the history ends before it takes one
   (`Db::log_named_past_runs`); to find where the runs lie in the history;
-  and to replay. Each maps the files again. No row of the suite makes the
+  and to replay. Beside a range alone, or with something to remove or
+  finish and no run, it walks it twice. Each maps the files again. No row of the suite makes the
   shape, a store killed with a run open and megabytes of log behind it.
   Done when such an open walks its log once before the replay, counted
   (`SealWaits::log_dry_walks` beside a count of the runs' walk), and a

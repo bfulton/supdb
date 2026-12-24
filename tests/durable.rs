@@ -1587,6 +1587,28 @@ fn a_write_on_a_condition_answers_the_failure_the_store_keeps() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// What a test's failed sync loses (`Db::fail_next_wal_sync`) is what no
+/// sync covered: after a reopen, the commits of this life past the open's
+/// own sync, and none of those the open read back and made durable.
+#[test]
+fn a_failed_sync_after_a_reopen_loses_nothing_the_open_made_durable() {
+    let d = scratch("dur-walsync-reopened");
+    let opts = common::files(base());
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    put_commit(&mut db, "a", "A").unwrap();
+    db.crash();
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    reads(&db, "a", "A", "the premise, replayed");
+    db.fail_next_wal_sync();
+    assert!(put_commit(&mut db, "b", "B").is_err(), "the premise");
+    db.crash();
+    let db = Db::open(&d, opts).unwrap();
+    reads(&db, "a", "A", "what the open made durable");
+    assert!(read_vec(&db, b"b").is_empty(), "what no sync covered");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A failed fdatasync of the log is kept: every commit, sync, flush and
 /// transaction after it answers with it while reads go on; the close
 /// answers it too and seals nothing; and the store reopens at a prefix of
@@ -16294,7 +16316,7 @@ fn dl_synced_of(db: &Db, files: &[PathBuf]) -> usize {
 }
 
 /// A store whose log rotated by size with its commits unsynced: the older
-/// file loose and held by no handle, so a sync opens it, and the `due`-th commit after the rotation the first its
+/// file loose, and the `due`-th commit after the rotation the first its
 /// policy syncs. The policy is `EveryN` of the commits a rotation takes,
 /// counted on a store of the same writes, and `due`. The segments' write
 /// piece is `piece` bytes. Returns the store, its options and the keys
@@ -16336,33 +16358,34 @@ fn dl_rotated_loose(d: &Path, piece: usize, due: u32) -> (Db, Options, Vec<Vec<u
         "the premise, a loose rotation"
     );
     assert_eq!(db.levels(), (0, 0), "the premise, nothing sealed");
-    db.drop_loose_wal_files();
     let logged = (0..n).map(|i| format!("a{i:07}").into_bytes()).collect();
     (db, opts, logged)
 }
 
 /// Behind a log that rotated with its commits unsynced, a run's first
-/// commit is due and syncs the log first; where that sync cannot open the loose file -- an error of the open, which nothing keeps
-/// -- the commit answers it with nothing of the run synced and its batch
+/// commit is due and syncs the log first; where that sync cannot open the
+/// live file to say that nothing before it is loose (`Wal::chain`) -- an
+/// error of the open, which nothing keeps -- the commit answers it with nothing of the run synced and its batch
 /// dropped, the run gone with it; the next batch in order commits, a
 /// sync acknowledges it, the log first, and a power cut after it keeps every
 /// key of that batch and of the log before it and none of the dropped one.
 #[test]
-fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_drops_its_batch() {
+fn a_runs_due_commit_whose_log_sync_could_not_open_the_live_file_drops_its_batch() {
     let d = scratch("dur-duelog-unopened-always");
     let crash = scratch("dur-duelog-unopened-always-crash");
     let (mut db, opts, logged) = dl_rotated_loose(&d, SegmentOptions::default().write_piece, 1);
     let loose = dl_closed_logs(&d, &db);
     assert!(!loose.is_empty(), "the premise, a closed log file");
     assert!(db.wal_unsynced(), "the premise, the log owes a sync");
+    let live = [db.wal_durable().0];
     db.hold_seal_durable(true);
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         db.seal().unwrap();
-        dl_break(&loose);
+        dl_break(&live);
         let r = sr_commits_answer(&mut db, 0, 10);
-        dl_mend(&loose);
+        dl_mend(&live);
         match r {
-            Ok(()) => panic!("the due commit answered Ok where the loose file would not open"),
+            Ok(()) => panic!("the due commit answered Ok where the live file would not open"),
             Err(e) => assert_ne!(
                 e.as_io().kind(),
                 std::io::ErrorKind::NotFound,
@@ -16375,9 +16398,9 @@ fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_drops_its_batch(
             "the run that held no commit is gone with the batch dropped"
         );
         assert_eq!(
-            dl_synced_of(&db, &loose),
+            dl_synced_of(&db, &live),
             0,
-            "the premise, the loose file unsynced"
+            "the premise, the live file unsynced"
         );
         let h = db.reader().unwrap();
         assert!(
@@ -16393,7 +16416,7 @@ fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_drops_its_batch(
             .unwrap_or_else(|e| panic!("a sync acknowledges it: {e}"));
         assert!(
             dl_synced_of(&db, &loose) > 0,
-            "the next sync left the loose file before it"
+            "no sync covered the loose file before it"
         );
         dl_power_cut(&db, &d, &crash, &[]);
     }));
@@ -16453,8 +16476,8 @@ const DW_PIECE: u64 = 4096;
 /// A run's batch that reaches the file whole, its marker with it, and
 /// whose commit then fails at a step nothing keeps: the batch ends on a
 /// write piece's boundary, so the writer has written all of it before the
-/// due commit's sync of the log, which cannot open a file a rotation left
-/// loose. `before` batches of the run are committed first, under a policy
+/// due commit's sync of the log, which cannot open the live file to write
+/// its header again (`Wal::chain`). `before` batches of the run are committed first, under a policy
 /// that syncs none of them, so the run holds a commit (`n > 0`) or none.
 /// The batch is dropped (`Db::unwrite_run_batch`): the run's file cut to
 /// its last commit behind a sync, or, with none, emptied behind one
@@ -16496,8 +16519,11 @@ fn dw_whole_batch_cut(tag: &str, due: u32, before: u32) {
         "{tag}: the premise, the batch and its marker end on a write piece's boundary"
     );
     let (mut db, opts, logged) = dl_rotated_loose(&d, DW_PIECE as usize, due);
-    let loose = dl_closed_logs(&d, &db);
-    assert!(!loose.is_empty(), "{tag}: the premise, a closed log file");
+    assert!(
+        !dl_closed_logs(&d, &db).is_empty(),
+        "{tag}: the premise, a closed log file"
+    );
+    let live = [db.wal_durable().0];
     // The trace is kept by the path the store was given, not the
     // filesystem's name for it, which differ where a temp directory
     // stands behind a link.
@@ -16515,12 +16541,12 @@ fn dw_whole_batch_cut(tag: &str, due: u32, before: u32) {
         }
         let dropped = db.seal_waits().batches_dropped;
         let _ = Db::trace_dir_io(&real_d, true);
-        dl_break(&loose);
+        dl_break(&live);
         let r = dw_batch(&mut db, to, pad);
-        dl_mend(&loose);
+        dl_mend(&live);
         match r {
             Ok(()) => {
-                panic!("{tag}: the due commit answered Ok where the loose file would not open")
+                panic!("{tag}: the due commit answered Ok where the live file would not open")
             }
             Err(e) => assert_ne!(
                 e.as_io().kind(),
@@ -16537,6 +16563,14 @@ fn dw_whole_batch_cut(tag: &str, due: u32, before: u32) {
             d.join(&name).exists(),
             to > 0,
             "{tag}: the premise, a run with a commit stands and one without is gone"
+        );
+        // A run closed with a commit owes the live file's header a word of
+        // it, which could not be written either: the next call answers that
+        // failure and makes the step again.
+        assert_eq!(
+            db.commit().is_err(),
+            to > 0,
+            "{tag}: the step owed is answered once"
         );
         sr_commits_answer(&mut db, 1000, 1010)
             .unwrap_or_else(|e| panic!("{tag}: the next batch in order: {e}"));
@@ -22396,7 +22430,7 @@ fn a_due_commits_batch_is_read_by_no_handle_when_a_step_of_its_barrier_fails() {
         put_until_rotated(&mut Db::create(&probe, shape(SyncPolicy::EveryN(u32::MAX))).unwrap());
     let _ = std::fs::remove_dir_all(&probe);
     // The loose file is synced through the description that wrote it
-    // (`Db::loose_wal_files`), not opened again: its sync's failure is the
+    // (`Db::loose_wals`), not opened again: its sync's failure is the
     // first step, and no open is made to fail.
     type Step = (&'static str, fn(&mut Db));
     let steps: [Step; 2] = [

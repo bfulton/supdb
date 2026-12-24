@@ -968,7 +968,6 @@ impl Db {
                 wal_id: 0,
                 closed_wals: Vec::new(),
                 loose_wals: Vec::new(),
-                loose_wal_files: Vec::new(),
                 loose_runs: Vec::new(),
                 drain_run: None,
                 mem_bytes: 0,
@@ -1519,7 +1518,7 @@ impl Db {
             listed.retain(|n| !n.ends_with(vault::GUARD_SUFFIX));
             listed.sort_unstable();
             if restored {
-                vault::sync_dir(dir)?;
+                Db::sync_names(dir)?;
             }
         }
         // A segment whose name is past what a directory takes stands
@@ -1689,14 +1688,15 @@ impl Db {
             &mut open_synced,
             &mut wal_opened,
         )?;
-        // The last life kept a directory failure it could not guard
-        // (`vault::DIR_LOST_MARK`): its names, seen here in the kernel's cache, may
-        // be ones the failed fsync dropped, which an fsync through this
-        // open's descriptor says nothing of. Each log file and run temp
-        // name gets a guard, a new entry the sync after it covers -- or,
-        // where links are refused, its own entry made anew, and where a
-        // guard stands, which may be another name a failed sync dropped, the
-        // guard's -- before the mark goes.
+        // The last life kept a directory failure it could not guard, or an
+        // open's own sync of the directory failed (`vault::DIR_LOST_MARK`):
+        // the names, seen here in the kernel's cache, may be ones the failed
+        // fsync dropped, which an fsync through this open's descriptor says
+        // nothing of. Each log file and run temp name gets a guard, a new
+        // entry the sync after it covers -- or, where links are refused, its
+        // own entry made anew, and where a guard stands, which may be another
+        // name a failed sync dropped, the guard's -- and a range's note its
+        // own entry made anew, before the mark goes.
         if listed.iter().any(|n| n == vault::DIR_LOST_MARK) {
             for n in &listed {
                 if Db::log_id(n).is_some() || Db::run_id(n).is_some() {
@@ -1709,6 +1709,8 @@ impl Db {
                         vault::Linked::Made => {}
                         vault::Linked::NoLinks(_) => vault::renew_entry(&file)?,
                     }
+                } else if Db::cov_range(n).is_some() {
+                    vault::renew_entry(&dir.join(n))?;
                 }
             }
             vault::sync_dir(dir)?;
@@ -1724,8 +1726,11 @@ impl Db {
         manifest_make_slots(dir, opts.fail_open_dir_sync(), true)?;
         // A name an earlier open linked to a run it finished and named in no
         // slot, before the run is taken again below: the run's temp name is
-        // the same file. The other segments no slot names go once those the
-        // slot names have opened (`unnamed`, below).
+        // the same file. But one that is all that says where its run starts
+        // (`Db::run_start_by_name`) stands until the finish has written the
+        // run a note and a slot names its piece (`placing`). The other
+        // segments no slot names go once those the slot names have opened
+        // (`unnamed`, below).
         let linked = |name: &String| {
             Db::name_id(name).is_some_and(|id| {
                 let tmp = format!("direct-{id:08}.tmp");
@@ -1736,8 +1741,15 @@ impl Db {
             .iter()
             .filter(|n| !named.has(n))
             .partition(|n| linked(n));
+        let mut placing: Vec<&String> = Vec::new();
         for name in relinked {
-            let _ = vault::remove_file(dir.join(name));
+            let run = Db::name_id(name).expect("a linked name has its run's id");
+            let tmp = dir.join(format!("direct-{run:08}.tmp"));
+            if SegmentWriter::run_start_of(&tmp)?.is_none() {
+                placing.push(name);
+            } else {
+                let _ = vault::remove_file(dir.join(name));
+            }
         }
         let unnamed: Vec<String> = unnamed.into_iter().cloned().collect();
         // And the temp names of a seal or a merge a crash or a failure left:
@@ -1773,7 +1785,7 @@ impl Db {
             // slot naming it was (`manifest_image`).
             if !pending.is_empty() && held.is_none() {
                 Db::sync_pending(dir, &opts, &pending, &heard_pending, &mut open_synced)?;
-                vault::sync_dir(dir)?;
+                Db::sync_names(dir)?;
                 open_synced.push(".".into());
             }
             mseq += 1;
@@ -1903,9 +1915,17 @@ impl Db {
                 // open that took the run, and never unlinked it. The
                 // seals land in the order they were handed, so a manifest
                 // that covers a run's start covers its end.
-                Some((start, _))
-                    if start < sealed || covs.iter().any(|&(a, b)| a <= start && start < b) =>
-                {
+                Some((start, _)) if start < sealed => {
+                    let _ = vault::remove_file(&tmp);
+                }
+                // The range's note is made durable before the name goes: it
+                // may be what a killed open wrote and never synced, and a
+                // note a cut tears with the name gone refuses the store.
+                Some((start, _)) if covs.iter().any(|&(a, b)| a <= start && start < b) => {
+                    for &(a, b) in covs.iter().filter(|&&(a, b)| a <= start && start < b) {
+                        vault::sync_file(dir.join(Db::cov_name(a, b)), None)?;
+                    }
+                    Db::sync_names(dir)?;
                     let _ = vault::remove_file(&tmp);
                 }
                 // Named above what the manifest covers: an open took the
@@ -2009,20 +2029,23 @@ impl Db {
             Db::runs_left(at, left.into_iter())?;
             let cut = !runs.is_empty() || !noteless.is_empty();
             for (_, (_, tmp, _)) in std::mem::take(&mut runs) {
-                vault::remove_file(&tmp)?;
+                vault::remove_emptied(&tmp)?;
             }
             for tmp in std::mem::take(&mut noteless) {
-                vault::remove_file(&tmp)?;
+                vault::remove_emptied(&tmp)?;
             }
             if cut {
-                vault::sync_dir(dir)?;
+                Db::sync_names(dir)?;
             }
         }
         if !noteless.is_empty() {
             for tmp in std::mem::take(&mut noteless) {
-                vault::remove_file(&tmp)?;
+                vault::remove_emptied(&tmp)?;
             }
-            vault::sync_dir(dir)?;
+            Db::sync_names(dir)?;
+        }
+        for name in placing {
+            let _ = vault::remove_file(dir.join(name));
         }
         (slot, synced) = (slots.slot, slots.synced);
         let mut wal_ids = Db::log_ids(&listed);
@@ -2352,8 +2375,8 @@ impl Db {
         for p in &spare_extra {
             let _ = vault::remove_file(p);
         }
-        for &later in &wal_later {
-            vault::remove_file(Db::wal_path(dir, later))?;
+        for &later in wal_later.iter().rev() {
+            vault::remove_emptied(&Db::wal_path(dir, later))?;
         }
         // And behind a barrier before any frame of this life: a log past
         // the end holds frames of a life a cut took back, at sequences this
@@ -2361,7 +2384,7 @@ impl Db {
         // to be read after them once those frames are durable. A spare a
         // cut brings back is removed by the next open again.
         if !wal_later.is_empty() {
-            vault::sync_dir(dir)?;
+            Db::sync_names(dir)?;
         }
         // The same for ordered indexes, which outlive their segment by a
         // crash window at either end: written before a seal's rename, and
@@ -2609,7 +2632,7 @@ impl Db {
                 wal_opened.push((wal_id, f.sync_data().map(|()| valid_len)?));
                 cut = true;
                 if applied.get(live_wal) == Some(&true) && !log_synced.contains(&wal_id) {
-                    vault::sync_dir(dir)?;
+                    Db::sync_names(dir)?;
                     open_synced.push(".".into());
                 }
             }
@@ -3125,7 +3148,6 @@ impl Db {
             wal_id,
             closed_wals: Vec::new(),
             loose_wals: Vec::new(),
-            loose_wal_files: Vec::new(),
             loose_runs: Vec::new(),
             drain_run: None,
             mem_bytes,

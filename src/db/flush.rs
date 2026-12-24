@@ -1548,9 +1548,9 @@ impl Db {
     /// supposed to remove, back through the side door.
     ///
     /// What the open replayed from the log is in the drain's segment like
-    /// any other commit, and while the log holds frames no sync covered,
-    /// replayed ones among them, the flush answers only once the slot that
-    /// names the segment is synced.
+    /// any other commit, and while the log holds frames no sync covered
+    /// the flush answers only once the slot that names the segment is
+    /// synced.
     ///
     /// Where every write was durable before the flush -- under
     /// `SyncPolicy::Always`, or with the log synced by the flush itself --
