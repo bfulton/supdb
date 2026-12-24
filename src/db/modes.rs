@@ -297,6 +297,8 @@ pub(super) fn low_background(low: bool, class: &AtomicU64, level: &AtomicU64) {
 // The door (tests/data/door.txt): not a file: a thread's I/O class.
 #[allow(clippy::disallowed_methods)]
 pub(super) fn io_priority_class() -> (u64, u64) {
+    // SAFETY: a call with two integers, which reads and writes no memory of
+    // ours.
     #[cfg(target_os = "linux")]
     unsafe {
         let v = libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_int, 0 as libc::c_int);

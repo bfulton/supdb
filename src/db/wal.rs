@@ -2179,6 +2179,7 @@ impl Wal {
     #[cold]
     #[inline(never)]
     pub(super) fn put_back(&mut self, e: std::io::Error) -> std::io::Error {
+        let e = vault::said(e, "writing the log file", &self.path);
         if self.hold.is_none() {
             self.unframe_commit();
         }
@@ -2265,7 +2266,7 @@ impl Wal {
         // before its record's write (`LogCipher::seal_into`): put back
         // with the bytes where the write fails.
         let Some(last) = self.enc.as_ref().map(|e| e.next_link()) else {
-            return Err(err("a sealed write of a log in the clear"));
+            return Err(internal("a sealed write of a log in the clear"));
         };
         let mut at = from;
         let mut written = self.written;

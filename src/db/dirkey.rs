@@ -602,7 +602,8 @@ mod sys {
     }
 
     pub fn state(dir: &Path) -> crate::Result<DirState> {
-        let d = std::fs::File::open(dir)?;
+        let d =
+            std::fs::File::open(dir).map_err(|e| super::super::vault::said(e, "opening", dir))?;
         Ok(match policy(&d, dir)? {
             None => DirState::Plain,
             // A policy of the first version names its key another way and
@@ -615,7 +616,8 @@ mod sys {
     }
 
     pub fn protect(dir: &Path, key: &DirKey) -> crate::Result<()> {
-        let d = std::fs::File::open(dir)?;
+        let d =
+            std::fs::File::open(dir).map_err(|e| super::super::vault::said(e, "opening", dir))?;
         let refuse = |e: Error, doing: &str| super::refused(dir, &why(&e, doing));
         let want = ours(super::identifier(key));
         let has = policy(&d, dir)?;
@@ -640,7 +642,8 @@ mod sys {
     }
 
     pub fn unlock(dir: &Path, key: &DirKey) -> crate::Result<()> {
-        let d = std::fs::File::open(dir)?;
+        let d =
+            std::fs::File::open(dir).map_err(|e| super::super::vault::said(e, "opening", dir))?;
         let Some(has) = policy(&d, dir)? else {
             return Err(crate::Error::from(super::wrong_key(
                 dir,
@@ -724,7 +727,8 @@ mod sys {
 }
 
 /// What the kernel says of the directory at `dir`.
-pub fn state(dir: &Path) -> crate::Result<DirState> {
+pub fn state(dir: impl AsRef<Path>) -> crate::Result<DirState> {
+    let dir = dir.as_ref();
     sys::state(dir)
 }
 
@@ -745,7 +749,8 @@ pub fn state(dir: &Path) -> crate::Result<DirState> {
 /// keeps no count of who asked, so the key would go from under every other
 /// store of the user's that is open under it. The caller knows when the
 /// last has closed.
-pub fn lock(dir: &Path, key: &DirKey) -> crate::Result<bool> {
+pub fn lock(dir: impl AsRef<Path>, key: &DirKey) -> crate::Result<bool> {
+    let dir = dir.as_ref();
     sys::lock(dir, key)
 }
 

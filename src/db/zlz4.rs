@@ -868,6 +868,8 @@ unsafe fn decompress_in_with<const FLAT: u8>(
                 || unsafe { fast_loop::<true>(src, len, dst, &mut ip, &mut op, 0, olim, olim)? }
         } else if readable >= FAST_IN {
             let ilim = (readable - FAST_IN).min(len - 1);
+            // SAFETY: as above, with the reads bounded by `ilim`, `FAST_IN`
+            // short of the readable bytes, in place of the padding.
             unsafe { fast_loop::<false>(src, len, dst, &mut ip, &mut op, ilim, olim, olim)? }
         } else {
             false
@@ -1011,6 +1013,8 @@ unsafe fn decompress_more_with<const FLAT: u8>(
                     }
             } else if readable >= FAST_IN {
                 let ilim = (readable - FAST_IN).min(len - 1);
+                // SAFETY: as above, with the reads bounded by `ilim`, `FAST_IN`
+                // short of the readable bytes, in place of the padding.
                 unsafe { fast_loop::<false>(src, len, dst, &mut ip, &mut op, ilim, olim, ostop)? }
             } else {
                 false
@@ -1074,7 +1078,7 @@ unsafe fn fast_loop<const PADDED: bool>(
     // A long match's room: thirty-two bytes of moves past its end.
     let mlim = oend - 32;
     let (mut ip, mut op) = (*ipr, *opr);
-    // SAFETY, for the whole loop: the caller's room, and each move's source
+    // SAFETY: for the whole loop, the caller's room, and each move's source
     // in `dst` ends at or before its destination starts (`offset >= 8` for
     // a move of eight, `>= 16` for sixteen, `step >= 8` in `near_copy`).
     unsafe {
@@ -1335,7 +1339,7 @@ unsafe fn flat_loop(
     loop {
         let sp = src.as_ptr();
         let dp = dst.as_mut_ptr();
-        // SAFETY, for the turns: a turn starts at `op <= flim`, so its run's
+        // SAFETY: a turn starts at `op <= flim`, so its run's
         // move ends at `op + 64` and its match's at `op + lit + 64`, inside
         // `dst` with `lit <= 64`; it reads at most four bytes past its token
         // before the run is bounded, and its run's move ends sixty-four past

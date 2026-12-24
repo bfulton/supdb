@@ -3505,7 +3505,7 @@ fn a_callback_asks_anything_of_the_store_and_waits_for_nothing() {
                 db.sync().unwrap();
                 other.release();
                 // Refused in a store under a cipher, and at once.
-                match db.checkpoint(&copies.join(call)) {
+                match db.checkpoint(copies.join(call)) {
                     Ok(()) => assert!(!what.contains("cipher"), "{what}"),
                     Err(e) => assert!(
                         what.contains("cipher") && e.kind() == supdb::ErrorKind::Unsupported,

@@ -3976,7 +3976,7 @@ fn a_marked_segments_sync_reports_its_helpers_failed_sync() {
         fail_helper_syncs: Some(failed.clone()),
         ..Default::default()
     };
-    let mut w = SegmentWriter::create(&d.join("run.sup"), &opts).unwrap();
+    let mut w = SegmentWriter::create(d.join("run.sup"), &opts).unwrap();
     // A direct run's writer: records first, a marker a batch.
     w.set_inline_max(256);
     w.set_marks(true);
@@ -4039,7 +4039,7 @@ fn a_marked_segments_failed_sync_body() {
             write_piece: 4096,
             ..Default::default()
         };
-        let mut w = SegmentWriter::create(&d.join("run.sup"), &opts).unwrap();
+        let mut w = SegmentWriter::create(d.join("run.sup"), &opts).unwrap();
         w.set_inline_max(256);
         w.set_marks(true);
         for k in 0..100u32 {
@@ -4097,7 +4097,7 @@ fn an_unmarked_segments_failed_write_is_answered_where_it_happens() {
         write_piece: 4096,
         ..Default::default()
     };
-    let mut w = SegmentWriter::create(&d.join("seg.sup"), &opts).unwrap();
+    let mut w = SegmentWriter::create(d.join("seg.sup"), &opts).unwrap();
     w.set_inline_max(256);
     w.fail_next_write();
     let mut failed = false;
@@ -4496,7 +4496,7 @@ fn buffered() -> Options {
 /// The kill is a copy of the files at that instant, opened in place of
 /// the store (`killed`). Returns what life 1's syncs covered.
 fn life_one(d: &Path, opts: Options) -> Vec<(PathBuf, Option<u64>)> {
-    let mut db = Db::create(&made(d), opts).unwrap();
+    let mut db = Db::create(made(d), opts).unwrap();
     db.trace_wal_syncs(true);
     put_batch(&mut db, 'a', 100);
     db.sync().unwrap();
@@ -4830,7 +4830,7 @@ fn a_wait_for_forced_forms_answers_the_kept_failure_under_every_option() {
 /// covered, killed: two log files, the closed one loose, the live one's
 /// header saying so, both read back by the open out of the page cache.
 fn rotated_and_killed(d: &Path, opts: Options) -> (Vec<(PathBuf, Option<u64>)>, u32) {
-    let mut db = Db::create(&made(d), opts).unwrap();
+    let mut db = Db::create(made(d), opts).unwrap();
     db.trace_wal_syncs(true);
     let val = "x".repeat(100);
     let mut i = 0u32;
@@ -5042,7 +5042,7 @@ fn a_reopen_with_nothing_replayed_owes_its_log_no_sync() {
         for opts in [buffered(), base()] {
             let _ = std::fs::remove_dir_all(&d);
             let life1 = if how >= 3 { rotating() } else { buffered() };
-            let mut db = Db::create(&made(&d), life1).unwrap();
+            let mut db = Db::create(made(&d), life1).unwrap();
             put_batch(&mut db, 'a', 100);
             if how == 0 {
                 db.close().unwrap();
@@ -5509,7 +5509,7 @@ fn frames_behind_a_lost_first_sector_are_dropped_as_unsynced() {
             seal_max_pct: 0,
             ..base()
         };
-        let mut db = Db::create(&made(&d), always.clone()).unwrap();
+        let mut db = Db::create(made(&d), always.clone()).unwrap();
         let val = "x".repeat(100);
         let mut i = 0u32;
         while db.seal_waits().wal_rotations == 0 {
@@ -5577,7 +5577,7 @@ fn a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut() {
     };
     // Past its first page: refused, the directory as found.
     let d = scratch("dur-header-paged");
-    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    let mut db = Db::create(made(&d), opts.clone()).unwrap();
     for i in 0..40u32 {
         put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
     }
@@ -5607,7 +5607,7 @@ fn a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut() {
 
     // One page: nothing behind the sector says, and the file is set aside.
     let d = scratch("dur-header-aside");
-    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    let mut db = Db::create(made(&d), opts.clone()).unwrap();
     for i in 0..20u32 {
         put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
     }
@@ -5637,7 +5637,7 @@ fn a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut() {
 
     // A sector of zeroes and nothing behind it: a log no sync covered.
     let d = scratch("dur-header-aside-none");
-    let db = Db::create(&made(&d), opts.clone()).unwrap();
+    let db = Db::create(made(&d), opts.clone()).unwrap();
     killed(db, &d);
     zero_prefix(&d.join("wal-00000000"), 512);
     let db = Db::open(&d, opts).unwrap();
@@ -5663,7 +5663,7 @@ fn a_lost_first_sector_over_a_commit_split_by_a_page_is_set_aside() {
     // One synced batch of one value `len` long, and its log's length.
     let store = |tag: &str, len: usize| {
         let d = scratch(&format!("dur-split-commit-{tag}"));
-        let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+        let mut db = Db::create(made(&d), opts.clone()).unwrap();
         put_commit(&mut db, "k", &"v".repeat(len)).unwrap();
         killed(db, &d);
         let log = d.join("wal-00000000");
@@ -5748,7 +5748,7 @@ fn a_log_file_under_its_last_lifes_header_is_begun_again() {
 fn a_zeroed_header_over_frames_in_its_first_sector_is_refused_as_damage() {
     let d = scratch("dur-header-damage");
     let opts = base();
-    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    let mut db = Db::create(made(&d), opts.clone()).unwrap();
     put_commit(&mut db, "k0", "v0").unwrap();
     put_commit(&mut db, "k1", "v1").unwrap();
     killed(db, &d);
@@ -5829,7 +5829,7 @@ fn a_zero_older_file_before_a_chained_one(tag: &str, base: Options) {
         seal_max_pct: 0,
         ..base
     };
-    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    let mut db = Db::create(made(&d), opts.clone()).unwrap();
     let val = "x".repeat(100);
     let mut i = 0u32;
     while db.seal_waits().wal_rotations == 0 {
@@ -5958,7 +5958,7 @@ fn a_failed_loose_sync_leaves_the_header(tag: &str, base: Options) {
         seal_max_pct: 0,
         ..base
     };
-    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    let mut db = Db::create(made(&d), opts.clone()).unwrap();
     db.trace_wal_syncs(true);
     // The header's length, plain or sealed: a fresh log holds it alone.
     let head = db.wal_durable().2;
@@ -13093,7 +13093,7 @@ fn a_call_that_promises_durability_names_what_the_slot_covers() {
                     match call {
                         "sync" => db.sync().unwrap(),
                         "flush" => db.flush().unwrap(),
-                        "checkpoint" => db.checkpoint(&root.join("copy")).unwrap(),
+                        "checkpoint" => db.checkpoint(root.join("copy")).unwrap(),
                         _ => {}
                     }
                     if call == "close" {
@@ -13260,7 +13260,7 @@ fn a_slot_from_before_a_log_file_retired_is_not_taken_past_it() {
             db.seal().unwrap();
             db.settle().unwrap();
             if from == "checkpoint" {
-                db.checkpoint(&root.join("copy")).unwrap();
+                db.checkpoint(root.join("copy")).unwrap();
                 d = root.join("copy");
             }
             db.crash();
@@ -16397,7 +16397,7 @@ fn dl_reopened_loose_with(
         ..sr_opts(SyncPolicy::Always, base())
     };
     let val = "x".repeat(100);
-    let mut db = Db::create(&made(d), shape(buffered().sync)).unwrap();
+    let mut db = Db::create(made(d), shape(buffered().sync)).unwrap();
     db.trace_wal_syncs(true);
     let mut i = 0u32;
     while db.seal_waits().wal_rotations == 0 {
@@ -16903,7 +16903,7 @@ fn a_marked_segments_sync_beside_its_helpers_failed_sync_answers_it() {
             ..Default::default()
         };
         let mut w =
-            SegmentWriter::create(&d.join(format!("run-{armed_at_create}.sup")), &opts).unwrap();
+            SegmentWriter::create(d.join(format!("run-{armed_at_create}.sup")), &opts).unwrap();
         fault.arm(true);
         let release = ReleaseHelper(fault.clone());
         w.set_inline_max(256);
@@ -17117,7 +17117,7 @@ fn a_helpers_failed_sync_is_not_tried_again() {
         helper_fault: Some(fault.clone()),
         ..Default::default()
     };
-    let mut w = SegmentWriter::create(&d.join("seg.sup"), &opts).unwrap();
+    let mut w = SegmentWriter::create(d.join("seg.sup"), &opts).unwrap();
     w.set_inline_max(256);
     w.set_marks(true);
     for k in 0..3000u32 {
@@ -19135,7 +19135,7 @@ fn a_sealed_log_with_a_covered_record_changed_opens_whole() {
         seal_rotates_wal: false,
         ..under_cipher()
     };
-    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    let mut db = Db::create(made(&d), opts.clone()).unwrap();
     for i in 0..40u32 {
         put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
         if i == 19 {
@@ -19172,7 +19172,7 @@ fn a_sealed_log_with_a_covered_record_changed_opens_whole() {
     // commit's raised header names, is refused, the directory as found;
     // the fortieth's, the last commit, which no header names yet, reads as
     // the log's end -- the contract's limit.
-    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    let mut db = Db::create(made(&d), opts.clone()).unwrap();
     for i in 0..40u32 {
         put_commit(&mut db, &format!("k{i:04}"), &"v".repeat(100)).unwrap();
         if i == 19 {
@@ -19259,7 +19259,7 @@ fn a_value_that_holds_a_forged_batch_in_a_torn_commit_does_not_refuse_the_store(
         direct_ingest: false,
         ..Options::default()
     };
-    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    let mut db = Db::create(made(&d), opts.clone()).unwrap();
     for k in ["a", "b", "c"] {
         put_commit(&mut db, k, "small").unwrap();
     }
@@ -19307,7 +19307,7 @@ fn a_last_lifes_value_that_holds_a_forged_batch_does_not_refuse_a_store_closed_c
         value.extend_from_slice(&forged_batch(id));
     }
     value.resize(2400, b'x');
-    let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+    let mut db = Db::create(made(&d), opts.clone()).unwrap();
     let mut i = 0u32;
     while db.seal_waits().wal_rotations < 6 {
         db.put(format!("r{i:07}").as_bytes(), &value);
@@ -19366,7 +19366,7 @@ fn forged_anchors_in_a_torn_value_do_not_refuse_the_store() {
             sync,
             ..Options::default()
         };
-        let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+        let mut db = Db::create(made(&d), opts.clone()).unwrap();
         for k in ["a", "b", "c"] {
             put_commit(&mut db, k, "small").unwrap();
         }

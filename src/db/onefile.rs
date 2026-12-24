@@ -61,6 +61,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use crate::bytes::{store_open, MmapBytes};
+use crate::error::said_at;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File as OsFile, OpenOptions};
 use std::io::{Error, ErrorKind, Result};
@@ -683,11 +684,14 @@ impl One {
                 .create(true)
                 .truncate(true),
             &path,
-        )?;
-        file.write_all_at(&One::head_page(), 0)?;
-        file.set_len(HEAD)?;
+        )
+        .map_err(|e| said_at(e, "making", &path))?;
+        file.write_all_at(&One::head_page(), 0)
+            .and_then(|()| file.set_len(HEAD))
+            .map_err(|e| said_at(e, "writing", &path))?;
         file.sync_all()
-            .map_err(|e| super::vault::wanted(e, super::vault::SYNCS))?;
+            .map_err(|e| super::vault::wanted(e, super::vault::SYNCS))
+            .map_err(|e| said_at(e, "syncing", &path))?;
         let one = One::over(dir, path, file, HEAD);
         one.alone();
         one.range(HEAD)?;
@@ -698,10 +702,14 @@ impl One {
     /// manifest's is taken (`adopt`).
     pub(crate) fn open(dir: &Path) -> Result<Arc<One>> {
         let path = dir.join(NAME);
-        let file = store_open(OpenOptions::new().read(true).write(true), &path)?;
+        let file = store_open(OpenOptions::new().read(true).write(true), &path)
+            .map_err(|e| said_at(e, "opening", &path))?;
         let mut h = vec![0u8; 16];
-        file.read_exact_at(&mut h, 0)
-            .map_err(|_| bad(format!("{} is no supdb data file", path.display())))?;
+        file.read_exact_at(&mut h, 0).map_err(|e| match e.kind() {
+            // Shorter than a head is.
+            ErrorKind::UnexpectedEof => bad(format!("{} is no supdb data file", path.display())),
+            _ => said_at(e, "reading", &path),
+        })?;
         if &h[..8] != MAGIC
             || crate::block::crc32(&h[..12]) != u32::from_le_bytes(h[12..16].try_into().unwrap())
         {
@@ -992,13 +1000,13 @@ impl One {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            // SAFETY: a reservation over a descriptor this owns, which
-            // stands while it runs; no memory of ours is read or written.
             let ask = |f: &OsFile| {
                 #[cfg(test)]
                 if self.interrupt.swap(false, Ordering::Relaxed) {
                     return Err(Error::from_raw_os_error(libc::EINTR));
                 }
+                // SAFETY: a reservation over a descriptor this owns, which
+                // stands while it runs; no memory of ours is read or written.
                 let rc = unsafe {
                     libc::fallocate(
                         f.as_raw_fd(),
@@ -1823,7 +1831,8 @@ impl Using {
         // through the table's one open, every mapping of the store shared
         // both, a merge's and a build's misses counted against the scans
         // of every other file, where a store of files has them a segment.
-        let own = store_open(OpenOptions::new().read(true), &hold.one.path)?;
+        let own = store_open(OpenOptions::new().read(true), &hold.one.path)
+            .map_err(|e| said_at(e, "opening", &hold.one.path))?;
         // SAFETY: the contract `MmapBytes::open` takes: the bytes mapped
         // are not cut under the mapping. The extent is held by `hold` for
         // the mapping's life, and nothing is written over a file once it
@@ -1916,7 +1925,8 @@ impl ExtFile {
     /// A handle over a use of a file: a description of the data file
     /// opened for it.
     fn over(u: Using, write: bool) -> Result<ExtFile> {
-        let os = store_open(OpenOptions::new().read(true).write(write), &u.one.path)?;
+        let os = store_open(OpenOptions::new().read(true).write(write), &u.one.path)
+            .map_err(|e| said_at(e, "opening", &u.one.path))?;
         if write {
             u.ext.writers.fetch_add(1, Ordering::AcqRel);
         }

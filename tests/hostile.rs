@@ -800,9 +800,9 @@ fn a_key_past_65535_bytes_is_refused_at_every_write() {
     let dir = common::scratch("bigkey-seg");
     let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
     let opts = SegmentOptions::default();
-    let mut w = SegmentWriter::create(&dir.join("a.sup"), &opts).unwrap();
+    let mut w = SegmentWriter::create(dir.join("a.sup"), &opts).unwrap();
     assert!(w.begin(&long).is_err(), "begin");
-    let mut w = SegmentWriter::create(&dir.join("b.sup"), &opts).unwrap();
+    let mut w = SegmentWriter::create(dir.join("b.sup"), &opts).unwrap();
     assert!(w.put_one(&long, b"v").is_err(), "put_one");
     let _ = std::fs::remove_dir_all(&dir);
 }

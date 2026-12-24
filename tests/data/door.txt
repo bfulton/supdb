@@ -43,8 +43,8 @@ allow	src/db.rs	llc_bytes	1	the last-level cache's size from /sys (G3: Memory)
 allow	src/db.rs	mallinfo2	1	dlsym of glibc's allocator count (G3: Memory)
 allow	src/db.rs	resident_beyond_use	1	/proc/self/status for the trim (G3: Memory)
 # The engine: paths that are not the store's files.
-allow	src/db.rs	Db::create	1	create_dir_all of the store's real directory, which holds the marker before any vault exists
-allow	src/db.rs	Db::checkpoint	1	the caller's destination asked whether it exists; refused under a cipher above it
+allow	src/db.rs	Db::create_in	1	create_dir_all of the store's real directory, which holds the marker before any vault exists
+allow	src/db.rs	Db::checkpoint_to	1	the caller's destination asked whether it exists; refused under a cipher above it
 allow	src/db.rs	Maint::checkpoint_into	1	the caller's destination, removed where the checkpoint fails; refused under a cipher in Db::checkpoint
 allow	src/db.rs	checkpoint_claim	1	the caller's destination, made, and what a crash left there removed; refused under a cipher in Db::checkpoint
 # The engine: a form file asked by path, fail closed under a cipher.

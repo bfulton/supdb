@@ -583,6 +583,8 @@ pub(crate) fn prefetch_lines(ptr: *const u8, bytes: usize) {
         // every address here is inside the buffer.
         let mut off = 0usize;
         while off + 256 <= bytes {
+            // SAFETY: a prefetch faults on no address, and `off + 256 <= bytes`
+            // keeps each of these inside the buffer, as `add` asks.
             unsafe {
                 _mm_prefetch(ptr.add(off) as *const i8, _MM_HINT_T0);
                 _mm_prefetch(ptr.add(off + 64) as *const i8, _MM_HINT_T0);
@@ -592,6 +594,7 @@ pub(crate) fn prefetch_lines(ptr: *const u8, bytes: usize) {
             off += 256;
         }
         while off < bytes {
+            // SAFETY: as above, `off < bytes`.
             unsafe { _mm_prefetch(ptr.add(off) as *const i8, _MM_HINT_T0) };
             off += 64;
         }

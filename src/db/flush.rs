@@ -657,11 +657,9 @@ impl Db {
                 }
             }
             let tail = w.lay_one(&mut buf[used..used + len], key, v);
-            offs.push(
-                u32::try_from(section).map_err(|_| {
-                    err("segment writer: key section exceeds the flat index's limits")
-                })?,
-            );
+            offs.push(u32::try_from(section).map_err(|_| {
+                internal("segment writer: key section exceeds the flat index's limits")
+            })?);
             section += len;
             used += len;
             payload += (key.len() + v.len()) as u64;
@@ -1729,9 +1727,13 @@ impl Db {
     /// A checkpoint is of a store in the clear: under either encryption it
     /// is refused with `ErrorKind::Unsupported` before the store is flushed
     /// or `dest` is looked at.
+    pub fn checkpoint(&mut self, dest: impl AsRef<Path>) -> crate::Result<()> {
+        self.checkpoint_to(dest.as_ref())
+    }
+
     // The door (tests/data/door.txt): the caller's destination; refused under a cipher above it.
     #[allow(clippy::disallowed_methods)]
-    pub fn checkpoint(&mut self, dest: &Path) -> crate::Result<()> {
+    fn checkpoint_to(&mut self, dest: &Path) -> crate::Result<()> {
         // A checkpoint links or copies the store's files into a directory
         // of the caller's, which is neither under the store's cipher -- its
         // files are envelopes the store's slots name, and memory files --
@@ -1760,7 +1762,10 @@ impl Db {
         // under, in a directory that is there.
         let tmp = checkpoint_tmp(dest)?;
         if let Some(parent) = tmp.parent().filter(|p| !p.as_os_str().is_empty()) {
-            vault::dir_exists(parent)?;
+            vault::dir_exists(parent).map_err(|e| {
+                let what = format!("a checkpoint to {} needs its directory", dest.display());
+                vault::context(e, &what)
+            })?;
         }
         self.flush()?;
         let _op = self.op();

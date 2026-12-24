@@ -250,6 +250,13 @@ fn misuse(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)
 }
 
+/// The library's own failure (`ErrorKind::Internal`): one of its threads
+/// gone, or a state it should not reach, with nothing wrong with the
+/// store's bytes and nothing the caller asked wrongly.
+fn internal(msg: &str) -> std::io::Error {
+    std::io::Error::other(msg)
+}
+
 /// Options this release does not make a store under
 /// (`ErrorKind::Unsupported`).
 fn unsupported(msg: &str) -> std::io::Error {
@@ -401,9 +408,15 @@ mod value_bound {
 #[inline(never)]
 fn write_refused(key: usize, value: usize) -> std::io::Error {
     let what = if key > MAX_KEY_LEN {
-        format!("a key of {key} bytes is longer than the {MAX_KEY_LEN} a store holds")
+        format!(
+            "a key of {key} bytes is longer than the {MAX_KEY_LEN} a store holds: nothing \
+             staged with it was committed"
+        )
     } else {
-        format!("a value of {value} bytes is longer than the {MAX_VALUE_LEN} a store holds")
+        format!(
+            "a value of {value} bytes is longer than the {MAX_VALUE_LEN} a store holds: \
+             nothing staged with it was committed"
+        )
     };
     std::io::Error::new(std::io::ErrorKind::InvalidInput, what)
 }
@@ -447,7 +460,7 @@ fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<StoreLock> {
     match std::fs::symlink_metadata(tmp) {
         Ok(m) if m.is_dir() => {
             let left = StoreLock::take(tmp).map_err(elsewhere)?;
-            std::fs::remove_dir_all(tmp)?;
+            std::fs::remove_dir_all(tmp).map_err(|e| vault::said(e, "removing", tmp))?;
             drop(left);
         }
         Ok(_) => {
@@ -460,9 +473,9 @@ fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<StoreLock> {
             ))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Err(e) => return Err(vault::said(e, "reading", tmp)),
     }
-    std::fs::create_dir(tmp).map_err(elsewhere)?;
+    std::fs::create_dir(tmp).map_err(|e| elsewhere(vault::said(e, "making the directory", tmp)))?;
     StoreLock::take(tmp).map_err(elsewhere)
 }
 

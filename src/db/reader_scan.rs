@@ -1718,9 +1718,7 @@ impl Reader {
                         // not resolve. The seek above would have widened
                         // past it; the walk cannot, and saying nothing
                         // would drop every key after it.
-                        return Err(err(
-                            "segment scan: a partition's walk stopped short of its key count",
-                        ));
+                        return Err(seg.stopped_short());
                     }
                     seen += got;
                     rank += got;
@@ -2131,9 +2129,10 @@ impl Reader {
                         over += 1;
                     }
                     if j + 1 >= start {
-                        c.seg.raw().values_at(c.rank, &mut emit).map_err(|e| {
-                            vault::context(std::io::Error::from(e), "segment scan read")
-                        })?;
+                        c.seg
+                            .raw()
+                            .values_at(c.rank, &mut emit)
+                            .map_err(|e| c.seg.said("segment scan read", e))?;
                     }
                     c.rank += 1;
                     c.key = c.seg.raw().key_at(c.rank);

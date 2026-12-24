@@ -2200,13 +2200,11 @@ impl<'a> PartReader<'a> {
         };
         let (got, _) = c
             .walk_run_ahead(None, n, want - n, f)
-            .map_err(|e| vault::context(e, "segment scan"))?;
+            .map_err(|e| self.seg.said("segment scan", e))?;
         self.at = rank + got;
         self.took(got);
         if got < n {
-            return Err(err(
-                "segment scan: a partition's walk stopped short of its key count",
-            ));
+            return Err(self.seg.stopped_short());
         }
         Ok(got)
     }
@@ -2236,7 +2234,7 @@ impl<'a> PartReader<'a> {
         };
         let (got, at) = c
             .walk_run_ahead(Some(key), end - rank, want - (end - rank), f)
-            .map_err(|e| vault::context(e, "segment scan"))?;
+            .map_err(|e| self.seg.said("segment scan", e))?;
         self.at = rank + got;
         self.took(got);
         Ok(if got >= end - rank {

@@ -194,6 +194,7 @@ const DOOR: &[&str] = &[
     "len",
     "exists",
     "is_file",
+    "is_dir",
     "read",
     "sync_dir",
     "copy",
@@ -233,6 +234,7 @@ const DOOR: &[&str] = &[
     "sync_failed",
     "is_sync_failure",
     "context",
+    "said",
     "damaged",
     "reworded",
     "copied",
@@ -8483,7 +8485,7 @@ fn a_plain_copy_at_a_sequence_locks_site_fails() {
 /// made, one each, and a test's proof in test code alone. A key made
 /// anywhere else is a second writer of some store's tables, which the
 /// key's type is there to rule out.
-const WRITER_KEYS_AT: &[&str] = &["Db::create", "Db::open"];
+const WRITER_KEYS_AT: &[&str] = &["Db::create_in", "Db::open_in"];
 
 fn writer_keys_check(db_rs: &str) -> Result<(), String> {
     let mut bad = Vec::new();
@@ -8554,7 +8556,7 @@ fn a_writers_key_made_elsewhere_fails() {
     assert_eq!(text.matches(open).count(), 1, "the open's key");
     let twice = text.replacen(open, &format!("{open}{open}"), 1);
     let e = writer_keys_check(&twice).expect_err("two keys in the open");
-    assert!(e.contains("Db::open makes 2 keys, not one"), "{e}");
+    assert!(e.contains("Db::open_in makes 2 keys, not one"), "{e}");
 }
 
 // ---------------------------------------------- a read's end under a cipher --
@@ -9147,6 +9149,14 @@ const REWORDED_EXEMPT: &[(&str, &str, &str, usize, &str)] = &[
         "Marked(kind, e)",
         1,
         "the library's mark of a kind, which carries the caught error whole",
+    ),
+    (
+        "src/error.rs",
+        "of_file",
+        "OfFile { words, cause }",
+        1,
+        "a file's name before the system's answer, which it carries whole; a failed sync's goes \
+         through `vault::said`, which keeps the mark",
     ),
     (
         "src/db/vault.rs",

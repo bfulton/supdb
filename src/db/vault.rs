@@ -237,6 +237,7 @@ use crate::bytes::{store_open, MmapBytes};
 #[cfg(feature = "cipher")]
 use crate::crypt::{self, random, EncryptOptions};
 use crate::crypt::{Aead, KeyWrap, NONCE, TAG};
+use crate::error::said_at;
 #[cfg(feature = "cipher")]
 use std::collections::HashMap;
 use std::fs::{File as OsFile, OpenOptions};
@@ -996,11 +997,14 @@ fn marker_read(bytes: &[u8]) -> Result<Marker> {
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     if version != MARKER_VERSION && version != MARKER_V2 {
-        return Err(refused(&format!(
-            "the marker of a store under a cipher is of version {version}, and this build \
-             reads versions {MARKER_V2} and {MARKER_VERSION}: the layout of a store under a \
-             cipher moves, and a build reads the layouts it names"
-        )));
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "the marker of a store under a cipher is of version {version}, and this build \
+                 reads versions {MARKER_V2} and {MARKER_VERSION}: the layout of a store under a \
+                 cipher moves, and a build reads the layouts it names"
+            ),
+        ));
     }
     if bytes[12..16] != [0u8; 4] {
         return Err(refused(
@@ -1047,7 +1051,8 @@ fn marker_key_id(bytes: &[u8]) -> Result<u64> {
 
 /// The caller's name for the key of the store in `dir`, read without the
 /// key; `None` for a directory that holds no store under a cipher.
-pub fn key_id(dir: &Path) -> crate::Result<Option<u64>> {
+pub fn key_id(dir: impl AsRef<Path>) -> crate::Result<Option<u64>> {
+    let dir = dir.as_ref();
     match read_plain(&dir.join(MARKER)) {
         Ok(bytes) => marker_key_id(&bytes).map(Some).map_err(crate::Error::from),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -1059,7 +1064,8 @@ pub fn key_id(dir: &Path) -> crate::Result<Option<u64>> {
 /// beside a mark of the store (`CipherMark`); `None` for a directory that
 /// holds no store under a cipher. Drawn at random where the store is made
 /// and never changed, a copy of the store's directory included.
-pub fn store_id(dir: &Path) -> crate::Result<Option<[u8; 16]>> {
+pub fn store_id(dir: impl AsRef<Path>) -> crate::Result<Option<[u8; 16]>> {
+    let dir = dir.as_ref();
     match read_plain(&dir.join(MARKER)) {
         Ok(bytes) => marker_read(&bytes)
             .map(|m| Some(m.store_id))
@@ -1126,7 +1132,7 @@ fn marker_bytes(
 /// this one's: past every log file the directory holds.
 fn first_bound(dir: &Path) -> Result<u64> {
     let mut next = 0u64;
-    for e in std::fs::read_dir(dir)? {
+    for e in std::fs::read_dir(dir).map_err(|e| said_at(e, "listing", dir))? {
         let name = e?.file_name();
         let Some(id) = name
             .to_str()
@@ -1177,7 +1183,11 @@ fn first_bound(dir: &Path) -> Result<u64> {
 /// After the second kind, this asked again with the same two answers that
 /// `from` is wrong; asked from `to` to `to`, it writes the marker again and
 /// syncs it.
-pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> crate::Result<()> {
+pub fn rewrap(dir: impl AsRef<Path>, from: &StoreCipher, to: &StoreCipher) -> crate::Result<()> {
+    rewrap_in(dir.as_ref(), from, to)
+}
+
+fn rewrap_in(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> crate::Result<()> {
     // The caller's ciphers are asked with nothing held, and the marker is
     // written only over the bytes the wrap was made from, read again
     // under the exclusion its writers share (`marker_excl`): an open of a
@@ -1257,11 +1267,11 @@ const MARKER_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// `marker_excl` where it is to be had at once, `None` where another holds
 /// it.
 fn marker_excl_now(dir: &Path) -> Result<Option<OsFile>> {
-    let d = OsFile::open(dir)?;
+    let d = OsFile::open(dir).map_err(|e| said_at(e, "opening", dir))?;
     match d.try_lock() {
         Ok(()) => Ok(Some(d)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(e),
+        Err(std::fs::TryLockError::Error(e)) => Err(said_at(e, "locking", dir)),
     }
 }
 
@@ -1272,12 +1282,16 @@ fn write_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = dir.join(format!("{MARKER}.tmp"));
     {
         let mut f = create_plain(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all().map_err(|e| wanted(e, SYNCS))?;
+        f.write_all(bytes)
+            .map_err(|e| said_at(e, "writing", &tmp))?;
+        f.sync_all()
+            .map_err(|e| said_at(wanted(e, SYNCS), "syncing", &tmp))?;
     }
-    std::fs::rename(&tmp, dir.join(MARKER))?;
-    let d = OsFile::open(dir)?;
-    d.sync_all().map_err(|e| wanted(e, DIR_SYNCS))
+    let marker = dir.join(MARKER);
+    std::fs::rename(&tmp, &marker).map_err(|e| said_at(e, "renaming a file to", &marker))?;
+    let d = OsFile::open(dir).map_err(|e| said_at(e, "opening", dir))?;
+    d.sync_all()
+        .map_err(|e| said_at(wanted(e, DIR_SYNCS), "syncing", dir))
 }
 
 /// `write_marker` over a marker that stands. The one failure after the new
@@ -2889,7 +2903,11 @@ impl Vault {
             Some(one) => one
                 .rename(from, to)
                 .ok_or_else(|| Error::from(ErrorKind::NotFound)),
-            None => std::fs::rename(self.real.join(from), self.real.join(to)),
+            None => {
+                let to = self.real.join(to);
+                std::fs::rename(self.real.join(from), &to)
+                    .map_err(|e| said_at(e, "renaming a file to", &to))
+            }
         }
     }
 
@@ -2922,11 +2940,13 @@ impl Vault {
         // The lock beside nothing else is the lock of a creation that a
         // crash ended, whose leavings `Db::create` swept and whose lock it
         // holds.
-        let others = std::fs::read_dir(real)?
+        let others = std::fs::read_dir(real)
+            .map_err(|e| said_at(e, "listing", real))?
             .flatten()
             .any(|e| e.file_name() != "LOCK");
         if others {
-            return Err(refused(
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
                 "a store under a cipher is made in an empty directory, and this one is not",
             ));
         }
@@ -2963,7 +2983,8 @@ impl Vault {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 // A directory with nothing of a store in it -- nothing, or a
                 // lock alone -- is no store, not one kept in the clear.
-                let bare = std::fs::read_dir(real)?
+                let bare = std::fs::read_dir(real)
+                    .map_err(|e| said_at(e, "listing", real))?
                     .flatten()
                     .all(|e| e.file_name() == "LOCK");
                 if bare {
@@ -3332,7 +3353,8 @@ impl Vault {
         let mut head = [0u8; crypt::Header::LEN];
         let env = self.env_open(&disk.name())?;
         env.read_exact_at(&mut head, 0)?;
-        let hdr = crypt::Header::parse(&head)?;
+        let hdr = crypt::Header::parse(&head)
+            .map_err(|e| Error::new(ErrorKind::InvalidData, std::io::Error::from(e)))?;
         if env.len()? != hdr.stored_len() {
             return Err(refused(&format!(
                 "{}: an envelope whose header describes another length than it has",
@@ -3503,7 +3525,7 @@ impl Vault {
     /// itself.
     fn names(&self) -> Result<Vec<String>> {
         let mut out: Vec<String> = self.files().keys().cloned().collect();
-        for entry in std::fs::read_dir(&self.real)? {
+        for entry in std::fs::read_dir(&self.real).map_err(|e| said_at(e, "listing", &self.real))? {
             let name = entry?.file_name().to_string_lossy().into_owned();
             if passes(&name) {
                 out.push(name);
@@ -4250,7 +4272,7 @@ impl Vault {
         if std::fs::metadata(self.real.join(onefile::NAME)).is_ok_and(|m| m.len() > onefile::HEAD) {
             return Ok(true);
         }
-        for entry in std::fs::read_dir(&self.real)? {
+        for entry in std::fs::read_dir(&self.real).map_err(|e| said_at(e, "listing", &self.real))? {
             let name = entry?.file_name().to_string_lossy().into_owned();
             if matches!(disk_parse(&name), Some((_, Kind::Seg))) {
                 return Ok(true);
@@ -4392,7 +4414,7 @@ impl Vault {
         }
         let files = self.files();
         let mut swept = 0;
-        for entry in std::fs::read_dir(&self.real)? {
+        for entry in std::fs::read_dir(&self.real).map_err(|e| said_at(e, "listing", &self.real))? {
             let name = entry?.file_name().to_string_lossy().into_owned();
             if name.starts_with("x-") && name.ends_with(ENVELOPE_TMP) {
                 // An envelope a crash came while it was written under its
@@ -4599,7 +4621,7 @@ impl Vault {
         let wrapped = self.wrap_v2(&log_aad(id, kind), &key)?;
         let enc = self
             .log_resume(id, kind, kind, None, wrapped.bytes())?
-            .ok_or_else(|| refused("a wrap just made does not open"))?;
+            .ok_or_else(|| Error::other("a wrap just made does not open"))?;
         Ok((enc, wrapped))
     }
 
@@ -5634,13 +5656,16 @@ impl Plain<'_> {
     pub(crate) fn write_all_at(&self, buf: &[u8], at: u64) -> Result<()> {
         door("writes a file");
         std::os::unix::fs::FileExt::write_all_at(self.0, buf, at)
+            .map_err(|e| said_of(e, "writing", self.0))
     }
 
     /// `File::sync_data`.
     #[inline]
     pub(crate) fn sync_data(&self) -> Result<()> {
         door("syncs a file");
-        self.0.sync_data().map_err(sync_failed)
+        self.0
+            .sync_data()
+            .map_err(|e| said_of(sync_failed(e), "syncing", self.0))
     }
 
     /// `sync_data` of the file at `path`, whose first `covers` bytes were
@@ -5653,7 +5678,9 @@ impl Plain<'_> {
     #[inline]
     pub(crate) fn sync_data_at(&self, path: &Path, covers: u64) -> Result<()> {
         door("syncs a file");
-        self.0.sync_data().map_err(sync_failed)?;
+        self.0
+            .sync_data()
+            .map_err(|e| said(sync_failed(e), "syncing", path))?;
         if tracing() {
             note_synced(path, covers);
         }
@@ -5813,6 +5840,7 @@ impl File {
             Kept::Os(f) => f.sync_data().map_err(sync_failed),
             Kept::Ext(x) => x.sync().map_err(sync_failed),
         }
+        .map_err(|e| self.said(e, "syncing"))
     }
 
     /// `sync_data` of the file at `path`, recorded as `Plain::sync_data_at`
@@ -5837,6 +5865,7 @@ impl File {
             Kept::Os(f) => f.sync_all().map_err(sync_failed),
             Kept::Ext(x) => x.sync().map_err(sync_failed),
         }
+        .map_err(|e| self.said(e, "syncing"))
     }
 
     /// This file's bytes are all written and it asks for no sync of its
@@ -5861,6 +5890,7 @@ impl File {
             Kept::Os(f) => f.set_len(len),
             Kept::Ext(x) => x.set_len(len),
         }
+        .map_err(|e| self.said(e, "setting the length of"))
     }
 
     /// The file's length: `File::metadata`'s.
@@ -5889,6 +5919,7 @@ impl File {
             Kept::Os(f) => std::os::unix::fs::FileExt::read_exact_at(f, buf, at),
             Kept::Ext(x) => x.read_exact_at(buf, at),
         }
+        .map_err(|e| self.said(e, "reading"))
     }
 
     /// `FileExt::write_all_at`.
@@ -5899,6 +5930,7 @@ impl File {
             Kept::Os(f) => std::os::unix::fs::FileExt::write_all_at(f, buf, at),
             Kept::Ext(x) => x.write_all_at(buf, at),
         }
+        .map_err(|e| self.said(e, "writing"))
     }
 
     /// One `pwritev` of `iov` at `at`: what the call returned, the bytes
@@ -5910,6 +5942,18 @@ impl File {
         match self.kept() {
             Kept::Os(f) => os_pwritev(f, iov, at),
             Kept::Ext(x) => x.pwritev(iov, at),
+        }
+    }
+
+    /// `e`, the answer of a call on this file, with what was being done and
+    /// the file's path (`said`): of a file of a store's data file, the data
+    /// file's.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn said(&self, e: Error, doing: &str) -> Error {
+        match self.kept() {
+            Kept::Os(f) => said_of(e, doing, f),
+            Kept::Ext(x) => said_of(e, doing, x.description()),
         }
     }
 
@@ -6187,7 +6231,7 @@ impl File {
             }
             let e = Error::last_os_error();
             if !not_here(&e) {
-                return Err(sync_failed(e));
+                return Err(self.said(sync_failed(e), "syncing"));
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -6382,6 +6426,7 @@ impl Read for &File {
             Kept::Os(f) => (&*f).read(buf),
             Kept::Ext(x) => x.read(buf),
         }
+        .map_err(|e| self.said(e, "reading"))
     }
 
     #[inline]
@@ -6401,6 +6446,7 @@ impl Read for &File {
             Kept::Os(f) => (&*f).read_to_end(buf),
             Kept::Ext(x) => ext_to_end(x, buf),
         }
+        .map_err(|e| self.said(e, "reading"))
     }
 
     #[inline]
@@ -6446,7 +6492,7 @@ impl Read for File {
         match self.kept() {
             Kept::Os(f) => {
                 let mut f = f;
-                f.read_exact(buf)
+                f.read_exact(buf).map_err(|e| self.said(e, "reading"))
             }
             Kept::Ext(x) => {
                 let mut rest = buf;
@@ -6474,6 +6520,7 @@ impl Write for &File {
             Kept::Os(f) => (&*f).write(buf),
             Kept::Ext(x) => x.write(buf),
         }
+        .map_err(|e| self.said(e, "writing"))
     }
 
     #[inline]
@@ -6512,7 +6559,7 @@ impl Write for File {
         match self.kept() {
             Kept::Os(f) => {
                 let mut f = f;
-                f.write_all(buf)
+                f.write_all(buf).map_err(|e| self.said(e, "writing"))
             }
             Kept::Ext(_) => {
                 let mut rest = buf;
@@ -6619,7 +6666,7 @@ fn door_asked(what: &'static str) {
 
 /// A file of the directory's own, for reading (`store_open`).
 fn open_plain(path: &Path) -> Result<OsFile> {
-    store_open(OpenOptions::new().read(true), path)
+    store_open(OpenOptions::new().read(true), path).map_err(|e| said_at(e, "opening", path))
 }
 
 /// A file of the directory's own made, or cut to nothing, and open for
@@ -6629,19 +6676,26 @@ fn create_plain(path: &Path) -> Result<OsFile> {
         OpenOptions::new().write(true).create(true).truncate(true),
         path,
     )
+    .map_err(|e| said_at(e, "making", path))
 }
 
 /// The bytes of a file of the directory's own (`store_open`).
 fn read_plain(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    open_plain(path)?.read_to_end(&mut bytes)?;
+    open_plain(path)?
+        .read_to_end(&mut bytes)
+        .map_err(|e| said_at(e, "reading", path))?;
     Ok(bytes)
 }
 
 /// `File::create`: the file made, or cut to nothing, and open for writing.
 pub(crate) fn create(path: impl AsRef<Path>) -> Result<File> {
-    door("creates a file");
     let path = path.as_ref();
+    named(create_at(path), "making", path)
+}
+
+fn create_at(path: &Path) -> Result<File> {
+    door("creates a file");
     let f = match behind(path) {
         Behind::Fitted(p) => return create(p),
         Behind::Plain => create_plain(path),
@@ -6677,8 +6731,12 @@ pub(crate) fn expect(path: impl AsRef<Path>, bytes: u64) {
 /// `create`, readable as well: what a writer that reads its own bytes back
 /// opens.
 pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
-    door("creates a file");
     let path = path.as_ref();
+    named(create_rw_at(path), "making", path)
+}
+
+fn create_rw_at(path: &Path) -> Result<File> {
+    door("creates a file");
     let plain = |p: &Path| {
         store_open(
             OpenOptions::new()
@@ -6704,8 +6762,12 @@ pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
 
 /// `File::open`: a file that exists, for reading.
 pub(crate) fn open(path: impl AsRef<Path>) -> Result<File> {
-    door("opens a file");
     let path = path.as_ref();
+    named(open_at(path), "opening", path)
+}
+
+fn open_at(path: &Path) -> Result<File> {
+    door("opens a file");
     let f = match behind(path) {
         Behind::Fitted(p) => return open(p),
         Behind::Plain => open_plain(path),
@@ -6724,8 +6786,12 @@ pub(crate) fn open(path: impl AsRef<Path>) -> Result<File> {
 /// A file that exists, opened for writing where the caller says, cut
 /// nowhere.
 pub(crate) fn open_write(path: impl AsRef<Path>) -> Result<File> {
-    door("opens a file");
     let path = path.as_ref();
+    named(open_write_at(path), "opening", path)
+}
+
+fn open_write_at(path: &Path) -> Result<File> {
+    door("opens a file");
     let plain = |p: &Path| store_open(OpenOptions::new().write(true), p);
     let f = match behind(path) {
         Behind::Fitted(p) => return open_write(p),
@@ -6745,8 +6811,12 @@ pub(crate) fn open_write(path: impl AsRef<Path>) -> Result<File> {
 /// A file that exists, opened to be read and written where the caller
 /// says, cut nowhere: a run's file an open resumes (`SegmentWriter::resume_run`).
 pub(crate) fn open_rw(path: impl AsRef<Path>) -> Result<File> {
-    door("opens a file");
     let path = path.as_ref();
+    named(open_rw_at(path), "opening", path)
+}
+
+fn open_rw_at(path: &Path) -> Result<File> {
+    door("opens a file");
     let plain = |p: &Path| store_open(OpenOptions::new().read(true).write(true), p);
     let f = match behind(path) {
         Behind::Fitted(p) => return open_rw(p),
@@ -6768,8 +6838,12 @@ pub(crate) fn open_rw(path: impl AsRef<Path>) -> Result<File> {
 /// its next frames (`Wal::open_append`). Not opened to append, since an
 /// append-mode write goes to the file's end whatever the cursor says.
 pub(crate) fn open_append(path: impl AsRef<Path>) -> Result<File> {
-    door("opens a file");
     let path = path.as_ref();
+    named(open_append_at(path), "opening", path)
+}
+
+fn open_append_at(path: &Path) -> Result<File> {
+    door("opens a file");
     let plain = |p: &Path| {
         store_open(
             OpenOptions::new()
@@ -6803,22 +6877,27 @@ pub(crate) fn open_append(path: impl AsRef<Path>) -> Result<File> {
 /// under, a file of no bytes that only the kernel's lock on it means
 /// anything, and nothing the vault's door stands in front of.
 pub(crate) fn open_lock(path: impl AsRef<Path>) -> Result<File> {
-    store_open(
+    let path = path.as_ref();
+    let f = store_open(
         OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false),
-        path.as_ref(),
-    )
-    .map(File::os)
+        path,
+    );
+    named(f.map(File::os), "opening", path)
 }
 
 /// A file opened to be written in place, made if it is not there and cut
 /// nowhere if it is: a manifest slot.
 pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
-    door("opens a file");
     let path = path.as_ref();
+    named(open_slot_at(path), "opening", path)
+}
+
+fn open_slot_at(path: &Path) -> Result<File> {
+    door("opens a file");
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
         io_trace("open_slot", &real(path));
     }
@@ -6976,7 +7055,7 @@ pub(crate) fn sync_slot(
         // A slot is a file of the directory's own.
         None => f.plain().sync_data(),
     }
-    .map_err(|e| sync_failed(wanted(e, SYNCS)))?;
+    .map_err(|e| said(sync_failed(wanted(e, SYNCS)), "syncing", path.as_ref()))?;
     note_file("sync_slot", path, f);
     Ok(())
 }
@@ -7039,8 +7118,12 @@ fn trace_file_synced(path: &Path) {
 /// over what the device lost. `to` is a new name: one that stands may be a
 /// link to another store's file, and is refused. The bytes copied.
 pub(crate) fn copy_synced(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64> {
-    door("copies a file");
     let (from, to) = (from.as_ref(), to.as_ref());
+    named(copy_synced_at(from, to), "making a copy at", to)
+}
+
+fn copy_synced_at(from: &Path, to: &Path) -> Result<u64> {
+    door("copies a file");
     match (behind(from), behind(to)) {
         (Behind::Fitted(f), _) => copy_synced(f, to),
         (_, Behind::Fitted(t)) => copy_synced(from, t),
@@ -7085,7 +7168,7 @@ pub(crate) fn copy_synced(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Resul
 pub(crate) fn dir_exists(dir: impl AsRef<Path>) -> Result<()> {
     let dir = dir.as_ref();
     match locate(dir) {
-        None => std::fs::metadata(dir).map(|_| ()),
+        None => named(std::fs::metadata(dir).map(|_| ()), "reading", dir),
         Some(_) => Err(Error::new(
             ErrorKind::Unsupported,
             "a directory inside a store under a cipher",
@@ -7215,8 +7298,12 @@ fn unguard(path: &Path) -> Result<()> {
 
 /// `std::fs::rename`.
 pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
-    door("renames a file");
     let (from, to) = (from.as_ref(), to.as_ref());
+    named(rename_at(from, to), "renaming a file to", to)
+}
+
+fn rename_at(from: &Path, to: &Path) -> Result<()> {
+    door("renames a file");
     if GUARDED.load(Ordering::Relaxed) != 0 {
         unguard(from)?;
     }
@@ -7271,8 +7358,12 @@ pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()>
 /// a cipher the hold that keeps the store's cache from giving the file's
 /// memory back under the mapping (`Mapped`).
 pub(crate) fn open_mapped(path: impl AsRef<Path>) -> Result<(File, Mapped)> {
-    door("maps a file");
     let path = path.as_ref();
+    named(open_mapped_at(path), "opening", path)
+}
+
+fn open_mapped_at(path: &Path) -> Result<(File, Mapped)> {
+    door("maps a file");
     match behind(path) {
         Behind::Fitted(p) => open_mapped(p),
         Behind::Plain => Ok((File::os(open_plain(path)?), Mapped(None))),
@@ -7352,14 +7443,15 @@ fn drawn(buf: &mut [u8]) -> Result<()> {
 #[cold]
 #[inline(never)]
 pub(crate) fn takes_no_link(e: &Error) -> bool {
-    not_here(e) || matches!(e.raw_os_error(), Some(libc::EMLINK | libc::EXDEV))
+    not_here(e) || matches!(crate::error::raw_code(e), Some(libc::EMLINK | libc::EXDEV))
 }
 
 /// `std::fs::hard_link`, the one way the engine links a file: a refusal for
 /// good is an answer and not an error (`Linked::NoLinks`), so that no
 /// caller asks for a link without saying what it does where there is none.
 pub(crate) fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<Linked> {
-    match link(from.as_ref(), to.as_ref()) {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    match named(link(from, to), "linking a file to", to) {
         Ok(()) => Ok(Linked::Made),
         Err(e) if takes_no_link(&e) => Ok(Linked::NoLinks(e)),
         Err(e) => Err(e),
@@ -7413,8 +7505,12 @@ fn link(from: &Path, to: &Path) -> Result<()> {
 
 /// `std::fs::remove_file`.
 pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
-    door("removes a file");
     let path = path.as_ref();
+    named(remove_file_at(path), "removing", path)
+}
+
+fn remove_file_at(path: &Path) -> Result<()> {
+    door("removes a file");
     if GUARDED.load(Ordering::Relaxed) != 0 {
         unguard(path)?;
     }
@@ -7442,7 +7538,8 @@ pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
 /// when the creation is refused (`Db::create`).
 pub(crate) fn remove_dir(path: impl AsRef<Path>) -> Result<()> {
     door("removes a directory");
-    std::fs::remove_dir(path)
+    let path = path.as_ref();
+    named(std::fs::remove_dir(path), "removing", path)
 }
 
 /// Whether `f`, a lock's file (`open_lock`), is the file `path` names now:
@@ -7455,10 +7552,11 @@ pub(crate) fn is_at(f: &File, path: impl AsRef<Path>) -> Result<bool> {
         return Ok(false);
     };
     let held = held.metadata()?;
+    let path = path.as_ref();
     match std::fs::metadata(path) {
         Ok(m) => Ok(m.dev() == held.dev() && m.ino() == held.ino()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+        Err(e) => Err(said(e, "reading", path)),
     }
 }
 
@@ -7479,7 +7577,7 @@ pub(crate) fn exists(path: impl AsRef<Path>) -> bool {
 /// Whether something is at `path`, a path of no store of this process's; an
 /// error where the system does not say, which `exists` reads as nothing there.
 pub(crate) fn try_exists(path: &Path) -> Result<bool> {
-    path.try_exists()
+    named(path.try_exists(), "looking for", path)
 }
 
 /// Whether `path`'s bytes are in the directory: the file, or under a
@@ -7542,6 +7640,11 @@ pub(crate) fn holds_envelopes(dir: impl AsRef<Path>) -> Result<bool> {
     }
 }
 
+/// `Path::is_dir`, of a store's directory by the caller's path.
+pub(crate) fn is_dir(path: &Path) -> bool {
+    path.is_dir()
+}
+
 /// `Path::is_file`.
 pub(crate) fn is_file(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
@@ -7559,6 +7662,10 @@ pub(crate) fn is_file(path: impl AsRef<Path>) -> bool {
 /// The file's length.
 pub(crate) fn len(path: impl AsRef<Path>) -> Result<u64> {
     let path = path.as_ref();
+    named(len_at(path), "reading the length of", path)
+}
+
+fn len_at(path: &Path) -> Result<u64> {
     match behind(path) {
         Behind::Fitted(p) => len(p),
         Behind::Plain => len_plain(path),
@@ -7588,6 +7695,10 @@ fn len_plain(path: &Path) -> Result<u64> {
 /// lists them.
 pub(crate) fn names(dir: impl AsRef<Path>) -> Result<Vec<String>> {
     let dir = dir.as_ref();
+    named(names_in(dir), "listing", dir)
+}
+
+fn names_in(dir: &Path) -> Result<Vec<String>> {
     match under(dir) {
         Some(v) => v.names(),
         None => {
@@ -7610,11 +7721,10 @@ pub(crate) fn names(dir: impl AsRef<Path>) -> Result<Vec<String>> {
 pub(crate) fn sync_dir(dir: impl AsRef<Path>) -> Result<()> {
     door("syncs a directory");
     let dir = dir.as_ref();
-    match under(dir) {
-        Some(v) => OsFile::open(v.real())?.sync_all(),
-        None => OsFile::open(dir)?.sync_all(),
-    }
-    .map_err(dir_sync_failed)?;
+    let at = under(dir).map_or(dir.to_path_buf(), |v| v.real().to_path_buf());
+    named(OsFile::open(&at), "opening", &at)?
+        .sync_all()
+        .map_err(|e| said(dir_sync_failed(e), "syncing", &at))?;
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
         io_trace("sync_dir", dir);
     }
@@ -7632,10 +7742,11 @@ pub(crate) fn sync_made(made: &Path, refused: Error) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        let d = OsFile::open(made)?;
+        let d = named(OsFile::open(made), "opening", made)?;
         // SAFETY: a call on a descriptor held here, and no memory of ours.
         if unsafe { libc::syncfs(d.as_raw_fd()) } != 0 {
-            return Err(sync_failed(Error::last_os_error()));
+            let e = sync_failed(Error::last_os_error());
+            return Err(said(e, "syncing the filesystem of", made));
         }
         if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
             io_trace("syncfs", made);
@@ -7692,9 +7803,10 @@ pub(crate) struct HeldDir {
 pub(crate) fn hold_dir(dir: impl AsRef<Path>) -> Result<HeldDir> {
     let dir = dir.as_ref();
     let os = match under(dir) {
-        Some(v) => OsFile::open(v.real())?,
-        None => OsFile::open(dir)?,
+        Some(v) => OsFile::open(v.real()),
+        None => OsFile::open(dir),
     };
+    let os = named(os, "opening", dir)?;
     let key = inode_key(&os.metadata()?);
     Ok(HeldDir {
         dir: dir.to_path_buf(),
@@ -7712,9 +7824,13 @@ impl HeldDir {
         door("syncs a directory");
         let seams = IO_SEAMS.load(Ordering::Relaxed);
         if seams != 0 {
-            return self.sync_seamed(seams).map_err(sync_failed);
+            return self
+                .sync_seamed(seams)
+                .map_err(|e| said(sync_failed(e), "syncing", &self.dir));
         }
-        self.os.sync_all().map_err(dir_sync_failed)
+        self.os
+            .sync_all()
+            .map_err(|e| said(dir_sync_failed(e), "syncing", &self.dir))
     }
 
     /// A test's: this party's fsync of the directory failed in a real
@@ -7959,6 +8075,100 @@ pub(crate) fn unmarked(e: Error) -> Error {
         Some(Ok(s)) => s.0,
         Some(Err(b)) => Error::other(b),
         None => Error::other("a marked sync failure with no error inside it"),
+    }
+}
+
+/// `r`, whose error, where the system answered it, says what was being done
+/// and to which file (`said`): what every call of the door on a file by its
+/// path returns through, so that no caller of it answers "No space left on
+/// device" alone.
+#[inline(always)]
+fn named<T>(r: Result<T>, doing: &'static str, path: &Path) -> Result<T> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(said(e, doing, path)),
+    }
+}
+
+/// `e` as `doing path: e`, its kind, its source and its mark kept
+/// (`context`), where the system answered it and no call under this one has
+/// said so already; the library's own words as they came. The path is where
+/// the file lies: under a cipher the store's own directory and the file's
+/// label (`label`), since the engine's names carry keys.
+#[cold]
+#[inline(never)]
+pub(crate) fn said(e: Error, doing: &str, path: &Path) -> Error {
+    if !crate::error::wants_file(&e) {
+        return e;
+    }
+    let at = match behind(path) {
+        Behind::Fitted(p) => p,
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) if passes(&name) => v.real().join(name),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) => {
+            let of = label(&name, v.files().get(&name).and_then(|e| e.disk.as_ref()));
+            v.real().join(of)
+        }
+        _ => match under(path) {
+            Some(v) => v.real().to_path_buf(),
+            None => path.to_path_buf(),
+        },
+    };
+    with_file(e, format!("{doing} {}", at.display()))
+}
+
+/// `said` of a call on an open file, which carries no path: the name the
+/// system has for the descriptor, asked for here alone.
+#[cold]
+#[inline(never)]
+fn said_of(e: Error, doing: &str, f: &OsFile) -> Error {
+    if !crate::error::wants_file(&e) {
+        return e;
+    }
+    let at = match path_of(f) {
+        Some(p) => format!("{doing} {}", p.display()),
+        None => format!("{doing} a file of the store in memory"),
+    };
+    with_file(e, at)
+}
+
+/// `e`, which wants it, with the file: a failed sync's mark kept outermost.
+fn with_file(e: Error, at: String) -> Error {
+    let (kind, marked) = (e.kind(), is_sync_failure(&e));
+    let e = crate::error::of_file(e, at);
+    if marked {
+        Error::new(kind, SyncFailed(e))
+    } else {
+        e
+    }
+}
+
+/// The path the system has for an open file; none for a memory file, which
+/// has none.
+fn path_of(f: &OsFile) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    {
+        let p = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok()?;
+        (!p.starts_with("/memfd:supdb (deleted)")).then_some(p)
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: an open descriptor and `PATH_MAX` bytes of ours, which is
+        // what the call writes at the most, a NUL at the end of them.
+        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        buf.truncate(buf.iter().position(|&b| b == 0)?);
+        Some(std::ffi::OsString::from_vec(buf).into())
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    {
+        let _ = f.as_raw_fd();
+        None
     }
 }
 
@@ -8320,8 +8530,12 @@ pub(crate) fn clear_file(path: impl AsRef<Path>) -> bool {
 /// data file. Refused for a store under a cipher, as the directory its
 /// engine names refuses it.
 pub(crate) fn map_clear(path: impl AsRef<Path>) -> Result<MmapBytes> {
-    door("maps a file");
     let path = path.as_ref();
+    named(map_clear_at(path), "mapping", path)
+}
+
+fn map_clear_at(path: &Path) -> Result<MmapBytes> {
+    door("maps a file");
     match behind(path) {
         Behind::Fitted(p) => map_clear(p),
         Behind::Plain => MmapBytes::open_store(path),
@@ -8342,8 +8556,12 @@ pub(crate) fn map_clear(path: impl AsRef<Path>) -> Result<MmapBytes> {
 /// file's length, of which a range is read by asking for it, under a pin
 /// of the store's reader table or a hold (`hold`).
 pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
-    door("maps a file");
     let path = path.as_ref();
+    named(map_at(path), "mapping", path)
+}
+
+fn map_at(path: &Path) -> Result<MmapBytes> {
+    door("maps a file");
     match behind(path) {
         Behind::Fitted(p) => round(&p, |p| map(p)),
         Behind::Plain => mapped_at(path, MmapBytes::open_store(path)),

@@ -95,6 +95,7 @@ impl<T> Drop for IdCache<T> {
 // SAFETY: the entries are immutable once published and shared as `Arc`s,
 // which is what `Send + Sync` of `T` covers.
 unsafe impl<T: Send + Sync> Send for IdCache<T> {}
+// SAFETY: as `Send`'s.
 unsafe impl<T: Send + Sync> Sync for IdCache<T> {}
 
 /// PROTOTYPE: a snapshot's main run against one partition: where the
