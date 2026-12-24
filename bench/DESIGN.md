@@ -1132,16 +1132,16 @@ killed under its bound fails whatever its cells read, but for a kill in the
 sizes than its run was asked for, or an arm of it with fewer reps at a size,
 where no kill says why (`Row::falls_short`), one that lacks the arm that stands
 for RocksDB (`cells::rocksdb_missing`), and one that lacks an engine cell all
-ten hold, unless the change that takes it away names it in
-`gate::TAKEN_AWAY`. With `--cut`, for a row that is some of a run's sizes or
-arms by plan (`scripts/final_rows.py`), the cells of a size and an arm it holds
-nothing of are not looked for, RocksDB's among them, and the pass limit named
-beside it with `--pass-limit` fails nothing. A memory cell is not missed where a
-kill of that arm's `memory` pass left none of them at the rung, nor one of the
-page cache where the row reads it of no arm. A row that is no whole measurement,
-by a cell or a RocksDB it lacks, fewer sizes or reps than asked for, an empty or
-a short pass, or cold reads refused in every round, exits 4, and any other
-failure 1.
+ten hold, unless the change that takes it away names it in `gate::TAKEN_AWAY`.
+With `--cut`, for a row that is some of a run's sizes or arms by plan
+(`scripts/final_rows.py`), the cells of a size and an arm it holds nothing of
+are not looked for, RocksDB's among them, and the pass limit named beside it
+with `--pass-limit` fails nothing. A memory cell is not missed where a kill of
+that arm's `memory` pass left none of them at the rung, nor one of the page
+cache where the row reads it of no arm. A row that is no whole measurement, by a
+cell or a RocksDB it lacks, fewer sizes or reps than asked for, an empty or a
+short pass, or cold reads refused in every round, exits 4, and any other failure
+1.
 
 **The machine is judged first**, since a class does not pin the host a guest
 lands on. Three controls withhold a verdict, and none fails a row:
