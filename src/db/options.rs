@@ -3672,7 +3672,7 @@ impl Options {
         };
         // What the block caches were granted and have not taken is in no
         // reading, and theirs to take unasked.
-        let unfilled = pool.3.unfilled.load(AtomicOrdering::Relaxed) as u64;
+        let unfilled = pool.3.unfilled() as u64;
         let others = anon.saturating_sub(tables).saturating_add(unfilled);
         let held = others.saturating_add(kernel);
         // What the others may take before the next reading: the most they

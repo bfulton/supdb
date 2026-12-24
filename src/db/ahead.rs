@@ -440,10 +440,12 @@ impl Reader {
         };
         // Under a budget, the forms queued for the install are held to it
         // with the writer's cache and the forms pins keep: none is made
-        // that the writer would have to shed for.
-        let budget = self.whole_budget();
+        // that the writer would have to shed for. The writer's budget as it
+        // has grown and was cut since is read at each batch.
         let own = &self.shared.table_pool.3;
         let past = || {
+            let grown = own.writer_grown.load(AtomicOrdering::Acquire);
+            let budget = self.whole_budget().max(grown);
             let beside = own.forms_beside(self.cache_own());
             let held = own.writers.load(AtomicOrdering::Relaxed) + beside;
             budget > 0 && held > budget

@@ -4079,21 +4079,36 @@ impl Reader {
         self.unfilled_moved();
     }
 
-    /// The store's sum brought to what this cache lacks of its grant.
+    /// The store's sum brought to what this cache lacks of its grant, or,
+    /// of the writer's, the budget as it is said to every other thread.
     #[cold]
     #[inline(never)]
     fn unfilled_moved(&self) {
         let fs = self.fs();
         let own = self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
-        let to = grown_under(own, fs.auto_own.get(), fs.granted_to.get());
-        let to = to.saturating_sub(fs.auto_cut.get());
+        let of = |grown: usize| {
+            let grown = grown_under(own, fs.auto_own.get(), grown);
+            grown.saturating_sub(fs.auto_cut.get())
+        };
+        if !self.counted {
+            let grown = match fs.granted_to.get() {
+                0 => 0,
+                _ => of(fs.auto_grown.get()),
+            };
+            let said = &self.shared.own().writer_grown;
+            if said.load(AtomicOrdering::Relaxed) != grown {
+                said.store(grown, AtomicOrdering::Release);
+            }
+            return;
+        }
+        let to = of(fs.granted_to.get());
         let now = to.saturating_sub(fs.cache_bytes.get());
         let was = fs.unfilled.replace(now);
         if now != was {
             // One add of the difference, which wraps where it is a loss.
             self.shared
                 .own()
-                .unfilled
+                .handles_unfilled
                 .fetch_add(now.wrapping_sub(was), AtomicOrdering::AcqRel);
         }
     }
@@ -4106,13 +4121,17 @@ impl Reader {
     /// either reads it.
     #[cold]
     #[inline(never)]
-    fn grant_page_budget(&self) -> Option<u64> {
+    pub(super) fn grant_page_budget(&self) -> Option<u64> {
         Some(self.grant_page_budget_of(self.cache_page_budget()?))
     }
 
     fn grant_page_budget_of(&self, page: u64) -> u64 {
-        let all = self.shared.own().unfilled.load(AtomicOrdering::Acquire);
-        let others = all.saturating_sub(self.fs().unfilled.get());
+        let own = self.shared.own();
+        let others = if self.counted {
+            own.unfilled().saturating_sub(self.fs().unfilled.get())
+        } else {
+            own.handles_unfilled.load(AtomicOrdering::Acquire)
+        };
         page.saturating_sub(others as u64)
     }
 
@@ -4146,7 +4165,7 @@ impl Reader {
         let fs = self.fs();
         let own = self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
         let most = grown_under(own, fs.auto_own.get(), fs.auto_grown.get()).saturating_sub(own);
-        let promised = self.shared.own().unfilled.load(AtomicOrdering::Acquire);
+        let promised = self.shared.own().unfilled();
         let short = usize::try_from(b.short(promised as u64)).unwrap_or(usize::MAX);
         let cut = fs.auto_cut.get();
         let next = if short > 0 {
@@ -4167,6 +4186,25 @@ impl Reader {
             returned.fetch_add(1, AtomicOrdering::Relaxed);
         }
         self.unfilled_moved();
+        if next > cut && !self.counted {
+            self.drop_ahead_past();
+        }
+    }
+
+    /// The forms the builder ahead has made and nobody has taken dropped,
+    /// where a cut leaves the writer's budget under them and its cache: a
+    /// settle would shed the forms the scans used for ones no scan has. The
+    /// builder reads the budget at its next batch and ends.
+    #[cold]
+    #[inline(never)]
+    fn drop_ahead_past(&self) {
+        let held = self.fs().cache_bytes.get() + self.others_bytes();
+        if held <= self.whole_budget() {
+            return;
+        }
+        if let Some(a) = self.fs().ahead.borrow().as_ref() {
+            while a.rx.try_recv().is_ok() {}
+        }
     }
 
     /// The page cache's budget as the cache's room is reckoned from it: a
@@ -4255,7 +4293,7 @@ impl Reader {
             return false;
         }
         self.fs().auto_cut.set(0);
-        self.grant_to(grown);
+        let mine = grown;
         // The store's budget, of which this handle has what the others
         // leave (`cache_budget`).
         let grown = grown.saturating_add(self.others_bytes());
@@ -4268,6 +4306,7 @@ impl Reader {
         self.fs()
             .auto_own
             .set(self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed));
+        self.grant_to(mine);
         self.shared
             .cache_growths
             .fetch_add(1, AtomicOrdering::Relaxed);
@@ -4308,7 +4347,7 @@ impl Reader {
         let place = place.min(cache.saturating_add(step));
         let before = self.whole_budget();
         self.fs().auto_cut.set(0);
-        self.grant_to(place);
+        let mine = place;
         // The store's budget, of which this handle has what the others
         // leave (`share_of`).
         let place = place.saturating_add(self.others_bytes());
@@ -4331,6 +4370,7 @@ impl Reader {
         fs.auto_base.set(base);
         fs.auto_grown.set(place);
         fs.auto_own.set(own);
+        self.grant_to(mine);
         true
     }
 

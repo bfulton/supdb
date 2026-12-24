@@ -101,7 +101,7 @@ fn a_panicked_passes_grant_is_not_left_standing() {
         assert!(db.r.grant_copies(1 << 30, 4096), "premise: a grant");
     }
     let stand = |db: &Db| db.shared.copies_stand.load(AtomicOrdering::Acquire);
-    let unfilled = |db: &Db| db.shared.own().unfilled.load(AtomicOrdering::Acquire);
+    let unfilled = |db: &Db| db.shared.own().unfilled();
     pass_panics(&mut db);
     assert_eq!(stand(&db), 1, "premise: the grant stands at the panic");
     assert!(unfilled(&db) > 0, "premise: and is not filled");

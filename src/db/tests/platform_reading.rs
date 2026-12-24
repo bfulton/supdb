@@ -794,7 +794,7 @@ fn a_table_a_pin_holds_and_a_grant_not_taken_are_out_of_the_tables_room() {
     let of = &db.shared.retired_forms.bytes;
     assert!(std::sync::Arc::ptr_eq(of, &db.shared.own().forms_kept));
     let (_, all) = named(&db);
-    let unfilled = &db.shared.own().unfilled;
+    let unfilled = &db.shared.own().handles_unfilled;
     unfilled.fetch_add(90 << 20, AtomicOrdering::Relaxed);
     let less = all - named(&db).1;
     unfilled.fetch_sub(90 << 20, AtomicOrdering::Relaxed);

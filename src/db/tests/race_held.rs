@@ -1149,7 +1149,7 @@ fn a_cache_grows_by_steps_and_leaves_out_what_another_was_granted() {
     let mut db = Db::create(&d, opts).unwrap();
     db.put(b"k", b"v");
     db.commit().unwrap();
-    let unfilled = |db: &Db| db.shared.own().unfilled.load(AtomicOrdering::Acquire);
+    let unfilled = |db: &Db| db.shared.own().unfilled();
     let step = (PAGE / 8) as usize;
     let (a, b) = (db.reader().unwrap(), db.reader().unwrap());
     let (in_a, in_b) = (a.entered(), b.entered());
@@ -1228,7 +1228,7 @@ fn a_grown_budget_gives_way_to_what_the_others_come_to_hold() {
     r.fs().auto_own.set(100 * MIB);
     r.fs().auto_grown.set(300 * MIB);
     r.grant_to(300 * MIB);
-    let unfilled = || db.shared.own().unfilled.load(at);
+    let unfilled = || db.shared.own().unfilled();
     assert_eq!((r.cache_budget(), unfilled()), (300 * MIB, 40 * MIB));
     // Of a gibibyte, 64 the margin: 920 held and 40 promised is the whole.
     let read = |anon: usize| zselect::Budget::of(1 << 30, (anon * MIB) as u64, None);
@@ -1296,6 +1296,75 @@ fn a_grown_budget_gives_way_to_what_the_others_come_to_hold() {
     r.set_cache_bytes(0);
     r.grant_to(0);
     drop(op);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Of a budget the writer's cache grew beside forms that were made, what it
+/// lacks is said to the others whole: less the forms while they are its to
+/// take, and with them where they are dropped untaken.
+#[test]
+fn a_budget_grown_beside_forms_made_is_promised_whole() {
+    const MIB: usize = 1 << 20;
+    let d = std::env::temp_dir().join(format!("supdb-next-promised-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_budget(800 * MIB as u64);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        scan_cache_auto_bytes: 100 * MIB,
+        zpages: ZPages::Off,
+        zpages_inject: Some(inject.clone()),
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let (a, op) = (db.reader().unwrap(), db.op());
+    let (r, at) = (&db.r, AtomicOrdering::Relaxed);
+    let own = db.shared.table_pool.3.clone();
+    let mut made = FormsMade {
+        own: own.clone(),
+        bytes: 0,
+    };
+    made.add(200 * MIB);
+    own.forms_held.store(20 * MIB, at);
+    r.set_cache_bytes(100 * MIB + 1);
+    assert!(r.grow_auto_budget(), "the premise: grown");
+    let whole = r.whole_budget();
+    assert_eq!(whole, 420 * MIB + 1, "a step past what stood");
+    let lacks = |beside: usize| {
+        let lack = whole - beside * MIB - r.fs().cache_bytes.get();
+        assert_eq!(r.cache_budget() - r.fs().cache_bytes.get(), lack);
+        assert_eq!(own.unfilled(), lack, "with {beside} MiB beside");
+    };
+    lacks(220);
+    made.taken(150 * MIB);
+    r.set_cache_bytes(250 * MIB + 1);
+    lacks(70);
+    drop(made);
+    lacks(20);
+    own.forms_held.store(0, at);
+    lacks(0);
+    // And is out of the room another's grows into, and not of its own.
+    inject.set_budget(170 * MIB as u64);
+    let _in = a.entered();
+    a.set_cache_bytes(100 * MIB + 1);
+    assert!(!a.grow_auto_budget(), "room the writer's has");
+    r.set_cache_bytes(420 * MIB + 1);
+    assert_eq!(own.unfilled(), 0, "filled");
+    assert!(a.grow_auto_budget());
+    let theirs = own.unfilled();
+    assert!(theirs > 0, "the premise: granted");
+    r.set_cache_bytes(0);
+    assert_eq!(own.unfilled(), whole + theirs);
+    let room = r.grant_page_budget();
+    assert_eq!(room, Some((170 * MIB - theirs) as u64), "its own is its room");
+    a.set_cache_bytes(0);
+    drop(_in);
+    r.grant_to(0);
+    drop((a, op));
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1570,11 +1639,57 @@ fn a_builders_forms_are_counted_until_they_are_taken() {
     fs.auto_grown.set(all);
     fs.auto_own.set(all / 4 + all / 32);
     fs.auto_cut.set(all / 4);
+    db.r.grant_to(all);
     scan(&mut db);
     ended(&db);
     let sum = made(&db) + db.shared.own().writers.load(at);
     let over = sum as f64 / all as f64;
     assert!((0.5..0.625).contains(&over), "{sum} B made of {all}");
+    drop(db);
+
+    // A cut made while it is at work reaches it at its next batch, and what
+    // it had made past that is dropped before the cache would shed for it.
+    let mut db = Db::open(&d, opts(0)).unwrap();
+    db.shared.auto_cache_bytes.store(all / 8, at);
+    let fs = db.r.fs();
+    fs.auto_grown.set(2 * all);
+    fs.auto_own.set(all / 8);
+    db.r.grant_to(2 * all);
+    db.hold_ahead(true);
+    scan(&mut db);
+    crate::bytes::wait_for("a batch in the builder's hand", || made(&db) > 0);
+    let batch = made(&db);
+    assert!(batch < all / 4, "the premise: {batch} B a batch of {all}");
+    db.r.hold_grown(&zselect::Budget::of(1 << 30, 4 << 30, None));
+    assert_eq!(db.r.whole_budget(), all / 8, "the premise: cut");
+    db.hold_ahead(false);
+    ended(&db);
+    let after = made(&db);
+    assert!(
+        after <= batch.max(all / 8) + batch,
+        "{after} B after the cut"
+    );
+    drop(db);
+
+    let mut db = Db::open(&d, opts(0)).unwrap();
+    db.shared.auto_cache_bytes.store(all / 8, at);
+    let fs = db.r.fs();
+    fs.auto_grown.set(2 * all + (64 << 20));
+    fs.auto_own.set(all / 8);
+    db.r.grant_to(2 * all);
+    scan(&mut db);
+    ended(&db);
+    assert!(made(&db) > all / 2, "the premise: made and not taken");
+    let cached = db.shared.own().writers.load(at);
+    assert!(0 < cached && cached <= all / 8, "the premise: {cached} B");
+    let (was, promised) = (made(&db), db.shared.own().unfilled());
+    let anon = (1000 << 20) - promised;
+    db.r.hold_grown(&zselect::Budget::of(1 << 30, anon as u64, None));
+    assert_eq!(db.r.fs().auto_cut.get(), 40 << 20, "the premise: cut");
+    assert_eq!(made(&db), was, "a cut of what nobody holds");
+    db.r.hold_grown(&zselect::Budget::of(1 << 30, 4 << 30, None));
+    assert_eq!(made(&db), 0, "dropped");
+    assert!(db.r.cache_budget() >= cached, "nothing to shed");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

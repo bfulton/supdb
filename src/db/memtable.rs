@@ -145,10 +145,12 @@ pub(super) struct StoreBytes {
     /// as the room was last read (`StoreBytes::grant`), the writer's and the
     /// handles'.
     pub(super) cache_grants: [AtomicUsize; 2],
-    /// What the block caches were granted past their own budget and have
-    /// not filled, together (`Reader::grant_to`): memory no reading of the
-    /// process sees and that a cache takes without asking.
-    pub(super) unfilled: OwnLine,
+    /// What the callers' handles were granted past the caches' own budget
+    /// and have not filled, together (`Reader::grant_to`), and the writer's
+    /// budget as it has grown and was cut, zero where it has not: the forms
+    /// that stand beside its cache are of it (`StoreBytes::unfilled`).
+    pub(super) handles_unfilled: OwnLine,
+    pub(super) writer_grown: OwnLine,
     /// The bytes of the canonical forms the writer replaced that wait for a
     /// pin (`Shared::retired_forms`).
     pub(super) forms_kept: std::sync::Arc<AtomicUsize>,
@@ -337,6 +339,23 @@ impl StoreBytes {
     pub(super) fn forms_beside(&self, own: usize) -> usize {
         self.forms_held.load(AtomicOrdering::Relaxed).min(own / 4)
             + self.forms_made.load(AtomicOrdering::Relaxed)
+    }
+
+    /// What the block caches were granted and have not filled: memory no
+    /// reading of the process sees and that a cache takes without asking.
+    /// Of the writer's budget it is what its cache and the forms beside it
+    /// leave, so that forms dropped before the cache took them are its to
+    /// fill again. The cache is read first: a form taken meanwhile is in
+    /// neither reading, and never in both.
+    pub(super) fn unfilled(&self) -> usize {
+        let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Acquire);
+        let handles = ld(&self.handles_unfilled);
+        let grown = ld(&self.writer_grown);
+        if grown == 0 {
+            return handles;
+        }
+        let held = ld(&self.writers) + self.forms_beside(ld(&self.cache_floor));
+        handles + grown.saturating_sub(held)
     }
 
     /// The memory as the store reads it: the caller's statement
