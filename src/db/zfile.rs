@@ -11620,10 +11620,20 @@ fn group_budget(
         .flatten()
         .and_then(|t| t.trim().parse::<u64>().ok());
     let kernel = b.with_usage(usage).kernel;
+    // Under a limit less than the group's own that was read, both are what
+    // of that limit they take.
+    let anon = limit.saturating_sub(left);
+    let shmem = b.shmem.map(|n| {
+        n.min(
+            limit
+                .saturating_sub(anon)
+                .saturating_sub(left.saturating_sub(n)),
+        )
+    });
     Some(Budget {
         kernel,
         cache: b.cache,
-        ..Budget::of(limit, limit.saturating_sub(left), b.refaults).with_shmem(b.shmem)
+        ..Budget::of(limit, anon, b.refaults).with_shmem(shmem)
     })
 }
 
@@ -12112,6 +12122,39 @@ mod tests {
                 "v1 {v1}"
             );
         }
+    }
+
+    /// The group read is the one with the least left once its shared memory
+    /// is out too: one above with a limit four times the store's own, which
+    /// others' memory files fill, is the one the store is held to.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_group_read_is_the_one_its_shared_memory_leaves_the_least() {
+        let mib = 1u64 << 20;
+        let read = |shmem: u64| {
+            let own = format!("anon {}\nfile 5\nshmem 0\n", 100 * mib);
+            let slice = format!("anon {}\nfile 5\nshmem {shmem}\n", 1024 * mib);
+            let (max, all) = ((1024 * mib).to_string(), (4096 * mib).to_string());
+            let files = [
+                ("/proc/self/cgroup", "0::/s/g\n"),
+                (
+                    "/proc/self/mountinfo",
+                    "51 41 0:39 / /cg rw - cgroup2 cgroup2 rw\n",
+                ),
+                ("/cg/s/g/memory.stat", own.as_str()),
+                ("/cg/s/g/memory.max", max.as_str()),
+                ("/cg/s/memory.stat", slice.as_str()),
+                ("/cg/s/memory.max", all.as_str()),
+            ];
+            let b = budget_from(&files_of(&files), false);
+            b.unwrap()
+        };
+        let margin = super::super::zselect::margin(1024 * mib);
+        assert_eq!(read(0).budget, 924 * mib - margin, "its own group's");
+        let b = read(2900 * mib);
+        assert_eq!(b.budget, 172 * mib - margin, "the slice's");
+        let taken = b.anon + b.shmem.unwrap();
+        assert_eq!((b.limit, b.limit - taken), (1024 * mib, 172 * mib));
     }
 
     /// A v1 group's `rss` has its huge pages in it, and `rss_huge` is the

@@ -3674,6 +3674,10 @@ mod tests {
         // A memory stated reads no shared memory.
         let stated = Budget::stated(1000 * M, 300 * M);
         assert_eq!(stated.beside(files(10 * M)).budget, stated.budget - 50 * M);
+        // A step is an eighth of what is left, and where little is left
+        // no less than the cache's own, which bounds the readings.
+        assert_eq!(grow_step(800 * M, 80 * M), 100 * M);
+        assert_eq!(grow_step(8 * M, 80 * M), 10 * M);
         // Another program's, beside a store whose files are the page
         // cache's: out whole, and none is the budget as it was.
         let b = Budget::of(3500 * M, 400 * M, None);
