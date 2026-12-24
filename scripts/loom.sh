@@ -95,6 +95,10 @@
 #                     unset, and the slot is empty behind it;
 #   the stop's order  the answer swapped in before the flag is raised: a
 #                     commit takes the answer and reads the flag unset;
+#   the filing        the waiter taken before what is filed is told
+#                     (`tell_and_take`): a commit names itself behind the
+#                     swap, reads the old count and waits for a word
+#                     already given;
 #   the mark          the count that names a commit's mark stored relaxed
 #                     (`CommitMarks::put`): a read under the mark a dropped
 #                     batch moved finds the head it had put back before;
@@ -181,6 +185,7 @@ db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_look_beside_a_publish_trims_what_it_read
 db::loom_models::a_stop_beside_an_error_that_waits_is_heard
+db::loom_models::a_commit_that_waits_beside_the_word_of_its_filing_is_woken_or_reads_it
 db::loom_models::a_read_beside_a_dropped_batch_never_reads_its_chunk
 db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other
 db::pager::loom_models::an_envelopes_set_or_an_advice_reads_the_other
@@ -535,6 +540,16 @@ red stop-order src/db.rs db::loom_models::a_stop_beside_an_error_that_waits_is_h
     let over = slot.swap(answer(), AtomicOrdering::AcqRel);
     stopped.store(true, AtomicOrdering::Release);
     over
+EOF
+
+red filed src/db.rs db::loom_models::a_commit_that_waits_beside_the_word_of_its_filing_is_woken_or_reads_it \
+  "a commit left waiting for a word already told" <<'EOF'
+    filed.store(lent, AtomicOrdering::Release);
+    waiter.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel)
+=>
+    let w = waiter.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
+    filed.store(lent, AtomicOrdering::Release);
+    w
 EOF
 
 red tell src/db/pager.rs db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other \

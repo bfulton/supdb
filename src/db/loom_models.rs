@@ -25,10 +25,10 @@
 
 use super::{
     asleep_seen, close_to_writes, cursor_end_gone, look_lives, look_stands, move_and_sweep,
-    publish_over, put_where_empty, raise_asleep, release_and_sweep, retire_bumped, retire_in,
-    seq_begin, seq_kept, seq_write_begin, shared_lock, shared_release, stop_over,
-    sweep_quiet_lists, take_waiting, write_begins, write_is_out, write_nests, write_reads_closed,
-    CommitMarks, QuietEnd, QuietList, Readers, RetireList, REACHED_OPEN,
+    name_and_read, publish_over, put_where_empty, raise_asleep, release_and_sweep, retire_bumped,
+    retire_in, seq_begin, seq_kept, seq_write_begin, shared_lock, shared_release, stop_over,
+    sweep_quiet_lists, take_waiting, tell_and_take, write_begins, write_is_out, write_nests,
+    write_reads_closed, CommitMarks, QuietEnd, QuietList, Readers, RetireList, REACHED_OPEN,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -839,6 +839,28 @@ fn a_look_beside_a_publish_trims_what_it_read() {
         assert!(
             read == swapped_in || seen == 2,
             "a look and a publish that missed each other"
+        );
+    });
+}
+
+/// The upkeep thread's word that a commit's writes are filed, beside the
+/// commit that comes to wait for it (`tell_and_take`, `name_and_read`, as
+/// `Lend::tell_filed` and `Db::hold_within` make them): either the thread
+/// takes the waiter, and wakes it, or the commit reads what was told and
+/// does not wait.
+#[test]
+fn a_commit_that_waits_beside_the_word_of_its_filing_is_woken_or_reads_it() {
+    model(2, || {
+        let filed = Arc::new(AtomicU64::new(3));
+        let waiter = Arc::new(AtomicPtr::new(std::ptr::null_mut::<u8>()));
+        let me = std::ptr::NonNull::<u8>::dangling().as_ptr();
+        let (f, w) = (filed.clone(), waiter.clone());
+        let thread = loom::thread::spawn(move || tell_and_take(&f, 4, &w));
+        let (_, read) = name_and_read(&filed, &waiter, me);
+        let took = thread.join().unwrap();
+        assert!(
+            took == me || read == 4,
+            "a commit left waiting for a word already told"
         );
     });
 }

@@ -212,6 +212,130 @@ fn a_cut_pass_leaves_a_frozen_tables_writes_owed_with_nothing_new_to_read() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A commit that waits for its writes to be filed waits for no fill
+/// (`Lend::tell_filed`): a rollback that made the live table again dropped
+/// every form, and with the fill that builds them held, the commit after it
+/// comes back, with its writes' forms published at it and read by a handle.
+/// The fill let go, the forms are whole again.
+#[test]
+fn a_paced_commit_waits_for_no_fill_of_the_stores_forms() {
+    const KEYS: u32 = 20_000;
+    const FILLING: u8 = 16;
+    let d = std::env::temp_dir().join(format!("supdb-next-pace-fill-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Background(1),
+        scan_cache_ahead: false,
+        partition_bytes: Some(256 << 10),
+        seal_max_pct: 0,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let key = |k: u32| format!("k{k:05}").into_bytes();
+    let write = |db: &mut Db, n: u32, v: u8| {
+        for k in 0..n {
+            db.put(&key(k * (KEYS / n)), &[v]);
+        }
+    };
+    write(&mut db, KEYS, b'a');
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let h = db.reader().unwrap();
+    let count = |h: &Reader, v: u8| {
+        let (mut all, mut of) = (0, 0);
+        h.scan(b"", usize::MAX, |_: &[u8], x: &[u8]| {
+            all += 1;
+            of += u32::from(x == [v]);
+        })
+        .unwrap();
+        (all, of)
+    };
+    // A scan behind every commit, so that a commit expects one next and
+    // waits for all of its writes.
+    for _ in 0..4 {
+        write(&mut db, 100, b'b');
+        db.commit().unwrap();
+        assert_eq!(count(&h, b'b'), (KEYS, 100));
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(count(&h, b'b'), (KEYS, 100));
+    let made = |db: &Db| {
+        let c = &db.shared.seal_counts;
+        c.tables_remade.load(AtomicOrdering::Relaxed)
+    };
+    let before = made(&db);
+    write(&mut db, 1000, b'x');
+    db.rollback().unwrap();
+    assert_eq!(made(&db), before + 1, "the premise: every form dropped");
+
+    let shared = db.shared.clone();
+    shared
+        .upkeep_hold_at
+        .fetch_or(FILLING, AtomicOrdering::AcqRel);
+    let let_go = {
+        let shared = shared.clone();
+        move || {
+            shared
+                .upkeep_hold_at
+                .fetch_and(!FILLING, AtomicOrdering::AcqRel)
+        }
+    };
+    let holds = shared.upkeep.holds.load(AtomicOrdering::Relaxed);
+    write(&mut db, 200, b'c');
+    let (back, waits) = std::sync::mpsc::channel::<()>();
+    let gave_up = std::thread::scope(|s| {
+        let let_go = let_go.clone();
+        let end = s.spawn(move || {
+            let late = waits
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .is_err();
+            if late {
+                let_go();
+            }
+            late
+        });
+        db.commit().unwrap();
+        // Dropped by the other side only where it gave up.
+        let _ = back.send(());
+        end.join().unwrap()
+    });
+    assert!(!gave_up, "the commit waited for the fill");
+    assert!(
+        db.pace_runs.hold_pays(),
+        "the premise: all of it waited for"
+    );
+    assert_eq!(
+        shared.upkeep.holds.load(AtomicOrdering::Relaxed),
+        holds + 1,
+        "the premise: the commit waited"
+    );
+    let t = std::time::Instant::now();
+    while !shared.upkeep_holding.load(AtomicOrdering::Acquire) {
+        assert!(t.elapsed().as_secs() < 60, "the pass came to no fill");
+        std::thread::yield_now();
+    }
+    {
+        let _in = h.entered();
+        let st = h.state();
+        assert_eq!(
+            st.forms_at.load(AtomicOrdering::Acquire),
+            st.mem.committed_log(),
+            "the forms published at the commit"
+        );
+        assert!(!st.forms_complete.load(AtomicOrdering::Acquire));
+    }
+    assert_eq!(count(&h, b'c'), (KEYS, 200));
+    let_go();
+    db.settle().unwrap();
+    assert!(db.r.fs().tables_complete.get(), "the fill made");
+    assert_eq!(count(&h, b'c'), (KEYS, 200));
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The bounds a landing leaves (`TableBounds::keep_last`): the last bases',
 /// at the front and none past them, and nothing to keep where the snapshot
 /// has more bases than were walked.

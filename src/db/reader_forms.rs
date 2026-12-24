@@ -2860,6 +2860,17 @@ impl Reader {
                 .as_ref()
                 .is_some_and(|a| !a.done.get());
             if !filling {
+                // What the pass was lent for is done here, and a commit that
+                // waits for it waits for no more: the forms it filed into
+                // published, and it told so. The fill then has a writer
+                // beside it, for whose next commit it stops
+                // (`fill_deferred`).
+                let lent = self.fs().pass_lent.get();
+                if lent > 0 {
+                    self.publish_settled(st);
+                    self.shared.upkeep.tell_filed(lent);
+                    Reader::upkeep_held(&self.shared, 16);
+                }
                 let cache = self.fs().scan_keys.borrow();
                 let unsealed: &Snapshot = &cache.as_ref().expect("scan snapshot").1;
                 let whole = self.complete_forms(unsealed);
@@ -2875,6 +2886,12 @@ impl Reader {
                 }
             }
         }
+        self.publish_settled(st);
+        Ok(())
+    }
+
+    /// The forms published at the commit they are settled to.
+    fn publish_settled(&self, st: &State) {
         // The table's position and completeness move with a publish and
         // only then: a handle at an older commit finds the forms of that
         // commit until someone is here to take newer ones.
@@ -2902,7 +2919,6 @@ impl Reader {
                 .store(self.fs().tables_complete.get(), AtomicOrdering::Release);
             st.forms_at.store(at, AtomicOrdering::Release);
         }
-        Ok(())
     }
 
     /// The blocks the settle filed into that held no form, built as a
