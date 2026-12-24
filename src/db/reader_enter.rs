@@ -1447,6 +1447,10 @@ impl Reader {
         if attn_paged(self.attn.get()) {
             self.page_snap.set(true);
             self.shared.readers.page_idle_at(self.own());
+        } else {
+            // The handle's from here and no thread's: a handle may be let
+            // go on another thread than the one that pinned it.
+            pager::debug_pinned(false);
         }
     }
 
@@ -1505,6 +1509,14 @@ impl Reader {
         if snap && self.shared.readers.page_is_idle_at(self.own()) {
             // The count the idle took back, for the unpin to take.
             self.shared.readers.held(self.own(), true);
+        }
+        #[cfg(debug_assertions)]
+        if !attn_paged(self.attn.get())
+            && self.shared.write_counts[slot]
+                .snapshot
+                .load(AtomicOrdering::Relaxed)
+        {
+            pager::debug_pinned(true);
         }
         // Before the unpin: from here the slot's pin is an operation's.
         self.shared.write_counts[slot]

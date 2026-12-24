@@ -433,6 +433,12 @@ pub(crate) fn debug_pinned(_taken: bool) {
     let _ = PINS.try_with(|p| counted_pin(p, _taken));
 }
 
+/// A test's: the pins this thread counts as standing.
+#[cfg(all(test, debug_assertions))]
+pub(crate) fn pins_here() -> u32 {
+    PINS.with(|p| p.get())
+}
+
 /// `debug_pinned` of a pin that is the store's own (`LENT`).
 #[cfg(debug_assertions)]
 #[inline(always)]
