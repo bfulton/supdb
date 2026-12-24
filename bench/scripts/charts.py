@@ -14,14 +14,16 @@ here so that a cell prints what `bench` would.
 FASTER is not drawn, nor any arm not named here; `bench cells` counts every
 comparator a row holds.
 
-Arms: supdb, lmdb, rocksdb-tuned are the durable three; supdb-nosync,
-lmdb-nosync-writemap, rocksdb-tuned-nosync the buffered three (a row whose buffered
+Arms: supdb, lmdb, rocksdb-tuned-memtable are the durable three; supdb-nosync,
+lmdb-nosync-writemap, rocksdb-tuned-nosync-memtable the buffered three, and in
+a row without those two of RocksDB, the ones that flush their memtable
+(rocksdb-tuned, rocksdb-tuned-nosync) are drawn (a row whose buffered
 RocksDB is the untuned rocksdb-nosync is drawn without it). A row without one of them
 leaves its lines out. The set is made for a full row with
 `--companion` a quick row, both of those six arms on an otherwise idle
 machine, the quick one first:
 
-    A=supdb,lmdb,rocksdb-tuned,supdb-nosync,lmdb-nosync-writemap,rocksdb-tuned-nosync
+    A=supdb,lmdb,rocksdb-tuned-memtable,supdb-nosync,lmdb-nosync-writemap,rocksdb-tuned-nosync-memtable
     bench run --scale quick --arms $A --out OUT
     bench run --scale full --top 3000000 --arms $A --out OUT
 
@@ -91,14 +93,15 @@ def median_ci(vals, conf=0.95):
 # Each engine and guarantee is drawn from one arm: the first of its
 # candidates the row holds -- the roster's, then a bounded row's LMDB with
 # its readahead off, and the buffered LMDB of a row from before it wrote
-# through its map.
+# through its map. Of RocksDB's two the one first stands for it where a row
+# holds it (`cells::rocksdb_in`).
 SLOTS = {
     ("supdb", "durable"): ["supdb"],
     ("LMDB", "durable"): ["lmdb", "lmdb-nordahead"],
-    ("RocksDB", "durable"): ["rocksdb-tuned"],
+    ("RocksDB", "durable"): ["rocksdb-tuned-memtable", "rocksdb-tuned"],
     ("supdb", "buffered"): ["supdb-nosync", "supdb-ingest"],
     ("LMDB", "buffered"): ["lmdb-nosync-writemap", "lmdb-nosync"],
-    ("RocksDB", "buffered"): ["rocksdb-tuned-nosync"],
+    ("RocksDB", "buffered"): ["rocksdb-tuned-nosync-memtable", "rocksdb-tuned-nosync"],
 }
 # A row whose only buffered RocksDB arm is RocksDB as it ships is drawn
 # without it.
@@ -108,7 +111,9 @@ ARM_TEXT = {
     "lmdb-nosync": "LMDB nosync",
     "lmdb-nosync-writemap": "LMDB nosync, writing through its map",
     "rocksdb-tuned": "RocksDB tuned (bench/ARMS.md)",
+    "rocksdb-tuned-memtable": "RocksDB tuned, its memtable kept after a load (bench/ARMS.md)",
     "rocksdb-tuned-nosync": "RocksDB with the same tuning, nosync",
+    "rocksdb-tuned-nosync-memtable": "RocksDB with the same tuning, nosync, its memtable kept after a load",
     "rocksdb-nosync": "RocksDB nosync as it ships (untuned)",
 }
 ENGINES = ["supdb", "LMDB", "RocksDB"]
