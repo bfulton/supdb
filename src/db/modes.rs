@@ -70,7 +70,8 @@ use super::*;
 /// value that does not inline; any `put`; any `delete`), or by a seal
 /// (`Db::seal`, or the one a commit makes at the seal threshold) -- with
 /// commits no sync covered is synced by the next sync, before the log,
-/// whether or not its seal has landed. The run's file reaches the device
+/// whether or not its seal has landed, unless a manifest covers it by
+/// then. The run's file reaches the device
 /// by other ways as well: the thread behind the run's writer fdatasyncs
 /// it once the file is `SegmentOptions::sync_ahead` long and, where the
 /// policy leaves commits unsynced, waits for the writeback of what is written, a megabyte

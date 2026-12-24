@@ -2069,6 +2069,9 @@ pub(super) const RUN_FAULT_SHORT: u8 = 5;
 /// tail behind its whole pieces, fails having written nothing.
 #[cfg(all(test, feature = "testing"))]
 pub(super) const RUN_FAULT_TAIL: u8 = 6;
+/// The copy of a run's note is refused, the note written
+/// (`SegmentWriter::set_run_start`).
+pub(super) const RUN_FAULT_NOTE: u8 = 7;
 /// The bits of `AlignedWriter::fault` a test's seam sets.
 pub(super) const RUN_FAULT_SEAM: u8 = 0x07;
 /// A test's writeback error is set on the writer (`HelperFault`): every

@@ -365,7 +365,7 @@ impl Db {
         // has named it, and an open has where it replayed a frame of the
         // file; the name of one with a header alone it leaves owed.
         if self.wal_id == 0 {
-            self.wal_dir_barrier()?;
+            self.rotation_barrier()?;
         }
         // What the log holds goes to the file it committed under, less
         // what a durable segment has covered: the next file's seed would
@@ -454,8 +454,18 @@ impl Db {
         if loose {
             Ok(())
         } else {
-            self.wal_dir_barrier()
+            self.rotation_barrier()
         }
+    }
+
+    /// `wal_dir_barrier` for a rotation, which waits on the device as
+    /// `sync_wal` does and says that it holds nothing as it does.
+    fn rotation_barrier(&mut self) -> Result<()> {
+        let _io = self.r.unlend();
+        if self.fail_log_sync & WATCH_ROTATION != 0 {
+            self.log_sync_watched();
+        }
+        self.wal_dir_barrier()
     }
 
     /// `sync_wal`'s part for the files and runs left loose, those a landing

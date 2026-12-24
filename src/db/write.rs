@@ -2364,8 +2364,9 @@ impl Db {
     /// answered elsewhere:
     ///
     /// - By the next `commit`, once, which commits nothing: a seal that
-    ///   failed, or a merge that writes made due, or a promotion of pieces
-    ///   to partitions, that failed for anything but want of room. So a store with a damaged segment
+    ///   could not begin, or a merge that writes made due, or a promotion of
+    ///   pieces to partitions, that failed for anything but want of room. So
+    ///   a store with a damaged segment
     ///   that is due to be merged, and nothing else due, refuses one commit
     ///   for each seal that lands.
     /// - By no commit, and only by the `settle` or the `flush` that waits
@@ -2671,10 +2672,11 @@ impl Db {
 
     /// A failed commit of an ordered run's batch (`commit_direct`). With
     /// no run open the failure came before any file took a record -- the
-    /// run's file could not be made -- and the batch is dropped as any
-    /// is. With one open, its writer has taken some of the batch, and the
-    /// batch is taken back out of the run (`unwrite_run_batch`); where
-    /// that cannot be done the failure is kept (`Db::lost`). Under a kept
+    /// run could not be begun, and its file is gone (`run_not_begun`) --
+    /// and the batch is dropped as any is. With one open, its writer has
+    /// taken some of the batch, and the batch is taken back out of the run
+    /// (`unwrite_run_batch`); where that cannot be done the failure is kept
+    /// (`Db::lost`). Under a kept
     /// failure, that one or the one the commit met (the run's failed
     /// fdatasync, the log's under a cipher), the run's file and its writer
     /// are left as they stand, and the batch is cut out of the table
@@ -2790,17 +2792,23 @@ impl Db {
         let mem = self.r.mem().clone();
         let n = mem.committed_len();
         if n > 0 {
-            // Room for the run's table before anything of it is taken.
+            // Room for the run's table before anything of it is taken. The
+            // first error the wait met is owed once it is over: put back
+            // before, it would be what the wait meets next, without a park.
+            let mut met = None;
             while let Err(e) = self.land_seal() {
                 self.rehold();
                 let room = self.state().frozen.len() < FROZEN_CAP;
                 if !room && self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
                     return Err(e);
                 }
-                self.owe(e);
+                met.get_or_insert(e);
                 if room {
                     break;
                 }
+            }
+            if let Some(e) = met {
+                self.owe(e);
             }
         }
         let mut d = self
@@ -3186,6 +3194,8 @@ impl Db {
                 self.forget_cut_entries();
                 return Ok(());
             }
+            // As `unwrite_run_batch`'s wait.
+            let mut met = None;
             while let Err(e) = self.land_seal() {
                 self.rehold();
                 let room = self.state().frozen.len() < FROZEN_CAP;
@@ -3193,10 +3203,13 @@ impl Db {
                     Db::drop_kept(e);
                     return Err(self.answer_kept());
                 }
-                self.owe(e);
+                met.get_or_insert(e);
                 if room {
                     break;
                 }
+            }
+            if let Some(e) = met {
+                self.owe(e);
             }
             self.r
                 .mem()
@@ -3318,6 +3331,61 @@ impl Db {
         Ok(())
     }
 
+    /// A run's writer over its file, made here or found made ahead, with
+    /// where the run stands said in the head, and the watch of the file. The
+    /// writer is dropped where a step of it fails (`run_not_begun`).
+    #[inline(never)]
+    fn begin_run(
+        &mut self,
+        tmp: &Path,
+        opts: &SegmentOptions,
+        memory_file: bool,
+    ) -> Result<(PieceWriter, Option<vault::Watch>)> {
+        let mut w = PieceWriter::create(tmp, opts, 0, self.opts.inline_bytes)?;
+        // Where each commit syncs, its sync has covered every block.
+        if self.opts.sync != SyncPolicy::Always {
+            w.set_gives_up();
+        }
+        let watch = Db::run_watch(tmp, memory_file)?;
+        w.0.out.fault |= std::mem::take(&mut self.run_fault_open);
+        // Where the run stands in the history: its records take the
+        // sequence numbers from here, one each, as they commit. And
+        // whether everything before it is behind a sync as it begins
+        // -- nothing in the log unsynced, no file of the log or run
+        // that closed loose, no name owed a barrier -- which is what
+        // a sync by policy would find nothing to do for: the open
+        // refuses a gap before a run that says so (`RUN_NOTE_CHAINED`).
+        let chained = !self.owes_sync();
+        w.set_run_start(self.wal.seq, chained, self.run_seed)?;
+        // The table keeps the keys; the writer counts them and the
+        // close reads them from there.
+        w.set_deferred_keys()?;
+        w.set_marks(true);
+        Ok((w, watch))
+    }
+
+    /// `begin_run` failed: the file it made taken back, since no run is
+    /// open to close over it, and the failure answered. A file that took
+    /// bytes is emptied behind a sync before its name goes, as a run with
+    /// nothing committed is (`unwrite_run_batch`): a head that says where
+    /// the run starts is a run to the open, beside the next one, which
+    /// starts at the same sequence. One that cannot be is kept.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn run_not_begun(&mut self, tmp: &Path, e: std::io::Error) -> std::io::Error {
+        let bytes = match vault::len(tmp) {
+            Ok(n) => n > 0,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        };
+        if bytes {
+            if let Err(e) = SegmentWriter::empty_run(tmp) {
+                return self.keep_lost(e);
+            }
+        }
+        let _ = vault::remove_file(tmp);
+        e
+    }
+
     /// `commit_direct` with a batch for the run's file.
     #[inline(always)]
     pub(super) fn commit_run_batch(&mut self) -> Result<()> {
@@ -3363,29 +3431,13 @@ impl Db {
             };
             let mut opts = Db::segment_opts(&self.opts);
             self.shared.job_buffers(&mut opts);
-            let mut w = PieceWriter::create(&tmp, &opts, 0, self.opts.inline_bytes)?;
-            // Where each commit syncs, its sync has covered every block.
-            if self.opts.sync != SyncPolicy::Always {
-                w.set_gives_up();
-            }
             // A run whose file is a memory file until its envelope has no
             // file to watch.
             let memory_file = self.r.mem().after & RUN_LOGGED != 0;
-            let watch = Db::run_watch(&tmp, memory_file)?;
-            // Where the run stands in the history: its records take the
-            // sequence numbers from here, one each, as they commit. And
-            // whether everything before it is behind a sync as it begins
-            // -- nothing in the log unsynced, no file of the log or run
-            // that closed loose, no name owed a barrier -- which is what
-            // a sync by policy would find nothing to do for: the open
-            // refuses a gap before a run that says so (`RUN_NOTE_CHAINED`).
-            let chained = !self.owes_sync();
-            w.set_run_start(self.wal.seq, chained, self.run_seed)?;
-            // The table keeps the keys; the writer counts them and the
-            // close reads them from there.
-            w.set_deferred_keys()?;
-            w.set_marks(true);
-            w.0.out.fault |= std::mem::take(&mut self.run_fault_open);
+            let (w, watch) = match self.begin_run(&tmp, &opts, memory_file) {
+                Ok(made) => made,
+                Err(e) => return Err(self.run_not_begun(&tmp, e)),
+            };
             self.direct = Some(Direct {
                 w,
                 tmp,

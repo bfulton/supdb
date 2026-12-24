@@ -992,6 +992,8 @@ pub(super) const WATCH_SYNC_LIVE: u8 = 8;
 pub(super) const FAIL_KEEP_LOOSE: u8 = 16;
 /// The write that chains a loose file's header is refused (`Wal::chain`).
 pub(super) const FAIL_CHAIN: u8 = 32;
+/// The watch is told at a rotation's barrier (`Db::rotation_barrier`).
+pub(super) const WATCH_ROTATION: u8 = 64;
 
 /// The most plaintext one sealed log record holds: its length's word.
 #[cfg(feature = "cipher")]
@@ -4184,7 +4186,8 @@ pub(super) enum RunSpare {
 /// committed so far and this run's records are before it
 /// (`Db::sync_wal`), and the directory with it where no barrier has
 /// promised the temp name yet (`named`, the run's own at its close); one
-/// whose temp name is gone landed durable and needs nothing.
+/// a landing has noted retired (`Shared::note_retired`) is forgotten and
+/// needs nothing.
 pub(super) struct LooseRun {
     pub(super) tmp: PathBuf,
     pub(super) file: vault::Watch,

@@ -423,11 +423,12 @@ fn a_record_put_in_one_call_is_the_record_the_three_calls_write() {
     // `put_one` streams a one-value record from the caller's slices;
     // `begin`, `value` and `end` stage the value, encode the run and
     // build the record first. The file must not know which was used:
-    // over values inline and in blocks, empty and not, with and without
-    // the batch markers, the two segments are byte for byte the same.
+    // over values inline and in blocks, empty and not, and with the batch
+    // markers over the inline ones, which alone a marker stands behind, the
+    // two segments are byte for byte the same.
     let dir = common::scratch("putone");
     let mut x = 7u64;
-    let data: Vec<(Vec<u8>, Vec<u8>)> = (0..3_000u32)
+    let mut data: Vec<(Vec<u8>, Vec<u8>)> = (0..3_000u32)
         .map(|i| {
             let len = match i % 7 {
                 0 => 0,
@@ -443,6 +444,9 @@ fn a_record_put_in_one_call_is_the_record_the_three_calls_write() {
         })
         .collect();
     for marks in [false, true] {
+        if marks {
+            data.retain(|(_, v)| v.len() < INLINE);
+        }
         let steps = dir.join(format!("steps-{marks}.sup"));
         let one = dir.join(format!("one-{marks}.sup"));
         {
@@ -727,6 +731,71 @@ fn a_marked_batch_cut_by_a_failed_write_is_no_later_calls_ok() {
         cut > 0 && again > 0 && marker > 0,
         "premise: {cut} {again} {marker}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A marker stands behind records the recovery answers and behind no other: a
+/// `mark` over one it cannot, whether a `sync` had it written before or not,
+/// is refused, and what the last marker stands behind is recovered. The file
+/// finishes with every key all the same.
+#[test]
+fn a_mark_over_a_record_the_recovery_cannot_read_is_refused() {
+    let dir = common::scratch("unread-mark");
+    let path = dir.join("s.sup");
+    let long = [b'v'; 400];
+    type Shape<'a> = (&'a str, &'a [&'a [u8]], bool, usize, bool);
+    let shapes: [Shape; 9] = [
+        ("one value", &[b"aa"], false, 0, true),
+        ("an empty value", &[b""], false, 0, true),
+        ("two of a width", &[b"aa", b"bb"], false, 0, false),
+        ("two of two widths", &[b"a", b"bbb"], false, 0, false),
+        ("two empty", &[b"", b""], false, 0, false),
+        ("no value", &[], false, 0, false),
+        ("a delete", &[b"aa"], true, 0, false),
+        ("a value in a block", &[&long], false, 0, false),
+        ("a head reserve", &[b"aa"], false, 4096, false),
+    ];
+    for (what, values, delete, reserve, read) in shapes {
+        for synced in [false, true] {
+            let what = format!("{what}, synced {synced}");
+            let mut w = SegmentWriter::create(&path, &opts()).unwrap();
+            w.set_inline_max(256);
+            w.set_marks(true);
+            w.set_head_reserve(reserve);
+            let first = usize::from(reserve == 0);
+            if first == 1 {
+                w.put_one(b"a", b"first").unwrap();
+                w.mark().unwrap();
+            }
+            w.begin(b"k").unwrap();
+            for v in values {
+                w.value(v);
+            }
+            w.end_with(delete).unwrap();
+            if synced {
+                w.sync().unwrap();
+            }
+            for key in [&b"y"[..], b"z"] {
+                let m = w.mark();
+                assert_eq!(m.is_ok(), read, "{what}: {m:?}");
+                if let Err(e) = m {
+                    assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}: {e}");
+                }
+                w.put_one(key, b"plain").unwrap();
+            }
+            w.sync().unwrap();
+            let got = SegmentWriter::recover_direct(&path).unwrap();
+            if read {
+                let kv = |k: &[u8], v: &[u8]| (k.to_vec(), v.to_vec());
+                let want = [kv(b"a", b"first"), kv(b"k", values[0]), kv(b"y", b"plain")];
+                assert_eq!(got, want, "{what}");
+            } else {
+                assert_eq!(got.len(), first, "{what}: {got:?}");
+            }
+            w.finish(1).unwrap();
+            assert_eq!(open(&path).keys(), first + 3, "{what}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

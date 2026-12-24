@@ -1793,6 +1793,12 @@ fn a_held_commit_whose_spill_at_the_cap_fails_drops_its_batch() {
     }
 }
 
+fn held_reads_once(db: &Db, k: &str, v: &str, tag: &str) {
+    let mut got = Vec::new();
+    db.read_all(k.as_bytes(), |x| got.push(x.to_vec())).unwrap();
+    assert_eq!(got, [v.as_bytes().to_vec()], "{tag}: {k}");
+}
+
 /// A `sync` whose write of the held batches fails after `after` bytes
 /// answers the error and promises nothing; the batches stay held, the
 /// commits after it are answered, and the next `sync` writes them and
@@ -1817,6 +1823,17 @@ fn a_sync_whose_write_of_the_held_log_fails_is_answered_and_made_by_the_next() {
         assert_eq!(db.wal_held().held, held, "{tag}: every batch still held");
         held_commit(&mut db, "k2").unwrap();
         held_reads(&db, "k1", &tag);
+        // A batch committed ahead of the sync stands past the sync's
+        // failure, and so does one the sync commits itself.
+        for (key, first) in [("staged", true), ("staged by a sync", false)] {
+            db.append(key.as_bytes(), b"once");
+            if first {
+                db.commit().expect("the commit answers for its batch");
+            }
+            db.fail_next_wal_write(after);
+            put_back(db.sync(), &format!("{tag}: a sync over {key}"));
+            held_reads_once(&db, key, "once", &tag);
+        }
         copy_live(&db, &d, &crash);
         {
             let db = Db::open(&crash, opts.clone()).unwrap();
@@ -1841,6 +1858,31 @@ fn a_sync_whose_write_of_the_held_log_fails_is_answered_and_made_by_the_next() {
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&crash);
+    }
+}
+
+/// A batch with a refused write is dropped whole by the call that would have
+/// committed it, a `sync` or a `flush` as a `commit`, and only the `commit`'s
+/// answer says so: one made after either answers `Ok` over nothing staged.
+#[test]
+fn a_batch_a_sync_or_a_flush_drops_is_told_by_a_commit_ahead_of_it() {
+    type Call = fn(&mut Db) -> supdb::Result<()>;
+    let calls: [(&str, Call); 3] = [
+        ("commit", |db| db.commit()),
+        ("sync", |db| db.sync()),
+        ("flush", |db| db.flush()),
+    ];
+    for (tag, call) in calls {
+        let d = scratch(&format!("dur-dropped-{tag}"));
+        let mut db = Db::create(&d, held_opts()).unwrap();
+        db.append(b"a", b"1");
+        db.append(&[b'k'; 65_536], b"refused");
+        let e = call(&mut db).expect_err(tag);
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{tag}: {e}");
+        db.commit().expect("nothing is staged");
+        assert!(read_vec(&db, b"a").is_empty(), "{tag}: dropped");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -3094,6 +3136,42 @@ fn a_runs_first_write_that_failed_drops_the_run() {
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// A run refused as it begins, its head already on the file and saying
+/// where the run starts, is no run to the open: the batch commits with the
+/// next run, and a store killed there opens with it once.
+#[test]
+fn a_run_refused_with_its_head_written_is_no_run_to_the_open() {
+    let d = scratch("dur-run-note");
+    let mut o = Options {
+        one_file: false,
+        sync: SyncPolicy::Always,
+        direct_ingest: true,
+        run_spare: false,
+        ..common::options()
+    };
+    o.segment.write_piece = 4096;
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    db.fail_next_run_note();
+    db.append(b"k1", b"v1");
+    injected(db.commit(), "the run's first commit");
+    let runs = || {
+        std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().into_string().ok())
+            .filter(|n| n.starts_with("direct-"))
+            .count()
+    };
+    assert_eq!(runs(), 0, "the refused run's file is gone");
+    db.append(b"k1", b"again");
+    db.commit().expect("the commit after");
+    assert_eq!(runs(), 1, "premise: a run of its own");
+    db.crash();
+    let db = Db::open(&d, o).expect("one run in the history");
+    reads(&db, "k1", "again", "reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A commit whose batch carries the run's file across a write piece, and

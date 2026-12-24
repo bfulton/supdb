@@ -172,6 +172,7 @@ src/db.rs	Db::settle	pager	code	1	stays	a settle answers the failure a read unde
 src/db.rs	Db::unwrite_run_batch	run logged	code	1	S4 (conditional; else stays)	RUN_LOGGED: a logged run's records take their sequence numbers as frames, which Wal::unstage gives back
 src/db.rs	Db::seal_table	vault::expect	code	1	stays	a seal's piece said to a store kept in one file where it is opened, so the piece is given the room it will fill; asked only of such a store (vault::one_under), nothing under a cipher
 src/db.rs	Db::seal_table	vault::persist	code	1	S6	vault::persist
+src/db.rs	Db::rotation_barrier	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::sync_wal	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::sync_wal	vault::real	code	2	S6	the log's pass-by-name surfaced in the engine (check 2.3)
 src/db.rs	Db::take_fresh_mem	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
@@ -282,6 +283,9 @@ src/db.rs	a_stream_laid_in_pages_reads_back_and_maps_both_ways	sealed log/manife
 src/db.rs	a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher	cipher	test	5	stays	cipher_looks: a census window opened under the census gate and given up when the gate returns raw, in the clear and under a cipher, where every read starts out of line for the cipher's looks
 src/db.rs	a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher	crypt	test	3	stays	cipher_looks: a census window opened under the census gate and given up when the gate returns raw, in the clear and under a cipher, where every read starts out of line for the cipher's looks
 src/db.rs	a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher	vault::tests	test	1	stays	cipher_looks: a census window opened under the census gate and given up when the gate returns raw, in the clear and under a cipher, where every read starts out of line for the cipher's looks
+src/db.rs	a_rotations_barrier_holds_nothing_of_the_cache	cipher	test	2	stays	cipher_looks: a rotation under a cipher waits on the directory with the writer's slot saying it holds nothing
+src/db.rs	a_rotations_barrier_holds_nothing_of_the_cache	crypt	test	2	stays	cipher_looks: a rotation under a cipher waits on the directory with the writer's slot saying it holds nothing
+src/db.rs	a_rotations_barrier_holds_nothing_of_the_cache	vault::tests	test	1	stays	cipher_looks: a rotation under a cipher waits on the directory with the writer's slot saying it holds nothing
 src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	cipher	test	4	stays	cipher_looks: the close's joins under a cipher, the cache read through its own handle past the store
 src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	crypt	test	2	stays	cipher_looks: the close's joins under a cipher, the cache read through its own handle past the store
 src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	pager	test	9	stays	cipher_looks: the close's joins under a cipher, the cache read through its own handle past the store

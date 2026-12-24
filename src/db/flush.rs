@@ -724,15 +724,13 @@ impl Db {
         self.seal_table(table, end)
     }
 
-    /// `table`, frozen, written out by a thread of its own as the segments
-    /// that hold what was written below sequence `end_seq`.
-    ///
-    /// A hashed table, whose every write is committed and which the writer
-    /// writes into no more: frozen, or handed by a `sync`. The segments are
-    /// handed to the segment work. The WAL is rotated, so the table's frames
-    /// end in the file the landing retires, and the table is cut at the
-    /// partitions' fences into one piece per range; the second half of
-    /// `seal`.
+    /// `table`, a hashed memtable whose every write is committed and
+    /// which the writer writes into no more -- frozen, or handed by a
+    /// `sync` -- written out on a thread of its own and handed to the
+    /// segment work, with the log files rotated away from since the last
+    /// seal, which its landing retires. The table is cut at the partitions'
+    /// fences into one piece per range, and the segments made hold what was
+    /// written below sequence `end_seq`; the second half of `seal`.
     #[inline(never)]
     pub(super) fn seal_table(
         &mut self,
@@ -1355,6 +1353,11 @@ impl Db {
     /// names the barrier is for guarded as after a failed barrier of the
     /// writer's own: `Ok` once the guards are durable, the kept failure
     /// where they cannot be made.
+    ///
+    /// An `Err` does not say whether the staged batch was committed before it
+    /// or dropped. A caller that must know calls `commit` before this: an
+    /// `Err` of that is the batch's, and after its `Ok` an `Err` of this
+    /// leaves the batch committed.
     pub fn sync(&mut self) -> crate::Result<()> {
         // With no frames, nothing but a segment holds a commit: the sync's
         // promise is the drain's (`Options::held_frames`).
@@ -1605,6 +1608,11 @@ impl Db {
     /// the segment or from the log beside it. A copy made file by file
     /// while the store is open is of no one instant, since files are named
     /// and retired under it: `checkpoint` makes one that can be opened.
+    ///
+    /// An `Err` does not say whether the staged batch was committed before it
+    /// or dropped. A caller that must know calls `commit` before this: an
+    /// `Err` of that is the batch's, and after its `Ok` an `Err` of this
+    /// leaves the batch committed.
     pub fn flush(&mut self) -> crate::Result<()> {
         self.flush_as(true)
     }

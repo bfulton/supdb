@@ -49,6 +49,44 @@ fn the_forms_word_under_a_cipher_is_a_rest_and_stays_one() {
     }
 }
 
+/// The writer's slot says it holds nothing while a rotation waits on the
+/// directory's barrier, as it does through a sync of the log, so that the
+/// cache gives back beside it.
+#[cfg(feature = "testing")]
+#[test]
+fn a_rotations_barrier_holds_nothing_of_the_cache() {
+    use std::sync::atomic::AtomicU64;
+    let dir = std::env::temp_dir().join(format!("supdb-next-rotation-idle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(3)),
+        direct_ingest: false,
+        publish_in_background: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let told = std::sync::Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+    let seen = told.clone();
+    db.watch_log_sync(Some(std::sync::Arc::new(move |db: &Db| {
+        let idle = db.r.shared.readers.page_is_idle_at(db.r.own());
+        seen[usize::from(idle)].fetch_add(1, AtomicOrdering::Relaxed);
+    })));
+    db.fail_log_sync = WATCH_ROTATION;
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    {
+        let _op = db.op();
+        assert!(!db.r.shared.readers.page_is_idle_at(db.r.own()), "premise");
+        db.wal_dir_unsynced = true;
+        db.rotate_wal().unwrap();
+        assert!(!db.r.shared.readers.page_is_idle_at(db.r.own()), "after");
+    }
+    let told = [0, 1].map(|i| told[i].load(AtomicOrdering::Relaxed));
+    assert_eq!(told, [0, 2], "the barriers of a rotation: holding, idle");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A handle's census window opens under the census gate and is given up
 /// at the first read after the gate returns to raw, in a store under a
 /// cipher as in one in the clear. Under a cipher every read starts out
