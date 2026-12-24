@@ -8,6 +8,9 @@ thread_local! {
     /// A test's: this thread's next settle of a write or more given up at
     /// its first look and failed past it.
     pub(super) static SETTLE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A test's: the cache full at its floor from this thread's next check of
+    /// a publish on, and the bounds of its snapshot's run the check's to walk.
+    pub(super) static CHECK_PRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Reader {
@@ -1890,6 +1893,13 @@ impl Reader {
     /// records and no more (`check_empty_slots`).
     #[cfg(debug_assertions)]
     pub(super) fn check_published(&self, st: &State, at: usize) {
+        #[cfg(all(test, target_os = "linux", feature = "cipher", feature = "testing"))]
+        if CHECK_PRESSED.take() {
+            self.shared.pager.as_ref().expect("a cipher").press();
+            if let Some((_, snap)) = self.fs().scan_keys.borrow().as_ref() {
+                snap.bounds.forget();
+            }
+        }
         let tables = self.fs().tables.borrow();
         for (p, slots) in st.forms.iter().enumerate() {
             for (b, s) in slots.iter().enumerate() {
@@ -2892,7 +2902,14 @@ impl Reader {
             && !self.forms_position_held()
         {
             #[cfg(debug_assertions)]
-            self.check_published(st, at);
+            {
+                self.check_published(st, at);
+                // The check walks bounds, whose rests may give up the forms
+                // of a store under a cipher (`writer_rest`).
+                if self.abandon_forms() {
+                    return Ok(());
+                }
+            }
             st.forms_complete
                 .store(self.fs().tables_complete.get(), AtomicOrdering::Release);
             st.forms_at.store(at, AtomicOrdering::Release);

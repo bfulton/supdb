@@ -615,3 +615,13 @@ tests/data/sleeps.txt	tests/cipher_waits.rs beside	0	1	gives the writer time to 
 tests/data/couplings.txt	src/db.rs vault::place_reads_whole code	0	1	an open past a damaged slot reads each envelope of a data file whole before it changes anything, as it reads the segments of a store in the clear
 tests/data/couplings.txt	src/db.rs vault::door_waits code	0	3	an unlink of the segment work's waits on the device: a checked build asks whether it is made over the cache of plaintext
 tests/data/couplings.txt	src/db/onefile.rs vault::door_waits code	0	1	the data file's sync for what rode is a wait on the device: a checked build asks whether it is made over the cache of plaintext
+tests/data/couplings.txt	src/db.rs cipher test	105	110	two tests of a wait over a store under a cipher, and a seam that presses its cache
+tests/data/couplings.txt	src/db.rs crypt test	56	61	the same two tests, which give their stores a cipher
+tests/data/couplings.txt	src/db.rs item used from an encryption module test	3	6	a test of a snapshot reads the checked build's count of the thread's pins
+tests/data/couplings.txt	src/db.rs pager code	61	63	a snapshot's pin counted out of the thread that took it, and in again as it is let go
+tests/data/couplings.txt	src/db.rs pager test	71	74	the test of that count, and a seam that presses the cache
+tests/data/couplings.txt	src/db.rs unlent/unlend code	43	46	the joins of the builder and of a warm, and a rotation's zeroes, say that they hold nothing of the cache
+tests/data/couplings.txt	src/db.rs use of an encryption module test	1	2	the same test's import of that count's reader
+tests/data/couplings.txt	src/db.rs vault::tests test	38	40	the vault's stand-in cipher given to two tests' stores
+tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	228	232	the envelope whose version word is changed, by its segment's name
+tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident test	84	89	the envelope whose version word is changed, by its segment's name

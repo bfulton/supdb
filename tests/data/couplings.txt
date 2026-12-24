@@ -212,7 +212,7 @@ src/db.rs	Maint::unlink_owed_at	vault::door_waits	code	1	stays	an inode freed is
 src/db.rs	Maint::unlink_retired	vault::door_waits	code	1	stays	an inode freed is a wait on the device, asked whether it is made over the cache
 src/db.rs	Maint::seal_phase_wait	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::sync_owed_slot	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
-src/db.rs	Maint::z_collect	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	Maint::z_collect	unlent/unlend	code	2	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::z_land_cache_due	pager	code	1	stays	the builds ahead's line under a cipher: the partitions' files against the budget of the store's own cache (Options::zpages_land_cache_pct), asked a tick
 src/db.rs	Maint::z_sample_start	vault::hold	code	1	S1	vault::hold -> pin::hold
 src/db.rs	MemTable::logged	run logged	code	2	S4 (conditional; else stays)	
@@ -415,9 +415,9 @@ src/db/vault.rs	Vault::places	kind of form file	code	1	S6	envelope naming by kin
 src/db/vault.rs	Vault::places	seg/ord/form ident	code	2	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the table's section of a manifest, each envelope's place under its token's name
 src/db/vault.rs	Vault::remove	kind of form file	code	2	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	Vault::seal_manifest	manifest	code	5	S6	
-src/db/vault.rs	a_changed_envelope_is_refused	file name prefix/suffix	test	28	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
+src/db/vault.rs	a_changed_envelope_is_refused	file name prefix/suffix	test	32	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	a_changed_envelope_is_refused	kind of form file	test	1	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
-src/db/vault.rs	a_changed_envelope_is_refused	seg/ord/form ident	test	14	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
+src/db/vault.rs	a_changed_envelope_is_refused	seg/ord/form ident	test	19	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	a_file_announced_is_out_of_the_room_until_it_is_written	file name prefix/suffix	test	13	stays	the door's test of a file announced: the names a merge and a manifest give their files
 src/db/vault.rs	a_file_announced_is_out_of_the_room_until_it_is_written	manifest	test	1	stays	the door's test of a file announced: the names a merge and a manifest give their files
 src/db/vault.rs	a_form_file_written_again_leaves_the_view_over_the_first_reading_the_first	file name prefix/suffix	test	26	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
@@ -700,3 +700,18 @@ src/db.rs	a_keys_sources_are_read_under_a_hold_of_the_cache	vault::tests	test	1	
 src/db.rs	an_open_looks_at_a_few_files_a_segment	vault::tests	test	1	stays	cipher_looks: the looks an open of a store under a cipher takes at its table of files, by the vault's own count
 src/db.rs	forms_given_up_are_dropped_wherever_the_writers_operation_ends	vault::tests	test	1	stays	cipher_looks: the writer's forms given up beside a crowded cache, at each place its operation ends
 src/db.rs	store_of_keys_with	vault::tests	test	1	stays	cipher_looks: the store of numbered keys under a cipher the tests here begin from
+src/db.rs	Reader::check_published	cipher	test	1	stays	a test's seam: the cache full at its floor from the check's walk of the bounds on
+src/db.rs	a_join_of_the_builder_holds_nothing_of_the_cache	cipher	test	2	stays	joins the builder ahead over a store under a cipher, where the evictor waits for the joiner's pin
+src/db.rs	a_pending_slot_synced_by_the_segment_work_holds_nothing_of_the_cache	cipher	test	2	stays	a pending slot's syncs made by the segment work over a store under a cipher
+src/db.rs	a_join_of_the_builder_holds_nothing_of_the_cache	crypt	test	3	stays	joins the builder ahead over a store under a cipher, where the evictor waits for the joiner's pin
+src/db.rs	a_pending_slot_synced_by_the_segment_work_holds_nothing_of_the_cache	crypt	test	2	stays	a pending slot's syncs made by the segment work over a store under a cipher
+src/db.rs	a_standing_snapshot_is_no_threads_pin	item used from an encryption module	test	3	stays	reads the checked build's count of the pins the thread holds, before a snapshot, under it and past it
+src/db.rs	Reader::release	pager	code	1	stays	a snapshot's pin, which is no thread's while the snapshot stands, counted in again as it is let go
+src/db.rs	Reader::snapshot_settle	pager	code	1	stays	a snapshot's pin counted out of the thread that took it: the handle may be let go on another
+src/db.rs	Reader::check_published	pager	test	1	stays	a test's seam: the cache full at its floor from the check's walk of the bounds on
+src/db.rs	a_standing_snapshot_is_no_threads_pin	pager	test	2	stays	reads the checked build's count of the pins the thread holds, before a snapshot, under it and past it
+src/db.rs	Db::next_wal_file	unlent/unlend	code	1	stays	a log laid out in zeroes and synced at a rotation is a wait on the device, which holds nothing of the cache
+src/db.rs	Reader::builder_joined	unlent/unlend	code	1	stays	the builder may be resting for the evictor, which waits for the joiner's pin
+src/db.rs	a_standing_snapshot_is_no_threads_pin	use of an encryption module	test	1	stays	reads the checked build's count of the pins the thread holds, before a snapshot, under it and past it
+src/db.rs	a_join_of_the_builder_holds_nothing_of_the_cache	vault::tests	test	1	stays	joins the builder ahead over a store under a cipher, where the evictor waits for the joiner's pin
+src/db.rs	a_pending_slot_synced_by_the_segment_work_holds_nothing_of_the_cache	vault::tests	test	1	stays	a pending slot's syncs made by the segment work over a store under a cipher

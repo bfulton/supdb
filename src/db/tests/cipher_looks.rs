@@ -2086,18 +2086,21 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
 }
 
 /// Forms given up are dropped by the end of the writer's operation that gave
-/// them up, wherever it ends: a fill that fails past the look, a settle for
-/// a handle that does, and a freeze's walk of the bounds. Left to the next
+/// them up, wherever it ends: a fill that fails past the look, a checked
+/// build's own walk of the bounds, a settle for a handle that fails, and a
+/// freeze's walk of the bounds. Left to the next
 /// scan of the writer's, its settle stopped at the first look and the scan
 /// walked forms short of the writes after it.
 #[cfg(feature = "testing")]
 #[test]
 fn forms_given_up_are_dropped_wherever_the_writers_operation_ends() {
-    const N: u32 = 20_000;
     // Alike past what a head holds, so that a walk of the bounds reads the
     // keys themselves.
     let key = |i: u32| format!("{:08} alike for the head {:04}", i / 1000, i % 1000).into_bytes();
-    for end in ["fill", "handle", "freeze"] {
+    for end in ["fill", "check", "handle", "freeze"] {
+        // The check walks the bounds of a run of the live table's keys, which a
+        // batch has past a few thousand of them alone.
+        let n: u32 = if end == "check" { 250_000 } else { 20_000 };
         let dir =
             std::env::temp_dir().join(format!("supdb-next-given-{end}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2114,13 +2117,13 @@ fn forms_given_up_are_dropped_wherever_the_writers_operation_ends() {
             },
         )
         .unwrap();
-        for i in 0..N {
+        for i in 0..n {
             db.put(&key(i), b"old");
         }
         db.flush().unwrap();
         db.settle().unwrap();
         let write = |db: &mut Db, at: u32| {
-            for i in (at..N).step_by(50) {
+            for i in (at..n).step_by(50) {
                 db.put(&key(i), b"new");
             }
         };
@@ -2141,7 +2144,7 @@ fn forms_given_up_are_dropped_wherever_the_writers_operation_ends() {
                 i += 1;
             })
             .unwrap();
-            assert_eq!(i, N);
+            assert_eq!(i, n);
         };
         if end != "freeze" {
             scan(&db, 0);
@@ -2158,11 +2161,17 @@ fn forms_given_up_are_dropped_wherever_the_writers_operation_ends() {
                 reader_forms::SETTLE_FAILS.set(true);
                 db.commit().unwrap();
             }
+            "check" => {
+                write(&mut db, 1);
+                reader_forms::CHECK_PRESSED.set(true);
+                db.commit().unwrap();
+                assert!(!reader_forms::CHECK_PRESSED.take(), "premise: no check");
+            }
             "handle" => {
                 write(&mut db, 1);
                 db.commit().unwrap();
                 // Few, and no scan before them: the commit files nothing.
-                for i in (1..N).step_by(500) {
+                for i in (1..n).step_by(500) {
                     db.put(&key(i), b"new");
                 }
                 db.commit().unwrap();

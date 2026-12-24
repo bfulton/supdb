@@ -1916,18 +1916,18 @@ impl Maint {
                 self.slot_sync_due.is_none(),
                 "a pending landing over a slot owed its fdatasync"
             );
-            // The envelopes of what it names are written and synced first: a
-            // wait on the device, as `publish_unsynced`'s is.
-            let (slot, _) = {
-                let _io = self.r.unlend();
-                self.write_slot(to, covered, &live, names)?
-            };
+            // The envelopes of what it names are written and synced first, a
+            // wait on the device as `publish_unsynced`'s is; and where the
+            // system refused the helper its thread, the slot's own syncs are
+            // made here (`SyncHelper::start`).
+            let _io = self.r.unlend();
+            let (slot, _) = self.write_slot(to, covered, &live, names)?;
             if self.sync_helper.is_none() {
                 let dir = self
                     .helper_dir
                     .take()
                     .ok_or_else(|| err("the manifest's sync thread has no directory"))?;
-                self.sync_helper = Some(SyncHelper::spawn(dir));
+                self.sync_helper = Some(SyncHelper::spawn(dir, &self.shared));
             }
             let helper = self.sync_helper.as_ref().expect("spawned above");
             let fail = self.shared.fail_slot_sync.load(AtomicOrdering::Relaxed)

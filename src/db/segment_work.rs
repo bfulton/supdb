@@ -1141,8 +1141,9 @@ impl SyncHelper {
     ///
     /// A refused thread is no failure of the store's, which has every
     /// write it had before it: the syncs are then the caller's own.
-    pub(super) fn spawn(dir: vault::HeldDir) -> SyncHelper {
-        SyncHelper::spawn_by(dir, |body| thread_named("supdb-manifest").spawn(body))
+    pub(super) fn spawn(dir: vault::HeldDir, shared: &Shared) -> SyncHelper {
+        let builder = shared.store_thread("supdb-manifest", REFUSE_MANIFEST);
+        SyncHelper::spawn_by(dir, |body| builder.spawn(body))
     }
 
     /// `spawn`, the thread asked for by `ask`, which a test refuses.
