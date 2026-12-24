@@ -106,7 +106,6 @@ def rows():
     }
     all_ = dict(pairs)
     all_.update({n + "-ids": r.ids() for n, r in pairs.items()})
-    all_["limit-1gib-30m"] = Row(30 * M, 30 * M, GIB)
     all_["held-out"] = Row(None, 300 * K, extra=["--release"], scale="quick")
     all_["first-version"] = Row(
         None, 300 * K, extra=["--pass-limit", "5"], first=True, scale="quick"
@@ -673,7 +672,7 @@ def self_test():
     assert arms_of(all_["first-version"], roster)[-2:] == ["supdb-v0", "supdb-v0held"]
     # A row and its twin are of one model, and so is all the bounded figure's.
     assert together("memory-to-1m") == together("memory-to-1m-ids") == ["memory-to-1m", "memory-to-1m-ids"]
-    assert len(together("limit-1gib-30m")) == 9 and "limit-1.25gib-3m-ids" in together("limit-1gib-10m")
+    assert len(together("limit-1gib-3m")) == 8 and "limit-1.25gib-3m-ids" in together("limit-1gib-10m")
     assert together("long-moves") == ["long-moves"]
     # A long sitting is taken up from its own row, and is whole with every
     # run of every arm, or its word on why an arm has none.
@@ -692,8 +691,8 @@ def self_test():
     for n in twins:
         a, b = (command(all_[k], [], "bench", "out", None) for k in (n[:-4], n))
         assert [x for x in b if x not in ("--keys", "ids")] == a, (a, b)
-    c = command(all_["limit-1gib-30m"], [], "bench", "out", None)
-    assert c == ["sh", "scripts/ooc.sh", "1073741824", "--top", "30000000", "--bottom", "30000000", "--out", "out"], c
+    c = command(all_["limit-1gib-10m"], [], "bench", "out", None)
+    assert c == ["sh", "scripts/ooc.sh", "1073741824", "--top", "10000000", "--bottom", "10000000", "--out", "out"], c
     c = command(all_["memory-3m-durable"], d, "bench", "out", None)
     assert c[:4] == ["bench", "run", "--scale", "full"] and c[c.index("--arms") + 1] == ",".join(d), c
     assert command(all_["limit-1gib-3m"], [], "bench", "out", "at") == ["sh", "scripts/ooc.sh", "1073741824", "--resume", "at"]
@@ -706,7 +705,7 @@ def self_test():
     # A finished row is held to what was asked of it.
     def made(**kw):
         m = lambda arm, g, size: {"arm": arm, "guarantee": g, "size": size, "workload": "load-put", "quantity": "q", "samples": [1.0] * 3}
-        ms = [m("supdb", "durable", 30000000), m("lmdb", "durable", 30000000), {"arm": "floor", "guarantee": "memory", "workload": "floor"}]
+        ms = [m("supdb", "durable", 10000000), m("lmdb", "durable", 10000000), {"arm": "floor", "guarantee": "memory", "workload": "floor"}]
         r = {"machine": {"mem_limit_bytes": GIB}, "measurements": ms, "rocksdb_keeps": True, "asked": {"reps": 3}}
         if "guarantee" in kw:
             ms[1]["guarantee"] = kw["guarantee"]
@@ -718,8 +717,8 @@ def self_test():
             ms.append({**ms[0], "workload": kw["workload"]})
         r.update({k: kw[k] for k in ("keys", "value_size") if k in kw})
         return r
-    r = all_["limit-1gib-30m"]
-    of = [30000000], ["load-put"]
+    r = all_["limit-1gib-10m"]
+    of = [10000000], ["load-put"]
     assert wrong(r, ["supdb", "lmdb"], *of, made()) == []
     assert len(wrong(r, ["supdb", "lmdb", "faster"], *of, made())) == 1
     for kw in ({"guarantee": "buffered"}, {"size": 10}, {"limit": None}, {"keys": "Ids"},
@@ -730,7 +729,7 @@ def self_test():
         assert len(wrong(r, ["supdb"], *of, {**made(), no: None})) == 1, no
     # Every arm has every rep of every pass asked for in some cell, or the row
     # says why.
-    both, at = ["supdb", "lmdb"], 30000000
+    both, at = ["supdb", "lmdb"], 10000000
     def one(change, **says):
         """What is said of a row with LMDB's one cell changed."""
         row_ = {**made(), **says}
@@ -738,8 +737,8 @@ def self_test():
         return wrong(r, both, *of, row_)
     def reps(n):
         return lambda ms: ms[1].update(samples=[1.0] * n)
-    assert one(reps(2)) == ["it has 2 of 3 reps of load-put of lmdb at 30000000"]
-    assert one(lambda ms: ms[1].update(workload="read")) == ["it has 0 of 3 reps of load-put of lmdb at 30000000"]
+    assert one(reps(2)) == ["it has 2 of 3 reps of load-put of lmdb at 10000000"]
+    assert one(lambda ms: ms[1].update(workload="read")) == ["it has 0 of 3 reps of load-put of lmdb at 10000000"]
     # A cell of fewer samples beside it is no rep it did not run.
     for n in (1, 2):
         assert one(lambda ms: ms.insert(n, {**ms[1], "samples": [1.0]})) == []
