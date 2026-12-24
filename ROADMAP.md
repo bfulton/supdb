@@ -210,6 +210,17 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   when the bounded roster is committed at twice the bound at ten million keys
   and at five and ten times it at thirty million, each at the suite's values
   and at values that do not compress.
+- **A row of 30M keys under 1 GiB.** The largest store of the final rows under a
+  limit is of 10M keys (`bench/scripts/final_rows.py`), since one repetition of
+  the bounded roster over 30M takes more than five hours on a 2.10 GHz Xeon. The
+  first five arms, Supdb's, took 2 h 54 min. LMDB's shuffled load had committed
+  21.3M of its 30M pairs when it was stopped at one hour, at about 2,700 a
+  second. RocksDB's four arms, FASTER and `supdb-heldpart` are unmeasured there,
+  and the stores took 17.5 GB at most (`sh bench/scripts/ooc.sh 1073741824
+  --bottom 30000000 --top 30000000 --reps 1`, at `14b280ceb`). Done when the arms
+  are split over machines of one processor model with `supdb` on each, a row
+  says that it is one part of several, a single round gives no verdict, and the
+  row is committed.
 - **The comparators beside their own tools.** The check that holds LMDB and
   RocksDB to `lmdb_bench` and `db_bench` (`comparators.yml`) does not pass
   reliably: RocksDB's load and LMDB's one-thread reads have each fallen under
