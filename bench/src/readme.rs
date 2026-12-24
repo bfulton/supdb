@@ -509,6 +509,19 @@ fn loses(cells: &[Cell]) -> Result<String, String> {
     Ok(s)
 }
 
+/// The count of the cells RocksDB's lost only by what it had allocated ahead,
+/// beside the counts it is in; nothing where there are none.
+fn allocated(rows: &[Row]) -> String {
+    match by_what_it_allocated(rows) {
+        0 => String::new(),
+        n => format!(
+            "\n\nRocksDB's stored bytes hold the 4 MiB it allocates for its manifest and gives \
+             back when it closes. Without them it would be ahead in {} more cells.",
+            count(n)
+        ),
+    }
+}
+
 /// The most memory a store of Supdb's that is counted keeps for a held snapshot, as a factor of the
 /// bytes stored, which is no cell; nothing where it keeps none or a competitor
 /// keeps as much.
@@ -1224,6 +1237,13 @@ fn factors(rows: &[Row]) -> Result<String, String> {
         ),
         of_a_commit(agreed(rows, "what a commit holds", |r| r.commits.mix)?, "update")
     );
+    if rows.iter().any(flushes_in_memory) {
+        s.push_str(
+            " In memory RocksDB's loads end with a flush the suite no longer asks it for, and it \
+             loads and reads small stores faster without \
+             ([how much](bench/EVIDENCE.md#rocksdbs-settings-paired)).",
+        );
+    }
     Ok(s)
 }
 
@@ -2637,6 +2657,57 @@ fn bytes_of_largest(rows: &[Row]) -> f64 {
         .fold(0.0, f64::max)
 }
 
+/// From when a row's stored bytes leave out what an engine allocated ahead of
+/// its writes (`engines::held_bytes`), and from when every store is read
+/// through before FASTER's bursts (`Row::utc`).
+const HELD_BYTES_FROM: &str = "20261224T045044Z";
+const READ_THROUGH_FROM: &str = "20261224T045044Z";
+
+/// How many of the cells counted won, mixed or level of RocksDB's stored
+/// bytes are lost once the 4 MiB it allocates for its manifest are taken off
+/// them, in the rows that counted them.
+fn by_what_it_allocated(rows: &[Row]) -> usize {
+    let stored = "bytes_on_disk_per_byte";
+    let lost = |c: &Cell| c.standing.verdict == Verdict::Lost;
+    rows.iter()
+        .filter(|r| *r.utc < *HELD_BYTES_FROM)
+        .map(|r| {
+            let mut less = r.clone();
+            let record = (r.keys.key_len() + r.value_size) as f64;
+            for m in &mut less.measurements {
+                let Some(size) = m.size.filter(|_| m.quantity == stored) else {
+                    continue;
+                };
+                if made_by(&m.arm) == Some("RocksDB") {
+                    let ahead = f64::from(4 << 20) / (size as f64 * record);
+                    m.samples.iter_mut().for_each(|v| *v -= ahead);
+                }
+            }
+            let less = cells_of(std::slice::from_ref(&less));
+            let of = cells_of(std::slice::from_ref(r));
+            let turns = |c: &&Cell| {
+                let same = |l: &&Cell| {
+                    (&l.workload, &l.quantity, l.size) == (&c.workload, &c.quantity, c.size)
+                        && (l.guarantee, &l.own, &l.comparator)
+                            == (c.guarantee, &c.own, &c.comparator)
+                };
+                c.quantity == stored && !lost(c) && less.iter().find(same).is_some_and(lost)
+            };
+            let turned = counted(&of).map(|(_, c)| c).filter(turns).count();
+            turned
+        })
+        .sum()
+}
+
+/// Whether a row in memory is of the RocksDB that flushes after its loads,
+/// from before the one that does not stood for it.
+fn flushes_in_memory(r: &Row) -> bool {
+    let (stands, _) = cells::rocksdb_in(r)[0];
+    r.machine.mem_limit_bytes.is_none()
+        && stands == "rocksdb-tuned"
+        && r.measurements.iter().any(|m| m.arm == stands)
+}
+
 /// The comparators the suite runs and none of the rows holds, which a reader
 /// would otherwise take to be counted; none where there are none. The tuned
 /// RocksDB is one of them where the rows' was opened as another is, with
@@ -2717,18 +2788,22 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
         );
     }
     // Which RocksDB the rows in memory have, where it is the older one.
-    let flushes = |r: &Row| {
-        r.machine.mem_limit_bytes.is_none()
-            && cells::rocksdb_in(r)[0].0 == tuned
-            && r.measurements.iter().any(|m| m.arm == tuned)
-    };
-    if rows.iter().any(flushes) {
+    if rows.iter().any(flushes_in_memory) {
         said.push(
             "RocksDB in the rows in memory here writes its memory tables to files at the end of a \
-             load. One that keeps them, as nothing asks it to flush, reads small stores faster, \
+             load. One that keeps them, as nothing asks it to flush, loads and reads small stores faster, \
              and is what the suite now counts there ([each](EVIDENCE.md#rocksdbs-settings-paired))."
                 .into(),
         );
+    }
+    let ahead = by_what_it_allocated(rows);
+    if ahead > 0 {
+        said.push(format!(
+            "RocksDB allocates 4 MiB for its manifest and gives them back when it closes, and \
+             these rows counted them in its stored bytes: without them {} more of those cells \
+             would be lost.",
+            count(ahead)
+        ));
     }
     // FASTER's memory is on small pages in a row that does not say otherwise.
     let faster = "faster";
@@ -2744,6 +2819,19 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
             "FASTER in these rows had its memory on pages of 4 KiB; on the pages of 2 MiB the \
              suite now gives it, it reads faster \
              ([how much](ARMS.md#supdb-under-fasters-guarantee))."
+                .into(),
+        );
+    }
+    let bursts = |r: &&&Row| {
+        *r.utc < *READ_THROUGH_FROM && (r.measurements.iter()).any(|m| m.workload == "scan-lag")
+    };
+    if of.iter().any(|r| bursts(&r)) {
+        said.push(
+            "Its bursts of updates came with no read of the store first, which the suite now \
+             makes and which speeds FASTER's and not Supdb's \
+             ([how much](EVIDENCE.md#the-store-read-through-before-the-mixes-and-the-bursts)), \
+             and its keys were hashed in twice the steps, which reads slower \
+             ([how much](ARMS.md#faster))."
                 .into(),
         );
     }
@@ -2994,7 +3082,10 @@ pub fn said(rows: &[Row], of: &Beside) -> Result<Vec<Said>, String> {
         one("its rate over each competitor's", factors(rows)?),
         one("the table of cells", table(&cells) + &uncompressed(rows)),
         one("what a cell rests on", brief(rows, &cells)?),
-        one("what it loses", loses(&cells)? + &kept_in_memory(rows)),
+        one(
+            "what it loses",
+            loses(&cells)? + &allocated(rows) + &kept_in_memory(rows),
+        ),
         one("the caches beside each other", cache_short),
         one("what a choice is worth", selection(rows)?),
         one("the first version's share", first_sentence(&of.first)?),
@@ -5642,6 +5733,84 @@ mod tests {
         assert_eq!(says(&[of(Some("the kernel's pages"))]), Ok(true));
         assert_eq!(says(&[of(Some("pages of 2 MiB"))]), Ok(false));
         assert!(says(&[of(None), of(Some("pages of 2 MiB"))]).is_err());
+    }
+
+    /// The bytes RocksDB allocated ahead are taken off the rows that counted
+    /// them: a cell they alone kept from being lost is told, in both
+    /// guarantees, and none of a row that leaves them out, nor one another
+    /// comparator's bytes decide.
+    #[test]
+    fn the_cells_rocksdbs_allocation_decides_are_told() {
+        let q = "bytes_on_disk_per_byte";
+        let ahead = f64::from(4 << 20) / (10_000.0 * 116.0);
+        let of = |own: f64, rocksdb: f64, lmdb: f64| {
+            row(&[
+                ("supdb", Durable, "load", q, 10_000, own),
+                ("rocksdb-tuned", Durable, "load", q, 10_000, rocksdb),
+                ("lmdb", Durable, "load", q, 10_000, lmdb),
+                ("supdb-nosync", Guarantee::Buffered, "load", q, 10_000, own),
+                (
+                    "rocksdb-tuned-nosync",
+                    Guarantee::Buffered,
+                    "load",
+                    q,
+                    10_000,
+                    rocksdb,
+                ),
+            ])
+        };
+        let two = of(1.3, 1.0 + ahead, 1.0 + ahead);
+        assert_eq!(by_what_it_allocated(&[two.clone(), two.clone()]), 4);
+        assert!(allocated(std::slice::from_ref(&two)).contains("ahead in 2 more cells"));
+        // Lost already, or won without them too.
+        assert_eq!(
+            by_what_it_allocated(&[of(ahead + 1.0, ahead + 0.5, 9.0)]),
+            0
+        );
+        assert_eq!(by_what_it_allocated(&[of(1.3, 2.0 + ahead, 9.0)]), 0);
+        // Under a limit the same RocksDB stands whatever the day.
+        let mut new = two;
+        new.machine.mem_limit_bytes = Some(1 << 30);
+        assert_eq!(by_what_it_allocated(std::slice::from_ref(&new)), 2);
+        new.utc = HELD_BYTES_FROM.into();
+        assert_eq!(by_what_it_allocated(std::slice::from_ref(&new)), 0);
+        assert_eq!(allocated(&[new]), "");
+    }
+
+    /// A row from before every store was read through says so of FASTER's
+    /// bursts, and one that holds none, or is newer, does not.
+    #[test]
+    fn fasters_bursts_from_before_the_read_through_are_told() {
+        let of = |workload, utc: &str| {
+            let mut r = row(&[("faster", Memory, workload, "updates_per_s", 10_000, 1.0)]);
+            r.utc = utc.into();
+            r.opened = vec![("faster".into(), "pages of 2 MiB".into())];
+            // The arms this row lacks are not what is asked about.
+            let one = r.measurements[0].clone();
+            r.measurements
+                .extend(crate::engines::ARMS_EVERYWHERE.iter().map(|a| Measurement {
+                    arm: a.to_string(),
+                    workload: "audit".into(),
+                    ..one.clone()
+                }));
+            r
+        };
+        let said = |r: Row| {
+            let mut r = r;
+            let shipped = Measurement {
+                arm: "rocksdb-tuned".into(),
+                workload: crate::run::AUDIT_WORKLOAD.into(),
+                quantity: "write_buffer_bytes".into(),
+                samples: vec![67_108_864.0; 3],
+                ..r.measurements[0].clone()
+            };
+            r.measurements.push(shipped);
+            let all = absent(&[r]).unwrap().unwrap_or_default();
+            all.contains("Its bursts of updates came with no read of the store first")
+        };
+        assert!(said(of("scan-lag", "20261224T045043Z")));
+        assert!(!said(of("scan-lag", READ_THROUGH_FROM)));
+        assert!(!said(of("read", "20261224T045043Z")));
     }
 
     /// A run cut by what a commit survives has a row of the buffered arms
