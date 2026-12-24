@@ -20977,11 +20977,13 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
     // is built whatever the room
     // (`a_store_whose_values_do_not_compress_is_built_in_the_stride_form`).
     let load = compressible_load;
-    let room = |budget: u64| {
+    let room = |budget: u64, priced: bool| {
         let inject = std::sync::Arc::new(supdb::ZInject::new());
         inject.set_budget(budget);
-        inject.set_decode_cost(std::time::Duration::from_micros(1));
-        inject.set_fault_cost(std::time::Duration::from_micros(10));
+        if priced {
+            inject.set_decode_cost(std::time::Duration::from_micros(1));
+            inject.set_fault_cost(std::time::Duration::from_micros(10));
+        }
         let handle = inject.clone();
         let opts = stride_forced(move |o| {
             o.partition_bytes = Some(160 << 10);
@@ -20992,8 +20994,15 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
         (opts, handle)
     };
     // A tenth of the store out costs at these prices what its decodes do.
+    // At the prices of a store that has measured none, three hundredths fit
+    // and a quarter does not.
     let short = values * 9 / 10;
-    for (budget, fits) in [(short + 100, true), (short - 100, false)] {
+    for (budget, priced, fits) in [
+        (short + 100, true, true),
+        (short - 100, true, false),
+        (values * 97 / 100, false, true),
+        (values * 3 / 4, false, false),
+    ] {
         let what = &format!("the stride form held to a room of {budget} bytes");
         let dir = scratch(&format!("stride-room-{fits}"));
         let model = {
@@ -21010,7 +21019,7 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
             db.close().unwrap();
             model
         };
-        let mut db = Db::open(&dir, room(budget).0).unwrap();
+        let mut db = Db::open(&dir, room(budget, priced).0).unwrap();
         db.zpages_settle().unwrap();
         let c = db.zpage_counts();
         assert!(c.partitions > 2, "{what}: several partitions: {c:?}");
@@ -21053,7 +21062,7 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
     // seam reads zero as no budget injected).
     let what = "the room gone between a store's builds";
     let dir = scratch("stride-room-moved");
-    let (opts, inject) = room(u64::MAX);
+    let (opts, inject) = room(u64::MAX, true);
     let mut db = Db::create(&dir, opts).unwrap();
     let mut model = load(&mut db, KEYS / 2, WIDTH, 0x5EA8);
     db.zpages_settle().unwrap();

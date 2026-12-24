@@ -533,7 +533,9 @@ pub fn choose_coding(budget: u64, raw_tails: FormSize) -> Coding {
 /// it fits while those faults cost its reads no more than the block form's
 /// decodes cost every one of them. Held to the budget itself, a burst's
 /// memory a hundredth past it built every output of a merge in the form
-/// whose reads take several times as long.
+/// whose reads take several times as long. The faults are of reads that
+/// come alike to every page: under a skew what is out is read less than its
+/// share, and the rule errs toward the smaller form.
 pub fn stride_fits(budget: u64, stride: u64, other: u64, costs: FormCosts) -> bool {
     let need = stride.saturating_add(other);
     let out = need.saturating_sub(budget);

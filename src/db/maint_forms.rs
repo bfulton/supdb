@@ -3878,16 +3878,18 @@ impl Maint {
             .unwrap_or(zselect::PRIOR_T_F)
     }
 
-    /// What `zselect::stride_fits` weighs. A read through the block form is
-    /// priced over one that hits as the selector prices it before it has
-    /// measured one: the census measures the form that serves, here mostly
-    /// the stride form.
-    fn z_stride_price(&self) -> zselect::FormCosts {
-        let decode = self.opts.inject().and_then(|i| i.decode_cost());
+    /// What `zselect::stride_fits` weighs: a decode as the conversion has
+    /// timed it, and before it has timed one, a read through the block form
+    /// over one that hits as the selector prices it. A fault nobody has
+    /// timed is the prior's: on a device several times as slow, the store
+    /// kept a tenth past its room pays that many times the decodes it saves
+    /// until the census has a price.
+    pub(super) fn z_stride_price(&self) -> zselect::FormCosts {
+        let set = self.opts.inject().and_then(|i| i.decode_cost());
         zselect::FormCosts {
-            t_decode: decode.map_or(zselect::PRIOR_T_Z - zselect::PRIOR_T_HIT, |c| {
-                c.as_secs_f64()
-            }),
+            t_decode: (set.map(|c| c.as_secs_f64()))
+                .or(self.z_conv_decode)
+                .unwrap_or(zselect::PRIOR_T_Z - zselect::PRIOR_T_HIT),
             t_fault: self.z_fault_price(),
         }
     }

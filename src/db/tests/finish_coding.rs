@@ -699,6 +699,37 @@ fn the_builds_time_is_reported_to_the_selector() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The room of the stride form is weighed at the store's own prices as soon
+/// as it has them: the conversion's of a decode, the census's of a fault.
+#[test]
+fn the_stride_forms_room_is_weighed_at_the_stores_own_prices() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-zprice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        publish_in_background: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let MaintHome::Here(m) = &mut db.maint else {
+        panic!("the segment work is the writer's here");
+    };
+    let prior = m.z_stride_price();
+    assert_eq!(
+        (prior.t_decode, prior.t_fault),
+        (
+            zselect::PRIOR_T_Z - zselect::PRIOR_T_HIT,
+            zselect::PRIOR_T_F
+        )
+    );
+    m.z_conv_decode = Some(3e-6);
+    m.shared.z.census_costs[0].store(200_000, AtomicOrdering::Relaxed);
+    let own = m.z_stride_price();
+    assert_eq!(own.t_decode, 3e-6);
+    assert!((own.t_fault - 200e-6).abs() < 1e-12, "{own:?}");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A store at rest that keeps the form files of a form it left wakes to
 /// retire them: a sleep with no deadline would keep them for good.
 #[test]
