@@ -1643,7 +1643,12 @@ impl Reader {
     /// the keys created since it into side runs the block path does not
     /// read, dropped with everything else, so the block path builds its
     /// own from the memtables as they stand.
+    ///
+    /// At a commit as at a scan, so with the upkeep home first, which the
+    /// commit before may have lent: its pass may be resting for the cache,
+    /// whose evictor waits for what this handle holds of it (`fs_back`).
     pub(super) fn forms_off_leave(&self) {
+        self.fs_back();
         self.forms_drop_all();
         self.fs().forms_off.set(false);
         self.forms_off_now.set(false);

@@ -353,6 +353,7 @@ impl Db {
     /// (`Reader::leave_idle`) is the one this freezes when a handle comes
     /// back to it, and the forms made over it go here with the rest.
     pub(super) fn share(&mut self) -> Result<()> {
+        self.take_back_upkeep();
         self.drop_blocks_for(6);
         self.share_next = true;
         // The mark the table this installs is made whole by, taken by
@@ -1984,6 +1985,7 @@ impl Db {
         table: &std::sync::Arc<MemTable>,
         fresh: std::sync::Arc<MemTable>,
     ) -> bool {
+        self.take_back_upkeep();
         let settled = self.freeze_prepare();
         let settled_at = self.state() as *const State;
         let from = self.kept_from(&fresh);

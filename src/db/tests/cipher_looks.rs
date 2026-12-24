@@ -2773,33 +2773,80 @@ fn a_look_at_the_upkeep_leaves_a_read_what_it_was_lent() {
     let readers = &db.shared.clone().readers;
     let own = db.r.pin_slot.unwrap();
     let page = || readers.slots[own].page.load(AtomicOrdering::SeqCst);
-    let looks: &[(&str, &dyn Fn(&Db))] = &[
-        ("forms_walks", &|d| drop(d.forms_walks())),
-        ("build_kinds", &|d| drop(d.build_kinds())),
-        ("wide_walks", &|d| drop(d.wide_walks())),
-        ("copy_starts", &|d| drop(d.copy_starts())),
-        ("copy_patches", &|d| drop(d.copy_patches())),
-        ("copy_packs", &|d| drop(d.copy_packs())),
-        ("settle_density", &|d| drop(d.settle_density())),
-        ("settle_refusals", &|d| drop(d.settle_refusals())),
-        ("settle_built", &|d| drop(d.settle_built())),
-        ("settle_built_listed", &|d| drop(d.settle_built_listed())),
-        ("settle_shed", &|d| drop(d.settle_shed())),
-        ("lazy_cuts", &|d| drop(d.lazy_cuts())),
-        ("settle_short", &|d| drop(d.settle_short())),
-        ("seeks_planned", &|d| drop(d.seeks_planned())),
-        ("patch_asks", &|d| drop(d.patch_asks())),
-        ("settle_ahead_asks", &|d| drop(d.settle_ahead_asks())),
-        ("dir_prefetches", &|d| drop(d.dir_prefetches())),
-        ("block_cache_bytes", &|d| drop(d.block_cache_bytes())),
-        ("forms_by_partition", &|d| drop(d.forms_by_partition())),
-        ("memory_census", &|d| drop(d.memory_census())),
-        ("block_state", &|d| drop(d.block_state(&rest_key(7)))),
-        ("debug_key", &|d| drop(d.debug_key(&rest_key(7)))),
-        ("forms_tables_complete", &|d| {
-            drop(d.forms_tables_complete())
+    type Look = dyn Fn(&Db);
+    let looks: &[(&str, &Look)] = &[
+        ("forms_walks", &|d| {
+            let _ = d.forms_walks();
         }),
-        ("a handle's build_kinds", &|d| drop(d.r.build_kinds())),
+        ("build_kinds", &|d| {
+            let _ = d.build_kinds();
+        }),
+        ("wide_walks", &|d| {
+            let _ = d.wide_walks();
+        }),
+        ("copy_starts", &|d| {
+            let _ = d.copy_starts();
+        }),
+        ("copy_patches", &|d| {
+            let _ = d.copy_patches();
+        }),
+        ("copy_packs", &|d| {
+            let _ = d.copy_packs();
+        }),
+        ("settle_density", &|d| {
+            let _ = d.settle_density();
+        }),
+        ("settle_refusals", &|d| {
+            let _ = d.settle_refusals();
+        }),
+        ("settle_built", &|d| {
+            let _ = d.settle_built();
+        }),
+        ("settle_built_listed", &|d| {
+            let _ = d.settle_built_listed();
+        }),
+        ("settle_shed", &|d| {
+            let _ = d.settle_shed();
+        }),
+        ("lazy_cuts", &|d| {
+            let _ = d.lazy_cuts();
+        }),
+        ("settle_short", &|d| {
+            let _ = d.settle_short();
+        }),
+        ("seeks_planned", &|d| {
+            let _ = d.seeks_planned();
+        }),
+        ("patch_asks", &|d| {
+            let _ = d.patch_asks();
+        }),
+        ("settle_ahead_asks", &|d| {
+            let _ = d.settle_ahead_asks();
+        }),
+        ("dir_prefetches", &|d| {
+            let _ = d.dir_prefetches();
+        }),
+        ("block_cache_bytes", &|d| {
+            let _ = d.block_cache_bytes();
+        }),
+        ("forms_by_partition", &|d| {
+            let _ = d.forms_by_partition();
+        }),
+        ("memory_census", &|d| {
+            let _ = d.memory_census();
+        }),
+        ("block_state", &|d| {
+            let _ = d.block_state(&rest_key(7));
+        }),
+        ("debug_key", &|d| {
+            let _ = d.debug_key(&rest_key(7));
+        }),
+        ("forms_tables_complete", &|d| {
+            let _ = d.forms_tables_complete();
+        }),
+        ("a handle's build_kinds", &|d| {
+            let _ = d.r.build_kinds();
+        }),
     ];
     for (name, look) in looks {
         let lend = |db: &mut Db| {
@@ -2831,4 +2878,61 @@ fn a_look_at_the_upkeep_leaves_a_read_what_it_was_lent() {
     drop(db);
     let dir = format!("supdb-next-keys-look-home-{}", std::process::id());
     std::fs::remove_dir_all(std::env::temp_dir().join(dir)).unwrap();
+}
+
+/// The writer waits for the upkeep it lent before it touches the forms,
+/// holding nothing of the cache, which a checked build asks: at a commit that
+/// takes the forms back, the scans gone quiet
+/// (`Options::scan_forms_off_stale_writes`) or a handle made
+/// (`Db::hand_over_upkeep`), as its table becomes a shared one, and at a
+/// freeze that settles.
+#[test]
+fn the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache() {
+    for what in ["quiet", "handle", "share", "freeze"] {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-lent-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(15)),
+            #[cfg(feature = "testing")]
+            freeze_settles: what == "freeze",
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        for i in 0..3_000 {
+            db.put(&rest_key(i), b"v");
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let handle = (what == "handle").then(|| db.reader().unwrap());
+        db.scan(b"", 100, |_, _| ()).unwrap();
+        db.put(&rest_key(7), b"again");
+        db.commit().unwrap();
+        assert!(!db.r.fs_home(), "{what}: premise: the upkeep is lent");
+        match what {
+            "share" => {
+                let _op = db.op();
+                db.share().unwrap();
+            }
+            "freeze" => db.seal().unwrap(),
+            _ => {
+                db.r.forms_off_now.set(true);
+                if what == "quiet" {
+                    // The writes since the last scan at their bound.
+                    let _op = db.op();
+                    db.forms_off_life = db.shared.scans_life.load(AtomicOrdering::Relaxed);
+                    db.forms_off_log = (db.r.state().lives, db.r.mem().log_len());
+                    db.forms_off_quiet = u64::from(db.opts.scan_forms_off_stale_writes());
+                }
+                let was = db.forms_off_stale_exits();
+                db.put(&rest_key(7), b"and again");
+                db.commit().unwrap();
+                assert!(!db.r.forms_off_now.get(), "{what}: premise: taken back");
+                let quiet = u64::from(what == "quiet");
+                assert_eq!(db.forms_off_stale_exits(), was + quiet, "{what}");
+            }
+        }
+        drop((handle, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

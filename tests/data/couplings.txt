@@ -715,3 +715,6 @@ src/db.rs	Reader::builder_joined	unlent/unlend	code	1	stays	the builder may be r
 src/db.rs	a_standing_snapshot_is_no_threads_pin	use of an encryption module	test	1	stays	reads the checked build's count of the pins the thread holds, before a snapshot, under it and past it
 src/db.rs	a_join_of_the_builder_holds_nothing_of_the_cache	vault::tests	test	1	stays	joins the builder ahead over a store under a cipher, where the evictor waits for the joiner's pin
 src/db.rs	a_pending_slot_synced_by_the_segment_work_holds_nothing_of_the_cache	vault::tests	test	1	stays	a pending slot's syncs made by the segment work over a store under a cipher
+src/db.rs	the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache	cipher	test	2	stays	the writer's own waits for the upkeep it lent, over a store under a cipher
+src/db.rs	the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache	crypt	test	2	stays	the writer's own waits for the upkeep it lent, over a store under a cipher
+src/db.rs	the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache	vault::tests	test	1	stays	the writer's own waits for the upkeep it lent, over a store under a cipher
