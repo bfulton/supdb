@@ -13600,6 +13600,9 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
             }
             db.commit().unwrap();
             db.seal().unwrap();
+            // The seal is another thread's, and its table serves the scan
+            // until the piece lands.
+            common::wait_for("the sealed piece landed", || db.levels().1 >= 1);
             let mut seen = 0usize;
             db.scan(b"", 2000, kv(&mut |_, _| seen += 1)).unwrap();
             let (_, ords) = resident_under(&dir, "ord-");
