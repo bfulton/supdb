@@ -1299,6 +1299,9 @@ fn a_writer_parked_for_the_merges_holds_none_of_the_cache() {
             merge_parallel_quiet: 1,
             merge_bytes_cap: 1,
             zpages_inject: Some(inject),
+            // The seam is the platform's reading, which a memory stated takes no
+            // part of.
+            memory_budget: None,
             ..small()
         },
     )
