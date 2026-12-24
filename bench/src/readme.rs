@@ -3518,7 +3518,9 @@ impl Band {
 }
 
 /// The rows a README names, by the comment that names each, with each one's
-/// path from the suite's directory. `dir` is the README's, from which its
+/// path from the suite's directory. A row that counts nothing against RocksDB
+/// in a guarantee where it holds another comparator, or that holds less than
+/// its run was asked for, is refused by name, whatever the others hold. `dir` is the README's, from which its
 /// paths are read.
 fn read_named(text: &str, dir: &Path) -> Result<Named, String> {
     let mut out = Named::new();
@@ -3530,8 +3532,11 @@ fn read_named(text: &str, dir: &Path) -> Result<Named, String> {
             .iter()
             .map(|p| {
                 let r = Row::read(&dir.join(p)).map_err(|e| format!("{p}: {e}"))?;
-                if let Some((_, why)) = cells::rocksdb_unstood(&r).into_iter().next() {
+                if let Some((_, why)) = cells::rocksdb_missing(&r).into_iter().next() {
                     return Err(why);
+                }
+                if let Some(short) = r.falls_short().into_iter().next() {
+                    return Err(format!("{} falls short: {short}", r.file_name()));
                 }
                 Ok((p.trim_start_matches("bench/").to_string(), r))
             })
@@ -5859,6 +5864,50 @@ mod tests {
         silent.measurements.retain(|m| m.workload != audit);
         assert!(cache_in_memory(&[cut[0].clone(), silent.clone()]).is_err());
         assert!(opened_then(&cut, &[&silent]).is_err());
+    }
+
+    /// A named row that holds no RocksDB beside another comparator is refused
+    /// though another named row holds it, and so is one short of its reps; one
+    /// of a guarantee alone is whole.
+    #[test]
+    fn a_named_row_that_lacks_what_it_should_hold_is_refused() {
+        let dir = std::env::temp_dir().join(format!("supdb-readme-named-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cell = |arm, g| (arm, g, "read", "reads_per_s", 10_000, 1.0);
+        let whole = row(&[cell("lmdb", Durable), cell("rocksdb-tuned", Durable)]);
+        let without = row(&[cell("lmdb", Durable)]);
+        let mut short = whole.clone();
+        let mut asked = crate::row::Asked {
+            bottom: 10_000,
+            top: 10_000,
+            reps: 3,
+        };
+        short.asked = Some(asked);
+        let named = |second: &Row| {
+            let mut text = String::new();
+            for (i, r) in [&whole, second].into_iter().enumerate() {
+                let json = serde_json::to_string(r).unwrap();
+                std::fs::write(dir.join(format!("{i}.json")), json).unwrap();
+            }
+            for key in ["rows", "ids", "numbered", "first-version", "band"] {
+                let of = if key == "rows" {
+                    "0.json 1.json"
+                } else {
+                    "0.json"
+                };
+                let _ = writeln!(text, "<!-- {key}: {of} -->");
+            }
+            read_named(&text, &dir).map(|n| n["rows"].len())
+        };
+        assert_eq!(named(&whole), Ok(2));
+        assert_eq!(named(&short), Ok(2));
+        let why = named(&without).unwrap_err();
+        assert!(why.contains("holds no rocksdb-tuned, which"), "{why}");
+        asked.reps = 4;
+        short.asked = Some(asked);
+        let why = named(&short).unwrap_err();
+        assert!(why.contains("falls short: 10000 keys: 3 of the 4"), "{why}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Rows of a day when another RocksDB stood, with none of it, are refused

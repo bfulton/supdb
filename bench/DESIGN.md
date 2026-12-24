@@ -1021,6 +1021,10 @@ two.
   five on another. So each build is linked in forty orders
   (`scripts/cc-layouts.sh`), and every function starts on a cache line
   (`scripts/duet.toml`), which the shipped build's do not.
+  The forty link orders move where a function stands, not what is inside it:
+  the distances within one function's code and its frame are the same in every
+  order, so a loss that lies there is the same in all of them and is not
+  averaged out.
 - **The verdict** is read after 8, 12, 18, 27 and 40 runs, by Student's t over
   the runs' log ratios. *Slower* is by two in a hundred at least, at a chance
   of one in a hundred thousand, and has to hold by the runs' signs as well,

@@ -177,7 +177,81 @@ def refusals(model, asked, stamp, head, dirty, pinned, busy, says):
     return no
 
 
-def wrong(row, arms, rungs, found):
+# What each pass of a plan (`bench run --print-plan`) writes for an arm at a
+# rung, by the workload's name in the row; a pass of several threads writes
+# rates of its own under the name of the one of one.
+MIXES = "ABCDF"
+WRITES = {
+    "load": ["load", "load-shuffled"],
+    "read": ["read", "read-latency"],
+    "read-threaded": ["read on threads"],
+    "scan": ["scan"],
+    "scan-threaded": ["scan on threads"],
+    "mixes": [f"mix100-{x}" for x in MIXES + "E"],
+    "scan-mixed": ["scan-mixed"],
+    "mixes-scrambled": [f"mix100s-{x}" for x in MIXES + "E"],
+    "read-cold": ["read-cold"],
+    "lag": ["scan-lag", "lag-burst"],
+    "recover": ["recover", "recover-shuffled"],
+    "threads-held": [f"threads-{x}{u}" for x in ("A", "RMW") for u in ("", "-uniform")],
+    "beside": ["beside-rewrite"],
+    "beside-paced": ["beside-10k", "beside-30k", "beside-100k"],
+    "multi": ["multi", "multi-latency", "multi-append"],
+    "load-put": ["load-put"],
+    "ycsb": [f"ycsb1-{x}" for x in MIXES + "E"],
+    "read-absent": ["read-absent"],
+    "memory": ["memory"],
+    "heldout": ["heldout", "heldout-latency", "heldout-append"],
+}
+
+
+def written(arm, passes, limit):
+    """The workloads the passes of a plan write for an arm: FASTER and
+    RocksDB's PlainTable scan nothing, FASTER opens nothing after a crash and
+    takes one shape of value, and the pass it alone is held against is of the
+    two arms of its guarantee. Under a limit no read is dropped to be cold."""
+    out = {w for p in passes for w in WRITES[p]}
+    faster = arm.startswith("faster")
+    if faster or arm == "rocksdb-plain":
+        out -= {w for w in out if w.startswith("scan") and w != "scan-lag" or re.match(r"(mix100s?|ycsb1)-E", w)}
+    if faster:
+        out -= {w for p in ("recover", "multi", "heldout") for w in WRITES[p]}
+    elif arm != "supdb-heldnoframes":
+        out -= set(WRITES["threads-held"])
+    return out - set(WRITES["read-cold"]) if limit else out
+
+
+def short_of(found, arms, rungs, passes, limit):
+    """Each arm and pass a row holds fewer reps of than it was asked for, by
+    the most samples of any cell of a workload, since some take a rep in
+    fewer. An arm killed at a rung is the gate's to fail, and a memory pass
+    killed there and a cold read refused are named in the row."""
+    asked = (found.get("asked") or {}).get("reps")
+    if not asked:
+        return ["it does not say how many reps were asked for"]
+    reps = {}
+    for m in found["measurements"]:
+        if not m.get("size") or m["arm"] == "floor":
+            continue
+        names = [m["workload"]]
+        if names[0] in ("read", "scan") and re.search(r"_[2-9]\d*t$", m["quantity"]):
+            names = [names[0] + " on threads"]
+        at = m["arm"], m["size"], names[0]
+        reps[at] = max(reps.get(at, 0), len(m["samples"]))
+    dead = {(k["arm"], k["size"]) for k in found.get("killed", []) if not k.get("retaken")}
+    said = {(k["arm"], k["size"], "memory") for k in found.get("memory_killed", [])}
+    said |= {(k["arm"], k["size"], "read-cold") for k in found.get("cold_refused", [])}
+    return [
+        f"it has {reps.get((a, z, w), 0)} of {asked} reps of {w} of {a} at {z}"
+        for a in arms
+        for z in rungs
+        if (a, z) not in dead
+        for w in sorted(written(a, passes, limit))
+        if reps.get((a, z, w), 0) < asked and (a, z, w) not in said
+    ]
+
+
+def wrong(row, arms, rungs, passes, found):
     """What a finished row does not hold of what was asked of it."""
     if isinstance(row, Long):
         runs = {}
@@ -222,21 +296,9 @@ def wrong(row, arms, rungs, found):
     # Without it a row in memory is counted against the RocksDB that flushes.
     if not found.get("rocksdb_keeps"):
         no.append("it does not say that its build has the RocksDB that keeps its memtable")
-    asked = (found.get("asked") or {}).get("reps")
-    if not asked:
-        no.append("it does not say how many reps were asked for")
-    else:
-        # The most samples of any cell of the arm there: some take a rep in
-        # fewer. An arm killed there is the gate's to fail.
-        reps = {}
-        for m in ms:
-            if m.get("size") and m["arm"] != "floor":
-                at = m["arm"], m["size"]
-                reps[at] = max(reps.get(at, 0), len(m["samples"]))
-        dead = {(k["arm"], k["size"]) for k in found.get("killed", []) if not k.get("retaken")}
-        less = [f"{n} of {a} at {z}" for (a, z), n in reps.items() if n < asked and (a, z) not in dead]
-        if less:
-            no.append(f"of {asked} reps it has " + ", ".join(less))
+    # The first version's own arms run what they can, which no plan says.
+    own = [a for a in arms if not a.startswith("supdb-v0") and a not in missing]
+    no += short_of(found, own, rungs, passes, row.limit)
     if found.get("pass_limit_secs") != row.pass_limit():
         no.append(f"its pass limit is {found.get('pass_limit_secs')}")
     return no
@@ -324,7 +386,7 @@ def state(name):
     return os.path.join(out_of(["sh", "scripts/target.sh"]), "final", name)
 
 
-def finish(name, row, arms, rungs, bench, dir_, code):
+def finish(name, row, arms, rungs, passes, bench, dir_, code):
     """The verdict of a run that ended, and the row put in its place."""
     path, killed = found_row(os.path.join(dir_, "runs"))
     if path is None:
@@ -335,7 +397,7 @@ def finish(name, row, arms, rungs, bench, dir_, code):
         return RED
     with open(path) as f:
         row_ = json.load(f)
-    no = wrong(row, arms, rungs, row_)
+    no = wrong(row, arms, rungs, passes, row_)
     if isinstance(row, Long):
         said, stands, words = "", True, "no gate judges a long row"
         code = 0 if code == 137 else code
@@ -351,7 +413,8 @@ def finish(name, row, arms, rungs, bench, dir_, code):
         stands, words = verdict(gate.returncode)
     if code or no or not stands:
         print(said[-3000:])
-        print(f"{name}: RED: exit {code}; {'; '.join(no + [words])}; hand back {path}")
+        more = [f"and {len(no) - 12} more"] if len(no) > 12 else []
+        print(f"{name}: RED: exit {code}; {'; '.join(no[:12] + more + [words])}; hand back {path}")
         return RED
     # The first version's is no row of the series, as its limit says.
     under = os.path.relpath(path, os.path.join(dir_, "runs"))
@@ -388,7 +451,7 @@ def take(name, cpu):
         with open(os.path.join(dir_, "asked")) as f:
             asked = json.load(f)
         with open(said) as f:
-            return finish(name, row, asked["arms"], asked["rungs"], bench, dir_, int(f.read()))
+            return finish(name, row, asked["arms"], asked["rungs"], asked["passes"], bench, dir_, int(f.read()))
     if processor() != cpu:
         # Before a build of minutes; `refusals` holds the binary's word too.
         print(f"{name}: refused: this machine's processor is {processor()!r}, and the row is of {cpu!r}")
@@ -416,19 +479,24 @@ def take(name, cpu):
     if no:
         print(f"{name}: refused: " + "\n  ".join(no))
         return REFUSED
-    roster, rungs = [], []
+    roster, rungs, passes = [], [], []
     if isinstance(row, Row):
         scale = ["--scale", row.scale] + (["--bound", str(row.limit)] if row.limit else [])
         plan = out_of([bench, "run", *scale, *row.options([]), "--print-plan"])
         rungs = [int(n) for n in re.search(r"^rungs (\S+)", plan, re.M)[1].split(",")]
         roster = re.search(r"^arms (\S+)", plan, re.M)[1].split(",")
+        passes = re.search(r"^passes (\S+)", plan, re.M)[1].split(",")
+        unknown = [p for p in passes if p not in WRITES]
+        if unknown:
+            print(f"{name}: refused: this script does not say what a pass writes: {', '.join(unknown)}")
+            return REFUSED
     arms = arms_of(row, roster)
     os.makedirs(dir_, exist_ok=True)
     if not ledger and os.path.isdir(out):
         # A run cut before its first record left nothing to take up.
         shutil.rmtree(out)
     with open(os.path.join(dir_, "asked"), "w") as f:
-        json.dump({"arms": arms or roster, "rungs": rungs}, f)
+        json.dump({"arms": arms or roster, "rungs": rungs, "passes": passes}, f)
     if "--quarter" in row.extra:
         # `ooc.sh` makes the room for the other rows under a limit.
         out_of(["sh", "scripts/room.sh", bench])
@@ -497,7 +565,7 @@ def stand_in(a):
         with open(f"{at}/head.json") as f:
             asked = json.load(f)
         guarantee = lambda x: "durable" if x in ("supdb", "lmdb", "supdb-v0") else "buffered"
-        ms = [{"arm": x, "guarantee": guarantee(x), "size": z, "workload": w, "samples": [1.0]}
+        ms = [{"arm": x, "guarantee": guarantee(x), "size": z, "workload": w, "quantity": "q", "samples": [1.0]}
               for x in asked["arms"] for z in asked["sizes"] for w in asked["workloads"]]
         shutil.rmtree(at)
         to = os.path.join(os.path.dirname(os.path.dirname(at)), asked["scale"])
@@ -515,6 +583,7 @@ def stand_in(a):
         sizes = [int(get("--bottom", top // 10)), top]
         if "--print-plan" in a:
             print("arms " + ",".join(roster) + "\nrungs " + ",".join(str(z) for z in sizes))
+            print("passes load" + ",heldout" * ("--release" in a))
             return 0
         arms = get("--arms", ",".join(roster)).split(",")
         if set(arms) - {*roster, "supdb-v0", "supdb-v0held"}:
@@ -528,7 +597,7 @@ def stand_in(a):
             shape["value_size"] = int(get("--value-size"))
         with open(f"{at}/head.json", "w") as f:
             json.dump({"arms": arms, "sizes": sizes, "scale": get("--scale"), "shape": shape,
-                       "workloads": ["load"] + ["heldout"] * ("--release" in a),
+                       "workloads": WRITES["load"] + WRITES["heldout"] * ("--release" in a),
                        "bound": bound and int(bound), "limit": limit and float(limit)}, f)
         os.kill(os.getpid(), signal.SIGKILL)
     return 0
@@ -602,9 +671,9 @@ def self_test():
     long_ = lambda n, limit=1, of="mix100s-E": {
         "machine": {"mem_limit_bytes": limit}, "left_out": [["faster", of, "no scan"]],
         "runs": [{"workload": of, "arm": a, "run": i} for a in "abcd" for i in range(3)][:n]}
-    assert wrong(w, [], [], long_(12)) == []
+    assert wrong(w, [], [], [], long_(12)) == []
     for bad in (long_(11), long_(9), long_(12, None), long_(12, 1, "moves")):
-        assert len(wrong(w, [], [], bad)) == 1, bad
+        assert len(wrong(w, [], [], [], bad)) == 1, bad
     # A row and its twin differ in the keys alone.
     twins = [n for n in all_ if n.endswith("-ids")]
     assert len(twins) == 7
@@ -624,7 +693,7 @@ def self_test():
         assert len(refusals(**{**ok, k: v})) == 1, (k, v)
     # A finished row is held to what was asked of it.
     def made(**kw):
-        m = lambda arm, g, size: {"arm": arm, "guarantee": g, "size": size, "workload": "load", "samples": [1.0] * 3}
+        m = lambda arm, g, size: {"arm": arm, "guarantee": g, "size": size, "workload": "load-put", "quantity": "q", "samples": [1.0] * 3}
         ms = [m("supdb", "durable", 30000000), m("lmdb", "durable", 30000000), {"arm": "floor", "guarantee": "memory", "workload": "floor"}]
         r = {"machine": {"mem_limit_bytes": GIB}, "measurements": ms, "rocksdb_keeps": True, "asked": {"reps": 3}}
         if "guarantee" in kw:
@@ -634,36 +703,62 @@ def self_test():
         if "limit" in kw:
             r["machine"]["mem_limit_bytes"] = kw["limit"]
         if "workload" in kw:
-            ms[0]["workload"] = kw["workload"]
+            ms.append({**ms[0], "workload": kw["workload"]})
         r.update({k: kw[k] for k in ("keys", "value_size") if k in kw})
         return r
     r = all_["limit-1gib-30m"]
-    of = [30000000]
-    assert wrong(r, ["supdb", "lmdb"], of, made()) == []
-    assert len(wrong(r, ["supdb", "lmdb", "faster"], of, made())) == 1
+    of = [30000000], ["load-put"]
+    assert wrong(r, ["supdb", "lmdb"], *of, made()) == []
+    assert len(wrong(r, ["supdb", "lmdb", "faster"], *of, made())) == 1
     for kw in ({"guarantee": "buffered"}, {"size": 10}, {"limit": None}, {"keys": "Ids"},
                {"value_size": 1024}, {"workload": "heldout"}):
-        assert len(wrong(r, ["supdb"], of, made(**kw))) == 1, kw
-    assert len(wrong(r, ["supdb"], of, {**made(), "pass_limit_secs": 5.0})) == 1
+        assert len(wrong(r, ["supdb"], *of, made(**kw))) == 1, kw
+    assert len(wrong(r, ["supdb"], *of, {**made(), "pass_limit_secs": 5.0})) == 1
     for no in ("rocksdb_keeps", "asked"):
-        assert len(wrong(r, ["supdb"], of, {**made(), no: None})) == 1, no
-    # Every arm has every rep in some cell, or was killed there.
-    short = made()
-    short["measurements"][1]["samples"] = [1.0] * 2
-    assert wrong(r, ["supdb"], of, short) == ["of 3 reps it has 2 of lmdb at 30000000"]
-    kill = {"arm": "lmdb", "size": 30000000}
-    assert wrong(r, ["supdb"], of, {**short, "killed": [kill]}) == []
-    assert len(wrong(r, ["supdb"], of, {**short, "killed": [{**kill, "retaken": True}]})) == 1
-    for n in (3, 1):
-        short["measurements"].append({**short["measurements"][1], "samples": [1.0] * n})
-    assert wrong(r, ["supdb"], of, short) == []
+        assert len(wrong(r, ["supdb"], *of, {**made(), no: None})) == 1, no
+    # Every arm has every rep of every pass asked for in some cell, or the row
+    # says why.
+    both, at = ["supdb", "lmdb"], 30000000
+    def one(change, **says):
+        """What is said of a row with LMDB's one cell changed."""
+        row_ = {**made(), **says}
+        change(row_["measurements"])
+        return wrong(r, both, *of, row_)
+    def reps(n):
+        return lambda ms: ms[1].update(samples=[1.0] * n)
+    assert one(reps(2)) == ["it has 2 of 3 reps of load-put of lmdb at 30000000"]
+    assert one(lambda ms: ms[1].update(workload="read")) == ["it has 0 of 3 reps of load-put of lmdb at 30000000"]
+    # A cell of fewer samples beside it is no rep it did not run.
+    for n in (1, 2):
+        assert one(lambda ms: ms.insert(n, {**ms[1], "samples": [1.0]})) == []
+    kill = {"arm": "lmdb", "size": at}
+    assert one(reps(2), killed=[kill]) == [] and len(one(reps(2), killed=[{**kill, "retaken": True}])) == 1
+    # What each arm writes of a plan, as a run of every arm wrote it.
+    every = list(WRITES)
+    lacks = lambda a, limit=None: set(written("supdb-heldnoframes", every, None)) - written(a, every, limit)
+    held = set(WRITES["threads-held"])
+    no_scan = {"scan", "scan on threads", "scan-mixed", "mix100-E", "mix100s-E", "ycsb1-E"}
+    assert lacks("supdb") == lacks("lmdb") == held
+    assert lacks("rocksdb-plain") == held | no_scan
+    assert lacks("faster") == no_scan | {w for p in ("recover", "multi", "heldout") for w in WRITES[p]}
+    assert lacks("supdb", GIB) == held | {"read-cold"}
+    # A pass on threads is told from the pass on one, and a memory pass that
+    # was killed and a cold read refused are said by the row.
+    m = lambda w, q: {"arm": "supdb", "size": 1, "workload": w, "quantity": q, "samples": [1.0]}
+    f = {"asked": {"reps": 1}, "measurements": [m("read", "ops_1t"), m("read-latency", "p99_us")]}
+    of_ = lambda passes, **says: short_of({**f, **says}, ["supdb"], [1], passes, None)
+    assert of_(["read"]) == [] and of_(["read", "read-threaded"]) == ["it has 0 of 1 reps of read on threads of supdb at 1"]
+    f["measurements"].append(m("read", "ops_2t"))
+    assert of_(["read", "read-threaded"]) == []
+    for p, key in (("memory", "memory_killed"), ("read-cold", "cold_refused")):
+        assert len(of_([p])) == 1 and of_([p], **{key: [{"arm": "supdb", "size": 1}]}) == [], p
     # Each arm at each rung, and what a row's name says of its shape.
-    assert len(wrong(r, ["supdb"], [10, *of], made())) == 2
+    assert len(wrong(r, ["lmdb"], [10, *of[0]], [], made())) == 2
     for extra, kw in ((["--keys", "ids"], {"keys": "Ids"}), (["--release"], {"workload": "heldout"}),
                       (["--value-size", "1024"], {"value_size": 1024})):
-        x = Row(*of, *of, GIB, extra=extra)
-        assert wrong(x, ["supdb"], of, made(**kw)) == [], kw
-        assert len(wrong(x, ["supdb"], of, made())) == 1, kw
+        x = Row(*of[0], *of[0], GIB, extra=extra)
+        assert wrong(x, ["lmdb"], *of, made(**kw)) == [], kw
+        assert len(wrong(x, ["lmdb"], *of, made())) == 1, kw
     assert [verdict(c)[0] for c in (0, 3, 1, 4, 2, 137)] == [True, True] + [False] * 4
     # A run's exit is written once it ended, and not where a signal cut it.
     with tempfile.TemporaryDirectory() as t:
