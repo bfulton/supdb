@@ -16,6 +16,13 @@ use std::time::Instant;
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::workload::{db_key_into, KeyDist, KeyGen, Payload, Permutation, Rng};
 
+/// The key a phase reads by, at the start of a page. libc's compare takes a
+/// longer path, four instructions, where the low bits of its two addresses
+/// or together near a page's end; from here the key adds none of them, so
+/// the cost count (`scripts/cost.sh`) does not follow how deep the stack is.
+#[repr(align(4096))]
+struct PageStart([u8; 16]);
+
 /// The process's sleeps said at its end: its stores' threads kept from
 /// sleeping by the suite (`engines::idle_sleep_env`, scripts/cost.sh), and
 /// the count held to none.
@@ -86,10 +93,11 @@ fn main() {
             let perm = Permutation::new(size, 0x5EED);
             let mut vrng = Rng::new(0xE1);
             let mut buf = Batch::with_capacity(1000, payload.value_size());
-            let mut kb = [0u8; 16];
+            let mut place = PageStart([0; 16]);
+            let kb = &mut place.0;
             for i in 0..size {
-                db_key_into(perm.at(i), &mut kb);
-                buf.push(&kb, payload.get(&mut vrng));
+                db_key_into(perm.at(i), kb);
+                buf.push(kb, payload.get(&mut vrng));
                 if buf.len() == 1000 {
                     buf.flush(e.as_mut()).unwrap();
                 }
@@ -101,9 +109,9 @@ fn main() {
             let mut g = KeyGen::new(KeyDist::Uniform, size, 0x1A7);
             let mut ns: Vec<u64> = Vec::with_capacity(scans as usize);
             for _ in 0..scans {
-                db_key_into(g.next(), &mut kb);
+                db_key_into(g.next(), kb);
                 let t = Instant::now();
-                e.range(&kb, len).unwrap();
+                e.range(kb, len).unwrap();
                 ns.push(t.elapsed().as_nanos() as u64);
             }
             assert_eq!(
