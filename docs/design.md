@@ -64,7 +64,7 @@ from the faults it measures, keeping the original beside the second layout, and
 pricing the switch by [ski rental](https://arxiv.org/abs/2002.05808). The
 nearest work is in [Related systems](#related-systems).
 
-The store pays in bytes on disk and in code. Every quantity the design is
+The store pays in bytes on disk. Every quantity the design is
 willing to lose is in
 [`bench/DESIGN.md`](../bench/DESIGN.md#acceptable-losses), with what the loss
 buys.
