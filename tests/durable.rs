@@ -22294,6 +22294,118 @@ fn a_rollback_counts_the_greatest_key_only_where_its_batch_raised_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A table whose every batch was dropped where it lay holds nothing: the next
+/// keys in order open a run as over an empty one, the dropped batch's own keys
+/// and those between it and the store's greatest among them. The forms and the
+/// snapshot the writer made over the dropped entries are not the run's, a
+/// cursor from before reads what it began over, and a flush or a seal of such
+/// a table starts no seal.
+#[test]
+fn a_table_of_dropped_batches_alone_takes_a_run_and_no_seal() {
+    for upkeep in [supdb::Upkeep::Inline, supdb::Upkeep::Background(1)] {
+        let d = scratch(&format!("dur-contract-bare-{upkeep:?}").replace(['(', ')'], ""));
+        let opts = Options {
+            seal_bytes: 16 << 20,
+            seal_max_pct: 0,
+            direct_ingest: true,
+            adaptive_shape: true,
+            upkeep,
+            ..logged()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        for i in 0..5_000u32 {
+            db.append(format!("m-{i:05}").as_bytes(), b"kept");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert!(db.levels().0 > 0, "premise: partitions, {:?}", db.levels());
+        let (r, o) = (db.reader().unwrap(), db.reader().unwrap());
+        let mut want = whole(&db);
+        let remade = db.seal_waits().tables_remade;
+        // Keys within the partitions and above them, read by the writer and
+        // by a handle before they are dropped and after.
+        let drop_one = |db: &mut Db, n: usize, round: u32| {
+            for i in 0..4 {
+                db.append(format!("m-{:05}-x", round * 100 + i).as_bytes(), b"gone");
+                db.append(format!("n-{i}").as_bytes(), b"gone");
+            }
+            assert!(!db.live_ordered(), "premise: a batch of the hashed table");
+            assert_eq!(whole(db).len(), n + 8);
+            db.rollback().unwrap();
+        };
+        for round in 0..3u32 {
+            drop_one(&mut db, want.len(), round);
+            assert_eq!(whole(&db), want, "round {round}");
+            assert_eq!(
+                db.seal_waits().tables_remade,
+                remade,
+                "premise: dropped where it lay"
+            );
+            // Nothing to seal in it.
+            let before = db.seal_waits().publishes;
+            db.flush().unwrap();
+            db.settle().unwrap();
+            assert_eq!(db.seal_waits().publishes, before, "a flush sealed nothing");
+            db.sync().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+            assert_eq!(db.seal_waits().publishes, before, "a seal of nothing");
+            let dropped = db.forms_events()[0];
+            let mut at = r.cursor(b"", usize::MAX);
+            let first = at
+                .next_value()
+                .unwrap()
+                .map(|(k, v)| (k.to_vec(), v.to_vec()));
+            // Below the dropped batch's greatest key.
+            let keys: Vec<_> = (0..40)
+                .map(|i| format!("n-0{round}-{i:02}").into_bytes())
+                .collect();
+            for key in &keys {
+                db.append(key, b"run");
+                assert!(db.live_ordered(), "no run opened, round {round}");
+            }
+            // The forms published over the dropped entries are at a place
+            // in their log, not in the run's: read before the upkeep has
+            // published into the run's state.
+            db.hold_upkeep_pass(true);
+            db.commit().unwrap();
+            want.extend(keys.into_iter().map(|k| (k, vec![b"run".to_vec()])));
+            assert_eq!(whole(&o), want, "before the upkeep, round {round}");
+            db.hold_upkeep_pass(false);
+            assert_eq!(first, Some((b"m-00000".to_vec(), b"kept".to_vec())));
+            let mut n = 1;
+            while at.next_value().unwrap().is_some() {
+                n += 1;
+            }
+            assert_eq!(n + 40, want.len(), "a cursor from before the run");
+            drop(at);
+            assert_eq!(whole(&db), want, "round {round}");
+            assert_eq!(whole(&r), want, "a handle, round {round}");
+            assert_eq!(db.forms_events()[0], dropped, "the writer's forms dropped");
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+        // A delete alone is something the table holds.
+        db.delete(b"m-00000");
+        db.commit().unwrap();
+        want.remove(b"m-00000".as_slice());
+        drop_one(&mut db, want.len(), 0);
+        let before = db.seal_waits().publishes;
+        db.append(b"o", b"hashed");
+        assert!(!db.live_ordered(), "a run over a delete the table holds");
+        db.rollback().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert_eq!(db.seal_waits().publishes, before + 1);
+        assert_eq!(whole(&db), want);
+        drop((r, o));
+        drop(db);
+        assert_eq!(whole(&Db::open(&d, logged()).unwrap()), want);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Over partitions a table made again drops the forms of every block of them,
 /// so holes that are small beside the partitions stand in a table that holds
 /// less: by the keys that hold nothing and by the holes' bytes, each counted

@@ -211,7 +211,8 @@ impl Db {
         // A shared table a refused block marked full is replaced too,
         // empty as the refusal left it: its writes answer the refusal for
         // as long as it stands (`SharedTable::refused`).
-        if self.mem().is_empty()
+        // Nor of one that holds nothing but dropped batches.
+        if (self.mem().is_empty() || self.mem().bare())
             && !force
             && !self.mem().closed.load(AtomicOrdering::Acquire)
             && !self.mem().full()
@@ -1417,6 +1418,7 @@ impl Db {
             && matches!(self.maint, MaintHome::Away(_))
             && self.mem_handed.is_none()
             && !self.mem().is_empty()
+            && !self.mem().bare()
         {
             self.hand_tail()?;
         }

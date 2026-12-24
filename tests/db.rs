@@ -20913,6 +20913,9 @@ fn a_carried_order_that_names_a_dropped_key_is_not_the_seals() {
         m.append(&mut db, k, "kept");
     }
     db.commit().unwrap();
+    // The first seal's landing over: one that published inside the freeze
+    // would have it carry nothing.
+    db.settle().unwrap();
     db.append(b"a", b"dropped");
     db.rollback().unwrap();
     assert_eq!(db.seal_waits().tables_remade, 0, "premise: where it lay");

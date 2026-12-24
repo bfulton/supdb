@@ -901,6 +901,9 @@ pub(super) struct FormsState {
     /// `settle_due` to tell a burst's batch from a mix's;
     /// zero off the thread.
     pub(super) pass_batch: std::cell::Cell<u64>,
+    /// `UpkeepTo::lent` of the pass in flight on the upkeep thread, for the
+    /// pass to say it is filed ahead of its fill; zero off the thread.
+    pub(super) pass_lent: std::cell::Cell<u64>,
     pub(super) log_short: std::cell::Cell<bool>,
     /// A fill the upkeep thread left for a later pass because the writer
     /// had posted a newer commit (`Reader::fill_deferred`), and no fill
@@ -1098,6 +1101,7 @@ impl FormsState {
             patch_asks: std::cell::Cell::new(0),
             settle_ahead: Counts::new(),
             pass_batch: std::cell::Cell::new(0),
+            pass_lent: std::cell::Cell::new(0),
             log_short: std::cell::Cell::new(false),
             fill_owed: std::cell::Cell::new(false),
             window_resumes: Counts::new(),

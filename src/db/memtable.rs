@@ -1088,6 +1088,10 @@ pub(super) struct MemTable {
     /// batches' chunks, the keys they brought with their entries, and
     /// every word they logged (`unlink_staged`).
     pub(super) hole_bytes: AtomicUsize,
+    /// The length of the write log up to which the table holds nothing:
+    /// zero, or where the last rollback left it, each batch before it
+    /// dropped too (`holds_nothing`).
+    pub(super) bare_to: AtomicUsize,
     /// Indexes a rebuild replaced, each with the epoch it was retired at,
     /// freed once no pin older than that epoch reaches the table
     /// (`Readers::oldest_reaching`). Writer-only.
@@ -5217,6 +5221,7 @@ impl MemTable {
             marks: CommitMarks::new(),
             unwritten: AtomicUsize::new(0),
             hole_bytes: AtomicUsize::new(0),
+            bare_to: AtomicUsize::new(0),
             from: AtomicU64::new(0),
             full: std::sync::atomic::AtomicBool::new(false),
             recs_bound: AtomicUsize::new(usize::MAX),
@@ -5479,6 +5484,7 @@ impl MemTable {
             marks: CommitMarks::new(),
             unwritten: AtomicUsize::new(0),
             hole_bytes: AtomicUsize::new(0),
+            bare_to: AtomicUsize::new(0),
             from: AtomicU64::new(0),
             full: std::sync::atomic::AtomicBool::new(false),
             recs_bound: AtomicUsize::new(usize::MAX),
@@ -6362,6 +6368,9 @@ impl MemTable {
             self.log_write(w.by_ref(), id, false);
         }
         hole += LOGGED * (self.log_len() - log);
+        if self.bare_to.load(AtomicOrdering::Relaxed) == log {
+            self.bare_to.store(self.log_len(), AtomicOrdering::Relaxed);
+        }
         self.hole_bytes.fetch_add(hole, AtomicOrdering::Relaxed);
         // The words above may have begun a block of the log, which the next
         // write then finds made (`log_block`).
@@ -6426,6 +6435,20 @@ impl MemTable {
             hole + self.hole_bytes.load(AtomicOrdering::Relaxed),
             new + self.unwritten.load(AtomicOrdering::Relaxed),
         )
+    }
+
+    /// Whether a table of the one writer's holds nothing, neither a value
+    /// nor a delete: an empty one, and one whose every batch was dropped
+    /// where it lay (`unlink_staged`), its entries named by no source.
+    #[inline(always)]
+    pub(super) fn holds_nothing(&self) -> bool {
+        debug_assert!(self.shared.is_none(), "a handle's write is in no log");
+        self.log_len() == self.bare_to.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Whether the table has entries, each of a dropped batch alone.
+    pub(super) fn bare(&self) -> bool {
+        self.bare_to.load(AtomicOrdering::Relaxed) != 0 && self.holds_nothing()
     }
 
     /// The entries that hold a chunk, which are all of them but where a
