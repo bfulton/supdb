@@ -1354,9 +1354,10 @@ impl Db {
     /// writer's own: `Ok` once the guards are durable, the kept failure
     /// where they cannot be made.
     ///
-    /// An `Err` may come after the staged batch was committed; a caller that
-    /// would stage it again calls `commit` first, whose answer is of the
-    /// batch alone.
+    /// An `Err` does not say whether the staged batch was committed before it
+    /// or dropped. A caller that must know calls `commit` before this: an
+    /// `Err` of that is the batch's, and after its `Ok` an `Err` of this
+    /// leaves the batch committed.
     pub fn sync(&mut self) -> crate::Result<()> {
         // With no frames, nothing but a segment holds a commit: the sync's
         // promise is the drain's (`Options::held_frames`).
@@ -1608,9 +1609,10 @@ impl Db {
     /// while the store is open is of no one instant, since files are named
     /// and retired under it: `checkpoint` makes one that can be opened.
     ///
-    /// An `Err` may come after the staged batch was committed; a caller that
-    /// would stage it again calls `commit` first, whose answer is of the
-    /// batch alone.
+    /// An `Err` does not say whether the staged batch was committed before it
+    /// or dropped. A caller that must know calls `commit` before this: an
+    /// `Err` of that is the batch's, and after its `Ok` an `Err` of this
+    /// leaves the batch committed.
     pub fn flush(&mut self) -> crate::Result<()> {
         self.flush_as(true)
     }

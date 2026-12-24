@@ -1823,15 +1823,17 @@ fn a_sync_whose_write_of_the_held_log_fails_is_answered_and_made_by_the_next() {
         assert_eq!(db.wal_held().held, held, "{tag}: every batch still held");
         held_commit(&mut db, "k2").unwrap();
         held_reads(&db, "k1", &tag);
-        // A batch staged for the sync that fails is committed before its
-        // write: a commit first answers for the batch alone, so that a
-        // caller knows not to stage it again.
-        db.append(b"staged", b"once");
-        db.fail_next_wal_write(after);
-        put_back(db.sync(), &format!("{tag}: a sync with a batch staged"));
-        db.commit()
-            .expect("the batch is committed: nothing is staged");
-        held_reads_once(&db, "staged", "once", &tag);
+        // A batch committed ahead of the sync stands past the sync's
+        // failure, and so does one the sync commits itself.
+        for (key, first) in [("staged", true), ("staged by a sync", false)] {
+            db.append(key.as_bytes(), b"once");
+            if first {
+                db.commit().expect("the commit answers for its batch");
+            }
+            db.fail_next_wal_write(after);
+            put_back(db.sync(), &format!("{tag}: a sync over {key}"));
+            held_reads_once(&db, key, "once", &tag);
+        }
         copy_live(&db, &d, &crash);
         {
             let db = Db::open(&crash, opts.clone()).unwrap();
@@ -1856,6 +1858,31 @@ fn a_sync_whose_write_of_the_held_log_fails_is_answered_and_made_by_the_next() {
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&crash);
+    }
+}
+
+/// A batch with a refused write is dropped whole by the call that would have
+/// committed it, a `sync` or a `flush` as a `commit`, and only the `commit`'s
+/// answer says so: one made after either answers `Ok` over nothing staged.
+#[test]
+fn a_batch_a_sync_or_a_flush_drops_is_told_by_a_commit_ahead_of_it() {
+    type Call = fn(&mut Db) -> supdb::Result<()>;
+    let calls: [(&str, Call); 3] = [
+        ("commit", |db| db.commit()),
+        ("sync", |db| db.sync()),
+        ("flush", |db| db.flush()),
+    ];
+    for (tag, call) in calls {
+        let d = scratch(&format!("dur-dropped-{tag}"));
+        let mut db = Db::create(&d, held_opts()).unwrap();
+        db.append(b"a", b"1");
+        db.append(&[b'k'; 65_536], b"refused");
+        let e = call(&mut db).expect_err(tag);
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{tag}: {e}");
+        db.commit().expect("nothing is staged");
+        assert!(read_vec(&db, b"a").is_empty(), "{tag}: dropped");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

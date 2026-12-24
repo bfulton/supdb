@@ -95,9 +95,10 @@ scan began, and keeps what a rollback drops meanwhile.
   from then on, but by a scan of a handle under `Isolation::Dirty` that had
   scanned it while it was staged on an ordered run (`ROADMAP.md`), and
   whether a reopened store holds it is not known until it is reopened.
-- An `Err` of `sync` or `flush` may come after the staged batch was
-  committed; a caller that would stage it again calls `commit` first, whose
-  answer is of the batch alone.
+- An `Err` of `sync` or `flush` does not say whether the staged batch was
+  committed before it or dropped. A caller that must know calls `commit`
+  before either: an `Err` of that is the batch's, and after its `Ok` an `Err`
+  of the `sync` or the `flush` leaves the batch committed.
 - A failed sync of any of the store's files, a seal that fails, and a
   write that cannot be put back are kept: from then on the store refuses
   every commit, `sync`, `flush` and `settle`, in the failure's own words,
