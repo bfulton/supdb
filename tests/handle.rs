@@ -1890,9 +1890,8 @@ fn handles_beside_an_ordered_load_read_their_own_commit() {
         let what = format!("walk {seed}");
         let dir = common::scratch("handle-ordered-load");
         let opts = Options {
-            // So that a second table waits for the held one, and a third
-            // is never asked for.
-            memory_budget: Some(64 << 20),
+            // The default, by which puts in key order are a run.
+            direct_puts: true,
             scan_block_cache: seed % 2 == 0,
             ..common::options()
         };
@@ -1907,16 +1906,21 @@ fn handles_beside_an_ordered_load_read_their_own_commit() {
         let mut next = 0;
         let mut committed: Vec<usize> = Vec::new();
         let mut staged: Vec<usize> = Vec::new();
-        let hs: Vec<Reader> = (0..4).map(|_| db.reader().expect("a handle")).collect();
+        let hs: Vec<Reader> = (0..3).map(|_| db.reader().expect("a handle")).collect();
         // What each handle is to read: a snapshot's keys, or none for the
         // store's as it stands.
         let mut held: Vec<Option<Vec<usize>>> = vec![None; hs.len()];
         hs[0].set_isolation(Isolation::Dirty);
-        let (mut landing, mut read) = (false, false);
-        for step in 0..150 {
+        let (mut landing, mut read, mut wrote) = (false, false, false);
+        for step in 0..500 {
             let what = format!("{what}, step {step}");
-            match draw(16) {
-                0..=2 => {
+            // Half of what moves the store is looked at next by one who
+            // reads what is staged: the writer, or the first handle.
+            let looks = std::mem::take(&mut wrote) && draw(2) == 0;
+            let step = if looks { 11 + 2 * draw(2) } else { draw(19) };
+            wrote = step < 9;
+            match step {
+                0 | 1 => {
                     for _ in 0..=draw(4) {
                         db.put(&key(next), format!("v{next}").as_bytes());
                         staged.push(next);
@@ -1924,28 +1928,29 @@ fn handles_beside_an_ordered_load_read_their_own_commit() {
                     }
                     read = false;
                 }
-                3 => {
+                2 => {
                     db.commit().expect("commit");
                     committed.append(&mut staged);
                 }
-                4 if !landing => {
+                3 if !landing => {
                     db.rollback().expect("rollback");
                     staged.clear();
                 }
-                5 | 6 if !landing && !committed.is_empty() => {
+                4..=6 if !landing && !committed.is_empty() => {
                     db.commit().expect("commit");
                     committed.append(&mut staged);
                     db.hold_seal_landing(true);
                     db.seal().expect("seal");
                     landing = true;
                 }
-                7 if landing => {
+                // Mostly beside keys staged and read.
+                7 | 8 if landing && ((read && !staged.is_empty()) || draw(4) == 0) => {
                     db.hold_seal_landing(false);
                     db.settle().expect("settle");
                     landing = false;
-                    across += u32::from(read && !staged.is_empty());
+                    across += u32::from(read && !staged.is_empty() && db.live_ordered());
                 }
-                8 => {
+                9 => {
                     let i = 1 + draw(hs.len() - 1);
                     if held[i].take().is_some() {
                         hs[i].release();
@@ -1954,11 +1959,14 @@ fn handles_beside_an_ordered_load_read_their_own_commit() {
                         held[i] = Some(committed.clone());
                     }
                 }
-                9 => {
-                    let to = [Isolation::Latest, Isolation::Dirty][draw(2)];
+                10 => {
+                    let to = match draw(4) {
+                        0 => Isolation::Latest,
+                        _ => Isolation::Dirty,
+                    };
                     hs[0].set_isolation(to);
                 }
-                10 => {
+                11 => {
                     let mut got = Rows::new();
                     db.scan(
                         b"",
@@ -1973,14 +1981,14 @@ fn handles_beside_an_ordered_load_read_their_own_commit() {
                     read = true;
                 }
                 n => {
-                    let i = draw(hs.len());
+                    let i = if looks { 0 } else { draw(hs.len()) };
                     let dirty = hs[i].isolation() == Isolation::Dirty;
                     let want = match &held[i] {
                         Some(keys) => keys.clone(),
                         None if dirty => [&committed[..], &staged].concat(),
                         None => committed.clone(),
                     };
-                    if n == 11 && next > 0 {
+                    if n == 12 && next > 0 {
                         let k = next - 1 - draw(next.min(8));
                         let count = hs[i].count(&key(k)).expect("count");
                         assert_eq!(count, u64::from(want.contains(&k)), "{what}: {k}");
@@ -1996,5 +2004,8 @@ fn handles_beside_an_ordered_load_read_their_own_commit() {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
-    assert!(across > 0, "premise: a landing beside a staged batch read");
+    assert!(
+        across > 0,
+        "premise: a landing beside a run's staged keys, read"
+    );
 }
