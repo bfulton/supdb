@@ -1042,7 +1042,8 @@ thousand keys the two sittings are given apart:
 
 A hundred thousand keys' loads and mix E spread by a tenth between runs. Both
 builds are for the suite's machine level, so what the baseline level costs
-beside this is not in the table.
+beside this is not in the table. The second build turns link-time optimization
+off whole (`LTO=off`), where cargo's default still optimizes within a crate.
 
 Two builds of the suite at `1e3c10ca`, each linked in forty orders as
 `bench/scripts/duet.sh` links them, the second with

@@ -1089,7 +1089,7 @@ impl Db {
     /// one a seal renamed into place and never synced, swept here. The WAL
     /// replays whatever outlived the last seal, torn tail tolerated. A
     /// directory with no segments and only a WAL is a store killed before
-    /// its first seal, and it opens -- the brief's P-E. An open is also how
+    /// its first seal, and it opens. An open is also how
     /// a store that kept a failed sync of its log or of an ordered run's
     /// file answers commits again (`SyncPolicy`): it reads what the device
     /// holds, the run's file to its last commit marker. So is a store whose

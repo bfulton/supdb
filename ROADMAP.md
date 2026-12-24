@@ -78,9 +78,8 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   both arms' are.
 - **The buffered arm against LMDB without sync.** LMDB leads the ordered load
   below a million keys, by up to a quarter, and the tail of its commits at
-  every size; Supdb leads the shuffled load and its tail at every size. Over
-  random ids LMDB leads mix E. Done when each is won in both
-  orders.
+  every size; Supdb leads the shuffled load and its tail at every size. Done when
+  each is won in both orders.
 - **The durable ordered load.** LMDB leads it on average at 10,000 to 30,000
   keys and at 300,000, by up to a fifth, and leads the p99 of its commits at
   ten million under both bounds, by more than half again. The shuffled load
@@ -690,9 +689,8 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   shuffled load of 100 GiB is banked beside RocksDB's, with the sizes of the
   table and the log and the bytes written, and the growth is bounded or stated
   as a price.
-- **The forms in the store's own memory.** Forms live in the host's allocator,
-  so the store trims the host's heap. A heap of the store's own, on no branch
-  now (`src/db/formheap.rs` at the commit
+- **The forms in the store's own memory.** Forms live in the host's allocator. A
+  heap of the store's own, on no branch now (`src/db/formheap.rs` at the commit
   `git fetch origin f0fdefdef3f239d2a6405aa28e818170d00f3427` gets), met the bar
   on faults and peak memory and cost the conversions' builds up to a fifth
   before its last change, which is unpriced. Done when that is priced, and one
@@ -854,8 +852,8 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   otherwise. `cargo audit` runs in no workflow. Done when `cargo package` leaves
   out the documents and `cargo audit` runs in a workflow.
 - **What a git dependency fetches.** `README.md` gives a git dependency as the
-  way in, and cargo fetches the whole repository and checks the tree out: 137 MB
-  of files, 102 MB of them `bench/runs` and 17 MB `tests/data`. Done when a
+  way in, and cargo fetches the whole repository and checks the tree out, most
+  of it rows of the suite (`git ls-tree -r -l HEAD`). Done when a
   library's user fetches neither, by a crate on crates.io or by the rows kept
   outside this tree.
 - **A library's manners in a host process.** The store trims the host's heap, and
@@ -905,6 +903,10 @@ Work on what holds the engine, not on the engine itself.
   a hash of what it reads and exits with the recorded code where that key has
   run, held by tests that move a file inside and outside the key. A timing is
   recorded and never answered from the record.
+- **Layouts no second reader has read.** No checked-in store has the parts that
+  the head of [the layout](docs/layout.md) names, so `scripts/layout.py` passes
+  over what the document says of them. Done when a fixture or a self test's bytes
+  hold each, and the script prints what it read.
 - **The tools in Rust.** Most of `scripts/` and `bench/scripts/` is shell and
   Python, the gates' verdicts included. Done when only what installs the
   toolchain is, with `scripts/layout.py` still linking nothing of the crate.

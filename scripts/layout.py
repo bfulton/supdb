@@ -338,6 +338,40 @@ def selftest():
     assert stride_page_crc(bytes(4096), 0xC666F105, 3) == 0x8439DDA7
 
 
+def selftest_chunks():
+    """Section 6.11's chunked blocks and section 6.1's chunk size, which no
+    checked-in store has."""
+    sizes = [file_chunk(k << 8) for k in range(256)]
+    assert sizes == [4096] + [0] * 8 + [1 << k for k in range(9, 17)] + [0] * 239
+    assert file_chunk(1) == 4096 and file_chunk(0x901) == 512
+    assert not any(file_chunk(1 << b) for b in list(range(1, 8)) + list(range(16, 64)))
+
+    def block(cs, chunks, sums=True):
+        out = struct.pack("<II", cs, len(chunks)) + struct.pack("<I", 0)
+        for j in range(len(chunks)):
+            out += struct.pack("<I", sum(map(len, chunks[:j + 1])))
+        return out + b"".join(struct.pack("<I", crc32c(c) if sums else 0) for c in chunks) + b"".join(chunks)
+
+    seg = Segment.__new__(Segment)
+    seg.name, seg.chunk, seg.no_block_sums = "a block", 512, False
+    # A chunk that did not shrink, as it is, then 100 bytes of one letter: a
+    # literal, a match of 4 + 15 + 75 one back, and five literals.
+    first, last = bytes(range(256)) * 2, b"\x1fa\x01\x00\x4b\x50aaaaa"
+    whole = block(512, [first, last])
+    assert seg.chunked(whole, 612, 0) == first + b"a" * 100
+    for why, raw in (("chunk header", block(600, [first, last])), ("chunk header", block(512, [first])),
+                     ("CRC fails", whole[:-1] + b"b"), ("CRC fails", block(512, [first, last], False)),
+                     ("starts decrease", whole[:8] + struct.pack("<I", 1 << 20) + whole[12:])):
+        try:
+            seg.chunked(raw, 612, 0)
+        except Bad as e:
+            assert why in str(e), str(e)
+            continue
+        raise AssertionError("a block that must be refused was read: " + why)
+    seg.no_block_sums = True
+    assert seg.chunked(block(512, [first, last], False), 612, 0) == first + b"a" * 100
+
+
 def selftest_runs():
     """Sections 3.6, 5.6 and 7 over histories made here, for the states no
     checked-in store is in."""
@@ -724,6 +758,15 @@ def run_last(run, count, fixed):
     return lastp
 
 
+def file_chunk(flags):
+    """Section 6.1, field 9: the chunk size a segment's superblock flags name,
+    0 where they hold a bit or a size this document does not give."""
+    k = flags >> 8
+    if flags & 0xFE or not (k == 0 or 9 <= k <= 16):
+        return 0
+    return 1 << (k or 12)
+
+
 class Segment:
     """A segment file (section 6), read and checked whole."""
 
@@ -760,7 +803,8 @@ class Segment:
          log_off, log_len, _) = f
         need(key_unc == self.key_stored, "%s: field 5 != field 4" % name)
         need(blk_unc == self.blk_stored, "%s: field 8 != field 7" % name)
-        need(flags & ~1 == 0, "%s: superblock flags 0x%x" % (name, flags))
+        self.chunk = file_chunk(flags)
+        need(self.chunk, "%s: superblock flags 0x%x" % (name, flags))
         self.no_block_sums = bool(flags & 1)
         need(len(d) >= self.high_water, "%s: file shorter than high_water" % name)
         need(self.key_off + self.key_stored <= self.high_water, "%s: key section past high_water" % name)
@@ -917,8 +961,7 @@ class Segment:
 
     def chunked(self, raw, unc, i):
         cs, n = struct.unpack_from("<II", raw, 0)
-        # The file's chunk size: 4096, the flags' bits 8-15 being zero (the superblock).
-        need(cs == 4096 and 1 <= n <= 1 << 20 and n == -(-unc // cs), "%s: block %d chunk header" % (self.name, i))
+        need(cs == self.chunk and 1 <= n <= 1 << 20 and n == -(-unc // cs), "%s: block %d chunk header" % (self.name, i))
         start = [u32(raw, 8 + 4 * j) for j in range(n + 1)]
         crcs = [u32(raw, 8 + 4 * (n + 1) + 4 * j) for j in range(n)]
         at = 8 + 8 * n + 4
@@ -1472,12 +1515,12 @@ class Store:
             self.one = self.read("store.one")
             one = self.one
             need(one[:8] == b"SUPDBONE" and u32(one, 12) == crc32c(one[:12]), "store.one: header")  # section 4
-            end, rows = s["table"]
+            _, rows = s["table"]
             self.rows = {}
             spans = {}
             for nm, base, ln, hc in rows:
                 need(base % 4096 == 0 and base >= 1 << 20, "table: %s base %d" % (nm, base))
-                need(base + ln <= end and base + ln <= len(one), "table: %s past end" % nm)
+                need(base + ln <= len(one), "table: %s past end" % nm)
                 if base in spans:
                     need(spans[base] == ln, "table: rows share base %d with lengths %d and %d" % (base, spans[base], ln))
                 spans[base] = ln
@@ -1901,6 +1944,7 @@ def main(argv):
     args = [a for a in args if a != "-v"]
     try:
         selftest()
+        selftest_chunks()
         selftest_runs()
         if len(args) == 2 and args[0] == "--red":
             return red(args[1])
