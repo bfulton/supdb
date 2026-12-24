@@ -21945,8 +21945,14 @@ fn a_table_made_again_is_kept_for_no_look() {
 /// they were made over and none after.
 #[test]
 fn a_read_in_progress_keeps_one_table_made_again_at_the_most() {
-    let d = scratch("dur-contract-rollback-one");
-    let mut db = Db::create(&d, base()).unwrap();
+    for (name, opts) in std::iter::once(("clear", base())).chain(cipher_arm()) {
+        keeps_one_table_made_again(name, opts);
+    }
+}
+
+fn keeps_one_table_made_again(name: &str, opts: Options) {
+    let d = scratch(&format!("dur-contract-rollback-one-{name}"));
+    let mut db = Db::create(&d, opts).unwrap();
     db.append(b"k-2", b"two");
     db.append(b"k-1", b"one");
     db.commit().unwrap();
@@ -21975,11 +21981,11 @@ fn a_read_in_progress_keeps_one_table_made_again_at_the_most() {
     )
     .unwrap();
     let (made, put_off) = inside.unwrap();
-    assert_eq!(made, 1, "inside a scan");
+    assert_eq!(made, 1, "{name}: inside a scan");
     assert!(put_off > 10, "each due after it put off: {put_off}");
     let mut cursor = held.cursor(b"", 10);
     let (made, put_off) = tries(&mut db);
-    assert!(made > 10, "while a cursor stands: {made}");
+    assert!(made > 10, "{name}: while a cursor stands: {made}");
     assert_eq!(put_off, 0, "while a cursor stands");
     let mut read = BTreeMap::new();
     while let Some((k, v)) = cursor.next_value().unwrap() {

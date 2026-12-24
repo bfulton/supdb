@@ -943,14 +943,18 @@ pub(super) fn z_retire(shared: &Shared, seg: &Seg, old: *mut zfile::ZFile, back:
 /// The form file a release took out of `seg`'s cell (`z_take_cell`) put in
 /// it again, where a snapshot has kept it since: whether one was. Attached
 /// from its name instead, each release and way back under one snapshot left
-/// it one more file open and mapped.
+/// it one more file open and mapped. One the same file's reader before this
+/// one gave up (`Seg::returned`) stays where it waits, and this one's is
+/// attached from the name: a snapshot older than `seg` walks it, and what
+/// `seg` retires waits for no such snapshot (`Seg::born`).
 pub(super) fn z_take_back(shared: &Shared, seg: &Seg) -> bool {
     let id = seg.blob.id();
     let waits = |r: &RetiredZ| {
         // SAFETY: in the list's hands, which free it last.
         r.back == Some(id) && !unsafe { &*r.z }.damaged()
     };
-    let Some(old) = shared.retired_z.take_back(&shared.readers, waits) else {
+    let born = seg.born.load(AtomicOrdering::Relaxed);
+    let Some(old) = shared.retired_z.take_back(&shared.readers, born, waits) else {
         return false;
     };
     let p = old.into_raw();

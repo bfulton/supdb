@@ -283,16 +283,23 @@ fn a_move_inside_a_snapshots_scan_holds_what_it_moves_to() {
 /// handle's pin has an end from the cursor's making, and none once the last
 /// cursor is gone, in whichever order they go and whether each is dropped or
 /// read out. Every read begun beside them reads their state, and a state
-/// published since is held by none of them.
+/// published since is held by none of them. In the clear and under a cipher,
+/// whose cursors mark their handle's depth (`RESTED`).
 #[test]
 fn a_standing_cursors_pin_ends_until_the_last_cursor_goes() {
-    let (d, mut db) = fixture("cursor-ends", inline());
+    for (name, encryption) in each_encryption() {
+        a_cursors_end(name, inline_under(encryption));
+    }
+}
+
+fn a_cursors_end(name: &str, opts: Options) {
+    let (d, mut db) = fixture(&format!("cursor-ends-{name}"), opts);
     let slot = |r: &Reader| r.own().upto.load(AtomicOrdering::SeqCst);
     let mut round = 1;
     fill(&mut db, round);
     for read_out in [false, true] {
         for order in [[0usize, 1, 2], [2, 1, 0], [1, 0, 2], [1, 2, 0]] {
-            let what = format!("{order:?}, read out {read_out}");
+            let what = format!("{name}, {order:?}, read out {read_out}");
             let r = db.reader().unwrap();
             let mut stand = [Some(r.cursor(b"", usize::MAX)), None, None];
             let end = r.upto.get();
@@ -334,7 +341,13 @@ fn a_standing_cursors_pin_ends_until_the_last_cursor_goes() {
 /// state it moves to is loaded, until the cursor's end.
 #[test]
 fn a_cursor_beside_a_snapshot_a_read_or_a_move_leaves_the_ends_they_have() {
-    let (d, mut db) = fixture("cursor-beside", inline());
+    for (name, encryption) in each_encryption() {
+        a_cursor_beside(name, inline_under(encryption));
+    }
+}
+
+fn a_cursor_beside(name: &str, opts: Options) {
+    let (d, mut db) = fixture(&format!("cursor-beside-{name}"), opts);
     let slot = |r: &Reader| r.own().upto.load(AtomicOrdering::SeqCst);
     fill(&mut db, 1);
     let r = db.reader().unwrap();
@@ -374,6 +387,7 @@ fn a_cursor_beside_a_snapshot_a_read_or_a_move_leaves_the_ends_they_have() {
     for to in [Isolation::Snapshot, Isolation::Dirty] {
         let c = r.cursor(b"", usize::MAX);
         let end = r.upto.get();
+        assert!(end < u64::MAX, "{name}: premise: an end to take away");
         assert_eq!(slot(&r), end);
         r.set_isolation(to);
         assert_eq!(slot(&r), u64::MAX, "to {to:?}");
@@ -662,6 +676,24 @@ fn a_snapshots_release_asks_for_what_it_freed_to_be_given_back() {
         drop(r);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The two ways a store keeps its files, by name: in the clear, and under a
+/// cipher where the build has one.
+fn each_encryption() -> Vec<(&'static str, Encryption)> {
+    vec![
+        ("clear", Encryption::None),
+        #[cfg(all(target_os = "linux", feature = "cipher"))]
+        ("cipher", Encryption::Cipher(vault::tests::cipher(7))),
+    ]
+}
+
+/// `inline` under `encryption`.
+fn inline_under(encryption: Encryption) -> Options {
+    Options {
+        encryption,
+        ..inline()
     }
 }
 
@@ -1352,6 +1384,139 @@ fn a_returned_segment_is_stamped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What a store replaces beside a standing cursor is freed as it goes, but
+/// for what the cursor reads: the states that wait and the files that stay
+/// come to no more after many rounds than after a few, under a cipher as in
+/// the clear.
+#[test]
+fn what_is_replaced_beside_a_standing_cursor_goes_under_either_encryption() {
+    for (name, encryption) in each_encryption() {
+        let opts = Options {
+            partition_bytes: Some(128 << 10),
+            ..inline_under(encryption)
+        };
+        let (dir, mut db) = fixture(&format!("cursor-keeps-{name}"), opts);
+        fill(&mut db, 1);
+        let r = db.reader().unwrap();
+        let c = r.cursor(b"", usize::MAX);
+        let mut kept = Vec::new();
+        for round in 2..=13 {
+            fill(&mut db, round);
+            db.settle().unwrap();
+            kept.push(waits(&db.shared));
+        }
+        assert!(
+            kept[2][0] > 0,
+            "{name}: premise: the cursor keeps its state"
+        );
+        assert_eq!(kept[2], kept[11], "{name}: {kept:?}");
+        sees(&r, 1);
+        drop(c);
+        sees(&r, 13);
+        assert_eq!(
+            waits(&db.shared),
+            [0; 5],
+            "{name}: and nothing once it goes"
+        );
+        drop((r, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// What a segment gave up under a scan of an older snapshot's is not taken
+/// back by the segment returned in its place, which is stamped past that
+/// snapshot's end: given up again from there, no pin would hold it, and the
+/// scan still walks it. The form file and the copy of the heads.
+#[test]
+fn a_returned_segment_takes_nothing_an_older_snapshot_walks() {
+    let opts = Options {
+        zpages: ZPages::Always,
+        zpages_min_bytes: 0,
+        key_check: crate::KeyCheck::AtFirstRead,
+        ..inline()
+    };
+    let (dir, mut db) = fixture("snapshot-ends-returned-back", opts.clone());
+    fill(&mut db, 1);
+    db.zpages_settle().unwrap();
+    db.close().unwrap();
+    let mut db = Db::open(&dir, opts).unwrap();
+    let sh = db.shared.clone();
+    let first = |db: &Db| {
+        let _op = db.op();
+        db.segs()[0].clone()
+    };
+    let old = first(&db);
+    let r = db.reader().unwrap();
+    r.snapshot();
+    let mut n = 0;
+    let mut f = |_: &[u8], v: &[u8]| {
+        assert_eq!(v, [1; 100]);
+        n += 1;
+        if n > 1 {
+            return;
+        }
+        // Released under the scan, as the hot-raw rule releases one.
+        let walked: *const zfile::ZFile = old.z.get().expect("premise: attached");
+        // SAFETY: the cell's count stands; this one is given up below.
+        let walked = unsafe {
+            std::sync::Arc::increment_strong_count(walked);
+            std::sync::Arc::from_raw(walked)
+        };
+        assert!(z_take_cell(&sh, &old, true), "premise: a form file");
+        assert!(old.own_heads(&sh), "premise: the heads copied");
+        let heads = old.heads.lock().unwrap().clone().unwrap();
+        assert!(heads_retire(&sh, &old));
+        let held = || {
+            let counts = std::sync::Arc::strong_count(&walked) > 1;
+            (counts, std::sync::Arc::strong_count(&heads) > 1)
+        };
+        waits(&sh);
+        assert_eq!(held(), (true, true), "premise: kept for the scan");
+        db.settle().unwrap();
+        let new = first(&db);
+        assert!(!std::sync::Arc::ptr_eq(&old, &new), "premise: returned");
+        assert!(new.z.get().is_none(), "premise: with no form file");
+        for round in 0..3 {
+            // Wanted again there, and given up again.
+            let _ = z_take_back(&sh, &new);
+            new.own_heads(&sh);
+            z_take_cell(&sh, &new, true);
+            assert!(heads_retire(&sh, &new), "round {round}: a copy of its own");
+            waits(&sh);
+            assert_eq!(held(), (true, true), "round {round}: under the scan");
+        }
+    };
+    r.scan(b"", usize::MAX, &mut f).unwrap();
+    assert_eq!(n, 4000);
+    r.release();
+    assert_eq!(waits(&sh), [0; 5]);
+    drop((old, r));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A snapshot let go while a census has the retired states in its hands:
+/// the release's sweep finds the list taken and leaves its part, and the
+/// census frees what waited, in a store that does nothing more.
+#[test]
+fn a_census_beside_a_release_leaves_nothing_behind() {
+    let rd = Readers::new(false);
+    let s = rd.claim().unwrap();
+    rd.pin(s);
+    let list = RetireList::new();
+    list.push(0, rd.bump(), 0u32);
+    list.sweep(&rd);
+    assert_eq!(list.len(), 1, "premise: the pin holds it");
+    let mut seen = 0;
+    list.census(&rd, |_| {
+        seen += 1;
+        rd.unpin(s);
+        list.sweep(&rd);
+        assert_eq!(list.len(), 1, "premise: the list was taken");
+    });
+    assert_eq!((seen, list.len()), (1, 0));
+}
+
 /// What commits and scans replace in place in the state a snapshot
 /// holds, while it is still the current one, is freed under it.
 #[test]
@@ -1554,7 +1719,7 @@ fn the_forms_a_standing_cursor_holds_are_bounded() {
         assert_eq!(
             {
                 let mut n = 0;
-                sh.retired_forms.census(|f| {
+                sh.retired_forms.census(&sh.readers, |f| {
                     // SAFETY: the walk's while it runs.
                     n += unsafe { &*f.0 }.bytes
                 });
@@ -2133,7 +2298,13 @@ fn merges_and_fills_beside_a_standing_cursor_keep_a_share_of_the_forms() {
 /// nothing published since, does not, nor does the engine's own.
 #[test]
 fn a_caller_stands_with_no_end_alone() {
-    let (dir, mut db) = fixture("snapshot-ends-stands", inline());
+    for (name, encryption) in each_encryption() {
+        a_caller_stands(name, inline_under(encryption));
+    }
+}
+
+fn a_caller_stands(name: &str, opts: Options) {
+    let (dir, mut db) = fixture(&format!("snapshot-ends-stands-{name}"), opts);
     // A key for the scan that makes the cursor.
     db.put(b"k", b"v");
     db.commit().unwrap();
@@ -2150,12 +2321,15 @@ fn a_caller_stands_with_no_end_alone() {
     {
         let mut c = endless(&r);
         let _ = c.next_value().unwrap();
-        assert!(stands(), "a cursor made in a scan");
+        assert!(stands(), "{name}: a cursor made in a scan");
     }
     {
         let mut c = r.cursor(b"", usize::MAX);
         let _ = c.next_value().unwrap();
-        assert!(!stands(), "a cursor at rest, which reaches its state alone");
+        assert!(
+            !stands(),
+            "{name}: a cursor at rest reaches its state alone"
+        );
     }
     assert!(!stands());
     drop(r);

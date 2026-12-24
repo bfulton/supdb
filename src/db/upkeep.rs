@@ -2746,9 +2746,9 @@ impl Db {
     pub fn forms_in_states(&self) -> (usize, bool) {
         let _e = self.entered();
         let mut retired = false;
-        self.shared
-            .retired
-            .census(|s| retired |= s.forms_bytes.load(AtomicOrdering::Relaxed) > 0);
+        self.shared.retired.census(&self.shared.readers, |s| {
+            retired |= s.forms_bytes.load(AtomicOrdering::Relaxed) > 0;
+        });
         (
             self.state().forms_bytes.load(AtomicOrdering::Relaxed),
             retired,
