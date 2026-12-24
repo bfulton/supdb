@@ -480,22 +480,18 @@ pub fn percent(n: usize, of: usize) -> usize {
     (200 * n + of) / (2 * of)
 }
 
-/// From when a row in memory holds the RocksDB that flushes nothing after a
-/// load, which stands for it there (`Row::utc`): the roster's commit.
-const ROCKSDB_KEEPS_FROM: &str = "20261224T045044Z";
-
 /// RocksDB in a row's counts, tables and figures: the arm that stands for it
 /// where a commit is synced and where it is not, each with the arm of the same
 /// settings run beside it, which is in no count. In memory the arm that keeps
-/// its memtable after a load stands, and under a limit, and in a row from
-/// before that arm, the one that flushes it. The one place that says it.
+/// its memtable after a load stands, and under a limit, and in a row of a
+/// build without that arm (`Row::rocksdb_keeps`), the one that flushes it.
+/// The one place that says it.
 pub fn rocksdb_in(row: &Row) -> [(&'static str, &'static str); 2] {
     let of = [
         ("rocksdb-tuned-memtable", "rocksdb-tuned"),
         ("rocksdb-tuned-nosync-memtable", "rocksdb-tuned-nosync"),
     ];
-    let keeps = row.machine.mem_limit_bytes.is_none() && *row.utc >= *ROCKSDB_KEEPS_FROM;
-    if keeps {
+    if row.rocksdb_keeps && row.machine.mem_limit_bytes.is_none() {
         of
     } else {
         of.map(|(keeps, flushes)| (flushes, keeps))
@@ -514,25 +510,28 @@ pub fn stands_for_engine(row: &Row, comparator: &str) -> bool {
         && !crate::engines::prices_rocksdb(comparator)
 }
 
-/// Why a row's cells against RocksDB are in no count: it holds arms of
-/// RocksDB in a guarantee and not the one that stands for it there.
-pub fn rocksdb_unstood(row: &Row) -> Option<String> {
+/// The guarantees in which a row's cells against RocksDB are in no count,
+/// each with why: it holds arms of RocksDB there and not the one that stands
+/// for it.
+pub fn rocksdb_unstood(row: &Row) -> Vec<(Guarantee, String)> {
     let guarantees = [Guarantee::Durable, Guarantee::Buffered];
     guarantees
         .into_iter()
         .zip(rocksdb_in(row))
-        .find_map(|(g, (stands, _))| {
+        .filter_map(|(g, (stands, _))| {
             let of: BTreeSet<&str> = (row.measurements.iter())
                 .filter(|m| m.guarantee == g && COMPARATORS.contains(&m.arm.as_str()))
                 .map(|m| m.arm.as_str())
                 .filter(|a| a.starts_with("rocksdb"))
                 .collect();
             let other = of.first().filter(|_| !of.contains(stands))?;
-            Some(format!(
+            let why = format!(
                 "{} holds {other} and not {stands}, which stands for RocksDB",
                 row.file_name()
-            ))
+            );
+            Some((g, why))
         })
+        .collect()
 }
 
 /// The shares of `cells` (`Shares`), of the comparators that stand for
@@ -882,24 +881,35 @@ pub fn of_row(class: &str, row: &Row, taken: &[Guarantee]) -> (Vec<Cell>, Vec<Gu
     (cells, gave)
 }
 
+/// The cells of one scale, and what is in none of them.
+#[derive(Default)]
+pub struct Read {
+    pub cells: Vec<Cell>,
+    /// By class, why a row's cells against RocksDB of a guarantee are not
+    /// among the cells (`rocksdb_unstood`).
+    pub refused: Vec<(String, Guarantee, String)>,
+}
+
 /// Every cell of `scale` under `runs/`, each class's from the rows its
-/// figures are drawn from. A row without the arm that stands for RocksDB is
-/// named on stderr, and what it holds of RocksDB is in none of them.
-pub fn of_runs(runs: &Path, scale: Scale) -> io::Result<Vec<Cell>> {
-    let mut cells = Vec::new();
+/// figures are drawn from. In a guarantee whose arm that stands for RocksDB
+/// the row lacks, what it holds of RocksDB is in no cell, and why is kept.
+pub fn of_runs(runs: &Path, scale: Scale) -> io::Result<Read> {
+    let mut read = Read::default();
     newest_rows(runs, scale, |class, row, taken| {
-        let unstood = rocksdb_unstood(row);
-        if let Some(why) = &unstood {
-            eprintln!("cells: not counted against RocksDB: {why}");
-        }
-        let (c, gave) = of_row(class, row, taken);
-        cells.extend(
-            c.into_iter()
-                .filter(|c| unstood.is_none() || !c.comparator.starts_with("rocksdb")),
-        );
+        let mut unstood = rocksdb_unstood(row);
+        unstood.retain(|(g, _)| !taken.contains(g));
+        let (mut c, gave) = of_row(class, row, taken);
+        c.retain(|c| {
+            !c.comparator.starts_with("rocksdb") || unstood.iter().all(|(g, _)| *g != c.guarantee)
+        });
+        read.cells.extend(c);
+        let of = unstood
+            .into_iter()
+            .map(|(g, why)| (class.to_string(), g, why));
+        read.refused.extend(of);
         Ok(gave)
     })?;
-    Ok(cells)
+    Ok(read)
 }
 
 pub(crate) fn guarantee_word(g: Guarantee) -> &'static str {
@@ -952,11 +962,14 @@ fn line(c: &Cell) -> String {
 
 /// The cells of one scale as `bench cells` prints them: class by class,
 /// the rows read, the counts by comparator, and with `list` every cell on
-/// a line of its own. A diagnostic (`diagnostic`) is no cell and is not
-/// here.
-pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
+/// a line of its own. What a class's rows hold and is in no cell is said
+/// under it. A diagnostic (`diagnostic`) is no cell and is not here.
+pub fn render(scale: Scale, read: &Read, list: bool) -> String {
     let mut by_class: BTreeMap<&str, Vec<&Cell>> = BTreeMap::new();
-    for c in cells {
+    for (class, ..) in &read.refused {
+        by_class.entry(class).or_default();
+    }
+    for c in &read.cells {
         by_class.entry(&c.class).or_default().push(c);
     }
     let mut s = String::new();
@@ -975,6 +988,10 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
                 guarantee_word(g),
                 &sha[..sha.len().min(7)]
             );
+        }
+        for (_, g, why) in read.refused.iter().filter(|r| r.0 == class) {
+            let g = guarantee_word(*g);
+            let _ = writeln!(s, "  {g} not counted against RocksDB: {why}");
         }
         // By comparator in the order they are said, each with its own arm.
         for comp in COMPARATORS {
@@ -1136,6 +1153,7 @@ mod tests {
             asked: None,
             commits: Default::default(),
             fresh_process: None,
+            rocksdb_keeps: false,
             measurements: measurements
                 .iter()
                 .map(
@@ -1510,10 +1528,10 @@ mod tests {
     }
 
     /// The RocksDB that keeps its memtable stands in a row in memory, the one
-    /// that flushes it under a limit and before the first was run, and in each
-    /// the other is a cell and in no share.
+    /// that flushes it under a limit and in a row of a build without the first,
+    /// on a later day too, and in each the other is a cell and in no share.
     #[test]
-    fn a_rows_limit_and_day_say_which_rocksdb_stands() {
+    fn a_rows_limit_and_build_say_which_rocksdb_stands() {
         let (keeps, flushes) = ("rocksdb-tuned-memtable", "rocksdb-tuned");
         let nosync = ("rocksdb-tuned-nosync-memtable", "rocksdb-tuned-nosync");
         let q = "reads_per_s";
@@ -1526,16 +1544,12 @@ mod tests {
             at(nosync.0, Buffered, &[9.0; 3]),
             at(nosync.1, Buffered, &[1.0; 3]),
         ];
-        let limited = |utc: &str| {
-            let mut r = row(utc, &ms);
-            r.machine.mem_limit_bytes = Some(1 << 30);
-            r
-        };
+        let mut limited = keeping(&ms);
+        limited.machine.mem_limit_bytes = Some(1 << 30);
         let of = [
-            (row(ROCKSDB_KEEPS_FROM, &ms), true),
-            (row("20261224T045043Z", &ms), false),
-            (limited(ROCKSDB_KEEPS_FROM), false),
-            (limited("20270101T000000Z"), false),
+            (keeping(&ms), true),
+            (row("20270101T000000Z", &ms), false),
+            (limited, false),
         ];
         for (r, keeps_stands) in of {
             let cells = of_row("c", &r, &[]).0;
@@ -1555,26 +1569,28 @@ mod tests {
                 Verdict::Won
             };
             assert!(won.eq([verdict; 2]), "{cells:?}");
-            assert_eq!(rocksdb_unstood(&r), None);
+            assert_eq!(rocksdb_unstood(&r), []);
         }
         assert!(COMPARATORS.contains(&keeps) && COMPARATORS.contains(&nosync.0));
         // The long passes in memory run the one that stands there.
         let long = crate::long::ARMS.iter().find(|a| a.starts_with("rocksdb"));
-        assert_eq!(long, Some(&rocksdb_in(&row(ROCKSDB_KEEPS_FROM, &ms))[0].0));
+        assert_eq!(long, Some(&rocksdb_in(&keeping(&ms))[0].0));
     }
 
     /// A row that holds RocksDB and not the arm that stands for it is named
-    /// with both, a guarantee at a time, and none of its cells against
-    /// RocksDB is counted.
+    /// with both, a guarantee at a time, and of its cells against RocksDB those
+    /// of that guarantee alone are in no count.
     #[test]
     fn a_row_without_the_arm_that_stands_for_rocksdb_is_named_and_not_counted() {
         let q = "reads_per_s";
         let at = |arm, g| (arm, g, "read", q, 10_000, &[1.0; 3][..]);
-        let of = |ms: &[M]| row(ROCKSDB_KEEPS_FROM, ms);
+        let of = keeping;
         let own = [at("supdb", Durable), at("lmdb", Durable)];
-        assert_eq!(rocksdb_unstood(&of(&own)), None, "no RocksDB");
+        assert_eq!(rocksdb_unstood(&of(&own)), [], "no RocksDB");
         let without = of(&[own[0], own[1], at("rocksdb-tuned", Durable)]);
-        let why = rocksdb_unstood(&without).unwrap();
+        let [(Durable, why)] = &rocksdb_unstood(&without)[..] else {
+            panic!("not the durable guarantee alone");
+        };
         assert!(
             why.ends_with(
                 "holds rocksdb-tuned and not rocksdb-tuned-memtable, which stands for RocksDB"
@@ -1583,19 +1599,81 @@ mod tests {
         );
         // The arm of the other guarantee stands for neither.
         let buffered = of(&[
+            own[0],
             at("rocksdb-tuned-memtable", Durable),
+            at("supdb-nosync", Buffered),
             at("rocksdb-nosync", Buffered),
         ]);
-        let why = rocksdb_unstood(&buffered).unwrap();
+        let [(Buffered, why)] = &rocksdb_unstood(&buffered)[..] else {
+            panic!("not the buffered guarantee alone");
+        };
         assert!(why.contains("not rocksdb-tuned-nosync-memtable,"), "{why}");
         // Counted from a directory, the row gives its cell of LMDB alone.
-        let dir = std::env::temp_dir().join(format!("supdb-cells-unstood-{}", std::process::id()));
+        // The other holds its durable cell and not its buffered one, and a row
+        // of RocksDB alone gives none and is said to be there.
+        let alone = of(&[own[0], at("rocksdb-tuned", Durable)]);
+        for (r, wants, why) in [
+            (
+                &without,
+                &["lmdb"][..],
+                "durable not counted against RocksDB",
+            ),
+            (
+                &buffered,
+                &["rocksdb-tuned-memtable"],
+                "buffered not counted against RocksDB",
+            ),
+            (&alone, &[], "durable not counted against RocksDB"),
+        ] {
+            let dir =
+                std::env::temp_dir().join(format!("supdb-cells-unstood-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            r.write(&dir).unwrap();
+            let read = of_runs(&dir, r.scale).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            let named: Vec<_> = read.cells.iter().map(|c| c.comparator.as_str()).collect();
+            assert_eq!(named, wants);
+            let text = render(r.scale, &read, false);
+            assert!(
+                text.starts_with(&format!("quick {}\n", r.class())),
+                "{text}"
+            );
+            assert_eq!(text.matches("not counted against RocksDB").count(), 1);
+            assert!(text.contains(why), "{text}");
+        }
+    }
+
+    fn printed(cells: &[Cell], list: bool) -> String {
+        let read = Read {
+            cells: cells.to_vec(),
+            refused: Vec::new(),
+        };
+        render(Scale::Quick, &read, list)
+    }
+
+    /// A refusal is of a row whose cells would have counted: an older row's
+    /// is not said where a newer one gave the guarantee.
+    #[test]
+    fn a_refusal_is_not_said_of_a_row_a_newer_one_stands_before() {
+        let at = |arm| (arm, Durable, "read", "reads_per_s", 10_000, &[1.0; 3][..]);
+        let old = keeping(&[at("supdb"), at("rocksdb-tuned")]);
+        let mut new = keeping(&[at("supdb"), at("rocksdb-tuned-memtable")]);
+        new.utc = "20260102T000000Z".into();
+        let dir = std::env::temp_dir().join(format!("supdb-cells-older-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        without.write(&dir).unwrap();
-        let cells = of_runs(&dir, without.scale).unwrap();
+        old.write(&dir).unwrap();
+        new.write(&dir).unwrap();
+        let read = of_runs(&dir, new.scale).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        let named: Vec<_> = cells.iter().map(|c| c.comparator.as_str()).collect();
-        assert_eq!(named, ["lmdb"]);
+        assert_eq!((read.cells.len(), read.refused.len()), (1, 0));
+    }
+
+    /// A row in memory of a build whose RocksDB that keeps its memtable stands.
+    fn keeping(ms: &[M]) -> Row {
+        Row {
+            rocksdb_keeps: true,
+            ..row("20260101T000000Z", ms)
+        }
     }
 
     /// The arms that price a comparator's setting are read as cells and are
@@ -2194,7 +2272,7 @@ mod tests {
         ];
         let (before, _) = of_row("c", &row("20260101T000000Z", &ms), &[]);
         assert!(before.iter().all(|c| c.first.is_none()));
-        let text = render(Scale::Quick, &before, false);
+        let text = printed(&before, false);
         assert!(!text.contains("first version"), "{text}");
         assert_eq!(shares(&before), None);
 
@@ -2272,7 +2350,7 @@ mod tests {
             [(2, 5), (1, 3), (0, 3), (1, 8), (3, 8)].map(|(n, of)| percent(n, of)),
             [40, 33, 0, 13, 38]
         );
-        let text = render(Scale::Quick, &cells, false);
+        let text = printed(&cells, false);
         assert!(
             text.contains(
                 "  the first version, supdb-v0, against lmdb: won 0, mixed win 0, level 0, \
@@ -2458,7 +2536,7 @@ mod tests {
             .all(|c| c.class == "c" && c.utc == r.utc && c.sha == r.sha));
         // The stored bytes are a cell like any other, here a lost one,
         // and the counts are of every cell.
-        let text = render(Scale::Quick, &cells, true);
+        let text = printed(&cells, true);
         assert!(
             text.contains(
                 "  supdb against lmdb: won 2, mixed win 1, level 0, mixed loss 0, lost 2, unpaired 1, of 6 cells\n"
@@ -2540,7 +2618,7 @@ mod tests {
         // written.
         new.write(&dir).expect("the newer row is written");
         old.write(&dir).expect("the older row is written");
-        let cells = of_runs(&dir, Scale::Quick).expect("the rows read");
+        let cells = of_runs(&dir, Scale::Quick).expect("the rows read").cells;
         let got: Vec<(&str, &str, Verdict, f64)> = cells
             .iter()
             .map(|c| {
@@ -2563,8 +2641,11 @@ mod tests {
         assert_eq!(cells[0].class, new.class());
         // No row of another scale, and none at all where the directory
         // is not there.
-        assert!(of_runs(&dir, Scale::Full).expect("no rows").is_empty());
-        let text = render(Scale::Quick, &cells, true);
+        assert!(of_runs(&dir, Scale::Full)
+            .expect("no rows")
+            .cells
+            .is_empty());
+        let text = printed(&cells, true);
         assert_eq!(
             text,
             format!(
@@ -2579,8 +2660,8 @@ mod tests {
                 class = new.class()
             )
         );
-        assert_eq!(render(Scale::Quick, &cells, false).lines().count(), 5);
-        assert_eq!(render(Scale::Quick, &cells, true).lines().count(), 8);
+        assert_eq!(printed(&cells, false).lines().count(), 5);
+        assert_eq!(printed(&cells, true).lines().count(), 8);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

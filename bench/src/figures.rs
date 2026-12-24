@@ -2309,6 +2309,7 @@ mod tests {
                 asked: None,
                 commits: Default::default(),
                 fresh_process: None,
+                rocksdb_keeps: false,
                 measurements: vec![m("supdb", 2.0e6), m("lmdb", 1.0e6)],
             }
         };
@@ -2486,6 +2487,7 @@ mod tests {
                 asked: None,
                 commits: Default::default(),
                 fresh_process: None,
+                rocksdb_keeps: false,
                 measurements: vec![m("supdb", reads), m("lmdb-nordahead", reads / 2.0)],
             }
         };
@@ -2718,6 +2720,7 @@ mod tests {
                 asked: None,
                 commits: Default::default(),
                 fresh_process: None,
+                rocksdb_keeps: false,
                 measurements,
             }
         };
@@ -2828,6 +2831,7 @@ mod tests {
             asked: None,
             commits: Default::default(),
             fresh_process: None,
+            rocksdb_keeps: false,
             measurements: ms,
         };
         for q in &row.measurements {
@@ -2921,6 +2925,7 @@ mod tests {
                 asked: None,
                 commits: Default::default(),
                 fresh_process: None,
+                rocksdb_keeps: false,
                 measurements: ms,
             }
         };
@@ -2934,7 +2939,7 @@ mod tests {
         assert!(!svg.contains("YCSB"));
         // The RocksDB drawn is the one that stands for it in the row.
         let mut today = whole(None);
-        today.utc = "20270101T000000Z".into();
+        today.rocksdb_keeps = true;
         today.machine.mem_limit_bytes = None;
         assert!(overview(&today).is_none(), "no arm that keeps its memtable");
         for m in &mut today.measurements {
@@ -3058,6 +3063,7 @@ mod tests {
                 asked: None,
                 commits: Default::default(),
                 fresh_process: None,
+                rocksdb_keeps: false,
                 measurements,
             }
         };

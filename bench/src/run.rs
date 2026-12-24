@@ -3067,6 +3067,7 @@ fn row_of(
             ycsb: 1,
         },
         fresh_process: Some(plan.fresh_process),
+        rocksdb_keeps: engines::ARMS_EVERYWHERE.contains(&"rocksdb-tuned-memtable"),
     }
 }
 
@@ -14476,6 +14477,7 @@ mod tests {
             asked: None,
             commits: Default::default(),
             fresh_process: None,
+            rocksdb_keeps: false,
             measurements: ms,
         };
         assert_eq!(crate::gate::short_passes(&row), Vec::<String>::new());

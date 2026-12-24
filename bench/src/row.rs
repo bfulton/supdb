@@ -401,6 +401,12 @@ pub struct Row {
     /// which ran as its scale does by default (`Row::own_process`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_process: Option<bool>,
+    /// Whether the build that took the row has the RocksDB that keeps its
+    /// memtable after a load, which then stands for it in memory
+    /// (`cells::rocksdb_in`): absent from the file, and false, for a row of a
+    /// build without that arm, whatever day it was taken.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rocksdb_keeps: bool,
 }
 
 fn default_value_size() -> usize {
@@ -709,6 +715,7 @@ mod tests {
             asked: None,
             commits: Default::default(),
             fresh_process: None,
+            rocksdb_keeps: false,
             measurements: vec![Measurement {
                 workload: "read".into(),
                 arm: "supdb".into(),

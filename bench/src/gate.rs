@@ -1355,6 +1355,7 @@ mod tests {
             asked: None,
             commits: Default::default(),
             fresh_process: None,
+            rocksdb_keeps: false,
             measurements: vec![m("reads_per_s", "reads/s", reads), m("p99_us", "µs", p99)],
         }
     }
@@ -1679,6 +1680,7 @@ mod tests {
                 asked: None,
                 commits: Default::default(),
                 fresh_process: None,
+                rocksdb_keeps: false,
                 measurements: vec![
                     q("scan", "supdb", "entries_per_s", "entries/s", scan_supdb),
                     q("scan", "lmdb", "entries_per_s", "entries/s", scan_lmdb),
@@ -1787,6 +1789,7 @@ mod tests {
                 asked: None,
                 commits: Default::default(),
                 fresh_process: None,
+                rocksdb_keeps: false,
                 measurements: vec![q("supdb", 100.0), q("lmdb", lmdb)],
             }
         };

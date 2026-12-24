@@ -200,7 +200,7 @@ and level 0, which `-smallbuffers` moves together. [`EVIDENCE.md`
 ](EVIDENCE.md#rocksdbs-settings-paired) has the pairings.
 
 **The pin is an exception to it.** At a million keys reads on three threads
-gain by it, and scans, the ordered load and mix A lose
+gain by it, scans and mix A lose, and both loads are level
 ([`EVIDENCE.md`](EVIDENCE.md#rocksdbs-settings-paired)).
 
 **So is the block cache.** RocksDB's `HISTORY.md` calls

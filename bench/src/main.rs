@@ -579,6 +579,7 @@ fn cmd_machine() -> i32 {
         asked: None,
         commits: Default::default(),
         fresh_process: None,
+        rocksdb_keeps: false,
         measurements: vec![],
     };
     println!("class: {}", probe.class());
@@ -703,8 +704,9 @@ fn cmd_cells(a: Args) -> i32 {
     for scale in scales {
         match cells::of_runs(&runs, scale) {
             Ok(c) => {
-                any |= !c.is_empty();
-                print!("{}", cells::render(scale, &c, !a.has("--counts")));
+                let text = cells::render(scale, &c, !a.has("--counts"));
+                any |= !text.is_empty();
+                print!("{text}");
             }
             Err(e) => {
                 eprintln!("cells: {e}");
