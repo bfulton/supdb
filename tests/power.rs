@@ -2542,6 +2542,59 @@ fn a_lost_page_brought_back_to_the_bytes_lost_is_covered_by_the_next_sync() {
     }
 }
 
+/// The layer's own litmus: what a second failed sync loses stays lost past a
+/// later sync that answers `Ok`, a page written between the two failures
+/// too, and so does what the first lost where that sync began between them.
+#[test]
+fn what_a_second_failed_sync_loses_is_not_covered_by_the_sync_after_it() {
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::Arc;
+    for between in [false, true] {
+        let d = scratch(&format!("lost-twice-{between}"));
+        std::fs::create_dir_all(&d).unwrap();
+        let s = cutfs::watch(&[&d]);
+        let p = d.join("file");
+        let f = Arc::new(std::fs::File::create(&p).unwrap());
+        f.write_all_at(&[1; 8192], 0).unwrap();
+        f.sync_all().unwrap();
+        sync_dir(&d);
+        let fail = Arc::new(AtomicBool::new(true));
+        let armed = fail.clone();
+        s.fault(Box::new(move |w: &str, _: &Path| {
+            (w == "fdatasync" && armed.swap(false, SeqCst)).then_some(libc::EIO)
+        }));
+        f.write_all_at(&[2; 4096], 0).unwrap();
+        f.sync_data().expect_err("the first failure");
+        let second = {
+            let (f, fail) = (f.clone(), fail.clone());
+            move |page: u64| {
+                f.write_all_at(&[3; 4096], page * 4096).unwrap();
+                fail.store(true, SeqCst);
+                f.sync_data().expect_err("the second failure");
+            }
+        };
+        if between {
+            // While the sync that answers `Ok` is with the device.
+            let once = std::sync::Once::new();
+            s.in_flight(Arc::new(move |_: &str, _: &Path| {
+                once.call_once(|| second(1));
+            }));
+        } else {
+            second(0);
+        }
+        f.sync_data().expect("each error was told once");
+        s.cut_now();
+        s.restore(Mode::Drop);
+        let read = std::fs::read(&p).unwrap();
+        assert_eq!([read[0], read[4096]], [1, 1], "between {between}");
+        // The session first: it closes no file of its hook's under its lock.
+        drop(s);
+        drop(f);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// An ask for a range gives back the lost pages of that range and touches no
 /// other: what another thread wrote beside it meanwhile stands.
 #[test]

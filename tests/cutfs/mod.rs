@@ -247,14 +247,14 @@ struct Sess {
     /// The names the last restore laid torn: bytes neither what a sync
     /// covered nor all of what was written, relative to their root.
     torn: Vec<String>,
-    /// Each file a failed sync lost pages of: its synced bytes and its
-    /// bytes when the sync failed, the pages that differ between them lost
-    /// unless written again since.
-    lossy: HashMap<Id, (u64, Vec<u8>, Vec<u8>)>,
+    /// Each file a failed sync lost pages of: the bytes the device held and
+    /// the file's own at the last such failure, the pages that differ
+    /// between them lost unless written again since.
+    lossy: HashMap<Id, (Vec<u8>, Vec<u8>)>,
     /// Whether an ask for a file's pages gives back none.
     keeps: bool,
-    /// The bytes each sync in flight read as it began, by file, with its
-    /// ticket: a sync that began before a failure covers what it read.
+    /// The bytes each sync in flight covers, by file, with its ticket: what
+    /// it read as it began but for what a failure before it lost.
     inflight: HashMap<Id, Vec<(u64, Vec<u8>)>>,
     /// The descriptors open on a file when a sync of it failed through
     /// another, each owed the error at its next sync.
@@ -900,9 +900,7 @@ fn writeback_lost(s: &mut Sess, fd: c_int, id: Id, what: &str, e: i32) {
     // What no sync that answers `Ok` had read is lost, as at a failed
     // sync (`covered`).
     let synced = covered(s, id);
-    s.tick += 1;
-    let t = s.tick;
-    s.lossy.entry(id).or_insert((t, synced, now));
+    s.lossy.insert(id, (synced, now));
     for &o in &open_at {
         s.owed.push((o, id, e));
     }
@@ -949,9 +947,7 @@ fn lose(sid: usize, fd: c_int, e: i32) {
         let mut st = state();
         if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
             let synced = covered(s, id);
-            s.tick += 1;
-            let t = s.tick;
-            s.lossy.entry(id).or_insert((t, synced, now));
+            s.lossy.insert(id, (synced, now));
             for o in others {
                 s.owed.push((o, id, e));
             }
@@ -1122,7 +1118,8 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
     // failure on both counts or after it on both, owed nothing and
     // covering what it read, or owed the error and covering what the
     // failure did not lose -- never the second's bytes with the first's
-    // answer.
+    // answer. What an earlier failure lost is out of the bytes from here, so
+    // a failure made while this sync is in flight takes nothing from them.
     let seen = enter(|| {
         let mut st = state();
         let id = id_of_fd(fd);
@@ -1146,15 +1143,15 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
             }
             (true, None, Some(full))
         } else {
-            let bytes = Some(own_read_fd(what, fd));
-            if let (Some(id), Some(b), Some(s)) = (
-                id,
-                bytes.as_ref(),
-                st.sessions.get_mut(sid).and_then(|s| s.as_mut()),
-            ) {
-                s.inflight.entry(id).or_default().push((ticket, b.clone()));
+            let mut bytes = own_read_fd(what, fd);
+            if let (Some(id), Some(s)) = (id, st.sessions.get_mut(sid).and_then(|s| s.as_mut())) {
+                if let Some((synced, at)) = s.lossy.get(&id) {
+                    bytes = past_loss(synced, at, bytes, s.keeps);
+                }
+                let held = s.inflight.entry(id).or_default();
+                held.push((ticket, bytes.clone()));
             }
-            (false, id.zip(bytes), None)
+            (false, id.map(|id| (id, bytes)), None)
         };
         drop(st);
         Ok((ticket, seen))
@@ -1298,15 +1295,6 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
             } else if let Some((id, bytes)) = file {
                 if s.ticks.get(&Key::File(id)).is_none_or(|&t| t < ticket) {
                     s.ticks.insert(Key::File(id), ticket);
-                    // A sync that began after a failure covers what the
-                    // failure did not lose; one that began before it, what
-                    // it read.
-                    let bytes = match s.lossy.get(&id) {
-                        Some((t, synced, at)) if ticket > *t => {
-                            past_loss(synced, at, bytes, s.keeps)
-                        }
-                        _ => bytes,
-                    };
                     s.images.insert(id, bytes);
                     if let Some(v) = s.over.get_mut(&id) {
                         v.retain(|o| o.0 > ticket);
@@ -1704,7 +1692,7 @@ fn dirty_again(fd: c_int, span: std::ops::Range<usize>) {
     let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) else {
         return;
     };
-    if let Some((_, synced, lost)) = s.lossy.get_mut(&id) {
+    if let Some((synced, lost)) = s.lossy.get_mut(&id) {
         let from = span.start / 4096 * 4096;
         let to = span.end.next_multiple_of(4096).min(lost.len());
         if from < to {
@@ -1742,7 +1730,7 @@ pub unsafe extern "C" fn posix_fadvise(fd: c_int, at: i64, len: i64, advice: c_i
         if s.keeps {
             return Some(true);
         }
-        if let Some((_, synced, lost)) = s.lossy.get_mut(&id) {
+        if let Some((synced, lost)) = s.lossy.get_mut(&id) {
             let now = own_read_fd("an ask for its pages", fd);
             let device = past_loss(synced, lost, now.clone(), false);
             // The lost pages of the range alone, each where it lies: another
