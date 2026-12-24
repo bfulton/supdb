@@ -55,11 +55,10 @@ pub(super) struct AlignedWriter {
     /// Bytes the thread waits for the writeback of at a time, for a run
     /// whose table gives its blocks up behind them (`RUN_BACK`); zero for
     /// none, as from the finish on (`end_waits`). The thread then starts at
-    /// two of these, or sooner where it makes the table's blocks
-    /// (`RUN_STOCKS_FROM`), and is handed the hashing at `ahead` as any is.
+    /// two of these, and is handed the hashing at `ahead` as any is.
     pub(super) back: u64,
     /// The pool the run's table takes its blocks from, for a run that gives
-    /// them up (`set_gives_up`): the helper keeps the next ones there.
+    /// them up (`set_gives_up`): the helper puts the next one there.
     pub(super) stock: Option<std::sync::Arc<blocks::BlockPool>>,
     pub(super) helper: Option<WriterHelper>,
     pub(super) helper_done: bool,
@@ -533,14 +532,12 @@ impl AlignedWriter {
 
     /// A piece landed on the file: the helper, started the first time the
     /// file is an `ahead` long, or two `back` for a run that gives its
-    /// blocks up (`set_gives_up`), or `RUN_STOCKS_FROM` where its table's
-    /// blocks have a pool, is told how far the file goes.
+    /// blocks up (`set_gives_up`), is told how far the file goes.
     pub(super) fn landed(&mut self) -> std::io::Result<()> {
         if self.helper.is_none() {
-            let from = match (&self.stock, self.back) {
-                (Some(_), _) => RUN_STOCKS_FROM.min(self.ahead),
-                (None, 0) => self.ahead,
-                (None, back) => (2 * back).min(self.ahead),
+            let from = match self.back {
+                0 => self.ahead,
+                back => (2 * back).min(self.ahead),
             };
             if self.helper_done || self.written < from {
                 return Ok(());
@@ -1051,10 +1048,13 @@ pub(super) fn run_write_fault(
 /// helper makes the one and leaves the rest to `sync_ahead`'s.
 pub(super) const RUN_BACK: u64 = 1 << STREAM_SHIFT;
 
-/// How long the file of a run that syncs no commit is when its helper starts
-/// and makes the table's second block: most of the first, so that a run of
-/// a few records starts no thread and one that goes on finds the block made.
-pub(super) const RUN_STOCKS_FROM: u64 = (3 << STREAM_SHIFT) / 4;
+/// How long the file of a run that syncs no commit is when its helper begins
+/// to make the blocks its table takes next (`HelperShared::stock`): two of
+/// them, which is where the thread starts for its waits by default. A shorter
+/// run pays for neither: from a megabyte and a half on they were 3 to 8% of a
+/// load of thirty thousand keys on one AMD processor (`PERF_BASE=eee5b8bca sh
+/// bench/scripts/duet.sh all supdb-ingest:load:30000` at ff97eeab1).
+pub(super) const RUN_STOCKS_FROM: u64 = 2 << STREAM_SHIFT;
 
 /// The thread behind a segment's writer (`SegmentOptions::sync_ahead`):
 /// it syncs the file whenever `ahead` bytes are on it past what is synced,
@@ -1186,19 +1186,21 @@ impl HelperShared {
         self.owes_wait(landed).is_some() || self.owes_sync(landed) || self.owes_hash(landed)
     }
 
-    /// The blocks the run's table takes next, put in its pool before the
-    /// writer comes to them: a block's first touch is the time of several
-    /// commits, and all of it was one commit's. The next one; and once the
-    /// run has filled a block the one behind it too, since the thread's waits
-    /// for the device last longer than a block. A block the table was given
-    /// back it takes before any of these (`ByteArena::block_at`), so where
-    /// the device keeps up with the writer none is made.
+    /// The block the run's table takes next, put in its pool before the
+    /// writer comes to it: a block's first touch is the time of several
+    /// commits, and all of it was one commit's. One, at each of the thread's
+    /// turns, which come at every `back` of the file where the device keeps
+    /// up. Behind one that does not the table goes on in blocks it maps
+    /// itself, and one it was given back it takes before any other
+    /// (`ByteArena::block_at`).
     fn stock(&self, landed: u64) {
         let Some(pool) = &self.stock else { return };
-        let ready = 1 + usize::from(landed >> STREAM_SHIFT > 0);
-        pool.stock(1 << STREAM_SHIFT, ready, || {
-            self.stocks.load(AtomicOrdering::Relaxed) && !self.stop.load(AtomicOrdering::Relaxed)
-        });
+        if landed >= RUN_STOCKS_FROM
+            && self.stocks.load(AtomicOrdering::Relaxed)
+            && !self.stop.load(AtomicOrdering::Relaxed)
+        {
+            pool.stock(1 << STREAM_SHIFT);
+        }
     }
 
     pub(super) fn set_section(&self, at: u64) {
@@ -4692,11 +4694,11 @@ pub struct SegmentOptions {
     /// shape in two sittings. What the thread's sync saves the close, its
     /// presence beside the writer's last pieces and the finish costs
     /// more at those sizes, by a mechanism the stamps did not name.
-    /// A run whose commits are not synced starts the thread at a megabyte and
-    /// a half, or at this where that is less, and syncs and hashes no sooner:
-    /// the thread makes the blocks the run's table takes next there
-    /// (`HelperShared::stock`), and on Linux waits for writebacks, which give
-    /// the table's memory back (`RUN_BACK`).
+    /// On Linux a run whose commits are not synced starts the thread at four
+    /// megabytes, or half of this where that is less, and syncs and hashes
+    /// no sooner: the thread waits for writebacks there, and what they give
+    /// back is the memory of the run's table (`RUN_BACK`). From four megabytes
+    /// on it also makes the block the table takes next (`HelperShared::stock`).
     pub sync_ahead: u64,
     /// A test's: every fdatasync the helper thread of a writer made with
     /// these options would issue is skipped and reported as `EIO`, as a
@@ -5340,8 +5342,7 @@ impl PieceWriter {
     /// A run whose table gives its blocks up under a policy that leaves
     /// commits unsynced: the helper waits for each `RUN_BACK` of the file's
     /// writeback, so the blocks come back before a sync would give them, and
-    /// keeps `pool`, where the table takes the ones it needs until then,
-    /// stocked with them.
+    /// puts the next of those the table takes until then in `pool`.
     pub(super) fn set_gives_up(&mut self, pool: Option<std::sync::Arc<blocks::BlockPool>>) {
         self.0.out.stock = pool;
         // Elsewhere nothing waits for a range, and the blocks wait for the

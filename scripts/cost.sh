@@ -200,9 +200,8 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     load_durable) echo "100000||load_only|supdb 100000 1" ;;
     # A run whose commits are not synced is synced by the writer's helper
     # thread, which starts once so much of its file is written: 8 MiB
-    # (`SegmentOptions::sync_ahead`), or three quarters of the first of the
-    # run's table's 2 MiB blocks where the table gives each up behind its
-    # writeback (`RUN_STOCKS_FROM`). A block leaves
+    # (`SegmentOptions::sync_ahead`), or two of the run's table's 2 MiB blocks
+    # where the table gives each up behind its writeback. A block leaves
     # memory once the device has it, so past that the device says at which
     # commit each goes, which block the next takes and which records are read
     # from the file, and one tree counted against itself is red. So a store of

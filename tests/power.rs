@@ -7085,9 +7085,10 @@ fn a_run_gives_up_no_block_behind_a_refused_writeback() {
             told = long_commit(&mut db, &mut n, 1000).err();
             // No further ahead of the helper than the wait it has due: past
             // `sync_ahead` it syncs in a wait's place, and gives up every
-            // block that covers.
+            // block that covers. It starts at the second block
+            // (`AlignedWriter::landed`).
             let due = db.run_written_and_held().map_or(0, |(w, _)| w / RUN_BLOCK);
-            let due = due.min(nth);
+            let due = if due < 2 { 0 } else { due.min(nth) };
             common::wait_for("the helper's wait", || waits.load(Ordering::SeqCst) >= due);
             told.is_some()
         });
