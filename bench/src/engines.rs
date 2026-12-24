@@ -7881,6 +7881,9 @@ enum Moved {
     /// Table files read through a mapping, as supdb and LMDB read theirs,
     /// and not into the block cache (`allow_mmap_reads`).
     MmapReads,
+    /// Blocks written with no checksum (`kNoChecksum`), so that a compaction
+    /// computes none and checks none of what it reads.
+    NoChecksum,
     /// Every log a new file, as RocksDB ships it, whose syncs then each
     /// move the file's size with the blocks.
     NoRecycleLog,
@@ -7914,7 +7917,7 @@ enum Tuned {
 /// it differs from, and the setting it moves. The rosters hold
 /// `-smallbuffers` everywhere, `-memtable` in core and
 /// `rocksdb-tuned-lz4-block4k` under a bound.
-const ROCKS_PRICED: [(&str, Tuned, Moved); 29] = [
+const ROCKS_PRICED: [(&str, Tuned, Moved); 31] = [
     (
         "rocksdb-tuned-smallbuffers",
         Tuned::Durable,
@@ -7976,6 +7979,16 @@ const ROCKS_PRICED: [(&str, Tuned, Moved); 29] = [
         Moved::PointLookup,
     ),
     ("rocksdb-tuned-mmapreads", Tuned::Durable, Moved::MmapReads),
+    (
+        "rocksdb-tuned-nochecksum",
+        Tuned::Durable,
+        Moved::NoChecksum,
+    ),
+    (
+        "rocksdb-tuned-nosync-nochecksum",
+        Tuned::Buffered,
+        Moved::NoChecksum,
+    ),
     (
         "rocksdb-tuned-nosync-mmapreads",
         Tuned::Buffered,
@@ -8041,6 +8054,7 @@ struct RocksSettings {
     /// The share of a write buffer its filter over whole keys takes.
     memtable_bloom: Option<f64>,
     mmap_reads: bool,
+    no_checksum: bool,
     pin_l0: bool,
     recycle: Option<usize>,
 }
@@ -8085,6 +8099,7 @@ fn rocks_settings(s: &Sizing, sync: bool, moved: Option<Moved>) -> Res<RocksSett
         data_hash: is(Moved::DataHash) || is(Moved::PointLookup),
         memtable_bloom: is(Moved::PointLookup).then_some(0.02),
         mmap_reads: is(Moved::MmapReads),
+        no_checksum: is(Moved::NoChecksum),
         pin_l0: !is(Moved::NoPin),
         // Not on the page: RocksDB's own `options.h` has it "more efficient
         // because the blocks are already allocated and fdatasync does not
@@ -8163,6 +8178,9 @@ pub fn db_bench_flags(arm: &str, keys: u64) -> Res<String> {
     }
     if set.data_hash {
         flags.push("--use_data_block_hash_index=1".to_string());
+    }
+    if set.no_checksum {
+        flags.push("--checksum_type=0".to_string());
     }
     if set.mmap_reads {
         flags.push("--mmap_read=true".to_string());
@@ -8443,6 +8461,9 @@ impl Rocks {
             // `table_options.pin_l0_filter_and_index_blocks_in_cache = true;`.
             bbo.set_cache_index_and_filter_blocks(true);
             bbo.set_pin_l0_filter_and_index_blocks_in_cache(set.pin_l0);
+            if set.no_checksum {
+                bbo.set_checksum_type(rocksdb::ChecksumType::NoChecksum);
+            }
             if let Some(b) = set.block {
                 bbo.set_block_size(b);
             }
@@ -14309,6 +14330,8 @@ mod tests {
                 assert_eq!(share(&set[bloom]), share(told), "{arm}");
                 let mapped = flags.remove("mmap_read").unwrap_or("false");
                 assert_eq!(set["allow_mmap_reads"], mapped, "{arm}");
+                let none = flags.remove("checksum_type") == Some("0");
+                assert_eq!(set["checksum"] == "kNoChecksum", none, "{arm}");
                 for (name, v) in &flags {
                     let v = match *v {
                         "1" if set[*name] == "true" => "true",
@@ -14325,6 +14348,7 @@ mod tests {
                     "arena_block_size",
                     "recycle_log_file_num",
                     "allow_mmap_reads",
+                    "checksum",
                     bloom,
                 ];
                 for (name, v) in &set {
@@ -14415,6 +14439,7 @@ mod tests {
                 ],
             ),
             (Moved::MmapReads, &[("allow_mmap_reads", "true")]),
+            (Moved::NoChecksum, &[("checksum", "kNoChecksum")]),
             (Moved::NoRecycleLog, &[("recycle_log_file_num", "0")]),
             (Moved::RecycleOne, &[("recycle_log_file_num", "1")]),
             (Moved::RecycleFour, &[("recycle_log_file_num", "4")]),
