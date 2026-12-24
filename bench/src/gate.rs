@@ -376,6 +376,9 @@ pub struct Report {
     /// does not (`gone`): each fails the row, since a cell that is not
     /// there is worse than no window and would be named by nothing else.
     pub gone: Vec<String>,
+    /// The rungs the row holds less of than its run was asked for
+    /// (`Row::falls_short`): each fails the row.
+    pub less: Vec<String>,
     /// The limit the row's mixes ran under, where it had one
     /// (`Row::pass_limit_secs`), with the passes it cut: a row whose
     /// mixes stopped at a limit is no row of the series, and fails.
@@ -427,12 +430,14 @@ impl Report {
 
     /// Whether the row is no whole measurement, whatever its cells read: a
     /// cold cell refused in every rep, a pass that did nothing or did not last
-    /// its minimum, or an engine cell the series holds and the row lacks.
+    /// its minimum, an engine cell the series holds and the row lacks, or a rung
+    /// short of what the run was asked for.
     pub fn partial(&self) -> bool {
         !self.cold_refused_every_rep.is_empty()
             || !self.empty.is_empty()
             || !self.short.is_empty()
             || !self.gone.is_empty()
+            || !self.less.is_empty()
     }
 
     /// A floor or a comparator below its window is the machine, never the
@@ -696,6 +701,11 @@ impl Report {
                 if self.short.len() == 1 { "" } else { "es" },
                 crate::run::MIN_PASS_SECS,
                 self.short.join("; ")
+            ));
+        }
+        for less in &self.less {
+            out.push_str(&format!(
+                "falls short of what its run was asked for: {less}\n"
             ));
         }
         if !self.gone.is_empty() {
@@ -1175,6 +1185,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
             &prior.iter().map(|(k, v)| (k.clone(), v.len())).collect(),
             &TAKEN_AWAY,
         ),
+        less: row.falls_short(),
         limited: row.pass_limit_secs.map(|l| (l, row.cut.len())),
         share,
     })
@@ -1369,6 +1380,21 @@ mod tests {
             "{}",
             r.render()
         );
+        // One whose run was asked for more than it holds is no whole
+        // measurement either, whatever its cells read.
+        let mut less = rows[0].clone();
+        less.utc = "20270101T000000Z".into();
+        let whole = gate(&less, &dir).unwrap();
+        assert!(!whole.partial() && whole.exit_code() != 4);
+        less.asked = Some(crate::row::Asked {
+            bottom: 10_000,
+            top: 10_000,
+            reps: 99,
+        });
+        let r = gate(&less, &dir).unwrap();
+        assert!(r.failed() && r.exit_code() == 4);
+        let said = "falls short of what its run was asked for: 10000 keys: ";
+        assert!(r.render().contains(said), "{}", r.render());
         // A row cut by plan is held to the arms and the rungs it ran, and to
         // every cell of those.
         let missing = |row: &Row| gate_cut(row, &dir, None).unwrap().gone;
@@ -1798,6 +1824,7 @@ mod tests {
             after_phase: Some("memory_load".into()),
             rss_bytes: None,
             cache_bytes: None,
+            shared_bytes: None,
             utc: "u".into(),
             retaken: false,
             memory: true,
@@ -1873,6 +1900,7 @@ mod tests {
             after_phase: None,
             rss_bytes: None,
             cache_bytes: None,
+            shared_bytes: None,
             utc: "u".into(),
             retaken: false,
             memory: true,
@@ -2017,6 +2045,7 @@ mod tests {
             after_phase: Some("load".into()),
             rss_bytes: None,
             cache_bytes: None,
+            shared_bytes: None,
             utc: "u".into(),
             retaken,
             memory: false,

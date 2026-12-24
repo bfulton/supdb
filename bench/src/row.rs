@@ -217,11 +217,15 @@ pub struct Kill {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_phase: Option<String>,
     /// The group's anonymous and file bytes at that phase's end, from its
-    /// `memory.stat`, where the pass recorded them.
+    /// `memory.stat`, where the pass recorded them, and those of its shared
+    /// memory, which is where a store under a cipher keeps the files it is
+    /// writing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rss_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_bytes: Option<u64>,
     pub utc: String,
     /// The kill fell in a rep that was cut after it and taken again whole
     /// (`ledger::Ledger::forget_rep`): the row holds the retaken rep's
@@ -288,7 +292,7 @@ pub struct Resumption {
     /// the row is no row of the series.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub passes_kept: bool,
-    /// The machine as this sitting read it: the row's own is the last's.
+    /// The machine as this sitting read it: the row's own is the first's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<MachineInfo>,
 }

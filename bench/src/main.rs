@@ -93,7 +93,7 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
        --without the row's passes less the ones named, for a pairing against a build that does
                not name them; written under <out>/passes/<scale>/ as a row of some passes is
        --resume DIR  take up the run whose ledger is DIR (<out>/inflight/<utc>-<sha7>, what a run
-               that was cut leaves): the same binary, class and bound, the plan the ledger's,
+               that was cut leaves): the same binary, class, bound, device and filesystem, the plan the ledger's,
                every whole rep kept and a cut rep taken again whole, its kills kept. --reps may raise the
                count; --resume-passes keeps a cut rep's passes, for a loop that is not the series'
        A pass killed under the bound is a cell of the row, which then goes under
@@ -322,9 +322,27 @@ const BARE: [&str; 5] = [
     "--resume-passes",
 ];
 
-/// Refuses an argument neither command takes, one that is the other's, and
-/// a number that is none, each of which would else run the defaults under a
-/// line that said not.
+/// What `bench long` takes, each with a value or bare.
+const LONG: [&str; 13] = [
+    "--workloads",
+    "--arms",
+    "--size",
+    "--value-size",
+    "--keys",
+    "--secs",
+    "--runs",
+    "--every",
+    "--bound",
+    "--out",
+    "--row",
+    "--show",
+    "--figures",
+];
+const LONG_BARE: [&str; 2] = ["--quarter", "--no-limit"];
+
+/// Refuses an argument the command does not take, one given twice, and a
+/// number that is none, each of which would else run the defaults under a
+/// line that said not. The numbers of `bench long` it reads itself.
 fn known(a: &Args, command: &str) -> Result<(), String> {
     let not_of = match command {
         "ab" => &[
@@ -340,16 +358,26 @@ fn known(a: &Args, command: &str) -> Result<(), String> {
             "--value-size",
             "--pass-limit",
         ][..],
+        "long" => &[],
         _ => &["--size", "--len", "--pairs"][..],
     };
+    let (numbers, words, bare) = match command {
+        "long" => (&[][..], &LONG[..], &LONG_BARE[..]),
+        _ => (&NUMBERS[..], &WORDS[..], &BARE[..]),
+    };
+    let mut seen = Vec::new();
     let mut at = a.0.iter();
     while let Some(arg) = at.next() {
         let is = |of: &[&str]| of.contains(&arg.as_str()) && !not_of.contains(&arg.as_str());
-        let number = is(&NUMBERS);
-        if is(&BARE) {
+        if seen.contains(&arg) {
+            return Err(format!("{arg} is given twice"));
+        }
+        seen.push(arg);
+        let number = is(numbers);
+        if is(bare) {
             continue;
         }
-        if !number && !is(&WORDS) {
+        if !number && !is(words) {
             return Err(format!("bench {command} takes no {arg}"));
         }
         let value = at.next().ok_or(format!("{arg} takes a value"))?;
@@ -835,9 +863,6 @@ fn cmd_gate(a: Args) -> i32 {
     match judged {
         Ok(rep) => {
             print!("{}", rep.render());
-            for short in row.falls_short() {
-                println!("falls short of what its run was asked for: {short}");
-            }
             rep.exit_code()
         }
         Err(e) => {
@@ -880,6 +905,7 @@ fn ram_backed_line(ram: &env::RamBacked) -> String {
 fn cmd_long(a: &Args) -> Result<i32, String> {
     // A row read back: its tables, and its figures where asked for.
     if let Some(p) = a.get("--show") {
+        known(a, "long")?;
         let row = long::read(Path::new(p))?;
         print!("{}", long_figures::tables(&row));
         if let Some(out) = a.get("--figures") {
@@ -952,6 +978,7 @@ fn cmd_long(a: &Args) -> Result<i32, String> {
     if !(1.0..=86_400.0).contains(&secs) {
         return Err(format!("--secs {secs}: from a second to a day"));
     }
+    known(a, "long")?;
     let bound = limit.map(enter_bound).transpose()?;
     let mut machine = env::capture();
     machine.mem_limit_bytes = bound.as_ref().map(Bound::limit);
@@ -1211,15 +1238,18 @@ fn cmd_ab(a: Args) -> i32 {
     }
     let marked = ps.iter().filter(|p| **p < 0.05).count();
     println!(
-        "\n{} quantities: {} are the pass's own records, and of the rest {marked} are marked *, \
-{}; {} marked **, which holds for the table as a whole (Holm)",
+        "\n{} quantities: {} are the pass's own records, and of the rest {marked} are marked *{}; \
+{} marked **, which holds for the table as a whole (Holm)",
         got.len(),
         got.len() - ps.len(),
         // Under six pairs even all of them one way marks nothing.
         if reps < 6 {
             String::new()
         } else {
-            format!(", where a coin marks about {:.1}", ps.len() as f64 * 0.05)
+            format!(
+                ", where a coin marks about {:.1}",
+                ps.len() as f64 * run::coin_marks(reps)
+            )
         },
         held.iter().filter(|h| **h).count()
     );
@@ -1300,7 +1330,8 @@ fn finish(row: row::Row, out: &Path) -> i32 {
 /// was cut. The plan is the ledger's; the line may raise `--reps`, may
 /// keep a cut rep's passes (`--resume-passes`), and may name the scale,
 /// the bound and the runs directory only as the ledger has them. The
-/// binary, the machine's class and the bound are held to the ledger's
+/// binary, the machine's class, the bound, and the stores' device and
+/// filesystem are held to the ledger's
 /// before anything is measured (`ledger::refusal`).
 fn cmd_resume(dir: &Path, a: Args) -> i32 {
     let (ledger, head) = match Ledger::open(dir) {
@@ -1323,6 +1354,9 @@ fn cmd_resume(dir: &Path, a: Args) -> i32 {
         "--one-process",
         "--min-pass-ms",
         "--pass-limit",
+        "--passes",
+        "--without",
+        "--print-plan",
     ] {
         if a.has(flag) {
             eprintln!(
@@ -1960,6 +1994,7 @@ mod tests {
         let run = "--scale quick --top 1_000_000 --reps 3 --arms supdb --fresh-process --out d";
         assert_eq!(of("run", run), Ok(()));
         assert_eq!(of("ab", "--arms a,b --size 10 --pairs count"), Ok(()));
+        assert_eq!(of("long", "--workloads moves --quarter --secs 1.5"), Ok(()));
         for (command, line, why) in [
             (
                 "run",
@@ -1972,6 +2007,10 @@ mod tests {
             ("ab", "--rep 3", "bench ab takes no --rep"),
             ("run", "quick", "bench run takes no quick"),
             ("run", "--scale quick --top", "--top takes a value"),
+            ("ab", "--size 1 --size 2", "--size is given twice"),
+            ("long", "--workload moves", "bench long takes no --workload"),
+            ("long", "--quarter --quarter", "--quarter is given twice"),
+            ("run", "--quarter", "bench run takes no --quarter"),
         ] {
             assert_eq!(of(command, line), Err(why.to_string()), "{line}");
         }

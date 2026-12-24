@@ -13408,6 +13408,11 @@ mod tests {
         let us = e.write_stall_us().unwrap();
         let held: u64 = e.stall_counts().iter().map(|(_, c)| c).sum();
         assert!(us > 0 && held > 0, "{us} µs held, {:?}", e.stall_counts());
+        // Eight megabytes through buffers of 64 KiB: the flushes are the jobs
+        // of the high priority, told from the merges of what they left.
+        let marks = e.marks();
+        let of = |name: &str| marks.iter().find(|m| m.0 == name).unwrap().1;
+        assert!(of("flushes") > of("merges"), "{marks:?}");
         drop(e);
         let _ = std::fs::remove_dir_all(&root);
     }

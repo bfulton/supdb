@@ -156,6 +156,8 @@ pub fn in_child(
     if let Some(g) = &group {
         g.join_before_exec(&mut cmd);
     }
+    let kills = || group.as_ref().and_then(|g| g.bound().memory_kills());
+    let before = kills();
     let status = cmd.status().map_err(|e| format!("{WORKLOAD}: {e}"))?;
     let _ = std::fs::remove_file(&file);
     let _ = std::fs::remove_dir_all(dir);
@@ -165,7 +167,7 @@ pub fn in_child(
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt as _;
-            if status.signal() == Some(9) {
+            if status.signal() == Some(9) && run::killed_for_memory(before, kills()) {
                 return Ok(None);
             }
         }

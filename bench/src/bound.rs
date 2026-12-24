@@ -817,9 +817,12 @@ impl Bound {
         Ok(s)
     }
 
-    /// The processes the kernel killed in the group for its limit, or none
-    /// where the kernel keeps no such count.
-    pub fn limit_kills(&self) -> Option<u64> {
+    /// The processes the kernel has killed in the group for want of memory,
+    /// its limit's or the whole machine's, which this count does not tell
+    /// apart; none where the kernel keeps no such count. A group several
+    /// passes share holds the kills of them all, so a pass's are the
+    /// difference over it.
+    pub fn memory_kills(&self) -> Option<u64> {
         let file = match self.v2 {
             true => "memory.events",
             false => "memory.oom_control",
@@ -832,6 +835,16 @@ impl Bound {
     pub fn is_owned(&self) -> bool {
         self.owned
     }
+}
+
+/// Whether a process that died of SIGKILL in a group died for want of memory:
+/// the kernel's count of such kills there (`Bound::memory_kills`) moved while
+/// it ran, or the kernel keeps none. One it did not count is some other's kill,
+/// and no result of an engine's.
+pub fn for_memory(before: Option<u64>, after: Option<u64>) -> bool {
+    before
+        .zip(after)
+        .is_none_or(|(before, after)| after > before)
 }
 
 impl Clone for Bound {
@@ -1105,6 +1118,16 @@ cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory
             13
         );
         assert_eq!(parse_events_max("low 0\nhigh 2\n"), 0);
+        // The kills, in v2's `memory.events` and v1's `memory.oom_control`.
+        let v2 = "low 0\nhigh 2\nmax 13\noom 1\noom_kill 2\noom_group_kill 1\n";
+        assert_eq!(parse_oom_kill(v2), Some(2));
+        let v1 = "oom_kill_disable 0\nunder_oom 0\noom_kill 3\n";
+        assert_eq!(parse_oom_kill(v1), Some(3));
+        assert_eq!(parse_oom_kill("oom_kill_disable 0\nunder_oom 0\n"), None);
+        // A pass's own are those over it, and a kernel that counts none is
+        // believed of a kill.
+        assert!(for_memory(Some(3), Some(4)) && for_memory(None, None));
+        assert!(!for_memory(Some(3), Some(3)) && !for_memory(Some(0), Some(0)));
         assert_eq!(parse_events_max(""), 0);
     }
 

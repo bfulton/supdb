@@ -3971,6 +3971,7 @@ mod tests {
             after_phase: None,
             rss_bytes: None,
             cache_bytes: None,
+            shared_bytes: None,
             utc: String::new(),
             retaken: false,
             memory: true,

@@ -371,6 +371,16 @@ fn a_resume_refuses_another_binary_and_a_plan_of_its_own() {
     assert_eq!(fewer.status.code(), Some(2), "{}", text(&fewer).1);
     let other_out = resume(&ledger, &tmp, &["--out", "elsewhere"]);
     assert_eq!(other_out.status.code(), Some(2), "{}", text(&other_out).1);
+    for flags in [
+        &["--passes", "load"][..],
+        &["--without", "lag"],
+        &["--print-plan"],
+    ] {
+        let planned = resume(&ledger, &tmp, flags);
+        let (_, err) = text(&planned);
+        assert_eq!(planned.status.code(), Some(2), "{flags:?}: {err}");
+        assert!(err.contains("takes its plan from the ledger"), "{err}");
+    }
     // Another binary: the head's stamp, changed by hand.
     let head = ledger.join("head.json");
     let mut h: serde_json::Value =
@@ -889,19 +899,41 @@ fn a_run_taken_up_in_one_process_warms_it_first() {
             .output()
             .unwrap()
     };
-    let said = "a round unrecorded before rep 2 (warmup)";
+    // Each round is said with what its load read, by the rung it is at.
+    let rounds = |err: &str| -> Vec<String> {
+        let of = |l: &str| {
+            let (size, rest) = l.split_once("size")?.1.trim().split_once(' ')?;
+            let (rep, rate) = rest
+                .split_once("a round unrecorded before rep ")?
+                .1
+                .split_once(" (")?;
+            let rate = rate.split_once("load ")?.1.trim().split(' ').next()?;
+            (rate.parse::<u64>().ok()? > 0).then(|| format!("{size} before {rep}"))
+        };
+        err.lines().filter_map(of).collect()
+    };
     let cut = begin("10000-1");
     assert_eq!(cut.status.code(), Some(1), "{}", text(&cut).1);
     assert!(!text(&cut).1.contains("a round unrecorded"));
-    let taken = resume(&ledger_in(&out.join("passes")), &tmp, &[]);
+    // The first sitting was on a machine of another kernel.
+    let ledger = ledger_in(&out.join("passes"));
+    let head = ledger.join("head.json");
+    let mut h: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&head).unwrap()).unwrap();
+    let kernel = h["machine"]["kernel"].clone();
+    h["machine"]["kernel"] = "an earlier one".into();
+    std::fs::write(&head, serde_json::to_string_pretty(&h).unwrap()).unwrap();
+    let taken = resume(&ledger, &tmp, &[]);
     let (_, err) = text(&taken);
-    assert!(taken.status.success() && err.contains(said), "{err}");
+    assert!(taken.status.success(), "{err}");
+    assert_eq!(rounds(&err), ["10000 before 2"], "{err}");
     let row = row_in(&out.join("passes/quick"));
     let read = ("read", "supdb", "reads_per_s_1t");
     let read = (read.0.to_string(), read.1.to_string(), read.2.to_string());
     assert_eq!(counts(&row)[&read], 2, "the round is in no cell");
     assert_eq!(row["asked"]["reps"], 2);
-    assert_eq!(row["resumptions"][0]["machine"], row["machine"]);
+    assert_eq!(row["machine"]["kernel"], "an earlier one");
+    assert_eq!(row["resumptions"][0]["machine"]["kernel"], kernel);
     // One cut in its warmup takes it again and needs no other.
     let cut = begin("10000-0-supdb");
     assert_eq!(cut.status.code(), Some(1), "{}", text(&cut).1);
@@ -909,5 +941,20 @@ fn a_run_taken_up_in_one_process_warms_it_first() {
     let (_, err) = text(&taken);
     assert!(taken.status.success(), "{err}");
     assert!(!err.contains("a round unrecorded"), "{err}");
+    // Raised in its reps, every rung is taken up past its warmup, and each
+    // has its round; a cut in the resume leaves the head as it was.
+    let cut = bench()
+        .args("run --scale quick --top 30000 --reps 1 --arms supdb --one-process".split(' '))
+        .args(["--passes", "load", "--out"])
+        .arg(&out)
+        .env("TMPDIR", &tmp)
+        .env("SUPDB_BENCH_STOP_AFTER", "30000-1")
+        .output()
+        .unwrap();
+    assert_eq!(cut.status.code(), Some(1), "{}", text(&cut).1);
+    let taken = resume(&ledger_in(&out.join("passes")), &tmp, &["--reps", "2"]);
+    let (_, err) = text(&taken);
+    assert!(taken.status.success(), "{err}");
+    assert_eq!(rounds(&err), ["10000 before 2", "30000 before 2"], "{err}");
     let _ = std::fs::remove_dir_all(&base);
 }
