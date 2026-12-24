@@ -705,3 +705,8 @@ scan_at_probe::scans
 # A seal's landing, 15 instructions each: its source that ships is as it was,
 # and they lie over the lines of what is inlined into it, four at most at one.
 +land: supdb::db::Maint::land_front 0.0012
+# A sweep reads the count of asks again before it says the lowest tag it kept
+# (`RetireList::kept`), three instructions each: beside another sweep it says
+# none, where it answered for its own part alone.
++land: supdb::db::Reader::sweep_retired_snaps 0.00084
++land: supdb::db::retire_state 0.0009
