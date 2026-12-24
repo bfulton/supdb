@@ -975,7 +975,7 @@ impl Reader {
                 a.posted.store(true, std::sync::atomic::Ordering::Release);
                 break;
             }
-            let built = match a.rx.try_recv() {
+            let mut built = match a.rx.try_recv() {
                 Ok(b) => b,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1030,6 +1030,7 @@ impl Reader {
                 // spliced below, which makes it its own.
                 let form = std::sync::Arc::new(form);
                 table.slots[b] = Some(form);
+                built.made.taken(bytes);
                 self.shared.forms_events[3].fetch_add(1, AtomicOrdering::Relaxed);
                 self.list_built_bytes(pi, b, table, bytes);
                 self.shed(pi, b, table);
@@ -3585,17 +3586,22 @@ impl Reader {
 
     /// The block cache's budget: the one given (`scan_cache_bytes`), or
     /// the store's own (`scan_cache_auto`), zero for none; and of it, for a
-    /// caller's handle, its share (`share_of`).
+    /// caller's handle, its share (`share_of`), and for the writer, what the
+    /// forms only pins keep and the ones being made leave it: the three are
+    /// held to the one budget.
     pub(super) fn cache_budget(&self) -> usize {
         let budget = self.whole_budget();
         if self.counted && budget > 0 {
             self.share_of(budget)
         } else {
+            // Never nothing, which would read as no budget.
             budget
+                .saturating_sub(self.others_bytes())
+                .max(budget.min(1))
         }
     }
 
-    fn whole_budget(&self) -> usize {
+    pub(super) fn whole_budget(&self) -> usize {
         if self.opts.scan_cache_bytes > 0 {
             return self.opts.scan_cache_bytes;
         }
@@ -3741,20 +3747,23 @@ impl Reader {
     /// store's own: the common case of every question of the budget, answered
     /// without what the handle's has grown to. A caller's asks its share.
     #[inline(always)]
-    fn cache_within_own(&self) -> bool {
+    pub(super) fn cache_within_own(&self) -> bool {
         let own = match self.opts.scan_cache_bytes {
             0 => self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed),
             given => given,
         };
-        !self.counted && self.fs().cache_bytes.get() <= own && self.opts.memory_budget.is_none()
+        !self.counted
+            && self.fs().cache_bytes.get() + self.shared.own().forms_beside() <= own
+            && self.opts.memory_budget.is_none()
     }
 
-    /// What the other callers' handles hold in built blocks, bytes; none
-    /// to a handle of the engine's, whose forms are the ones the callers'
-    /// share and are not shed on their account.
+    /// What the other callers' handles hold in built blocks, bytes; and to a
+    /// handle of the engine's, whose forms are not shed on the callers'
+    /// account, the canonical forms beside its cache
+    /// (`StoreBytes::forms_beside`).
     pub(super) fn others_bytes(&self) -> usize {
         if !self.counted {
-            return 0;
+            return self.shared.own().forms_beside();
         }
         self.shared
             .own()
@@ -3874,6 +3883,12 @@ impl Reader {
             return;
         };
         fs.auto_cut.set(next);
+        let [cuts, returned] = &self.shared.cache_cuts;
+        if next > cut {
+            cuts.fetch_add(1, AtomicOrdering::Relaxed);
+        } else if next == 0 && cut > 0 {
+            returned.fetch_add(1, AtomicOrdering::Relaxed);
+        }
         self.unfilled_moved();
     }
 

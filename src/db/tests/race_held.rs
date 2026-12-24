@@ -1135,6 +1135,32 @@ fn a_grown_budget_gives_way_to_what_the_others_come_to_hold() {
         r.hold_grown(&read(0));
     }
     assert_eq!(r.cache_budget(), 300 * MIB, "where it had grown to");
+    let cuts = || [0, 1].map(|i| db.shared.cache_cuts[i].load(at));
+    assert_eq!(cuts(), [3, 1], "cut three times, and back once");
+    r.hold_grown(&read(4000));
+    r.hold_grown(&read(4000));
+    assert_eq!(cuts(), [4, 1], "nothing left to cut");
+    r.fs().auto_cut.set(0);
+    // The forms pins keep and the ones being made are of the one budget.
+    let own = db.shared.own();
+    for (n, beside) in [
+        &own.forms_kept as &AtomicUsize,
+        &own.forms_over,
+        &own.forms_made,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        beside.store(30 * MIB, at);
+        assert_eq!(r.cache_budget(), 270 * MIB, "{n}");
+        r.set_cache_bytes(70 * MIB);
+        assert!(r.cache_within_own(), "{n}");
+        r.set_cache_bytes(71 * MIB);
+        assert!(!r.cache_within_own(), "{n}");
+        beside.store(400 * MIB, at);
+        assert_eq!(r.cache_budget(), 1, "{n}: a budget yet, of nothing");
+        beside.store(0, at);
+    }
     r.set_cache_bytes(0);
     r.grant_to(0);
     drop(op);
@@ -1166,7 +1192,7 @@ fn a_commit_looks_at_what_the_others_hold_of_a_stated_memory() {
     r.hold_budget_look();
     assert_eq!(r.cache_budget(), own + 300 * MIB, "room for all of it");
     // Looked at just now.
-    db.shared.own().forms_kept.fetch_add(1100 * MIB, at);
+    db.shared.own().memos.fetch_add(1100 << 20, at);
     let now = std::time::Instant::now();
     r.fs().credit_looked.set(Some(now + SETTLE_ROOM_PERIOD));
     r.hold_budget_look();
@@ -1176,8 +1202,138 @@ fn a_commit_looks_at_what_the_others_hold_of_a_stated_memory() {
     let cut = r.fs().auto_cut.get();
     assert!(cut >= 100 * MIB, "{cut} B given up");
     assert_eq!(r.cache_budget(), own + 300 * MIB - cut);
-    db.shared.own().forms_kept.fetch_sub(1100 * MIB, at);
+    db.shared.own().memos.fetch_sub(1100 << 20, at);
     drop(op);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The forms the builder ahead makes are in the store's count from where
+/// they are made to where the writer's cache takes them, or the builder is
+/// given up; and with that cache and the forms pins keep they are held to
+/// the writer's one budget.
+#[test]
+fn a_builders_forms_are_counted_until_they_are_taken() {
+    let d = std::env::temp_dir().join(format!("supdb-next-made-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = |budget| Options {
+        partition_bytes: Some(64 << 10),
+        l0_trigger: 64,
+        scan_cache_ahead: true,
+        scan_cache_ahead_min_blocks: 0,
+        ahead_in_core_scans_div: 0,
+        scan_cache_bytes: budget,
+        zpages: ZPages::Off,
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    };
+    let key = |k: u32| format!("key-{k:06}").into_bytes();
+    {
+        let mut db = Db::create(&d, opts(0)).unwrap();
+        for step in [1, 3] {
+            for k in (0..20_000).step_by(step) {
+                db.put(&key(k), &[7u8; 100]);
+            }
+            db.commit().unwrap();
+            if step == 1 {
+                db.flush().unwrap();
+            } else {
+                db.seal().unwrap();
+            }
+        }
+        db.settle().unwrap();
+        assert!(db.levels().1 > 0, "the premise: pieces over the partitions");
+    }
+    let at = AtomicOrdering::Relaxed;
+    let made = |db: &Db| db.shared.own().forms_made.load(at);
+    let ended = |db: &Db| {
+        crate::bytes::wait_for("the builder's end", || {
+            let a = db.r.fs().ahead.borrow();
+            a.as_ref()
+                .and_then(|a| a.handle.as_ref())
+                .is_some_and(|h| h.is_finished())
+        });
+    };
+    let scan = |db: &mut Db| assert_eq!(db.scan(&key(0), 3, |_, _| {}).unwrap(), 3);
+    let mut db = Db::open(&d, opts(1 << 30)).unwrap();
+    db.hold_ahead(true);
+    scan(&mut db);
+    crate::bytes::wait_for("a batch in the builder's hand", || made(&db) > 0);
+    db.hold_ahead(false);
+    ended(&db);
+    let (all, had) = (made(&db), db.shared.own().writers.load(at));
+    assert!(all > 1 << 20, "the premise: {all} B made");
+    assert_eq!(db.shared.own().by_owner()[9].1, all as u64);
+    scan(&mut db);
+    assert_eq!(made(&db), 0, "each taken");
+    let took = db.shared.own().writers.load(at) - had;
+    assert!(took.abs_diff(all) < all / 8, "{took} B taken of {all}");
+    drop(db);
+
+    // Given up with its forms in the queue.
+    let mut db = Db::open(&d, opts(1 << 30)).unwrap();
+    scan(&mut db);
+    ended(&db);
+    assert_eq!(made(&db), all, "the premise: as many");
+    {
+        let _op = db.op();
+        db.r.stop_ahead();
+    }
+    assert_eq!(made(&db), 0, "dropped");
+    drop(db);
+
+    // Taken into a budget that holds them all and little more: none is of
+    // the cache and of the forms being made at once, which would shed.
+    let mut db = Db::open(&d, opts(had + all + all / 512)).unwrap();
+    scan(&mut db);
+    ended(&db);
+    scan(&mut db);
+    assert_eq!((made(&db), db.r.fs().sheds.get()), (0, 0));
+    drop(db);
+
+    // Under a budget most of which a pin's forms take, or the cache.
+    let budget = all / 2;
+    for cached in [false, true] {
+        let mut db = Db::open(&d, opts(budget)).unwrap();
+        let own = db.shared.own();
+        let taker: &AtomicUsize = if cached {
+            &own.writers
+        } else {
+            &own.forms_kept
+        };
+        let kept = budget - budget / 4;
+        taker.fetch_add(kept, at);
+        scan(&mut db);
+        ended(&db);
+        let own = db.shared.own();
+        let sum = made(&db) + own.forms_kept.load(at) + own.writers.load(at);
+        assert!(made(&db) > 0, "the premise: some made");
+        assert!(
+            sum <= budget + all / 8,
+            "{sum} B under a budget of {budget}"
+        );
+        let taker: &AtomicUsize = if cached {
+            &own.writers
+        } else {
+            &own.forms_kept
+        };
+        taker.fetch_sub(kept, at);
+        drop(db);
+    }
+
+    // Under the writer's budget as it has grown: to `all`, less eight times
+    // what the store's own fell by, and less what it was cut by.
+    let mut db = Db::open(&d, opts(0)).unwrap();
+    db.shared.auto_cache_bytes.store(all / 4, at);
+    let fs = db.r.fs();
+    fs.auto_grown.set(all);
+    fs.auto_own.set(all / 4 + all / 32);
+    fs.auto_cut.set(all / 4);
+    scan(&mut db);
+    ended(&db);
+    let sum = made(&db) + db.shared.own().writers.load(at);
+    let over = sum as f64 / all as f64;
+    assert!((0.5..0.625).contains(&over), "{sum} B made of {all}");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

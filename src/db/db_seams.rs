@@ -625,6 +625,11 @@ impl Reader {
         let Ok(r) = self.new_reader(false) else {
             return;
         };
+        // Its budget is the writer's, as that has grown.
+        let (from, to) = (self.fs(), r.fs());
+        to.auto_grown.set(from.auto_grown.get());
+        to.auto_own.set(from.auto_own.get());
+        to.auto_cut.set(from.auto_cut.get());
         let mem = self.mem();
         // The length, the count and the watermark of one commit: a
         // length from a later commit than the watermark would leave the

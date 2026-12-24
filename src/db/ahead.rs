@@ -350,6 +350,8 @@ pub(super) struct Built {
     /// Up to `AHEAD_BATCH` of one partition's forms: a message per form
     /// cost the install 150 ns to receive each and a name each.
     pub(super) forms: Vec<AheadForm>,
+    /// What they hold, until the writer's cache counts them.
+    pub(super) made: FormsMade,
 }
 
 /// A form the builder ahead built, as it sends it.
@@ -436,10 +438,19 @@ impl Reader {
             copy_dense: true,
             ..self.build_ctx()
         };
-        // Under a budget, the forms queued for the install are bounded
-        // by it too: the store sheds past the budget only as it installs.
-        let budget = self.cache_budget();
-        let mut sent = 0usize;
+        // Under a budget, the forms queued for the install are held to it
+        // with the writer's cache and the forms pins keep: none is made
+        // that the writer would have to shed for.
+        let budget = self.whole_budget();
+        let own = &self.shared.table_pool.3;
+        let past = || {
+            let held = own.writers.load(AtomicOrdering::Relaxed) + own.forms_beside();
+            budget > 0 && held > budget
+        };
+        let none_made = || FormsMade {
+            own: own.clone(),
+            bytes: 0,
+        };
         let np = self.segs().partition_point(|s| s.level > 0);
         let l0 = &self.segs()[np..];
         for (pi, seg) in self.segs()[..np].iter().enumerate() {
@@ -481,6 +492,7 @@ impl Reader {
             table.snap_at(self, seg, &unsealed)?;
             let src = Sources { seg, l0 };
             let mut forms: Vec<AheadForm> = Vec::with_capacity(AHEAD_BATCH);
+            let mut made = none_made();
             for b in 0..=nblocks {
                 let full = forms.len() == AHEAD_BATCH || (b == nblocks && !forms.is_empty());
                 if full {
@@ -490,8 +502,9 @@ impl Reader {
                         gen: at.gen,
                         name: seg.name.clone(),
                         forms: std::mem::replace(&mut forms, Vec::with_capacity(AHEAD_BATCH)),
+                        made: std::mem::replace(&mut made, none_made()),
                     };
-                    if tx.send(built).is_err() || (budget > 0 && sent > budget) {
+                    if tx.send(built).is_err() || past() {
                         return Ok(());
                     }
                     posted.store(true, std::sync::atomic::Ordering::Release);
@@ -535,7 +548,7 @@ impl Reader {
                 }
                 self.shared.forms_events[9].fetch_add(1, AtomicOrdering::Relaxed);
                 let bytes = self.fbytes(&form);
-                sent += bytes;
+                made.add(bytes);
                 let bounds = Some(self.block_bounds(seg, b));
                 forms.push(AheadForm {
                     block: b as u32,

@@ -1436,6 +1436,9 @@ pub(super) struct Shared {
     /// The times a handle's automatic budget grew into the room the
     /// partitions leave instead of binding (`Options::scan_cache_auto_room`).
     pub(super) cache_growths: AtomicU64,
+    /// Looks that cut a grown budget for want of memory, and cuts given back
+    /// whole (`Reader::hold_grown`).
+    pub(super) cache_cuts: [AtomicU64; 2],
     /// The times a handle's automatic budget was granted the raw records'
     /// place (`Options::scan_cache_copies_fit`), and the times a grant was
     /// taken back for a point read come near.

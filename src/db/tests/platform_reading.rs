@@ -112,7 +112,7 @@ fn every_owner_is_out_of_the_memory_stated() {
         unsafe { src.free(block, bytes) };
     }
     let held: Vec<u64> = own.by_owner().iter().map(|(_, n)| n >> 20).collect();
-    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64, 128, 0]);
+    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64, 128, 0, 0]);
     // The replaced forms, those a pin keeps and those the next publish
     // retires.
     own.forms_kept.store(256 * MB, at);

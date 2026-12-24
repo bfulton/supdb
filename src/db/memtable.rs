@@ -157,6 +157,9 @@ pub(super) struct StoreBytes {
     /// has made beside what stands, counted with the retired ones against
     /// the bound on both (`Reader::held_forms_past`).
     pub(super) forms_over: AtomicUsize,
+    /// The bytes of the forms the builder ahead has made and the writer has
+    /// not taken (`FormsMade`).
+    pub(super) forms_made: AtomicUsize,
     /// The handles' memos of decoded groups (`zfile::ZMemo`), the writer's
     /// and the store's own threads' among them, each at the most it may
     /// come to from its first group to its handle's drop (`grant_memo`);
@@ -166,6 +169,35 @@ pub(super) struct StoreBytes {
     pub(super) memos_most: AtomicU64,
     /// The pools of given-back blocks: the tables' and the pieces'.
     pub(super) pools: [std::sync::OnceLock<std::sync::Arc<blocks::BlockPool>>; 2],
+}
+
+/// Forms made that no cache counts yet, in the store's count of them
+/// (`StoreBytes::forms_made`) until a cache takes them or they are dropped,
+/// whichever thread does either.
+pub(super) struct FormsMade {
+    pub(super) own: std::sync::Arc<StoreBytes>,
+    pub(super) bytes: usize,
+}
+
+impl FormsMade {
+    pub(super) fn add(&mut self, bytes: usize) {
+        self.bytes += bytes;
+        let all = &self.own.forms_made;
+        all.fetch_add(bytes, AtomicOrdering::Relaxed);
+    }
+
+    /// `bytes` of them a cache's, which counts them from here.
+    pub(super) fn taken(&mut self, bytes: usize) {
+        self.bytes -= bytes;
+        let all = &self.own.forms_made;
+        all.fetch_sub(bytes, AtomicOrdering::Relaxed);
+    }
+}
+
+impl Drop for FormsMade {
+    fn drop(&mut self) {
+        self.taken(self.bytes);
+    }
 }
 
 /// A count on a line of its own: the writer's thread and the handles' each
@@ -264,7 +296,7 @@ impl StoreBytes {
     /// one of them took is in the forms' count and its cache's both, and of
     /// a memory stated a file its writer announced and reads back is in the
     /// plaintext and in what was announced: counted twice, to the safe side.
-    pub(super) fn by_owner(&self) -> [(&'static str, u64); 9] {
+    pub(super) fn by_owner(&self) -> [(&'static str, u64); 10] {
         let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed) as u64;
         let kept = |i: usize| self.pools[i].get().map_or(0, |p| p.counts().0) as u64;
         [
@@ -283,12 +315,21 @@ impl StoreBytes {
                 "forms pins keep",
                 ld(&self.forms_kept) + ld(&self.forms_over),
             ),
+            ("forms being made", ld(&self.forms_made)),
         ]
     }
 
     /// Every owner's bytes together.
     pub(super) fn total(&self) -> u64 {
         self.by_owner().iter().map(|(_, n)| n).sum()
+    }
+
+    /// The canonical forms that stand beside the writer's cache: the ones
+    /// only pins keep, and the ones being made.
+    pub(super) fn forms_beside(&self) -> usize {
+        self.forms_kept.load(AtomicOrdering::Relaxed)
+            + self.forms_over.load(AtomicOrdering::Relaxed)
+            + self.forms_made.load(AtomicOrdering::Relaxed)
     }
 
     /// The memory as the store reads it: the caller's statement

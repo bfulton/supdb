@@ -6739,6 +6739,11 @@ impl Engine for Supdb {
             // (`Options::scan_cache_auto`).
             ("cache_bindings", st.reader.cache_bindings as f64),
             ("cache_growths", st.reader.cache_growths as f64),
+            ("cache_cuts", st.reader.cache_cuts as f64),
+            (
+                "cache_cuts_returned",
+                st.reader.cache_cuts_returned as f64,
+            ),
             ("cache_copies_grants", st.reader.cache_copies_grants as f64),
             (
                 "cache_copies_revokes",
