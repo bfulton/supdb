@@ -170,6 +170,9 @@ in the same class. There are no claims and no expected states.
 - Cargo warns on every build here that it ignores the engine's profile. The
   repetition in `Cargo.toml` is what keeps the measured engine the shipped
   one.
+- A change to a comparator's version, options or build flags dispatches
+  `comparators.yml` by hand on its branch: nothing else runs it, and it reads
+  each side once, so a failure is read over several runs.
 
 ## Rows and figures
 
