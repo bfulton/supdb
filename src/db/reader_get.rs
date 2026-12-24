@@ -4148,7 +4148,8 @@ impl Reader {
     /// landing. The log position, the keys created since the snapshot and
     /// the slots written since its runs were copied are the live table's,
     /// and stand with it. Offered to `st` for the handles after, since a
-    /// publish starts a state with no snapshot.
+    /// publish starts a state with no snapshot, where this handle has filed
+    /// nothing into it (`publish_snapshot`).
     pub(super) fn snapshot_stands(&self, st: &State) -> bool {
         let kept = {
             let over = self.fs().over.borrow();
