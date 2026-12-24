@@ -5654,6 +5654,9 @@ fn a_sync_after_a_reopen_past_a_torn_tail(tag: &str, opts: Options, cuts: bool) 
             db.wal_unsynced(),
             "{tag}: the torn file, which the replay read, is owed a sync"
         );
+        // The store's thread has cut the tail by now, so the sync covers the
+        // file at the length the copy below finds it at.
+        db.settle().unwrap();
         db.sync().unwrap();
         let traced: Vec<(String, bool)> = db
             .wal_syncs_traced()
