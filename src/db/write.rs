@@ -2815,7 +2815,8 @@ impl Db {
     /// a hundredth of the partitions' keys, and the holes' bytes no more
     /// than a sixteenth of the seal's threshold. Counted over every hole of
     /// the table's, so that what stands is bounded however many batches are
-    /// dropped.
+    /// dropped. A scan that begins at a hole of keys that follow each other
+    /// walks all of it, as it would the same keys deleted.
     fn hole_stands(&mut self, mem: &MemTable) -> bool {
         let (bytes, hollow) = mem.holes_with_staged(self.wkey.writing());
         let keys: usize = self

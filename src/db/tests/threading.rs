@@ -44,7 +44,7 @@ fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
         db.commit().unwrap();
     }
     assert!(db.direct.is_some(), "premise: a run is open");
-    forked_beside_held_locks(&db, |db| drop(db));
+    forked_beside_held_locks(&db, drop);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -104,7 +104,7 @@ fn a_forked_child_frees_nothing_its_parent_had_replaced() {
     // Staged here: a child's own write may wait for such a lock.
     db.append(b"z", b"z");
     // A child each.
-    forked_beside_held_locks(&db, |db| drop(db));
+    forked_beside_held_locks(&db, drop);
     forked_beside_held_locks(&(&db, &h), |(db, _)| {
         // SAFETY: the child's copy, which ends with it.
         let mut db = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(db) });
