@@ -3785,7 +3785,8 @@ impl Reader {
                 // (`Options::forms_convert_yield`). Not one whose block a
                 // fill found damaged: the form reads none of the block's
                 // records, so a scan makes it again after each conversion
-                // that failed on them.
+                // that failed on them. Nor one whose copy came to more than
+                // a form holds, and would again.
                 let dense = matches!(
                     table.slots[b].as_deref(),
                     Some(Cached::Sparse(sb)) if sb.ents.len() >= self.convert_from()
@@ -3793,6 +3794,7 @@ impl Reader {
                             || (table.reads[b] >= self.opts.forms_convert_reads
                                 && !self.burst_pass()
                                 && self.shared.zgate.is_raw()))
+                        && !sb.copy_refused()
                 ) && !table.is_unbuildable(b);
                 if dense {
                     if self.held_forms_past() {
@@ -3858,9 +3860,15 @@ impl Reader {
                         match copied {
                             Some(copied) => Cached::Block(copied),
                             // More bytes than a form holds: the block is
-                            // its sources' to walk.
+                            // its sources' to walk, or its deltas', which
+                            // no later fill copies again as they are.
                             None => match ctx.materialize(src, None, table, b, unsealed) {
-                                Ok(form) => form,
+                                Ok(mut form) => {
+                                    if let Cached::Sparse(sb) = &mut form {
+                                        sb.refuse_copy();
+                                    }
+                                    form
+                                }
                                 Err(e) if self.block_not_made(table, b, &e) => {
                                     whole = false;
                                     continue;
