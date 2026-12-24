@@ -661,3 +661,5 @@ src/db.rs	a_commit_fills_nothing_into_a_cache_full_at_its_floor	vault/pager meth
 src/db.rs	commits_beside_a_crowded_cache_rest_a_share_of_their_time	vault/pager method	test	1	stays	cipher_looks: the writer's rests over many commits, by the cache's counts of its waits
 src/db.rs	a_commit_fills_nothing_into_a_cache_full_at_its_floor	vault::tests	test	1	stays	cipher_looks: a commit beside a cache full at its floor, held to the bytes its thread put there
 src/db.rs	commits_beside_a_crowded_cache_rest_a_share_of_their_time	vault::tests	test	1	stays	cipher_looks: the writer's rests over many commits, by the cache's counts of its waits
+src/db.rs	SegmentWriter::recover_direct	vault::open_given	code	1	stays	a file of the caller's is opened by the name the caller gives it, however long
+src/db.rs	Maint::checkpoint_into	vault::rename_dir	code	2	stays	a checkpoint's directory takes the name the caller gives it, however long

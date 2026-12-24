@@ -2557,6 +2557,21 @@ fn behind(path: &Path) -> Behind {
     behind_slow(path)
 }
 
+/// `behind` for a path a caller of the library names a file by, not the
+/// engine: a file of a directory's own goes by that name whatever its
+/// length, since the caller looks for it there, and one the system does not
+/// take is the system's to refuse.
+#[inline]
+fn behind_given(path: &Path) -> Behind {
+    if none_held() {
+        return Behind::Plain;
+    }
+    match behind_slow(path) {
+        Behind::Fitted(_) => Behind::Plain,
+        b => b,
+    }
+}
+
 #[cold]
 fn behind_slow(path: &Path) -> Behind {
     let only_long = VAULTS.load(Ordering::Acquire) == LONG_NAMES;
@@ -6771,7 +6786,9 @@ pub(crate) fn expect(path: impl AsRef<Path>, bytes: u64) {
 }
 
 /// `create`, readable as well: what a writer that reads its own bytes back
-/// opens.
+/// opens. Under the name it is given, however long (`behind_given`): a
+/// segment writer's path is its caller's, and the engine's own are temp
+/// names.
 pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
     door("creates a file");
     let path = path.as_ref();
@@ -6785,9 +6802,8 @@ pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
             p,
         )
     };
-    let f = match behind(path) {
-        Behind::Fitted(p) => return create_rw(p),
-        Behind::Plain => plain(path),
+    let f = match behind_given(path) {
+        Behind::Fitted(_) | Behind::Plain => plain(path),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) if passes(&name) => plain(&v.real().join(name)),
         #[cfg(feature = "cipher")]
@@ -6800,9 +6816,20 @@ pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
 
 /// `File::open`: a file that exists, for reading.
 pub(crate) fn open(path: impl AsRef<Path>) -> Result<File> {
-    door("opens a file");
     let path = path.as_ref();
-    let f = match behind(path) {
+    open_behind(path, behind(path))
+}
+
+/// `open` of a file by the name a caller of the library gives it
+/// (`behind_given`).
+pub(crate) fn open_given(path: &Path) -> Result<File> {
+    open_behind(path, behind_given(path))
+}
+
+#[inline]
+fn open_behind(path: &Path, at: Behind) -> Result<File> {
+    door("opens a file");
+    let f = match at {
         Behind::Fitted(p) => return open(p),
         Behind::Plain => open_plain(path),
         #[cfg(feature = "cipher")]
@@ -7543,6 +7570,14 @@ pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()>
         unguard(from)?;
     }
     Ok(())
+}
+
+/// `std::fs::rename` of a directory the caller names, a checkpoint's: by
+/// its own name, however long, which no store of this process's stands
+/// behind.
+pub(crate) fn rename_dir(from: &Path, to: &Path) -> Result<()> {
+    door("renames a directory");
+    std::fs::rename(from, to)
 }
 
 fn rename_only(from: &Path, to: &Path) -> Result<()> {

@@ -4241,7 +4241,7 @@ impl Maint {
         let _held = checkpoint_claim(&tmp, dest)?;
         let made = self
             .checkpoint_fill(&tmp)
-            .and_then(|()| vault::rename(&tmp, dest));
+            .and_then(|()| vault::rename_dir(&tmp, dest));
         if let Err(e) = made {
             let _ = std::fs::remove_dir_all(&tmp);
             return Err(e);
@@ -4251,7 +4251,7 @@ impl Maint {
         // so that `dest` is never part of a store.
         let parent = parent_of(dest);
         vault::sync_dir_alone(parent).map_err(|e| {
-            if let Err(back) = vault::rename(dest, &tmp) {
+            if let Err(back) = vault::rename_dir(dest, &tmp) {
                 let at = dest.display();
                 let what = format!(
                     "{e}; the checkpoint stands at {at}, its name not known durable: it could not \
