@@ -297,7 +297,10 @@ pub(crate) unsafe fn free_lent(p: *mut u8, len: usize) {
 /// pages the kernel has not given yet. The forms' pools' mappings are left
 /// out: a pool's block has no pages where nobody has asked for it, and is
 /// written as it is taken.
-#[cfg(any(feature = "cipher", test))]
+#[cfg(any(
+    feature = "cipher",
+    all(test, target_os = "linux", target_env = "gnu", not(supdb_emulated))
+))]
 pub(crate) fn coming_bytes() -> usize {
     let lent: std::collections::BTreeSet<usize> = lent().iter().copied().collect();
     let blocks: Vec<(usize, usize)> = live().clone();
