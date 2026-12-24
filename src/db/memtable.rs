@@ -1947,7 +1947,7 @@ impl Index {
 /// the place inside, so an offset finds its block with a shift.
 pub(super) const ARENA_SHIFT: u32 = 22;
 /// A recycled record stream's block: two megabytes, what the kernel can back
-/// with one page (`ByteArena::block_at`). A block
+/// with one page (`blocks::BlockPool::stock`). A block
 /// is used again once the device has taken what it held, so the stream runs
 /// in a few of them where the device keeps up with the writer, and in as
 /// many as it takes where it does not, to the run's seal. The arena addresses
@@ -2539,13 +2539,13 @@ impl ByteArena {
         // microseconds at its first touch.
         let p = match t.free.pop() {
             Some(p) => p,
-            // Freed by `Drop`. A run past its first block fills the next,
-            // so those are mapped on huge pages, one fault each where the
-            // kernel has them. A run of a few records stands on a few pages
-            // of its first (`step`).
+            // Freed by `Drop`. One of the pool's is in memory already: a
+            // run's helper puts the next ones there (`HelperShared::stock`).
             None => {
-                let p = self.src.alloc_as(self.block_len(), false, b > 0)?;
-                t.fresh.push(b);
+                let (p, fresh) = self.src.alloc_told(self.block_len())?;
+                if fresh {
+                    t.fresh.push(b);
+                }
                 p
             }
         };

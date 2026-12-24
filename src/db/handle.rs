@@ -1956,7 +1956,9 @@ impl Cursor<'_> {
 /// look inside it rests where nothing else is in progress
 /// (`Reader::outermost`) and not inside a read's callback. The slot holds
 /// meanwhile, where it said it holds nothing (`Slot::page`), however the
-/// walk ends.
+/// walk ends; and there, where the cache is far past its budget, the page
+/// waits a little for it first, as a scan does between two walks
+/// (`Reader::paged_begin`).
 pub(super) struct PageHold<'a> {
     r: &'a Reader,
     alone: bool,
@@ -1967,8 +1969,8 @@ impl<'a> PageHold<'a> {
     #[inline(never)]
     pub(super) fn of(r: &'a Reader) -> PageHold<'a> {
         let alone = r.depth.get() & RESTED != 0 && r.only_cursors();
-        if alone {
-            r.shared.readers.page_back_at(r.own());
+        if let Some(p) = r.shared.pager.as_ref().filter(|_| alone) {
+            r.paged_begin(p, true);
         }
         r.cursors.set(r.cursors.get() - 1);
         PageHold { r, alone }

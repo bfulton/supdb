@@ -4676,14 +4676,32 @@ fn every_step_of_a_reopen(
     n: usize,
     laid: &mut dyn FnMut(&Path) -> Result<(), String>,
 ) -> Vec<String> {
+    let cuts = every_named_step_of_a_reopen(name, opts, found, from, n, laid, |_, _| true);
+    assert!(cuts.len() > 10, "{name}: the reopen took {cuts:?}");
+    cuts
+}
+
+/// As `every_step_of_a_reopen`, of the calls `named` takes alone, whatever
+/// calls of the store's other threads fall between them in one run and not in
+/// the next: each of them is cut.
+#[cfg(feature = "cipher")]
+fn every_named_step_of_a_reopen(
+    name: &str,
+    opts: &Options,
+    found: &[(String, Vec<u8>)],
+    from: usize,
+    n: usize,
+    laid: &mut dyn FnMut(&Path) -> Result<(), String>,
+    named: fn(&str, &Path) -> bool,
+) -> Vec<String> {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
+    s.count_only(Box::new(named));
     lay(&d, found);
     s.restore(Mode::Drop);
     let before = s.steps();
     reopened_history(&d, opts, &s, from, n);
     let total = s.steps() - before;
-    assert!(total > 10, "{name}: the reopen took {total} steps");
     let mut cuts = Vec::new();
     let mut fails = Vec::new();
     for at in 1..=total + 1 {
@@ -5070,8 +5088,10 @@ fn a_second_reopen_past_a_hole_holds_what_the_life_behind_it_synced_at_every_cut
 /// any step of it -- the manifest slot's write, cut and torn, and its
 /// fdatasync among them -- leaves a store that opens with what it held
 /// and every commit promised since: the slot the open after takes is the
-/// newest that checks, and its place is behind the hole. Held to a count:
-/// cuts were taken before the slot's writes and its fdatasync.
+/// newest that checks, and its place is behind the hole. The slot is written
+/// by another thread, beside the commits, so its own calls are cut once more
+/// by name. Held to a count: cuts were taken before the slot's writes and its
+/// fdatasync.
 #[cfg(feature = "cipher")]
 #[test]
 fn a_publish_after_a_reopen_past_a_hole_holds_the_store_at_every_cut() {
@@ -5080,16 +5100,23 @@ fn a_publish_after_a_reopen_past_a_hole_holds_the_store_at_every_cut() {
     let (made, _, _) = holed_store(NAME, &opts, &[12], 14);
     let found = a_life_after(NAME, &opts, &made, 14, 6);
     SEAL_IN_REOPEN.with(|v| v.set(true));
-    let cuts = every_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut |_| Ok(()));
+    let mut laid = |_: &Path| Ok(());
+    let cuts = every_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut laid);
+    let slot = |_: &str, p: &Path| named(p, "manifest");
+    let slots = every_named_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut laid, slot);
     SEAL_IN_REOPEN.with(|v| v.set(false));
-    let counts = cut_counts(&cuts);
+    let ([log, synced, ..], [.., wrote, named]) = (cut_counts(&cuts), cut_counts(&slots));
+    let counts = [log, synced, wrote, named];
     println!(
-        "{NAME}: {} cuts, before the live log's writes and fdatasyncs and the slot's {counts:?}",
-        cuts.len()
+        "{NAME}: {} cuts and {} of the slot's alone, before the live log's writes and \
+         fdatasyncs and the slot's {counts:?}",
+        cuts.len(),
+        slots.len()
     );
     assert!(
         counts.iter().all(|&c| c > 0),
-        "cuts before the live log's writes and fdatasyncs and the slot's: {counts:?} of {cuts:#?}"
+        "cuts before the live log's writes and fdatasyncs and the slot's: {counts:?} of \
+         {cuts:#?} and {slots:#?}"
     );
 }
 
@@ -7063,24 +7090,39 @@ fn blocks_below(waits: u64) -> u64 {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_run_gives_up_no_block_behind_a_refused_writeback() {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
     for (nth, code) in [(1, libc::EIO), (3, libc::ENOSPC)] {
         let d = scratch(&format!("run-back-{nth}"));
         let s = cutfs::watch(&[&d]);
         let (opts, mut db) = long_runs(&d);
-        let waits = AtomicU64::new(0);
+        let waits: Arc<AtomicU64> = Arc::default();
+        let made = waits.clone();
         s.fault(Box::new(move |w, p| {
             (w == "sync_file_range"
                 && named(p, "direct-")
-                && waits.fetch_add(1, Ordering::SeqCst) + 1 == nth)
+                && made.fetch_add(1, Ordering::SeqCst) + 1 == nth)
                 .then_some(code)
         }));
         let mut n = 0;
         let mut told = None;
         common::wait_for("a commit answering the refused writeback", || {
             told = long_commit(&mut db, &mut n, 1000).err();
+            // No further ahead of the helper than the wait it has due: past
+            // `sync_ahead` it syncs in a wait's place, and gives up every
+            // block that covers. None is due before the file is two blocks
+            // long (`HelperShared::owes_wait`).
+            let due = db.run_written_and_held().map_or(0, |(w, _)| w / RUN_BLOCK);
+            let due = if due < 2 { 0 } else { due.min(nth) };
+            common::wait_for("the helper's wait", || waits.load(Ordering::SeqCst) >= due);
             told.is_some()
         });
+        assert!(
+            db.run_device_synced().is_none_or(|(b, _)| b == 0),
+            "{nth}: premise: the waits alone gave blocks up"
+        );
         assert_eq!(s.faults(), 1, "{nth}: premise: the device refused once");
         let e = told.unwrap();
         assert_eq!(e.raw_os_error(), Some(code), "{nth}: {e}");

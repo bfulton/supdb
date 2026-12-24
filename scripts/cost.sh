@@ -200,8 +200,9 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     load_durable) echo "100000||load_only|supdb 100000 1" ;;
     # A run whose commits are not synced is synced by the writer's helper
     # thread, which starts once so much of its file is written: 8 MiB
-    # (`SegmentOptions::sync_ahead`), or two of the run's table's 1 MiB blocks
-    # where the table gives each up behind its writeback. A block leaves
+    # (`SegmentOptions::sync_ahead`), or three quarters of the first of the
+    # run's table's 2 MiB blocks where the table gives each up behind its
+    # writeback (`RUN_STOCKS_FROM`). A block leaves
     # memory once the device has it, so past that the device says at which
     # commit each goes, which block the next takes and which records are read
     # from the file, and one tree counted against itself is red. So a store of
@@ -361,6 +362,8 @@ for e in $EX; do
     cp "$HEAD_TREE/bench/examples/$e.rs" "$SRC/bench/examples/$e.rs" ||
         { echo "cost: the head's probe $e could not be copied into the base"; exit 2; }
 done
+mkdir -p "$SRC/bench/examples/heap" && cp "$HEAD_TREE/bench/examples/heap/mod.rs" "$SRC/bench/examples/heap/mod.rs" ||
+    { echo "cost: the probes' heap could not be copied into the base"; exit 2; }
 # Where the base's suite has no way to state the memory, the head's lines of it
 # (`memory_budget_env`) are written into the base's suite, so that both sides'
 # stores are sized alike.

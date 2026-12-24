@@ -1430,6 +1430,13 @@ fn engine_text() -> String {
 /// that is not UTF-8 read lossily (only a `.rs` file may be there), the
 /// engine's parts read as the one module they are (`one_engine`).
 fn sources(root: &Path) -> BTreeMap<String, String> {
+    let mut out = source_files(root);
+    one_engine(&mut out);
+    out
+}
+
+/// The files `sources` reads, each part of the engine its own.
+fn source_files(root: &Path) -> BTreeMap<String, String> {
     fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, String>) {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
             .expect("src/ lists")
@@ -1452,7 +1459,6 @@ fn sources(root: &Path) -> BTreeMap<String, String> {
     }
     let mut out = BTreeMap::new();
     walk(&root.join("src"), root, &mut out);
-    one_engine(&mut out);
     out
 }
 
@@ -7201,8 +7207,14 @@ fn the_dev_tier_elsewhere_names_the_perf_it_left_out() {
 /// the pair's store and load hide it: the lines of `text` that ask where no
 /// attribute, the assertion's or its function's, says both.
 fn asked_under_cover(text: &str) -> Vec<usize> {
+    asked_but_under(text, "not(any(supdb_emulated, supdb_cover")
+}
+
+/// The lines of `text` that ask the processors for a reordering where no
+/// attribute, the assertion's or its function's, holds `kept`.
+fn asked_but_under(text: &str, kept: &str) -> Vec<usize> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let both = |attr: String| attr.contains("not(any(supdb_emulated, supdb_cover");
+    let both = |attr: String| attr.contains(kept);
     // The attributes of the item or the statement that ends at line `to`:
     // up to the end of what stands before it, less the comments.
     let above = |to: usize| {
@@ -7254,6 +7266,100 @@ fn no_reordering_is_asked_for_in_the_cover_groups_build() {
     ] {
         assert_eq!(asked_under_cover(&bad).len(), 1, "{bad}");
     }
+}
+
+/// The names that scripts/tsan.sh, `sh`, leaves the library's litmus tests
+/// out by, a `*` in one standing for anything.
+fn litmus_left_out(sh: &str) -> Vec<&str> {
+    (sh.lines())
+        .filter_map(|l| {
+            l.trim()
+                .strip_prefix("\"lib::")?
+                .split_once("=$litmus\"")
+                .map(|(name, _)| name)
+        })
+        .collect()
+}
+
+/// Whether `name` is one that `glob` stands for.
+fn stands_for(glob: &str, name: &str) -> bool {
+    match glob.split_once('*') {
+        None => glob == name,
+        Some((head, rest)) => name.strip_prefix(head).is_some_and(|tail| {
+            (0..=tail.len()).any(|at| tail.is_char_boundary(at) && stands_for(rest, &tail[at..]))
+        }),
+    }
+}
+
+/// The name the test harness gives the function that line `at` of `file`
+/// stands in: the file's module, those of the file it is within, its own.
+fn test_name(file: &str, text: &str, at: usize) -> String {
+    let path = file.trim_start_matches("src/").trim_end_matches(".rs");
+    let mut name: Vec<String> = (path.split('/'))
+        .enumerate()
+        .filter(|&(i, part)| !(i == 1 && part == "tests"))
+        .map(|(_, part)| part.to_string())
+        .collect();
+    let lines: Vec<&str> = text.lines().collect();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let word = |l: &str, kind: &str| {
+        let rest = l.trim_start().strip_prefix(kind)?;
+        let end = rest.find(|c: char| c != '_' && !c.is_alphanumeric());
+        Some(rest[..end.unwrap_or(rest.len())].to_string())
+    };
+    let (mut within, mut inner) = (indent(lines[at - 1]), Vec::new());
+    for l in lines[..at - 1].iter().rev() {
+        if l.trim().is_empty() || indent(l) >= within {
+            continue;
+        }
+        let named = if inner.is_empty() { "fn " } else { "mod " };
+        if let Some(n) = word(l, named) {
+            inner.push(n);
+            within = indent(l);
+        }
+    }
+    name.extend(inner.into_iter().rev());
+    name.join("::")
+}
+
+/// The sanitizer's work between a pair's store and its load hides most
+/// reorderings, and `litmus::missed_of` cuts the rounds under it, so a test
+/// that asks for one there passes by luck: it says `supdb_tsan` with the
+/// other two, or scripts/tsan.sh leaves it out by name.
+#[test]
+fn no_reordering_is_asked_for_under_the_thread_sanitizer() {
+    const KEPT: &str = "not(any(supdb_emulated, supdb_cover, supdb_tsan))";
+    let sh = std::fs::read_to_string(root().join("scripts/tsan.sh")).expect("tsan.sh reads");
+    let out = litmus_left_out(&sh);
+    assert!(out.len() >= 3, "{out:?}");
+    let asked = |file: &str, text: &str| -> Vec<String> {
+        (asked_but_under(text, KEPT).iter())
+            .map(|&l| test_name(file, text, l))
+            .filter(|name| !out.iter().any(|glob| stands_for(glob, name)))
+            .collect()
+    };
+    let src = source_files(&root());
+    let errs: Vec<String> = src.iter().flat_map(|(f, t)| asked(f, t)).collect();
+    assert!(errs.is_empty(), "asked for under tsan: {errs:?}");
+
+    // Each of the two that stand under no such name, as it was.
+    for (file, name) in [
+        (
+            "src/db/tests/wakes.rs",
+            "db::wakes::a_wake_and_a_waiter_without_the_fences_can_miss_each_other",
+        ),
+        (
+            "src/db/blocks.rs",
+            "db::blocks::tests::a_block_and_a_top_set_relaxed_can_miss_each_other",
+        ),
+    ] {
+        let was = src[file].replace("supdb_cover, supdb_tsan", "supdb_cover");
+        assert_eq!(asked(file, &was), [name]);
+    }
+    // And one that a name covers, moved to where none does.
+    let quiet = &src["src/db/tests/quiet_litmus.rs"];
+    assert!(asked("src/db/tests/quiet_litmus.rs", quiet).is_empty());
+    assert!(!asked("src/db/tests/quiet.rs", quiet).is_empty());
 }
 
 /// Every cargo line of the coverage run takes the cipher, without which the

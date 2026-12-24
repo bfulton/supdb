@@ -132,6 +132,11 @@ supdb::db::zlz4::
 # segment work's thread has not given one back yet: 6,429 to 6,652 over the
 # run.
 ~merge: supdb::db::blocks::Source::alloc 0.0035
+# The writer's end of an operation, which is `Reader::leave`'s where the compiler
+# leaves it out of line: it asks what has retired, and a merge beside it decides
+# at how many of the operations something has. One build's runs of `merge` were
+# up to 50,000 instructions apart. The other probes hold it.
+@merge: supdb::db::WriterOp::drop
 # The probe's wait for a seal's thread to have exited, whose looks follow the
 # box. The landing after it waits for nothing.
 @land,land_many: land_probe::alone
