@@ -70,6 +70,73 @@ fn a_moved_limit_moves_all_that_was_sized_by_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// What a store holds goes back, and not its bounds alone, when a neighbour
+/// takes the memory it was sized by: the pools' blocks at the look that reads
+/// it, the tables' at the landings that let them go, and the block cache's at
+/// its next scan.
+#[test]
+fn a_neighbour_that_takes_the_memory_is_given_what_the_store_held() {
+    const LIMIT: u64 = 256 << 20;
+    const LEFT: u64 = 1 << 20;
+    let d = fresh("given-back");
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_room(LIMIT, 0, 0);
+    let opts = Options {
+        zpages: ZPages::Off,
+        zpages_inject: Some(inject.clone()),
+        seal_bytes: 4 << 20,
+        scan_cache_ahead: false,
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let mut n = 0u32;
+    let mut write = |db: &mut Db, keys: u32| {
+        for _ in 0..keys {
+            n = n.wrapping_add(2_654_435_761);
+            db.append(&n.to_be_bytes(), &[7; 100]);
+        }
+        db.commit().unwrap();
+    };
+    let held = |db: &Db| {
+        let own: std::collections::HashMap<_, _> = db.shared.own().by_owner().into_iter().collect();
+        ["tables", "writer's blocks", "tables' pool", "pieces' pool"].map(|k| own[k])
+    };
+    let scan = |db: &Db| {
+        db.scan(b"", usize::MAX, |_, _| ()).unwrap();
+    };
+    for _ in 0..3 {
+        write(&mut db, 60_000);
+        db.flush().unwrap();
+    }
+    db.settle().unwrap();
+    // Over a live table's keys, which is what the cache is built for.
+    write(&mut db, 20_000);
+    (0..4).for_each(|_| scan(&db));
+    let [_, blocks, pool, _] = held(&db);
+    assert!(blocks > LEFT, "premise: a cache: {:?}", held(&db));
+    assert!(pool > 0, "premise: a pool: {:?}", held(&db));
+
+    // The page cache's own budget, which a cache grows into, with it.
+    inject.set_budget(1);
+    inject.set_room(LIMIT, LIMIT - LEFT, 0);
+    crate::bytes::wait_for("a landing's look at the neighbour", || {
+        write(&mut db, 1);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.shared.mem_limit.load(AtomicOrdering::Relaxed) <= LEFT
+    });
+    // Written and scanned as before.
+    write(&mut db, 20_000);
+    (0..4).for_each(|_| scan(&db));
+    let [tables, blocks, pool, pieces] = held(&db);
+    assert_eq!((pool, pieces), (0, 0), "the pools");
+    assert!(blocks <= LEFT / 8, "the block cache holds {blocks}");
+    assert!(tables <= 16 << 20, "one table and its blocks: {tables}");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A block cache's budget may be given as any number: what the caches, the
 /// tables and the plaintext leave one another is held at the type's end, not
 /// carried past it, and a store under one is written and scanned.

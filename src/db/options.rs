@@ -312,8 +312,8 @@ pub struct Options {
     /// write every key: at ten million that is up to 240 MB, several times a
     /// memory of 64 MiB, until the merge ends. The least a store runs with, for as long as a
     /// smaller memory is stated: three fresh memtables, and one more for
-    /// each that lands while a pass of the upkeep thread or a read is
-    /// still in the state before it, for as long as it is; an eighth for
+    /// each that lands for as long as a sync of its segments, a pass of the
+    /// upkeep thread or a read holds it; an eighth for
     /// the writer's block cache and one for the handles' together, and
     /// under a cipher an eighth for the plaintext. And under a cipher the
     /// plaintext, which gives way to the others at its cache's next look, a
