@@ -632,17 +632,17 @@ fn kill(db: Db, d: &Path) -> PathBuf {
 
 #[test]
 fn a_seal_cut_before_its_sync_leaves_room_nobody_names() {
-    a_seal_cut_before_its_sync_leaves_room_nobody_names_in(small, "");
+    a_seal_cut_before_its_slot_leaves_room_nobody_names_in(small, "");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[cfg(feature = "cipher")]
-fn a_seal_cut_before_its_sync_leaves_room_nobody_names_under_a_cipher() {
-    a_seal_cut_before_its_sync_leaves_room_nobody_names_in(sealed_small, "sealed-");
+fn a_seal_cut_before_its_slot_leaves_room_nobody_names_under_a_cipher() {
+    a_seal_cut_before_its_slot_leaves_room_nobody_names_in(sealed_small, "sealed-");
 }
 
-fn a_seal_cut_before_its_sync_leaves_room_nobody_names_in(small: fn(bool) -> Options, tag: &str) {
+fn a_seal_cut_before_its_slot_leaves_room_nobody_names_in(small: fn(bool) -> Options, tag: &str) {
     let root = scratch(&format!("{tag}unsynced"));
     let (d, whole, cut) = (root.join("store"), root.join("whole"), root.join("cut"));
     std::fs::create_dir_all(&d).unwrap();
@@ -658,19 +658,42 @@ fn a_seal_cut_before_its_sync_leaves_room_nobody_names_in(small: fn(bool) -> Opt
     db.zpages_settle().unwrap();
     let before = db.stats().one.unwrap();
     let len_before = std::fs::metadata(d.join("store.one")).unwrap().len();
-    // A seal's segments in place, their sync not begun: the
-    // manifest on the device names nothing of them, and the log holds
-    // their writes.
-    db.hold_seal_sync(true);
+    // A seal's segments in the data file: the manifest on the device names
+    // nothing of them, and the log holds their writes. In the clear held
+    // before their sync; under a cipher they are memory files until then,
+    // and it is their envelopes that are written, held before the slot.
+    let cipher = db.cipher_counts().is_some();
+    let (named, levels) = (Db::one_names(&d), db.levels());
+    if cipher {
+        db.hold_seal_durable(true);
+    } else {
+        db.hold_seal_sync(true);
+    }
     load(&mut db, &mut model, 2000, "b");
-    wait_for("the seal before its sync", || {
-        db.seals_at_landing_hold() > 0
+    wait_for("the seal before its slot", || match cipher {
+        true => db.levels() != levels,
+        false => db.seals_at_landing_hold() > 0,
     });
     assert_eq!(dump(&db), model);
     let paused = db.pause_segment_work();
     copy_files(&d, &whole);
+    let unnamed: Vec<_> = Db::one_names(&d)
+        .into_iter()
+        .filter(|n| !named.contains(n))
+        .filter_map(|n| Some((Db::one_place(&d, &n)?, n)))
+        .filter(|((_, len), _)| *len > 0)
+        .collect();
     drop(paused);
+    let bytes = std::fs::read(whole.join("store.one")).unwrap();
+    assert!(
+        unnamed.iter().any(|((at, len), _)| {
+            let of = bytes.get(*at as usize..(at + len) as usize);
+            of.is_some_and(|b| b.iter().any(|&x| x != 0))
+        }),
+        "premise: the seal's bytes are in the copy: {unnamed:?}"
+    );
     db.hold_seal_sync(false);
+    db.hold_seal_durable(false);
     db.flush().unwrap();
     db.settle().unwrap();
     assert_eq!(dump(&db), model);
@@ -1758,8 +1781,8 @@ fn a_partition_written_again_at_its_length_is_not_taken_for_the_older_one() {
 
 /// A seal whose segment's sync -- the sync of the data file through the
 /// segment's own handle, which is the segment's durability in one file --
-/// fails between its readable landing and its manifest: no manifest names
-/// the seal, the queue stops and the failure is kept (`Db::lost`): every
+/// fails before its readable landing: no reader is given the seal and no
+/// manifest names it, the queue stops and the failure is kept (`Db::lost`): every
 /// commit, sync, flush and settle answers it until the store is reopened,
 /// reads go on, and the store a kill
 /// then leaves reopens with every commit, from its log; so does one whose

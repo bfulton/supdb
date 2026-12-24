@@ -207,8 +207,13 @@ impl Maint {
             })
             .collect();
         // What one output holds: a partition's target, and the key section's
-        // limit as a merge cuts at it, since a file holds its records.
-        let cap = pb.min(self.opts.segment.max_recs() as u64 / 4 * 3);
+        // limit, or a test's below it, as a merge cuts at it, since a file
+        // holds its records.
+        let cut = match self.shared.merge_cut_bytes.load(AtomicOrdering::Relaxed) {
+            0 => u64::MAX,
+            c => c as u64,
+        };
+        let cap = pb.min(self.opts.segment.max_recs() as u64 / 4 * 3).min(cut);
         if let Some(run) = join_run(&sizes, cap) {
             let (names, fences): (Vec<String>, Vec<Fence>) = self.segs()[run]
                 .iter()

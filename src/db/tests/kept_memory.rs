@@ -364,7 +364,12 @@ fn the_writers_order_for_scans_inside_goes_with_its_state() {
 #[test]
 fn the_tables_after_long_values_fill_their_blocks_from_the_pool() {
     let dir = scratch("kept-blocks");
-    let mut db = Db::create(&dir, Options::default()).unwrap();
+    // Room for the tables and the pool, whatever the machine has free.
+    let opts = Options {
+        memory_budget: Some(8 << 30),
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
     let pool = db.shared.block_pool.clone().expect("premise: a pool");
     for i in 0..13usize {
         let len = (4 << 20) + (i + 1) * (150 << 10);

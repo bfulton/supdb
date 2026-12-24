@@ -7,8 +7,8 @@ use super::*;
 /// is WRITTEN at the commit, to the WAL or, for a run of ordered ingest, to
 /// the run's own file, so a process's death takes nothing a commit
 /// returned for, and the policy decides only the barrier; `Explicit` is the
-/// one policy that writes nothing at a commit. `EveryN(n)` bounds loss at n
-/// batches: on a crash, replay stops at the first frame that is torn or
+/// one policy that writes nothing at a commit. `EveryN(n)` bounds loss at
+/// n - 1 batches: on a crash, replay stops at the first frame that is torn or
 /// missing and the sequence-gap check refuses anything past a hole, so an
 /// unsynced tail is lost whole and never served in part. A run's records
 /// stand in the same sequence as the frames, and the open takes a run only

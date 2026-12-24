@@ -10878,7 +10878,7 @@ const THREADS: &[(&str, &str)] = &[
     ("src/db/pager.rs", "Pager::make"),
     // The tests' seams, each joined by the test that asks for it.
     ("src/db.rs", "Db::release_seal_landing_once_taken"),
-    ("src/db.rs", "Db::release_seal_durable_after"),
+    ("src/db.rs", "Db::release_seal_after"),
     ("src/db.rs", "Db::look_after_a_landing"),
     ("src/db.rs", "Db::release_trim_after"),
 ];

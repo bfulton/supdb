@@ -1847,7 +1847,8 @@ fn held_frames_wait(pending: bool) {
     db.sync().unwrap();
     assert_eq!(db.wal_held().dropped, 0);
     db.crash();
-    // What the seal's fsync had not been asked for, a crash may take.
+    // The seal's segments torn, though synced: no slot names them durable, and
+    // so the log has to hold what they do.
     let mut torn = 0;
     for e in std::fs::read_dir(&d).unwrap() {
         let p = e.unwrap().path();
@@ -2386,7 +2387,7 @@ fn a_run_with_no_note_past_a_run_cut_short_is_not_served() {
 fn a_run_with_no_note_and_its_records_torn_is_not_placed_by_its_name() {
     let d = scratch("noteless-torn");
     let mut db = Db::create(&d, torn(buffered())).unwrap();
-    // The first run's seal held between its piece's link and its fsyncs,
+    // The first run's seal held between its piece's syncs and its slot,
     // the second run begun behind it.
     db.hold_seal_durable(true);
     let mut n = 0;
@@ -5413,19 +5414,31 @@ fn a_run_an_open_took_is_a_piece_of_the_last_partition() {
     db.hold_seal_landing(true);
     ordered_batch(&mut db, 4);
     db.crash();
-    let last = |d: &std::path::Path| -> String {
-        let of = names(d, "par-");
-        let open = of.iter().find(|n| n.ends_with("-.sup")).expect("the last");
-        open.split('-').nth(3).unwrap().to_string()
-    };
     let mut db = Db::open(&d, inline(opts())).unwrap();
-    if !opts().one_file {
-        let pieces = names(&d, "pcs-");
-        assert_eq!(pieces.len(), 1, "{pieces:?}");
-        assert_eq!(pieces[0].split('-').nth(3).unwrap(), last(&d), "{pieces:?}");
-        assert!(names(&d, "seg-").is_empty());
-    }
+    // The segments by their names, in a data file as in a directory.
+    let of = |kind: &str| -> Vec<String> {
+        let mut of = match opts().one_file {
+            true => Db::one_names(&d),
+            false => names(&d, kind),
+        };
+        of.retain(|n| n.starts_with(kind) && n.ends_with(".sup"));
+        of.sort();
+        of
+    };
+    let (last, below): (Vec<_>, Vec<_>) =
+        of("par-").into_iter().partition(|n| n.ends_with("-.sup"));
+    assert_eq!((last.len(), below.len()), (1, parts - 1), "premise");
+    let fence = |n: &str| n.split('-').nth(3).unwrap().to_string();
+    let pieces = of("pcs-");
+    assert_eq!(pieces.len(), 1, "{pieces:?}");
+    assert_eq!(fence(&pieces[0]), fence(&last[0]), "{pieces:?}");
+    assert!(of("seg-").is_empty());
     db.settle().unwrap();
+    let after = of("par-");
+    assert!(
+        below.iter().all(|n| after.contains(n)),
+        "a partition below the last was written again: {below:?}, {after:?}"
+    );
     for b in 0..5 {
         assert!(holds(&db, b), "batch {b}");
     }
