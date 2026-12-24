@@ -309,7 +309,8 @@ The snapshot is a scratch build with the one line of `src/core/faster.h`
 changed to `fold_over_snapshot = false`; it is no arm.
 
 Over `faster`, at ten thousand, a hundred thousand, three hundred thousand
-and a million keys, the first of two sittings and one:
+and a million keys, the first column the mean of two sittings and the second
+one sitting's median:
 
 | | no checkpoint | the snapshot kind |
 |---|---|---|
@@ -326,12 +327,11 @@ load,read,read-threaded,mixes,mixes-scrambled,beside,mixes-threaded,lag`,
 and `bench/scripts/pair_builds.py` over the two builds with the same passes,
 six rounds and four at a million, at `a8854a4aa`.)
 
-The arm's keys are given to FASTER's own hash, which multiplies once an
-element, as eight elements of two bytes. As sixteen of one it reads points
-on one thread slower at every size, the others being 1.09x, 1.05x, 1.03x and
-1.05x at the four sizes above, and loads level, ordered and shuffled
-(`bench/scripts/pair_builds.py`, the two builds at `a8854a4aa` and
-`25f3741c3`, `--arms faster --passes
+The arm gives a key to FASTER's own hash, which multiplies once an element,
+as eight elements of two bytes. Over sixteen of one byte it reads points on
+one thread at 1.09x, 1.05x, 1.03x and 1.05x at those four sizes, and loads
+level, ordered and shuffled (`bench/scripts/pair_builds.py`, the two builds
+at `a8854a4aa` and `25f3741c3`, `--arms faster --passes
 load,read,read-threaded,mixes,mixes-scrambled,beside,mixes-threaded`).
 
 A store larger than memory is what FASTER's log is made for -- its tail in
