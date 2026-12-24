@@ -220,6 +220,7 @@ pub fn append(
     let mut kb = [0u8; COMPOSITE_MAX];
     let mut values = 0u64;
     debug_assert!(shape.most() <= 256, "a round is marked in one byte");
+    crate::duet::meet();
     let t = now();
     for r in 0..shape.most() {
         let perm = Permutation::new(keys, shape.salt ^ ((r as u64 + 1) << 20));
@@ -291,6 +292,8 @@ pub fn read(
         };
         Ok(bytes as u64)
     };
+    // The appends of a duet's two sides end apart.
+    crate::duet::meet();
     let t = now();
     let reads = crate::run::stretch(t, reads, min, |_, more| {
         if clocked {

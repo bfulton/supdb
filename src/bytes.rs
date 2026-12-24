@@ -186,6 +186,9 @@ pub trait Bytes {
     /// they lie, and a record lent anywhere else does not read. A source
     /// that lends whole is held to that by the open, which copies a section
     /// lent otherwise.
+    ///
+    /// A range of the key section such a source declines is read as damage:
+    /// nothing copies it by `read_at` in its place.
     fn piecewise(&self) -> bool {
         false
     }
@@ -771,6 +774,14 @@ pub(crate) fn not_of_a_store(path: &std::path::Path, what: &str) -> std::io::Err
     )
 }
 
+/// The flag under which an open waits for nobody (`store_open`). Miri knows
+/// no such flag and refuses the open: it runs the reads of a segment, which
+/// a test writes to a file of its own first.
+#[cfg(all(unix, not(miri)))]
+const UNWAITED: libc::c_int = libc::O_NONBLOCK;
+#[cfg(all(unix, miri))]
+const UNWAITED: libc::c_int = 0;
+
 /// A file of a store opened by `how`: what every open of one by its name
 /// goes through, a creation's included.
 ///
@@ -790,10 +801,7 @@ pub(crate) fn store_open(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let file = match how
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
+        let file = match how.custom_flags(libc::O_NOFOLLOW | UNWAITED).open(path) {
             Ok(f) => f,
             Err(e) => {
                 return Err(match e.raw_os_error() {
@@ -849,7 +857,10 @@ impl MmapBytes {
     pub(crate) fn open_store(path: &std::path::Path) -> Result<MmapBytes> {
         let file = store_open(std::fs::OpenOptions::new().read(true), path)?;
         // SAFETY: the store's contract, above.
-        Ok(MmapBytes::from_map(unsafe { memmap2::Mmap::map(&file)? }))
+        match unsafe { memmap2::Mmap::map(&file) } {
+            Ok(map) => Ok(MmapBytes::from_map(map)),
+            Err(e) => Err(crate::db::vault::unmapped(&file, e)),
+        }
     }
 
     /// A mapping already made, under the contract `open` takes, and of a

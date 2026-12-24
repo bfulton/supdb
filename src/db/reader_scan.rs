@@ -689,6 +689,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn holders_of(&self, key: &[u8]) -> [bool; 3] {
+        self.await_landing();
         let _e = self.entered();
         let unsealed = self.mem().slot_of(key, usize::MAX).is_some()
             || self
@@ -712,6 +713,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn debug_key(&self, key: &[u8]) -> String {
+        self.await_landing();
         use std::fmt::Write as _;
         let entered = self.entered();
         // A read of the store's files as any: under a cipher a handle with a
@@ -1019,6 +1021,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn raw_mapped_share(&self) -> Option<(f64, f64)> {
+        self.await_landing();
         let _e = self.entered();
         let (mut recs_at, mut recs_of) = (0f64, 0f64);
         let (mut ord_at, mut ord_of) = (0f64, 0f64);
@@ -1176,6 +1179,7 @@ impl Reader {
     /// as the census does, so it is read where a pass is not timed, or
     /// where the pass it precedes is a probe's.
     pub fn forms_by_partition(&self) -> Vec<String> {
+        self.await_landing();
         let _e = self.entered();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
@@ -1430,6 +1434,11 @@ impl Reader {
         // and the ones the tables keep, each counted once.
         let mut snaps = [[0u64; 6]; 4];
         if let Some((_, s)) = fs.scan_keys.borrow().as_ref() {
+            if seen.snaps.insert(std::sync::Arc::as_ptr(s) as usize) {
+                s.census(&mut seen, &mut snaps[0]);
+            }
+        }
+        if let Some((_, s)) = fs.nested_keys.borrow().as_ref() {
             if seen.snaps.insert(std::sync::Arc::as_ptr(s) as usize) {
                 s.census(&mut seen, &mut snaps[0]);
             }
@@ -2199,7 +2208,7 @@ impl Reader {
         self.zcensus_begin(false);
         let st = self.state();
         let (segs, mem) = (&st.segs, &*st.mem);
-        let mem_empty = mem.is_empty();
+        let mem_empty = mem.holds_none();
         // One hash for every source and their first lines asked for
         // together, as the read takes them.
         let kw = Reader::table_word(st, mem_empty, key);
@@ -2314,13 +2323,18 @@ impl Reader {
     }
 
     /// Keys held by the unsealed sources: the live memtable and, while a
-    /// seal is in flight, the frozen one. A key in both counts twice.
+    /// seal is in flight, the frozen one. A key in both counts twice. Waits
+    /// for the segment of a flush already answered (`Db::flush`).
     pub fn unsealed_keys(&self) -> usize {
+        self.await_landing();
         let _entered = self.entered();
         self.mem().len() + self.frozen().iter().map(|f| f.len()).sum::<usize>()
     }
 
+    /// The partitions and the level-0 pieces, once the segment of a flush
+    /// already answered is among them (`Db::flush`).
     pub fn levels(&self) -> (usize, usize) {
+        self.await_landing();
         let _entered = self.entered();
         (self.segs().len() - self.l0_len(), self.l0_len())
     }
@@ -2378,6 +2392,15 @@ impl Reader {
     #[doc(hidden)]
     pub fn seal_queue_stopped(&self) -> bool {
         self.shared.seal_wedged.load(AtomicOrdering::Acquire)
+    }
+
+    /// A test's: whether a fault set by `Db::fail_next_seal_sync` or
+    /// `Db::fail_next_seal_dir_sync` is still waiting for the sync it fails.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn seal_sync_fault_pending(&self) -> bool {
+        self.shared.fail_seal_sync.load(AtomicOrdering::Acquire)
+            || self.shared.fail_seal_dir_sync.load(AtomicOrdering::Acquire)
     }
 
     /// A test's: whether the presync's hold is armed (`hold_presync`),
@@ -2447,7 +2470,8 @@ impl Reader {
     }
 
     /// A test's: the seals waiting now at a hold of `Db::hold_seal_landing`,
-    /// each having written nothing. A handle's, and so the writer's: a test
+    /// each having written nothing, or of `Db::hold_seal_sync`, each with its
+    /// segments in place and unsynced. A handle's, and so the writer's: a test
     /// whose writer closes a run at the hold reads it from a thread beside
     /// it.
     #[cfg(feature = "testing")]
@@ -2516,6 +2540,7 @@ impl Reader {
             seal: sh.seal_wakers.counts(),
             room: sh.room_wakers.counts(),
             merge: sh.merge_wakers.counts(),
+            owed: sh.owed_wakers.counts(),
             z_finish: sh.z_finish_wakers.counts(),
             z_job: sh.z_job_wakers.counts(),
         }

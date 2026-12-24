@@ -20,6 +20,17 @@ pub(super) fn merge_refusal_named(
     vault::reworded(&e, format!("{e} (a merge {shape}, over {inputs} inputs)"))
 }
 
+/// The system's code where `e` says there was no room for what was asked, on
+/// the device, in a quota or in memory: a failure that may pass by itself.
+/// A failed sync is kept whatever its code, and is none.
+#[cold]
+#[inline(never)]
+pub(super) fn no_room(e: &std::io::Error) -> Option<i32> {
+    crate::error::raw_code(e)
+        .filter(|c| [libc::ENOSPC, libc::EDQUOT, libc::ENOMEM].contains(c))
+        .filter(|_| !vault::is_sync_failure(e))
+}
+
 /// Whether `e` is a writer's refusal of a key section past its limit.
 pub(super) fn is_recs_refusal(e: &std::io::Error) -> bool {
     e.to_string().contains(RECS_REFUSED)
@@ -35,39 +46,15 @@ pub(super) fn remove_merge_leavings(dir: &Path, taken: &[u64]) {
         return;
     };
     for name in names {
-        let id = match name.strip_prefix("compact-") {
-            Some(rest) => rest
-                .strip_suffix(".tmp")
-                .and_then(|x| x.parse::<u64>().ok()),
-            None if name.starts_with("par-")
-                || name.starts_with("ord-")
-                || name.starts_with("zpg-") =>
-            {
-                name.get(4..)
-                    .and_then(|r| r.get(..r.find('-').unwrap_or(r.len())))
-                    .and_then(|x| x.parse::<u64>().ok())
-            }
-            None => None,
-        };
-        if id.is_some_and(|id| taken.contains(&id)) {
+        if name_kind(&name)
+            .and_then(|(_, id)| id)
+            .is_some_and(|id| taken.contains(&id))
+        {
             let _ = vault::remove_file(dir.join(&name));
         }
     }
 }
 
-/// The partitioning merge, run on a background thread.
-///
-/// Every input's keys are walked cheaply, unioned and sorted, then split
-/// into `parts` contiguous ranges; each range is written as one segment
-/// whose fence is its own boundaries, so the result is disjoint and routes
-/// by two comparisons. Values for a key are appended input by input in age
-/// order, which is what keeps a multivalue key's append order intact across
-/// a merge.
-///
-/// The union key list is materialised rather than streamed, because `Blob`
-/// hands out keys through a callback and not an iterator. It is the one
-/// place this milestone spends memory proportional to the store; a
-/// streaming k-way merge is the fix if it ever matters.
 /// Everything a merge needs to know, gathered so the job takes one
 /// argument instead of eight.
 pub(super) struct MergePlan {
@@ -91,7 +78,6 @@ pub(super) struct MergePlan {
     pub(super) background_io: BackgroundIo,
     pub(super) sync_every: usize,
     pub(super) inline_max: usize,
-    pub(super) ord_durable: bool,
     /// Where the inputs' sources are counted (`Shared::merge_head_inputs`).
     pub(super) counts: Option<std::sync::Arc<Shared>>,
     /// The window the second pass asks ahead of its walk of each input
@@ -104,6 +90,11 @@ pub(super) struct MergePlan {
     pub(super) zfinish: Option<std::sync::Arc<ZFinish>>,
 }
 
+/// How many ranks of an input a merge's walk passes between two looks at
+/// its ask ahead (`MergeAhead::at`): a few kilobytes of records, against a
+/// window asked half a window ahead.
+pub(super) const AHEAD_EVERY: usize = 64;
+
 /// The merge's second pass asked ahead of itself (`Options::merge_read_ahead_cipher`):
 /// for each input the file offset its asks have reached, moved a window at a
 /// time as the walk's record offset comes within half a window of it
@@ -111,11 +102,6 @@ pub(super) struct MergePlan {
 /// resident (`Blob::willneed_at`), so that in core a pass costs one
 /// residency probe a window and no advice. The asks and their bytes go to
 /// the store's counters at the drop.
-/// How many ranks of an input a merge's walk passes between two looks at
-/// its ask ahead (`MergeAhead::at`): a few kilobytes of records, against a
-/// window asked half a window ahead.
-pub(super) const AHEAD_EVERY: usize = 64;
-
 pub(super) struct MergeAhead {
     /// Each input's two regions the walk reads in rank order, the records
     /// and the directory that places them, by their frontier of asked
@@ -294,6 +280,14 @@ impl Drop for MergeAhead {
     }
 }
 
+/// The partitioning merge, run on a background thread.
+///
+/// Every input's keys are walked cheaply, unioned and sorted, then split
+/// into contiguous ranges; each range is written as one segment whose
+/// fence is its own boundaries, so the result is disjoint and routes by
+/// two comparisons. Values for a key are appended input by input in age
+/// order, which is what keeps a multivalue key's append order intact
+/// across a merge.
 pub(super) fn compact_job(plan: MergePlan) -> Result<MergeOut> {
     // A merge reads its inputs on a thread of its own, with no slot of the
     // reader table: under a cipher it holds the store's cache for them
@@ -706,9 +700,10 @@ impl<'a> Slicer<'a> {
     }
 
     /// The slices, their fences and the count of keys pushed, or nothing
-    /// when no key was.
+    /// when no key was and no fence was given: a given fence is an input's
+    /// range, which the set that lands has to hold.
     pub(super) fn finish(mut self) -> Option<MergeSlices> {
-        if self.total == 0 {
+        if self.total == 0 && self.fences.is_none() {
             return None;
         }
         match self.fences {
@@ -1164,10 +1159,6 @@ pub(super) struct Emitter<'a, R: MergeRest> {
     pub(super) opts: &'a SegmentOptions,
     pub(super) sync_every: usize,
     pub(super) inline_max: usize,
-    pub(super) ord_durable: bool,
-    /// A store kept in one file: each output's index is written ahead of
-    /// the output's sync (`leave`).
-    pub(super) index_first: bool,
     pub(super) pieces: Vec<Piece>,
     pub(super) pi: usize,
     pub(super) r: usize,
@@ -1333,6 +1324,7 @@ impl<R: MergeRest> Emitter<'_, R> {
         // helper syncs behind those writes until the finish stops it.
         let flushes = w.helper_flushes();
         self.helpers += u64::from(w.helper_started());
+        w.count_held_in(self.ids);
         let p = &self.pieces[self.pi];
         let id = p.id.ok_or_else(|| err("merge piece not opened"))?;
         let tmp = merge_output_tmp(self.dir, id);
@@ -1341,27 +1333,12 @@ impl<R: MergeRest> Emitter<'_, R> {
         #[cfg(test)]
         let id = self.ids.twin_id(id);
         let name = merge_output_name(id, self.end_seq, &p.lo, p.hi.as_deref());
-        if self.index_first {
-            // In a store kept in one file the index is written ahead
-            // of the piece's sync, which is a sync of the data file
-            // and covers both: the manifest that names the piece lists
-            // its index, where one written after would wait for the
-            // store's next sync and be composed again by an open that
-            // came first.
-            let (seg, ord) = w
-                .finish_unsynced()
-                .map_err(|e| vault::context(e, "compact finish"))?;
-            self.syncs += flushes.load(AtomicOrdering::Relaxed);
-            write_ord(self.dir, &name, &ord, self.ord_durable)?;
-            seg.sync_all()
-                .map_err(|e| vault::context(e, "compact finish"))?;
-        } else {
-            let ord = w
-                .finish()
-                .map_err(|e| vault::context(e, "compact finish"))?;
-            self.syncs += flushes.load(AtomicOrdering::Relaxed);
-            write_ord(self.dir, &name, &ord, self.ord_durable)?;
-        }
+        let (seg, ord) = w
+            .finish_unsynced()
+            .map_err(|e| vault::context(e, "compact finish"))?;
+        self.syncs += flushes.load(AtomicOrdering::Relaxed);
+        let ord = write_ord_ahead(self.dir, &name, &ord)?;
+        sync_landing(vec![(seg, ord)], || ()).map_err(|e| vault::context(e, "compact finish"))?;
         vault::rename(&tmp, self.dir.join(&name))?;
         self.out.push(name.clone());
         if std::mem::take(&mut self.fresh) == 0 {
@@ -1570,7 +1547,6 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         background_io,
         sync_every,
         inline_max,
-        ord_durable,
         counts,
         read_ahead,
         ahead_shares,
@@ -1653,10 +1629,12 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
             let _ = vault::remove_file(&tmp);
             let w = PieceWriter::create(&tmp, &opts, sync_every, inline_max)
                 .map_err(|e| vault::context(e, "compact create"))?;
-            let ord = w
-                .finish()
+            let (seg, ord) = w
+                .finish_unsynced()
                 .map_err(|e| vault::context(e, "compact finish"))?;
-            write_ord(&dir, &name, &ord, ord_durable)?;
+            let ord = write_ord_ahead(&dir, &name, &ord)?;
+            sync_landing(vec![(seg, ord)], || ())
+                .map_err(|e| vault::context(e, "compact finish"))?;
             vault::rename(&tmp, dir.join(&name))?;
             empties.push(name);
             continue;
@@ -1678,8 +1656,6 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         opts: &opts,
         sync_every,
         inline_max,
-        ord_durable,
-        index_first: vault::one_under(&dir).is_some(),
         pieces,
         pi: 0,
         r: 0,
@@ -1877,24 +1853,6 @@ pub(super) fn merge_open_inputs<R: MergeRest>(
 
 impl Db {}
 
-/// Where the commit thread's seal time goes. `phase_ns().1` is the sum of
-/// everything `join_seal` does; this says how much of it was waiting for a
-/// seal thread that had not finished when the next seal came due
-/// (`join_wait_ns`, over `blocked_joins` such joins), how much was the
-/// final drain a `flush` performs (`drain_wait_ns`), and how much was
-/// publishing the manifest with its two barriers (`publish_ns`). `joins`
-/// counts seals joined.
-/// `SealWaits` counted where the segment work runs, which may not be the
-/// writer's thread, and the time of each landing and each merge's.
-/// A flush's drain, stamped where its chain crosses a thread or waits
-/// on the device, and printed as one `drainsteps` line on stderr at the
-/// writer's return when `SUPDB_DRAIN_STEPS` is set: microseconds from
-/// the flush's entry to the seal handed over, the seal thread's start,
-/// its segments signalled readable, its fsync done, the segment work's
-/// readable landing begun and done, the seal thread joined, the manifest
-/// published, the drain's decisions done, and the writer back. Off, a
-/// branch per step; what it priced was where a ten-thousand-key drain's
-/// time went between three threads.
 /// This thread's minor faults so far, from `/proc/thread-self/stat`; for
 /// the `finishsteps` line alone.
 // The door (tests/data/door.txt): a /proc read for a trace (G3: Memory).
@@ -2008,6 +1966,15 @@ pub(super) fn finish_steps_on() -> bool {
     switch!("SUPDB_DRAIN_STEPS")
 }
 
+/// A flush's drain, stamped where its chain crosses a thread or waits
+/// on the device, and printed as one `drainsteps` line on stderr at the
+/// writer's return when `SUPDB_DRAIN_STEPS` is set: microseconds from
+/// the flush's entry to the seal handed over, the seal thread's start,
+/// its segments in place, its fsync done, the segment work's
+/// readable landing begun and done, the seal thread joined, the manifest
+/// published, the drain's decisions done, and the writer back. Off, a
+/// branch per step; what it priced was where a ten-thousand-key drain's
+/// time went between three threads.
 pub(super) struct DrainSteps {
     pub(super) on: bool,
     pub(super) epoch: std::time::Instant,
@@ -2087,6 +2054,8 @@ impl DrainSteps {
     }
 }
 
+/// `SealWaits` counted where the segment work runs, which may not be the
+/// writer's thread, and the time of each landing and each merge's.
 #[derive(Default)]
 pub(super) struct SealCounts {
     /// Reads and scans over a store with pieces and no partition made
@@ -2109,6 +2078,10 @@ pub(super) struct SealCounts {
     pub(super) held_landings: AtomicU64,
     pub(super) readable_held: AtomicU64,
     pub(super) looks_held: AtomicU64,
+    /// Retired files whose unlink failed, and those of them owed another
+    /// try (`Maint::unlink_retired`).
+    pub(super) unlinks_failed: AtomicU64,
+    pub(super) unlinks_owed: AtomicU64,
     /// The seal thread's phases, summed over seals: the sort of the frozen
     /// table, the snapshot's build and publish, and the record loop.
     pub(super) seal_sort_ns: AtomicU64,
@@ -2130,6 +2103,9 @@ pub(super) struct SealCounts {
     /// closed, promoted on their keys; for a test that asserts the arm.
     pub(super) promoted: AtomicU64,
     pub(super) promoted_open: AtomicU64,
+    /// Partitions that held no key and gave their range to a neighbour
+    /// (`Maint::fold_ranges`).
+    pub(super) ranges_given: AtomicU64,
     /// Seals a commit under the threshold started because no seal was
     /// writing (`Options::seal_idle`).
     pub(super) idle_seals: AtomicU64,
@@ -2160,9 +2136,6 @@ pub(super) struct SealCounts {
     /// Empty live tables a landing made, for the table it retired where
     /// that one was still live.
     pub(super) landing_tables: AtomicU64,
-    /// The directory fsyncs such a drain's readable landing left to the
-    /// seal's durable landing, paid there ahead of the slot.
-    pub(super) dir_owed_syncs: AtomicU64,
     /// WAL rotations, at seals or by size; the bytes a rotation left
     /// unsynced in the file it closed, none under a policy that syncs
     /// every commit, which a test holds it to, and the file's tail under
@@ -2231,7 +2204,6 @@ impl SealCounts {
             closes_inline: get(&self.closes_inline),
             blooms_left: get(&self.blooms_left),
             landing_tables: get(&self.landing_tables),
-            dir_owed_syncs: get(&self.dir_owed_syncs),
             wal_rotations: get(&self.wal_rotations),
             rotated_unsynced: get(&self.rotated_unsynced),
             loose_synced: get(&self.loose_synced),
@@ -2263,17 +2235,21 @@ impl SealCounts {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WakeCounts {
     /// The wait for the front seal's next phase (`Maint::join_seal`,
-    /// `Maint::drain_readable`).
+    /// `Maint::drain_early`).
     pub seal: (u64, u64),
     /// The writer's wait for room in the frozen list (`Db::land_seal`,
     /// `Db::take_fresh_mem`).
     pub room: (u64, u64),
     /// The wait for merges to end before a planned one joins them.
     pub merge: (u64, u64),
+    /// The waits for a landing a drain left owed, by what reports the
+    /// store's segments (`Shared::await_owed_landing`).
+    pub owed: (u64, u64),
     /// The waits for a build at a merge's finish to end.
     pub z_finish: (u64, u64),
     /// The second form's settle, whose parks are counted here and whose
-    /// wakes come through any of the four above or its own: the end of
+    /// wakes come through any of the seal's, the merge's and
+    /// that wait's or its own: the end of
     /// the form file builder's job.
     pub z_job: (u64, u64),
 }
@@ -2374,12 +2350,19 @@ impl Shared {
     }
 }
 
+/// Where the commit thread's seal time goes. `phase_ns().1` is the sum of
+/// everything `join_seal` does; this says how much of it was waiting for a
+/// seal thread that had not finished when the next seal came due
+/// (`join_wait_ns`, over `blocked_joins` such joins), how much was the
+/// final drain a `flush` performs (`drain_wait_ns`), and how much was
+/// publishing the manifest with its two barriers (`publish_ns`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SealWaits {
     pub join_wait_ns: u64,
     pub drain_wait_ns: u64,
     pub publish_ns: u64,
     pub blocked_joins: u64,
+    /// Seal threads joined, those that had finished among them.
     pub joins: u64,
     /// Manifests written: every publish of the live set.
     pub publishes: u64,
@@ -2452,9 +2435,6 @@ pub struct SealWaits {
     pub blooms_left: u64,
     /// Empty live tables a landing made, for the table it retired.
     pub landing_tables: u64,
-    /// The directory fsyncs their readable landings left owed, paid at
-    /// the durable landing.
-    pub dir_owed_syncs: u64,
     /// See `SealCounts`: WAL rotations and the bytes they left unsynced,
     /// and the writer's time in the seals its commits started.
     pub wal_rotations: u64,

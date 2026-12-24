@@ -263,7 +263,7 @@ impl BlockedBloom {
     /// there: `BLOOM_SIG` moves with any edit to it, and `zpages` pins the
     /// words.
     pub(super) fn hash(kh: &flatindex::KeyHash, key: &[u8]) -> u64 {
-        BlockedBloom::finalize(kh.hash(key))
+        BlockedBloom::finalize(kh.hash(key).bits())
     }
 
     /// The filter a walk of a segment's keys would build, from the keys'
@@ -326,9 +326,6 @@ impl BlockedBloom {
         self.maybe_contains_hash(BlockedBloom::hash(kh, key))
     }
 
-    /// `maybe_contains` for a key whose hash (`BlockedBloom::hash`) the
-    /// caller has: a point read through a form file hashes its key once
-    /// for the key table and for this.
     /// `maybe_contains` for a key whose word in the segment's key index
     /// (`Seg::word`) the caller has.
     #[inline]
@@ -344,6 +341,9 @@ impl BlockedBloom {
         prefetch_lines(self.blocks[bi].0.as_ptr() as *const u8, 64);
     }
 
+    /// `maybe_contains` for a key whose hash (`BlockedBloom::hash`) the
+    /// caller has: a point read through a form file hashes its key once
+    /// for the key table and for this.
     #[inline]
     pub(super) fn maybe_contains_hash(&self, h: u64) -> bool {
         let (bi, probes) = self.slots_of(h);
@@ -398,6 +398,10 @@ pub(super) struct Merging {
     pub(super) fences: Option<Vec<Fence>>,
     pub(super) handle: MergeHandle,
     pub(super) why: (usize, bool),
+    /// A join of small partitions (`Maint::join_ranges`).
+    pub(super) join: bool,
+    /// Begun by the store's open and by nobody's ask (`Maint::unasked`).
+    pub(super) unasked: bool,
     pub(super) began: Option<std::time::Instant>,
     /// The ids the merge's outputs took (`Emitter::take_id`), for the
     /// removal of what it wrote where it lands nothing
@@ -715,8 +719,6 @@ pub(super) fn out_of_core(opts: &Options, gate: u8) -> bool {
     }
 }
 
-/// `name` no longer being built at its merge's output finish: one entry
-/// taken out, since an output is built once.
 /// A build's end at a merge's finish, returned or unwound, said where it
 /// is dropped: its name taken off the builds in flight, its slot given
 /// back, then whoever waits for a slot or for every build woken
@@ -742,6 +744,8 @@ impl Drop for ZFinishEnd {
     }
 }
 
+/// `name` no longer being built at its merge's output finish: one entry
+/// taken out, since an output is built once.
 pub(super) fn z_finish_release(shared: &Shared, name: &str) {
     let mut names = shared
         .z_finish_names
@@ -788,7 +792,6 @@ pub(super) struct ZReading {
     pub(super) attach_per_file: f64,
 }
 
-/// Waits for every build at a merge's output finish to end.
 /// The form file builder's job, a build or a warm, said ended on its
 /// thread: counted first, so that a turn the wake brings finds it ended
 /// (`ZCounts::job_ends`), then the second form's settle woken
@@ -812,6 +815,8 @@ pub(super) fn spent<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Waits for every build at a merge's output finish to end.
+///
 /// Inline, the look alone where nothing builds; the wait out of line,
 /// woken at each build's end (`Shared::z_finish_wakers`).
 #[inline]
@@ -849,11 +854,15 @@ impl ZJob {
         }
     }
 
-    pub(super) fn join(self) {
-        let _ = match self {
-            ZJob::Build(h) => h.join().map(|_| ()),
-            ZJob::Warm(h) => h.join().map(|_| ()),
-        };
+    /// Joined, with the failure of a build that had one.
+    pub(super) fn join(self) -> Option<std::io::Error> {
+        match self {
+            ZJob::Build(h) => h.join().ok()?.err(),
+            ZJob::Warm(h) => {
+                let _ = h.join();
+                None
+            }
+        }
     }
 }
 
@@ -970,6 +979,11 @@ impl SegBlob {
         self.0.index_bytes()
     }
 
+    /// The most the segment's data blocks take of its file.
+    pub(super) fn block_region_most(&self) -> u64 {
+        self.0.block_region_most()
+    }
+
     /// Whether any run lies in a data block: where none does, each is in
     /// its record and no longer than `Options::inline_bytes`.
     pub(super) fn has_blocks(&self) -> bool {
@@ -1048,6 +1062,19 @@ impl SegLazy {
             build_checks: Default::default(),
         }
     }
+}
+
+/// What an open of a segment knows of the bytes it opens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyRow {
+    /// Nothing: the key index's checksum row is read back.
+    Verify,
+    /// That this process has just read them, or written them.
+    Known,
+    /// That this process has just written them and their sync has not
+    /// answered: the ordered index may stand under its temp name
+    /// (`sync_landing`).
+    Landing,
 }
 
 pub(super) struct Seg {
@@ -1151,6 +1178,9 @@ pub(super) struct Seg {
     /// (`Seg::walk_bare`), and while one that does stands the scans take
     /// the merge paths (`State::segs_bare`).
     pub(super) bare: bool,
+    /// How many records here hold no value: what makes a range due by its
+    /// deletes (`dead_due`).
+    pub(super) dels: usize,
     /// The key and value bytes the segment holds, as its writer recorded
     /// them; for a segment that recorded none, two thirds of its file,
     /// the ratio `seal_threshold` is calibrated at.
@@ -1193,6 +1223,10 @@ pub(super) struct Seg {
     /// values alone come to where its keys are one width, as the stride
     /// form asks (`Seg::stride_bytes`).
     pub(super) key0_len: u32,
+    /// The last key as it read at the open, or as the segment was published:
+    /// the greatest the segment holds, whatever its file has become since
+    /// (`Db::recount_max_key`).
+    pub(super) last: Box<[u8]>,
     /// A `pcs-` piece whose first key lies below the low fence its name
     /// gives: a run of ordered ingest a writer before `Db::run_opens_at`
     /// opened below the last partition's fence and laid over it. Found
@@ -1234,6 +1268,16 @@ pub(super) struct Seg {
     /// partition (`Options::heads_owned`); none otherwise. Set and taken
     /// by the segment work's thread alone.
     pub(super) heads: std::sync::Mutex<Option<HeadsBuf>>,
+}
+
+/// Whether `dels` deletes in the pieces over a partition of `keys` keys
+/// make it due a merge whatever the count of pieces: a quarter of the keys.
+/// The deletes of a queue or of a bulk delete come in one or two seals,
+/// which are too few pieces to be due by, and their values stand, and are
+/// stepped over by every scan, until a merge. At a quarter a merge writes
+/// at most four keys for each delete it settles.
+pub(super) fn dead_due(dels: usize, keys: usize) -> bool {
+    dels > 0 && dels >= keys / 4
 }
 
 /// A merge's fences from the ranges `given` to it: the partitions standing
@@ -2025,6 +2069,9 @@ pub(super) const RUN_FAULT_SHORT: u8 = 5;
 /// tail behind its whole pieces, fails having written nothing.
 #[cfg(all(test, feature = "testing"))]
 pub(super) const RUN_FAULT_TAIL: u8 = 6;
+/// The copy of a run's note is refused, the note written
+/// (`SegmentWriter::set_run_start`).
+pub(super) const RUN_FAULT_NOTE: u8 = 7;
 /// The bits of `AlignedWriter::fault` a test's seam sets.
 pub(super) const RUN_FAULT_SEAM: u8 = 0x07;
 /// A test's writeback error is set on the writer (`HelperFault`): every

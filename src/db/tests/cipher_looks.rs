@@ -49,6 +49,44 @@ fn the_forms_word_under_a_cipher_is_a_rest_and_stays_one() {
     }
 }
 
+/// The writer's slot says it holds nothing while a rotation waits on the
+/// directory's barrier, as it does through a sync of the log, so that the
+/// cache gives back beside it.
+#[cfg(feature = "testing")]
+#[test]
+fn a_rotations_barrier_holds_nothing_of_the_cache() {
+    use std::sync::atomic::AtomicU64;
+    let dir = std::env::temp_dir().join(format!("supdb-next-rotation-idle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(3)),
+        direct_ingest: false,
+        publish_in_background: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let told = std::sync::Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+    let seen = told.clone();
+    db.watch_log_sync(Some(std::sync::Arc::new(move |db: &Db| {
+        let idle = db.r.shared.readers.page_is_idle_at(db.r.own());
+        seen[usize::from(idle)].fetch_add(1, AtomicOrdering::Relaxed);
+    })));
+    db.fail_log_sync = WATCH_ROTATION;
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    {
+        let _op = db.op();
+        assert!(!db.r.shared.readers.page_is_idle_at(db.r.own()), "premise");
+        db.wal_dir_unsynced = true;
+        db.rotate_wal().unwrap();
+        assert!(!db.r.shared.readers.page_is_idle_at(db.r.own()), "after");
+    }
+    let told = [0, 1].map(|i| told[i].load(AtomicOrdering::Relaxed));
+    assert_eq!(told, [0, 2], "the barriers of a rotation: holding, idle");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A handle's census window opens under the census gate and is given up
 /// at the first read after the gate returns to raw, in a store under a
 /// cipher as in one in the clear. Under a cipher every read starts out
@@ -72,15 +110,18 @@ fn a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher() {
             },
             zpages: ZPages::Auto,
             zpages_under_cipher: true,
+            // Room enough that the gate moves by the test alone.
+            memory_budget: Some(table_ends::ROOM),
             ..Options::default()
         };
-        let mut db = Db::create(&dir, opts).unwrap();
+        let mut db = Db::create(&dir, kept_memory::clock_stands(opts)).unwrap();
         for i in 0..2_000u32 {
             db.put(format!("k{i:08}").as_bytes(), b"v");
         }
         db.commit().unwrap();
         db.flush().unwrap();
         db.settle().unwrap();
+        kept_memory::first_step(&mut db);
         let h = db.reader().unwrap();
         assert_ne!(
             h.attn.get() & ATTN_CENSUS,
@@ -476,15 +517,12 @@ fn a_scan_rests_by_the_width_of_the_records_it_is_among() {
 fn a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted() {
     let dir = std::env::temp_dir().join(format!("supdb-next-cipher-sized-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut db = Db::create(
-        &dir,
-        Options {
-            encryption: Encryption::Cipher(vault::tests::cipher(22)),
-            seal_bytes: 256 << 20,
-            ..Options::default()
-        },
-    )
-    .unwrap();
+    let o = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(22)),
+        seal_bytes: 256 << 20,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, o.clone()).unwrap();
     const N: u32 = 20_000;
     let key = |i: u32| format!("k{i:05}").into_bytes();
     for i in 0..N {
@@ -524,6 +562,16 @@ fn a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted() {
         let whole = raw.apart_bytes(5_000, raw.keys(), 1, SCAN_REST_BYTES);
         assert!(whole > Some(2 * SCAN_REST_BYTES), "{whole:?}");
     }
+    // No merge from here, which so many deletes would be due.
+    drop(db);
+    let mut db = Db::open(
+        &dir,
+        Options {
+            compact: false,
+            ..o
+        },
+    )
+    .unwrap();
     // As many deleted, above every scan, as a rest's bytes hold and more.
     for i in N - 6_000..N {
         db.delete(&key(i));
@@ -678,194 +726,6 @@ fn a_store_whose_evictor_is_refused_is_refused() {
     assert_eq!(got, 1);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Under a cipher a seal or a run's landing publishes its segment
-/// before it writes the segment's envelope, and a flush can be answered
-/// in between, so a form file built at the landing can come to write
-/// its own envelope, beside the segment's, before the segment has one.
-/// The form is owed to the segment's persist, which writes it after
-/// its own (`Vault::persist_form`): dropped, it stayed a memory file,
-/// the close lost it, and the open after found no form file to attach.
-///
-/// The window is held open: the segment's envelope waits at the gate
-/// (`vault::tests::gate_persists`) until a form is owed, on both paths
-/// that publish first and answer a flush there: an ordered run's close,
-/// and a hashed table's seal named the store's first partition.
-#[test]
-fn a_form_built_before_its_segments_envelope_is_written_after_it() {
-    for ordered in [true, false] {
-        let what = if ordered { "ordered" } else { "sealed" };
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-cipher-form-owed-{what}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let opts = || Options {
-            encryption: Encryption::Cipher(vault::tests::cipher(7)),
-            partition_bytes: Some(64 << 20),
-            zpages: ZPages::Always,
-            zpages_min_bytes: 0,
-            zpages_eager: true,
-            scan_block_cache: false,
-            ..Options::default()
-        };
-        let n = 20_000u32;
-        let key = |i: u32| format!("k{i:08}").into_bytes();
-        let val = |i: u32| {
-            let mut v = format!("value {i:08} ").into_bytes();
-            v.resize(100, b'v');
-            v
-        };
-        let mut db = Db::create(&dir, opts()).unwrap();
-        let decoy = db.dir.clone();
-        let owed = |d: &Path| {
-            vault::under(d).map_or(0, |v| v.counts.forms_owed.load(AtomicOrdering::Relaxed))
-        };
-        // The segment's envelope held at the gate until a form is owed
-        // to it, or for a bound: a store whose flush waited for the
-        // envelope owes nothing, and the premise below says so.
-        let gate = vault::tests::gate_persists(&dir);
-        let opener = {
-            let decoy = decoy.clone();
-            std::thread::spawn(move || {
-                let t = std::time::Instant::now();
-                crate::bytes::wait_for("a form owed to what the gate holds, or the bound", || {
-                    owed(&decoy) > 0 || t.elapsed() >= std::time::Duration::from_secs(20)
-                });
-                drop(gate);
-            })
-        };
-        if ordered {
-            for i in 0..n {
-                db.append(&key(i), &val(i));
-                if i % 500 == 499 {
-                    db.commit().unwrap();
-                }
-            }
-        } else {
-            // A stride coprime to `n`: every key once, out of order, and
-            // appended, so that the drain's seal holds no delete and is
-            // named the store's first partition (`seals_first_partition`).
-            for j in 0..n {
-                let i = (j * 7919) % n;
-                db.append(&key(i), &val(i));
-                if j % 500 == 499 {
-                    db.commit().unwrap();
-                }
-            }
-        }
-        db.commit().unwrap();
-        // Each drain is answered at its seal's readable landing
-        // (`Maint::drain_readable`), while the seal's thread waits at
-        // the gate with the segment's envelope, and the segment work
-        // goes on to the partition's form.
-        db.flush().unwrap();
-        opener.join().unwrap();
-        let v = vault::under(&decoy).expect("a store under a cipher");
-        let (owed, paid) = (
-            v.counts.forms_owed.load(AtomicOrdering::Relaxed),
-            v.counts.forms_paid.load(AtomicOrdering::Relaxed),
-        );
-        drop(v);
-        assert!(
-            owed >= 1,
-            "{what}: premise: a form came to its envelope before its segment had one"
-        );
-        db.zpages_settle().unwrap();
-        let c = db.zpage_counts();
-        assert_eq!((c.partitions, c.form_files), (1, 1), "{what}: {c:?}");
-        let paid = vault::under(&decoy)
-            .map_or(paid, |v| v.counts.forms_paid.load(AtomicOrdering::Relaxed));
-        db.close().unwrap();
-        let db = Db::open(
-            &dir,
-            Options {
-                zpages_eager: false,
-                ..opts()
-            },
-        )
-        .unwrap();
-        let c = db.zpage_counts();
-        assert_eq!(
-            (c.attached, c.rejected_damage, c.rejected_identity),
-            (1, 0, 0),
-            "{what}: the form file the close left attached at the open: {c:?}"
-        );
-        assert_eq!(
-            paid, owed,
-            "{what}: every owed form written by its segment's persist"
-        );
-        let r = db.reader().unwrap();
-        for i in (0..n).step_by(997) {
-            let mut got = Vec::new();
-            r.read_all(&key(i), &mut |v: &[u8]| got.push(v.to_vec()))
-                .unwrap();
-            assert_eq!(got, vec![val(i)], "{what}: key {i}");
-        }
-        drop(r);
-        db.close().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-/// A form file owed to its segment's persist whose envelope fails there:
-/// a failed sync is the store's to keep, as it is where a build's own
-/// thread meets one, and any other failure leaves the form unwritten and
-/// the store as it was. Neither leaves the envelope's temp name.
-#[test]
-fn an_owed_forms_failed_sync_is_kept_and_a_failed_write_is_not() {
-    for (fails, kept) in [(1, true), (2, false)] {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-cipher-owed-fails-{fails}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let opts = Options {
-            encryption: Encryption::Cipher(vault::tests::cipher(7)),
-            partition_bytes: Some(64 << 20),
-            zpages: ZPages::Always,
-            zpages_min_bytes: 0,
-            zpages_eager: true,
-            scan_block_cache: false,
-            one_file: false,
-            ..Options::default()
-        };
-        let mut db = Db::create(&dir, opts).unwrap();
-        let gate = vault::tests::gate_persists(&dir);
-        for j in 0..20_000u32 {
-            let i = (j * 7919) % 20_000;
-            db.append(format!("k{i:08}").as_bytes(), &[b'v'; 100]);
-        }
-        db.commit().unwrap();
-        db.flush().unwrap();
-        let v = vault::under(&db.dir).expect("a store under a cipher");
-        crate::bytes::wait_for("a form owed to what the gate holds", || {
-            v.counts.forms_owed.load(AtomicOrdering::Relaxed) > 0
-        });
-        v.fail_form.store(fails, AtomicOrdering::SeqCst);
-        drop(gate);
-        let answers = [db.settle(), db.sync(), db.commit(), db.flush()];
-        assert_eq!(
-            v.fail_form.load(AtomicOrdering::SeqCst),
-            0,
-            "the premise: the envelope failed"
-        );
-        assert_eq!(v.counts.forms_paid.load(AtomicOrdering::Relaxed), 0);
-        for a in answers {
-            assert_eq!(a.is_err(), kept, "fails {fails}: {a:?}");
-        }
-        drop(v);
-        let left: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".tmp"))
-            .collect();
-        assert!(left.is_empty(), "fails {fails}: {left:?}");
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
 
 /// A merge gives each output its envelope where the output is
@@ -1031,9 +891,8 @@ fn a_merge_writing_an_envelope_holds_nothing_of_the_cache() {
 /// while they wrote is reported to them. Each is parked at an envelope
 /// (`vault::tests::gate_persists`) while the directory is marked failed
 /// as a real failure leaves it (`vault::mark_failed_dir`): the merge
-/// fails, and its failure is the next settle's answer; the seal, whose
-/// readable landing's fsync was made before the mark, fails at its
-/// envelope's and stops the queue.
+/// fails, and its failure is the next settle's answer; the seal
+/// fails at its envelope's and stops the queue.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they_wrote() {
@@ -1101,10 +960,10 @@ fn a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they
     db.commit().unwrap();
     let gate = vault::tests::gate_persists(&dir);
     db.seal().unwrap();
-    crate::bytes::wait_for(
-        "the seal's readable landing and its envelope at the gate",
-        || db.levels() != (0, 0) && vault::tests::persist_gate_reached(&dir),
-    );
+    crate::bytes::wait_for("the seal's envelope at the gate", || {
+        vault::tests::persist_gate_reached(&dir)
+    });
+    assert_eq!(db.levels(), (0, 0), "published before it was written");
     vault::mark_failed_dir(&dir);
     drop(gate);
     crate::bytes::wait_for("the seal's end", || !db.in_flight().0);
@@ -1649,14 +1508,21 @@ fn store_of_keys(name: &str, n: u32) -> Db {
 }
 
 fn store_of_keys_sealed_at(name: &str, n: u32, seal_bytes: usize) -> Db {
+    let opts = Options {
+        seal_bytes,
+        ..Options::default()
+    };
+    store_of_keys_with(name, n, opts)
+}
+
+fn store_of_keys_with(name: &str, n: u32, opts: Options) -> Db {
     let dir = std::env::temp_dir().join(format!("supdb-next-keys-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,
         Options {
             encryption: Encryption::Cipher(vault::tests::cipher(7)),
-            seal_bytes,
-            ..Options::default()
+            ..opts
         },
     )
     .unwrap();
@@ -2172,20 +2038,28 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
     db.settle().unwrap();
     let handle = db.reader().unwrap();
     let pager = db.shared.pager.clone().unwrap();
+    let hold = |on| pager.hold_evictor(on);
+    let counts = || pager.counts();
     db.scan(b"", usize::MAX, |_, _| ()).unwrap();
     // Full, with the evictor through with what the scan read.
     let mut from = 0;
     crate::bytes::wait_for("a cache full at its floor", || {
         handle.scan(&rest_key(from), 1_000, |_, _| ()).unwrap();
         from = (from + 1_000) % N;
-        pager.pressed() && !pager.crowded()
+        // The evictor held from the look on: a turn of it begun over what
+        // the scan read gives back under the commit, and the cache is full
+        // no longer.
+        hold(true);
+        let full = pager.pressed() && !pager.crowded();
+        hold(full);
+        full
     });
     for i in (0..N).step_by(50) {
         db.put(&rest_key(i), &val(i, 1));
     }
-    let (was, put) = (pager.counts(), pager::put_here());
+    let (was, put) = (counts(), pager::put_here());
     db.commit().unwrap();
-    let now = pager.counts();
+    let now = counts();
     assert!(pager.pressed(), "premise: full through the commit");
     assert_eq!(
         pager::put_here(),
@@ -2194,6 +2068,7 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
     );
     assert_eq!(now.breaths, was.breaths, "waits");
     assert_eq!(now.given_up, was.given_up + 1);
+    hold(false);
     for r in [&*db, &handle] {
         let mut i = 0;
         r.scan(b"", usize::MAX, |key, v| {
@@ -2851,4 +2726,29 @@ fn a_keys_sources_are_read_under_a_hold_of_the_cache() {
     drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A handle of a paged store has its looks at every outermost end, so a
+/// list it keeps spares none (`ends_beside_a_list`).
+#[test]
+fn a_kept_list_keeps_no_end_from_its_looks() {
+    let opts = kept_memory::clock_stands(Options::default());
+    let mut db = store_of_keys_with("kept-looks", 2_000, opts);
+    kept_memory::ends_beside_a_list(&mut db, &rest_key(7), true);
+    drop(db);
+    let dir = format!("supdb-next-keys-kept-looks-{}", std::process::id());
+    std::fs::remove_dir_all(std::env::temp_dir().join(dir)).unwrap();
+}
+
+/// Staged keys filed into a handle's list of the unsealed ones are read by no
+/// commit past a merge's landing, by the scans that walk what a rest allows
+/// (`kept_memory` has the same in the clear, and of a seal's landing).
+#[test]
+fn staged_keys_in_a_list_stay_with_who_filed_them_past_a_merge() {
+    let opts = super::kept_memory::merged_by_itself();
+    let db = store_of_keys_with("kept-filed", 3_000, opts);
+    let dir =
+        std::env::temp_dir().join(format!("supdb-next-keys-kept-filed-{}", std::process::id()));
+    super::kept_memory::staged_keys_beneath_a_merge(db, 3_000, |i| rest_key(i as u32));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

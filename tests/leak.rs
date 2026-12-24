@@ -63,7 +63,7 @@ fn a_store_life(name: &str) {
         seal_bytes: 32 << 20,
         partition_bytes: Some(64 << 20),
         scan_block_cache: true,
-        ..common::options()
+        ..common::machine_options()
     };
     let mut db = Db::create(&d, opts).unwrap();
     let keys = 20_000u32;
@@ -115,7 +115,7 @@ fn a_handed_life(name: &str) {
         seal_bytes: 1 << 20,
         partition_bytes: Some(64 << 20),
         scan_block_cache: true,
-        ..common::options()
+        ..common::machine_options()
     };
     let mut db = Db::create(&d, opts).unwrap();
     let keys = 20_000u32;
@@ -232,7 +232,7 @@ fn a_zpages_life(name: &str) {
         // The form files are found, flipped and counted in the process's
         // mappings by their names in the directory: a store of files
         // (`common::files`; `a_one_file_life` is the store in one file).
-        ..common::files(common::options())
+        ..common::files(common::machine_options())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let keys = 20_000u32;
@@ -403,8 +403,10 @@ fn a_stride_life(name: &str) {
         scan_block_cache: false,
         seal_bytes: 1 << 20,
         partition_bytes: Some(256 << 10),
+        // Room for them, whatever the machine has free.
+        memory_budget: Some(common::ROOM),
         // Its stride files by their names, as `a_zpages_life`'s.
-        ..common::files(common::options())
+        ..common::files(common::machine_options())
     };
     let keys = 12_000u32;
     let key = |k: u32| format!("k{k:06}").into_bytes();
@@ -555,7 +557,7 @@ fn a_one_file_life(name: &str) {
         seal_bytes: 256 << 10,
         partition_bytes: Some(256 << 10),
         l0_trigger: 2,
-        ..common::options()
+        ..common::machine_options()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let keys = 12_000u32;
@@ -650,7 +652,7 @@ fn a_sharing_life(name: &str, left: bool) {
         seal_max_pct: 0,
         partition_bytes: Some(256 << 10),
         scan_block_cache: true,
-        ..common::options()
+        ..common::machine_options()
     };
     let mut db = Db::create(&d, opts).unwrap();
     let keys = 20_000u32;

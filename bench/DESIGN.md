@@ -525,6 +525,9 @@ comparator wins is an open target in `ROADMAP.md`.
 - **The last sync's commits under one barrier a sync.** Damage among the
   commits of the very last sync before a crash reads as a torn tail, not as
   damage. It buys the durable ordered load a second sync it does not make.
+  A store reopened after that crash reads damage among those commits so too,
+  under every `SyncPolicy`, until a commit of its own is on the device: the
+  page header written with that commit names every commit the open replayed.
 - **The durable ordered load's drain.** Supdb's `sync` makes the run's
   segment and ordered index before it answers, a share of the load's time at
   small sizes. It buys the reads after it, which answer from a routed
@@ -552,9 +555,11 @@ comparator wins is an open target in `ROADMAP.md`.
 - **The replay's length.** The seal threshold grows with the store, and with
   it the log a killed store's open replays. It buys a bound on the bytes
   written a byte stored.
-- **The durable shuffled recovery's two syncs.** An open under
-  `SyncPolicy::Always` makes durable what it replayed before it answers. It
-  buys readers that never read a commit a power cut can still take.
+- **The recovery's syncs.** An open makes durable what it replayed before it
+  answers, under every `SyncPolicy`: a buffered arm's open after a kill
+  writes out the log its load left unsynced. It buys readers that never read
+  a commit a power cut can still take, and an open that can tell damage to a
+  synced commit from the log's end.
 - **The held log's scan after a lent burst.** The scan straight after a burst
   pays for the block forms the burst did not file. It buys the burst at the
   writer's own rate.
@@ -889,6 +894,25 @@ of each pass, and neither ends it before both have made theirs
 the ratio of their rates stands. The method is that of Bulej et al., *Duet
 Benchmarking* (2020), with one CPU for their two.
 
+Both leave their meeting alike: once both have come they sleep to one moment
+and wake by turns, one first in one round and the other in the next. The side
+that came last, were it to go straight on, would start its clock with the rest
+of its turn on the CPU and then wait out a whole one of the other's, and a
+load of two turns would read a third slower for what was done before its
+clock.
+
+A load, each of its commits and an open last a few turns or less, and the
+clock of each is less what its thread waited for the CPU, able to run, by the
+kernel's own count (`/proc/thread-self/schedstat`). By the wall an open a
+little longer than a turn waits out a whole one of the other side's, and one
+part in twenty more of work can read as twice the time. What the thread waits
+for the device or for another thread is in the time. A pass of two hundred
+milliseconds or more has the turns of both in it and is timed by the wall.
+
+A rate found slower is printed run by run, with the processor it was read on,
+and `pair.yml` makes named tests again on machines of their own: what is one
+processor's reads so there, and what is the engine's reads so on each.
+
 - **A test** is an arm, a pass and a size, run alone, so that one that failed
   can be run first. A run is one rep of it, without the machine's floors.
 - **One suite** is over both engines: the head's, or the base's where the
@@ -901,6 +925,16 @@ Benchmarking* (2020), with one CPU for their two.
   five on another. So each build is linked in forty orders
   (`scripts/cc-layouts.sh`), which costs seconds, and every function starts
   on a cache line (`scripts/duet.toml`), which the shipped build's do not.
+- **Where memory lies** is another in every run too, and on both sides alike. A
+  block lies where the ones before it left off, so a build has each at one
+  place of its page run after run, and the next, which keeps a field more or
+  is started by a longer path, has it at another: commits that changed nothing
+  a read runs were level, three and seven in a hundred slower at point reads
+  on one CPU model. So both sides are started by paths of one length, and each
+  gives up a block of every heap before it does anything, as long as the run
+  says (`duet::scatter`), which moves what comes after by up to a page. To
+  sample a layout as one samples a rate is Curtsinger and Berger's,
+  *Stabilizer* (2013).
 - **The verdict** is read after 8, 12, 18, 27 and 40 runs, by Student's t over
   the runs' log ratios: slower at one in a hundred thousand and by two in a
   hundred at least, or not slower by three in a hundred at one in a hundred.

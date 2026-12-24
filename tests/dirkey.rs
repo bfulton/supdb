@@ -621,7 +621,7 @@ fn a_store_kept_one_way_is_refused_the_other() {
 
 /// A store under a key left as a crash leaves it -- under `Always`, and
 /// under a policy that syncs only at a `sync`, after one -- with a seal in
-/// flight between its publish and its fsync, and the commits after the
+/// flight between its publish and its slot, and the commits after the
 /// last flush in its log alone: it reopens under its key with every commit
 /// it acknowledged, and commits and flushes again.
 #[cfg(target_os = "linux")]
@@ -640,7 +640,7 @@ fn a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit() 
         let n = 6_000;
         let mut db = Db::create(&dir, opts.clone()).expect("a store under a key");
         fill(&mut db, n);
-        // A seal held between its publish and its fsync, and commits after
+        // A seal held between its publish and its slot, and commits after
         // it in the log alone.
         db.hold_seal_durable(true);
         for i in (0..n).step_by(5) {

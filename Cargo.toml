@@ -82,9 +82,12 @@ loom = "0.7.3"
 # atomics are the model checker's (`src/sync.rs`). `supdb_cover` is set by
 # scripts/cover.sh for its instrumented build, whose profiler runtime writes
 # the profile through libc and whose counters stand between the litmus
-# tests' stores and loads.
+# tests' stores and loads. `supdb_guided` is set by scripts/guided.sh for
+# its fuzzers' build, in which every checksum matches (`block::GUIDED_SUM`):
+# a name of its own, since a crate that fuzzes itself sets `fuzzing` for
+# what it depends on too.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(supdb_emulated)', 'cfg(supdb_tsan)', 'cfg(supdb_cover)', 'cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(supdb_emulated)', 'cfg(supdb_tsan)', 'cfg(supdb_cover)', 'cfg(supdb_guided)', 'cfg(loom)'] }
 unsafe_op_in_unsafe_fn = "deny"
 
 [profile.release]

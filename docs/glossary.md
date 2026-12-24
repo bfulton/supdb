@@ -65,8 +65,10 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   own index (`Blob` reads one, `SegmentWriter` writes one).
 - **superblock.** A segment's first 4,096 bytes: a header, written twice,
   and an extension that says where every region lies (`format::SUPER`).
-- **records first.** The order of a segment a store writes: superblock, key
-  section, blocks, block table (`Layout::RecordsFirst`).
+- **records first.** The order of a segment whose runs lie mostly in its
+  records: superblock, key section, blocks, block table
+  (`Layout::RecordsFirst`). A seal and a merge write the blocks ahead of the
+  key section where they outweigh its records (`Layout::RecordsHeld`).
 - **magic.** The bytes at the head of a file that say what it is and at
   which version (`format::MAGIC`).
 - **key section.** The index: header, records, fence, directory, hash table
@@ -230,11 +232,12 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **landing.** Installing the output of a seal or a merge in the state. A
   seal lands twice: *readable*, when its segments are published, and
   *durable*, when their syncs have returned and a manifest names them. Seals
-  land in the order they were handed (`Maint::land_front_readable`,
+  land in the order they were handed (`Maint::step_front`,
   `Db::land_seal`).
 - **the segment work.** The background thread that changes the set of
   segments: landings, merges, promotions, manifests (`Maint`).
-- **settle.** (1) Wait for the seals and merges in flight (`Db::settle`).
+- **settle.** (1) Wait for the seals and merges in flight, and merge what
+  was put off and what is due by its deletes (`Db::settle`).
   (2) File recent writes into the block cache (`Reader::settle_pending`,
   `tests/settle.rs`).
 - **retire.** Take out of use what something newer has replaced
@@ -250,8 +253,9 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   run's name fails, the name is given a second entry, the *guard*
   `<name>.guard`, and the directory is synced again; an open gives a guarded
   file its name back. Where that fails too the failure is kept, and the
-  empty file `dir-lost` tells the next open (`Db::guard_names`,
-  `DIR_LOST_MARK`).
+  empty file `dir-lost` tells the next open, which makes the names anew
+  (`Db::guard_names`, `vault::DIR_LOST_MARK`). Any other failed sync of the
+  directory leaves `dir-lost` at once (`vault::sync_dir`).
 
 ## The manifest and the open
 

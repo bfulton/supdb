@@ -211,6 +211,11 @@ fn a_forked_childs_copy_of_a_store_is_refused_and_takes_nothing_of_its_parents()
     }
 }
 
+/// What a refused child is told of how one goes on.
+#[cfg(target_os = "linux")]
+const GO_ON: &str =
+    "a child that is to open a store is forked once its parent has closed every one";
+
 /// The calls of a store's that promise durability; the last is none, a
 /// child whose first is the drop.
 #[cfg(target_os = "linux")]
@@ -220,7 +225,7 @@ const CALLS: [fn(&mut Db) -> supdb::Result<()>; 6] = [
     |db| db.sync(),
     |db| db.flush(),
     |db| db.seal(),
-    |_| Err(supdb::Error::from(std::io::Error::other("forked from"))),
+    |_| Err(supdb::Error::from(std::io::Error::other(GO_ON))),
 ];
 
 /// What the store has open, and which threads beside it, as it is forked.
@@ -316,9 +321,9 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
             let _ = go_r.read(&mut [0u8]);
             let mut step = 1;
             let mut refused = |r: supdb::Result<()>| {
-                if !r.is_err_and(|e| e.to_string().contains("forked from")) {
+                if !r.is_err_and(|e| e.to_string().contains(GO_ON)) {
                     // SAFETY: ends the child, with what it was at.
-                    unsafe { libc::_exit(step) };
+                    unsafe { common::leave_child(step) };
                 }
                 step += 1;
             };
@@ -338,7 +343,7 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
             }
         }));
         // SAFETY: ends the child.
-        unsafe { libc::_exit(if ran.is_ok() { SAID } else { 99 }) };
+        unsafe { common::leave_child(if ran.is_ok() { SAID } else { 99 }) };
     }
     for i in 1..5 {
         batch(&mut db, i, b"parent").unwrap();
@@ -447,7 +452,7 @@ fn a_forked_child_opens_a_store_its_parent_has_closed() {
                 std::mem::forget(kept);
             }));
             // SAFETY: ends the child.
-            unsafe { libc::_exit(if ran.is_ok() { SAID } else { 99 }) };
+            unsafe { common::leave_child(if ran.is_ok() { SAID } else { 99 }) };
         }
         db.close().unwrap();
         go_w.write_all(&[1]).unwrap();
@@ -522,7 +527,7 @@ fn a_forked_child_keeps_stores_beside_its_parents_handle_on_a_closed_one() {
             assert!(e.is_err(), "the parent's handle read in the child");
         }));
         // SAFETY: as above.
-        unsafe { libc::_exit(if ran.is_ok() { SAID } else { 99 }) };
+        unsafe { common::leave_child(if ran.is_ok() { SAID } else { 99 }) };
     }
     whole(&r, 1);
     let mut status = 0;
@@ -578,7 +583,7 @@ fn a_forked_childs_segment_writer_is_refused_where_no_store_was_opened() {
         let end = w.finish(1).is_err();
         // SAFETY: ends the child.
         unsafe {
-            libc::_exit(if put && end {
+            common::leave_child(if put && end {
                 SAID
             } else {
                 i32::from(!put) + 2 * i32::from(!end)
@@ -594,5 +599,143 @@ fn a_forked_childs_segment_writer_is_refused_where_no_store_was_opened() {
     assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
     assert!(whole == std::fs::read(&p).unwrap(), "the child wrote it");
     assert_eq!(status, DONE, "the child's calls");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Another program's `flock` on a closed store's directory: held shared, as
+/// a backup's, it keeps no open out; held exclusive, it is not told from a
+/// store's whose `LOCK` was removed, and the refusal names the directory's
+/// lock and not `LOCK`, which nobody else holds.
+#[test]
+fn another_programs_lock_on_the_directory_is_not_said_to_be_the_stores() {
+    let d = common::scratch("dir-flock");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    db.put(b"a", b"1");
+    db.commit().unwrap();
+    db.close().unwrap();
+    let dir = std::fs::File::open(&d).unwrap();
+    dir.lock_shared().unwrap();
+    for _ in 0..2 {
+        let db = Db::open(&d, common::options()).expect("beside a shared lock");
+        let e = Db::open(&d, common::options()).err().expect("two opens");
+        assert!(e.to_string().contains("LOCK is held"), "{e}");
+        db.close().unwrap();
+    }
+    dir.unlock().unwrap();
+    dir.lock().unwrap();
+    let e = Db::open(&d, common::options()).err().expect("exclusive");
+    assert_eq!(e.kind(), supdb::ErrorKind::Locked);
+    let said = e.to_string();
+    assert!(
+        said.contains("directory of the store") && !said.contains("LOCK is held"),
+        "{e}"
+    );
+    dir.unlock().unwrap();
+    drop(Db::open(&d, common::options()).expect("the lock given up"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store opened, or made, beside another program's shared lock on its
+/// directory takes the lock for itself once the program has given it up, at
+/// the next flush, log file or run closed: with `LOCK` removed by hand, no
+/// second open gets in. Before that, while the program still has it, each
+/// ask leaves the program's lock and the store as they were.
+#[test]
+fn a_store_opened_beside_a_shared_lock_lets_no_second_open_in_once_it_is_gone() {
+    let batch = |db: &mut Db, ordered: bool| {
+        for i in 0..200u32 {
+            let i = if ordered { 1_000 + i } else { 999 - i };
+            db.put(format!("k{i:06}").as_bytes(), &[7; 100]);
+        }
+        db.commit().unwrap();
+    };
+    for (made, by) in [
+        (false, "flush"),
+        (true, "flush"),
+        (false, "log"),
+        (false, "run"),
+    ] {
+        let d = common::scratch(&format!("dir-shared-{made}-{by}"));
+        let opts = supdb::Options {
+            direct_ingest: by == "run",
+            direct_puts: by == "run",
+            seal_rotates_wal: by == "log",
+            ..common::options()
+        };
+        std::fs::create_dir_all(&d).unwrap();
+        if !made {
+            Db::create(&d, opts.clone()).unwrap().close().unwrap();
+        }
+        let program = std::fs::File::open(&d).unwrap();
+        program.lock_shared().unwrap();
+        let mut db = match made {
+            true => Db::create(&d, opts.clone()).unwrap(),
+            false => Db::open(&d, opts.clone()).unwrap(),
+        };
+        db.put(b"a", b"1");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let beside = std::fs::File::open(&d).unwrap();
+        beside
+            .try_lock_shared()
+            .expect("the store keeps no lock it was not given");
+        drop(beside);
+        let closed = |db: &Db| {
+            (
+                db.seal_waits().wal_rotations,
+                db.runs_unsynced().0.is_some(),
+            )
+        };
+        batch(&mut db, by == "run");
+        drop(program);
+        let before = closed(&db);
+        match by {
+            "flush" => db.flush().unwrap(),
+            _ => db.seal().unwrap(),
+        }
+        match by {
+            "log" => assert!(closed(&db).0 > before.0, "premise: a log file closed"),
+            "run" => assert!(before.1, "premise: a run stands"),
+            _ => {}
+        }
+        std::fs::remove_file(d.join("LOCK")).unwrap();
+        let e = Db::open(&d, opts)
+            .err()
+            .expect("a second open beside the first");
+        assert!(e.to_string().contains("`LOCK` file was removed"), "{e}");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// `LOCK` removed by hand under an open store: the next open makes the name
+/// again, and is refused by the lock on the directory, with the store left
+/// writing alone. Its close gives both up.
+#[test]
+fn a_lock_file_removed_by_hand_lets_no_second_open_in() {
+    let d = common::scratch("lock-removed");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    db.put(b"a", b"1");
+    db.commit().unwrap();
+    std::fs::remove_file(d.join("LOCK")).unwrap();
+    for _ in 0..2 {
+        let e = Db::open(&d, common::options())
+            .err()
+            .expect("a second open beside the first");
+        assert!(e.to_string().contains("`LOCK` file was removed"), "{e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Locked);
+    }
+    db.put(b"b", b"2");
+    db.commit().unwrap();
+    db.close().unwrap();
+    let db = Db::open(&d, common::options()).expect("once the first has closed");
+    for (k, v) in [(b"a", b"1"), (b"b", b"2")] {
+        let mut got = Vec::new();
+        db.read_all(k, common::vf(&mut |b| got.extend_from_slice(b)))
+            .unwrap();
+        assert_eq!(got, v);
+    }
+    db.crash();
+    drop(Db::open(&d, common::options()).expect("once the holder crashed"));
     let _ = std::fs::remove_dir_all(&d);
 }

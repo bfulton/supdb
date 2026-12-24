@@ -42,8 +42,32 @@ fn opts(pieces: usize, partition: usize) -> Options {
         upkeep: Upkeep::Inline,
         // In core: no form file and no controller on a clock.
         zpages: ZPages::Off,
-        ..budget_stated()
+        ..pinned()
     }
+}
+
+/// Waits until this thread is the process's only one, allocating nothing, and
+/// looks seldom, since the looks are counted. A seal's thread frees blocks this
+/// one allocated, which are back in this one's heap once it has exited: a
+/// landing begun before then met one heap or another, and the allocator's
+/// counts with it, and took the landing's two steps apart or together.
+#[inline(never)]
+fn alone() {
+    for _ in 0..3_000 {
+        // SAFETY: a zeroed `stat` is a value of it, and the path is a C string.
+        let links = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            assert_eq!(libc::stat(c"/proc/self/task".as_ptr(), &mut st), 0);
+            st.st_nlink
+        };
+        // The directory's own two links, and one a thread.
+        if links <= 3 {
+            return;
+        }
+        // SAFETY: no memory of ours.
+        unsafe { libc::usleep(20_000) };
+    }
+    panic!("a thread of the store's did not exit within a minute");
 }
 
 /// `rounds` rounds of rewrites, seals and scans over `db`: what the
@@ -64,6 +88,7 @@ fn rounds(db: &mut Db, order: &[u64], per: usize, val: &[u8]) -> u64 {
         // the scan: inline, a landing falls at whichever of the writer's
         // operations finds the seal's thread done, and the scan reads
         // what has landed.
+        alone();
         db.settle().expect("the round settles");
         seen += db
             .scan(&key(chunk[0]), 100, |_, v| {
@@ -78,12 +103,14 @@ fn rounds(db: &mut Db, order: &[u64], per: usize, val: &[u8]) -> u64 {
 }
 
 /// The engine's defaults with the count's pins (scripts/cost.sh) as
-/// options: every seed the store draws (`SUPDB_HASH_SEED`) and its threads
-/// kept from sleeping (`SUPDB_IDLE_SLEEP=off`), read by the suite.
+/// options: every seed the store draws (`SUPDB_HASH_SEED`), its threads
+/// kept from sleeping (`SUPDB_IDLE_SLEEP=off`) and the memory it is sized by
+/// (`SUPDB_MEMORY_BUDGET`), read by the suite.
 fn pinned() -> Options {
     Options {
         hash_seed: supdb_bench::engines::hash_seed_env(),
         idle_sleep: supdb_bench::engines::idle_sleep_env(),
+        memory_budget: supdb_bench::engines::memory_budget_env(),
         ..Options::default()
     }
 }
@@ -97,18 +124,6 @@ fn idle_said() {
             "supdb-idle off=1 sleeps={}",
             supdb::db::idle_process_sleeps()
         );
-    }
-}
-
-/// The platform's memory stated rather than read (`Options::memory_budget`):
-/// read from the cgroup's files on a period, the budget and the group's
-/// refaults are counted by where the period falls. Sixteen gibibytes, about
-/// the memory of the hosts the count runs on, since what the store sizes by
-/// the memory is sized by this.
-fn budget_stated() -> Options {
-    Options {
-        memory_budget: Some(16 << 30),
-        ..pinned()
     }
 }
 
