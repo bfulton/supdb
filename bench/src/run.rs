@@ -2141,19 +2141,28 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
     }
     for (workload, r) in one.recoveries() {
         s.push(workload, sz, arm, g, ("open_ms", "ms"), r.open_ms);
+        if let Some(n) = r.open_read_bytes {
+            s.push(workload, sz, arm, g, ("open_read_bytes", "B"), n as f64);
+        }
         if let Some(us) = r.first_read_us {
             s.push(workload, sz, arm, g, ("first_read_us", "µs"), us);
+        }
+        for (q, x) in r.restarted() {
+            s.push(workload, sz, arm, g, q, x);
         }
         if let Some(n) = r.unrecovered_batches {
             let q = ("unrecovered_batches", "batches");
             s.push(workload, sz, arm, g, q, n as f64);
         }
         for (q, c) in r.colds() {
-            let (ms, by, first) = cold_quantities(q);
+            let [ms, by, first, restart] = cold_quantities(q);
             s.push(workload, sz, arm, g, (ms, "ms"), c.ms);
             s.push(workload, sz, arm, g, (by, "B"), c.read_bytes as f64);
             if let Some(us) = c.first_read_us {
                 s.push(workload, sz, arm, g, (first, "µs"), us);
+            }
+            if let Some(ms) = c.restart_ms {
+                s.push(workload, sz, arm, g, (restart, "ms"), ms);
             }
         }
         for (q, v) in r.replayed_quantities() {
@@ -3087,13 +3096,19 @@ pub struct SnapshotHeld {
 }
 
 /// What one recovery read (`recover_store`): the open of a store its
-/// writer was killed over, and the first point read through it.
+/// writer was killed over, by a process started for it, and the first
+/// operations through it.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Recovered {
     /// Milliseconds from the open's call to its return: whatever the
     /// engine does to make the store it finds the store that was
     /// acknowledged.
     open_ms: f64,
+    /// The bytes the opening process read from the device meanwhile: what
+    /// the dead one had kept out of the page cache, as supdb does the log
+    /// it has synced. Absent from a ledger written before it.
+    #[serde(default)]
+    open_read_bytes: Option<u64>,
     /// Microseconds of the first point read through the opened store, of
     /// the last key the dead process committed; none where the store did
     /// not hold that key, a buffered arm's whose last batches went with
@@ -3103,7 +3118,11 @@ pub struct Recovered {
     /// acknowledged that the opened store does not hold, the newest of
     /// them. A durable arm that lost one fails the pass instead.
     unrecovered_batches: Option<u64>,
-    /// The recovered store closed and opened again cold under the arm's
+    /// The operations after the first read, and the restart they end
+    /// (`Restart`). Absent from a ledger written before it.
+    #[serde(default)]
+    restart: Option<Restart>,
+    /// A copy of the store as the kill left it opened cold under the arm's
     /// own options (`cold_open`): none off Linux, where no file is
     /// dropped from the page cache. Absent from a ledger written before
     /// it.
@@ -3126,6 +3145,25 @@ pub struct Recovered {
     replayed: Option<[u64; 3]>,
 }
 
+/// The first operations of a reopened store after its first read, in the
+/// order they run (`reopen_into`), and the time all of them and the open
+/// took. An engine that answers its open's call before its recovery is done
+/// pays for the rest in one of these, and in their sum wherever it lies.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Restart {
+    /// Microseconds a read of the first `EARLY_READS` of keys drawn at
+    /// random.
+    early_read_us: f64,
+    /// Microseconds of the first scan, of the plan's entries (`scan_len`)
+    /// from the middle of the store.
+    first_scan_us: f64,
+    /// Microseconds of the first commit, the plan's batch of updates under
+    /// the arm's guarantee.
+    first_commit_us: f64,
+    /// Milliseconds of the open, the first read and the three above.
+    restart_ms: f64,
+}
+
 /// One cold open (`cold_open`): its wall, the bytes the process read
 /// from the device while it ran, and the first point read through the
 /// store it opened, timed on its own.
@@ -3138,6 +3176,10 @@ pub struct ColdOpen {
     /// runs beside it. Absent from a ledger written before it.
     #[serde(default)]
     first_read_us: Option<f64>,
+    /// Milliseconds of the open and the first operations after it
+    /// (`Restart::restart_ms`). Absent from a ledger written before it.
+    #[serde(default)]
+    restart_ms: Option<f64>,
 }
 
 /// The quantities of what a recovery's open replayed (`Recovered::replayed`).
@@ -3148,6 +3190,19 @@ const REPLAYED: [&str; 3] = [
 ];
 
 impl Recovered {
+    /// The operations after the first read and the restart, by quantity and
+    /// unit.
+    fn restarted(&self) -> impl Iterator<Item = ((&'static str, &'static str), f64)> {
+        self.restart.into_iter().flat_map(|r| {
+            [
+                (("early_read_us", "µs"), r.early_read_us),
+                (("first_scan_us", "µs"), r.first_scan_us),
+                (("first_commit_us", "µs"), r.first_commit_us),
+                (("restart_ms", "ms"), r.restart_ms),
+            ]
+        })
+    }
+
     /// What the open replayed, by quantity, where the engine says.
     fn replayed_quantities(&self) -> impl Iterator<Item = (&'static str, u64)> {
         self.replayed
@@ -3168,26 +3223,29 @@ impl Recovered {
     }
 }
 
-/// The quantities of a cold open, its time, its bytes and its first read:
-/// under the arm's own options, with the check of the key sections off, or
-/// with it made at a piece's first read.
-fn cold_quantities(check: Option<supdb::KeyCheck>) -> (&'static str, &'static str, &'static str) {
+/// The quantities of a cold open, its time, its bytes, its first read and
+/// the restart it began: under the arm's own options, with the check of the
+/// key sections off, or with it made at a piece's first read.
+fn cold_quantities(check: Option<supdb::KeyCheck>) -> [&'static str; 4] {
     match check {
-        None | Some(supdb::KeyCheck::AtOpen) => (
+        None | Some(supdb::KeyCheck::AtOpen) => [
             "cold_open_ms",
             "cold_open_read_bytes",
             "cold_open_first_read_us",
-        ),
-        Some(supdb::KeyCheck::Never) => (
+            "cold_restart_ms",
+        ],
+        Some(supdb::KeyCheck::Never) => [
             "cold_open_noverify_ms",
             "cold_open_noverify_read_bytes",
             "cold_open_noverify_first_read_us",
-        ),
-        Some(supdb::KeyCheck::AtFirstRead) => (
+            "cold_restart_noverify_ms",
+        ],
+        Some(supdb::KeyCheck::AtFirstRead) => [
             "cold_open_firstread_ms",
             "cold_open_firstread_read_bytes",
             "cold_open_firstread_first_read_us",
-        ),
+            "cold_restart_firstread_ms",
+        ],
     }
 }
 
@@ -3343,18 +3401,27 @@ impl OnePass {
         }
         for (workload, r) in self.recoveries() {
             v.push((format!("{workload} open_ms"), r.open_ms));
+            if let Some(n) = r.open_read_bytes {
+                v.push((format!("{workload} open_read_bytes"), n as f64));
+            }
             if let Some(us) = r.first_read_us {
                 v.push((format!("{workload} first_read_us"), us));
+            }
+            for ((q, _), x) in r.restarted() {
+                v.push((format!("{workload} {q}"), x));
             }
             if let Some(n) = r.unrecovered_batches {
                 v.push((format!("{workload} unrecovered_batches"), n as f64));
             }
             for (q, c) in r.colds() {
-                let (ms, by, first) = cold_quantities(q);
+                let [ms, by, first, restart] = cold_quantities(q);
                 v.push((format!("{workload} {ms}"), c.ms));
                 v.push((format!("{workload} {by}"), c.read_bytes as f64));
                 if let Some(us) = c.first_read_us {
                     v.push((format!("{workload} {first}"), us));
+                }
+                if let Some(ms) = c.restart_ms {
+                    v.push((format!("{workload} {restart}"), ms));
                 }
             }
             for (q, x) in r.replayed_quantities() {
@@ -5715,20 +5782,19 @@ fn crash_load(
 /// from a durable arm's store; a key of the staged tail; and a timed read
 /// of the last committed key, `got` bytes, that does not agree with what
 /// this read of the last batch.
-fn unrecovered_w<const N: usize>(
+fn unrecovered<const N: usize>(
     e: &mut dyn Engine,
-    who: &str,
-    size: u64,
-    plan: &Plan,
+    spec: &ReopenSpec,
+    km: &KeyMap,
     perm: Option<&Permutation>,
-    durable: bool,
     got: usize,
 ) -> Result<u64, String> {
     let mut kb = [0u8; N];
-    let km = plan.keymap(size);
-    let batch = plan.batch as u64;
+    let (size, value_size, batch) = (spec.size, spec.value_size, spec.batch as u64);
+    let who = format!("{} at {size}: {}", spec.arm, spec.workload());
+    let durable = engines::guarantee(&spec.arm) == Some(Guarantee::Durable);
     let batches = size.div_ceil(batch);
-    let whole = [plan.value_size; 2];
+    let whole = [value_size; 2];
     // The first batch the store does not hold; `batches` while it holds
     // every one so far.
     let mut held = batches;
@@ -5750,8 +5816,8 @@ fn unrecovered_w<const N: usize>(
         } else {
             return Err(format!(
                 "{who} holds batch {b} in part: its first and last keys read back {} and {} \
-                 bytes of {}",
-                read[0], read[1], plan.value_size
+                 bytes of {value_size}",
+                read[0], read[1]
             ));
         }
     }
@@ -5762,7 +5828,7 @@ fn unrecovered_w<const N: usize>(
              kill, from batch {held}"
         ));
     }
-    let hit = got == plan.value_size;
+    let hit = got == value_size;
     if hit != (lost == 0) || (!hit && got != 0) {
         return Err(format!(
             "{who} read {got} bytes for the last key committed before the kill, with {lost} of \
@@ -5781,29 +5847,230 @@ fn unrecovered_w<const N: usize>(
     Ok(lost)
 }
 
-/// `unrecovered_w` at the keys' width, chosen once.
-fn unrecovered(
-    e: &mut dyn Engine,
-    who: &str,
+/// The reads of keys drawn at random that a reopened store's first read is
+/// followed by (`reopen_into`).
+const EARLY_READS: usize = 100;
+
+/// What the reopening process prints before what it read.
+const REOPENED: &str = "reopened: ";
+
+/// The checks of the key sections a store is opened cold under, by the place
+/// a spec names: the arm's own, and for a supdb arm none, and one made at a
+/// piece's first read.
+const CHECKS: [Option<supdb::KeyCheck>; 3] = [
+    None,
+    Some(supdb::KeyCheck::Never),
+    Some(supdb::KeyCheck::AtFirstRead),
+];
+
+/// An open's spec, as the pass writes it and as the open's own process reads
+/// it (`reopen_apart`, `reopen_child`).
+#[derive(Clone, Serialize, Deserialize)]
+struct ReopenSpec {
+    arm: String,
+    dir: PathBuf,
     size: u64,
-    plan: &Plan,
-    perm: Option<&Permutation>,
-    durable: bool,
+    sizing: engines::Sizing,
+    batch: usize,
+    value_size: usize,
+    compress: f64,
+    scan_len: usize,
+    shuffled: bool,
+    #[serde(default)]
+    keys: KeyShape,
+    /// The open's check of the key sections, by its place in `CHECKS`.
+    check: usize,
+}
+
+impl ReopenSpec {
+    fn workload(&self) -> &'static str {
+        if self.shuffled {
+            RECOVER_SHUFFLED
+        } else {
+            RECOVER
+        }
+    }
+}
+
+/// What an open in a process of its own read (`reopen_into`).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Reopened {
+    open_ms: f64,
+    /// The bytes the process read from the device while it opened.
+    read_bytes: u64,
+    /// The bytes the first read answered, and its time.
     got: usize,
-) -> Result<u64, String> {
-    by_width!(
-        plan.keys.key_len(),
-        unrecovered_w::<N>(e, who, size, plan, perm, durable, got)
-    )
+    first_read_us: f64,
+    restart: Restart,
+    /// The early reads that found their key's value.
+    hits: usize,
+    /// The batches the store did not hold (`unrecovered`).
+    lost: u64,
+    replayed: Option<[u64; 3]>,
+}
+
+/// The reopening process, `bench reopen SPEC`: one store opened under its
+/// arm's options with the clock around the open, and the first operations
+/// through it. A process of its own because a restart is one: what an engine
+/// allocates at its open costs, in a process that has run a day of passes,
+/// what that process's heap makes of it. LMDB clears three megabytes, and its
+/// open of one store read three times as long in one run's heap as in
+/// another's (`bench/EVIDENCE.md`, "A restart is a process of its own").
+pub fn reopen_child(spec_path: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(spec_path)
+        .map_err(|e| format!("the reopen's spec {}: {e}", spec_path.display()))?;
+    let spec: ReopenSpec =
+        serde_json::from_str(&text).map_err(|e| format!("the reopen's spec: {e}"))?;
+    let km = KeyMap::new(spec.keys, spec.size);
+    let read = by_width!(km.width(), reopen_into::<N>(&spec, &km))?;
+    let text = serde_json::to_string(&read).map_err(|e| format!("what the reopen read: {e}"))?;
+    writeln!(std::io::stdout(), "{REOPENED}{text}").map_err(|e| e.to_string())
+}
+
+/// The open and the first operations after it, each timed alone: a read of
+/// the last key the dead process committed, `EARLY_READS` reads of keys drawn
+/// at random, a scan from the middle of the store, and the commit of a batch
+/// of updates. Everything the harness needs is drawn before the open. Then,
+/// outside the clock, the store is held to what the dead process was
+/// acknowledged (`unrecovered`) and the operations to what they answered: a
+/// store that holds every batch has a value for every early read, and a scan
+/// made again visits what the first did.
+fn reopen_into<const N: usize>(spec: &ReopenSpec, km: &KeyMap) -> Result<Reopened, String> {
+    let perm = spec.shuffled.then(|| Permutation::new(spec.size, 0x5EED));
+    let key = |i: u64| {
+        let mut kb = [0u8; N];
+        km.key_into(load_key(perm.as_ref(), i), &mut kb);
+        kb
+    };
+    let last = key(spec.size.saturating_sub(1));
+    let mut rng = Rng::new(0xEA51);
+    let early: Vec<[u8; N]> = (0..EARLY_READS)
+        .map(|_| key(rng.below(spec.size)))
+        .collect();
+    let mut from = [0u8; N];
+    km.key_into(spec.size / 2, &mut from);
+    let payload = Payload::new(spec.value_size, spec.compress, 0xE1);
+    let mut vrng = Rng::new(0xE1);
+    let mut updates = Batch::with_capacity(spec.batch, payload.value_size());
+    for _ in 0..spec.batch {
+        let i = inside_batch(rng.below(spec.size), spec.batch as u64, spec.size);
+        updates.push(&key(i), payload.get(&mut vrng));
+    }
+    let us = |t: Instant| t.elapsed().as_secs_f64() * 1e6;
+
+    let io0 = IoCounters::read_now();
+    let t = Instant::now();
+    let mut e = engines::reopen_sized_with(&spec.arm, &spec.dir, &spec.sizing, CHECKS[spec.check])?;
+    let open_ms = us(t) / 1e3;
+    let read_bytes = IoCounters::read_now().since(&io0).read_bytes;
+    let t = Instant::now();
+    let got = e.get(&last)?;
+    let first_read_us = us(t);
+    let mut hits = 0;
+    let t = Instant::now();
+    for k in &early {
+        hits += usize::from(e.get(k)? == spec.value_size);
+    }
+    let early_us = us(t);
+    let t = Instant::now();
+    let scanned = e.range(&from, spec.scan_len)?;
+    let first_scan_us = us(t);
+    let t = Instant::now();
+    updates.flush_updates(e.as_mut())?;
+    let first_commit_us = us(t);
+
+    let replayed = e
+        .replayed()
+        .map(|r| [r.log_bytes, r.table_bytes, r.seal_threshold]);
+    let lost = unrecovered::<N>(e.as_mut(), spec, km, perm.as_ref(), got)?;
+    let again = e.range(&from, spec.scan_len)?;
+    if got == spec.value_size && again != scanned {
+        return Err(format!(
+            "{} at {}: the first scan of a reopened store visited {scanned} bytes, and the same \
+             scan later {again}",
+            spec.arm, spec.size
+        ));
+    }
+    drop(e);
+    Ok(Reopened {
+        open_ms,
+        read_bytes,
+        got,
+        first_read_us,
+        restart: Restart {
+            early_read_us: early_us / EARLY_READS as f64,
+            first_scan_us,
+            first_commit_us,
+            restart_ms: open_ms
+                + (first_read_us + early_us + first_scan_us + first_commit_us) / 1e3,
+        },
+        hits,
+        lost,
+        replayed,
+    })
+}
+
+/// A key of `i`'s batch that is neither its first nor its last, the two the
+/// check of a recovered store reads (`unrecovered`): an update of it says
+/// nothing of what the kill took.
+fn inside_batch(i: u64, batch: u64, size: u64) -> u64 {
+    let first = i / batch * batch;
+    let (low, high) = (first + 1, (first + batch).min(size).saturating_sub(2));
+    if low <= high {
+        i.clamp(low, high)
+    } else {
+        1
+    }
+}
+
+/// `spec`'s open in a process of its own: this binary again, `bench reopen
+/// SPEC`, and what it read. The process ends with its store closed.
+fn reopen_apart(spec: &ReopenSpec) -> Result<Reopened, String> {
+    let (arm, size) = (&spec.arm, spec.size);
+    let spec_path = PathBuf::from(format!("{}.reopen.json", spec.dir.display()));
+    let text = serde_json::to_vec(spec).map_err(|e| format!("the reopen's spec: {e}"))?;
+    std::fs::write(&spec_path, text).map_err(|e| format!("writing the reopen's spec: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("this binary's own path: {e}"))?;
+    let out = std::process::Command::new(&exe)
+        .arg("reopen")
+        .arg(&spec_path)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .map_err(|e| format!("spawning the reopen's process: {e}"))?;
+    let _ = std::fs::remove_file(&spec_path);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let read = said.lines().rev().find_map(|l| l.strip_prefix(REOPENED));
+    let Some(read) = read.filter(|_| out.status.success()) else {
+        return Err(format!(
+            "the reopen of {arm} at {size} keys failed in its own process ({})",
+            out.status
+        ));
+    };
+    let read: Reopened =
+        serde_json::from_str(read).map_err(|e| format!("what the reopen of {arm} read: {e}"))?;
+    if read.lost == 0 && read.got == spec.value_size && read.hits != EARLY_READS {
+        return Err(format!(
+            "{arm} at {size}: a reopened store that holds every batch answered {} of its first \
+             {EARLY_READS} reads",
+            read.hits
+        ));
+    }
+    Ok(read)
 }
 
 /// One recovery workload: the store a killed process left (`crash_load`),
-/// opened under the arm's own options with the clock around the open, and
-/// then around one point read of the last key the process committed. The
-/// open draws its tables from a primed pool, as every store a pass opens
-/// does.
+/// opened under the arm's own options by a process started for it
+/// (`reopen_apart`), with the clock around the open, around one point read
+/// of the last key the dead process committed, and around the first
+/// operations after it. The open draws its tables from a primed pool, as
+/// every store a pass opens does.
 ///
-/// Then, outside the clock, the store is held to what was acknowledged, a
+/// Copies of the store as the kill left it are then opened cold, one under
+/// each check of the key sections (`cold_open`): made before the open above,
+/// which writes to the store it opens, and by a commit and a close as well.
+///
+/// Outside the clock every opened store is held to what was acknowledged, a
 /// batch at a time by its first and last key. Under either guarantee the
 /// batches it holds are a prefix of the ones acknowledged, each whole, and
 /// no key of the staged tail is there: a batch in part, a batch behind a
@@ -5820,7 +6087,7 @@ fn unrecovered(
 /// the same way: the held log's arm loses every batch no seal's manifest
 /// covered and no spill wrote, which is its whole shuffled load at a rung
 /// that seals nothing, and that is the quantity and no failure.
-fn recover_store_w<const N: usize>(
+fn recover_store(
     arm: &str,
     dir: &Path,
     size: u64,
@@ -5828,83 +6095,87 @@ fn recover_store_w<const N: usize>(
     plan: &Plan,
     shuffled: bool,
 ) -> Result<Recovered, String> {
-    let workload = if shuffled { RECOVER_SHUFFLED } else { RECOVER };
     let durable = engines::guarantee(arm) == Some(Guarantee::Durable);
     let _ = std::fs::remove_dir_all(dir);
     crash_load(arm, dir, size, map_gb, plan, shuffled)?;
-    let perm = shuffled.then(|| Permutation::new(size, 0x5EED));
-    let mut kb = [0u8; N];
-    plan.keymap(size)
-        .key_into(load_key(perm.as_ref(), size.saturating_sub(1)), &mut kb);
+    let linux = cfg!(target_os = "linux");
+    let killed = linux.then(|| store_copy(dir, "killed")).transpose()?;
+    let spec = ReopenSpec {
+        arm: arm.to_string(),
+        dir: dir.to_path_buf(),
+        size,
+        sizing: pass_sizing(plan, size, map_gb, plan.value_size as u64),
+        batch: plan.batch,
+        value_size: plan.value_size,
+        compress: plan.compress,
+        scan_len: plan.scan_len,
+        shuffled,
+        keys: plan.keys,
+        check: 0,
+    };
     prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
-    phase_mark(arm, workload, "start");
-    let t = Instant::now();
-    let mut e = engines::reopen_sized(
-        arm,
-        dir,
-        &pass_sizing(plan, size, map_gb, plan.value_size as u64),
-    )?;
-    let open_s = t.elapsed().as_secs_f64();
-    let replayed = e
-        .replayed()
-        .map(|r| [r.log_bytes, r.table_bytes, r.seal_threshold]);
-    let t = Instant::now();
-    let got = e.get(&kb)?;
-    let first_s = t.elapsed().as_secs_f64();
-    phase_mark(arm, workload, "end");
-    let who = format!("{arm} at {size}: {workload}");
-    let lost = unrecovered(e.as_mut(), &who, size, plan, perm.as_ref(), durable, got)?;
-    let hit = got == plan.value_size;
-    drop(e);
-    release_freed_memory();
+    phase_mark(arm, spec.workload(), "start");
+    let read = reopen_apart(&spec)?;
+    phase_mark(arm, spec.workload(), "end");
     // The crashed writer's open and this one ran under the pass's sizing
     // both, as the opens of every other workload do.
     engines::opened_alike(arm, dir)?;
-    // The recovered store opened again cold, under the arm's own options
-    // and, for a supdb arm, with the check of the key sections off and
-    // with it made at a piece's first read, in an order that turns from
-    // one recovery to the next; each reads back the key the timed read
-    // read, the same answer or the open is refused. Each open is of a copy
-    // of the store as the recovery left it (`cold_open`): an open writes
-    // -- an index's facts, a partition walked clean said in a slot, a
-    // close's promotion -- and the next open timed over what the last one
-    // wrote reads another store than the one its column names.
+    let _ = std::fs::remove_dir_all(dir);
+    // The killed store opened cold, under the arm's own options and, for a
+    // supdb arm, with the check of the key sections off and with it made at
+    // a piece's first read, in an order that turns from one recovery to the
+    // next; each holds the batches the timed open's store held, or is
+    // refused. Each open is of a copy of its own (`cold_open`): an open
+    // writes, and the next one timed over what the last wrote reads another
+    // store than the one its column names.
     let turn = COLD_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
     let supdb_arm = arm.starts_with("supdb");
-    let checks = [
-        None,
-        Some(supdb::KeyCheck::Never),
-        Some(supdb::KeyCheck::AtFirstRead),
-    ];
-    let (mut cold, mut cold_noverify, mut cold_firstread) = (None, None, None);
-    for i in 0..checks.len() {
-        let check = checks[(turn + i) % checks.len()];
-        if check.is_some() && !supdb_arm {
+    let mut cold = [None; CHECKS.len()];
+    for check in (0..CHECKS.len()).map(|i| (turn + i) % CHECKS.len()) {
+        let Some(killed) = &killed else { break };
+        if CHECKS[check].is_some() && !supdb_arm {
             continue;
         }
-        let c = cold_open(
-            arm,
-            dir,
-            &pass_sizing(plan, size, map_gb, plan.value_size as u64),
+        let c = cold_open(&ReopenSpec {
             check,
-            &kb,
-            got,
-        )?;
-        match check {
-            None => cold = c,
-            Some(supdb::KeyCheck::Never) => cold_noverify = c,
-            Some(_) => cold_firstread = c,
+            dir: killed.clone(),
+            ..spec.clone()
+        })?;
+        if (c.got, c.lost) != (read.got, read.lost) {
+            return Err(format!(
+                "{arm} at {}: the cold open (check {:?}) read {} bytes for the last key \
+                 committed, {} batches lost, where the store opened warm read {} and lost {}",
+                dir.display(),
+                CHECKS[check],
+                c.got,
+                c.lost,
+                read.got,
+                read.lost
+            ));
         }
+        cold[check] = Some(c);
     }
-    let _ = std::fs::remove_dir_all(dir);
+    if let Some(killed) = &killed {
+        let _ = std::fs::remove_dir_all(killed);
+    }
+    let [cold, cold_noverify, cold_firstread] = cold.map(|c: Option<Reopened>| {
+        c.map(|c| ColdOpen {
+            ms: c.open_ms,
+            read_bytes: c.read_bytes,
+            first_read_us: Some(c.first_read_us),
+            restart_ms: Some(c.restart.restart_ms),
+        })
+    });
     Ok(Recovered {
-        open_ms: open_s * 1e3,
-        first_read_us: hit.then_some(first_s * 1e6),
-        unrecovered_batches: (!durable).then_some(lost),
+        open_ms: read.open_ms,
+        open_read_bytes: linux.then_some(read.read_bytes),
+        first_read_us: (read.got == plan.value_size).then_some(read.first_read_us),
+        unrecovered_batches: (!durable).then_some(read.lost),
+        restart: Some(read.restart),
         cold,
         cold_noverify,
         cold_firstread,
-        replayed,
+        replayed: read.replayed,
     })
 }
 
@@ -6095,63 +6366,32 @@ fn pass_sizing(plan: &Plan, size: u64, map_gb: usize, value: u64) -> engines::Si
 /// starts one on.
 static COLD_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The store at `dir` opened cold (`ColdOpen`): every file under it synced
-/// and dropped from the page cache, the drop held to `mincore`'s count of
-/// what stayed and asked again where it fell short, then the open timed
-/// with the process's device reads around it, and the store dropped. The
-/// open is the arm's own under the pass's sizing
-/// (`engines::reopen_sized_with`), with the check of the
-/// key sections `check` where one is named. Its read of `key` answers
-/// `want` bytes, as the recovered store's did, or the pass fails. None off
-/// Linux, where nothing is dropped.
-fn cold_open(
-    arm: &str,
-    dir: &Path,
-    sizing: &engines::Sizing,
-    check: Option<supdb::KeyCheck>,
-    key: &[u8],
-    want: usize,
-) -> Result<Option<ColdOpen>, String> {
-    if !cfg!(target_os = "linux") {
-        return Ok(None);
-    }
-    let copy = cold_copy(dir)?;
-    let dir = copy.as_path();
-    drop_from_cache(dir)?;
-    let io0 = IoCounters::read_now();
-    let t = Instant::now();
-    let mut e = engines::reopen_sized_with(arm, dir, sizing, check)?;
-    let ms = t.elapsed().as_secs_f64() * 1e3;
-    let read_bytes = IoCounters::read_now().since(&io0).read_bytes;
-    let t = Instant::now();
-    let got = e.get(key)?;
-    let first_read_us = t.elapsed().as_secs_f64() * 1e6;
-    if got != want {
-        return Err(format!(
-            "{arm} at {}: the cold open (check {check:?}) read {got} bytes for the last key \
-             committed, where the recovered store read {want}",
-            dir.display(),
-        ));
-    }
-    drop(e);
-    release_freed_memory();
-    let _ = std::fs::remove_dir_all(dir);
-    Ok(Some(ColdOpen {
-        ms,
-        read_bytes,
-        first_read_us: Some(first_read_us),
-    }))
+/// The store of `spec` opened cold (`ColdOpen`): a copy of it, every file
+/// synced and dropped from the page cache, the drop held to `mincore`'s
+/// count of what stayed and asked again where it fell short, then opened by
+/// a process of its own (`reopen_apart`), which reads the device around the
+/// open.
+fn cold_open(spec: &ReopenSpec) -> Result<Reopened, String> {
+    let dir = store_copy(&spec.dir, "cold")?;
+    drop_from_cache(&dir)?;
+    let read = reopen_apart(&ReopenSpec {
+        dir: dir.clone(),
+        ..spec.clone()
+    })?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(read)
 }
 
 /// A copy of the store at `dir`, every file read and written anew beside
-/// it, for one cold open (`cold_open`): the store the recovery left stays
-/// as it is for the next. Not a link: an open appends to its log and a
-/// store in one file writes its data file in place.
+/// it under `dir`'s name and `ext`. Not a link: an open appends to its log
+/// and a store in one file writes its data file in place. The page cache is
+/// left holding of `dir`'s files what it held: the open timed next is of a
+/// store whose process has just died, and what that process had kept out of
+/// the cache it finds on the device. The copy is not synced here, which
+/// would write out what the dead process left for the kernel to.
 #[cfg(target_os = "linux")]
-fn cold_copy(dir: &Path) -> Result<PathBuf, String> {
-    let mut name = dir.as_os_str().to_owned();
-    name.push(".cold");
-    let to = PathBuf::from(name);
+fn store_copy(dir: &Path, ext: &str) -> Result<PathBuf, String> {
+    let to = PathBuf::from(format!("{}.{ext}", dir.display()));
     let _ = std::fs::remove_dir_all(&to);
     std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
     let mut files = Vec::new();
@@ -6162,8 +6402,11 @@ fn cold_copy(dir: &Path) -> Result<PathBuf, String> {
         if let Some(parent) = at.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
+        let held = std::fs::File::open(&from).map(|f| resident(&f));
+        let held = held.map_err(|e| format!("{}: {e}", from.display()))?;
         copy_sparse(&from, &at)
             .map_err(|e| format!("{} to {}: {e}", from.display(), at.display()))?;
+        drop_but(&from, &held)?;
     }
     Ok(to)
 }
@@ -6202,7 +6445,7 @@ fn copy_sparse(from: &Path, at: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn cold_copy(dir: &Path) -> Result<PathBuf, String> {
+fn store_copy(dir: &Path, _ext: &str) -> Result<PathBuf, String> {
     Err(format!("{}: no cold open off Linux", dir.display()))
 }
 
@@ -6225,7 +6468,7 @@ fn drop_from_cache(dir: &Path) -> Result<(), String> {
             // SAFETY: advice over the whole of a file this process holds
             // open; it reads and writes no memory of ours.
             unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-            left = resident_pages(&f);
+            left = resident(&f).iter().filter(|&&held| held).count();
             if left == 0 {
                 break;
             }
@@ -6246,6 +6489,50 @@ fn drop_from_cache(_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The pages of the file at `path` that `held` does not name dropped from
+/// the page cache again, as `drop_from_cache` drops a whole one, for a file
+/// nothing has written since `held` was read (`resident`): a page read since
+/// is clean, and goes without a sync.
+#[cfg(target_os = "linux")]
+fn drop_but(path: &Path, held: &[bool]) -> Result<(), String> {
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut left = 0;
+    for _ in 0..3 {
+        let now = resident(&f);
+        let new = |p: usize| now[p] && !held.get(p).copied().unwrap_or(false);
+        left = (0..now.len()).filter(|&p| new(p)).count();
+        if left == 0 {
+            break;
+        }
+        let mut p = 0;
+        while p < now.len() {
+            let end = (p..now.len()).find(|&q| !new(q)).unwrap_or(now.len());
+            if end > p {
+                let (at, len) = (p * PAGE, (end - p) * PAGE);
+                // SAFETY: advice over a stretch of a file this process holds
+                // open; it reads and writes no memory of ours.
+                unsafe {
+                    libc::posix_fadvise(
+                        f.as_raw_fd(),
+                        at as libc::off_t,
+                        len as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    )
+                };
+            }
+            p = end + 1;
+        }
+    }
+    if left > 0 {
+        return Err(format!(
+            "{}: {left} pages a copy read stayed in the page cache past three drops, so the \
+             open after it would find what its store had kept out",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// The regular files under `dir`, its subdirectories' included.
 #[cfg(target_os = "linux")]
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -6262,15 +6549,19 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The pages of `f` the page cache holds, by `mincore` over a mapping made
-/// here and given back; a file that cannot be mapped reads as none.
+/// The page `mincore` counts by.
 #[cfg(target_os = "linux")]
-fn resident_pages(f: &std::fs::File) -> u64 {
+const PAGE: usize = 4096;
+
+/// Each page of `f`, whether the page cache holds it, by `mincore` over a
+/// mapping made here and given back; a file that cannot be mapped has none
+/// it says anything of.
+#[cfg(target_os = "linux")]
+fn resident(f: &std::fs::File) -> Vec<bool> {
     let len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
     if len == 0 {
-        return 0;
+        return Vec::new();
     }
-    let page = 4096usize;
     // SAFETY: a shared read-only mapping of a file this process holds
     // open, checked for failure, never read, and unmapped here; `vec` has
     // a byte for each page of it.
@@ -6284,32 +6575,15 @@ fn resident_pages(f: &std::fs::File) -> u64 {
             0,
         );
         if p == libc::MAP_FAILED {
-            return 0;
+            return Vec::new();
         }
-        let mut vec = vec![0u8; len.div_ceil(page)];
-        let n = if libc::mincore(p, len, vec.as_mut_ptr().cast()) == 0 {
-            vec.iter().filter(|v| *v & 1 != 0).count() as u64
-        } else {
-            0
-        };
+        let mut vec = vec![0u8; len.div_ceil(PAGE)];
+        if libc::mincore(p, len, vec.as_mut_ptr().cast()) != 0 {
+            vec.clear();
+        }
         libc::munmap(p, len);
-        n
+        vec.iter().map(|v| v & 1 != 0).collect()
     }
-}
-
-/// `recover_store_w` at the keys' width, chosen once.
-fn recover_store(
-    arm: &str,
-    dir: &Path,
-    size: u64,
-    map_gb: usize,
-    plan: &Plan,
-    shuffled: bool,
-) -> Result<Recovered, String> {
-    by_width!(
-        plan.keys.key_len(),
-        recover_store_w::<N>(arm, dir, size, map_gb, plan, shuffled)
-    )
 }
 
 /// The lag sweep, on the store the shuffled load just left, so it
@@ -10329,7 +10603,17 @@ mod tests {
             "commits",
             "reads",
             "rewrites",
+            "open_ms",
+            "open_read_bytes",
+            "first_read_us",
+            "early_read_us",
+            "first_scan_us",
+            "first_commit_us",
+            "restart_ms",
         ] {
+            assert!(gate::higher_is_better(q).is_some(), "{q}");
+        }
+        for q in CHECKS.into_iter().flat_map(cold_quantities) {
             assert!(gate::higher_is_better(q).is_some(), "{q}");
         }
         let b = Beside {
@@ -11071,10 +11355,17 @@ mod tests {
         }
     }
 
+    /// The pages of the file at `path` the page cache holds.
+    #[cfg(target_os = "linux")]
+    fn resident_pages(path: &Path) -> usize {
+        let f = std::fs::File::open(path).unwrap();
+        resident(&f).iter().filter(|&&held| held).count()
+    }
+
     /// A cold open's drop leaves no page of the store's files in the page
-    /// cache, a file in a subdirectory included, and `resident_pages` sees
-    /// the pages a read put there: the positive control, without which a
-    /// count of zero would say nothing of the drop.
+    /// cache, a file in a subdirectory included, and `resident` sees the
+    /// pages a read put there: the positive control, without which a count
+    /// of zero would say nothing of the drop.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_cold_opens_drop_leaves_no_page_of_the_store_resident() {
@@ -11086,15 +11377,61 @@ mod tests {
             std::fs::write(f, vec![7u8; 1 << 20]).unwrap();
             let _ = std::fs::read(f).unwrap();
         }
-        let resident = |f: &Path| resident_pages(&std::fs::File::open(f).unwrap());
         assert!(
-            files.iter().all(|f| resident(f) > 0),
+            files.iter().all(|f| resident_pages(f) > 0),
             "a file just written and read is in the page cache, or the count is blind"
         );
         drop_from_cache(&root).unwrap();
         for f in &files {
-            assert_eq!(resident(f), 0, "{} kept pages past the drop", f.display());
+            let left = resident_pages(f);
+            assert_eq!(left, 0, "{} kept pages past the drop", f.display());
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The copy of a killed store leaves the page cache holding of it what
+    /// it held: of a file half in the cache the same half, of a file out of
+    /// it nothing, and of one with pages the kernel has not written yet all
+    /// of them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_leaves_the_page_cache_as_it_found_it() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-next-copycache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let len = 4usize << 20;
+        let [half, out, written] = ["half", "out", "written"].map(|n| root.join(n));
+        for f in [&half, &out] {
+            std::fs::write(f, vec![7u8; len]).unwrap();
+        }
+        drop_from_cache(&root).unwrap();
+        // Advice against readahead, or the kernel brings in more than the half.
+        let f = std::fs::File::open(&half).unwrap();
+        // SAFETY: advice over the whole of a file this process holds open; it
+        // reads and writes no memory of ours.
+        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+        f.read_exact_at(&mut vec![0u8; len / 2], (len / 4) as u64)
+            .unwrap();
+        std::fs::write(&written, vec![9u8; len]).unwrap();
+        let held = || [&half, &out, &written].map(|f| resident(&std::fs::File::open(f).unwrap()));
+        let before = held();
+        let count = |held: &[bool]| held.iter().filter(|&&h| h).count();
+        assert_eq!(count(&before[0]), len / 2 / PAGE, "the half that was read");
+        assert_eq!(count(&before[1]), 0, "the file out of the cache");
+        assert_eq!(count(&before[2]), len / PAGE, "the file just written");
+        let copy = store_copy(&root, "killed").unwrap();
+        assert!(
+            before == held(),
+            "the copy changed what the page cache held"
+        );
+        for name in ["half", "out", "written"] {
+            assert!(
+                std::fs::read(root.join(name)).unwrap() == std::fs::read(copy.join(name)).unwrap(),
+                "{name}: the copy holds other bytes"
+            );
+        }
+        std::fs::remove_dir_all(&copy).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -11122,7 +11459,7 @@ mod tests {
         write("ends-in-data", &[1 << 20, len - 5_000]);
         write("sub/all-hole", &[]);
         std::fs::write(root.join("empty"), b"").unwrap();
-        let copy = cold_copy(&root).unwrap();
+        let copy = store_copy(&root, "cold").unwrap();
         for name in ["ends-in-a-hole", "ends-in-data", "sub/all-hole", "empty"] {
             let (from, to) = (root.join(name), copy.join(name));
             assert!(
@@ -11160,9 +11497,25 @@ mod tests {
             stray: stray.to_vec(),
             value,
         };
-        let ask = |mut e: Holding, durable: bool, got: usize| {
-            unrecovered(&mut e, "holding", size, &plan, None, durable, got)
+        // The guarantee is the arm's, so the asking is under the name of one
+        // that promises the device, or one that does not.
+        let asked = |mut e: Holding, size: u64, durable: bool, got: usize| {
+            let spec = ReopenSpec {
+                arm: if durable { "lmdb" } else { "lmdb-nosync" }.into(),
+                dir: PathBuf::new(),
+                size,
+                sizing: engines::Sizing::map(1),
+                batch: plan.batch,
+                value_size: value,
+                compress: plan.compress,
+                scan_len: plan.scan_len,
+                shuffled: false,
+                keys: plan.keys,
+                check: 0,
+            };
+            unrecovered::<16>(&mut e, &spec, &KeyMap::new(plan.keys, size), None, got)
         };
+        let ask = |e: Holding, durable: bool, got: usize| asked(e, size, durable, got);
         // Every batch held: nothing lost under either guarantee.
         assert_eq!(ask(store(size, &[], &[]), true, value), Ok(0));
         assert_eq!(ask(store(size, &[], &[]), false, value), Ok(0));
@@ -11203,8 +11556,7 @@ mod tests {
         }
         // A last batch shorter than the others is read by its own ends.
         let short = |below: u64, durable: bool, got: usize| {
-            let mut e = store(below, &[], &[]);
-            unrecovered(&mut e, "holding", 9_500, &plan, None, durable, got)
+            asked(store(below, &[], &[]), 9_500, durable, got)
         };
         assert_eq!(short(9_500, true, value), Ok(0));
         assert_eq!(short(9_000, false, 0), Ok(1));
@@ -11978,6 +12330,22 @@ mod tests {
         assert_eq!(n, 3, "the bursts that write");
         drop(e);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The first commit's keys are inside their batches: never one of the two
+    /// a batch the check of a recovered store reads (`unrecovered`), in a
+    /// whole batch and in a short last one, and always a loaded key.
+    #[test]
+    fn a_first_commit_updates_no_key_the_recovery_check_reads() {
+        for (batch, size) in [(1000, 10_000), (1000, 2_500), (3, 10), (7, 8), (4, 6)] {
+            for i in 0..size {
+                let k = inside_batch(i, batch, size);
+                let first = k / batch * batch;
+                let last = (first + batch).min(size) - 1;
+                assert!(k < size, "{i} of {size}: {k} is loaded");
+                assert!(k != first && k != last, "{i} by {batch} of {size}: {k}");
+            }
+        }
     }
 
     /// The snapshot cell (`snapshot_hold`): on the lag sweep's store, a

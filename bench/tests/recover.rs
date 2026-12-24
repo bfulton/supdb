@@ -1,8 +1,9 @@
 //! The recovery workloads run in the suite and write their quantities into
 //! a row: `recover` and `recover-shuffled`, the open of a store its writer
-//! was killed over and the first read through it, for the engine and for a
-//! comparator of each kind. The writer is this crate's own binary, `bench
-//! crash-load SPEC`, so the test runs the workloads as `run` does.
+//! was killed over and the first operations through it, for the engine and
+//! for a comparator of each kind. The writer is this crate's own binary,
+//! `bench crash-load SPEC`, and so is the process that opens its store,
+//! `bench reopen SPEC`, so the test runs the workloads as `run` does.
 //!
 //! What the workload holds the reopened store to -- a prefix of whole
 //! batches and no staged tail, and for a durable arm every batch -- fails
@@ -95,6 +96,31 @@ fn a_row_carries_both_recoveries_for_every_arm() {
                 open.is_finite() && open > 0.0,
                 "{workload} open_ms for {arm}: {open}"
             );
+            // The operations after the open, each a time of its own and all
+            // of them in the restart; and the same of the cold open, where
+            // there is one.
+            let us = ["early_read_us", "first_scan_us", "first_commit_us"].map(|q| {
+                let us = one(arm, q).unwrap_or_else(|| panic!("no {workload} {q} for {arm}"));
+                assert!(us.is_finite() && us > 0.0, "{workload} {q} for {arm}: {us}");
+                us
+            });
+            let restart = one(arm, "restart_ms")
+                .unwrap_or_else(|| panic!("no {workload} restart_ms for {arm}: {got:?}"));
+            let parts = open + (us[0] * 100.0 + us[1] + us[2]) / 1e3;
+            assert!(
+                restart >= parts - 1e-6,
+                "{workload}: {arm} restarted in {restart} ms, and its open and operations \
+                 took {parts}"
+            );
+            if cfg!(target_os = "linux") {
+                let of = |q: &str| {
+                    one(arm, q).unwrap_or_else(|| panic!("no {workload} {q} for {arm}: {got:?}"))
+                };
+                assert!(
+                    of("cold_restart_ms") > of("cold_open_ms"),
+                    "{workload}: {arm}'s cold restart holds its cold open"
+                );
+            }
         }
         for arm in durable {
             let read = one(arm, "first_read_us")
@@ -170,5 +196,20 @@ fn a_crash_load_with_no_spec_or_no_store_is_refused() {
         status.code(),
         Some(2),
         "crash-load with a missing spec: {status}"
+    );
+}
+
+#[test]
+fn a_reopen_with_no_spec_is_refused() {
+    let status = bench().arg("reopen").status().unwrap();
+    assert_eq!(status.code(), Some(2), "reopen with no spec: {status}");
+    let status = bench()
+        .args(["reopen", "/nonexistent/supdb-next-no-such-reopen-spec.json"])
+        .status()
+        .unwrap();
+    assert_eq!(
+        status.code(),
+        Some(2),
+        "reopen with a missing spec: {status}"
     );
 }

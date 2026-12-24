@@ -279,6 +279,21 @@ fn main() {
                 2
             }
         },
+        // The recovery workloads' restart (`run::reopen_child`): one store
+        // opened by a process started for it.
+        Some("reopen") => match args.get(1) {
+            Some(spec) => match run::reopen_child(std::path::Path::new(spec)) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("reopen failed: {e}");
+                    2
+                }
+            },
+            None => {
+                eprintln!("reopen SPEC: the spec file a pass wrote is required");
+                2
+            }
+        },
         // A pass's own process (`run::one_pass_child`), spawned by `run`.
         Some("one-pass") => match args.get(1) {
             Some(spec) => match run::one_pass_child(std::path::Path::new(spec)) {

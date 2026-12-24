@@ -403,6 +403,27 @@ load,mixes,mixes-scrambled,mixes-threaded --arms
 supdb,supdb-heldnoframes,lmdb,faster`, at `18fc1f5`; six rounds are too few
 for `alternate.py read`'s family's interval).
 
+## A restart is a process of its own
+
+`recover` opens the killed store in a process started for it (`bench
+reopen`, [`DESIGN.md`](DESIGN.md#recovery)). In the pass's own process an
+open pays for what that process has done before. LMDB clears three
+megabytes at its open. In a new process they are a mapping of their own and
+zero already, but glibc raises the size from which it maps to that of the
+largest mapping a process has freed, so in one that has freed a larger they
+come from its heap, to be cleared by hand or not by where in it they fall.
+
+So what else a run held moved the reading. At a hundred thousand keys
+LMDB's warm open, both its arms after both loads, read 0.66 ms in a run of
+its two arms at that one size and 0.20 in a run of six arms from ten
+thousand keys, medians of forty samples over two sittings, the samples
+0.54-0.82 and 0.13-0.69 (`bench run --scale full --bottom 100000 --top
+100000 --reps 5 --passes recover --arms lmdb,lmdb-nosync --out DIR`, and
+`--bottom 10000 --arms lmdb,lmdb-nosync,rocksdb-tuned-nosync,supdb,supdb-ingest,supdb-heldnoframes`,
+at `eee5b8bc`). With the size from which glibc maps held at a new process's
+(`GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072`) the run of two arms
+read 0.11-0.21 in sixty samples.
+
 ## The gates
 
 ### What the series' gate can see

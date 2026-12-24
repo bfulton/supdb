@@ -959,6 +959,7 @@ mod tests {
             "fs_bytes_per_byte",
             "held_memory_bytes_per_byte",
             "unrecovered_batches",
+            "open_read_bytes",
             "cold_open_read_bytes",
             "cold_open_noverify_read_bytes",
             "replayed_log_bytes",
@@ -979,8 +980,13 @@ mod tests {
             "p999_us",
             "commit_p99_us",
             "first_read_us",
+            "early_read_us",
+            "first_scan_us",
+            "first_commit_us",
+            "restart_ms",
             "cold_open_ms",
             "cold_open_noverify_first_read_us",
+            "cold_restart_ms",
             "held_disk_bytes_per_byte",
         ] {
             assert!(!diagnostic(q), "{q}");

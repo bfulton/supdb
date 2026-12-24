@@ -88,7 +88,13 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         // first read through it.
         // And a buffered arm's batches that went with its process.
         "open_ms" | "first_read_us" | "unrecovered_batches" => false,
-        // The recovered store's cold opens (`run::cold_open`): their time,
+        // What the open read from the device, named and judged by nobody.
+        "open_read_bytes" => false,
+        // The operations after them, and the restart they end
+        // (`run::Restart`), of the crashed store and of its cold copies.
+        "early_read_us" | "first_scan_us" | "first_commit_us" | "restart_ms" => false,
+        "cold_restart_ms" | "cold_restart_noverify_ms" | "cold_restart_firstread_ms" => false,
+        // The killed store's cold opens (`run::cold_open`): their time,
         // their device reads and the first read after each, with the check
         // and without.
         "cold_open_ms" | "cold_open_read_bytes" | "cold_open_first_read_us" => false,

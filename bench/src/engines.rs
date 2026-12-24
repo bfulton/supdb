@@ -7584,10 +7584,10 @@ fn rocks_write_side(bytes: u64, bound: u64, batch_bytes: u64) -> Option<(u64, u6
 
 /// That every open of a RocksDB store at `dir` ran under one write buffer:
 /// each open leaves an `OPTIONS-*` file naming the options it ran under,
-/// and RocksDB keeps the newest two. A store a crashed child wrote and its
-/// parent reopened (`run::recover_store`) holds both opens, so two files
-/// are required of an arm of RocksDB's, and a store of no other engine's
-/// is not read.
+/// and RocksDB keeps the newest two. A store one process wrote and was
+/// killed over and another opened (`run::recover_store`) holds both opens,
+/// so two files are required of an arm of RocksDB's, and a store of no other
+/// engine's is not read.
 pub fn opened_alike(arm: &str, dir: &Path) -> Res<()> {
     // An arm on the encrypted Env writes its options files as ciphertext,
     // which no read of the directory can name a write buffer from; it

@@ -65,7 +65,7 @@ bytes unless a row says otherwise.
 | `threads` | gets and updates (`A`) or read-modify-writes (`RMW`) from several threads, scrambled Zipfian or uniform | ops/s for each thread count |
 | `scan-lag` | 0, 1, 10 and 100% of the store updated in a burst, then scans, with nothing merged between | entries/s of each point's scans; updates/s of its burst |
 | `snapshot-hold` | every key updated with nothing held, then again under a held snapshot | what the snapshot kept: bytes on disk and anonymous bytes, per byte stored |
-| `recover`, `recover-shuffled` | a store whose writer was killed, opened again ([Recovery](#recovery)) | open ms; first read µs; batches lost; a cold open's ms and bytes read |
+| `recover`, `recover-shuffled` | a store whose writer was killed, opened again ([Recovery](#recovery)) | open ms; first read, first scan and first commit µs; µs a read of the first hundred; restart ms; batches lost; a cold open's and a cold restart's ms, and bytes read |
 | `beside` | one thread reads while the writer updates the whole store | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit |
 | `multi` | keys of eight values: appended a value a round, then read whole | values/s; keys/s; p99 of a key's read |
 | `heldout` | random ids, one to sixteen values a key, 8 bytes to 4 KiB a value; in a release's row alone | the same |
@@ -240,17 +240,30 @@ because they leave different things: the ordered load a run's file to walk,
 the shuffled load a log to replay. RocksDB replays its log, and LMDB's file
 is consistent at every commit.
 
+The open runs in a process started for it, as a restart does. What an engine
+allocates at its open costs, in a process that has run other passes, what
+that process's heap makes of it, which is the suite's and not the engine's
+([`EVIDENCE.md`](EVIDENCE.md)).
+
+An engine may answer its open's call and go on recovering behind it. So the
+first operations are timed too, one after another: a read of the last key
+committed, a hundred reads of keys drawn at random, a scan, and the commit of
+a batch of updates. The restart (`restart_ms`) is the open and all of them.
+Whatever an open leaves for later is in one of the parts, and in the restart
+wherever it lies.
+
 Outside the clock the opened store is held to what was acknowledged. The
 batches it holds are a prefix of those acknowledged, each whole, and no key
 of the staged batch is there; anything else fails the run. A durable arm
 holds every batch. A buffered arm's loss is a quantity
 (`unrecovered_batches`).
 
-The recovered store is then opened cold: closed, its files synced and dropped
-from the page cache, the drop checked against `mincore`, and opened from a
-copy of its own. The time, the bytes read from the device and the first
-read's time are what a restarted service waits for. A supdb arm is opened so
-under each of its three key checks (`Options::key_check`).
+The store is opened cold too: a copy of what the kill left, made before the
+open above writes to it, its files synced and dropped from the page cache,
+the drop checked against `mincore`, and opened by another new process. The
+time, the bytes read from the device and the first operations' times are what
+a service restarted later waits for. A supdb arm is opened so under each of
+its three key checks (`Options::key_check`), each on a copy of its own.
 
 ### Floors
 

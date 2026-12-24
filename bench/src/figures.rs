@@ -1577,6 +1577,7 @@ fn message(
         "commit_p999_us" => "p99.9 latency of a commit".to_string(),
         "updates_per_s" => "the rewrite's throughput".to_string(),
         "open_ms" => "time to open".to_string(),
+        "open_read_bytes" => "bytes read by an open".to_string(),
         "cold_open_ms" => "time to open cold".to_string(),
         "cold_open_read_bytes" => "bytes read by a cold open".to_string(),
         "cold_open_noverify_ms" => "time to open cold, unchecked".to_string(),
@@ -1594,6 +1595,17 @@ fn message(
         "replayed_table_bytes" => "live table bytes replayed".to_string(),
         "seal_threshold_bytes" => "seal threshold".to_string(),
         "first_read_us" => "first read".to_string(),
+        "early_read_us" => "a read of the first hundred".to_string(),
+        "first_scan_us" => "first scan".to_string(),
+        "first_commit_us" => "first commit".to_string(),
+        "restart_ms" => "time to open and serve first operations".to_string(),
+        "cold_restart_ms" => "time to open cold and serve first operations".to_string(),
+        "cold_restart_noverify_ms" => {
+            "time to open cold and serve first operations, unchecked".to_string()
+        }
+        "cold_restart_firstread_ms" => {
+            "time to open cold and serve first operations, checked at first read".to_string()
+        }
         "unrecovered_batches" => "acknowledged batches not recovered".to_string(),
         "device_bytes_per_byte" => "device bytes per byte".to_string(),
         "handed_bytes_per_byte" => "bytes handed the kernel per byte".to_string(),
