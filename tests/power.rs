@@ -4380,6 +4380,65 @@ fn a_held_slot_that_reads_otherwise_once_copied_is_refused() {
     }
 }
 
+/// A segment a slot names pending whose copy reads otherwise than the held
+/// file did is not the one the open decided by: the open refuses while the
+/// log that covers it stands, in the clear and under a cipher, whose view of
+/// the envelope copied is of the file that was.
+#[test]
+fn a_held_segment_that_reads_otherwise_once_copied_is_refused() {
+    let forms = [("files", base())]
+        .into_iter()
+        .chain(ciphered([("cipher", base())]));
+    for (form, o) in forms {
+        let o = Options {
+            manifest_pending: true,
+            seal_bytes: 1 << 20,
+            direct_puts: false,
+            ..o
+        };
+        let d = scratch(&format!("held-segment-otherwise-{form}"));
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        for i in (0..50).rev() {
+            db.put(&key(i), &val(i));
+        }
+        db.commit().unwrap();
+        let slots = || ["manifest", "manifest.alt"].map(|n| std::fs::read(d.join(n)).unwrap());
+        let before = slots();
+        db.hold_seal_durable(true);
+        db.seal().unwrap();
+        common::wait_for("the pending slot", || slots() != before);
+        db.crash();
+        s.keep_pages();
+        let hit = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let seen = hit.clone();
+        s.before_sync(std::sync::Arc::new(move |_: &str, p: &Path| {
+            if !p.to_string_lossy().ends_with("-held.tmp") {
+                return;
+            }
+            // Neither a slot nor a log file.
+            let b = std::fs::read(p).unwrap();
+            let other = b.starts_with(b"SUPDBMA") || b.starts_with(b"SUPDBW");
+            let mut hit = seen.lock().unwrap();
+            if !other && !std::mem::replace(&mut *hit, true) {
+                let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+                f.set_len(9).unwrap();
+            }
+        }));
+        let r = Db::open(&d, o.clone());
+        assert!(
+            *hit.lock().unwrap(),
+            "{form}: premise: a segment's copy harmed"
+        );
+        let e = r
+            .err()
+            .unwrap_or_else(|| panic!("{form}: the open refuses"));
+        assert!(e.to_string().contains("read otherwise"), "{form}: {e}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The first sector of the log file at `p` zeroed, as a page no sync covered
 /// is lost, under later pages that name its commits as synced.
 fn lose_first_sector(p: &Path) {

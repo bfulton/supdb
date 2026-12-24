@@ -1969,10 +1969,20 @@ impl One {
     /// synced: one file of a copy of the store. `None` where it is no file
     /// of the table.
     pub(crate) fn copy_out(self: &Arc<One>, name: &str, to: &Path) -> Option<Result<u64>> {
+        self.copy_into(name, || OsFile::create_new(to))
+    }
+
+    /// `copy_out` into the file `made` makes once the table has one under
+    /// `name`: a test's is one whose sync fails.
+    fn copy_into(
+        self: &Arc<One>,
+        name: &str,
+        made: impl FnOnce() -> Result<OsFile>,
+    ) -> Option<Result<u64>> {
         let u = self.using(name)?;
         Some((|| {
             let h = ExtFile::over(u, false)?;
-            let out = OsFile::create_new(to)?;
+            let out = made()?;
             let mut buf = vec![0u8; 1 << 20];
             let (mut at, len) = (0u64, h.len());
             while at < len {
@@ -1981,7 +1991,7 @@ impl One {
                 out.write_all_at(&buf[..n], at)?;
                 at += n as u64;
             }
-            out.sync_all()?;
+            out.sync_all().map_err(super::vault::sync_failed)?;
             Ok(len)
         })())
     }
@@ -3762,6 +3772,20 @@ mod tests {
             let e = g.write_all_at(&data, 0).unwrap_err();
             assert!(no_room_for(&e), "{e}");
         }
+    }
+
+    /// A copy out of the data file whose own sync fails answers a failed sync,
+    /// of the failure's kind: `/dev/null` takes the writes and has no fsync.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_out_whose_sync_fails_answers_a_failed_sync() {
+        let d = scratch("copy-out-sync");
+        let one = One::create(&d).unwrap();
+        put(&one, "seg-1.sup", &bytes(5000, 43));
+        let null = || OsFile::options().write(true).open("/dev/null");
+        let e = one.copy_into("seg-1.sup", null).unwrap().unwrap_err();
+        assert!(crate::db::vault::is_sync_failure(&e), "unmarked: {e}");
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
     }
 
     /// A move whose copy fails gives back the room it found.
