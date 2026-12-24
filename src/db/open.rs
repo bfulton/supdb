@@ -1101,11 +1101,15 @@ impl Db {
     /// and the open replays the log that holds their writes and recovers a
     /// run's from its temp name.
     ///
-    /// The manifest's slots, and what the log and the runs do not say a sync
-    /// had covered, are read from the device, since the page cache keeps what
-    /// a failed write to the device lost: the open gives those pages back
-    /// before it reads them, which waits for those a killed process left to
-    /// be written. A file whose pages the
+    /// The manifest's slots, the log's files, and of an ordered run what its
+    /// file does not say the device holds, are read from the device, since the
+    /// page cache keeps what a failed write to the device lost: the open gives
+    /// those pages back before it reads them, which waits for those a killed
+    /// process left to be written. That is the price of an open that answers
+    /// with nothing the device lacks: at most every byte of the log and of the
+    /// runs no manifest covers yet, written and read back, which
+    /// `Options::seal_bytes` bounds where seals keep up with the writes, and
+    /// next to nothing after a clean close. A file whose pages the
     /// kernel keeps all the same, another process having it mapped or the
     /// system giving no such advice, is read as it is and copied to a new
     /// file under its name once the open has decided, which takes its size in
@@ -2127,9 +2131,9 @@ impl Db {
         // file after it removed: their records continue a tail a power
         // loss took, and would read as a gap at every open after this one.
         let mut live_wal = wal_ids.len().saturating_sub(1);
-        // Which files replay applied frames of: frames an open read back
-        // out of the page cache, after a process kill, as readily as off
-        // the device, so none of them is known durable.
+        // Which files replay applied frames of: frames the open read from the
+        // device, whose own cache may still hold them, so none of them is
+        // known durable.
         let mut applied: Vec<bool> = Vec::with_capacity(wal_ids.len());
         // The sequence each file's records end below, as the walk leaves
         // it: what a slot must cover before it says the file is not needed
@@ -2303,8 +2307,8 @@ impl Db {
         // A store behind the mark the caller holds, where no walk ahead of
         // the replay was made to say so (`log_named_past_runs`).
         Wal::behind_mark(from, expect_seq)?;
-        // What the replay applied it read back, out of the page cache as
-        // readily as off the device. Under `SyncPolicy::Always` it is made
+        // What the replay applied it read from the device, whose own cache
+        // may still hold it. Under `SyncPolicy::Always` it is made
         // durable here, each file it applied a frame of and the directory
         // that names them, before the open rests anything on it and before
         // it returns: a reader of the store this open returns reads those
