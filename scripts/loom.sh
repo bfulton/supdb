@@ -32,6 +32,10 @@
 #                     (`seq_kept`), and the writer's test for a hold taken
 #                     gone (`shared_lock`): a torn copy kept, two holds at
 #                     once.
+#   given back        a stripe given back unchanged with a relaxed store
+#                     (`shared_unlock`): the next hold writes beside what
+#                     this one read, and a reader that takes the change's
+#                     number from this hold's word misses the change;
 #   the flag raised   the quiet side's flag a release (`raise_asleep`): the
 #                     wake's pair with no fence on the quiet side, whose
 #                     sweep reads the list empty while the retirement reads
@@ -143,6 +147,8 @@ db::loom_models::a_pin_holds_what_it_read_beside_another_reader
 db::loom_models::two_publishers_retire_each_replaced_state_once
 db::loom_models::a_stripe_reader_never_keeps_a_torn_copy
 db::loom_models::a_stripe_hold_excludes_another
+db::loom_models::a_stripe_given_back_unchanged_has_read_before_the_next_hold_writes
+db::loom_models::a_stripe_given_back_unchanged_still_says_what_changed_before_it
 db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind
 db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind
@@ -230,8 +236,10 @@ edit.replace(sys.argv[2], a, b.rstrip("\n"))
     code=$?
     # Its own build and not the copy's before it, whose files lay in the
     # same place.
-    [ "$bound" != 1 ] || grep -q "^ *Compiling supdb v" "$rlog" ||
+    [ "$bound" != 1 ] || grep -q "^ *Compiling supdb v" "$rlog" || {
+      show "$rlog"
       fail "the red input $name: the copy was not built ($rlog)"
+    }
     [ "$code" = 0 ] || break
   done
   [ "$code" != 0 ] || fail "the red input $name: $model passed over its mutant ($rlog)"
@@ -294,6 +302,26 @@ red stripe-hold src/db.rs db::loom_models::a_stripe_hold_excludes_another \
         if (v & 1 == 0 || v & 1 == 1)
             && lock
                 .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
+EOF
+
+red unchanged-hold src/db/memtable.rs \
+  db::loom_models::a_stripe_given_back_unchanged_has_read_before_the_next_hold_writes \
+  "Causality violation" <<'EOF'
+fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v, AtomicOrdering::Release);
+=>
+fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v, AtomicOrdering::Relaxed);
+EOF
+
+red unchanged-word src/db/memtable.rs \
+  db::loom_models::a_stripe_given_back_unchanged_still_says_what_changed_before_it \
+  "the word of a change, and the value before it" <<'EOF'
+fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v, AtomicOrdering::Release);
+=>
+fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v, AtomicOrdering::Relaxed);
 EOF
 
 red owe src/db.rs db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind \

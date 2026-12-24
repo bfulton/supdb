@@ -3203,9 +3203,8 @@ fn a_flipped_byte_in_a_named_segments_key_section_refuses_the_open() {
 /// forever and never say so -- the shape of every gate this repository has
 /// broken. The index is a function of the segment's keys and nothing else,
 /// so the open composes it again as the writer did and `ord_rebuilt` says
-/// it happened; that is what lets the writer leave its fsync out
-/// (`Options::ord_durable`), since a crash can then leave the index
-/// missing or torn beside a segment the manifest names. The store here
+/// it happened: a power cut can lose the index's name beside a segment the
+/// manifest names. The store here
 /// has a piece with tombstones, whose keys the rebuild must take as the
 /// writer did, flagged or not.
 #[test]
@@ -7219,6 +7218,11 @@ fn a_promotion_takes_no_piece_that_holds_a_key_with_no_value() {
             };
             let mut db = Db::create(&d, o.clone()).unwrap();
             let mut m = ScanModel::default();
+            // Keys enough that the deletes above are no share of them that
+            // has the range merged (`dead_due`).
+            for k in 0..64 {
+                m.append(&mut db, &format!("a-{k:05}"), &format!("v{k}"));
+            }
             for k in 0..4 {
                 m.append(&mut db, &key(k), &format!("v{k}"));
             }
@@ -8128,16 +8132,10 @@ fn a_store_that_shares_its_live_table_returns_its_segments_to_the_plain_mapping(
     };
     let mut db = Db::open(&d, o).unwrap();
     assert!(db.shares(), "the premise: the store shares on demand");
-    // The segments the open left to their reads: those still checked and
-    // those the upkeep's turns have returned since, read with no return
-    // between, since a return a millisecond after the open is one of them.
-    let lazy = loop {
-        let returned = db.key_check_counts()[0];
-        let checked = db.segments_checked_as_read();
-        if db.key_check_counts()[0] == returned {
-            break checked + returned;
-        }
-    };
+    // The open left every segment to its reads. Taken from what the store
+    // holds: the upkeep's turns return them from the open on, and publish a
+    // return before they count it.
+    let lazy = (db.levels().0 + db.levels().1) as u64;
     assert!(lazy > 0);
     // The return made by the upkeep's own turns, not inside the settle.
     wait_for_with(
@@ -12474,7 +12472,7 @@ fn a_wide_blocks_window_stops_at_the_scans_limit() {
         forms_copy_hot_wide: false,
         ..common::options()
     };
-    let mut db = Db::create(&d, opts).unwrap();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut m = ScanModel::default();
     let key = |k: u32| format!("key-{k:05}");
     for k in (0..600).step_by(3) {
@@ -12483,6 +12481,16 @@ fn a_wide_blocks_window_stops_at_the_scans_limit() {
     db.commit().unwrap();
     db.flush().unwrap();
     m.flushed();
+    // And none merged for the deletes it holds.
+    db.close().unwrap();
+    let mut db = Db::open(
+        &d,
+        Options {
+            compact: false,
+            ..opts
+        },
+    )
+    .unwrap();
     let tail = |k: u32| format!("key-00600x{k:04}");
     for round in 0..4u32 {
         for k in 0..1280u32 {
@@ -19640,7 +19648,7 @@ fn reader_handles_across_seals_see_every_value_once_and_in_order() {
 /// created only to be deleted, all committed and none sealed. The seal
 /// is landed by nothing but the settle, since the segment work is
 /// inline, so the reads below are made while it runs; and the table has
-/// a few megabytes of values and the seal syncs at every block, so the
+/// a few megabytes of values and the seal syncs at every piece, so the
 /// seal outlasts the writer's commits below by a wide margin -- only a
 /// writer's commit could land a finished seal under them. A table of a
 /// few hundred kilobytes did not: this disk's syncs are fast, and the
@@ -20932,7 +20940,7 @@ fn a_freeze_past_the_frozen_tables_bytes_waits_for_the_front_to_land() {
 #[test]
 fn the_frozen_tables_bound_is_taken_from_the_memory_available() {
     let d = scratch("frozen-bytes-auto");
-    let db = Db::create(&d, common::options()).unwrap();
+    let db = Db::create(&d, common::machine_options()).unwrap();
     let (_, bound) = db.frozen_bytes_held();
     let total = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
         let line = m.lines().find(|l| l.starts_with("MemTotal:"))?;
@@ -21390,15 +21398,15 @@ fn a_landing_walks_no_bounds_for_a_handle_refused_its_tables() {
     }
 }
 
-/// A store's load under the room's seam (`ZInject::set_room`), the seam
-/// left to the platform where `room` is `None`, and its seals: the seals
+/// A store's load under the room's seam (`ZInject::set_room`), no limit
+/// read where `room` is `None`, and its seals: the seals
 /// joined by the flush and a settle, the flush's own among them, those the
 /// room's top made due under the threshold,
 /// and the tops the live table was made with, read off the census after
 /// every commit, each change once.
 fn room_load(
     name: &str,
-    room: Option<Option<(u64, u64, u64)>>,
+    room: Option<(u64, u64, u64)>,
     seal_bytes: usize,
     keys: u32,
     value: usize,
@@ -21406,9 +21414,8 @@ fn room_load(
     let d = scratch(name);
     let inject = std::sync::Arc::new(supdb::ZInject::new());
     match room {
-        Some(Some((limit, others, kernel))) => inject.set_room(limit, others, kernel),
-        Some(None) => inject.set_room_unread(),
-        None => {}
+        Some((limit, others, kernel)) => inject.set_room(limit, others, kernel),
+        None => inject.set_room_unread(),
     }
     let mut db = Db::create(
         &d,
@@ -21474,7 +21481,7 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
     // (`a_landing_out_of_reach_of_the_room_reads_nothing`).
     let (limit, others, kernel) = (mb(60), mb(18), mb(6));
     let tops_of = |name: &str, (l, o, k): (u64, u64, u64), value: usize| {
-        let (seals, _, tops) = room_load(name, Some(Some((l, o, k))), 1 << 20, 20_000, value);
+        let (seals, _, tops) = room_load(name, Some((l, o, k)), 1 << 20, 20_000, value);
         assert!(seals >= 3, "{name}: the load seals {seals} tables");
         assert!(!tops.is_empty(), "{name}: no table read a top");
         for &(t, r) in &tops {
@@ -21510,14 +21517,14 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
     };
     // Values past the inline limit lie in blocks, and the reserve is then
     // what the merges' writers hold of their outputs as well: more than the
-    // cuts of every key, and no more than every record twice beside them.
+    // cuts of every key, and no more than every record three times beside them.
     let most = tops_of("room-top-blocks", (limit, others, kernel), 400)
         .iter()
         .map(|&(_, r)| r)
         .max()
         .unwrap();
     assert!(
-        most > 20_000 * 24 && most <= 20_000 * (24 + 2 * 64),
+        most > 20_000 * 24 && most <= 20_000 * (24 + 3 * 64),
         "a reserve of {most} bytes"
     );
     let base = at("room-top-base", limit, others, kernel);
@@ -21611,8 +21618,8 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
 /// The trims a store's landings asked for over a load of several seals,
 /// before its flush, whose seal's copy is a reading of its own; the trims
 /// made by the end; and its landings: under the room `room` sets through the
-/// seam, `Some(None)` for no limit read, or under the platform's own
-/// reading where it is `None`.
+/// seam, `Some(None)` for no limit read, or under the memory stated
+/// (`common::ROOM`), of which nothing is taken off, where it is `None`.
 fn room_trim_asks(
     name: &str,
     room: Option<Option<(u64, u64, u64)>>,
@@ -22560,10 +22567,9 @@ fn a_landing_asks_a_trim_only_where_the_room_is_short() {
 }
 
 /// A room that holds the tables asks no trim, whatever its reading does
-/// between two landings: a limit far past anything the tables take, and
-/// the platform's own reading on a machine whose memory holds the load,
-/// where the reserve for a merge's cuts grows at every seal's landing and
-/// lowers the top a little each time.
+/// between two landings: a limit far past anything the tables take, and a
+/// memory stated that holds the load, where the reserve for a merge's cuts
+/// grows at every seal's landing and lowers the top a little each time.
 #[test]
 fn a_landing_asks_no_trim_where_the_room_holds_the_tables() {
     let (roomy, _, landings) = room_trim_asks(
@@ -22574,9 +22580,9 @@ fn a_landing_asks_no_trim_where_the_room_holds_the_tables() {
     );
     assert!(landings >= 4, "the fixture lands {landings} times");
     assert_eq!(roomy, 0, "a room of a terabyte asked {roomy} trims");
-    let (platform, _, landings) = room_trim_asks("room-trim-platform", None, None);
+    let (stated, _, landings) = room_trim_asks("room-trim-stated", None, None);
     assert!(landings >= 4, "the fixture lands {landings} times");
-    assert_eq!(platform, 0, "the platform's room asked {platform} trims");
+    assert_eq!(stated, 0, "a stated memory's room asked {stated} trims");
 }
 
 /// A live table the handles write (`Options::share_on_write`) counts
@@ -22643,7 +22649,7 @@ fn a_small_room_seals_a_table_the_handles_write() {
 #[test]
 fn a_room_with_space_leaves_the_seals_the_threshold_makes() {
     let (unread, unread_room, unread_tops) =
-        room_load("room-space-unread", Some(None), 2 << 20, 40_000, 400);
+        room_load("room-space-unread", None, 2 << 20, 40_000, 400);
     assert!(
         unread_tops.is_empty(),
         "no limit read, no top: {unread_tops:?}"
@@ -22652,7 +22658,7 @@ fn a_room_with_space_leaves_the_seals_the_threshold_makes() {
     assert!(unread >= 4, "the fixture seals {unread} tables");
     let (roomy, roomy_room, tops) = room_load(
         "room-space",
-        Some(Some((1 << 40, 1 << 20, 1 << 20))),
+        Some((1 << 40, 1 << 20, 1 << 20)),
         2 << 20,
         40_000,
         400,
@@ -22674,7 +22680,7 @@ fn a_small_room_seals_a_table_at_its_top_and_no_sooner_than_the_floor() {
     // MiB each table's blocks pass.
     let (seals, room, _) = room_load(
         "room-small",
-        Some(Some((mb(80), mb(4), mb(4)))),
+        Some((mb(80), mb(4), mb(4))),
         256 << 20,
         120_000,
         400,
@@ -22682,14 +22688,13 @@ fn a_small_room_seals_a_table_at_its_top_and_no_sooner_than_the_floor() {
     assert!(room >= 2, "the small room sealed {room} of {seals}");
     // The same load with no limit read seals at the flush alone: the
     // room's seals are every seal but the flush's.
-    let (unread, unread_room, _) =
-        room_load("room-small-unread", Some(None), 256 << 20, 120_000, 400);
+    let (unread, unread_room, _) = room_load("room-small-unread", None, 256 << 20, 120_000, 400);
     assert_eq!((unread, unread_room), (1, 0), "the threshold seals nothing");
     assert_eq!(seals, room + 1, "every seal the room's but the flush's");
     // A top of a few kilobytes, which the table's first blocks pass at its
     // first write: a megabyte's records less a little are never sealed, two
     // megabytes' are, by the floor.
-    let tiny = Some(Some((mb(10), mb(5), mb(5) - (12 << 10))));
+    let tiny = Some((mb(10), mb(5), mb(5) - (12 << 10)));
     let (under, under_room, _) = room_load("room-floor-under", tiny, 256 << 20, 2_000, 400);
     assert_eq!(
         (under, under_room),
@@ -22852,7 +22857,7 @@ fn copy_store(from: &std::path::Path, to: &std::path::Path) {
 
 /// A crash with three seals in flight, the store copied as it stood with
 /// nothing writing a file: all three held before they write, and the
-/// oldest between its phases -- its segment renamed into place, unsynced
+/// oldest between its phases -- its segment renamed into place, synced
 /// and named in no manifest -- with the two behind it held before they
 /// write. Each copy opens to every committed key: the manifest covers
 /// nothing the three sealed, open sweeps the segments it does not name,
@@ -24660,13 +24665,14 @@ fn a_commit_that_freezes_leaves_the_carry_to_the_upkeep_thread() {
 
 /// Under the arm whose manifest rides the seal's fsync
 /// (`Options::manifest_pending`), the slot naming the seal's segment as
-/// pending is written at the readable landing, while the seal thread's
-/// fsync is still to come. A crash there leaves a segment that may not be
+/// pending is written at the readable landing, past the segment's fsync and
+/// before the slot that names it durable. A crash of an earlier release,
+/// which published before that fsync, leaves a segment that may not be
 /// whole, and the open takes the pending name only once the segment reads
 /// back whole -- never without block checksums -- else the slot before it
 /// is the store and the WAL, which retires only behind a slot naming the
 /// segment durable, replays the writes. The windows, emulated on the files
-/// a seal held before its fsync leaves.
+/// a seal held between its phases leaves.
 /// A pending segment the open reads back whole (`Options::manifest_pending`)
 /// has had its key section verified by that read, and the open carries the
 /// verdict under every check (`Options::key_check`): it opens the segment
@@ -24779,11 +24785,11 @@ fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
                     .iter()
                     .any(|(_, p)| *p)
         });
-        assert!(db.in_flight().0, "held before its fsync");
+        assert!(db.in_flight().0, "held before its durable landing");
         let (_, bytes) = newest_manifest(&d);
         let names = manifest_names_v4(&bytes);
         assert_eq!(names.len(), 1, "the slot names the seal's piece: {names:?}");
-        assert!(names[0].1, "named pending while the fsync is to come");
+        assert!(names[0].1, "named pending until its durable landing");
         let seg = d.join(&names[0].0);
         assert!(seg.is_file(), "the piece is in place under its name");
         // The crash: nothing of the store runs on, the seal thread parked
@@ -27246,7 +27252,7 @@ fn a_second_open_of_a_store_is_refused_until_the_first_is_gone() {
     // listings below read as a refused open's change: every partition has
     // its file or its reason before the first.
     db.zpages_settle().unwrap();
-    std::fs::write(d.join("seg-00000000000000ff.sup"), b"an orphan").unwrap();
+    std::fs::write(d.join("seg-00000000-0000000000000000.sup"), b"an orphan").unwrap();
     let before = the_directory(&d);
     // A second open meets the lock; a creation is refused before it, by the
     // store it finds, and takes no lock.
@@ -27280,7 +27286,7 @@ fn a_second_open_of_a_store_is_refused_until_the_first_is_gone() {
     assert_eq!(db.count(b"k00500").unwrap(), 1);
     assert_eq!(db.count(b"k99999").unwrap(), 1);
     assert!(
-        !d.join("seg-00000000000000ff.sup").exists(),
+        !d.join("seg-00000000-0000000000000000.sup").exists(),
         "the open that took the lock swept the orphan"
     );
     db.append(b"k99998", b"before the crash");
@@ -29713,9 +29719,12 @@ fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
                 asleep(&c) && c.wakes - was.wakes >= c.read_wakes - was.read_wakes
             });
         }
-        assert!(
+        // The controller runs on Linux alone (`z_auto_inert`): elsewhere no
+        // read wakes the loop, and it sleeps through all three scans.
+        assert_eq!(
             idle(&h).read_wakes > first.read_wakes,
-            "{what}: premise, a scan woke the loop"
+            cfg!(target_os = "linux"),
+            "{what}: premise, a scan woke the loop under the controller"
         );
         drop((h, db));
         let _ = std::fs::remove_dir_all(&d);

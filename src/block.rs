@@ -428,7 +428,7 @@ pub struct BlockBuilder {
 impl BlockBuilder {
     pub fn new(cap: usize) -> Self {
         BlockBuilder {
-            buf: Vec::with_capacity(cap),
+            buf: Vec::with_capacity(cap.min(1 << 16)),
             cap,
         }
     }
@@ -454,8 +454,11 @@ impl BlockBuilder {
         off
     }
 
+    /// The block, and room for the next one of its length: never for the
+    /// whole target, which a caller may set to gigabytes.
     pub fn take(&mut self) -> Vec<u8> {
-        std::mem::replace(&mut self.buf, Vec::with_capacity(self.cap))
+        let next = Vec::with_capacity(self.buf.len().min(self.cap).min(1 << 20));
+        std::mem::replace(&mut self.buf, next)
     }
 }
 
@@ -702,6 +705,19 @@ pub fn read_chunked_range(
 #[cfg(test)]
 mod checksum_tests {
     use super::*;
+
+    /// A builder's room is what its blocks take and not the target it cuts
+    /// them at, which a caller may set to gigabytes.
+    #[test]
+    fn a_builder_reserves_what_its_blocks_take() {
+        let mut b = BlockBuilder::new(u32::MAX as usize);
+        for len in [10usize, 3 << 20, 100_000, 0] {
+            assert!(b.buf.capacity() <= 1 << 20, "{}", b.buf.capacity());
+            b.push(&vec![7; len]);
+            assert_eq!(b.take().len(), len);
+        }
+        assert!(BlockBuilder::new(4096).buf.capacity() < 8192);
+    }
 
     /// Four inputs hashed together answer what each answers alone, on the
     /// path the CPU takes and on the tables, for every mix of lengths: equal

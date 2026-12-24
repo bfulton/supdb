@@ -13,6 +13,9 @@ pub(super) enum At {
     /// A read under `Isolation::Dirty` that found the live table a run the
     /// writer is leaving (`Reader::dirty_at`).
     RunLeaving,
+    /// A read under `Isolation::Dirty` that has its position, before it
+    /// reads by it (`Reader::dirty_at`).
+    Positioned,
     /// A read under `Isolation::Dirty` between the write log's length and
     /// the write it names (`MemTable::written_at`).
     LogRead,
@@ -403,4 +406,361 @@ fn a_dirty_ranges_later_pages_sort_no_table_again() {
     drop(r);
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// How the run a read is over loses its staged writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    /// A write below the run's greatest key moves them to another table.
+    Below,
+    /// The same, and a commit behind it.
+    BelowCommitted,
+    /// The same, and a flush.
+    BelowFlushed,
+    /// A rollback drops them.
+    RolledBack,
+}
+
+const CUTS: [Cut; 4] = [
+    Cut::Below,
+    Cut::BelowCommitted,
+    Cut::BelowFlushed,
+    Cut::RolledBack,
+];
+
+/// The writer's live table.
+fn live(db: &Db) -> std::sync::Arc<MemTable> {
+    let _op = db.op();
+    db.r.mem().clone()
+}
+
+fn run_key(i: usize) -> Vec<u8> {
+    format!("k{i:06}").into_bytes()
+}
+
+/// A store whose live table is a run of `committed` keys with `staged`
+/// more behind them, and a handle of it under `isolation`.
+fn staged_run(
+    name: &str,
+    committed: usize,
+    staged: usize,
+    isolation: Isolation,
+) -> (PathBuf, Db, Reader) {
+    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(&dir, run_opts()).unwrap();
+    for i in 0..committed + staged {
+        db.append(&run_key(i), &run_value(i));
+        if i + 1 == committed {
+            db.commit().unwrap();
+        }
+    }
+    assert!(live(&db).ordered, "premise: a run");
+    assert!(db.direct.is_some(), "premise: its file");
+    assert_eq!(live(&db).committed_len(), committed, "premise: the commit");
+    let r = db.reader().unwrap();
+    r.set_isolation(isolation);
+    (dir, db, r)
+}
+
+/// Values of a run past what a word of its table names among them, which an
+/// entry of its own does.
+fn run_opts() -> Options {
+    Options {
+        inline_bytes: 128 << 10,
+        ..Options::default()
+    }
+}
+
+fn run_value(i: usize) -> Vec<u8> {
+    let len = if i % 1_000 == 2 { 70_000 } else { i % 40 };
+    vec![i as u8; len]
+}
+
+fn cut(db: &mut Db, how: Cut) {
+    let run = live(db);
+    match how {
+        Cut::RolledBack => db.rollback().unwrap(),
+        _ => db.put(b"a", b"below"),
+    }
+    match how {
+        Cut::BelowCommitted => db.commit().unwrap(),
+        Cut::BelowFlushed => {
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+        _ => {}
+    }
+    assert!(!std::sync::Arc::ptr_eq(&run, &live(db)), "premise: left");
+    assert_eq!(run.len(), run.committed_len(), "premise: cut");
+}
+
+/// The keys of the store after `cut`, for a read that begins then.
+fn after_cut(how: Cut, committed: usize, staged: usize) -> usize {
+    match how {
+        Cut::RolledBack => committed,
+        _ => committed + staged + 1,
+    }
+}
+
+fn is_the_nth(n: usize, k: &[u8], v: &[u8]) {
+    assert_eq!((k, v), (&run_key(n)[..], &run_value(n)[..]), "key {n}");
+}
+
+const RUNS: [(usize, usize); 2] = [(3_000, 5), (5, 3_000)];
+
+/// A cursor made over a run's staged writes hands over every one of them,
+/// where the writer cuts them from the run before the cursor's first page
+/// and where it does after the first value: they are what the cursor began
+/// with, dropped by a rollback or moved to another table. A read that
+/// begins once the cursor is gone is of the store as the writer left it.
+#[test]
+fn a_dirty_cursor_keeps_the_staged_writes_a_cut_takes_from_its_run() {
+    for (committed, staged) in RUNS {
+        for how in CUTS {
+            for first in [0, 1, 1_500] {
+                let tag = format!("{committed}+{staged}, {how:?} after {first}");
+                let (dir, mut db, r) =
+                    staged_run("dirty-cut-cursor", committed, staged, Isolation::Dirty);
+                let mut c = r.cursor(b"", usize::MAX);
+                let mut n = 0;
+                while n < first {
+                    let (k, v) = c.next_value().unwrap().expect("a key");
+                    is_the_nth(n, k, v);
+                    n += 1;
+                }
+                cut(&mut db, how);
+                while let Some((k, v)) = c.next_value().unwrap() {
+                    is_the_nth(n, k, v);
+                    n += 1;
+                }
+                assert_eq!(n, committed + staged, "{tag}: the cursor's keys");
+                drop(c);
+                let after = after_cut(how, committed, staged);
+                assert_eq!(
+                    r.scan(b"", usize::MAX, |_, _| {}).unwrap(),
+                    after,
+                    "{tag}: a scan begun after"
+                );
+                drop(r);
+                drop(db);
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+        }
+    }
+}
+
+/// What is read inside a scan's callback, and beside a cursor that stands,
+/// is of what the scan or the cursor is of, whatever the writer has cut
+/// from the run since: a scan, a page of one, a count, a read of a key's
+/// values and of its one value.
+#[test]
+fn reads_inside_a_dirty_read_keep_the_staged_writes_a_cut_takes() {
+    for (committed, staged) in RUNS {
+        for how in CUTS {
+            let tag = format!("{committed}+{staged}, {how:?}");
+            let all = committed + staged;
+            let last = run_key(all - 1);
+            let reads = |r: &Reader, tag: &str| {
+                let mut n = 0;
+                let scanned = r.scan(b"", usize::MAX, |k, v| {
+                    is_the_nth(n, k, v);
+                    n += 1;
+                });
+                assert_eq!((scanned.unwrap(), n), (all, all), "{tag}: a scan");
+                let mut paged = 0;
+                let mut from = Vec::new();
+                loop {
+                    let page = r.scan_page(&from, 1_000, |k, v| {
+                        is_the_nth(paged, k, v);
+                        paged += 1;
+                    });
+                    match page.unwrap().next {
+                        Some(next) => from = next,
+                        None => break,
+                    }
+                }
+                assert_eq!(paged, all, "{tag}: its pages");
+                assert_eq!(r.count(&last).unwrap(), 1, "{tag}: a count");
+                let mut got = Vec::new();
+                r.read_all(&last, |v| got.push(v.to_vec())).unwrap();
+                assert_eq!(got, [run_value(all - 1)], "{tag}: a read");
+            };
+            let (dir, mut db, r) =
+                staged_run("dirty-cut-inside", committed, staged, Isolation::Dirty);
+            let mut n = 0;
+            r.scan(b"", usize::MAX, |k, v| {
+                if n == 0 {
+                    cut(&mut db, how);
+                    reads(&r, &format!("{tag}, in a scan"));
+                }
+                is_the_nth(n, k, v);
+                n += 1;
+            })
+            .unwrap();
+            assert_eq!(n, all, "{tag}: the scan itself");
+            drop((r, db));
+            std::fs::remove_dir_all(&dir).unwrap();
+
+            let (dir, mut db, r) =
+                staged_run("dirty-cut-beside", committed, staged, Isolation::Dirty);
+            let c = r.cursor(b"", usize::MAX);
+            cut(&mut db, how);
+            reads(&r, &format!("{tag}, beside a cursor"));
+            drop(c);
+            drop((r, db));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// A cut that leaves the run no entry leaves a read that began before it
+/// the ones it began with: a run whose first commit fails is cut so, and
+/// stays live (`Db::cut_run_at_mark`).
+#[test]
+fn a_dirty_read_keeps_the_staged_writes_of_a_run_cut_to_nothing() {
+    for deleted in [false, true] {
+        cut_to_nothing(deleted);
+    }
+}
+
+fn cut_to_nothing(deleted: bool) {
+    let dir = std::env::temp_dir().join(format!("supdb-next-dirty-cut-0-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(&dir, run_opts()).unwrap();
+    if deleted {
+        // A delete a segment holds, which every read of a key asks after.
+        db.put(b"a", b"v");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.delete(b"a");
+        db.commit().unwrap();
+        db.hold_seal_landing(true);
+        db.seal().unwrap();
+    }
+    for i in 0..5 {
+        db.append(&run_key(i), &run_value(i));
+    }
+    let r = db.reader().unwrap();
+    r.set_isolation(Isolation::Dirty);
+    let c = r.cursor(b"", usize::MAX);
+    assert_eq!(r.state().has_tombstones(), deleted, "premise: a delete");
+    let run = live(&db);
+    assert!(run.ordered, "premise: a run");
+    run.truncate_entries(db.wkey.writing(), 0);
+    assert!(run.is_empty(), "premise: no entry left");
+    assert_eq!(r.count(&run_key(4)).unwrap(), 1, "a count");
+    let mut got = Vec::new();
+    r.read_all(&run_key(4), |v| got.push(v.to_vec())).unwrap();
+    assert_eq!(got, [run_value(4)], "a read");
+    assert_eq!(r.scan(b"", usize::MAX, |_, _| {}).unwrap(), 5, "a scan");
+    drop(c);
+    db.hold_seal_landing(false);
+    assert_eq!(r.scan(b"", usize::MAX, |_, _| {}).unwrap(), 0, "one after");
+    drop(r);
+    db.crash();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A record laid in a run after its cut would go over one a read may be at:
+/// a checked build refuses it before a byte is laid.
+#[cfg(debug_assertions)]
+#[test]
+fn a_write_into_a_run_that_was_cut_is_refused_before_a_byte_of_it() {
+    let (dir, mut db, r) = staged_run("dirty-cut-write", 5, 5, Isolation::Dirty);
+    let run = live(&db);
+    let c = r.cursor(b"", usize::MAX);
+    run.truncate_entries(db.wkey.writing(), 5);
+    let wrote = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run.append_ordered(db.wkey.writing(), &run_key(5), b"over it")
+    }));
+    let said = wrote.expect_err("refused");
+    let said = said.downcast_ref::<String>().expect("its words");
+    assert!(said.contains("a write into a run that was cut"), "{said}");
+    let mut got = Vec::new();
+    r.read_all(&run_key(5), |v| got.push(v.to_vec())).unwrap();
+    assert_eq!(got, [run_value(5)], "the record as it lay");
+    drop(c);
+    drop(r);
+    db.crash();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A read under `Isolation::Dirty` whose position is taken before a run's
+/// cut, and which reads the run after it, answers what stood at its
+/// position: a scan, a page of one, a count, a read and a cursor.
+#[test]
+fn a_dirty_read_a_cut_overtakes_answers_from_its_position() {
+    type Ask = fn(&Reader, &[u8]) -> usize;
+    let asks: [(&str, Ask, usize); 5] = [
+        (
+            "scan",
+            |r, _| r.scan(b"", usize::MAX, |_, _| {}).unwrap(),
+            305,
+        ),
+        (
+            "page",
+            |r, _| r.scan_page(b"", 1_000, |_, _| {}).unwrap().keys,
+            305,
+        ),
+        ("count", |r, k| r.count(k).unwrap() as usize, 1),
+        (
+            "read",
+            |r, k| {
+                let mut n = 0;
+                r.read_all(k, |_| n += 1).unwrap();
+                n
+            },
+            1,
+        ),
+        (
+            "cursor",
+            |r, _| {
+                let mut c = r.cursor(b"", usize::MAX);
+                let mut n = 0;
+                while c.next_value().unwrap().is_some() {
+                    n += 1;
+                }
+                n
+            },
+            305,
+        ),
+    ];
+    for how in [Cut::Below, Cut::RolledBack] {
+        for (what, ask, want) in &asks {
+            let (dir, db, r) = staged_run("dirty-cut-race", 300, 5, Isolation::Dirty);
+            let db = std::rc::Rc::new(std::cell::RefCell::new(Some(db)));
+            let theirs = db.clone();
+            set_look(At::Positioned, move || {
+                cut(theirs.borrow_mut().as_mut().expect("the store"), how);
+            });
+            assert_eq!(ask(&r, &run_key(304)), *want, "{what}, {how:?}");
+            let spent = LOOK.with(|l| l.borrow().is_none());
+            assert!(spent, "premise: cut under the {what}");
+            drop(r);
+            drop(db.borrow_mut().take());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// A handle under a commit's isolation reads the commit across a cut, as
+/// it did before the staged writes were made.
+#[test]
+fn a_cut_shows_no_staged_write_to_a_read_of_a_commit() {
+    for isolation in [Isolation::Latest, Isolation::Snapshot] {
+        for how in CUTS {
+            let (dir, mut db, r) = staged_run("latest-cut", 300, 5, isolation);
+            if isolation == Isolation::Snapshot {
+                r.snapshot();
+            }
+            let c = r.cursor(b"", usize::MAX);
+            cut(&mut db, how);
+            assert_eq!(r.count(&run_key(304)).unwrap(), 0, "{isolation:?} {how:?}");
+            assert_eq!(r.scan(b"", usize::MAX, |_, _| {}).unwrap(), 300);
+            drop(c);
+            drop((r, db));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
 }

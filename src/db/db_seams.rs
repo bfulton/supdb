@@ -1376,6 +1376,16 @@ impl Db {
         )
     }
 
+    /// Partitions that held no key and gave their range to a neighbour, or
+    /// to one another (`Maint::fold_ranges`), since the open; for a test
+    /// that asserts the arm was reached or was not.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn ranges_given(&self) -> u64 {
+        let c = &self.shared.seal_counts;
+        c.ranges_given.load(AtomicOrdering::Relaxed)
+    }
+
     /// A test's: how many of the words kept for the stride files a build
     /// of this process left on disk (`Shared::z_left_seals`) name a live
     /// partition's form file -- each such partition's until the attach that
@@ -1907,15 +1917,6 @@ impl Db {
     #[doc(hidden)]
     pub fn fail_next_loose_wal_handle(&mut self) {
         self.fail_log_sync |= FAIL_KEEP_LOOSE;
-    }
-
-    /// A test's: the store keeps no handle of a log file a rotation left
-    /// loose, as where the process had no descriptor left to keep one by
-    /// (`rotate_wal_as`), so the next sync by policy opens it by its name.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn drop_loose_wal_files(&mut self) {
-        self.loose_wal_files.clear();
     }
 
     /// A test's: under a cipher, the record at `record` (from 0) among the
@@ -2811,7 +2812,7 @@ impl Db {
         unsafe {
             drop(std::ptr::read(&me.dir_held));
             drop(std::ptr::read(&me.wal.file));
-            drop(std::ptr::read(&me.loose_wal_files));
+            drop(std::ptr::read(&me.loose_wals));
             // The runs of ordered ingest: the one open, its writer's file
             // and the thread that syncs beside it, which stops without a
             // sync (`WriterHelper::stop`), and those closed loose.
@@ -2824,9 +2825,10 @@ impl Db {
             drop(std::ptr::read(&me.drain_run));
         }
         me.lock.release();
-        // The lock's own description last, as the kernel closes a dead
-        // process's: given up above by its unlock.
+        // The lock's own descriptions last, `LOCK`'s and the directory's, as
+        // the kernel closes a dead process's: given up above by its unlock.
         // SAFETY: as above.
+        drop(unsafe { std::ptr::read(&me.lock.dir) });
         drop(unsafe { std::ptr::read(&me.lock.file) });
     }
 
@@ -3157,7 +3159,7 @@ impl Db {
             live.filter_map(zfile::zpg_name_for).collect();
         let mut removed = 0;
         for name in vault::names(dir)? {
-            if zfile::is_zpg_file(&name)
+            if matches!(name_kind(&name), Some((Named::Form, _)))
                 && !claimed.contains(&name)
                 && vault::remove_file(dir.join(&name)).is_ok()
             {

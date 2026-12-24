@@ -25,22 +25,6 @@ such citation to its commit.
   the cap of `ZREBUILDS` rebuilds is not held across the return. Done when
   that state is carried or the return waits for it, and the form tests of
   `tests/zpages.rs` pass with the check at first read as the default.
-- [ ] **A read-modify-write inside a read-modify-write's closure, through
-  another handle, leaves the thread waiting on its own hold.**
-  (`Options::shared_writers`, experimental.) A thread says which stripe it
-  holds across a closure in one word (`STRIPE_MARK`), by which a write of
-  its own under the hold is refused and a read of its own served. A
-  `Reader::rmw` made from inside the closure through a second handle, of a
-  key on another stripe, writes its stripe into the word and clears the
-  word at its end, and the outer hold is then nobody's: the closure's next
-  write of the key it holds, through the second handle, waits for the
-  stripe the thread itself holds, for good, where it is refused before the
-  inner call (seen at `b8468908`: `a.rmw(k20, .., |_| { b.rmw(k21, .., |_| {}); b.put(k20, ..) })`
-  gives no answer in ten seconds). Through the handle the outer call was
-  made on, the inner one is refused (`Reader::held_local`), which
-  `tests/handle.rs` holds. Done when a second hold begun under a hold is
-  refused or kept beside the first, with the litmus that waits without it,
-  and the shared writes' probes counted (`scripts/check.sh cost`).
 - [ ] **A store's thread that gives up its count before the store.** The
   finish build's thread (`ZFinish::build`) makes its count (`Life`), the one
   a crash and a drop wait for, as a local of its closure and holds the
@@ -55,81 +39,9 @@ such citation to its commit.
   nothing. Done when the store's state goes while the thread is counted, at
   every spawned closure that holds a `Shared` beside a `Life`, held by a
   seam that parks a thread between the two drops.
-- [ ] **An open tells a synced run's damaged note from an unsynced
-  run's.** A run of ordered ingest whose note's two sectors both read as
-  zeros held nothing a sync covered under a power cut, since its first sync
-  covered the note and its close writes the same note again, and the open
-  takes nothing of it (`SegmentWriter::walk_run`). Where its markers name
-  a sync, the note was on the device and is damaged since, and the open
-  refuses (`a_closed_run_whose_synced_note_is_damaged_is_refused`); a run
-  of one commit synced has no marker before it that names one, and with
-  its note damaged it is dropped as an unsynced run is: damage read as
-  absence. Done when the open has a witness that a sync covered such a run
-  -- one in the run's own first page or a mark of the log's -- and refuses
-  it, with a test that damages the note of a run of one synced commit.
 
 ### Encryption
 
-- [ ] **A hole in a sealed log that swallowed more than one record, under
-  the nonces the kernel's generator draws.** The look past a record that
-  failed its check (`LogCipher::by_nonce`) finds the record behind it by
-  its nonce: under the failed record's prefix and a greater count, or the
-  last opened record's, or by a count alone, the next of the failed
-  record's or the one past the last opened record's. Where each nonce's
-  eight bytes come from the kernel's generator (`Nonces`, the vDSO), the
-  prefix names no open, and only the count can find a record. Where the
-  hole spans two records or more, the record behind it has neither of
-  those counts. Then the look finds nothing, or a later life's record,
-  which it refuses as above the floor. The walk ends at the hole and the
-  open cuts the file there, with whatever stands behind it. Done when a
-  test builds such a hole, with synced commits behind it under a held
-  log, and the open either holds them or refuses in words that say a
-  durable commit is missing, leaving the directory as it found it.
-- [ ] **An open under a cipher refuses a whole history where a log file's
-  last record fails its tag.** The next file's header links it to the
-  tag of the last record its writer sealed in the file before
-  (`replay_view`); where a power cut tore that record, the walk keeps the
-  record before it, the two links differ, and an open whose next file
-  applies anything refuses it as a file of another history, although
-  what the torn record held is below the floor and the next file goes on
-  from it without a gap. Seed 1056769 of `cipher` (wal-00000001's last
-  record, holding 133..158 under a floor of 159, failed; wal-00000002
-  linked to it and holding 159..240) is refused so, red alone 1 of 12 at
-  cac15cef and 4 of 12 at bbe924ff. Done when such an open holds the
-  store, a file of another history is still refused, and the seed holds
-  at the phase that decides it.
-- [ ] **A dead record behind a hole in a log file whose next file's header
-  a power cut tore, with a later file standing.** The look past a record
-  that failed its check in a log file before the live one takes nothing
-  where the next file's link names the record right before the hole
-  (`Wal::link_after`): that file's writer went on from there, and what
-  stands past the hole is a dead history's. A file's header is written
-  unsynced at a rotation (`Wal::create`), and the first sync by policy
-  makes it durable, so a power cut under a policy that has not synced can
-  take the next file's header and keep the one after it. That next file
-  is not the live one, so no open writes its header again; every open
-  reads it as torn, finds no link, and the look goes on as before the
-  rule, taking the dead record once a seal brings the floor up to it.
-  Done when a test builds it and the open holds the later life's commits.
-- [ ] **An open under a cipher refuses a store whose slot names a log file
-  past one it still replays, behind a log file removed before.** A slot
-  names the oldest log file it needs and that file's link
-  (`Vault::seal_manifest`), and the open holds every other file to the tail
-  of the file listed before it (`replay_view`, and the dry walk before
-  anything is removed). `Maint::slot_needs_log` raises the slot's file past
-  every file waiting to retire, the open's leftovers included, at a slot
-  that does not cover them yet. Where a log file whose records were all
-  below the floor is gone from between, the first file after the gap is
-  held to the tail of the file before the gap, while its own link names the
-  missing file's last record. The open refuses it as a file of another
-  history, though its sequences run on without a hole. Seed 16003249 of
-  `cipher`: slot 7 covers 422 and names wal-00000008; wal-00000002 and
-  wal-00000003 stand, wal-00000004 is gone, and wal-00000005 holds
-  422..441. It is red unforced in 6 of 80 runs at `517a8a8c` and 4 of 60 at
-  `bbe924ff`, and the state its cut laid, banked, is refused in 12 of 12 at
-  each. Done when the slot's link names the file that holds its first
-  record it does not cover, a file of another history is still refused,
-  and that state opens.
 - [ ] **A form builder under a cipher out of the foreground's cores.** The
   first work after the first tag (the owner, 2026-11-29), which ships the
   builder as it is here. Under a cipher the form builder runs in the normal
@@ -894,11 +806,6 @@ such citation to its commit.
   whole again at 0218c18f and at 6c069e71 green. Done when the
   test's premise is asserted at the fixture through a seam, and its
   placing run reads 0 at a count where base read red.
-- [ ] **A fuzz run that answers ok over a store's thread that panicked.**
-  The run above printed the three panics and passed: a panic on a thread
-  the store made ends that thread and fails nothing. Done when a panic on
-  any thread of a store fails the run that saw it, in the fuzz and in the
-  tests' binaries, with a red input.
 
 ## Low priority
 
@@ -925,11 +832,12 @@ such citation to its commit.
   removal is decided under the lock, and a test cuts the put back at each
   remove and runs a second creator across its end.
 - [ ] **One walk of the log at an open over a run.** Where a run of
-  ordered ingest stands beside a log whose page headers name past the
-  slot, the open walks the log three times: touching nothing, to hold the
-  headers to where the history ends before it takes the run
+  ordered ingest stands beside a log, the open walks the log three times:
+  touching nothing, to decide which of the runs left are the store's and to
+  hold the page headers to where the history ends before it takes one
   (`Db::log_named_past_runs`); to find where the runs lie in the history;
-  and to replay. Each maps the files again. No row of the suite makes the
+  and to replay. Beside a range alone, or with something to remove or
+  finish and no run, it walks it twice. Each maps the files again. No row of the suite makes the
   shape, a store killed with a run open and megabytes of log behind it.
   Done when such an open walks its log once before the replay, counted
   (`SealWaits::log_dry_walks` beside a count of the runs' walk), and a
@@ -1526,6 +1434,13 @@ such citation to its commit.
   the sawtooth's top. An exact load lengthens misses unless a probe ends
   them early (Robin Hood), a format change. Done when it is priced in
   bytes and in a miss's time.
+- [ ] **A large run's three copies.** A run larger than a block stands three
+  times while it is encoded: as the values were given, as the run, and in
+  its block, three times its length at that moment. The first two are freed
+  once the block has it (`SegmentWriter::free_run`). A run made straight
+  into its block would hold one fewer, and touches every key whose values
+  have one width. Done when that is counted (`sh scripts/cost.sh`) and
+  either written or found dearer.
 
 ### Performance past memory
 

@@ -745,7 +745,8 @@ fn a_hole_in_the_records_of_a_covered_run_leaves_the_commits_behind_it() {
 /// names, so the open refuses the file, the directory as found. One cut
 /// short of the place, or torn before it, holds nothing past what the slot
 /// covers: the open goes on from the place, over the file made as long as
-/// that, and a file whose header is gone begun again there.
+/// that. One whose header is gone is refused: the open that went on in it had
+/// synced what it replayed, and the slot says so.
 #[test]
 fn a_live_log_file_is_held_to_the_place_the_slot_says() {
     let (dir, log, _) = store("place", 0, 8);
@@ -805,13 +806,10 @@ fn a_live_log_file_is_held_to_the_place_the_slot_says() {
     );
     let mut torn = own.clone();
     torn[end - 1] ^= 1;
-    let mut headless = own.clone();
-    headless.fill(0);
     for (what, file) in [
         ("cut short", own[..end - 1].to_vec()),
         ("cut to its header", own[..WAL_SEALED_LEN].to_vec()),
         ("its last covered record torn", torn),
-        ("its header gone", headless),
     ] {
         lay(&ours);
         std::fs::write(&log, &file).unwrap();
@@ -823,6 +821,12 @@ fn a_live_log_file_is_held_to_the_place_the_slot_says() {
             db.sync().unwrap();
         }
     }
+    lay(&ours);
+    std::fs::write(&log, vec![0; own.len()]).unwrap();
+    let before = read();
+    let e = Db::open(&dir, opts()).err().expect("its header gone");
+    assert!(e.to_string().contains("says that file was synced"), "{e}");
+    assert!(read() == before, "the directory as found");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -901,6 +905,87 @@ fn a_lost_header_of_a_log_file_the_slot_says_was_synced_is_refused() {
                 assert!(read() == before, "the directory as found");
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// An open that replays the live log file syncs it, and says so in every slot
+/// written after: the one that makes partitions of the open's segments ahead
+/// of the replayed table's seal, which covers no more than the slot the open began from. So
+/// too where the open cut a torn tail from the file. The file's first sector
+/// lost after that is refused, and not read as an empty log.
+#[test]
+fn a_slot_written_after_an_open_says_the_open_synced_the_log() {
+    for torn in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-open-synced-{torn}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let o = |merges| Options {
+            seal_rotates_wal: false,
+            compact: merges,
+            l0_trigger: 2,
+            ..opts()
+        };
+        let mut db = Db::create(&dir, o(false)).unwrap();
+        for c in 0..3 {
+            db.put(&key(c), &val(c));
+            db.commit().unwrap();
+            if c < 2 {
+                db.seal().unwrap();
+                db.settle().unwrap();
+            }
+        }
+        let log = db.wal_durable().0;
+        // By the store's own path, which says the key a slot is under.
+        let said = |db: &Db| manifest_read_all(&db.dir).unwrap().0.remove(0);
+        let first = said(&db);
+        db.crash();
+        let p = first.place.unwrap();
+        assert!(p.id == 0 && !p.synced, "the premise: no sync covered it");
+        if torn {
+            let mut bytes = std::fs::read(&log).unwrap();
+            bytes.extend([0xab; 40]);
+            std::fs::write(&log, &bytes).unwrap();
+        }
+        let db = Db::open(&dir, o(true)).unwrap();
+        holds(&db, 3).unwrap();
+        // Its two segments made partitions, once a scan's look finds them due.
+        let mut seen = 0;
+        db.scan(b"", usize::MAX, |_, _| seen += 1).unwrap();
+        assert_eq!(seen, 3, "the premise");
+        let t = std::time::Instant::now();
+        while db.levels().1 > 0 {
+            assert!(t.elapsed().as_secs() < 60, "the premise: a landing");
+            std::thread::yield_now();
+        }
+        // The landing's slot is written by the time the work stands paused.
+        let paused = db.pause_segment_work();
+        assert!(paused.is_some(), "the premise: segment work on a thread");
+        let slot = said(&db);
+        assert!(slot.seq > first.seq, "the premise: the landing's slot");
+        drop(paused);
+        db.crash();
+        assert_eq!(
+            slot.covered, first.covered,
+            "the premise: it covers no more"
+        );
+        assert!(
+            slot.place.unwrap().synced,
+            "torn {torn}: the open synced it"
+        );
+        let mut bytes = std::fs::read(&log).unwrap();
+        assert!(
+            (WAL_LOST_SECTOR..=WAL_PAGE as usize).contains(&bytes.len()),
+            "the premise: a file of one page"
+        );
+        bytes[..WAL_LOST_SECTOR].fill(0);
+        std::fs::write(&log, &bytes).unwrap();
+        let e = Db::open(&dir, o(false))
+            .err()
+            .expect("a commit the open made durable lost with nothing said");
+        assert!(e.to_string().contains("says that file was synced"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1201,7 +1286,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
     };
     // After a file of this layout, by the walk of one.
     let path = held.dir().join("wal-00000003");
-    let mut w = Wal::open_append(&path, 3, 10, 0, None, 0).unwrap();
+    let mut w = Wal::open_append(&path, None, 3, 10, 0, None, 0).unwrap();
     w.append(b"k", b"v");
     w.mark_commit();
     w.write().unwrap();
@@ -1242,7 +1327,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
             short: false,
             gone: None,
         };
-        let mut w = Wal::open_append(&path, 6, 10, 0, Some(after), 0).unwrap();
+        let mut w = Wal::open_append(&path, None, 6, 10, 0, Some(after), 0).unwrap();
         w.append(b"k", b"v");
         w.mark_commit();
         w.write().unwrap();
@@ -1741,7 +1826,8 @@ fn a_file_whose_held_batches_were_dropped_hands_the_place_to_the_next() {
 /// The head of every log file a slot may come to need is known, as the file's
 /// own header says it: of each file the store begins, and after an open of
 /// each it found past the slot's place, the live one with them, which is said
-/// to be on the device from its first sync on.
+/// to be on the device from its first sync on. So is a place a slot noted
+/// before the sync of its file, in one a rotation closed loose.
 #[test]
 fn the_heads_of_the_log_files_are_known_to_the_slots() {
     let dir = std::env::temp_dir().join(format!("supdb-next-heads-{}", std::process::id()));
@@ -1773,7 +1859,12 @@ fn the_heads_of_the_log_files_are_known_to_the_slots() {
             db.put(&key(c), &val(c));
             db.commit().unwrap();
         }
+        // The place itself, noted before any sync, in a file closed loose:
+        // asked first, since a slot that needs a later file lets it go.
+        let place = |db: &Db| of(db).place_of_slot(covered, 0).unwrap();
+        assert!(c > 0 || !place(db).synced, "no sync covered the place");
         db.sync().unwrap();
+        assert!(c > 0 || place(db).synced, "a sync covered the place");
         assert!(said(db), "a sync covered it");
     };
     let begun = known(&db, "begun");
@@ -1785,4 +1876,64 @@ fn the_heads_of_the_log_files_are_known_to_the_slots() {
     holds(&db, 2).unwrap();
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A log file between the slot's place and the live file that a power cut
+/// left with nothing in it -- its first sector lost, its header torn, or the
+/// header of the file it was made from still in it -- is an empty log to the
+/// slots as it is to the replay: the open goes on past it, a slot that comes
+/// to need it says the head of the next, and the opens after hold every
+/// commit.
+#[test]
+fn a_log_file_a_power_cut_left_empty_hands_the_place_to_the_next() {
+    for left in ["lost", "torn", "another's"] {
+        let dir = std::env::temp_dir().join(format!("supdb-next-no-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Db::create(&dir, opts()).unwrap();
+        for c in 0..2 {
+            db.put(&key(c), &val(c));
+            db.commit().unwrap();
+            db.seal().unwrap();
+        }
+        db.settle().unwrap();
+        let (covered, first) = (db.wal.seq, db.wal_id);
+        for _ in 0..3 {
+            db.rotate_wal().unwrap();
+        }
+        let of = |db: &Db| vault::under(&db.dir).unwrap();
+        let from = of(&db).place_for(covered).unwrap();
+        assert_eq!(from.id, first, "the premise: the place is before them");
+        db.crash();
+        let path = |id| Db::wal_path(&dir, id);
+        let (file, before) = (path(first + 2), std::fs::read(path(first + 1)).unwrap());
+        let now = std::fs::read(&file).unwrap();
+        let bytes = match left {
+            "lost" => vec![0; now.len()],
+            "torn" => now[..5].to_vec(),
+            _ => before,
+        };
+        std::fs::write(&file, bytes).unwrap();
+        let last = Options {
+            l0_trigger: 2,
+            ..opts()
+        };
+        let mut db = Db::open(&dir, last).unwrap_or_else(|e| panic!("{left}: {e}"));
+        assert_eq!(db.wal_id, first + 3, "the premise: not the live one");
+        let said = |id| of(&db).place_of_slot(covered, id).unwrap();
+        let heads = [1, 2, 3].map(|n| said(first + n));
+        assert_eq!(
+            heads.each_ref().map(|p| (p.id - first, p.tag == from.tag)),
+            [(1, true), (3, true), (3, true)],
+            "{left}"
+        );
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.crash();
+        for _ in 0..2 {
+            let db = Db::open(&dir, opts()).unwrap_or_else(|e| panic!("{left}, after: {e}"));
+            holds(&db, 2).unwrap();
+            db.crash();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

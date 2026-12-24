@@ -20,7 +20,8 @@ pub enum Isolation {
     /// Each read sees the writer's staged batch too: what the store's own
     /// reads see, the read-your-writes contract `Db::read_all` set. Each
     /// read and each scan sees the batch as far as it had come when the
-    /// read began, however long it is and whatever is staged meanwhile. A
+    /// read began, however long it is and whatever is staged meanwhile; one
+    /// that began before a rollback keeps the batch that it dropped. A
     /// read made inside another's callback is of what that one is of, as
     /// under any isolation.
     Dirty,
@@ -254,7 +255,8 @@ pub struct Reader {
     /// a bit each, decided once: `ATTN_CENSUS` for a counted handle of a
     /// store under `Auto` where the controller runs, `ATTN_PAGED` for a
     /// handle of a store under a cipher. Zero for a read under `Off` or
-    /// `Always` in the clear, which pays one load and a branch for it.
+    /// `Always` in the clear, which pays one load and a branch for it, but
+    /// for `ATTN_LISTS`, which no start looks at (`Reader::looks_at_start`).
     /// A cell, since `ATTN_LAZY` goes once every segment's pieces are
     /// verified (`Reader::lazy_end`), where the handle's reads return to
     /// the code of a store that verified at its open.
@@ -1077,6 +1079,16 @@ impl FormsCell {
     }
 }
 
+/// A log file a size rotation closed with frames no sync has covered
+/// (`Db::rotate_wal_as`), and the description it was written through, kept to
+/// its sync (`Db::sync_wal`): a writeback error recorded on the file is told
+/// once to the descriptions open then, and one opened after the last of them
+/// closed may be told nothing.
+pub(super) struct LooseWal {
+    pub(super) path: PathBuf,
+    pub(super) file: vault::File,
+}
+
 pub struct Db {
     pub(super) r: Reader,
     /// The store's writer as a value, lent to every write of its tables'
@@ -1105,13 +1117,7 @@ pub struct Db {
     /// leaves none, having synced what it replayed. Synced by the first
     /// sync by policy after them, ahead of the live file, unless a landing
     /// retires them first.
-    pub(super) loose_wals: Vec<PathBuf>,
-    /// The description each loose file of this process's was written
-    /// through, kept to its sync (`sync_wal`): a writeback error recorded
-    /// on the file is told once to the descriptions open then, and one
-    /// opened after the last of them closed may be told nothing. One whose
-    /// description could not be kept, the process out of them, is opened.
-    pub(super) loose_wal_files: Vec<(PathBuf, vault::File)>,
+    pub(super) loose_wals: Vec<LooseWal>,
     /// The runs of ordered ingest that closed with commits no sync had
     /// covered (`LooseRun`), oldest first: synced by the first sync by
     /// policy after them, as the loose files are.
@@ -1414,6 +1420,11 @@ pub struct Db {
 /// still open.
 pub(super) struct StoreLock {
     pub(super) file: vault::File,
+    /// The store's directory, under a `flock` of its own where its
+    /// filesystem has one (`hold_dir`): it excludes a second open where the
+    /// name `LOCK` was removed under the first and made again. Given up
+    /// before `LOCK`, so whoever holds `LOCK` finds it free.
+    pub(super) dir: Option<vault::File>,
     /// The process that took the lock.
     pub(super) pid: u32,
 }
@@ -1442,6 +1453,7 @@ impl StoreLock {
                 Ok(()) if !vault::is_at(&f, &path)? => continue,
                 Ok(()) => {
                     return Ok(StoreLock {
+                        dir: None,
                         file: f,
                         pid: std::process::id(),
                     })
@@ -1449,6 +1461,14 @@ impl StoreLock {
                 Err(e) => return Err(StoreLock::refusal(dir, e)),
             }
         }
+    }
+
+    /// The directory held with its `LOCK`, for the life of a store in the
+    /// clear. Not under a cipher, where a `flock` on the directory is what
+    /// the writers of its marker take turns by (`vault::marker_excl`).
+    pub(super) fn hold_dir(&mut self, dir: &Path) -> Result<()> {
+        self.dir = vault::lock_dir(dir).map_err(|e| StoreLock::refusal(dir, e))?;
+        Ok(())
     }
 
     pub(super) fn refusal(dir: &Path, e: std::fs::TryLockError) -> std::io::Error {
@@ -1474,6 +1494,7 @@ impl StoreLock {
     pub(super) fn stand_in(&self) -> Result<StoreLock> {
         Ok(StoreLock {
             file: self.file.try_clone()?,
+            dir: None,
             pid: 0,
         })
     }
@@ -1482,13 +1503,23 @@ impl StoreLock {
     /// a taker waiting to lock the unlinked file finds it is no longer the
     /// name's and takes the name's (`take`).
     pub(super) fn unlink(&self, dir: &Path) -> Result<()> {
+        self.release_dir();
         vault::remove_file(dir.join(StoreLock::NAME))
     }
 
     /// The lock given up with its descriptor left open, as a process's
     /// death gives it up: what `Db::crash` leaves.
     pub(super) fn release(&self) {
+        self.release_dir();
         let _ = self.file.unlock();
+    }
+}
+
+impl StoreLock {
+    fn release_dir(&self) {
+        if let Some(d) = &self.dir {
+            let _ = d.unlock();
+        }
     }
 }
 
@@ -1982,7 +2013,9 @@ impl Cursor<'_> {
 /// look inside it rests where nothing else is in progress
 /// (`Reader::outermost`) and not inside a read's callback. The slot holds
 /// meanwhile, where it said it holds nothing (`Slot::page`), however the
-/// walk ends.
+/// walk ends; and there, where the cache is far past its budget, the page
+/// waits a little for it first, as a scan does between two walks
+/// (`Reader::paged_begin`).
 pub(super) struct PageHold<'a> {
     r: &'a Reader,
     alone: bool,
@@ -1993,8 +2026,8 @@ impl<'a> PageHold<'a> {
     #[inline(never)]
     pub(super) fn of(r: &'a Reader) -> PageHold<'a> {
         let alone = r.depth.get() & RESTED != 0 && r.only_cursors();
-        if alone {
-            r.shared.readers.page_back_at(r.own());
+        if let Some(p) = r.shared.pager.as_ref().filter(|_| alone) {
+            r.paged_begin(p, true);
         }
         r.cursors.set(r.cursors.get() - 1);
         PageHold { r, alone }
@@ -3078,7 +3111,12 @@ impl Reader {
     /// before the call: a scan holds the writes that returned before it
     /// began.
     pub(super) fn mem_len(&self) -> usize {
-        self.mem().len_written().min(self.len_bound.get())
+        // Its bound and not the length, which a cut may have brought below
+        // it since (`MemTable::truncate_entries`).
+        match self.len_bound.get() {
+            MemTable::ALL => self.mem().len_written(),
+            n => n,
+        }
     }
 
     /// The commit this handle's upkeep is at -- log length, entries and

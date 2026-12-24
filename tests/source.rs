@@ -190,6 +190,7 @@ const DOOR: &[&str] = &[
     "Linked",
     "takes_no_link",
     "remove_file",
+    "remove_emptied",
     "remove_dir",
     "names",
     "len",
@@ -205,7 +206,9 @@ const DOOR: &[&str] = &[
     "sync_file",
     "sync_slot",
     "sync_made",
-    "from_device",
+    "drop_pages",
+    "drop_pages_but",
+    "copy_held",
     "try_exists",
     "hold_one",
     "one_under",
@@ -221,12 +224,15 @@ const DOOR: &[&str] = &[
     "adopt_guard",
     "forget_guards",
     "GUARD_SUFFIX",
+    "guard_path",
+    "DIR_LOST_MARK",
     "note",
     "note_file",
     "trace_io",
     "traced_descriptors",
     "HeldDir",
     "hold_dir",
+    "lock_dir",
     "Watch",
     "watch",
     "mark_failed",
@@ -5190,6 +5196,12 @@ const CI_LINES: &[(&str, &str, &str, &str)] = &[
         "as perf's",
     ),
     (
+        "cost.yml",
+        "cost-red",
+        "          COST_RED_STEPS: ${{ matrix.steps }}",
+        "one leg's steps on every machine leave the others unrun",
+    ),
+    (
         "main.yml",
         "perf",
         "          PERF_SHARD: ${{ matrix.shard }}",
@@ -5218,6 +5230,24 @@ const CI_LINES: &[(&str, &str, &str, &str)] = &[
         "test",
         "    runs-on: ${{ matrix.runner }}",
         "the platforms are the matrix's",
+    ),
+    (
+        "main.yml",
+        "test",
+        "        groups: [build test, stride ships, onefile lint]",
+        "these groups run on ARM and on macOS nowhere else",
+    ),
+    (
+        "main.yml",
+        "suite",
+        "        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]",
+        "the suite's tests on a platform run nowhere else",
+    ),
+    (
+        "main.yml",
+        "suite",
+        "    runs-on: ${{ matrix.runner }}",
+        "the suite's platforms are the matrix's",
     ),
     (
         "main.yml",
@@ -5269,6 +5299,10 @@ const CI_NOT_RUN: &[(&str, &str)] = &[
     (
         "cover",
         "red on main until its list is made again (ROADMAP.md), by hand: cover.yml",
+    ),
+    (
+        "cost",
+        "by hand: its halves, cost-red and cost-count, run side by side in cost.yml",
     ),
 ];
 
@@ -5367,12 +5401,20 @@ fn check_groups(sh: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The words of a line `NAME="..."` of scripts/check.sh.
+/// scripts/cost-red.sh's steps, by the functions that hold them.
+fn red_steps(red: &str) -> BTreeSet<String> {
+    red.lines()
+        .filter_map(|l| l.strip_prefix("step_")?.strip_suffix("() {"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The words of a line `NAME="..."` of a script.
 fn check_list(sh: &str, name: &str) -> BTreeSet<String> {
     let l = sh
         .lines()
         .find_map(|l| l.strip_prefix(name)?.strip_prefix("=\"")?.strip_suffix('"'))
-        .unwrap_or_else(|| panic!("scripts/check.sh has no {name}"));
+        .unwrap_or_else(|| panic!("a script has no line {name}=\"...\""));
     // `perf=20m` is the group perf, for that long.
     l.split_whitespace()
         .map(|g| g.split('=').next().unwrap_or(g).to_string())
@@ -5424,8 +5466,9 @@ fn piped(yaml: &str) -> Vec<String> {
     out
 }
 
-/// What is wrong with the workflows, given as (name, text).
-fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
+/// What is wrong with the workflows, given as (name, text), over the texts of
+/// scripts/check.sh and scripts/cost-red.sh.
+fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
     let text = |n: &str| &files.iter().find(|(f, _)| *f == n).expect("a workflow").1;
     let mut errs = Vec::new();
     let known = check_groups(sh);
@@ -5687,6 +5730,29 @@ fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
             "main.yml: perf: shares {shards:?} are not all of them"
         ));
     }
+    // Each step of the count's red input is in one leg of cost.yml's, and in
+    // the script's own list, which runs where no step is named.
+    let steps = red_steps(red);
+    let listed = check_list(red, "STEPS");
+    if steps.is_empty() || listed != steps {
+        errs.push(format!(
+            "scripts/cost-red.sh: STEPS is {listed:?} of the steps {steps:?}"
+        ));
+    }
+    let legs = jobs_of(text("cost.yml"))
+        .remove("cost-red")
+        .unwrap_or_default();
+    let mut legs: Vec<&str> = (legs.iter())
+        .filter_map(|l| l.strip_prefix("        steps: [")?.strip_suffix(']'))
+        .flat_map(|l| l.split([',', ' ']))
+        .filter(|s| !s.is_empty())
+        .collect();
+    legs.sort_unstable();
+    if !legs.iter().eq(&steps) {
+        errs.push(format!(
+            "cost.yml: cost-red: its legs run {legs:?} of the steps {steps:?}"
+        ));
+    }
     // The cache main saves is the one a request looks for.
     let (saved, wanted) = (
         cache_key(text("main.yml"), "caches"),
@@ -5772,27 +5838,31 @@ fn a_steps_exit_lost_to_a_pipe_is_seen() {
     }
 }
 
-fn ci_as_it_stands() -> (Vec<(String, String)>, String) {
+/// The workflows, scripts/check.sh and scripts/cost-red.sh.
+fn ci_as_it_stands() -> (Vec<(String, String)>, String, String) {
     let dir = std::fs::read_dir(root().join(".github/workflows")).expect("the workflows");
     let mut files: Vec<(String, String)> = dir
         .map(|f| f.expect("a workflow").file_name().into_string().unwrap())
         .map(|f| (f.clone(), workflow(&f)))
         .collect();
     files.sort();
-    let sh = std::fs::read_to_string(root().join("scripts/check.sh")).expect("check.sh reads");
-    (files, sh)
+    let script = |n: &str| {
+        std::fs::read_to_string(root().join("scripts").join(n))
+            .unwrap_or_else(|e| panic!("{n}: {e}"))
+    };
+    (files, script("check.sh"), script("cost-red.sh"))
 }
 
 #[test]
 fn every_check_runs_in_ci_and_a_red_one_stops_a_merge() {
-    let (files, sh) = ci_as_it_stands();
-    let errs = ci_errors(&files, &sh);
+    let (files, sh, red) = ci_as_it_stands();
+    let errs = ci_errors(&files, &sh, &red);
     assert!(errs.is_empty(), "{}", errs.join("\n"));
 }
 
 #[test]
 fn a_check_that_stops_running_in_ci_is_seen() {
-    let (files, sh) = ci_as_it_stands();
+    let (files, sh, red) = ci_as_it_stands();
     for (file, from, to, want) in [
         (
             "main.yml",
@@ -5906,7 +5976,43 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "main.yml",
             "    uses: ./.github/workflows/cost.yml",
             "    uses: ./.github/workflows/fuzz.yml",
-            "the group cost",
+            "the group cost-count",
+        ),
+        (
+            "cost.yml",
+            "run: sh scripts/check.sh cost-count",
+            "run: true",
+            "the group cost-count",
+        ),
+        (
+            "cost.yml",
+            "run: sh scripts/check.sh cost-red",
+            "run: true",
+            "the group cost-red",
+        ),
+        (
+            "cost.yml",
+            "check.sh cost-red",
+            "check.sh cost-red || true",
+            "is not the step's",
+        ),
+        (
+            "cost.yml",
+            "run: sh scripts/check.sh cost-count",
+            "run: sh scripts/check.sh cost",
+            "the group cost: run true",
+        ),
+        // A leg of the red input's steps, a step of one, a step the script
+        // has not, and one in two legs.
+        ("cost.yml", ", K T", "", "its legs run"),
+        ("cost.yml", "W U", "W", "its legs run"),
+        ("cost.yml", "C Q H]", "C Q H Z]", "its legs run"),
+        ("cost.yml", "C Q H]", "C Q H A]", "its legs run"),
+        (
+            "cost.yml",
+            "COST_RED_STEPS: ${{ matrix.steps }}",
+            "COST_RED_STEPS: A",
+            "leave the others unrun",
         ),
         (
             "main.yml",
@@ -5922,6 +6028,32 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "are not all of them",
         ),
         ("main.yml", ", macos-latest]", "]", "a platform's tests"),
+        (
+            "main.yml",
+            ", macos-latest]\n    runs-on",
+            "]\n    runs-on",
+            "the suite's tests",
+        ),
+        (
+            "main.yml",
+            ", macos-latest]\n    runs-on: ${{ matrix.runner }}",
+            ", macos-latest]\n    runs-on: ubuntu-24.04",
+            "the suite's platforms",
+        ),
+        (
+            "main.yml",
+            "run: sh scripts/check.sh bench\n",
+            "run: true\n",
+            "the group bench",
+        ),
+        ("main.yml", ", stride ships", "", "the group stride"),
+        ("main.yml", "onefile lint]", "onefile]", "these groups run"),
+        (
+            "main.yml",
+            "CHECK_GROUPS: ${{ matrix.groups }}",
+            "CHECK_GROUPS: build test",
+            "the group onefile",
+        ),
         (
             "main.yml",
             "        runner: [ubuntu-24.04, ubuntu-24.04-arm]",
@@ -6067,11 +6199,11 @@ fn a_check_that_stops_running_in_ci_is_seen() {
         let t = &mut broken.iter_mut().find(|(f, _)| *f == file).expect(file).1;
         assert!(t.contains(from), "{file} has no {from:?}");
         *t = t.replacen(from, to, 1);
-        let errs = ci_errors(&broken, &sh);
+        let errs = ci_errors(&broken, &sh, &red);
         assert!(errs.iter().any(|e| e.contains(want)), "{want}: {errs:?}");
     }
     let apart = sh.replacen("CI=\"unit ", "CI=\"", 1);
-    let errs = ci_errors(&files, &apart);
+    let errs = ci_errors(&files, &apart, &red);
     assert!(
         errs.iter().any(|e| e.contains("all that dev does")),
         "{errs:?}"
@@ -6085,11 +6217,27 @@ fn a_check_that_stops_running_in_ci_is_seen() {
         ("--skip db::quiet_litmus::", "--skip db::"),
     ] {
         assert!(sh.contains(from), "check.sh has no {from:?}");
-        let errs = ci_errors(&files, &sh.replacen(from, to, 1));
+        let errs = ci_errors(&files, &sh.replacen(from, to, 1), &red);
         assert!(!errs.is_empty(), "{to:?}");
     }
     let longer = sh.replacen("tier ci 20 ", "tier ci 30 ", 1);
-    assert!(!ci_errors(&files, &longer).is_empty(), "a longer tier");
+    assert!(
+        !ci_errors(&files, &longer, &red).is_empty(),
+        "a longer tier"
+    );
+    // A step the script gains and no leg names, and one it runs nowhere.
+    for (from, to, want) in [
+        (
+            "\nstep_G() {\n",
+            "\nstep_Z() {\n:\n}\n\nstep_G() {\n",
+            "its legs run",
+        ),
+        ("\nSTEPS=\"A G ", "\nSTEPS=\"A ", "STEPS is"),
+    ] {
+        assert!(red.contains(from), "cost-red.sh has no {from:?}");
+        let errs = ci_errors(&files, &sh, &red.replacen(from, to, 1));
+        assert!(errs.iter().any(|e| e.contains(want)), "{want}: {errs:?}");
+    }
 }
 
 /// The commands of one line of shell as words, a quoted word one word and a
@@ -6396,6 +6544,52 @@ fn a_verdict_that_names_a_log_prints_what_it_says() {
     }
 }
 
+/// Each model of the loom group's is in its script's list and has a red input
+/// there: a model the list does not name ends the group, which runs on `main`
+/// alone.
+#[test]
+fn the_loom_groups_list_names_every_model() {
+    let models_in = |file: &str, from: &str, module: &str| -> Vec<String> {
+        let text = std::fs::read_to_string(root().join(file)).expect("read");
+        let at = text.find(from).unwrap_or_else(|| panic!("{file}: {from}"));
+        let lines: Vec<&str> = text[at..].lines().map(str::trim).collect();
+        // The attributes between the test's own and its function are passed.
+        let tests = lines.iter().enumerate().filter(|(_, l)| **l == "#[test]");
+        let name = |i: usize| lines[i..].iter().find_map(|l| l.strip_prefix("fn "));
+        let named = tests.map(|(i, _)| name(i).expect("a function"));
+        named
+            .map(|l| format!("{module}::{}", l.split('(').next().expect("a name")))
+            .collect()
+    };
+    let mut models = models_in("src/db/loom_models.rs", "", "db::loom_models");
+    let mut of_pager = models_in(
+        "src/db/pager.rs",
+        "mod loom_models {",
+        "db::pager::loom_models",
+    );
+    // The module's own: what follows it in the file is a test of another's.
+    let pager = std::fs::read_to_string(root().join("src/db/pager.rs")).expect("read");
+    let at = pager.find("mod loom_models {").expect("the module");
+    let body = &pager[at..at + pager[at..].find("\n}\n").expect("its end")];
+    of_pager.retain(|m| body.contains(&format!("fn {}(", m.rsplit("::").next().expect("a name"))));
+    assert!(models.len() > 10 && of_pager.len() == 2, "{of_pager:?}");
+    models.append(&mut of_pager);
+    models.sort();
+    let script = std::fs::read_to_string(root().join("scripts/loom.sh")).expect("read");
+    let list = script.split("MODELS=\"\n").nth(1).expect("the list");
+    let mut listed: Vec<&str> = list.split('"').next().expect("its end").lines().collect();
+    listed.sort();
+    assert_eq!(models, listed);
+    let red = script.replace("\\\n", "");
+    for m in &models {
+        let has = |l: &str| l.starts_with("red ") && l.split_whitespace().any(|w| w == m);
+        assert!(
+            red.lines().any(has),
+            "{m} has no red input in scripts/loom.sh"
+        );
+    }
+}
+
 /// The miri group's verdict over a stand-in for cargo: every test it is to run
 /// has to end ok, its red input has to be stopped, and a module that has a
 /// case for Miri has to have a test.
@@ -6427,6 +6621,9 @@ esac
     let list = "blob::tests::a_segment_reads_wherever_its_bytes_lie: test\nblob::tests::other: test\nflatindex::tests::a: test\nflatindex::tests::b: test\n";
     for (f, text) in [
         ("bin/cargo", cargo),
+        // A Mac has neither, and the group runs on Linux.
+        ("bin/timeout", "#!/bin/sh\nshift\nexec \"$@\"\n"),
+        ("bin/nproc", "#!/bin/sh\necho 2\n"),
         ("scripts/tsan.sh", "echo nightly\n"),
         ("list", list),
         ("src/flatindex.rs", "// cfg!(miri)\n"),
@@ -6436,7 +6633,7 @@ esac
         std::fs::write(at.join(f), text).expect("written");
     }
     let run = |how: &str| {
-        let sh = "chmod +x bin/cargo && PATH=\"$PWD/bin:$PATH\" sh scripts/miri.sh 2>&1";
+        let sh = "chmod +x bin/* && PATH=\"$PWD/bin:$PATH\" sh scripts/miri.sh 2>&1";
         let out = std::process::Command::new("sh")
             .args(["-c", sh])
             .current_dir(&at)
@@ -10259,4 +10456,16 @@ fn a_panic_on_a_stores_thread_fails_the_run() {
     assert_eq!(ran("supdb-red/a test's panic of this thread"), Some(0));
     assert_eq!(ran("supdb-x/a check of the store's"), Some(0));
     assert_eq!(ran("red/a check of the test's"), Some(0));
+}
+
+/// The texts that say where the engine runs say what the library's own
+/// refusals do (`src/lib.rs`): 64-bit machines alone.
+#[test]
+fn every_text_that_names_the_platform_says_64_bit() {
+    for f in ["README.md", "docs/design.md", "docs/rust.md", "src/lib.rs"] {
+        let text = std::fs::read_to_string(f).unwrap();
+        let said = text.matches("engine runs on little-endian 64-bit Unix");
+        assert_eq!(said.count(), 1, "{f}");
+        assert!(!text.contains("little-endian Unix"), "{f}");
+    }
 }

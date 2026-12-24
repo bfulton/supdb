@@ -29,6 +29,19 @@ pub fn scratch_name(name: &str) -> std::path::PathBuf {
     scratch_name_in(&std::env::temp_dir(), name)
 }
 
+/// The names in the temp directory of this process's scratch places whose
+/// name holds `name`, and of what a test put beside them.
+#[allow(dead_code)]
+pub fn scratch_left(name: &str) -> Vec<String> {
+    let pid = format!("-{}", std::process::id());
+    std::fs::read_dir(std::env::temp_dir())
+        .expect("the temp directory")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(name) && n.contains(&pid))
+        .collect()
+}
+
 /// `scratch` under another root than the temp directory (`/dev/shm`, for
 /// a tmpfs): emptied and made.
 pub fn scratch_in(root: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -152,9 +165,10 @@ pub const ROOM: u64 = 8 << 30;
 ///
 /// The memory is stated (`ROOM`), room for every table a test freezes. Sized
 /// by a machine or a group with little of it, a writer waited for room in the
-/// frozen list behind landings the test itself held, and never came back. A
-/// test that holds no landing builds on `machine_options`, where the store
-/// reads its machine as a user's does.
+/// frozen list behind landings the test itself held, and never came back. The
+/// stores of the kills, the checkpoints, the leaks, the shared tables and
+/// the older release build on `machine_options`, where a store reads its
+/// machine as a user's does.
 ///
 /// `direct_puts` is off: a test that puts keys in order to have them in the
 /// live table and the log has them there. A test of the puts that are
@@ -1107,6 +1121,29 @@ pub fn is_run_file(d: &std::path::Path, name: &str) -> bool {
     name.starts_with("direct-")
         && name.ends_with(".tmp")
         && std::fs::metadata(d.join(name)).is_ok_and(|m| m.len() > 0)
+}
+
+/// The end of a forked child, by `_exit`: none of what the parent runs at its
+/// exit is run in its copy. The counts of a coverage build are written at an
+/// exit too, so the child writes its own first, and what it alone reaches
+/// reads as reached (`supdb_cover`, scripts/cover.sh).
+///
+/// # Safety
+/// The caller is a child this process forked, on the thread that forked it.
+#[cfg(unix)]
+#[allow(dead_code)] // of the binaries that fork alone
+pub unsafe fn leave_child(code: i32) -> ! {
+    #[cfg(supdb_cover)]
+    {
+        extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: the profiler runtime's own call, of this process's counts.
+        let wrote = unsafe { __llvm_profile_write_file() };
+        assert_eq!(wrote, 0, "a forked child's counts were not written");
+    }
+    // SAFETY: the caller's.
+    unsafe { libc::_exit(code) }
 }
 
 /// A watchdog's exit: the message on the process's own stderr, past the

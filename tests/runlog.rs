@@ -1762,7 +1762,7 @@ fn frames_a_durable_seal_covers_are_never_written() {
 }
 
 /// A seal's readable landing covers nothing a crash keeps: its segments
-/// are published and their fsyncs and the manifest are still to come.
+/// are synced and published and the manifest is still to come.
 /// The frames it will cover stay held until that manifest is on the
 /// device, so a sync in the window writes them with what followed, and
 /// the store a crash leaves there opens with all of it from the log. Had
@@ -4382,16 +4382,14 @@ fn damage_a_header_names_is_refused_beside_an_empty_temp_name_and_nothing_touche
 /// What an open replays is named by the log's headers as soon as this life
 /// has made it durable: damage in a commit synced before a reopen is
 /// refused once one commit stands behind the sync that covered it, as it is
-/// without the reopen. Under `Always` the open itself is that sync; under
-/// `EveryN` the first `sync` is, with nothing written since the open, or the
-/// open where it synced the log to cut a torn tail.
+/// without the reopen. The open itself is that sync, under every policy.
 #[test]
 fn damage_in_a_commit_replayed_and_synced_is_refused_past_one_commit() {
     let count = SyncPolicy::EveryN(u32::MAX);
-    for (what, reopened, syncs) in [
-        ("always", SyncPolicy::Always, false),
-        ("by count", count, true),
-        ("torn tail", count, true),
+    for (what, reopened) in [
+        ("always", SyncPolicy::Always),
+        ("by count", count),
+        ("torn tail", count),
     ] {
         let d = scratch("named-replayed");
         let opts = |sync| Options {
@@ -4421,9 +4419,6 @@ fn damage_in_a_commit_replayed_and_synced_is_refused_past_one_commit() {
         if what == "torn tail" {
             let is = std::fs::read(&log).unwrap().len();
             assert!(is < was, "premise: the open cut the tail");
-        }
-        if syncs {
-            db.sync().unwrap();
         }
         db.put(&key(1_000), &VALUE);
         db.commit().unwrap();
@@ -4671,7 +4666,7 @@ fn damage_a_runs_marker_names_is_refused_and_nothing_touched() {
     }
     // Beside a file no manifest names, which an open that has taken the
     // store sweeps: the refusal comes before the sweep.
-    std::fs::write(d.join("seg-00000000000000ff.sup"), b"an orphan").unwrap();
+    std::fs::write(d.join("seg-00000000-0000000000000000.sup"), b"an orphan").unwrap();
     for (p, what) in &at {
         let mut bad = file.clone();
         bad[*p] ^= 0x40;
@@ -5217,4 +5212,46 @@ fn a_batch_dropped_from_a_log_with_no_frames_leaves_no_gap_before_a_run() {
         let _ = std::fs::remove_dir_all(&d);
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// The piece an open makes of a run in a partitioned store carries the last
+/// partition's fence, so that the partitions below it stand untouched when
+/// it is merged.
+#[test]
+fn a_run_an_open_took_is_a_piece_of_the_last_partition() {
+    let d = scratch("piece-last");
+    let opts = || Options {
+        partition_bytes: Some(64 << 10),
+        l0_trigger: 1,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts()).unwrap();
+    for b in 0..4 {
+        ordered_batch(&mut db, b);
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let parts = db.levels().0;
+    assert!(parts > 1, "premise: {parts} partitions");
+    db.hold_seal_landing(true);
+    ordered_batch(&mut db, 4);
+    db.crash();
+    let last = |d: &std::path::Path| -> String {
+        let of = names(d, "par-");
+        let open = of.iter().find(|n| n.ends_with("-.sup")).expect("the last");
+        open.split('-').nth(3).unwrap().to_string()
+    };
+    let mut db = Db::open(&d, inline(opts())).unwrap();
+    if !opts().one_file {
+        let pieces = names(&d, "pcs-");
+        assert_eq!(pieces.len(), 1, "{pieces:?}");
+        assert_eq!(pieces[0].split('-').nth(3).unwrap(), last(&d), "{pieces:?}");
+        assert!(names(&d, "seg-").is_empty());
+    }
+    db.settle().unwrap();
+    for b in 0..5 {
+        assert!(holds(&db, b), "batch {b}");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }

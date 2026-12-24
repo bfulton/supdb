@@ -125,6 +125,17 @@ impl Db {
         }
     }
 
+    /// A test's: the thread that gives the plaintext cache's units back
+    /// held between two passes, or let go. Nothing where the store is in
+    /// the clear.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_cipher_evictor(&self, hold: bool) {
+        if let Some(h) = self.vault.as_ref() {
+            h.vault().pager().hold_evictor(hold);
+        }
+    }
+
     /// A test's: whether the kernel holds the pages of every ask the
     /// hot-raw policy's last look left in flight, by the count the look
     /// itself reads (`mincore`, against `HOT_RAW_RESIDENT`): a partition's
@@ -199,10 +210,8 @@ impl Db {
     /// `suffix`. Any other spelling of an id, and any other end, is no file
     /// of the store's: it is passed over as a stranger's file is, since
     /// what is done to the id is done to the store's own file.
-    fn id_named(name: &str, prefix: &str, suffix: &str) -> Option<u64> {
-        let digits = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
-        let id: u64 = digits.parse().ok()?;
-        (format!("{id:08}") == digits).then_some(id)
+    pub(super) fn id_named(name: &str, prefix: &str, suffix: &str) -> Option<u64> {
+        numbered(name.strip_prefix(prefix)?.strip_suffix(suffix)?, 8)
     }
 
     /// The id of the log file `name` is (`wal_path`).
@@ -343,7 +352,8 @@ impl Db {
         // The store's first log file is named durably before there is a
         // second: a slot that names none needed reads the second with the
         // first gone as the first retired (`Db::log_refusal`). A creation
-        // has named it, and an open leaves a name it found or made owed.
+        // has named it, and an open has where it replayed a frame of the
+        // file; the name of one with a header alone it leaves owed.
         if self.wal_id == 0 {
             self.wal_dir_barrier()?;
         }
@@ -359,8 +369,7 @@ impl Db {
         // Pruned of the files the landings have retired, so a store
         // whose policy never syncs keeps a name per closed file still
         // standing and not one per rotation of its life.
-        self.loose_wals.retain(|p| vault::exists(p));
-        self.loose_wal_files.retain(|(p, _)| vault::exists(p));
+        self.loose_wals.retain(|l| vault::exists(&l.path));
         // An older file still loose is before the new one too, whatever
         // the one closed here holds.
         let loose = unsynced || after_run || !self.loose_wals.is_empty();
@@ -422,9 +431,9 @@ impl Db {
         SealCounts::add(&self.shared.seal_counts.wal_rotations, 1);
         self.closed_wals.push(old_wal.path.clone());
         self.prune_retired();
-        if let Some(f) = kept {
-            self.loose_wals.push(old_wal.path.clone());
-            self.loose_wal_files.push((old_wal.path.clone(), f));
+        if let Some(file) = kept {
+            let path = old_wal.path.clone();
+            self.loose_wals.push(LooseWal { path, file });
         }
         // The directory barrier the new name needs before anything is
         // acknowledged into it: now, where the policy has acknowledged
@@ -447,7 +456,7 @@ impl Db {
     /// and forgotten, then the live file's header chained, since nothing
     /// before it is loose any more, and the live file itself; `unsynced`
     /// starts over. A loose file a landing has retired meanwhile is
-    /// covered by a durable segment, and its absence is no error; a loose
+    /// covered by a durable segment, and is synced for nothing; a loose
     /// run whose segment has landed is synced again for nothing, and its
     /// temp name, gone, asks for no barrier. The runs are forgotten
     /// together and only once the barrier is through. A sync of any of
@@ -484,37 +493,24 @@ impl Db {
             self.loose_runs.len() as u64,
         );
         self.loose_runs.clear();
-        while let Some(p) = self.loose_wals.first().cloned() {
-            let kept = self
-                .loose_wal_files
-                .iter()
-                .position(|(q, _)| *q == p)
-                .map(|i| self.loose_wal_files.remove(i).1);
-            match kept.map_or_else(|| vault::open(&p), Ok) {
-                Ok(f) => {
-                    let r = if self.fail_log_sync & FAIL_SYNC_LOOSE != 0 {
-                        self.fail_log_sync &= !FAIL_SYNC_LOOSE;
-                        Err(std::io::Error::other(
-                            "injected: a loose log file's fdatasync failed",
-                        ))
-                    } else {
-                        f.sync_data_at(&p)
-                    };
-                    if let Err(e) = r {
-                        return Err(self.keep_lost(e));
-                    }
-                    if let Some(t) = &mut self.wal_trace {
-                        t.push((vault::real(&p), vault::len(&p).ok()));
-                    }
-                    SealCounts::add(&self.shared.seal_counts.loose_synced, 1);
-                }
-                // Retired by a landing: covered by a durable manifest.
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::NotFound
-                        && self.shared.covered_retired(&p) => {}
-                // Gone and covered by nothing: the log lost frames it held.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(self.keep_lost(e)),
-                Err(e) => return Err(e),
+        while let Some(l) = self.loose_wals.first() {
+            let r = if self.fail_log_sync & FAIL_SYNC_LOOSE != 0 {
+                self.fail_log_sync &= !FAIL_SYNC_LOOSE;
+                Err(std::io::Error::other(
+                    "injected: a loose log file's fdatasync failed",
+                ))
+            } else {
+                l.file.sync_data_at(&l.path)
+            };
+            if let (Ok(()), Some(t)) = (&r, &mut self.wal_trace) {
+                t.push((vault::real(&l.path), vault::len(&l.path).ok()));
+            }
+            if let Err(e) = r {
+                return Err(self.keep_lost(e));
+            }
+            SealCounts::add(&self.shared.seal_counts.loose_synced, 1);
+            if self.wal.enc.is_some() {
+                Wal::note_synced(&l.path);
             }
             self.loose_wals.remove(0);
         }
@@ -678,7 +674,9 @@ impl Db {
             return;
         }
         r.retain(|n| {
-            self.loose_wals.iter().any(|p| p.file_name() == Some(n))
+            self.loose_wals
+                .iter()
+                .any(|l| l.path.file_name() == Some(n))
                 || self.loose_runs.iter().any(|l| l.tmp.file_name() == Some(n))
         });
     }
@@ -702,7 +700,7 @@ impl Db {
         let mut names: Vec<PathBuf> = Vec::new();
         if self.wal_dir_unsynced {
             names.push(self.wal.path.clone());
-            names.extend(self.loose_wals.iter().cloned());
+            names.extend(self.loose_wals.iter().map(|l| l.path.clone()));
         }
         if let Some(d) = self.direct.as_ref().filter(|d| !d.named) {
             names.push(d.tmp.clone());
@@ -723,7 +721,8 @@ impl Db {
                 // A test's: the file taken away between the list and the
                 // link, by a landing or by someone else.
                 if (fail == GUARD_RETIRED || fail == GUARD_REMOVED)
-                    && (self.loose_wals.contains(n) || self.loose_runs.iter().any(|r| r.tmp == *n))
+                    && (self.loose_wals.iter().any(|l| l.path == *n)
+                        || self.loose_runs.iter().any(|r| r.tmp == *n))
                 {
                     if fail == GUARD_RETIRED {
                         self.shared.note_retired(n);
@@ -769,13 +768,10 @@ impl Db {
             // A mark for the next open, made after the failure so that a
             // sync can cover it: in the same boot the names the failure was
             // for read as there, and that open guards them
-            // (`DIR_LOST_MARK`). Where the directory takes no new entry
+            // (`vault::DIR_LOST_MARK`). Where the directory takes no new entry
             // either, nothing more is promised than without it.
-            if vault::under(&self.dir).is_none() {
-                let mark = self.dir.join(DIR_LOST_MARK);
-                if vault::create(&mark).is_ok() {
-                    let _ = self.dir_held.sync();
-                }
+            if vault::create(self.dir.join(vault::DIR_LOST_MARK)).is_ok() {
+                let _ = self.dir_held.sync();
             }
             return Err(self.keep_lost(kept));
         }

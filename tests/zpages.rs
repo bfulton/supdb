@@ -412,6 +412,9 @@ fn oracle_opts(z: bool, inline: bool, raw_tails: bool) -> Options {
             Options::default().inline_bytes
         },
         l0_trigger: 2,
+        // A partition a few keys long stands beside its neighbours, so the
+        // reads end over several whatever a landing met.
+        join_partitions: false,
         ..Options::default()
     };
     // The `z` store asks for the stride form under the stride switch, as
@@ -5016,8 +5019,8 @@ fn a_stale_temp_name_and_a_form_file_no_segment_claims_are_swept_at_open() {
         std::fs::write(copy.join("zpg-00000998-0000000000000998.zpg.tmp"), b"half").unwrap();
         // A whole form file, of no segment that is live.
         std::fs::write(copy.join("zpg-00000999-0000000000000999.zpg"), &good).unwrap();
-        // Any other name in the form's prefix that no live segment claims.
-        std::fs::write(copy.join("zpg-dead-3"), b"retired").unwrap();
+        // A retired form file, awaiting its unlink.
+        std::fs::write(copy.join("zpg-dead-00000003.zpg"), b"retired").unwrap();
         // Not ours.
         std::fs::write(copy.join("notes.txt"), b"a stranger's file").unwrap();
         assert_eq!(

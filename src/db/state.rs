@@ -886,9 +886,9 @@ pub(super) struct Shared {
     /// or a rename is durable, with the sequence that manifest carries,
     /// and never with the one a readable landing has only published
     /// (`Maint::note_covered`). The writer drops the frames its log
-    /// holds below it (`Db::log_trim`, `SyncPolicy::Explicit`). Zero
-    /// until this process has made a manifest durable: the one the open
-    /// read may have been in the page cache alone.
+    /// holds below it (`Db::log_trim`, `SyncPolicy::Explicit`). An
+    /// open begins it at what the slot it took covers, which it synced; a
+    /// creation at zero.
     pub(super) log_covered: AtomicU64,
     /// Patches that found the form shared with a published copy and had
     /// to copy it before writing (`Arc::make_mut` on a shared form).
@@ -1132,6 +1132,10 @@ pub(super) struct Shared {
     /// still to be merged, read beside `in_merge`
     /// (`Db::merge_in_flight_bytes`).
     pub(super) in_merge_bytes: AtomicU64,
+    /// The merges put off for want of room, and the last one's code, zero
+    /// once a merge has landed since (`Stats::merges_put_off`).
+    pub(super) merges_put_off: AtomicU64,
+    pub(super) merge_put_off_for: std::sync::atomic::AtomicI32,
     /// Whether the store is short of memory: its partitions' raw bytes
     /// over the budget, as the segment work last looked
     /// (`Options::forms_fit_when_short`).
@@ -2571,6 +2575,14 @@ impl Shared {
         }
         // The writer's wait for room reads an error as its answer.
         self.room_wakers.wake();
+    }
+
+    /// A merge put off for want of room, `code` why (`no_room`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn put_off(&self, code: i32) {
+        self.merges_put_off.fetch_add(1, AtomicOrdering::Relaxed);
+        self.merge_put_off_for.store(code, AtomicOrdering::Relaxed);
     }
 
     /// The segment work's error, if one is waiting.

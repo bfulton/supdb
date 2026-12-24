@@ -1007,7 +1007,10 @@ def check_ord(o, seg, what):
     need(crc32c(o[:-4]) == u32(o, len(o) - 4), "%s: CRC fails" % what)
     need(n == seg.nkeys, "%s: n %d, segment holds %d" % (what, n, seg.nkeys))
     need(heads_at == 64, "%s: heads_at %d" % (what, heads_at))
-    need(source == (1 << 32) | seg.row_crc, "%s: source %x, segment row CRC %08x" % (what, source, seg.row_crc))
+    # Bit 32: bound. Bit 33: synced before it had its name, which a store of
+    # an older release does not say.
+    need(source & ~(1 << 33) == (1 << 32) | seg.row_crc,
+         "%s: source %x, segment row CRC %08x" % (what, source, seg.row_crc))
     keys = seg.keys
     if n:
         a, b = keys[0], keys[-1]
@@ -1032,9 +1035,10 @@ def check_ord(o, seg, what):
     sig, blocks, flags, row = struct.unpack_from("<4Q", f, 0)
     need(sig == 2, "%s: facts sig %d" % (what, sig))
     need(blocks == max(1, -(-10 * n // 512)), "%s: facts blocks %d" % (what, blocks))
-    need(flags <= 3, "%s: facts flags %d" % (what, flags))
     want_flags = (1 if any(t for _, _, t in seg.kv) else 0) | (2 if any(not v for _, v, _ in seg.kv) else 0)
-    need(flags == want_flags, "%s: facts flags %d, segment says %d" % (what, flags, want_flags))
+    need(flags & 3 == want_flags, "%s: facts flags %d, segment says %d" % (what, flags & 3, want_flags))
+    bare = sum(1 for _, v, _ in seg.kv if not v)
+    need(flags >> 2 == bare, "%s: facts count %d records with no value, the segment %d" % (what, flags >> 2, bare))
     need(row == seg.row_crc, "%s: facts row" % what)
     need(len(f) == 32 + 64 * blocks + 4, "%s: facts length %d" % (what, len(f)))
     need(crc32c(f[:-4]) == u32(f, len(f) - 4), "%s: facts CRC fails" % what)

@@ -793,17 +793,24 @@ fn a_finish_answers_ok_over_every_key_or_not_at_all() {
 #[test]
 fn a_spread_sync_that_failed_is_every_later_answer() {
     let dir = common::scratch("spread-sync");
-    let mut w = SegmentWriter::create(&dir.join("s.sup"), &opts()).unwrap();
-    w.set_sync_every(4096);
-    w.fail_next_sync();
-    let mut failed = false;
-    for i in 0..200u32 {
-        let r = w.put_one(format!("key-{i:06}").as_bytes(), &[b'v'; 1000]);
-        failed |= r.is_err();
+    for inline in [0, 1000] {
+        let o = SegmentOptions {
+            write_piece: 4096,
+            ..opts()
+        };
+        let mut w = SegmentWriter::create(&dir.join("s.sup"), &o).unwrap();
+        w.set_inline_max(inline);
+        w.set_sync_every(4096);
+        w.fail_next_sync();
+        let mut failed = false;
+        for i in 0..200u32 {
+            let r = w.put_one(format!("key-{i:06}").as_bytes(), &[b'v'; 1000]);
+            failed |= r.is_err();
+        }
+        assert!(failed, "premise: a spread sync failed under a put");
+        w.sync().expect_err("a sync after it");
+        w.finish(1).expect_err("the finish");
     }
-    assert!(failed, "premise: a spread sync failed under a put");
-    w.sync().expect_err("a sync after it");
-    w.finish(1).expect_err("the finish");
 }
 
 /// A value given with no key open, or behind a `begin` that was refused,

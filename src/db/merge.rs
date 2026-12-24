@@ -20,6 +20,17 @@ pub(super) fn merge_refusal_named(
     vault::reworded(&e, format!("{e} (a merge {shape}, over {inputs} inputs)"))
 }
 
+/// The system's code where `e` says there was no room for what was asked, on
+/// the device, in a quota or in memory: a failure that may pass by itself.
+/// A failed sync is kept whatever its code, and is none.
+#[cold]
+#[inline(never)]
+pub(super) fn no_room(e: &std::io::Error) -> Option<i32> {
+    crate::error::raw_code(e)
+        .filter(|c| [libc::ENOSPC, libc::EDQUOT, libc::ENOMEM].contains(c))
+        .filter(|_| !vault::is_sync_failure(e))
+}
+
 /// Whether `e` is a writer's refusal of a key section past its limit.
 pub(super) fn is_recs_refusal(e: &std::io::Error) -> bool {
     e.to_string().contains(RECS_REFUSED)
@@ -35,21 +46,10 @@ pub(super) fn remove_merge_leavings(dir: &Path, taken: &[u64]) {
         return;
     };
     for name in names {
-        let id = match name.strip_prefix("compact-") {
-            Some(rest) => rest
-                .strip_suffix(".tmp")
-                .and_then(|x| x.parse::<u64>().ok()),
-            None if name.starts_with("par-")
-                || name.starts_with("ord-")
-                || name.starts_with("zpg-") =>
-            {
-                name.get(4..)
-                    .and_then(|r| r.get(..r.find('-').unwrap_or(r.len())))
-                    .and_then(|x| x.parse::<u64>().ok())
-            }
-            None => None,
-        };
-        if id.is_some_and(|id| taken.contains(&id)) {
+        if name_kind(&name)
+            .and_then(|(_, id)| id)
+            .is_some_and(|id| taken.contains(&id))
+        {
             let _ = vault::remove_file(dir.join(&name));
         }
     }
@@ -91,7 +91,6 @@ pub(super) struct MergePlan {
     pub(super) background_io: BackgroundIo,
     pub(super) sync_every: usize,
     pub(super) inline_max: usize,
-    pub(super) ord_durable: bool,
     /// Where the inputs' sources are counted (`Shared::merge_head_inputs`).
     pub(super) counts: Option<std::sync::Arc<Shared>>,
     /// The window the second pass asks ahead of its walk of each input
@@ -706,9 +705,10 @@ impl<'a> Slicer<'a> {
     }
 
     /// The slices, their fences and the count of keys pushed, or nothing
-    /// when no key was.
+    /// when no key was and no fence was given: a given fence is an input's
+    /// range, which the set that lands has to hold.
     pub(super) fn finish(mut self) -> Option<MergeSlices> {
-        if self.total == 0 {
+        if self.total == 0 && self.fences.is_none() {
             return None;
         }
         match self.fences {
@@ -1164,10 +1164,8 @@ pub(super) struct Emitter<'a, R: MergeRest> {
     pub(super) opts: &'a SegmentOptions,
     pub(super) sync_every: usize,
     pub(super) inline_max: usize,
-    pub(super) ord_durable: bool,
     /// A store kept in one file: each output's index is written ahead of
     /// the output's sync (`leave`).
-    pub(super) index_first: bool,
     pub(super) pieces: Vec<Piece>,
     pub(super) pi: usize,
     pub(super) r: usize,
@@ -1342,27 +1340,12 @@ impl<R: MergeRest> Emitter<'_, R> {
         #[cfg(test)]
         let id = self.ids.twin_id(id);
         let name = merge_output_name(id, self.end_seq, &p.lo, p.hi.as_deref());
-        if self.index_first {
-            // In a store kept in one file the index is written ahead
-            // of the piece's sync, which is a sync of the data file
-            // and covers both: the manifest that names the piece lists
-            // its index, where one written after would wait for the
-            // store's next sync and be composed again by an open that
-            // came first.
-            let (seg, ord) = w
-                .finish_unsynced()
-                .map_err(|e| vault::context(e, "compact finish"))?;
-            self.syncs += flushes.load(AtomicOrdering::Relaxed);
-            write_ord(self.dir, &name, &ord, self.ord_durable)?;
-            seg.sync_all()
-                .map_err(|e| vault::context(e, "compact finish"))?;
-        } else {
-            let ord = w
-                .finish()
-                .map_err(|e| vault::context(e, "compact finish"))?;
-            self.syncs += flushes.load(AtomicOrdering::Relaxed);
-            write_ord(self.dir, &name, &ord, self.ord_durable)?;
-        }
+        let (seg, ord) = w
+            .finish_unsynced()
+            .map_err(|e| vault::context(e, "compact finish"))?;
+        self.syncs += flushes.load(AtomicOrdering::Relaxed);
+        let ord = write_ord_ahead(self.dir, &name, &ord)?;
+        sync_landing(vec![(seg, ord)], || ()).map_err(|e| vault::context(e, "compact finish"))?;
         vault::rename(&tmp, self.dir.join(&name))?;
         self.out.push(name.clone());
         if std::mem::take(&mut self.fresh) == 0 {
@@ -1571,7 +1554,6 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         background_io,
         sync_every,
         inline_max,
-        ord_durable,
         counts,
         read_ahead,
         ahead_shares,
@@ -1654,10 +1636,12 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
             let _ = vault::remove_file(&tmp);
             let w = PieceWriter::create(&tmp, &opts, sync_every, inline_max)
                 .map_err(|e| vault::context(e, "compact create"))?;
-            let ord = w
-                .finish()
+            let (seg, ord) = w
+                .finish_unsynced()
                 .map_err(|e| vault::context(e, "compact finish"))?;
-            write_ord(&dir, &name, &ord, ord_durable)?;
+            let ord = write_ord_ahead(&dir, &name, &ord)?;
+            sync_landing(vec![(seg, ord)], || ())
+                .map_err(|e| vault::context(e, "compact finish"))?;
             vault::rename(&tmp, dir.join(&name))?;
             empties.push(name);
             continue;
@@ -1679,8 +1663,6 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         opts: &opts,
         sync_every,
         inline_max,
-        ord_durable,
-        index_first: vault::one_under(&dir).is_some(),
         pieces,
         pi: 0,
         r: 0,
@@ -2131,6 +2113,9 @@ pub(super) struct SealCounts {
     /// closed, promoted on their keys; for a test that asserts the arm.
     pub(super) promoted: AtomicU64,
     pub(super) promoted_open: AtomicU64,
+    /// Partitions that held no key and gave their range to a neighbour
+    /// (`Maint::fold_ranges`).
+    pub(super) ranges_given: AtomicU64,
     /// Seals a commit under the threshold started because no seal was
     /// writing (`Options::seal_idle`).
     pub(super) idle_seals: AtomicU64,

@@ -5,7 +5,7 @@
 supdb = { git = "https://github.com/bfulton/supdb" }
 ```
 
-It needs Rust 1.95 or later. The engine runs on little-endian Unix. Choosing a layout at run time and
+It needs Rust 1.95 or later. The engine runs on little-endian 64-bit Unix. Choosing a layout at run time and
 encrypting a live store need Linux, and `wasm32-unknown-unknown` gets the
 reader alone.
 
@@ -157,7 +157,10 @@ misread it, so a reader refuses the file rather than serving wrong bytes.
 
 A store is open in one place at a time. A second open, from another process
 or from the same one, fails at once while the first holds the store's
-`LOCK`, and the lock goes with the process that holds it. A close gives it
+`LOCK` and the lock on its directory, and both go with the process that holds
+them. The second keeps a second open out where `LOCK` was removed by hand;
+a filesystem that locks no directory, and a store under a cipher, have the
+first alone. A close gives them
 up at once, whether or not a child the process forked still holds a copy of
 its descriptors.
 

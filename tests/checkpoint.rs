@@ -161,6 +161,41 @@ fn a_checkpoint_reads_what_the_store_read_at_the_call_and_is_a_store_of_its_own(
     }
 }
 
+/// A checkpoint opened beside its live store, which has every file of both
+/// mapped, copies none: each ordered index is the live store's file before
+/// the open and after it, and none is made again.
+#[test]
+fn a_checkpoint_opened_beside_its_store_shares_every_ordered_index_still() {
+    let (d, c) = dirs("shares-indexes");
+    let opts = common::files(small(true));
+    let mut db = a_store_with_everything(&d, opts.clone());
+    db.checkpoint(&c).unwrap();
+    let ords = |at: &Path| {
+        let mut v = Vec::new();
+        for e in std::fs::read_dir(at).unwrap() {
+            let e = e.unwrap();
+            let n = e.file_name().into_string().unwrap();
+            if n.starts_with("ord-") {
+                v.push((n, e.metadata().unwrap().ino()));
+            }
+        }
+        v.sort();
+        v
+    };
+    let linked = ords(&c);
+    let live = ords(&d);
+    assert!(linked.len() >= 2, "premise: {linked:?}");
+    assert!(linked.iter().all(|o| live.contains(o)), "{linked:?}");
+    let ck = Db::open(&c, opts).unwrap();
+    assert_eq!(dump(&ck), dump(&db));
+    assert_eq!(ck.ord_rebuilt(), 0);
+    assert_eq!(ords(&c), linked, "opened");
+    drop(ck);
+    assert_eq!(ords(&c), linked, "and closed");
+    drop(db);
+    let _ = std::fs::remove_dir_all(root_of(&d));
+}
+
 #[test]
 fn a_checkpoint_shares_its_segments_and_outlives_the_merges_that_retire_them() {
     let (d, c) = dirs("outlives");
@@ -507,8 +542,9 @@ fn a_checkpoint_carries_on_from_the_stores_sequence() {
 /// The stores here read the memory of the machine (`machine_options`): the
 /// room a table is given (`room_top`) is the reading's, less what this
 /// process holds, or none where the others hold too much, and never the one
-/// a stated memory gives, which nothing is taken off. A store told a memory
-/// reads none.
+/// a stated memory gives, which nothing is taken off. A store that read no
+/// memory at all gives no top either, and is told apart by its count of
+/// readings.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_stores_here_read_the_machines_memory() {
@@ -516,14 +552,19 @@ fn the_stores_here_read_the_machines_memory() {
         let (d, _) = dirs(name);
         let db = Db::create(&d, o).unwrap();
         let census = db.memory_census();
-        let top = census.iter().find(|(k, _)| k == "room_top").map(|t| t.1);
+        let get = |name: &str| census.iter().find(|(k, _)| k == name).map(|t| t.1);
+        // A census leaves a nought out.
+        assert!(
+            get("room_reads_n").is_some(),
+            "{name}: a room was read: {census:?}"
+        );
+        let top = get("room_top").unwrap_or(0);
         drop(db);
         let _ = std::fs::remove_dir_all(root_of(&d));
         top
     };
     let stated = top("room-stated", common::options());
-    let room = Some(common::ROOM / 3);
-    assert_eq!(stated, room, "the room of a stated memory");
+    assert_eq!(stated, common::ROOM / 3, "the room of a stated memory");
     assert_ne!(top("room-read", small(true)), stated, "the memory is read");
     assert_ne!(
         top("room-read-inline", small(false)),

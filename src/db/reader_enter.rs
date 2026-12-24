@@ -314,7 +314,11 @@ impl Reader {
     /// (`paged_begin`), which the slot's own word says.
     #[inline(never)]
     pub(super) fn leave_slow(&self) {
-        if self.attn_open.get() & ATTN_LISTS != 0 && self.fs().log_gen.get() != self.state().gen {
+        // A cursor that stands may walk by the lists still.
+        if self.attn_open.get() & ATTN_LISTS != 0
+            && self.cursors.get() == 0
+            && self.fs().log_gen.get() != self.state().gen
+        {
             self.lists_end();
         }
         if self.attn.get() & ATTN_CENSUS != 0 && self.attn_open.get() & ATTN_COUNTING != 0 {
@@ -341,14 +345,15 @@ impl Reader {
 
     /// What the next end is to compare with (`Reader::lists_at`), once this
     /// one's look is made: the state in hand, where the lists are all there
-    /// is to look at.
+    /// is to look at and no cursor held it off them (`Reader::leave_slow`).
     fn lists_looked(&self) {
         let open = self.attn_open.get() & (ATTN_ENDS | ATTN_LISTS);
-        self.lists_at.set(if open == ATTN_LISTS {
-            self.state().gen
-        } else {
-            LISTS_LOOK
-        });
+        self.lists_at
+            .set(if open == ATTN_LISTS && self.cursors.get() == 0 {
+                self.state().gen
+            } else {
+                LISTS_LOOK
+            });
     }
 
     /// Whether the outermost operation of a handle, at its end, read the
@@ -499,9 +504,15 @@ impl Reader {
         // yes in a build without the cipher, so that a scan there holds no
         // arm for it, whose call alone cost a scan nine instructions of
         // moves about its registers.
-        let slow = self.attn.get() != 0
-            && (self.attn_open.get() & !ATTN_LISTS != 0 || self.shared.zgate.word() != ZGATE_RAW);
-        slow && self.begin_slow::<CURSOR>(scan) && cfg!(feature = "cipher")
+        self.looks_at_start() && self.begin_slow::<CURSOR>(scan) && cfg!(feature = "cipher")
+    }
+
+    /// Whether an operation has anything to look at as it starts
+    /// (`begin_slow`): a kept list is its end's alone (`ATTN_LISTS`).
+    #[inline(always)]
+    pub(super) fn looks_at_start(&self) -> bool {
+        self.attn.get() & !ATTN_LISTS != 0
+            && (self.attn_open.get() & !ATTN_LISTS != 0 || self.shared.zgate.word() != ZGATE_RAW)
     }
 
     /// The slow half of an operation's start: the cipher's, whose answer
@@ -655,10 +666,11 @@ impl Reader {
     /// start: a caller's, one deep, or one the writer's own operation
     /// makes, a conditional write's read, which stands deeper than any
     /// read in a callback does and under which no caller's callback runs
-    /// (`WRITER_OP`).
+    /// (`WRITER_OP`). By the depth without what is carried beside it, which
+    /// would read as the writer's.
     #[inline]
     pub(super) fn zcensus_outermost(&self) -> bool {
-        let depth = self.depth.get();
+        let depth = self.depth_plain();
         depth == 1 || depth > WRITER_OP
     }
 
@@ -1111,6 +1123,8 @@ impl Reader {
             // so the state is not freed under it.
             let mem = &unsafe { &*p }.mem;
             if let Some(at) = unless_leaving(&mem.leaving, || mem.written_at()) {
+                #[cfg(test)]
+                super::dirty::look(super::dirty::At::Positioned);
                 return (p, at);
             }
             #[cfg(test)]
@@ -1719,8 +1733,9 @@ impl Reader {
     /// taking them all at once under a load merged twice as often and
     /// wrote a tenth more before the flush (the suite's shuffled load at
     /// ten million keys). Otherwise a range is selected when it holds at
-    /// least `threshold` pieces. `maybe_compact` uses the trigger as the
-    /// threshold; a flush uses one.
+    /// least `threshold` pieces, or pieces whose deletes are a share of its
+    /// partition's keys (`dead_due`). `maybe_compact` uses the trigger as
+    /// the threshold; a flush uses one.
     ///
     /// `every` names the ranges of every piece aligned to no live range,
     /// and without it of the first such piece alone. One function under
@@ -1747,15 +1762,18 @@ impl Reader {
     ) -> Vec<Fence> {
         let segs = self.segs();
         let l0 = &segs[segs.partition_point(|s| s.level > 0)..];
-        // The pieces aligned to each partition, and the partitions under
-        // the pieces aligned to none. Where `parts` are all of them, which
+        // The pieces aligned to each partition and the deletes in them, and
+        // the partitions under the pieces aligned to none. Where `parts` are all of them, which
         // tile the keys, such a piece is over one at least; of fewer, a
         // piece aligned to one left out is over none.
-        let mut held = vec![0usize; parts.len()];
+        let mut held = vec![(0usize, 0usize); parts.len()];
         let mut wide: Vec<std::ops::Range<usize>> = Vec::new();
         for s in l0 {
             match part_at(parts, &s.lo, &s.hi) {
-                Some(i) => held[i] += 1,
+                Some(i) => {
+                    held[i].0 += 1;
+                    held[i].1 += s.dels;
+                }
                 None => {
                     let under = fences_met(parts, &s.lo, &s.hi);
                     if under.is_empty() {
@@ -1773,7 +1791,9 @@ impl Reader {
         // such a key out, and the scans walk the store by merging until no
         // partition holds one.
         let mut due: Vec<bool> = if wide.is_empty() {
-            let trigger = |(p, n): (&std::sync::Arc<Seg>, &usize)| p.bare || *n >= threshold;
+            let trigger = |(p, &(n, dels)): (&std::sync::Arc<Seg>, &(usize, usize))| {
+                p.bare || n >= threshold || (dels > 0 && dead_due(dels, p.blob.keys()))
+            };
             parts.iter().zip(&held).map(trigger).collect()
         } else {
             vec![false; parts.len()]
@@ -1787,6 +1807,44 @@ impl Reader {
             .filter(|(_, due)| *due)
             .map(|(p, _)| (p.lo.clone(), p.hi.clone()))
             .collect()
+    }
+
+    /// Whether a range is so far behind its merges that a landing plans the
+    /// next whatever the store is doing: one that holds `deep` pieces, or
+    /// one due by its deletes. Out of line of the landings, which ask it
+    /// only where nothing else has them plan.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn range_behind(&self, deep: usize) -> bool {
+        let mut behind = false;
+        self.each_range(|p, pieces, dels| {
+            behind |= pieces >= deep || dead_due(dels, p.blob.keys());
+        });
+        behind
+    }
+
+    /// `f` of each partition, with the count of the pieces cut at its
+    /// fences and of the deletes they hold: one walk of the segments, each
+    /// piece found among the partitions by its lower fence.
+    fn each_range(&self, mut f: impl FnMut(&Seg, usize, usize)) {
+        let mut parts: Vec<(&Seg, usize, usize)> = self
+            .segs()
+            .iter()
+            .filter(|s| s.level > 0)
+            .map(|s| (&**s, 0, 0))
+            .collect();
+        debug_assert!(parts.windows(2).all(|w| w[0].0.lo < w[1].0.lo));
+        for s in self.segs().iter().filter(|s| s.level == 0) {
+            if let Ok(i) = parts.binary_search_by(|p| p.0.lo.cmp(&s.lo)) {
+                if parts[i].0.hi == s.hi {
+                    parts[i].1 += 1;
+                    parts[i].2 += s.dels;
+                }
+            }
+        }
+        for (p, pieces, dels) in parts {
+            f(p, pieces, dels);
+        }
     }
 
     /// The first of the partitions `segs[..np]` that may hold a key at or
@@ -2076,8 +2134,8 @@ pub(super) const SEAL_CAP_FLOOR: usize = 1 << 20;
 /// inputs share are counted twice: the most, never less. Read with the
 /// room, once a table (`Options::room_top`).
 ///
-/// And what the merges' writers hold of their outputs, `MERGE_PARALLEL` of
-/// them at once: the smaller of an output's blocks and its records
+/// And what the merges' writers hold of their outputs, `merges` of them at
+/// once (`Options::merges_most`): the smaller of an output's blocks and its records
 /// (`SegmentWriter::hold_records`), so of a range's the smaller of what its
 /// inputs have, and half an output, `limit` bytes, at the most.
 ///
@@ -2093,7 +2151,7 @@ pub(super) const SEAL_CAP_FLOOR: usize = 1 << 20;
 /// what it grew by between two readings in the step (`Room::stepped`).
 #[cold]
 #[inline(never)]
-pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>], limit: usize) -> u64 {
+pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>], limit: usize, merges: usize) -> u64 {
     let np = segs.partition_point(|s| s.level > 0);
     let (parts, pieces) = segs.split_at(np);
     let of = |q: &std::sync::Arc<Seg>| {
@@ -2128,7 +2186,7 @@ pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>], limit: usize) -> u64 {
             .fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)))
     };
     keys.saturating_mul((FENCE_MAX + std::mem::size_of::<usize>()) as u64)
-        .saturating_add(held * MERGE_PARALLEL as u64)
+        .saturating_add(held * merges as u64)
 }
 
 /// The writer's tables that stand whatever the bounds on them

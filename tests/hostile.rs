@@ -593,6 +593,7 @@ fn forge_block_at(b: &mut [u8], i: usize, off: usize) {
 fn a_block_over_the_key_section_is_refused_and_every_order_of_them_opens() {
     let dir = common::scratch("hostile-orders");
     let mut all = shapes();
+    let common_shapes = all.len();
     // The section alone, and one whose blocks outgrew its records before its
     // records outgrew them.
     for long in [0usize, 100] {
@@ -618,6 +619,10 @@ fn a_block_over_the_key_section_is_refused_and_every_order_of_them_opens() {
     }
     let mut orders = std::collections::BTreeSet::new();
     for (i, (good, m)) in all.iter().enumerate() {
+        // The browser reader's cases of these two name their models.
+        if i >= common_shapes {
+            dump_model(i, m);
+        }
         let (ko, _) = key_section(good);
         let len = u64::from_le_bytes(good[32..40].try_into().unwrap()) as usize;
         let n = blocks_of(good);
@@ -1356,6 +1361,62 @@ fn long_values_read_whole(key_check: supdb::KeyCheck) {
     .unwrap();
     check(&db, "reopened, read by the piece");
     db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A key of more values than an extent counts is cut into several extents as
+/// a run past its length is, each counting no more than one may
+/// (`set_max_extent_values`), by a record of either layout and whatever its
+/// values are; a key of exactly as many is one extent.
+#[test]
+fn a_key_of_more_values_than_an_extent_counts_is_cut_and_read_as_one_key() {
+    const MOST: usize = 100;
+    let dir = common::scratch("cut-values");
+    for (shape, inline) in [0usize, 1 << 20].into_iter().enumerate() {
+        let path = dir.join(format!("cut-{shape}.sup"));
+        let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+        w.set_inline_max(inline);
+        w.set_max_extent_values(MOST);
+        let value = |k: u8, i: usize| match k {
+            b'e' => Vec::new(),
+            b'm' => vec![i as u8; i % 4],
+            _ => (i as u32).to_le_bytes().to_vec(),
+        };
+        let mut m = Model::new();
+        for (k, n) in [
+            (&b"a-at"[..], MOST),
+            (b"b-past", MOST + 1),
+            (b"e-empties", 250),
+            (b"f-fixed", 2 * MOST),
+            (b"m-mixed", 250),
+            (b"z-one", 1),
+        ] {
+            let vs: Vec<Vec<u8>> = (0..n).map(|i| value(k[0], i)).collect();
+            w.begin(k).unwrap();
+            vs.iter().for_each(|v| w.value(v));
+            w.end().unwrap();
+            m.insert(k.to_vec(), vs);
+        }
+        w.finish(1).unwrap();
+        let b = std::fs::read(&path).unwrap();
+        let blob = Blob::open(SliceBytes(&b)).unwrap();
+        for rank in 0..blob.keys() {
+            let (k, exts) = blob.exts_at(rank).unwrap();
+            let n = m[k].len();
+            assert_eq!(exts.len(), n.div_ceil(MOST), "inline {inline}: {k:?}");
+            assert!(exts.iter().all(|e| e.records() as usize <= MOST));
+            // Cut, it is written prefixed: one that is not, is not.
+            assert!(k != b"a-at" || exts[0].is_fixed(), "inline {inline}");
+            assert_eq!(blob.count(k).unwrap(), n as u64);
+        }
+        drop(blob);
+        let id = 200 + shape;
+        dump_model(id, &m);
+        hold(&format!("pristine cut values {inline}"), id, &b, &m, false);
+        for (reader, v, _) in every_reader(&b, &m) {
+            assert_eq!(v, Verdict::Answered, "inline {inline}: {reader}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

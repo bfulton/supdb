@@ -398,6 +398,10 @@ pub(super) struct Merging {
     pub(super) fences: Option<Vec<Fence>>,
     pub(super) handle: MergeHandle,
     pub(super) why: (usize, bool),
+    /// A join of small partitions (`Maint::join_ranges`).
+    pub(super) join: bool,
+    /// Begun by the store's open and by nobody's ask (`Maint::unasked`).
+    pub(super) unasked: bool,
     pub(super) began: Option<std::time::Instant>,
     /// The ids the merge's outputs took (`Emitter::take_id`), for the
     /// removal of what it wrote where it lands nothing
@@ -1055,6 +1059,19 @@ impl SegLazy {
     }
 }
 
+/// What an open of a segment knows of the bytes it opens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyRow {
+    /// Nothing: the key index's checksum row is read back.
+    Verify,
+    /// That this process has just read them, or written them.
+    Known,
+    /// That this process has just written them and their sync has not
+    /// answered: the ordered index may stand under its temp name
+    /// (`sync_landing`).
+    Landing,
+}
+
 pub(super) struct Seg {
     pub(super) blob: SegBlob,
     /// The identity of this partition's key sequence: its own blob's id,
@@ -1156,6 +1173,9 @@ pub(super) struct Seg {
     /// (`Seg::walk_bare`), and while one that does stands the scans take
     /// the merge paths (`State::segs_bare`).
     pub(super) bare: bool,
+    /// How many records here hold no value: what makes a range due by its
+    /// deletes (`dead_due`).
+    pub(super) dels: usize,
     /// The key and value bytes the segment holds, as its writer recorded
     /// them; for a segment that recorded none, two thirds of its file,
     /// the ratio `seal_threshold` is calibrated at.
@@ -1243,6 +1263,16 @@ pub(super) struct Seg {
     /// partition (`Options::heads_owned`); none otherwise. Set and taken
     /// by the segment work's thread alone.
     pub(super) heads: std::sync::Mutex<Option<HeadsBuf>>,
+}
+
+/// Whether `dels` deletes in the pieces over a partition of `keys` keys
+/// make it due a merge whatever the count of pieces: a quarter of the keys.
+/// The deletes of a queue or of a bulk delete come in one or two seals,
+/// which are too few pieces to be due by, and their values stand, and are
+/// stepped over by every scan, until a merge. At a quarter a merge writes
+/// at most four keys for each delete it settles.
+pub(super) fn dead_due(dels: usize, keys: usize) -> bool {
+    dels > 0 && dels >= keys / 4
 }
 
 /// A merge's fences from the ranges `given` to it: the partitions standing

@@ -9,6 +9,30 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// `opts` with a clock that stands, for a test that sets the gate by hand:
+/// past the controller's first step (`first_step`) no other comes, which
+/// would set the gate again.
+pub(super) fn clock_stands(opts: Options) -> Options {
+    let inject = std::sync::Arc::new(zfile::ZInject::new());
+    inject.advance(std::time::Duration::from_secs(1));
+    Options {
+        zpages_inject: Some(inject),
+        ..opts
+    }
+}
+
+/// Wait out the first step of a store made under `clock_stands`, and what
+/// it handed out.
+pub(super) fn first_step(db: &mut Db) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while db.shared.z.sel_steps.load(AtomicOrdering::Acquire) == 0 {
+        assert!(std::time::Instant::now() < end, "premise: a first step");
+        db.settle().unwrap();
+        std::thread::yield_now();
+    }
+    db.settle().unwrap();
+}
+
 fn values(r: &Reader, key: &[u8]) -> Vec<Vec<u8>> {
     let mut got = Vec::new();
     r.read_all(key, |v| got.push(v.to_vec())).unwrap();
@@ -186,6 +210,153 @@ fn a_handle_drops_the_copies_of_a_landed_table_at_its_next_read() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The handles that share a list of the unsealed keys share one still once
+/// the sealed table under it has landed: of them the first copies it without
+/// that table, and the rest take that copy at the end of their next read. A
+/// handle that finds a longer one there lets its own go and takes that at
+/// its next scan.
+#[test]
+fn a_landing_leaves_the_handles_one_list_between_them() {
+    let dir = scratch("kept-shared");
+    let opts = Options {
+        memory_budget: Some(256 << 20),
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    let walk = |r: &Reader| {
+        let mut n = 0;
+        r.scan(b"", usize::MAX, |k, v| {
+            assert_eq!((k, v), (&key(n)[..], &key(n)[..]));
+            n += 1;
+        })
+        .unwrap();
+        n
+    };
+    let put = |db: &mut Db, keys: std::ops::Range<usize>| {
+        for i in keys {
+            db.put(&key(i), &key(i));
+        }
+        db.commit().unwrap();
+    };
+    let list = |r: &Reader| r.fs().scan_keys.borrow().as_ref().map(|(_, s)| s.clone());
+    let one = |a: &Reader, b: &Reader| {
+        std::sync::Arc::ptr_eq(&list(a).expect("a list"), &list(b).expect("a list"))
+    };
+    put(&mut db, 0..3_000);
+    let rds: Vec<Reader> = (0..4).map(|_| db.reader().unwrap()).collect();
+    assert_eq!(walk(&rds[0]), 3_000);
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while db.seals_at_landing_hold() == 0 {
+        assert!(std::time::Instant::now() < end, "premise: a seal held");
+        std::thread::yield_now();
+    }
+    put(&mut db, 3_000..3_050);
+    let early = db.reader().unwrap();
+    assert_eq!(walk(&early), 3_050);
+    put(&mut db, 3_050..3_100);
+    for r in &rds {
+        assert_eq!(walk(r), 3_100);
+        assert!(one(&rds[0], r), "premise: one list before the landing");
+    }
+    assert_eq!(list(&rds[0]).unwrap().bases.len(), 1, "premise: a base");
+    db.hold_seal_landing(false);
+    db.settle().unwrap();
+    // A shorter one there first is none to let a longer go for.
+    assert_eq!(values(&early, &key(7)), [key(7)]);
+    assert_eq!(list(&early).unwrap().live_len, 50, "premise: a shorter");
+    for r in &rds[..2] {
+        assert_eq!(values(r, &key(7)), [key(7)]);
+        assert_eq!(list(r).expect("the live keys").bases.len(), 0);
+        assert!(one(&rds[0], r), "one list after it");
+    }
+    // A longer one, made past the commit a read is of, is none it may take, and its own
+    // goes on without the base.
+    let mid = &rds[2];
+    let mut on = None;
+    mid.read_all(&key(7), |_| {
+        put(&mut db, 3_100..3_120);
+        let r = db.reader().unwrap();
+        assert_eq!(walk(&r), 3_120);
+        on = Some(r);
+    })
+    .unwrap();
+    let on = on.expect("a value");
+    assert_eq!(list(&on).unwrap().live_len, 120, "premise: past the read");
+    let own = list(mid).expect("its own list");
+    assert_eq!((own.live_len, own.bases.len()), (100, 0));
+    for r in &rds[3..] {
+        assert_eq!(list(r).unwrap().bases.len(), 1, "premise: not looked");
+        assert_eq!(values(r, &key(7)), [key(7)]);
+        assert!(list(r).is_none(), "no copy of a list there is a longer of");
+        assert_eq!(walk(r), 3_120);
+        assert!(one(&on, r), "the longer one, taken");
+    }
+    for r in &rds {
+        assert_eq!(walk(r), 3_120);
+    }
+    drop((rds, on));
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The writer's order of the unsealed keys for a scan inside a scan goes at
+/// its first look at a later state, though its other tables are carried to
+/// it (`rebase_tables`).
+#[test]
+fn the_writers_order_for_scans_inside_goes_with_its_state() {
+    let dir = scratch("kept-nested");
+    let opts = Options {
+        memory_budget: Some(256 << 20),
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    let put = |db: &mut Db, keys: std::ops::Range<usize>| {
+        for i in keys {
+            db.put(&key(i), b"v");
+        }
+        db.commit().unwrap();
+    };
+    let count = |db: &Db| db.scan(b"", usize::MAX, |_, _| {}).unwrap();
+    put(&mut db, 0..3_000);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    put(&mut db, 0..500);
+    assert_eq!(count(&db), 3_000);
+    assert_eq!(count(&db), 3_000);
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while db.seals_at_landing_hold() == 0 {
+        assert!(std::time::Instant::now() < end, "premise: a seal held");
+        std::thread::yield_now();
+    }
+    put(&mut db, 0..100);
+    let mut inner = 0;
+    db.scan(b"", 1, |_, _| inner = count(&db)).unwrap();
+    assert_eq!(inner, 3_000);
+    let kept = {
+        let k = db.r.fs().nested_keys.borrow();
+        std::sync::Arc::downgrade(&k.as_ref().expect("premise: an order").1)
+    };
+    let refusals = |db: &Db| {
+        let by = db.shared.rebase_refusals.iter();
+        by.map(|n| n.load(AtomicOrdering::Relaxed)).sum::<u64>()
+    };
+    db.hold_seal_landing(false);
+    db.settle().unwrap();
+    let refused = refusals(&db);
+    put(&mut db, 0..1);
+    assert_eq!(count(&db), 3_000);
+    assert_eq!(refusals(&db), refused, "premise: the tables were carried");
+    assert_eq!(kept.strong_count(), 0, "an order of a state that is gone");
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Values past an arena's block, each of a length no table asks for again,
 /// do not keep the pool of given-back blocks from the tables after them:
 /// of two ordinary tables the second takes its arena's blocks from what the
@@ -350,7 +521,7 @@ fn a_spare_is_cut_past_twice_the_seals_size_and_not_before() {
 #[test]
 fn a_kept_list_keeps_no_end_from_the_census() {
     let dir = scratch("kept-census");
-    let mut db = Db::create(&dir, Options::default()).unwrap();
+    let mut db = Db::create(&dir, clock_stands(Options::default())).unwrap();
     for i in 0..2_000u32 {
         db.put(format!("k{i:08}").as_bytes(), b"v");
     }
@@ -362,10 +533,36 @@ fn a_kept_list_keeps_no_end_from_the_census() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A handle that keeps a list looks at nothing as its operations start,
+/// under the packed form alone as under the raw one: the list is its end's.
+#[test]
+fn a_kept_list_is_no_look_at_a_start() {
+    for zpages in [ZPages::Always, ZPages::Off] {
+        let dir = scratch("kept-start");
+        let opts = Options {
+            zpages,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        db.put(b"k", b"v");
+        db.commit().unwrap();
+        let rd = db.reader().unwrap();
+        assert_eq!(rd.scan(b"", usize::MAX, |_, _| {}).unwrap(), 1);
+        assert_ne!(rd.attn.get() & ATTN_LISTS, 0, "premise: a list");
+        assert!(!rd.looks_at_start(), "{zpages:?}");
+        drop(rd);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// Reads by a handle of the settled `db` that keeps a list, one of them
 /// counted by the census: what each end leaves the next to compare with,
 /// which is no state where `looks` says that every end has more to look at.
 pub(super) fn ends_beside_a_list(db: &mut Db, sealed: &[u8], looks: bool) {
+    first_step(db);
+    let steps = db.shared.z.sel_steps.load(AtomicOrdering::Acquire);
+    assert_eq!(steps, 1, "premise: the clock stands");
     db.put(b"unsealed", b"v");
     db.commit().unwrap();
     let rd = db.reader().unwrap();
@@ -392,6 +589,8 @@ pub(super) fn ends_beside_a_list(db: &mut Db, sealed: &[u8], looks: bool) {
     assert_eq!(db.r.attn_open.get() & ATTN_COUNTING, 0, "the writer's");
     db.shared.zgate.store(zselect::GATE_RAW);
     assert_eq!(rd.count(b"unsealed").unwrap(), 1);
+    assert_ne!(rd.attn_open.get() & ATTN_LISTS, 0, "premise: a list");
+    assert_eq!(rd.looks_at_start(), looks, "a start under the raw gate");
 }
 
 /// A cursor is an operation in progress: a read beside it ends inside it and
@@ -428,11 +627,16 @@ fn a_standing_cursor_keeps_the_lists_it_may_walk_by() {
     rd.snapshot();
     assert_eq!(values(&rd, &key(2_999)), [&b"later"[..]], "premise: moved");
     assert!(listed(), "a read inside it over a later state");
-    while let Some((k, v)) = c.next_value().unwrap() {
+    // By a count, whose end is the other one an operation has.
+    assert_eq!(rd.count(&key(2_999)).unwrap(), 1);
+    assert!(listed(), "a count inside it over a later state");
+    while n < 2_990 {
+        let (k, v) = c.next_value().unwrap().expect("a key");
         assert_eq!((k, v), (&key(n)[..], &key(n)[..]), "of the cursor's state");
         n += 1;
     }
-    assert_eq!(n, 3_000);
+    // Dropped with keys to come, next after a count.
+    assert_eq!(rd.count(&key(2_999)).unwrap(), 1);
     drop(c);
     assert_eq!(values(&rd, &key(2_999)), [&b"later"[..]]);
     assert!(!listed(), "the list of a sealed table");

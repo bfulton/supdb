@@ -128,6 +128,8 @@ the open, and refuses a newer one by its version.
 - A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
   raised that far, reads back from a store under a cipher, where it read as
   absent.
+- Threads that read a store under a cipher past its cache's bound read what its
+  files hold. A read could answer that a good file was damaged, or zeroes.
 - A batch of more than one memtable addresses is refused at its `commit`, where
   it panicked. One whose keys pass what a segment's key section holds is sealed
   in several segments, where the store acknowledged it and then sealed nothing
@@ -145,7 +147,7 @@ the open, and refuses a newer one by its version.
   refuses a store with no log file, and damage to a commit that a later write
   knew was durable.
 - A read or a scan under `Isolation::Dirty` is of one moment, the staged batch as
-  far as it had come.
+  far as it had come, also where the writer leaves an ordered load meanwhile.
 - Browser: a slot offset past 32 bits is refused, as natively, where it was cut.
 - Browser: an S3 key may hold any characters, but no segment `.` or `..`.
 - A scan made inside another scan's callback, through the same handle, no longer

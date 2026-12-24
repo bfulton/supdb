@@ -76,13 +76,14 @@ fn a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher() {
             memory_budget: Some(table_ends::ROOM),
             ..Options::default()
         };
-        let mut db = Db::create(&dir, opts).unwrap();
+        let mut db = Db::create(&dir, kept_memory::clock_stands(opts)).unwrap();
         for i in 0..2_000u32 {
             db.put(format!("k{i:08}").as_bytes(), b"v");
         }
         db.commit().unwrap();
         db.flush().unwrap();
         db.settle().unwrap();
+        kept_memory::first_step(&mut db);
         let h = db.reader().unwrap();
         assert_ne!(
             h.attn.get() & ATTN_CENSUS,
@@ -478,15 +479,12 @@ fn a_scan_rests_by_the_width_of_the_records_it_is_among() {
 fn a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted() {
     let dir = std::env::temp_dir().join(format!("supdb-next-cipher-sized-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut db = Db::create(
-        &dir,
-        Options {
-            encryption: Encryption::Cipher(vault::tests::cipher(22)),
-            seal_bytes: 256 << 20,
-            ..Options::default()
-        },
-    )
-    .unwrap();
+    let o = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(22)),
+        seal_bytes: 256 << 20,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, o.clone()).unwrap();
     const N: u32 = 20_000;
     let key = |i: u32| format!("k{i:05}").into_bytes();
     for i in 0..N {
@@ -526,6 +524,16 @@ fn a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted() {
         let whole = raw.apart_bytes(5_000, raw.keys(), 1, SCAN_REST_BYTES);
         assert!(whole > Some(2 * SCAN_REST_BYTES), "{whole:?}");
     }
+    // No merge from here, which so many deletes would be due.
+    drop(db);
+    let mut db = Db::open(
+        &dir,
+        Options {
+            compact: false,
+            ..o
+        },
+    )
+    .unwrap();
     // As many deleted, above every scan, as a rest's bytes hold and more.
     for i in N - 6_000..N {
         db.delete(&key(i));
@@ -1462,14 +1470,21 @@ fn store_of_keys(name: &str, n: u32) -> Db {
 }
 
 fn store_of_keys_sealed_at(name: &str, n: u32, seal_bytes: usize) -> Db {
+    let opts = Options {
+        seal_bytes,
+        ..Options::default()
+    };
+    store_of_keys_with(name, n, opts)
+}
+
+fn store_of_keys_with(name: &str, n: u32, opts: Options) -> Db {
     let dir = std::env::temp_dir().join(format!("supdb-next-keys-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,
         Options {
             encryption: Encryption::Cipher(vault::tests::cipher(7)),
-            seal_bytes,
-            ..Options::default()
+            ..opts
         },
     )
     .unwrap();
@@ -1757,6 +1772,32 @@ std::thread_local! {
 /// it (`Reader::enter_writer`).
 pub(super) fn nested(deep: u32) {
     DEEPEST.set(DEEPEST.get().max(deep));
+}
+
+/// The census counts a handle's outermost operation and none begun inside
+/// it, whatever the handle's depth carries beside the depth: a read while a
+/// cursor stands, whose store is under a cipher, and one in the callback of
+/// a read that moved the handle.
+#[test]
+fn the_census_takes_no_operation_inside_another_for_the_outermost() {
+    let db = store_of_keys("census-outermost", 2000);
+    let r = db.reader().unwrap();
+    let one = r.entered();
+    assert!(r.zcensus_outermost(), "alone");
+    r.snapshot();
+    let two = r.entered();
+    assert!(r.depth.get() & MOVED != 0, "the premise");
+    assert!(!r.zcensus_outermost(), "inside a call, the handle moved");
+    drop((two, one));
+    let c = r.cursor(b"", usize::MAX);
+    let one = r.entered();
+    assert!(r.depth.get() & RESTED != 0, "the premise");
+    assert!(!r.zcensus_outermost(), "while a cursor stands");
+    drop((one, c));
+    let op = db.r.enter_writer();
+    let read = db.r.entered();
+    assert!(db.r.zcensus_outermost(), "a read of the writer's operation");
+    drop((read, op));
 }
 
 /// The writer's operations nest -- a commit seals, and the seal takes the
@@ -2155,8 +2196,9 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
 /// list it keeps spares none (`ends_beside_a_list`).
 #[test]
 fn a_kept_list_keeps_no_end_from_its_looks() {
-    let mut db = store_of_keys("kept-looks", 2_000);
-    super::kept_memory::ends_beside_a_list(&mut db, &rest_key(7), true);
+    let opts = kept_memory::clock_stands(Options::default());
+    let mut db = store_of_keys_with("kept-looks", 2_000, opts);
+    kept_memory::ends_beside_a_list(&mut db, &rest_key(7), true);
     drop(db);
     let dir = format!("supdb-next-keys-kept-looks-{}", std::process::id());
     std::fs::remove_dir_all(std::env::temp_dir().join(dir)).unwrap();
