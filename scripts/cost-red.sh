@@ -129,7 +129,8 @@
 #   D. the job's merge probe, which opens a store a round, over a scratch copy
 #      whose count of a file's cached pages (`vault::File::cached_pages`) maps
 #      it to be read, against HEAD: exit 1, `cost: RED`, and the gain reported
-#      in the copy an open makes of a file whose pages will not go. valgrind
+#      in the walk of the log, which an open that copies a file whose pages
+#      will not go makes before the copy, over it and in its replay. valgrind
 #      reads the head of a file mapped so, and the count then finds it held:
 #      mapped with no access, the opens counted are the opens a store makes.
 # S, B, W, T and C count the point read alone, U the scan, K the ordered load,
@@ -853,7 +854,11 @@ rm -rf "$R/h"
 
 step_D() {
 same_as_head D
-# D. An open whose drops the count's own instrument undoes.
+# D. An open whose drops the count's own instrument undoes. The gain is read
+# in the log's walk, made three times where the open copies and once where it
+# does not, and not in the copy's own function (`vault::copied_anew`): that one
+# hands its bytes to the system's calls, and its own instructions over the
+# probe's few opens are fewer than the slack.
 copy "$R/h"
 edit "$R/h/src/db/vault.rs" 'libc::PROT_NONE' 'libc::PROT_READ'
 st=$(job "$R/h" D merge)
@@ -861,7 +866,7 @@ if anchored; then echo "cost-red: D's edit applies"; rm -rf "$R/h"; return 0; fi
 shown D
 [ "$st" = 1 ] || fail "D: the job exited $st over opens that copy what they had dropped"
 tail -1 "$R/D.log" | grep -qx 'cost: RED' || fail "D: the verdict line is not cost: RED"
-grep -q 'HOT GAINED: supdb::db::vault::copied_anew ' "$R/D.log" || fail "D: the gain was not reported in the copy"
+grep -q 'HOT GAINED: supdb::db::Wal::replay_frames ' "$R/D.log" || fail "D: the gain was not reported in the log's walk"
 echo "cost-red: D ok"
 rm -rf "$R/h"
 }
