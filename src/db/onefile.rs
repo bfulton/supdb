@@ -636,7 +636,9 @@ pub(crate) struct One {
     forgotten: AtomicU64,
     head_reads: AtomicU64,
     /// A sync of the data file has failed in this life: what another
-    /// description's sync covers is not known from here (`unsure`).
+    /// description's sync covers is not known from here (`unsure`). Set by
+    /// whoever the failure was told to, once its call has returned: a file
+    /// opened, written and synced between the two is taken at its word.
     refused: AtomicBool,
     /// The store this table was of is gone, as a process's death takes it
     /// (`kill`): nothing more is written through it.
@@ -1163,10 +1165,10 @@ impl One {
         }
     }
 
-    /// Whether what `e` wrote may not be on the device: no sync has covered its last write, or a sync of the data
-    /// file failed in this life. A kernel tells a failure once to each
-    /// description open then, so one opened after it answers `Ok` over
-    /// pages that were lost.
+    /// Whether what `e` wrote may not be on the device: no sync has covered
+    /// its last write, or a sync of the data file failed in this life. A
+    /// kernel tells a failure once to each description open then, so one
+    /// opened after it answers `Ok` over pages that were lost.
     fn unsure(&self, e: &Ext) -> bool {
         self.refused.load(Ordering::Acquire) || !self.is_durable(e)
     }
