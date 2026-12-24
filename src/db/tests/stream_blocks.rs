@@ -203,6 +203,9 @@ fn a_huge_page_is_made_ahead_of_the_blocks_end() {
                     [STREAM_STEP, block].contains(&came),
                     "{i}: {came} of it came"
                 );
+                let left = a.tail.with(writing(), |t| t.fresh.clone());
+                let owed = if came == block { vec![] } else { vec![i + 1] };
+                assert_eq!(left, owed, "{i}: whose pages the tail is to make");
             }
             assert_eq!(to(end).unwrap(), had + usize::from(large), "one, once");
             assert_eq!(to(end + 1).unwrap(), had + 1, "{large} {i}: taken up");
