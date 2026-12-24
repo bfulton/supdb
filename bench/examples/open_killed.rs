@@ -82,7 +82,8 @@ fn main() {
         ..Options::default()
     };
     match args[..] {
-        ["make", dir, keys, order @ ("ordered" | "shuffled"), policy @ ("always" | "buffered" | "explicit")] => {
+        ["make", dir, keys, order @ ("ordered" | "shuffled"), policy @ ("always" | "buffered" | "explicit")] =>
+        {
             let keys = keys.parse().expect("a count of keys");
             make(Path::new(dir), keys, order == "shuffled", opts(policy));
         }
