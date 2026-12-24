@@ -1987,7 +1987,8 @@ impl Maint {
         };
         let ((mut last, mut back), mut stalls) = (look(&maps), 0u32);
         while !back && t.elapsed() < ASK_JOIN_CAP && stalls < ASK_JOIN_STALLS {
-            std::thread::sleep(ASK_JOIN_POLL);
+            self.r
+                .unlent(|| slept("waits for a raw form's pages", ASK_JOIN_POLL));
             let (now, all) = look(&maps);
             stalls = if now > last { 0 } else { stalls + 1 };
             (last, back) = (now, all);
@@ -2148,7 +2149,8 @@ impl Maint {
                     break;
                 }
             }
-            std::thread::sleep(ASK_JOIN_POLL);
+            self.r
+                .unlent(|| slept("waits for the pages it asked for", ASK_JOIN_POLL));
             now = resident();
             polls += 1;
         }
@@ -5080,7 +5082,7 @@ impl Maint {
             ZJob::Warm(h) => {
                 // A warm that could not open its file -- retired meanwhile
                 // -- warmed nothing, and is nobody's failure.
-                if let Ok(Ok(w)) = h.join() {
+                if let Ok(Ok(w)) = self.r.unlent(|| thread_joined("joins a warm", h)) {
                     ev.warmed(&w);
                 }
                 zfile::ZEvents::add(&ev.warm_collected, 1);
@@ -5106,7 +5108,7 @@ impl Maint {
         // evictor of a store under a cipher for as long.
         let outcome = self
             .r
-            .unlent(|| handle.join())
+            .unlent(|| thread_joined("joins a form's build", handle))
             .unwrap_or_else(|_| Err(err("the form file's build panicked")));
         // A build's own wall, CPU and major faults beside the time from its
         // spawn to this collect, and the time since the last collect: what

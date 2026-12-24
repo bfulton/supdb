@@ -214,8 +214,9 @@ module's own):
   before it, only page headers: a byte changed in a record there changes no
   answer
   (`a_sealed_log_with_a_covered_record_changed_opens_whole`);
-- a byte changed in a log file's header: the `open` is refused, the
-  directory as found; a header the store wrote for another file, which a
+- a byte changed in the header of a log file the `open` reads, one at the
+  slot's place or after it: the `open` is refused, the directory as found; a
+  header the store wrote for another file, which a
   crash at a rotation leaves, reads as a log with nothing in it
   (`a_changed_byte_in_a_logs_header_is_refused`,
   `a_loose_log_chained_in_place_opens_either_side_of_the_write`);

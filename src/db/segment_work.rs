@@ -829,6 +829,32 @@ impl<const N: usize> Wakers<N> {
     }
 }
 
+/// A sleep of `d` of the store's own, to a wake where one comes: `what`
+/// waits, holding nothing of a cipher's cache (`pager::holds_nothing`).
+#[inline(always)]
+pub(super) fn parked(what: &'static str, d: std::time::Duration) {
+    pager::holds_nothing(what);
+    std::thread::park_timeout(d);
+}
+
+/// `parked`, of a sleep nothing ends early.
+#[inline(always)]
+pub(super) fn slept(what: &'static str, d: std::time::Duration) {
+    pager::holds_nothing(what);
+    std::thread::sleep(d);
+}
+
+/// The join of a thread of the store's, the wait held to what `parked`
+/// holds its own to.
+#[inline(always)]
+pub(super) fn thread_joined<T>(
+    what: &'static str,
+    h: std::thread::JoinHandle<T>,
+) -> std::thread::Result<T> {
+    pager::holds_nothing(what);
+    h.join()
+}
+
 /// One thread's wait on a `Wakers`' condition, from `enter` to its drop.
 pub(super) struct Waiting<'a, const N: usize> {
     pub(super) of: &'a Wakers<N>,
@@ -863,7 +889,7 @@ impl<const N: usize> Waiting<'_, N> {
     #[inline(always)]
     pub(super) fn park(&self) {
         self.count_park();
-        std::thread::park_timeout(self.of.floor());
+        parked("waits to be woken", self.of.floor());
     }
 
     /// The floor this wait parks on (`Wakers::floor`).
@@ -1115,8 +1141,9 @@ impl SyncHelper {
     ///
     /// A refused thread is no failure of the store's, which has every
     /// write it had before it: the syncs are then the caller's own.
-    pub(super) fn spawn(dir: vault::HeldDir) -> SyncHelper {
-        SyncHelper::spawn_by(dir, |body| thread_named("supdb-manifest").spawn(body))
+    pub(super) fn spawn(dir: vault::HeldDir, shared: &Shared) -> SyncHelper {
+        let builder = shared.store_thread("supdb-manifest", REFUSE_MANIFEST);
+        SyncHelper::spawn_by(dir, |body| builder.spawn(body))
     }
 
     /// `spawn`, the thread asked for by `ask`, which a test refuses.
@@ -1190,6 +1217,7 @@ impl SyncHelper {
 
     /// The outcome of the last `start`.
     pub(super) fn wait(&self) -> std::io::Result<()> {
+        pager::holds_nothing("waits for the manifest's syncs");
         self.done
             .recv()
             .map_err(|_| std::io::Error::other("the manifest's sync thread is gone"))?

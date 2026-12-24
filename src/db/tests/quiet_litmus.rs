@@ -141,6 +141,9 @@ fn rounds(n: u64, pair: Pair) -> u64 {
                 missed += 1;
             }
             if asym {
+                // The other thread's pin, given up on this one: counted here
+                // first, since a debug build counts each thread's own.
+                super::pager::debug_pinned(true);
                 t.rd.unpin_at(&t.rd.slots[slot]);
             }
             // Nothing pinned now: the round's item freed before the next.

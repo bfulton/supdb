@@ -50,6 +50,8 @@ impl Db {
                     wal.ahead_run = self.wal.ahead_run;
                 }
                 None if self.opts.wal_ahead_bytes == 0 => {
+                    // Zeroes written and synced, inside a commit's operation.
+                    let _io = self.r.unlend();
                     wal.prefill(self.opts.seal_bytes as u64)?;
                     if let Some(t) = &mut self.wal_trace {
                         t.push((vault::real(&path), vault::len(&path).ok()));
@@ -1281,8 +1283,9 @@ impl Db {
         // what the open reads -- a header, a key or two, a level-0 piece's
         // keys for its Bloom -- and this thread, which pins no slot of a
         // reader table until the store exists, holds the store's cache
-        // for those reads (`pager::Hold`).
-        let opening = held.as_ref().map(|h| h.vault().pager().hold());
+        // for those reads (`pager::Hold`), through its own syncs too, since
+        // nothing else fills the cache of a store not yet open.
+        let opening = held.as_ref().map(|h| h.vault().pager().hold().alone());
         // The manifest is the truth, and every store made by `create` has
         // one from birth; a store without one is refused
         // (`Db::no_slot_refusal`).
@@ -2270,7 +2273,9 @@ impl Db {
         // device, the files past where the log may end included: read as
         // each file is replayed, through the replay's own view of it
         // (`Wal::replay`), and held to where the history ends below,
-        // before anything is removed.
+        // before anything is removed. A file before the slot's place is not
+        // read at all: what a header of it names the slot covers, or it is
+        // of another history.
         let mut named = 0u64;
         // The greatest key the replay applies, kept as it goes: every
         // record makes or finds its key's entry, so this is the greatest
@@ -2294,7 +2299,6 @@ impl Db {
         for (i, &id) in wal_ids.iter().enumerate() {
             let walk = Wal::walk_of(place, i.checked_sub(1).map(|b| wal_ids[b]), id, &mut link)?;
             if matches!(walk, LogWalk::Covered) {
-                named = named.max(Wal::durable_named(&Db::wal_path(dir, id), id)?);
                 links.push(None);
                 applied.push(false);
                 file_ends.push(from);

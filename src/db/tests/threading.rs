@@ -409,3 +409,37 @@ fn no_thread_of_a_store_runs_past_its_close_or_its_drop() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// A snapshot that stands is no thread's pin: its handle may be let go on
+/// another, so a checked build counts none on the one that took it, however
+/// it is taken, and one read under it counts and ends its own.
+#[test]
+#[cfg(debug_assertions)]
+fn a_standing_snapshot_is_no_threads_pin() {
+    use super::{pager, Db, Options, Reader};
+    let d = std::env::temp_dir().join(format!("supdb-next-snap-pin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = Db::create(&d, Options::default()).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    let read = |r: &Reader| {
+        let mut n = 0;
+        r.read_all(b"k", |_| n += 1).unwrap();
+        assert_eq!(n, 1);
+    };
+    let pins = pager::pins_here;
+    assert_eq!(pins(), 0, "premise");
+    r.snapshot();
+    assert_eq!(pins(), 0, "a snapshot taken between reads");
+    read(&r);
+    assert_eq!(pins(), 0, "a read under it");
+    r.release();
+    assert_eq!(pins(), 0, "let go");
+    r.read_all(b"k", |_| r.snapshot()).unwrap();
+    assert_eq!(pins(), 0, "one taken inside a read");
+    drop(r);
+    assert_eq!(pins(), 0, "dropped with its handle");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

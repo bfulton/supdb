@@ -205,6 +205,7 @@ impl Clock {
 
 /// How long this thread has been able to run and had no CPU, by the kernel's
 /// count.
+#[cfg(target_os = "linux")]
 fn waited() -> Duration {
     use std::os::unix::fs::FileExt as _;
     thread_local! {
@@ -219,9 +220,17 @@ fn waited() -> Duration {
     waited_in(&line).unwrap_or_else(|| panic!("the kernel counts no waits: {line:?}"))
 }
 
+/// Nothing where no count of them is at hand: `perf`'s duets are Linux's
+/// alone (`scripts/check.sh`), and a side's time is then the wall's.
+#[cfg(not(target_os = "linux"))]
+fn waited() -> Duration {
+    Duration::ZERO
+}
+
 /// The second of `schedstat`'s three: the nanoseconds a thread was on the CPU,
 /// those it waited for it, and its turns. A thread that reads its own is in
 /// one, so none is a kernel that does not count.
+#[cfg(any(test, target_os = "linux"))]
 fn waited_in(line: &str) -> Option<Duration> {
     let mut of = line.split_ascii_whitespace().map(|w| w.parse::<u64>().ok());
     let (_ran, waited, turns) = (of.next()??, of.next()??, of.next()??);
