@@ -2890,7 +2890,9 @@ impl Reader {
         Ok(())
     }
 
-    /// The forms published at the commit they are settled to.
+    /// The forms published at the commit they are settled to. Inlined: the
+    /// settle's own end, counted as its part (`cost`).
+    #[inline(always)]
     fn publish_settled(&self, st: &State) {
         // The table's position and completeness move with a publish and
         // only then: a handle at an older commit finds the forms of that
