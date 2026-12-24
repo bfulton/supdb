@@ -358,8 +358,29 @@ fn a_pairing_by_hand_is_of_the_trees_binary_or_a_named_one() {
     std::fs::write(&head, named.replace("arms: a b", "arms: b a")).unwrap();
     refused(&one, true, true, "has \"arms: b a\"");
     std::fs::remove_file(&head).unwrap();
-    refused(&one, true, true, "no head file");
+    let table = |sitting: u32| dir.join(format!("out/a-vs-b-1-{sitting}.out"));
+    refused(&one, true, true, "1.out has no head file");
+    std::fs::remove_file(table(1)).unwrap();
+    refused(&one, true, true, "2.out has no head file");
     assert!(!head.exists());
+    // Begun again and cut in its first sitting, it has no earlier run's second.
+    let at = dir.join("target/release/bench");
+    let stamp = stamped(&two);
+    let text = format!("case $1 in stamp) echo '{stamp}';; *) exit 1;; esac");
+    stub(&at, &text);
+    let (code, _, err) = said(
+        &Command::new("sh")
+            .arg(&pair)
+            .args(["a", "b", "1"])
+            .env("OUT", dir.join("out"))
+            .env("BIN", &at)
+            .env_remove("RESUME")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(code, Some(1), "{err}");
+    assert_eq!(first(), stamp);
+    assert!(!table(2).exists());
     // The tree's own binary beside sources edited since.
     runs(&two, false, false);
     for f in sources {

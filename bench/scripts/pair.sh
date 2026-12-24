@@ -34,7 +34,9 @@
 # head file is then left as the first run wrote it, and a binary of another
 # stamp than the one it names is refused: once the tree has moved on, the
 # first run's is named with `BIN`. So are other variables or options than the
-# first sitting's, and a sitting whose head file is gone.
+# first sitting's, and a sitting whose head file is gone. A run without it
+# begins the pairing again and takes an earlier one's tables away first, so
+# that no table stands under another run's head file.
 set -u
 SETS=""
 while [ $# -gt 0 ]; do
@@ -66,10 +68,12 @@ H=$OUT/$NAME-$SIZE-head.txt
 kept=
 if [ "${RESUME:-}" = 1 ]; then
   [ ! -s "$H" ] || kept=$(head -1 "$H")
-  if [ -z "$kept" ] && [ -s "$OUT/$NAME-$SIZE-1.out" ]; then
-    echo "pair.sh: $OUT/$NAME-$SIZE-1.out has no head file to say what made it: begin again without RESUME" >&2
-    exit 2
-  fi
+  for f in "$OUT/$NAME-$SIZE-1.out" "$OUT/$NAME-$SIZE-2.out"; do
+    [ -n "$kept" ] || [ ! -s "$f" ] || {
+      echo "pair.sh: $f has no head file to say what made it: begin again without RESUME" >&2
+      exit 2
+    }
+  done
 fi
 if [ -n "$kept" ]; then
   # A head file from before a line of these has none to hold the run to.
@@ -102,6 +106,7 @@ elif [ -z "$GIVEN" ]; then
 fi
 mkdir -p "$OUT"
 if [ -z "$kept" ]; then
+  rm -f "$OUT/$NAME-$SIZE-1.out" "$OUT/$NAME-$SIZE-2.out" || exit 2
   { echo "$stamp"; git -C "$HERE" rev-parse --short HEAD; git -C "$HERE" status --short; echo "arms: $A $B"; echo "set:$SETS"; echo "options: $*"; } > "$H"
 fi
 UNSET="-u GLIBC_TUNABLES -u MALLOC_ARENA_MAX"

@@ -11614,9 +11614,6 @@ mod tests {
         }
     }
 
-    /// What a coin marks is under one in twenty at every count of pairs: none
-    /// below six, two splits of sixty-four at six, and at sixteen the four at
-    /// each end.
     /// A phase's mark has each count of its group under its own name.
     #[test]
     fn a_phases_mark_is_its_groups_counts() {
@@ -11633,6 +11630,9 @@ mod tests {
         assert_eq!(m.shared_bytes.or(m.rss_bytes).or(m.cache_bytes), None);
     }
 
+    /// What a coin marks is under one in twenty at every count of pairs: none
+    /// below six, two splits of sixty-four at six, and at sixteen the four at
+    /// each end.
     #[test]
     fn a_coin_marks_what_its_splits_allow() {
         assert_eq!(coin_marks(5), 0.0);
