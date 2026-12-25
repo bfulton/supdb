@@ -9,8 +9,10 @@
 # test   unit tests, under the release profile with the arithmetic and the
 #        invariants checked -- see [profile.checked] in Cargo.toml. In two
 #        halves: test-lib, the library's, the binary's and tests/plan.rs,
-#        and test-runs, every other file of tests/
-# lint   clippy -D warnings, rustfmt --check, the shell inside the workflows
+#        and test-runs, every other file of tests/; test-build is the
+#        build they share, for a cache
+# lint   clippy -D warnings, for this host and for macOS, rustfmt --check,
+#        the shell inside the workflows
 # figures the committed figures under docs/figures/ are what `bench figures`
 #        draws from runs/ (scripts/figures.sh --check), and every figure
 #        in the README's results is what `bench cells` counts of the rows
@@ -45,6 +47,40 @@ cd "$(dirname "$0")/.."
 groups="${*:-build test lint figures perf}"
 say() { printf '\n== %s ==\n' "$1"; }
 
+# cargo, with the C++ compiled for its ordinary objects alone. The tests link
+# no others (`build.rs`, `whole`), and to compile each file of RocksDB for
+# both takes a cold build past the half of a ci job.
+plain_cargo() {
+  var=CXXFLAGS_$(rustc -vV | sed -n 's/^host: //p' | tr - _)
+  flags=$(sed -n "s/^$var *= *\"\(.*\)\"\$/\1/p" .cargo/config.toml)
+  [ -n "$flags" ] || { echo "check: .cargo/config.toml has no $var" >&2; return 2; }
+  flags=$(printf '%s\n' "$flags" | sed 's/ -flto=auto -ffat-lto-objects / /')
+  case "$flags" in *-flto*) echo "check: $var still asks -flto: $flags" >&2; return 2 ;; esac
+  env "$var=$flags" cargo "$@"
+}
+
+# clippy, with no RocksDB compiled: it links nothing, and the crate's build
+# script compiles nothing where it is told of a directory with the library.
+# In a target directory of its own, or the next build would compile RocksDB
+# again.
+clippy() { ROCKSDB_LIB_DIR=/nonexistent cargo clippy --target-dir target/lint "$@"; }
+
+# The suite under clippy, every way it is built, for the host or for the
+# target the arguments name.
+lint_suite() {
+  clippy "$@" --release --features testing --all-targets -- -D warnings
+  clippy "$@" --release --features testing,cipher --all-targets -- -D warnings
+  # And the suite as it is timed: the library and the binary on the
+  # engine as it ships, without its seams.
+  clippy "$@" --release --lib --bins -- -D warnings
+  # Without a comparator, with each alone and with none.
+  for with in "" lmdb rocksdb faster lmdb,faster; do
+    clippy "$@" --release --no-default-features --features "$with" --lib --bins -- -D warnings
+  done
+  # And the tests and the examples, with none.
+  clippy "$@" --release --no-default-features --features testing --all-targets -- -D warnings
+}
+
 for g in $groups; do
   case "$g" in
     build)
@@ -55,6 +91,10 @@ for g in $groups; do
       # The two halves below, which the ci tier gives a machine each.
       sh scripts/check.sh test-lib test-runs
       ;;
+    test-build)
+      say test-build
+      plain_cargo test --profile checked --features testing --lib --no-run
+      ;;
     test-runs)
       say test-runs
       # Every file of tests/ but plan.rs, the longest, which test-lib runs.
@@ -62,7 +102,7 @@ for g in $groups; do
       for f in tests/*.rs; do
         [ "$f" = tests/plan.rs ] || set -- "$@" --test "$(basename "$f" .rs)"
       done
-      cargo test --profile checked --features testing "$@"
+      plain_cargo test --profile checked --features testing --no-fail-fast "$@"
       ;;
     test-lib)
       say test-lib
@@ -73,13 +113,14 @@ for g in $groups; do
       # Under `testing`, the engine's seams: a test here holds a merge
       # (`Db::hold_merge_start`), and the library refuses its tests without
       # the feature.
-      cargo test --profile checked --features testing --lib --bins --test plan
+      # A binary that fails keeps none behind it from running.
+      plain_cargo test --profile checked --features testing --no-fail-fast --lib --bins --test plan
       # And on the engine built with its cipher (`cipher`), the tests that
       # open the suite's cipher arms, which the default build refuses by
       # name: each asked for by name, since a test renamed is a test this
       # group stopped running and a run of none is green. Linux alone makes
       # a store under a cipher; elsewhere the build is compiled and none run.
-      out=$(cargo test --profile checked --features testing,cipher --lib -- --exact \
+      out=$(plain_cargo test --profile checked --features testing,cipher --lib -- --exact \
         engines::tests::the_dirkey_arm_asks_the_kernel_and_the_cipher_arms_a_cipher \
         engines::tests::the_cipher_arms_differ_from_supdb_cipher_in_their_one_option \
         engines::tests::the_memory_arms_differ_from_supdb_in_their_option_alone 2>&1) || {
@@ -101,11 +142,31 @@ for g in $groups; do
       ;;
     lint)
       say lint
-      cargo clippy --release --features testing --all-targets -- -D warnings
-      cargo clippy --release --features testing,cipher --all-targets -- -D warnings
-      # And the suite as it is timed: the library and the binary on the
-      # engine as it ships, without its seams.
-      cargo clippy --release --lib --bins -- -D warnings
+      lint_suite
+      # And for macOS, type-checked from here: a guard's other side, a test's
+      # Linux call or a constant that only a Linux test reads was red in the
+      # hosted macOS job alone, hours behind the request. Skipped where the
+      # host is that target and the line above was this one.
+      mac=aarch64-apple-darwin
+      if [ "$(rustc -vV | sed -n 's/^host: //p')" != "$mac" ]; then
+        say "lint: $mac"
+        ls "$(rustc --print sysroot)/lib/rustlib/$mac/lib"/libstd-*.rlib >/dev/null 2>&1 || {
+          echo "lint: no std for $mac: sh ../scripts/toolchain.sh installs it" >&2
+          exit 1
+        }
+        [ -x scripts/no-cc.sh ] || {
+          echo "lint: no scripts/no-cc.sh to stand in for the target's C compiler" >&2
+          exit 1
+        }
+        (
+          export CC_aarch64_apple_darwin="$PWD/scripts/no-cc.sh"
+          export CXX_aarch64_apple_darwin="$PWD/scripts/no-cc.sh"
+          export AR_aarch64_apple_darwin="$PWD/scripts/no-cc.sh"
+          # RocksDB's C header, bound with clang's own headers alone.
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_darwin=-ffreestanding
+          lint_suite --target "$mac"
+        )
+      fi
       # The first engine's shim (vendor/v0), with the compiler the suite
       # is linted with: its own build is the compiler its directory names
       # (scripts/v0.sh), which installs no clippy. A target of its own,
@@ -119,8 +180,11 @@ for g in $groups; do
       python3 scripts/band_depth.py --self-test
       python3 scripts/alternate.py --self-test
       python3 scripts/duet.py --self-test
+      python3 scripts/comparators.py --self-test
+      python3 scripts/final_rows.py --self-test
       sh scripts/pair-gate.sh --self-test
       sh scripts/target.sh --self-test
+      sh scripts/whole.sh --self-test
       sh scripts/fetch.sh --self-test
       python3 scripts/rocksdb_platform.py
       ;;
@@ -129,6 +193,7 @@ for g in $groups; do
       cargo build --release --bin bench
       sh scripts/figures.sh --check
       t=$(sh scripts/target.sh) || exit 2
+      sh scripts/whole.sh "$t/release/bench"
       "$t/release/bench" readme --red ../README.md
       "$t/release/bench" readme ../README.md
       ;;
@@ -173,13 +238,13 @@ for g in $groups; do
       say perf
       if [ "${PERF_PHASE:-}" = row ]; then
         # One row of every arm on this host, the series' measurement
-        # (`ci`'s `perf-record` legs), apart from the pairing's verdict.
+        # (`main.yml`'s `perf-record` legs), apart from the pairing's verdict.
         cargo build --release --bin bench
         bin="$(sh scripts/target.sh)/release/bench"
         rm -rf runs-ci
-        # `ARMS`, where set, names the arms to run (`ci`'s `arms` input): a
+        # `ARMS`, where set, names the arms to run (`main.yml`'s `arms` input): a
         # reader reproducing a row runs two arms in a fraction of the time.
-        # `KEYS`, where set, names the keys' shape (`ci`'s `keys` input,
+        # `KEYS`, where set, names the keys' shape (`main.yml`'s `keys` input,
         # `bench run --keys`): `ids` takes the row of random ids, a series
         # of its own beside the numbered keys'. The loop above runs over
         # `$groups`, so the positional parameters are free to hold the
@@ -204,12 +269,18 @@ for g in $groups; do
         # Then the gate against the committed series, a report of drift as
         # it is no pairing: its 1, a regression, and
         # its 3, a class short of its window, are read and fail nothing;
-        # its 2, or any other exit, is a gate that did not run. A row a kill
+        # its 4 is a row that is no whole measurement, and its 2, or any
+        # other exit, a gate that did not run. A row a kill
         # cut is not under runs-ci/quick/, and the gate reads none.
         st=0
-        "$bin" gate runs-ci/quick/*.json --runs runs || st=$?
+        # A run of some arms is not asked for the others' cells.
+        "$bin" gate runs-ci/quick/*.json --runs runs ${arms:+--cut} || st=$?
         case $st in
           0 | 1 | 3) ;;
+          4)
+            echo "perf: the row is no whole measurement, by the gate's words above" >&2
+            exit 1
+            ;;
           *)
             echo "perf: the series' gate exited $st" >&2
             exit 2

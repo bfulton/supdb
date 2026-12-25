@@ -71,7 +71,8 @@ impl std::fmt::Debug for CreateSeam {
 /// section, four pieces hashed at a time (`block::crc32_x4`).
 ///
 /// What stays checked under each: a value in a block against its block's
-/// checksum at every read (`SegmentOptions::checksums`), the superblock,
+/// checksum at the first read of it through an open reader
+/// (`SegmentOptions::checksums`), the superblock,
 /// the manifest and the log; and a store under a cipher, whose envelopes
 /// are checked as they are read, verifies no key section under any of the
 /// three (`Bytes::authenticated`). A merge verifies its inputs' sections
@@ -175,6 +176,9 @@ pub(super) const ZPAGES_RETRY_MS: u64 = 60_000;
 /// the field, under `testing`.
 pub(super) const ZPAGES_MIN_BYTES: usize = zfile::ZMIN_RECS;
 
+/// What a store is made or opened with. `Options::default()` is what the
+/// documents describe, and `Db::create` and `Db::open` refuse a value out of
+/// its bounds by its name.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -316,9 +320,10 @@ pub struct Options {
     /// Whether `flush` partitions what it sealed before it returns, on by
     /// default. Partitioning leaves every later read touching one segment
     /// instead of a Bloom check on each of several overlapping ones, at the
-    /// price of a second pass over what was just sealed inside the flush. Off,
-    /// the flush promotes what it can by link and leaves the rest to the
-    /// background merges, which start once a range holds `l0_trigger` pieces.
+    /// price of rewriting, inside the flush, every partition that a new write
+    /// falls in, however few the writes. Off, the flush promotes what it can
+    /// by link and leaves the rest to a merge in the background, which it
+    /// starts, or which starts when the one already running lands.
     pub partition_on_flush: bool,
     /// The store's open fixes glibc's mmap threshold for the process at
     /// this many bytes (`mallopt(M_MMAP_THRESHOLD)`), where zero leaves the
@@ -1615,9 +1620,21 @@ pub struct Options {
     #[doc(hidden)]
     pub forms_settle_builds_filed: bool,
     /// Who keeps the writer's upkeep current (`Upkeep`): by default a thread
-    /// of the store's own at level 1, to which every commit hands its writes
-    /// and for which none waits, so no write pays for the reads and the first
-    /// reads after a burst pay for what the thread has not yet filed.
+    /// of the store's own at level 1, to which the commits hand their writes.
+    ///
+    /// With no scan near, no commit waits for it, and the first reads after
+    /// a burst pay for what the thread has not yet filed. With a scan within
+    /// the last two stores' worth of writes and the store in memory, a
+    /// commit that syncs returns once the thread trails it by at most a
+    /// quarter of a percent of the store's keys, or by its own batch where
+    /// that is more, and by nothing where a scan has usually come next. One
+    /// that does not sync files a batch of under 256 writes itself where a
+    /// scan came since the last commit. A larger one within two percent of
+    /// the store's keys it leaves to the thread, and returns once that trails
+    /// it by no more than those two percent, unless a scan has usually come
+    /// next; any other it files itself. Under `SyncPolicy::Explicit` the
+    /// thread files every large batch. A burst that other handles' point
+    /// reads run beside, with no scan, soon counts as one with no scan near.
     pub upkeep: Upkeep,
     /// The upkeep thread stays alert after work: for `UPKEEP_ALERT` after
     /// its last pass or hand-over it parks for at most `UPKEEP_ALERT_POLL`

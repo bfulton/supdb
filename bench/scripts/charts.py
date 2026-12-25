@@ -14,14 +14,16 @@ here so that a cell prints what `bench` would.
 FASTER is not drawn, nor any arm not named here; `bench cells` counts every
 comparator a row holds.
 
-Arms: supdb, lmdb, rocksdb-tuned are the durable three; supdb-ingest,
-lmdb-nosync, rocksdb-tuned-nosync the buffered three (a row whose buffered
+Arms: supdb, lmdb, rocksdb-tuned-memtable are the durable three; supdb-nosync,
+lmdb-nosync-writemap, rocksdb-tuned-nosync-memtable the buffered three, and in
+a row without those two of RocksDB, the ones that flush their memtable
+(rocksdb-tuned, rocksdb-tuned-nosync) are drawn (a row whose buffered
 RocksDB is the untuned rocksdb-nosync is drawn without it). A row without one of them
 leaves its lines out. The set is made for a full row with
 `--companion` a quick row, both of those six arms on an otherwise idle
 machine, the quick one first:
 
-    A=supdb,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync
+    A=supdb,lmdb,rocksdb-tuned-memtable,supdb-nosync,lmdb-nosync-writemap,rocksdb-tuned-nosync-memtable
     bench run --scale quick --arms $A --out OUT
     bench run --scale full --top 3000000 --arms $A --out OUT
 
@@ -89,26 +91,28 @@ def median_ci(vals, conf=0.95):
 # ---------------------------------------------------------------- the row
 
 # Each engine and guarantee is drawn from one arm: the first of its
-# candidates the row holds -- the roster's (LMDB as it opens, which in
-# memory is how its documentation configures it; RocksDB tuned in both
-# groups), then a bounded row's LMDB with its readahead off.
+# candidates the row holds -- the roster's, then a bounded row's LMDB with
+# its readahead off, and the buffered LMDB of a row from before it wrote
+# through its map. Which RocksDB stands is the row's (`rocksdb_of`).
 SLOTS = {
     ("supdb", "durable"): ["supdb"],
     ("LMDB", "durable"): ["lmdb", "lmdb-nordahead"],
-    ("RocksDB", "durable"): ["rocksdb-tuned"],
-    ("supdb", "buffered"): ["supdb-ingest"],
-    ("LMDB", "buffered"): ["lmdb-nosync"],
-    ("RocksDB", "buffered"): ["rocksdb-tuned-nosync"],
+    ("RocksDB", "durable"): ["rocksdb-tuned-memtable"],
+    ("supdb", "buffered"): ["supdb-nosync", "supdb-ingest"],
+    ("LMDB", "buffered"): ["lmdb-nosync-writemap", "lmdb-nosync"],
+    ("RocksDB", "buffered"): ["rocksdb-tuned-nosync-memtable"],
 }
 # A row whose only buffered RocksDB arm is RocksDB as it ships is drawn
-# without it: ROADMAP.md quotes no buffered RocksDB number until the arm is
-# tuned, and `rocksdb-nosync` is not.
+# without it.
 ARM_TEXT = {
     "lmdb": "LMDB as it opens by default",
     "lmdb-nordahead": "LMDB with readahead off",
     "lmdb-nosync": "LMDB nosync",
-    "rocksdb-tuned": "RocksDB tuned (256 MB block cache, Bloom filters, bulk-load write buffers)",
+    "lmdb-nosync-writemap": "LMDB nosync, writing through its map",
+    "rocksdb-tuned": "RocksDB tuned (bench/ARMS.md)",
+    "rocksdb-tuned-memtable": "RocksDB tuned, its memtable kept after a load (bench/ARMS.md)",
     "rocksdb-tuned-nosync": "RocksDB with the same tuning, nosync",
+    "rocksdb-tuned-nosync-memtable": "RocksDB with the same tuning, nosync, its memtable kept after a load",
     "rocksdb-nosync": "RocksDB nosync as it ships (untuned)",
 }
 ENGINES = ["supdb", "LMDB", "RocksDB"]
@@ -127,11 +131,26 @@ TODAY = {
 }
 
 
+def rocksdb_of(row, keeps, present):
+    """The arm that stands for RocksDB where `keeps` or its twin that flushes
+    does, by the rule the counts are by (`cells::rocksdb_in`): the first in
+    memory in a row of a build that has it, else the other. A row that holds
+    the other alone is drawn by neither, and refused."""
+    flushes = keeps.removesuffix("-memtable")
+    in_memory = row["machine"].get("mem_limit_bytes") is None
+    stands, other = (keeps, flushes) if in_memory and row.get("rocksdb_keeps") else (flushes, keeps)
+    if other in present and stands not in present:
+        raise SystemExit(f"{row['utc']} holds {other} and not {stands}, which stands for RocksDB")
+    return stands
+
+
 def load_row(path):
     row = json.load(open(path))
     present = {m["arm"] for m in row["measurements"]}
     arms = {}
     for slot, cands in SLOTS.items():
+        if slot[0] == "RocksDB":
+            cands = [rocksdb_of(row, cands[0], present)]
         pick = next((a for a in cands if a in present), None)
         if pick:
             arms[pick] = slot
@@ -704,7 +723,7 @@ def ooc_figure(T, groups, foot):
     w = 11.0 if ng > 1 else 7.6
     h = n * 0.36 + 3.15
     fig = plt.figure(figsize=(w, h), dpi=200)
-    fig.text(0.008, 1 - 0.15 / h, "Out of core: 5M keys under 640 MiB", fontsize=17, weight="bold", va="top", color=T["ink"])
+    fig.text(0.008, 1 - 0.15 / h, "Out of core", fontsize=17, weight="bold", va="top", color=T["ink"])
     fig.text(
         0.008,
         1 - 0.55 / h,
@@ -1118,7 +1137,7 @@ def meta_of(row, cells):
     return (
         f"One run, every arm interleaved rep by rep · {reps} reps per cell · median with the order statistics' interval of the median "
         f"(the suite's statistic) · supdb {row['sha'][:7]} · {date} · {m['cpu_model']}, {m['cpus']} vCPU, "
-        f"{m['mem_total_kb'] / 1048576:.1f} GiB, {m['virtualised']} · 16-byte keys, 100-byte values"
+        f"{m['mem_total_kb'] / 1048576:.1f} GiB, {m['virtualised']} · 16-byte keys{' of random ids' if row.get('keys') == 'Ids' else ''}, {row.get('value_size') or 100}-byte values"
     )
 
 
@@ -1130,6 +1149,8 @@ def arm_text(row, eng, g):
         return f"{eng} (not in this row)"
     if arm == "supdb":
         return "supdb as it ships (supdb)"
+    if arm == "supdb-nosync":
+        return "supdb with buffered commits (supdb-nosync)"
     if arm == "supdb-ingest":
         return "supdb with buffered commits (supdb-ingest)"
     return f"{ARM_TEXT.get(arm, arm)} ({arm})"
@@ -1194,7 +1215,7 @@ def main():
         if groups:
             ooc_foot = (
                 "bench ab, two arms a process, three pairs a sitting after a warmup pair, the order swapped between sittings; "
-                "--bound 671088640, a cgroup memory limit of 640 MiB over the process and its page cache; reads divided by ten; "
+                "under a cgroup memory limit over the process and its page cache (--bound); reads divided by ten; "
                 + " · ".join(
                     f"against {g['title']}: supdb {arm_note(g['sittings'][0]['sup'])}, at {', '.join(sorted({s['sha'] for s in g['sittings']}))}"
                     for g in groups
@@ -1221,7 +1242,7 @@ def main():
         page.append(
             "<p class=note>This row's buffered RocksDB arm is RocksDB as it ships (<code>rocksdb-nosync</code>: no Bloom filter, "
             "default block cache and write buffers) while its durable arm is tuned, so buffered RocksDB is left out of every figure "
-            "and table here: <code>ROADMAP.md</code> quotes no buffered RocksDB number until that arm is tuned.</p>\n"
+            "and table here.</p>\n"
         )
     page.append(figure_html("fig0-summary", "Summary: supdb's advantage over each comparator", cap["fig0-summary"]))
     if comp:
@@ -1242,7 +1263,7 @@ def main():
         page.append(figure_html(spec["name"], spec["title"], cap[spec["name"]]))
         page.append(table_html(cells, sizes, table_specs(spec)))
     if groups:
-        page.append(figure_html("fig7-out-of-core", "Out of core: 5M keys under 640 MiB", args.ooc_note or "Out of core."))
+        page.append(figure_html("fig7-out-of-core", "Out of core", args.ooc_note or "Out of core."))
         page.append(ooc_table_html(groups))
     page.append(
         "<p style=\"color:var(--muted);font-size:12px;margin-top:24px\">Raw per-rep samples: <a href=\"cells.csv\">cells.csv</a>. "

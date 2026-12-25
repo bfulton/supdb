@@ -60,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        groups: [bench-lint, bench-test-lib, bench-test-runs]
+        groups: [bench-lint, bench-figures, bench-test-lib, bench-test-runs]
     runs-on: ubuntu-24.04
     timeout-minutes: 21
     steps:

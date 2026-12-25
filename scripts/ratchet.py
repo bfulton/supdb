@@ -272,6 +272,13 @@ NOT_HELD = {
     "tests/data/v4/onefile-clean/store/LOCK": "a store of format 4 or 5, read by tests/v4.rs; no list",
     "tests/data/v4/onefile-crashed/expected.txt": "what a store of format 4 or 5 holds, read by tests/v4.rs and scripts/layout.py; no list",
     "tests/data/v4/onefile-crashed/store/LOCK": "a store of format 4 or 5, read by tests/v4.rs; no list",
+    "tests/data/v4/runs-named/expected.txt": "what a store of format 4 holds, read by tests/v4.rs and scripts/layout.py; no list",
+    "tests/data/v4/runs-named/store/LOCK": "a store of format 4, read by tests/v4.rs; no list",
+    "tests/data/v4/runs-noted/expected.txt": "what a store of format 4 holds, read by tests/v4.rs and scripts/layout.py; no list",
+    "tests/data/v4/runs-noted/store/LOCK": "a store of format 4, read by tests/v4.rs; no list",
+    "tests/data/v4/runs-noted/store/cov-0000000000000007-0000000000000013": "a store of format 4, read by tests/v4.rs; no list",
+    "tests/data/v4/runs-unread/expected.txt": "what a store of format 4 holds, read by tests/v4.rs and scripts/layout.py; no list",
+    "tests/data/v4/runs-unread/store/LOCK": "a store of format 4, read by tests/v4.rs; no list",
 }
 
 
