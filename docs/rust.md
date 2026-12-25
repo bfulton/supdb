@@ -5,9 +5,27 @@
 supdb = { git = "https://github.com/bfulton/supdb" }
 ```
 
-The engine runs on little-endian Unix. Choosing a layout at run time and
+It needs Rust 1.95 or later. The engine runs on little-endian Unix. Choosing a layout at run time and
 encrypting a live store need Linux, and `wasm32-unknown-unknown` gets the
 reader alone.
+
+## Building
+
+A program builds the engine under its own release profile, and cargo's default
+one links without whole-program optimization for a baseline machine, which is
+[slower in every workload measured](measurements.md#the-engine-under-a-dependents-profile).
+The benchmark suite measures the engine built as below, so a program that wants
+the engine it measured sets the same, in its own `Cargo.toml`:
+
+```toml
+[profile.release]
+lto = true
+codegen-units = 1
+```
+
+and, for a machine that has it, `RUSTFLAGS="-Ctarget-cpu=x86-64-v3"`. The engine
+picks the instructions of its checksum and of its compressed form when it runs,
+whatever the target.
 
 ## A store
 
@@ -30,6 +48,7 @@ db.rollback()?;                      // drop what is staged
 
 let mut tx = db.begin();             // atomic: all of it or none of it
 tx.append(b"user:42", b"logged out");
+tx.put(b"user:43", b"logged in");
 tx.delete(b"config");
 tx.commit()?;                        // or tx.abort()
 
@@ -56,7 +75,10 @@ let page = db.scan_page(b"user:", 100, |key, value| { /* one page */ })?;
 
 A read lends each value where it lies, for the length of the callback. The
 limit of a scan counts keys, each scan reads one state of the store however
-long it is, and it returns the number of keys it handed over.
+long it is, and it returns the number of keys it handed over. Under
+`Isolation::Dirty` it may miss some of the staged batch, and never a
+committed key, where the writer leaves an ordered load or takes the batch
+back while the scan is under way.
 
 ## What a store promises
 
@@ -64,7 +86,9 @@ long it is, and it returns the number of keys it handed over.
 
 - A durable commit is one log append and one `fdatasync`: the WAL's, or, for
   keys that arrive above the store's greatest, by `append` or by `put`, the
-  segment they are written into. Batches are atomic, and `Txn` builds one.
+  segment they are written into, while the store is in the clear, the live
+  table is empty and their values are of at most `Options::inline_bytes`
+  (256 by default). Batches are atomic, and `Txn` builds one.
 - A commit that returns `Err` has committed none of its batch and left none
   of it staged, so no later commit carries it: a write refused for its size
   fails the commit that would have carried it. `rollback` drops what is
@@ -86,6 +110,11 @@ long it is, and it returns the number of keys it handed over.
 - Under a policy that syncs at the commit, no other handle reads a batch
   until its sync has returned. Between the syncs of `EveryN`, and under
   `Explicit`, a handle reads a batch from its commit.
+- Under `EveryN` and `Explicit` a run of ordered appends keeps its records in
+  memory until the device has taken them, so that no read depends on a page
+  the device may yet refuse: a few megabytes where the device keeps up with
+  the writer, and at most what a table holds before it is sealed, for each run
+  whose segment has not landed.
 
 ### Damage
 
@@ -130,7 +159,32 @@ or from the same one, fails at once while the first holds the store's
 up at once, whether or not a child the process forked still holds a copy of
 its descriptors.
 
+A store does not cross a `fork`. In the child, every call of an inherited
+`Db` that promises durability (`commit`, `sync`, `flush`, `seal`, `settle`,
+`close`) answers an error, whatever its parent is doing, and dropping it
+writes nothing and waits for nothing. Nothing else of it, a read included,
+is to be called there: it may wait for a thread the child does not have, and
+under a cipher every read through an inherited handle is refused
+(`ErrorKind::Refused`), since the memory the plaintext is in is the parent's
+too. The child ends with `exec` or `_exit`. To open a store in the child,
+close every store the parent has open before the fork: a store's own threads
+may otherwise hold a lock as the process forks, and the child waits for it. A
+child made by the `clone` system call directly, past the C library, is not
+seen, and is not to touch the store at all.
+
+### Who can read a store's files
+
+A store makes its directory and its files with the modes the process's
+umask leaves, as any program does: under the usual one, 022, every user of
+the machine can read them, a store under the kernel's key among them while
+the kernel holds the key. Where others use the machine, make the directory
+first with mode 0700 and create the store in it, or set the umask to 077.
+
 ### A store's files
+
+A relative path is resolved when the store is created or opened, so the
+process may change its working directory after. The store's directory is not
+to be renamed or moved while the store is open.
 
 A store's files are the store's alone while it is open. Its segments are
 read through mappings, so a page a read reaches that the file no longer
@@ -155,8 +209,8 @@ matches on and whose text names the step that failed:
 | `Exists`, `NoStore` | `create` over something, or `open` over nothing |
 | `Locked` | the store is open elsewhere |
 | `Refused` | the call was wrong: a key too long, a write out of place |
-| `Unsupported` | a format or a combination of options this release does not take |
-| `WrongKey` | the cipher does not fit the store |
+| `Unsupported` | a format, an option out of its bounds or a combination of options this release does not take |
+| `WrongKey` | the key or the cipher does not fit the store |
 | `Kept` | an earlier failed sync or seal, answered until the store is reopened |
 | `Internal` | a fault of the library's own |
 
@@ -190,8 +244,9 @@ db.commit()?;                        // the reader sees this from here on
 
 A checkpoint: the store as of the call, made a store of its own at a path
 that does not exist yet. The segments are hard-linked where the path is on
-the store's filesystem, so it costs a flush and takes no space until the
-live store's merges retire what the two share; elsewhere they are copied.
+the store's filesystem and that filesystem has hard links, so it costs a
+flush and takes no space until the live store's merges retire what the two
+share; elsewhere, and from a store kept in one file, they are copied.
 A checkpoint is of a store in the clear: under either encryption it is
 refused.
 
@@ -210,6 +265,7 @@ use supdb::{Blob, MmapBytes, SegmentOptions, SegmentWriter};
 
 let path = std::path::Path::new("./day.sup");
 let mut w = SegmentWriter::create(path, &SegmentOptions::default())?;
+w.set_inline_max(256);                // values up to this long lie in the index; 0, none
 for (key, values) in sorted_input {   // keys in byte order
     w.begin(key)?;
     for v in values { w.value(v); }
@@ -221,6 +277,12 @@ w.finish(1)?;
 let seg = Blob::open(unsafe { MmapBytes::open(path) }?)?;
 seg.read_all(b"term", |v| { /* zero-copy borrow into the mapping */ })?;
 ```
+
+Nobody uses the file before `finish` has answered `Ok`. A key a call refuses
+(`ErrorKind::Refused`: out of order, a duplicate, too long) is not in the file,
+and the writer goes on to the next. After any other error `finish` answers `Ok`
+only over a file with nothing missing; where it does not, make the segment again
+from the input.
 
 `finish` syncs the file's bytes. The directory entry is the caller's to make
 durable, by an fsync of the directory.

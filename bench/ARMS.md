@@ -72,7 +72,7 @@ Bloom filter of `10` bits a key ("a good value is `10`"),
 options, `max_background_jobs = 6`, and a block cache of "about 1/3 of your
 total memory budget", which is a third of the bound under one and 256 MB in
 core (`rocks_block_cache`). The pin reads RocksDB's single-threaded point
-reads 1.08x, its threaded reads 1.19x-1.27x and YCSB B, C and D
+reads 1.08x, its threaded reads 1.19x-1.27x and the mixes B, C and D
 1.10x-1.17x, its ordered and shuffled loads 0.93x-0.94x in one sitting and
 level in the other (`bench run --scale quick --reps 1 --passes
 load,read,read-threaded,mixes --arms rocksdb-tuned,rocksdb-tuned-nosync`
@@ -497,10 +497,10 @@ name (`engines::CIPHER_REFUSED`).
 `bench run --arms enc` is the encrypted roster, both guarantee groups, each
 encrypted store beside its plain twin; its rows are no part of the
 standing series, whose class they would otherwise share, so they are
-written with `--out` somewhere of their own, and `scripts/encrow.py
+written with `--out` somewhere of their own, and `bench cells --encrypted
 ROW.json` reads one cell by cell: the store under a cipher against each
-encrypted comparator and against its plain twin, a cell resolved where
-every rep of one lies on one side of every rep of the other. A pairing
+encrypted comparator and against its plain twin, by the rule every cell is
+read by. A pairing
 against one is `scripts/pair.sh` with `BIN` naming that build's binary
 (`BIN=$PWD/target-enc/release/bench`). LMDB's encryption is on a
 line it has not released, and the arm is that line as it stands: its
@@ -569,8 +569,8 @@ fits it;
 `supdb-cipher64` is the same store with a cache of sixty-four mebibytes,
 which from a million keys up is a store several times its cache, read by
 the chunk it decrypts and gives back. The suite does not reopen a store,
-so an open under a cipher is `cargo run --release --example cipher_store`
-and no cell.
+so an open under a cipher is
+`cargo run --release --features cipher --example cipher_store` and no cell.
 
 Further arms exist for a bounded pairing and are in no roster, because each
 prices one engine option against the arm it differs from in one process

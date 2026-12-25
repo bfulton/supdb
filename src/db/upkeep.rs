@@ -1,5 +1,10 @@
 //! The upkeep thread: the writer's upkeep lent to it and taken back.
 
+// A temporary of a block's last expression outlives the block's locals in
+// this edition, and a guard of a lock inside a published state that
+// outlives the pin is given back into memory already freed.
+#![deny(tail_expr_drop_order)]
+
 use super::*;
 
 /// A commit the writer's upkeep is to be brought to, named by the writer
@@ -59,8 +64,6 @@ pub(super) struct Lend {
     /// Whoever waits for the end of a pass, woken by the thread when it
     /// puts the upkeep back.
     pub(super) waiter: AtomicPtr<std::thread::Thread>,
-    /// A pass's failure, for the writer's next commit to return.
-    pub(super) err: AtomicPtr<std::io::Error>,
     /// A pass that panicked -- a debug assertion in the maintenance, in
     /// the checked profile -- for the writer to raise when it takes the
     /// upkeep back, rather than wait on a thread that has none to give.
@@ -136,7 +139,6 @@ unsafe impl Sync for Lend {}
 impl Drop for Lend {
     fn drop(&mut self) {
         drop(self.take_waiter());
-        drop(self.take_err());
         drop(self.take_panic());
     }
 }
@@ -243,8 +245,8 @@ pub(super) const AHEAD_RESIDENT_PCT: u32 = 90;
 /// against the pass after it, counts the pass twice.
 pub(super) const PACE_READ_WEIGHT: u64 = 2;
 
-/// The longest run of commits between scans `PaceRuns` keeps apart; the
-/// runs longer than this share its last count.
+/// The counts `PaceRuns` keeps of the runs between scans, by their commits:
+/// the last is shared by the runs of this many and more.
 pub(super) const PACE_RUN_HIST: usize = 64;
 
 /// The runs of syncing commits between scans, for the syncing pace's
@@ -285,13 +287,13 @@ impl PaceRuns {
 
     /// The odds that the run ends at the commit just noted, as the
     /// runs that ended there and the runs that reached it, each with the
-    /// uniform prior's one and two added; past the longest count kept
-    /// apart, none is known to have ended there.
+    /// uniform prior's one and two added; from the last count, which the
+    /// longer runs share, none is known to have ended there.
     pub(super) fn ends_here(&self) -> (u64, u64) {
         let k = self.len.max(1) as usize;
         let at = k.min(PACE_RUN_HIST) - 1;
         let reached: u64 = self.ended[at..].iter().map(|&n| u64::from(n)).sum();
-        let ended = if k > PACE_RUN_HIST {
+        let ended = if k >= PACE_RUN_HIST {
             0
         } else {
             u64::from(self.ended[at])
@@ -635,7 +637,7 @@ mod copy_build_tests {
     /// feed one: an entry opened at a key, its values pushed, and closed at
     /// the next key or the end.
     fn build(entries: &[(&[u8], &[&[u8]])], packed: bool) -> CachedBlock {
-        let mut b = CopyBuild::new(super::KeySeq(7), (64, 256, 8), packed);
+        let mut b = CopyBuild::new(super::KeySeq(7), (64, 256, 8), packed, usize::MAX);
         let mut open = false;
         for (k, vals) in entries {
             if open {
@@ -650,7 +652,7 @@ mod copy_build_tests {
         if open {
             b.end();
         }
-        b.finish()
+        b.finish().expect("no bound to pass")
     }
 
     /// What a copy holds, read through the accessors either shape answers.
@@ -679,6 +681,27 @@ mod copy_build_tests {
             assert!(packed.keys.is_empty() && packed.ents.is_empty());
             let stride: usize = entries[0].0.len() + entries[0].1[0].len();
             assert_eq!(packed.vals.len(), entries.len() * stride);
+        }
+        // Walked from every entry on, for every count: what the accessors
+        // read there, an entry with no value no key of the count.
+        for c in [&plain, &packed] {
+            for i in 0..=want.len() {
+                for most in (0..=want.len() + 1).chain([usize::MAX]) {
+                    let (mut keys, mut pairs) = (0, Vec::new());
+                    for (k, vs) in &want[i..] {
+                        if keys >= most {
+                            break;
+                        }
+                        pairs.extend(vs.iter().map(|v| (k.clone(), v.clone())));
+                        keys += usize::from(!vs.is_empty());
+                    }
+                    let mut got = Vec::new();
+                    let n = c.walk(i, most, &mut |k: &[u8], v: &[u8]| {
+                        got.push((k.to_vec(), v.to_vec()));
+                    });
+                    assert_eq!((n, got), (keys, pairs), "from {i}, {most} at the most");
+                }
+            }
         }
         // Unpacked, the stream is the three buffers the plain build made,
         // byte for byte; and a search answers alike in either shape.
@@ -810,14 +833,100 @@ mod pace_runs_tests {
             "past the counts kept apart, none ended here"
         );
     }
+
+    /// Runs longer than the counts kept apart share the last count and
+    /// ended at none known: the commit that comes to it is held no more
+    /// than the ones before and after. A run that ended one short of it is
+    /// known to have.
+    #[test]
+    fn long_runs_are_not_expected_to_end_at_the_last_count() {
+        let after = |runs: [usize; 2], at: usize| {
+            let mut r = PaceRuns::default();
+            for n in runs.into_iter().chain([at]) {
+                for k in 0..n {
+                    r.note(k == 0, true);
+                }
+            }
+            r.hold_pays()
+        };
+        for at in PACE_RUN_HIST - 1..=PACE_RUN_HIST + 1 {
+            assert!(!after([PACE_RUN_HIST + 6; 2], at), "at {at}");
+        }
+        assert!(after([PACE_RUN_HIST - 1; 2], PACE_RUN_HIST - 1));
+    }
+
+    /// The same of a store's syncing commits: after two runs of eighty
+    /// between scans, the commits of the next eighty return while the
+    /// thread's pass is held, since each holds for no more than the batches
+    /// that may stand unfiled, which are more than the eighty.
+    #[test]
+    fn a_stores_long_runs_hold_no_commit_for_the_whole_backlog() {
+        let d =
+            std::env::temp_dir().join(format!("supdb-next-pace-long-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut db = Db::create(
+            &d,
+            Options {
+                upkeep: Upkeep::Background(1),
+                sync: SyncPolicy::Always,
+                upkeep_pace_syncs_bp: 10_000,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        for i in 0..2_000u32 {
+            db.put(&i.to_be_bytes(), b"v");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        // A commit that waits for the pass is let go after a minute, and told.
+        let (done, told) = std::sync::mpsc::channel::<()>();
+        let watch = std::thread::spawn({
+            let shared = db.shared.clone();
+            move || {
+                let late = told
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .is_err();
+                Db::set_hold_bit(&shared.upkeep_hold_at, 1, false);
+                late
+            }
+        });
+        let mut held = Vec::new();
+        for run in 0..3 {
+            db.scan(b"", 1, |_, _| ()).unwrap();
+            db.hold_upkeep_pass(run == 2);
+            for k in 1..=80u32 {
+                db.put(&k.to_be_bytes(), b"w");
+                let holds = |db: &Db| db.shared.upkeep.holds.load(AtomicOrdering::Relaxed);
+                let before = holds(&db);
+                db.commit().unwrap();
+                assert_eq!(db.pace_runs.len, k, "premise: one run a scan");
+                assert_eq!(holds(&db) - before, 1, "commit {k} is paced");
+                if db.pace_runs.hold_pays() {
+                    held.push(k);
+                }
+            }
+        }
+        assert!(db.upkeep_behind() >= 80, "premise: the pass was held");
+        done.send(()).unwrap();
+        assert!(!watch.join().unwrap(), "a commit waited for the pass");
+        assert_eq!(db.pace_runs.ended[PACE_RUN_HIST - 1], 2, "premise");
+        assert_eq!(held, []);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 /// The steps a pass on the upkeep thread reads and settles in where it
-/// yields (`Options::upkeep_yields`): entries of the live log a step, and
-/// writes of the frozen tables' carried tails a step. A step is what a
-/// writer waits for, read at about a tenth of a microsecond an entry and
-/// settled at half to one and a half a write: a few milliseconds here.
+/// yields (`Options::upkeep_yields`): entries of the live log a step, or
+/// writes of the frozen tables' carried tails, which come first. A step is
+/// what a writer waits for, read at about a tenth of a microsecond an entry
+/// and settled at half to one and a half a write: a few milliseconds here.
 pub(super) const UPKEEP_YIELD_ENTRIES: usize = 2048;
 pub(super) const UPKEEP_YIELD_WRITES: usize = 2048;
+
+/// What a thread of the store's that panicked unwound with, kept by
+/// whoever joins it until everything else is joined.
+pub(super) type ThreadPanic = Box<dyn std::any::Any + Send>;
 
 impl Lend {
     /// `fs` handed over, to be brought to `to`.
@@ -885,7 +994,7 @@ impl Lend {
         (!p.is_null()).then(|| *unsafe { Box::from_raw(p) })
     }
 
-    pub(super) fn take_panic(&self) -> Option<Box<dyn std::any::Any + Send>> {
+    pub(super) fn take_panic(&self) -> Option<ThreadPanic> {
         let p = self
             .panic
             .swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
@@ -894,8 +1003,10 @@ impl Lend {
     }
 
     /// The upkeep back from the thread, after the pass in flight if one
-    /// is. Called only while it is lent.
-    pub(super) fn take_back(&self) -> FormsState {
+    /// is, with the panic of a pass that unwound, whose upkeep is as the
+    /// pass left it (`Reader::upkeep_unwound`). Called only while it is
+    /// lent.
+    pub(super) fn take_back(&self) -> (FormsState, Option<ThreadPanic>) {
         self.takes.fetch_add(1, AtomicOrdering::Relaxed);
         let mut waited: Option<std::time::Instant> = None;
         loop {
@@ -921,9 +1032,6 @@ impl Lend {
                 {
                     continue;
                 }
-                if let Some(p) = self.take_panic() {
-                    std::panic::resume_unwind(p);
-                }
                 drop(self.take_waiter());
                 // SAFETY: the word is clear, so the cell is the writer's.
                 let fs = unsafe { (*self.cell.get()).take() }.expect("the writer's upkeep is lent");
@@ -932,7 +1040,7 @@ impl Lend {
                     self.wait_ns
                         .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
                 }
-                return fs;
+                return (fs, self.take_panic());
             }
             // A pass in flight: the thread begins nothing after it, and
             // wakes whoever waits when it puts the upkeep back. The waiter
@@ -979,29 +1087,11 @@ impl Lend {
     pub(super) fn put_back(
         &self,
         fs: Option<FormsState>,
-        err: Option<std::io::Error>,
         panic: Option<Box<dyn std::any::Any + Send>>,
     ) {
         // SAFETY: the word names the thread as the holder until the
         // release below hands the cell on.
         unsafe { *self.cell.get() = fs };
-        if let Some(e) = err {
-            let p = Box::into_raw(Box::new(e));
-            if self
-                .err
-                .compare_exchange(
-                    std::ptr::null_mut(),
-                    p,
-                    AtomicOrdering::AcqRel,
-                    AtomicOrdering::Acquire,
-                )
-                .is_err()
-            {
-                // SAFETY: never published; the first failure is the one
-                // kept.
-                drop(unsafe { Box::from_raw(p) });
-            }
-        }
         if let Some(p) = panic {
             let old = self
                 .panic
@@ -1034,12 +1124,6 @@ impl Lend {
         self.set_waiter(waiter);
         // A pass that ended before the waiter was named woke nobody.
         done(self.state.load(AtomicOrdering::Acquire))
-    }
-
-    pub(super) fn take_err(&self) -> Option<std::io::Error> {
-        let p = self.err.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
-        // SAFETY: made by `Box::into_raw` in `put_back`, swapped out once.
-        (!p.is_null()).then(|| *unsafe { Box::from_raw(p) })
     }
 }
 
@@ -1087,7 +1171,6 @@ impl Reader {
             snap_owed: std::cell::Cell::new(false),
             moved: std::cell::Cell::new(None),
             moved_under: std::cell::RefCell::new(Vec::new()),
-            rests_broken: std::cell::RefCell::new(Vec::new()),
             cursors: std::cell::Cell::new(0),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
@@ -1129,9 +1212,10 @@ impl Reader {
                     break;
                 }
                 // A test's failed pass: the upkeep taken as a pass takes
-                // it and put back with the failure, nothing of it done.
+                // it and put back, the failure counted and nothing of it done.
                 // Nothing lent yet, the loop parks below as it does.
-                if let Some((fs, _)) = lend.take_out() {
+                let taken = lend.take_out();
+                if let Some((fs, _)) = taken {
                     let _ = stop.compare_exchange(
                         UPKEEP_FAIL,
                         0,
@@ -1139,11 +1223,8 @@ impl Reader {
                         AtomicOrdering::SeqCst,
                     );
                     lend.passes.fetch_add(1, AtomicOrdering::Relaxed);
-                    lend.put_back(
-                        Some(fs),
-                        Some(err("injected: a pass of the upkeep failed")),
-                        None,
-                    );
+                    self.form_not_made(&err("injected: a pass of the upkeep failed"));
+                    lend.put_back(Some(fs), None);
                     continue;
                 }
             }
@@ -1234,7 +1315,7 @@ impl Reader {
             );
             lend.passes.fetch_add(1, AtomicOrdering::Relaxed);
             match pass {
-                Ok((fs, ran, whole, done)) => {
+                Ok((fs, ran, whole)) => {
                     // Filed only by a pass that ran, and ran to the commit:
                     // a commit holding for the thread
                     // was let go by passes that
@@ -1256,11 +1337,17 @@ impl Reader {
                         lend.partial.fetch_add(1, AtomicOrdering::Relaxed);
                         lend.state.fetch_or(LEND_POSTED, AtomicOrdering::Release);
                     }
-                    lend.put_back(Some(fs), done.err(), None)
+                    lend.put_back(Some(fs), None)
                 }
-                // The upkeep is whatever the pass left in the cell; the
-                // writer raises the panic before it could use it.
-                Err(p) => lend.put_back(self.lend_fs(), None, Some(p)),
+                // The upkeep is whatever the pass left in the cell, which
+                // the writer drops before it raises the panic
+                // (`Reader::upkeep_unwound`), and the thread's last: a pass
+                // after it would file into what this one left half done. The
+                // commits after file their own (`hand_over_upkeep`).
+                Err(p) => {
+                    lend.put_back(self.lend_fs(), Some(p));
+                    return;
+                }
             }
             idle = UPKEEP_POLL_MIN;
         }
@@ -1269,17 +1356,15 @@ impl Reader {
     /// One pass: the writer's upkeep brought to `to` by the commit's own
     /// maintenance, bounded to what `to` names, and the forms and
     /// snapshots it replaced freed where no reader holds them.
-    pub(super) fn upkeep_pass(
-        &mut self,
-        fs: FormsState,
-        to: UpkeepTo,
-    ) -> (FormsState, bool, bool, Result<()>) {
+    pub(super) fn upkeep_pass(&mut self, fs: FormsState, to: UpkeepTo) -> (FormsState, bool, bool) {
         *self.fs.0.get_mut() = Some(fs);
         // Pinned, and the state held, for the pass: what it walks is not
         // freed under it, and one state answers for all of it. A table a
         // landing retires from here on is this pass's to hold.
         std::mem::forget(self.entered());
         let op = Op(self);
+        #[cfg(test)]
+        self.shared.panics_here(PANIC_PASS);
         self.fs()
             .pass_landed
             .set(self.shared.tables_landed.load(AtomicOrdering::Acquire));
@@ -1306,7 +1391,8 @@ impl Reader {
         // zero, and re-posted a pass that read nothing seventy thousand
         // times in one burst.
         let mut whole = true;
-        let done = if ran {
+        if ran {
+            Reader::upkeep_held(&self.shared, 8);
             self.log_bound.set(to.log);
             self.len_bound.set(to.len);
             self.wm.set(to.wm);
@@ -1318,20 +1404,24 @@ impl Reader {
             if self.abandon_asked() {
                 self.abandon_forms();
             }
-            let done = self.maintain_forms();
+            self.maintain_forms();
             // A step that found the ask and returned leaves the forms to
             // give up here, before the upkeep goes back to the writer.
             self.abandon_forms();
             whole = !self.fs().log_short.replace(false);
+            // What a cut left of the frozen tables' tails is owed by the
+            // next read of the log, whoever makes it, the live table
+            // written or not: read as of no state, it carries the tables to
+            // its own (`rebase_tables`) and says that it moved.
+            if !self.fs().pending_frozen.borrow().is_empty() {
+                self.fs().log_gen.set(u64::MAX);
+            }
             self.fs().pass_batch.set(0);
             self.sweep_retired_forms();
-            done
-        } else {
-            Ok(())
-        };
+        }
         drop(op);
         let fs = self.lend_fs().expect("the pass holds the upkeep");
-        (fs, ran, whole, done)
+        (fs, ran, whole)
     }
 }
 
@@ -1438,20 +1528,17 @@ impl Db {
         let mut r = self.understudy();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let flag = stop.clone();
-        let live = self.shared.life.job();
-        let spawned = std::thread::Builder::new()
-            .name("supdb-upkeep".into())
-            .spawn(move || {
-                let _live = live.on_thread();
-                #[cfg(feature = "testing")]
-                ON_UPKEEP.with(|t| t.set(true));
-                r.keep_upkeep(&flag);
-                // Ended by the tests' crash: nothing of the understudy's
-                // freed, as nothing of the store's is.
-                if r.shared.life.dead() {
-                    std::mem::forget(r);
-                }
-            });
+        let builder = thread_named("supdb-upkeep");
+        let spawned = self.shared.life.thread(builder, move || {
+            #[cfg(feature = "testing")]
+            ON_UPKEEP.with(|t| t.set(true));
+            r.keep_upkeep(&flag);
+            // Ended by the tests' crash: nothing of the understudy's
+            // freed, as nothing of the store's is.
+            if r.shared.life.dead() {
+                std::mem::forget(r);
+            }
+        });
         if let Ok(handle) = spawned {
             self.upkeeper = Some(Upkeeper {
                 handle: Some(handle),
@@ -1778,30 +1865,35 @@ impl Db {
     /// the barrier, then what the hand-over decided -- filed here, or
     /// held for until the thread has filed it. Whether it was left lent
     /// with no pass waited for.
-    pub(super) fn finish_hand(&mut self) -> Result<bool> {
+    pub(super) fn finish_hand(&mut self) -> bool {
         if self.fs_home() && !matches!(self.upkeep_hand, Hand::Inline | Hand::File | Hand::Settle) {
             self.hand_over_upkeep(false);
         }
         match std::mem::take(&mut self.upkeep_hand) {
-            Hand::Lend => Ok(true),
-            Hand::Inline => self.maintain_forms().map(|()| false),
+            Hand::Lend => true,
+            Hand::Inline => {
+                self.maintain_forms();
+                false
+            }
             Hand::File => {
                 self.r.force_due.set(true);
                 self.r
                     .filing
                     .set(std::mem::take(&mut self.upkeep_file_first));
-                let filed = self.maintain_forms();
+                self.maintain_forms();
                 self.r.filing.set(false);
                 self.r.force_due.set(false);
-                filed.map(|()| false)
+                false
             }
             // What the first scan after the batch would have done first,
             // and nothing it would have left to its walk.
             Hand::Settle => {
                 if self.r.sync_log() {
-                    self.r.settle_pending()?;
+                    if let Err(e) = self.r.settle_pending() {
+                        self.r.form_not_made(&e);
+                    }
                 }
-                Ok(false)
+                false
             }
             // A burst's batch lent: the thread brought within a share of
             // the store of the writer before the next batch is committed,
@@ -1810,11 +1902,11 @@ impl Db {
             // `Options::upkeep_pace_bursts_bp`).
             Hand::Pace(within) => {
                 self.hold_within(within);
-                Ok(true)
+                true
             }
             Hand::Hold => {
                 self.hold_for_upkeep();
-                Ok(false)
+                false
             }
         }
     }
@@ -1917,9 +2009,9 @@ impl Db {
     }
 
     /// A test's: the upkeep thread's next pass fails before its first
-    /// step, as a pass whose read of a segment failed would, and the
-    /// writer's next commit takes its failure (`Upkeep::take_err`). False
-    /// where no thread keeps the upkeep.
+    /// step, as a pass whose read of a segment failed would, which no
+    /// commit answers (`Reader::form_not_made`). False where no thread
+    /// keeps the upkeep.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_upkeep_pass(&self) -> bool {
@@ -1933,15 +2025,32 @@ impl Db {
         }
     }
 
-    pub(super) fn stop_upkeep(&mut self) {
-        self.take_back_upkeep();
+    /// The forms, or the passes of them, that could not be made
+    /// (`Reader::form_not_made`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn forms_not_made(&self) -> u64 {
+        self.shared.forms_not_made.load(AtomicOrdering::Relaxed)
+    }
+
+    /// The upkeep home and its thread stopped and joined, for the store's
+    /// drop: a pass's panic is answered and not raised, since what the
+    /// drop has yet to join would run on past it.
+    pub(super) fn stop_upkeep(&mut self) -> Option<ThreadPanic> {
+        let mut unwound = if self.fs_home() {
+            None
+        } else {
+            self.bring_fs_home()
+        };
         if let Some(mut u) = self.upkeeper.take() {
             u.stop.store(UPKEEP_STOP, AtomicOrdering::SeqCst);
             self.shared.upkeep.wake();
             if let Some(h) = u.handle.take() {
-                let _ = h.join();
+                // And a panic outside a pass, at the thread's own end.
+                unwound = unwound.or(h.join().err());
             }
         }
+        unwound
     }
 
     /// What the store has counted of its own work, the writer's handle's
@@ -1962,7 +2071,7 @@ impl Db {
         let (replaced_kept, table_lives) = {
             let _e = self.entered();
             let st = self.state();
-            (st.replaced().len(), st.lives)
+            (st.replaced_kept(), st.lives)
         };
         // A plain store's table is the store's own registration, and a
         // store under a cipher keeps its envelopes in its vault's, found
@@ -2163,7 +2272,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn piece_names(&self) -> Vec<String> {
-        let _op = self.op();
+        let _op = self.look();
         self.segs()
             .iter()
             .filter(|s| s.level == 0)
@@ -2175,7 +2284,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn live_ordered(&self) -> bool {
-        let _op = self.op();
+        let _op = self.look();
         self.mem().ordered
     }
 
@@ -2246,14 +2355,16 @@ impl Db {
         };
         c.push(("wal_buffer".to_string(), wal as u64));
         // The blocks the store's pool holds for its next tables, and over
-        // its life the blocks it gave out, took back and held none of the
-        // length of, with the kibibytes mapped fresh for those: counts, and
-        // not bytes the process holds.
+        // its life the blocks it gave out, took back, had made for it and
+        // held none of the length of, with the kibibytes mapped fresh for
+        // those: counts, and not bytes the process holds.
         let (held, takes, gives) = self.block_pool_counts();
         let (misses, missed) = self.block_pool_misses();
+        let made = self.shared.block_pool.as_ref().map_or(0, |p| p.made());
         c.push(("block_pool".to_string(), held as u64));
         c.push(("block_pool_takes_n".to_string(), takes as u64));
         c.push(("block_pool_gives_n".to_string(), gives as u64));
+        c.push(("block_pool_made_n".to_string(), made as u64));
         c.push(("block_pool_misses_n".to_string(), misses as u64));
         c.push(("block_pool_missed_kib_n".to_string(), (missed >> 10) as u64));
         let (held, takes, gives) = self.piece_pool_counts();
@@ -2344,6 +2455,15 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_upkeep_pinned(&self, on: bool) {
         Db::set_hold_bit(&self.shared.upkeep_hold_at, 2, on);
+    }
+
+    /// A test's: while `on`, the upkeep thread waits inside each pass that
+    /// is of the live table until the writer asks for its upkeep back: the
+    /// pass then runs with the writer wanting it from its first step.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_upkeep_unwanted(&self, on: bool) {
+        Db::set_hold_bit(&self.shared.upkeep_hold_at, 8, on);
     }
 
     /// A test's: while `on`, the upkeep thread waits inside a settle's
@@ -2504,7 +2624,7 @@ impl Db {
         let st = self.state();
         (
             self.shared.abandon_at.load(AtomicOrdering::Acquire) != u64::MAX,
-            st.replaced().len(),
+            st.replaced_kept(),
             st.lives,
             self.shared.upkeep_lives.load(AtomicOrdering::Relaxed),
         )

@@ -45,6 +45,43 @@ fn scan_list(db: &Db) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
     l
 }
 
+/// A partition is a file, and the least one a kibibyte: where it takes a
+/// seal's bytes and those are few, a flush cuts what it cuts for a kibibyte,
+/// and not a file a key.
+#[test]
+fn a_partition_that_takes_a_seals_few_bytes_is_a_kibibytes() {
+    let parts = |bytes: Option<usize>, seal: usize| {
+        let dir = scratch(&format!("least-partition-{seal}"));
+        let mut db = Db::create(
+            &dir,
+            Options {
+                seal_bytes: seal,
+                partition_bytes: bytes,
+                partition_on_flush: true,
+                publish_in_background: false,
+                upkeep: Upkeep::Inline,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        for i in 0..300 {
+            db.put(format!("k{i:05}").as_bytes(), b"v");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert_eq!(scan_model(&db).len(), 300);
+        let n = partition_fences(&dir).len();
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        n
+    };
+    let least = parts(Some(1024), 1 << 20);
+    assert!((2..100).contains(&least), "the premise, a cut: {least}");
+    assert_eq!(parts(None, 1), least);
+    assert_eq!(parts(None, 0), least);
+}
+
 /// The empty key takes no bytes of the arena, so the key created after it
 /// starts at the same arena offset; folded by offset, that key's creating
 /// write vanished into the empty key's entry and was never filed, and a
@@ -105,6 +142,109 @@ fn a_key_at_the_empty_keys_arena_offset_is_filed_and_patched() {
     assert_eq!(n, 1, "the point read");
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same identity in the builder ahead's list of the keys written since
+/// its commit, which its install patches into the forms it built: a key
+/// created right after a write of the empty key starts at the empty key's
+/// arena offset, and folded by offset it was left out of the list, so the
+/// form installed held no key a commit had acknowledged, for the writer's
+/// scans and for a handle's.
+#[test]
+fn a_key_created_after_the_empty_key_is_in_the_form_a_builder_installs() {
+    let fresh = b"k01500x";
+    // The empty key's write before the new key's, and after it too: what
+    // is folded away is the second of the two whose offsets are one.
+    for (name, again) in [("before", false), ("both", true)] {
+        let dir = scratch(&format!("empty-key-ahead-{name}"));
+        let mut db = Db::create(
+            &dir,
+            Options {
+                publish_in_background: false,
+                upkeep: Upkeep::Inline,
+                scan_block_cache: true,
+                scan_cache_ahead: true,
+                scan_cache_ahead_min_blocks: 0,
+                // The builder at the state's first scan.
+                ahead_in_core_scans_div: 0,
+                // The block cache is the raw form's, whatever the switch says.
+                zpages: supdb::ZPages::Auto,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let key = |i: u32| format!("k{i:05}").into_bytes();
+        for i in 0..3_000 {
+            db.put(&key(i), b"base");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        // A live value over every block of 64 records, the new key's among
+        // them, which is what the builder builds a form for.
+        for i in (0..3_000).step_by(40) {
+            db.append(&key(i), b"over");
+        }
+        db.commit().unwrap();
+        let (started, installed) = (db.forms_events()[2], db.forms_events()[4]);
+        // Held with its forms in hand while the scan that starts it runs: a
+        // builder that ends first has them installed by that scan, before
+        // the writes they are to be installed over.
+        db.hold_ahead(true);
+        db.scan(&key(0), 1, kv(&mut |_, _| ())).unwrap();
+        assert_eq!(
+            db.forms_events()[2],
+            started + 1,
+            "premise: the scan started a builder"
+        );
+        // The builder done, its forms sent and not installed.
+        db.hold_ahead(false);
+        db.settle().unwrap();
+        assert_eq!(
+            db.forms_events()[4],
+            installed,
+            "premise: no form installed before the writes"
+        );
+        db.append(b"", b"e");
+        db.append(fresh, b"created");
+        if again {
+            db.append(b"", b"e2");
+        }
+        db.commit().unwrap();
+        let handle = db.reader().unwrap();
+        for (who, r) in [("the writer", &*db), ("a handle", &handle)] {
+            let mut got = std::collections::BTreeMap::new();
+            r.scan(
+                b"",
+                usize::MAX,
+                kv(&mut |k, v| {
+                    got.entry(k.to_vec())
+                        .or_insert_with(Vec::new)
+                        .push(v.to_vec())
+                }),
+            )
+            .unwrap();
+            assert_eq!(
+                got.get(&fresh[..]),
+                Some(&vec![b"created".to_vec()]),
+                "{name}: the key created beside the empty key, in a scan of {who}'s"
+            );
+            assert_eq!(
+                got.get(&b""[..]).map(Vec::len),
+                Some(1 + usize::from(again)),
+                "{name}: the empty key's values, in a scan of {who}'s"
+            );
+            assert_eq!(got.len(), 3_002, "{name}: every key, in a scan of {who}'s");
+        }
+        // One block's form is the scan's own that started the builder.
+        assert!(
+            db.forms_events()[4] - installed >= 3_000 / 64 - 1,
+            "premise: every block's form is one the builder made, installed"
+        );
+        drop(handle);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A partition emptied by a merge keeps its range, and the block cache

@@ -117,12 +117,19 @@ Under `SyncPolicy::Always` a handle reads a batch only once its sync has
 returned. Under the other policies it reads a batch from its commit, before
 the batch is durable.
 
+An experiment, which no documented option opens, lets handles
+write the live table beside the writer (`Reader::put`). There each write is
+read as it lands and is part of no batch: neither the levels above nor
+`rollback` hold.
+
 **Limits.** A key is at most 65,535 bytes (`MAX_KEY_LEN`), and a value is a
 little under 4 GiB (`MAX_VALUE_LEN`); a longer one is refused at the write.
 One segment's index records are bounded at 4 GiB (`flatindex::MAX_RECS`),
-and a merge cuts its output below that. The store as a whole has no fixed
-size limit: it grows by adding partitions. The browser's reader refuses an
-object of 4 GiB or more.
+and seals and merges cut their output below that. A batch is one memtable,
+of at most 4 GiB of keys, 16 GiB of values and 2^28 writes, or a run of
+ordered ingest of at most 4 GiB; a larger one is refused. The store as a
+whole has no fixed size limit: it grows by adding partitions. The browser's
+reader refuses an object of 4 GiB or more.
 
 **Platforms.** The engine runs on little-endian Unix. The checks run it on
 Linux on x86-64 and arm64, and on macOS on arm64. Choosing a layout at run
@@ -142,7 +149,7 @@ names, or is made from one and can be made again.
 | `LOCK` | held under `flock` while the store is open |
 | `manifest`, `manifest.alt` | the two slots the manifest is written to in turn |
 | `wal-<id>` | the log's files; `spare-<id>`, a retired one kept for reuse |
-| `seg-*.sup`, `pcs-*.sup` | level-0 pieces: segments a seal wrote, a `pcs-` one cut at the partitions' boundaries |
+| `seg-*.sup`, `pcs-*.sup` | level-0 pieces, a `pcs-` one cut at a partition's boundary or a segment's limit |
 | `par-*.sup` | partitions, with their key range in the name |
 | `ord-*.oidx` | a segment's ordered index |
 | `zpg-*.zpg` | a partition's form file |
@@ -212,9 +219,7 @@ publishing can carry copies of its small regions near the front
 ## Writing
 
 A commit does the least a durable commit can, an append and one sync.
-Making the data fast to read is done afterwards on other threads. The cost
-is read work on recent data, which is in memory tables and overlapping
-level-0 files until a merge has placed it.
+The rest is done afterwards, on other threads.
 
 A commit appends its batch to the log as frames, ends it with a commit
 frame, and, where the policy syncs, makes one `fdatasync`. Each record takes
@@ -248,8 +253,7 @@ store's greatest key with an inline value. They are already in their final
 order, so a commit appends them to a segment open for append and syncs that
 file, and the log is not written. The keys wait in an ordered table in
 memory for reads and scans. When the run closes, its file joins level 0 as
-it is. The store detects such keys itself. Other engines call this direct or
-bulk ingestion; here each commit of it is durable on its own.
+it is.
 
 Under `SyncPolicy::Explicit` a commit's frames are held in the process until
 a `sync`, a rotation or a size cap writes them. A held batch that a durable
@@ -262,7 +266,7 @@ level-0 pieces, and the partitions under them, into new partitions cut to a
 target size (`Options::partition_bytes`, 64 MiB). A partition's boundary is
 a **fence**, a short prefix of the first key above it. The published version
 holds the fences in one array, so finding the one partition a key can be in
-is a search of memory already in cache, and no file is probed in vain.
+is a search of memory.
 
 A partition's range is due for a merge when `Options::l0_trigger` (4) pieces
 lie over it. A merge takes ranges that are due, up to 64 MiB of partitions
@@ -276,10 +280,10 @@ cache line. Partitions carry no filter: any structure that is consulted on
 every lookup and grows with the number of keys pays a miss of its own, and
 the fences have already said which file to read.
 
-Where pieces lie wholly above their partition's last key, as an ascending
-load's do, they become partitions by rename. This is **promotion**, the
-trivial move of other LSM-trees. A piece holding a key whose last write is a
-delete is not promoted, since every record of a partition holds a value.
+Where pieces lie wholly above their partition's last key, they become
+partitions by rename. This is **promotion**. A piece holding a key whose
+last write is a delete is not promoted, since every record of a partition
+holds a value.
 
 A delete writes a tombstone, and so does a `put`, whose value lies above it.
 A read starts at the newest source with a tombstone for its key. A merge
@@ -297,7 +301,7 @@ written.
 
 `count` answers without handing over a value. Where a caller knows every
 value has one width, `count_fixed` answers by arithmetic on the records, and
-claims a count only when two independent quantities agree.
+claims only a count the records themselves state.
 
 A scan seeks to its first key in each source and merges them. Two structures
 make that cheap:
@@ -307,8 +311,8 @@ make that cheap:
   a record only where two keys tie.
 - The **block cache** holds merged results, not disk blocks. For each
   stretch of 64 partition records that a scan reads beneath unsealed
-  writes, it keeps one sorted, merged copy, so the next scan walks that
-  where it would merge again. The copies are kept current with each commit.
+  writes, unless its values are long, it keeps one merged copy, so the next
+  scan walks that instead. The copies are kept current with each commit.
 
 ## Amplification
 
@@ -373,7 +377,7 @@ tables and on disk for what was in files. The writer never waits for it.
 
 These are derived from the code. What the suite measures of them is
 `device_read_bytes_per_op`, `device_bytes_per_byte` over the ordered load,
-`bytes_on_disk_per_byte` and `held_disk_bytes_per_byte`
+`bytes_on_disk_per_byte` and `kept_disk_bytes_per_byte`
 ([`bench/DESIGN.md`](../bench/DESIGN.md)).
 
 ## Forms
@@ -421,7 +425,7 @@ takes the time and its inputs from its caller, so a test feeds it a trace.
 
 | input | where it comes from |
 |---|---|
-| `B`, the memory for file pages | the cgroup's limit or the machine's memory, or `Options::memory_budget`, less the process's anonymous memory and a margin |
+| `B`, the memory for file pages | the cgroup's limit or the machine's memory, less anonymous memory and a margin; or `Options::memory_budget` less the margin |
 | `raw`, faults a read in the raw form | a model: two sets of pages, the partitions' hash tables and records, each read uniformly under an LRU cache of size `B` (Che's approximation); zero while both fit |
 | `z`, faults a read in the compact form | a model: the share of the form's pages that does not fit in `B`, with the form's size taken from a sample of partitions |
 | faults and operations | counted by the handles' threads each 100 ms, only while `raw` says the store may not fit |
@@ -484,9 +488,10 @@ The pin and the publisher's sweep are each a store and then a load of the
 other side's word, the store-buffering shape, ordered by sequentially
 consistent accesses. The engine's own code for the pins, the publish and a
 shared table's stripes is written against `src/sync.rs`, which under
-`cfg(loom)` is the atomics of [loom](https://github.com/tokio-rs/loom), a
-model checker, and the models in `src/db/loom_models.rs` explore every
-interleaving their bounds admit (`sh scripts/check.sh loom`).
+`cfg(loom)` is the atomics of the model checker
+[loom](https://github.com/tokio-rs/loom), and the models in
+`src/db/loom_models.rs` explore every interleaving their bounds admit (`sh
+scripts/check.sh loom`).
 
 The threads of a store:
 
@@ -498,8 +503,8 @@ The threads of a store:
   the writer's, lent: one atomic word says who holds it, and the writer
   never takes a lock the upkeep thread holds;
 - the **manifest thread**, which syncs the slots;
-- a segment writer's **helper**, which syncs a file in slices as it is
-  written;
+- a segment writer's **helper**, which syncs its file piecemeal and maps a
+  run's next blocks;
 - **form builders**, and threads that warm a form file into the page cache,
   sample partitions, and give freed pages back;
 - under a cipher, the cache's evictor.
@@ -513,32 +518,32 @@ leaves a state the open understands.
   an append and a sync of the run's file. The batch is durable whole, or its
   frames fail their check and replay stops before it.
 - **A seal** writes its segment under a temporary name, renames it,
-  publishes it to readers, syncs it, and only then is a manifest written
-  that names it. A crash before the manifest leaves a file no manifest names
-  beside a log that still holds its writes: the open removes the one and
-  replays the other.
+  publishes it, syncs it, and only then writes a manifest that names it. A
+  crash before the manifest leaves a file no manifest names beside a log
+  that holds its writes: the open removes one and replays the other.
 - **A manifest** is written into whichever slot does not hold the newest
   manifest known durable, and synced. A crash tears at most that slot, and
   the open takes the other.
 - **A merge** starts only over inputs that a manifest on the device names,
   and its inputs are retired once a manifest names its outputs.
 
-An open takes the lock, takes the newest valid slot, and checks the format
+An open takes the lock and the newest valid slot, and checks the format
 version and then the slot against the directory before it removes or writes
-anything. Where the slot cannot be the store, it refuses and leaves every
-file as found. Then it removes what the manifest does not name, and replays
-the log and the runs of ordered ingest as one history past the manifest's
-sequence. Under `SyncPolicy::Always` it makes what it replayed durable
-before it returns.
+anything. Where the slot cannot be the store, it refuses, every file
+left as found. Then it removes what the manifest does not name, and replays
+log and runs as one history past the manifest's sequence, under a cipher
+from the place the slot names. It reads them from the device, since the page
+cache keeps what a failed writeback lost, and under `SyncPolicy::Always`
+syncs them.
 
 A commit that returns `Err` has committed none of its batch, unless what
-failed is a sync, after which it is not known what the device holds. A
-failure of that kind is kept, never retried. Linux reports a writeback error
-once and marks the pages clean, so a second sync would answer `Ok` over
-bytes the device never took. A failed sync, a seal that fails, and a write
-that cannot be put back are all kept (`Db::lost`): no manifest is written
+failed is a sync, after which what the device holds is not known. Such a
+failure is kept, never retried. Linux reports a writeback error once and
+marks the pages clean, so a second sync would answer `Ok` over bytes never
+written. A failed sync, a failed seal, and a write that cannot be put back
+are kept (`Db::lost`): no manifest is written
 after them, and every later commit, `sync`, `flush` and `settle` answers the
-first failure until the store is reopened. Reads go on.
+first until a reopen; reads go on.
 
 The tests hold the store to this by cutting its history. A file layer under
 the whole test binary (`tests/cutfs`) keeps only what a sync covered, drops
@@ -557,12 +562,14 @@ as an acceptable loss.
 
 Segments are read through mappings, so their bytes are the kernel's page
 cache, shared between processes and taken back under pressure. The process
-itself holds the unsealed tables, the block cache, the pieces' filters, the
+itself holds the unsealed tables, two pools of freed blocks, at most 64 MiB
+each, the block cache, the pieces' filters, the
 parts of the form files kept resident, a scan's sorted view of the unsealed
 keys, and what seals and merges have in flight. The tables are bounded by
-the seal threshold and the number of seals in flight. Frozen tables and the
-block cache each have a budget of their own, by default an eighth of memory
-(`Options::frozen_bytes`, `Options::scan_cache_bytes`).
+the seal threshold and the seals in flight. Frozen tables
+have a budget (`Options::frozen_bytes`), the writer's block cache another,
+the callers' handles twice that at most (`Options::scan_cache_bytes`):
+by default an eighth of memory.
 
 ### Reading through a mapping
 
@@ -583,19 +590,19 @@ Crotty, Leis and Pavlo (CIDR 2022, below) give four reasons not to use
   page. Appending a commit to the log and syncing it read no segment.
 - **Error handling.** Checksums are verified as [The segment](#the-segment)
   says, once for each open and not each time the kernel reads a page in, so
-  a page that the device returns wrong later, with no error, is not caught.
+  a page the device returns wrong later, with no error, is not caught.
   An I/O error under a mapped read, or a file cut short by another process,
   arrives as `SIGBUS` and ends the process. The store installs no signal
-  handler, which would be the host program's to do;
+  handler, the host program's choice;
   [the Rust guide](rust.md#a-stores-files) states the contract, and
   `ROADMAP.md` holds the open work.
 - **Performance out of core.** The kernel evicts pages on few threads, and
   unmapping a page interrupts the other cores to clear their TLBs. The store
-  pays both when it is larger than memory. It lowers the rate: the compact
+  pays both when larger than memory, and lowers the rate: the compact
   form shrinks the pages in use, a raw file's pages are dropped in one call
   once a form serves (`Options::zpages_drop_raw`), and large blocks are
-  pooled instead of unmapped (`src/db/blocks.rs`). The suite does not
-  measure this cost on machines of many cores.
+  pooled, not unmapped (`src/db/blocks.rs`). The suite does not
+  measure this cost on many cores.
 
 What the mapping buys is a hit with no lookup in a buffer pool, no pin on a
 buffer and no copy, and an index that is read without being loaded. A store
@@ -622,7 +629,7 @@ There are three ways to keep data under a key:
   (`crypt::KeyWrap`), and file names are sealed too. The store decrypts a
   chunk into its own cache where it is first read. A caller that keeps the
   store's mark (`CipherMark`) and hands it back to the open has a store
-  taken back to an earlier copy refused.
+  taken back to before the mark refused.
 
 Two rules keep the third apart from the rest. The **door**: every file,
 mapping, advice, sync and `/proc` read in the library goes through seven
@@ -647,7 +654,7 @@ records one format version for the store: 4 for a store of files
 (`STORE_FORMAT`) and 5 for one kept in one file (`STORE_FORMAT_ONE`). An
 open also reads versions 2 and 3, the same two kinds, and rewrites their
 slots at the current version. It refuses any other before it changes
-anything, with an error that names both versions.
+anything, naming both versions.
 
 A magic moves when an older reader would misread the file, and not when that
 reader would refuse it anyway or skip what is new.
@@ -694,10 +701,11 @@ The browser reader is under `web/` and the suite under `bench/`.
 
 | file | what it holds |
 |---|---|
-| `src/lib.rs` | the crate's root |
-| `src/not_lent.rs` | doctests: calls that must not compile |
+| `src/lib.rs` | crate root |
+| `src/not_lent.rs` | calls that must not compile |
 | `src/error.rs` | the error and its kinds |
-| `src/sync.rs` | the atomics: the standard library's, or the model checker's |
+| `src/sync.rs` | atomics, std's or loom's |
+| `src/litmus.rs` | litmus tests' rounds |
 | `src/format.rs` | the superblock's fixed quantities |
 | `src/bytes.rs` | the byte source a reader reads through |
 | `src/blob.rs` | the reader of a segment, over any byte source |
@@ -709,13 +717,13 @@ The browser reader is under `web/` and the suite under `bench/`.
 | `src/crypt.rs` | the envelope |
 | `src/wasmapi.rs` | the interface the browser calls |
 | `src/db.rs` | the engine's module, its parts in the files below |
-| `src/db/options.rs`, `src/db/modes.rs`, `src/db/stats.rs` | what a store is opened with, and what it counts |
+| `src/db/options.rs`, `src/db/bounds.rs`, `src/db/modes.rs`, `src/db/stats.rs` | what a store is opened with and counts |
 | `src/db/wal.rs`, `src/db/db_log.rs` | the log |
 | `src/db/memtable.rs`, `src/db/snapshot.rs` | the live table and its ordered snapshot |
 | `src/db/segment.rs`, `src/db/segment_writer.rs`, `src/db/segment_open.rs` | a segment held, written and opened |
 | `src/db/merge.rs` | a merge's plan and walk |
 | `src/db/manifest.rs`, `src/db/open.rs` | the manifest, and a store's open |
-| `src/db/state.rs`, `src/db/handle.rs`, `src/db/txn.rs` | the published state, the two handles, a transaction |
+| `src/db/state.rs`, `src/db/handle.rs`, `src/db/txn.rs`, `src/db/forked.rs` | the published state, the two handles, a transaction, a fork |
 | `src/db/reader_enter.rs`, `src/db/reader_get.rs`, `src/db/reader_scan.rs` | reads |
 | `src/db/block_cache.rs`, `src/db/reader_forms.rs`, `src/db/build.rs`, `src/db/ahead.rs` | the block cache and what builds it |
 | `src/db/write.rs`, `src/db/flush.rs` | writes, commits and runs; seals and checkpoints |

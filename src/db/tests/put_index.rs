@@ -109,6 +109,120 @@ fn a_growth_places_each_entry_once() {
     }
 }
 
+/// One write of the one writer's table with the room the engine makes
+/// before it: a put, over the head's bytes where `overwrite` may.
+fn put_roomed(m: &MemTable, rd: &Readers, k: &[u8], v: &[u8], overwrite: bool, undo: &mut Undo) {
+    m.room(
+        unsafe { super::Writing::for_test() },
+        k.len(),
+        MemTable::put_bytes(v),
+        rd,
+    )
+    .unwrap();
+    m.put_with(
+        unsafe { super::Writing::for_test() },
+        mem_hash(k),
+        k,
+        v,
+        rd,
+        overwrite,
+        undo,
+    );
+}
+
+/// The key's values in the table, oldest first.
+fn table_values(m: &MemTable, k: &[u8]) -> Vec<Vec<u8>> {
+    let e = m.get(k, MemTable::ALL).expect("the key's entry");
+    let mut out = Vec::new();
+    m.look_values(&m.look(e), u64::MAX, &mut Vec::new(), |v| {
+        out.push(v.to_vec())
+    });
+    out
+}
+
+/// An empty value whose chunk ends its arena block exactly has no byte in
+/// the block, and the offset its bytes would start at is the next block's
+/// first, a block no write has made yet. It is read, written over by
+/// another put of nothing and put back, all by its chunk's header; found
+/// by its own offset, each was a panic for an offset past what was
+/// published, in the caller's read or on the seal's thread.
+#[test]
+fn an_empty_value_that_ends_its_arena_block_is_read_and_written_over() {
+    let rd = Readers::new(false);
+    let m = table();
+    let block = 1usize << ARENA_SHIFT;
+    let none = &mut Undo::default();
+    // Puts of 4,096 bytes each, headers counted, to one short of the
+    // block, then one that leaves the bytes of a put of nothing.
+    let fill = 4096 - MemTable::put_bytes(b"");
+    for i in 0..block / 4096 - 1 {
+        let k = format!("fill-{i:06}").into_bytes();
+        put_roomed(&m, &rd, &k, &vec![b'f'; fill], false, none);
+    }
+    let gap = 4096 - 2 * MemTable::put_bytes(b"");
+    put_roomed(&m, &rd, b"gap", &vec![b'g'; gap], false, none);
+    put_roomed(&m, &rd, b"last", b"", false, none);
+    assert_eq!(
+        m.vals.tail(unsafe { super::Writing::for_test() }),
+        block,
+        "premise: the empty value's chunk ends the block"
+    );
+    assert!(
+        m.vals.blocks[1].load(AtomicOrdering::Relaxed).is_null(),
+        "premise: the block after it is not made"
+    );
+    assert_eq!(table_values(&m, b"last"), [b""]);
+    // Over itself, as a store with no handle live writes a put, and back
+    // from the bytes the batch kept.
+    let mut undo = Undo {
+        on: true,
+        ..Undo::default()
+    };
+    let head = m.get(b"last", MemTable::ALL).unwrap().head;
+    put_roomed(&m, &rd, b"last", b"", true, &mut undo);
+    assert_eq!(undo.heads.len(), 1, "premise: written over, not laid down");
+    assert_eq!(
+        m.get(b"last", MemTable::ALL).unwrap().head,
+        head,
+        "premise: the chain's head is where it was"
+    );
+    assert_eq!(table_values(&m, b"last"), [b""]);
+    m.put_back(unsafe { super::Writing::for_test() }, &undo);
+    assert_eq!(table_values(&m, b"last"), [b""]);
+}
+
+/// The empty key takes no bytes of the key arena, and where the keys
+/// before it filled their block exactly the offset it is given is the next
+/// block's first: the write makes that block, as the first write of a
+/// fresh table makes the first.
+#[test]
+fn the_empty_key_after_a_full_key_block_makes_the_next() {
+    let rd = Readers::new(false);
+    let m = table();
+    let none = &mut Undo::default();
+    let block = 1usize << ARENA_SHIFT;
+    let klen = 4096;
+    for i in 0..block / klen {
+        let mut k = vec![b'k'; klen];
+        k[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        put_roomed(&m, &rd, &k, b"", false, none);
+    }
+    assert_eq!(
+        m.keys.tail(unsafe { super::Writing::for_test() }),
+        block,
+        "premise: the keys fill their block"
+    );
+    assert!(
+        m.keys.blocks[1].load(AtomicOrdering::Relaxed).is_null(),
+        "premise: the block after it is not made"
+    );
+    put_roomed(&m, &rd, b"", b"value", false, none);
+    assert_eq!(table_values(&m, b""), [b"value"]);
+    put_roomed(&m, &rd, b"after", b"value", false, none);
+    assert_eq!(table_values(&m, b"after"), [b"value"]);
+    assert_eq!(table_values(&m, b""), [b"value"]);
+}
+
 /// Seeds of two words chosen by hand, a count's pin or a test's, key
 /// the table's hash as a draw does: every secret is spread from the
 /// words (`Seed::from_words`), so seeds of the words 1 to 128 and twice

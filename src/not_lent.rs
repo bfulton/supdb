@@ -112,6 +112,21 @@
 //! }
 //! ```
 //!
+//! The writer's own handle is lent for reading and is not handed out to
+//! change: a `Db` whose handle could be taken from it and another's put in
+//! its place would write into that one's table.
+//!
+//! ```compile_fail
+//! fn swapped(db: &mut supdb::Db, other: &mut supdb::Reader) {
+//!     std::mem::swap(&mut **db, other);
+//! }
+//! ```
+//! ```
+//! fn read(db: &supdb::Db) -> &supdb::Reader {
+//!     db
+//! }
+//! ```
+//!
 //! What stands behind a paged mapping is the engine's to implement:
 //!
 //! ```compile_fail
@@ -139,3 +154,28 @@
 //!     b.record_region_place().map_or(0, |(_, n)| n)
 //! }
 //! ```
+//!
+//! An ordered index is not opened by a path from outside the crate, since
+//! its file is mapped on the store's word that nothing writes it meanwhile;
+//! a caller opens the store, or maps a file on a word of its own:
+//!
+//! ```compile_fail
+//! fn index(p: &std::path::Path) -> bool {
+//!     supdb::ordindex::OrdIndex::open(p, 1).is_ok()
+//! }
+//! ```
+//! ```compile_fail
+//! fn index(p: &std::path::Path) -> bool {
+//!     supdb::ordindex::OrdIndex::open_bound(p, 1, 0).is_ok()
+//! }
+//! ```
+//! ```no_run
+//! fn mapped(p: &std::path::Path) -> bool {
+//!     // SAFETY: nothing changes the file while it is mapped.
+//!     unsafe { supdb::MmapBytes::open(p) }.is_ok()
+//! }
+//! ```
+
+/// The Rust of the browser reader's README, which compiles.
+#[doc = include_str!("../web/README.md")]
+mod web_readme {}

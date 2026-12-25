@@ -12,7 +12,7 @@
 #   sh scripts/deps.sh oldest       # the toolchain scripts/check.sh msrv builds with
 #
 # rust      the toolchain rust-toolchain.toml names, with rustfmt, clippy
-#           and the wasm32 and macOS targets (every group); the one
+#           and the wasm32, macOS and musl targets (every group); the one
 #           definition is scripts/toolchain.sh, which CI calls too
 # node      Node, for the browser decrypter's test (wasm)
 # libclang  bindgen's libclang, for the comparators (bench, quick): a check

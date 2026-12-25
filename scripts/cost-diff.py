@@ -27,9 +27,12 @@ crate (`supdb::,supdb_bench::,read_only::`). What is hot, and its slack:
           the whole run, not an operation: a toggle collects the operation
           on its own thread and nothing else, and against itself every such
           function has read the same to the instruction but a few that wait
-          on another thread or a clock -- the segment writer's look at its
-          helper (+63 over a commit probe's run), the seal's wait in `land`
-          (+332) -- which `~` lines bound; so a cost of one instruction a
+          on another thread or a clock: the segment writer's look at its
+          helper, inside the slack (28 apart in eight counts of
+          commit_durable, half of them beside a busy loop a processor),
+          and the landing probes' own wait for a thread to have exited and
+          their reader's look at its room, which `@` lines hold to
+          nothing; so a cost of one instruction a
           block or a piece of a probe's whole run is red where a slack an
           operation would let it through. A library function instantiated
           over the engine's types (`std::thread::local::LocalKey::with::<
@@ -52,13 +55,24 @@ crate (`supdb::,supdb_bench::,read_only::`). What is hot, and its slack:
           and the slack is the measured noise of the rest, ten times over.
           Libraries are not hot here: their counts follow the threads.
 
+Where one function of a type or a module is gone from the probe and one is
+new, a line names the two and the new one is held to the difference of their
+counts, never by the total: it may be the old one renamed, or another that
+does its work. The same holds for a closure of the two. The two are told from
+every function of the type that counts more than the slack, those a line takes
+out among them, and are held so only where the list holds both. With two gone
+or two new past the slack, which became which is a guess, and each new one is
+held to all of its count: a type renamed, or two functions of one, is a `+`
+line of the head's list.
+
 A line of HOT that begins with `@` names a function whose count follows how
 long the run took and not what it did: one a background thread runs on a
 clock, or one a wait makes at each look. A slower machine counts more of it
 on one build, so no bound tells its noise from its cost. In a probe with no
 toggle it is held to nothing, and is left out of the total the cipher's
 build is held by (`cost-diff.py held LISTING HOT NAME`, which prints what is
-left); under a toggle it is hot as any other.
+left); under a toggle it is hot as any other, but in the probes a line written
+`@probe,probe: path` names, which hold it to nothing in either mode.
 
 Every line of HOT (scripts/cost-hot.txt, one path a line, as below) is hot
 in both modes, at the mode's slack. A line that begins with `!` takes the
@@ -71,7 +85,10 @@ as much as two runs of one build have been measured to move it, three times
 over. It makes no function hot, so a library function in a probe with no
 toggle is held to nothing still. Written so it holds in every probe with no
 toggle; written `~probe,probe: path BOUND`, in those probes alone, whatever
-their mode. Where several apply, the largest.
+their mode. Where several apply, the largest; two of one path in one
+probe are refused.
+`cost-diff.py gone HOT PROBE=MODE=SYMBOLS...` fails for each `~` or `@` line
+whose function is in no binary its probes run.
 A `~` line without its bound is refused: a line that took its function out
 with no bound let any gain in it through. A `~` line is the noise of one
 build and allows its bound at every run, so it is no place for a gain.
@@ -80,7 +97,9 @@ A line that begins with `+` declares a gain a change means, `+probe,probe:
 path GAIN`, GAIN in instructions an operation: in those probes the functions
 it matches are judged as if the base had counted that much more. Several on
 one function add up, since several changes can lie between the base and the
-head. BASE_HOT is the list as the base had it, empty where it had none: a `+`
+head; the later ends in ` adds`, and is refused without it, since a step
+declared twice is let through twice. For a function held to the difference from one that is gone, GAIN is its
+growth past that one's count, not its whole count. BASE_HOT is the list as the base had it, empty where it had none: a `+`
 line that is in it too is spent, since the base's count holds the gain, and
 allows nothing.
 
@@ -120,6 +139,10 @@ def foreign_file(f):
     """A file no source of the build is in: glibc's (`./malloc/...`), a
     system header's or library's (`/usr/...`), or none (`???`)."""
     return f.startswith(("./", "/usr/", "???"))
+
+
+# The heap a probe brings in glibc's place (bench/examples/probe_heap), by the probe.
+PROBE_HEAP = ("lag0_probe::heap::", "land_probe::heap::", "read_only::heap::")
 
 
 def workspace_file(f):
@@ -234,19 +257,56 @@ def by_canon(rows, own=()):
 PRICED = r"(\S+(?: \(over the engine\))?) +([\d.]+)$"
 
 
-def raises(path):
+def raises(path, whole=False):
     """The `+` lines of a list as (probes, path, gain), counted: a line
-    written twice is two raises."""
+    written twice is two raises. With `whole`, a line that covers a function an
+    earlier one of the same probe covers is refused unless it ends in ` adds`:
+    the two are let through together, and one step declared twice is let
+    through twice."""
     out = Counter()
+    lines = []
     for l in open(path):
         if not l.startswith("+"):
             continue
-        m = re.match(r"^\+([\w,]+): +" + PRICED, l.strip())
+        m = re.match(r"^\+([\w,]+): +" + PRICED, l.strip().removesuffix(ADDS))
         if m is None:
             print(f"cost: the `+` line `{l.strip()}` is not `+probe,probe: path GAIN`")
             sys.exit(2)
-        out[m.group(1), norm(m.group(2)), float(m.group(3))] += 1
+        probes, fn = set(m.group(1).split(",")), norm(m.group(2))
+        for was, before, f in lines if whole and not l.strip().endswith(ADDS) else ():
+            if probes & was and (matches(f, fn) or matches(fn, f)):
+                print(f"cost: the `+` line `{l.strip()}` covers what `{before}` does, and does not end in `{ADDS.strip()}`")
+                sys.exit(2)
+        lines.append((probes, l.strip(), fn))
+        out[m.group(1), fn, float(m.group(3))] += 1
     return out
+
+
+# What ends a `+` line that is meant to stand on top of an earlier one's gain.
+ADDS = " adds"
+
+
+def renamed(b, h, held, least):
+    """The functions of `held` that take the place of one of `held`, new name
+    to old: the one function of a type or a module that counts more than
+    `least` at the head and nothing at the base, where one alone went; and a
+    closure of the one for the same closure of the other. Told from every
+    function, since one no line holds may be the one that was renamed."""
+    gone, new = {}, {}
+    for f in set(b) | set(h):
+        side = gone if not h.get(f, 0) else new if not b.get(f, 0) else None
+        if side is not None and "::" in f and max(b.get(f, 0), h.get(f, 0)) > least:
+            side.setdefault(f.rsplit("::", 1)[0], []).append(f)
+    pairs = {
+        new[o][0]: gone[o][0] for o in new
+        if len(new[o]) == 1 and len(gone.get(o, ())) == 1
+    }
+    for f, old in list(pairs.items()):
+        for c in h:
+            was = old + c[len(f):]
+            if c.startswith(f + "::") and not b.get(c, 0) and b.get(was, 0) and not h.get(was, 0):
+                pairs[c] = was
+    return {f: old for f, old in pairs.items() if f in held and old in held}
 
 
 def norm(l):
@@ -254,14 +314,23 @@ def norm(l):
 
 
 def hot_list(path, name, mode):
-    """The hot lines, the lines taken out (the `!` lines, and with no toggle
-    the `@` lines), and the bounds of the `~` lines that
+    """The hot lines, the lines taken out (the `!` lines, the `@` lines that
+    name the probe, and with no toggle those that name none), and the bounds of the `~` lines that
     apply to probe `name` in `mode`: an unscoped `~` line every probe's with
     no toggle, one written `~probe,probe: path BOUND` those probes' alone."""
     lines = [l.strip() for l in open(path) if l.strip() and not l.startswith("#")]
     fns = [norm(l) for l in lines if l[0] not in "!~@+"]
-    out = [norm(l[1:]) for l in lines if l[0] == "!" or (l[0] == "@" and mode == "whole")]
-    bounds = []
+    out = [norm(l[1:]) for l in lines if l[0] == "!"]
+    for l in lines:
+        if l[0] != "@":
+            continue
+        m = re.match(r"^@(?:([\w,]+): +)?(\S+)$", l)
+        if m is None:
+            print(f"cost: the `@` line `{l}` is not `@path` or `@probe,probe: path`")
+            sys.exit(2)
+        if mode == "whole" if m.group(1) is None else name in m.group(1).split(","):
+            out.append(norm(m.group(2)))
+    bounds, named = [], set()
     for l in lines:
         if l[0] != "~":
             continue
@@ -270,6 +339,12 @@ def hot_list(path, name, mode):
             print(f"cost: the `~` line `{l}` names no bound an operation")
             sys.exit(2)
         probes, fn, bound = m.groups()
+        # The larger would hold, and the other's reason be of no count.
+        keys = {(p, norm(fn)) for p in (probes or "").split(",")}
+        if keys & named:
+            print(f"cost: the `~` line `{l}` bounds a function a line above does in the same probe")
+            sys.exit(2)
+        named |= keys
         if (mode == "whole" if probes is None else name in probes.split(",")):
             bounds.append((norm(fn), float(bound)))
     if not fns:
@@ -290,7 +365,42 @@ def held(path, hot_path, name):
     return sum(n for f, n in rows.items() if not any(matches(o, f) for o in out))
 
 
+def gone(path, probes):
+    """The `~` and `@` lines of a list that name no function of their probes'
+    binaries: `probes` is `name=mode=symbols`, the symbols a listing of names
+    as nm prints them. A line that names probes is held to each of them that is
+    given, and one that names none to any probe counted whole. By the binary
+    and not by the count: a wait that never came is in no count."""
+    binaries = {}
+    for p in probes:
+        name, mode, symbols = p.split("=", 2)
+        with open(symbols) as f:
+            names = [l.rstrip("\n").split(None, 2)[-1] for l in f]
+        binaries[name] = mode, {canon(n) for n in names}
+    bad = 0
+    for l in open(path):
+        l = l.strip()
+        m = re.match(r"^([~@])(?:([\w,]+): +)?(\S+)", l)
+        if m is None:
+            continue
+        line = norm(m.group(3))
+        scoped = m.group(2) is not None
+        of = [p for p in m.group(2).split(",") if p in binaries] if scoped else [
+            p for p, (mode, *_) in binaries.items() if mode == "whole"
+        ]
+        # What a shared library holds is in no symbol of the binary's.
+        if not of or "::" not in line:
+            continue
+        has = [any(matches(line, f) for f in binaries[p][1]) for p in of]
+        if not (all(has) if scoped else any(has)):
+            bad += 1
+            print(f"cost: the line `{l}` names no function of {', '.join(p for p, h in zip(of, has) if not h)}")
+    return 1 if bad else 0
+
+
 def main(argv):
+    if len(argv) >= 4 and argv[1] == "gone":
+        return gone(argv[2], argv[3:])
     if len(argv) == 5 and argv[1] == "held":
         print(held(*argv[2:]))
         return 0
@@ -301,7 +411,7 @@ def main(argv):
     own = tuple(o for o in own.split(",") if o)
     ops = float(ops)
     hotfns, outfns, bounds = hot_list(hot_path, name, mode)
-    fresh, was = raises(hot_path), raises(base_hot)
+    fresh, was = raises(hot_path, whole=True), raises(base_hot)
     spent, fresh = fresh & was, fresh - was
     rb, rh = read(base), read(head)
     status = 0
@@ -333,7 +443,7 @@ def main(argv):
     for d, f in moved[:25]:
         print(f"  {d / ops:+9.3f} an op {d:+12,}  {b.get(f, 0):>14,} -> {h.get(f, 0):>14,}  {f}")
     listed = {f for f in fns if any(matches(hf, f) for hf in hotfns)}
-    lib = {f for f in fns if all(foreign_file(x) for x in files[f])}
+    lib = {f for f in fns if f.startswith(PROBE_HEAP) or all(foreign_file(x) for x in files[f])}
     if mode == "toggle":
         exact = fns - lib
     else:
@@ -357,8 +467,7 @@ def main(argv):
     own_bound = {}
     for f in exact | libhot:
         # A bound's line names a library function's monomorphs over the
-        # engine's types by the function's own name: the key's suffix has
-        # a space in it, which a line cannot carry.
+        # engine's types by the function's own name, or by the key itself.
         bs = [b for line, b in bounds if matches(line, f) or f == line + OVER]
         if bs:
             own_bound[f] = max(bs) * ops
@@ -387,6 +496,10 @@ def main(argv):
     for f in sorted(raised):
         print(f"  declared gain of {raised[f] / ops:g} an op: {f} {gain[f] / ops:+.3f} an op")
     over = {f: gain[f] - raised.get(f, 0) for f in exact | libhot}
+    # One in the place of one gone gained what it counts past that one.
+    for f, old in sorted(renamed(b, h, exact, slack).items()):
+        over[f] += gain[old]
+        print(f"  one gone, one new: {old}, {f}, held to the difference, {(gain[f] + gain[old]) / ops:+.3f} an op")
     note = lambda f: (f" (its bound {own_bound[f] / ops:.3f} an op)" if f in own_bound else "") + (
         f" (declared {raised[f] / ops:g} an op)" if f in raised else ""
     )

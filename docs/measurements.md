@@ -13,6 +13,10 @@ A ratio is the rate of the shape a sentence names over the shape it is set
 against, given for each of the two orders a pairing runs; a time is given as
 a time. "The row's passes" are
 `load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled`.
+"The full rewrite" of a lag sweep is as many updates as the store has keys,
+drawn uniformly at the commits cited here, which wrote 63% of them. A mix, "A"
+to "F", is in the proportions of YCSB's workload of that letter and commits a
+hundred writes at a time.
 "Out of core" is a store larger than the memory bound it runs under
 (`--bound`, in bytes: 671088640 is 640 MiB, 1073741824 is 1 GiB, 1342177280
 is 1.25 GiB).
@@ -58,7 +62,7 @@ Recycling: the commits of A and F and their scrambled forms take 0.26-0.48
 ms against 0.48-0.72 for an appended log at three million keys and
 0.33-0.42 against 0.47-0.69 at ten million, and those mixes read 1.1-2.1x,
 B and D 1.06-1.16x; the lag passes, the reads and the scans sit within
-their sittings' spread, and ycsb-C reads 0.81-1.09x with its gets level.
+their sittings' spread, and mix C reads 0.81-1.09x with its gets level.
 `SUPDB_MIX_KINDS=1 SUPDB_LAG_COUNTERS=1 bench ab --arms supdb,supdb-walappend
 --size 3000000 --bound 1342177280 --passes
 load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag
@@ -582,7 +586,7 @@ writes in small commits with no scan between
 
 At ten million keys under 1.25 GiB the full rewrite's pass reads 2.2-2.6x,
 after ten percent 1.4-2.2x, after one percent 1.3-1.5x, the bursts
-1.05-1.2x, the scan-mixed and threaded passes level, ycsb-E 1.02x and the
+1.05-1.2x, the scan-mixed and threaded passes level, mix E 1.02x and the
 scrambled E 0.89-1.01x over five sittings.
 `SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 bench ab --arms supdb,supdb-formsoff
 --size 10000000 --bound 1342177280 --passes load,lag --ops-div 10 --reps 2`,
@@ -1530,18 +1534,18 @@ is the comparator's latency over ours.
 | Scans of 100, 1 thread | 1.46 | 1.60 | 1.52 | 1.21 | 1.34 | 1.37 |
 | Scans of 100, 2 threads | 1.80 | 1.85 | 1.82 | 2.54 | 2.59 | 2.74 |
 | Scans of 100, 3 threads | 1.79 | 1.82 | 1.79 | 2.35 | 2.49 | 2.46 |
-| YCSB A | 2.96 | 1.70 | 1.68 | 3.34 | 1.62 | 1.78 |
-| YCSB B | 1.15 | 1.50 | 1.56 | 1.20 | 1.48 | 1.45 |
-| YCSB C | 1.18 | 1.47 | 1.57 | 1.06 | 1.43 | 1.37 |
-| YCSB D | 0.98 | 1.41 | 1.62 | 1.02 | 1.38 | 1.36 |
-| YCSB E | 1.25 | 4.84 | 5.01 | 1.17 | 4.40 | 4.21 |
-| YCSB F | 1.60 | 1.57 | 1.62 | 1.70 | 1.50 | 1.66 |
-| YCSB A, scrambled | 2.95 | 1.58 | 1.65 | 2.78 | 1.39 | 1.53 |
-| YCSB B, scrambled | 1.07 | 1.41 | 1.58 | 1.16 | 1.35 | 1.59 |
-| YCSB C, scrambled | 0.99 | 1.44 | 1.57 | 1.03 | 1.50 | 1.70 |
-| YCSB D, scrambled | 1.22 | 1.44 | 1.60 | 1.08 | 1.45 | 1.43 |
-| YCSB E, scrambled | 1.09 | 1.62 | 1.68 | 1.05 | 1.56 | 1.61 |
-| YCSB F, scrambled | 1.90 | 1.60 | 1.66 | 1.54 | 1.44 | 1.53 |
+| Mix A | 2.96 | 1.70 | 1.68 | 3.34 | 1.62 | 1.78 |
+| Mix B | 1.15 | 1.50 | 1.56 | 1.20 | 1.48 | 1.45 |
+| Mix C | 1.18 | 1.47 | 1.57 | 1.06 | 1.43 | 1.37 |
+| Mix D | 0.98 | 1.41 | 1.62 | 1.02 | 1.38 | 1.36 |
+| Mix E | 1.25 | 4.84 | 5.01 | 1.17 | 4.40 | 4.21 |
+| Mix F | 1.60 | 1.57 | 1.62 | 1.70 | 1.50 | 1.66 |
+| Mix A, scrambled | 2.95 | 1.58 | 1.65 | 2.78 | 1.39 | 1.53 |
+| Mix B, scrambled | 1.07 | 1.41 | 1.58 | 1.16 | 1.35 | 1.59 |
+| Mix C, scrambled | 0.99 | 1.44 | 1.57 | 1.03 | 1.50 | 1.70 |
+| Mix D, scrambled | 1.22 | 1.44 | 1.60 | 1.08 | 1.45 | 1.43 |
+| Mix E, scrambled | 1.09 | 1.62 | 1.68 | 1.05 | 1.56 | 1.61 |
+| Mix F, scrambled | 1.90 | 1.60 | 1.66 | 1.54 | 1.44 | 1.53 |
 
 The first pass of reads runs beside the form builds the load left: at the
 suite's values supdb reads 260 to 320 MB in the background during its
@@ -1604,3 +1608,37 @@ against 61.1 and 53.6 at three hundred thousand. Every commit takes 70-95
 `pair.sh SUPDB_MIX_KINDS=1 supdb-ingest lmdb-nosync N --passes
 load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
 --reps 8`, at `16d68eb`.
+
+## The build
+
+### The engine under a dependent's profile
+
+A program that sets no release profile builds the engine without link-time
+optimization, in sixteen codegen units. Its rates over those of the profile the
+suite measures under, the geometric mean of the runs of a duet; at a hundred
+thousand keys the two sittings are given apart:
+
+| | 100K keys, 12 runs | 100K keys, 12 more | 1M keys, 8 runs |
+|---|---|---|---|
+| Ordered load | 0.83 | 0.83 | |
+| Shuffled load | 0.81 | 0.84 | |
+| Point reads | 0.99 | 0.98 | 0.98 |
+| Scans | 0.91 | 0.91 | 0.89 |
+| Mix A, scrambled | 0.93 | 0.92 | 0.96 |
+| Mix B, scrambled | 0.92 | 0.90 | 0.95 |
+| Mix C, scrambled | 0.92 | 0.91 | 0.96 |
+| Mix D, scrambled | 0.90 | 0.89 | 0.90 |
+| Mix E, scrambled | 0.86 | 0.91 | 0.89 |
+| Mix F, scrambled | 0.87 | 0.83 | 0.85 |
+
+A hundred thousand keys' loads and mix E spread by a tenth between runs. Both
+builds are for the suite's machine level, so what the baseline level costs
+beside this is not in the table.
+
+Two builds of the suite at `1e3c10ca`, each linked in forty orders as
+`bench/scripts/duet.sh` links them, the second with
+`CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`, then
+`python3 bench/scripts/duet.py collect BASE HEAD OUT --runs 12
+supdb:load:100000 supdb:read:100000 supdb:scan:100000
+supdb:mixes-scrambled:100000`, again with `--start 12`, and `--runs 8` of the
+last three at 1000000.

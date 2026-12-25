@@ -141,7 +141,8 @@ in the same class. There are no claims and no expected states.
   after. Such a row goes under `runs/killed/`, and the gate fails a row on
   any kill, a retaken one included.
 - A count is the engine's and a rate is the device's. `scripts/zram.sh` is
-  for counts alone, and `run` refuses a RAM-backed device.
+  for counts alone, and `run` refuses stores in memory (`tmpfs`, a RAM-backed
+  device).
 - A bounded `run` at one small rung is the smoke before a roster of hours.
 
 ## Long runs

@@ -11,10 +11,13 @@ The statistic is the suite's own (`bench/src/stats.rs`): the median, and a
 order statistics' interval of it, the range under six samples, ported
 here so that a cell prints what `bench` would.
 
+FASTER is not drawn, nor any arm not named here; `bench cells` counts every
+comparator a row holds.
+
 Arms: supdb, lmdb, rocksdb-tuned are the durable three; supdb-ingest,
 lmdb-nosync, rocksdb-tuned-nosync the buffered three (a row whose buffered
 RocksDB is the untuned rocksdb-nosync is drawn without it). A row without one of them
-leaves its lines out. The published set is drawn from a full row with
+leaves its lines out. The set is made for a full row with
 `--companion` a quick row, both of those six arms on an otherwise idle
 machine, the quick one first:
 
@@ -113,6 +116,17 @@ MARKERS = {"supdb": "o", "LMDB": "s", "RocksDB": "^"}
 LOWER = {"p99_us", "bytes_on_disk_per_byte", "device_bytes_per_byte"}
 
 
+# What a banked row called a cell that asks the same question under a name of
+# its own today: a chart is of one row, so it is drawn from whichever the row
+# holds.
+TODAY = {
+    ("read", "reads_per_s"): ("read", "reads_per_s_1t"),
+    ("read", "p99_us"): ("read-latency", "p99_us"),
+    **{(f"ycsb{s}-{x}", "ops_per_s"): (f"mix100{s}-{x}", "ops_per_s") for x in "ABCDEF" for s in ("", "s")},
+    **{("scan-lag", f"{q}_per_s_lag{p}pct"): ("scan-lag", f"{q}_per_s_upd{p}pct") for q in ("entries", "updates") for p in (0, 1, 10, 100)},
+}
+
+
 def load_row(path):
     row = json.load(open(path))
     present = {m["arm"] for m in row["measurements"]}
@@ -131,7 +145,8 @@ def load_row(path):
         eng, g = a
         s = [float(x) for x in m["samples"]]
         lo, hi = median_ci(s)
-        cells[(m["workload"], m["quantity"], g, eng, m["size"])] = dict(
+        wl, q = TODAY.get((m["workload"], m["quantity"]), (m["workload"], m["quantity"]))
+        cells[(wl, q, g, eng, m["size"])] = dict(
             arm=m["arm"], unit=m["unit"], samples=s, med=quantile(s, 0.5), lo=lo, hi=hi
         )
     sizes = sorted({k[4] for k in cells})
@@ -467,22 +482,22 @@ def lines_figure(T, cells, sizes, fig_spec, foot):
 SUMMARY_ROWS = [
     ("Ordered load", "load", "ops_per_s"),
     ("Shuffled load", "load-shuffled", "ops_per_s"),
-    ("Point reads", "read", "reads_per_s"),
+    ("Point reads", "read", "reads_per_s_1t"),
     ("Point reads, 3 threads", "read", "reads_per_s_3t"),
-    ("Read p99 latency", "read", "p99_us"),
+    ("Read p99 latency", "read-latency", "p99_us"),
     ("Scans", "scan", "entries_per_s"),
     ("Scans, 3 threads", "scan", "entries_per_s_3t"),
     ("Scans after the mixes, 3 thr.", "scan-mixed", "entries_per_s_3t"),
-    ("Scans after a 1% burst", "scan-lag", "entries_per_s_lag1pct"),
-    ("Scans after a 10% burst", "scan-lag", "entries_per_s_lag10pct"),
-    ("Scans after a 100% burst", "scan-lag", "entries_per_s_lag100pct"),
-    ("The 100% burst itself", "scan-lag", "updates_per_s_lag100pct"),
-    ("Mix A, not YCSB's keys", "ycsb-A", "ops_per_s"),
-    ("Mix B, not YCSB's keys", "ycsb-B", "ops_per_s"),
-    ("Mix C, not YCSB's keys", "ycsb-C", "ops_per_s"),
-    ("Mix D, not YCSB's keys", "ycsb-D", "ops_per_s"),
-    ("Mix E, not YCSB's keys", "ycsb-E", "ops_per_s"),
-    ("Mix F, not YCSB's keys", "ycsb-F", "ops_per_s"),
+    ("Scans after a 1% burst", "scan-lag", "entries_per_s_upd1pct"),
+    ("Scans after a 10% burst", "scan-lag", "entries_per_s_upd10pct"),
+    ("Scans after a 100% burst", "scan-lag", "entries_per_s_upd100pct"),
+    ("The 100% burst itself", "scan-lag", "updates_per_s_upd100pct"),
+    ("Mix A, 100 writes a commit", "mix100-A", "ops_per_s"),
+    ("Mix B, 100 writes a commit", "mix100-B", "ops_per_s"),
+    ("Mix C, 100 writes a commit", "mix100-C", "ops_per_s"),
+    ("Mix D, 100 writes a commit", "mix100-D", "ops_per_s"),
+    ("Mix E, 100 writes a commit", "mix100-E", "ops_per_s"),
+    ("Mix F, 100 writes a commit", "mix100-F", "ops_per_s"),
     ("Bytes on disk per byte", "load", "bytes_on_disk_per_byte"),
     ("Device bytes per byte", "load", "device_bytes_per_byte"),
 ]
@@ -529,7 +544,7 @@ def summary_figure(T, cells, sizes, foot, title):
     fig.text(
         0.008,
         1 - 0.5 / h,
-        "×, above 1 means supdb is faster or smaller; bold where the two 95% CIs do not overlap",
+        "×, above 1 means supdb is faster or smaller; bold where the two intervals of the median do not overlap",
         fontsize=10.5,
         va="top",
         color=T["ink2"],
@@ -568,7 +583,8 @@ def summary_figure(T, cells, sizes, foot, title):
         fig,
         T,
         "Ratio of medians, inverted for lower-is-better quantities so above 1 always favours supdb. "
-        "Bold: the two 95% CIs do not overlap; faint: they do. The last two rows are space. " + foot,
+        "Bold: the two intervals of the median do not overlap; faint: they do. An interval of under "
+        "six samples is their range, which covers the median less often than 95%. The last two rows are space. " + foot,
         w,
     )
     return fig
@@ -579,19 +595,19 @@ def summary_figure(T, cells, sizes, foot, title):
 OOC_ROWS = [
     ("Ordered load", "load", "ops_per_s"),
     ("Shuffled load", "load-shuffled", "ops_per_s"),
-    ("Point reads", "read", "reads_per_s"),
+    ("Point reads", "read", "reads_per_s_1t"),
     ("Point reads, 2 threads", "read", "reads_per_s_2t"),
     ("Point reads, 3 threads", "read", "reads_per_s_3t"),
-    ("Read p99 latency", "read", "p99_us"),
+    ("Read p99 latency", "read-latency", "p99_us"),
     ("Scans", "scan", "entries_per_s"),
     ("Scans, 2 threads", "scan", "entries_per_s_2t"),
     ("Scans, 3 threads", "scan", "entries_per_s_3t"),
-    ("Mix A, not YCSB's keys", "ycsb-A", "ops_per_s"),
-    ("Mix B, not YCSB's keys", "ycsb-B", "ops_per_s"),
-    ("Mix C, not YCSB's keys", "ycsb-C", "ops_per_s"),
-    ("Mix D, not YCSB's keys", "ycsb-D", "ops_per_s"),
-    ("Mix E, not YCSB's keys", "ycsb-E", "ops_per_s"),
-    ("Mix F, not YCSB's keys", "ycsb-F", "ops_per_s"),
+    ("Mix A, 100 writes a commit", "mix100-A", "ops_per_s"),
+    ("Mix B, 100 writes a commit", "mix100-B", "ops_per_s"),
+    ("Mix C, 100 writes a commit", "mix100-C", "ops_per_s"),
+    ("Mix D, 100 writes a commit", "mix100-D", "ops_per_s"),
+    ("Mix E, 100 writes a commit", "mix100-E", "ops_per_s"),
+    ("Mix F, 100 writes a commit", "mix100-F", "ops_per_s"),
 ]
 
 
@@ -606,7 +622,7 @@ def parse_ab(path):
         p = line.split()
         if len(p) >= 5 and p[4].endswith("x") and p[0] != "quantity":
             try:
-                vals[(p[0], p[1])] = {arms[0]: float(p[2]), arms[1]: float(p[3])}
+                vals[TODAY.get((p[0], p[1]), (p[0], p[1]))] = {arms[0]: float(p[2]), arms[1]: float(p[3])}
             except ValueError:
                 pass
     return arms, vals
@@ -818,7 +834,7 @@ def ycsb_grid(g):
         rows.append(
             [
                 dict(
-                    workload=f"ycsb-{x}",
+                    workload=f"mix100-{x}",
                     quantity="ops_per_s",
                     guarantee=g,
                     title=f"Mix {x}",
@@ -848,10 +864,10 @@ FIGURES = [
         title="Point reads",
         grid=two_rows(
             [
-                dict(workload="read", quantity="reads_per_s", title="1 thread", sub="point reads, uniform keys"),
+                dict(workload="read", quantity="reads_per_s_1t", title="1 thread", sub="point reads, uniform keys"),
                 dict(workload="read", quantity="reads_per_s_2t", title="2 threads", sub="point reads"),
                 dict(workload="read", quantity="reads_per_s_3t", title="3 threads", sub="point reads"),
-                dict(workload="read", quantity="p99_us", title="Read latency", sub="p99, 1 thread", ylabel="µs"),
+                dict(workload="read-latency", quantity="p99_us", title="Read latency", sub="p99, 1 thread", ylabel="µs"),
             ],
             "reads / s",
         ),
@@ -884,10 +900,10 @@ FIGURES = [
         title="Scans against merge lag",
         grid=two_rows(
             [
-                dict(workload="scan-lag", quantity="entries_per_s_lag0pct", title="Scans, drained", sub="the store just loaded"),
-                dict(workload="scan-lag", quantity="entries_per_s_lag1pct", title="After a 1% burst", sub="before the engine catches up"),
-                dict(workload="scan-lag", quantity="entries_per_s_lag10pct", title="After a 10% burst", sub="of updates"),
-                dict(workload="scan-lag", quantity="entries_per_s_lag100pct", title="After a 100% burst", sub="every key rewritten"),
+                dict(workload="scan-lag", quantity="entries_per_s_upd0pct", title="Scans, drained", sub="the store just loaded"),
+                dict(workload="scan-lag", quantity="entries_per_s_upd1pct", title="After a 1% burst", sub="before the engine catches up"),
+                dict(workload="scan-lag", quantity="entries_per_s_upd10pct", title="After a 10% burst", sub="of updates"),
+                dict(workload="scan-lag", quantity="entries_per_s_upd100pct", title="After a 100% burst", sub="as many updates as keys"),
             ],
             "entries / s",
         ),
@@ -897,15 +913,15 @@ FIGURES = [
         title="The update bursts of the lag sweep",
         grid=two_rows(
             [
-                dict(workload="scan-lag", quantity="updates_per_s_lag1pct", title="The 1% burst", sub="1% of the keys rewritten"),
-                dict(workload="scan-lag", quantity="updates_per_s_lag10pct", title="The 10% burst", sub="10% of the keys"),
-                dict(workload="scan-lag", quantity="updates_per_s_lag100pct", title="The 100% burst", sub="every key"),
+                dict(workload="scan-lag", quantity="updates_per_s_upd1pct", title="The 1% burst", sub="as many updates as 1% of the keys"),
+                dict(workload="scan-lag", quantity="updates_per_s_upd10pct", title="The 10% burst", sub="up to 10% of the keys"),
+                dict(workload="scan-lag", quantity="updates_per_s_upd100pct", title="The 100% burst", sub="up to as many as keys"),
             ],
             "updates / s",
         ),
     ),
-    dict(name="fig5a-ycsb-durable", title="Mixes in YCSB's proportions, not its keys, durable commits", grid=ycsb_grid("durable")),
-    dict(name="fig5b-ycsb-buffered", title="Mixes in YCSB's proportions, not its keys, buffered commits", grid=ycsb_grid("buffered")),
+    dict(name="fig5a-ycsb-durable", title="Mixes in YCSB's proportions, 100 writes a commit, durable", grid=ycsb_grid("durable")),
+    dict(name="fig5b-ycsb-buffered", title="Mixes in YCSB's proportions, 100 writes a commit, buffered", grid=ycsb_grid("buffered")),
     dict(
         name="fig6-space",
         title="Space",
@@ -921,20 +937,20 @@ FIGURES = [
 
 QUANTITY_TEXT = {
     "ops_per_s": "operations / s",
-    "reads_per_s": "reads / s",
+    "reads_per_s_1t": "reads / s, 1 thread",
     "reads_per_s_2t": "reads / s, 2 threads",
     "reads_per_s_3t": "reads / s, 3 threads",
     "p99_us": "p99 read latency (µs)",
     "entries_per_s": "entries / s",
     "entries_per_s_2t": "entries / s, 2 threads",
     "entries_per_s_3t": "entries / s, 3 threads",
-    "entries_per_s_lag0pct": "entries / s, drained",
-    "entries_per_s_lag1pct": "entries / s after a 1% burst",
-    "entries_per_s_lag10pct": "entries / s after a 10% burst",
-    "entries_per_s_lag100pct": "entries / s after a 100% burst",
-    "updates_per_s_lag1pct": "burst updates / s (1%)",
-    "updates_per_s_lag10pct": "burst updates / s (10%)",
-    "updates_per_s_lag100pct": "burst updates / s (100%)",
+    "entries_per_s_upd0pct": "entries / s, drained",
+    "entries_per_s_upd1pct": "entries / s after a 1% burst",
+    "entries_per_s_upd10pct": "entries / s after a 10% burst",
+    "entries_per_s_upd100pct": "entries / s after a 100% burst",
+    "updates_per_s_upd1pct": "burst updates / s (1%)",
+    "updates_per_s_upd10pct": "burst updates / s (10%)",
+    "updates_per_s_upd100pct": "burst updates / s (100%)",
     "bytes_on_disk_per_byte": "bytes on disk per byte stored",
     "device_bytes_per_byte": "device bytes written per byte stored",
 }
@@ -951,33 +967,33 @@ def captions(cells, top, groups):
 
     T = size_label(top)
     cap = {
-        "fig0-summary": "Every cell of the row as supdb's advantage over each comparator; bold where the 95% CIs do not overlap.",
+        "fig0-summary": "Every cell of the row as supdb's advantage over each comparator; bold where the intervals of the median do not overlap.",
         "fig1-loads": f"Ordered and shuffled loads, operations per second. At {T} keys the durable ordered load reads "
         f"{r('load', 'ops_per_s', 'durable', 'LMDB')} LMDB and {r('load', 'ops_per_s', 'durable', 'RocksDB')} RocksDB; "
         f"the shuffled load {r('load-shuffled', 'ops_per_s', 'durable', 'LMDB')} and {r('load-shuffled', 'ops_per_s', 'durable', 'RocksDB')}.",
         "fig2-reads": f"Point reads on one, two and three threads, and the single-thread p99 latency. At {T} keys, one thread, durable: "
-        f"{r('read', 'reads_per_s', 'durable', 'LMDB')} LMDB, {r('read', 'reads_per_s', 'durable', 'RocksDB')} RocksDB.",
+        f"{r('read', 'reads_per_s_1t', 'durable', 'LMDB')} LMDB, {r('read', 'reads_per_s_1t', 'durable', 'RocksDB')} RocksDB.",
         "fig3-scans": f"Ordered scans of 100 entries on one, two and three threads. At {T} keys, one thread, durable: "
         f"{r('scan', 'entries_per_s', 'durable', 'LMDB')} LMDB, {r('scan', 'entries_per_s', 'durable', 'RocksDB')} RocksDB.",
         "fig3b-scans-after-mixes": "Threaded scans on the store the six mixes leave: a sixth of the keys rewritten and in the memtable or level 0. "
         f"At {T} keys, 3 threads, durable: {r('scan-mixed', 'entries_per_s_3t', 'durable', 'LMDB')} LMDB, "
         f"{r('scan-mixed', 'entries_per_s_3t', 'durable', 'RocksDB')} RocksDB.",
-        "fig4-scan-lag": "Scans against merge lag: a burst of updates over 1%, 10% or 100% of the keys, then a pass of scans before "
+        "fig4-scan-lag": "Scans against merge lag: updates until they number 1%, 10% or 100% of the keys, then a pass of scans before "
         "the engine has caught up. The drained point is the store just after its load. "
-        f"At {T} keys after the full rewrite, durable: {r('scan-lag', 'entries_per_s_lag100pct', 'durable', 'LMDB')} LMDB, "
-        f"{r('scan-lag', 'entries_per_s_lag100pct', 'durable', 'RocksDB')} RocksDB.",
-        "fig4b-bursts": "The lag sweep's bursts themselves: update rates while rewriting 1%, 10% and 100% of the keys of a loaded store. "
-        f"At {T} keys the full rewrite, durable: {r('scan-lag', 'updates_per_s_lag100pct', 'durable', 'LMDB')} LMDB, "
-        f"{r('scan-lag', 'updates_per_s_lag100pct', 'durable', 'RocksDB')} RocksDB.",
+        f"At {T} keys after the 100% burst, durable: {r('scan-lag', 'entries_per_s_upd100pct', 'durable', 'LMDB')} LMDB, "
+        f"{r('scan-lag', 'entries_per_s_upd100pct', 'durable', 'RocksDB')} RocksDB.",
+        "fig4b-bursts": "The lag sweep's bursts themselves: update rates up to 1%, 10% and 100% of the keys of a loaded store. "
+        f"At {T} keys the 100% burst, durable: {r('scan-lag', 'updates_per_s_upd100pct', 'durable', 'LMDB')} LMDB, "
+        f"{r('scan-lag', 'updates_per_s_upd100pct', 'durable', 'RocksDB')} RocksDB.",
     }
     def vs(wl, q, g):
         have = [(c, advantage(cells, wl, q, g, c, top)[0]) for c in ("LMDB", "RocksDB")]
         return " and ".join(f"{fmt_ratio(v)} {c}" for c, v in have if v == v) or "–"
 
     for g, name in (("durable", "fig5a-ycsb-durable"), ("buffered", "fig5b-ycsb-buffered")):
-        parts = [f"{x} {vs(f'ycsb-{x}', 'ops_per_s', g)}" for x in "ABCDEF"]
+        parts = [f"{x} {vs(f'mix100-{x}', 'ops_per_s', g)}" for x in "ABCDEF"]
         cap[name] = (
-            f"The six mixes in YCSB's core proportions with {g} commits, operations per second: not YCSB's distributions, a Zipfian over the key space itself whose hot keys lie together, and D's reads uniform (the ycsbs family is YCSB's). "
+            f"The six mixes in YCSB's core proportions with {g} commits of a hundred writes, operations per second: not YCSB (the ycsb1 family is), a Zipfian over the key space itself whose hot keys lie together, and D's reads uniform. "
             f"At {T} keys: " + ", ".join(parts) + "."
         )
     cap["fig6-space"] = (
@@ -1211,7 +1227,7 @@ def main():
     if comp:
         crow, ccells, csizes = comp
         top = csizes[-1]
-        rd = advantage(ccells, "read", "reads_per_s", "durable", "LMDB", top)[0]
+        rd = advantage(ccells, "read", "reads_per_s_1t", "durable", "LMDB", top)[0]
         sc = advantage(ccells, "scan", "entries_per_s", "durable", "LMDB", top)[0]
         ccap = (
             f"The same matrix from the {crow['scale']} row the pull-request gate reads ({os.path.basename(args.companion)}): "

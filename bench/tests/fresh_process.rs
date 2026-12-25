@@ -103,3 +103,17 @@ fn the_pass_command_without_its_spec_is_refused() {
         .unwrap();
     assert_eq!(status.code(), Some(2));
 }
+
+/// The run's number a duet gives both its sides is read before anything else
+/// is done (`duet::scatter`): one that is no number ends the binary there.
+#[test]
+fn a_duets_run_is_read_before_anything_is_done() {
+    let out = bench()
+        .arg("stamp")
+        .env("BENCH_DUET_RUN", "none")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("BENCH_DUET_RUN is a run's number"), "{said}");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+}
