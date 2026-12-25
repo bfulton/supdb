@@ -171,35 +171,59 @@ pub(crate) fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `LIVE` and `REFUSED` held across a `fork` (`db::forked`), so that a child
-/// gives its copies of the mapped blocks back as its parent would: whichever
-/// thread had a list lets it go first. Nothing else is taken or waited for
-/// under either, nor one under the other but here, so they are taken last.
+/// `LIVE`, `REFUSED` and `LENT` held across a `fork` (`db::forked`), so that
+/// a child gives its copies of the mapped blocks back, and makes forms of its
+/// own, as its parent would: whichever thread had a list lets it go first.
+/// Nothing else is taken or waited for under any, nor one under another but
+/// here, so they are taken last.
 pub(crate) struct Live {
-    _lists: [std::sync::MutexGuard<'static, Vec<(usize, usize)>>; 2],
+    _refused: std::sync::MutexGuard<'static, Vec<(usize, usize)>>,
+    _live: std::sync::MutexGuard<'static, Vec<(usize, usize)>>,
+    _lent: std::sync::MutexGuard<'static, Vec<usize>>,
 }
 
 pub(crate) fn hold_live() -> Live {
-    #[cfg(test)]
-    if !lists_are_free() {
-        LIVE_WAITED.fetch_add(1, Ordering::SeqCst);
-    }
     Live {
-        _lists: [refused_ones(), live()],
+        _refused: held(&REFUSED),
+        _live: held(&LIVE),
+        _lent: held(&LENT),
     }
 }
 
-/// Whether no thread holds either of `Live`'s lists.
+/// A list of `Live`'s, taken for a fork.
+fn held<T>(list: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
+    #[cfg(test)]
+    if !is_free(list) {
+        WAITED_FOR.store(list as *const _ as usize, Ordering::SeqCst);
+    }
+    list.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether no thread holds any of `Live`'s lists.
 #[cfg(test)]
 pub(crate) fn lists_are_free() -> bool {
-    let held = |l: &Mutex<_>| matches!(l.try_lock(), Err(std::sync::TryLockError::WouldBlock));
-    !held(&LIVE) && !held(&REFUSED)
+    is_free(&LIVE) && is_free(&REFUSED) && is_free(&LENT)
 }
 
-/// The times `hold_live` found a list held: a test's thread that holds them
-/// as another forks knows by it that the fork has come to the lists.
 #[cfg(test)]
-pub(crate) static LIVE_WAITED: AtomicUsize = AtomicUsize::new(0);
+fn is_free<T>(list: &Mutex<T>) -> bool {
+    !matches!(list.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// The list `hold_live` last found held, by its address: a test's thread
+/// that holds them as another forks knows by it which the fork waits for.
+#[cfg(test)]
+pub(crate) static WAITED_FOR: AtomicUsize = AtomicUsize::new(0);
+
+/// `WAITED_FOR` of `REFUSED`, `LIVE` and `LENT`.
+#[cfg(test)]
+pub(crate) fn lists_at() -> [usize; 3] {
+    [
+        &REFUSED as *const _ as usize,
+        &LIVE as *const _ as usize,
+        &LENT as *const _ as usize,
+    ]
+}
 
 /// The stores' block pools, for the census to ask which blocks they hold
 /// idle (`by_length`), each joined where it is made (`BlockPool::joined`).
@@ -290,7 +314,7 @@ pub(crate) fn mapped_resident_bytes() -> usize {
 /// has of it are the kernel's meanwhile.
 static LENT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-fn lent() -> std::sync::MutexGuard<'static, Vec<usize>> {
+pub(crate) fn lent() -> std::sync::MutexGuard<'static, Vec<usize>> {
     LENT.lock().unwrap_or_else(|e| e.into_inner())
 }
 

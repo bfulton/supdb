@@ -164,6 +164,13 @@ fn a_forked_child_leaves_the_long_forms_mappings_to_its_parent() {
     forked_beside_held_locks(&(&db, &h), |(_, h)| {
         // SAFETY: the child's copy, which ends with it.
         drop(unsafe { std::ptr::read(h) });
+        // One of the child's own, whose mappings go on the list the fork
+        // came beside a holder of.
+        let pool = Some(super::form_pool::FormPool::new());
+        for len in [64 << 10, 300 << 10] {
+            let mut form = super::form_pool::FormBuf::<u8>::with_capacity(len, &pool);
+            form.push(1);
+        }
     });
     drop(h);
     db.close().unwrap();
@@ -295,11 +302,13 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
     let (blocks, pieces) = (shared.block_pool.clone(), shared.piece_pool.clone());
     let (held, forked) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
     let over = std::sync::atomic::AtomicBool::new(false);
-    let waited = || super::blocks::LIVE_WAITED.load(super::AtomicOrdering::SeqCst);
+    let waited = &super::blocks::WAITED_FOR;
     let status = std::thread::scope(|s| {
         s.spawn(|| {
-            let lists = (super::blocks::refused_ones(), super::blocks::live());
-            let before = waited();
+            let mut refused = Some(super::blocks::refused_ones());
+            let mut live = Some(super::blocks::live());
+            let mut lent = Some(super::blocks::lent());
+            waited.store(0, super::AtomicOrdering::SeqCst);
             let _locks = (
                 blocks.as_ref().map(|p| p.hold()),
                 pieces.as_ref().map(|p| p.hold()),
@@ -307,10 +316,18 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
                 shared.writer_slots.lock().unwrap(),
             );
             held.wait();
-            while waited() == before && !over.load(super::AtomicOrdering::SeqCst) {
+            // Each let go once the fork waits for it, so that one it does not
+            // wait for is held in the child.
+            let at = super::blocks::lists_at();
+            while !over.load(super::AtomicOrdering::SeqCst) {
+                match waited.load(super::AtomicOrdering::SeqCst) {
+                    w if w == at[0] => drop(refused.take()),
+                    w if w == at[1] => drop(live.take()),
+                    w if w == at[2] => drop(lent.take()),
+                    _ => {}
+                }
                 std::thread::yield_now();
             }
-            drop(lists);
             forked.wait();
         });
         held.wait();
