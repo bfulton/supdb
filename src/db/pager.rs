@@ -2559,7 +2559,7 @@ impl Paged {
 
     /// The plaintext's bytes.
     pub(crate) fn len_of(&self) -> u64 {
-        self.len as u64
+        self.len
     }
 
     pub(crate) fn backed(&self) -> bool {
