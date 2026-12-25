@@ -13405,7 +13405,9 @@ mod tests {
     /// The end of a long run is after the form files the controller builds
     /// by itself: those it begins on once the store has settled are waited
     /// for, however long one takes, and the wait that finds it at rest is
-    /// not in the seconds the settle took.
+    /// not in the seconds the settle took. On Linux alone, where the engine
+    /// has a controller (`zpage_counts`, `auto_inert`).
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_run_ends_once_the_controller_has_built_what_it_wants() {
         let root = std::env::temp_dir().join(format!("supdb-bench-rest-{}", std::process::id()));

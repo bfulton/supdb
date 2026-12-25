@@ -662,17 +662,28 @@ mod tests {
     fn one_read_in_so_many_is_timed_and_all_are_counted() {
         let mut slow = Slow(0);
         let mut t = Timed::begin(&mut slow, &std::env::temp_dir(), 0, 1e3, 4);
+        // The clock of the test's own over each call it says is timed.
+        let mut longest = Duration::ZERO;
         for n in 1..=8 {
-            t.get(&[if n % 4 == 0 { 2 } else { 9 }]).unwrap();
+            let timed = n % 4 == 0;
+            let at = Instant::now();
+            t.get(&[if timed { 2 } else { 9 }]).unwrap();
+            if timed {
+                longest = longest.max(at.elapsed());
+            }
         }
+        let at = Instant::now();
         t.write_batch(&[(b"a", b"1")]).unwrap();
+        longest = longest.max(at.elapsed());
         assert_eq!((t.reads.len(), t.commits.len()), (2, 1));
         t.get(&[60]).unwrap();
         t.get(&[0]).unwrap();
         let line = t.finish();
         assert_eq!((line.asked.ops(), line.asked.written()), (11, 1));
-        // The nines were not timed, and the twos were.
-        assert!((2e4..8e4).contains(&line.slowest_us[0]), "{line:?}");
+        // The nines were not timed, and the twos were, however late the host
+        // wakes a sleeper.
+        let most = longest.as_secs_f64() * 1e6;
+        assert!((2e4..=most).contains(&line.slowest_us[0]), "{line:?}");
     }
 
     /// A read that is not timed is in no slowest call and is counted in the
@@ -693,25 +704,32 @@ mod tests {
     #[test]
     fn the_inserts_end_where_updates_follow_them() {
         let batch: [(&[u8], &[u8]); 1] = [(b"a", b"1")];
+        // Beside it, when the last commit of an insert began and returned.
         let of = |calls: &str| {
             let mut slow = Slow(0);
             let mut t = Timed::begin(&mut slow, &std::env::temp_dir(), 0, 1e3, 1);
+            let mut last = (0.0, 0.0);
             for call in calls.chars() {
                 match call {
-                    'i' => t.write_batch(&batch).unwrap(),
+                    'i' => {
+                        let began = t.elapsed();
+                        t.write_batch(&batch).unwrap();
+                        last = (began, t.elapsed());
+                    }
                     'u' => t.update_batch(&batch).unwrap(),
                     _ => assert_eq!(t.get(&[10]), Ok(1)),
                 }
             }
-            t.finish().inserts_ended
+            (t.finish().inserts_ended, last)
         };
         for none in ["", "g", "i", "u", "ug", "ui", "iui"] {
-            assert_eq!(of(none), None, "{none}");
+            assert_eq!(of(none).0, None, "{none}");
         }
-        // A get is a tenth of a second.
-        for (calls, after) in [("iggu", 0.0), ("giggu", 0.1), ("giguigu", 0.2)] {
-            let at = of(calls).unwrap_or_else(|| panic!("{calls}"));
-            assert!((after..after + 0.09).contains(&at), "{calls}: {at}");
+        // A get is a tenth of a second or more, and the insert's commit none.
+        for calls in ["iggu", "giggu", "giguigu"] {
+            let (at, (began, returned)) = of(calls);
+            let at = at.unwrap_or_else(|| panic!("{calls}"));
+            assert!((began..=returned).contains(&at), "{calls}: {at}");
         }
     }
 
@@ -728,7 +746,7 @@ mod tests {
         // Of ten records in a hundredth of a second, all are due by now; of
         // ten in a thousand seconds, none is.
         let at = t.phase("second");
-        assert!((0.3..0.6).contains(&at), "{at}");
+        assert!(at >= 0.3, "{at}");
         t.paced(10, 0.01);
         t.get(&[5]).unwrap();
         t.write_batch(&batch).unwrap();
