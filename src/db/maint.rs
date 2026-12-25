@@ -445,13 +445,14 @@ impl Maint {
         if seal || merge {
             MAINT_LAND_POLL
         } else {
-            self.names_wait().map_or(MAINT_POLL, |w| w.min(MAINT_POLL))
+            self.names_wait().unwrap_or(MAINT_POLL)
         }
     }
 
     /// What is left of the time the front seal's names wait for a read to
     /// ask for its segments (`NAMES_WAIT`) before their sync, which a read
-    /// would then wait out: `None` where nothing is opened and answered.
+    /// would then wait out: `None` where nothing is opened and answered. The
+    /// loop sleeps it out, woken by the ask.
     fn names_wait(&self) -> Option<std::time::Duration> {
         let s = self.sealing.front()?;
         let from = s.early.filter(|_| s.dir_owed && s.opened.is_some())?;
@@ -813,8 +814,9 @@ impl Maint {
     /// The phases of the oldest seal in flight that are due: its next step
     /// towards the readers -- its segments in place and not yet opened, or
     /// opened, and synced, in memory or asked for, and not yet published, or
-    /// its names' sync still owed -- and its thread finished. The front alone: a seal behind it lands only once the front is durable, so
-    /// one seal at most is between its phases and the landings keep hand
+    /// its names' sync still owed -- and its thread finished. The front
+    /// alone: a seal behind it lands only once the front is durable, so one
+    /// seal at most is between its phases and the landings keep hand
     /// order. Inline, `Db::seal_due` asks this at every commit.
     pub(super) fn seal_phases_due(&mut self) -> (bool, bool) {
         if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
@@ -872,16 +874,19 @@ impl Maint {
         let Some(front) = self.sealing.front() else {
             return Ok(());
         };
-        let synced = front.readable.synced();
-        let done = if front.opened.is_none() && !front.landed {
-            self.open_front()
-        } else if front.landed {
+        let copied = |f: &SealJob| {
+            f.opened
+                .as_ref()
+                .is_some_and(|segs| Maint::all_copied(segs, &f.copied))
+        };
+        let done = if front.landed {
             self.front_dir_sync()
-        } else if self.copy_asked() && !synced {
+        } else if front.opened.is_none() {
             self.open_front()
-        } else if synced || Maint::all_copied(front.opened.as_deref().unwrap_or(&[]), &front.copied)
-        {
+        } else if front.readable.synced() || copied(front) {
             self.land_front_readable()
+        } else if self.copy_asked() {
+            self.open_front()
         } else {
             self.front_dir_sync()
         };
@@ -906,7 +911,7 @@ impl Maint {
         // Opened again, the names are owed or synced as they were.
         let dir_owed = match front.opened {
             Some(_) => front.dir_owed,
-            None => self.lends_copies() && (front.early.is_some() || front.early_due),
+            None => front.early_due && self.lends_copies(),
         };
         let dir_sync = front.opened.is_none() && !dir_owed;
         let readable = front.readable.clone();
@@ -935,8 +940,9 @@ impl Maint {
     }
 
     /// The sync of the front seal's names in the directory, which waited for
-    /// a read's ask or that its publish went ahead of. A failure is the seal's, as one of its segments' own
-    /// syncs is: readers keep the copies, and no manifest names them.
+    /// a read's ask or that its publish went ahead of. A failure is the
+    /// seal's, as one of its segments' own syncs is: readers keep the copies,
+    /// and no manifest names them.
     fn front_dir_sync(&mut self) -> Result<()> {
         if let Some(s) = self.sealing.front_mut() {
             s.dir_owed = false;
@@ -946,9 +952,12 @@ impl Maint {
 
     /// Whether a flush's segments may be read from memory ahead of their
     /// syncs (`Options::drain_lands_copied`): on Linux alone, which moves
-    /// a file's mapping over another.
+    /// a file's mapping over another, and not in a store under a cipher or
+    /// in one file, whose segments are no files of their own to move.
     fn lends_copies(&self) -> bool {
-        cfg!(target_os = "linux") && self.opts.drain_lands_copied
+        cfg!(target_os = "linux")
+            && self.opts.drain_lands_copied
+            && vault::lends_copied(&self.dir.join(MANIFEST_SLOTS[0]))
     }
 
     /// Whether a read has asked for the front seal's segments from memory
@@ -969,9 +978,7 @@ impl Maint {
     /// no room.
     fn landing_copy(&self, names: &[String]) -> Option<LandingCopy> {
         let front = self.sealing.front()?;
-        let due = !front.readable.synced()
-            && names.iter().all(|n| vault::lends_copied(&self.dir.join(n)));
-        if !due {
+        if front.readable.synced() {
             return None;
         }
         let mut bytes = 0u64;
@@ -1009,10 +1016,11 @@ impl Maint {
         None
     }
 
-    /// A seal's segments opened, `open_front`'s work. Whether their syncs have all returned, so that
-    /// their ordered indexes have their names, is read at each: over many
-    /// segments the syncs return while they are opened. Lent from copies in
-    /// memory where `copies` charges them (`landing_copy`).
+    /// A seal's segments opened, `open_front`'s work. Whether their syncs have
+    /// all returned, so that their ordered indexes have their names, is read
+    /// at each: over many segments the syncs return while they are opened.
+    /// Lent from copies in memory where `copies` charges them
+    /// (`landing_copy`).
     fn open_placed(
         &mut self,
         names: &[String],
@@ -1051,9 +1059,9 @@ impl Maint {
     }
 
     /// Phase R of the front seal: its opened segments, whose every sync has
-    /// returned `Ok` or which are lent from memory whole, published for readers and its table retired
-    /// (`land_readable`); the seal is between its phases from here until
-    /// its thread returns.
+    /// returned `Ok` or which are lent from memory whole, published for
+    /// readers and its table retired (`land_readable`); the seal is between
+    /// its phases from here until its thread returns.
     fn land_front_readable(&mut self) -> Result<()> {
         self.copy_ask(COPY_SHUT);
         let Some(front) = self.sealing.front_mut() else {
@@ -1822,20 +1830,19 @@ impl Maint {
     /// synced yet, the drain's own seal the one in flight, and true where
     /// that leaves the drain nothing to do -- no level-0 piece and no merge
     /// in flight. The log holds every write and the table answers every
-    /// read until the segments are in memory or their syncs have returned, so the seal's opens,
-    /// its syncs and its two landings follow in the loop (`collect_seal`),
-    /// which lands it as no flush's: the slot it writes is synced there,
-    /// since nobody waits for it to be. What a program could see of the
-    /// landing left owed is waited for where it looks
+    /// read until the segments are in memory or their syncs have returned, so
+    /// the seal's opens, its syncs and its two landings follow in the loop
+    /// (`collect_seal`), which lands it as no flush's: the slot it writes is
+    /// synced there, since nobody waits for it to be. What a program could see
+    /// of the landing left owed is waited for where it looks
     /// (`Shared::await_owed_landing`). False, and the drain goes on as a
-    /// strict one from where this left the queue, where the drain still
-    /// has work, where the seal's thread returned before its segments were
-    /// in place, and where a seal handed before the drain's is still in
-    /// flight. The work is what `drain` does, named as it names it: a
-    /// merge to join, and a level-0 piece to partition. A merge holds a
-    /// level-0 input while it runs, so the piece is what a store reaching
-    /// here shows, and the two are asked apart all the same, as the joins
-    /// they are.
+    /// strict one from where this left the queue, where the drain still has
+    /// work, where the seal's thread returned before its segments were in
+    /// place, and where a seal handed before the drain's is still in flight.
+    /// The work is what `drain` does, named as it names it: a merge to join,
+    /// and a level-0 piece to partition. A merge holds a level-0 input while
+    /// it runs, so the piece is what a store reaching here shows, and the two
+    /// are asked apart all the same, as the joins they are.
     pub(super) fn drain_early(&mut self) -> Result<bool> {
         if self.sealing.len() != 1 || self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
             return Ok(false);

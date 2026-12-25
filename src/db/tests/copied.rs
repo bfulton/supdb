@@ -307,11 +307,13 @@ fn a_copy_lies_where_the_files_huge_pages_do() {
         // the reservation begins.
         let file = std::fs::File::open(&path).unwrap();
         file.sync_all().unwrap();
+        copy.advise_dontneed();
+        fresh.advise_dontneed();
+        drop(fresh);
         // SAFETY: an advice on a descriptor this test owns.
         unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
         let (off, tail) = (len as u64 / 2, len - len / 2);
         let share = || copy.resident_share(off, tail).unwrap();
-        drop(fresh);
         if share() == 0.0 {
             assert_eq!(copy.advise_willneed(off, usize::MAX), tail);
             crate::bytes::wait_for_with(|| share() == 1.0, || format!("{len}: {}", share()));

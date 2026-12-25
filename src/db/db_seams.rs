@@ -1694,8 +1694,17 @@ impl Db {
         })
     }
 
+    /// A test's: whether a read may ask, or has asked, for the segments of a
+    /// flush answered early (`Reader::ask_copy`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn copy_ask_open(&self) -> bool {
+        self.shared.copy_ask.load(AtomicOrdering::Acquire) != COPY_SHUT
+    }
+
     /// A test's: how long a flush's names wait for a read to ask for its
-    /// segments before their sync (`Maint::names_wait`).
+    /// segments before their sync (`Maint::names_wait`), which the loop then
+    /// sleeps out where nothing wakes it.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_names_wait(&self, wait: std::time::Duration) {

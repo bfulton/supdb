@@ -1007,7 +1007,9 @@ impl MmapBytes {
     /// the move, the range is a hole, which any thread's next mapping may be
     /// given: the file is mapped there at once, and where that is refused
     /// too the process ends, since a read would go on over a hole or over
-    /// another's bytes.
+    /// another's bytes. Told apart by whether the range is mapped whole, so
+    /// another thread's mapping given all of a hole in the moment between is
+    /// not told from the copy.
     pub(crate) fn file_back(&self) {
         #[cfg(target_os = "linux")]
         if let Some(c) = &self.copy {

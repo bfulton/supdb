@@ -917,7 +917,10 @@ fn a_segment_no_copy_is_taken_of_waits_for_its_sync() {
         drop(s);
         let _ = std::fs::remove_dir_all(&d);
     }
+    // Nor in a store whose segments are no files of their own, where no read
+    // may ask for one: the first is the control.
     let shapes = [
+        ("files", files()),
         (
             "one-file",
             Options {
@@ -944,8 +947,16 @@ fn a_segment_no_copy_is_taken_of_waits_for_its_sync() {
             db.append(&key((n * 171) % KEYS), &val((n * 171) % KEYS));
         }
         db.commit().unwrap();
+        db.set_names_wait(std::time::Duration::from_secs(120));
+        db.hold_seal_sync(true);
+        let _release = db.release_seal_after(std::time::Duration::from_secs(30));
         db.flush().unwrap();
+        assert_eq!(db.seal_waits().drains_early, 1, "premise: {name}");
+        let lends = name == "files" && cfg!(target_os = "linux");
+        assert_eq!(db.copy_ask_open(), lends, "{name}");
+        db.hold_seal_sync(false);
         common::wait_for("the landing", || !db.in_flight().0);
+        assert!(!db.copy_ask_open(), "{name}");
         assert_eq!(db.seal_waits().landings_copied, 0, "{name}");
         assert!(wrong(&db.reader().unwrap(), KEYS).is_empty(), "{name}");
         drop(db);

@@ -2184,12 +2184,12 @@ pub struct Options {
     /// take over from the table before their syncs have returned, where
     /// reads ask for it: some tens of them by one handle over that table
     /// have the segment work read the segments back into memory, their
-    /// ordered indexes with them, and readers are lent the copies, each held to its file's
-    /// checksums, or its blocks to their writer's where the store keeps
-    /// none, and once every sync has answered `Ok` the files are put in
-    /// the copies' places under them. Where a sync fails the copies stay
-    /// for as long as a reader has the segments, and the failure is kept as
-    /// any seal's is. Waited for instead, the reads after a load were the
+    /// ordered indexes with them, and readers are lent the copies, each held
+    /// to its file's checksums, or its blocks to their writer's where the
+    /// store keeps none, and once every sync has answered `Ok` the files are
+    /// put in the copies' places under them. Where a sync fails the copies
+    /// stay for as long as a reader has the segments, and the failure is
+    /// kept as any seal's is. Waited for instead, the reads after a load were the
     /// table's for the tens of milliseconds a device takes over the segment;
     /// made unasked, the copies were a tenth of a load nobody read after.
     /// Not for segments past one `seal_bytes` together, nor where the room

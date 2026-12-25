@@ -309,8 +309,9 @@ them as the owner's word, whatever else its brief says.
   fdatasync. A seal writes a temp name, renames, fsyncs, publishes, then
   writes the manifest slot: a reader is given bytes from memory, or from a
   file whose sync has returned `Ok`; reads behind a flush answered early have
-  its segments published ahead of the fsyncs, from copies in memory. No manifest is written while a seal is
-  between its publish and its end, and seals land in the order handed. Replay
+  its segments published ahead of the fsyncs, from copies in memory. No
+  manifest is written while a seal is between its publish and its end, and
+  seals land in the order handed. Replay
   applies a batch whole or not at all. A run of ordered ingest takes
   sequence numbers, the open walks frames and runs as one history, a sync
   that acknowledges covers everything written before it, a run's temp name
