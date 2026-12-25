@@ -209,7 +209,8 @@ writes only the second, each held to be some thread's last. Each write's value
 is drawn from a pool of some eight million, and the draws are made again after
 the clock, so no pass records what it writes. The reads stand where they can
 warm no phase: before a read-through of the store, or after the last count
-taken of it. A pass of `bench long` is held to its counts alone.
+taken of it. A pass of `bench long` and the mix of the memory passes are held to
+their counts alone.
 
 ### YCSB
 

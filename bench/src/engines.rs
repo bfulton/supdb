@@ -13700,7 +13700,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[cfg(faster)]
     fn sixteen(i: u64) -> [u8; 16] {
         format!("{i:016}").into_bytes().try_into().unwrap()
     }

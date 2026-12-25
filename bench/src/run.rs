@@ -8826,6 +8826,8 @@ fn threaded_mix_in<const N: usize, const CUT: bool>(
     let counting = std::env::var_os("SUPDB_THREADED_COUNTERS").is_some();
     let openers = e.thread_writers(threads)?;
     let barrier = std::sync::Barrier::new(threads + 1);
+    #[cfg(test)]
+    let after = crate::cut::AFTER.get();
     type Counts = Vec<(&'static str, u64)>;
     type Timed = Result<(Instant, Instant, u64, bool, u64, u64, Counts), String>;
     let results: Vec<Timed> = std::thread::scope(|s| {
@@ -8837,6 +8839,8 @@ fn threaded_mix_in<const N: usize, const CUT: bool>(
                 let share = share(ops, threads, i);
                 let seed = thread_seed(seed, i);
                 s.spawn(move || -> Timed {
+                    #[cfg(test)]
+                    crate::cut::AFTER.set(after);
                     // Every thread reaches the barrier whatever opening
                     // did, as in `threaded`.
                     let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(open))
@@ -13145,6 +13149,127 @@ mod tests {
             assert_eq!(got.is_err(), stale, "{got:?}");
             e = Keeps::new(None);
             load(&mut e, size, &plan, &payload, Batch::flush, |i| i).unwrap();
+        }
+    }
+
+    /// A mix the run's limit cut short is held to the writes it made and no
+    /// more: a store that kept each of them passes, and draws made again for
+    /// an operation more or fewer refuse it. So of the mixes one after
+    /// another, each over the inserts the cut ones before it left, and of
+    /// several threads' at once, each cut at its own operation.
+    #[test]
+    fn a_mix_cut_short_is_held_to_the_writes_it_made() {
+        use crate::wrote::tests::Keeps;
+        struct Uncut;
+        impl Drop for Uncut {
+            fn drop(&mut self) {
+                crate::cut::AFTER.set(None);
+            }
+        }
+        let _uncut = Uncut;
+        // Few enough keys that each is read, and most written before.
+        let (size, ops, cut) = (200u64, 3_000u64, 700u64);
+        let plan = Plan::new(Scale::Quick, vec![], size, 4);
+        let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
+        let km = plan.keymap(size);
+        let loaded = || {
+            let mut e = Keeps::new(None);
+            load(&mut e, size, &plan, &payload, Batch::flush, |i| i).unwrap();
+            e
+        };
+        let hold =
+            |wrote: &mut Wrote, e: &mut Keeps| wrote.hold(e, "keeps", size, "", |k| key_of(&km, k));
+        let mut counting = Counting::new(None, Path::new("."), None).unwrap();
+        for (family, salt) in [(&MIX100, 0), (&MIX100S, MIX100S_SEED_SALT)] {
+            for w in family {
+                // The operations up to and with the last write of the cut
+                // mix, and with the first past it.
+                let upto = |made: u64| {
+                    let mut writes = Vec::new();
+                    let draws = Wrote::new(size, &payload).draws();
+                    mix_writes(w, salt, size, ops, made, 0, draws, |w| writes.push(w));
+                    writes
+                };
+                let kept = upto(cut);
+                if kept.is_empty() {
+                    continue;
+                }
+                let fewer = (0..cut).rev().find(|&n| upto(n).len() < kept.len());
+                let more = (cut..ops).find(|&n| upto(n).len() > kept.len());
+                let (fewer, more) = (fewer.unwrap(), more.unwrap());
+                crate::cut::AFTER.set(Some(cut));
+                let mut e = loaded();
+                let mut inserted = 0;
+                let (made, _) = one_mix(
+                    &mut e,
+                    "keeps",
+                    "mix",
+                    w,
+                    salt,
+                    size,
+                    &km,
+                    ops,
+                    0.0,
+                    &mut inserted,
+                    &payload,
+                )
+                .unwrap();
+                crate::cut::AFTER.set(None);
+                assert_eq!(made, cut, "{}", w.0);
+                for (of, stands) in [(made, true), (more, false), (fewer, false)] {
+                    let mut wrote = Wrote::new(size, &payload);
+                    // The load's values, which a write not drawn leaves.
+                    wrote.owe({
+                        let w = *w;
+                        move |wrote| {
+                            let draws = wrote.draws();
+                            let mut vrng = Rng::new(0xE1);
+                            for i in 0..size {
+                                wrote.put((i, draws.next(&mut vrng)));
+                            }
+                            mix_writes(&w, salt, size, ops, of, 0, draws, |w| wrote.put(w));
+                        }
+                    });
+                    let got = hold(&mut wrote, &mut e);
+                    // A key inserted by the write left out is not asked for.
+                    let unseen = of == fewer && w.3 > 0;
+                    assert_eq!(got.is_ok(), stands || unseen, "{} {of}: {got:?}", w.0);
+                }
+            }
+            crate::cut::AFTER.set(Some(cut));
+            let (mut e, mut wrote, mut inserted) = (loaded(), Wrote::new(size, &payload), 0);
+            mix_family(
+                &mut e,
+                "keeps",
+                "mix",
+                family,
+                salt,
+                size,
+                &km,
+                ops,
+                0.0,
+                &mut inserted,
+                &payload,
+                &mut counting,
+                &mut wrote,
+            )
+            .unwrap();
+            crate::cut::AFTER.set(None);
+            assert!(hold(&mut wrote, &mut e).unwrap() > 100);
+        }
+        for &(name, mix, dist) in &THREADED {
+            crate::cut::AFTER.set(Some(cut));
+            let mut e = loaded();
+            let got = threaded_mix(
+                &mut e, name, 3, ops, size, &km, 0xAB, mix, dist, &payload, 0.0,
+            )
+            .unwrap();
+            crate::cut::AFTER.set(None);
+            assert_eq!(got.each, [cut; 3], "{name}");
+            let mut wrote = Wrote::new(size, &payload);
+            let each = got.each;
+            wrote.owe(move |wrote| threads_writes(size, 0xAB, mix, dist, each, wrote));
+            assert!(hold(&mut wrote, &mut e).unwrap() > 50);
         }
     }
 
