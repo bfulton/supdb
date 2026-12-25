@@ -631,12 +631,16 @@ scan_at_probe::scans
 # A scan past memory asks for its pages together, before it reads the first.
 # What finds whether they are in memory (`ZFile::ask_pays`) and numbers them
 # is three functions, for one scan in 256 pages of them, and over a stride run
-# the keys its place is found by, decoded and compared; what a scan carries
-# of its ask is fifty instructions of `Reader::scan`, and one of a scan the
-# raw form serves. Beside the block cache it is about ninety over six
-# functions, fifty of it `scan_seek_z` and `scan_run_z`, which are new and out
-# of line, so that their whole count reads as a gain. Every probe's whole
-# count of a scan is under its base's.
+# the keys its place is found by, decoded and compared. With what it carries of
+# its ask `Reader::scan` stands by itself again, where the base has it in
+# `supdb_range`: its whole count reads as a gain, 197 to 525, and of that 185 to
+# 450 is what `supdb_range` lost, 12 more over raw records and 72 to 75 over the
+# compact and the stride form. Beside the block cache it is about a hundred and
+# ten over six functions, fifty of it `scan_seek_z` and `scan_run_z`, which are
+# new and out of line, so that their whole count reads as a gain. A scan of raw
+# records counts 5.6 more in all, 0.07% of a hundred keys', one of either form
+# at least 190 fewer, and the probe's round over keys not sealed 3.5 an
+# operation, 0.17%.
 +scan_long_s: supdb::bytes::MmapBytes::resident_share 34.6
 +scan_long_z,scan_long_zc: supdb::bytes::MmapBytes::resident_share 26.2
 +scan_s: supdb::bytes::MmapBytes::resident_share 1.19
@@ -646,12 +650,12 @@ scan_at_probe::scans
 +scan,scan_long: supdb::db::Reader::build_ctx 1.01 adds
 +scan_long_zc,scan_zc: supdb::db::Reader::build_ctx 0.52
 +scan_long_zc,scan_zc: supdb::db::Reader::cache_scan 16.1
-+scan_long_s: supdb::db::Reader::scan 53.2
-+scan_long_z: supdb::db::Reader::scan 53.4
-+scan_long_zc: supdb::db::Reader::scan 24.7
-+scan_s,scan_z: supdb::db::Reader::scan 50.2
-+scan_zc: supdb::db::Reader::scan 23.1
-+work: supdb::db::Reader::scan 0.85 adds
++scan,scan_long: supdb::db::Reader::scan 197.1
++scan_long_s,scan_long_z: supdb::db::Reader::scan 525.2
++scan_long_zc: supdb::db::Reader::scan 364.3
++scan_s,scan_z: supdb::db::Reader::scan 521.2
++scan_zc: supdb::db::Reader::scan 362
++work: work_probe::round 3.5 adds
 +scan_long_zc: supdb::db::Reader::scan_run_z 25.1
 +scan_zc: supdb::db::Reader::scan_run_z 24.5
 +scan_long_zc: supdb::db::Reader::scan_seek_z 27.7

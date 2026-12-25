@@ -500,7 +500,9 @@ scans had faulted. Against that engine (`60ed0fcf`), two builds paired:
   load,read,read-threaded,scan,scan-threaded,scan-mixed,mixes,mixes-scrambled
   --ops-div 110 --keys numbered" sh bench/scripts/pair-gate.sh 60ed0fcf`, at
   `0b5f9c7f`. With passes 22 times as long (`--passes load,mixes --ops-div 5`)
-  E reads 1.34x and the other mixes 0.95-1.02x.
+  E reads 1.34x and the other mixes 0.95-1.02x. Over `57feb118`, whose walks
+  read each record once, scans read 1.88x, 1.43x and 1.46x and E 1.42x, the rest
+  0.96-1.02x: `PAIR_ROUNDS=8` and no `mixes`, at `d47e7210`.
 - Under 1 GiB (`--bound 1073741824 --ops-div 5 --keys ids`) scans read 1.20x and
   1.19x on two and three threads once the mixes have added to the store, and
   level before, when they read nothing from the disk. The loads are level, 1.03x
@@ -514,10 +516,18 @@ scans had faulted. Against that engine (`60ed0fcf`), two builds paired:
 - What is saved is a wait and a call into the kernel, not the bytes, so a reader
   that does more with a scan gains less: MySup's ranges of a hundred rows, at
   220-310 µs each, read 1.00-1.07x (its `bench/runs/m2-turns-ranges`).
-- In memory no test reads slower: of 44, over `supdb`, `supdb-nocache` and
-  `supdb-nozpages` at thirty to three hundred thousand keys, the lowest reads
+- In memory the duet reads no test slower: of 44, over `supdb`, `supdb-nocache`
+  and `supdb-nozpages` at thirty to three hundred thousand keys, the lowest reads
   0.99x, and a loss of 5.2% is ruled out for all, of 3% for all but ten rates.
   `PERF_BASE=60ed0fcf sh bench/scripts/duet.sh all TEST...`, at `0b5f9c7f`.
+- Mix E in memory pays about 1%. Over `57feb118` none of 20 tests reads slower
+  by the duet's rule, but E, unsettled there, reads 0.990x, 0.987x to 0.994x,
+  over 340 pairs more at thirty to three hundred thousand keys; the scan passes
+  and the loads read level. A scan runs within 0.3% of the instructions it did,
+  and no function takes longer: a third of the loss is what a scan carries of
+  its ask, and the rest lies in no one place. `duet.py collect BASE HEAD OUT
+  --runs 60 supdb:mixes:30000 supdb:mixes:300000
+  supdb:mixes-scrambled:100000`, at `d47e7210`.
 - An ask at every scan, with no look (`Options::zpages_scan_prefetch`), stays
   off: in memory it reads scans 0.92-0.95x on one thread and 0.86-0.87x on two
   and three. `pair.sh supdb-nocachezpages supdb-nocachezpagesprefetch 1000000
