@@ -164,12 +164,7 @@ fn a_reading_short_of_room_asks_the_idle_blocks_back() {
                 ..Options::default()
             })),
         }
-        let wanted = sh.trim_wanted.swap(false, AtomicOrdering::Relaxed);
-        assert_eq!(
-            sh.trim_for_room.swap(false, AtomicOrdering::Relaxed),
-            wanted
-        );
-        wanted
+        sh.idle_wanted.swap(false, AtomicOrdering::Relaxed)
     };
     idle(own, IDLE_LEAST - (256 << 10));
     assert!(!asked(Some(0)) && !asked(None), "a few");
@@ -180,6 +175,25 @@ fn a_reading_short_of_room_asks_the_idle_blocks_back() {
     assert!(asked(None), "by the store's own reading");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The trim thread gives the idle blocks it is asked for, whatever the
+/// stride, and looks at the allocator for no such ask.
+#[test]
+fn an_ask_for_the_idle_blocks_is_answered_without_a_look() {
+    for stride in [1 << 40, 0] {
+        let (db, d) = fixture("form-blocks-answer", Upkeep::Inline, stride);
+        let sh = db.shared.clone();
+        start_trim_thread(&sh, stride, sh.trimmer.lock().unwrap());
+        crate::bytes::wait_for("the trim thread", || sh.trim_thread.get().is_some());
+        let looks = sh.trim_begun.load(AtomicOrdering::Acquire);
+        idle(sh.own(), IDLE_LEAST);
+        sh.idle_for_room(0);
+        crate::bytes::wait_for("the idle blocks given", || sh.own().forms_idle() == 0);
+        assert_eq!(sh.trim_begun.load(AtomicOrdering::Acquire), looks);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// The segment work's loop looks again on its clock while the pool holds an

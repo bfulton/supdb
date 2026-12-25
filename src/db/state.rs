@@ -1635,6 +1635,9 @@ pub(super) struct Shared {
     /// for but what turnover lets stand (`Trim::rest`); or that of a store about to go quiet, whose freed memory
     /// nothing is about to take again (`TrimFor`).
     pub(super) trim_for_room: std::sync::atomic::AtomicBool,
+    /// The forms' pool's idle blocks alone asked back
+    /// (`Shared::idle_for_room`), with no look at the allocator.
+    pub(super) idle_wanted: std::sync::atomic::AtomicBool,
     pub(super) trim_for_quiet: std::sync::atomic::AtomicBool,
     /// The bytes of forms the callers' handles left as they went
     /// (`Reader::leave_forms`) since the segment work last looked at what
@@ -2250,6 +2253,11 @@ pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, s
         let refills = taken(&shared.trim_refills);
         let quiet = taken(&shared.trim_for_quiet) || refills;
         shared.free_given();
+        if shared.idle_wanted.swap(false, AtomicOrdering::AcqRel) {
+            if let Some(pool) = shared.own().formed() {
+                pool.release();
+            }
+        }
         if looks {
             shared.trim_begun.fetch_add(1, AtomicOrdering::Release);
             while shared.trim_hold.load(AtomicOrdering::Acquire)
@@ -2319,7 +2327,7 @@ pub(super) fn start_trimmer(shared: &std::sync::Arc<Shared>, opts: &Options) {
 
 /// `start_trimmer` whatever the stride: one of zero asks no look of the
 /// thread, which frees what it is handed all the same (`Freer`).
-fn start_trim_thread(
+pub(super) fn start_trim_thread(
     shared: &std::sync::Arc<Shared>,
     stride: usize,
     mut slot: std::sync::MutexGuard<'_, TrimSlot>,
@@ -3489,8 +3497,8 @@ pub(super) const PANIC_SETTLE: u8 = 2;
 #[cfg(test)]
 pub(super) const PANIC_AHEAD: u8 = 4;
 
-/// The idle bytes of the forms' pool a room is asked for: under it a trim's
-/// look costs more than the pages are worth.
+/// The idle bytes of the forms' pool asked back for a room: fewer wait for
+/// the pool's look.
 pub(super) const IDLE_LEAST: u64 = 16 << 20;
 
 impl Shared {
@@ -3515,24 +3523,18 @@ impl Shared {
     /// the `room` a reading of the memory leaves. A form is built in an idle
     /// block before it takes a page of the kernel's, so a store with room
     /// keeps them to the pool's look (`FormPool::look`), a second and more;
-    /// in one without, the page cache is evicted for blocks nobody has.
+    /// in one without, the page cache is evicted for blocks nobody has. The
+    /// trim thread gives them and takes no look at the allocator for them;
+    /// one that has not started takes the ask as it does.
     pub(super) fn idle_for_room(&self, room: u64) {
         let idle = self.own().forms_idle();
-        if idle >= IDLE_LEAST && idle > room / 2 {
-            self.ask_trim_for_room();
-        }
-    }
-
-    /// The trim thread asked for what a room is short by (`TrimFor::Room`),
-    /// once until it has taken the ask. One that has not started takes it as
-    /// it does.
-    pub(super) fn ask_trim_for_room(&self) {
-        if self.trim_for_room.swap(true, AtomicOrdering::AcqRel) {
+        if idle < IDLE_LEAST || idle <= room / 2 {
             return;
         }
-        self.trim_wanted.store(true, AtomicOrdering::Release);
-        if let Some(t) = self.trim_thread.get() {
-            t.unpark();
+        if !self.idle_wanted.swap(true, AtomicOrdering::AcqRel) {
+            if let Some(t) = self.trim_thread.get() {
+                t.unpark();
+            }
         }
     }
 

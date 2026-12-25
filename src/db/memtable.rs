@@ -1003,7 +1003,11 @@ pub(super) fn room_reread(
     if room.fell.swap(false, AtomicOrdering::Relaxed) && opts.forms_trim_bytes > 0 {
         start_trimmer(shared, opts);
         shared.room_trim_asks.fetch_add(1, AtomicOrdering::Relaxed);
-        shared.ask_trim_for_room();
+        shared.trim_for_room.store(true, AtomicOrdering::Release);
+        shared.trim_wanted.store(true, AtomicOrdering::Release);
+        if let Some(t) = shared.trim_thread.get() {
+            t.unpark();
+        }
     }
 }
 
