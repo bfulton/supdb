@@ -516,10 +516,14 @@ impl Seg {
     ///
     /// `whole`, of a segment that may hold the records of a file about to go
     /// (`Db::may_hold`), every byte a read could need is read, and how many is
-    /// the answer beside: its value blocks, and under a cipher its key
-    /// section, whose check is its chunks' tags and is left to the reads
-    /// otherwise (`Bytes::authenticated`). `rest` is called between the reads
-    /// for the thread's hold on the cache. Not under `KeyCheck::Never`.
+    /// the answer beside: its value blocks, and under a cipher the whole file,
+    /// whose check is its chunks' tags and is left to the reads otherwise
+    /// (`Bytes::authenticated`). `rest` is called between the reads for the
+    /// thread's hold on the cache. Not under `KeyCheck::Never`.
+    ///
+    /// And no segment passes while the store's cache keeps a failure
+    /// (`vault::check`): a read may take what it was not lent for what is not
+    /// there.
     #[cold]
     #[inline(never)]
     pub(super) fn check(
@@ -551,6 +555,7 @@ impl Seg {
         if !Db::holds_keys_of(dir, name, Db::name_fits) {
             return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
         }
+        vault::check(dir)?;
         Ok((row == KeyRow::Verify, read))
     }
 
