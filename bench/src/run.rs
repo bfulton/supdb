@@ -4498,9 +4498,10 @@ pub(crate) fn answered(
 /// name.
 ///
 /// In a duet each side makes as many more first, and `READ_LEAD` at least, in
-/// no count and no rate. The two stores share one cache, and the side whose load ended last has pushed
-/// the other's out of it. The sides do not meet again after them: the one
-/// that came last to that meeting would have been alone with the cache.
+/// no count and no rate. The two stores share one cache, and the side whose
+/// load ended last has pushed the other's out of it. The sides do not meet
+/// again after them: the one that came last to that meeting would have been
+/// alone with the cache.
 #[allow(clippy::too_many_arguments)]
 fn read_phase_w<const N: usize>(
     e: &mut dyn Engine,
