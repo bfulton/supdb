@@ -1320,8 +1320,9 @@ pub struct Options {
     /// machine's memory -- with forms counted by their buffers' capacity,
     /// as `forms_to_fit` counts them. Below the budget the cache is the
     /// unbounded one exactly: the commit's fill, the tables called
-    /// complete, no per-block bookkeeping. The first time it passes the
-    /// budget it binds, for the store's life: a shed drops the writer's
+    /// complete, no per-block bookkeeping. Where it passes the budget and
+    /// the memory leaves none to grow into it binds, until there is room for
+    /// what it held then and a quarter: a shed drops the writer's
     /// claim that its tables are complete (a reader finds the shed block's
     /// mark and builds it), the bookkeeping the shed chooses by starts,
     /// the commit's fill stops, and forms are built and grown to fit with
@@ -1380,7 +1381,7 @@ pub struct Options {
     /// cache, and a block's copy stands in for its records for every scan:
     /// at three million keys under 1 GiB the lag sweep's full rewrite bound
     /// the budget twenty to sixty megabytes short of a copy for every block,
-    /// the fill and its conversions stop for good at a bind, and the pass
+    /// the fill and its conversions stop while it is bound, and the pass
     /// after it walked a quarter of its blocks as sparse forms over records
     /// the bound had pushed out, 410-520 ms where the arm with no budget
     /// read it in 30 and LMDB in 23-35. A point read needs the records a
