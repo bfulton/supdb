@@ -225,6 +225,7 @@ pub struct WalHeld {
     pub dropped: u64,
     /// Bytes written to the log's file by a spill, and the spills.
     pub spilled: u64,
+    /// The spills those bytes were written by.
     pub spills: u64,
     /// The page headers the log's writes laid (`WAL_PAGED`), under every
     /// policy: a file's page 0 header, written with the file's own, is

@@ -128,6 +128,7 @@ pub trait Bytes {
     /// Total length of the object.
     fn len(&self) -> u64;
 
+    /// Whether the object holds no byte.
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
