@@ -903,8 +903,8 @@ if anchored; then echo "cost-red: D's edit applies"; rm -rf "$R/h"; return 0; fi
 shown D
 [ "$st" = 1 ] || fail "D: the job exited $st over opens that copy what they had dropped"
 tail -1 "$R/D.log" | grep -qx 'cost: RED' || fail "D: the verdict line is not cost: RED"
-grep -q ':supdb::db::vault::copied_anew ' "$R/w/out/head.merge.self" || fail "D: the head's opens copied no file"
-grep -q ':supdb::db::vault::copied_anew ' "$R/w/out/base.merge.self" && fail "D: the base's opens copied a file"
+grep -q ':supdb::db::vault::made_anew' "$R/w/out/head.merge.self" || fail "D: the head's opens copied no file"
+grep -q ':supdb::db::vault::made_anew' "$R/w/out/base.merge.self" && fail "D: the base's opens copied a file"
 grep -q 'HOT GAINED: ' "$R/D.log" || fail "D: the verdict was not of a function that gained"
 echo "cost-red: D ok"
 rm -rf "$R/h"

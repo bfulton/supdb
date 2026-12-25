@@ -4117,39 +4117,41 @@ fn damage_a_header_names_is_refused_beside_an_empty_temp_name_and_nothing_touche
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// What an open replays is named by the log's headers as soon as this life
-/// has made it durable: damage in a commit synced before a reopen is
-/// refused once one commit stands behind the sync that covered it, as it is
-/// without the reopen. Under `Always` the open itself is that sync; under
-/// `EveryN` the first `sync` is, with nothing written since the open, or the
-/// open where it synced the log to cut a torn tail; and where it left the
-/// tail and began the next file, that sync chains the file over the first,
-/// whose damage is then a gap before the next one's records.
+/// What an open replays and no sync had covered is named by the log's headers
+/// as soon as this life has made it durable, and damage in it is refused from
+/// then on. Under `Always` the open itself is that sync; under `EveryN` the
+/// first `sync` is, with nothing written since the open, or the open where it
+/// synced the log to cut a torn tail; and where it began the next file, behind
+/// a tail it left or commits it holds in doubt, that sync chains the file over
+/// the first, whose damage is then a gap before the next one's records.
 #[test]
-fn damage_in_a_commit_replayed_and_synced_is_refused_past_one_commit() {
+fn damage_in_a_commit_replayed_and_synced_is_refused() {
     let count = SyncPolicy::EveryN(u32::MAX);
-    for (what, reopened, syncs) in [
+    let ways = [
         ("always", SyncPolicy::Always, false),
         ("by count", count, true),
         ("torn tail", count, true),
         ("torn tail, the next file begun", count, true),
-    ] {
+    ];
+    let each = |&open_in_doubt: &bool| ways.map(|way| (open_in_doubt, way));
+    for (open_in_doubt, (what, reopened, syncs)) in common::doubts().iter().flat_map(each) {
         let d = scratch("named-replayed");
-        let begun = what.ends_with("begun");
+        let begun = what.ends_with("begun") || open_in_doubt && what != "torn tail";
         let opts = |sync| Options {
             sync,
             seal_bytes: 8 << 20,
             direct_ingest: false,
             // An open whose segment work is the writer's cuts the tail.
             publish_in_background: what != "torn tail",
+            open_in_doubt,
             ..common::options()
         };
-        let mut db = Db::create(&d, opts(SyncPolicy::Explicit)).unwrap();
+        let mut db = Db::create(&d, opts(count)).unwrap();
         for i in 0..1_000 {
             db.put(&key(i), &VALUE);
             db.commit().unwrap();
         }
-        db.sync().unwrap();
+        assert_eq!(db.wal_durable().1, 0, "premise: no sync covered any of it");
         db.crash();
         let log = d.join(&names(&d, "wal-")[0]);
         if what.starts_with("torn tail") {
@@ -4162,6 +4164,8 @@ fn damage_in_a_commit_replayed_and_synced_is_refused_past_one_commit() {
         }
         let was = std::fs::read(&log).unwrap().len();
         let mut db = Db::open(&d, opts(reopened)).unwrap();
+        let in_doubt = open_in_doubt && what != "torn tail";
+        assert_eq!(db.seal_waits().doubted, u64::from(in_doubt), "{what}");
         if what == "torn tail" {
             let is = std::fs::read(&log).unwrap().len();
             assert!(is < was, "premise: the open cut the tail");
@@ -4181,7 +4185,7 @@ fn damage_in_a_commit_replayed_and_synced_is_refused_past_one_commit() {
         std::fs::write(d.join(&wals[0]), &bad).unwrap();
         match Db::open(&d, opts(reopened)) {
             Ok(db) => panic!(
-                "{what}: opened with {} of 1,001 synced commits",
+                "{what}, {open_in_doubt}: opened with {} of 1,001 synced commits",
                 (0..=1_000)
                     .filter(|&i| !values(&db, &key(i)).is_empty())
                     .count()

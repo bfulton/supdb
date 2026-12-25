@@ -123,9 +123,11 @@ A number in a name of a log, a spare, a run or a `cov-` range is written with ex
 | `direct-<id>.tmp` | `direct-{id:08}.tmp` | A run of ordered ingest (section 7). An empty file of this name is the next run's spare. | directory |
 | `cov-<a>-<b>` | `cov-{a:016}-{b:016}` | A run that an open took holds the sequences `[a, b)`. Its bytes are in section 7.7. | directory |
 | `seal-<id>.tmp`, `compact-<id>.tmp` | `{id:08}` | A segment before its rename. The open removes it. | extent |
+| `seal-held.tmp`, `seal-asked.tmp` | literal | A log file, a slot or an index being made anew, before its rename. The open removes it. | directory |
 | `<name>.tmp` | any name above | A file before its rename. The open removes it. | as the name |
 | `zpg-dead-<n>.zpg` | `zpg-dead-{n:08}.zpg` | A retired form file awaiting removal. | extent |
 | `dir-lost` | literal | Marks a failed directory sync. Empty. | directory |
+| `dir-lost-seal-held`, `dir-lost-seal-asked` | literal | Mark a file made anew whose name no directory sync has covered yet: a second name of it, or empty where links are refused. | directory |
 | `<name>.guard` | any name | A hard link made after a failed directory sync. | directory |
 | `store.one` | literal | The data file of a store in one file (section 4). In a store of files, the open removes it. | directory |
 | `manifest.prev-*` | prefix | A spare slot of a manifest shape this release does not write. The open removes it. | directory |
@@ -374,9 +376,9 @@ Page header:
 
 Page 0's header is written once more where the file began behind a run that closed unsynced (`WAL_LOOSE_RUN`), or behind such a file no sync had covered (`WAL_LOOSE`). The first sync that covers the run writes the chained kind and, in the same sector, a page header whose `durable` is at least the sequence the run ends at.
 
-The header of the last page is written again in place, alone or with the write that begins in its page, to name more.
+The header of the last page is written again in place, alone or with the write that begins in its page, to name more. A write that begins in page 0, and one of either header there, starts at offset 0 and lays both headers.
 
-The frame walk does not read page headers. It skips them by position. Their only use is the open's check that no header that verifies names a `durable` past the history the walk reached (section 5.6).
+The frame walk does not read page headers. It skips them by position. An open uses their `durable` twice. No header that verifies may name one past the history the walk reached (section 5.6). And after a crash an open takes what the first and the last header of a file name as on the device, and what none names as not known to be.
 
 Example: id 7, page 1, `durable` 5 gives `53 55 50 47 05 00 00 00 00 00 00 00 98 6d 7a 7c`.
 
@@ -1134,7 +1136,7 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | `LOCK` | Whole file | Empty | ignored, under the rule below |
 | log | Byte 7 bits other than the kind and `0x10` | 0 | refused if set |
 | log | Record frame `crc` | 0 | checked zero, inside a batch that verifies: non-zero refuses the open |
-| log | Page header, whole | Written | used: a header that verifies has its `durable` held to the walk's end (section 5.6) |
+| log | Page header, whole | Written | used: a header that verifies has its `durable` held to the walk's end, and an open after a crash takes what it names as on the device (sections 5.2, 5.6) |
 | log | Zeros past the end | 0 | used: read as `len` 0, which stops the walk |
 | log | uvarint `klen` minimal form | Minimal | ignored, under a checksum |
 | segment | Superblock field 1 `history_from` | = generation | ignored, under a checksum |

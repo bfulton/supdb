@@ -256,6 +256,18 @@ pub fn serves_the_log_it_finds_under_the_switch(name: &str, o: &supdb::Options) 
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The ways a store opens after a crash: asking the device first what it holds
+/// of the log, and, where the platform has the calls for it, in doubt of it
+/// (`Options::open_in_doubt`), which begins a log file behind those it found.
+/// A test that names the file a life after a crash writes runs both.
+#[allow(dead_code)]
+pub fn doubts() -> &'static [bool] {
+    match cfg!(all(target_os = "linux", not(supdb_emulated))) {
+        true => &[false, true],
+        false => &[false],
+    }
+}
+
 /// `o` with every record an open replays laid in the live table, whatever
 /// the switch says (`found_log_bytes`).
 #[allow(dead_code)]

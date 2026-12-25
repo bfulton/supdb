@@ -1063,9 +1063,9 @@ pub struct Supdb {
     /// The syncing pace at five basis points of the store's keys where
     /// `Options::upkeep_pace_syncs_bp` ships 25. `supdb-pacesyncs5`.
     pacesyncs5: bool,
-    /// Every record of the log an open finds laid in its live table
-    /// (`Options::found_log_bytes` at `usize::MAX`), the shape before a
-    /// log was read where it lies. `supdb-replay`, and
+    /// Every record of the log an open finds laid in its live table, once it
+    /// has noted them all (`Options::found_log_bytes` at `usize::MAX`), and
+    /// none read where it lies. `supdb-replay`, and
     /// `supdb-ingestreplay` buffered.
     replay: bool,
     /// The log and the slots of a killed store taken from the device before an
@@ -1662,9 +1662,9 @@ struct Policy {
     /// The syncing pace at five basis points of the store's keys where
     /// `Options::upkeep_pace_syncs_bp` ships 25. `supdb-pacesyncs5`.
     pacesyncs5: bool,
-    /// Every record of the log an open finds laid in its live table
-    /// (`Options::found_log_bytes` at `usize::MAX`), the shape before a
-    /// log was read where it lies. `supdb-replay`, and
+    /// Every record of the log an open finds laid in its live table, once it
+    /// has noted them all (`Options::found_log_bytes` at `usize::MAX`), and
+    /// none read where it lies. `supdb-replay`, and
     /// `supdb-ingestreplay` buffered.
     replay: bool,
     /// The log and the slots of a killed store taken from the device before an
@@ -3948,7 +3948,7 @@ impl Supdb {
     }
 
     /// `supdb` whose opens lay every record of the log they find in the live
-    /// table (`Options::found_log_bytes`), the shape before.
+    /// table (`Options::found_log_bytes`) and read none where it lies.
     pub fn create_replay(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,

@@ -226,11 +226,11 @@ the next sequence number in one count for the store's whole history, so a
 manifest says what it covers with one number. The same writes go to the
 **live table**, the active memtable, which is a hash table.
 
-The log is laid in 4,096-byte pages. Each page begins with a header that
-names the sequence a sync had made durable when the page was begun. That
-tells damage from a torn tail at open: a commit that a header names was
-durable, so losing it is damage and the open refuses, while the last commit
-may have been torn by the crash and ends the log before it.
+The log is laid in 4,096-byte pages, each beginning with a header that names
+the sequence a sync had made durable when it was written: with the page and,
+in the clear, the last page's again after each sync. That tells damage from a
+torn tail at open: losing a commit that a header names is refused as damage,
+while one none names may be torn and ends the log.
 
 When the live table reaches the **seal threshold**, the commit freezes it,
 starts a new one, and hands the **frozen table**, an immutable memtable, to
@@ -530,17 +530,18 @@ anything. Where the slot cannot be the store, it refuses, every file
 left as found. Then it replays log and runs as one history past the
 manifest's sequence, under a cipher from the place the slot names.
 
-The page cache keeps what a failed writeback lost. So commits not known to
-be synced stay in memory (`Options::open_in_doubt`), and the first sync makes
-the file anew where the device's differs: the open's own under
-`SyncPolicy::Always`, or where the kernel tells of a failure. Under a cipher
-or beside a run, the open asks the device.
+The page cache keeps what a failed writeback lost. So the open reads commits
+not known to be synced into memory (`Options::open_in_doubt`), and the first
+sync, under `SyncPolicy::Always` the open's own, reads the device's back and
+makes the file anew where they differ. Under a cipher or beside a run it asks
+the device.
 
-A long log is not copied (`Options::found_log_bytes`): threads note where
-records lie, a frozen table until a seal.
+Of a long log (`Options::found_log_bytes`) threads note where records lie, a
+frozen table until a seal.
 
 Behind the open, the segment work syncs both slots, then removes what no
-manifest names; where the log names less than the slot, the first sync waits.
+manifest names; where the log names less than the slot, the open syncs it or
+the first sync waits.
 
 A commit that returns `Err` has committed none of its batch, unless what
 failed is a sync, after which what the device holds is not known. Such a
@@ -558,9 +559,9 @@ sync policy and holds each reopen to a prefix of what was committed, every
 promised commit in it. `tests/kill.rs` kills a child that commits without end
 and finds every acknowledged batch.
 
-One case is given up for speed: damage among the commits of the last sync
-before a power cut reads as a torn tail, since nothing durable names them yet.
-Naming them would cost a second sync a commit.
+One case is given up for speed: after a power cut, and under a cipher after
+any crash, damage among the commits of the last sync can read as a torn tail.
+Naming them durably costs a second sync.
 
 ## Memory
 

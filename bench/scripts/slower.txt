@@ -11,20 +11,3 @@
 # A line is written once the loss has been chosen, never to pass a loss
 # nobody asked for or a rate that is noisy. One that costs instructions
 # takes a `+` line in scripts/cost-hot.txt as well, which `main` holds.
-supdb:recover:10000	recover open_ms	-37.5%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb:recover:10000	recover-shuffled open_ms	-12%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb:recover:30000	recover open_ms	-37.5%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb:recover:30000	recover-shuffled open_ms	-12%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb-no*:recover:10000	recover open_ms	-37.5%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb-no*:recover:10000	recover-shuffled open_ms	-12%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb-no*:recover:30000	recover open_ms	-37.5%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb-no*:recover:30000	recover-shuffled open_ms	-12%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb-settle:recover:10000	recover open_ms	-37.5%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb-settle:recover:10000	recover-shuffled open_ms	-12%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb-settle:recover:30000	recover open_ms	-37.5%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb-settle:recover:30000	recover-shuffled open_ms	-12%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb-cache256:recover:10000	recover open_ms	-37.5%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb-cache256:recover:10000	recover-shuffled open_ms	-12%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb-cache256:recover:30000	recover open_ms	-37.5%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb-cache256:recover:30000	recover-shuffled open_ms	-12%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept
-supdb-ingest:recover:*	recover* open_ms	-95%	an open after a kill reads its log back from the device before it believes a page of it, so that no commit the device refused is answered as kept; nothing of this log was synced, so how long that takes is the device's

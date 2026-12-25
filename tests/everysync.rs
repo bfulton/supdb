@@ -1383,8 +1383,7 @@ fn the_library_makes_no_raw_call_that_changes_a_file() {
 /// directory: the engine's own blocks, anonymous (`blocks`), and the
 /// memory files a store under a cipher keeps its plaintext in (`pager`,
 /// `memfd_create`). Pages of a log file an open found are made the process's
-/// own through a mapping that is private to it (`bytes`,
-/// `MmapBytes::owning`), whose writes reach no file.
+/// own by such memory laid over them (`bytes`, `MmapBytes::make_own`).
 #[test]
 fn the_library_maps_no_file_to_write_through() {
     const MEMORY: &[&str] = &["src/bytes.rs", "src/db/blocks.rs", "src/db/pager.rs"];
@@ -1409,26 +1408,21 @@ fn the_library_maps_no_file_to_write_through() {
         library_lines("PROT_WRITE").len() >= 2 && !library_lines("Mmap::map(").is_empty(),
         "premise: the scan reads the mappings the library makes"
     );
-    // The one file named there that maps files opens pages of a mapping in one
-    // place, and is asked to by the walk of a found log alone, of the mapping
-    // that is private to the process.
-    let opens: Vec<_> = library_lines("PROT_WRITE")
-        .into_iter()
-        .filter(|l| l.contains("src/bytes.rs"))
-        .collect();
-    assert_eq!(
-        opens.len(),
-        1,
-        "one place opens a mapped file's pages: {opens:?}"
-    );
-    let asks: Vec<_> = library_lines("map.owning(");
+    // The one file named there that maps files makes memory to write in one
+    // place, of no file, and is asked to by the walk of a found log alone.
+    let of = |needle: &str| -> Vec<_> {
+        library_lines(needle)
+            .into_iter()
+            .filter(|l| l.contains("src/bytes.rs"))
+            .collect()
+    };
+    for needle in ["PROT_WRITE", "MAP_ANONYMOUS", "libc::mmap("] {
+        let made = of(needle);
+        assert_eq!(made.len(), 1, "`{needle}`, in one place: {made:?}");
+    }
+    assert_eq!(of("map_copy"), [""; 0], "no file is mapped for one process");
+    let asks: Vec<_> = library_lines("map.make_own(");
     assert_eq!(asks.len(), 1, "one caller asks it to: {asks:?}");
-    let private: Vec<_> = library_lines("map_copy_read_only(");
-    assert_eq!(
-        private.len(),
-        1,
-        "one place maps a file privately: {private:?}"
-    );
 }
 
 /// A store opened makes its first spare run file at the segment work's

@@ -1533,8 +1533,8 @@ fn a_checkpoints_first_life_cut_at_any_step_is_not_refused_for_its_log() {
 /// And one cut in its second, behind a first that was killed ahead of any sync:
 /// what stands of the log is one file whose name nothing says is on the device,
 /// and a file begun behind it is one a power cut can keep without it. So that
-/// open has the device take the log, in doubt of it as another store's would be,
-/// and goes on in the file.
+/// open asks the device for the log, where another store's would be in doubt of
+/// it, and goes on in the file.
 #[test]
 fn a_checkpoints_second_life_cut_at_any_step_is_not_refused_for_its_log() {
     let opts = no_runs(every(1 << 30));
@@ -2148,6 +2148,8 @@ fn a_commit_cut_from_the_end_of_the_log_does_not_follow_the_life_after() {
     };
     let before = log(&d);
     let mut db = Db::open(&d, opts.clone()).unwrap();
+    // What the open leaves to the store's thread: the cut, and what it removes.
+    db.settle().unwrap();
     let held = |db: &Db| -> Vec<&[u8]> {
         let keys: [&[u8]; 4] = [b"b-cut", b"m", b"x-lost", b"y-after"];
         keys.into_iter()
@@ -5486,9 +5488,10 @@ fn a_found_logs_seal_past_refused_pages_holds_every_commit() {
 }
 
 /// A writeback of the log that failed with nobody to ask after it leaves its
-/// error for whoever asks first, in the next process too. That one has read
-/// every page of the log from the device by then, so the error is of nothing
-/// it holds, and its log's seal is not stopped over it.
+/// error for whoever asks first, in the next process too. That one is told of
+/// it as it opens the log, and puts a copy of the file, as it reads, in its
+/// place: the error is of nothing it holds, and its log's seal is not stopped
+/// over it.
 #[test]
 fn an_old_error_of_the_logs_writeback_stops_no_seal_of_what_was_read_since() {
     let opts = Options {
@@ -6486,7 +6489,8 @@ fn kill_shapes(of: &[(&str, Options)]) -> Vec<(String, Options, bool)> {
 /// What an open replayed is promised as the policy promises a commit. The
 /// frames a killed process left are read back out of the page cache: under
 /// `SyncPolicy::Always`, where a handle reads as committed only what is
-/// durable, the open syncs each log file it replayed a frame of, and the
+/// durable, the open syncs each log file that holds a commit no page of the
+/// log names, and the
 /// directory, before it returns; under the others the first sync by policy
 /// does. With no run of ordered ingest to take -- the keys' order in the
 /// clear, and any store under a cipher, whose runs are memory files -- a
@@ -6614,8 +6618,8 @@ fn unmap_the_dead(d: &Path) -> usize {
 /// it does, counted at the libc call and read beside the open's own record
 /// (`Db::open_synced_files`). After a close, which left nothing to replay:
 /// nothing. After a kill that left commits in the log and nothing else for
-/// the open to act on: under `SyncPolicy::Always` each log file the open
-/// replayed a frame of and the directory, at the open; under a policy
+/// the open to act on: under `SyncPolicy::Always` each log file that holds a
+/// commit no page of the log names and the directory, at the open; under a policy
 /// that promises a commit at a sync, nothing at the open, each replayed
 /// file and the directory once at the first `sync`, and nothing at the
 /// second.
@@ -7572,12 +7576,16 @@ fn a_commit_after_an_open_covers_the_name_of_a_log_file_that_held_nothing() {
 /// Under `SyncPolicy::Always`, a sync of what the open replayed that fails
 /// fails the open, in words that name what it could not make durable, and
 /// leaves the directory as found: with nothing else for the open to do,
-/// and with a name for it to sweep, which it has not swept. The log's sync
+/// and with a name for it to sweep, which it has not swept. Of the
+/// directory's own sync the next open is told, by the file `dir-lost`, which
+/// no store under a cipher makes. The log's sync
 /// and the directory's, in the clear and under a cipher, over a store a
-/// life under a policy that syncs nothing left. Refused once, of an open that
-/// asks the device; one in doubt of it asks it then, and fails so where the
-/// directory's sync is refused again, having begun no file either
-/// (tests/doubt.rs refuses each of its calls once).
+/// life under a policy that syncs nothing left. The log's is asked for once more
+/// where it is refused (`an_open_whose_log_the_device_refuses_once_goes_on_in_a_copy`),
+/// and refused again here; the directory's of an open that asks the device once;
+/// one in doubt of it asks it then, and fails so where the directory's sync is
+/// refused again, having begun no file either (tests/doubt.rs refuses each of its
+/// calls once).
 #[test]
 fn an_open_that_cannot_sync_what_it_replayed_fails_and_leaves_the_directory_as_found() {
     for (name, opts, due) in [(
@@ -7617,19 +7625,25 @@ fn an_open_that_cannot_sync_what_it_replayed_fails_and_leaves_the_directory_as_f
                     assert!(!copy.join(due).exists(), "{name}: premise: {due} is swept");
                     let _ = std::fs::remove_dir_all(&copy);
                 }
-                let found = files_of(&d);
-                let mut armed = true;
+                let mut found = files_of(&d);
+                // How often it is refused at the most, and how often it is asked
+                // for: with the mark laid each time, and by the open begun again.
+                let (mut left, asked) = match what {
+                    "log" => (2, 2),
+                    _ if doubt && !name.contains("cipher") => (usize::MAX, 4),
+                    _ => (1, 1),
+                };
                 s.fault(Box::new(move |w, p| {
                     let hit = if what == "log" {
                         a_log_sync(w, p)
                     } else {
                         a_dir_sync(w, p)
                     };
-                    if armed && hit {
-                        armed = doubt;
-                        return Some(libc::EIO);
+                    if left == 0 || !hit {
+                        return None;
                     }
-                    None
+                    left -= 1;
+                    Some(libc::EIO)
                 }));
                 let tag = format!("{name}, the {what}'s sync, planted: {planted}, {doubt}");
                 let always = Options {
@@ -7641,14 +7655,13 @@ fn an_open_that_cannot_sync_what_it_replayed_fails_and_leaves_the_directory_as_f
                     Ok(_) => panic!("{tag}: opened"),
                     Err(e) => e.to_string(),
                 };
-                let asked = if doubt && !name.contains("cipher") {
-                    2
-                } else {
-                    1
-                };
                 assert_eq!(s.faults(), asked, "{tag}: premise, a sync failed");
                 assert!(e.contains(words), "{tag}: {e}");
                 let after = files_of(&d);
+                if what == "directory" && !name.contains("cipher") {
+                    found.push(("dir-lost".into(), Vec::new()));
+                    found.sort();
+                }
                 assert!(
                     after == found,
                     "{tag}: the directory was changed: {:?} to {:?}",
@@ -7659,6 +7672,46 @@ fn an_open_that_cannot_sync_what_it_replayed_fails_and_leaves_the_directory_as_f
                 let _ = std::fs::remove_dir_all(&d);
             }
         }
+    }
+}
+
+/// The device refuses that sync of the log once, as it does for an error of a
+/// life before that nobody was told of, or for the page the file ends in: the open
+/// goes on in a copy of the file, made beside it, in the clear and under a cipher,
+/// and what it answers with is there past a power cut.
+#[test]
+fn an_open_whose_log_the_device_refuses_once_goes_on_in_a_copy() {
+    for (name, opts) in [("open-log-copy", no_runs(every(u32::MAX)))]
+        .into_iter()
+        .chain(ciphered([("open-log-copy-cipher", every(u32::MAX))]))
+    {
+        let d = scratch(name);
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for c in 0..6 {
+            write(&mut db, c);
+            db.commit().unwrap();
+        }
+        db.crash();
+        let mut armed = true;
+        s.fault(Box::new(move |w, p| {
+            (a_log_sync(w, p) && std::mem::take(&mut armed)).then_some(libc::EIO)
+        }));
+        let always = Options {
+            sync: SyncPolicy::Always,
+            open_in_doubt: false,
+            ..opts
+        };
+        let db = Db::open(&d, always.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(s.faults(), 1, "{name}: premise: the log's sync refused");
+        let copy = names(&d).into_iter().find(|n| n.ends_with("asked.tmp"));
+        assert_eq!(copy, None, "{name}");
+        s.cut_now();
+        drop(db);
+        s.restore(Mode::Drop);
+        assert_eq!(holds_a_prefix(&d, &always, 6, 6), Ok(6), "{name}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

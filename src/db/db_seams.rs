@@ -1791,7 +1791,8 @@ impl Db {
     /// a log file this life is at least what its last recorded sync
     /// covered, and a header rewritten after its file's last sync may be
     /// lost (`wal_syncs_traced`). A trace begins with the fdatasyncs the
-    /// open made of the log: of each file it replayed, where the policy
+    /// open made of the log: of each file it replayed commits of that no page
+    /// of the log says a sync covered, where the policy
     /// has it sync them or it took a run, and of the live file where it
     /// cut a torn tail off it.
     #[cfg(feature = "testing")]
@@ -2564,7 +2565,8 @@ impl Db {
 
     /// The live WAL: its path, the bytes of it behind a barrier, and the
     /// bytes written to it. Everything between the two is what a power loss
-    /// may take; a crash experiment takes a random amount of it, because a process
+    /// may take, and the page header the last sync laid below them
+    /// (`Wal::sync`); a crash experiment takes a random amount of it, because a process
     /// kill alone leaves the page cache intact and cannot tell `EveryN` from
     /// `Always`.
     pub fn wal_durable(&self) -> (PathBuf, u64, u64) {
@@ -2827,8 +2829,8 @@ impl Db {
     /// Commit what is staged, then `flush` and `settle`: every commit is
     /// durable once close returns, under every policy, since a flush is a
     /// durability point (`SyncPolicy`), and the segment work's own syncs
-    /// and the log's retirement behind it are done. The log's files end as
-    /// their headers: what the log held is in segments. A store dropped
+    /// and the log's retirement behind it are done. What the log held is in
+    /// segments, and its last file is left as it is. A store dropped
     /// without its close is not closed: under `SyncPolicy::Explicit` what
     /// its log held goes to the file as it drops, unsynced.
     ///

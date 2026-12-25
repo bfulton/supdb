@@ -635,7 +635,7 @@ fn asked_of_the_device(
     let ino = |p: &Path| std::fs::metadata(p).unwrap().ino();
     let was = ino(path);
     let ask = || {
-        let f = crate::db::vault::open(path).unwrap();
+        let f = crate::db::vault::open_rw(path).unwrap();
         kept.synced(&f).unwrap()
     };
     assert!(!ask(), "{when}: a file the device has is made anew");
@@ -1227,6 +1227,59 @@ fn a_found_log_gives_windows_until_its_order_would_have_paid() {
     assert!(!t.found.snapshot_owed() && !t.found.window_due(100));
 }
 
+/// Pages of a log file made the process's own stay as they were read, whatever
+/// the file has there after it, and are read once however many walks ask for
+/// them; the pages around them are the file's. A page that is not there to be
+/// read is an error.
+#[test]
+fn a_page_of_a_log_made_the_processs_own_is_read_once() {
+    use std::os::unix::fs::FileExt;
+    let page = crate::bytes::os_page_size();
+    let path = std::env::temp_dir().join(format!("supdb-next-own-pages-{}", std::process::id()));
+    let len = 6 * page + 10;
+    let file = std::fs::File::create(&path).unwrap();
+    let all = |b: u8| file.write_all_at(&vec![b; len], 0).unwrap();
+    all(b'a');
+    let log = LogMap::open(&path).unwrap().unwrap();
+    let reads = |log: &LogMap| -> String {
+        let bytes = std::hint::black_box(log).bytes();
+        bytes.chunks(page).map(|p| p[0] as char).collect()
+    };
+    // Two pages, by a byte or two of each.
+    let of_two = 3 * page - 1..3 * page + 1;
+    log.owning(&path, of_two.start)
+        .and_then(|mut pages| pages.upto(of_two.end))
+        .unwrap();
+    all(b'b');
+    assert_eq!(reads(&log), "bbaabbb");
+    assert_eq!(log.own_bytes(), 2 * page);
+    // Among others now, a piece at a time.
+    let mut pages = log.owning(&path, page + 7).unwrap();
+    for upto in [2 * page - 1, 2 * page, 5 * page, len] {
+        pages.upto(upto).unwrap();
+    }
+    drop(pages);
+    all(b'c');
+    assert_eq!(reads(&log), "cbaabbb");
+    assert_eq!(log.own_bytes(), 6 * page);
+    log.let_go(0);
+    assert_eq!(reads(&log), "cbaabbb", "and none of them goes");
+    // Nor with the end of the file, as the next life may cut it, nor with what
+    // that lays there.
+    file.set_len(page as u64).unwrap();
+    assert_eq!(reads(&log), "cbaabbb", "the file cut under them");
+    all(b'd');
+    assert_eq!(reads(&log), "dbaabbb", "and grown again");
+    let log = LogMap::open(&path).unwrap().unwrap();
+    file.set_len(2 * page as u64).unwrap();
+    let mut pages = log.owning(&path, 0).unwrap();
+    pages.upto(2 * page).unwrap();
+    assert!(pages.upto(len).is_err(), "the file ends before it");
+    drop(pages);
+    assert_eq!(log.own_bytes(), 2 * page);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// The store's count of its tables' bytes takes what the notes hold while
 /// the table stands, and has it back when the table goes.
 #[test]
@@ -1258,12 +1311,11 @@ fn a_found_logs_notes_are_counted_while_it_stands() {
         .unwrap();
     let page = crate::bytes::os_page_size();
     let paged = own.note_bytes() - bytes;
-    assert!(
-        (len..=len + 2 * page).contains(&paged),
-        "{paged} bytes of its own, of a file of {len}"
-    );
+    assert_eq!(paged, len.next_multiple_of(page), "each page of it once");
     let t = MemTable::of_found(w(), shape.clone(), own, 0);
     assert_eq!(count.load(AtomicOrdering::Relaxed), bytes + paged);
+    let (records, held) = (t.arena_used() as u64, (2 * bytes + paged) as u64);
+    assert_eq!(t.kept_bytes(), records + held, "and once to the budget");
     drop(t);
     assert_eq!(count.load(AtomicOrdering::Relaxed), 0);
     let t = MemTable::of_found(w(), shape, found, 0);

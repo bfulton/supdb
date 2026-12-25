@@ -311,7 +311,9 @@ first operations are timed too, one after another: a read of the last key
 committed, a hundred reads of keys drawn at random, a scan, and the commit of
 a batch of updates. The restart (`restart_ms`) is the open and all of them.
 Whatever an open leaves for later is in one of the parts, and in the restart
-wherever it lies.
+wherever it lies, but for one thing. An arm of supdb's whose commits sync
+nothing leaves to its first `sync` the wait for the device over what no sync
+had covered, and no part makes a sync.
 
 Outside the clock the opened store is held to what was acknowledged. The
 batches it holds are a prefix of those acknowledged, each whole, every key of
@@ -536,10 +538,11 @@ comparator wins is an open target in `ROADMAP.md`.
   row carries the bytes, and the gate shows them and judges them by nothing
   (`gate::judged_by_nothing`).
 - **The last sync's commits under one barrier a sync.** Damage among the
-  commits of the very last sync before a crash reads as a torn tail, not as
-  damage. It buys the durable ordered load a second sync it does not make.
+  commits of the very last sync before a power cut can read as a torn tail, not
+  as damage, and does after any crash in a run of ordered ingest or under a
+  cipher. It buys the durable ordered load a second sync it does not make.
   A store reopened under `EveryN` or `Explicit` reads damage among the commits
-  it replayed so too, until a commit stands behind its first sync.
+  it replayed and no sync had covered so too, until its first sync.
 - **The durable ordered load's drain.** Supdb's `sync` makes the run's
   segment and ordered index before it answers, a share of the load's time at
   small sizes. It buys the reads after it, which answer from a routed
@@ -568,7 +571,9 @@ comparator wins is an open target in `ROADMAP.md`.
   it the log a killed store's open replays. It buys a bound on the bytes
   written a byte stored.
 - **The durable shuffled recovery's two syncs.** An open under
-  `SyncPolicy::Always` makes durable what it replayed before it answers. It
+  `SyncPolicy::Always` syncs the log files that hold commits no page of the log
+  names, and the directory, and reads them back before it answers. A store
+  killed between two commits, as the suite kills it, has none. It
   buys readers that never read a commit a power cut can still take.
 - **The held log's scan after a lent burst.** The scan straight after a burst
   pays for the block forms the burst did not file. It buys the burst at the

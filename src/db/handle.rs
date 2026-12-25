@@ -1092,8 +1092,9 @@ pub struct Db {
     /// (`Db::slot_awaited`).
     pub(super) slot_unasked: Option<(usize, u64)>,
     /// The log file whose torn tail the segment work's thread cuts behind the
-    /// open (`Maint::tail`), by its id, and the length it cuts it to: nothing
-    /// maps the file past it from the open on (`remake_live`).
+    /// open, or of a file in doubt leaves (`Maint::tail`), by its id, and the
+    /// length its walk took: nothing maps the file past it from the open on
+    /// (`remake_live`).
     pub(super) torn: Option<(u64, u64)>,
     /// The description each loose file of this process's was written
     /// through, kept to its sync (`sync_wal`): a writeback error recorded
@@ -1279,8 +1280,8 @@ pub struct Db {
     /// (`Db::lost`) and not retried.
     pub(super) wal_dir_unsynced: bool,
     /// Commits written since the last barrier, for `SyncPolicy::EveryN`,
-    /// and before the first the commits the open replayed from files of
-    /// the log it did not sync (`Db::open`): read back is not synced.
+    /// and before the first the commits the open replayed that no page of the
+    /// log says a sync covered (`Db::open`): read back is not synced.
     pub(super) unsynced: u32,
     /// The sequence below which every commit was durable when a `flush` or
     /// a `sync` last returned, and before the first the caller's own word

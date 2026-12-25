@@ -256,18 +256,25 @@ pub struct Options {
     /// records come to this many bytes: the open's walk notes where each one
     /// is, and the notes stand as a frozen table (`FoundLog`), sealed when the
     /// live table that would hold the records would be (`Db::found`). Under it
-    /// every record is laid into a table, or into as many as hold them, as it
-    /// is under a cipher, whose log is read through a buffer, and in a log of
-    /// two gibibytes or more (`FOUND_LOG_MAX`). `usize::MAX` is the path
-    /// before it, every record laid at every open, kept as the comparison
-    /// arm: `supdb-replay` and `supdb-ingestreplay`.
+    /// every record is laid into a table, or, where one might not take them,
+    /// into as many as hold them, or in an open in doubt (`open_in_doubt`) into
+    /// none; into tables always under a cipher, whose log is read through a
+    /// buffer, and of a log of two gibibytes or more (`FOUND_LOG_MAX`).
+    /// `usize::MAX`, every record laid that a table takes, by an open in doubt
+    /// once it has noted them all, is the comparison arm: `supdb-replay` and
+    /// `supdb-ingestreplay`.
     #[doc(hidden)]
     pub found_log_bytes: usize,
-    /// The open of a store that was not closed takes the log's files and the
+    /// An open takes the log's files and the
     /// manifest's slots as the page cache has them, and asks the device for
     /// none of them: what the log says that a sync covered is on the device,
-    /// and the rest it keeps in memory of its own until it is on the device
-    /// again (`Doubted`). Only of a store of files in the clear with no run of
+    /// and the rest it reads from memory of its own, which stands until the
+    /// first sync, under `SyncPolicy::Always` the open's own, has held the device
+    /// to it, and under a found log until its seal (`Doubted`). Of a store that
+    /// was closed too, whose log is left with records in it, all behind a slot:
+    /// nothing is in doubt there, but the open goes on in a log file of its own,
+    /// for whose name the first sync has the directory's too. Only of a store of
+    /// files in the clear with no run of
     /// ordered ingest left in it, among other things (`Db::may_doubt`), and of
     /// any other the open is as with `false`: the path before it, every page of
     /// both taken from the device before the open reads it
@@ -2208,7 +2215,9 @@ pub struct Options {
     /// first partition: the pieces and merges beside it keep the drain
     /// strict whatever is synced, and at three hundred thousand keys,
     /// where the shuffled load seals before its drain, the sync paid beside
-    /// such a seal was a fsync of the whole log for nothing. Nor under
+    /// such a seal was a fsync of the whole log for nothing. Nor while what
+    /// the open found is in doubt (`Doubted`), whose sync reads its pages back
+    /// from the device, and which the seal's own sync covers. Nor under
     /// `SyncPolicy::Explicit`, whose log is held in the process and a
     /// frameless drain writes to no file. On by default; off, a buffered
     /// drain waits for its slot as before: a seam for the tests that hold

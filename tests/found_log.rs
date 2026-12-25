@@ -1110,17 +1110,66 @@ fn the_log(d: &Path) -> (std::ffi::OsString, u64) {
     (one.file_name(), std::os::unix::fs::DirEntryExt::ino(&one))
 }
 
+/// This process's mappings of the log files at `d`, those since removed among
+/// them, each as `/proc/self/maps` has it.
+#[cfg(target_os = "linux")]
+fn log_maps(d: &Path) -> Vec<String> {
+    let under = std::fs::canonicalize(d).unwrap().join("wal-");
+    let under = under.to_string_lossy();
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let ours = |l: &&str| common::maps_path(l).is_some_and(|p| p.starts_with(&*under));
+    maps.lines().filter(ours).map(str::to_owned).collect()
+}
+
+/// What a process holds of the log its open found goes with the flush that has
+/// the records in a segment: the mappings they are read through, and the pages
+/// of them that are the process's own until a sync has asked the device for them.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flush_lets_go_of_the_log_the_open_found() {
+    for sync in [SyncPolicy::EveryN(u32::MAX), SyncPolicy::Explicit] {
+        for &open_in_doubt in common::doubts() {
+            let tag = &format!("{sync:?}, in doubt {open_in_doubt}");
+            let d = scratch("found-flushed");
+            let o = common::files(Options {
+                sync,
+                open_in_doubt,
+                direct_ingest: false,
+                wal_hold_bytes: 1 << 10,
+                ..base()
+            });
+            let mut m = Model::default();
+            let mut db = Db::create(&d, o.clone()).unwrap();
+            // A sync amid them, behind which the pages are the file's to the open.
+            for (n, i) in mixed(2_000).enumerate() {
+                m.append(&mut db, &key(i), &[b'f'; 100]);
+                if n == 1_000 {
+                    db.sync().unwrap();
+                }
+            }
+            db.commit().unwrap();
+            db.crash();
+            let mut db = Db::open(&d, served(&o)).unwrap();
+            let c = db.seal_waits();
+            let stood = (c.found_logs, c.doubted);
+            assert_eq!(stood, (1, open_in_doubt.into()), "premise: {tag}");
+            assert!(!log_maps(&d).is_empty(), "premise: mapped, {tag}");
+            db.flush().unwrap();
+            db.settle().unwrap();
+            m.check_both(&db, tag);
+            assert_eq!(log_maps(&d), Vec::<String>::new(), "{tag}");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
 /// The pages of the log files at `d` that this process has mapped, taken from
 /// it as the kernel takes them where memory is short.
 #[cfg(target_os = "linux")]
 fn let_go(d: &Path) {
-    let under = std::fs::canonicalize(d).unwrap().join("wal-");
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-    let logs = maps
-        .lines()
-        .filter(|l| common::maps_path(l).is_some_and(|p| p.starts_with(&*under.to_string_lossy())));
     let mut some = 0;
-    for l in logs {
+    for l in log_maps(d) {
         let (a, b) = l.split(' ').next().unwrap().split_once('-').unwrap();
         let [a, b] = [a, b].map(|x| usize::from_str_radix(x, 16).unwrap());
         // SAFETY: a mapping of a file, shared, whose pages the file has.

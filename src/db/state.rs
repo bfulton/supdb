@@ -908,7 +908,8 @@ pub(super) struct Shared {
     /// and never with the one a readable landing has only published
     /// (`Maint::note_covered`). The writer drops the frames its log
     /// holds below it (`Db::log_trim`, `SyncPolicy::Explicit`). From the
-    /// open on it is what the slot that open took covers.
+    /// open on it is what the slot that open took covers, which is not known
+    /// to be on the device while `Db::slot_unasked` stands.
     pub(super) log_covered: AtomicU64,
     /// Patches that found the form shared with a published copy and had
     /// to copy it before writing (`Arc::make_mut` on a shared form).
@@ -1251,9 +1252,12 @@ pub(super) struct Shared {
     /// A test's: the next fdatasync of a slot the segment work makes fails
     /// (`Db::fail_next_slot_sync`).
     pub(super) fail_slot_sync: std::sync::atomic::AtomicBool,
-    /// A test's: per slot file, the sequence the last fdatasync of it this
-    /// process saw return covered -- the open's, and while `slot_watching`
-    /// is set the segment work's (`SlotWrite::synced`).
+    /// Per slot file, the sequence of the slot the last fdatasync of it this
+    /// process saw return covered: of the slots the open read, by the open or
+    /// by the segment work (`Maint::slots_owed_synced`), which the first sync
+    /// after an open in doubt waits for (`Db::slot_awaited`); and while
+    /// `slot_watching` is set, of the segment work's own writes, a test's
+    /// (`SlotWrite::synced`).
     pub(super) slot_synced: [AtomicU64; 2],
     /// Whether the open took one manifest slot of two, the other passed
     /// over or failing its check (`Db::slot_fell_back`).

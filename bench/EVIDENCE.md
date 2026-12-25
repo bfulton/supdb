@@ -500,7 +500,7 @@ losses](DESIGN.md#acceptable-losses).
   each name the extent the last returned sync of its file covered, so the
   claim reaches the device with the next sync's data, and an open refuses
   a run wherever a later marker names more than its walk reads. The
-  commits of the very last sync before a crash are named by nothing
+  commits of a run's very last sync before a crash are named by nothing
   durable yet: damage among them reads as a torn tail, the store opening
   at the last commit the walk reads whole. What it buys is the durable
   ordered load's second sync. The claim written after the sync returns
@@ -554,14 +554,16 @@ losses](DESIGN.md#acceptable-losses).
   can make, in a directory that takes 255 bytes.
 - **The log's page headers.** Every 4 KB page of a log file begins with
   sixteen bytes naming the sequence below which every commit was synced,
-  and a commit's write raises the header of the page it begins in, in the
-  same write, where the header names less; a commit hands the file its
+  and a sync lays the header of the last page again by a write of its own,
+  where under a cipher the next commit's write raises it; a commit hands the file its
   frames and those headers as slices and keeps the page it ends in, so
   that the next write can ride from the page's start. What it buys:
   damage to a commit a sync covered is refused at the open, where without
   the headers it would read as a torn tail and the open would drop that
-  commit and every one after it; the last synced commit alone still reads
-  as a tear. Counted against the log without the headers
+  commit and every one after it; the last synced commit alone can still read
+  as a tear, after a power cut that took the header its sync laid, or under a
+  cipher. The write behind each sync is in none of these counts. Counted
+  against the log without the headers
   (`valgrind --tool=callgrind` over the commit probe of
   `release/findings/wal-pages/commitprobe` at `ee0ae5fc`, `Db::log_commit`
   inclusive, the engine at `b3a043dc` and `ee0ae5fc`), a synced commit of
@@ -664,8 +666,9 @@ losses](DESIGN.md#acceptable-losses).
   `SyncPolicy::Always` an open returns with what it replayed durable: the
   frames a dead process left are read back out of the page cache, a
   handle of the opened store reads them as committed, and so the open
-  fdatasyncs each log file it replayed a frame of and fsyncs the
-  directory that names them before it returns. The ordered recovery makes
+  fdatasyncs each log file that holds commits no page of the log names, and
+  fsyncs the directory that names them, before it returns. A store killed
+  between two commits has none such. The ordered recovery makes
   both syncs already, where it takes its run, and a buffered arm's open
   makes neither: its policy promises a commit at a sync, and what its open
   replayed is promised there. Counted at the call, the durable arm's
@@ -673,7 +676,8 @@ losses](DESIGN.md#acceptable-losses).
   supdb,supdb --size 10000 --passes recover --reps 3` make 336
   fdatasyncs and 112 fsyncs at `8b555395` and 328 and 104 with `src/` as
   of `f0b9bbb6`, the commit before: one of each more for each of the
-  eight shuffled opens, on a file its commits had synced already. What it
+  eight shuffled opens, on a file its commits had synced already, which the
+  open's own reading of the pages' headers has taken out since. What it
   buys: no reader of a store opened under `Always` reads a commit a power
   cut can still take.
 - **The held log's scan after a lent burst.** The held arm lends a

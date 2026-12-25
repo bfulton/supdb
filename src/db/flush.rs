@@ -1763,6 +1763,9 @@ impl Db {
             // handle kept on one would keep its file's blocks past the
             // merge that retires it.
             self.loose_runs.clear();
+            // And the process's own copy of what the open found no sync had
+            // covered goes, where a slot on the device covers it now.
+            self.doubt_trim();
             // And every commit is durable. A drain that failed leaves the
             // count of those no sync covered as it stood, for the commit
             // `SyncPolicy::EveryN` syncs at.

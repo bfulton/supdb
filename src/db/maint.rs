@@ -3658,7 +3658,8 @@ impl Maint {
     /// slots it read made durable (`SlotsRead`), and then what it found that
     /// nothing names unlinked, which the slot a power cut would bring back
     /// may name; and the last log file's tail past its last batch cut, where
-    /// the open began the next (`tail`). A sync that fails is kept as a
+    /// the open began the next (`tail`), but of a file in doubt, whose tail
+    /// goes with it. A sync that fails is kept as a
     /// publish's is (`slot_failed`), and everything found stays for the open
     /// after. Nothing in a store the tests' crash has ended.
     pub(super) fn open_left(&mut self) {

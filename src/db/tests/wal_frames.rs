@@ -941,6 +941,12 @@ fn a_word_of_what_is_covered_that_fails_is_laid_again() {
         let (path, mut w) = held_log(&format!("wal-word-{again}"));
         let named = |w: &Wal| wal_pages_durable(&std::fs::read(&w.path).unwrap(), 7, Some(HEAD));
         const HEAD: usize = WAL_MAGIC.len();
+        // Past the file's first page, whose header every write into it lays.
+        w.append(b"p", &[b'v'; WAL_PAGE as usize]);
+        w.mark_commit();
+        w.write().unwrap();
+        w.spill().unwrap();
+        let from = w.seq;
         // The first commit synced and the ones after it not, so that a later
         // one's write finds the page naming what it would name.
         commit(&mut w, "a");
@@ -953,14 +959,14 @@ fn a_word_of_what_is_covered_that_fails_is_laid_again() {
         assert!(w.name_covered(covered).is_err());
         assert_eq!(named(&w), 0, "premise: the header was part written");
         assert!(!w.stray && w.durable < covered);
-        assert_eq!(replayed(&path, 0).unwrap(), ["a=v", "b=v"]);
+        assert_eq!(replayed(&path, from).unwrap(), ["a=v", "b=v"]);
         if again {
             w.name_covered(covered).unwrap();
             assert_eq!((named(&w), w.durable), (covered, covered));
         }
         commit(&mut w, "c");
         assert!(named(&w) >= if again { covered } else { before });
-        assert_eq!(replayed(&path, 0).unwrap(), ["a=v", "b=v", "c=v"]);
+        assert_eq!(replayed(&path, from).unwrap(), ["a=v", "b=v", "c=v"]);
         // A sync names what it covered as it returns, and a slot that covers
         // less than the page names takes nothing back.
         let says = named(&w);
@@ -976,7 +982,7 @@ fn a_word_of_what_is_covered_that_fails_is_laid_again() {
 }
 
 /// A sync after an open covers what the open replayed, which the log's file
-/// was handed by a process before: the next write's page says so, and a
+/// was handed by a process before: the log says so as the sync returns, and a
 /// loss of any of it is then refused and not read as the log's end.
 #[test]
 fn a_sync_after_an_open_covers_what_it_replayed() {

@@ -6,7 +6,8 @@ use super::*;
 /// When a commit reaches the device. Under `Always` and `EveryN` a commit
 /// is WRITTEN at the commit, to the WAL or, for a run of ordered ingest, to
 /// the run's own file, so a process's death takes nothing a commit
-/// returned for, and the policy decides only the barrier; `Explicit` is the
+/// returned for, unless the device had refused some of it, which a sync alone
+/// is sure to hear of; and the policy decides only the barrier. `Explicit` is the
 /// one policy that writes nothing at a commit. `EveryN(n)` bounds loss at n
 /// batches: on a crash, replay stops at the first frame that is torn or
 /// missing and the sequence-gap check refuses anything past a hole, so an
@@ -20,7 +21,8 @@ use super::*;
 /// second however they are issued -- sharding cannot scale past 1.6x --
 /// so on a barrier-bound device the lever is fewer barriers per record.
 ///
-/// Frames an open replays count as unsynced under every policy, since a
+/// Frames an open replays count as unsynced under every policy, but where a
+/// page of the log says that a sync covered them, since a
 /// process kill leaves them in the page cache alone: the next sync the
 /// policy makes of the log, a `sync`, a `flush`, the durable landing of
 /// the seal they go to, or the first sync the policy makes of an ordered
@@ -40,13 +42,15 @@ use super::*;
 /// A failed sync of the log -- its
 /// fdatasync or a closed file's -- is never retried, since Linux reports a
 /// writeback error once and a later sync of the same file answers `Ok` over
-/// bytes the device does not hold: every commit, `sync` and `flush` after it
+/// bytes the device does not hold (but the first sync of a log file an open
+/// found, whose error may be of a life before: it is asked once more, and what
+/// the device holds is read back): every commit, `sync` and `flush` after it
 /// answers with that error until the store is reopened, while reads go on,
 /// and the open finds a prefix of what was acknowledged before the failure
-/// and whatever the device kept of the rest. The batch whose commit made
-/// the failed sync is the one batch whose fate a commit's `Err` leaves
-/// open: this process reads none of it from then on, and whether a
-/// reopened store holds it is the device's to say. So does a failed write
+/// and whatever the page cache or the device kept of the rest. The batch whose
+/// commit made the failed sync is the one batch whose fate a commit's `Err`
+/// leaves open: this process reads none of it from then on, and whether a
+/// reopened store holds it is not known until it is reopened. So does a failed write
 /// whose bytes cannot be cut back off the log. Nor is the directory's fsync a new
 /// name needs -- a log file a rotation began, a run's temp name -- retried
 /// where it fails: each name it was for is given a second entry, a hard
@@ -143,14 +147,15 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncPolicy {
     /// One fdatasync per commit. Durable per batch, LMDB's boundary. An
-    /// open returns with what it replayed durable: it syncs each log file
-    /// it replayed a commit from, and the directory, before it returns.
+    /// open returns with what it replayed durable: the log files that hold
+    /// commits no page of the log says a sync covered it syncs, and the
+    /// directory, before it returns.
     Always,
     /// One sync per `n` commits, of everything committed so far, and
     /// always at `sync`, flush and close. What an open replayed after a
     /// process's death is promised by the next of those, as a commit is:
-    /// the open counts the commits it replayed from files of the log it
-    /// did not sync, so the loss stays bounded at `n` batches whichever
+    /// the open counts the commits it replayed that no page of the log says a
+    /// sync covered, so the loss stays bounded at `n` batches whichever
     /// life wrote them, and the first sync after such an open can come
     /// sooner than `n` commits. An `n` of zero is refused at the create and
     /// the open (`ErrorKind::Unsupported`).
@@ -190,8 +195,8 @@ pub enum SyncPolicy {
     /// failed fdatasync of the log at a `sync`, after the held batches were
     /// written, is kept as under the other policies: every commit, `sync`
     /// and `flush` after it answers it until the store is reopened, and the
-    /// open finds a prefix of what a `sync` acknowledged and whatever the
-    /// device kept of the rest; so is a failed write whose bytes cannot be
+    /// open finds a prefix of what a `sync` acknowledged and whatever the page
+    /// cache or the device kept of the rest; so is a failed write whose bytes cannot be
     /// cut back off the log. A seal that fails drops no held batch: only a
     /// manifest on the device covers one, and none names the failed seal's
     /// segments, so its batches stay held, and are written to the log's

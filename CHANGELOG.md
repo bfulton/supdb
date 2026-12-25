@@ -61,17 +61,19 @@ the open, and refuses a newer one by its version.
   refused, as `ErrorKind::Damaged`. 0.1.0 followed a link.
 - After the process that wrote a store was killed, no commit the device refused
   is answered as durable. The open keeps in memory the commits that the log does
-  not say were synced, and the first `sync`, `flush` or commit that syncs reads
-  them back from the device, and takes longer by that; under `SyncPolicy::Always`
-  the open does. The open of a store under a cipher, or killed in a run of
+  not say were synced, and the first `sync`, or commit that syncs, reads
+  them back from the device, and takes longer by that; a `flush` writes them to
+  a segment, and under `SyncPolicy::Always` the open reads them back. The open of
+  a store under a cipher, or killed in a run of
   ordered appends, has the device take the log and reads it back itself.
 - A `put` of a key above every key in the store is written as an append is,
   once, to the file it stays in, where its value is at most
   `Options::inline_bytes` and the store is in the clear.
 - An `open` of a large store checks its segments on several cores.
 - An `open` of a store that was not closed reads a log past a few hundred
-  kilobytes where it lies, on up to eight threads, and copies only the
-  records that cross a page's end. It checks every record before it returns.
+  kilobytes where it lies, on up to eight threads, and copies only what the log
+  does not say was synced, and the records that cross a page's end. It checks
+  every record before it returns.
 - A sync drops the log it covered from the page cache only where the store's
   files come to more than a quarter of the memory it may use.
 - What a crash left that nothing names is removed behind an `open`, by the
@@ -179,15 +181,23 @@ the open, and refuses a newer one by its version.
 - A `flush` whose keys fall in many partitions holds a bounded number of files
   open. It held two or more for each, so a store of some five hundred
   partitions could fail with too many open files.
-- An open after a failed sync reads what the device holds, and not what the page
-  cache kept of it.
+- An open after a failed sync answers no commit as durable that the device does
+  not hold. It took what the page cache kept of it for what the device held.
+- A `sync` after an open keeps the length of what a killed process wrote last. A
+  file system may move a file's length on the device only behind a write that
+  succeeded, as XFS does: where the device had refused such a write, a power cut
+  after the `Ok` could cut commits off the log, or leave a store refused.
+- A log file whose first page the device refused, and the kernel gave up, stays a
+  log's. The next commit stood behind zeroes, and every later open refused the
+  store.
 - A creation makes its directory's own name durable in the parent, and the first
   commit after a checkpoint is opened makes its log file's name durable. A power
   cut could take that commit, synced and answered `Ok`.
 - A store whose log file was gone, or had one bit flipped in a commit that later
   ones followed, opened without those commits and with no error. The open now
-  refuses a store with no log file, and damage to a commit that a later write
-  knew was durable.
+  refuses a store with no log file, and damage to a commit that a page of the log
+  names as synced: the last one synced too, unless a power cut took that page's
+  header or the store is under a cipher.
 - A read or a scan under `Isolation::Dirty` is of one moment, the staged batch as
   far as it had come. Where the writer leaves an ordered load meanwhile, it may
   miss some of the batch.

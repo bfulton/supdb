@@ -4908,20 +4908,29 @@ fn a_sync_after_a_reopen_makes_a_replayed_loose_log_file_durable() {
 /// power cut that takes the replayed frames and keeps a commit after the
 /// rotation leaves a log that ends at the boundary. Closed as chained, the
 /// commit after reads as a gap after a synced file, a record lost, and the
-/// open refuses.
+/// open refuses. In doubt of the device the open itself closes that file, and
+/// begins the next as a rotation would.
 #[test]
 fn a_rotation_after_a_reopen_leaves_the_replayed_file_loose() {
+    for &open_in_doubt in common::doubts() {
+        a_rotation_after_a_reopen(open_in_doubt);
+    }
+}
+
+fn a_rotation_after_a_reopen(open_in_doubt: bool) {
     let d = scratch("dur-reopen-rotate");
     let crash = scratch("dur-reopen-rotate-cut");
     let one = life_one(&d, buffered());
     let opts = Options {
         seal_bytes: 4096,
+        open_in_doubt,
         ..common::laid(rotating())
     };
     let mut db = life_two(&d, opts.clone());
-    assert!(
+    assert_eq!(
         db.wal_durable().2 >= 4096,
-        "the replayed file is past the size"
+        !open_in_doubt,
+        "premise: the live file is the replayed one, past the size, where the open went on in it"
     );
     // The table is past `seal_bytes` too, so the commits may hand it to a
     // seal: held before its landing, so the copy is of a store whose seal
@@ -4937,12 +4946,16 @@ fn a_rotation_after_a_reopen_leaves_the_replayed_file_loose() {
     copy_live(&db, &d, &crash);
     db.hold_seal_landing(false);
     rotate.unwrap();
-    assert_eq!(rotations, 1, "the commit of nothing rotated");
+    assert_eq!(
+        rotations,
+        u64::from(!open_in_doubt),
+        "the commit of nothing rotated"
+    );
     after.unwrap();
     assert_eq!(levels, (0, 0), "nothing landed");
     // The new file's frame written back, the replayed file's tail lost.
     let newest = wal_names(&crash).pop().unwrap();
-    assert_eq!(newest, "wal-00000001", "the rotation's file");
+    assert_eq!(newest, "wal-00000001", "the file after the replayed one");
     power_cut_logs(
         &crash,
         &[&one, &db.wal_syncs_traced()],
@@ -5524,12 +5537,14 @@ fn an_older_log_file_whose_unsynced_header_a_power_cut_lost_opens_as_the_logs_en
 /// Under `Always`, a frame behind a zero header is a frame no sync
 /// covered, since a sync covers the header too: here a buffered life's
 /// commits after a durable life's, in the file the durable life's rotation
-/// began, its first sector lost -- with the rest of its first page kept,
+/// began, or in one behind it where the buffered life opened in doubt of the
+/// device, its first sector lost -- with the rest of its first page kept,
 /// and with that page lost whole. The open drops them, as a power cut may,
 /// and reads every commit the durable life acknowledged.
 #[test]
 fn frames_behind_a_lost_first_sector_are_dropped_as_unsynced() {
-    for lost in [512usize, 4096] {
+    let doubts = common::doubts().iter();
+    for (lost, open_in_doubt) in doubts.flat_map(|&doubt| [(512usize, doubt), (4096, doubt)]) {
         let d = scratch(&format!("dur-behind-header-{lost}"));
         let crash = scratch(&format!("dur-behind-header-{lost}-cut"));
         let always = Options {
@@ -5549,6 +5564,7 @@ fn frames_behind_a_lost_first_sector_are_dropped_as_unsynced() {
         killed(db, &d);
         let buffered = Options {
             sync: SyncPolicy::EveryN(u32::MAX),
+            open_in_doubt,
             ..always.clone()
         };
         let mut db = Db::open(&d, buffered).unwrap();
@@ -5560,8 +5576,8 @@ fn frames_behind_a_lost_first_sector_are_dropped_as_unsynced() {
         copy_live(&db, &d, &crash);
         drop(db);
         let names = wal_names(&crash);
-        assert_eq!(names.len(), 2);
-        let newest = crash.join(&names[1]);
+        assert_eq!(names.len(), 2 + usize::from(open_in_doubt));
+        let newest = crash.join(names.last().unwrap());
         assert!(std::fs::metadata(&newest).unwrap().len() > 2 * 4096);
         zero_prefix(&newest, lost);
         let bytes = std::fs::read(&newest).unwrap();
@@ -5682,40 +5698,63 @@ fn a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut() {
 
 /// A commit frame the pages' layout splits -- its bytes on both sides of a
 /// later page's header -- is a commit behind the lost sector as any is: a
-/// file whose one commit lies so is set aside before it is cut.
+/// file whose one commit lies so is set aside before it is cut, where a power
+/// cut took what the commit's sync said behind itself. Where that stands, in
+/// the later page's header, the open refuses.
 #[test]
 fn a_lost_first_sector_over_a_commit_split_by_a_page_is_set_aside() {
     let opts = Options {
         direct_ingest: false,
         ..common::files(base())
     };
-    // One synced batch of one value `len` long, and its log's length.
-    let store = |tag: &str, len: usize| {
+    // One synced batch of one value `len` long, with what its sync said of it
+    // or without, and its log's length.
+    let store = |tag: &str, len: usize, said: bool| {
         let d = scratch(&format!("dur-split-commit-{tag}"));
         let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+        let unsaid = log_inside_syncs(&mut db);
         put_commit(&mut db, "k", &"v".repeat(len)).unwrap();
         killed(db, &d);
         let log = d.join("wal-00000000");
+        if !said {
+            std::fs::write(&log, &*unsaid.lock().unwrap()).unwrap();
+        }
         let n = std::fs::metadata(&log).unwrap().len() as usize;
         (d, log, n)
     };
     const COMMIT: usize = 21;
-    let (d, _, n) = store("probe", 100);
+    let (d, _, n) = store("probe", 100, true);
     let _ = std::fs::remove_dir_all(&d);
     assert!(n < 4096, "premise: one page: {n}");
     // Where the commit's frame begins: whole at a page's end, split by it
     // at its first, a middle and its last byte, and whole behind it.
-    for at in [4096 - COMMIT, 4096 - COMMIT + 1, 4080, 4095, 4096] {
-        let (d, log, len) = store(&format!("{at}"), 100 + at - (n - COMMIT));
+    for (at, said) in [4096 - COMMIT, 4096 - COMMIT + 1, 4080, 4095, 4096]
+        .into_iter()
+        .flat_map(|at| [(at, false), (at, true)])
+    {
+        let (d, log, len) = store(&format!("{at}-{said}"), 100 + at - (n - COMMIT), said);
+        let split = at + COMMIT > 4096;
         assert_eq!(
             len,
-            at + COMMIT + if at + COMMIT > 4096 { 16 } else { 0 },
+            at + COMMIT + if split { 16 } else { 0 },
             "premise: the commit's frame begins at {at}"
         );
         zero_prefix(&log, 512);
-        let db = Db::open(&d, opts.clone()).unwrap();
-        assert_eq!(db.seal_waits().wal_set_aside, 1, "at {at}: set aside");
-        drop(db);
+        let found = files_of(&d);
+        match Db::open(&d, opts.clone()) {
+            Ok(db) => {
+                assert!(!(said && split), "at {at}: a page names the commit");
+                assert_eq!(db.seal_waits().wal_set_aside, 1, "at {at}: set aside");
+            }
+            Err(e) => {
+                assert!(said && split, "at {at}: nothing names the commit: {e}");
+                assert!(
+                    e.to_string().contains("a durable commit is missing"),
+                    "at {at}: refused in words: {e}"
+                );
+                assert_eq!(files_of(&d), found, "at {at}: the files left as found");
+            }
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }
@@ -5727,7 +5766,8 @@ fn a_lost_first_sector_over_a_commit_split_by_a_page_is_set_aside() {
 /// the file before it, so a power cut that keeps the commits after and
 /// loses that file's tail reads as the log ending there. Where that life's
 /// frames stand behind the header, no commit of this store's ends them, and
-/// the open leaves them as it does a torn tail and begins the next file.
+/// the open leaves them as it does a torn tail and begins the next file; and
+/// so it does, header alone or not, where it is in doubt of the device.
 #[test]
 fn a_log_file_under_its_last_lifes_header_is_begun_again() {
     let opts = Options {
@@ -5745,10 +5785,22 @@ fn a_log_file_under_its_last_lifes_header_is_begun_again() {
     let _ = std::fs::remove_dir_all(&other);
 
     let d = scratch("dur-stale-header");
-    for (what, held, goes_on) in [
-        ("a header alone", &old[..WAL_HEAD as usize], "wal-00000001"),
-        ("a header and its frames", &old[..], "wal-00000002"),
-    ] {
+    let alone = &old[..WAL_HEAD as usize];
+    for (what, held, open_in_doubt) in common::doubts().iter().flat_map(|&doubt| {
+        [
+            ("a header alone", alone, doubt),
+            ("a header and its frames", &old[..], doubt),
+        ]
+    }) {
+        let goes_on = match held.len() == alone.len() && !open_in_doubt {
+            true => "wal-00000001",
+            false => "wal-00000002",
+        };
+        let what = format!("{what}, in doubt: {open_in_doubt}");
+        let opts = Options {
+            open_in_doubt,
+            ..opts.clone()
+        };
         let mut db = Db::create(&d, opts.clone()).unwrap();
         put_commit(&mut db, "k0", "v0").unwrap();
         assert!(db.wal_unsynced(), "premise: nothing synced");
@@ -6105,7 +6157,9 @@ fn a_failed_sync_of_a_loose_log_file_leaves_the_live_header_loose_under_a_cipher
 
 /// Three log files, the two older left loose by their rotations, killed and
 /// reopened: the sync after the reopen syncs every older file replay read,
-/// oldest first, before it chains and syncs the live one, and a power cut
+/// oldest first, before it chains and syncs the live one -- the newest of the
+/// three, or, where the open was in doubt of the device, one it began behind
+/// them -- and a power cut
 /// that keeps what those syncs covered reads every commit back. A file left
 /// off the list is cut by the power cut, and the loose header after it
 /// ends the log there. Two rotations' worth of frames is a table past the
@@ -6114,10 +6168,17 @@ fn a_failed_sync_of_a_loose_log_file_leaves_the_live_header_loose_under_a_cipher
 /// for here are the ones the sync has to make durable.
 #[test]
 fn a_sync_after_a_reopen_syncs_every_replayed_older_file_oldest_first() {
+    for &open_in_doubt in common::doubts() {
+        a_sync_after_a_reopen_of_three(open_in_doubt);
+    }
+}
+
+fn a_sync_after_a_reopen_of_three(open_in_doubt: bool) {
     let d = scratch("dur-reopen-three");
     let crash = scratch("dur-reopen-three-cut");
     let opts = Options {
         seal_idle: false,
+        open_in_doubt,
         ..common::laid(rotating())
     };
     let m = made(&d);
@@ -6164,14 +6225,13 @@ fn a_sync_after_a_reopen_syncs_every_replayed_older_file_oldest_first() {
             )
         })
         .collect();
+    let live = wal_names(&d).pop().unwrap();
+    assert_eq!(live != names[2], open_in_doubt, "premise: the live file");
+    let mut expected: Vec<(String, bool)> = names.into_iter().map(|n| (n, true)).collect();
+    expected.retain(|(n, _)| *n != live);
+    expected.extend([(live.clone(), false), (live, true)]);
     assert_eq!(
-        order,
-        vec![
-            (names[0].clone(), true),
-            (names[1].clone(), true),
-            (names[2].clone(), false),
-            (names[2].clone(), true),
-        ],
+        order, expected,
         "the older files synced oldest first, then the live one chained and synced"
     );
     copy_live(&db, &d, &crash);
@@ -19580,11 +19640,15 @@ fn forged_anchors_in_a_torn_value_do_not_refuse_the_store() {
         }
         value[common_at..common_at + 21].copy_from_slice(&forged_commit(1 << 63, 0, seed));
         db.put(b"d", &value);
+        let unsaid = log_inside_syncs(&mut db);
         db.commit().unwrap();
-        db.sync().unwrap();
+        if db.wal_unsynced() {
+            db.sync().unwrap();
+        }
         killed(db, &d);
         let log = d.join(&wal);
-        let mut bytes = std::fs::read(&log).unwrap();
+        // Torn before its sync had returned, so nothing says it was covered.
+        let mut bytes = std::mem::take(&mut *unsaid.lock().unwrap());
         let tail = forged_commit(1 << 63, 0, seed);
         let at = bytes
             .windows(tail.len())
@@ -20864,6 +20928,19 @@ fn every_honest_power_cut_of_a_paged_log_opens_beside_a_parked_seal_under_a_ciph
     }
 }
 
+/// The live log file as it stands inside the last sync of `db`, from here on:
+/// its frames written, and what the sync covers not said yet (`Wal::sync`).
+/// No sync has covered that word until the next, so a power cut may leave the
+/// file so.
+fn log_inside_syncs(db: &mut Db) -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let put = kept.clone();
+    db.watch_log_sync(Some(std::sync::Arc::new(move |db: &Db| {
+        *put.lock().unwrap() = std::fs::read(db.wal_durable().0).unwrap();
+    })));
+    kept
+}
+
 /// Every byte of a synced paged log with a bit changed, in a store of each
 /// kind (plain, in one file, under a cipher): the open refuses, or reads
 /// every commit, or reads a prefix that reaches every sequence a page
@@ -20891,12 +20968,7 @@ fn damage_matrix(tag: &str, base: Options) {
         .map(|i| (char::from_u32(0x200 + i).unwrap(), size(i)))
         .collect();
     let mut db = Db::create(&d, opts.clone()).unwrap();
-    // The log inside each sync, before that one says what it covered.
-    let unsaid = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let put = unsaid.clone();
-    db.watch_log_sync(Some(std::sync::Arc::new(move |db: &Db| {
-        *put.lock().unwrap() = std::fs::read(db.wal_durable().0).unwrap();
-    })));
+    let unsaid = log_inside_syncs(&mut db);
     for &(b, n) in &batches {
         put_batch(&mut db, b, n);
     }
@@ -22544,16 +22616,18 @@ fn a_batch_that_overwrote_in_place_is_dropped_beside_the_cut_of_a_torn_tail() {
     for i in 0..4_000u32 {
         db.put(format!("t{i:05}").as_bytes(), &[b't'; 4_000]);
     }
+    let unsaid = log_inside_syncs(&mut db);
     db.commit().unwrap();
     db.sync().unwrap();
     let log = db.wal_durable().0;
     db.crash();
     let name = log.file_name().unwrap().to_owned();
-    // Its commit frame cut short.
+    // Its commit frame cut short, and nothing said of it.
     let whole_len = std::fs::metadata(&log).unwrap().len();
-    let f = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
-    f.set_len(whole_len - 5).unwrap();
-    drop(f);
+    let mut torn = std::mem::take(&mut *unsaid.lock().unwrap());
+    assert_eq!(torn.len() as u64, whole_len, "premise: written whole");
+    torn.truncate(torn.len() - 5);
+    std::fs::write(&log, torn).unwrap();
     // As many drops as it takes to have three begin before the cut is made.
     let (mut rounds, mut beside) = (0, 0);
     while beside < 3 {

@@ -2607,6 +2607,15 @@ pub(crate) fn under(dir: &Path) -> Option<VaultArc> {
         .cloned()
 }
 
+/// Whether a store under a cipher is open in `dir`, named as the engine names
+/// it or as the files of the directory's own are.
+fn holds_a_vault(dir: &Path) -> bool {
+    !none_held()
+        && door_lock(&REGISTRY, "the door's stores under a cipher")
+            .iter()
+            .any(|v| v.decoy() == dir || v.real() == dir)
+}
+
 /// The store and the name for a path the engine made in its directory.
 fn locate(path: &Path) -> Option<(VaultArc, String)> {
     if none_held() {
@@ -5054,12 +5063,6 @@ impl LogCipher {
     pub(crate) fn chained(&self) -> &[u8] {
         match *self {}
     }
-    pub(crate) fn id(&self) -> u64 {
-        match *self {}
-    }
-    pub(crate) fn link(&self) -> Option<Link> {
-        match *self {}
-    }
     pub(crate) fn next_link(&self) -> Link {
         match *self {}
     }
@@ -5143,11 +5146,6 @@ impl LogCipher {
     /// the file is appended after: its tag, the next file's link.
     pub(crate) fn resume_after(&mut self, tag: Link) {
         self.last = tag;
-    }
-
-    /// The id of the file the cipher is of.
-    pub(crate) fn id(&self) -> u64 {
-        self.id
     }
 
     /// The file's key wrapped as of the chained kind.
@@ -5805,17 +5803,6 @@ impl File {
         }
     }
 
-    /// The file mapped whole for reading, as `map` maps it, for this process
-    /// alone: a page of it that is made the process's own
-    /// (`MmapBytes::owning`) is the file's no more.
-    pub(crate) fn map_private(&self) -> Result<MmapBytes> {
-        door("maps a file");
-        let f = self.as_os()?;
-        // SAFETY: as for `map`.
-        let made = unsafe { memmap2::MmapOptions::new().map_copy_read_only(f) };
-        mapped(made).map(MmapBytes::from_map)
-    }
-
     /// What the kernel keeps of writebacks of the file that failed before
     /// this description was opened, and has told nobody, told to it here and
     /// let go: the first sync of the file through a description opened after
@@ -5923,6 +5910,44 @@ impl File {
             Kept::Os(f) => std::os::unix::fs::FileExt::read_exact_at(f, buf, at),
             Kept::Ext(x) => x.read_exact_at(buf, at),
         }
+    }
+
+    /// `FileExt::read_at`.
+    fn read_at(&self, buf: &mut [u8], at: u64) -> Result<usize> {
+        match self.kept() {
+            Kept::Os(f) => std::os::unix::fs::FileExt::read_at(f, buf, at),
+            Kept::Ext(x) => x.read_at(buf, at),
+        }
+    }
+
+    /// The `len` bytes of a file of the directory's own from byte `at` on, all
+    /// of them, read onto the memory at `to`: of a mapping, whose bytes no
+    /// slice to write may be made of while others are lent.
+    ///
+    /// # Safety
+    /// `to` is `len` bytes the process may write, and none of them is read
+    /// meanwhile.
+    pub(crate) unsafe fn read_onto(&self, to: *mut u8, len: usize, at: u64) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let fd = self.as_os()?.as_raw_fd();
+        let mut done = 0;
+        while done < len {
+            let from = (at + done as u64) as libc::off_t;
+            // SAFETY: what is left of the caller's bytes, and the call writes
+            // no others.
+            let n = unsafe { libc::pread(fd, to.add(done).cast(), len - done, from) };
+            match usize::try_from(n) {
+                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                Ok(n) => done += n,
+                Err(_) => {
+                    let e = Error::last_os_error();
+                    if e.kind() != ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `FileExt::write_all_at`.
@@ -6239,19 +6264,33 @@ impl File {
     /// named here once it is known to, and any other's files are synced.
     #[cfg(target_os = "linux")]
     fn ranges_reach_the_device(&self) -> bool {
-        let Some((fd, ..)) = self.fd_range(0, 0) else {
-            return false;
-        };
-        // SAFETY: plain integers, for which zeroes are a value.
-        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-        // SAFETY: an open file, and a struct of the call's own to fill.
-        if unsafe { libc::fstatfs(fd, &mut st) } != 0 {
-            return false;
-        }
         const EXT: u32 = 0xef53;
         const XFS: u32 = 0x5846_5342;
         const TMPFS: u32 = 0x0102_1994;
-        matches!(st.f_type as u32, EXT | XFS | TMPFS)
+        self.stands_on()
+            .is_some_and(|st| matches!(st.f_type as u32, EXT | XFS | TMPFS))
+    }
+
+    /// Whether the page an append ends in may stand in the page cache filled in
+    /// part: where the filesystem's block is less than a page. `mincore`
+    /// answers for one so filled as for one the cache does not hold.
+    fn fills_in_part(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self
+            .stands_on()
+            .is_some_and(|st| (st.f_bsize as usize) < crate::bytes::os_page_size());
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    /// What the system says of the filesystem the file is on.
+    #[cfg(target_os = "linux")]
+    fn stands_on(&self) -> Option<libc::statfs> {
+        let (fd, ..) = self.fd_range(0, 0)?;
+        // SAFETY: plain integers, for which zeroes are a value.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: an open file, and a struct of the call's own to fill.
+        (unsafe { libc::fstatfs(fd, &mut st) } == 0).then_some(st)
     }
 
     /// Another open file description of the same file, for a thread that
@@ -6348,18 +6387,10 @@ impl File {
     #[inline(never)]
     pub(crate) fn in_memory(&self) -> bool {
         #[cfg(target_os = "linux")]
-        if let Some((fd, ..)) = self.fd_range(0, 0) {
+        if let Some(st) = self.stands_on() {
             const RAMFS_MAGIC: i64 = 0x8584_58f6;
-            // SAFETY: the call writes `st`, plain old data of the kernel's
-            // layout, over an open descriptor.
-            let st = unsafe {
-                let mut st: libc::statfs = std::mem::zeroed();
-                (libc::fstatfs(fd, &raw mut st) == 0).then_some(st)
-            };
             #[allow(clippy::unnecessary_cast)] // its width is the architecture's
-            return st.is_some_and(|s| {
-                [libc::TMPFS_MAGIC as i64, RAMFS_MAGIC].contains(&(s.f_type as i64))
-            });
+            return [libc::TMPFS_MAGIC as i64, RAMFS_MAGIC].contains(&(st.f_type as i64));
         }
         false
     }
@@ -6975,10 +7006,13 @@ pub(crate) enum Taken {
 /// form, and of an envelope's under a cipher, which an open sweeps.
 const HELD: &str = "seal-held.tmp";
 /// Another of a seal's form, for the writer's own (`held_to`), whose first sync
-/// may go beside the store's thread and what it takes from the device.
-const ASKED: &str = "seal-asked.tmp";
+/// may go beside the store's thread and what it takes from the device. One that
+/// a kill left goes in the open, and not with what the thread sweeps.
+pub(crate) const ASKED: &str = "seal-asked.tmp";
 #[cfg(feature = "cipher")]
 const HELD_ENVELOPE: &str = "x-held.tmp";
+#[cfg(feature = "cipher")]
+const ASKED_ENVELOPE: &str = "x-asked.tmp";
 
 /// `from_device_but` of a file of the directory's own, a copy of it made under
 /// the name `tmp` beside it.
@@ -6993,7 +7027,7 @@ fn taken(path: &Path, tmp: &str, synced: bool, but: (u64, u64)) -> Result<Taken>
         }
         return as_it_reads(&f, path, tmp, synced).map(|()| Taken::Copied);
     }
-    copy_bytes(&f, &open_write(path)?, 0..f.len()?)?;
+    copy_bytes(&f, &open_write(path)?, f.len()?)?;
     Ok(Taken::Written)
 }
 
@@ -7004,6 +7038,11 @@ fn taken(path: &Path, tmp: &str, synced: bool, but: (u64, u64)) -> Result<Taken>
 /// on it is made, for a process that maps pages of the file itself.
 fn given_back(f: &File, (head, from): (u64, u64), let_go: impl Fn(u64)) -> Result<bool> {
     let len = f.len()?;
+    // Written back here where the count below would not find it held: with
+    // nothing left to write, the first drop takes it.
+    if f.fills_in_part() {
+        let _ = f.written_back(from, 0);
+    }
     // A range that ends or begins inside a folio, the run of pages the
     // cache holds as one, leaves the folio whole, and a folio is aligned
     // to its own size: where the count finds pages held once they are
@@ -7045,6 +7084,17 @@ fn given_back(f: &File, (head, from): (u64, u64), let_go: impl Fn(u64)) -> Resul
 /// beside it, which is synced and renamed over `path`, and the directory
 /// synced, so that a crash at any step leaves `path` naming one of the two
 /// whole. Not `synced`, it is renamed alone, and a crash may leave `path` torn.
+/// Where that sync of the directory fails, the device may go on naming the
+/// first of the two whatever a later one answers (`sync_names`). A process
+/// killed between the rename and that sync leaves a name that reads as the
+/// second and is the first on the device, which nothing in the file says: so a
+/// mark of its own stands in the directory from before the one to behind the
+/// other, by the temp name, which one thread uses at a time. The mark is a second
+/// name of the copy, which tells the next open which file's name it was, and a
+/// kill ahead of the rename, where it was none's (`marks_of_copies`).
+///
+/// The copy is a file of the directory's own, as the file at `path` is, though a
+/// store kept in one file has files of a seal's names in that.
 #[cold]
 #[inline(never)]
 fn made_anew(
@@ -7053,48 +7103,87 @@ fn made_anew(
     synced: bool,
     lay: impl FnOnce(&File) -> Result<()>,
 ) -> Result<()> {
+    let mark = format!("{DIR_LOST_MARK}-{}", tmp.trim_end_matches(".tmp"));
     let tmp = path.with_file_name(tmp);
-    let made = || {
-        let to = create(&tmp)?;
-        lay(&to)?;
-        if !synced {
-            return rename(&tmp, path);
-        }
-        to.sync_all().map_err(sync_failed)?;
-        rename(&tmp, path)?;
-        sync_dir(path.parent().unwrap_or(path))
+    let dir = path.parent().unwrap_or(path);
+    // An open of a store under a cipher syncs the directory for what it
+    // replays, and none looks for a mark.
+    let mark = (!holds_a_vault(dir)).then(|| dir.join(mark));
+    let gone = |p: &Path| match remove_file(p) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     };
-    made().inspect_err(|_| {
+    let copied = || {
+        // Not into a file a killed life left of that name: a write of that life's
+        // may have failed with nobody told, and this one's sync would answer it.
+        // Nor over a mark a failure of this life left, which is another file's
+        // second name, and which `DIR_LOST_MARK` stands for since.
+        gone(&tmp)?;
+        let to = File::os(create_plain(&tmp)?);
+        lay(&to)?;
+        if synced {
+            to.sync_all().map_err(sync_failed)?;
+            if let Some(m) = &mark {
+                gone(m)?;
+                if let Linked::NoLinks(_) = hard_link(&tmp, m)? {
+                    create_plain(m)?;
+                }
+            }
+        }
+        rename(&tmp, path)
+    };
+    copied().inspect_err(|_| {
+        // The mark first, which says something once it has no other name.
+        let _ = mark.as_deref().map(gone);
         let _ = remove_file(&tmp);
-    })
-}
-
-/// `f`, the file at `path`, made anew of all it reads as.
-fn as_it_reads(f: &File, path: &Path, tmp: &str, synced: bool) -> Result<()> {
-    let whole = 0..f.len()?;
-    made_anew(path, tmp, synced, |to| copy_bytes(f, to, whole))
-}
-
-/// The bytes `at` that `f` reads as, written to `to` at their place.
-fn copy_bytes(f: &File, to: &File, at: std::ops::Range<u64>) -> Result<()> {
-    let mut buf = Vec::new();
-    for from in at.clone().step_by(COPY_STEP) {
-        buf.resize((COPY_STEP as u64).min(at.end - from) as usize, 0);
-        f.read_exact_at(&mut buf, from)?;
-        to.write_all_at(&buf, from)?;
+    })?;
+    if synced {
+        sync_names(dir)?;
+        let _ = mark.as_deref().map(gone);
     }
     Ok(())
 }
 
-/// `f`, the file at `path`, whose sync has returned `Ok`, held on the device to
-/// what the process read of it: `want`, adjoining pieces of the file in memory of
-/// the process's own, the first from byte `from` on, which is a page's start. A
+/// `f`, the file at `path`, made anew of all it reads as: up to where it ends by
+/// then, since the store's own thread may cut what stands past the last batch of
+/// a log file meanwhile (`Maint::open_left`).
+fn as_it_reads(f: &File, path: &Path, tmp: &str, synced: bool) -> Result<()> {
+    made_anew(path, tmp, synced, |to| {
+        copy_bytes(f, to, u64::MAX).map(|_| ())
+    })
+}
+
+/// What `f` reads as up to byte `end`, or to where it ends before that, written
+/// to `to`. Where it ended.
+fn copy_bytes(f: &File, to: &File, end: u64) -> Result<u64> {
+    let mut buf = vec![0; end.min(COPY_STEP as u64) as usize];
+    let mut at = 0;
+    while at < end {
+        let some = buf
+            .len()
+            .min(usize::try_from(end - at).unwrap_or(usize::MAX));
+        match f.read_at(&mut buf[..some], at) {
+            Ok(0) => break,
+            Ok(n) => {
+                to.write_all_at(&buf[..n], at)?;
+                at += n as u64;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(at)
+}
+
+/// `f`, the file at `path`, synced (`sync_left`) and held on the device to what
+/// the process read of it: `want`, adjoining pieces of the file in memory of the
+/// process's own, the first from byte `from` on, which is a page's start. A
 /// sync's `Ok` says nothing of a page an earlier writeback lost, which is clean
 /// to the kernel. So the pages are given back and read again, and where the
-/// device has something else, cannot read them, or the kernel holds on to them,
-/// the file is made anew, of its bytes before `from` and then `want`, and ends
-/// where `want` does. The answer is whether the file was made anew. `let_go` is
-/// `given_back`'s.
+/// device did not take the file, has something else, cannot read them, or the
+/// kernel holds on to them, the file is made anew, of its bytes before `from` and
+/// then `want`, and ends where `want` does. The answer is whether the file was
+/// made anew. `let_go` is `given_back`'s.
 ///
 /// Nothing writes the file between that sync and this: a page written then would
 /// be the device's to read and in its own cache alone.
@@ -7107,11 +7196,14 @@ pub(crate) fn held_to(
     want: &[&[u8]],
     let_go: impl Fn(u64),
 ) -> Result<bool> {
-    if given_back(f, (0, from), let_go)? && reads_as(f, from, want) {
+    let took = sync_left(f, path)?;
+    if took && given_back(f, (0, from), let_go)? && reads_as(f, from, want) {
         return Ok(false);
     }
     made_anew(path, ASKED, true, |to| {
-        copy_bytes(f, to, 0..from)?;
+        if copy_bytes(f, to, from)? < from {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
         let mut at = from;
         for piece in want {
             to.write_all_at(piece, at)?;
@@ -7154,6 +7246,63 @@ fn reads_as(f: &File, from: u64, want: &[&[u8]]) -> bool {
 /// What `copy_bytes` reads and writes at once.
 const COPY_STEP: usize = 1 << 20;
 
+/// `f`, the file at `path` that a life before may have written last, open for
+/// reading and writing, synced (`File::sync_data_at`), its length among what that
+/// makes durable (`lay_length`). By `f` alone, since the store's own thread may
+/// remove the name meanwhile.
+///
+/// Whether the device took it all, and an error where a second sync fails as
+/// well. The first may answer for a writeback of a life before, which nobody was
+/// told of, and with that error before it has flushed the device; or for the page
+/// the file ends in, which laying the length writes, and which the device may
+/// never take again. The second has then nothing left to write and answers `Ok`,
+/// over a length that may not be the device's: so the file is to be made anew.
+/// Where laying the length was refused itself, as where a file system writes that
+/// page there and then (XFS), the first sync answers for that once more.
+///
+/// A file of the directory's own.
+fn sync_left(f: &File, path: &Path) -> Result<bool> {
+    let laid = lay_length(f);
+    let took = f.sync_data_at(path);
+    if laid.is_ok() && took.is_ok() {
+        return Ok(true);
+    }
+    took.or_else(|_| f.sync_data_at(path)).map(|()| false)
+}
+
+/// `sync_left`, and the file made anew of all it reads as where the device did
+/// not take it. Whether it was.
+///
+/// A file of the directory's own, and under a cipher one the vault passes, whose
+/// copy is made beside it there.
+pub(crate) fn sync_found(f: &File, path: &Path) -> Result<bool> {
+    if sync_left(f, path)? {
+        return Ok(false);
+    }
+    #[cfg(feature = "cipher")]
+    if let Behind::Vault(v, name) = behind(path) {
+        let path = v.real().join(name);
+        return as_it_reads(f, &path, ASKED_ENVELOPE, true).map(|()| true);
+    }
+    as_it_reads(f, path, ASKED, true).map(|()| true)
+}
+
+/// The length every call sees of the file, open for writing as `to`, laid for the
+/// next sync to make durable: the file cut to where it ends. A file system may
+/// keep a length of its own on the device, and move it only at the end of a write
+/// that was answered `Ok` (XFS). A file whose last write landed and was answered
+/// with an error is short there, clean to every sync, and reads whole until the
+/// power goes. A writer is told of its own writes' errors, and needs none of this.
+///
+/// Asked once more after an error, which may be of an older writeback, told
+/// once: the sync behind it is owed its own of that.
+pub(crate) fn lay_length(to: &File) -> Result<()> {
+    let len = to.len()?;
+    to.set_len(len)
+        .or_else(|_| to.set_len(len))
+        .map_err(sync_failed)
+}
+
 /// A manifest slot's bytes made durable as the page cache holds them: an
 /// fdatasync of `f`, the file at `path` as the open read it, recorded once
 /// it has returned. `failed` is a test's: the error the fdatasync answers
@@ -7166,7 +7315,9 @@ pub(crate) fn sync_slot(
     match failed {
         Some(e) => Err(e),
         // A slot is a file of the directory's own.
-        None => f.plain().sync_data(),
+        None => open_write(path.as_ref())
+            .and_then(|to| lay_length(&to))
+            .and_then(|()| f.plain().sync_data()),
     }
     .map_err(|e| sync_failed(wanted(e, SYNCS)))?;
     note_file("sync_slot", path, f);
@@ -7181,8 +7332,9 @@ pub(crate) fn sync_slot(
 /// of, and with that error before it has flushed the device: it is asked once
 /// more. An `Ok` says nothing of a page an earlier writeback lost, which is
 /// clean. So the pages are given back and the file is read from the device
-/// (`from_device`); and a slot that is something else there is written again
-/// over pages mapped afresh, and asked once more.
+/// (`from_device`); and a slot that is something else there is written again,
+/// its pages by then the device's, so that the file system maps each to its
+/// block anew, and is synced and read back once more.
 pub(crate) fn sync_slot_read(
     f: &File,
     path: &Path,
@@ -7213,7 +7365,7 @@ pub(crate) fn sync_slot_read(
     match held()? {
         true => Ok(()),
         false => Err(sync_failed(Error::other(
-            "a manifest slot written again and synced does not read as written",
+            "a slot file written again and synced does not read as written",
         ))),
     }
 }
@@ -7352,6 +7504,101 @@ pub(crate) fn guard_path(path: &Path) -> PathBuf {
 /// The suffix a guard's name carries.
 pub(crate) const GUARD_SUFFIX: &str = ".guard";
 
+/// The empty file a store leaves in its directory where a sync of that failed
+/// over names no guard could be made for (`Db::guard_names`), or none is made for
+/// (`sync_names`): the next open makes the entry of every log file, run temp
+/// name and slot it lists anew, syncs the directory and removes it. And the
+/// beginning of the marks of files made anew (`marks_of_copies`).
+pub(crate) const DIR_LOST_MARK: &str = "dir-lost";
+
+/// Whether a file of a store's directory so named says that a name in it may not
+/// be on the device as it reads (`DIR_LOST_MARK`).
+pub(crate) fn marks_lost(name: &str) -> bool {
+    name.starts_with(DIR_LOST_MARK)
+}
+
+/// The marks that a kill left of files made anew (`made_anew`), among `names` of
+/// a store's directory `dir`, acted on and taken away, from there and from `names`.
+/// A mark is a second name of the copy it is for. Where that has no other but the
+/// temp name, the copy took no file's name. Where it has, that name may be the old
+/// file's on the device yet, and so may what is synced under it from here on: its
+/// entry is made anew, by the two renames of `renew_entry`, and the directory
+/// synced, before the mark goes. A kill amid the two leaves the mark too, and the
+/// name is given back here: an open reads the slots before it looks for a guard.
+///
+/// So an open goes on from a kill beside a copy as from any other. One that took
+/// the mark for `DIR_LOST_MARK` would ask the device for every file, and lose what
+/// was written to one the device had refused, with the process that heard of it
+/// dead. Where links are refused the mark is empty, and that one stands for it.
+///
+/// For an open, before it reads a file or makes one anew.
+#[cold]
+#[inline(never)]
+pub(crate) fn marks_of_copies(dir: &Path, names: &mut Vec<String>) -> Result<()> {
+    let own = |n: &str| marks_lost(n) && n != DIR_LOST_MARK;
+    let marks: Vec<String> = names.extract_if(.., |n| own(n)).collect();
+    for m in marks {
+        let m = dir.join(m);
+        let copy = open(&m)?;
+        if copy.len()? == 0 {
+            create(dir.join(DIR_LOST_MARK))?;
+            if !names.iter().any(|n| n == DIR_LOST_MARK) {
+                names.push(DIR_LOST_MARK.into());
+            }
+        } else {
+            let mut took = false;
+            for n in names.iter_mut() {
+                let at = dir.join(&*n);
+                if [HELD, ASKED].contains(&n.as_str()) || !is_at(&copy, &at)? {
+                    continue;
+                }
+                took = true;
+                match n.strip_suffix(GUARD_SUFFIX).map(str::to_string) {
+                    None => renew_entry(&at)?,
+                    Some(file) if exists(dir.join(&file)) => {}
+                    Some(file) => {
+                        rename(&at, dir.join(&file))?;
+                        *n = file;
+                    }
+                }
+            }
+            if took {
+                sync_names(dir)?;
+                // One of the old file, which the two renames took the place of.
+                names.retain(|n| !n.ends_with(GUARD_SUFFIX) || exists(dir.join(n)));
+            }
+        }
+        remove_file(&m)?;
+    }
+    Ok(())
+}
+
+/// `DIR_LOST_MARK` left in `dir`, and whether it was: made after the failure,
+/// so that a sync can cover it, which is the caller's to make. In the same boot
+/// the names the failure was for read as there, and it alone tells the next
+/// open. Where the directory takes no new entry either, nothing more is
+/// promised than without it. Not under a cipher, where a name the vault does
+/// not class is held in memory, and no open looks for this one.
+#[cold]
+#[inline(never)]
+pub(crate) fn mark_lost(dir: &Path) -> bool {
+    !holds_a_vault(dir) && create(dir.join(DIR_LOST_MARK)).is_ok()
+}
+
+/// `sync_dir` of a store's directory `dir` where no guard is made for the names
+/// it is for: an open's own, or of a file made anew. A failure is the answer,
+/// and the next open is told of it (`mark_lost`), which may be one the caller
+/// begins at once.
+#[cold]
+#[inline(never)]
+pub(crate) fn sync_names(dir: &Path) -> Result<()> {
+    sync_dir(dir).inspect_err(|_| {
+        if mark_lost(dir) {
+            let _ = sync_dir(dir);
+        }
+    })
+}
+
 /// A second directory entry made for the file at `path`, a hard link
 /// under its guard's name, after a directory fsync that was to make
 /// `path`'s own entry durable failed (`Db::dir_barrier`): Linux may drop
@@ -7375,10 +7622,11 @@ pub(crate) fn guard(path: &Path) -> Result<Linked> {
     Ok(Linked::Made)
 }
 
-/// The entry of the file at `path` made anew, where links are refused and
-/// it can have no guard beside it: renamed to its guard's name and back,
-/// two operations on the directory that the caller's next fsync of it
-/// covers, as it covers a guard's link. The file has one of the two names
+/// The entry of the file at `path` made anew, where no guard stands beside it,
+/// and nothing done where one does, but where that is of the file `path` was
+/// before it was made anew (`made_anew`): renamed to its guard's name and back, two
+/// operations on the directory that the caller's next fsync of it covers, as it
+/// covers a guard's link. The file has one of the two names
 /// at every instant, and a crash between them leaves the guard's, which an
 /// open gives the file its own back from. For an open alone, which nothing
 /// else of the store runs beside: in the store's life another thread
@@ -7387,8 +7635,23 @@ pub(crate) fn guard(path: &Path) -> Result<Linked> {
 #[inline(never)]
 pub(crate) fn renew_entry(path: &Path) -> Result<()> {
     let g = guard_path(path);
+    if exists(&g) && is_at(&open(&g)?, path)? {
+        return Ok(());
+    }
     rename(path, &g)?;
     rename(&g, path)
+}
+
+/// The entry of the slot file at `path`, if there is one, made anew by a copy of
+/// it renamed over it: an open reads the slots before it looks for a guard, so
+/// the name is never without a file. For an open alone, as `renew_entry`.
+#[cold]
+#[inline(never)]
+pub(crate) fn renew_slot(path: &Path) -> Result<()> {
+    match open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        f => as_it_reads(&f?, path, HELD, true),
+    }
 }
 
 /// A guard an open found beside its file, kept as `guard` keeps one.
@@ -8704,6 +8967,26 @@ pub(crate) mod tests {
             guard_path(&dir.join(short)),
             dir.join(format!("{short}{GUARD_SUFFIX}"))
         );
+    }
+
+    /// A file is given back whole whose last page an append filled in part and
+    /// no writeback has begun on. Where the filesystem's block is a page or more
+    /// the count finds that page held; where it is less it does not
+    /// (`File::fills_in_part`), which this holds with `TMPDIR` on such a one
+    /// alone, as `mkfs.ext4 -b 1024` makes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_page_filled_in_part_is_given_back() {
+        let dir = std::env::temp_dir().join(format!("supdb-part-filled-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for len in [100, 4096 + 1500, 3 * 4096] {
+            let f = create_rw(dir.join(format!("f{len}"))).unwrap();
+            f.write_all_at(&vec![7; len], 0).unwrap();
+            assert!(given_back(&f, (0, 0), |_| ()).unwrap(), "{len} bytes");
+            let held = f.cache_held(0, 0).map_or(0, |h| h.cached);
+            assert!(held == 0 || f.in_memory(), "{len} bytes: {held} pages held");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
     #[cfg(feature = "cipher")]
     use crate::bytes::Bytes;
@@ -10213,7 +10496,7 @@ pub(crate) mod tests {
         assert_eq!(
             v.log_resume(4, 4, 4, Some([7; TAG]), log.chained())
                 .unwrap()
-                .map(|l| l.id()),
+                .map(|l| l.id),
             Some(4),
             "the key wrapped as of the chained kind"
         );

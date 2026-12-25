@@ -283,10 +283,17 @@ impl Db {
     }
 
     /// What the open read of the log in doubt let go where a segment holds it
-    /// by now, and the pages it was kept on with it (`Doubted`).
+    /// by now, and the pages it was kept on with it (`Doubted`). Its file, which
+    /// the segment work is about to remove, asks for no sync any more: a page the
+    /// device refuses of it is no commit's.
     pub(super) fn doubt_trim(&mut self) {
         let covered = self.shared.log_covered.load(AtomicOrdering::Acquire);
-        if self.doubted.as_mut().is_some_and(|d| !d.trim(covered)) {
+        let Some(d) = self.doubted.as_mut() else {
+            return;
+        };
+        self.loose_wals
+            .retain(|p| d.of(p).is_none_or(|f| f.end > covered));
+        if !d.trim(covered) {
             self.doubted = None;
         }
     }
@@ -294,7 +301,7 @@ impl Db {
     /// The slot the open took of a store in doubt, where no page of the log
     /// speaks for what it covers, waited for until the segment work's thread
     /// has held the device to it (`Maint::slots_owed_synced`): the commits
-    /// below its sequence may be on the device by that slot alone, and every
+    /// it covers may be on the device by that slot alone, and every
     /// word of this life's that a commit is durable says it of them too. The
     /// failure kept where that thread found the slot is not to be had.
     #[cold]
@@ -313,25 +320,30 @@ impl Db {
             if shared.seal_wedged.load(AtomicOrdering::Acquire) {
                 return Err(self.keep_wedged());
             }
-            waiting.count_park();
-            let floor = waiting.floor();
-            self.r.unlent(|| std::thread::park_timeout(floor));
+            // With nothing lent across it (`Reader`): a store in doubt is in
+            // the clear.
+            waiting.park();
         }
         self.slot_unasked = None;
         Ok(())
     }
 
-    /// `f`, the log file at `p` that was left loose, synced. And where the open
-    /// read commits of it in doubt, which no segment has come to hold since, the
-    /// device held to what it read (`DoubtedFile::synced`).
-    fn loose_synced(&mut self, f: &vault::File, p: &Path) -> Result<()> {
+    /// `f`, the log file at `p` that was left loose, synced: one the open `found`
+    /// as a life before may have written it last (`vault::sync_found`). And where
+    /// the open read commits of it in doubt, which no segment has come to hold
+    /// since, the device held to what it read (`DoubtedFile::synced`).
+    fn loose_synced(&mut self, f: &vault::File, p: &Path, found: bool) -> Result<()> {
         let read = self.doubted.as_deref().and_then(|d| d.of(p));
-        let Some(read) = read else {
-            return f.sync_data_at(p);
+        let anew = match read {
+            Some(read) => {
+                let anew = read.synced(f)?;
+                SealCounts::add(&self.shared.seal_counts.doubt_asked, 1);
+                SealCounts::add(&self.shared.seal_counts.doubt_anew, u64::from(anew));
+                anew
+            }
+            None if found => vault::sync_found(f, p)?,
+            None => return f.sync_data_at(p),
         };
-        let anew = read.synced(f)?;
-        SealCounts::add(&self.shared.seal_counts.doubt_asked, 1);
-        SealCounts::add(&self.shared.seal_counts.doubt_anew, u64::from(anew));
         // Made anew under the name of a file that a landing had retired just
         // before, which nothing would come to remove.
         if anew && self.shared.covered_retired(p) {
@@ -510,7 +522,8 @@ impl Db {
         }
     }
 
-    /// The barrier a sync by policy is: the directory a rotation owes its
+    /// The barrier a sync by policy is: the wait for the slot the open left
+    /// to the segment work (`slot_awaited`), the directory a rotation owes its
     /// new file, then the runs of ordered ingest that closed loose, each
     /// file synced and the directory once for the temp names no barrier
     /// has promised, then the files loose rotations closed, each synced
@@ -522,7 +535,8 @@ impl Db {
     /// error; a loose run whose segment has landed is synced again for
     /// nothing, and its temp name, gone, asks for no barrier. The runs are
     /// forgotten together and only once the barrier is through. A sync of any
-    /// of them that fails is kept (`Db::lost`), never retried: every call
+    /// of them that fails is kept (`Db::lost`), never retried but for the first
+    /// of a file read in doubt (`DoubtedFile::synced`): every call
     /// after it answers the kept error.
     pub(super) fn sync_wal(&mut self) -> Result<()> {
         // A wait on the device, in an operation that is pinned through it
@@ -565,7 +579,8 @@ impl Db {
                 .iter()
                 .position(|(q, _)| *q == p)
                 .map(|i| self.loose_wal_files.remove(i).1);
-            match kept.map_or_else(|| vault::open(&p), Ok) {
+            let found = kept.is_none();
+            match kept.map_or_else(|| vault::open_rw(&p), Ok) {
                 Ok(f) => {
                     let r = if self.fail_log_sync & FAIL_SYNC_LOOSE != 0 {
                         self.fail_log_sync &= !FAIL_SYNC_LOOSE;
@@ -573,7 +588,7 @@ impl Db {
                             "injected: a loose log file's fdatasync failed",
                         ))
                     } else {
-                        self.loose_synced(&f, &p)
+                        self.loose_synced(&f, &p, found)
                     };
                     if let Err(e) = r {
                         return Err(self.keep_lost(e));
@@ -844,16 +859,8 @@ impl Db {
                 &failed,
                 format!("{failed}, and the names it was for could not be guarded: {e}"),
             );
-            // A mark for the next open, made after the failure so that a
-            // sync can cover it: in the same boot the names the failure was
-            // for read as there, and that open guards them
-            // (`DIR_LOST_MARK`). Where the directory takes no new entry
-            // either, nothing more is promised than without it.
-            if vault::under(&self.dir).is_none() {
-                let mark = self.dir.join(DIR_LOST_MARK);
-                if vault::create(&mark).is_ok() {
-                    let _ = self.dir_held.sync();
-                }
+            if vault::mark_lost(&self.dir) {
+                let _ = self.dir_held.sync();
             }
             return Err(self.keep_lost(kept));
         }

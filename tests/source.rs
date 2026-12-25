@@ -208,6 +208,10 @@ const DOOR: &[&str] = &[
     "from_device",
     "from_device_but",
     "Taken",
+    "held_to",
+    "ASKED",
+    "left",
+    "sync_slot_read",
     "try_exists",
     "hold_one",
     "one_under",
@@ -223,6 +227,14 @@ const DOOR: &[&str] = &[
     "adopt_guard",
     "forget_guards",
     "GUARD_SUFFIX",
+    "DIR_LOST_MARK",
+    "marks_lost",
+    "marks_of_copies",
+    "mark_lost",
+    "renew_slot",
+    "sync_names",
+    "sync_found",
+    "lay_length",
     "note",
     "note_file",
     "trace_io",
@@ -9186,7 +9198,7 @@ fn a_writers_key_made_elsewhere_fails() {
         e.contains("a test's proof made outside test code, in Reader::stats"),
         "{e}"
     );
-    let open = "        let mut wkey = unsafe { WriterKey::new() };\n";
+    let open = "            let key = unsafe { WriterKey::new() };\n";
     assert_eq!(text.matches(open).count(), 1, "the open's key");
     let twice = text.replacen(open, &format!("{open}{open}"), 1);
     let e = writer_keys_check(&twice).expect_err("two keys in the open");

@@ -753,7 +753,7 @@ pub(super) struct DoubtedFile {
     pub(super) path: PathBuf,
     /// How many commits it is, and the sequence they end below.
     commits: u32,
-    end: u64,
+    pub(super) end: u64,
     /// Where it lies in the file, in pieces that adjoin, each on pages of the
     /// process's own under the mapping beside it: from the start of the page the
     /// first batch begins in to the end of the last.
@@ -792,14 +792,10 @@ impl DoubtedFile {
         ends.map_or((0, 0), |((_, a), (_, b))| (a.start, b.end))
     }
 
-    /// The file, `f`, synced, and the device held to what the walk read of it:
-    /// whether the file had to be made anew for it (`vault::held_to`). The first
-    /// sync may answer for a writeback of a life before, which nobody was told
-    /// of, and with that error before it has flushed the device: so it is asked
-    /// once more, and what the device holds is seen after it either way.
+    /// The file, `f`, open for reading and writing, synced, and the device held
+    /// to what the walk read of it: whether the file had to be made anew for it
+    /// (`vault::held_to`).
     pub(super) fn synced(&self, f: &vault::File) -> Result<bool> {
-        f.sync_data_at(&self.path)
-            .or_else(|_| f.sync_data_at(&self.path))?;
         let from = self.read.first().map_or(0, |(_, at)| at.start as u64);
         let want: Vec<&[u8]> = self
             .read
@@ -820,13 +816,14 @@ const OWN_PIECE: usize = match cfg!(feature = "testing") {
     false => 256 << 10,
 };
 
-/// `Wal::replay_frames` of the log file `log`, whose bytes `f` has as far as it
-/// may be read, with every batch from the sequence `f.until` on read from pages
+/// `Wal::replay_frames` of the log file `log`, the one at `path`, whose bytes `f`
+/// has as far as it may be read, with every batch from the sequence `f.until` on read from pages
 /// made the process's own before the walk comes to them (`LogMap::owning`), and
 /// those before it from the file's. Answers beside what the walk came to
 /// where it stood when it had come to the first of its own, if it did, and
 /// how many batches were behind it then.
 fn replay_own(
+    path: &Path,
     log: &LogMap,
     f: &LogFrames<'_>,
     mut at: Stand,
@@ -850,7 +847,7 @@ fn replay_own(
     };
     let first = (at, kept.commits);
     let f = f.before(None);
-    let mut pages = log.owning(at.end..buf.len())?;
+    let mut pages = log.owning(path, at.end)?;
     let mut own = at.end;
     loop {
         // A walk that ran out in the middle of a batch goes through it again
@@ -900,17 +897,76 @@ struct Links {
     order: Vec<u32>,
 }
 
+/// What a walk read of a log file on the file's own pages, which the kernel
+/// gives up and reads again: whole batches, from where to where, of the file
+/// `id` as a walk from the sequence `from` on reads it.
+struct Stretch {
+    log: std::sync::Arc<LogMap>,
+    id: u64,
+    from: u64,
+    first: bool,
+    at: Stand,
+    to: Stand,
+}
+
+impl Stretch {
+    /// Whether the pages hold the same batches still, by their checksums.
+    fn stands(&self) -> Result<bool> {
+        let &Stretch {
+            id,
+            from,
+            first,
+            at,
+            to,
+            ..
+        } = self;
+        let buf = self.log.bytes();
+        let Some(f) = LogFrames::of(buf, wal_in_pages(id, buf)?, id, from, from, first)? else {
+            return Ok(false);
+        };
+        let f = f.over(&buf[..to.end]);
+        // A gap that stood then stands now.
+        let known = |_, upto| Ok(upto);
+        let r = Wal::replay_frames(&f, at, usize::MAX, &mut Passing(Vec::new()), known)?;
+        Ok((r.end, r.next) == (to.end, to.next))
+    }
+}
+
+/// A keeper that keeps nothing: a walk for its checksums' sake.
+struct Passing(Vec<u8>);
+
+impl Keeper for Passing {
+    fn spill(&mut self) -> &mut Vec<u8> {
+        self.0.clear();
+        &mut self.0
+    }
+
+    fn gathered(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+
+    fn record(&mut self, _: u8, _: u64, _: RecordAt, _: &[u8]) {}
+
+    fn batch(&mut self, _: &[u8], _: usize) {}
+
+    fn lost(&mut self, _: &[u8]) {}
+}
+
 /// The records of the log files an open found, as a table.
 ///
 /// They are read where the walk read them for as long as it stands: on pages
 /// the device has, as the open took them from it (`Db::from_device`) or as the
 /// log says that a sync covered them, and the rest from pages made the
-/// process's own (`Doubted`).
+/// process's own (`Doubted`). The first are the file's, and read as the device
+/// has them whenever the kernel has given them up: the seal that takes the
+/// records holds them to the log's checksums again (`FoundLog::on_device`).
 pub(super) struct FoundLog {
     /// The stretches of the files that held one, oldest first.
     parts: Vec<Part>,
     /// What the walk read of them in doubt, on pages of the process's own.
     doubted: Vec<DoubtedFile>,
+    /// And what it read of them on the files' own pages.
+    stretches: Vec<Stretch>,
     /// The files whose pages the open could not take from the device and
     /// wrote again where they lay (`vault::Taken::Written`), which is every
     /// one off Linux.
@@ -929,6 +985,7 @@ impl FoundLog {
         FoundLog {
             parts: Vec::new(),
             doubted: Vec::new(),
+            stretches: Vec::new(),
             written: Vec::new(),
             len: 0,
             seed,
@@ -938,10 +995,22 @@ impl FoundLog {
     }
 
     /// The files the open wrote again synced: what the records are read from
-    /// is the device's then. Asked by the seal that takes them, before anyone
-    /// reads what it made of them.
+    /// is the device's then. And the files' own pages held to their checksums
+    /// once more, which the device may have answered otherwise since the walk of
+    /// them: the log is all that can tell, and goes with the slot that covers it.
+    /// Asked by the seal that takes the records, once it has read them all and
+    /// before anyone reads what it made of them.
     pub(super) fn on_device(&self) -> Result<()> {
-        self.written.iter().try_for_each(|f| f.sync_data())
+        self.written.iter().try_for_each(|f| f.sync_data())?;
+        for w in &self.stretches {
+            if !w.stands().unwrap_or(false) {
+                return Err(err(&format!(
+                    "wal-{:08} reads otherwise than as the open found it: the file is damaged",
+                    w.id
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// What was read of the files in doubt, taken; none where nothing was.
@@ -967,8 +1036,7 @@ impl FoundLog {
     /// walk of it from its start says.
     ///
     /// The batches from the sequence `doubt` on, where there is one, are read
-    /// from pages of the process's own (`replay_own`): `log` is mapped for them
-    /// (`LogMap::open_as`).
+    /// from pages of the process's own (`replay_own`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn read(
         &mut self,
@@ -1034,9 +1102,14 @@ impl FoundLog {
         // what the kernel reads ahead of a walk it keeps with the open file,
         // and one file's for all would follow no thread's.
         let walk = |j: usize| {
+            // Refused one, a walk that makes pages the process's own has none it
+            // may read by (`LogOwning::upto`).
             let own = match j {
                 0 => None,
-                _ => LogMap::open_as(path, doubt.is_some()).ok().flatten(),
+                _ => match LogMap::open(path) {
+                    Err(e) if doubt.is_some() => return Err(e),
+                    own => own.ok().flatten(),
+                },
             };
             let own = own.map_or_else(|| log.clone(), std::sync::Arc::new);
             let buf = own.bytes();
@@ -1048,7 +1121,7 @@ impl FoundLog {
             };
             let walked = began.and_then(|at| {
                 let mut kept = Noting::new(seed, runs);
-                let to = replay_own(&own, &f, at, stop(j), &mut kept, |n, _| Ok(n)).ok()?;
+                let to = replay_own(path, &own, &f, at, stop(j), &mut kept, |n, _| Ok(n)).ok()?;
                 // A walk that stops at no commit frame came to the log's
                 // end, if all of the file was there for it to read.
                 let whole = to.0.stopped.is_some() || far == buf.len();
@@ -1091,15 +1164,30 @@ impl FoundLog {
                     #[cfg(test)]
                     AGAIN.with(|n| n.set(n.get() + usize::from(threads > 1)));
                     let mut kept = Noting::new(seed, runs);
-                    let to = replay_own(&log, &f, stand, stop(j), &mut kept, &mut fill)?;
+                    let to = replay_own(path, &log, &f, stand, stop(j), &mut kept, &mut fill)?;
                     (to, kept.done(), log.clone())
                 }
             };
             if let Some(e) = kept.refused {
                 return Err(e);
             }
-            let (to, first) = to;
-            if let Some((at, before)) = first.filter(|(at, _)| at.end < to.end) {
+            let (to, doubt) = to;
+            let to_there = Stand {
+                end: to.end,
+                next: to.next,
+            };
+            let files = doubt.map_or(to_there, |(at, _)| at);
+            if files.end > stand.end {
+                self.stretches.push(Stretch {
+                    log: own.clone(),
+                    id,
+                    from,
+                    first,
+                    at: stand,
+                    to: files,
+                });
+            }
+            if let Some((at, before)) = doubt.filter(|(at, _)| at.end < to.end) {
                 let from = match doubted.read.last() {
                     None => at.end - at.end % WAL_PAGE as usize,
                     Some((_, before)) => {
@@ -1203,8 +1291,13 @@ impl FoundLog {
     /// as long as the table is read from them.
     pub(super) fn note_bytes(&self) -> usize {
         let spilled = |n: &Notes| n.spill.iter().map(Vec::capacity).sum::<usize>();
-        let own: usize = self.maps().iter().map(|m| m.own_bytes()).sum();
-        self.sum(|n| n.blocks.len() * Block::BYTES + spilled(n)) + 8 * self.len + own
+        let notes = self.sum(|n| n.blocks.len() * Block::BYTES + spilled(n));
+        notes + 8 * self.len + self.own_bytes()
+    }
+
+    /// Those of the pages made the process's own alone.
+    pub(super) fn own_bytes(&self) -> usize {
+        self.maps().iter().map(|m| m.own_bytes()).sum()
     }
 
     /// The mappings the table reads the files through, each once.

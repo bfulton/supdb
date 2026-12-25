@@ -1266,7 +1266,8 @@ pub(super) struct Maint {
     pub(super) slots_owed: SlotsRead,
     /// The last log file the open replayed and the length its walk took of
     /// it, where this life's frames went to a file of their own and what
-    /// stands past that length is still to be cut (`Maint::open_left`).
+    /// stands past that length is still to be cut (`Maint::open_left`); none
+    /// of a file in doubt, whose tail goes with it.
     pub(super) tail: Option<(PathBuf, u64)>,
     /// The live log file, where the open found it and this life goes on in
     /// it; none under a cipher, whose log no table reads where it lies. It

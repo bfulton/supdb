@@ -947,7 +947,9 @@ pub(super) type SlotFile = (vault::File, Vec<u8>);
 /// the files of that log the slot taken covers whole may be behind no sync,
 /// and where no page of the log says that one reached as far, the commits in
 /// them are on the device by that slot alone. The open syncs it then, before
-/// it writes a word that rests on it or returns (`sync_taken`).
+/// it writes a word that rests on it or returns (`sync_taken`). One in doubt
+/// writes no such word, but under `SyncPolicy::Always`, and leaves the slot to
+/// that thread: the first sync waits for it (`Db::slot_awaited`).
 ///
 /// Where the open asked the device nothing of them (`Doubted`), what it read is
 /// the page cache's word, and a page there may be one the device refused: each

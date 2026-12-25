@@ -77,7 +77,6 @@ src/db.rs	Db::create	vault::Held	code	1	stays	the open names the mode; S5 takes 
 src/db.rs	Db::create	vault::Vault	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::create	vault::refuse_marked	code	2	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::drop	unlent/unlend	code	2	S1	a wait under no pin: pin::idle (R6)
-src/db.rs	Db::guard_names	vault::under	code	1	S6	the lost-directory mark is a plain name; under the envelope arm an unclassed name is memory
 src/db.rs	Db::hold_for_upkeep	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::hold_within	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::join_upkeep	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
@@ -127,19 +126,19 @@ src/db.rs	an_open_over_a_covered_hole_makes_its_table_again_from_the_place	seale
 src/db.rs	an_open_over_a_covered_hole_makes_its_table_again_from_the_place	vault::under	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	an_open_under_a_cipher_cuts_its_frames_only_where_a_record_may_stand_past	vault::OLD_FORM	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	begins_create	vault::MARKER	code	1	stays	what a creation a crash ended before its first slot landed leaves names the cipher's marker among its own files: the open reads such a directory as no store and a creation sweeps it, the marker under its name and its temp name
-src/db.rs	Db::open	attn/rest word	code	1	stays	the open names the mode: the bits every handle takes (Shared::attn_bits), ATTN_PAGED where the store is under a cipher, read by Reader::paged_bits
-src/db.rs	Db::open	cipher	code	5	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
-src/db.rs	Db::open	crypt	code	6	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
-src/db.rs	Db::open	dirkey	code	3	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
-src/db.rs	Db::open	paged	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
-src/db.rs	Db::open	pager	code	6	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
-src/db.rs	Db::open	vault (field or module word)	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
-src/db.rs	Db::open	vault/pager method	code	8	stays	the open names the mode; S5 takes one cipher token (cipher_controller call); and asks the vault whether its sweep is due before it decides its refusals (Vault::sweep_due)
-src/db.rs	Db::open	vault::Held	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
-src/db.rs	Db::open	vault::fitted	code	1	stays	the open gives its listing the slot's name for each segment the directory holds under a shorter one, a name past what a directory takes, before any check or sweep reads the listing
-src/db.rs	Db::open	vault::Vault	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
-src/db.rs	Db::open	vault::real	code	1	S6	the log's pass-by-name surfaced in the engine (check 2.3)
-src/db.rs	Db::open	vault::refuse_marked	code	2	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
+src/db.rs	Db::open_as	attn/rest word	code	1	stays	the open names the mode: the bits every handle takes (Shared::attn_bits), ATTN_PAGED where the store is under a cipher, read by Reader::paged_bits
+src/db.rs	Db::open_as	cipher	code	5	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
+src/db.rs	Db::open_as	crypt	code	6	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
+src/db.rs	Db::open_as	dirkey	code	3	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
+src/db.rs	Db::open_as	paged	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
+src/db.rs	Db::open_as	pager	code	6	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
+src/db.rs	Db::open_as	vault (field or module word)	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
+src/db.rs	Db::open_as	vault/pager method	code	8	stays	the open names the mode; S5 takes one cipher token (cipher_controller call); and asks the vault whether its sweep is due before it decides its refusals (Vault::sweep_due)
+src/db.rs	Db::open_as	vault::Held	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
+src/db.rs	Db::open_as	vault::fitted	code	1	stays	the open gives its listing the slot's name for each segment the directory holds under a shorter one, a name past what a directory takes, before any check or sweep reads the listing
+src/db.rs	Db::open_as	vault::Vault	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
+src/db.rs	Db::open_as	vault::real	code	1	S6	the log's pass-by-name surfaced in the engine (check 2.3)
+src/db.rs	Db::open_as	vault::refuse_marked	code	2	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open_refusals	cipher	code	2	stays	the open names the mode; split out of Db::open since 3b36b029
 src/db.rs	Db::open_refusals	vault::on_device	code	1	stays	the open names the mode; split out of Db::open since 3b36b029
 src/db.rs	Db::open_refusals	vault::shown	code	1	stays	a refusal names a file of a store under a cipher by its label, since the engine's names carry fences
@@ -250,7 +249,6 @@ src/db.rs	Wal::begin	cipher	code	1	S6	log_begin under vault::under
 src/db.rs	Wal::begin	sealed log/manifest	code	2	S6	log_begin under vault::under
 src/db.rs	Wal::begin	vault::LogCipher	code	1	S6	log_begin under vault::under
 src/db.rs	Wal::begin	vault::under	code	1	S6	log_begin under vault::under
-src/db.rs	Wal::chain	sealed log/manifest	code	1	S6	under a cipher the header is written whole as chained, its key wrapped as of that kind (LogCipher::chained)
 src/db.rs	Wal::chain	vault::real	code	1	S6	the log's pass-by-name surfaced in the engine (check 2.3)
 src/db.rs	Wal::named_in	sealed log/manifest	code	1	S6	the page headers of a sealed log begin past its sealed header
 src/db.rs	Wal::open_append	sealed log/manifest	code	2	S6	sealed header read
@@ -511,7 +509,7 @@ src/db.rs	Db::cipher_mark	vault (field or module word)	code	1	stays	the mark a c
 src/db.rs	Db::cipher_mark	vault/pager method	code	1	stays	the mark a caller holds of a store under a cipher (CipherMark): the store id the vault holds, beside the durable sequence
 src/db.rs	Db::cipher_mark	vault::CipherMark	code	2	stays	the mark a caller holds of a store under a cipher (CipherMark): the store id the vault holds, beside the durable sequence
 src/db.rs	Db::create	vault::TAG_LEN	code	2	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
-src/db.rs	Db::open	vault::under	code	2	stays	the open writes a marker of v0.1.0's layout anew once it has decided (vault::Vault::finish_open)
+src/db.rs	Db::open_as	vault::under	code	2	stays	the open writes a marker of v0.1.0's layout anew once it has decided (vault::Vault::finish_open)
 src/db.rs	Wal::begin	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
 src/db.rs	Wal::create	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
 src/db.rs	Wal::next_link	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
@@ -537,7 +535,7 @@ src/db.rs	the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of	Me
 src/db.rs	Db::create	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
 src/db.rs	Db::drop_in_child	vault (field or module word)	code	1	stays	the child's drop leaks the parent's vault: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
 src/db.rs	Db::from_device	vault::under	code	1	stays	an open takes an ordered index from the device in a store in the clear alone: under a cipher its envelope is synced, and each chunk held to its tag
-src/db.rs	Db::open	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
+src/db.rs	Db::open_as	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
 src/db.rs	Reader::drop	pager	code	1	stays	a caller's handle dropped: under a cipher the cache counts its users, and the last ends its evictor
 src/db.rs	Reader::new_reader	pager	code	2	stays	a caller's handle made: under a cipher its looks are rests, written with its other fields (CLAUDE.md, the plain store price: a handle made), and the cache counts it among its users
 src/db.rs	Readers::page_back_at	pager	code	1	stays	pager::debug_pinned hook
@@ -620,6 +618,7 @@ src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	vault::tes
 src/db/pager.rs	Pager::is_forked	path out of the encryption modules	code	1	stays	the process's one count of its forks (db::forked)
 src/db/pager.rs	Pager::make	path out of the encryption modules	code	1	stays	the process's one count of its forks (db::forked)
 src/db/pager.rs	a_forked_child_is_lent_nothing	path out of the encryption modules	test	1	stays	the process's one count of its forks (db::forked), started by the test
+src/db/vault.rs	const ASKED	file name prefix/suffix	code	1	stays	the temp name a file the first sync finds other than it was read is made anew under
 src/db/vault.rs	const HELD	file name prefix/suffix	code	1	stays	the temp name a file whose pages an open cannot give back is copied through
 src/db/vault.rs	from_device	passes(	code	1	stays	whether the file taken from the device is the directory's own or an envelope
 src/db/vault.rs	link	passes(	code	3	stays	a link of two names of one store is made where both are the directory's own or both the vault's

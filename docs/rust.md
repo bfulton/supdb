@@ -88,7 +88,11 @@ back while the scan is under way.
   keys that arrive above the store's greatest, by `append` or by `put`, the
   segment they are written into, while the store is in the clear, the live
   table is empty and their values are of at most `Options::inline_bytes`
-  (256 by default). Batches are atomic, and `Txn` builds one.
+  (256 by default). In the clear the log's `fdatasync` is followed by a write
+  of sixteen bytes that nothing waits for, the header that names what it
+  covered (*Damage*, below); if the device refuses it, the next sync answers
+  that, as it does for any write to the log. Batches are atomic, and `Txn`
+  builds one.
 - A commit that returns `Err` has committed none of its batch and left none
   of it staged, so no later commit carries it: a write refused for its size
   fails the commit that would have carried it. `rollback` drops what is
@@ -120,14 +124,20 @@ back while the scan is under way.
 ### Damage
 
 - The log is laid in 4096-byte pages, each beginning with a header that
-  names the commits a sync had made durable when it was written; the page
-  a commit begins in is given a new one at each commit, and the last page
-  after each sync. Damage to a commit a header names is refused at the
-  `open`, the directory as found, and so is the log cut short of a commit a
-  header it keeps names. The header written after a sync is not synced itself,
-  so a power cut may take it: damage to the last commit synced then reads as
-  the log's end, as a torn write does, and so does a cut that takes the
-  headers naming what it took.
+  names the commits a sync had made durable when the header was written. In
+  the clear the last page is given a new one after each sync; under a cipher
+  the page a commit begins in is given one at the commit. Damage to a commit a
+  header names is refused at the `open`, the directory as found, and so is the
+  log cut short of a commit a header it keeps names. The header written after a
+  sync is not synced itself, so a power cut may take it: damage to the last
+  commit synced then reads as the log's end, as a torn write does, and so does
+  a cut that takes the headers naming what it took. Under a cipher damage to
+  the last commit synced reads so after any crash.
+- After a crash the `open` reads what the log says was synced through the
+  page cache. Damage on the device under a page the cache still holds, or that
+  comes after the `open`, fails the seal that would write those commits to a
+  segment, and the log stays; a read before that seal may answer the damaged
+  bytes.
 - Every data block and every piece of the key index is checksummed: a damaged
   key index fails the open, and a damaged block fails the read that reaches
   it, rather than answering wrongly.

@@ -3037,12 +3037,19 @@ fn a_piece_laid_below_its_fence_under_a_cipher_reads_and_merges() {
 }
 
 /// The open that widens the piece writes nothing: the directory as it
-/// was, every file's bytes included, but the empty spare every open draws;
+/// was, every file's bytes included, but the empty spare every open draws and
+/// the header of the log file that one in doubt of the device begins;
 /// and a crash before any merge has
 /// landed leaves a store the next open widens the same way and reads the
 /// same.
 #[test]
 fn a_piece_laid_below_its_fence_is_widened_again_after_a_crash_before_its_merge() {
+    for &open_in_doubt in common::doubts() {
+        a_piece_below_its_fence_is_widened_again(open_in_doubt);
+    }
+}
+
+fn a_piece_below_its_fence_is_widened_again(open_in_doubt: bool) {
     let s = a_piece_below_its_fence("below-fence-crash", 1, emptied_options);
     let files = |d: &std::path::Path| -> Vec<(String, Vec<u8>)> {
         let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(d)
@@ -3070,10 +3077,17 @@ fn a_piece_laid_below_its_fence_is_widened_again_after_a_crash_before_its_merge(
         // And a form file's build, which the stride switch makes at the
         // open of any store.
         zpages_hold_build: true,
+        open_in_doubt,
         ..emptied_options()
     };
     let db = Db::open(&s.d, opts()).unwrap();
     assert_eq!(db.pieces_widened(), 1, "the open widened the piece");
+    assert_eq!(
+        db.seal_waits().doubted,
+        u64::from(open_in_doubt),
+        "premise: the way it opened"
+    );
+    let live = db.wal_durable().0;
     hold_below("opened", &db, &s);
     // The merge over the widened piece's ranges is due at the first plan
     // after the open, and the crash comes while it is in flight, before it
@@ -3092,9 +3106,12 @@ fn a_piece_laid_below_its_fence_is_widened_again_after_a_crash_before_its_merge(
                 .map(|f| format!("+{} {}", f.0, f.1.len())),
         )
         .collect();
-    assert!(
-        changed.is_empty(),
-        "the open that widened the piece changed the directory: {changed:?}"
+    let live = live.file_name().unwrap().to_string_lossy();
+    let begun = open_in_doubt.then(|| format!("+{live} 24"));
+    assert_eq!(
+        changed,
+        Vec::from_iter(begun),
+        "the open that widened the piece changed the directory"
     );
     let db = Db::open(&s.d, opts()).unwrap();
     assert_eq!(db.pieces_widened(), 1, "widened again");

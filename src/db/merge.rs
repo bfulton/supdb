@@ -2501,8 +2501,8 @@ pub struct SealWaits {
     /// (`Reader::scan_window`).
     pub found_logs: u64,
     pub windowed_scans: u64,
-    /// One where the open asked the device nothing of the log and the slots
-    /// it read (`Options::open_in_doubt`); and of the log files whose commits
+    /// One where the open read the log and the slots as the page cache had
+    /// them (`Options::open_in_doubt`); and of the log files whose commits
     /// no sync was known to have covered then, those a sync has held the
     /// device to, before any segment held them, and those of them that were
     /// made anew for it.

@@ -1006,31 +1006,73 @@ impl MmapBytes {
         }
     }
 
-    /// The pages the bytes `at` lie in, of a file mapped for this process
-    /// alone (`vault::File::map_private`), opened to be made the process's own
-    /// a piece at a time (`Owning::copy`), and closed again when the answer is
-    /// let go. An error where the system has no such call, and on a mapping
-    /// others share.
+    /// The pages the bytes `at` lie in made the process's own: memory no file
+    /// stands behind, which the kernel gives up to nobody, where a page of the
+    /// file's goes whenever memory is short and is read again as the device has
+    /// it; and which stays as it is where the file is cut or written, as a page of
+    /// a mapping of the file does not, one written to for this process alone among
+    /// them. What the mapping lends stays where it lay.
+    ///
+    /// `read` lays the file's bytes there: it is given where, how many of them,
+    /// and from which byte of the file on, and lays all of them or answers an
+    /// error. By a read, since a kernel before 6.9 that is asked to bring a page
+    /// of a mapping in asks again without end for one the device cannot read,
+    /// where a read answers with the error.
+    ///
+    /// # Safety
+    /// Nothing reads the pages through the mapping from the call on until it has
+    /// returned `Ok`: until `read` has laid them they hold zeroes, and behind an
+    /// error there may be no memory there.
     #[cfg(target_os = "linux")]
-    pub(crate) fn owning(&self, at: std::ops::Range<usize>) -> Result<Owning<'_>> {
-        let base = self.ptr as usize;
-        let end = at.end.min(self.lend as usize);
-        let at = pages_of(base + at.start.min(end)..base + end);
-        let pages = Owning { map: self, at };
-        pages.open_to(libc::PROT_READ | libc::PROT_WRITE)?;
-        Ok(pages)
+    pub(crate) unsafe fn make_own(
+        &self,
+        at: std::ops::Range<usize>,
+        read: impl FnOnce(*mut u8, usize, u64) -> Result<()>,
+    ) -> Result<()> {
+        // Nothing where the mapping lends nothing, as a paged one's.
+        let (base, lent) = (self.ptr as usize, self.lend as usize);
+        let at = at.start.min(lent)..at.end.min(lent);
+        if at.is_empty() {
+            return Ok(());
+        }
+        let at = pages_of(base + at.start..base + at.end);
+        // SAFETY: whole pages of this mapping, which is unmapped whole and with
+        // them, and which nobody reads meanwhile (the caller's).
+        let laid = unsafe {
+            libc::mmap(
+                at.start as *mut libc::c_void,
+                at.len(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_POPULATE,
+                -1,
+                0,
+            )
+        };
+        if laid == libc::MAP_FAILED {
+            return Err(Error::last_os_error());
+        }
+        let from = at.start - base;
+        let len = at.end.min(base + lent) - at.start;
+        read(self.ptr.wrapping_add(from).cast_mut(), len, from as u64)
     }
 
     /// None elsewhere.
+    ///
+    /// # Safety
+    /// None is asked: nothing is made.
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn owning(&self, _: std::ops::Range<usize>) -> Result<Owning<'_>> {
+    pub(crate) unsafe fn make_own(
+        &self,
+        _: std::ops::Range<usize>,
+        _: impl FnOnce(*mut u8, usize, u64) -> Result<()>,
+    ) -> Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 
     /// The pages that lie whole among the file's bytes `at`, and its last where
     /// they reach its end, taken out of this process: read again, each is the
-    /// file's page again. Never asked of one made the process's own (`owning`),
-    /// which would be the file's again too. Nothing off Linux.
+    /// file's page again. Never asked of one made the process's own (`make_own`),
+    /// which would read as zeroes. Nothing off Linux.
     pub(crate) fn unmap_pages(&self, at: std::ops::Range<usize>) {
         #[cfg(target_os = "linux")]
         {
@@ -1132,84 +1174,6 @@ fn pages_within(at: std::ops::Range<usize>, page: usize) -> std::ops::Range<usiz
         return at.end..at.end;
     };
     from..(at.end / page * page).max(from)
-}
-
-/// Pages of a mapped file being made the process's own
-/// (`MmapBytes::owning`): each a copy of the file's page in memory no file
-/// stands behind, which the kernel gives up to nobody, where a page of the
-/// file's goes whenever memory is short and is read again as the device has
-/// it. What the mapping lends stays where it lay.
-#[cfg(not(target_family = "wasm"))]
-pub(crate) struct Owning<'a> {
-    /// The mapping, which keeps the pages for as long as this is held.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    map: &'a MmapBytes,
-    /// Where they lie in the process, by whole pages.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    at: std::ops::Range<usize>,
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl Owning<'_> {
-    /// Of the pages opened, those the file's bytes `at` lie in made the
-    /// process's own, each as the page cache holds it now. An error where the
-    /// kernel has no such call, which is Linux's from 5.14, where it cannot
-    /// read the page, and where it has not the memory.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn copy(&self, at: std::ops::Range<usize>) -> Result<()> {
-        let base = self.map.ptr as usize;
-        let at = pages_of(base + at.start..base + at.end);
-        let at = at.start.max(self.at.start)..at.end.min(self.at.end);
-        if at.is_empty() {
-            return Ok(());
-        }
-        // SAFETY: pages of the mapping that lie in what `open_to` opened. The
-        // call puts in the place of each a copy of it, byte for byte, so a
-        // borrow of its bytes reads the same after it as before.
-        let rc = unsafe {
-            libc::madvise(
-                at.start as *mut libc::c_void,
-                at.len(),
-                libc::MADV_POPULATE_WRITE,
-            )
-        };
-        match rc {
-            0 => Ok(()),
-            _ => Err(Error::last_os_error()),
-        }
-    }
-
-    /// None elsewhere, where none is opened.
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn copy(&self, _: std::ops::Range<usize>) -> Result<()> {
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
-
-    /// The pages given the protection `prot`.
-    #[cfg(target_os = "linux")]
-    fn open_to(&self, prot: libc::c_int) -> Result<()> {
-        if self.at.is_empty() {
-            return Ok(());
-        }
-        // SAFETY: whole pages of the mapping, which lives for the call.
-        // Opened, nothing in the process writes them, whose only way to them
-        // is a shared slice; and it is a private mapping's, which the kernel
-        // opens over a file open to read, and a shared one's it refuses.
-        let rc = unsafe { libc::mprotect(self.at.start as *mut libc::c_void, self.at.len(), prot) };
-        match rc {
-            0 => Ok(()),
-            _ => Err(Error::last_os_error()),
-        }
-    }
-}
-
-/// Closed to writes again. Refused that, they stay as they are: nothing
-/// writes them all the same.
-#[cfg(target_os = "linux")]
-impl Drop for Owning<'_> {
-    fn drop(&mut self) {
-        let _ = self.open_to(libc::PROT_READ);
-    }
 }
 
 /// `pages_over` of the system's pages.

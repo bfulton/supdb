@@ -669,12 +669,14 @@ is a shape of its own; `supdb-zhotfillquiet` is `supdb` with the hot-raw
 fill's quiet looks taking the growth share into their room
 (`Options::zpages_hot_fill_quiet`); `supdb-replay` and `supdb-ingestreplay`
 are `supdb` and `supdb-ingest` with every record of the log an open finds
-laid in its live table, where theirs reads a log past a length where it
-lies (`Options::found_log_bytes`), for the recovery workloads;
+laid in its live table once it has noted them all, where theirs reads a log
+past a length where it lies (`Options::found_log_bytes`), for the recovery
+workloads;
 `supdb-askopen` and `supdb-ingestaskopen` are the two with the log and the
 slots of a killed store taken from the device before an open reads them,
 where theirs keeps what no sync had covered and holds the device to it at
-the first sync (`Options::open_in_doubt`), for the same; `supdb-applydeaf` and
+the first sync, `supdb`'s at the open (`Options::open_in_doubt`), for the same;
+`supdb-applydeaf` and
 `supdb-heldpartapplydeaf` are `supdb` and `supdb-heldpart` with the upkeep
 thread's settle hearing the ask to give its forms up only once a batch's
 writes are applied (`Options::settle_apply_looks` off). The forced arm's

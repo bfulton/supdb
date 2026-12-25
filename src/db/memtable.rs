@@ -4601,11 +4601,14 @@ impl MemTable {
     /// What keeping the table for a look costs, by
     /// `Options::upkeep_keep_bytes`: its capacity twice, the table and the
     /// snapshot copy a seal near reads makes of it. A found log's records
-    /// are the kernel's until they are copied, and cost once.
+    /// are the kernel's until they are copied, and cost once; and once more
+    /// where they lie on pages made the process's own.
     pub(super) fn kept_bytes(&self) -> u64 {
         let [laid, arenas, _, slabs, index] = self.census();
-        let copied = if self.found.is_some() { laid } else { arenas };
-        arenas + copied + 2 * (slabs + index)
+        match &self.found {
+            Some(f) => laid + 2 * slabs - f.own_bytes() as u64,
+            None => 2 * (arenas + slabs + index),
+        }
     }
 
     pub(super) fn new(shape: BlockShape) -> std::io::Result<MemTable> {

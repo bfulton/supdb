@@ -168,8 +168,9 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   the log's files and the runs of ordered ingest. A manifest says which
   sequence its segments cover (`Manifest::covered`).
 - **page.** (1) 4,096 bytes of the log, beginning with a header that names
-  the sequence a sync had made durable when the page was begun (`WAL_PAGE`,
-  `WAL_PAGE_HEAD`). (2) One page of a paged scan (`Page`,
+  the sequence a sync had made durable when the header was written: with the
+  page and, in the clear, again after each sync while the log ends in it
+  (`WAL_PAGE`, `WAL_PAGE_HEAD`). (2) One page of a paged scan (`Page`,
   `Reader::scan_page`).
 - **torn.** Cut short by a crash. A *torn tail* is a last batch whose check
   fails, where replay stops. A torn manifest slot is passed over for the
@@ -227,9 +228,10 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   writes it out first (`Db::seal_found`). Until its records are in key order,
   a scan takes from it the *window* of keys it needs (`Reader::scan_window`).
 - **in doubt.** What an open after a crash read of the log and no page of it
-  says a sync covered: the page cache may hold what the device refused. It
-  stands in the process's own memory until the first sync has held the device
-  to it (`Doubted`, `Options::open_in_doubt`).
+  says a sync covered: the page cache may hold what the device refused. It is
+  read from memory of the process's own, which stands until the first sync has
+  held the device to it, and under a found log until its seal (`Doubted`,
+  `Options::open_in_doubt`).
 - **shared table.** A live table that handles on any thread may write, an
   experiment. Its write locks are *stripes* (`SharedTable`,
   `Options::shared_writers`).
@@ -261,8 +263,10 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   run's name fails, the name is given a second entry, the *guard*
   `<name>.guard`, and the directory is synced again; an open gives a guarded
   file its name back. Where that fails too the failure is kept, and the
-  empty file `dir-lost` tells the next open (`Db::guard_names`,
-  `DIR_LOST_MARK`).
+  empty file `dir-lost` tells the next open, as it does where the sync fails
+  behind a file made anew under its own name; a second name of the copy stands
+  until that sync, for a kill before it (`Db::guard_names`,
+  `vault::DIR_LOST_MARK`, `vault::marks_of_copies`).
 
 ## The manifest and the open
 

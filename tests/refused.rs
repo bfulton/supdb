@@ -200,12 +200,12 @@ fn a_store_goes_on_without_the_calls_it_can_be_without() {
     }
 }
 
-/// The log a killed store left is read where it lies, and its seal asks the
-/// kernel whether a page of it was lost on the way to the device
-/// (`vault::Watch::lost_no_page`). Where that call is refused the seal lands
-/// all the same, behind the file's own sync.
+/// The log a killed store left is read where it lies, and the device held to it
+/// at the first sync (`vault::held_to`), by a call among others that writes a
+/// range of a file back and waits for it. Where that one is refused the store
+/// commits, flushes and seals the log all the same, and holds every write.
 #[test]
-fn a_found_logs_seal_lands_where_the_kernel_cannot_say_what_it_lost() {
+fn a_found_logs_seal_lands_where_no_range_of_a_file_is_written_back() {
     for code in [libc::ENOSYS, libc::EPERM] {
         let what = format!("sync_file_range answers {code}");
         let root = scratch("refused-found");

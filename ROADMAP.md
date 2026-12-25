@@ -897,7 +897,12 @@ such citation to its commit.
   kept. The source answers a failed directory barrier for a new log or run
   name with a `.guard` link to each name and the directory synced again,
   and keeps the failure only where that fails too (`Db::guard_names`);
-  `docs/design.md`, "Crashes", says so. Done when the owner's rule
+  `docs/design.md`, "Crashes", says so. The first sync of a log file or a slot
+  an open found is asked once more where it fails, since its error may be of a
+  life before, and what the device holds is read back after it
+  (`DoubtedFile::synced`, `vault::sync_slot_read`). And the invariant beside
+  it, that an open takes nothing it replayed as durable, leaves out what a
+  page of the log says a sync covered. Done when the owner's rules
   and the source say the same.
 - [ ] **A seal refused for want of a resource ends the store's writes.** A
   seal whose step is refused a mapping or a descriptor before anything of it
@@ -932,8 +937,8 @@ such citation to its commit.
   reaches the caller in its own kind and words at every unwrap (the marker's,
   a file's, a log's, a slot's), held by a test that refuses the memory.
 - [ ] **The paged log's walk at the plain walk's count.** An open walks a
-  paged log where it lies (`Wal::replay_frames`, `Laid`), with no copy of
-  it; what the pages still cost a replayed record is the walk's own
+  paged log where it lies (`Wal::replay_frames`, `Laid`), with no copy but of
+  what is in doubt; what the pages still cost a replayed record is the walk's own
   bookkeeping, which frame lies whole in its page and which is gathered:
   64.4M instructions in the walk against 54.7M before the pages over
   three hundred thousand records, 32 a record, in an open of 222.9M
@@ -1211,8 +1216,10 @@ such citation to its commit.
   left it still writes what the dead process left to the device, waits for it
   and reads it back before it answers (`vault::from_device`), since it
   finishes the run and names it in a slot before it returns; and so it does
-  under a cipher, and where it finds a guard or a `cov-` file. A run's records
-  could be kept the same way and the run finished behind the open. Done when
+  under a cipher, and where it finds a guard or a `cov-` file. In any store it
+  waits for each ordered index the kernel has not yet written back, whose
+  writer could ask for that. A run's records could be kept the same way and the
+  run finished behind the open. Done when
   `supdb-ingest:recover`, ordered, reads no slower from ten thousand keys to
   three hundred thousand than an open that takes the run from the page cache,
   with a power cut at each step between the open and the slot that names it.
