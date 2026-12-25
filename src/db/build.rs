@@ -86,17 +86,81 @@ pub(super) fn ask_bounds_heads(shared: &Shared, seg: &Seg, p: &Seg) {
     }
 }
 
+/// The first rank of the piece `p` at or past `from` whose key is not below
+/// `bound`, in a store under a cipher: a bounds walk's step over it
+/// (`OrdIndex::advance_below`). The heads between are passed by the top
+/// level, which is in memory from the first seek on, so that a step reads a
+/// stride of them and the keys that tie however far it goes, with a rest
+/// before each key (`Reader::bounds_rest`).
+pub(super) fn advance_piece(p: &Seg, from: usize, bound: &[u8], rd: &Reader) -> usize {
+    let from = p.ord.stride_window(bound).map_or(from, |w| from.max(w.0));
+    p.ord.advance_below(from, bound, |r| {
+        rd.bounds_rest();
+        p.raw().key_at(r)
+    })
+}
+
+/// The bounds of the piece `p` against the partition `seg` in a store under
+/// a cipher: the walk a store in the clear makes, with a rest before each
+/// key it reads, `key_at` reading the partition's. Out of line, and asked
+/// for once a walk, so that a store in the clear walks as it would with no
+/// cipher in the build.
+#[cold]
+#[inline(never)]
+pub(super) fn piece_bounds_rested(
+    seg: &Seg,
+    p: &Seg,
+    by_heads: (bool, &AskCounts),
+    rd: &Reader,
+    key_at: &dyn Fn(usize, &mut Vec<u8>) -> bool,
+) -> Result<Vec<u32>> {
+    block_bounds_of(
+        seg,
+        seg.blocks(),
+        p.blob.keys(),
+        by_heads,
+        |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
+        |i, bound| advance_piece(p, i, bound, rd),
+        |r, out| {
+            rd.bounds_rest();
+            key_at(r, out)
+        },
+    )
+}
+
+/// `piece_bounds_rested` for the snapshot's keys (`BuildCtx::snap_bounds`),
+/// which are in memory.
+#[cold]
+#[inline(never)]
+fn snap_bounds_rested(rd: &Reader, seg: &Seg, unsealed: &Snapshot) -> Result<Vec<u32>> {
+    block_bounds_of(
+        seg,
+        seg.blocks(),
+        unsealed.len(),
+        rd.bounds_by_heads(),
+        |k| unsealed.seek(k),
+        |i, bound| unsealed.advance_below(i, bound),
+        |r, out| {
+            rd.bounds_rest();
+            rd.cache_key_at(seg, r, out)
+        },
+    )
+}
+
 /// The bounds of every level-0 piece in `segs` against every partition
 /// whose range it meets, where the piece has none against that partition
 /// yet: the same walk `BuildCtx::table_bounds` makes when a table is made,
 /// and the same cache. With `ask`, out of core, each walk's heads are
 /// asked for first (`ask_bounds_heads`); `by_heads` is the walk's
-/// (`block_bounds_of`), and `walks` counts the walks made.
+/// (`block_bounds_of`), and `walks` counts the walks made. `rd` is the
+/// handle whose pin the walks read under, which rests as they go
+/// (`Reader::bounds_rest`).
 pub(super) fn bound_pieces_of(
     segs: &[std::sync::Arc<Seg>],
     ask: Option<&Shared>,
     by_heads: (bool, &AskCounts),
     walks: &AtomicU64,
+    rd: &Reader,
 ) -> Result<()> {
     for seg in segs.iter().filter(|s| s.level > 0) {
         let nblocks = seg.blocks();
@@ -123,15 +187,19 @@ pub(super) fn bound_pieces_of(
                 ask_bounds_heads(shared, seg, p);
             }
             walks.fetch_add(1, AtomicOrdering::Relaxed);
-            let at = block_bounds_of(
-                seg,
-                nblocks,
-                p.blob.keys(),
-                by_heads,
-                |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
-                |r, out| raw_key_into(seg, r, out),
-            )?;
+            let at = if rd.shared.pager.is_some() {
+                piece_bounds_rested(seg, p, by_heads, rd, &|r, out| raw_key_into(seg, r, out))?
+            } else {
+                block_bounds_of(
+                    seg,
+                    nblocks,
+                    p.blob.keys(),
+                    by_heads,
+                    |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
+                    |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
+                    |r, out| raw_key_into(seg, r, out),
+                )?
+            };
             p.bounds.put(against, std::sync::Arc::new(at));
         }
     }
@@ -207,12 +275,67 @@ impl<'s> BuildCtx<'s> {
         }
     }
     /// A copy as its build finished it, counted where it came out packed.
-    pub(super) fn built(&self, build: CopyBuild) -> CachedBlock {
-        let blk = build.finish();
+    /// None where it came to more than a form holds.
+    pub(super) fn built(&self, build: CopyBuild) -> Option<CachedBlock> {
+        self.refused(build.refused);
+        let blk = build.finish()?;
         if blk.fixed.is_some() {
             self.rd.fs().copy_packs.add(0, 1);
         }
-        blk
+        Some(blk)
+    }
+    /// The values a build was handed past what its form holds, counted
+    /// (`Reader::form_bounds`): a long run is refused by its extents, and
+    /// what comes to one is a memtable's chain or a sum of short runs.
+    pub(super) fn refused(&self, _n: u64) {
+        #[cfg(feature = "testing")]
+        if _n > 0 {
+            self.rd
+                .shared
+                .forms_refused
+                .fetch_add(_n, AtomicOrdering::Relaxed);
+        }
+    }
+    /// The form of a block whose keys are too many, or whose values too
+    /// many bytes (`heavy`), for one that copies them: walked in its
+    /// sources, a scan's window at a time.
+    fn wide_form(&self, table: &BlockTable, b: usize, covered: bool, heavy: bool) -> Cached {
+        Cached::Wide(WideBlock {
+            sorted: self.sorted_filed(&table.added[b]),
+            seen: table.added[b].len(),
+            covered,
+            walks: 0,
+            rent_keys: 0,
+            heavy,
+            short: false,
+        })
+    }
+    /// Whether the runs the overlay's keys hold in the level-0 pieces are
+    /// few enough bytes for a form to copy, by the extents alone: a long
+    /// run is found by its length and not by reading it. Taken off `left`,
+    /// the bytes the form may still hold. A piece whose every run lies in
+    /// its index has none long.
+    pub(super) fn held_fits(src: Sources, ov: &Overlay, left: &mut usize) -> bool {
+        ov.held.iter().all(|&(_, j, rank, _)| {
+            let p = &src.l0[j];
+            !p.blob.has_blocks()
+                || p.raw()
+                    .exts_at(rank)
+                    .is_none_or(|(_, exts)| run_fits(run_bytes(&exts), left))
+        })
+    }
+    /// Whether a copy of the ranks under the overlay reads few enough bytes
+    /// from the segments for a form to hold, by the extents alone. A record
+    /// the overlay masks is counted with the rest.
+    fn copy_fits(
+        src: Sources,
+        pr: &mut PartReader<'_>,
+        ranks: std::ops::Range<usize>,
+        ov: &Overlay,
+        left: &mut usize,
+    ) -> bool {
+        BuildCtx::held_fits(src, ov, left)
+            && (!src.seg.blob.has_blocks() || ranks.into_iter().all(|r| pr.run_fits(r, left)))
     }
     /// PROTOTYPE: where a partition's block boundaries fall in every
     /// level-0 piece meeting its range, and in the snapshot of unsealed
@@ -247,15 +370,21 @@ impl<'s> BuildCtx<'s> {
                     if out_of_core(&self.rd.opts, self.rd.shared.zgate.load()) {
                         ask_bounds_heads(&self.rd.shared, seg, p);
                     }
-                    let at = std::sync::Arc::new(block_bounds_of(
-                        seg,
-                        nblocks,
-                        p.blob.keys(),
-                        self.rd.bounds_by_heads(),
-                        |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                        |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
-                        |r, out| self.rd.cache_key_at(seg, r, out),
-                    )?);
+                    let by_heads = self.rd.bounds_by_heads();
+                    let at = std::sync::Arc::new(if self.rd.shared.pager.is_some() {
+                        let key_at = |r, out: &mut _| self.rd.cache_key_at(seg, r, out);
+                        piece_bounds_rested(seg, p, by_heads, self.rd, &key_at)?
+                    } else {
+                        block_bounds_of(
+                            seg,
+                            nblocks,
+                            p.blob.keys(),
+                            by_heads,
+                            |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
+                            |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
+                            |r, out| self.rd.cache_key_at(seg, r, out),
+                        )?
+                    });
                     p.bounds.put(against, at.clone());
                     at
                 }
@@ -296,7 +425,9 @@ impl<'s> BuildCtx<'s> {
         }
     }
     /// PROTOTYPE: where the snapshot's keys fall against the partition's
-    /// block boundaries.
+    /// block boundaries, resting as it goes (`Reader::bounds_rest`): a caller
+    /// with a cursor over the partition puts it down first
+    /// (`Reader::snap_ahead`).
     pub(super) fn snap_bounds(
         rd: &Reader,
         seg: &Seg,
@@ -307,15 +438,19 @@ impl<'s> BuildCtx<'s> {
         if let Some(at) = unsealed.bounds.get(against) {
             return Ok(at);
         }
-        let at = block_bounds_of(
-            seg,
-            nblocks,
-            unsealed.len(),
-            rd.bounds_by_heads(),
-            |k| unsealed.seek(k),
-            |i, bound| unsealed.advance_below(i, bound),
-            |r, out| rd.cache_key_at(seg, r, out),
-        )?;
+        let at = if rd.shared.pager.is_some() {
+            snap_bounds_rested(rd, seg, unsealed)?
+        } else {
+            block_bounds_of(
+                seg,
+                nblocks,
+                unsealed.len(),
+                rd.bounds_by_heads(),
+                |k| unsealed.seek(k),
+                |i, bound| unsealed.advance_below(i, bound),
+                |r, out| rd.cache_key_at(seg, r, out),
+            )?
+        };
         let cuts = (0..unsealed.len())
             .map(|_| AtomicU32::new(u32::MAX))
             .collect();
@@ -912,11 +1047,11 @@ impl<'s> BuildCtx<'s> {
         unsealed: &'a Snapshot,
     ) -> Result<Overlay<'a>> {
         let sb = table.snap_at(self.rd, src.seg, unsealed)?;
-        let snap = sb.at[b] as usize..sb.at[b + 1] as usize;
-        let cuts = sb.cuts_of(self.rd, b, src.seg, unsealed)?;
+        let snap = sb.live.at[b] as usize..sb.live.at[b + 1] as usize;
+        let cuts = sb.live.cuts_of(self.rd, b, src.seg, unsealed)?;
         let mut frozen: FrozenRuns<'_> = Default::default();
         for (i, (f, base)) in frozen.iter_mut().zip(&unsealed.bases).enumerate() {
-            *f = match table.fsnap_at(self.rd, i, src.seg, unsealed)? {
+            *f = match &sb.bases[i] {
                 Some(fb) => Some((
                     fb.at[b] as usize..fb.at[b + 1] as usize,
                     fb.cuts_of(self.rd, b, src.seg, base)?,
@@ -943,15 +1078,10 @@ impl<'s> BuildCtx<'s> {
     /// Every source's run over block `b`, summed: the entries a copy's
     /// merge reads (`Reader::wide_copy_pays`).
     pub(super) fn overlay_sum(table: &BlockTable, b: usize) -> usize {
-        let snap = table
-            .snap_at
-            .get()
-            .map_or(0, |sb| (sb.at[b + 1] - sb.at[b]) as usize);
-        let frozen: usize = table
-            .fsnap_at
-            .iter()
-            .map(|f| f.get().map_or(0, |sb| (sb.at[b + 1] - sb.at[b]) as usize))
-            .sum();
+        let bounds = table.snap_at.get();
+        let snap = bounds.map_or(0, |sb| sb.live.over(b));
+        let frozen: usize =
+            bounds.map_or(0, |sb| sb.bases.iter().flatten().map(|f| f.over(b)).sum());
         let pieces: usize = table
             .pieces
             .iter()
@@ -969,25 +1099,18 @@ impl<'s> BuildCtx<'s> {
     /// floor; a block can hold more than the floor, spread thin across
     /// its sources, and the merge at `l0_trigger` bounds how thin.
     pub(super) fn overlay_count(table: &BlockTable, b: usize) -> usize {
-        // A table without its bounds has built nothing, and the one
-        // caller that asks before a build unlists, which on an unbuilt
-        // block is nothing.
-        let snap = table
-            .snap_at
-            .get()
-            .map_or(0, |sb| (sb.at[b + 1] - sb.at[b]) as usize);
-        let frozen = table
-            .fsnap_at
-            .iter()
-            .map(|f| f.get().map_or(0, |sb| (sb.at[b + 1] - sb.at[b]) as usize))
-            .max()
-            .unwrap_or(0);
+        // Without the bounds the floor is under the filed keys and the
+        // pieces alone, which is what the settle asks of it: whoever asks
+        // whether a block is clean takes them first (`BlockTable::overlaid`).
+        let runs = table.snap_at.get().map_or(0, |sb| {
+            let bases = sb.bases.iter().flatten().map(|f| f.over(b));
+            bases.fold(sb.live.over(b), usize::max)
+        });
         let pieces = table
             .pieces
             .iter()
             .map(|(_, at)| (at[b + 1] - at[b]) as usize);
-        snap.max(frozen)
-            .max(table.added[b].len())
+        runs.max(table.added[b].len())
             .max(pieces.max().unwrap_or(0))
     }
     /// PROTOTYPE: a wide block's keys above the partition from `cursor`
@@ -1014,12 +1137,13 @@ impl<'s> BuildCtx<'s> {
             |s: &Snapshot, s0: usize, s1: usize| BuildCtx::window_of(s, s0, s1, cursor, limit);
         let mut frontier: Option<&[u8]> = None;
         let sb = table.snap_at(self.rd, src.seg, unsealed)?;
-        let snap = window_of(unsealed, sb.at[b] as usize, sb.at[b + 1] as usize);
-        Self::snap_cut(&mut frontier, unsealed, &snap, sb.at[b + 1] as usize);
-        let cuts = sb.cuts_of(self.rd, b, src.seg, unsealed)?;
+        let live = &sb.live;
+        let snap = window_of(unsealed, live.at[b] as usize, live.at[b + 1] as usize);
+        Self::snap_cut(&mut frontier, unsealed, &snap, live.at[b + 1] as usize);
+        let cuts = live.cuts_of(self.rd, b, src.seg, unsealed)?;
         let mut frozen: FrozenRuns<'_> = Default::default();
         for (i, (f, base)) in frozen.iter_mut().zip(&unsealed.bases).enumerate() {
-            *f = match table.fsnap_at(self.rd, i, src.seg, unsealed)? {
+            *f = match &sb.bases[i] {
                 Some(fb) => {
                     let w = window_of(base, fb.at[b] as usize, fb.at[b + 1] as usize);
                     Self::snap_cut(&mut frontier, base, &w, fb.at[b + 1] as usize);
@@ -1082,7 +1206,9 @@ impl<'s> BuildCtx<'s> {
     /// live: 0 with no tombstone in the way, else one past the newest
     /// source holding one. Sources are numbered oldest to newest -- the
     /// partition 0, level-0 pieces 1 through their count, the frozen
-    /// memtables oldest first, the live one.
+    /// memtables oldest first, the live one. `look` is the live chain's,
+    /// the one its values are then read from; `None` where the snapshot
+    /// carries the key's run or the live table lacks the key.
     pub(super) fn oldest_live(
         &self,
         em: &Emit,
@@ -1090,17 +1216,18 @@ impl<'s> BuildCtx<'s> {
         o: &Over,
         held: &[(&[u8], usize, usize, u32)],
         src: Sources,
+        look: Option<&Look<'_>>,
     ) -> usize {
         let nc = src.l0.len();
         let mut start = 0usize;
-        if em.tombs {
+        // Asked with a look in hand as well where a write may land under this
+        // read: what `tombs` answered when the context was made is of the
+        // chain as it stood then.
+        if em.tombs || (look.is_some() && self.rd.unbounded()) {
             if let Some(sk) = o.sk {
-                let live_tomb = if sk.mem == u32::MAX {
-                    false
-                } else if sk.lrun != NO_RUN && !ov.stale.contains(&sk.mem) {
-                    ov.snap.run_has_tomb(sk.lrun, self.wm)
-                } else {
-                    self.mem.has_tomb(self.mem.entry(sk.mem as usize), self.wm)
+                let live_tomb = match look {
+                    Some(l) => self.mem.look_tomb(l, self.wm),
+                    None => sk.mem != u32::MAX && ov.snap.run_has_tomb(sk.lrun, self.wm),
                 };
                 let nf = self.frozen.len();
                 if live_tomb {
@@ -1182,11 +1309,21 @@ impl<'s> BuildCtx<'s> {
                             .count()
                 })
                 <= 1;
+        // The live chain, unless the snapshot carries its run.
+        let look = o
+            .sk
+            .as_ref()
+            .filter(|sk| sk.mem != u32::MAX && (sk.lrun == NO_RUN || ov.stale.contains(&sk.mem)))
+            .map(|sk| self.mem.look(self.mem.entry(sk.mem as usize)));
         let start = if lone {
             0
         } else {
-            self.oldest_live(em, ov, o, held, src)
+            self.oldest_live(em, ov, o, held, src, look.as_ref())
         };
+        #[cfg(test)]
+        if look.is_some() && !lone {
+            race_held::emit_of_older();
+        }
         if start == 0 {
             if let Some((r, pr)) = part {
                 pr.values_at(r, &mut |v| f(key, v))?;
@@ -1216,15 +1353,11 @@ impl<'s> BuildCtx<'s> {
                     }
                 }
             }
-            if sk.mem != u32::MAX {
-                if sk.lrun != NO_RUN && !ov.stale.contains(&sk.mem) {
-                    ov.snap.run_values(sk.lrun, self.wm, |v| f(key, v));
-                } else {
-                    let e = self.mem.entry(sk.mem as usize);
-                    let mut copy = ChainCopy::default();
-                    self.mem
-                        .live_values(e, self.wm, &mut em.scratch, &mut copy, |v| f(key, v));
-                }
+            if let Some(l) = &look {
+                self.mem
+                    .look_values(l, self.wm, &mut em.scratch, |v| f(key, v));
+            } else if sk.mem != u32::MAX {
+                ov.snap.run_values(sk.lrun, self.wm, |v| f(key, v));
             }
         }
         Ok(answered)
@@ -1370,15 +1503,13 @@ impl<'s> BuildCtx<'s> {
         let lo = b * CACHE_BLOCK;
         let hi = ((b + 1) * CACHE_BLOCK).min(keys);
         let sb = table.snap_at(self.rd, src.seg, unsealed)?;
-        let live = (sb.at[b + 1] - sb.at[b]) as usize;
+        let live = (sb.live.at[b + 1] - sb.live.at[b]) as usize;
         // Each base's entries over the block, and whether every base
         // with any carries its chains.
         let mut frozen = 0usize;
         let mut frozen_runs = true;
         for (i, base) in unsealed.bases.iter().enumerate() {
-            let n = table
-                .fsnap_at(self.rd, i, src.seg, unsealed)?
-                .map_or(0, |f| (f.at[b + 1] - f.at[b]) as usize);
+            let n = sb.bases[i].as_ref().map_or(0, |f| f.over(b));
             frozen += n;
             frozen_runs &= n == 0 || base.runs;
         }
@@ -1407,30 +1538,33 @@ impl<'s> BuildCtx<'s> {
         if over == 0 && floor == 0 && table.added.get(b).is_none_or(|l| l.is_empty()) {
             return Ok(Cached::Clean);
         }
+        if self.rd.counted && self.rd.no_room() {
+            let mut wide = self.wide_form(table, b, false, true);
+            if let Cached::Wide(w) = &mut wide {
+                w.short = true;
+            }
+            return Ok(wide);
+        }
         if (floor > WIDE && !self.wide_copy) || covered {
-            return Ok(Cached::Wide(WideBlock {
-                sorted: self.sorted_filed(&table.added[b]),
-                seen: table.added[b].len(),
-                covered: floor <= WIDE,
-                walks: 0,
-                rent_keys: 0,
-            }));
+            return Ok(self.wide_form(table, b, floor <= WIDE, false));
         }
         let ov = self.overlay_all(src, table, b, unsealed)?;
         if ov.over.is_empty() {
             return Ok(Cached::Clean);
         }
         if ov.over.len() < self.dense_from {
-            return Ok(Cached::Sparse(self.deltas_for(src, pr, lo..hi, &ov)?));
+            return Ok(match self.deltas_for(src, pr, lo..hi, &ov)? {
+                Some(sb) => Cached::Sparse(sb),
+                None => self.wide_form(table, b, false, true),
+            });
         }
-        let mut cb = self.copy_block(src, pr, lo..hi, &ov)?;
+        let room = form_room(hi - lo + ov.over.len());
+        let Some(mut cb) = self.copy_block(src, pr, lo..hi, &ov, room)? else {
+            return Ok(self.wide_form(table, b, false, true));
+        };
         cb.wide = self.wide_copy && floor > WIDE;
         Ok(Cached::Block(cb))
     }
-    /// PROTOTYPE: the overlay's keys resolved against the partition once:
-    /// where each cuts the walk, and its values from every source that
-    /// holds it, the partition's own for an equal key first, packed into
-    /// one block.
     /// The chain-offset scratch `emit_over` fills, taken from the forms
     /// state and given back after the walk or the build that used it:
     /// `live_offs_into` allocates nothing after its buffer has grown
@@ -1449,14 +1583,24 @@ impl<'s> BuildCtx<'s> {
             *o.borrow_mut() = v;
         }
     }
+    /// PROTOTYPE: the overlay's keys resolved against the partition once:
+    /// where each cuts the walk, and its values from every source that
+    /// holds it, the partition's own for an equal key first, packed into
+    /// one block; none where they are more bytes than a form copies.
     pub(super) fn deltas_for(
         &self,
         src: Sources,
         pr: &mut PartReader<'_>,
         ranks: std::ops::Range<usize>,
         ov: &Overlay,
-    ) -> Result<SparseBlock> {
+    ) -> Result<Option<SparseBlock>> {
         let hi = ranks.end;
+        let room = form_room(ov.over.len());
+        let mut left = room;
+        if !BuildCtx::held_fits(src, ov, &mut left) {
+            return Ok(None);
+        }
+        let blocks = src.seg.blob.has_blocks();
         let mut em = Emit {
             tombs: self.tombs,
             scratch: self.take_offs(),
@@ -1470,6 +1614,8 @@ impl<'s> BuildCtx<'s> {
             vals: Vec::with_capacity(ov.over.len() * 128),
         };
         let mut rank = ranks.start;
+        let mut fits = true;
+        let mut refused = 0u64;
         for (oi, o) in ov.over.iter().enumerate() {
             let (cut, at) = if o.cut != u32::MAX {
                 BuildCtx::cut_known(o.cut, rank, hi)
@@ -1477,12 +1623,22 @@ impl<'s> BuildCtx<'s> {
                 pr.cut(rank, hi, o.key)
             };
             let same = cut < hi && at == Ordering::Equal;
+            if same && blocks && !pr.run_fits(cut, &mut left) {
+                fits = false;
+                break;
+            }
             let key_at = blk.keys.len() as u32;
             blk.keys.extend_from_slice(o.key);
             let at = blk.vals.len() as u32;
+            // The run's end at the most.
+            let end = (blk.vals.len() + FORM_RUN_MAX).min(room.saturating_sub(blk.keys.len()));
             let vals = &mut blk.vals;
             self.emit_over(
                 &mut |_, v: &[u8]| {
+                    if vals.len() + 4 + v.len() > end {
+                        refused += 1;
+                        return;
+                    }
                     vals.extend_from_slice(&(v.len() as u32).to_le_bytes());
                     vals.extend_from_slice(v);
                 },
@@ -1492,6 +1648,9 @@ impl<'s> BuildCtx<'s> {
                 same.then_some((cut, &mut *pr)),
                 src,
             )?;
+            if refused > 0 {
+                break;
+            }
             blk.ents.push(DeltaEnt {
                 key: (key_at, o.key.len() as u32),
                 cut: cut as u32,
@@ -1501,10 +1660,14 @@ impl<'s> BuildCtx<'s> {
             rank = cut + same as usize;
         }
         self.give_offs(em.scratch);
+        self.refused(refused);
+        if !fits || refused > 0 {
+            return Ok(None);
+        }
         if self.fit {
             blk.fit();
         }
-        Ok(blk)
+        Ok(Some(blk))
     }
     /// A run's positions over a block from the cursor on, at most
     /// `limit` of them: `s0..s1` are the run's positions over the block.
@@ -1672,22 +1835,29 @@ impl<'s> BuildCtx<'s> {
         let hi = ((b + 1) * CACHE_BLOCK).min(src.seg.blob.keys());
         let ov = self.overlay_all(src, table, b, unsealed)?;
         let mut pr = PartReader::new(self.rd, src.seg);
-        self.copy_block(src, &mut pr, lo..hi, &ov)
+        let blk = self.copy_block(src, &mut pr, lo..hi, &ov, usize::MAX)?;
+        blk.ok_or_else(|| err("block cache: a copy with no bound was refused"))
     }
     /// PROTOTYPE: the merged copy of the ranks with the overlay laid over
-    /// them.
+    /// them; none where its keys and values come to more than `room` bytes
+    /// or one key's to more than a form copies (`FORM_RUN_MAX`), and a copy
+    /// whatever they come to where `room` is `usize::MAX`.
     pub(super) fn copy_block(
         &self,
         src: Sources,
         pr: &mut PartReader<'_>,
         ranks: std::ops::Range<usize>,
         ov: &Overlay,
-    ) -> Result<CachedBlock> {
+        room: usize,
+    ) -> Result<Option<CachedBlock>> {
+        self.ask_block(src.seg, &ranks);
+        if room != usize::MAX && !BuildCtx::copy_fits(src, pr, ranks.clone(), ov, &mut { room }) {
+            return Ok(None);
+        }
         // Every key once, then its values: the walk's `on_key` opens an
         // entry on a key change, and a key without values still gets one.
         // The two closures never run at once; the cell is for the borrow
         // checker.
-        self.ask_block(src.seg, &ranks);
         self.prefetch_overlay(ov);
         let n = ranks.len() + ov.over.len();
         let (lo, hi) = (ranks.start, ranks.end);
@@ -1695,6 +1865,7 @@ impl<'s> BuildCtx<'s> {
             src.seg.keyseq,
             (n * 16, n * 128, n),
             self.packs(),
+            room,
         ));
         let mut current: Vec<u8> = Vec::with_capacity(32);
         let mut open = false;
@@ -1722,7 +1893,9 @@ impl<'s> BuildCtx<'s> {
         if open {
             build.end();
         }
-        let mut blk = self.built(build);
+        let Some(mut blk) = self.built(build) else {
+            return Ok(None);
+        };
         // Every overlay key an update of a record at its cut, and a key
         // emitted per record: a tombstone that took a record out leaves the
         // copy searched. The walk answers each key's cut exactly, carried or
@@ -1732,22 +1905,28 @@ impl<'s> BuildCtx<'s> {
         if self.fit {
             blk.fit();
         }
-        Ok(blk)
+        Ok(Some(blk))
     }
     /// The merged copy of the ranks with a sparse form's deltas laid over
     /// them: the form's keys at their cuts, each with the run the form
     /// holds, and the partition's records between, streamed. What
     /// `copy_block` builds over the overlay, from the form instead of
-    /// from the sources.
+    /// from the sources. None where it comes to more than a form holds.
     pub(super) fn copy_from_deltas(
         &self,
         src: Sources,
         ranks: std::ops::Range<usize>,
         sb: &SparseBlock,
-    ) -> Result<CachedBlock> {
+    ) -> Result<Option<CachedBlock>> {
         let seg = src.seg;
         let (lo, hi) = (ranks.start, ranks.end);
         self.ask_block(seg, &ranks);
+        let mut pr = PartReader::new(self.rd, seg);
+        let room = form_room(hi - lo + sb.ents.len());
+        let mut left = room;
+        if seg.blob.has_blocks() && !ranks.into_iter().all(|r| pr.run_fits(r, &mut left)) {
+            return Ok(None);
+        }
         // Sized to the form plus the records it does not replace: a copy
         // with room for a record's worth more per record fits no chunk the
         // forms before it freed and faults in fresh pages for the whole
@@ -1761,6 +1940,7 @@ impl<'s> BuildCtx<'s> {
                 sb.ents.len() + kept,
             ),
             self.packs(),
+            room,
         );
         // Every key once, then its values, as `copy_block` opens them: an
         // entry opens on a key change, and a key without values -- a
@@ -1769,7 +1949,6 @@ impl<'s> BuildCtx<'s> {
         let mut open = false;
         let mut rank = lo;
         let mut updates = true;
-        let mut pr = PartReader::new(self.rd, seg);
         let mut stream = |blk: &mut CopyBuild,
                           current: &mut Vec<u8>,
                           open: &mut bool,
@@ -1820,7 +1999,9 @@ impl<'s> BuildCtx<'s> {
         if open {
             blk.end();
         }
-        let mut blk = self.built(blk);
+        let Some(mut blk) = self.built(blk) else {
+            return Ok(None);
+        };
         // Every delta an update of a record, and a key emitted per record:
         // `copy_block`'s rule, which the form's cuts answer exactly.
         blk.identity = updates && blk.len() == hi - lo;
@@ -1830,7 +2011,7 @@ impl<'s> BuildCtx<'s> {
         // A test's: what the copy holds and has room for (`race_held`).
         #[cfg(test)]
         race_held::copied_from_deltas(self.fit, &blk);
-        Ok(blk)
+        Ok(Some(blk))
     }
     /// The first rank in `rank..end` whose key is not below `uk`, or `end`,
     /// with how that rank's key compares to `uk` -- `Equal` for the key
@@ -1873,6 +2054,21 @@ impl<'s> BuildCtx<'s> {
             }
         }
     }
+}
+
+/// The bytes of the runs a record's extents name.
+pub(super) fn run_bytes(exts: &[crate::index::Ext]) -> u64 {
+    exts.iter().map(|e| e.len as u64).sum()
+}
+
+/// Whether a run of `bytes` is one a form may copy, and fits in what is
+/// `left` of the form's, which it is taken off.
+fn run_fits(bytes: u64, left: &mut usize) -> bool {
+    if bytes > FORM_RUN_MAX.min(*left) as u64 {
+        return false;
+    }
+    *left -= bytes as usize;
+    true
 }
 
 /// The most records a held cursor steps over to reach the rank a read
@@ -2130,6 +2326,19 @@ impl<'a> PartReader<'a> {
             }
         }
         self.rd.cache_values(self.seg, rank, f)
+    }
+
+    /// Whether the record at `rank` holds a run a form may copy, and one
+    /// that fits what `left` says of the form's bytes, which it is taken
+    /// off: by the record's extents, with none of its values read.
+    #[inline(never)]
+    pub(super) fn run_fits(&mut self, rank: usize, left: &mut usize) -> bool {
+        let bytes = match self.cursor_at(rank, 1) {
+            Some(c) => c.run_bytes(),
+            None => self.seg.raw().exts_at(rank).map(|(_, e)| run_bytes(&e)),
+        };
+        // A record that does not resolve is the read's to name.
+        bytes.is_none_or(|n| run_fits(n, left))
     }
 
     /// The cursor's counts filed on the handle's line, as a partition

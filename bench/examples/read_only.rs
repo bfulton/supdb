@@ -8,6 +8,20 @@ use std::time::{Duration, Instant};
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::workload::{db_key_into, KeyDist, KeyGen, Payload, Rng};
 
+/// The probe's own heap, in glibc's place, with every block at a page's start.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "probe_heap/mod.rs"]
+mod heap;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const HEAP_LEAST: usize = 4096;
+
+/// The key a phase reads by, at the start of a page. libc's compare takes a
+/// longer path, four instructions, where the low bits of its two addresses
+/// or together near a page's end; from here the key adds none of them, so
+/// the cost count (`scripts/cost.sh`) does not follow how deep the stack is.
+#[repr(align(4096))]
+struct PageStart([u8; 16]);
+
 fn get(c: &[(&'static str, f64)], n: &str) -> f64 {
     c.iter().find(|(m, _)| *m == n).map_or(0.0, |x| x.1)
 }
@@ -125,6 +139,8 @@ fn idle_said() {
 }
 
 fn main() {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    heap::placed(4096);
     let args: Vec<String> = std::env::args().collect();
     let arm = args.get(1).cloned().unwrap_or("supdb".into());
     let size: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(300_000);
@@ -140,7 +156,8 @@ fn main() {
     // allocator's count by a sixth under the cost job's count of one source
     // (scripts/cost.sh, the probes' toggles).
     let root = std::env::temp_dir().join(format!("supdb-readonly-{:010}", std::process::id()));
-    let mut kb = [0u8; 16];
+    let mut place = PageStart([0; 16]);
+    let kb = &mut place.0;
     for rep in 0..reps {
         let dir = root.join(format!("r{rep}"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -150,8 +167,8 @@ fn main() {
         let mut buf = Batch::with_capacity(1000, payload.value_size());
         let tl = Instant::now();
         for i in 0..size {
-            db_key_into(i, &mut kb);
-            buf.push(&kb, payload.get(&mut vrng));
+            db_key_into(i, kb);
+            buf.push(kb, payload.get(&mut vrng));
             if buf.len() == 1000 {
                 buf.flush(e.as_mut()).unwrap();
             }
@@ -160,7 +177,7 @@ fn main() {
         e.sync().unwrap();
         let load_ms = tl.elapsed().as_secs_f64() * 1e3;
         let c0 = e.counters();
-        let (r1, w1, u1) = pass(e.as_mut(), size, &mut kb);
+        let (r1, w1, u1) = pass(e.as_mut(), size, kb);
         if counters_between == "c" {
             let _ = e.counters();
         }
@@ -178,7 +195,7 @@ fn main() {
             }
             _ => {}
         }
-        let (r2, w2, u2) = pass(e.as_mut(), size, &mut kb);
+        let (r2, w2, u2) = pass(e.as_mut(), size, kb);
         let c3 = e.counters();
         let f = |w: &[f64]| {
             w.iter()

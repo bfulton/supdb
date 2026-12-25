@@ -135,12 +135,38 @@ pub(super) fn zpg_name(id: u64, end_seq: u64) -> String {
     format!("zpg-{id:08}-{end_seq:016}.zpg")
 }
 
+/// The id of the segment the form file `name` is of.
+pub(super) fn zpg_id(name: &str) -> Option<u64> {
+    let (id, _) = name.strip_prefix("zpg-")?.split_once('-')?;
+    id.parse().ok()
+}
+
 /// The two fields of the segment named `seg` that its form file's name is
 /// made of, or `None` for a name that is not a segment's. Two segments with
 /// the same fields address one form file -- a promotion keeps them -- and
 /// comparing the fields is the claim test, with no name made to compare.
 pub(super) fn zpg_fields(seg: &str) -> Option<(u64, u64)> {
     Some((super::Db::name_id(seg)?, super::Db::name_end_seq(seg)?))
+}
+
+/// The segment named `seg` as a trace names it: by its form file's name,
+/// which is of its ids alone. A partition's own carries the first bytes of
+/// two of its keys, which a store under a cipher prints nowhere.
+#[cold]
+pub(super) fn trace_name(seg: &str) -> String {
+    zpg_fields(seg).map_or_else(|| "-".to_string(), |(id, end)| zpg_name(id, end))
+}
+
+#[cfg(test)]
+#[test]
+fn a_trace_names_a_partition_by_its_ids_alone() {
+    let name = "par-00000007-0000000000000009-736563-736564.sup";
+    assert!(name.contains("736563"), "premise: a fence in it: {name}");
+    let said = trace_name(name);
+    assert!(
+        said.contains("00000007") && !said.contains("736563"),
+        "{said}"
+    );
 }
 
 /// Whether the segments named `a` and `b` address one form file: the same
@@ -1403,6 +1429,23 @@ impl<'a> ZCursor<'a> {
                             .map_err(std::io::Error::from)
                     }
                 }
+            }
+        }
+    }
+
+    /// The bytes of the runs of the record at the position, by its extents;
+    /// none past the end, and for a record that does not parse.
+    pub(super) fn run_bytes(&mut self) -> Option<u64> {
+        self.resume();
+        match self.group {
+            Group::None => None,
+            Group::Page(_) | Group::Buf(_) | Group::Memo(..) => {
+                parse_record(self.group(), self.off).map(|(_, exts, ..)| super::run_bytes(&exts))
+            }
+            // The raw record's own extents, as the values of a run that
+            // lies in a block are the raw form's to read.
+            Group::Raw | Group::Coded(..) | Group::Stride(_) => {
+                (self.raw().exts_at(self.rank)).map(|(_, exts)| super::run_bytes(&exts))
             }
         }
     }
@@ -7616,8 +7659,9 @@ fn fail_next_writeback(on: bool) {
 /// error read, zero bytes being to the file's end: `sync_file_range` with
 /// both waits, which reports a writeback error the descriptor has not yet
 /// seen as an fsync does, once, and asks the filesystem for no journal
-/// commit and the device for no flush, as an fsync would. Off Linux, where
-/// nothing waits for a range, the file's sync. A test's seam answers an
+/// commit and the device for no flush, as an fsync would. Where nothing
+/// can be trusted to wait for a range, the file's sync
+/// (`File::written_back`). A test's seam answers an
 /// error once (`fail_next_writeback`).
 fn written_back_range(file: &super::vault::File, at: u64, n: u64) -> Result<()> {
     #[cfg(test)]
@@ -7626,7 +7670,7 @@ fn written_back_range(file: &super::vault::File, at: u64, n: u64) -> Result<()> 
             "the form file's writeback was made to fail",
         ));
     }
-    file.written_back(at, n)
+    file.written_back(at, n).map(|_| ())
 }
 
 /// A stride file's writeback waited for and its error read before its
@@ -8455,13 +8499,15 @@ impl Images for PieceImages<'_> {
 
 /// What a build does about the cache its segment is read through, at the
 /// three places it has something to say: before a page is filled from a
-/// rank, once a page is written and the walk stands at the next rank, and
+/// rank, once a page is written or a record no page holds is passed and the
+/// walk stands at the next rank, and
 /// at the walk's end. A type and not a value, so a plain store's build is
 /// the code it was and a build under a cipher has none of it.
 trait Walked {
     /// Before the fill at `rank`.
     fn ahead(&mut self, rank: usize, plan: &BuildPlan);
-    /// A page written; the walk stands at `rank` of `nkeys`.
+    /// A page written, or a record no page holds passed; the walk stands at
+    /// `rank` of `nkeys`.
     fn passed(&mut self, rank: usize, nkeys: usize, plan: &BuildPlan);
     /// The walk over.
     fn done(&mut self, plan: &BuildPlan);
@@ -8565,7 +8611,7 @@ impl Walked for Mapped<'_> {
 /// the records' ciphertext asked for a window ahead of the walk, since the
 /// envelope is mapped for far-apart reads and nothing else reads ahead of
 /// a walk, and dropped behind it where the plan says so. And a rest at
-/// each page written, where nothing the walk was lent is read again -- a
+/// each page written and each record no page holds, where nothing the walk was lent is read again -- a
 /// page's images are asked for by the fill that reads them -- so the
 /// store's cache gives back what the pages before were read from, and
 /// waits where it is past its budget.
@@ -8856,6 +8902,7 @@ fn write_pages<I: Images, W: Walked>(
                 bloom.insert(&facts.key_hash, key);
                 last_nopage = Some(why);
                 rank += 1;
+                by.passed(rank, nkeys, plan);
             }
             Fill::End => return Err(super::err("z build: the walk ran past the last record")),
             Fill::Mismatch => {

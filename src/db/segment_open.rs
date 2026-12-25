@@ -2,7 +2,41 @@
 
 use super::*;
 
+/// The keys of a segment on their way into an ordered index, counted
+/// against the bytes its records hold (`Seg::keys_within`).
+pub(super) struct KeysWithin {
+    pub(super) b: crate::ordindex::Builder,
+    pub(super) bytes: usize,
+    pub(super) room: usize,
+}
+
+impl KeysWithin {
+    pub(super) fn new(records: usize) -> KeysWithin {
+        KeysWithin {
+            b: crate::ordindex::Builder::new(),
+            bytes: 0,
+            // The builder's offsets are of four bytes.
+            room: records.min(u32::MAX as usize),
+        }
+    }
+
+    pub(super) fn push(&mut self, k: &[u8]) {
+        self.bytes = self.bytes.saturating_add(k.len());
+        if self.bytes <= self.room {
+            self.b.push(k);
+        }
+    }
+}
+
 impl Seg {
+    /// What `old`, the same file's reader before this one, learned of its
+    /// records as it was opened or published, carried over: the file may
+    /// have been damaged since, and this open read it unverified.
+    pub(super) fn learned_from(&mut self, old: &Seg) {
+        self.bare = old.bare;
+        self.last.clone_from(&old.last);
+    }
+
     /// What this segment's values alone come to where its keys are of its
     /// first key's width: its payload, keys and values, less a key of that
     /// width for each of its keys. The stride form's size for a partition
@@ -436,6 +470,12 @@ impl Seg {
             ord.learn_prefix(first);
             key0_len = first.len() as u32;
         }
+        let last = blob
+            .keys()
+            .checked_sub(1)
+            .and_then(|i| blob.key_at(i))
+            .unwrap_or_default()
+            .into();
         // Taken from the POLICY, not from the phase the store is in. The
         // segment's advice follows the workload and `Db::advise` flips it;
         // the companion is binary-searched in either phase, so a segment
@@ -448,7 +488,8 @@ impl Seg {
         let slot_ask = blob.slot_table().map_or([0, 0], |(a, m)| [a, m]);
         let key_hash = blob.key_hash().unwrap_or(flatindex::KeyHash::Fnv);
         // `pcs-` is a range-ALIGNED L0 piece: a seal split at the live
-        // partition boundaries, so it carries a fence like a partition and
+        // partition boundaries, and at the key section's limit where a
+        // batch passes it, so it carries a fence like a partition and
         // overlaps only the pieces of its own range. That alignment is what
         // makes a merge O(range) instead of O(store).
         if let Some(rest) = name
@@ -501,6 +542,7 @@ impl Seg {
                 z_drop_noted: std::sync::atomic::AtomicBool::new(false),
                 z_stride_no: std::sync::atomic::AtomicU8::new(0),
                 key0_len,
+                last,
                 slot_ask,
                 key_hash,
                 bloom: Some(bloom),
@@ -555,6 +597,7 @@ impl Seg {
                 z_drop_noted: std::sync::atomic::AtomicBool::new(false),
                 z_stride_no: std::sync::atomic::AtomicU8::new(0),
                 key0_len,
+                last,
                 slot_ask,
                 key_hash,
                 bloom: None,
@@ -602,6 +645,7 @@ impl Seg {
             z_drop_noted: std::sync::atomic::AtomicBool::new(false),
             z_stride_no: std::sync::atomic::AtomicU8::new(0),
             key0_len,
+            last,
             slot_ask,
             key_hash,
             bloom: Some(bloom),
@@ -658,14 +702,7 @@ impl Seg {
             Ok(ord) => return Ok((ord, false)),
             Err(e) => e,
         };
-        let mut b = crate::ordindex::Builder::new();
-        b.reserve(
-            blob.keys(),
-            blob.keys() * blob.key_at(0).map_or(0, |k| k.len()),
-        );
-        Seg::read_around(blob, random, || {
-            Seg::for_each_key(blob, Walk::OrdRebuild, |k| b.push(k))
-        })?;
+        let b = Seg::read_around(blob, random, || Seg::ord_builder(blob, Walk::OrdRebuild))?;
         write_ord(dir, name, &b.finish_bound_in(row), true)?;
         let ord = crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row).map_err(|e| {
             vault::context(
@@ -674,6 +711,41 @@ impl Seg {
             )
         })?;
         Ok((ord, true))
+    }
+
+    /// The builder an open composes `blob`'s ordered index in again, every
+    /// key of the segment pushed by a walk counted as `walk`.
+    fn ord_builder(blob: &Blob<MmapBytes>, walk: Walk) -> Result<crate::ordindex::Builder> {
+        let first = blob.key_at(0).map_or(0, |k| k.len());
+        Seg::keys_within(blob.keys(), first, blob.record_region_bytes(), |push| {
+            Seg::for_each_key(blob, walk, push)
+        })
+    }
+
+    /// A builder of the `n` keys `walk` hands over, with room for them as if
+    /// each were as long as the `first`, and for no more than the `records`
+    /// bytes their records hold, each key being whole in its record: one
+    /// long key ahead of a million short ones asks for the segment's size
+    /// and not for the product. Keys that come to more than their records
+    /// are records counted twice, a section forged under good checksums:
+    /// none past that is kept, and the segment is refused.
+    pub(super) fn keys_within(
+        n: usize,
+        first: usize,
+        records: usize,
+        walk: impl FnOnce(&mut dyn FnMut(&[u8])) -> Result<()>,
+    ) -> Result<crate::ordindex::Builder> {
+        let mut keys = KeysWithin::new(records);
+        keys.b.reserve(n, n.saturating_mul(first).min(keys.room));
+        walk(&mut |k| keys.push(k))?;
+        let KeysWithin { b, bytes, room } = keys;
+        if bytes > room {
+            return Err(err(&format!(
+                "the segment's keys come to {bytes} bytes and its records hold {records}: \
+                 records that overlap"
+            )));
+        }
+        Ok(b)
     }
 
     /// The Bloom for a level-0 piece, whether any of its extents carries
@@ -689,12 +761,7 @@ impl Seg {
             return Ok(());
         };
         let blob = &seg.blob.0;
-        let mut b = crate::ordindex::Builder::new();
-        b.reserve(
-            blob.keys(),
-            blob.keys() * blob.key_at(0).map_or(0, |k| k.len()),
-        );
-        Seg::for_each_key(blob, Walk::WriteFacts, |k| b.push(k))?;
+        let b = Seg::ord_builder(blob, Walk::WriteFacts)?;
         let tombs = Tombs {
             any: seg.tombs,
             bare: seg.bare,
@@ -850,6 +917,18 @@ impl Seg {
                     let why = match checks.as_ref().and_then(|c| c.failed()) {
                         Some(p) => format!("key index checksum mismatch in piece {p}"),
                         None => "its first key does not read".to_string(),
+                    };
+                    return Err(Seg::refused(dir, name, err(&why)));
+                }
+            }
+            // The last key again too, through the checks: the store counts
+            // its greatest key from it (`Seg::last`).
+            match seg.blob.0.key_at(seg.blob.0.keys() - 1) {
+                Some(last) => seg.last = last.into(),
+                None => {
+                    let why = match checks.as_ref().and_then(|c| c.failed()) {
+                        Some(p) => format!("key index checksum mismatch in piece {p}"),
+                        None => "its last key does not read".to_string(),
                     };
                     return Err(Seg::refused(dir, name, err(&why)));
                 }

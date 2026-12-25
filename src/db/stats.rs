@@ -625,8 +625,9 @@ pub struct Stats {
     pub merges_in_flight: usize,
     /// The bytes of those merges' inputs.
     pub merge_in_flight_bytes: u64,
-    /// The bytes the open walked of the log (the WAL's valid frames and the
-    /// runs of ordered ingest it took), zero for a store `Db::create` made.
+    /// The bytes the open walked of the log (the WAL's valid frames, and the
+    /// runs of ordered ingest it took, each to its last commit), zero for a
+    /// store `Db::create` made.
     pub open_replayed_log_bytes: u64,
     /// The bytes of the live table the open's replay rebuilt, as the seal
     /// threshold counts them.

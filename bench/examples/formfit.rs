@@ -7,7 +7,7 @@
 //! suite is a sequence of ranks. So what a form costs a workload in faults
 //! under a cache of `C` bytes is a property of the two, computable with no
 //! store: this probe drives the row's own passes (`run::replay_row`, the
-//! suite's generators and `ycsb` itself) through an LRU over each form's
+//! suite's generators and `one_mix` itself) through an LRU over each form's
 //! pages, at each capacity asked for, and prints the misses an operation.
 //!
 //! Beside each exact cache it prints two estimates a store could afford:
@@ -425,6 +425,9 @@ struct Sim {
     size: u64,
     overlay: bool,
     written: Vec<u64>,
+    /// The keys the store holds, the mixes' inserts with them.
+    held: u64,
+    value_size: usize,
     models: Vec<Model>,
     pages: Vec<u32>,
     /// Point reads the overlay answered, since the last phase line.
@@ -475,6 +478,7 @@ impl Engine for Sim {
             if k < self.size {
                 self.written[(k / 64) as usize] |= 1 << (k % 64);
             }
+            self.held = self.held.max(k + 1);
         }
         Ok(())
     }
@@ -482,7 +486,7 @@ impl Engine for Sim {
         let k = key_number(key);
         if k >= self.size || self.overlay && self.is_written(k) {
             self.overlaid += 1;
-            return Ok(0);
+            return Ok(self.value_size);
         }
         for m in &mut self.models {
             self.pages.clear();
@@ -490,7 +494,7 @@ impl Engine for Sim {
             m.head_ops += u64::from(k < m.g.cut());
             m.touch(&self.pages);
         }
-        Ok(0)
+        Ok(self.value_size)
     }
     fn range(&mut self, from: &[u8], n: usize) -> Res<usize> {
         let k = key_number(from).min(self.size - 1);
@@ -500,7 +504,9 @@ impl Engine for Sim {
             m.head_ops += u64::from(k < m.g.cut());
             m.touch(&self.pages);
         }
-        Ok(0)
+        // What a store that holds the keys answers, which the mixes check.
+        let there = self.held - key_number(from);
+        Ok(n.min(there as usize) * self.value_size)
     }
     fn sync(&mut self) -> Res<()> {
         Ok(())
@@ -597,6 +603,8 @@ fn main() -> Result<(), String> {
         size,
         overlay,
         written: vec![0; size.div_ceil(64) as usize],
+        held: size,
+        value_size: plan.value_size,
         models,
         pages: Vec::new(),
         overlaid: 0,

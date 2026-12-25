@@ -50,12 +50,12 @@ def count(workload, quantity, size):
         return size * threads * (100 if m else 1)
     if workload == "scan-mixed" and quantity.startswith("entries_per_s"):
         return size * threads * 100
-    if workload.startswith("ycsb") and quantity == "ops_per_s":
+    if workload.startswith(("ycsb-", "ycsbs-", "mix100")) and quantity == "ops_per_s":
         return max(size // 6, 1000)
     if workload == "scan-lag" and quantity.startswith("entries_per_s"):
         return size
     if workload == "scan-lag" and quantity.startswith("updates_per_s"):
-        pct = int(re.search(r"lag(\d+)pct", quantity).group(1))
+        pct = int(re.search(r"(?:lag|upd)(\d+)pct", quantity).group(1))
         return size * pct // 100
     if workload.startswith("threads-") and quantity.startswith("ops_per_s"):
         return size * threads
@@ -84,7 +84,7 @@ def bounded(row):
 
 
 def records_seconds(row):
-    return any(re.fullmatch(r"secs(_\d+t|_lag\d+pct)?", m["quantity"]) for m in row["measurements"])
+    return any(re.fullmatch(r"secs(_\d+t|_(?:lag|upd)\d+pct)?", m["quantity"]) for m in row["measurements"])
 
 
 def length(args):

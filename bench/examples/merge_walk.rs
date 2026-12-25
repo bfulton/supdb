@@ -58,12 +58,14 @@ fn shuffle(order: &mut [u64]) {
 }
 
 /// The engine's defaults with the count's pins (scripts/cost.sh) as
-/// options: every seed the store draws (`SUPDB_HASH_SEED`) and its threads
-/// kept from sleeping (`SUPDB_IDLE_SLEEP=off`), read by the suite.
+/// options: every seed the store draws (`SUPDB_HASH_SEED`), its threads
+/// kept from sleeping (`SUPDB_IDLE_SLEEP=off`) and the memory it is sized by
+/// (`SUPDB_MEMORY_BUDGET`), read by the suite.
 fn pinned() -> Options {
     Options {
         hash_seed: supdb_bench::engines::hash_seed_env(),
         idle_sleep: supdb_bench::engines::idle_sleep_env(),
+        memory_budget: supdb_bench::engines::memory_budget_env(),
         ..Options::default()
     }
 }
@@ -78,6 +80,23 @@ fn idle_said() {
             supdb::db::idle_process_sleeps()
         );
     }
+}
+
+/// Waits until every state a landing replaced is freed. One that another
+/// thread's pin still holds is swept for by each write that ends under the pin,
+/// as many as the clock has them: 3,447 of one count's writes. The looks are
+/// seldom, since they are counted, and each ends in a commit of nothing, whose
+/// end sweeps.
+#[inline(never)]
+fn swept(db: &mut Db) {
+    for _ in 0..3_000 {
+        if db.retired_states() == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        db.commit().unwrap();
+    }
+    panic!("a state a landing replaced was held for a minute");
 }
 
 fn main() {
@@ -107,6 +126,11 @@ fn main() {
         }
         db.commit().unwrap();
         db.flush().unwrap();
+        // As after each piece below: a flush returns with segment work still
+        // to come, whose publish replaced a state in the first piece's writes,
+        // and a thousand of them swept for it.
+        db.settle().unwrap();
+        swept(&mut db);
         // A permutation of the keys, cut into one slice a piece.
         let mut order: Vec<u64> = (0..keys).collect();
         shuffle(&mut order);
@@ -120,8 +144,11 @@ fn main() {
             }
             db.commit().unwrap();
             db.seal().unwrap();
+            // The seal landed, and what the landing retired freed, before
+            // the next piece is written.
+            db.settle().unwrap();
+            swept(&mut db);
         }
-        db.settle().unwrap();
         eprintln!("base levels {:?}", db.levels());
         // Dropped, not closed: a close's flush would merge the pieces.
         drop(db);

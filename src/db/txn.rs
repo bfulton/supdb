@@ -2,16 +2,22 @@
 
 use super::*;
 
-/// A transaction: puts and deletes staged in memory and applied at `commit`
-/// as one WAL batch behind one commit frame and one barrier, so a crash
-/// leaves all of them or none of them (`Wal::replay`), and so does a
-/// commit that fails: it commits nothing and leaves nothing staged, what
-/// the writer had staged before `begin` included (`Db::commit`). Reads through it see
-/// the store as of `begin` plus its own staged writes, in order. Dropping it
+/// A transaction: appends, puts and deletes staged in memory and applied at
+/// `commit` as one WAL batch behind one commit frame and one barrier, so a
+/// crash leaves all of them or none of them (`Wal::replay`), and so does a
+/// commit that fails, a key or a value refused for its size included: it
+/// commits nothing and leaves nothing staged, what the writer had staged
+/// before `begin` included (`Db::commit`). Reads through it see the store
+/// as of `begin` plus its own staged writes, in order. Dropping it
 /// without `commit` is `abort`: nothing has reached the WAL or the memtable,
 /// so there is nothing to undo -- which is what staging buys, for one copy
 /// of each value, against an undo log over a hash table that may have grown
 /// under the transaction.
+///
+/// In a store whose handles write its live table
+/// (`Options::shared_writers`, or a table shared on demand) `commit` applies
+/// the writes one by one: a read may see some of them, and a crash or a
+/// commit that fails may keep some (`Db::begin`).
 ///
 /// The plain `append` + `commit` path stays for callers that do not need
 /// rollback; it is atomic too, by the same commit frame.
@@ -128,6 +134,7 @@ impl Staged {
 }
 
 impl Txn<'_> {
+    /// Stage `value` after the key's values, as `Db::append` does.
     pub fn append(&mut self, key: &[u8], value: &[u8]) {
         if let Some(s) = self.staged.get_mut() {
             s.stage(self.ops.len(), key, true);
@@ -135,6 +142,18 @@ impl Txn<'_> {
         self.ops.push((key.to_vec(), Some(value.to_vec())));
     }
 
+    /// Stage `value` in place of every value of `key`, those staged here
+    /// before it included, as `Db::put` does. Two operations in
+    /// [`Txn::len`].
+    pub fn put(&mut self, key: &[u8], value: &[u8]) {
+        // A delete and an append behind it, which `commit` hands on as the
+        // one put they are.
+        self.delete(key);
+        self.append(key, value);
+    }
+
+    /// Stage the end of every value of `key`, those staged here before it
+    /// included, as `Db::delete` does.
     pub fn delete(&mut self, key: &[u8]) {
         if let Some(s) = self.staged.get_mut() {
             s.stage(self.ops.len(), key, false);
@@ -161,8 +180,7 @@ impl Txn<'_> {
         if !self.holds_newest(key, expect)? {
             return Ok(false);
         }
-        self.delete(key);
-        self.append(key, value);
+        self.put(key, value);
         Ok(true)
     }
 
@@ -187,7 +205,8 @@ impl Txn<'_> {
         Ok(newest.as_deref() == expect)
     }
 
-    /// Staged operations so far.
+    /// Staged operations so far, a [`Txn::put`] counted as two: the end of
+    /// the key's values and the one after it.
     pub fn len(&self) -> usize {
         self.ops.len()
     }
@@ -234,16 +253,31 @@ impl Txn<'_> {
 
     /// Apply every staged operation and commit them as one batch. A
     /// transaction with a key longer than [`MAX_KEY_LEN`] or a value longer
-    /// than [`MAX_VALUE_LEN`] is refused whole with `InvalidInput`, before
-    /// any of it is applied.
+    /// than [`MAX_VALUE_LEN`] is refused whole (`ErrorKind::Refused`) before
+    /// any of it is applied, and what was staged before `begin` is dropped
+    /// with it.
     pub fn commit(self) -> crate::Result<()> {
         let Txn { db, ops, .. } = self;
-        ops.iter()
-            .try_for_each(|(k, v)| write_fits(k, v.as_deref().unwrap_or(&[])))?;
-        for (k, v) in ops {
+        if let Err(e) = ops
+            .iter()
+            .try_for_each(|(k, v)| write_fits(k, v.as_deref().unwrap_or(&[])))
+        {
+            // A failure the store kept for this call is the answer in the
+            // refusal's place: `rollback` has taken it.
+            db.rollback()?;
+            return Err(e.into());
+        }
+        let mut ops = ops.into_iter().peekable();
+        while let Some((k, v)) = ops.next() {
             match v {
                 Some(v) => db.append(&k, &v),
-                None => db.delete(&k),
+                // A delete with an append of its key right behind it is a
+                // put (`Txn::put`): one write to a store whose handles
+                // write beside it, and an append where nothing is replaced.
+                None => match ops.next_if(|(next, v)| v.is_some() && *next == k) {
+                    Some((_, v)) => db.put(&k, &v.unwrap_or_default()),
+                    None => db.delete(&k),
+                },
             }
         }
         db.commit()

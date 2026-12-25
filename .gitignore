@@ -19,8 +19,9 @@ __pycache__/
 /web/supdb.wasm
 /web/floor/target
 
-# What Python leaves beside a script it imports.
-__pycache__/
+# What a pairing leaves where it was run (`bench/scripts/pair.sh`, OUT).
+/pairs/
+/bench/pairs/
 
 # Subagent worktrees: separate checkouts, never part of this tree
 .claude/worktrees/
