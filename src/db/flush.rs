@@ -1123,6 +1123,7 @@ impl Db {
                 {
                     let mut w = PieceWriter::create(&tmp, &opts, sync_every, inline_max)
                         .map_err(|e| vault::context(e, "seal create"))?;
+                    w.syncs_after();
                     if said != 0 {
                         let keys = (at - start) as u64;
                         let share = said / order.len().max(1) as u64 * keys;

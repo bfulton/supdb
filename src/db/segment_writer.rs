@@ -2195,6 +2195,10 @@ pub struct SegmentWriter {
     /// Whether the writer changes which of the two it holds as their
     /// bytes come (`HELD_BLOCKS`): a seal's and a merge's.
     pub(super) bounded: bool,
+    /// Whether the file is published before it is synced, and what follows
+    /// the publish syncs it: a seal's, whose publish a caller's sync waits
+    /// for (`hold_records`).
+    pub(super) syncs_after: bool,
     /// The most bytes held at once, of blocks and records together, and
     /// the times the writer went from holding the one to the other.
     pub(super) held_most: usize,
@@ -2488,6 +2492,7 @@ impl SegmentWriter {
             staged: false,
             blocks_len: 0,
             bounded: false,
+            syncs_after: false,
             held_most: 0,
             turns: 0,
             rewritten: 0,
@@ -3563,6 +3568,12 @@ impl SegmentWriter {
         let recs = (self.pos - from) as usize;
         debug_assert_eq!(recs, self.recs_len, "the section is its records so far");
         let (tail, ended, hashed) = self.out.take_back(self.section_at)?;
+        // No helper from here on where the publish waits for no sync: the
+        // finish would wait for the one the helper is in, a file's blocks
+        // on a slow device. The writer hashes the section.
+        if self.syncs_after {
+            self.out.helper_done = true;
+        }
         self.mode = Some(Layout::RecordsHeld);
         self.staged = true;
         self.turns += 1;
@@ -4993,7 +5004,8 @@ pub struct SegmentOptions {
     /// finished, and the row's re-read of the section 11 ms more, both
     /// inside the sync a load ends with, while the writer's own pace
     /// leaves a thread time for both beside it. Zero leaves it all to the
-    /// close. On by default.
+    /// close, as a seal that streams its blocks does, which is synced after
+    /// its publish. On by default.
     /// Eight megabytes, and a run under that is synced whole at its
     /// close: a thirty-thousand-key load's close syncs 3 ms of records
     /// on the writer's path, and a lower threshold was priced to take
@@ -5548,6 +5560,11 @@ pub(super) fn stored_facts(bytes: &[u8], keys: usize) -> Option<(BlockedBloom, T
 }
 
 impl PieceWriter {
+    /// The file is synced after its publish (`SegmentWriter::syncs_after`).
+    pub(super) fn syncs_after(&mut self) {
+        self.0.syncs_after = true;
+    }
+
     pub(super) fn create(
         path: &Path,
         opts: &SegmentOptions,
