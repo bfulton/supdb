@@ -60,6 +60,8 @@ pub(crate) enum Site {
     WriterSpans,
     WriterOffs,
     WriterHashes,
+    /// The records a segment writer holds while its blocks stream.
+    WriterRecs,
     /// A segment writer's buffer of the piece it writes next.
     WriterBuf,
     /// The trailer a finish composes: the directory and the hash slots.
@@ -79,7 +81,7 @@ pub(crate) enum Site {
 
 impl Site {
     /// The sites a store's jobs have, in the order `big_maps` answers.
-    pub(crate) const ALL: [(Site, &'static str); 14] = [
+    pub(crate) const ALL: [(Site, &'static str); 15] = [
         (Site::SortRecs, "sort records"),
         (Site::SortScratch, "sort scratch"),
         (Site::SortOrder, "sort order"),
@@ -87,6 +89,7 @@ impl Site {
         (Site::WriterSpans, "writer spans"),
         (Site::WriterOffs, "writer offsets"),
         (Site::WriterHashes, "writer hashes"),
+        (Site::WriterRecs, "writer records"),
         (Site::WriterBuf, "writer buffer"),
         (Site::Trailer, "trailer"),
         (Site::IndexKeys, "index keys"),
@@ -133,11 +136,11 @@ pub(crate) fn job_fallbacks() -> usize {
 
 /// The `BigVec` buffers that became mappings, by site, process-wide,
 /// ever: what a test holds a store's jobs to having done.
-static BIG_MAPS: [AtomicUsize; 15] = [const { AtomicUsize::new(0) }; 15];
+static BIG_MAPS: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 
 /// The bytes of the `BigVec` mappings standing now, by site, process-wide:
 /// whose a large mapping is, read beside the blocks by length.
-static BIG_LIVE: [AtomicUsize; 15] = [const { AtomicUsize::new(0) }; 15];
+static BIG_LIVE: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 
 /// The bytes the jobs' mappings hold standing now, by site, as `Site::ALL`
 /// names them.
@@ -167,11 +170,26 @@ pub(crate) fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `LIVE` held, for a test of a child forked while another thread had it.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn hold_live() -> impl Sized {
-    live()
+/// `LIVE` held across a `fork` (`db::forked`), so that a child gives its
+/// copies of the mapped blocks back as its parent would: whichever thread had
+/// the list lets it go first. Nothing is taken or waited for under it, so it
+/// is taken last.
+pub(crate) struct Live {
+    _list: std::sync::MutexGuard<'static, Vec<(usize, usize)>>,
 }
+
+pub(crate) fn hold_live() -> Live {
+    #[cfg(test)]
+    if let Err(std::sync::TryLockError::WouldBlock) = LIVE.try_lock() {
+        LIVE_WAITED.fetch_add(1, Ordering::SeqCst);
+    }
+    Live { _list: live() }
+}
+
+/// The times `hold_live` found the list held: a test's thread that holds it
+/// as another forks knows by it that the fork has come to the list.
+#[cfg(test)]
+pub(crate) static LIVE_WAITED: AtomicUsize = AtomicUsize::new(0);
 
 /// The stores' block pools, for the census to ask which blocks they hold
 /// idle (`by_length`), each joined where it is made (`BlockPool::joined`).
@@ -472,7 +490,7 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
 }
 
 /// The ordering of a store-buffering pair's accesses (`Charge::add`,
-/// `Charge::set_top`): sequentially consistent, or relaxed in the bare
+/// `Charge::set_mark`): sequentially consistent, or relaxed in the bare
 /// copy a litmus runs to show what the ordering is for.
 #[inline(always)]
 const fn pair_order<const FENCED: bool>() -> Ordering {
@@ -485,15 +503,19 @@ const fn pair_order<const FENCED: bool>() -> Ordering {
 
 /// What a table's blocks cost while they are out, in the allocator's bytes:
 /// the table's own count, the store's count over every table it has made
-/// and not yet freed, and the table's top, which a block that takes the
-/// table's count to it or past marks the table `full`
-/// (`Reader::room_top`). The top is set once, as the table is made, and
-/// is no bound on what a block may take: the table is sealed at the next
+/// and not yet freed, and the table's top (`Options::room_top`), which is
+/// no bound on what a block may take: the table is sealed at the next
 /// commit, never refused a block.
 #[derive(Debug)]
 pub(crate) struct Charge {
     bytes: AtomicUsize,
+    /// Of the bytes, the seal's copy of the table (`copy_held`).
+    copy: AtomicUsize,
+    /// The top as read from the room, and the count that marks the table
+    /// `full`: the top, or a step short of it where the room is to be read
+    /// again on the way (`set_room`).
     top: AtomicUsize,
+    mark: AtomicUsize,
     /// What the room the top was read from left out for a merge's cuts
     /// (`merge_reserve`), for the census.
     reserve: std::sync::atomic::AtomicU64,
@@ -506,7 +528,9 @@ impl Charge {
     pub(crate) fn new(store: &std::sync::Arc<AtomicUsize>) -> Charge {
         Charge {
             bytes: AtomicUsize::new(0),
+            copy: AtomicUsize::new(0),
             top: AtomicUsize::new(usize::MAX),
+            mark: AtomicUsize::new(usize::MAX),
             reserve: std::sync::atomic::AtomicU64::new(0),
             full: std::sync::atomic::AtomicBool::new(false),
             store: store.clone(),
@@ -516,8 +540,8 @@ impl Charge {
     /// `len` bytes taken to the table: a block handed out, or the seal's
     /// copy of the table as it is made (`SnapArena::charged`).
     ///
-    /// The count is written and then the top read, and `set_top` writes the
-    /// top and then reads the count, from another thread -- a landing's, or
+    /// The count is written and then the mark read, and `set_mark` writes the
+    /// mark and then reads the count, from another thread -- a landing's, or
     /// the seal's that made a copy: the store-buffering shape, and with
     /// each side's read free to pass its own write a block could take the
     /// table past a top set beside it with neither marking it full, until
@@ -535,8 +559,8 @@ impl Charge {
     fn add_in<const FENCED: bool>(&self, len: usize) {
         self.store.fetch_add(len, Ordering::Relaxed);
         let now = self.bytes.fetch_add(len, pair_order::<FENCED>()) + len;
-        if now >= self.top.load(pair_order::<FENCED>()) {
-            self.full.store(true, Ordering::Relaxed);
+        if now >= self.mark.load(pair_order::<FENCED>()) {
+            self.full.store(true, Ordering::Release);
         }
     }
 
@@ -546,10 +570,26 @@ impl Charge {
         self.bytes.fetch_sub(len, Ordering::Relaxed);
     }
 
-    /// The table's blocks' bytes out now.
-    #[cfg(test)]
+    /// The bytes the table holds now, its blocks' and its copy's.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// The seal's copy of the table, `len` bytes, taken to it.
+    pub(crate) fn add_copy(&self, len: usize) {
+        self.copy.fetch_add(len, Ordering::Relaxed);
+        self.add(len);
+    }
+
+    /// And given back.
+    pub(crate) fn sub_copy(&self, len: usize) {
+        self.sub(len);
+        self.copy.fetch_sub(len, Ordering::Relaxed);
+    }
+
+    /// Of `bytes`, the seal's copy's.
+    pub(crate) fn copy_held(&self) -> usize {
+        self.copy.load(Ordering::Relaxed)
     }
 
     /// The top set, `usize::MAX` for none.
@@ -557,11 +597,32 @@ impl Charge {
         self.top.load(Ordering::Relaxed)
     }
 
+    /// What the table's blocks may take before they come to its top.
+    pub(crate) fn left(&self) -> usize {
+        self.top()
+            .saturating_sub(self.bytes.load(Ordering::Relaxed))
+    }
+
     /// The table's top set to `top`, read from a room that left `reserve`
-    /// out for a merge's cuts.
+    /// out for a merge's cuts, and the table marked full an eighth of it on
+    /// from here, four megabytes at least: the commit that finds the mark
+    /// and not the top reached reads the room again (`Db::room_floor`). The
+    /// table takes minutes to fill at a slow writer's pace, and what others
+    /// take of the memory meanwhile no landing comes to read.
     pub(crate) fn set_room(&self, top: usize, reserve: u64) {
         self.reserve.store(reserve, Ordering::Relaxed);
-        self.set_top(top);
+        self.top.store(top, Ordering::Relaxed);
+        // Down before the mark moves, which raises it where the count is
+        // there: a block's own raise is lost to neither.
+        self.full.store(false, Ordering::SeqCst);
+        let step = (top / 8).max(4 << 20);
+        let on = self.bytes.load(Ordering::Relaxed).saturating_add(step);
+        self.set_mark(on.min(top));
+    }
+
+    /// Whether the table's blocks have come to the top itself.
+    pub(crate) fn spent(&self) -> bool {
+        self.bytes.load(Ordering::Relaxed) >= self.top.load(Ordering::Relaxed)
     }
 
     /// What the room the top was read from left out for a merge's cuts.
@@ -569,24 +630,54 @@ impl Charge {
         self.reserve.load(Ordering::Relaxed)
     }
 
-    /// The table's top set to `top`: full at once where its blocks are
-    /// there already.
-    pub(crate) fn set_top(&self, top: usize) {
-        self.set_top_in::<true>(top)
+    /// Whether the table's blocks have come to its mark (`set_room`).
+    pub(crate) fn marked(&self) -> bool {
+        self.bytes() >= self.mark.load(Ordering::Relaxed)
     }
 
-    /// `set_top`, its write of the top and its read of the count
+    /// The table marked full whatever its blocks take, for the commit that
+    /// takes the mark (`asked`) to look.
+    pub(crate) fn ask(&self) {
+        self.full.store(true, Ordering::Release);
+    }
+
+    /// The top of a table in use set again (`set_room`): the next commit
+    /// looks, since it may have come down over a doubling of the index it
+    /// held when the table last asked (`MemTable::note_doubling`).
+    pub(crate) fn moved(&self) {
+        if self.top() != usize::MAX {
+            self.ask();
+        }
+    }
+
+    /// The commit's own: the mark taken before it looks, so that an ask from
+    /// another thread stands for the look it was made after, or for the next;
+    /// and left where the table's blocks have come to it.
+    pub(crate) fn asked(&self) {
+        self.full.swap(false, Ordering::AcqRel);
+        if self.marked() {
+            self.ask();
+        }
+    }
+
+    /// The mark set to `at`: full at once where the table's blocks are
+    /// there already.
+    fn set_mark(&self, at: usize) {
+        self.set_mark_in::<true>(at)
+    }
+
+    /// `set_mark`, its write of the mark and its read of the count
     /// sequentially consistent where `FENCED` -- the fence of `add`'s: the
-    /// top written, then the count read -- and relaxed where not.
+    /// mark written, then the count read -- and relaxed where not.
     #[inline(always)]
-    fn set_top_in<const FENCED: bool>(&self, top: usize) {
-        self.top.store(top, pair_order::<FENCED>());
-        if self.bytes.load(pair_order::<FENCED>()) >= top {
+    fn set_mark_in<const FENCED: bool>(&self, at: usize) {
+        self.mark.store(at, pair_order::<FENCED>());
+        if self.bytes.load(pair_order::<FENCED>()) >= at {
             self.full.store(true, Ordering::Relaxed);
         }
     }
 
-    /// Whether a block took the table to its top.
+    /// Whether a block took the table to its mark, or a look was asked for.
     #[inline]
     pub(crate) fn full(&self) -> bool {
         self.full.load(Ordering::Relaxed)
@@ -678,6 +769,11 @@ impl Source {
     pub(crate) fn populated(mut self, on: bool) -> Source {
         self.populate = on;
         self
+    }
+
+    /// Whether the table charged for these blocks is at its top.
+    pub(crate) fn spent(&self) -> bool {
+        self.charge.as_ref().is_some_and(|c| c.spent())
     }
 
     /// Whether this source populates its zeroed mapped blocks.
@@ -828,7 +924,7 @@ impl Source {
 pub(crate) struct BlockPool {
     held: Mutex<Held>,
     bytes: AtomicUsize,
-    cap: usize,
+    cap: AtomicUsize,
     on: std::sync::atomic::AtomicBool,
     /// Blocks given out of the pool, and given back to it, over its life.
     takes: AtomicUsize,
@@ -871,7 +967,7 @@ impl BlockPool {
         BlockPool {
             held: Mutex::new(Held::default()),
             bytes: AtomicUsize::new(0),
-            cap,
+            cap: AtomicUsize::new(cap),
             on: std::sync::atomic::AtomicBool::new(on),
             takes: AtomicUsize::new(0),
             gives: AtomicUsize::new(0),
@@ -971,7 +1067,7 @@ impl BlockPool {
     /// bytes: it is on, asked under the lock its blocks leave under as it is
     /// turned off, and has the room.
     fn keeps(&self, len: usize) -> bool {
-        self.on.load(Ordering::Relaxed) && self.bytes.load(Ordering::Relaxed) + len <= self.cap
+        self.on.load(Ordering::Relaxed) && self.bytes.load(Ordering::Relaxed) + len <= self.cap()
     }
 
     /// Blocks of `len` bytes made until the pool holds `ready` of them, or
@@ -1038,7 +1134,19 @@ impl BlockPool {
 
     /// The most bytes the pool keeps.
     pub(crate) fn cap(&self) -> usize {
-        self.cap
+        self.cap.load(Ordering::Relaxed)
+    }
+
+    /// The most bytes the pool keeps from here on, and what it holds given
+    /// back to the kernel where it is more.
+    pub(crate) fn set_cap(&self, cap: usize) {
+        let held = self.held();
+        self.cap.store(cap, Ordering::Relaxed);
+        let over = self.bytes.load(Ordering::Relaxed) > cap;
+        drop(held);
+        if over {
+            self.release();
+        }
     }
 
     /// Whether the pool keeps blocks now.
@@ -2010,14 +2118,20 @@ impl SlabInner {
 }
 
 impl Slab {
+    /// The bytes of a slab of `cells` cells of `cell` bytes.
+    pub(crate) fn bytes(cell: usize, cells: usize) -> usize {
+        let cell = cell.max(1).next_multiple_of(ALIGN);
+        cell.checked_mul(cells.max(1)).expect("slab: size overflow")
+    }
+
     /// `cells` cells of `cell` bytes, the size rounded up to a cache line
     /// so that every cell is aligned to one; zeroed, nothing touched.
     /// A block the kernel or the allocator will not give is `alloc`'s
     /// error.
     pub(crate) fn new(cell: usize, cells: usize) -> std::io::Result<Slab> {
+        let bytes = Slab::bytes(cell, cells);
         let cell = cell.max(1).next_multiple_of(ALIGN);
         let cells = cells.max(1);
-        let bytes = cell.checked_mul(cells).expect("slab: size overflow");
         Ok(Slab {
             inner: std::sync::Arc::new(SlabInner {
                 p: alloc(bytes, true, true)?,
@@ -2030,6 +2144,12 @@ impl Slab {
                 }),
             }),
         })
+    }
+
+    /// The block's bytes, for a test.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn held(&self) -> usize {
+        self.inner.bytes
     }
 
     /// A cell: one handed back before, else the next never handed out,
@@ -2285,10 +2405,64 @@ pub(crate) fn vm_flags(p: *const u8) -> String {
     panic!("no mapping holds {p:?}");
 }
 
+/// The machine's memory and what the process holds of it that the kernel
+/// cannot take back (its footprint: anonymous and compressed pages, and no
+/// clean page of a file), in bytes; `None` where either is refused.
+#[cfg(target_os = "macos")]
+pub(crate) fn machine_memory() -> Option<(u64, u64)> {
+    let mut total = 0u64;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: the name is a C string, `total` has the `len` bytes the call
+    // may write, and nothing is set.
+    let said = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            std::ptr::from_mut(&mut total).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if said != 0 || len != std::mem::size_of::<u64>() || total == 0 {
+        return None;
+    }
+    // SAFETY: a structure of integers, for which zeroes are a value.
+    let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    // SAFETY: the flavour names the structure `usage` is, which the call
+    // fills for this process.
+    let said = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            std::ptr::from_mut(&mut usage).cast(),
+        )
+    };
+    (said == 0).then_some((total, usage.ri_phys_footprint))
+}
+
+/// Nothing reads it elsewhere.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn machine_memory() -> Option<(u64, u64)> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::litmus;
+
+    /// The machine's reading moves with what the process writes, and is
+    /// under the machine's memory.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_machines_memory_and_the_footprint_are_read() {
+        let (total, before) = machine_memory().expect("both are read");
+        let held = std::hint::black_box(vec![1u8; 64 << 20]);
+        let (_, after) = machine_memory().expect("both are read");
+        assert!(after >= before + (32 << 20), "{before} then {after}");
+        assert!(after < total, "{after} of {total}");
+        drop(held);
+    }
 
     /// The pool's held blocks by length (`Held`) answer every ask as the
     /// list they replaced did: the list kept here as the model, given and
@@ -2428,11 +2602,11 @@ mod tests {
 
     /// The store-buffering litmus of `Charge`: a block's bytes are added
     /// and the top read (`Charge::add`) while a landing sets the top and
-    /// reads the bytes (`Charge::set_top`), the two started together round
+    /// reads the bytes (`Charge::set_mark`), the two started together round
     /// after round, the block taking the table from under the new top to
     /// past it. The outcome the ordering forbids is a table past its top
     /// that neither marked full. Those missed of `rounds`. `FENCED` false is
-    /// the pair relaxed (`Charge::add_in`, `Charge::set_top_in`).
+    /// the pair relaxed (`Charge::add_in`, `Charge::set_mark_in`).
     fn charge_rounds<const FENCED: bool>(rounds: u64) -> u64 {
         use std::sync::atomic::AtomicPtr;
         use std::sync::Arc;
@@ -2464,7 +2638,7 @@ mod tests {
                     if adds {
                         c.add_in::<FENCED>(8);
                     } else {
-                        c.set_top_in::<FENCED>(8);
+                        c.set_mark_in::<FENCED>(8);
                     }
                     done.fetch_add(1, Ordering::AcqRel);
                 }
@@ -2480,7 +2654,11 @@ mod tests {
             litmus::until(|| done.load(Ordering::Acquire) >= 2);
             // SAFETY: made above, and both sides are done with it.
             let c = unsafe { Box::from_raw(c) };
-            assert_eq!((c.bytes(), c.top()), (8, 8), "the round's premise");
+            assert_eq!(
+                (c.bytes(), c.mark.load(Ordering::Relaxed)),
+                (8, 8),
+                "the round's premise"
+            );
             missed += u64::from(!c.full());
             c.sub(8);
         }
@@ -2900,6 +3078,16 @@ mod tests {
             unmapped.free(i, LEN);
         }
         assert_eq!(pool.counts(), held, "neither reaches the pool");
+        // A cap that comes down gives back what is past it, and holds the
+        // blocks after it to itself; at what is held it gives none back.
+        pool.set_cap(held.0);
+        assert_eq!(pool.counts().0, held.0, "none past the cap");
+        pool.set_cap(held.0 - 1);
+        assert_eq!(pool.counts().0, 0, "past the new cap, gone back");
+        assert!(held.0 > MAP_FROM, "a block fits the new cap");
+        // SAFETY: a block just allocated, read by nobody.
+        unsafe { src.free(alloc(MAP_FROM, false, true).unwrap(), MAP_FROM) };
+        assert_eq!(pool.counts().0, MAP_FROM, "and one under it is kept");
         // Off: nothing kept, and what it held gone back.
         pool.set_on(false);
         assert!(!pool.is_on());

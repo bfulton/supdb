@@ -107,6 +107,21 @@ pub struct Reader {
     /// says at once (`Reader::snapshot_settle`) is owed to the outermost
     /// operation's end (`leave_by`).
     pub(super) snap_owed: std::cell::Cell<bool>,
+    /// The end of what this handle's snapshot holds, as its slot says it
+    /// (`Slot::upto`), or its cursors where it holds none (`cursor_upto`):
+    /// `u64::MAX` where the handle has neither, or a snapshot with no end
+    /// (`Reader::pin_at`).
+    pub(super) upto: std::cell::Cell<u64>,
+    /// Whether the handle looks at a word a publish replaces in place under
+    /// a pin of its own (`Reader::reach`), and the slot of that pin: claimed
+    /// at the first such look of a handle that holds a snapshot, and kept
+    /// for the handle's life.
+    pub(super) reaching: std::cell::Cell<bool>,
+    pub(super) look_slot: std::cell::Cell<Option<usize>>,
+    /// Where `moved` is a snapshot, the epoch it is pinned at and its end,
+    /// for its slot to stand at from the operation's end
+    /// (`Reader::move_to`, `Reader::snapshot_ends`).
+    pub(super) moved_pin: std::cell::Cell<Option<(u64, u64)>>,
     /// What this handle's reads are to see from here on, where its caller
     /// said so from inside one of its operations (`snapshot`, `release`,
     /// `set_isolation` in a read's callback or while a cursor stands):
@@ -133,6 +148,10 @@ pub struct Reader {
     /// call is in progress or a cursor walks its next page, and nothing
     /// otherwise (`RESTED`).
     pub(super) cursors: std::cell::Cell<u32>,
+    /// Whether the end the handle's pin has (`upto`) is of the cursors that
+    /// stand (`Reader::cursor_ends`) and not of a snapshot: the last of them
+    /// to go takes it away.
+    pub(super) cursor_upto: std::cell::Cell<bool>,
     /// The state pinned by `snapshot`, or null: what `state` answers
     /// instead of the writer's latest while it is held. An atomic only
     /// so the handle is `Send`; one thread touches it.
@@ -145,6 +164,11 @@ pub struct Reader {
     /// The commit -- generation and committed log length -- this handle
     /// last signalled a scan at, so it signals once per commit.
     pub(super) signalled: std::cell::Cell<(u64, usize)>,
+    /// Whether this handle is counted in `Shared::scan_handles`.
+    pub(super) scanned: std::cell::Cell<bool>,
+    /// The blocks this handle's scans have walked and not yet added to the
+    /// store's count (`Shared::blocks_walked`).
+    pub(super) walked: std::cell::Cell<u64>,
     /// Under `Options::seal_idle`, the commits this handle last said a
     /// scan and a point read at, and the writer's own counts of each.
     pub(super) mode_note: ModeNote,
@@ -255,8 +279,8 @@ pub struct Reader {
     /// store under `Auto` where the controller runs, `ATTN_PAGED` for a
     /// handle of a store under a cipher. Zero for a read under `Off` or
     /// `Always` in the clear, which pays one load and a branch for it.
-    /// A cell, since `ATTN_LAZY` goes once every segment's pieces are
-    /// verified (`Reader::lazy_end`), where the handle's reads return to
+    /// A cell, since `ATTN_LAZY` goes once every segment is
+    /// returned to the plain mapping (`Reader::lazy_end`), where the handle's reads return to
     /// the code of a store that verified at its open.
     pub(super) attn: std::cell::Cell<u8>,
 }
@@ -280,7 +304,7 @@ pub(super) fn attn_paged(attn: u8) -> bool {
 /// at the operation's start for the operations the window's stride
 /// stamps, cleared at its end (`zcensus_end`).
 pub(super) const ATTN_COUNTING: u8 = 4;
-/// A store whose open left pieces of its key sections to its reads
+/// A store whose open left a segment on the checks of its key section
 /// (`KeyCheck::AtFirstRead`), in both: its reads end through `end_slow`,
 /// as a store under a cipher's do, which answers a piece that failed its
 /// word as the damage it is (`Reader::lazy_end`). A store whose
@@ -323,6 +347,12 @@ pub(super) const LOOKS_READER_RESTS: u8 = 3;
 /// it and is a rest (`Reader::abandon_slow`). Below it, the scan count an
 /// ask was noted at.
 pub(super) const REST_HERE: u64 = u64::MAX - 1;
+
+/// `Shared::abandon_at` while the writer waits for an upkeep whose every
+/// form it drops (`Reader::bring_fs_home_to_drop`), and
+/// `FormsState::abandoned` where a step found it: an ask no scan makes
+/// stale, and one that says nothing of the writes outrunning the upkeep.
+pub(super) const DROP_ASKED: u64 = u64::MAX - 2;
 
 /// The builder ahead's word (`Ahead::stop`): told to stop; and, in a store
 /// under a cipher, to rest at each block until it is.
@@ -381,8 +411,9 @@ pub(super) struct ZWindow {
     /// Whether a stamped operation's faults went unread, at either of its
     /// ends: the window counts for nothing.
     pub(super) lost: bool,
-    /// The keys the window's scans emitted, for the mean scan length.
-    pub(super) skeys: u64,
+    /// The keys the window's stamped scans walked, the head's and the
+    /// tail's, for the mean scan length.
+    pub(super) skeys: [u64; 2],
     /// The wall at the open, and the stamped operations' sums, the
     /// head's first and the tail's second (`head`): their busy wall, ns,
     /// and, by class within each, a read's first and a scan's second,
@@ -391,6 +422,10 @@ pub(super) struct ZWindow {
     pub(super) busy: [u64; 2],
     pub(super) opcpu: [[u64; 2]; 2],
     pub(super) opflt: [[u64; 2]; 2],
+    /// What the stamped point reads that faulted waited, their wall less
+    /// their CPU, ns, the head's and the tail's. No scan's, whose wall is
+    /// its callback's too, and no read's that took no fault.
+    pub(super) rwait: [u64; 2],
     /// The operation in progress began at, by the wall, by its thread's
     /// CPU clock and by its thread's major faults (`u64::MAX`: unread),
     /// and whether it is one the window counted: the
@@ -511,11 +546,12 @@ impl ZWindow {
             commit: (0, 0),
             scan: false,
             lost: false,
-            skeys: 0,
+            skeys: [0; 2],
             opened: now,
             busy: [0; 2],
             opcpu: [[0; 2]; 2],
             opflt: [[0; 2]; 2],
+            rwait: [0; 2],
             t0: now,
             c0: 0,
             f0: 0,
@@ -674,6 +710,11 @@ pub(super) struct FormsState {
     /// PROTOTYPE: bytes the built blocks hold, kept exact at every build,
     /// eviction and drop, for the budget.
     pub(super) cache_bytes: std::cell::Cell<usize>,
+    /// The bytes this cache was last granted to hold, zero for none past the
+    /// store's own budget, and what a caller's handle's lacks of them, which
+    /// is its part of `StoreBytes::handles_unfilled`.
+    pub(super) granted_to: std::cell::Cell<usize>,
+    pub(super) unfilled: std::cell::Cell<usize>,
     /// Bytes of forms this handle has freed since the segment work's
     /// thread was last asked to look at the allocator
     /// (`Options::forms_trim_bytes`).
@@ -697,6 +738,12 @@ pub(super) struct FormsState {
     /// look at the log (`rebase_tables`), which moves `pending` here with
     /// the rest of the frozen table's log, to settle with no live entry.
     pub(super) pending_frozen: std::cell::RefCell<PendingFrozen>,
+    /// The entries of the live log a pass that yields reads in a step
+    /// (`Options::upkeep_yields`): `UPKEEP_YIELD_ENTRIES`, and none while
+    /// `pending_frozen` holds any, whose writes are settled first
+    /// (`FormsState::keep_frozen`). A word of its own, so that the read of
+    /// the log every scan makes borrows nothing for it.
+    pub(super) yield_step: std::cell::Cell<usize>,
     /// A settled write's resolved run, built here and spliced into the
     /// block: one buffer for every write of a settle, where a `Vec` built
     /// from empty per write was a malloc, a realloc and a free apiece,
@@ -716,10 +763,31 @@ pub(super) struct FormsState {
     /// Whether any table holds a block built or patched
     /// since the last publish; the writer's own handle alone sets it.
     pub(super) dirty_any: std::cell::Cell<bool>,
+    /// The blocks marked so (`BlockTable::dirty`), by partition and block,
+    /// each once while its mark stands: what a publish goes over. One whose
+    /// table has gone since is passed over there.
+    pub(super) dirty_blocks: std::cell::RefCell<Vec<(u32, u32)>>,
     /// Whether every block an unsealed key overlays has a
     /// form in this handle's tables, which the state's `forms_complete`
     /// takes at each publish.
     pub(super) tables_complete: std::cell::Cell<bool>,
+    /// The partitions a check of complete tables could not make, their
+    /// bounds unread (`Reader::check_empty_slots`).
+    #[cfg(debug_assertions)]
+    pub(super) unchecked: std::cell::Cell<u64>,
+    /// The patches since a copy's dead bytes were last checked
+    /// (`Reader::check_dead`).
+    #[cfg(debug_assertions)]
+    pub(super) dead_owed: std::cell::Cell<usize>,
+    /// The value bytes this handle's scans asked for ahead of their walks
+    /// (`Reader::prefetch_walk`).
+    #[cfg(debug_assertions)]
+    pub(super) asked: std::cell::Cell<u64>,
+    /// The segments those asks looked in, and the asks.
+    #[cfg(debug_assertions)]
+    pub(super) asked_segs: std::cell::Cell<u64>,
+    #[cfg(debug_assertions)]
+    pub(super) asks: std::cell::Cell<u64>,
     /// The ask to give the forms up (`Shared::abandon_at`) as a step of
     /// the upkeep thread's pass found it, `u64::MAX` when none did: the
     /// step stops where it is, every caller up to the pass returns, and
@@ -736,12 +804,23 @@ pub(super) struct FormsState {
     /// The automatic budget (`Options::scan_cache_auto`) has bound: the
     /// cache passed it once, and from then on this handle keeps it as a
     /// budget it was given keeps it.
+    /// But not where `bound_beside` says the forms beside the writer's
+    /// cache bound it, whose own were within the budget: then until none
+    /// stand (`Reader::unbind_cache`).
     pub(super) cache_bound: std::cell::Cell<bool>,
+    pub(super) bound_beside: std::cell::Cell<bool>,
     /// The automatic budget as this handle has grown it into the room the
     /// partitions leave (`Options::scan_cache_auto_room`), zero until it
     /// has: a handle's own, since each handle's cache is its own and the
     /// room is read with every cache in it.
     pub(super) auto_grown: std::cell::Cell<usize>,
+    /// Of what it has grown to and was granted, what the memory was read
+    /// short by since (`Reader::hold_grown`): out of both until it is read
+    /// with the room again.
+    pub(super) auto_cut: std::cell::Cell<usize>,
+    /// The store's own budget `auto_grown` was grown from: one under it is
+    /// a memory limit come down (`grown_under`).
+    pub(super) auto_own: std::cell::Cell<usize>,
     /// Whether `auto_grown` is a grant of the raw records' place
     /// (`Options::scan_cache_copies_fit`), and the budget from before the
     /// grant, which a point read come near returns it to
@@ -751,7 +830,7 @@ pub(super) struct FormsState {
     /// The blocks walked for want of room since one was built
     /// (`Reader::no_room`).
     pub(super) short_turns: std::cell::Cell<u32>,
-    /// When a grant was last held to its place (`Reader::hold_copies_look`).
+    /// When the budget was last held to the memory (`Reader::hold_budget_look`).
     pub(super) credit_looked: std::cell::Cell<Option<std::time::Instant>>,
     /// `Shared::tables_landed` as the upkeep thread's pass in flight
     /// pinned its state, and what a table landed under the pin costs
@@ -762,9 +841,6 @@ pub(super) struct FormsState {
     pub(super) pass_unit: std::cell::Cell<u64>,
     /// The ask in `abandoned` was the pass's own pin's, not the writer's.
     pub(super) abandon_pinned: std::cell::Cell<bool>,
-    /// A handle was claimed while writes were staged, so
-    /// the next commit publishes whether or not a scan preceded it.
-    pub(super) publish_due: std::cell::Cell<bool>,
     /// The state's scan count at the last commit this handle
     /// maintained the canonical forms at; a commit with the count
     /// unmoved maintains nothing.
@@ -810,6 +886,13 @@ pub(super) struct FormsState {
     /// build resolved by a seek; a build over a covered partition resolves
     /// them where its walk stops and counts none.
     pub(super) lazy_cuts: Counts<2>,
+    /// The writes over forms a settle may still resolve to their cuts, for a
+    /// caller's handle out of core: past them the form is dropped
+    /// (`Reader::lazy_block`, `HANDLE_EXACT_MOST`), counted from the settle's
+    /// start (`Reader::settle_moved`). `u32::MAX` is no bound.
+    pub(super) exact_left: std::cell::Cell<u32>,
+    /// Forms dropped for a write whose cut was left unresolved.
+    pub(super) uncut_dropped: std::cell::Cell<u64>,
     /// Patches that took a key's run from its own chain as the one source
     /// that can hold it, and patches that appended a key past a copy's
     /// last entry on one compare.
@@ -829,6 +912,9 @@ pub(super) struct FormsState {
     /// `settle_due` to tell a burst's batch from a mix's;
     /// zero off the thread.
     pub(super) pass_batch: std::cell::Cell<u64>,
+    /// `UpkeepTo::lent` of the pass in flight on the upkeep thread, for the
+    /// pass to say it is filed ahead of its fill; zero off the thread.
+    pub(super) pass_lent: std::cell::Cell<u64>,
     pub(super) log_short: std::cell::Cell<bool>,
     /// A fill the upkeep thread left for a later pass because the writer
     /// had posted a newer commit (`Reader::fill_deferred`), and no fill
@@ -946,6 +1032,17 @@ pub(super) fn same_tables(
 }
 
 impl FormsState {
+    /// Keep `left` as what the frozen tables leave to settle, and with it
+    /// whether a pass that yields reads on in the live log.
+    pub(super) fn keep_frozen(&self, left: PendingFrozen) {
+        self.yield_step.set(if left.is_empty() {
+            UPKEEP_YIELD_ENTRIES
+        } else {
+            0
+        });
+        *self.pending_frozen.borrow_mut() = left;
+    }
+
     pub(super) fn new() -> FormsState {
         FormsState {
             tables: std::cell::RefCell::new(Vec::new()),
@@ -955,30 +1052,46 @@ impl FormsState {
             snap_refused: std::cell::Cell::new(None),
             cache_used: std::cell::Cell::new(false),
             cache_bytes: std::cell::Cell::new(0),
+            granted_to: std::cell::Cell::new(0),
+            unfilled: std::cell::Cell::new(0),
             freed: std::cell::Cell::new(0),
             scan_tick: std::cell::Cell::new(0),
             shed_seed: std::cell::Cell::new(0x9E37_79B9_7F4A_7C15),
             pending: std::cell::RefCell::new(Vec::new()),
             pending_frozen: std::cell::RefCell::new(Vec::new()),
+            yield_step: std::cell::Cell::new(UPKEEP_YIELD_ENTRIES),
             settle_run: std::cell::RefCell::new(Vec::new()),
             settle_offs: std::cell::RefCell::new(Vec::new()),
             clean: std::sync::Arc::new(Cached::Clean),
             emit_offs: std::cell::RefCell::new(Vec::new()),
             dirty_any: std::cell::Cell::new(false),
+            dirty_blocks: std::cell::RefCell::new(Vec::new()),
             tables_complete: std::cell::Cell::new(false),
+            #[cfg(debug_assertions)]
+            unchecked: std::cell::Cell::new(0),
+            #[cfg(debug_assertions)]
+            dead_owed: std::cell::Cell::new(0),
+            #[cfg(debug_assertions)]
+            asked: std::cell::Cell::new(0),
+            #[cfg(debug_assertions)]
+            asked_segs: std::cell::Cell::new(0),
+            #[cfg(debug_assertions)]
+            asks: std::cell::Cell::new(0),
             abandoned: std::cell::Cell::new(u64::MAX),
             reuse_ghost: std::cell::RefCell::new(Vec::new()),
             reuse: std::cell::Cell::new((0, 0)),
             forms_off: std::cell::Cell::new(false),
             cache_bound: std::cell::Cell::new(false),
+            bound_beside: std::cell::Cell::new(false),
             auto_grown: std::cell::Cell::new(0),
+            auto_cut: std::cell::Cell::new(0),
+            auto_own: std::cell::Cell::new(0),
             auto_credit: std::cell::Cell::new(false),
             auto_base: std::cell::Cell::new(0),
             credit_looked: std::cell::Cell::new(None),
             pass_landed: std::cell::Cell::new(0),
             pass_unit: std::cell::Cell::new(0),
             abandon_pinned: std::cell::Cell::new(false),
-            publish_due: std::cell::Cell::new(false),
             scans_seen: std::cell::Cell::new(0),
             scans_life_seen: std::cell::Cell::new(0),
             writes_seen: std::cell::Cell::new(0),
@@ -995,11 +1108,14 @@ impl FormsState {
             copy_patches: Counts::new(),
             copy_packs: Counts::new(),
             lazy_cuts: Counts::new(),
+            exact_left: std::cell::Cell::new(u32::MAX),
+            uncut_dropped: std::cell::Cell::new(0),
             settle_short: Counts::new(),
             seeks_planned: std::cell::Cell::new(0),
             patch_asks: std::cell::Cell::new(0),
             settle_ahead: Counts::new(),
             pass_batch: std::cell::Cell::new(0),
+            pass_lent: std::cell::Cell::new(0),
             log_short: std::cell::Cell::new(false),
             fill_owed: std::cell::Cell::new(false),
             window_resumes: Counts::new(),
@@ -1111,6 +1227,12 @@ pub struct Db {
     /// table at both holds a put no commit has covered over a value one
     /// had, which a rollback cannot give back (`Db::drop_staged`).
     pub(super) in_place_at: (u64, u64),
+    /// The epoch past the live table a dropped batch had made again last
+    /// (`Db::drop_staged`), zero for none: no other is made again while a
+    /// pin from before it that reaches the live table stands, or a read in
+    /// progress beside a writer that drops batches would keep a table for
+    /// each.
+    pub(super) remade_at: u64,
     /// What the overwrites of the batch being staged wrote over, where the
     /// log builds no frames (`Undo`).
     pub(super) undo: Undo,
@@ -1135,8 +1257,9 @@ pub struct Db {
     pub(super) read_mode: (u64, u64, bool),
     /// The store's greatest key, or empty for none: what a key has to be
     /// above to go direct. Raised by every write, a delete's included, and
-    /// never lowered, so it is at or above every key a frame in the log
-    /// names.
+    /// lowered only where a dropped batch or run had raised it
+    /// (`recount_max_key`, `drop_staged_run`): at or above every key a
+    /// source or a frame of the log names.
     pub(super) max_key: Vec<u8>,
     /// The longest run a write into a direct run may hold inline: the
     /// store's `inline_bytes`, held to what the run's table names a value's
@@ -1174,12 +1297,24 @@ pub struct Db {
     /// staged behind it (`Db::share`, `Db::note_dropped`): the commit that
     /// looked answers that failure itself (`share_look_failed`).
     pub(super) look_dropped: bool,
+    /// `max_key` is to be looked at before a run of ordered ingest is
+    /// judged against it (`refresh_max_key`): it is short of the store's
+    /// greatest key (`max_key_short`) or may be past it (`max_key_high`).
+    pub(super) max_key_stale: bool,
+    /// The key that is `max_key` was a dropped batch's, and may be in no
+    /// source: counted again where a run could open next, since until then
+    /// a greatest key too high costs a put its tombstone and nothing else.
+    pub(super) max_key_high: bool,
+    /// `max_key` as the open run of ordered ingest found it, every key of
+    /// which raised it: what it is again where a run is dropped with
+    /// nothing committed (`Db::drop_staged_run`).
+    pub(super) max_key_below: Vec<u8>,
     /// A shared table has been frozen since `max_key` was last brought up
-    /// to the store (`refresh_max_key`): a handle's write, and the
+    /// to the store: a handle's write, and the
     /// writer's own into a shared table, moves no `max_key`, so the keys
     /// such a table took are counted into it before the next run of
     /// ordered ingest is judged against it.
-    pub(super) max_key_stale: bool,
+    pub(super) max_key_short: bool,
     /// Whether the writer's last look found a shared table and no handle
     /// that writes, so that the work since it was done beside none
     /// (`share_look`): the rent is counted from the look that first finds
@@ -1321,8 +1456,11 @@ pub struct Db {
     pub(super) since_point: u64,
     pub(super) upkeep_life: u64,
     pub(super) upkeep_since_scan: u64,
+    pub(super) unscanned: Unscanned,
     /// The runs of commits between scans.
     pub(super) pace_runs: PaceRuns,
+    /// What the pace may still hold the writer.
+    pub(super) pace_left: PaceLeft,
     /// The pre-writes the log's closed files made and the writer's time on
     /// them (`Wal::ahead_writes`), for `Db::wal_ahead_counts`.
     pub(super) wal_ahead_done: (u64, u64),
@@ -1357,12 +1495,16 @@ pub struct Db {
     /// The batch `Hand::File` files is the first after a scan, whose
     /// builds the scans after it are left (`Options::forms_settle_builds_filed`).
     pub(super) upkeep_file_first: bool,
-    /// The store's lock, the last field so that it is the last thing the
-    /// close gives up: `Drop` joins every thread that writes the directory
-    /// and the fields before this one drop after it, and a second open
-    /// that took the lock while any of them still wrote would write beside
-    /// them.
+    /// The store's lock, past every other field of the store's so that it is
+    /// the last thing the close gives up: `Drop` joins every thread that
+    /// writes the directory and the fields before this one drop after it,
+    /// and a second open that took the lock while any of them still wrote
+    /// would write beside them.
     pub(super) lock: StoreLock,
+    /// Last, so that it goes when everything the store owned has gone, the
+    /// lock included: a trim takes as long as the free memory is large, and
+    /// a second open waits for none of it.
+    pub(super) trim_at_close: TrimAtClose,
 }
 
 /// A store's lock: `LOCK` in its directory, held under an exclusive
@@ -1649,10 +1791,11 @@ pub(super) enum Hand {
     /// them.
     Settle,
     /// Lent, and the commit returns once the thread trails by at most
-    /// this many writes, a share of the store's keys: a burst's batches
-    /// are filed on the thread's core behind the writer's commits, the
-    /// thread never further behind than the share.
-    Pace(u64),
+    /// the first of these many writes, a share of the store's keys: a
+    /// burst's batches are filed on the thread's core behind the writer's
+    /// commits. Or after `PACE_WAIT_MOST` by at most the second; and by any
+    /// number, once the pace has held the writer for all it may (`PaceLeft`).
+    Pace(u64, u64),
 }
 
 /// A scan held as a cursor (`Reader::cursor`): it holds the handle's pin
@@ -1691,6 +1834,9 @@ pub struct Cursor<'a> {
     pub(super) bufs: CursorBufs,
     /// The next item `next_value` hands over.
     pub(super) at: usize,
+    /// Whether the census stamps the cursor's pages
+    /// (`Reader::zcensus_lapse`).
+    pub(super) stamped: bool,
 }
 
 /// A cursor's page: each value with its key, copied into `buf` one after
@@ -1794,6 +1940,28 @@ impl Cursor<'_> {
         }))
     }
 
+    /// The next page (`fill_page`), and what it took told to the census
+    /// where that stamps the cursor.
+    pub(super) fn fill(&mut self) -> Result<()> {
+        // A read that ended has nothing left to stamp.
+        if !self.stamped || self.entered.is_none() {
+            return self.fill_page();
+        }
+        self.r.zcensus_again();
+        let before = self.walked;
+        let filled = self.fill_page();
+        if self.entered.is_some() {
+            self.r.zcensus_walked((self.walked - before) as u64);
+        }
+        // The page that ends the read walked no key, the page before it
+        // having found the scan's end, and has its end read the stamps,
+        // where no other cursor stands (`Reader::end_slow`).
+        if self.r.attn_open.get() & ATTN_COUNTING != 0 {
+            self.r.zcensus_end();
+        }
+        filled
+    }
+
     /// The next page, walked in the cursor's state: at most `SCAN_REST`
     /// keys, and under a cipher no more than a long scan walks between its
     /// rests (`Reader::scan_walk`), wherever the cursor was made; and no
@@ -1805,7 +1973,7 @@ impl Cursor<'_> {
     /// and in the page before for each after it. The
     /// read ends at the call after the page that reached the scan's end or
     /// its limit, which finds nothing left, and at an error.
-    pub(super) fn fill(&mut self) -> Result<()> {
+    fn fill_page(&mut self) -> Result<()> {
         self.bufs.buf.clear();
         self.bufs.items.clear();
         self.at = 0;
@@ -1885,6 +2053,14 @@ impl Cursor<'_> {
                 return self.end(Err(e));
             }
         };
+        // A page read past damage holds values that are not the store's, and
+        // one read after damage was met answers it as every read does.
+        if paged || r.attn.get() & ATTN_LAZY != 0 {
+            if let Err(e) = r.page_stands() {
+                self.bufs.items.clear();
+                return self.end(Err(e));
+            }
+        }
         self.walked = self.walked.saturating_add(n);
         // The keys copied: all the walk's, or those before the one that
         // found the page full.
@@ -1943,7 +2119,7 @@ impl Cursor<'_> {
             Some(e) => {
                 // Counted out before its end, which then reads the calls
                 // in progress as they are (`Reader::cursors`).
-                self.r.cursors.set(self.r.cursors.get() - 1);
+                self.r.cursor_gone();
                 e.finish_apart(r).inspect_err(|_| self.bufs.items.clear())
             }
             None => r,
@@ -1993,7 +2169,7 @@ impl Drop for Cursor<'_> {
         // A cursor dropped before its end: counted out before the guard's
         // drop ends its read (`Cursor::end`).
         if self.entered.is_some() {
-            self.r.cursors.set(self.r.cursors.get() - 1);
+            self.r.cursor_gone();
         }
         CursorBufs::give(std::mem::take(&mut self.bufs));
     }
@@ -2002,6 +2178,35 @@ impl Drop for Cursor<'_> {
 /// A read in progress on a handle; dropping it ends the read.
 pub(super) struct Entered<'a> {
     pub(super) r: &'a Reader,
+}
+
+/// What a read answers its caller with, as the census counts it.
+pub(super) trait Answer {
+    /// The keys walked, where the answer is a scan's: their count.
+    fn keys(&self) -> u64;
+}
+
+impl Answer for usize {
+    #[inline]
+    fn keys(&self) -> u64 {
+        *self as u64
+    }
+}
+
+/// A count's, of values, and a cursor's, which says its keys itself
+/// (`Cursor::fill`).
+impl Answer for u64 {
+    #[inline]
+    fn keys(&self) -> u64 {
+        0
+    }
+}
+
+impl Answer for () {
+    #[inline]
+    fn keys(&self) -> u64 {
+        0
+    }
 }
 
 impl<'a> Entered<'a> {
@@ -2019,7 +2224,7 @@ impl<'a> Entered<'a> {
     /// a store in the clear, so a store under a cipher is sent to a read of
     /// its own at the start (`Reader::read_all_paged`).
     #[inline(always)]
-    pub(super) fn finish<T>(self, r: Result<T>) -> Result<T> {
+    pub(super) fn finish<T: Answer>(self, r: Result<T>) -> Result<T> {
         let (rd, r) = self.look(r);
         rd.leave_looked();
         r
@@ -2033,7 +2238,7 @@ impl<'a> Entered<'a> {
     /// and made inline always, its body cost a scan of the work probe's
     /// some three hundred instructions of moves.
     #[inline(always)]
-    pub(super) fn finish_apart<T>(self, r: Result<T>) -> Result<T> {
+    pub(super) fn finish_apart<T: Answer>(self, r: Result<T>) -> Result<T> {
         let (rd, r) = self.look(r);
         rd.leave_by(1, false, true);
         r
@@ -2043,7 +2248,7 @@ impl<'a> Entered<'a> {
     /// guard given up without its leave, and the answer as the look
     /// leaves it.
     #[inline(always)]
-    pub(super) fn look<T>(self, r: Result<T>) -> (&'a Reader, Result<T>) {
+    pub(super) fn look<T: Answer>(self, r: Result<T>) -> (&'a Reader, Result<T>) {
         let rd = self.r;
         std::mem::forget(self);
         let r = if rd.attn.get() != 0
@@ -2148,18 +2353,27 @@ impl Drop for Reader {
         // segment work, gone quiet with only snapshots' pins holding what
         // waits, sleeps with no deadline on that sweep.
         self.release();
+        // The blocks its scans walked and it had not said yet.
+        if self.walked.get() > 0 {
+            self.say_walked();
+        }
         // A caller's handle's forms go with it, and leave the count of the
-        // handles'. Any other's are in no count, and the upkeep thread's
+        // handles'. The engine's go with the store, and the upkeep thread's
         // own hold their tables only while the writer's upkeep is lent
         // (`FormsCell`).
         if self.counted {
-            self.set_cache_bytes(0);
+            self.give_copies_back();
+            self.leave_forms();
+            self.grant_to(0);
         }
         if let Some(slot) = self.pin_slot {
             self.shared.readers.release(slot);
         }
         if let Some(slot) = self.slot {
-            if self.wrote_shared.get() {
+            // In a forked child the list stays as it is: a thread of the
+            // parent's may have held its lock at the fork, and no freeze or
+            // count there reads it.
+            if self.wrote_shared.get() && !self.shared.forked.here() {
                 let mut w = self
                     .shared
                     .writer_slots
@@ -2172,6 +2386,11 @@ impl Drop for Reader {
                     .writes_departed
                     .fetch_add(mine, AtomicOrdering::Relaxed);
                 w.retain(|&s| s != slot);
+            }
+            if self.scanned.get() {
+                self.shared
+                    .scan_handles
+                    .fetch_sub(1, AtomicOrdering::Relaxed);
             }
             if self.counted {
                 // A release: a writer that overwrites in place once the
@@ -2188,6 +2407,11 @@ impl Drop for Reader {
                         .fetch_sub(1, AtomicOrdering::Release);
                 }
             }
+            // The pages this handle touched are no part of what the
+            // handles left read (`Maint::z_footprint`).
+            self.shared.readers.slots[slot]
+                .zcpages
+                .store(0, AtomicOrdering::Relaxed);
             // The slot's next handle holds no snapshot (`release` above
             // cleared it where one was held).
             self.shared.write_counts[slot]
@@ -2196,6 +2420,9 @@ impl Drop for Reader {
             // Nor any compact page, which only a handle that counts its own
             // clears (`zfootprint_track`).
             self.own().zcpages.store(0, AtomicOrdering::Relaxed);
+            self.shared.readers.release(slot);
+        }
+        if let Some(slot) = self.look_slot.get() {
             self.shared.readers.release(slot);
         }
         // Behind the slot, which the evictor may be waiting for.
@@ -2323,15 +2550,16 @@ impl Reader {
         }
         let hash = mem.hash(key);
         let rd = Some(&self.shared.readers);
-        let (mut vals, mut ends) = (Vec::new(), Vec::new());
+        let mut newest = Vec::new();
         loop {
             let i = match mem.write_shared_if(l, rd, hash, key, w, Expect::Newest(expect)) {
                 // Full may be for a block refused.
                 SharedIf::Done(done) => return mem.refused_or(done),
                 SharedIf::Vacant(i) => i,
             };
-            self.read_values(st, key, None, &mut vals, &mut ends)?;
-            if newest_of(&vals, &ends) != expect {
+            self.read_begin();
+            let n = self.newest_in::<true>(st, key, &mut newest);
+            if (self.end_below(n)? > 0).then_some(newest.as_slice()) != expect {
                 return Ok(CondWrite::Refused);
             }
             if let Some(done) = self.cond_insert(l, mem, i, hash, key, w) {
@@ -2343,9 +2571,12 @@ impl Reader {
     /// `key`'s values in `st`, read in this pin into `vals`, the end of
     /// each in `ends`, oldest first as `read_all` gives them: those below
     /// the live table, with the slot its partition's read takes asked for
-    /// ahead where `pre` says (`read_below`). The
-    /// read a conditional write draws its condition from, through the one
-    /// closure, so that the read path is compiled once for every caller.
+    /// ahead where `pre` says (`read_below`). The read a put that answers
+    /// what it replaced is made over (`rmw_spread`).
+    ///
+    /// Out of line: inlined there, it puts the read's frame in
+    /// `Reader::rmw`, whose overwrite in place takes no read.
+    #[inline(never)]
     pub(super) fn read_values(
         &self,
         st: &State,
@@ -2361,18 +2592,21 @@ impl Reader {
             vals.extend_from_slice(v);
             ends.push(vals.len());
         });
-        // The read ends here, its answer in hand, and the write on its
-        // condition comes after it: in a store under a cipher the answer
-        // is the failure a file of the store met while it was read
-        // (`end_slow`), at any depth, and nothing is written, or refused,
-        // on the word of a key whose values did not read. Behind the
-        // handle's byte, which a store in the clear has zero in.
-        let read = if self.attn.get() & (ATTN_PAGED | ATTN_LAZY) != 0 {
+        self.end_below(read).map(|_| ())
+    }
+
+    /// The end of a read below the live table a conditional write is made
+    /// over, its answer in hand and the write after it: in a store under a
+    /// cipher the answer is the failure a file of the store met while it was
+    /// read (`end_slow`), at any depth, and nothing is written, or refused,
+    /// on the word of a key whose values did not read. Behind the handle's
+    /// byte, which a store in the clear has zero in.
+    fn end_below(&self, read: Result<u64>) -> Result<u64> {
+        if self.attn.get() & (ATTN_PAGED | ATTN_LAZY) != 0 {
             self.end_slow(read)
         } else {
             read
-        };
-        read.map(|_| ())
+        }
     }
 
     /// A conditional write's insert of a key the table lacked, at the slot
@@ -2961,15 +3195,36 @@ impl Reader {
 
     #[cold]
     pub(super) fn take_back_fs(&self) -> &FormsState {
-        if let Some(p) = self.bring_fs_home() {
-            // Not beside a panic this thread is unwinding with, where a
-            // second one aborts.
-            if !std::thread::panicking() {
-                std::panic::resume_unwind(p);
-            }
-        }
+        raise_pass(self.bring_fs_home());
         // SAFETY: as in `fs`: filled above.
         unsafe { (*self.fs.0.get()).as_ref().expect("just put back") }
+    }
+
+    /// `bring_fs_home` for a caller that drops every form the upkeep holds:
+    /// the pass in flight is asked to give them up, which it does at its
+    /// next look (`abandon_asked`) and not at its end. Nothing where the
+    /// upkeep is home.
+    #[cold]
+    pub(super) fn bring_fs_home_to_drop(&self) -> Option<ThreadPanic> {
+        if self.fs_home() {
+            return None;
+        }
+        // Over an ask that stood (`Db::ask_abandon`, `Db::unscanned_look`),
+        // which is put back after: its forms go here with the rest, but
+        // the mark a pass that hears it leaves (`Shared::outran_at`) is
+        // still to be made.
+        let ask = &self.shared.abandon_at;
+        let stood = ask.swap(DROP_ASKED, AtomicOrdering::AcqRel);
+        let unwound = self.bring_fs_home();
+        // Withdrawn by the one that made it: a pass that found it leaves it
+        // for a pass begun before the upkeep is home.
+        let _ = ask.compare_exchange(
+            DROP_ASKED,
+            stood,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Relaxed,
+        );
+        unwound
     }
 
     /// This handle's upkeep taken back from the upkeep thread, which has
@@ -3004,9 +3259,25 @@ impl Reader {
             // Its own panic, if it had one, gives way to the pass's.
             let _ = self.end_builder(a);
         }
+        // Its grant of the records' place goes with it.
+        if half.auto_credit.get() {
+            self.shared
+                .copies_stand
+                .fetch_sub(1, AtomicOrdering::Release);
+        }
+        // Its forms go uncounted one by one: the store's count of them whole.
+        let gone = half.cache_bytes.get();
+        self.shared
+            .own()
+            .writers
+            .fetch_sub(gone, AtomicOrdering::Relaxed);
+        self.shared
+            .own()
+            .writer_grown
+            .store(0, AtomicOrdering::Release);
         drop(half);
         let _e = self.entered();
-        self.forms_drop_all();
+        self.forms_drop_all(false);
     }
 
     /// Whether this handle holds its upkeep: false only for the writer's

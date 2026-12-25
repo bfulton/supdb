@@ -32,12 +32,17 @@ struct Opened(*const Shared);
 // (above) and shared as `Shared` is.
 unsafe impl Send for Opened {}
 
-/// `OPEN`'s guard across a `fork`, and the door's lists of the stores it
-/// finds files for: taken before it and let go after it on both sides, so
-/// the child's copy of each list is a whole one.
+/// `OPEN`'s guard across a `fork`, the door's lists of the stores it finds
+/// files for, and the list of the mapped blocks (`blocks::hold_live`): taken
+/// before it and let go after it on both sides, so the child's copy of each
+/// list is a whole one, and none is held there by a thread it does not have.
 struct Across(std::cell::UnsafeCell<Option<Lists>>);
 
-type Lists = (MutexGuard<'static, Vec<Opened>>, vault::Registered);
+type Lists = (
+    MutexGuard<'static, Vec<Opened>>,
+    vault::Registered,
+    blocks::Live,
+);
 
 // SAFETY: written and read only by the thread that holds `OPEN`, which the
 // guard in it is the holding of.
@@ -47,7 +52,7 @@ static ACROSS: Across = Across(std::cell::UnsafeCell::new(None));
 
 extern "C" fn before() {
     let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-    let held = (open, vault::hold_registered());
+    let held = (open, vault::hold_registered(), blocks::hold_live());
     // SAFETY: this thread holds the lock.
     unsafe { *ACROSS.0.get() = Some(held) };
 }
@@ -60,7 +65,7 @@ extern "C" fn in_parent() {
 extern "C" fn in_child() {
     FORKS.fetch_add(1, AtomicOrdering::Relaxed);
     // SAFETY: as `in_parent`, in the copy of that thread the child is.
-    let Some((open, registered)) = (unsafe { (*ACROSS.0.get()).take() }) else {
+    let Some((open, registered, _live)) = (unsafe { (*ACROSS.0.get()).take() }) else {
         return;
     };
     registered.left_to_parent();
@@ -165,6 +170,14 @@ impl Shared {
         if !p.is_null() {
             self.maint_err.store(p, AtomicOrdering::Release);
         }
+        // What waits for the parent's readers is the parent's to free: a
+        // sweep in the child would give its memory back through those locks.
+        self.retired.leave();
+        self.retired_forms.leave();
+        self.retired_snaps.leave();
+        self.retired_z.leave();
+        self.retired_heads.leave();
+        self.readers.freer.leave();
     }
 }
 
@@ -176,7 +189,13 @@ impl Db {
     /// cache's thread; a run's writer and the segment work join theirs,
     /// which a C library answers in a child as it likes; and their memory
     /// goes back through locks another thread may have held at the fork, as
-    /// the shared state's would, which the segment work holds a share of.
+    /// the shared state's would, which the segment work holds a share of, the
+    /// writer's forms' and snapshot's, and a handed table's, whose last holder
+    /// this may be. A mapped block of a size no pool keeps, as the writer's
+    /// memo of decoded groups may have, goes back as in the parent: the list
+    /// it is on is held across the fork.
+    /// The trim of a store that closes, whose look takes one of those locks,
+    /// finds nothing counted for it here (`TrimAtClose::own`).
     #[cold]
     #[inline(never)]
     pub(super) fn drop_in_child(&mut self) {
@@ -190,5 +209,7 @@ impl Db {
             handle: None,
         });
         std::mem::forget(std::mem::replace(&mut self.maint, gone));
+        std::mem::forget(self.r.fs.0.get_mut().take());
+        std::mem::forget(self.mem_handed.take());
     }
 }

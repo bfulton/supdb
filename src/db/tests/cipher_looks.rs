@@ -129,6 +129,9 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         encryption: Encryption::Cipher(vault::tests::cipher(14)),
         zpages: ZPages::Off,
         direct_ingest: false,
+        // On its thread the segment work merges the partition of deletes
+        // away beside the walks.
+        publish_in_background: false,
         ..Options::default()
     };
     let key = |k: usize| format!("key-{k:05}").into_bytes();
@@ -152,7 +155,6 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
     let op = db.op();
     let old = db.publish_writer(|cur| State {
         forms: Reader::forms_for(&cur.segs),
-        forms_moved: std::sync::atomic::AtomicBool::new(false),
         snap: AtomicPtr::new(std::ptr::null_mut()),
         reader_scans: AtomicU64::new(0),
         forms_at: AtomicUsize::new(FORMS_AT_NONE),
@@ -163,13 +165,16 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         mem: cur.mem.clone(),
         frozen: cur.frozen.clone(),
         gen: cur.gen + 1,
+        forms_gen: cur.gen + 1,
         lives: cur.lives,
+        born: 0,
         replaced: std::sync::Mutex::new(Vec::new()),
         mean_key_bytes: cur.mean_key_bytes,
         store_bytes: cur.store_bytes,
         data_bytes: cur.data_bytes,
         l0_aligned: cur.l0_aligned,
         parts: cur.parts,
+        part_totals: cur.part_totals,
         piece_runs: cur.piece_runs.clone(),
         fence_words: cur.fence_words.clone(),
         segs_tombs: cur.segs_tombs,
@@ -1129,9 +1134,12 @@ fn a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they
 ///
 /// Keys whose heads are not the whole of them, so that a resolve
 /// reads its record, in a store many times its cache; a backlog the
-/// commits leave unfiled, a write every sixtieth key; then one scan,
-/// through the writer and through a handle of its own, with the
-/// cache's peak over the scan held to its budget and a read's slack.
+/// commits leave unfiled; then one scan, through the writer and through
+/// a handle of its own, with the cache's peak over the scan held to its
+/// budget and a read's slack. The writer's backlog is a write every
+/// sixtieth key, and the handle's one at the first record of each block:
+/// the writes whose block the index's samples do not say, which are those a
+/// handle's settle still reads a record for (`Reader::lazy_block`).
 #[test]
 fn a_reads_settle_ahead_of_its_walk_gives_the_cache_back() {
     for through_handle in [false, true] {
@@ -1193,8 +1201,21 @@ fn a_reads_settle_ahead_of_its_walk_gives_the_cache_back() {
         }
         // A scan first: the block cache is in use and scans are near.
         assert_eq!(scan10(&db, &h, through_handle, &key(0)), 10);
-        let step = 60u32;
-        for (c, i) in (0..n).step_by(step as usize).enumerate() {
+        let backlog: Vec<u32> = if through_handle {
+            let _op = db.op();
+            let mut firsts = Vec::new();
+            let mut lo = 0u32;
+            for s in db.segs().iter().filter(|s| s.level > 0) {
+                let end = lo + s.blob.keys() as u32;
+                firsts.extend((lo..end).step_by(CACHE_BLOCK));
+                lo = end;
+            }
+            assert_eq!(lo, n, "premise: the partitions hold every key");
+            firsts
+        } else {
+            (0..n).step_by(60).collect()
+        };
+        for (c, &i) in backlog.iter().enumerate() {
             db.append(&key(i), &val(i, 1));
             if c % 100 == 99 {
                 db.commit().unwrap();
@@ -1210,7 +1231,7 @@ fn a_reads_settle_ahead_of_its_walk_gives_the_cache_back() {
         // of it but the two commits' that file theirs, where the scan is
         // the writer's; a handle's forms are filed by its own reads.
         if !through_handle {
-            let written = (0..n).step_by(step as usize).count();
+            let written = backlog.len();
             let unfiled = writer_unfiled(&db);
             assert!(
                 unfiled + 200 >= written,
@@ -1276,7 +1297,7 @@ fn a_reads_settle_ahead_of_its_walk_gives_the_cache_back() {
         );
         // And what was written reads back, a key written twice and
         // its neighbour written once.
-        let twice = step * 7;
+        let twice = backlog[7];
         assert_eq!(
             values(&db, &h, through_handle, &key(twice)),
             [val(twice, 0), val(twice, 1)]
@@ -1598,7 +1619,14 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
         let before = pager.counts().fills;
         let last = key(2 * KEYS - 4);
         assert_eq!(
-            advance_piece(p, 0, &last, &db.r),
+            advance_piece(
+                p,
+                0,
+                p.blob.keys(),
+                &last,
+                &db.r,
+                &std::cell::Cell::new(None)
+            ),
             p.blob.keys() - 2,
             "{what}"
         );
@@ -1621,6 +1649,64 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The bounds of a piece and of the snapshot against a partition whose keys
+/// are in two groups of one head each, under a cipher: a walk reads each of
+/// the source's keys once and a few a block, and finds what every boundary's
+/// record gives.
+#[test]
+fn a_bounds_walk_under_a_cipher_reads_a_group_of_one_head_once() {
+    const GROUP: usize = 16_000;
+    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-group-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(7)),
+        l0_trigger: 100,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let fill = |db: &mut Db, step: usize, tail: &str| {
+        for g in ["a", "b"] {
+            for i in (0..GROUP).step_by(step) {
+                db.put(format!("{g}/orders/{i:012}{tail}").as_bytes(), b"v");
+            }
+        }
+        db.commit().unwrap();
+    };
+    fill(&mut db, 1, "");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // Keys of two lengths, so that each that ties is read, past a stride of
+    // the piece's heads between two boundaries' groups.
+    fill(&mut db, 7, "/x");
+    fill(&mut db, 5, "/line");
+    db.seal().unwrap();
+    db.settle().unwrap();
+    let _op = db.op();
+    let segs = db.segs();
+    assert_eq!(
+        segs.iter().map(|s| s.level > 0).collect::<Vec<_>>(),
+        [true, false],
+        "the premise: a piece over one partition"
+    );
+    let (seg, p) = (&segs[0], &segs[1]);
+    assert!(p.blob.keys() > 4 * crate::ordindex::TOP_STRIDE);
+    let key_at = |r: usize, out: &mut Vec<u8>| db.r.cache_key_at(seg, r, out);
+    let counts = &db.shared.asks;
+    let walk = |by_heads| {
+        BOUNDS_READ.set(0);
+        let at = piece_bounds_rested(seg, p, (by_heads, counts), &db.r, &key_at).unwrap();
+        (at, BOUNDS_READ.get())
+    };
+    let (by_records, _) = walk(false);
+    let (at, read) = walk(true);
+    assert_eq!(at, by_records);
+    let most = p.blob.keys() + 4 * seg.blocks();
+    assert!(read <= most, "{read} keys read, past {most}");
+    drop(_op);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The bounds a scan walks for a build rest, so the scan's cursor over the
@@ -1726,6 +1812,47 @@ fn a_scan_of_values_in_line_reads_no_record_to_be_sized() {
         assert_eq!(seen, n);
     }
     assert_eq!(looks(), before, "records read to size the scans");
+}
+
+/// A scan that asks ahead (`ReadAdvice::Prefetch`) hands over every key of a
+/// store under a cipher that holds deleted ones, whose walks stop at their
+/// bytes and say where (`Reader::scan_walk`): none is cut into the windows of
+/// the asks, whose walks say nothing of where they ended.
+#[test]
+fn a_scan_that_asks_ahead_past_deleted_keys_reaches_the_end() {
+    const KEYS: u32 = 3 * SCAN_REST as u32;
+    let dir = std::env::temp_dir().join(format!("supdb-next-ask-stops-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(7)),
+        read_advice: ReadAdvice::Prefetch,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    for i in 0..KEYS {
+        db.put(&rest_key(i), &[7; 8000]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for i in (0..KEYS).step_by(3) {
+        db.delete(&rest_key(i));
+    }
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    {
+        let _e = r.entered();
+        let fits = r.rest_keys(b"", SCAN_REST);
+        assert_eq!(fits, None, "premise: walks that stop at their bytes");
+    }
+    assert!(page_of(r.state().mean_key_bytes, 1) < SCAN_REST, "premise");
+    let mut seen = Vec::new();
+    r.scan(b"", usize::MAX, |k, _| seen.push(k.to_vec()))
+        .unwrap();
+    let want: Vec<_> = (0..KEYS).filter(|i| i % 3 != 0).map(rest_key).collect();
+    assert!(seen == want, "{} keys of {}", seen.len(), want.len());
+    drop((r, db));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// What `r`'s slot says of what it holds of the store's files
@@ -1942,12 +2069,45 @@ std::thread_local! {
     /// The most of the writer's operations this thread had nested
     /// (`nested`).
     static DEEPEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The keys this thread's bounds walks read (`bounds_read`).
+    static BOUNDS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A bounds walk is to read a key (`Reader::bounds_rest`).
+pub(super) fn bounds_read() {
+    BOUNDS_READ.set(BOUNDS_READ.get() + 1);
 }
 
 /// One of the writer's operations begins, `deep` of them in progress with
 /// it (`Reader::enter_writer`).
 pub(super) fn nested(deep: u32) {
     DEEPEST.set(DEEPEST.get().max(deep));
+}
+
+/// The census counts a handle's outermost operation and none begun inside
+/// it, whatever the handle's depth carries beside the depth: a read while a
+/// cursor stands, whose store is under a cipher, and one in the callback of
+/// a read that moved the handle.
+#[test]
+fn the_census_takes_no_operation_inside_another_for_the_outermost() {
+    let db = store_of_keys("census-outermost", 2000);
+    let r = db.reader().unwrap();
+    let one = r.entered();
+    assert!(r.zcensus_outermost(), "alone");
+    r.snapshot();
+    let two = r.entered();
+    assert!(r.depth.get() & MOVED != 0, "the premise");
+    assert!(!r.zcensus_outermost(), "inside a call, the handle moved");
+    drop((two, one));
+    let c = r.cursor(b"", usize::MAX);
+    let one = r.entered();
+    assert!(r.depth.get() & RESTED != 0, "the premise");
+    assert!(!r.zcensus_outermost(), "while a cursor stands");
+    drop((one, c));
+    let op = db.r.enter_writer();
+    let read = db.r.entered();
+    assert!(db.r.zcensus_outermost(), "a read of the writer's operation");
+    drop((read, op));
 }
 
 /// The writer's operations nest -- a commit seals, and the seal takes the
@@ -2340,4 +2500,443 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
         steps += w.steps;
     }
     assert!(steps > 400 * (to - from), "premise: steps inside callbacks");
+}
+
+/// A block's state asked while a cursor of the handle is at rest is a read
+/// like any other: it reads the partition's keys with the slot saying from
+/// where it may be lent them, and leaves the rest as it found it.
+#[test]
+fn a_blocks_state_asked_beside_a_resting_cursor_breaks_its_rest() {
+    let d = std::env::temp_dir().join(format!("supdb-next-state-rest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(13)),
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..4000u32 {
+        db.put(format!("k{k:05}").as_bytes(), &[b'v'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let h = db.reader().unwrap();
+    let mut c = h.cursor(b"", usize::MAX);
+    c.next_value().unwrap();
+    let resting = || h.shared.readers.page_is_idle_at(h.own());
+    assert!(resting(), "the premise: the cursor rests");
+    // A read of the files with the slot saying it holds nothing panics in a
+    // build with assertions (`pager::debug_pinned`).
+    h.block_state(b"k00001");
+    assert!(resting(), "the rest, once it has answered");
+    drop(c);
+    drop((h, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store at `dir` of partitions of 2 MiB each with a form file, a merge
+/// over them due and held at its start, its files in memory or not.
+fn a_merge_due(dir: &std::path::Path, in_memory: bool, memory: u64) -> Db {
+    let _ = std::fs::remove_dir_all(dir);
+    let mut opts = Options {
+        partition_bytes: Some(2 << 20),
+        partition_on_flush: true,
+        zpages: ZPages::Always,
+        zpages_min_bytes: 0,
+        memory_budget: Some(memory),
+        merge_parallel: 2,
+        merge_parallel_quiet: 2,
+        publish_in_background: false,
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    };
+    if in_memory {
+        opts.encryption = Encryption::Cipher(vault::tests::cipher(31));
+    }
+    let mut db = Db::create(dir, opts).unwrap();
+    let load = |db: &mut Db| {
+        for i in 0..50_000u32 {
+            db.put(
+                format!("k{:06}", (i * 7919) % 50_000).as_bytes(),
+                &[b'v'; 100],
+            );
+        }
+        db.commit().unwrap();
+    };
+    load(&mut db);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.hold_merge_start(true);
+    load(&mut db);
+    db.seal().unwrap();
+    db.settle().unwrap();
+    db
+}
+
+/// Under a cipher the files the merges and the form files' builds write are
+/// memory until they are durable, and as many are written at once as an
+/// eighth of the memory holds: a merge starts beside another and a form
+/// file's build beside a merge only within it, and one of either always
+/// may. A store in the clear has no such bound.
+#[test]
+fn merges_and_form_builds_write_what_the_memory_holds_at_once() {
+    assert_eq!(zselect::outputs_most(8 << 20, 2 << 20), 1, "one always");
+    for (in_memory, memory, most) in [
+        (true, 16 << 20, 1usize),
+        (true, 32 << 20, 2),
+        (true, 48 << 20, 3),
+        (false, 16 << 20, usize::MAX),
+    ] {
+        let what = format!("memory files {in_memory} of {memory}");
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-outputs-room-{in_memory}-{most}-{}",
+            std::process::id()
+        ));
+        let mut db = a_merge_due(&dir, in_memory, memory);
+        let shared = db.shared.clone();
+        let starts = || shared.z.build_starts.load(AtomicOrdering::Relaxed);
+        let was = starts();
+        let MaintHome::Here(m) = &mut db.maint else {
+            panic!("the premise: segment work done inline")
+        };
+        assert!(m.compacting.is_empty(), "the premise: no merge yet");
+        assert_eq!(m.outputs_room(), most, "{what}");
+        assert_eq!(m.merges_room(), 2, "{what}: with none in flight");
+        assert!(m.z_build_room(), "{what}: with nothing written");
+        let _op = m.op();
+        m.start_compact(None).unwrap();
+        assert_eq!(m.compacting.len(), 1, "the premise: a merge, held");
+        assert_eq!(m.merges_room(), most.min(2), "{what}");
+        assert_eq!(m.z_build_room(), most > 1, "{what}: beside a merge");
+        // The controller's plan for a build at each output's finish, which is
+        // beside the next output.
+        m.z_auto = true;
+        m.z_past_budget = true;
+        assert_eq!(m.z_finish_plan().is_some(), most > 1, "{what}");
+        m.z_auto = false;
+        let seg = m.segs().iter().find(|s| s.level > 0).unwrap().clone();
+        m.z_settling = true;
+        m.z_start(seg.clone(), ZKind::Build, false);
+        assert_eq!(starts() - was, u64::from(most > 1), "{what}: asked for");
+        // A move to the other form that has no room keeps what it was paid.
+        let built = m.zbuild.take();
+        m.z_conv_rent.insert(seg.name.clone(), Default::default());
+        m.z_convert(seg.clone());
+        assert_eq!(m.z_conv_rent.remove(&seg.name).is_some(), most == 1);
+        m.zbuild = built;
+        // Nor is one that failed counted tried again.
+        let retries = || shared.z.build_retries.load(AtomicOrdering::Relaxed);
+        if most == 1 {
+            m.z_start(seg.clone(), ZKind::Retry, false);
+            assert_eq!((starts() - was, retries()), (0, 0), "{what}: a retry");
+        }
+        // Beside a merge and a build, in whichever slot, or at a finish.
+        assert_eq!(m.z_build_room(), most > 2, "{what}: beside both");
+        m.zahead = m.zbuild.take();
+        assert_eq!(m.z_build_room(), most > 2, "{what}: ahead");
+        m.zbuild = m.zahead.take();
+        shared.z_finish_live.fetch_add(1, AtomicOrdering::AcqRel);
+        assert_eq!(m.z_build_room(), most > 3, "{what}: and a finish's");
+        shared.z_finish_live.fetch_sub(1, AtomicOrdering::AcqRel);
+        // The merge over, what was left is started at the next turn.
+        shared
+            .merge_hold
+            .fetch_and(!MERGE_HOLD_START, AtomicOrdering::AcqRel);
+        m.join_compact().unwrap();
+        if let Some(b) = m.zbuild.take() {
+            m.z_collect(b);
+        }
+        let was = starts();
+        m.z_step();
+        assert_eq!(starts() - was, 1, "{what}: after the merge");
+        assert!(m.zbuild.is_some());
+        assert_eq!(m.z_build_room(), most > 1, "{what}: beside a build");
+        m.z_settling = false;
+        // The second build ahead, beside the first.
+        m.z_auto = true;
+        m.zbuild.as_mut().unwrap().dormant = true;
+        m.z_prebuild_step();
+        assert_eq!(m.zahead.is_some(), most > 1, "{what}: a second ahead");
+        for b in [m.zbuild.take(), m.zahead.take()].into_iter().flatten() {
+            m.z_collect(b);
+        }
+        m.z_auto = false;
+        drop(_op);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A merge that begins past what the memory holds has the builds in flight
+/// stop, the one ahead first and no more of them than it needs.
+#[test]
+fn a_merge_that_begins_has_a_build_past_the_room_stop() {
+    for (in_memory, memory, slot_ahead, stops) in [
+        (true, 16 << 20, false, [true, false]),
+        (true, 16 << 20, true, [false, true]),
+        (true, 32 << 20, false, [false, true]),
+        (true, 48 << 20, false, [false, false]),
+        (false, 16 << 20, false, [false, false]),
+    ] {
+        let what = format!("memory files {in_memory} of {memory}, ahead {slot_ahead}");
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-builds-stop-{in_memory}-{memory}-{slot_ahead}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = a_merge_due(&dir, in_memory, memory);
+        let shared = db.shared.clone();
+        let MaintHome::Here(m) = &mut db.maint else {
+            panic!("the premise: segment work done inline")
+        };
+        let _op = m.op();
+        let segs = m.segs().iter().filter(|s| s.level > 0).take(2);
+        let segs: Vec<_> = segs.cloned().collect();
+        m.z_settling = true;
+        m.z_start(segs[0].clone(), ZKind::Build, false);
+        if memory > 16 << 20 || slot_ahead {
+            m.zahead = m.zbuild.take();
+        }
+        if memory > 16 << 20 {
+            m.z_start(segs[1].clone(), ZKind::Build, false);
+        }
+        m.z_settling = false;
+        let begun = [m.zbuild.is_some(), m.zahead.is_some()];
+        let both = memory > 16 << 20;
+        assert_eq!(begun, [both || !slot_ahead, both || slot_ahead], "{what}");
+        let stopped = |b: &Option<ZBuild>| {
+            let b = b.as_ref();
+            b.is_some_and(|b| b.cancel.load(AtomicOrdering::Acquire))
+        };
+        assert!(!stopped(&m.zbuild) && !stopped(&m.zahead), "{what}");
+        m.start_compact(None).unwrap();
+        assert_eq!(m.compacting.len(), 1, "the premise: a merge, held");
+        assert_eq!([stopped(&m.zbuild), stopped(&m.zahead)], stops, "{what}");
+        shared
+            .merge_hold
+            .fetch_and(!MERGE_HOLD_START, AtomicOrdering::AcqRel);
+        m.join_compact().unwrap();
+        for b in [m.zbuild.take(), m.zahead.take()].into_iter().flatten() {
+            m.z_collect(b);
+        }
+        // What stopped is built again.
+        drop(_op);
+        db.zpages_settle().unwrap();
+        let _op = db.op();
+        let parts = || db.segs().iter().filter(|s| s.level > 0);
+        let without = parts().filter(|s| s.z.get().is_none()).count();
+        assert_eq!(without, 0, "{what}: of {}", parts().count());
+        drop(_op);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A settle, a settle of the forms and a close each end where the memory
+/// holds one output and form files are due beside a merge: a build that has
+/// no room is left and not waited in, so none waits for a merge that waits
+/// for the settle.
+#[test]
+fn a_settle_and_a_close_end_with_builds_left_beside_a_merge() {
+    for closed in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-builds-left-{closed}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = || Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(32)),
+            partition_bytes: Some(2 << 20),
+            seal_bytes: 512 << 10,
+            zpages: ZPages::Always,
+            zpages_min_bytes: 0,
+            zpages_eager: true,
+            zpages_retry_ms: 3_600_000,
+            // An eighth of it is one partition's.
+            memory_budget: Some(16 << 20),
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts()).unwrap();
+        let load = |db: &mut Db, but: Option<&Seg>| {
+            for i in 0..60_000u32 {
+                let k = format!("k{:06}", (i * 7919) % 60_000).into_bytes();
+                if but.is_none_or(|s| k < s.lo || s.hi.as_ref().is_some_and(|hi| k >= *hi)) {
+                    db.put(&k, &[b'v'; 100]);
+                }
+                if i % 500 == 499 {
+                    db.commit().unwrap();
+                }
+            }
+        };
+        load(&mut db, None);
+        db.settle().unwrap();
+        db.zpages_settle().unwrap();
+        // One partition's build failed, its next try far off: that of the
+        // one a key's pieces are merged into, with no merge due after it,
+        // which would take the partition away and the failure with it.
+        db.shared.fail_zbuild.store(true, AtomicOrdering::Release);
+        for _ in 0..64 {
+            db.put(b"k000000", b"again");
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+            db.zpages_settle().unwrap();
+            if db.zpage_counts().build_failed > 0 {
+                break;
+            }
+        }
+        let failed = |s: &&std::sync::Arc<Seg>| {
+            s.z_declined.load(AtomicOrdering::Relaxed) == zfile::DECLINED_FAILED
+        };
+        let formless = {
+            let _op = db.op();
+            let mut all = db.segs().iter().filter(failed);
+            let one = all.next().expect("the premise: a build failed").clone();
+            assert!(all.next().is_none(), "the premise: one with no form");
+            one
+        };
+        // The merge held takes in none of that partition.
+        db.hold_merge_start(true);
+        load(&mut db, Some(&formless));
+        db.seal().unwrap();
+        crate::bytes::wait_for("a merge in flight, held", || {
+            db.shared.in_merge.load(AtomicOrdering::Acquire) > 0
+        });
+        let c = db.zpage_counts();
+        assert_eq!(c.build_failed, 1, "the premise: one with no form");
+        assert_eq!(c.build_starts, c.build_collected, "the premise: none runs");
+        // As one never tried, which the turns build.
+        formless.z_declined.store(0, AtomicOrdering::Relaxed);
+        drop(formless);
+        // Several turns of the segment work, each of which finds it due: a
+        // seal's landing is one, and no join of the merge.
+        for _ in 0..3 {
+            db.put(b"k000000", b"again");
+            db.commit().unwrap();
+            db.seal().unwrap();
+            crate::bytes::wait_for("the seal landed", || !db.in_flight().0);
+        }
+        let shared = db.shared.clone();
+        let joins = shared.joins_begun.load(AtomicOrdering::Acquire);
+        let left = db.zpage_counts();
+        assert_eq!(left.build_starts, c.build_starts, "a build beside it");
+        // Let go once the settle or the close below waits for the merge.
+        let free = std::thread::spawn(move || {
+            crate::bytes::wait_for("the merge waited for", || {
+                shared.joins_begun.load(AtomicOrdering::Acquire) > joins
+            });
+            shared
+                .merge_hold
+                .fetch_and(!MERGE_HOLD_START, AtomicOrdering::AcqRel);
+        });
+        if closed {
+            db.close().unwrap();
+            free.join().unwrap();
+            db = Db::open(&dir, opts()).unwrap();
+        } else {
+            db.settle().unwrap();
+            free.join().unwrap();
+        }
+        assert_eq!(db.seal_waits().merges_beside, 0, "one output at a time");
+        db.zpages_settle().unwrap();
+        let c = db.zpage_counts();
+        assert!(c.partitions > 1, "the premise: {c:?}");
+        assert_eq!(c.form_files, c.partitions, "each has its form: {c:?}");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A store ends on the thread that lets go of it last, and never on its
+/// cache's evictor: here the store's only owner drops it while the evictor
+/// is inside a question of the reader table.
+#[test]
+fn a_store_does_not_end_on_its_caches_evictor() {
+    for handle in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-grace-ends-{handle}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(3)),
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        for i in 0..20_000u32 {
+            db.put(&i.to_be_bytes(), &[7; 100]);
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let r = handle.then(|| db.reader().unwrap());
+        let segs = {
+            let _op = db.op();
+            db.segs().to_vec()
+        };
+        let pager = db.shared.pager.clone().unwrap();
+        let hold = db.shared.grace_hold.clone();
+        hold.held.store(GRACE_HOLD, AtomicOrdering::Release);
+        crate::bytes::wait_for("the evictor held", || {
+            db.read_all(&7u32.to_be_bytes(), |_| {}).unwrap();
+            segs.iter().for_each(|s| s.raw().advise_dontneed());
+            hold.held.load(AtomicOrdering::Acquire) == GRACE_HELD
+        });
+        drop(segs);
+        let closer = std::thread::Builder::new()
+            .name("closer".into())
+            .spawn(move || {
+                drop(db);
+                drop(r);
+            })
+            .unwrap();
+        // Told to stop by the last user of the cache: the store's own share
+        // has gone.
+        crate::bytes::wait_for("the evictor told to stop", || pager.ended());
+        hold.held.store(0, AtomicOrdering::Release);
+        closer.join().unwrap();
+        let on = hold.ended_on.lock().unwrap().clone();
+        assert_eq!(on.as_deref(), Some("closer"), "a handle: {handle}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// In a child the process forked, whose locks are as the fork found them,
+/// the last handle's drop returns and leaves the store as it is.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_store_does_not_end_in_a_forked_child() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-grace-child-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(3)),
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    db.put(b"k", b"v");
+    db.flush().unwrap();
+    let r = db.reader().unwrap();
+    let hold = db.shared.grace_hold.clone();
+    drop(db);
+    assert!(hold.ended_on.lock().unwrap().is_none());
+    // SAFETY: the child drops one value and leaves by `_exit`, or by the
+    // alarm's signal where the drop does not end.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        // SAFETY: as above.
+        unsafe { libc::alarm(20) };
+        let drops = std::panic::AssertUnwindSafe(|| drop(r));
+        let ok = std::panic::catch_unwind(drops).is_ok();
+        let stands = hold.ended_on.try_lock().is_ok_and(|on| on.is_none());
+        // SAFETY: as above.
+        unsafe { libc::_exit(i32::from(!(ok && stands))) };
+    }
+    assert!(pid > 0, "no child");
+    let mut status = 0;
+    // SAFETY: a wait for the child just made.
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    assert_eq!(status, 0, "the child ended the store, or hung");
+    assert!(hold.ended_on.lock().unwrap().is_none());
+    drop(r);
+    assert!(hold.ended_on.lock().unwrap().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
 }

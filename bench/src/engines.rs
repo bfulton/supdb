@@ -2632,7 +2632,7 @@ impl Supdb {
         )
     }
 
-    /// DIAGNOSTIC: `supdb` with no trim thread (`Options::forms_trim_bytes`
+    /// DIAGNOSTIC: `supdb` with no trim (`Options::forms_trim_bytes`
     /// zero), so the forms the block cache sheds stay with the allocator and
     /// the builds after them fault no fresh page -- the bound on what the
     /// churn's faults cost, not a shape to ship, since what the allocator
@@ -6730,11 +6730,20 @@ impl Engine for Supdb {
             // the ones its own pin decided.
             ("upkeep_abandons", st.upkeep_abandons as f64),
             ("upkeep_abandons_pinned", st.upkeep_abandons_pinned as f64),
+            (
+                "upkeep_abandons_unscanned",
+                st.upkeep_abandons_unscanned as f64,
+            ),
             ("settle_apply_abandons", st.settle_apply_abandons as f64),
             // The times the cache's own budget bound
             // (`Options::scan_cache_auto`).
             ("cache_bindings", st.reader.cache_bindings as f64),
             ("cache_growths", st.reader.cache_growths as f64),
+            ("cache_cuts", st.reader.cache_cuts as f64),
+            (
+                "cache_cuts_returned",
+                st.reader.cache_cuts_returned as f64,
+            ),
             ("cache_copies_grants", st.reader.cache_copies_grants as f64),
             (
                 "cache_copies_revokes",
@@ -6805,7 +6814,7 @@ impl Engine for Supdb {
             ("copies_packed", db.copy_packs()[0] as f64),
             ("copies_unpacked", db.copy_packs()[1] as f64),
             // The sweeps answered from the remembered pin without a walk
-            // of the reader table (`Readers::oldest_for`).
+            // of the reader table (`Readers::pins_for`).
             ("sweep_shortcuts", db.sweep_shortcuts() as f64),
             // The groups the walks decoded into their cursors' own buffers
             // (a first touch the memo did not admit), over every form file.
@@ -7065,6 +7074,7 @@ impl Engine for Supdb {
             ("zpage_census_read_faults", z.census_read_faults as f64),
             ("zpage_census_scans", z.census_scans as f64),
             ("zpage_census_scan_faults", z.census_scan_faults as f64),
+            ("zpage_census_scan_keys", z.census_scan_keys as f64),
             ("zpage_census_t_f_ns", z.census_t_f_ns as f64),
             ("zpage_census_t_hit_ns", z.census_t_hit_ns as f64),
             ("zpage_census_t_hit_scan_ns", z.census_t_hit_scan_ns as f64),
@@ -7124,7 +7134,11 @@ impl Engine for Supdb {
             ("zpage_ask_join_ms", z.ask_join_ms as f64),
             ("zpage_rewarm_trims", z.rewarm_trims as f64),
             ("zpage_rewarm_trim_bytes", z.rewarm_trim_bytes as f64),
+            ("fills", z.fills as f64),
+            ("fill_ends", z.fill_ends as f64),
+            ("quiets", z.quiets as f64),
             ("zpage_raw_rewarms", z.raw_rewarms as f64),
+            ("zpage_refills", z.refills as f64),
             ("zpage_raw_rewarm_files", z.raw_rewarm_files as f64),
             ("zpage_raw_rewarm_bytes", z.raw_rewarm_bytes as f64),
             ("zpage_raw_rewarm_short", z.raw_rewarm_short as f64),

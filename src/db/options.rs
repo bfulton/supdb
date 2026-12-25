@@ -97,11 +97,12 @@ pub enum KeyCheck {
     /// Each piece at the first read that touches it, through the segment's
     /// reader (`blob::Blob::check_as_read`), and the pieces the open
     /// itself reads at the open: a segment's header, its first key and its
-    /// last. A read that meets a piece that fails its word is answered with the
-    /// damage, and so is every read of the store after it until the store
-    /// is opened again, since a piece that failed stays failed; the read
-    /// does not answer from the damaged bytes, nor take them for an absent
-    /// key. A level-0 piece's Bloom is taken from its ordered index, where
+    /// last. A segment whose first or last key lies in a piece that fails
+    /// its word refuses the open. A read that meets a piece that fails its
+    /// word is answered with the damage, and so is every read of the store
+    /// after it until the store is opened again, since a piece that failed
+    /// stays failed; the read does not answer from the damaged bytes, nor
+    /// take them for an absent key. A level-0 piece's Bloom is taken from its ordered index, where
     /// a store that checks so writes it; one whose index carries none that
     /// checks out is opened verified, as `AtOpen` opens it. The ordered
     /// indexes are checked at the open under every setting.
@@ -109,9 +110,14 @@ pub enum KeyCheck {
     /// Never: what the section holds is read unchecked by the open and by
     /// every read after it -- its keys, each record's extents and every
     /// value held inline in a record -- so damage there is answered as the
-    /// store's, a key or a value that was not written, a scan that ends
-    /// short of a piece's keys, or refused only where a read's bounds check
-    /// meets it.
+    /// store's, a key or a value that was not written or a key not found, or
+    /// refused where a read's bounds check meets it. A scan that comes to a
+    /// record it cannot read is refused, and never ends there as if the keys
+    /// had; so may one be that ends short of it or begins past it, since a
+    /// cached block is made whole, and a level-0 piece laid whole against the
+    /// partition under it. The
+    /// open still reads each segment's first and last key, and refuses the
+    /// store where the last one's record does not parse.
     Never,
 }
 
@@ -233,7 +239,7 @@ pub struct Options {
     pub seal_max_pct: usize,
     /// Ordered ingest goes straight into a segment. Keys arriving above the
     /// store's greatest, with values the record holds inline
-    /// (`inline_bytes`), while the memtable is empty, fill an ordered
+    /// (`inline_bytes`), while the memtable holds nothing, fill an ordered
     /// memtable -- appended in key order and searched by binary search,
     /// never hashed -- and each commit streams them to a segment open for
     /// append: one fdatasync on it instead of the WAL, and no seal or
@@ -262,8 +268,8 @@ pub struct Options {
     /// which with inline values is the whole segment. `AtOpen`, the
     /// default, verifies every piece at the open; `AtFirstRead` verifies a
     /// piece at the first read that touches it, so that an open reads the
-    /// sections' headers and nothing else of them; `Never` reads them
-    /// unchecked. See `KeyCheck` for what each leaves checked.
+    /// sections' headers and each one's first and last key, and nothing
+    /// else of them; `Never` reads them unchecked. See `KeyCheck` for what each leaves checked.
     pub key_check: KeyCheck,
     /// The seed the store's hashes are keyed by, pinned: every table and
     /// every segment the store writes takes the seed of these two words,
@@ -288,22 +294,51 @@ pub struct Options {
     /// place of the platform's reading. `None`, the default, reads the
     /// platform: the limit of the control group the process runs in, or
     /// the machine's memory where there is none, and the group's file
-    /// refaults where it counts them, at the open and again as the store
-    /// runs. Stated, the store reads none of it: every quantity it sizes by
+    /// refaults where it counts them, less what the process and the group
+    /// hold beside the store, at the open and again as the store works. One
+    /// that nobody writes reads nothing, and keeps what it held when a
+    /// neighbour grew. Stated, it is the store's own memory and not the
+    /// process's, and the store reads none of it: every quantity it sizes by
     /// the memory (the scan cache's share, the table pool, the frozen
-    /// tables' bound, the compact form's budget, the plaintext a store
-    /// under a cipher holds where `StoreCipher::cache_bytes` is unset) is
-    /// sized by this, with no
-    /// refaults counted and no anonymous memory charged against it but, as
-    /// the scan cache grows, the store's own memtables and block cache, what
-    /// idle handles hold of it (`scan_cache_bytes`) among it. For a
+    /// tables' bound, the compact form's budget, and under a cipher the
+    /// cache of its files' plaintext where `StoreCipher::cache_bytes` is
+    /// not set) is sized by this. For a
     /// caller that knows its memory better than the platform says, and for
     /// a measurement that has to read the same in two runs. At least 16 MiB,
     /// and an open refuses less: what a table may hold before it is sealed
     /// comes out of it, and each merge rewrites a partition for the share of
     /// one such table that falls in it, so under a small budget the cost of
-    /// writing a store grows faster than the store. It sizes what the store
-    /// keeps and is no ceiling on what the process takes.
+    /// writing a store grows faster than the store.
+    ///
+    /// What the store counts of its own is held within it together: the
+    /// memtables, the block caches of the writer and of the callers'
+    /// handles with their tables, the groups of the compact form every
+    /// handle keeps decoded, a sixteenth for them all, the freed blocks it
+    /// keeps, and under a cipher the files' plaintext; what those leave is
+    /// for the file pages. A handle opened once the sixteenth is taken
+    /// keeps no group, and decodes one at each read.
+    ///
+    /// Five things may pass it. The block a memtable takes as it comes to its
+    /// part, four megabytes at most, and what the commit it is in writes
+    /// after. What no owner counts, which a twentieth is
+    /// left for: the segments' own structures, the kernel's part, and what
+    /// a merge and a build hold while they run, whatever is stated. A merge
+    /// holds the smaller part of each segment it writes, its keys or its
+    /// values, half of `partition_bytes` at most, and arrays of under
+    /// twenty-four bytes for each key it writes; and one of pieces that span
+    /// the key space, the first that partitions a store among them, may
+    /// write every key: at ten million that is up to 240 MB, several times a
+    /// memory of 64 MiB, until the merge ends. The least a store runs with, for as long as a
+    /// smaller memory is stated: three fresh memtables, and one more for
+    /// each that lands for as long as a read holds it, or a thread of the
+    /// store's past a tenth of a second, which the next freeze waits; an eighth for
+    /// the writer's block cache and one for the handles' together, and
+    /// under a cipher an eighth for the plaintext. The block forms that only
+    /// a snapshot's state still has, once the writer has replaced them: for
+    /// each state a held snapshot keeps, as much as the writer's block cache
+    /// held. And under a cipher the
+    /// plaintext, which gives way to the others at its cache's next look, a
+    /// fraction of a second behind them.
     pub memory_budget: Option<u64>,
     /// How many overlapping level-0 segments a range takes before a
     /// partitioning merge, 4 by default.
@@ -443,7 +478,8 @@ pub struct Options {
     /// The partitions' second form (`ZPages`). `Auto`, the default: a
     /// controller builds and reads the form where the store's reads block past
     /// the page cache and leaves it where they do not, and in memory a read
-    /// pays its checks and nothing else. `Off` is the raw form alone. `Always`
+    /// pays its checks and nothing else. `Off` is the raw form alone, and a
+    /// memory limit that moves is followed as segments land. `Always`
     /// builds the form for every partition and answers every read of one from
     /// its form file.
     pub zpages: ZPages,
@@ -572,12 +608,12 @@ pub struct Options {
     /// `memo_misses`). `supdb-nocachezpagesnomemo` is the arm with it off.
     #[doc(hidden)]
     pub zpages_memo: bool,
-    /// A partition served raw files a written
-    /// key the same way, under the block the ordered index's top level
-    /// names (`OrdIndex::floor_stride`, a sample every block's first rank)
-    /// with its cut left for the build, where the key's head lies strictly
-    /// between two samples and the block holds no form a patch would need
-    /// the cut for; a head that ties a sample takes the exact resolve. The
+    /// On, the writer's settle files a write into a partition served raw under
+    /// the block the ordered index's samples name, without looking for its
+    /// place in the block, as a caller's handle's does out of core. The
+    /// build that walks the block finds the place. A key whose head ties a
+    /// sample's (`OrdIndex::floor_stride`), and one over a form that a patch
+    /// needs the place for, are looked up at once. The
     /// exact resolve was a seek of the heads a written key: the scrambled
     /// E mix's first scans at three million keys in core settled the
     /// 40,827 writes the scrambled write mixes before it left, scattered
@@ -1007,7 +1043,8 @@ pub struct Options {
     /// taken in with the store past the selector's line. A build ahead
     /// begun under the line writes its output back and drops it, so that
     /// a raw form that fits keeps its cache (`zpages_land_pct`); the
-    /// crossing asks for every such file on disk and drops its records
+    /// crossing drops the records of every such file on disk and asks
+    /// for the files the budget holds
     /// (`Maint::z_cross`), and a build in flight at the crossing is
     /// not on disk yet. Taken in after it, its file was attached with none
     /// of its pages in the cache, and under the random advice each came by
@@ -1196,7 +1233,8 @@ pub struct Options {
     /// `Reader::scan_prefix`) the keys it has walked times that; a scan below
     /// it reads under `MADV_RANDOM`, where a short scan's seeks pay for no
     /// readahead they never read, and one at or above it under the kernel's
-    /// default, where the readahead is what the scan goes on to use. It is not the device's readahead window.
+    /// default, where the readahead is what the scan goes on to use. It is not
+    /// the device's readahead window.
     pub scan_readahead_bytes: usize,
     /// Recycle retired WAL files instead of removing them, and pre-write a
     /// file not yet written through ahead of the commits that gain by it
@@ -1251,12 +1289,17 @@ pub struct Options {
     /// room for fewer than four blocks merges them all. Zero, the
     /// default, takes a budget from the memory the store may use: an eighth of
     /// the cgroup's bound or of the machine's memory, none where neither can
-    /// be read, which the cache keeps to once it first passes it. Past its budget a build sheds the least
-    /// recently touched of a few sampled blocks until it is under, and a shed
-    /// block is built again from the partition, the pieces and the memtables
-    /// when a scan next wants it. A budget below what the scans touch sheds
-    /// blocks the next pass builds again, so the bound is the caller's to set
-    /// from the memory it has.
+    /// be read, which the cache keeps to once it first passes it. A block
+    /// that collected far more keys than its records is copied where the copy
+    /// stays within an eighth of the budget and its build, whose memory is
+    /// given back, takes no more than is free of the budget or than the
+    /// eighth, the builds of every handle at one time no more than half of
+    /// it; otherwise each scan merges it.
+    /// Past its budget a build sheds the least recently touched of a few
+    /// sampled blocks until it is under, and a shed block is built again from
+    /// the partition, the pieces and the memtables when a scan next wants it.
+    /// A budget below what the scans touch sheds blocks the next pass builds
+    /// again, so the bound is the caller's to set from the memory it has.
     pub scan_cache_bytes: usize,
     /// Whether a store with no `scan_cache_bytes` budgets its block cache
     /// from the memory available: `scan_cache_auto_bytes`, by default an
@@ -1288,11 +1331,15 @@ pub struct Options {
     /// Where the cache passes the store's own budget, the budget grows into
     /// the room the partitions leave of the page cache's, instead of binding
     /// (`Reader::grow_auto_budget`): the controller's budget -- the group's
-    /// limit less its anonymous memory and the margin, which counts the
-    /// cache it has already -- less what the partitions' raw forms or form
-    /// files take (`settle_room_bytes`), read again at every crossing, and
-    /// the budget binds only once that room is under an eighth of what it
-    /// already allows. An eighth of the limit bound at three million keys
+    /// limit less its anonymous and its shared memory and the margin, which
+    /// counts the cache it has already -- less what the partitions' raw
+    /// forms or form files take (`settle_room_bytes`) and what another cache
+    /// was granted and has not filled. It grows by an eighth of that budget
+    /// at a time, the room read again at every crossing, and binds only once
+    /// the room is under an eighth of what it already allows. What it has
+    /// grown by gives way where the tables, the forms pins keep or anyone
+    /// else come to hold half the margin (`Reader::hold_grown`), and comes
+    /// back by the same steps. An eighth of the limit bound at three million keys
     /// under 1.25 GiB, where the store and a cache of its own size fit:
     /// after the lag sweep's full rewrite the pass's working set was 388 MB
     /// of forms against a budget of 160, and the bound cache shed what the
@@ -1313,7 +1360,9 @@ pub struct Options {
     /// once the unserved partitions' key sections are given up -- the page
     /// cache's budget and the cache it already counts, less the ordered
     /// indexes and the served partitions' form files -- where a copy of
-    /// every block of those partitions fits in it. The room
+    /// every block of those partitions fits in it. It is granted by the
+    /// same steps, and never to a store whose files are memory files, whose
+    /// pages make no place. The room
     /// (`scan_cache_auto_room`) reserves the whole raw form beside the
     /// cache, and a block's copy stands in for its records for every scan:
     /// at three million keys under 1 GiB the lag sweep's full rewrite bound
@@ -1349,7 +1398,8 @@ pub struct Options {
     /// A block wide by its count of keys above the partition -- the last
     /// block, where every insert past the store's greatest key lands --
     /// copied once its walks have paid for the copy, and the copy kept past
-    /// the wide bound, the settle appending each later insert to it: every
+    /// the wide bound, the settle appending each later insert to it, for as
+    /// long as it takes no more than a part of the cache's budget: every
     /// scan that started among the inserts merged a window of the block's
     /// sources, about 50,000 instructions where a copy's walk takes a tenth
     /// of that, 385 such walks in the scrambled E at a hundred thousand
@@ -1684,10 +1734,13 @@ pub struct Options {
     pub held_bursts_lend: bool,
     /// A syncing commit's batch of a burst lent and paced, within this
     /// share of the store's keys in basis points, while the store is in
-    /// core: the
-    /// commit returns, after its fsync, once the upkeep thread trails by
-    /// at most the share or the batch, whichever is larger. A syncing
-    /// commit lends every batch, since the thread works through the
+    /// core: the commit returns, after its fsync, once the upkeep thread
+    /// trails by at most the share or the batch, whichever is larger, or by
+    /// at most four of these once it has waited fifty milliseconds. In all
+    /// the commits are held for one second and a quarter of the time and no
+    /// more, so that a writer beside a handle that never stops scanning is
+    /// not held for as long as the thread files. A syncing commit
+    /// lends every batch, since the thread works through the
     /// fsync, and nothing bounded how far it trailed, so the first scan
     /// after the lag sweep's full rewrite at three million keys met the
     /// burst's last stretch unfiled: it waited up to 40 ms for the thread's
@@ -1739,8 +1792,9 @@ pub struct Options {
     /// start in the blocks recent scans started in under an eighth of the
     /// time keeps no block forms and takes the merge path, as the arm with
     /// no block cache does, until that share passes a quarter, the store is
-    /// back in core, a handle the caller holds is live, which the forms
-    /// are published for, or the reading has gone stale under a stretch of
+    /// back in core, a handle the caller holds keeps block tables, whose
+    /// scans walk the forms the writer publishes, or the reading has gone
+    /// stale under a stretch of
     /// small commits (`scan_forms_off_stale_writes`). The block path builds a form
     /// for every block a scan walks, and repays the build only where a
     /// later scan walks the block again: at ten million keys under
@@ -2370,7 +2424,8 @@ pub struct Options {
     pub merge_chains_writes: bool,
     /// Under `merge_chains`, the segment work's own loop plans a merge
     /// when none is in flight and a scan has come since its last look,
-    /// at the base trigger as a landing's chain does: the chain plans
+    /// at the base trigger as a landing's chain does, unless the store is
+    /// as the last such plan left it, having started none: the chain plans
     /// only at a merge's landing, so where no merge was in flight when a
     /// burst ended nothing started one while the store was only read,
     /// and the pieces stood through the pass. The full-rewrite pass at
@@ -2408,7 +2463,7 @@ pub struct Options {
     /// (`Maint::rank_before_publish`) only where a table stands to read
     /// them: not while no handle is live and either the writer has given
     /// its block forms up (`scan_forms_off_unreused`) or no block table
-    /// stands at all (`Shared::tables_bytes`), when nothing makes a table
+    /// stands at all (`StoreBytes::block_tables`), when nothing makes a table
     /// and the walks are the landing thread's time and, out of core, its
     /// faults, for nobody -- and their vectors held by pieces until the
     /// merges that retire them. A handle claimed later, or the
@@ -2584,13 +2639,22 @@ pub struct Options {
     /// the commit's sweep or the next publish's.
     #[doc(hidden)]
     pub forms_fit_sweep: bool,
-    /// With `forms_to_fit`: one stride, counted twice. A handle that has
-    /// freed this many bytes of forms, by a shed or by dropping its
-    /// tables, asks the trim thread to look at the allocator; and the
-    /// thread trims (`malloc_trim`) when the allocator holds this much
-    /// more free than it did after its last trim, so a cache that frees
-    /// what its next build takes again, on one thread, is not trimmed at
-    /// all. A freed form goes back to the arena its thread took it from,
+    /// The stride the memory a store has freed goes back to the system by
+    /// (`malloc_trim`): where what is resident beyond the allocator's use
+    /// has come to this much more than the last trim left. The segment work
+    /// asks once a second, by a count of the kernel's that takes no lock of
+    /// the allocator's, and before it sleeps; and a handle that has freed
+    /// this many bytes of forms, by a snapshot's release or, with
+    /// `forms_to_fit`, by a shed or by dropping its tables, asks at once.
+    /// Forms given up until a scan that come to a stride ask as well,
+    /// fitted or not, and the raw form's files are asked back into the
+    /// page cache after that trim.
+    /// Where what a trim gave back was taken again by the next time one is
+    /// due, twice as much is let stand, from a sixty-fourth of the memory
+    /// available up to a sixteenth, so a cache that frees what its next
+    /// build takes again is left its pages; a store that has gone quiet
+    /// gives back all but the stride. A close gives back what the store leaves, past a stride.
+    /// A freed form goes back to the arena its thread took it from,
     /// and an arena gives memory to the system only from its top: the
     /// forms a burst's patches built on the upkeep thread and the scans
     /// after it shed stay as small free chunks in an arena nothing
@@ -2601,7 +2665,7 @@ pub struct Options {
     /// held, tens of milliseconds for an arena of tens of thousands of
     /// small free chunks, and a thread that allocates or frees in it
     /// waits meanwhile -- the thread that freed the forms among them.
-    /// Zero is never. There is no trim where the allocator is not
+    /// Zero is never: the thread then only frees what replaced states leave. There is no trim where the allocator is not
     /// glibc's, or is older than 2.33, which has no `mallinfo2` to count
     /// the free bytes by; the engine does not link against it, so such a
     /// build still links.
@@ -2619,7 +2683,9 @@ pub struct Options {
     /// once a second and publishes what it finds; inline, it never looks
     /// and the forms are not fitted. A store that fits is never short, so
     /// in core the option changes nothing; the trim thread starts at the
-    /// look that first finds the store short. Under 1.25 GiB at ten
+    /// look that first finds the store short, where forms are given up, or
+    /// where a replaced state leaves more than its sweep frees itself.
+    /// Under 1.25 GiB at ten
     /// million keys it read E 1.11x and 1.31x in two sittings, the
     /// point-read mixes 0.78-1.11x, unresolved, and the lag sweep's
     /// weighted sum 0.89x of the time with no compact form in either arm
@@ -2662,7 +2728,9 @@ pub struct Options {
     /// each, beside C's reads, and the install waited for them; with two
     /// the install came a second into C where it had come three to four,
     /// and C read 1.46x and 1.39x in two sittings (`docs/measurements.md`,
-    /// "Builds ahead at the landings"). 1 is the one builder.
+    /// "Builds ahead at the landings"). The second waits while the writer
+    /// commits with no read between (`Maint::z_loading`), and has the
+    /// drain. 1 is the one builder.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_ahead_builders: usize,
@@ -3068,7 +3136,8 @@ pub struct Options {
     /// (`zselect::stride_fits`): the partitions' values alone, which is the
     /// stride form's size, with the level-0 pieces' payload beside them,
     /// within the platform's budget, the limit less the process's memory
-    /// and the margin (`zfile::read_budget`; a test's injected one). Where
+    /// and the margin (`zfile::read_budget`; a test's injected one), or is
+    /// past it by no more than the block form's decodes are worth. Where
     /// it does not, the partition is built in the block form as a plan that
     /// asks nothing builds it, counted (`ZCounts::stride_no_room`) and with
     /// no reason kept on the segment, since none was found. With no budget
@@ -3361,9 +3430,11 @@ impl Options {
     /// writer's, a reader's and each of the store's own threads' is made
     /// here and nowhere else, so an option of the memo's is every
     /// handle's or none's.
-    pub(super) fn handle_memo(&self) -> zfile::ZMemo {
+    /// Of a memory stated it has the part `own` gives it.
+    pub(super) fn handle_memo(&self, own: &std::sync::Arc<StoreBytes>) -> zfile::ZMemo {
         zfile::ZMemo::sized(zfile::ZMEMO_BYTES)
             .slab(self.memo_cell())
+            .within(self.memory_budget.map(|_| own.clone()))
             .point(self.zpages_point_part(), self.zpages_point_keys)
             .point_filter(self.zpages_point_filter)
             .filter_ahead(self.zpages_filter_ahead)
@@ -3384,11 +3455,11 @@ impl Options {
         &self,
         pool: &TablePool,
         cap: usize,
-        segs: &[std::sync::Arc<Seg>],
+        standing: Standing<'_>,
         landings: &AtomicU64,
         platform: Platform<'_>,
     ) -> std::io::Result<MemTable> {
-        self.table_of(self.shared_writers, pool, cap, segs, landings, platform)
+        self.table_of(self.shared_writers, pool, cap, standing, landings, platform)
     }
 
     /// A fresh live table of the kind asked for: `shared`, the handles'
@@ -3397,23 +3468,42 @@ impl Options {
     /// (`share_on_write`) for what its writer last chose (`Db::fresh_table`).
     ///
     /// Its top is the room's, read here where the tables that stand are in
-    /// reach of the top last read (`room_near`) over `segs`, the set a merge
-    /// would walk (`merge_reserve`); out of reach it is the top last read.
+    /// reach of the top last read (`room_near`) over what `standing` names, the
+    /// set a merge would walk among it (`merge_reserve`); out of reach it is the top last read.
     /// An open hands down the one reading it took (`Platform`).
+    ///
+    /// Read before the table is made, since a shared one's index is never
+    /// grown: sized for a cap the top is far under, it is most of what the
+    /// table may take, in this one and in the one made while it seals. So it
+    /// is sized for half the top's bytes where the cap is more, the entries'
+    /// blocks and its own being the rest, and for `SEAL_CAP_FLOOR` at least.
     pub(super) fn table_of(
         &self,
         shared: bool,
         pool: &TablePool,
         cap: usize,
-        segs: &[std::sync::Arc<Seg>],
+        standing: Standing<'_>,
         landings: &AtomicU64,
         platform: Platform<'_>,
     ) -> std::io::Result<MemTable> {
+        let room = blocks::Charge::new(&Default::default());
+        if Options::room_near(pool) {
+            self.room_for(pool, &room, standing, landings, platform);
+        } else if let Some(last) = &pool.2 {
+            room.set_room(
+                last.top.load(AtomicOrdering::Relaxed),
+                last.reserve.load(AtomicOrdering::Relaxed),
+            );
+        }
         let t = if shared {
+            let cap = cap.max(4 * SHARED_STRIDE);
             MemTable::new_shared(
                 self.block_shape(pool),
-                cap.max(4 * SHARED_STRIDE),
-                self.shared_index_slots,
+                cap,
+                match self.shared_index_slots {
+                    0 => 2 * cap.min((room.top() / 2).max(SEAL_CAP_FLOOR)) / SHARED_ENTRY_BYTES,
+                    slots => slots,
+                },
                 true,
                 true,
                 true,
@@ -3424,14 +3514,7 @@ impl Options {
         } else {
             MemTable::new(self.block_shape(pool))?
         };
-        if Options::room_near(pool) {
-            self.room_for(pool, &t, segs, landings, platform);
-        } else if let Some(room) = &pool.2 {
-            t.charge.set_room(
-                room.top.load(AtomicOrdering::Relaxed),
-                room.reserve.load(AtomicOrdering::Relaxed),
-            );
-        }
+        t.charge.set_room(room.top(), room.reserve());
         Ok(t)
     }
 
@@ -3449,7 +3532,7 @@ impl Options {
         }
     }
 
-    /// A fresh table's top read from the room, in the room's order; where
+    /// A table's top read from the room into its charge, in the room's order; where
     /// another thread is reading, the top last read, as out of reach: the
     /// reading in flight, and the one it makes for this ask, set the top of
     /// the table that is live then, and this one is read for again where
@@ -3459,27 +3542,27 @@ impl Options {
     pub(super) fn room_for(
         &self,
         pool: &TablePool,
-        t: &MemTable,
-        segs: &[std::sync::Arc<Seg>],
+        charge: &blocks::Charge,
+        standing: Standing<'_>,
         landings: &AtomicU64,
         platform: Platform<'_>,
     ) {
         let Some(room) = pool.2.as_ref() else {
             return;
         };
-        let reserve = merge_reserve(segs);
+        let reserve = merge_reserve(standing.segs, self.partition_limit(), self.merges_most());
         let read = room.ordered(&mut || {
             let top = self.room_top(
                 pool,
                 reserve,
                 landings.load(AtomicOrdering::Relaxed),
-                pieces_standing(segs),
+                standing,
                 platform,
             );
-            t.charge.set_room(top, reserve);
+            charge.set_room(top, reserve);
         });
         if !read {
-            t.charge.set_room(
+            charge.set_room(
                 room.top.load(AtomicOrdering::Relaxed),
                 room.reserve.load(AtomicOrdering::Relaxed),
             );
@@ -3520,11 +3603,16 @@ impl Options {
     /// table of ordered ingest, which is its run's file and no block of
     /// the store's, takes none either.
     ///
-    /// Two things more are left out. The seals' copies of frozen tables
+    /// Four things more are left out. The seals' copies of frozen tables
     /// standing (`CopyCharge`), which are the tables' bytes by their charge
-    /// and none of the three, with the next seal's ahead of it. And, in the reserve's place where it is the
-    /// larger, the step: the most the others and the kernel have grown
-    /// between two readings of this store (`Room`).
+    /// and none of the three, with the next seal's ahead of it. The tables
+    /// replaced that a pin still holds, which are the tables' bytes too and
+    /// none of the three (`Standing`). What the block caches were granted
+    /// and have not filled (`StoreBytes::unfilled`). And, in the reserve's
+    /// place where it is the larger, the step: the most the others and the
+    /// kernel have grown between two readings of this store (`Room`),
+    /// such a grant among it; under a memory stated,
+    /// whose owners are counted and not read, the reserve alone.
     #[cold]
     #[inline(never)]
     pub(super) fn room_top(
@@ -3532,9 +3620,10 @@ impl Options {
         pool: &TablePool,
         reserve: u64,
         landings: u64,
-        pieces: usize,
+        standing: Standing<'_>,
         platform: Platform<'_>,
     ) -> usize {
+        let pieces = pieces_standing(standing.segs);
         let Some(kept) = pool.2.as_ref() else {
             return usize::MAX;
         };
@@ -3546,7 +3635,11 @@ impl Options {
         // tables' bytes and out of the others', and taken out of the room
         // here, since a copy stands beside the three tables and is none of
         // them.
-        let mut copies = kept.copies.load(AtomicOrdering::Relaxed) as u64;
+        let copies = kept.copies.load(AtomicOrdering::Relaxed);
+        // And a table replaced that a pin still holds, with its copy: it is
+        // none of the three either, and stands until the pin goes.
+        let (replaced, copies) = standing.replaced(tables as usize, copies);
+        let mut copies = copies as u64;
         // And the copy the next seal will make, taken as the largest one
         // made so far, while fewer than two stand: the kept table's and
         // the frozen one's are the most that do, one frozen table standing
@@ -3579,33 +3672,49 @@ impl Options {
             None => match platform.room(self) {
                 Some(b) => (
                     b.limit,
-                    b.anon.saturating_add(b.shmem.unwrap_or(0)),
+                    b.anon
+                        .saturating_sub(b.gives)
+                        .saturating_add(match self.memory_budget {
+                            Some(memory) => pool.3.grant(memory, self.scan_cache_bytes > 0),
+                            None => b.shmem.unwrap_or(0),
+                        }),
                     b.kernel.unwrap_or(0),
                 ),
                 None => return unread(),
             },
         };
-        let others = anon.saturating_sub(tables);
+        // What the block caches were granted and have not taken is in no
+        // reading, and theirs to take unasked.
+        let unfilled = pool.3.unfilled() as u64;
+        let others = anon.saturating_sub(tables).saturating_add(unfilled);
         let held = others.saturating_add(kernel);
         // What the others may take before the next reading: the most they
         // have between two so far, or the merge's cuts where a store with
         // no such history yet would hold more.
         let step = kept.stepped(held, landings);
         // No step measured yet: the others are supposed able to grow by
-        // what they hold, so a store whose tables are a small part of its
-        // room asks nothing until they are not.
-        let back = if step == 0 {
-            reserve.max(held)
-        } else {
-            reserve.max(step)
+        // what they hold, an eighth of the limit at most, so a store whose
+        // tables are a small part of its room asks nothing until they are
+        // not, and one opened beside a large neighbour has a room.
+        let back = match (self.memory_budget, step) {
+            // A memory stated counts its owners by their own bytes, with what
+            // those that fill are about to take (`StoreBytes::grant`), so
+            // a step stands for nothing but the block the live table takes
+            // as it comes to its top.
+            (Some(_), _) => reserve.saturating_add(1 << ARENA_SHIFT),
+            (None, 0) => reserve.max(held.min(limit / 8)),
+            (None, step) => reserve.max(step),
         };
         let room = limit
             .saturating_sub(held)
             .saturating_sub(back)
-            .saturating_sub(copies);
+            .saturating_sub(copies)
+            .saturating_sub(replaced as u64);
         let top = usize::try_from(room / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX - 1);
         kept.read(top, reserve, back);
-        kept.pieces(pieces, held, top);
+        let part = self.memory_budget.map_or(0, zselect::stated_least);
+        let each = self.inject().map_or(0, |i| i.room_piece());
+        kept.pieces(pieces, held, top, part, each);
         top
     }
 
@@ -4146,25 +4255,6 @@ impl Options {
         None
     }
 
-    /// The room a stated memory (`memory_budget`) leaves what a store holds
-    /// of it: the memory less the margin, and sixty-four mebibytes at least
-    /// where that much was stated.
-    #[cfg(feature = "cipher")]
-    pub(super) fn stated_room(&self) -> Option<u64> {
-        self.memory_budget
-            .map(|b| zselect::Budget::of(b, 0, None).budget.max(b.min(64 << 20)))
-    }
-
-    /// The platform's memory as the store reads it: the caller's statement
-    /// (`memory_budget`) where there is one, read from nothing, and the
-    /// platform's reading otherwise.
-    pub(super) fn platform_budget(&self, usage: zfile::Usage) -> Option<zselect::Budget> {
-        match self.memory_budget {
-            Some(bytes) => Some(zselect::Budget::of(bytes, 0, None)),
-            None => zfile::read_budget(usage),
-        }
-    }
-
     /// A seed for a table, or for the segments a merge or a run writes:
     /// one nobody can predict, or the pinned one (`hash_seed`). Drawn where
     /// a table is made and where a writer's keys are about to be fixed,
@@ -4185,12 +4275,18 @@ impl Options {
         }
     }
 
+    /// The most a pool of given-back blocks keeps under a memory limit
+    /// (`block_pool`).
+    pub(super) fn pool_cap(limit: u64) -> usize {
+        (BLOCK_POOL_BYTES as u64).min(limit / 64) as usize
+    }
+
     /// The store's pool of given-back blocks, where it keeps one: on
     /// from the start unless the compact form is forced, which is a store
     /// read out of core (`blocks::BlockPool`).
     ///
     /// Its cap is `BLOCK_POOL_BYTES`, held to a sixty-fourth of the memory limit
-    /// the store opens under (`zfile::read_budget`): sixteen megabytes
+    /// the store runs under (`zfile::read_budget`, `Db::limit_moved`): sixteen megabytes
     /// under a gibibyte, its sixty-four from four gibibytes up. A
     /// store under a bound runs at the raw form until the controller's
     /// census, and a shuffled load's tables there are a hundred megabytes
@@ -4202,15 +4298,20 @@ impl Options {
         platform: Platform<'_>,
     ) -> Option<std::sync::Arc<blocks::BlockPool>> {
         let limit = platform.budget(self).map_or(u64::MAX, |b| b.limit);
-        let cap = (BLOCK_POOL_BYTES as u64).min(limit / 64) as usize;
         Some(blocks::BlockPool::joined(
-            cap,
+            Options::pool_cap(limit),
             self.zpages != ZPages::Always,
         ))
     }
 }
 
 impl Options {
+    /// The most partition merges that run at once, whoever reads
+    /// (`Maint::merges_room`).
+    pub(super) fn merges_most(&self) -> usize {
+        self.merge_parallel().max(self.merge_parallel_quiet).max(1)
+    }
+
     /// The most bytes a partition's file is to hold: what the caller says
     /// (`partition_bytes`), and where it says nothing the seal's, no less
     /// than the least a caller may say.
@@ -4223,7 +4324,7 @@ impl Options {
     /// The store's kept mappings for its pieces' own buffers, where it
     /// keeps a room (`Shared::job_buffers`): at the tables' pool's cap
     /// (`Options::block_pool`), a sixty-fourth of the limit the store
-    /// opens under and `BLOCK_POOL_BYTES` at most, which the tables' pool
+    /// runs under and `BLOCK_POOL_BYTES` at most, which the tables' pool
     /// has read; and on from the start, a store being out of reach of its
     /// room until a reading says so.
     pub(super) fn piece_pool(

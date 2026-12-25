@@ -27,7 +27,6 @@
 # The group runs by hand (.github/workflows/cover.yml) while a race row
 # stands. It goes back to every change once three whole runs in a row on an
 # unchanged tree agree on every row.
-src/blob.rs	impl<B:Bytes>Blob<B>::fn prefetch_scan	16	untested
 src/blob.rs	fn sparse_fence_ranges_via_opts	12	untested
 src/blob.rs	impl<B:Bytes>SparseBlob<B>::fn open_with	12	untested
 src/blob.rs	impl Blob<crate::bytes::MmapBytes>::fn check_as_read	9	untested
@@ -212,6 +211,7 @@ src/db.rs	impl Maint::fn z_drive	5	untested
 src/db.rs	impl Maint::fn z_raw_settle	5	untested
 src/db.rs	impl Reader::fn forms_by_partition	5	untested
 src/db.rs	impl Reader::fn part_seek_z	5	race	3 by scripts/check.sh cover at b260e6fd0, 5 at 8dd4d4fbf, the function the same in both and no test taken away between: held at the larger until a test holds the state
+src/db.rs	impl Readers::fn pins_walk	5	untested
 src/db.rs	impl Wal::fn replay_view	5	untested
 src/db.rs	impl Wal::fn write_sealed	5	untested
 src/db.rs	fn ask_bounds_heads	4	untested
@@ -554,7 +554,6 @@ src/db.rs	impl Reader::fn stop_ahead	1	untested
 src/db.rs	impl Reader::fn unpinned	1	untested
 src/db.rs	impl Reader::fn z_refused	1	untested
 src/db.rs	impl Readers::fn claim_past	1	untested
-src/db.rs	impl Readers::fn oldest_walk	1	untested
 src/db.rs	impl Room::fn ordered_in	1	untested
 src/db.rs	impl RunWalk::fn parse	1	untested
 src/db.rs	impl Seg::fn bloom_and_tombs	1	untested

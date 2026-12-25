@@ -507,9 +507,9 @@ fn a_checkpoint_carries_on_from_the_stores_sequence() {
 /// The stores here read the memory of the machine (`machine_options`): the
 /// room a table is given (`room_top`) is the reading's, less what this
 /// process holds, or none where the others hold too much, and never the one
-/// a stated memory gives, which nothing is taken off. A store that read no
-/// memory at all gives no top either, and is told apart by its count of
-/// readings.
+/// a stated memory gives, which only the kernel's part and a block are taken off.
+/// A store that read no memory at all gives no top either, and is told apart by
+/// its count of readings.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_stores_here_read_the_machines_memory() {
@@ -529,7 +529,10 @@ fn the_stores_here_read_the_machines_memory() {
         top
     };
     let stated = top("room-stated", common::options());
-    assert_eq!(stated, common::ROOM / 3, "the room of a stated memory");
+    // A twentieth of it is the kernel's, and a block is held back for the
+    // table that comes to its top.
+    let room = (common::ROOM - common::ROOM / 20 - (4 << 20)) / 3;
+    assert_eq!(stated, room, "the room of a stated memory");
     assert_ne!(top("room-read", small(true)), stated, "the memory is read");
     assert_ne!(
         top("room-read-inline", small(false)),

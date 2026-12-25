@@ -865,12 +865,9 @@ impl Db {
         e
     }
 
-    /// A failed write of the log: put back by `Wal::write`, for the commit
-    /// to drop its batch or, of batches the log held, for the next write
-    /// to make again; unless its bytes could not be cut back off the file,
-    /// which is kept (`Db::lost`).
-    /// Whether the live table's blocks reached the top the room gave it as
-    /// it was made (`Options::room_top`), with `SEAL_CAP_FLOOR` or more of
+    /// Whether the live table's blocks reached the top the room gives it
+    /// (`Options::room_top`), or its index's next doubling would pass it
+    /// (`MemTable::doubling_passes_top`), with `SEAL_CAP_FLOOR` or more of
     /// records in it: a table's first blocks take more than a small room's
     /// top before a record is in them, and a seal a commit over a table
     /// that holds nothing is a pile of pieces nothing gains by.
@@ -882,17 +879,40 @@ impl Db {
     /// A commit's part is the load and the test of the one word a block
     /// or a reading sets (`blocks::Charge::full`), read of the table whose
     /// own flag it has just read; this is the rest, asked out of line of a
-    /// table at its top.
+    /// table at its top. One under the floor there stays marked: this call
+    /// a commit, and no reading, until the floor.
     #[cold]
     #[inline(never)]
     pub(super) fn room_floor(&self) -> bool {
-        if self.mem_bytes >= SEAL_CAP_FLOOR {
-            return true;
-        }
         let mem = self.mem();
-        mem.shared.is_some() && mem.value_bytes() >= SEAL_CAP_FLOOR
+        let shared = || mem.shared.is_some() && mem.value_bytes() >= SEAL_CAP_FLOOR;
+        if self.mem_bytes < SEAL_CAP_FLOOR && !shared() {
+            return false;
+        }
+        // Marked on the way to its top (`blocks::Charge::set_room`): the
+        // room read again, which moves the mark on or finds the top here.
+        if !mem.charge.spent() && mem.charge.marked() {
+            room_reread(
+                &self.opts,
+                &self.shared,
+                mem,
+                self.shared.standing(self.state()),
+            );
+        }
+        mem.charge.asked();
+        let due = mem.charge.spent() || mem.doubling_passes_top(|slots| slots / 16);
+        // Asked again for a seal that waits, and for a doubling further off:
+        // counted at the next commit, which reads nothing for it.
+        if due || mem.doubling_passes_top(|_| SLAB_BLOCK) {
+            mem.charge.ask();
+        }
+        due
     }
 
+    /// A failed write of the log: put back by `Wal::write`, for the commit
+    /// to drop its batch or, of batches the log held, for the next write
+    /// to make again; unless its bytes could not be cut back off the file,
+    /// which is kept (`Db::lost`).
     #[cold]
     #[inline(never)]
     pub(super) fn wal_write_failed(&mut self, e: std::io::Error) -> std::io::Error {
@@ -937,16 +957,19 @@ impl Db {
         self.read_mode = (scans, points, quiet);
         let note = &self.mode_note;
         note.near_out.set(!far);
-        // Published for the segment work's room (`Shared::write_quiet`),
+        // Published for the segment work (`Shared::write_quiet`),
         // on a change of the flag itself: a handle's read clears it behind
         // the writer's back, and the next quiet commit sets it again.
-        if self.opts.merge_parallel_quiet > 0 {
-            note.quiet_out.set(quiet);
-            if self.shared.write_quiet.load(AtomicOrdering::Relaxed) != quiet {
-                self.shared
-                    .write_quiet
-                    .store(quiet, AtomicOrdering::Release);
-            }
+        note.quiet_out.set(quiet);
+        if self.shared.write_quiet.load(AtomicOrdering::Relaxed) != quiet {
+            self.shared
+                .write_quiet
+                .store(quiet, AtomicOrdering::Release);
+        }
+        if !quiet {
+            self.shared
+                .commits_read
+                .fetch_add(1, AtomicOrdering::Relaxed);
         }
     }
 
@@ -961,12 +984,7 @@ impl Db {
     pub(super) fn points_far_now(&mut self, points: u64) -> bool {
         let (lives, log, keys) = {
             let st = self.state();
-            let keys: usize = st
-                .segs
-                .iter()
-                .filter(|s| s.level > 0)
-                .map(|s| s.blob.keys())
-                .sum();
+            let keys: usize = st.part_totals.keys;
             (st.lives, st.mem.committed_at().0, keys)
         };
         let batch = if self.points_log.0 == lives {

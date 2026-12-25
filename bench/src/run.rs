@@ -5666,7 +5666,52 @@ fn one_pass(
         // The tails beside the segment work, last on this store, so that
         // no cell before it is of a store it rewrote.
         if passes.beside && !engines::write_once(arm) {
+            // With `SUPDB_LAG_COUNTERS`, the store's counters around the
+            // pass, as around a lag point.
+            let watched = std::env::var_os("SUPDB_LAG_COUNTERS").is_some().then(|| {
+                (
+                    e.counters(),
+                    lag_majflt(),
+                    minflt_of("supdb-upkeep"),
+                    minflt_self(),
+                )
+            });
             let got = beside_rewrite(e.as_mut(), arm, size, plan, payload, &mut counting)?;
+            if let Some((k0, mf0, up0, main0)) = watched {
+                let mf1 = lag_majflt();
+                let k1 = e.counters();
+                counters_line(
+                    "lagcounters",
+                    arm,
+                    BESIDE_WORKLOAD,
+                    (
+                        minflt_of("supdb-upkeep").saturating_sub(up0),
+                        minflt_self().saturating_sub(main0),
+                    ),
+                    (got.secs * 1e3, got.secs * 1e3),
+                    &k0,
+                    &k1,
+                );
+                census_line("lagcensus", arm, BESIDE_WORKLOAD, e.as_ref(), true);
+                let of = |c: &[(&str, f64)], n: &str| {
+                    c.iter().find(|(k, _)| *k == n).map_or(0.0, |(_, v)| *v)
+                };
+                let d = |n: &str| of(&k1, n) - of(&k0, n);
+                eprintln!(
+                    "besideforms {arm} abandons {:.0} unscanned {:.0} trims {:.0} settle_off {:.0} settle_far {:.0} \
+                     settle_noroom {:.0} settle_notdue {:.0} | majflt up {} maint {} main {}",
+                    d("upkeep_abandons"),
+                    d("upkeep_abandons_unscanned"),
+                    d("forms_trims"),
+                    d("settle_off"),
+                    d("settle_far"),
+                    d("settle_noroom"),
+                    d("settle_notdue"),
+                    mf1[0].saturating_sub(mf0[0]),
+                    mf1[1].saturating_sub(mf0[1]),
+                    mf1[2].saturating_sub(mf0[2]),
+                );
+            }
             beside = Some(got);
         }
         for (name, v) in e.counters() {
@@ -5847,6 +5892,14 @@ fn one_pass(
         let (timed, timed_s, read_p99_us) = read(reads.min(LATENCY_READS), true)?;
         let latency = latency_phase(workload);
         counting.end(c2, &latency, "", None, timed, timed_s);
+        // This store's own: the counters above are the first store's.
+        for (name, n) in e.counters() {
+            match (workload, name) {
+                (MULTI_WORKLOAD, "fills") => counters.push(("multi_fills", n)),
+                (MULTI_WORKLOAD, "fill_ends") => counters.push(("multi_fill_ends", n)),
+                _ => {}
+            }
+        }
         *slot = Some(Multi {
             appends_s: values as f64 / append_s,
             reads_s: made as f64 / read_s,

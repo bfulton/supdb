@@ -105,6 +105,24 @@ mod model {
         }
     }
 
+    impl crate::flatindex::RefusalWord for AtomicU64 {
+        fn load(&self, order: std::sync::atomic::Ordering) -> u64 {
+            AtomicU64::load(self, order)
+        }
+        fn fetch_or(&self, v: u64, order: std::sync::atomic::Ordering) -> u64 {
+            AtomicU64::fetch_or(self, v, order)
+        }
+        fn compare_exchange(
+            &self,
+            current: u64,
+            new: u64,
+            success: std::sync::atomic::Ordering,
+            failure: std::sync::atomic::Ordering,
+        ) -> Result<u64, u64> {
+            AtomicU64::compare_exchange(self, current, new, success, failure)
+        }
+    }
+
     /// The fence a `SeqCst` write is followed by under the model (the
     /// module's doc).
     fn after(order: Ordering) {
@@ -139,6 +157,11 @@ mod model {
                     after(order);
                     r
                 }
+                pub(crate) fn fetch_or(&self, v: $t, order: Ordering) -> $t {
+                    let r = self.0.fetch_or(v, order);
+                    after(order);
+                    r
+                }
                 pub(crate) fn fetch_sub(&self, v: $t, order: Ordering) -> $t {
                     let r = self.0.fetch_sub(v, order);
                     after(order);
@@ -169,6 +192,12 @@ mod model {
                         after(success);
                     }
                     r
+                }
+            }
+
+            impl Default for $name {
+                fn default() -> $name {
+                    $name::new(0)
                 }
             }
 
@@ -212,6 +241,12 @@ mod model {
     }
 
     pub(crate) struct AtomicPtr<T>(loom::sync::atomic::AtomicPtr<T>);
+
+    impl<T> Default for AtomicPtr<T> {
+        fn default() -> AtomicPtr<T> {
+            AtomicPtr::new(std::ptr::null_mut())
+        }
+    }
 
     #[allow(dead_code)]
     impl<T> AtomicPtr<T> {

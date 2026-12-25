@@ -730,6 +730,10 @@ struct More {
     serial_index: bool,
     full_records: bool,
     block: Option<usize>,
+    /// Runs past this many bytes in blocks, of 128 bytes where `block`
+    /// draws none: segments whose blocks outweigh their records, whose
+    /// writers hold the records (`Db::writer_turns`).
+    out_of_line: Option<usize>,
     /// `KeyCheck::Never`, on both stores.
     unchecked: bool,
 }
@@ -758,6 +762,8 @@ impl More {
             full_records: r.chance(15),
             block: r.chance(25).then(|| [512, 4 << 10][r.below(2)]),
             unchecked: r.chance(15),
+            // The last draw, so that every other is what it was.
+            out_of_line: r.chance(25).then(|| [1, 16, 48][r.below(3)]),
         }
     }
 }
@@ -1261,6 +1267,10 @@ fn opts(c: &Cfg) -> Options {
     o.segment.compact_records = !m.full_records;
     if let Some(n) = m.block {
         o.segment.block_size = n;
+    }
+    if let Some(n) = m.out_of_line {
+        o.inline_bytes = n;
+        o.segment.block_size = m.block.unwrap_or(128);
     }
     if m.unchecked {
         o.key_check = supdb::KeyCheck::Never;
@@ -4032,6 +4042,10 @@ struct Stats {
     /// the limit (`Db::merge_cap_cuts`), summed as `abandons` is: what says
     /// a run under `ZFUZZ_OPTVARY` reached the cut.
     cuts: u64,
+    /// The times a segment's writer went from holding its blocks to holding
+    /// its records or back (`Db::writer_turns`), summed as `cuts` is, over
+    /// both stores' opens.
+    turns: u64,
     /// The times either store's own cache budget bound
     /// (`Options::scan_cache_auto`), summed as `abandons` is: what says a
     /// run under `ZFUZZ_AUTOCACHE` reached the binding.
@@ -4169,6 +4183,9 @@ struct Stats {
     /// frames, from which the table is made again, and where it builds none,
     /// and the bytes kept of each value are put back.
     placed_drops: [u64; 2],
+    /// Under `ZFUZZ_ROLLBACK`: the checkpoints made of a store whose live
+    /// table held nothing but a batch dropped where it lay.
+    drops_copied: u64,
     /// Whether it came to the reopen that is a drop over commits held, in a
     /// seed that owes one (`Power::owes_drop`).
     held_due: u64,
@@ -4351,6 +4368,7 @@ fn bank(st: &mut Stats, (z, dz): (&Db, &std::path::Path), (r, dr): (&Db, &std::p
     for (d, dir) in [(z, dz), (r, dr)] {
         st.abandons += d.stats().upkeep_abandons;
         st.cuts += d.merge_cap_cuts();
+        st.turns += d.writer_turns();
         st.bindings += d.stats().reader.cache_bindings;
         st.beside += d.seal_waits().merges_beside;
         st.owed += d.seal_waits().drains_owed;
@@ -4573,6 +4591,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         routed: 0,
         abandons: 0,
         cuts: 0,
+        turns: 0,
         bindings: 0,
         beside: 0,
         owed: 0,
@@ -4598,6 +4617,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         seal_slots_back: [0; 3],
         aside: [0; 5],
         placed_drops: [0; 2],
+        drops_copied: 0,
         held_due: 0,
         power: [0; 5],
     };
@@ -4837,6 +4857,41 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         &mut fails,
                     );
                 }
+            }
+            // A checkpoint right after a drop, the last thing the live table
+            // took since its drain: what the drop left there is no key of the
+            // store's.
+            if !under_cipher() && roll_rng.chance(40) {
+                commit_both(&mut z, &mut r, &mut model, &mut staged)?;
+                z.flush()
+                    .map_err(|e| format!("flush z before a drop: {e}"))?;
+                let was = z.seal_waits();
+                z.append(&pool[roll_rng.below(pool.len())], b"dropped");
+                z.rollback().map_err(|e| format!("rollback z: {e}"))?;
+                let now = z.seal_waits();
+                if now.batches_dropped > was.batches_dropped
+                    && now.tables_remade == was.tables_remade
+                    // Not a run's, which leaves an empty table.
+                    && z.live_table_bytes() > 0
+                {
+                    st.drops_copied += 1;
+                }
+                let root = common::scratch(&format!("{tag}-dck"));
+                let ck = root.join("ck");
+                z.checkpoint(&ck)
+                    .map_err(|e| format!("a checkpoint of z after a drop: {e}"))?;
+                note_event("checkpoint z after a drop", &z, &r);
+                let c = Db::open(&ck, opts_z(&cfg))
+                    .map_err(|e| format!("open a checkpoint of z after a drop: {e}"))?;
+                check_keys(
+                    "z's checkpoint after a drop",
+                    &c,
+                    &model,
+                    &sample,
+                    &mut fails,
+                );
+                drop(c);
+                let _ = std::fs::remove_dir_all(&root);
             }
         }
         // A step of the segment work failed on both stores, answered as
@@ -5632,6 +5687,7 @@ fn run_range() {
         (Vec::new(), 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut recuts = 0u64;
     let mut cuts = 0u64;
+    let mut turns = 0u64;
     let mut point = [0u64; 18];
     let mut heads = [0u64; 2];
     let mut held = [0u64; 2];
@@ -5655,6 +5711,7 @@ fn run_range() {
     let mut power = [0u64; 5];
     let mut aside = [0u64; 5];
     let mut placed_drops = [0u64; 2];
+    let mut drops_copied = 0u64;
     let mut placed_due = [0u64; 2];
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
@@ -5688,6 +5745,7 @@ fn run_range() {
                 reopens += s.reopens;
                 abandons += s.abandons;
                 cuts += s.cuts;
+                turns += s.turns;
                 bindings += s.bindings;
                 beside += s.beside;
                 owed += s.owed;
@@ -5738,6 +5796,7 @@ fn run_range() {
                 for (a, b) in placed_drops.iter_mut().zip(s.placed_drops) {
                     *a += b;
                 }
+                drops_copied += s.drops_copied;
                 held_due += s.held_due;
                 for (a, b) in aside.iter_mut().zip(s.aside) {
                     *a += b;
@@ -5750,7 +5809,7 @@ fn run_range() {
         }
     }
     eprintln!(
-        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, merge cuts {cuts}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, seal pieces laid {}, log frames dropped {} spilled {}, held logs with no frames {frameless}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
+        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, merge cuts {cuts}, writers turned {turns}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, seal pieces laid {}, log frames dropped {} spilled {}, held logs with no frames {frameless}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
         heads[0],
         heads[1],
         point[0],
@@ -5816,6 +5875,14 @@ fn run_range() {
             "no point part, key hit or cursor step of a form file in {ran} seeds: {forms:?}"
         ));
     }
+    // A range that drew runs out of line and whose writers never went from
+    // holding their blocks to holding their records tested no segment with
+    // its blocks ahead of its key section.
+    if bad.is_empty() && ran >= GATE_SEEDS && env_flag("ZFUZZ_OPTVARY") && turns == 0 {
+        bad.push(format!(
+            "no segment's writer turned to holding its records in {ran} seeds"
+        ));
+    }
     // A range that drew flushes that do not partition and never had one
     // find a merge in flight tested nothing of the owed drain.
     if bad.is_empty() && ran >= GATE_SEEDS && unpartitioned > 0 && owed == 0 {
@@ -5866,7 +5933,7 @@ fn run_range() {
     }
     if env_flag("ZFUZZ_ROLLBACK") {
         eprintln!(
-            "seeds {from}..{to}: batches dropped by a rollback {}, by a failed commit {}, by a refused write {}, out of a live table {}, by a run's failed write {}, with a write made in place {placed_drops:?}, in seeds whose log builds frames and none, of {placed_due:?} that write so",
+            "seeds {from}..{to}: batches dropped by a rollback {}, by a failed commit {}, by a refused write {}, out of a live table {}, by a run's failed write {}, with a write made in place {placed_drops:?}, in seeds whose log builds frames and none, of {placed_due:?} that write so; {drops_copied} checkpoints with nothing in the live table but such a batch",
             rolled[0], rolled[1], rolled[2], rolled[3], rolled[4]
         );
         // Asked to drop batches, a range that never dropped one out of a
@@ -5879,6 +5946,12 @@ fn run_range() {
         if bad.is_empty() && ran >= GATE_SEEDS && !(placed && !rolled.contains(&0)) {
             bad.push(format!(
                 "ZFUZZ_ROLLBACK dropped no batch one of its ways, or none out of a table, or none written in place, in {ran} seeds: {rolled:?} {placed_drops:?} of {placed_due:?}"
+            ));
+        }
+        // A cipher's store makes no checkpoint.
+        if bad.is_empty() && ran >= GATE_SEEDS && drops_copied == 0 && !under_cipher() {
+            bad.push(format!(
+                "no checkpoint was made over a batch dropped where it lay, in {ran} seeds"
             ));
         }
         let steps: Vec<String> = SEAL_STEPS

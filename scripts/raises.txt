@@ -542,6 +542,9 @@ tests/data/couplings.txt	src/db.rs vault::tests test	22	35	tests of the encrypti
 tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	200	216	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 tests/data/couplings.txt	src/db/vault.rs kind of form file test	10	12	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident test	62	72	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
+tests/data/couplings.txt	src/db.rs vault::check code	2	3	a promotion asks whether every file of the store read before it is named, as a merge asks before its outputs are
+tests/data/door.txt	allow src/db/zfile.rs major_faults_of	0	1	the one getrusage both counts of faults, a thread's and the process's, are read by; the row of thread_major_faults, which read it before, is gone
+tests/data/door.txt	cfgout src/db/zfile.rs major_faults_of	0	1	not Linux: no count of faults, for the thread's and the process's alike
 tests/data/door.txt	thread src/litmus.rs *	0	1	the wait of a round the litmus tests of both sides share yields its core, in one place where each had its own
 tests/data/couplings.txt	src/db.rs vault::Link test	0	4	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 tests/data/couplings.txt	src/db.rs vault::NO_LINK code	0	2	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there, the writer notes it at each freeze and a refusal names it
@@ -564,7 +567,33 @@ tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix code	3	4	the te
 tests/data/couplings.txt	src/db/vault.rs passes( code	27	28	an open under a cipher takes from the device the file itself where its name passes, and its envelope where not (vault::from_device)
 tests/data/couplings.txt	src/db/vault.rs path out of the encryption modules code	4	7	rewrap writes the marker over under the store's lock (StoreLock); and the nonces a process draws ask its one count of its forks as they are made and as each is taken (Nonces::new, Nonces::take, db::forked)
 tests/data/sleeps.txt	tests/cipher.rs a_copy_beside_a_store_that_goes_on_is_of_one_moment	0	1	paces a directory's steps against copies made beside it in real time, so that a copy is overtaken in its middle
+tests/data/unreached.txt	src/db.rs impl Readers::fn pins_walk	0	5	Readers::oldest_walk under its new name, with the lines it had
+tests/data/door.txt	allow src/db.rs resident_anon	0	1	the trim's read of the kernel's count under its new name: resident_beyond_use, whose line is gone, reads through it
+tests/data/door.txt	literal src/db.rs resident_anon	0	1	the trim's read of the kernel's count under its new name: resident_beyond_use, whose line is gone, reads through it
 tests/data/couplings.txt	src/db.rs cipher code	30	32	the row of merge_read_ahead_cipher among the bounds of the numbers (src/db/bounds.rs): its name and its field
+tests/data/couplings.txt	src/db.rs cipher test	94	103	a block's state asked beside a resting cursor, a bounds walk over a group of one head and a scan that asks ahead past deleted keys: each test's store is under a cipher and names it in its options
+tests/data/couplings.txt	src/db.rs crypt test	48	54	a block's state asked beside a resting cursor, a bounds walk over a group of one head and a scan that asks ahead past deleted keys: each test's store is under a cipher and names it in its options
+tests/data/couplings.txt	src/db.rs vault::tests test	35	38	a block's state asked beside a resting cursor, a bounds walk over a group of one head and a scan that asks ahead past deleted keys: each test's store is under a cipher and names it in its options
+tests/data/couplings.txt	src/db.rs pager code	49	50	a checked build holds a scan's window to bounds walked before its cursor stood, where the store has a cache (BuildCtx::overlay_window)
+tests/data/couplings.txt	src/db.rs cipher test	103	106	a read inside another operation is counted by no window, in the clear and under a cipher (census_ops): the fixture names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs crypt test	54	57	a read inside another operation is counted by no window, in the clear and under a cipher (census_ops): the fixture names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs vault::tests test	38	39	a read inside another operation is counted by no window, in the clear and under a cipher (census_ops): the fixture names the store's cipher in its options
+tests/data/sleeps.txt	src/db.rs what_reads_waited_is_the_faulting_point_reads_own	0	1	the caller's own time inside or between reads is what the census must leave out, and no count stands for time that passes
+tests/data/couplings.txt	src/db.rs cipher test	106	108	the tests of a last key's read failed once under a cipher: the test names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs crypt test	57	59	the tests of a last key's read failed once under a cipher: the test names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs vault::tests test	39	40	the tests of a last key's read failed once under a cipher: the test names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs cipher code	33	34	what others hold of a store's room leaves shared memory out where its plaintext may be in it, which the platform's reading does not tell apart (Db::room_of)
+tests/data/couplings.txt	src/db.rs crypt code	16	18	what others hold of a store's room leaves shared memory out where its plaintext may be in it, which the platform's reading does not tell apart (Db::room_of)
+tests/data/couplings.txt	src/db.rs unlent/unlend code	27	29	a settle waits for the joins it asked ahead, and the segment work for the builds at its merges' finishes and the crossing's rewarm, which read through the cache: each wait holds no pin
+tests/data/couplings.txt	src/db.rs paged code	8	9	a cursor's page in a store under a cipher waits a little for a cache far past its budget, as a scan does between two walks (PageHold::of)
+tests/data/couplings.txt	src/db.rs pager code	50	51	what a store's own memory files hold, which no page cache is made of, is out of what its block caches may grow into: asked of the cache at one place (Shared::mem_files)
+tests/data/couplings.txt	src/db.rs cipher test	108	110	a store under a cipher leaves its memory files out of the budget its askers read: the test names the store's cipher in its options, and announces a file as a writer does
+tests/data/couplings.txt	src/db.rs crypt test	59	62	a store under a cipher leaves its memory files out of the budget its askers read: the test names the store's cipher in its options, and announces a file as a writer does
+tests/data/couplings.txt	src/db.rs vault::expect test	0	1	a store under a cipher leaves its memory files out of the budget its askers read: the test names the store's cipher in its options, and announces a file as a writer does
+tests/data/couplings.txt	src/db.rs vault::tests test	40	41	a store under a cipher leaves its memory files out of the budget its askers read: the test names the store's cipher in its options, and announces a file as a writer does
+tests/data/couplings.txt	src/db.rs cipher test	110	114	as many merges and form files' builds write at once as the memory holds where their files are memory files: two tests name the store's cipher in their options
+tests/data/couplings.txt	src/db.rs crypt test	62	66	as many merges and form files' builds write at once as the memory holds where their files are memory files: two tests name the store's cipher in their options
+tests/data/couplings.txt	src/db.rs vault::tests test	41	43	as many merges and form files' builds write at once as the memory holds where their files are memory files: two tests name the store's cipher in their options
 tests/data/door.txt	allow src/db.rs RunWalk::doubted	0	1	an open maps a run's file for its last marker, which says what of it a sync covered
 tests/data/unreached.txt	src/blob.rs fn sparse_fence_ranges_via_opts	9	12	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
 tests/data/unreached.txt	src/blob.rs impl<B:Bytes>SparseBlob<B>::fn open_with	10	12	the function is changed since the base: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
@@ -704,3 +733,13 @@ tests/data/unreached.txt	src/flatindex.rs impl FlatIndex::fn with_lookup_or	0	1	
 tests/data/unreached.txt	src/litmus.rs fn missed_of	0	1	a function the base does not have: no test reaches these lines by scripts/check.sh cover at 8dd4d4fbf
 tests/data/couplings.txt	src/db.rs cipher code	32	33	a test's hold on the thread that gives the cache's units back (Db::hold_cipher_evictor), beside Db::restart_cipher_peak
 tests/data/couplings.txt	src/db.rs paged code	8	9	a cursor's page in a store under a cipher waits a little for a cache far past its budget, as a scan does between two walks (PageHold::of)
+tests/data/couplings.txt	src/db.rs cipher test	118	120	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs crypt test	70	72	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs vault::tests test	45	46	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options
+tests/data/sleeps.txt	src/db.rs a_paced_commits_wait_has_an_end_until_the_backlog_has_none	0	2	the wait's most is a wall-clock bound (PACE_WAIT_MOST): one sleep holds the thread past it, for a commit that must wait on, and the other ends a wait that has no end, which only a wrong build has
+tests/data/couplings.txt	src/db.rs unlent/unlend code	29	30	the close joins the thread that frees what replaced states leave with the writer's operation pinned: the join holds no pin, as the segment work's a few lines on
+tests/data/couplings.txt	src/db.rs cipher test	114	118	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
+tests/data/couplings.txt	src/db.rs crypt test	66	70	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
+tests/data/couplings.txt	src/db.rs pager test	52	55	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
+tests/data/couplings.txt	src/db.rs vault::tests test	43	45	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
+tests/data/door.txt	thread src/db.rs *	99	100	a freeze under a stated memory waits, a tenth of a second at most, for a landed table to be freed, asleep between its looks (Db::landed_let_go), and its test holds one from a thread of its own

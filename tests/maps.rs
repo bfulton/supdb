@@ -286,9 +286,14 @@ fn a_refused_fresh_table_as_a_run_is_left_refuses_the_batch() {
     );
 }
 
-/// A batch whose drop is refused its blocks: the fresh table the committed
-/// writes are copied into (`Db::drop_staged`). The batch cannot be dropped
-/// from the table, so the failure is kept: every commit after answers it;
+/// The writes a block of a table's log names, one word each.
+const LOG_BLOCK: usize = 1 << 16;
+
+/// A batch whose drop is refused its blocks: heavy enough to have its table
+/// made again, the fresh table is refused (`Db::drop_staged`), and the
+/// table's log stands at the end of a block, so that the words that would
+/// take the batch out where it lies are refused theirs. The batch cannot be
+/// dropped from the table, so the failure is kept: every commit after answers it;
 /// the writer's own reads, a handle's and the store reopened all read the
 /// store as before the batch -- the log unstaged it first, and the writer's
 /// reads are bound to the table's last commit. `how` is the way into the
@@ -297,12 +302,18 @@ fn a_refused_drop_keeps_the_failure(tag: &str, how: &dyn Fn(&mut Db) -> supdb::R
     let d = common::scratch(tag);
     let o = opts();
     let mut db = Db::create(&d, o.clone()).unwrap();
-    puts(&mut db, 512);
+    // The batch below is three writes, and takes three words to take out.
+    for _ in 0..LOG_BLOCK / 512 - 1 {
+        puts(&mut db, 512);
+    }
+    puts(&mut db, 512 - 3);
     db.commit().unwrap();
     let before = all(&db);
     let h = db.reader().unwrap();
-    // A write staged first, which the drop must take out of the table.
+    // A write staged first, which the drop must take out of the table, and
+    // one that outweighs all that is committed.
     db.put(b"staged", b"s");
+    db.put(b"weight", &vec![b'w'; 4 << 20]);
     db.put(b"key-000007", b"over");
     db.refuse_blocks(BlockSite::Any, 0, u64::MAX);
     how(&mut db).expect_err("the failure is the answer");
@@ -311,7 +322,7 @@ fn a_refused_drop_keeps_the_failure(tag: &str, how: &dyn Fn(&mut Db) -> supdb::R
         "{tag}: the premise, the drop's block refused"
     );
     let reads_before = |db: &Db, when: &str| {
-        for k in [&b"staged"[..], b"key-000007"] {
+        for k in [&b"staged"[..], b"weight", b"key-000007"] {
             assert_eq!(
                 read_vec(db, k),
                 before.get(k).cloned().unwrap_or_default(),
@@ -339,6 +350,129 @@ fn a_refused_drop_keeps_the_failure(tag: &str, how: &dyn Fn(&mut Db) -> supdb::R
     );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A batch dropped with every block refused: the drop where it lies asks for
+/// none but where its words begin a block of the table's log, so it is made
+/// and nothing is kept as lost. So is one that outweighs its table, `heavy`,
+/// once the table that would be made again is refused a block past so many.
+/// The store reads as before the batch, and the next batch commits, under the
+/// same refusal, and is there reopened. `how` is the way into the drop, with
+/// what it answers its own to assert.
+fn a_drop_is_made_with_no_block(tag: &str, heavy: Option<u64>, how: &dyn Fn(&mut Db)) {
+    let d = common::scratch(tag);
+    let o = opts();
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    puts(&mut db, 512);
+    db.commit().unwrap();
+    let mut want = all(&db);
+    let h = db.reader().unwrap();
+    db.put(b"staged", b"s");
+    db.put(b"key-000007", b"over");
+    if heavy.is_some() {
+        db.put(b"weight", &vec![b'w'; 2 << 20]);
+    }
+    db.refuse_blocks(BlockSite::Any, heavy.unwrap_or(0), u64::MAX);
+    let dropped = db.seal_waits().batches_dropped;
+    how(&mut db);
+    let w = db.seal_waits();
+    assert_eq!(w.batches_dropped, dropped + 1, "{tag}: the batch dropped");
+    assert_eq!(w.tables_remade, 0, "{tag}: where it lies");
+    assert_eq!(all(&db), want, "{tag}: the writer reads as before");
+    assert_eq!(all(&h), want, "{tag}: a handle reads as before");
+    db.put(b"key-000007", b"next");
+    db.commit()
+        .unwrap_or_else(|e| panic!("{tag}: the next commit: {e}"));
+    db.sync()
+        .unwrap_or_else(|e| panic!("{tag}: nothing is kept: {e}"));
+    want.insert(b"key-000007".to_vec(), vec![b"next".to_vec()]);
+    assert_eq!(all(&db), want, "{tag}: the next batch read");
+    db.refuse_blocks(BlockSite::Any, 0, 0);
+    drop(h);
+    drop(db);
+    let db = Db::open(&d, o).unwrap();
+    assert_eq!(all(&db), want, "{tag}: reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_refused_writes_light_batch_is_dropped_with_no_block() {
+    a_drop_is_made_with_no_block("light-write", None, &|db| {
+        db.put(b"new", &vec![1u8; 5 << 20]);
+        db.commit().expect_err("the refused write is the answer");
+        assert!(db.blocks_refused() >= 1, "the premise, the write refused");
+    });
+}
+
+#[test]
+fn a_light_batch_is_rolled_back_with_no_block() {
+    a_drop_is_made_with_no_block("light-rollback", None, &|db| {
+        db.rollback().unwrap();
+        assert_eq!(db.blocks_refused(), 0, "none asked for");
+    });
+}
+
+#[test]
+fn a_failed_commits_light_batch_is_dropped_with_no_block() {
+    a_drop_is_made_with_no_block("light-commit", None, &|db| {
+        db.fail_next_wal_write(0);
+        db.commit().expect_err("the failed write is the answer");
+        assert_eq!(db.blocks_refused(), 0, "none asked for");
+    });
+}
+
+/// Refused as the table is made, and as the committed writes are copied into
+/// it.
+#[test]
+fn a_heavy_batch_whose_table_is_refused_is_dropped_where_it_lies() {
+    for granted in 0..2 {
+        a_drop_is_made_with_no_block("heavy-rollback", Some(granted), &|db| {
+            db.rollback().unwrap();
+            assert_eq!(db.blocks_refused(), 1, "the premise, the table refused");
+        });
+        a_drop_is_made_with_no_block("heavy-commit", Some(granted), &|db| {
+            db.fail_next_wal_write(0);
+            db.commit().expect_err("the failed write is the answer");
+            assert_eq!(db.blocks_refused(), 1, "the premise, the table refused");
+        });
+    }
+}
+
+/// A batch that wrote over committed values where they lay cannot be taken
+/// out where it lies, which would leave its bytes for theirs: refused its
+/// table, or a block of the copy, the failure is kept, and the store reads
+/// what was committed when it is opened again.
+#[test]
+fn a_batch_put_in_place_is_not_dropped_where_it_lies() {
+    for granted in 0..2 {
+        let d = common::scratch(&format!("drop-in-place-{granted}"));
+        let o = Options {
+            sync: supdb::SyncPolicy::Explicit,
+            put_in_place: true,
+            scan_block_cache: false,
+            upkeep: supdb::Upkeep::Inline,
+            ..opts()
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        puts(&mut db, 512);
+        db.commit().unwrap();
+        db.sync().unwrap();
+        let want = all(&db);
+        db.put(b"key-000007", b"w");
+        assert!(db.puts_in_place() > 0, "premise: written over");
+        db.refuse_blocks(BlockSite::Any, granted, u64::MAX);
+        db.rollback().expect_err("no other way to drop it");
+        assert!(db.blocks_refused() > 0, "premise");
+        db.refuse_blocks(BlockSite::Any, 0, 0);
+        db.put(b"key-000008", b"next");
+        db.commit().expect_err("the failure is kept");
+        drop(db);
+        let db = Db::open(&d, o).unwrap();
+        assert_eq!(all(&db), want, "{granted}: reopened");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// The drop of a batch with a write refused its block.

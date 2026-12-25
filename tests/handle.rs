@@ -537,6 +537,49 @@ fn a_call_inside_a_callback_answers_as_it_does_outside() {
     }
 }
 
+/// A handle made, and the state of the block a key is in asked, inside every
+/// callback of the store's own reads: the handle reads what the store holds,
+/// and the state is answered, or is none where the walk the callback is of
+/// has the block's table in hand. The read goes on as it would have.
+#[test]
+fn a_handle_is_made_and_a_block_is_asked_after_inside_the_stores_callbacks() {
+    for shape in shapes() {
+        let db = shape.build("made-inside");
+        let all = Call::Scan(b"".to_vec(), usize::MAX);
+        let holds = all.plain(&db.reader().expect("a handle"));
+        // The store's own reads see what is staged.
+        let model = db.reader().expect("a handle");
+        model.set_isolation(Isolation::Dirty);
+        let own = all.plain(&model);
+        for outer in &calls(shape.keys) {
+            let what = format!("{}, inside {outer:?}", shape.name);
+            let want = outer.expect(&model);
+            let (at, mut made) = (places(&want), 0);
+            let got = outer.run(&db, Some(&at), &mut || {
+                made += 1;
+                let r = db.reader().expect("a handle");
+                same(&all.plain(&r), &holds, &what);
+                for i in [0, shape.keys / 2, shape.keys - 1] {
+                    let _ = db.block_state(&key(i));
+                }
+            });
+            assert_eq!(made, at.len(), "{what}: the premise");
+            same(&got, &want, &what);
+            same(&all.plain(&db), &own, &what);
+        }
+        // Between two values of a cursor, which holds nothing of the files.
+        let r = db.reader().expect("a handle");
+        let mut c = r.cursor(b"", usize::MAX);
+        while c.next_value().expect("cursor").is_some() {
+            let _ = r.block_state(&key(0));
+        }
+        // Nor does a handle under a snapshot, between two of its reads.
+        drop(c);
+        r.snapshot();
+        let _ = r.block_state(&key(shape.keys / 2));
+    }
+}
+
 /// What a store holds, read through a handle made for the reading and
 /// under `isolation`, outside any callback: every key and value, in order.
 fn whole(db: &Db, isolation: Isolation) -> Answer {
@@ -894,6 +937,80 @@ fn the_block_caches_counts_are_answered_inside_a_scan() {
         inside.0 > 0 && inside.0 < all.0 && inside.2 == 1,
         "{inside:?} inside, {all:?} after"
     );
+}
+
+/// A handle claimed inside a callback of a scan of the writer's, which holds
+/// the snapshot and the tables the claim would bring current for it: the
+/// claim answers, the scan goes on, the handle reads what the writer does,
+/// and the next commit publishes for it.
+#[test]
+fn a_handle_is_claimed_inside_a_scan_of_the_writers() {
+    let mut db = Db::create(
+        &common::scratch("claim-inside"),
+        Options {
+            upkeep: supdb::Upkeep::Inline,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let k = |i: u32| format!("k{i:05}").into_bytes();
+    for i in 0..1000 {
+        db.put(&k(i), b"old");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.put(&k(500), b"new");
+    db.commit().unwrap();
+    let rows = |r: &Reader| {
+        let mut rows = Rows::new();
+        r.scan(
+            b"",
+            usize::MAX,
+            kv(&mut |k, v| rows.push((k.to_vec(), v.to_vec()))),
+        )
+        .unwrap();
+        rows
+    };
+    let want = rows(&db);
+    let (mut h, mut n) = (None, 0);
+    db.scan(
+        b"",
+        usize::MAX,
+        kv(&mut |_, _| {
+            n += 1;
+            if n == 1 {
+                h = Some(db.reader().unwrap());
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(n, want.len(), "the scan the claim was in");
+    let h = h.unwrap();
+    assert!(rows(&h) == want, "the handle's scan");
+    let at = db.forms_position();
+    db.put(&k(501), b"new");
+    db.commit().unwrap();
+    assert_ne!(db.forms_position(), at, "the commit published nothing");
+    assert!(rows(&h) == rows(&db), "after the commit");
+}
+
+/// Where a key's block stands, asked inside a scan's callback: `None` for
+/// the partition the scan walks, and an answer once it is done.
+#[test]
+fn a_blocks_state_is_asked_inside_a_scan() {
+    let mut db = Db::create(&common::scratch("state-inside"), common::options()).unwrap();
+    db.put(b"a", b"old");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.put(b"a", b"new");
+    db.commit().unwrap();
+    let mut inside = Vec::new();
+    db.scan(b"", 1, kv(&mut |k, _| inside.push(db.block_state(k))))
+        .unwrap();
+    assert_eq!(inside, [None]);
+    assert!(db.block_state(b"a").is_some(), "the premise: a table");
 }
 
 /// A handle's census of its memory taken from inside a scan's callback,
@@ -1582,8 +1699,7 @@ fn shared() -> Options {
 /// A handle that writes, called from inside its own callbacks: a write
 /// from inside a read's callback lands and is read by the reads after it,
 /// inside the callback and out; and a read-modify-write's closure is
-/// served its reads, the key's own among them, and refused its writes, by
-/// the words the method's documentation gives.
+/// served its reads, the key's own among them, and its writes land.
 #[test]
 fn a_handle_that_writes_is_called_from_inside_its_callbacks() {
     let dir = common::scratch("handle-writes");

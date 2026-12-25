@@ -61,7 +61,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use crate::bytes::{store_open, MmapBytes};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File as OsFile, OpenOptions};
 use std::io::{Error, ErrorKind, Result};
 use std::os::unix::fs::FileExt;
@@ -180,28 +180,78 @@ fn align_for(bytes: u64) -> u64 {
 // ------------------------------------------------------------ the space --
 
 /// The free ranges of the data file past its head, by offset, none
-/// touching another.
+/// touching another, and by length for a search of them.
 #[derive(Default)]
 struct Space {
     free: BTreeMap<u64, u64>,
+    /// The offsets of the ranges of each length.
+    by_len: BTreeMap<u64, BTreeSet<u64>>,
+    /// A test's: the ranges `take` has looked at.
+    #[cfg(test)]
+    looked: u64,
 }
 
 impl Space {
+    fn insert(&mut self, off: u64, len: u64) {
+        self.free.insert(off, len);
+        self.by_len.entry(len).or_default().insert(off);
+    }
+
+    fn remove(&mut self, off: u64, len: u64) {
+        self.free.remove(&off);
+        if let std::collections::btree_map::Entry::Occupied(mut e) = self.by_len.entry(len) {
+            e.get_mut().remove(&off);
+            if e.get().is_empty() {
+                e.remove();
+            }
+        }
+    }
+
+    /// `[at, at + len)` out of the free range `[off, off + n)`.
+    fn cut(&mut self, (off, n): (u64, u64), at: u64, len: u64) {
+        self.remove(off, n);
+        if at > off {
+            self.insert(off, at - off);
+        }
+        if at + len < off + n {
+            self.insert(at + len, off + n - (at + len));
+        }
+    }
+
     /// `len` bytes at a multiple of `align`, from the lowest free range
     /// that holds them: low offsets first, so a store that has reached its
     /// size keeps to the blocks it has written.
+    ///
+    /// The lowest of each length is looked at and not each range, since a
+    /// store of small pieces has some free ranges a partition and few
+    /// lengths among them, no more than the root of what is free. Of a
+    /// length that holds the bytes only where a range lies well for `align`,
+    /// the ranges are walked for a file of `BIG` and up, which has nowhere
+    /// else to go; a smaller one looks at the lowest of them, its alignment
+    /// a preference (`One::room`).
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (off, at, n) = self.free.iter().find_map(|(&off, &n)| {
-            let at = up(off, align);
-            (at + len <= off + n).then_some((off, at, n))
-        })?;
-        self.free.remove(&off);
-        if at > off {
-            self.free.insert(off, at - off);
+        let mut best: Option<(u64, u64, u64)> = None;
+        for (&n, offs) in self.by_len.range(len..) {
+            for &off in offs {
+                #[cfg(test)]
+                {
+                    self.looked += 1;
+                }
+                if best.is_some_and(|(b, ..)| b < off) {
+                    break;
+                }
+                let at = up(off, align);
+                if at + len <= off + n {
+                    best = Some((off, at, n));
+                    break;
+                }
+                if len < BIG {
+                    break;
+                }
+            }
         }
-        if at + len < off + n {
-            self.free.insert(at + len, off + n - (at + len));
-        }
+        let (off, at, n) = best?;
+        self.cut((off, n), at, len);
         Some(at)
     }
 
@@ -214,13 +264,7 @@ impl Space {
         if at + len > off + n {
             return false;
         }
-        self.free.remove(&off);
-        if at > off {
-            self.free.insert(off, at - off);
-        }
-        if at + len < off + n {
-            self.free.insert(at + len, off + n - (at + len));
-        }
+        self.cut((off, n), at, len);
         true
     }
 
@@ -240,20 +284,20 @@ impl Space {
         if let Some((&off, &n)) = self.free.range(..at).next_back() {
             debug_assert!(off + n <= at, "space given back twice");
             if off + n == at {
-                self.free.remove(&off);
+                self.remove(off, n);
                 at = off;
                 len += n;
             }
         }
         if let Some(&n) = self.free.get(&(at + len)) {
-            self.free.remove(&(at + len));
+            self.remove(at + len, n);
             len += n;
         }
         debug_assert!(
             self.free.range(at..at + len).next().is_none(),
             "space given back twice"
         );
-        self.free.insert(at, len);
+        self.insert(at, len);
     }
 
     fn bytes(&self) -> u64 {
@@ -2456,6 +2500,87 @@ mod tests {
         out
     }
 
+    /// Files placed and given back in any order: every ask for a page's
+    /// alignment, and every one of `BIG`, takes the place a walk of the free
+    /// ranges from the lowest finds, a smaller file asking for more takes
+    /// one that is aligned, and the ranges by length are the ranges by
+    /// offset.
+    #[test]
+    fn a_place_searched_for_is_the_one_a_walk_finds() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut s = Space::default();
+        s.give(HEAD, 64 * BIG);
+        let mut held: Vec<(u64, u64)> = Vec::new();
+        let (mut none, mut aligned) = (0, 0);
+        for _ in 0..20_000 {
+            let len = match next(20) {
+                0 => BIG + next(3) * GRAIN,
+                _ => GRAIN * (1 + next(12)),
+            };
+            let align = [GRAIN, align_for(len)][next(2) as usize];
+            let walked = s.free.iter().find_map(|(&off, &n)| {
+                let at = up(off, align);
+                (at + len <= off + n).then_some(at)
+            });
+            let got = s.take(len, align);
+            if align == GRAIN || len >= BIG {
+                assert_eq!(got, walked, "{len} at {align}");
+            }
+            if let Some(at) = got {
+                assert!(at.is_multiple_of(align));
+                aligned += u64::from(align > GRAIN);
+                held.push((at, len));
+            }
+            none += u64::from(got.is_none());
+            while held.len() > 1500 || (!held.is_empty() && next(3) == 0) {
+                let (at, len) = held.swap_remove(next(held.len() as u64) as usize);
+                s.give(at, len);
+            }
+            let of_len = |&n: &u64| s.by_len.get(&n).map_or(0, BTreeSet::len);
+            let lens: BTreeSet<u64> = s.free.values().copied().collect();
+            assert!(lens.iter().eq(s.by_len.keys()));
+            assert_eq!(lens.iter().map(of_len).sum::<usize>(), s.free.len());
+            assert!(s.free.iter().all(|(o, n)| s.by_len[n].contains(o)));
+        }
+        assert!(none > 0 && aligned > 0, "the premise: {none} {aligned}");
+    }
+
+    /// What finding a place costs does not grow with the free ranges too
+    /// small for it.
+    #[test]
+    fn a_place_is_found_without_a_look_at_every_hole() {
+        let looks = |holes: u64| {
+            let mut s = Space::default();
+            for i in 0..holes {
+                s.give(HEAD + i * 16 * GRAIN, GRAIN * (1 + i % 4));
+            }
+            s.give(HEAD + holes * 16 * GRAIN, 1000 * 8 * GRAIN);
+            for _ in 0..1000 {
+                assert!(s.take(8 * GRAIN, GRAIN).is_some());
+            }
+            s.looked
+        };
+        assert_eq!(looks(1_000), 1000);
+        assert_eq!(looks(2_000), 1000);
+
+        // Ranges of one length, the last alone lying well: a file of `BIG`
+        // goes there, and a smaller one looks at the lowest and no further.
+        let mut s = Space::default();
+        for i in 0..8 {
+            s.give(HEAD + (2 * i + 1) * 2 * BIG + GRAIN * u64::from(i < 7), BIG);
+        }
+        assert_eq!(s.take(BIG, BIG), Some(HEAD + 30 * BIG));
+        assert_eq!(std::mem::take(&mut s.looked), 8);
+        assert_eq!(s.take(BIG - GRAIN, BIG), None);
+        assert_eq!(s.looked, 1);
+    }
+
     #[test]
     fn space_is_taken_low_first_and_joined_when_given_back() {
         let mut s = Space::default();
@@ -3186,7 +3311,8 @@ mod tests {
         drop(one);
         assert!(!One::open(&d).unwrap().alone(), "given up by the child");
         drop(parents);
-        assert!(One::open(&d).unwrap().alone());
+        // A child another test forks holds a copy of it too, until its end.
+        crate::bytes::wait_for("the parent's lock to go", || One::open(&d).unwrap().alone());
         // Found alone or not, a table is found by the open after it, and by
         // the one after that.
         let first = One::open(&d).unwrap();

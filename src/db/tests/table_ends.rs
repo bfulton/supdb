@@ -327,6 +327,91 @@ fn a_shared_table_is_full_at_the_end_of_what_it_addresses() {
     }
 }
 
+/// What a dropped batch leaves is counted by all of it -- its chunks, its
+/// keys with their entries, and the log's words for its writes and for their
+/// taking out -- and a batch is weighed against what is committed by the
+/// same bytes, to the byte.
+#[test]
+fn a_dropped_batch_is_weighed_by_all_it_leaves() {
+    // SAFETY: each table is this test's own, written on its thread, a proof
+    // at a time.
+    let writing = || unsafe { Writing::for_test() };
+    let rd = Readers::new(false);
+    let keys = HOLLOW_FREE;
+    // A committed value of `n` bytes, and a batch of new keys with none.
+    let staged = |n: usize| {
+        let m = MemTable::new(BlockShape {
+            index_populated: false,
+            seed: crate::db::test_seed(),
+            pool: None,
+            tables: None,
+        })
+        .unwrap();
+        let write = |k: &[u8], v: &[u8]| {
+            m.room(writing(), k.len(), MemTable::append_bytes(v), &rd)
+                .unwrap();
+            m.append(writing(), m.head.seed.hash(k), k, v, &rd)
+        };
+        write(b"live", &vec![b'v'; n]);
+        m.commit(writing());
+        for i in 0..keys {
+            write(format!("{i:04}").as_bytes(), b"");
+        }
+        m
+    };
+    // A key: a chunk's header, an entry of 24 bytes, two slots of eight and
+    // a word of the log. The value's own key takes as much.
+    let one = 12 + 24 + 16 + 4;
+    let even = keys * one - one;
+    assert!(
+        !staged(even).outweighed(writing()),
+        "as much as is committed"
+    );
+    let m = staged(even - 1);
+    assert!(m.outweighed(writing()), "a byte more");
+    m.unlink_staged(writing()).unwrap();
+    let left = m.hole_bytes.load(AtomicOrdering::Relaxed);
+    assert_eq!(
+        left,
+        keys * (one + 4 + 4),
+        "with each key and its second word"
+    );
+}
+
+/// A list of a rolled back table's entries is what it holds by the entries
+/// it names and not by their number: one that names a dropped batch's key in
+/// a committed one's place is as long.
+#[test]
+fn a_list_of_a_tables_entries_is_held_to_the_ones_it_names() {
+    let m = MemTable::new(BlockShape {
+        index_populated: false,
+        seed: crate::db::test_seed(),
+        pool: None,
+        tables: None,
+    })
+    .unwrap();
+    // SAFETY: the table is this test's own, written on its thread, a proof
+    // at a time.
+    let writing = || unsafe { Writing::for_test() };
+    let rd = Readers::new(false);
+    let write = |k: &[u8]| {
+        m.room(writing(), k.len(), MemTable::append_bytes(b"v"), &rd)
+            .unwrap();
+        m.append(writing(), m.head.seed.hash(k), k, b"v", &rd)
+    };
+    let held = |ids: &[u32]| m.all_held(ids.iter().copied());
+    write(b"a");
+    write(b"b");
+    m.commit(writing());
+    assert!(held(&[1, 0]) && !held(&[0]), "no batch dropped");
+    write(b"c");
+    m.unlink_staged(writing()).unwrap();
+    assert_eq!((m.len(), m.entries_held()), (3, 2), "premise");
+    assert!(held(&[1, 0]));
+    assert!(!held(&[1, 2]), "a dropped key for a committed one");
+    assert!(!held(&[0, 1, 2]) && !held(&[1]));
+}
+
 /// The logs of the tables that stood at a crash, more together than one
 /// table addresses, open: the replay goes on in another table at a batch's
 /// start, and seals the ones it filled. Every value stands once and in its
@@ -560,4 +645,294 @@ fn a_grown_threshold_is_held_under_what_a_table_addresses() {
     assert!(e.to_string().contains("shared_table_bytes"), "{e}");
     assert!(!dir.exists(), "a refused create leaves nothing");
     check_options(&mut shared(u32::MAX as usize - 1)).unwrap();
+}
+
+/// A store of the one writer's hashed table with `held` keys of `bytes`
+/// each committed in it.
+fn hashed(name: &str, held: usize, bytes: usize) -> (std::path::PathBuf, Db) {
+    let dir = std::env::temp_dir().join(format!(
+        "supdb-next-table-ends-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    for i in 0..held {
+        db.append(format!("held-{i:03}").as_bytes(), &vec![b'v'; bytes]);
+    }
+    db.commit().unwrap();
+    (dir, db)
+}
+
+/// The words that take a batch out are logged past the end of a block of the
+/// table's log as a write's are, and the table's records are held to their
+/// bound there too: the write after finds the block made and does not look.
+#[test]
+fn a_drop_that_begins_a_block_of_the_log_holds_the_records_to_their_bound() {
+    // SAFETY: the table is this test's own, written on its thread, a proof
+    // at a time.
+    let writing = || unsafe { Writing::for_test() };
+    let rd = Readers::new(false);
+    let m = MemTable::new(BlockShape {
+        index_populated: false,
+        seed: crate::db::test_seed(),
+        pool: None,
+        tables: None,
+    })
+    .unwrap();
+    let write = |k: &[u8]| {
+        m.room(writing(), k.len(), MemTable::append_bytes(b"v"), &rd)
+            .unwrap();
+        m.append(writing(), m.head.seed.hash(k), k, b"v", &rd)
+    };
+    let block = 1usize << SLAB_SHIFT;
+    while m.log_len() < block - 4 {
+        write(b"live");
+    }
+    m.commit(writing());
+    m.recs_bound.store(1, AtomicOrdering::Relaxed);
+    for k in [b"a", b"b", b"c"] {
+        write(k);
+    }
+    let full = || m.full.load(AtomicOrdering::Relaxed);
+    assert!(
+        m.log_len() < block && !full(),
+        "premise: short of the block"
+    );
+    m.unlink_staged(writing()).unwrap();
+    assert!(m.log_len() > block, "premise: past it");
+    write(b"live");
+    assert!(full());
+}
+
+/// The keys dropped batches brought are held to the ones the table holds by
+/// number too: a scan walks every entry in its range, and a few large values
+/// outweigh many keys. A batch at once, and as many keys by small ones.
+#[test]
+fn dropped_keys_are_held_to_the_number_of_the_held() {
+    for batch in [5_000, 50] {
+        let (dir, mut db) = hashed(&format!("number-{batch}"), 4, 1 << 20);
+        for round in 0..5_000 / batch {
+            for i in 0..batch {
+                db.append(format!("new-{round:03}-{i:05}").as_bytes(), b"");
+            }
+            db.rollback().unwrap();
+            let _e = db.entered();
+            let (all, held) = (db.mem().len(), db.mem().entries_held());
+            assert_eq!(held, 4);
+            assert!(all <= 2 * held + HOLLOW_FREE, "{all} entries for {held}");
+        }
+        assert!(db.seal_waits().tables_remade < 100, "and not a batch each");
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A dropped batch's tombstones are none of the table's: the store is asked
+/// for tombstones after it as before it.
+#[test]
+fn a_dropped_batch_takes_its_tombstones_with_it() {
+    let (dir, mut db) = hashed("tombs", 4, 1000);
+    // What is committed before each turn: nothing, a delete, a put.
+    for turn in 0..3 {
+        match turn {
+            0 => {}
+            1 => db.delete(b"held-003"),
+            _ => db.put(b"held-000", b"x"),
+        }
+        db.commit().unwrap();
+        for round in 0..3 {
+            db.delete(b"held-001");
+            db.put(b"held-001", b"x");
+            db.put(b"held-002", b"x");
+            db.delete(b"new");
+            db.rollback().unwrap();
+            let _e = db.entered();
+            let want = (usize::from(turn > 1), usize::from(turn > 0));
+            assert_eq!(tombs_of(db.mem()), want, "turn {turn}, round {round}");
+            assert_eq!(db.state().has_tombstones(), turn > 0);
+        }
+    }
+    assert_eq!(db.seal_waits().tables_remade, 0, "premise: where it lies");
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A table's tombstones: its puts' and its deletes' (`MemTable::tombs`).
+fn tombs_of(m: &MemTable) -> (usize, usize) {
+    (m.tombs() % DELETED, m.tombs() / DELETED)
+}
+
+/// A delete with an append of its key right after it lies as a put does. A
+/// dropped batch of them takes as many tombstones as it brought, and leaves
+/// no fewer counted as deletes than there are.
+#[test]
+fn a_dropped_delete_that_lies_as_a_put_leaves_the_deletes_counted() {
+    let (dir, mut db) = hashed("tombs-append", 8, 1000);
+    db.delete(b"held-003");
+    db.put(b"held-000", b"x");
+    db.put(b"held-004", b"x");
+    db.commit().unwrap();
+    for round in 0..5 {
+        for i in 5..8 {
+            db.delete(format!("held-{i:03}").as_bytes());
+            db.append(format!("held-{i:03}").as_bytes(), b"x");
+        }
+        db.rollback().unwrap();
+        let _e = db.entered();
+        let (puts, deletes) = tombs_of(db.mem());
+        assert_eq!(puts + deletes, 3, "round {round}");
+        assert!(deletes >= 1, "round {round}");
+    }
+    assert_eq!(db.seal_waits().tables_remade, 0, "premise: where it lies");
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A table made again counts a put's tombstone as a put's, and a delete's as
+/// a delete's.
+#[test]
+fn a_table_made_again_counts_its_puts_and_its_deletes_apart() {
+    let (dir, mut db) = hashed("tombs-remade", 4, 10);
+    db.put(b"held-000", b"x");
+    db.delete(b"held-001");
+    db.put(b"held-001", b"x");
+    db.commit().unwrap();
+    db.append(b"big", &[b'v'; 1 << 20]);
+    db.delete(b"held-002");
+    db.rollback().unwrap();
+    assert_eq!(db.seal_waits().tables_remade, 1, "premise");
+    let _e = db.entered();
+    assert_eq!(tombs_of(db.mem()), (2, 1));
+    drop(_e);
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A key only a dropped batch wrote is no unsealed key.
+#[test]
+fn a_dropped_batchs_keys_are_counted_among_no_unsealed_keys() {
+    let (dir, mut db) = hashed("unsealed", 1, 4000);
+    for i in 0..10 {
+        db.append(format!("new-{i}").as_bytes(), b"x");
+    }
+    db.rollback().unwrap();
+    assert_eq!(db.seal_waits().tables_remade, 0, "premise: where it lies");
+    assert_eq!(db.unsealed_keys(), 1);
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    {
+        let _e = db.entered();
+        assert!(db.mem().is_empty() && !db.frozen().is_empty(), "premise");
+    }
+    assert_eq!(db.unsealed_keys(), 1, "of the table its seal reads");
+    db.hold_seal_landing(false);
+    db.flush().unwrap();
+    assert_eq!(db.unsealed_keys(), 0);
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A table a refused block kept from being made again is counted as none, and
+/// its batch as one dropped.
+#[test]
+fn a_table_refused_is_not_counted_as_made_again() {
+    let (dir, mut db) = hashed("refused", 1, 1);
+    for i in 0..100 {
+        db.append(format!("new-{i}").as_bytes(), &[b'x'; 100]);
+    }
+    db.refuse_blocks(BlockSite::Any, 0, u64::MAX);
+    db.rollback().unwrap();
+    assert_eq!(db.blocks_refused(), 1, "premise");
+    db.refuse_blocks(BlockSite::Any, 0, 0);
+    let w = db.seal_waits();
+    assert_eq!((w.tables_remade, w.batches_dropped), (0, 1));
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+type Stop = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+/// Where a thread that filed the run of a key that begins `lone-` stops
+/// before it holds the run to the sources' walk (`Reader::patch_block`).
+static LONE: std::sync::Mutex<Option<Stop>> = std::sync::Mutex::new(None);
+
+pub(super) fn lone_run_made(key: &[u8]) {
+    if key.starts_with(b"lone-") {
+        let stop = LONE.lock().unwrap().take();
+        if let Some((there, go)) = stop {
+            there.send(()).unwrap();
+            // An end of its own, should the test wait for this thread first.
+            let _ = go.recv_timeout(std::time::Duration::from_secs(30));
+        }
+    }
+}
+
+/// The upkeep's thread reads a key's chain, and the batch that wrote the key
+/// is dropped by its commit's failed sync before the thread's checked build
+/// reads the chain again to compare: the two differ, and nothing is wrong.
+#[test]
+fn a_batch_dropped_under_the_upkeeps_pass_fails_no_check_of_it() {
+    let dir =
+        std::env::temp_dir().join(format!("supdb-next-table-ends-lone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        direct_ingest: false,
+        sync: SyncPolicy::Always,
+        upkeep: Upkeep::Background(1),
+        // No commit waits for the pass this holds.
+        upkeep_pace_syncs_bp: 0,
+        partition_bytes: Some(256 << 10),
+        seal_max_pct: 0,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    for i in 0..20_000 {
+        db.append(format!("z-{i:06}").as_bytes(), b"old");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert!(db.levels().0 > 0, "premise: a partition for the forms");
+    // Weight for the batch to be dropped where it lies, in a block of its
+    // own: no form holds so long a value.
+    db.append(b"z-005000-big", &[b'v'; 1 << 20]);
+    db.commit().unwrap();
+    let count = |db: &Db| {
+        let mut n = 0;
+        db.scan(b"", usize::MAX, |_, _| n += 1).unwrap();
+        n
+    };
+    // The forms of the scans, filed by the passes of the commits after them.
+    for i in 0..4 {
+        assert_eq!(count(&db), 20_001 + i);
+        db.append(b"z-001000", b"new");
+        db.commit().unwrap();
+        db.settle().unwrap();
+    }
+    let (there, at) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel();
+    *LONE.lock().unwrap() = Some((there, wait));
+    for i in 0..HOLLOW_FREE {
+        db.append(format!("lone-{i:05}").as_bytes(), b"new");
+    }
+    let made = db.seal_waits().tables_remade;
+    db.fail_next_wal_sync();
+    // The sync fails once the thread has read the batch's chain.
+    super::dirty::set_look(super::dirty::At::BeforeSync, move || {
+        at.recv_timeout(std::time::Duration::from_secs(60))
+            .expect("premise: the thread files the batch");
+    });
+    assert!(db.commit().is_err(), "premise");
+    assert_eq!(
+        db.seal_waits().tables_remade,
+        made,
+        "premise: where it lies"
+    );
+    drop(go);
+    assert_eq!(count(&db), 20_005);
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

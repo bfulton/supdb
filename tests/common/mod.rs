@@ -116,6 +116,29 @@ pub fn kv(f: &mut dyn FnMut(&[u8], &[u8])) -> &mut dyn FnMut(&[u8], &[u8]) {
     f
 }
 
+/// Every read by range of `r` asked for no key, from before every key,
+/// from `mid` and from past them all, and one from inside a scan's
+/// callback: each answers that it read none and hands none over.
+#[allow(dead_code)]
+pub fn scans_of_no_key(r: &supdb::Reader, mid: &[u8], what: &str) {
+    let none = |k: &[u8], _: &[u8]| panic!("{what}: handed {k:?}");
+    for from in [b"".as_slice(), mid, &[0xff; 4]] {
+        assert_eq!(r.scan(from, 0, kv(&mut { none })).unwrap(), 0, "{what}");
+        let n = r.scan_range(from, &[0xff; 5], 0, kv(&mut { none }));
+        assert_eq!(n.unwrap(), 0, "{what}: a range");
+        let n = r.scan_prefix(from, 0, kv(&mut { none }));
+        assert_eq!(n.unwrap(), 0, "{what}: a prefix");
+        assert!(r.cursor(from, 0).next_value().unwrap().is_none(), "{what}");
+    }
+    let mut inside = 0;
+    let mut nested = |_: &[u8], _: &[u8]| {
+        inside += 1;
+        assert_eq!(r.scan(b"", 0, kv(&mut { none })).unwrap(), 0, "{what}");
+    };
+    assert_eq!(r.scan(b"", 1, kv(&mut nested)).unwrap(), 1, "{what}");
+    assert!(inside > 0, "{what}: premise: a scan inside a scan");
+}
+
 /// A point read's callback as a trait object, as `kv` is a scan's.
 pub fn vf(f: &mut dyn FnMut(&[u8])) -> &mut dyn FnMut(&[u8]) {
     f
@@ -179,7 +202,7 @@ pub fn options() -> supdb::Options {
         one_file: one_file_switch(),
         direct_puts: false,
         memory_budget: Some(ROOM),
-        ..supdb::Options::default()
+        ..defaults()
     };
     if !stride_switch() {
         return o;
@@ -212,6 +235,34 @@ pub fn machine_options() -> supdb::Options {
 pub fn one_file_switch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SUPDB_TEST_ONEFILE").is_ok_and(|v| v == "1"))
+}
+
+/// Whether the tests' stores leave their segments' key sections to be
+/// checked as they are read (`KeyCheck::AtFirstRead`):
+/// `SUPDB_TEST_FIRST_READ=1`, read once. The engine's default checks them
+/// at the open, so a run of the tests under the switch is the one run that
+/// opens every store of theirs through the checks and has its segment work
+/// return the segments to the plain mapping while the test reads. A test
+/// that is about when the check is made names it.
+pub fn first_read_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SUPDB_TEST_FIRST_READ").is_ok_and(|v| v == "1"))
+}
+
+/// The engine's defaults, and under the switch (`first_read_switch`) the
+/// key sections checked as they are read: what a test that builds its
+/// options on no other helper of this module builds on.
+#[allow(dead_code)]
+pub fn defaults() -> supdb::Options {
+    let d = supdb::Options::default();
+    supdb::Options {
+        key_check: if first_read_switch() {
+            supdb::KeyCheck::AtFirstRead
+        } else {
+            d.key_check
+        },
+        ..d
+    }
 }
 
 /// `o` as a store of files, whatever the switch says: for a test of the
@@ -675,8 +726,7 @@ pub fn dead_arena(bytes: usize) -> Vec<u8> {
         for _ in 0..bytes >> 20 {
             held.push(vec![1u8; 1 << 20]);
         }
-        let mut keeper = vec![0u8; 2 << 20];
-        keeper[0] = 1;
+        let keeper = vec![1u8; 2 << 20];
         std::hint::black_box(&held);
         keeper
     })
@@ -1473,4 +1523,43 @@ impl supdb::Bytes for Copying {
         dst.copy_from_slice(&self.0[off as usize..end]);
         Ok(())
     }
+}
+
+/// `make`'s read made on a thread and once more by the drop of a local the
+/// thread made before its first read, when every local a read made after it
+/// is gone: both are to answer true. In a process of its own, the test
+/// `test` of this binary run again, since a panic in the drop of a thread's
+/// local ends the process.
+pub fn a_read_at_the_threads_end(test: &str, make: impl FnOnce() -> Box<dyn Fn() -> bool + Send>) {
+    const CHILD: &str = "SUPDB_READ_AT_EXIT";
+    struct Last(Box<dyn Fn() -> bool + Send>);
+    impl Drop for Last {
+        fn drop(&mut self) {
+            eprintln!("the read at the end: {}", (self.0)());
+        }
+    }
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<Last>> = const { std::cell::RefCell::new(None) };
+    }
+    if std::env::var_os(CHILD).is_some_and(|t| t == *test) {
+        let read = make();
+        let first = std::thread::spawn(move || {
+            LAST.with(|l| *l.borrow_mut() = Some(Last(read)));
+            LAST.with(|l| (l.borrow().as_ref().unwrap().0)())
+        })
+        .join()
+        .unwrap();
+        std::process::exit(if first { 0 } else { 3 });
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--test-threads", "1", "--nocapture"])
+        .env(CHILD, test)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && err.contains("the read at the end: true"),
+        "{test}: {:?}: {err}",
+        out.status
+    );
 }

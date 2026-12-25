@@ -29,9 +29,8 @@ src/bytes.rs	Bytes::<item>	piecewise/ASK_PIECES	code	1	stays	the seam: Paging, p
 src/bytes.rs	Bytes::lend_at	piecewise/ASK_PIECES	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	Bytes::piecewise	piecewise/ASK_PIECES	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::<item>	piecewise/ASK_PIECES	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
-src/bytes.rs	MmapBytes::advise_default	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
+src/bytes.rs	MmapBytes::behind	paged	code	2	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::advise_dontneed	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
-src/bytes.rs	MmapBytes::advise_dontneed_range	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::advise_normal	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::advise_random	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::advise_willneed	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
@@ -46,7 +45,6 @@ src/bytes.rs	MmapBytes::piece_end	paged	code	1	stays	the seam: Paging, piecewise
 src/bytes.rs	MmapBytes::piecewise	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::piecewise	piecewise/ASK_PIECES	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::populate_read	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
-src/bytes.rs	MmapBytes::resident_at	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::resident_share	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::slice_slow	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	Own::<item>	paged	code	2	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
@@ -180,6 +178,9 @@ src/db.rs	Maint::promotion_names	vault::one_name	code	1	stays	a promotion asks w
 src/db.rs	LifeJob::on_thread	vault::Counted	code	1	stays	a counted thread's count is held on the thread with the door's guard beside it, the type the door hands back for it
 src/db.rs	LifeJob::on_thread	vault::counted	code	1	stays	a thread a crash waits for says so to the door at its start, which asks every thread of the store's at a file for it
 src/db.rs	WriterHelper::spawn	vault::counted	code	1	stays	the writer's helper says what covers it: its writer's finish joins it, on a thread a crash waits for
+src/db.rs	each_store	cipher	test	2	stays	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options
+src/db.rs	each_store	crypt	test	2	stays	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options
+src/db.rs	each_store	vault::tests	test	1	stays	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options
 src/db.rs	in_order	vault::counted	code	1	stays	an open's helper threads say what covers them: the open joins them before it returns, before there is a store
 src/db.rs	Maint::land_front	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::merge_window	cipher	code	1	stays	the window a merge asks ahead of its inputs, the plain store's option or the cipher's (merge_read_ahead_cipher), chosen once a merge by whether the store has a cache
@@ -225,7 +226,6 @@ src/db.rs	Reader::paged_bits	paged	code	1	stays	Reader read path: ATTN_PAGED, re
 src/db.rs	Reader::read_all_in	attn/rest word	code	1	stays	the handle bit (ATTN_PAGED) at a point read's start, which sends a store under a cipher to a read of its own (Reader::read_all_paged)
 src/db.rs	Reader::read_rest	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::read_rest	vault/pager method	code	2	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
-src/db.rs	Reader::read_values	attn/rest word	code	1	stays	the handle bit (ATTN_PAGED) where a conditional write or a read-modify-write ends its read below a shared table, before its write: a store under a cipher answers the failure the read met (Reader::end_slow)
 src/db.rs	Reader::release	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::rest	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::rest	vault/pager method	code	2	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
@@ -243,6 +243,7 @@ src/db.rs	Seg::open_full	vault::shown	code	1	stays	a segment the manifest names 
 src/db.rs	Seg::refused	vault::check	code	1	stays	a segment's failed open answers the cache's tag failure first: a chunk that failed reads as bytes not there
 src/db.rs	Seg::refused	vault::shown	code	1	stays	and names the segment by its label under a cipher
 src/db.rs	Shared::<item>	pager	code	3	stays	Shared.pager: the cache the read path pins
+src/db.rs	Shared::mem_files	pager	code	1	stays	what a store's own memory files hold is out of what its block caches may grow into, asked of the cache at one place
 src/db.rs	Unlent::<item>	unlent/unlend	code	1	S1	pin::idle guard
 src/db.rs	Wal::<item>	cipher	code	1	S6	Wal.enc: Option<vault::LogCipher>
 src/db.rs	Wal::<item>	vault::LogCipher	code	1	S6	Wal.enc: Option<vault::LogCipher>
@@ -263,6 +264,9 @@ src/db.rs	Wal::sealed	sealed log/manifest	code	2	S6	log_resume
 src/db.rs	Wal::sealed	vault::LogCipher	code	1	S6	log_resume
 src/db.rs	Wal::sealed	vault::Vault	code	1	S6	log_resume
 src/db.rs	Wal::write_sealed	sealed log/manifest	code	1	S6	enc.seal_into, split out of Wal::write
+src/db.rs	a_blocks_state_asked_beside_a_resting_cursor_breaks_its_rest	cipher	test	2	stays	cipher_looks: a block's state asked of a handle whose cursor rests, over a store under a cipher
+src/db.rs	a_blocks_state_asked_beside_a_resting_cursor_breaks_its_rest	crypt	test	2	stays	cipher_looks: a block's state asked of a handle whose cursor rests, over a store under a cipher
+src/db.rs	a_blocks_state_asked_beside_a_resting_cursor_breaks_its_rest	vault::tests	test	1	stays	cipher_looks: a block's state asked of a handle whose cursor rests, over a store under a cipher
 src/db.rs	a_stream_laid_in_pages_reads_back_and_maps_both_ways	sealed log/manifest	test	1	stays	the layout held behind a sealed header as behind a plain one
 src/db.rs	a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher	cipher	test	5	stays	cipher_looks: a census window opened under the census gate and given up when the gate returns raw, in the clear and under a cipher, where every read starts out of line for the cipher's looks
 src/db.rs	a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher	crypt	test	3	stays	cipher_looks: a census window opened under the census gate and given up when the gate returns raw, in the clear and under a cipher, where every read starts out of line for the cipher's looks
@@ -271,6 +275,13 @@ src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	cipher	test	4	st
 src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	crypt	test	2	stays	cipher_looks: the close's joins under a cipher, the cache read through its own handle past the store
 src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	pager	test	9	stays	cipher_looks: the close's joins under a cipher, the cache read through its own handle past the store
 src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	vault::tests	test	1	stays	cipher_looks: the close's joins under a cipher, the cache read through its own handle past the store
+src/db.rs	a_store_does_not_end_on_its_caches_evictor	cipher	test	2	stays	cipher_looks: a store dropped while the evictor asks its reader table
+src/db.rs	a_store_does_not_end_on_its_caches_evictor	crypt	test	2	stays	cipher_looks: a store dropped while the evictor asks its reader table
+src/db.rs	a_store_does_not_end_on_its_caches_evictor	pager	test	3	stays	cipher_looks: a store dropped while the evictor asks its reader table
+src/db.rs	a_store_does_not_end_on_its_caches_evictor	vault::tests	test	1	stays	cipher_looks: a store dropped while the evictor asks its reader table
+src/db.rs	a_store_ends_with_its_last_handle_in_a_forked_child	cipher	test	2	stays	cipher_looks: a store's end in a forked child, by its last handle
+src/db.rs	a_store_ends_with_its_last_handle_in_a_forked_child	crypt	test	2	stays	cipher_looks: a store's end in a forked child, by its last handle
+src/db.rs	a_store_ends_with_its_last_handle_in_a_forked_child	vault::tests	test	1	stays	cipher_looks: a store's end in a forked child, by its last handle
 src/db.rs	a_form_built_before_its_segments_envelope_is_written_after_it	cipher	test	4	stays	cipher_looks: a form built while its segment's envelope waits at the persist gate, owed to the segment's persist, read through the vault's counts
 src/db.rs	a_form_built_before_its_segments_envelope_is_written_after_it	crypt	test	2	stays	cipher_looks: a form built while its segment's envelope waits at the persist gate, owed to the segment's persist, read through the vault's counts
 src/db.rs	a_form_built_before_its_segments_envelope_is_written_after_it	envelope	test	2	stays	cipher_looks: a form built while its segment's envelope waits at the persist gate, owed to the segment's persist, read through the vault's counts
@@ -313,6 +324,7 @@ src/db.rs	compact_job	MergeRest/NoRest	code	1	R4	the hold picks MergeRest: the l
 src/db.rs	compact_job	vault::hold	code	1	S1	vault::hold -> pin::hold; the MergeRest it picks falls at R4
 src/db.rs	compact_run	MergeRest/NoRest	code	1	R4	R: MergeRest
 src/db.rs	compact_run	vault::check	code	1	S1	vault::check -> pin::verify (R8)
+src/db.rs	Maint::link_promoted	vault::check	code	1	S1	as compact_run's: no promotion is named over a file that did not read
 src/db.rs	compact_run	vault::persist	code	1	S6	a merge output's envelope (the envelope arm goes at S6)
 src/db.rs	const AHEAD_REST	attn/rest word	code	1	stays	the builder-ahead stop word
 src/db.rs	const ATTN_PAGED	attn/rest word	code	1	stays	the handle bit (CLAUDE.md, the plain store price)
@@ -584,6 +596,9 @@ src/db/vault.rs	LogCipher::by_nonce_whole_each	log record	test	2	stays	the look 
 src/db/vault.rs	Vault::log_begin_v2	log record	test	2	stays	a test's seam: a log file begun in the sealed form with no link
 src/db/vault.rs	a_look_past_a_hole_finds_what_it_found_before_later_lives_appended	log record	test	5	stays	the look past a hole by one scan, and the scan before it kept as a test's seam (OLD_LOOK) for the store a writer from before it made
 src/db.rs	a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush	cipher	test	4	stays	the promotion that failed, made again under a cipher: the test names the store's cipher in its options
+src/db.rs	store_over	cipher	test	2	stays	a last key's read failed once under a cipher: the test names the store's cipher in its options
+src/db.rs	store_over	crypt	test	2	stays	a last key's read failed once under a cipher: the test names the store's cipher in its options
+src/db.rs	store_over	vault::tests	test	1	stays	a last key's read failed once under a cipher: the test names the store's cipher in its options
 src/db.rs	Maint::merge_failed	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)
 src/db.rs	Maint::merged_set	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::unlink_promoted	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)
@@ -601,6 +616,9 @@ src/db.rs	store_of_keys_sealed_at	crypt	test	2	stays	cipher_looks: the settled s
 src/db.rs	store_of_keys_sealed_at	vault::tests	test	1	stays	cipher_looks: the settled store of keys that the tests of a cursor's and a scan's holds are over
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	file name prefix/suffix	test	16	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	cipher	test	4	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
+src/db.rs	counted	cipher	test	3	stays	census_ops: a read inside another operation is counted by no window, in the clear and under a cipher, whose reads beside a cursor carry a rest's mark
+src/db.rs	counted	crypt	test	3	stays	census_ops: a read inside another operation is counted by no window, in the clear and under a cipher, whose reads beside a cursor carry a rest's mark
+src/db.rs	counted	vault::tests	test	1	stays	census_ops: a read inside another operation is counted by no window, in the clear and under a cipher, whose reads beside a cursor carry a rest's mark
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	cipher	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	sealed log/manifest	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	Db::open_direct_table	vault (field or module word)	code	1	stays	a run's table is built in memory under a cipher, whose files are the vault's, and on a file of its own in the clear
@@ -643,3 +661,27 @@ src/db.rs	a_log_replayed_into_several_tables_is_found_from_each_ones_slot	vault:
 src/db.rs	the_heads_of_the_log_files_are_known_to_the_slots	vault::under	test	1	stays	the head of each log file, as the store under a cipher notes it for its slots and as an open reads it back
 src/db.rs	a_log_file_a_power_cut_left_empty_hands_the_place_to_the_next	vault::under	test	1	stays	a test of the slots' places, which asks the store's vault what a slot would say
 src/db.rs	bound_pieces_of	pager	code	1	stays	a walk of a table's bounds asks once whether the store has a cache, and rests before each key it reads where it has
+src/db.rs	a_bounds_walk_under_a_cipher_reads_a_group_of_one_head_once	cipher	test	4	stays	cipher_looks: the bounds of a piece whose keys share two heads, over a store under a cipher
+src/db.rs	a_bounds_walk_under_a_cipher_reads_a_group_of_one_head_once	crypt	test	2	stays	cipher_looks: the bounds of a piece whose keys share two heads, over a store under a cipher
+src/db.rs	a_bounds_walk_under_a_cipher_reads_a_group_of_one_head_once	vault::tests	test	1	stays	cipher_looks: the bounds of a piece whose keys share two heads, over a store under a cipher
+src/db.rs	a_scan_that_asks_ahead_past_deleted_keys_reaches_the_end	cipher	test	2	stays	cipher_looks: a scan that asks ahead in walks that stop at their bytes, over a store under a cipher
+src/db.rs	a_scan_that_asks_ahead_past_deleted_keys_reaches_the_end	crypt	test	2	stays	cipher_looks: a scan that asks ahead in walks that stop at their bytes, over a store under a cipher
+src/db.rs	a_scan_that_asks_ahead_past_deleted_keys_reaches_the_end	vault::tests	test	1	stays	cipher_looks: a scan that asks ahead in walks that stop at their bytes, over a store under a cipher
+src/db.rs	Reader::bounds_rest	cipher	test	1	stays	a key a bounds walk reads under a cipher is counted for a test
+src/db.rs	Reader::end_below	attn/rest word	code	1	stays	the handle bit (ATTN_PAGED) where a conditional write or a read-modify-write ends its read below a shared table, before its write: a store under a cipher answers the failure the read met (Reader::end_slow)
+src/db.rs	BuildCtx::overlay_window	pager	code	1	stays	a checked build holds a scan's window to bounds walked before its cursor stood, where the store has a cache
+src/db.rs	Db::room_of	cipher	code	1	stays	what others hold of a store's room leaves shared memory out where its plaintext may be in it, which the platform's reading does not tell apart (Db::room_of)
+src/db.rs	Db::room_of	crypt	code	2	stays	what others hold of a store's room leaves shared memory out where its plaintext may be in it, which the platform's reading does not tell apart (Db::room_of)
+src/db.rs	Db::settle	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	Db::stop_trimmer	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	Maint::join_z_finishes	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	a_store_of_memory_files_reads_its_budget_without_them	cipher	test	2	stays	platform_reading: what a store's memory files take of the budget its askers read, beside a store in the clear
+src/db.rs	a_store_of_memory_files_reads_its_budget_without_them	crypt	test	3	stays	platform_reading: what a store's memory files take of the budget its askers read, beside a store in the clear
+src/db.rs	a_store_of_memory_files_reads_its_budget_without_them	vault::expect	test	1	stays	platform_reading: what a store's memory files take of the budget its askers read, beside a store in the clear
+src/db.rs	a_store_of_memory_files_reads_its_budget_without_them	vault::tests	test	1	stays	platform_reading: what a store's memory files take of the budget its askers read, beside a store in the clear
+src/db.rs	a_settle_and_a_close_end_with_builds_left_beside_a_merge	cipher	test	2	stays	cipher_looks: a settle, a settle of the forms and a close beside a merge, the builds that had no room left
+src/db.rs	a_settle_and_a_close_end_with_builds_left_beside_a_merge	crypt	test	2	stays	cipher_looks: a settle, a settle of the forms and a close beside a merge, the builds that had no room left
+src/db.rs	a_settle_and_a_close_end_with_builds_left_beside_a_merge	vault::tests	test	1	stays	cipher_looks: a settle, a settle of the forms and a close beside a merge, the builds that had no room left
+src/db.rs	merges_and_form_builds_write_what_the_memory_holds_at_once	cipher	test	2	stays	cipher_looks: the merges and the form files' builds a store of memory files writes at once, beside a store in the clear
+src/db.rs	merges_and_form_builds_write_what_the_memory_holds_at_once	crypt	test	2	stays	cipher_looks: the merges and the form files' builds a store of memory files writes at once, beside a store in the clear
+src/db.rs	merges_and_form_builds_write_what_the_memory_holds_at_once	vault::tests	test	1	stays	cipher_looks: the merges and the form files' builds a store of memory files writes at once, beside a store in the clear

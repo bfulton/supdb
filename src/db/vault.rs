@@ -368,17 +368,17 @@ pub struct StoreCipher {
     expect: Option<Arc<CipherMark>>,
     beside: bool,
     drops_keep: bool,
-    room: Option<Arc<RoomFn>>,
-    /// The room of a store whose memory its caller stated
-    /// (`Options::stated_room`), which the cache is sized by in the
-    /// platform's place (`within`).
-    stated: Option<u64>,
+    room: Option<StoreRoom>,
 }
 
 /// A room handed to a store in place of the platform's
 /// (`StoreCipher::cache_room`): what its plaintext may hold, given what it
 /// holds.
 type RoomFn = dyn Fn(u64) -> Option<u64> + Send + Sync;
+
+/// A store's own room, after the least its cache is given of it whatever is
+/// coming and whatever it lately held past its budget.
+type StoreRoom = (u64, Arc<RoomFn>);
 
 impl StoreCipher {
     /// A store's cipher from what wraps its key under the caller's -- a
@@ -406,16 +406,7 @@ impl StoreCipher {
             beside: false,
             drops_keep: false,
             room: None,
-            stated: None,
         }
-    }
-
-    /// The cipher of a store whose stated memory leaves it this room
-    /// (`Options::stated_room`), or whose memory is not stated.
-    #[cfg(feature = "cipher")]
-    pub(crate) fn within(mut self, stated: Option<u64>) -> StoreCipher {
-        self.stated = stated;
-        self
     }
 
     /// The plaintext of its files the store may hold in memory, in bytes:
@@ -428,9 +419,9 @@ impl StoreCipher {
     /// group's limit or the machine's) less what the process itself
     /// holds, less a margin, read again as the store runs, shared between
     /// the stores of the process that follow it, and sixty-four mebibytes
-    /// at least; or, where the store's memory is stated
-    /// (`Options::memory_budget`), that less a margin, whatever the
-    /// process holds. Plaintext the store holds is memory the kernel cannot
+    /// at least; or, where the caller states the memory
+    /// (`Options::memory_budget`), what that leaves beside the store's
+    /// tables and its block cache's share. Plaintext the store holds is memory the kernel cannot
     /// take back, where a store in the clear's page cache gives way to
     /// whatever the process allocates, so the store gives way itself: its
     /// cache shrinks as the process grows and grows as it shrinks. A size
@@ -468,7 +459,23 @@ impl StoreCipher {
         mut self,
         room: impl Fn(u64) -> Option<u64> + Send + Sync + 'static,
     ) -> StoreCipher {
-        self.room = Some(Arc::new(room));
+        self.room = Some((0, Arc::new(room)));
+        self
+    }
+
+    /// The cipher of a store whose caller states its memory
+    /// (`Options::memory_budget`), `room` the least of it the cache is given
+    /// and what the statement leaves a cache that holds so many bytes as
+    /// the store stands: the cache's room where neither a size nor a room
+    /// is set, and the platform is not read for it.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn within(
+        mut self,
+        room: Option<(u64, impl Fn(u64) -> u64 + Send + Sync + 'static)>,
+    ) -> StoreCipher {
+        if let (Some((least, room)), None, None) = (room, self.cache, &self.room) {
+            self.room = Some((least, Arc::new(move |held| Some(room(held)))));
+        }
         self
     }
 
@@ -550,7 +557,6 @@ impl Clone for StoreCipher {
             beside: self.beside,
             drops_keep: self.drops_keep,
             room: self.room.clone(),
-            stated: self.stated,
         }
     }
 }
@@ -892,15 +898,36 @@ impl Nonces {
     }
 }
 
+/// What `write`, which encrypts under the caller's cipher, answers, with a
+/// panic of that cipher (`Aead::encrypt`) the failure of what was to be
+/// written: it has no other way to say one, and an unwind through a commit
+/// would pass every step that takes a failed write back (`Wal::put_back`),
+/// leaving the batch it closed at the head of the next commit's, whose
+/// checksum no replay then finds.
+#[cfg(feature = "cipher")]
+fn caught<T>(write: impl FnOnce() -> Result<T>) -> Result<T> {
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write));
+    ran.unwrap_or_else(|p| {
+        let why = p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".to_string());
+        Err(Error::other(format!(
+            "the store's cipher panicked as it encrypted: {why}"
+        )))
+    })
+}
+
 /// `plain` sealed under `aead`: `nonce | ciphertext | tag`.
 #[cfg(feature = "cipher")]
-fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Vec<u8> {
+fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(NONCE + plain.len() + TAG);
     out.extend_from_slice(&nonce);
     out.extend_from_slice(plain);
-    let tag = aead.encrypt(&nonce, aad, &mut out[NONCE..]);
+    let tag = caught(|| Ok(aead.encrypt(&nonce, aad, &mut out[NONCE..])))?;
     out.extend_from_slice(&tag);
-    out
+    Ok(out)
 }
 
 /// What `seal` sealed, or nothing where the tag does not hold: zeroed
@@ -1880,41 +1907,36 @@ impl Coming {
     /// last writer's handle from here.
     #[cfg(feature = "cipher")]
     fn bytes(&self) -> u64 {
+        self.sums().1
+    }
+
+    /// What the files still in a writer's hands are to hold, and the part
+    /// of it still to come (`bytes`).
+    pub(crate) fn sums(&self) -> (u64, u64) {
         let mut c = lock(&self.files);
         c.retain(|(f, _)| f.strong_count() > 0);
         c.iter()
             .filter_map(|(f, want)| {
                 let len = f.upgrade()?.metadata().ok()?.len();
-                Some(want.saturating_sub(len))
+                Some((len.max(*want), want.saturating_sub(len)))
             })
-            .sum()
+            .fold((0, 0), |(a, c), (all, left)| (a + all, c + left))
     }
 }
 
-/// The room a store's cache follows where its cipher names no size (`Of`),
+/// The room a store's cache follows where its cipher names no size: the
+/// platform's, or in its place the one a caller's statement leaves
+/// (`StoreCipher::within`) or a test handed it (`StoreCipher::cache_room`),
 /// less what the store's writers have said is coming (`Coming`).
 #[cfg(feature = "cipher")]
-struct PlatformRoom(Of, Arc<Coming>);
-
-/// What a store's room is read from.
-#[cfg(feature = "cipher")]
-enum Of {
-    /// The platform.
-    Platform,
-    /// The memory its caller stated (`Options::stated_room`): this
-    /// store's alone, and nothing the process holds is charged to it.
-    Stated(u64),
-    /// What a test handed it (`StoreCipher::cache_room`).
-    Test(Arc<RoomFn>),
-}
+struct PlatformRoom(Option<StoreRoom>, Arc<Coming>);
 
 #[cfg(feature = "cipher")]
 impl super::pager::Room for PlatformRoom {
     fn read(&self, held: u64) -> Option<u64> {
         let room = match &self.0 {
-            Of::Test(room) => room(held)?,
-            Of::Stated(room) => *room,
-            Of::Platform => PlatformRoom::platform(held)?,
+            Some((_, room)) => room(held)?,
+            None => PlatformRoom::platform(held)?,
         };
         // Less what this store's own writers have said is coming: each
         // store's off its own share.
@@ -1922,22 +1944,21 @@ impl super::pager::Room for PlatformRoom {
     }
     fn floor(&self) -> u64 {
         match &self.0 {
-            Of::Test(_) => 0,
-            Of::Stated(room) => ROOM_FLOOR.min(*room),
-            Of::Platform => ROOM_FLOOR,
+            Some((least, _)) => *least,
+            None => ROOM_FLOOR,
         }
     }
     /// What the cache gives way to at once: this store's announcements,
     /// and beside the platform's room the buffers the process has mapped
     /// -- none of those with a room stated or a test's, since they are every
     /// store's in the process, and beside a room that is one store's alone
-    /// they took its budget to nothing whenever another test mapped a
+    /// they took its budget to nothing whenever another store mapped a
     /// table.
     fn claimed(&self) -> u64 {
         let said = self.1.said.load(Ordering::Relaxed);
         match &self.0 {
-            Of::Test(_) | Of::Stated(_) => said,
-            Of::Platform => super::zfile::buffers_mapped().saturating_add(said),
+            Some(_) => said,
+            None => super::zfile::buffers_mapped().saturating_add(said),
         }
     }
 }
@@ -2784,20 +2805,17 @@ impl Vault {
             #[cfg(test)]
             fail_form: std::sync::atomic::AtomicU8::new(0),
             mapped: Mutex::new(Vec::new()),
-            follows: cipher.cache.is_none() && cipher.room.is_none() && cipher.stated.is_none(),
+            follows: cipher.cache.is_none() && cipher.room.is_none(),
             pager: {
                 let pager = match cipher.cache {
                     Some(bytes) => Pager::new(bytes),
                     None => Pager::following(Box::new(PlatformRoom(
-                        match (&cipher.room, cipher.stated) {
-                            (Some(room), _) => Of::Test(room.clone()),
-                            (None, Some(bytes)) => Of::Stated(bytes),
-                            (None, None) => Of::Platform,
-                        },
+                        cipher.room.clone(),
                         coming.clone(),
                     ))),
                 };
                 pager.started()?;
+                pager.hears(coming.clone());
                 pager.merge_beside(cipher.beside);
                 pager.drops_keep(cipher.drops_keep);
                 pager
@@ -3150,7 +3168,7 @@ impl Vault {
         let aead = self.sealer(&salt)?;
         let mut out = Vec::with_capacity(SALT + NONCE + plain.len() + TAG);
         out.extend_from_slice(&salt);
-        out.extend_from_slice(&seal(&*aead, nonce, aad, plain));
+        out.extend_from_slice(&seal(&*aead, nonce, aad, plain)?);
         Ok(out)
     }
 
@@ -3175,7 +3193,7 @@ impl Vault {
     fn wrap_v2(&self, of: &[u8], key: &Key) -> Result<Wrapped> {
         let mut nonce = [0u8; NONCE];
         drawn(&mut nonce)?;
-        let w = seal(self.store_v2()?, nonce, of, &key.0[..]);
+        let w = seal(self.store_v2()?, nonce, of, &key.0[..])?;
         Ok(Wrapped::read(&w).expect("a wrap is a wrap's length"))
     }
 
@@ -5199,9 +5217,11 @@ impl LogCipher {
         out.extend_from_slice(&nonce);
         out.extend_from_slice(plain);
         let (aad, n) = self.aad(at, len, &self.last);
-        let tag = self
-            .aead
-            .encrypt(&nonce, &aad[..n], &mut out[RECORD_HEAD..]);
+        let tag = caught(|| {
+            Ok(self
+                .aead
+                .encrypt(&nonce, &aad[..n], &mut out[RECORD_HEAD..]))
+        })?;
         out.extend_from_slice(&tag);
         self.last = tag;
         Ok(())
@@ -7473,6 +7493,21 @@ fn link(from: &Path, to: &Path) -> Result<()> {
     }
 }
 
+/// The file at `from` taken out of service: renamed to `dead`, for its
+/// caller to unlink later, and true; or removed now, and false, where the
+/// rename fails or the store is under a cipher. A form file's envelope is
+/// found there by its segment's (`Vault::companion`), so one kept under
+/// another name would be taken back into service, and the unlink of that
+/// name could fall on the envelope of the file built in its place.
+pub(crate) fn put_aside(from: impl AsRef<Path>, dead: &Path) -> bool {
+    let from = from.as_ref();
+    if under(from.parent().unwrap_or(from)).is_none() && rename(from, dead).is_ok() {
+        return true;
+    }
+    let _ = remove_file(from);
+    false
+}
+
 /// `std::fs::remove_file`.
 pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
     door("removes a file");
@@ -9312,6 +9347,25 @@ pub(crate) mod tests {
         assert_eq!(forms(&real), 0);
     }
 
+    /// A stated memory's room carries the least of it the cache is given,
+    /// which stands whatever is coming; a size or a room of the caller's
+    /// own is left as it was.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_stated_room_keeps_its_least() {
+        use super::super::pager::Room;
+        let stated = || Some((3 << 20, |held: u64| held + 1));
+        let coming = Arc::new(Coming::default());
+        let mem = Arc::new(Descriptor::new(memfile().unwrap()));
+        coming.expect(&mem, 1 << 30);
+        let own = cipher(7).within(stated()).room;
+        let room = PlatformRoom(own, coming);
+        assert_eq!((room.read(8), room.floor()), (Some(0), 3 << 20));
+        assert!(cipher(7).cache_bytes(1).within(stated()).room.is_none());
+        let given = cipher(7).cache_room(|_| None).within(stated()).room;
+        assert_eq!(given.map(|(least, _)| least), Some(0));
+    }
+
     /// A room gives way at once to what its store announces: the bytes
     /// said, every one ever, are what the cache's budget is lowered by
     /// between two readings (`Room::claimed`), a test's room carrying its
@@ -9323,8 +9377,9 @@ pub(crate) mod tests {
         use super::super::pager::Room;
         let coming = Arc::new(Coming::default());
         let mem = Arc::new(Descriptor::new(memfile().unwrap()));
-        let fixed: Arc<RoomFn> = Arc::new(|_| Some(1 << 30));
-        let room = PlatformRoom(Of::Test(fixed), coming.clone());
+        let fixed: StoreRoom = (7 << 20, Arc::new(|_| Some(1 << 30)));
+        let room = PlatformRoom(Some(fixed), coming.clone());
+        assert_eq!(room.floor(), 7 << 20, "the room's own least");
         assert_eq!(room.claimed(), 0);
         assert_eq!(room.read(0), Some(1 << 30));
         coming.expect(&mem, 5 << 20);
@@ -9333,8 +9388,8 @@ pub(crate) mod tests {
         // Beside the platform's room: over a room with nothing announced
         // by exactly what was, read where the buffers stood still.
         let (plat, bare) = (
-            PlatformRoom(Of::Platform, coming.clone()),
-            PlatformRoom(Of::Platform, Arc::default()),
+            PlatformRoom(None, coming.clone()),
+            PlatformRoom(None, Arc::default()),
         );
         let over = loop {
             let before = bare.claimed();

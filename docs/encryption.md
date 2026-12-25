@@ -141,11 +141,12 @@ past `cache_bytes` and the chunk has not been read lately. A store runs in
 the cache it is given whatever its size, at the rate of its misses, and an
 `open` decrypts what an open reads of each file, not the store. Unset, the
 cache follows the room: the memory the process may use, less what the
-process itself holds and a margin, read again as the store runs. What the
+process itself holds and a margin, read again as the store runs; or, where
+you state the memory (`Options::memory_budget`), what that leaves beside the
+unsealed writes and the block cache's share. What the
 store holds in plaintext is memory the kernel cannot take back, as it can
 take back a plain store's page cache, so the store gives way itself as the
-process grows. Where the store's memory is stated (`Options::memory_budget`),
-the cache is that less a margin, whatever the process holds. A size you set is held whatever the process does beside it,
+process grows. A size you set is held whatever the process does beside it,
 except while one read holds more than it: what a read is lent stays until
 the read ends or rests, and a key's values are read in one piece, so a key
 whose values outrun the cache holds it past its size for that read. A scan,

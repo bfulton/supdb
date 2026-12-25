@@ -92,6 +92,19 @@
 #            segment on its checks. The stride group's binaries. Its
 #            own group for the stride group's reason: a switch only a
 #            hand ran holds nothing between two hand runs
+#   firstread
+#            on the library built with its cipher, as stride is: the tests
+#            again with their stores' key sections checked as they are read
+#            (`KeyCheck::AtFirstRead`): every test that takes its options
+#            from tests/common, under SUPDB_TEST_FIRST_READ, but the tests
+#            of a check made at the open, which say so; held to a count that
+#            a store of tests/db.rs's and one of tests/durable.rs's opened on
+#            its checks; and bounded seed ranges of the differential fuzz
+#            with the `z` store checked so (ZFUZZ_KEYCHECK), in the block
+#            form, in the stride form and as the shapes are drawn, each
+#            failing a range whose reopens left no segment on its checks or
+#            returned none to the plain mapping. The test group's binaries. Not in the
+#            default set: it runs after a merge
 #   lint     clippy at -D warnings, for this host and for the macOS target,
 #            each with the cipher and without, for the library over musl, and
 #            for the library as it ships, without the tests' seams and
@@ -344,7 +357,7 @@ DEV="unit perf=5m"
 UNIT_SECONDS=60
 UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
 CI="unit lint wasm ships lists test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs perf=20m"
-MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan asan miri msrv cost perf"
+MAIN="build test stride onefile firstread cipher lint wasm ships bench lists loom tsan asan miri msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
   shift 3
@@ -662,6 +675,35 @@ for g in $groups; do
         ZFUZZ_KEYCHECK=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
       cipher_ran onefile "TMPDIR=$one_tmp SUPDB_TEST_ONEFILE=1"
       rm -rf "$one_tmp"
+      ;;
+    firstread)
+      say "firstread"
+      # On the library built with its cipher, as the stride group is.
+      # The library's own tests take no option from the switch.
+      # shellcheck disable=SC2046
+      SUPDB_TEST_FIRST_READ=1 cargo test --profile checked --features cipher --no-fail-fast \
+        $(targets_but fuzz)
+      # The count that the switch reached the two helpers the tests build
+      # their stores on (tests/common, and tests/durable.rs's `base`), asked
+      # for by name, so a helper gone back to the default fails here and not
+      # by holding nothing.
+      out=$(SUPDB_TEST_FIRST_READ=1 cargo test --profile checked --features cipher \
+        --test db --test durable the_stores_here_are_checked_as_they_are_read_under_the_switch \
+        -- --exact 2>&1) || {
+        printf '%s\n' "$out"
+        exit 1
+      }
+      [ "$(printf '%s\n' "$out" |
+        grep -c "^test the_stores_here_are_checked_as_they_are_read_under_the_switch \.\.\. ok")" = 2 ] || {
+        echo "firstread: the two counts of stores opened on their checks did not run" >&2
+        exit 1
+      }
+      fuzz_seeds fuzz_range cipher ZFUZZ_KEYCHECK=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
+      fuzz_seeds fuzz_range cipher ZFUZZ_KEYCHECK=1 ZFUZZ_ZPAGES=1 \
+        ZFUZZ_FROM=0 ZFUZZ_TO=24
+      fuzz_seeds fuzz_range cipher ZFUZZ_KEYCHECK=1 ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 \
+        ZFUZZ_FROM=0 ZFUZZ_TO=24
+      cipher_ran firstread SUPDB_TEST_FIRST_READ=1
       ;;
     lint)
       say "lint"

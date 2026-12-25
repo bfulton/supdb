@@ -418,12 +418,26 @@ pub(super) fn zbuild_hold_wait(
     bit: u8,
     life: Option<&Life>,
 ) -> bool {
+    zbuild_hold_wait_unless(hold, bit, life, None)
+}
+
+/// `zbuild_hold_wait`, which a build cancelled under the hold leaves: it
+/// ends at its first look at the flag, and one parked beyond its cancel
+/// kept a test from holding the build after it.
+pub(super) fn zbuild_hold_wait_unless(
+    hold: &std::sync::atomic::AtomicU8,
+    bit: u8,
+    life: Option<&Life>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
     if hold.load(AtomicOrdering::Acquire) & bit == 0 {
         return false;
     }
     hold.fetch_or(bit << ZHOLD_WAITING, AtomicOrdering::AcqRel);
     let mut died = false;
-    while hold.load(AtomicOrdering::Acquire) & bit != 0 {
+    while hold.load(AtomicOrdering::Acquire) & bit != 0
+        && !cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire))
+    {
         if life.is_some_and(Life::dead) {
             died = true;
             break;
@@ -557,13 +571,13 @@ impl MaintJob {
 /// the table it writes out -- the frozen one, or the live one a `sync`
 /// handed without a freeze (`Db::hand_tail`) -- which the readable
 /// landing retires from the front of the frozen list or from the live
-/// slot, whichever holds it; and the WAL and the temp name the durable
-/// landing retires. `draining` books the wait as a flush's.
+/// slot, whichever holds it, and lets go of; and the WAL and the temp
+/// name the durable landing retires. `draining` books the wait as a flush's.
 pub(super) struct SealJob {
     pub(super) handle: SealHandle,
     pub(super) readable: std::sync::Arc<SealReadable>,
     pub(super) landed: bool,
-    pub(super) table: std::sync::Arc<MemTable>,
+    pub(super) table: Option<std::sync::Arc<MemTable>>,
     pub(super) wal: Vec<PathBuf>,
     pub(super) tmp: Option<PathBuf>,
     pub(super) draining: bool,
@@ -635,6 +649,19 @@ pub(super) const IDLE_FOREVER: std::time::Duration = std::time::Duration::from_s
 /// sleeps, so that a store under reads wakes it about once a period,
 /// through the read that finds it asleep, and not once a read.
 pub(super) const SHORT_LOOK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The longest the segment work sleeps while the controller watches the
+/// store (`Maint::fall_asleep`): how late a store at rest may take the
+/// first reading that finds it no longer short, the readings that confirm
+/// it coming the shortest rest apart (`ZSelect::calming`).
+pub(super) const WATCH_REST_MAX: std::time::Duration = std::time::Duration::from_secs(64);
+
+/// Such a sleep after one of `last` that no read ended: twice as long, so
+/// that what the selector waits a time for comes late by no more than
+/// about the time it waited.
+pub(super) fn watch_rest_after(last: std::time::Duration) -> std::time::Duration {
+    (last * 2).clamp(SHORT_LOOK_PERIOD, WATCH_REST_MAX)
+}
 
 /// Who `Shared::slot_watching` tells of a slot's fdatasync
 /// (`Maint::slot_synced`): a test (`Db::watch_slot_writes`), and a store
@@ -1220,6 +1247,14 @@ pub(super) enum Promotion {
     NoLinks,
 }
 
+/// A promotion linked and not yet published (`Maint::link_promoted`).
+pub(super) struct Linked {
+    /// The live set with each promoted segment in its place.
+    pub(super) segs: Vec<std::sync::Arc<Seg>>,
+    /// Each segment replaced, and the one in its place.
+    pub(super) replaced: Vec<(std::sync::Arc<Seg>, std::sync::Arc<Seg>)>,
+}
+
 /// A merge, or a promotion, that failed and may be made yet: its inputs,
 /// a promotion's the partition and the pieces it renames, none planned
 /// again before `until`, and the span that was waited, doubled at each
@@ -1235,6 +1270,15 @@ pub(super) struct FailedMerge {
 /// failure and at most.
 pub(super) const MERGE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const MERGE_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(64);
+
+/// The room the store's ask for form files was held to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AskedInto {
+    /// The budget (`Maint::z_rewarm_look`).
+    Budget,
+    /// The budget and its margin (`Maint::z_cross`).
+    ColdRoom,
+}
 
 pub(super) struct Maint {
     /// Its view of the store: a slot of the engine's own, pinned for each
@@ -1304,6 +1348,11 @@ pub(super) struct Maint {
     /// The store's scan count at the loop's last idle look
     /// (`Options::merge_plan_idle`).
     pub(super) idle_life: u64,
+    /// The generation the last idle plan looked at and when, where it
+    /// started nothing: the next would find the same until the generation
+    /// moves, a merge is started or joined, which clears this, or a failed
+    /// one's inputs are due again (`Maint::idle_settled`).
+    pub(super) idle_none: Option<(u64, std::time::Instant)>,
     /// WAL files whose records no segment has been *named* as covering
     /// yet. One rule governs every one of them: a WAL may be deleted only
     /// after the manifest names a segment that covers its records. The
@@ -1464,6 +1513,9 @@ pub(super) struct Maint {
     /// at the last model reading, for the rate.
     pub(super) zsel: zselect::ZSelect,
     pub(super) z_auto: bool,
+    /// When a store with no controller last read its memory limit
+    /// (`Maint::limit_look`).
+    pub(super) limit_looked: Option<std::time::Instant>,
     pub(super) z_trace: bool,
     /// A line on stderr at every merge's start and landing, on the
     /// monotonic clock the suite's lag marks print (`SUPDB_MERGE_TRACE`):
@@ -1489,6 +1541,18 @@ pub(super) struct Maint {
     /// How many of the loop's looks at itself in a row have found nothing
     /// in flight and nothing owed (`Maint::second_look`).
     pub(super) quiet_looks: u32,
+    /// The length of the last sleep of a store watched, nothing where a
+    /// read or having nothing to watch has ended the run of them
+    /// (`watch_rest_after`).
+    pub(super) watch_rest: std::time::Duration,
+    /// The state's generation, its log's committed length and the caches'
+    /// bytes at the last look at what is resident (`trim_ask`), and whether
+    /// that look found them moved with a trim's worth resident: the clock's
+    /// to look at again (`clock_due`).
+    pub(super) trim_stands: Option<(u64, usize, usize)>,
+    pub(super) trim_clock: bool,
+    /// When `trim_ask` last looked.
+    pub(super) trim_last: Option<std::time::Instant>,
     /// The last quiet sweep left something a read in flight holds, and
     /// the park it asked for is a look again at the floor, no sleep
     /// (`fall_asleep`).
@@ -1508,6 +1572,24 @@ pub(super) struct Maint {
     pub(super) z_census_on: bool,
     pub(super) z_census_last: ZCensusSums,
     pub(super) z_census_refaults: Option<u64>,
+    /// The pages of forms given up whose room the page cache has yet to
+    /// fill (`Maint::z_refilling`).
+    pub(super) z_refill: u64,
+    /// Whether the misfit was those forms' own bytes when they were given
+    /// up (`z_misfit_caches`; `zselect::Input::cures`).
+    pub(super) z_refill_cures: bool,
+    /// The step that last had a page of them come, none until the next one.
+    pub(super) z_refill_came: Option<std::time::Duration>,
+    /// The upkeep's passes and the first step that read the count there,
+    /// and the store's scans at the last step
+    /// (`Maint::z_faults_are_the_caches`).
+    pub(super) z_kept: (u64, std::time::Duration),
+    /// What point reads waited on the block cache's faults against what
+    /// scans paid back, and the blocks walked at the last step.
+    pub(super) z_lately: Lately,
+    pub(super) z_walked: u64,
+    /// `ZEvents::read_waits` then.
+    pub(super) z_waited: u64,
     pub(super) z_census_slots: Vec<u64>,
     /// Whether the last decision wanted builds (`Decision::build`); the
     /// sample job in flight, with the generation it was started at and
@@ -1530,6 +1612,30 @@ pub(super) struct Maint {
     /// Whether the controller leaves the store raw at the census by its
     /// last steps (`heads_left_raw`): what `z_heads_look` copies heads on.
     pub(super) z_leaves_raw: bool,
+    /// The look at the page cache's unused room (`Maint::fill_look`):
+    /// whether the platform counts the cache against a limit, the steps the
+    /// next count of the files' pages is put off by and the bytes the last
+    /// one found held, and the process's major faults as the last look read
+    /// them.
+    pub(super) fill_bounded: bool,
+    pub(super) fill_wait: u32,
+    pub(super) fill_refused: u64,
+    pub(super) fill_faults: u64,
+    /// Whether the writer committed since the step before, by the live
+    /// table's log as that step found it, and nobody read in it: no commit
+    /// of it found a read since the one before (`Shared::commits_read`, as
+    /// that step found it), none came since the last
+    /// (`Shared::write_quiet`), and no handle holds a snapshot, whose reads
+    /// no commit finds. A load, beside which one build ahead runs and not
+    /// two.
+    pub(super) z_loading: bool,
+    pub(super) z_commits_read: u64,
+    /// The segments left the kernel's advice for a stretch of commits with
+    /// no read between, and where the next step of it begins
+    /// (`Maint::quiet_look`).
+    pub(super) quiet: Vec<std::sync::Weak<Seg>>,
+    pub(super) quiet_at: usize,
+    pub(super) z_log_mark: usize,
     /// Whether the misfit the model last read is the block cache's own
     /// bytes (`z_misfit_is_the_caches`): with no point read near, the
     /// store reads as left raw for `z_heads_look` all the same.
@@ -1581,9 +1687,14 @@ pub(super) struct Maint {
     /// Whether the store's look past that line has swapped the partitions
     /// built ahead under it (`Maint::z_cross`): once a store.
     pub(super) z_crossed: bool,
+    /// The form files have been retired at a retention's end, once or more
+    /// (`Maint::z_prebuild_next`).
+    pub(super) z_retired: bool,
     /// The store has asked the kernel for form files since a settle last
-    /// waited for them.
-    pub(super) z_ask_pending: bool,
+    /// waited for them: the next settle's to wait out, and no work that
+    /// keeps the thread awake (`Maint::idle_now`). With it the widest room
+    /// an ask of them was made into.
+    pub(super) z_ask_pending: Option<AskedInto>,
     /// The block builds collected: their form files' and ordered indexes'
     /// bytes, and what their partitions would take in the stride form. What
     /// `Maint::z_block_no_smaller` reads.
@@ -1767,12 +1878,24 @@ impl std::ops::Deref for Maint {
 }
 
 /// `old`, replaced in the state pointer by its caller, retired at an epoch
-/// the bump makes and freed once no reader is pinned before it.
+/// the bump makes and freed once no pin reaches it (`Pins::holds`). Forms it
+/// holds with the store's given up are memory a trim is owed for, once the
+/// state is freed (`Shared::trim_swept`): the look that drops what a landing
+/// carried (`Reader::give_up_carried`) reads the state that stands.
 pub(super) fn retire_state(shared: &Shared, old: *mut State) {
+    // SAFETY: the caller's until it is retired below.
+    let bytes = unsafe { &*old }.forms_bytes.load(AtomicOrdering::Relaxed);
     // SAFETY: the caller swapped it out of the state pointer and owns it.
-    retire_in(&shared.readers, &shared.retired, unsafe {
-        Box::from_raw(old)
-    });
+    let old = unsafe { Box::from_raw(old) };
+    retire_in(&shared.readers, &shared.retired, old.born, old);
+    // Owed once the state is on the list, where a look finds it, and looked
+    // at then: its reader may have left before the bytes were owed.
+    if bytes > 0 && shared.outran() {
+        shared.owe_trim(bytes);
+        #[cfg(test)]
+        AT_TRIM_OWED.with_borrow(|f| f.iter().for_each(|f| f(shared)));
+        shared.trim_swept();
+    }
     shared.owe();
 }
 
@@ -1830,6 +1953,7 @@ impl Shared {
         if end != QuietEnd::Nothing {
             IdleCounts::add(&self.idle.quiet_sweeps);
         }
+        self.trim_swept();
         end
     }
 }
@@ -1860,7 +1984,7 @@ impl<T> QuietList for RetireList<T> {
         RetireList::len_quiet(self)
     }
     fn sweep_past(&self, rd: &Readers) {
-        self.sweep(|low| rd.oldest_for(low));
+        self.sweep(rd);
     }
 }
 
@@ -1878,7 +2002,8 @@ impl<T> QuietList for RetireList<T> {
 /// `Readers::read_in_flight`). Where no read stands, every list is swept
 /// once more: a read whose pin held something at the first sweep and has
 /// ended since is past it now, and a pin taken since is at an epoch past
-/// everything that waits. `hold` is a test's seam between the first sweep
+/// everything that waits, a look of a snapshot's handle among them
+/// (`Reader::reach`). `hold` is a test's seam between the first sweep
 /// and the look at the pins.
 pub(super) fn sweep_quiet_lists(
     rd: &Readers,
@@ -2080,6 +2205,21 @@ pub(super) fn write_is_out(s: &Slot, word: &crate::sync::AtomicBool) -> bool {
 /// only snapshots' pins sleeps on (`sweep_quiet_lists`).
 pub(super) fn release_and_sweep(rd: &Readers, s: &Slot, lists: &[&dyn QuietList]) {
     rd.unpin_snapshot(s);
+    sweep_waiting(rd, lists);
+}
+
+/// A snapshot taken inside an operation, at that operation's end
+/// (`Reader::snapshot_ends`): its slot moved to what the snapshot holds
+/// alone, and what waited for the operation's pin past that swept, as a
+/// release sweeps, since a quiet sweep that found it held sleeps on it.
+pub(super) fn move_and_sweep(rd: &Readers, s: &Slot, to: (u64, u64), lists: &[&dyn QuietList]) {
+    rd.move_up_at(s, to);
+    sweep_waiting(rd, lists);
+}
+
+/// Each list with anything in it swept, its length read sequentially
+/// consistent after its caller's store of a pin.
+fn sweep_waiting(rd: &Readers, lists: &[&dyn QuietList]) {
     for l in lists {
         if l.len_quiet() > 0 {
             l.sweep_past(rd);
@@ -2114,18 +2254,21 @@ pub(super) fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
 /// at (`Readers::read_in_flight`): an item pushed at the epoch past the
 /// current one before its bump is held by a pin at the current one, which
 /// that count passes over, and the thread slept on it.
-pub(super) fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+/// `born` is the epoch the item was published at, or one before it, or
+/// `REACHED_OPEN`.
+pub(super) fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, born: u64, item: T) {
     let tag = readers.bump();
-    list.push(tag, item);
+    list.push(born, tag, item);
 }
 
 /// `item`, which its caller has just replaced in what readers follow,
 /// retired at an epoch the bump makes -- one no reader that pins from here
 /// on is below -- and the list swept past every pin.
-pub(super) fn retire_in<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+/// `born` is `retire_bumped`'s.
+pub(super) fn retire_in<T>(readers: &Readers, list: &RetireList<T>, born: u64, item: T) {
     let tag = readers.bump();
-    list.push(tag, item);
-    list.sweep(|low| readers.oldest_for(low));
+    list.push(born, tag, item);
+    list.sweep(readers);
 }
 
 /// `p` published over `cur` in what readers follow, or nothing where

@@ -451,13 +451,15 @@ A segment (`seg-`, `par-` and `pcs-` files, and a finished run) is one file:
 | Region | Start | Length |
 |---|---|---|
 | Superblock page | 0 | 4096 |
-| Key section, its checksum row last | `key_off` = 4096 | superblock field 4 |
-| Data blocks, in table order, unpadded | right after the key section | each block's stored length |
+| Data blocks 0 to `m` − 1, in table order, each at its table offset, up to 7 zero bytes between two of them | 4096 | each block's stored length |
+| Zero padding | | to a multiple of 8 |
+| Key section, its checksum row last | `key_off` | superblock field 4 |
+| Data blocks `m` to the last, in table order, unpadded | right after the key section | each block's stored length |
 | Zero padding | | to a multiple of 8 |
 | Block table | `blk_off` | `16 + 96·nblocks` |
 | End of file | superblock field 12 | |
 
-Every segment a store writes has this order, called *records first*, but for a store opened with `Options::inline_bytes` at 0, whose segments are blocks first. Section 6.13 gives that shape and the others a reader accepts.
+Every segment a store writes has this order. `m` is 0, and `key_off` 4096, in a run and in a segment whose blocks, as it was written, never came to more than both its records and the lesser of a mebibyte and sixteen times the block size: this order is called *records first*. A store opened with `Options::inline_bytes` at 0 writes its segments blocks first. No field names `m`: a reader takes each region from its offset. Section 6.13 gives the other shapes a reader accepts.
 
 ### 6.1 Superblock page
 
@@ -485,7 +487,7 @@ Each superblock slot holds 16 `u64` fields followed by a magic and a checksum:
 | 0 | 8 | u64 | 0 `generation` | 1 in a store's segments | Picks the slot. |
 | 8 | 8 | u64 | 1 `history_from` | = generation | Ignored. |
 | 16 | 8 | u64 | 2 `timestamp` | Unix time in seconds | Bound into the form file (section 9.1). |
-| 24 | 8 | u64 | 3 `key_off` | 4096 | Used. |
+| 24 | 8 | u64 | 3 `key_off` | 4096, or past the blocks ahead of the section | Used. |
 | 32 | 8 | u64 | 4 `key_stored` | Key section length, checksum row included | Used. |
 | 40 | 8 | u64 | 5 `key_uncompressed` | = field 4 | Must equal field 4. |
 | 48 | 8 | u64 | 6 `blk_off` | Block table offset, a multiple of 8 | Used. |
@@ -910,7 +912,7 @@ The finished file is linked under a `seg-`, `pcs-` or `par-` name, and gets its 
 | 40 | 8 | u64 | `facts_at` | 0, or `64 + 8n` when facts follow | Both facts words 0: no facts. |
 | 48 | 8 | u64 | `facts_len` | 0, or the facts' length | Otherwise `facts_at == 64 + 8n` and `facts_at + facts_len == length − 4`. |
 | 56 | 8 | u64 | `source` | `(1 << 32) \| row CRC` of the segment (section 6.10) | Must equal it as a whole `u64`. |
-| 64 | 8·`n` | u64 **big-endian** | heads | Head of the key of each rank | Used. |
+| 64 | 8·`n` | u64 **big-endian** | heads | Head of the key of each rank | In order: none below the one before it, and none equal to it when `uniform` is not 0. Asked when a store is opened, and not under a cipher, whose envelope is checked. |
 | 64 + 8n | `facts_len` | | facts | Section 8.1 | |
 | length − 4 | 4 | u32 | `crc` | CRC-32C of bytes `[0, length − 4)` | Must match. |
 
@@ -1160,7 +1162,7 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | segment | Gaps between key-section regions | 0 | ignored, under a checksum |
 | segment | Fence pad up to the next region | 0 | ignored, under a checksum |
 | segment | `Ext.last` | Set | used only to read the last value; not checked against the run |
-| segment | Zero pad before the block table | 0 | ignored, under the rule below |
+| segment | Zero pads between two blocks, before the key section and before the block table | 0 | ignored, under the rule below |
 | segment | Block entry `cap` | = `stored` | ignored, under the rule below |
 | segment | Block entry flags bit 0 | 0 | ignored, under the rule below |
 | segment | Block entry flags bits 3-7 | 0 | ignored, under the rule below |

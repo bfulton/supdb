@@ -162,7 +162,7 @@ fn a_store_in_one_file_reads_as_itself_and_keeps_no_segment_under_a_name() {
         // Closed and opened with nothing asked: the store says how it is
         // kept, not the options.
         db.close().unwrap();
-        let db = Db::open(&d, Options::default()).unwrap();
+        let db = Db::open(&d, common::defaults()).unwrap();
         let c = db.stats().one.expect("a store in one file");
         // The table is of the slot the open took: what that slot names
         // waits for a later one before its room is another file's.
@@ -551,7 +551,7 @@ fn a_checkpoint_of_a_store_in_one_file_is_a_store_of_files() {
     }
     db.close().unwrap();
     std::fs::remove_dir_all(&d).unwrap();
-    let copy = Db::open(&cp, Options::default()).unwrap();
+    let copy = Db::open(&cp, common::defaults()).unwrap();
     assert!(copy.stats().one.is_none());
     assert_eq!(dump(&copy), at);
 }
@@ -1040,7 +1040,7 @@ fn a_store_under_a_cipher_is_kept_in_one_file_and_reads_as_itself() {
         // how it is kept.
         let opened = Options {
             encryption: supdb::Encryption::Cipher(cipher(21)),
-            ..Options::default()
+            ..common::defaults()
         };
         let db = Db::open(&d, opened).unwrap();
         let c = db.stats().one.expect("a store in one file");
@@ -1055,7 +1055,7 @@ fn a_store_under_a_cipher_is_kept_in_one_file_and_reads_as_itself() {
         let before = listing(&d);
         let wrong = Options {
             encryption: supdb::Encryption::Cipher(cipher(22)),
-            ..Options::default()
+            ..common::defaults()
         };
         let e = Db::open(&d, wrong).err().expect("a wrong key").to_string();
         assert!(e.contains("does not open the store"), "{e}");

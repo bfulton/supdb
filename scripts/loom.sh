@@ -28,6 +28,27 @@
 #   the publish       the compare-and-swap an unconditional swap
 #                     (`publish_over`): two publishers both replace the
 #                     state one of them read, which is retired twice;
+#   a snapshot's end  the end left in the slot by a release
+#                     (`Readers::unpin_snapshot`): the pin of the slot's next
+#                     snapshot stands under it, and the sweep frees the state
+#                     that one loaded;
+#                     and its store as it is taken away a release
+#                     (`Readers::reopen_at`): the operation loads what a
+#                     sweep that read the end still there frees;
+#   a move            the pin read after the state it is for
+#                     (`Readers::pin_past`): a retirement between the two
+#                     is tagged at the pin, and the sweep frees the state;
+#                     and the sweep after the move gone
+#                     (`move_and_sweep`): what the operation held beside
+#                     its snapshot stands with the snapshot;
+#   a look's pin      its store a release (`Readers::pin_at`): the quiet
+#                     sweep reads past a snapshot's look, whose end sweeps
+#                     nothing, and sleeps on what it holds;
+#   a cursor's going  the end said gone with the first of two cursors, and
+#                     with the last but not taken out of the slot
+#                     (`cursor_end_gone`): a look under the handle's own
+#                     pin at a word replaced past its end reads what the
+#                     sweep, which found the end, freed;
 #   a stripe's hold   the reader's second reading of the lock gone
 #                     (`seq_kept`), and the writer's test for a hold taken
 #                     gone (`shared_lock`): a torn copy kept, two holds at
@@ -55,6 +76,20 @@
 #                     alone passes: the holder's splice reads the later
 #                     sweep's take of the head, a release while the take
 #                     is sequentially consistent, and the count before it;
+#   a pin asked first a sweep's look for the pin that stood at the last one
+#                     taken before the sweep is counted
+#                     (`RetireList::sweep`): two leaves each read
+#                     the other's pin standing and the item stands;
+#   a take back       the sweep after it gone (`RetireList::take_back`): the
+#                     leave's sweep found the list in the take's hands and
+#                     left its part, and the item it held stands;
+#   the birth         an item taken back whatever it was retired as published
+#                     at (`RetireList::take_back`): retired again by its
+#                     later owner's birth it is past the end of the snapshot
+#                     that reads it, and the next sweep frees it;
+#   given             the close's look at what was handed over before it
+#                     says it closes (`Freer::close`): what is handed over
+#                     between them is left to a thread that is gone;
 #   a close           the flag relaxed and the bump relaxed at a scan's close
 #                     (`close_to_writes`): a write that read the table open
 #                     beside a close that read its pin out. The flag
@@ -75,6 +110,17 @@
 #                     unset, and the slot is empty behind it;
 #   the stop's order  the answer swapped in before the flag is raised: a
 #                     commit takes the answer and reads the flag unset;
+#   the filing        the waiter taken before what is filed is told
+#                     (`tell_and_take`): a commit names itself behind the
+#                     swap, reads the old count and waits for a word
+#                     already given;
+#   the refusal       a failed piece's bit set before the damage is kept
+#                     (`flatindex::refuse_piece`), and the bit read with
+#                     nothing acquired (`flatindex::piece_refused`): a read
+#                     refused the piece finds no damage at its end;
+#   the mark          the count that names a commit's mark stored relaxed
+#                     (`CommitMarks::put`): a read under the mark a dropped
+#                     batch moved finds the head it had put back before;
 #   the telling       the fence before a fill's telling gone
 #                     (`pager::tell`): the fill reads the flag still set
 #                     while the evictor's look reads the count without it;
@@ -153,13 +199,24 @@ db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind
 db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind
+db::loom_models::a_snapshots_end_is_gone_before_the_next_ones_pin
+db::loom_models::a_snapshots_looks_at_what_is_replaced_in_place_hold_what_they_load
+db::loom_models::a_look_past_a_cursors_going_holds_what_it_loads
+db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone
 db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
 db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind
+db::loom_models::a_leave_that_reads_no_list_beside_another_leaves_nothing_behind
+db::loom_models::an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind
+db::loom_models::an_item_a_later_owner_asks_for_is_held_for_the_readers_of_the_first
+db::loom_models::what_is_handed_over_beside_a_close_is_freed_by_one_of_the_two
 db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_look_beside_a_publish_trims_what_it_read
 db::loom_models::a_stop_beside_an_error_that_waits_is_heard
+db::loom_models::a_commit_that_waits_beside_the_word_of_its_filing_is_woken_or_reads_it
+db::loom_models::a_read_a_failed_piece_refuses_finds_the_damage
+db::loom_models::a_read_beside_a_dropped_batch_never_reads_its_chunk
 db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other
 db::pager::loom_models::an_envelopes_set_or_an_advice_reads_the_other
 "
@@ -337,36 +394,30 @@ EOF
 
 red bumped src/db.rs db::loom_models::a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind \
   "a retired state left behind past every pin" <<'EOF'
-fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, born: u64, item: T) {
     let tag = readers.bump();
-    list.push(tag, item);
+    list.push(born, tag, item);
 }
 =>
-fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, born: u64, item: T) {
     let tag = readers.epoch.load(AtomicOrdering::SeqCst) + 1;
-    list.push(tag, item);
+    list.push(born, tag, item);
 }
 EOF
 
 red oldest src/db.rs db::loom_models::a_pin_holds_what_it_read_beside_another_reader \
   "Causality violation" <<'EOF'
-        for (i, s) in self.slots.first().iter().enumerate() {
-            let v = s.epoch.load(AtomicOrdering::SeqCst);
-            if v != 0 && v < low.0 {
+        let v = s.epoch.load(AtomicOrdering::SeqCst);
+        if v != 0 && v < self.oldest {
 =>
-        for (i, s) in self.slots.first().iter().enumerate() {
-            let v = s.epoch.load(AtomicOrdering::SeqCst);
-            if v != 0 && low.0 == u64::MAX {
+        let v = s.epoch.load(AtomicOrdering::SeqCst);
+        if v != 0 && self.oldest == u64::MAX {
 EOF
 
 red release src/db.rs db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind \
   "a retired state left behind past every pin" <<'EOF'
     rd.unpin_snapshot(s);
-    for l in lists {
-        if l.len_quiet() > 0 {
-            l.sweep_past(rd);
-        }
-    }
+    sweep_waiting(rd, lists);
 =>
     rd.unpin_snapshot(s);
     let _ = lists;
@@ -375,10 +426,80 @@ EOF
 red walk src/db.rs db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read \
   "Causality violation" <<'EOF'
         if self.slots.grew() {
-            let past = self.walk_past();
+            self.walk_past(&mut pins);
 =>
         if !self.slots.grew() && self.slots.grew() {
-            let past = self.walk_past();
+            self.walk_past(&mut pins);
+EOF
+
+red end src/db.rs db::loom_models::a_snapshots_end_is_gone_before_the_next_ones_pin \
+  "a pinned reader read a freed state" <<'EOF'
+        pager::debug_pinned(false);
+        s.upto.store(u64::MAX, AtomicOrdering::SeqCst);
+=>
+        pager::debug_pinned(false);
+EOF
+
+red reopen src/db.rs db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone \
+  "a pinned reader read a freed state" <<'EOF'
+        s.upto.store(u64::MAX, AtomicOrdering::SeqCst);
+        let _ = self.epoch.load(AtomicOrdering::SeqCst);
+=>
+        s.upto.store(u64::MAX, AtomicOrdering::Release);
+        let _ = self.epoch.load(AtomicOrdering::SeqCst);
+EOF
+
+red move-pin src/db.rs db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone \
+  "a pinned reader read a freed state" <<'EOF'
+        (pin, self.epoch.load(AtomicOrdering::SeqCst))
+=>
+        let e = self.epoch.load(AtomicOrdering::SeqCst);
+        (e.max(pin), e)
+EOF
+
+red move-sweep src/db.rs db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone \
+  "left behind past the move" <<'EOF'
+    rd.move_up_at(s, to);
+    sweep_waiting(rd, lists);
+=>
+    rd.move_up_at(s, to);
+    let _ = lists;
+EOF
+
+red look-pin src/db.rs db::loom_models::a_snapshots_looks_at_what_is_replaced_in_place_hold_what_they_load \
+  "a retired state left behind past every pin" <<'EOF'
+        loop {
+            let e = self.epoch.load(AtomicOrdering::SeqCst);
+            s.epoch.store(e, AtomicOrdering::SeqCst);
+=>
+        loop {
+            let e = self.epoch.load(AtomicOrdering::SeqCst);
+            s.epoch.store(e, AtomicOrdering::Release);
+EOF
+
+red cursor-first src/db.rs db::loom_models::a_look_past_a_cursors_going_holds_what_it_loads \
+  "Causality violation" <<'EOF'
+    if left > 0 {
+        return false;
+    }
+    rd.reopen_at(s);
+    true
+=>
+    if left == 0 {
+        rd.reopen_at(s);
+    }
+    true
+EOF
+
+red cursor-last src/db.rs db::loom_models::a_look_past_a_cursors_going_holds_what_it_loads \
+  "Causality violation" <<'EOF'
+    rd.reopen_at(s);
+    true
+}
+=>
+    let _ = (rd, s);
+    true
+}
 EOF
 
 red relook src/db.rs db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind \
@@ -431,12 +552,64 @@ EOF
 red later-sweep src/db.rs db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind \
   "an item left behind past every pin" <<'EOF'
         let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        if !asked && self.all_held(pins) {
+            pins.answered();
+            return false;
+        }
         loop {
             let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::SeqCst);
 =>
         let mut said = self.asks.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        if !asked && self.all_held(pins) {
+            pins.answered();
+            return false;
+        }
         loop {
             let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::Acquire);
+EOF
+
+red asked-first src/db.rs db::loom_models::a_leave_that_reads_no_list_beside_another_leaves_nothing_behind \
+  "an item left behind past every pin" <<'EOF'
+        let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        if !asked && self.all_held(pins) {
+            pins.answered();
+            return false;
+        }
+=>
+        if !asked && self.all_held(pins) {
+            pins.answered();
+            return false;
+        }
+        let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+EOF
+
+red take-back src/db.rs db::loom_models::an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind \
+  "an item left behind past every pin" <<'EOF'
+            p = next;
+        }
+        self.sweep(pins);
+        found
+=>
+            p = next;
+        }
+        let _ = pins;
+        found
+EOF
+
+red birth src/db.rs db::loom_models::an_item_a_later_owner_asks_for_is_held_for_the_readers_of_the_first \
+  "Causality violation: Concurrent read and write accesses" <<'EOF'
+if found.is_none() && n.born == born && want(&n._item) {
+=>
+if found.is_none() && n.born <= born && want(&n._item) {
+EOF
+
+red given src/db.rs db::loom_models::what_is_handed_over_beside_a_close_is_freed_by_one_of_the_two \
+  "handed over and freed by neither" <<'EOF'
+        self.open.store(false, AtomicOrdering::Release);
+        last();
+=>
+        last();
+        self.open.store(false, AtomicOrdering::Release);
 EOF
 
 red close src/db.rs db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for \
@@ -460,6 +633,15 @@ red nests src/db.rs db::loom_models::a_write_inside_a_read_beside_a_freeze_reads
 }
 =>
 }
+EOF
+
+red mark src/db.rs db::loom_models::a_read_beside_a_dropped_batch_never_reads_its_chunk \
+  "a dropped chunk read as a commit's" <<'EOF'
+        m.wm.store(wm, AtomicOrdering::Release);
+        self.count.store(n, AtomicOrdering::Release);
+=>
+        m.wm.store(wm, AtomicOrdering::Relaxed);
+        self.count.store(n, AtomicOrdering::Relaxed);
 EOF
 
 red look src/db.rs db::loom_models::a_look_beside_a_publish_trims_what_it_read \
@@ -489,6 +671,34 @@ red stop-order src/db.rs db::loom_models::a_stop_beside_an_error_that_waits_is_h
     let over = slot.swap(answer(), AtomicOrdering::AcqRel);
     stopped.store(true, AtomicOrdering::Release);
     over
+EOF
+
+red filed src/db.rs db::loom_models::a_commit_that_waits_beside_the_word_of_its_filing_is_woken_or_reads_it \
+  "a commit left waiting for a word already told" <<'EOF'
+    filed.store(lent, AtomicOrdering::Release);
+    waiter.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel)
+=>
+    let w = waiter.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
+    filed.store(lent, AtomicOrdering::Release);
+    w
+EOF
+
+red refusal src/flatindex.rs db::loom_models::a_read_a_failed_piece_refuses_finds_the_damage \
+  "a read of a refused piece found no damage" <<'EOF'
+    keep();
+    let _ = failed.compare_exchange(0, p as u64 + 1, Ordering::AcqRel, Ordering::Acquire);
+    bad.fetch_or(1u64 << (p % 64), Ordering::AcqRel);
+=>
+    bad.fetch_or(1u64 << (p % 64), Ordering::AcqRel);
+    let _ = failed.compare_exchange(0, p as u64 + 1, Ordering::AcqRel, Ordering::Acquire);
+    keep();
+EOF
+
+red refused src/flatindex.rs db::loom_models::a_read_a_failed_piece_refuses_finds_the_damage \
+  "a read of a refused piece found no damage" <<'EOF'
+    bad.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (p % 64)) != 0
+=>
+    bad.load(std::sync::atomic::Ordering::Relaxed) & (1u64 << (p % 64)) != 0
 EOF
 
 red tell src/db/pager.rs db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other \

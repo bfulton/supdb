@@ -943,6 +943,25 @@ impl OrdIndex {
         }
     }
 
+    /// Whether the heads are in the order every search takes them to be in:
+    /// none below the one before it, and none its equal where each is a whole
+    /// key. What the open of a store asks of an index it reads back, and no
+    /// landing of one it has just written: a pass over every head, with no
+    /// branch a head. Said of a mapping read by the piece without a look, whose
+    /// source has checked what it lends. Out of line, so that an open's walk is
+    /// counted by its own name.
+    #[inline(never)]
+    pub(crate) fn in_order(&self) -> bool {
+        let (mut last, mut falls, mut ties) = (0, false, false);
+        for (i, h) in self.heads_held().iter().enumerate() {
+            let h = u64::from_be_bytes(*h);
+            falls |= h < last;
+            ties |= h == last && i > 0;
+            last = h;
+        }
+        !falls && !(self.uniform() && ties)
+    }
+
     /// Every key of one length no more than the prefix plus eight bytes,
     /// so a seek reads no record.
     pub fn uniform(&self) -> bool {
@@ -1095,9 +1114,23 @@ impl OrdIndex {
         key: &[u8],
         key_at: impl Fn(usize) -> Option<&'a [u8]>,
     ) -> usize {
+        self.advance_below_to(from, self.n, key, key_at)
+    }
+
+    /// `advance_below` stopped at `end`, or at `n` where that is less: the
+    /// answer is that rank where every key before it is below `key`.
+    #[inline]
+    pub(crate) fn advance_below_to<'a>(
+        &self,
+        from: usize,
+        end: usize,
+        key: &[u8],
+        key_at: impl Fn(usize) -> Option<&'a [u8]>,
+    ) -> usize {
+        let end = end.min(self.n);
         let Some(prefix) = self.prefix.as_deref() else {
             let mut r = from;
-            while r < self.n && key_at(r).is_some_and(|k| k < key) {
+            while r < end && key_at(r).is_some_and(|k| k < key) {
                 r += 1;
             }
             return r;
@@ -1106,14 +1139,14 @@ impl OrdIndex {
             let m = self.pfx.min(key.len()).min(prefix.len());
             match cmp_short(&key[..m], &prefix[..m]) {
                 std::cmp::Ordering::Less => return from,
-                std::cmp::Ordering::Greater => return self.n,
+                std::cmp::Ordering::Greater => return end,
                 std::cmp::Ordering::Equal if m < self.pfx => return from,
                 std::cmp::Ordering::Equal => {}
             }
         }
         let hk = head_of(key, self.pfx);
         let mut r = from;
-        while r < self.n {
+        while r < end {
             let h = self.head(r);
             if h > hk {
                 break;
@@ -1130,6 +1163,42 @@ impl OrdIndex {
             r += 1;
         }
         r
+    }
+
+    /// This index again over the mapping it has, reading its heads where it
+    /// reads them now: for a second segment over the same file, whose index
+    /// is then neither mapped nor checked a second time. A copy of the
+    /// heads (`set_heads`) is held by whoever holds both. `None` for a
+    /// mapping read by the piece.
+    pub(crate) fn again(&self) -> Option<OrdIndex> {
+        // Taken apart by name, so that a field added is said to be carried
+        // or made again here.
+        let OrdIndex {
+            map,
+            advised,
+            n,
+            pfx,
+            uniform_len,
+            prefix,
+            top_eager,
+            // A mapped file's top level is `top_eager`.
+            top_late: _,
+            heads,
+            lim,
+        } = self;
+        let load = std::sync::atomic::Ordering::Acquire;
+        Some(OrdIndex {
+            map: map.plain()?,
+            advised: std::sync::atomic::AtomicBool::new(advised.load(load)),
+            n: *n,
+            pfx: *pfx,
+            uniform_len: *uniform_len,
+            prefix: prefix.clone(),
+            top_eager: top_eager.clone(),
+            top_late: std::sync::OnceLock::new(),
+            heads: std::sync::atomic::AtomicPtr::new(heads.load(load)),
+            lim: *lim,
+        })
     }
 
     /// `MADV_RANDOM` for the heads.
@@ -1800,7 +1869,7 @@ impl OrdIndex {
         // `lim` is `n`, so the one bound is both of its tests.
         match heads.get(lo) {
             Some(x) if u64::from_be_bytes(*x) == h => self.exact_tied(lo, h, key, key_at),
-            _ => (lo, self.uniform_len.map(|_| false)),
+            _ => (lo, Some(false)),
         }
     }
 
@@ -1864,10 +1933,9 @@ impl OrdIndex {
         key_at: impl Fn(usize) -> Option<&'a [u8]>,
     ) -> (usize, Option<bool>) {
         if lo >= self.n || self.head(lo) != h {
-            // No head ties the query: with heads that are whole keys the
-            // key at the rank is not the query; otherwise the records
-            // would have to say.
-            return (lo, self.uniform_len.map(|_| false));
+            // No head ties the query, and equal keys have equal heads: the
+            // key at the rank is not the query.
+            return (lo, Some(false));
         }
         self.exact_tied(lo, h, key, key_at)
     }
@@ -1905,6 +1973,54 @@ impl OrdIndex {
         }
         (a, None)
     }
+
+    /// Where `key` stands by its head and by the records that read, for a
+    /// seek that stopped at one that does not: a search that asks the next
+    /// record that reads in a lost one's place.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn place_past_lost<'a>(
+        &self,
+        key: &[u8],
+        key_at: impl Fn(usize) -> Option<&'a [u8]>,
+    ) -> Stands {
+        if let Some((rank, _)) = self.outside_prefix(key, &key_at) {
+            return Stands::At(rank, false);
+        }
+        let h = head_of(key, self.pfx);
+        let lo = crate::db::select_lower_bound(self.n, |i| self.head(i) < h);
+        if lo >= self.n || self.head(lo) != h {
+            return Stands::At(lo, false);
+        }
+        let end = self.run_end(h, lo);
+        let reads = |from: usize, to: usize| (from..to).find_map(|r| key_at(r).map(|k| (r, k)));
+        // `a` is past every record that reads and is below the key.
+        let (mut a, mut b) = (lo, end);
+        while a < b {
+            let m = a + (b - a) / 2;
+            match reads(m, b) {
+                Some((r, k)) if k < key => a = r + 1,
+                _ => b = m,
+            }
+        }
+        match reads(a, end) {
+            _ if a == end => Stands::At(a, false),
+            Some((r, k)) if k == key => Stands::At(r, true),
+            Some((r, _)) if r == a => Stands::At(a, false),
+            Some((r, _)) => Stands::Among(a..r),
+            None => Stands::Among(a..end),
+        }
+    }
+}
+
+/// Where a key stands in a segment some of whose records do not read
+/// (`OrdIndex::place_past_lost`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Stands {
+    /// At this rank, the first not below it, and whether the key there is it.
+    At(usize, bool),
+    /// At one of these ranks, none of whose records reads, or just past them.
+    Among(std::ops::Range<usize>),
 }
 
 /// Two slices of one short length compared in place, a word at a time
@@ -3170,6 +3286,55 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    /// Over records of which any may be lost, a key is placed at its own rank
+    /// wherever that is said, and is among the ranks said where it is not: the
+    /// lost ones alone, no fewer than hold it, and none where a record that
+    /// reads tells.
+    #[test]
+    fn a_key_is_placed_by_the_records_that_read() {
+        let owned: Vec<Vec<u8>> = (0u32..4)
+            .flat_map(|i| {
+                let n = [1u32, 6, 2, 3][i as usize];
+                (0..n).map(move |j| format!("pre{i:02}000000{j:02}").into_bytes())
+            })
+            .collect();
+        let keys: Vec<&[u8]> = owned.iter().map(|k| k.as_slice()).collect();
+        let p = write(&build(&keys), "placed");
+        let mut idx = OrdIndex::open(&p, keys.len()).expect("opens");
+        idx.learn_prefix(keys[0]);
+        let mut probes: Vec<Vec<u8>> = vec![b"".to_vec(), b"pre".to_vec(), b"z".to_vec()];
+        for k in &owned {
+            let mut over = k.clone();
+            over.push(0);
+            probes.extend([k.clone(), over, k[..11].to_vec()]);
+        }
+        let (mut placed, mut among) = (0, 0);
+        for lost in 0u32..1 << keys.len() {
+            let reads = |r: usize| lost >> r & 1 == 0;
+            let key_at = |r: usize| keys.get(r).filter(|_| reads(r)).copied();
+            for q in &probes {
+                let (rank, what) = (lower_bound(&keys, q), format!("{q:02x?} lost {lost:b}"));
+                match idx.place_past_lost(q, key_at) {
+                    Stands::At(at, same) => {
+                        assert_eq!(at, rank, "{what}");
+                        assert_eq!(same, keys.get(at) == Some(&q.as_slice()), "{what}");
+                        placed += 1;
+                    }
+                    Stands::Among(r) => {
+                        assert!((r.start..=r.end).contains(&rank), "{what}: {r:?}");
+                        assert!(!r.is_empty() && !r.clone().any(reads), "{what}: {r:?}");
+                        among += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            placed > 1000 && among > 1000,
+            "{placed} placed, {among} not"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// The flag `seek_exact` returns is believed: a point read
     /// (`Options::point_via_ord`) answers a key absent from `Some(false)`
     /// with no record read. So it is held to the keys and not only to the
@@ -3253,7 +3418,14 @@ mod tests {
                 assert_eq!(got, rank, "{what}: the rank");
                 match flag {
                     Some(f) => assert_eq!(f, is_key, "{what}: the flag against the key at {rank}"),
-                    None => assert!(!idx.uniform(), "{what}: a uniform index always says"),
+                    None => {
+                        assert!(!idx.uniform(), "{what}: a uniform index always says");
+                        let h = head_of(q, idx.pfx);
+                        assert!(
+                            (0..keys.len()).any(|r| idx.head(r) == h),
+                            "{what}: no head ties"
+                        );
+                    }
                 }
                 if !idx.uniform() {
                     assert_ne!(flag, Some(true), "{what}: only a uniform index says yes");
@@ -3319,7 +3491,8 @@ mod tests {
 
     /// `whole_key_at` is the key from the heads where a head is a whole
     /// key and nothing where it is not, and `advance_below` from any rank
-    /// against any query is what walking the records would answer: over
+    /// against any query, stopped at any rank or not, is what walking the
+    /// records would answer: over
     /// keys of one length, over keys of one length that tie on the head,
     /// over keys of many lengths that tie on the head, and with no prefix
     /// learned, where only the records can say.
@@ -3405,6 +3578,14 @@ mod tests {
                         idx.advance_below(from, q, resolver(&keys)),
                         naive(from, q),
                         "{name}: from {from} query {:?}",
+                        String::from_utf8_lossy(q)
+                    );
+                    // To one past the last rank, which is the last.
+                    let to = from + (next() % (keys.len() - from + 2) as u64) as usize;
+                    assert_eq!(
+                        idx.advance_below_to(from, to, q, resolver(&keys)),
+                        naive(from, q).min(to),
+                        "{name}: from {from} to {to} query {:?}",
                         String::from_utf8_lossy(q)
                     );
                 }

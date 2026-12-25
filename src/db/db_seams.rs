@@ -3,6 +3,17 @@
 
 use super::*;
 
+/// A caller's handle's slot and its count in `Shared::live_handles`, given
+/// back where a panic ends the claim before there is a `Reader` to.
+struct ClaimedSlot<'a>(&'a Shared, usize);
+
+impl Drop for ClaimedSlot<'_> {
+    fn drop(&mut self) {
+        self.0.live_handles.fetch_sub(1, AtomicOrdering::Release);
+        self.0.readers.release(self.1);
+    }
+}
+
 impl Reader {
     /// This handle's seeks that hinted their stride window's directory
     /// (`Reader::scan_seek`); the writer's own count is
@@ -80,7 +91,7 @@ impl Reader {
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
-            zmemo: self.opts.handle_memo(),
+            zmemo: self.opts.handle_memo(&self.shared.table_pool.3),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
             attn: std::cell::Cell::new(0),
@@ -92,14 +103,21 @@ impl Reader {
             asked: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            upto: std::cell::Cell::new(u64::MAX),
+            reaching: std::cell::Cell::new(false),
+            look_slot: std::cell::Cell::new(None),
+            moved_pin: std::cell::Cell::new(None),
             moved: std::cell::Cell::new(None),
             moved_under: std::cell::RefCell::new(Vec::new()),
             cursors: std::cell::Cell::new(0),
+            cursor_upto: std::cell::Cell::new(false),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),
             fs: FormsCell::new(),
             signalled: std::cell::Cell::new((0, usize::MAX)),
+            scanned: std::cell::Cell::new(false),
+            walked: std::cell::Cell::new(0),
             mode_note: ModeNote::default(),
             log_bound: std::cell::Cell::new(usize::MAX),
             len_bound: std::cell::Cell::new(usize::MAX),
@@ -145,7 +163,7 @@ impl Reader {
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
                 ord_declined: std::cell::Cell::new(0),
-                zmemo: self.opts.handle_memo(),
+                zmemo: self.opts.handle_memo(&self.shared.table_pool.3),
                 zwin: std::cell::Cell::new(ZWindow::closed()),
                 attn_open: std::cell::Cell::new(bits),
                 attn: std::cell::Cell::new(bits),
@@ -157,14 +175,21 @@ impl Reader {
                 asked: std::cell::Cell::new(Isolation::Dirty),
                 page_snap: std::cell::Cell::new(false),
                 snap_owed: std::cell::Cell::new(false),
+                upto: std::cell::Cell::new(u64::MAX),
+                reaching: std::cell::Cell::new(false),
+                look_slot: std::cell::Cell::new(None),
+                moved_pin: std::cell::Cell::new(None),
                 moved: std::cell::Cell::new(None),
                 moved_under: std::cell::RefCell::new(Vec::new()),
                 cursors: std::cell::Cell::new(0),
+                cursor_upto: std::cell::Cell::new(false),
                 held: AtomicPtr::new(std::ptr::null_mut()),
                 wm: std::cell::Cell::new(SEE_ALL),
                 opts: self.opts.clone(),
                 fs: FormsCell::new(),
                 signalled: std::cell::Cell::new((0, usize::MAX)),
+                scanned: std::cell::Cell::new(false),
+                walked: std::cell::Cell::new(0),
                 mode_note: ModeNote::default(),
                 log_bound: std::cell::Cell::new(usize::MAX),
                 len_bound: std::cell::Cell::new(usize::MAX),
@@ -183,7 +208,7 @@ impl Reader {
     /// Whether a caller's handle claimed now keeps no block tables, and
     /// so no forms, for its life, its scans taking the merge path
     /// (`forms_off_scan`): where the tables it would make over the
-    /// partitions, beside every table standing (`Shared::tables_bytes`),
+    /// partitions, beside every table standing (`StoreBytes::block_tables`),
     /// pass the block cache's budget. Each handle makes its own, a
     /// partition at a time as its scans reach it, and their vectors stand
     /// beside every block whatever the forms hold: at thirty million keys
@@ -199,14 +224,14 @@ impl Reader {
         let budget = if self.opts.scan_cache_bytes > 0 {
             self.opts.scan_cache_bytes as u64
         } else {
-            self.shared.auto_cache_bytes as u64
+            self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed) as u64
         };
         if budget == 0 {
             return false;
         }
         let np = self.segs().partition_point(|s| s.level > 0);
         let blocks: u64 = self.segs()[..np].iter().map(|s| s.blocks() as u64).sum();
-        let standing = self.shared.tables_bytes.load(AtomicOrdering::Relaxed);
+        let standing = self.shared.own().block_tables.load(AtomicOrdering::Relaxed);
         let refused = standing.saturating_add(blocks * TABLE_BYTES_A_BLOCK) > budget;
         if refused {
             self.shared
@@ -230,12 +255,12 @@ impl Reader {
         self.shared.write_counts.reach(slot);
         if counted {
             self.shared
-                .slots_claimed
-                .fetch_max(slot + 1, AtomicOrdering::Relaxed);
-            self.shared
                 .live_handles
                 .fetch_add(1, AtomicOrdering::Relaxed);
+            // Until the handle is made, whose own drop gives them back.
+            let claimed = ClaimedSlot(&self.shared, slot);
             self.publish_for_handle();
+            std::mem::forget(claimed);
         }
         // A handle made here looks as the writer's does in a store under a
         // cipher, for the rest a look is ahead of a read's walk
@@ -284,7 +309,7 @@ impl Reader {
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
-            zmemo: self.opts.handle_memo(),
+            zmemo: self.opts.handle_memo(&self.shared.table_pool.3),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
             attn: std::cell::Cell::new(u8::from(
@@ -298,14 +323,21 @@ impl Reader {
             asked: std::cell::Cell::new(Isolation::Latest),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            upto: std::cell::Cell::new(u64::MAX),
+            reaching: std::cell::Cell::new(false),
+            look_slot: std::cell::Cell::new(None),
+            moved_pin: std::cell::Cell::new(None),
             moved: std::cell::Cell::new(None),
             moved_under: std::cell::RefCell::new(Vec::new()),
             cursors: std::cell::Cell::new(0),
+            cursor_upto: std::cell::Cell::new(false),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),
             fs: FormsCell::new(),
             signalled: std::cell::Cell::new((0, usize::MAX)),
+            scanned: std::cell::Cell::new(false),
+            walked: std::cell::Cell::new(0),
             mode_note: ModeNote::default(),
             log_bound: std::cell::Cell::new(usize::MAX),
             len_bound: std::cell::Cell::new(usize::MAX),
@@ -333,7 +365,8 @@ impl Db {
     /// key space.
     /// The layout of `segs` (`State::layout`) as a publish over `cur`
     /// makes it: a partition keeps its predecessor's -- the one at the
-    /// same fences -- when it is that partition, or one a merge rewrote
+    /// same fences -- when it is that partition, or that one returned to the
+    /// plain mapping, which keeps its reader's identity, or one a merge rewrote
     /// over the same blocks; any other takes its own.
     pub(super) fn layout_of(
         cur: &State,
@@ -346,7 +379,7 @@ impl Db {
         segs.iter()
             .take_while(|s| s.level > 0)
             .map(|seg| match part_at(parts, &seg.lo, &seg.hi) {
-                Some(q) if std::sync::Arc::ptr_eq(&parts[q], seg) => cur.layout[q],
+                Some(q) if parts[q].blob.id() == seg.blob.id() => cur.layout[q],
                 Some(q) if Db::same_blocks(&parts[q], seg, asked, rd) => cur.layout[q],
                 _ => seg.blob.id(),
             })
@@ -370,7 +403,7 @@ impl Db {
     /// open writes, renames and removes nothing for it. The count widened.
     #[cold]
     #[inline(never)]
-    pub(super) fn widen_below_fence(segs: &mut [Seg]) -> usize {
+    pub(super) fn widen_below_fence(segs: &mut [Seg]) -> Result<usize> {
         let parts: Vec<Fence> = segs
             .iter()
             .filter(|s| s.level > 0)
@@ -378,13 +411,14 @@ impl Db {
             .collect();
         let mut widened = 0;
         for s in segs.iter_mut().filter(|s| s.below_fence) {
-            let Some(first) = s.blob.0.key_at(0) else {
+            let Some(first) = s.first_key()? else {
                 continue;
             };
-            (s.lo, s.hi) = widened_fences(&parts, (&s.lo, &s.hi), first);
+            let widened_to = widened_fences(&parts, (&s.lo, &s.hi), first);
+            (s.lo, s.hi) = widened_to;
             widened += 1;
         }
-        widened
+        Ok(widened)
     }
 
     pub(super) fn l0_aligned_of(segs: &[std::sync::Arc<Seg>]) -> bool {
@@ -454,6 +488,13 @@ impl Db {
         })
     }
 
+    /// Whether `b` holds the segments of `a`, each by its reader's identity
+    /// (`Blob::id`) and in its place: what is made of the one's records is
+    /// what is made of the other's.
+    pub(super) fn same_blobs(a: &[std::sync::Arc<Seg>], b: &[std::sync::Arc<Seg>]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.blob.id() == b.blob.id())
+    }
+
     pub(super) fn store_bytes_of(dir: &Path, segs: &[std::sync::Arc<Seg>]) -> u64 {
         segs.iter()
             .filter(|s| s.level > 0)
@@ -506,12 +547,7 @@ impl Reader {
         if div == 0 || !self.shared.zgate.is_raw() {
             return true;
         }
-        let blocks: u64 = self
-            .segs()
-            .iter()
-            .take_while(|s| s.level > 0)
-            .map(|s| s.blocks() as u64)
-            .sum();
+        let blocks = self.state().part_totals.blocks as u64;
         self.state()
             .scans
             .load(AtomicOrdering::Relaxed)
@@ -554,16 +590,11 @@ impl Reader {
         // A store too small for a builder: its run beside the scans costs
         // them more than the builds it saves; the option's doc has the
         // measurement.
-        let blocks: usize = self
-            .segs()
-            .iter()
-            .take_while(|s| s.level > 0)
-            .map(|s| s.blocks())
-            .sum();
+        let blocks: usize = self.state().part_totals.blocks;
         if blocks < self.opts.scan_cache_ahead_min_blocks() {
             return;
         }
-        let gen = self.state().gen;
+        let gen = self.state().forms_gen;
         // Nothing to build: with no piece and no unsealed key every block
         // is clean, and the job would spawn a thread to find so -- 60 us
         // of the first scan over a store just flushed, a third of that
@@ -606,7 +637,11 @@ impl Reader {
         // scans see -- are filed now; the log is read on from where it
         // was, so nothing is filed twice.
         let mut since = Since::default();
-        if self.fs().log_gen.get() == gen {
+        // Read as of no state, a cut pass's mark (`Reader::upkeep_pass`),
+        // what this handle has read would be left out: the scan that asks
+        // for the builder has read the log since.
+        debug_assert_ne!(self.fs().log_gen.get(), u64::MAX, "a mark nobody read");
+        if self.fs().log_gen.get() == self.state().gen {
             for i in from..self.fs().log_seen.get() {
                 let (id, _) = mem.log_at(i);
                 since.file(mem, id as u32);
@@ -653,7 +688,9 @@ impl Reader {
                 log: from,
                 len: live_len,
             };
-            let _ = r.build_ahead_job(at, &flag, &tx, &post, &held);
+            if let Err(e) = r.build_ahead_job(at, &flag, &tx, &post, &held) {
+                r.form_not_made(&e);
+            }
             drop(tx);
             post.store(true, std::sync::atomic::Ordering::Release);
         });
@@ -683,7 +720,7 @@ impl Reader {
     pub(super) fn spend_ahead(&self) {
         let (_tx, rx) = std::sync::mpsc::channel();
         *self.fs().ahead.borrow_mut() = Some(Ahead {
-            gen: self.state().gen,
+            gen: self.state().forms_gen,
             handle: None,
             rx,
             stop: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(AHEAD_STOP)),
@@ -920,13 +957,13 @@ impl Db {
             // before it is counted out (`Maint::stop_seals`). So a full list
             // with the queue going on is waited for, and nothing else.
             self.rehold();
-            let (ahead, room) = self.frozen_room();
-            if room {
+            let (ahead, short) = self.frozen_room();
+            let Some(short) = short else {
                 SealCounts::add(&self.shared.seal_counts.frozen_ahead[ahead], 1);
                 break;
-            }
-            by_pieces |= self.pieces_over(self.state());
-            by_bytes |= ahead < FROZEN_CAP;
+            };
+            by_pieces |= short == Short::Pieces;
+            by_bytes |= short == Short::Bytes;
             if let Some(e) = self.shared.take_maint_err() {
                 return Err(self.heard(e));
             }
@@ -970,32 +1007,85 @@ impl Db {
         Ok(())
     }
 
-    /// The tables frozen in the state the writer holds, and whether the
-    /// list has room for the live one: fewer than `FROZEN_CAP` frozen,
+    /// Before a freeze under a `memory` stated that does not hold a seal's
+    /// copy and a fresh table, each taken at what the live one shows: a table
+    /// a landing has replaced, waited for until it is gone. It is in no
+    /// reading of the room (`Shared::standing`), and a freeze before then
+    /// stands a third table beside it, past the statement. It goes once the
+    /// store's own threads are past it, which nothing here holds up; for
+    /// `LET_GO_MOST` and no longer, so that no commit hangs on one of them.
+    /// Not one a caller may hold: it is in the reading, and stands as long as
+    /// the caller likes.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn landed_let_go(&mut self, memory: u64) {
+        let t = std::time::Instant::now();
+        let c = self.shared.clone();
+        let c = &c.seal_counts;
+        let mut waited = false;
+        loop {
+            self.rehold();
+            let (own, st) = (self.shared.own(), self.state());
+            let next = (st.mem.charge.bytes() + 2 * self.mem_bytes) as u64;
+            if own.total().saturating_add(next) <= memory
+                || own.tables.load(AtomicOrdering::Relaxed) <= Shared::named(st).0
+                || self.shared.readers.a_caller_holds()
+                || t.elapsed() >= LET_GO_MOST
+            {
+                break;
+            }
+            if !waited {
+                waited = true;
+                SealCounts::add(&c.blocked_joins, 1);
+                SealCounts::add(&c.frozen_byte_waits, 1);
+            }
+            // No publish says that a table has gone: looked for again.
+            self.r.unpinned(|| std::thread::park_timeout(LET_GO_LOOK));
+        }
+        if waited {
+            let ns = t.elapsed().as_nanos() as u64;
+            SealCounts::add(&c.join_wait_ns, ns);
+            SealCounts::add(&c.frozen_byte_wait_ns, ns);
+        }
+    }
+
+    /// The tables frozen in the state the writer holds, and what the list is
+    /// short of for the live one, none where it has room: fewer than
+    /// `FROZEN_CAP` frozen, no more pieces than may stand (`pieces_over`),
     /// and either none, or their bytes with the live table's within
     /// `Options::frozen_bytes` and within the live table's top
     /// (`Options::room_top`), each table at what keeping it costs
     /// (`MemTable::kept_bytes`). The one definition of room for the
     /// writer's waits and its deferral; the publish that freezes holds
     /// the count alone, since the list only shrinks between this and it.
-    pub(super) fn frozen_room(&self) -> (usize, bool) {
+    pub(super) fn frozen_room(&self) -> (usize, Option<Short>) {
         let st = self.state();
         let ahead = st.frozen.len();
-        if ahead >= FROZEN_CAP || self.pieces_over(st) {
-            return (ahead, false);
+        if ahead >= FROZEN_CAP {
+            return (ahead, Some(Short::Count));
+        }
+        if self.pieces_over(st) {
+            return (ahead, Some(Short::Pieces));
         }
         if ahead == 0 {
-            return (ahead, true);
+            return (ahead, None);
         }
-        // The open's figure, or the live table's top where the room gave
+        // The limit's figure, or the live table's top where the room gave
         // it one and that is less: the figure was taken when the others
         // were small, and beside a room in reach a second frozen table,
         // with its copy, is a fourth the room never counted. The writer
         // then waits for the front's landing, as it does by the bytes
         // (`land_seal`), and a landing that fails wakes it as any does
         // (`Shared::room_wakers`).
-        let allowed = self.shared.frozen_bytes.min(st.mem.charge.top() as u64);
-        (ahead, Db::frozen_held(st) <= allowed)
+        let allowed = self
+            .shared
+            .frozen_bytes
+            .load(AtomicOrdering::Relaxed)
+            .min(st.mem.charge.top() as u64);
+        (
+            ahead,
+            (Db::frozen_held(st) > allowed).then_some(Short::Bytes),
+        )
     }
 
     /// Whether the level-0 pieces standing unmerged are more than the room
@@ -1154,7 +1244,7 @@ impl Db {
             handle,
             readable,
             landed: false,
-            table,
+            table: Some(table),
             wal,
             tmp,
             draining,
@@ -1295,19 +1385,22 @@ impl Db {
     #[doc(hidden)]
     pub fn tables_held(&self) -> (u64, u64) {
         (
-            self.shared.tables_bytes.load(AtomicOrdering::Relaxed),
+            self.shared.own().block_tables.load(AtomicOrdering::Relaxed),
             self.shared.tables_refusals.load(AtomicOrdering::Relaxed),
         )
     }
 
     /// A test's: the bytes `Options::frozen_bytes` is held against as the
     /// store stands, the frozen tables' with the live table's, and the
-    /// bound as the open resolved it.
+    /// bound as resolved against the memory limit last read.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn frozen_bytes_held(&self) -> (u64, u64) {
         let _op = self.look();
-        (Db::frozen_held(self.state()), self.shared.frozen_bytes)
+        (
+            Db::frozen_held(self.state()),
+            self.shared.frozen_bytes.load(AtomicOrdering::Relaxed),
+        )
     }
 
     /// A test's: `hold_seal_landing(false)` from a thread of its own once
@@ -1461,6 +1554,23 @@ impl Db {
             .sum()
     }
 
+    /// The segments listed for the next point read to put back
+    /// (`Shared::near`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn near_listed(&self) -> usize {
+        self.shared.near().len()
+    }
+
+    /// How many of those are alive: what the state has and what replaced
+    /// ones hold until they are freed.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn near_alive(&self) -> usize {
+        let near = self.shared.near();
+        near.iter().filter(|s| s.strong_count() > 0).count()
+    }
+
     /// The store's partitions in key order, each as its fences, its
     /// file's bytes and its keys: what a test holds the cuts to, wherever
     /// the store keeps its files and whatever the directory names them.
@@ -1587,6 +1697,14 @@ impl Db {
         if let Some(pool) = &self.shared.table_pool.0 {
             pool.refusal.arm(roles, ways, after, times);
         }
+    }
+
+    /// A test's: what the store counts itself holding of the memory, by
+    /// owner (`StoreBytes`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn own_bytes(&self) -> Vec<(&'static str, u64)> {
+        self.shared.own().by_owner().to_vec()
     }
 
     /// A test's: the makings of this store's blocks refused so far
@@ -2720,8 +2838,8 @@ impl Db {
     /// a test may cut a file back once this returns, and so do the
     /// threads of an encrypted store's registration (`vault::crash`), and
     /// the handles' writes, each refused from here on (`end_writes`);
-    /// the trim thread, which touches no file, runs on until the process
-    /// ends.
+    /// the trim thread, which reads and writes no file, runs on until the
+    /// process ends, and may let go the last mapping of an unlinked one.
     #[doc(hidden)]
     pub fn crash(self) {
         let me = std::mem::ManuallyDrop::new(self);
@@ -2813,6 +2931,11 @@ impl Db {
     ///
     /// Every thread the store made is joined before close returns, and
     /// before a drop does.
+    ///
+    /// A store gives the memory it freed back to the system through the C
+    /// library's allocator (`malloc_trim`, on Linux with glibc), as it runs
+    /// and once more here. The whole process shares that allocator: while
+    /// it gives pages back, another thread's `malloc` or `free` may wait.
     ///
     /// A handle's read goes on past the close, over the store as it ended.
     /// Its write (`Reader::put`) is refused once the store has closed or
@@ -2948,7 +3071,7 @@ impl Db {
                 side.flat_slack = true;
                 side.cursor_view = true;
                 side.group_ahead = true;
-                let installed = seg.z.install(side);
+                let installed = seg.z_install(side);
                 if installed {
                     zfile::ZEvents::add(&ev.attached, 1);
                     if lines.drop_raw {
@@ -3007,6 +3130,9 @@ impl Db {
         {
             return;
         }
+        // Read again, since the attach just asked may be the one that
+        // refused the file: the build that declines removes it.
+        let refused = seg.z_declined.load(AtomicOrdering::Relaxed) == zfile::DECLINED_REFUSED;
         let out = self.dir.join(zfile::zpg_name(id, end));
         let made = if self.shared.fail_zbuild.swap(false, AtomicOrdering::AcqRel) {
             Err(err("the form file's build was made to fail"))
@@ -3061,7 +3187,7 @@ impl Db {
                         side.flat_slack = true;
                         side.cursor_view = true;
                         side.group_ahead = true;
-                        if seg.z.install(side) {
+                        if seg.z_install(side) {
                             ev.built(&b);
                             zfile::ZEvents::add(&ev.attached, 1);
                             if z_drop_now(&self.opts, &self.shared) {
@@ -3116,7 +3242,11 @@ impl Db {
     /// one. For a form file out of service after a page failed a check: what
     /// the rebuild replaces.
     pub(super) fn z_retire(&self, seg: &Seg) -> bool {
-        z_retire_cell(&self.shared, &self.dir, seg).is_some()
+        let taken = z_take_cell(&self.shared, seg, false);
+        if taken {
+            z_dead_rename(&self.shared, &self.dir, seg);
+        }
+        taken
     }
 
     /// The form files in `dir` that none of the segments named `live`
@@ -3244,7 +3374,11 @@ impl Db {
                         (Db::name_id(&seg.name), Db::name_end_seq(&seg.name))
                     {
                         let path = self.dir.join(zfile::zpg_name(id, end));
-                        if let Ok(w) = zfile::warm_file(&path, None, true) {
+                        let fits = match &self.maint {
+                            MaintHome::Here(m) => m.z_warm_fits(),
+                            MaintHome::Away(_) => true,
+                        };
+                        if let Ok(w) = zfile::warm_file(&path, None, fits) {
                             ev.warmed(&w);
                         }
                     }
