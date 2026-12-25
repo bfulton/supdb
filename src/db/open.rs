@@ -2098,8 +2098,9 @@ impl Db {
         // Cut off here still where the segment work is the writer's own;
         // under a cipher, whose next file says which record it follows; where
         // the log ended at the file's own start, whose records every open
-        // after would end at again; where the file holds no header; and where
-        // as many files stand as an open leaves (`OPEN_LOGS`).
+        // after would end at again; where the file holds no header; where
+        // as many files stand as an open leaves (`OPEN_LOGS`); and where the
+        // file to begin cannot be made, for want of a block (`fresh`).
         let torn = wal_ids
             .get(live_wal)
             .copied()
@@ -2110,7 +2111,7 @@ impl Db {
             && !log_ended
             && valid_len > 0
             && wal_ids.len() < OPEN_LOGS;
-        let begins = may_begin && torn.is_some();
+        let mut begins = may_begin && torn.is_some();
         // The records noted are read where they lie from here on where they
         // come to enough to be worth it, the files' lengths aside. Laid where
         // they do not, as the walk would have laid them. This life goes on in
@@ -2202,7 +2203,7 @@ impl Db {
             .zip(&replayed_commits)
             .filter(|&(id, _)| !log_synced.contains(id))
             .fold(0u32, |n, (_, &c)| n.saturating_add(c));
-        let loose_wals: Vec<PathBuf> = (0..(live_wal + usize::from(begins)).min(applied.len()))
+        let mut loose_wals: Vec<PathBuf> = (0..(live_wal + usize::from(begins)).min(applied.len()))
             .filter(|&i| unsynced(i))
             .map(|i| Db::wal_path(dir, wal_ids[i]))
             .collect();
@@ -2411,6 +2412,40 @@ impl Db {
             .iter()
             .filter_map(|n| Some((Db::name_id(n)?, Db::name_end_seq(n)?)))
             .collect();
+        // A header written now, for a file begun here or over a file replay
+        // found without one, says whether a file before it is loose.
+        let kind = if loose_wals.is_empty() {
+            WAL_CHAINED
+        } else {
+            WAL_LOOSE
+        };
+        // What a page of this life's names as on the device before it.
+        let durable = named.max(sealed);
+        // Under a policy that syncs what an open replays, the directory's
+        // sync for the names of those files, which the file begun here shares.
+        let names_now = begins && sync_replays && applied.contains(&true);
+        // The file begun behind a torn tail, now that nothing more can refuse
+        // the store. It takes a block, and on a file system without one the
+        // open is not failed over it: the tail is cut here instead, which
+        // takes none, and this life goes on in the file it found; and what
+        // nothing names is unlinked before the open returns, for the first
+        // commit to have the room (`short`).
+        let mut short = false;
+        let mut fresh = None;
+        if begins {
+            let id = wal_ids.last().copied().unwrap_or(0) + 1;
+            let path = Db::wal_path(dir, id);
+            match Wal::open_append(&path, id, from, kind, true, durable, None) {
+                Ok(w) => fresh = Some(w),
+                Err(_) => {
+                    let _ = vault::remove_file(&path);
+                    let live = Db::wal_path(dir, id - 1);
+                    loose_wals.retain(|p| *p != live);
+                    begins = false;
+                    short = true;
+                }
+            }
+        }
         // Older WALs are kept, not swept: their records are in the
         // memtable and the memtable is not durable. They retire at the
         // next seal, when a named segment covers them; each with the
@@ -2462,17 +2497,10 @@ impl Db {
                     && (!cut || wal_opened.last() == Some(&(wal_id, valid_len))),
             "the live log appended from where its walk ended, its cut synced"
         );
-        // A header written now, over a file replay found without one, says
-        // whether a file before it is loose.
-        let kind = if loose_wals.is_empty() {
-            WAL_CHAINED
-        } else {
-            WAL_LOOSE
-        };
         // What the live file holds needs no sync where the replay applied
         // none of its frames, or the open synced it: above, or at its torn
-        // tail's cut just now. Nor does a file begun here, which holds none.
-        let settled = begins || cut || live_wal >= applied.len() || !unsynced(live_wal);
+        // tail's cut just now.
+        let settled = cut || live_wal >= applied.len() || !unsynced(live_wal);
         // And the directory that names the files it replayed and did not
         // sync: a file a killed process rotated into had its name behind
         // no barrier (`rotate_wal`), and the first sync by policy, which
@@ -2480,7 +2508,6 @@ impl Db {
         // And so does a file begun here, as a rotation's does, but where one
         // sync of the directory is owed now for the names of the files the
         // replay read, and carries it.
-        let names_now = begins && sync_replays && applied.contains(&true);
         let replayed_dir_owed = (begins && !names_now)
             || (0..applied.len()).any(|i| unsynced(i) && !(cut_named && i == live_wal));
         // The live file goes on after the last record its walk kept; a file
@@ -2494,18 +2521,15 @@ impl Db {
         // under the link it had, the commits this life synced in it were
         // refused at the open after as another history's.
         let after = links.get(live_wal).copied().flatten();
-        let mut wal = Wal::open_append(
-            &wal_path,
-            wal_id,
-            from,
-            kind,
-            settled,
-            named.max(sealed),
-            after,
-        )?;
+        let mut wal = match fresh {
+            Some(w) => w,
+            None => Wal::open_append(&wal_path, wal_id, from, kind, settled, durable, after)?,
+        };
         if names_now {
             if let Err(e) = Wal::name_replayed(dir, &mut open_synced) {
-                let _ = vault::remove_file(&wal_path);
+                if begins {
+                    let _ = vault::remove_file(&wal_path);
+                }
                 return Err(e.into());
             }
         }
@@ -2931,6 +2955,7 @@ impl Db {
             .map(|_| Db::wal_path(dir, wal_id));
         if !maint.spares.is_empty()
             && (!r.opts.publish_in_background
+                || short
                 || vault::room_left(dir).is_none_or(|n| n < OPEN_ROOM))
         {
             maint.slots_read_synced()?;
