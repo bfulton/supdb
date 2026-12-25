@@ -130,8 +130,13 @@ CPU = re.compile(r" cpu_us_per_op")
 UNPAIRED = re.compile(
     r"^scan-lag updates_per_s|^(beside-rewrite|multi) reads_per_s(_1t)?$|^(lag-burst|beside-rewrite|multi) cpu_"
 )
-# Read off the store and the calls it made: the same at every run of one
-# build, so one that moved is the change's.
+# Read off the store and the calls it made. One build's runs agree on each to
+# within the hundredth that `verdict` lets pass, but for one that follows time:
+# `replayed_log_bytes`. The writer is killed once its last batch is
+# acknowledged, and where a seal is then landing, the log it covers is replayed
+# in one run and not in the next, so the count is of two shapes. A build that
+# loads faster, or whose seals land later, moves how often it is of each. In
+# a row nothing judges it, nor the live table's bytes (`gate::is_record`).
 COUNTS = re.compile(
     r"^load (handed_bytes_per_byte|bytes_on_disk_per_byte)$"
     r"|^recover\S* (\S*read_bytes|replayed_log_bytes|replayed_table_bytes)$"
