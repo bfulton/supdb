@@ -5256,7 +5256,8 @@ pub struct SegmentOptions {
     /// finished, and the row's re-read of the section 11 ms more, both
     /// inside the sync a load ends with, while the writer's own pace
     /// leaves a thread time for both beside it. Zero leaves it all to the
-    /// close. On by default.
+    /// close, as a seal does that a flush is answered over unsynced
+    /// (`PieceWriter::helperless`). On by default.
     /// Eight megabytes, and a run under that is synced whole at its
     /// close: a thirty-thousand-key load's close syncs 3 ms of records
     /// on the writer's path, and a lower threshold was priced to take
@@ -5845,6 +5846,18 @@ impl PieceWriter {
             Tombs::default(),
             false,
         ))
+    }
+
+    /// No helper behind this writer, which hashes its section itself:
+    /// before its first byte, for a file a `flush` is answered over once it
+    /// is written, its sync still owed (`Options::drain_answers_readable`).
+    /// The finish waits for the sync a helper is in, and the flush would
+    /// with it, for a device to take what the answer does not promise.
+    /// Where the answer waits for the file's sync the helper stays: it
+    /// syncs beside the writer what the answer then has less of to wait
+    /// for.
+    pub(super) fn helperless(&mut self) {
+        self.0.out.helper_done = true;
     }
 
     /// `SegmentWriter::resume_run`: the piece's writer over the file a

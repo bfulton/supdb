@@ -446,6 +446,96 @@ fn a_turn_hears_the_helper_and_starts_another() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The seal a flush is answered over before its sync has no helper, whose
+/// sync the finish would wait for, whichever part of it streams and whether
+/// the log owed a sync the flush paid beside it. The same seal has one where
+/// the flush waits for its sync, or a checkpoint does, and where a `sync`
+/// hands it over and waits for nothing.
+#[test]
+fn a_flush_answered_unsynced_waits_for_no_helper() {
+    let dir = fresh("held-part-flush");
+    for (shape, turns, len, vals) in [("blocks", 1, 200, 8), ("records", 0, 100, 1)] {
+        let rows = rows(2000, |_| vec![len; vals]);
+        let ours = Options::default;
+        let owed = || Options {
+            sync: SyncPolicy::EveryN(1 << 20),
+            ..ours()
+        };
+        let strict = Options {
+            drain_answers_readable: false,
+            ..ours()
+        };
+        let explicit = Options {
+            sync: SyncPolicy::Explicit,
+            ..ours()
+        };
+        let unpaid = Options {
+            drain_syncs_beside: false,
+            ..owed()
+        };
+        let unowed = Options {
+            drain_syncs_beside: false,
+            ..ours()
+        };
+        let inline = Options {
+            publish_in_background: false,
+            ..ours()
+        };
+        let handed = Options {
+            adaptive_shape: true,
+            ..ours()
+        };
+        for (way, helper, of) in [
+            ("synced", false, ours()),
+            ("paid beside", false, owed()),
+            ("unowed", false, unowed),
+            ("strict", true, strict),
+            ("explicit", true, explicit),
+            ("unpaid", true, unpaid),
+            ("inline", true, inline),
+            ("checkpoint", true, ours()),
+            ("handed", true, handed),
+        ] {
+            let what = format!("{shape}, {way}");
+            // Each writer that asks for a helper is refused it and counted,
+            // whatever the threads' timing, and goes on without.
+            let asks = std::sync::Arc::new(HelperFault::default());
+            asks.refuse_thread(true);
+            let opts = Options {
+                segment: SegmentOptions {
+                    helper_fault: Some(asks.clone()),
+                    ..small()
+                },
+                ..of
+            };
+            let mut db = Db::create(&dir.join(&what), opts).unwrap();
+            // Out of key order, so that a hashed table takes them and no run.
+            for (k, vals) in rows.iter().rev() {
+                for v in vals {
+                    db.append(k, v);
+                }
+            }
+            db.commit().expect(&what);
+            let done = match way {
+                "handed" => db.sync(),
+                "checkpoint" => db.checkpoint(dir.join(format!("{shape}-copy"))),
+                _ => db.flush(),
+            }
+            .and_then(|_| db.settle());
+            done.expect(&what);
+            assert_eq!(asks.refused(), u64::from(helper), "{what}: helpers asked");
+            assert_eq!(db.writer_turns(), turns, "{what}: the premise: its shape");
+            let r = db.reader().unwrap();
+            for (k, vals) in &rows {
+                let mut got = Vec::new();
+                r.read_all(k, |v| got.push(v.to_vec())).unwrap();
+                assert_eq!(&got, vals);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What stands held is bounded in bytes whatever the block's size, and a
 /// run larger than that leaves no copy of itself in the writer.
 #[test]
