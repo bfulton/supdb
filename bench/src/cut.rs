@@ -50,7 +50,19 @@ pub fn end_at(secs: f64) {
 
 /// Whether a limit is set.
 pub fn on() -> bool {
+    #[cfg(test)]
+    if AFTER.get().is_some() {
+        return true;
+    }
     LIMIT_NS.load(Ordering::Relaxed) != 0
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The seam a test cuts this thread's passes at: the operations after
+    /// which the limit is past, by no clock and in no other test's passes.
+    /// A pass on several threads carries it to them (`after`).
+    pub(crate) static AFTER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Where the limit cuts a pass: short of its count, once it is past the
@@ -61,6 +73,8 @@ pub struct Deadline {
     at: Option<Instant>,
     count: u64,
     whole: bool,
+    #[cfg(test)]
+    after: Option<u64>,
 }
 
 impl Deadline {
@@ -73,12 +87,18 @@ impl Deadline {
             at,
             count,
             whole: WHOLE.load(Ordering::Relaxed),
+            #[cfg(test)]
+            after: AFTER.get(),
         }
     }
 
     /// Whether the pass stops at `done` operations: one read of the clock.
     #[inline]
     pub fn cuts(&self, done: u64) -> bool {
+        #[cfg(test)]
+        if let Some(after) = self.after {
+            return done < self.count && done >= after;
+        }
         (self.whole || done < self.count) && self.at.is_some_and(|at| Instant::now() >= at)
     }
 }
@@ -89,6 +109,10 @@ pub fn record(arm: &str, phase: &str, size: u64, made: u64, count: u64, secs: f6
         "passcut {arm} {phase} at {size} keys: {made} of {count} operations in {secs:.1} s, \
          the cell over those"
     );
+    #[cfg(test)]
+    if AFTER.get().is_some() {
+        return;
+    }
     CUTS.lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((phase.to_string(), made, count, secs));
@@ -114,6 +138,7 @@ mod tests {
             at,
             count: 200,
             whole,
+            after: None,
         };
         let of = |at| whole(at, false);
         let cut = |d: Deadline| [100, 199, 200, 300].map(|done| d.cuts(done));
