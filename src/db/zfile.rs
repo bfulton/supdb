@@ -14028,7 +14028,9 @@ mod tests {
     /// The footprint keeps the files the state has and drops the rest, the
     /// list with them and its pages out of the count; a look at the same
     /// state asks for no files again until one is touched for the first
-    /// time.
+    /// time. That a window's close takes the look is held by
+    /// `the_footprint_drops_the_pages_of_files_a_merge_retired`
+    /// (tests/zpages.rs).
     #[test]
     fn the_footprint_is_held_to_the_files_the_state_has() {
         let m = ZMemo::new();
