@@ -1441,9 +1441,6 @@ macro_rules! walk_fixed {
         while let Some($w) = words.as_slice().first() {
             // `$off`, the record's place in `$recs`, from the word `$w`.
             $place
-            if $off < $past {
-                return Err(out_of_place());
-            }
             let Some(h) = $recs.get($off..$off + 4) else {
                 break;
             };
@@ -1457,7 +1454,8 @@ macro_rules! walk_fixed {
             let key_at = $off + 4;
             // The key's length rounded and not the place, as `parse_record`
             // has it: a record at no multiple of four is read alike.
-            let e_at = $off + ((4 + klen + 3) & !3);
+            let padded = klen + (klen.wrapping_neg() & 3);
+            let e_at = key_at + padded;
             // The compact record: a four-byte header where the full
             // record has its extent, and the run straight after it.
             let (k, a, elen, records) = if n == flatindex::COMPACT {
@@ -1519,7 +1517,17 @@ macro_rules! walk_fixed {
                 }
                 break;
             };
-            $past = a + elen;
+            // Into the next record's place is damage. The last one's end is
+            // the caller's to ask.
+            match words.as_slice().get(1) {
+                Some($w) => {
+                    $place
+                    if $off < a + elen {
+                        return Err(out_of_place());
+                    }
+                }
+                None => $past = a + elen,
+            }
             // Here and not beside the count: one value a record is the
             // common one, whose count is asked once, below.
             if elen == 0 {
