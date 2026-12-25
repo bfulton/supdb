@@ -24,7 +24,7 @@ static uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-/* The suite's generator: xorshift64, seeded explicitly. */
+/* The suite's generator: xorshift64*, seeded explicitly. */
 static uint64_t xs(uint64_t *s) {
     *s ^= *s << 13;
     *s ^= *s >> 7;

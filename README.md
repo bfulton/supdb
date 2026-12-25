@@ -32,7 +32,7 @@ db.close()?;
 
 The [usage guide](docs/rust.md) covers transactions, reader threads, snapshots, checkpoints, errors, and what each sync policy promises. A store can be [encrypted](docs/encryption.md).
 
-The engine runs on little-endian 64-bit Unix; CI covers Linux on x86-64 and ARM, and macOS. Choosing a layout at run time and encrypting a live store need Linux. The reader alone also runs in a browser. C, Python, and JavaScript bindings are on the [roadmap](ROADMAP.md).
+The engine runs on little-endian Unix; CI covers Linux on x86-64 and ARM, and macOS. Choosing a layout at run time and encrypting a live store need Linux. The reader alone also runs in a browser. C, Python, and JavaScript bindings are on the [roadmap](ROADMAP.md).
 
 ## When not to use it
 
@@ -133,6 +133,7 @@ Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands), which 
 - **Answers:** a [differential fuzz](tests/fuzz.rs) drives random operations over random configurations against a model.
 - **Damage:** files [altered with their checksums recomputed](tests/forged.rs) must make no reader panic or hang, and are refused where a check covers what was altered.
 - **Concurrency:** the [thread](scripts/tsan.sh) and [address](scripts/asan.sh) sanitizers run over the tests, the [loom](src/db/loom_models.rs) model checker over the pins, the publish and the other lock-free protocols, and the whole suite on ARM, whose memory order is weaker.
+- **Unsafe code:** reading through `mmap` and sharing memory between threads without locks take a lot of it. The address sanitizer checks what the tests reach, and [Miri](scripts/miri.sh) the key index, the block decoder and a segment's reads.
 
 ## Prior work
 

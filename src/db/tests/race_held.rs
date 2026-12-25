@@ -374,9 +374,7 @@ fn a_copy_from_deltas_where_forms_fit_holds_no_room() {
         db.append(&key(k), format!("p{k}").as_bytes());
     }
     db.commit().unwrap();
-    // The keys in their partitions, whose blocks are what a scan builds.
     db.flush().unwrap();
-    db.settle().unwrap();
     DELTA_COPIES.with(|c| c.borrow_mut().clear());
     let before = db.forms_events()[13];
     for off in [0u32, 3, 6, 9, 12] {

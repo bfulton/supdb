@@ -126,6 +126,11 @@ fn main() {
         }
         db.commit().unwrap();
         db.flush().unwrap();
+        // As after each piece below: a flush returns with segment work still
+        // to come, whose publish replaced a state in the first piece's writes,
+        // and a thousand of them swept for it.
+        db.settle().unwrap();
+        swept(&mut db);
         // A permutation of the keys, cut into one slice a piece.
         let mut order: Vec<u64> = (0..keys).collect();
         shuffle(&mut order);

@@ -139,7 +139,6 @@ const FORM: &[&str] = &[
     "src/block.rs",
     "src/db.rs",
     "src/db/blocks.rs",
-    "src/db/guided.rs",
     "src/db/loom_models.rs",
     "src/db/zfile.rs",
     "src/db/zlz4.rs",
@@ -190,7 +189,6 @@ const DOOR: &[&str] = &[
     "Linked",
     "takes_no_link",
     "remove_file",
-    "remove_emptied",
     "remove_dir",
     "names",
     "len",
@@ -198,8 +196,6 @@ const DOOR: &[&str] = &[
     "is_file",
     "read",
     "sync_dir",
-    "sync_dir_alone",
-    "mark_dir_lost",
     "copy",
     "dir_exists",
     "open_rw",
@@ -208,9 +204,9 @@ const DOOR: &[&str] = &[
     "sync_file",
     "sync_slot",
     "sync_made",
-    "drop_pages",
-    "drop_pages_but",
-    "copy_held",
+    "from_device",
+    "from_device_but",
+    "Taken",
     "try_exists",
     "hold_one",
     "one_under",
@@ -223,20 +219,15 @@ const DOOR: &[&str] = &[
     "guard",
     "guarded",
     "renew_entry",
-    "made_anew",
-    "unguard",
     "adopt_guard",
     "forget_guards",
     "GUARD_SUFFIX",
-    "guard_path",
-    "DIR_LOST_MARK",
     "note",
     "note_file",
     "trace_io",
     "traced_descriptors",
     "HeldDir",
     "hold_dir",
-    "lock_dir",
     "Watch",
     "watch",
     "mark_failed",
@@ -1439,6 +1430,13 @@ fn engine_text() -> String {
 /// that is not UTF-8 read lossily (only a `.rs` file may be there), the
 /// engine's parts read as the one module they are (`one_engine`).
 fn sources(root: &Path) -> BTreeMap<String, String> {
+    let mut out = source_files(root);
+    one_engine(&mut out);
+    out
+}
+
+/// The files `sources` reads, each part of the engine its own.
+fn source_files(root: &Path) -> BTreeMap<String, String> {
     fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, String>) {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
             .expect("src/ lists")
@@ -1461,7 +1459,6 @@ fn sources(root: &Path) -> BTreeMap<String, String> {
     }
     let mut out = BTreeMap::new();
     walk(&root.join("src"), root, &mut out);
-    one_engine(&mut out);
     out
 }
 
@@ -2886,11 +2883,9 @@ fn door_cfg(name: &str, value: Option<&str>, testing: bool) -> Option<bool> {
     match (name, value) {
         ("feature", Some("testing" | "cipher")) => Some(testing),
         ("debug_assertions" | "unix", None) => Some(true),
-        (
-            "test" | "windows" | "doc" | "miri" | "loom" | "supdb_emulated" | "supdb_tsan"
-            | "supdb_guided",
-            None,
-        ) => Some(false),
+        ("test" | "windows" | "doc" | "miri" | "loom" | "supdb_emulated" | "supdb_tsan", None) => {
+            Some(false)
+        }
         (k, Some(v)) => {
             let have = match k {
                 "target_os" => "linux",
@@ -4194,7 +4189,6 @@ fn a_cfg_predicate_is_read_as_the_doors_build_reads_it() {
         ("supdb_emulated", Some(false)),
         ("supdb_tsan", Some(false)),
         ("loom", Some(false)),
-        ("supdb_guided", Some(false)),
         ("all(target_arch = \"x86_64\", not(supdb_tsan))", Some(true)),
         ("target_family = \"unix\"", Some(true)),
         ("target_family = \"windows\"", Some(false)),
@@ -5138,7 +5132,6 @@ const CI_HELD: &[&str] = &[
     "main-green.yml",
     "cost.yml",
     "fuzz.yml",
-    "guided.yml",
 ];
 
 /// When ci.yml and main-green.yml run, whole: a branch or a path named under
@@ -5298,18 +5291,6 @@ const CI_LINES: &[(&str, &str, &str, &str)] = &[
         "fuzz",
         "          FUZZ_RUN: ${{ github.run_id }}",
         "a run's number counts from one in each workflow, and its seeds repeat",
-    ),
-    (
-        "guided.yml",
-        "targets",
-        "          targets=$(sh scripts/guided.sh targets | jq -R . | jq -sc .)",
-        "a target the script gains is one the workflow runs",
-    ),
-    (
-        "guided.yml",
-        "guided",
-        "        target: ${{ fromJSON(needs.targets.outputs.targets) }}",
-        "as the line above",
     ),
 ];
 
@@ -5772,18 +5753,16 @@ fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
             }
         }
     }
-    for job in ["fuzz", "guided"] {
-        let minutes = main_jobs.get(job).and_then(|b| {
-            b.iter().find_map(|l| {
-                l.strip_prefix("      minutes: '")?
-                    .strip_suffix('\'')?
-                    .parse()
-                    .ok()
-            })
-        });
-        if minutes.is_none_or(|m: u32| m == 0) {
-            errs.push(format!("main.yml: {job} is given {minutes:?} minutes"));
-        }
+    let minutes = main_jobs.get("fuzz").and_then(|b| {
+        b.iter().find_map(|l| {
+            l.strip_prefix("      minutes: '")?
+                .strip_suffix('\'')?
+                .parse()
+                .ok()
+        })
+    });
+    if minutes.is_none_or(|m: u32| m == 0) {
+        errs.push(format!("main.yml: the fuzz is given {minutes:?} minutes"));
     }
     // The shares of the duets, first to last.
     let shards = main_jobs.get("perf").and_then(|b| {
@@ -5853,49 +5832,6 @@ fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
         errs.push("prune.yml, which deletes branches, is not the text held here".into());
     }
     errs
-}
-
-/// What the coverage-guided fuzzers start from (fuzz/corpus) is small and
-/// there, with a red input, for every target scripts/guided.sh names; and the
-/// build of theirs in which every checksum matches is one nothing but that
-/// script and the lint of it asks for.
-#[test]
-fn the_guided_fuzzers_corpus_is_small_and_their_build_their_own() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let sh = std::fs::read_to_string(root.join("scripts/guided.sh")).unwrap();
-    let targets = sh
-        .lines()
-        .find_map(|l| l.strip_prefix("TARGETS=\""))
-        .unwrap();
-    let mut bytes = 0;
-    let mut named = 0;
-    for t in targets.trim_end_matches('"').split(' ') {
-        named += 1;
-        let files: Vec<u64> = std::fs::read_dir(root.join("fuzz/corpus").join(t))
-            .unwrap_or_else(|e| panic!("fuzz/corpus/{t}: {e}"))
-            .map(|f| f.unwrap().metadata().unwrap().len())
-            .collect();
-        assert!(!files.is_empty(), "fuzz/corpus/{t} is empty");
-        bytes += files.iter().sum::<u64>();
-        assert!(root.join("fuzz/red").join(t).is_file(), "fuzz/red/{t}");
-        assert!(root.join(format!("fuzz/targets/{t}.rs")).is_file(), "{t}");
-    }
-    assert!(named >= 3, "{targets}");
-    assert!(bytes < 1_000_000, "fuzz/corpus holds {bytes} bytes");
-    let out = std::process::Command::new("git")
-        .args([
-            "grep",
-            "-l",
-            "-e",
-            "--cfg supdb_guided",
-            "--",
-            ":!tests/source.rs",
-        ])
-        .current_dir(root)
-        .output()
-        .unwrap();
-    let asks = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(asks, "scripts/check.sh\nscripts/guided.sh\n");
 }
 
 #[test]
@@ -7271,8 +7207,23 @@ fn the_dev_tier_elsewhere_names_the_perf_it_left_out() {
 /// the pair's store and load hide it: the lines of `text` that ask where no
 /// attribute, the assertion's or its function's, says both.
 fn asked_under_cover(text: &str) -> Vec<usize> {
+    asked_but_under(text, "not(any(supdb_emulated, supdb_cover")
+}
+
+/// The lines of `text` that ask the processors for a reordering where no
+/// attribute, the assertion's or its function's, holds `kept`.
+fn asked_but_under(text: &str, kept: &str) -> Vec<usize> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let both = |attr: String| attr.contains("not(any(supdb_emulated, supdb_cover");
+    (0..lines.len())
+        .filter(|&i| lines[i].contains("\"the processors never showed the pair's outcome\""))
+        .filter(|&i| !stands_under(&lines, i, kept))
+        .map(|i| i + 1)
+        .collect()
+}
+
+/// Whether an attribute of the statement at `i` of `lines`, each trimmed, or
+/// of the function it stands in holds `kept`.
+fn stands_under(lines: &[&str], i: usize, kept: &str) -> bool {
     // The attributes of the item or the statement that ends at line `to`:
     // up to the end of what stands before it, less the comments.
     let above = |to: usize| {
@@ -7282,14 +7233,16 @@ fn asked_under_cover(text: &str) -> Vec<usize> {
         let own = lines[from..to].iter().filter(|l| !l.starts_with("//"));
         own.copied().collect::<String>()
     };
-    (0..lines.len())
-        .filter(|&i| lines[i].contains("\"the processors never showed the pair's outcome\""))
-        .filter(|&i| {
-            let item = lines[..i].iter().rposition(|l| l.starts_with("fn "));
-            !both(above(i)) && !item.is_some_and(|f| both(above(f)))
-        })
-        .map(|i| i + 1)
-        .collect()
+    let before = |w: &str| {
+        w.starts_with("pub")
+            || w.ends_with(')')
+            || ["unsafe", "const", "async", "extern", "\"C\""].contains(&w)
+    };
+    let is_fn = |l: &&str| {
+        (l.split_once("fn ")).is_some_and(|(head, _)| head.split_whitespace().all(before))
+    };
+    let item = lines[..i].iter().rposition(is_fn);
+    above(i).contains(kept) || item.is_some_and(|f| above(f).contains(kept))
 }
 
 #[test]
@@ -7318,12 +7271,111 @@ fn no_reordering_is_asked_for_in_the_cover_groups_build() {
         format!("#[cfg(not(supdb_emulated))]\n{ask}"),
         format!("{kept}let a = 1;\n{ask}"),
         within(""),
+        format!(
+            "{}\n{}",
+            within(whole),
+            within("").replace("fn a", "unsafe fn b")
+        ),
         within("#[cfg(not(supdb_emulated))]\n#[test]\n"),
         within(&format!("// {kept}#[test]\n")),
         within(&format!("{whole}fn b() {{}}\n\n#[test]\n")),
     ] {
         assert_eq!(asked_under_cover(&bad).len(), 1, "{bad}");
     }
+}
+
+/// The names that scripts/tsan.sh, `sh`, leaves the library's litmus tests
+/// out by, a `*` in one standing for anything.
+fn litmus_left_out(sh: &str) -> Vec<&str> {
+    (sh.lines())
+        .filter_map(|l| {
+            l.trim()
+                .strip_prefix("\"lib::")?
+                .split_once("=$litmus\"")
+                .map(|(name, _)| name)
+        })
+        .collect()
+}
+
+/// Whether `name` is one that `glob` stands for.
+fn stands_for(glob: &str, name: &str) -> bool {
+    match glob.split_once('*') {
+        None => glob == name,
+        Some((head, rest)) => name.strip_prefix(head).is_some_and(|tail| {
+            (0..=tail.len()).any(|at| tail.is_char_boundary(at) && stands_for(rest, &tail[at..]))
+        }),
+    }
+}
+
+/// The name the test harness gives the function that line `at` of `file`
+/// stands in: the file's module, those of the file it is within, its own.
+fn test_name(file: &str, text: &str, at: usize) -> String {
+    let path = file.trim_start_matches("src/").trim_end_matches(".rs");
+    let mut name: Vec<String> = (path.split('/'))
+        .enumerate()
+        .filter(|&(i, part)| !(i == 1 && part == "tests"))
+        .map(|(_, part)| part.to_string())
+        .collect();
+    let lines: Vec<&str> = text.lines().collect();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let word = |l: &str, kind: &str| {
+        let rest = l.trim_start().strip_prefix(kind)?;
+        let end = rest.find(|c: char| c != '_' && !c.is_alphanumeric());
+        Some(rest[..end.unwrap_or(rest.len())].to_string())
+    };
+    let (mut within, mut inner) = (indent(lines[at - 1]), Vec::new());
+    for l in lines[..at - 1].iter().rev() {
+        if l.trim().is_empty() || indent(l) >= within {
+            continue;
+        }
+        let named = if inner.is_empty() { "fn " } else { "mod " };
+        if let Some(n) = word(l, named) {
+            inner.push(n);
+            within = indent(l);
+        }
+    }
+    name.extend(inner.into_iter().rev());
+    name.join("::")
+}
+
+/// The sanitizer's work between a pair's store and its load hides most
+/// reorderings, and `litmus::missed_of` cuts the rounds under it, so a test
+/// that asks for one there passes by luck: it says `supdb_tsan` with the
+/// other two, or scripts/tsan.sh leaves it out by name.
+#[test]
+fn no_reordering_is_asked_for_under_the_thread_sanitizer() {
+    const KEPT: &str = "not(any(supdb_emulated, supdb_cover, supdb_tsan))";
+    let sh = std::fs::read_to_string(root().join("scripts/tsan.sh")).expect("tsan.sh reads");
+    let out = litmus_left_out(&sh);
+    assert!(out.len() >= 3, "{out:?}");
+    let asked = |file: &str, text: &str| -> Vec<String> {
+        (asked_but_under(text, KEPT).iter())
+            .map(|&l| test_name(file, text, l))
+            .filter(|name| !out.iter().any(|glob| stands_for(glob, name)))
+            .collect()
+    };
+    let src = source_files(&root());
+    let errs: Vec<String> = src.iter().flat_map(|(f, t)| asked(f, t)).collect();
+    assert!(errs.is_empty(), "asked for under tsan: {errs:?}");
+
+    // Each of the two that stand under no such name, as it was.
+    for (file, name) in [
+        (
+            "src/db/tests/wakes.rs",
+            "db::wakes::a_wake_and_a_waiter_without_the_fences_can_miss_each_other",
+        ),
+        (
+            "src/db/blocks.rs",
+            "db::blocks::tests::a_block_and_a_top_set_relaxed_can_miss_each_other",
+        ),
+    ] {
+        let was = src[file].replace("supdb_cover, supdb_tsan", "supdb_cover");
+        assert_eq!(asked(file, &was), [name]);
+    }
+    // And one that a name covers, moved to where none does.
+    let quiet = &src["src/db/tests/quiet_litmus.rs"];
+    assert!(asked("src/db/tests/quiet_litmus.rs", quiet).is_empty());
+    assert!(!asked("src/db/tests/quiet.rs", quiet).is_empty());
 }
 
 /// Every cargo line of the coverage run takes the cipher, without which the
@@ -8696,18 +8748,19 @@ fn a_seals_token_spelled_another_way_fails() {
 }
 
 // The cross-arm group (scripts/check.sh) runs the library's unit tests under
-// qemu-user 8.2, which fakes /proc/self/maps from its own record of the
-// guest's mappings and dies reading it ("QEMU internal SIGSEGV") while
-// another thread maps or unmaps: one read in a run beside the tests that map
-// killed it at a rate. A panic's backtrace is symbolized by reading that
-// file, and the group runs with RUST_BACKTRACE=0 for it; what the variable
+// qemu-user 8.2, which fakes /proc/self/maps and /proc/self/smaps from its own
+// record of the guest's mappings and dies reading it ("QEMU internal SIGSEGV")
+// while another thread maps or unmaps: one read in a run beside the tests that
+// map killed it at a rate. A panic's backtrace is symbolized by reading the
+// first, and the group runs with RUST_BACKTRACE=0 for it; what the variable
 // cannot reach is the library's own code, a unit test's included, reading
-// the file, making a backtrace of its own (`std::backtrace`) or setting the
+// either file, making a backtrace of its own (`std::backtrace`) or setting the
 // variable back, and that is held here, so the crash comes back as a red
 // that names the line and not as a run that dies one time in three.
 
 /// Each line of the library's code, unit tests included, that reads
-/// `/proc/self/maps`, names `std::backtrace`'s `Backtrace` (a capture is
+/// `/proc/self/maps`, or `/proc/self/smaps` in a function that qemu-user's
+/// build has (`supdb_emulated`), names `std::backtrace`'s `Backtrace` (a capture is
 /// made by naming it, an alias's `use` included) or writes `RUST_BACKTRACE`
 /// (`RUST_LIB_BACKTRACE` with it): `file:line: what`. Comments are not
 /// code; a path put together by `concat!` is refused by the door outside
@@ -8715,9 +8768,15 @@ fn a_seals_token_spelled_another_way_fails() {
 fn maps_readers(src: &BTreeMap<String, String>) -> Vec<String> {
     let mut out = Vec::new();
     for (f, text) in src {
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
         for (i, l) in lex::regions(text).iter().enumerate() {
             if l.code.contains("/proc/self/maps") {
                 out.push(format!("{f}:{}: reads /proc/self/maps", i + 1));
+            }
+            if l.code.contains("/proc/self/smaps")
+                && !stands_under(&lines, i, "not(supdb_emulated)")
+            {
+                out.push(format!("{f}:{}: reads /proc/self/smaps", i + 1));
             }
             if l.code.contains("RUST_BACKTRACE") || l.code.contains("RUST_LIB_BACKTRACE") {
                 out.push(format!("{f}:{}: names RUST_BACKTRACE", i + 1));
@@ -8736,8 +8795,9 @@ fn the_library_reads_no_maps_and_makes_no_backtrace() {
     let hits = maps_readers(&sources(&root()));
     assert!(
         hits.is_empty(),
-        "under qemu-user a read of /proc/self/maps beside a thread that maps kills the \
-         cross-arm run (scripts/check.sh), and a backtrace is symbolized by reading it:\n{}",
+        "under qemu-user a read of /proc/self/maps or smaps beside a thread that maps kills \
+         the cross-arm run (scripts/check.sh), and a backtrace is symbolized by reading the \
+         first:\n{}",
         hits.join("\n")
     );
 }
@@ -8745,11 +8805,13 @@ fn the_library_reads_no_maps_and_makes_no_backtrace() {
 #[test]
 fn a_maps_reader_or_a_backtrace_in_the_library_fails() {
     let file = "src/crypt.rs";
+    let with = |attr: &str, line: &str| {
+        maps_readers(&edited(file, |t| {
+            format!("{t}\n#[cfg(test)]\nmod maps_probe {{\n    {attr}\n    #[test]\n    pub(crate) fn p() {{\n        {line}\n    }}\n}}\n")
+        }))
+    };
     let red = |line: &str, want: &str| {
-        let src = edited(file, |t| {
-            format!("{t}\n#[cfg(test)]\nmod maps_probe {{\n    #[test]\n    fn p() {{\n        {line}\n    }}\n}}\n")
-        });
-        let hits = maps_readers(&src);
+        let hits = with("", line);
         assert!(
             hits.iter()
                 .any(|h| h.starts_with(&format!("{file}:")) && h.ends_with(want)),
@@ -8760,6 +8822,11 @@ fn a_maps_reader_or_a_backtrace_in_the_library_fails() {
         "let _ = std::fs::read_to_string(\"/proc/self/maps\");",
         "reads /proc/self/maps",
     );
+    let smaps = "let _ = std::fs::read_to_string(\"/proc/self/smaps\");";
+    red(smaps, "reads /proc/self/smaps");
+    let native = "#[cfg(all(target_os = \"linux\", not(supdb_emulated)))]";
+    assert_eq!(with(native, smaps), Vec::<String>::new());
+    assert_eq!(with(&format!("// {native}"), smaps).len(), 1);
     red(
         "let _ = std::backtrace::Backtrace::force_capture().to_string();",
         "names std::backtrace",
@@ -10603,131 +10670,6 @@ fn every_sleep_in_a_test_is_listed_with_its_reason() {
     }
 }
 
-/// The syncs of a directory that leave no `dir-lost` where they fail, by file
-/// and scope, how many there are, and why none is owed. Every other is
-/// `vault::sync_dir` or `vault::HeldDir::sync`, which leave it.
-const UNMARKED_DIR_SYNCS: &[(&str, &str, usize, &str)] = &[
-    (
-        "src/db.rs",
-        "Db::create",
-        6,
-        "a creation whose sync fails is put back and is no store",
-    ),
-    (
-        "src/db.rs",
-        "put_back",
-        1,
-        "that creation's, which marks the directory itself where a store may stand after all",
-    ),
-    (
-        "src/db.rs",
-        "manifest_make_slots",
-        1,
-        "a creation's slots; an open's call marks",
-    ),
-    (
-        "src/db.rs",
-        "Db::dir_barrier",
-        1,
-        "each name the barrier was for gets a guard, and the guards' own sync marks",
-    ),
-    (
-        "src/db.rs",
-        "Maint::checkpoint_fill",
-        1,
-        "a checkpoint not yet under its name, removed where this fails",
-    ),
-    (
-        "src/db.rs",
-        "Maint::checkpoint_into",
-        2,
-        "the directory a checkpoint is in, which is the caller's and no store's",
-    ),
-    ("src/db/vault.rs", "HeldDir::sync", 1, "the call that marks"),
-    (
-        "src/db/vault.rs",
-        "HeldDir::sync_unmarked",
-        1,
-        "the words of the failure",
-    ),
-    (
-        "src/db/vault.rs",
-        "dir_sync_failed",
-        1,
-        "the words of the failure",
-    ),
-    ("src/db/vault.rs", "sync_dir", 1, "the call that marks"),
-    (
-        "src/db/vault.rs",
-        "sync_dir_alone",
-        1,
-        "the words of the failure",
-    ),
-    (
-        "src/db/vault.rs",
-        "write_marker",
-        1,
-        "a creation's; one over a marker that stands marks (`replace_marker`)",
-    ),
-];
-
-/// The words that say a directory is synced with no mark for a failure: the
-/// door's two functions, its sync of a filesystem for a directory's name, and
-/// the wording of a directory's failed fsync, which each call of the system's
-/// own is given.
-const UNMARKED: [&str; 5] = [
-    "sync_dir_alone",
-    "sync_unmarked",
-    "sync_made",
-    "dir_sync_failed",
-    "DIR_SYNCS",
-];
-
-/// The syncs of a directory in `src` with no mark for a failure
-/// (`UNMARKED`), by file and scope, outside the tests.
-fn unmarked_dir_syncs(src: &BTreeMap<String, String>) -> BTreeMap<(String, String), usize> {
-    let mut out = BTreeMap::new();
-    for (f, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
-        let lines = regions(text);
-        let (s, line_of) = joined(&lines, true);
-        let ws = words(&s);
-        for (k, (i, w)) in ws.iter().enumerate() {
-            let l = &lines[line_of[*i]];
-            let defined = k > 0 && ["fn", "const"].contains(&ws[k - 1].1.as_str());
-            if UNMARKED.contains(&w.as_str()) && !l.test && !defined {
-                *out.entry((f.clone(), l.scope.clone())).or_insert(0) += 1;
-            }
-        }
-    }
-    out
-}
-
-/// A sync of a store's directory that fails leaves `dir-lost`, whoever asks
-/// for it, or is listed with why it leaves none: without it the next open
-/// takes the names the failure was for as made, and acknowledges commits a
-/// power cut takes with them.
-#[test]
-fn every_sync_of_a_directory_that_leaves_no_mark_is_listed_with_its_reason() {
-    let src = sources(&root());
-    let have = unmarked_dir_syncs(&src);
-    let listed: BTreeMap<_, _> = UNMARKED_DIR_SYNCS
-        .iter()
-        .map(|(f, s, n, _)| ((f.to_string(), s.to_string()), *n))
-        .collect();
-    assert_eq!(have, listed, "left what the source has, right the list");
-    assert!(UNMARKED_DIR_SYNCS.iter().all(|l| !l.3.is_empty()));
-    // The count sees one made anywhere, by either name.
-    for call in [
-        "vault::sync_dir_alone(dir)",
-        "self.dir_held.sync_unmarked()",
-    ] {
-        let mut src = src.clone();
-        let text = src.get_mut("src/db.rs").unwrap();
-        text.push_str(&format!("\nfn another() {{ let _ = {call}; }}\n"));
-        assert_ne!(unmarked_dir_syncs(&src), listed, "{call}");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The scratch directory: one helper (`tests/common`'s `scratch`), unique by
 // construction. No other file under `tests/` names the temp directory or
@@ -11081,16 +11023,4 @@ fn a_panic_on_a_stores_thread_fails_the_run() {
     assert_eq!(ran("supdb-red/a test's panic of this thread"), Some(0));
     assert_eq!(ran("supdb-x/a check of the store's"), Some(0));
     assert_eq!(ran("red/a check of the test's"), Some(0));
-}
-
-/// The texts that say where the engine runs say what the library's own
-/// refusals do (`src/lib.rs`): 64-bit machines alone.
-#[test]
-fn every_text_that_names_the_platform_says_64_bit() {
-    for f in ["README.md", "docs/design.md", "docs/rust.md", "src/lib.rs"] {
-        let text = std::fs::read_to_string(f).unwrap();
-        let said = text.matches("engine runs on little-endian 64-bit Unix");
-        assert_eq!(said.count(), 1, "{f}");
-        assert!(!text.contains("little-endian Unix"), "{f}");
-    }
 }

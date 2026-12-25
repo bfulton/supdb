@@ -75,18 +75,9 @@
 #                     unset, and the slot is empty behind it;
 #   the stop's order  the answer swapped in before the flag is raised: a
 #                     commit takes the answer and reads the flag unset;
-#   leaving           the word set after the cut (`cut_leaving`): a read under
-#                     `Isolation::Dirty` loads the cut length and then the
-#                     word not yet set;
-#   leaving-read      the word read before the length (`unless_leaving`): the
-#                     cut comes between the two;
 #   the telling       the fence before a fill's telling gone
 #                     (`pager::tell`): the fill reads the flag still set
 #                     while the evictor's look reads the count without it;
-#   the lend          each hand-over of the writer's upkeep weakened, and each
-#                     of its looks gone (`lend_*`, `waiter_*`): the cell
-#                     taken unordered or by both sides, or a side asleep past
-#                     the commit or the pass it waits for;
 #   the set           the fence after an envelope's set gone
 #                     (`pager::back_then_around`): the set reads the advice
 #                     word unwritten while the advice reads no envelope.
@@ -121,13 +112,6 @@
 # The language model needs the read sequentially consistent, and it stays
 # so; the walk past the array taken away is the mutant that holds the
 # model (`walk`).
-# Of the lend's word these survive. The acquire of the lend's swap and of the
-# take back's: the writer had the cell already, or read the word by an
-# acquire just before. The orderings of the sleep's bit, which hands nothing
-# over. And two loom cannot show, whose read-modify-writes read the newest
-# value always: the ask's (`lend_wants`) and the acquire of the pass's end
-# (`lend_back`), by which the waiter named before the ask is in its slot for
-# the look after the end.
 # The copies stand under target/loom-red, so cargo reads the configuration
 # the tree's builds read, and are removed at the end.
 #
@@ -176,10 +160,6 @@ db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_look_beside_a_publish_trims_what_it_read
 db::loom_models::a_stop_beside_an_error_that_waits_is_heard
-db::loom_models::a_read_beside_a_runs_cut_is_not_short
-db::loom_models::a_lent_upkeep_is_one_sides_at_a_time
-db::loom_models::a_lent_upkeep_is_brought_to_the_last_commit_past_a_sleep
-db::loom_models::a_lent_upkeep_taken_back_past_a_sleep_wakes_at_the_next_lend
 db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other
 db::pager::loom_models::an_envelopes_set_or_an_advice_reads_the_other
 "
@@ -262,9 +242,7 @@ edit.replace(sys.argv[2], a, b.rstrip("\n"))
     [ "$code" = 0 ] || break
   done
   [ "$code" != 0 ] || fail "the red input $name: $model passed over its mutant ($rlog)"
-  # Threads that loom finds blocked for good end the process and not the test,
-  # whose line is lost with it: the panic names the model.
-  grep -q -e "^test $model \.\.\. FAILED$" -e "^thread '$model' .*panicked at " "$rlog" ||
+  grep -q "^test $model \.\.\. FAILED$" "$rlog" ||
     {
       show "$rlog"
       fail "the red input $name: $model did not run ($rlog)"
@@ -513,25 +491,6 @@ red stop-order src/db.rs db::loom_models::a_stop_beside_an_error_that_waits_is_h
     over
 EOF
 
-red leaving src/db.rs db::loom_models::a_read_beside_a_runs_cut_is_not_short \
-  "a position short of the staged entry" <<'EOF'
-    leaving.store(true, AtomicOrdering::Release);
-    cut();
-=>
-    cut();
-    leaving.store(true, AtomicOrdering::Release);
-EOF
-
-red leaving-read src/db.rs db::loom_models::a_read_beside_a_runs_cut_is_not_short \
-  "a position short of the staged entry" <<'EOF'
-    let at = read();
-    (!leaving.load(AtomicOrdering::Acquire)).then_some(at)
-=>
-    let stands = !leaving.load(AtomicOrdering::Acquire);
-    let at = read();
-    stands.then_some(at)
-EOF
-
 red tell src/db/pager.rs db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other \
   "the telling and the look missed each other" <<'EOF'
 fn tell<const FENCED: bool, W: PairWord>(told: &W) -> bool {
@@ -546,245 +505,6 @@ red set src/db/pager.rs db::pager::loom_models::an_envelopes_set_or_an_advice_re
     pair_fence::<FENCED, W>();
 =>
     let set = set();
-EOF
-
-red lend-out src/db/upkeep.rs db::loom_models::a_lent_upkeep_is_one_sides_at_a_time \
-  "Causality violation" <<'EOF'
-pub(super) fn lend_out(word: &crate::sync::AtomicU32) -> bool {
-    word.swap(LEND_LENT | LEND_POSTED, AtomicOrdering::AcqRel) & LEND_ASLEEP != 0
-}
-=>
-pub(super) fn lend_out(word: &crate::sync::AtomicU32) -> bool {
-    word.swap(LEND_LENT | LEND_POSTED, AtomicOrdering::Acquire) & LEND_ASLEEP != 0
-}
-EOF
-
-red lend-out-look src/db/upkeep.rs db::loom_models::a_lent_upkeep_is_brought_to_the_last_commit_past_a_sleep \
-  "deadlock; threads" <<'EOF'
-pub(super) fn lend_out(word: &crate::sync::AtomicU32) -> bool {
-    word.swap(LEND_LENT | LEND_POSTED, AtomicOrdering::AcqRel) & LEND_ASLEEP != 0
-}
-=>
-pub(super) fn lend_out(word: &crate::sync::AtomicU32) -> bool {
-    word.swap(LEND_LENT | LEND_POSTED, AtomicOrdering::AcqRel) & LEND_ASLEEP == 99
-}
-EOF
-
-red lend-post src/db/upkeep.rs db::loom_models::a_lent_upkeep_is_brought_to_the_last_commit_past_a_sleep \
-  "deadlock; threads" <<'EOF'
-pub(super) fn lend_posts(word: &crate::sync::AtomicU32) -> bool {
-    word.fetch_or(LEND_POSTED, AtomicOrdering::Release);
-    word.load(AtomicOrdering::Relaxed) & LEND_ASLEEP != 0
-}
-=>
-pub(super) fn lend_posts(word: &crate::sync::AtomicU32) -> bool {
-    word.fetch_or(LEND_POSTED, AtomicOrdering::Relaxed);
-    word.load(AtomicOrdering::Relaxed) & LEND_ASLEEP != 0
-}
-EOF
-
-red lend-post-look src/db/upkeep.rs db::loom_models::a_lent_upkeep_is_brought_to_the_last_commit_past_a_sleep \
-  "deadlock; threads" <<'EOF'
-pub(super) fn lend_posts(word: &crate::sync::AtomicU32) -> bool {
-    word.fetch_or(LEND_POSTED, AtomicOrdering::Release);
-    word.load(AtomicOrdering::Relaxed) & LEND_ASLEEP != 0
-}
-=>
-pub(super) fn lend_posts(word: &crate::sync::AtomicU32) -> bool {
-    word.fetch_or(LEND_POSTED, AtomicOrdering::Release);
-    word.load(AtomicOrdering::Relaxed) & LEND_ASLEEP == 99
-}
-EOF
-
-red lend-home src/db/upkeep.rs db::loom_models::a_lent_upkeep_is_one_sides_at_a_time \
-  "Causality violation" <<'EOF'
-pub(super) fn lend_home(word: &crate::sync::AtomicU32, s: u32) -> bool {
-    word.compare_exchange(
-        s,
-        s & LEND_ASLEEP,
-        AtomicOrdering::Acquire,
-        AtomicOrdering::Relaxed,
-    )
-    .is_ok()
-}
-=>
-pub(super) fn lend_home(word: &crate::sync::AtomicU32, s: u32) -> bool {
-    word.compare_exchange(
-        s,
-        s & LEND_ASLEEP,
-        AtomicOrdering::Acquire,
-        AtomicOrdering::Relaxed,
-    )
-    .is_ok()
-        || s != 99
-}
-EOF
-
-red lend-home-sleep src/db/upkeep.rs db::loom_models::a_lent_upkeep_taken_back_past_a_sleep_wakes_at_the_next_lend \
-  "deadlock; threads" <<'EOF'
-pub(super) fn lend_home(word: &crate::sync::AtomicU32, s: u32) -> bool {
-    word.compare_exchange(
-        s,
-        s & LEND_ASLEEP,
-        AtomicOrdering::Acquire,
-        AtomicOrdering::Relaxed,
-    )
-    .is_ok()
-}
-=>
-pub(super) fn lend_home(word: &crate::sync::AtomicU32, s: u32) -> bool {
-    word.compare_exchange(
-        s,
-        0,
-        AtomicOrdering::Acquire,
-        AtomicOrdering::Relaxed,
-    )
-    .is_ok()
-}
-EOF
-
-red lend-want src/db/upkeep.rs db::loom_models::a_lent_upkeep_is_one_sides_at_a_time \
-  "deadlock; threads" <<'EOF'
-pub(super) fn lend_wants(word: &crate::sync::AtomicU32) -> bool {
-    word.fetch_or(LEND_WANT, AtomicOrdering::AcqRel) & LEND_BUSY != 0
-}
-=>
-pub(super) fn lend_wants(word: &crate::sync::AtomicU32) -> bool {
-    word.fetch_or(LEND_WANT, AtomicOrdering::AcqRel) & LEND_BUSY != 99
-}
-EOF
-
-red lend-taken src/db/upkeep.rs db::loom_models::a_lent_upkeep_is_one_sides_at_a_time \
-  "Causality violation" <<'EOF'
-pub(super) fn lend_taken(word: &crate::sync::AtomicU32) -> bool {
-    let s = word.load(AtomicOrdering::Acquire);
-    s == LEND_LENT | LEND_POSTED
-        && word
-            .compare_exchange(
-                s,
-                LEND_LENT | LEND_BUSY,
-                AtomicOrdering::Acquire,
-                AtomicOrdering::Relaxed,
-            )
-            .is_ok()
-}
-=>
-pub(super) fn lend_taken(word: &crate::sync::AtomicU32) -> bool {
-    let s = word.load(AtomicOrdering::Relaxed);
-    s == LEND_LENT | LEND_POSTED
-        && word
-            .compare_exchange(
-                s,
-                LEND_LENT | LEND_BUSY,
-                AtomicOrdering::Relaxed,
-                AtomicOrdering::Relaxed,
-            )
-            .is_ok()
-}
-EOF
-
-red lend-taken-swap src/db/upkeep.rs db::loom_models::a_lent_upkeep_is_one_sides_at_a_time \
-  "Causality violation" <<'EOF'
-pub(super) fn lend_taken(word: &crate::sync::AtomicU32) -> bool {
-    let s = word.load(AtomicOrdering::Acquire);
-    s == LEND_LENT | LEND_POSTED
-        && word
-            .compare_exchange(
-                s,
-                LEND_LENT | LEND_BUSY,
-                AtomicOrdering::Acquire,
-                AtomicOrdering::Relaxed,
-            )
-            .is_ok()
-}
-=>
-pub(super) fn lend_taken(word: &crate::sync::AtomicU32) -> bool {
-    let s = word.load(AtomicOrdering::Acquire);
-    s == LEND_LENT | LEND_POSTED
-        && word
-            .compare_exchange(
-                s,
-                LEND_LENT | LEND_BUSY,
-                AtomicOrdering::Acquire,
-                AtomicOrdering::Relaxed,
-            )
-            .is_ok()
-        || s == LEND_LENT | LEND_POSTED
-}
-EOF
-
-red lend-back src/db/upkeep.rs db::loom_models::a_lent_upkeep_is_one_sides_at_a_time \
-  "Causality violation" <<'EOF'
-pub(super) fn lend_back(word: &crate::sync::AtomicU32) {
-    word.fetch_and(!LEND_BUSY, AtomicOrdering::AcqRel);
-}
-=>
-pub(super) fn lend_back(word: &crate::sync::AtomicU32) {
-    word.fetch_and(!LEND_BUSY, AtomicOrdering::Acquire);
-}
-EOF
-
-red lend-sleep src/db/upkeep.rs db::loom_models::a_lent_upkeep_is_brought_to_the_last_commit_past_a_sleep \
-  "deadlock; threads" <<'EOF'
-pub(super) fn lend_sleeps(word: &crate::sync::AtomicU32) -> bool {
-    let s = word.load(AtomicOrdering::Acquire);
-    s & (LEND_POSTED | LEND_BUSY | LEND_WANT | LEND_ASLEEP) == 0
-        && word
-            .compare_exchange(
-                s,
-                s | LEND_ASLEEP,
-                AtomicOrdering::AcqRel,
-                AtomicOrdering::Relaxed,
-            )
-            .is_ok()
-}
-=>
-pub(super) fn lend_sleeps(word: &crate::sync::AtomicU32) -> bool {
-    let s = word.load(AtomicOrdering::Acquire);
-    s & (LEND_BUSY | LEND_WANT | LEND_ASLEEP) == 0
-        && word
-            .compare_exchange(
-                s,
-                s | LEND_ASLEEP,
-                AtomicOrdering::AcqRel,
-                AtomicOrdering::Relaxed,
-            )
-            .is_ok()
-}
-EOF
-
-red waiter-named src/db/upkeep.rs db::loom_models::a_lent_upkeep_is_one_sides_at_a_time \
-  "Causality violation" <<'EOF'
-pub(super) fn waiter_named<T>(slot: &crate::sync::AtomicPtr<T>, t: T) {
-    let old = slot.swap(Box::into_raw(Box::new(t)), AtomicOrdering::AcqRel);
-    if !old.is_null() {
-        // SAFETY: made by `Box::into_raw` here, and swapped out once.
-        drop(unsafe { Box::from_raw(old) });
-    }
-}
-=>
-pub(super) fn waiter_named<T>(slot: &crate::sync::AtomicPtr<T>, t: T) {
-    let old = slot.swap(Box::into_raw(Box::new(t)), AtomicOrdering::Relaxed);
-    if !old.is_null() {
-        // SAFETY: made by `Box::into_raw` here, and swapped out once.
-        drop(unsafe { Box::from_raw(old) });
-    }
-}
-EOF
-
-red waiter-out src/db/upkeep.rs db::loom_models::a_lent_upkeep_is_one_sides_at_a_time \
-  "Causality violation" <<'EOF'
-pub(super) fn waiter_out<T>(slot: &crate::sync::AtomicPtr<T>) -> Option<T> {
-    let p = slot.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
-    // SAFETY: as in `waiter_named`.
-    (!p.is_null()).then(|| *unsafe { Box::from_raw(p) })
-}
-=>
-pub(super) fn waiter_out<T>(slot: &crate::sync::AtomicPtr<T>) -> Option<T> {
-    let p = slot.swap(std::ptr::null_mut(), AtomicOrdering::Relaxed);
-    // SAFETY: as in `waiter_named`.
-    (!p.is_null()).then(|| *unsafe { Box::from_raw(p) })
-}
 EOF
 
 echo "loom: ok ($n models)"

@@ -213,12 +213,6 @@ fn names(d: &Path) -> Vec<String> {
     v
 }
 
-/// Every file of `d` by its name, with its bytes.
-fn bytes(d: &Path) -> Vec<(String, Vec<u8>)> {
-    let read = |n: String| (n.clone(), std::fs::read(d.join(n)).unwrap());
-    names(d).into_iter().map(read).collect()
-}
-
 /// The calls a store cannot be without, refused for good: `Db::create`
 /// names the one before it has taken a write and leaves nothing a creation
 /// or an open would mistake for a store, and an open of a store made where
@@ -266,7 +260,7 @@ fn a_call_a_store_needs_is_refused_by_name_at_its_creation() {
             let mut model = Model::new();
             batch(&mut db, &mut model, 0).unwrap();
             drop(db);
-            let before = bytes(&d);
+            let before = names(&d);
             let e = under(refused, code, || Db::open(&d, mk()).err());
             // An open draws no key and may have nothing to sync.
             if let Some(e) = e {
@@ -275,10 +269,10 @@ fn a_call_a_store_needs_is_refused_by_name_at_its_creation() {
                     says.contains(call) && says.contains("a store needs"),
                     "{what}: open: {says}"
                 );
-                assert_eq!(bytes(&d), before, "{what}: the directory as found");
             } else {
                 assert!(["getrandom", "fdatasync"].contains(&call), "{what}: opened");
             }
+            assert_eq!(names(&d).is_empty(), before.is_empty(), "{what}");
             let db = Db::open(&d, mk()).unwrap_or_else(|e| panic!("{what}: open after: {e}"));
             holds(&db, &model, &what);
             drop(db);
@@ -334,25 +328,13 @@ fn stands(root: &Path, d: &Path) {
     std::fs::File::open(root).unwrap().sync_all().unwrap();
 }
 
-/// A failed sync of the directory that no guard makes good, since the
-/// filesystem takes no link, or since the guards' own sync failed too: the
-/// failure is kept until the store is opened again, and that open makes an
-/// entry of each name anew before it syncs the directory, so that a power cut
-/// after it takes none of what it holds. A guard that stands is an entry the
-/// second failure was for, and is no new one.
+/// One failed sync of the directory on a filesystem that takes no link: no
+/// guard can be made, so the failure is kept until the store is opened
+/// again, and that open makes each name anew, so that a power cut after it
+/// takes none of what it holds.
 #[test]
-fn a_directory_sync_whose_failure_was_kept_is_made_by_the_next_open() {
-    for (form, one_file, cipher) in FORMS {
-        for links in [false, true] {
-            kept_and_made(form, one_file, cipher, links);
-        }
-    }
-}
-
-fn kept_and_made(form: &str, one_file: bool, cipher: bool, links: bool) {
-    let (mut kept, mut renewed, mut guards) = (0, 0, 0);
-    let form = format!("{form}, links {links}");
-    let refused = move |w: &str| (!links && w == "link").then_some(libc::EPERM);
+fn a_directory_sync_that_failed_where_links_are_refused_is_made_by_the_next_open() {
+    let (mut kept, mut renewed) = (0, 0);
     for at in 1..60 {
         let root = scratch("refused-guard");
         let d = root.join("store");
@@ -360,7 +342,7 @@ fn kept_and_made(form: &str, one_file: bool, cipher: bool, links: bool) {
         let mk = || Options {
             direct_ingest: false,
             publish_in_background: false,
-            ..opts(one_file, cipher)
+            ..opts(false, false)
         };
         stands(&root, &d);
         let mut db = Db::create(&d, mk()).unwrap();
@@ -368,14 +350,15 @@ fn kept_and_made(form: &str, one_file: bool, cipher: bool, links: bool) {
         let fired = Arc::new(AtomicU64::new(0));
         let mark = fired.clone();
         s.fault(Box::new(move |w, p| match w {
+            "link" => Some(libc::EPERM),
             "fsync" if p.is_dir() => {
                 syncs += 1;
-                (syncs == at || links && syncs == at + 1).then(|| {
+                (syncs == at).then(|| {
                     mark.store(1, SeqCst);
                     libc::EIO
                 })
             }
-            w => refused(w),
+            _ => None,
         }));
         let (mut model, mut maybe) = (Model::new(), Model::new());
         let mut failed = false;
@@ -385,7 +368,7 @@ fn kept_and_made(form: &str, one_file: bool, cipher: bool, links: bool) {
                 Ok(()) => {
                     assert!(
                         !failed,
-                        "{form}: sync {at}: a commit answered Ok after a kept failure"
+                        "sync {at}: a commit answered Ok after a kept failure"
                     );
                     model.extend(one);
                 }
@@ -400,11 +383,9 @@ fn kept_and_made(form: &str, one_file: bool, cipher: bool, links: bool) {
             break;
         }
         kept += u32::from(failed);
-        // A second failure nothing of the store met is not the open's.
-        s.fault(Box::new(move |w, _| refused(w)));
         let had = s.trail().len();
         let owed: Vec<String> = names(&d);
-        let db = Db::open(&d, mk()).unwrap_or_else(|e| panic!("{form}: sync {at}: open: {e}"));
+        let db = Db::open(&d, mk()).unwrap_or_else(|e| panic!("sync {at}: open: {e}"));
         // Every log file and run's file the failure may have lost has had
         // its entry made anew, and the directory synced after.
         if owed.iter().any(|n| n == "dir-lost") {
@@ -414,27 +395,17 @@ fn kept_and_made(form: &str, one_file: bool, cipher: bool, links: bool) {
             for n in owed
                 .iter()
                 .filter(|n| n.starts_with("wal-") || n.starts_with("direct-"))
-                .filter(|n| !n.ends_with(".guard"))
             {
-                let file = d.join(n).display().to_string();
-                // A link to a guard that stands is refused, and makes nothing.
-                let stood = owed.contains(&format!("{n}.guard"));
-                guards += u32::from(stood);
-                let anew = did.iter().rposition(|l| {
-                    (l.contains(" rename ") || !stood && l.contains(" link ")) && l.contains(&file)
-                });
-                assert!(
-                    anew.is_some_and(|r| r < synced),
-                    "{form}: sync {at}: {n}: {did:#?}"
-                );
+                let anew = last(&format!("rename {}", d.join(n).display()));
+                assert!(anew.is_some_and(|r| r < synced), "sync {at}: {n}: {did:#?}");
                 renewed += 1;
             }
         }
         s.cut_now();
         db.crash();
         let done = s.restore(cutfs::Mode::Drop);
-        s.fault(Box::new(move |w, _| refused(w)));
-        let db = Db::open(&d, mk()).unwrap_or_else(|e| panic!("{form}: sync {at}: {e}; {done:?}"));
+        s.fault(Box::new(|w, _| (w == "link").then_some(libc::EPERM)));
+        let db = Db::open(&d, mk()).unwrap_or_else(|e| panic!("sync {at}: {e}; {done:?}"));
         let mut got = Model::new();
         db.scan(
             b"",
@@ -445,121 +416,15 @@ fn kept_and_made(form: &str, one_file: bool, cipher: bool, links: bool) {
         )
         .unwrap();
         got.retain(|k, _| !maybe.contains_key(k) || model.contains_key(k));
-        assert!(
-            got == model,
-            "{form}: sync {at}: {} of {}",
-            got.len(),
-            model.len()
-        );
+        assert!(got == model, "sync {at}: {} of {}", got.len(), model.len());
         drop(db);
         drop(s);
         let _ = std::fs::remove_dir_all(&root);
     }
     assert!(
-        kept > 0 && renewed > 0 && (guards > 0) == links,
-        "{form}: premise: a failure was kept, its names made anew: {kept}, {renewed}, {guards}"
+        kept > 0 && renewed > 0,
+        "premise: a failure was kept, its names made anew"
     );
-}
-
-/// A checkpoint whose directory cannot be held leaves nothing: neither the
-/// checkpoint nor the directory it was to be built in. And one to a
-/// filesystem that has no lock to give is made without, as one to a
-/// filesystem with no links is made by copies; what stands there already may
-/// be one being made, which nothing there can say, and is named and left.
-#[test]
-fn a_checkpoint_whose_lock_is_refused_is_made_without_it_or_leaves_nothing() {
-    for one_file in [false, true] {
-        let root = scratch("refused-claim");
-        let s = cutfs::watch(&[&root]);
-        let mk = || opts(one_file, false);
-        let mut db = Db::create(&root.join("store"), mk()).unwrap();
-        let mut model = Model::new();
-        for n in 0..6 {
-            batch(&mut db, &mut model, n).unwrap();
-        }
-        let (to, tmp) = (root.join("copy"), root.join("copy.checkpoint-tmp"));
-        for (call, code) in [("create", libc::EMFILE), ("create", libc::ENOSPC)] {
-            let hits = Arc::new(AtomicU64::new(0));
-            let hit = hits.clone();
-            s.fault(Box::new(move |w, p| {
-                (w == call && p.ends_with("copy.checkpoint-tmp/LOCK")).then(|| {
-                    hit.fetch_add(1, SeqCst);
-                    code
-                })
-            }));
-            let e = db.checkpoint(&to).err();
-            let e = e.unwrap_or_else(|| panic!("{call} answers {code}: made"));
-            assert_eq!(hits.load(SeqCst), 1, "premise: {e}");
-            assert!(!to.exists() && !tmp.exists(), "{call} answers {code}: {e}");
-        }
-        s.fault(Box::new(|_, _| None));
-        s.refuse_lock("LOCK", libc::EIO);
-        let e = db.checkpoint(&to).expect_err("a lock the device refused");
-        assert!(!to.exists() && !tmp.exists(), "{e}");
-        for code in [libc::ENOLCK, libc::EOPNOTSUPP] {
-            s.refuse_lock("copy.checkpoint-tmp/LOCK", code);
-            let what = format!("flock answers {code}");
-            std::fs::create_dir(&tmp).unwrap();
-            std::fs::write(tmp.join("half"), b"made").unwrap();
-            let e = db.checkpoint(&to).expect_err("one that may be being made");
-            assert!(e.to_string().contains("copy.checkpoint-tmp"), "{what}: {e}");
-            assert!(tmp.join("half").exists() && !to.exists(), "{what}: {e}");
-            std::fs::remove_dir_all(&tmp).unwrap();
-            db.checkpoint(&to).unwrap_or_else(|e| panic!("{what}: {e}"));
-            assert!(!tmp.exists(), "{what}");
-            let copy = Db::open(&to, mk()).unwrap_or_else(|e| panic!("{what}: {e}"));
-            holds(&copy, &model, &what);
-            drop(copy);
-            std::fs::remove_dir_all(&to).unwrap();
-        }
-        drop(db);
-        drop(s);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
-/// A guard whose entry an open was making anew when it died stands under its
-/// suffix twice: the next open reads it as the guard it is, beside its file
-/// or in the place of one whose own name was lost.
-#[test]
-fn a_guard_caught_between_its_two_names_is_the_guard_it_was() {
-    for (form, one_file, cipher) in FORMS {
-        for lost in [false, true] {
-            let root = scratch("refused-twice");
-            let d = root.join("store");
-            let mut db = Db::create(&d, opts(one_file, cipher)).unwrap();
-            let mut model = Model::new();
-            batch(&mut db, &mut model, 7).unwrap();
-            db.crash();
-            let logs: Vec<String> = names(&d)
-                .into_iter()
-                .filter(|n| n.starts_with("wal-"))
-                .collect();
-            assert!(!logs.is_empty(), "{form}: premise: a log");
-            for n in &logs {
-                let twice = d.join(format!("{n}.guard.guard"));
-                std::fs::hard_link(d.join(n), twice).unwrap();
-                if lost {
-                    std::fs::remove_file(d.join(n)).unwrap();
-                }
-            }
-            let db = Db::open(&d, opts(one_file, cipher))
-                .unwrap_or_else(|e| panic!("{form}, lost {lost}: {e}"));
-            holds(&db, &model, &format!("{form}, lost {lost}"));
-            let left = names(&d);
-            assert!(
-                !left.iter().any(|n| n.ends_with(".guard.guard")),
-                "{form}, lost {lost}: {left:?}"
-            );
-            let live = logs.iter().filter(|n| left.contains(n));
-            for n in live {
-                let guard = left.contains(&format!("{n}.guard"));
-                assert_eq!(guard, !lost, "{form}: {left:?}");
-            }
-            drop(db);
-            let _ = std::fs::remove_dir_all(&root);
-        }
-    }
 }
 
 /// A power cut at every step of a store whose links are refused, as its

@@ -208,7 +208,7 @@ pub(super) fn bound_pieces_of(
 
 /// A block's run of each base, oldest first, with the cuts its bounds
 /// carry: `None` past the bases or for a base without bounds.
-pub(super) type FrozenRuns<'c> = [Option<(std::ops::Range<usize>, Cuts<'c>)>; MAX_FROZEN];
+pub(super) type FrozenRuns<'c> = [Option<(std::ops::Range<usize>, &'c [AtomicU32])>; MAX_FROZEN];
 
 /// PROTOTYPE: what building a cached block reads, and nothing the cache
 /// keeps: the segments, the live and the frozen memtables, and whether any
@@ -398,10 +398,7 @@ impl<'s> BuildCtx<'s> {
     /// a walk standing at `rank` and ending at `end`.
     pub(super) fn cut_known(cut: u32, rank: usize, end: usize) -> (usize, Ordering) {
         let c = (cut >> 1) as usize;
-        debug_assert!(
-            cfg!(supdb_guided) || c >= rank,
-            "an overlay key's cut is behind the walk"
-        );
+        debug_assert!(c >= rank, "an overlay key's cut is behind the walk");
         let c = c.max(rank);
         if c >= end {
             (end, Ordering::Greater)
@@ -438,7 +435,13 @@ impl<'s> BuildCtx<'s> {
                 |r, out| rd.cache_key_at(seg, r, out),
             )?
         };
-        let sb = std::sync::Arc::new(SnapBounds::new(at));
+        let cuts = (0..unsealed.len())
+            .map(|_| AtomicU32::new(u32::MAX))
+            .collect();
+        let ready = (0..nblocks)
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect();
+        let sb = std::sync::Arc::new(SnapBounds { at, cuts, ready });
         unsealed.bounds.put(against, sb.clone());
         Ok(sb)
     }
@@ -453,7 +456,7 @@ impl<'s> BuildCtx<'s> {
         &'a self,
         unsealed: &'a Snapshot,
         snap: std::ops::Range<usize>,
-        cuts: Cuts<'_>,
+        cuts: &[AtomicU32],
         frozen: &FrozenRuns<'_>,
         filed: &[(u32, u32)],
         sorted: bool,
@@ -464,7 +467,7 @@ impl<'s> BuildCtx<'s> {
         }
         let run = |s: &'a Snapshot,
                    r: std::ops::Range<usize>,
-                   cuts: Cuts<'_>,
+                   cuts: &[AtomicU32],
                    uk: &dyn Fn(&SnapKey) -> UKey| {
             let mut out: Vec<Over<'a>> = Vec::with_capacity(r.len());
             for i in r {
@@ -474,7 +477,9 @@ impl<'s> BuildCtx<'s> {
                 out.push(Over {
                     key: k,
                     sk: Some(uk(sk)),
-                    cut: cuts.of(i),
+                    cut: cuts
+                        .get(i)
+                        .map_or(u32::MAX, |c| c.load(AtomicOrdering::Relaxed)),
                     pieces: 0..0,
                 });
             }
@@ -488,7 +493,7 @@ impl<'s> BuildCtx<'s> {
             if fr.is_empty() {
                 continue;
             }
-            let fout = run(base, fr.clone(), *fcuts, &|e| {
+            let fout = run(base, fr.clone(), fcuts, &|e| {
                 debug_assert_eq!(e.mem, u32::MAX, "a base holds no live entry");
                 UKey::frozen(i, e.frozen, e.frun)
             })?;
@@ -546,7 +551,7 @@ impl<'s> BuildCtx<'s> {
         &'a self,
         unsealed: &'a Snapshot,
         snap: std::ops::Range<usize>,
-        cuts: Cuts<'_>,
+        cuts: &[AtomicU32],
         frozen: &FrozenRuns<'_>,
         filed: &[(u32, u32)],
         cap: usize,
@@ -554,7 +559,7 @@ impl<'s> BuildCtx<'s> {
         // A source: a run of a snapshot (a base's, `Some(i)`, or the live
         // one's) or the filed keys, with its head's key and prefix.
         enum Run<'s, 'c> {
-            Snap(&'s Snapshot, Option<usize>, Cuts<'c>),
+            Snap(&'s Snapshot, Option<usize>, &'c [AtomicU32]),
             Filed(&'c [(u32, u32)]),
         }
         // A source and its head: the key, its prefix, its entry and its cut,
@@ -590,7 +595,9 @@ impl<'s> BuildCtx<'s> {
                             UKey::live(e.mem, e.lrun)
                         }
                     };
-                    src.cut = sc.of(src.at);
+                    src.cut = sc
+                        .get(src.at)
+                        .map_or(u32::MAX, |c| c.load(AtomicOrdering::Relaxed));
                 }
                 Run::Filed(f) => {
                     let (slot, c) = f[src.at];
@@ -606,7 +613,7 @@ impl<'s> BuildCtx<'s> {
             Vec::with_capacity(MAX_FROZEN + 2);
         for (i, (base, f)) in unsealed.bases.iter().zip(frozen).enumerate() {
             if let Some((fr, fcuts)) = f {
-                runs.push((Run::Snap(base, Some(i), *fcuts), fr.clone()));
+                runs.push((Run::Snap(base, Some(i), fcuts), fr.clone()));
             }
         }
         runs.push((Run::Snap(unsealed, None, cuts), snap));
@@ -1700,7 +1707,7 @@ impl<'s> BuildCtx<'s> {
             let keep = ov.over.partition_point(|o| o.key <= f);
             ov.over.truncate(keep);
             debug_assert!(
-                cfg!(supdb_guided) || ov.over.last().is_some_and(|o| o.key == f),
+                ov.over.last().is_some_and(|o| o.key == f),
                 "a cut window holds the key it is cut at"
             );
             ov.cut = true;

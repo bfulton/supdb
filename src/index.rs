@@ -204,14 +204,6 @@ pub fn get_uvarint(buf: &[u8], pos: &mut usize) -> u64 {
     v
 }
 
-/// `get_uvarint` of a length: one past what a `usize` holds, as the browser's
-/// holds less, is the longest there is, which every caller refuses, and never
-/// a shorter one.
-#[inline]
-pub fn get_uvarint_len(buf: &[u8], pos: &mut usize) -> usize {
-    usize::try_from(get_uvarint(buf, pos)).unwrap_or(usize::MAX)
-}
-
 // FxHash was tried for the store's internal maps and made the write path ten
 // times slower: 411,000 puts per second became 38,000. The keys were decimal
 // strings of fixed width, nearly identical except in their last few digits,
@@ -242,7 +234,7 @@ pub fn each_value(run: &[u8], e: &Ext, f: &mut dyn FnMut(&[u8])) -> Result<u64, 
     let mut p = 0usize;
     let mut n = 0u64;
     while p < run.len() {
-        let len = get_uvarint_len(run, &mut p);
+        let len = get_uvarint(run, &mut p) as usize;
         let end = p.checked_add(len).ok_or("record length overflows")?;
         if end > run.len() {
             return Err("record runs past the end of its extent");

@@ -177,7 +177,7 @@ if [ -n "${COST_TARGET:-}${COST_BASE_TARGET:-}${COST_HEAD_TARGET:-}" ]; then
     echo "cost: COST_TARGET, COST_BASE_TARGET and COST_HEAD_TARGET are gone: both sides build in $T, at a fixed path, since a target's path is in the binaries; nothing built"
     exit 2
 fi
-PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work merge land land_many seal scan_at shared_read shared_read_mixed shared_update shared_update_mixed shared_rmw shared_rmw_resized shared_rmw_appended shared_read_scanned}
+PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work merge land land_many seal scan_at shared_read shared_read_mixed shared_update shared_update_mixed shared_rmw shared_rmw_resized shared_rmw_appended}
 WHOLE=0
 [ $# -ne 0 ] || WHOLE=1
 GET='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get'
@@ -200,7 +200,7 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     load_durable) echo "100000||load_only|supdb 100000 1" ;;
     # A run whose commits are not synced is synced by the writer's helper
     # thread, which starts once so much of its file is written: 8 MiB
-    # (`SegmentOptions::sync_ahead`), or two of the run's table's 1 MiB blocks
+    # (`SegmentOptions::sync_ahead`), or two of the run's table's 2 MiB blocks
     # where the table gives each up behind its writeback. A block leaves
     # memory once the device has it, so past that the device says at which
     # commit each goes, which block the next takes and which records are read
@@ -259,9 +259,6 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     shared_rmw) echo "20000|shared_copy::rmws|shared_copy|20000 fixed random wide 1" ;;
     shared_rmw_resized) echo "20000|shared_copy::rmws_resized|shared_copy|20000 fixed random wide 1" ;;
     shared_rmw_appended) echo "20000|shared_copy::rmws_appended|shared_copy|20000 fixed random wide 1" ;;
-    # A handle's point read once it has scanned and keeps its list of the
-    # unsealed keys, which its reads' ends look at (Reader::lists_stand).
-    shared_read_scanned) echo "20000|shared_copy::reads_scanned|shared_copy|20000 fixed random wide 1" ;;
     *) echo "cost: no probe $1" >&2; return 2 ;;
     esac
 }
@@ -364,6 +361,8 @@ for e in $EX; do
     cp "$HEAD_TREE/bench/examples/$e.rs" "$SRC/bench/examples/$e.rs" ||
         { echo "cost: the head's probe $e could not be copied into the base"; exit 2; }
 done
+mkdir -p "$SRC/bench/examples/probe_heap" && cp "$HEAD_TREE/bench/examples/probe_heap/mod.rs" "$SRC/bench/examples/probe_heap/mod.rs" ||
+    { echo "cost: the probes' heap could not be copied into the base"; exit 2; }
 # Where the base's suite has no way to state the memory, the head's lines of it
 # (`memory_budget_env`) are written into the base's suite, so that both sides'
 # stores are sized alike.
@@ -596,6 +595,19 @@ if grep -q '^cipher = \[\]' "$HEAD_TREE/Cargo.toml"; then
 fi
 status=0
 : >"$W/out/seen"
+# The list's lines that bound a function or take it out, each of a function its
+# probes' binaries have. One with no probe's name is of the probes counted
+# whole together, and is asked for in a run of them all.
+set --
+for p in $PROBES; do
+    spec=$(probe "$p")
+    b=$(echo "$spec" | cut -d'|' -f3)
+    [ -s "$W/out/syms.$b" ] || nm -C "$BIN/head/$b" >"$W/out/syms.$b" || exit 2
+    mode=whole
+    [ -z "$(echo "$spec" | cut -d'|' -f2)" ] && [ "$WHOLE" = 1 ] || mode=toggle
+    set -- "$@" "$p=$mode=$W/out/syms.$b"
+done
+python3 "$ROOT/scripts/cost-diff.py" gone "$ROOT/scripts/cost-hot.txt" "$@" || status=1
 # The list as the base has it, whose declared gains are in its count
 # (scripts/cost-diff.py); empty where it had none.
 : >"$W/out/base.hot"

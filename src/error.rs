@@ -170,9 +170,7 @@ fn kind_of(e: &std::io::Error) -> ErrorKind {
         K::InvalidInput => ErrorKind::Refused,
         K::Unsupported => ErrorKind::Unsupported,
         K::PermissionDenied => ErrorKind::WrongKey,
-        K::StorageFull | K::OutOfMemory | K::WriteZero | K::Interrupted | K::DirectoryNotEmpty => {
-            ErrorKind::Io
-        }
+        K::StorageFull | K::OutOfMemory | K::WriteZero | K::Interrupted => ErrorKind::Io,
         K::Other => ErrorKind::Internal,
         // A kind the library makes no error of: its own, never the
         // system's.

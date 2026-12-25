@@ -16,6 +16,13 @@ use std::time::Instant;
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::workload::{db_key_into, KeyDist, KeyGen, Payload, Permutation, Rng};
 
+/// The probe's own heap, in glibc's place, with every block at a page's start.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "probe_heap/mod.rs"]
+mod heap;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const HEAP_LEAST: usize = 4096;
+
 /// The key a phase reads by, at the start of a page. libc's compare takes a
 /// longer path, four instructions, where the low bits of its two addresses
 /// or together near a page's end; from here the key adds none of them, so
@@ -35,26 +42,9 @@ fn idle_said() {
     }
 }
 
-/// The engine's count of that name, none for an engine without it.
-fn count(e: &dyn engines::Engine, name: &str) -> f64 {
-    let counts = e.counters();
-    counts.iter().find(|c| c.0 == name).map_or(0.0, |c| c.1)
-}
-
-/// Waits for the segment of the sync just answered, so that every scan
-/// timed is of segments and none of the table the sync answered over: no
-/// key left unsealed, and no replaced state left for the scans to look at,
-/// one of which the thread that published the segment holds until its pass
-/// ends. Each reading of the counts frees what it can.
-fn landed(e: &dyn engines::Engine, arm: &str) {
-    let from = Instant::now();
-    while count(e, "unsealed_keys") + count(e, "retired_states") > 0.0 {
-        assert!(from.elapsed().as_secs() < 120, "{arm}: no landing");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-}
-
 fn main() {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    heap::placed(4096);
     let args: Vec<String> = std::env::args().collect();
     let arms: Vec<String> = args
         .get(1)
@@ -105,7 +95,6 @@ fn main() {
             buf.flush(e.as_mut()).unwrap();
             e.sync().unwrap();
             e.sync().unwrap();
-            landed(e.as_ref(), arm);
             let mut g = KeyGen::new(KeyDist::Uniform, size, 0x1A7);
             let mut ns: Vec<u64> = Vec::with_capacity(scans as usize);
             for _ in 0..scans {
@@ -114,11 +103,6 @@ fn main() {
                 e.range(kb, len).unwrap();
                 ns.push(t.elapsed().as_nanos() as u64);
             }
-            assert_eq!(
-                count(e.as_ref(), "unsealed_keys"),
-                0.0,
-                "{arm}: scans of a table"
-            );
             let sum: u64 = ns.iter().sum();
             let mut sorted = ns.clone();
             sorted.sort_unstable();

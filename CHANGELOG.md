@@ -57,14 +57,14 @@ the open, and refuses a newer one by its version.
   64 MiB, and `SyncPolicy::EveryN(0)`, which it read as `EveryN(1)`.
 - `Db::create` and `Db::open` remove nothing they did not make: a directory
   that is not a store is refused and left as found.
+- A symbolic link, a pipe or a device under the name of a store's file is
+  refused, as `ErrorKind::Damaged`. 0.1.0 followed a link.
+- An open after the process that wrote the store was killed first has the device
+  take what that process left of its log, and reads it back from there. It takes
+  longer by that.
 - A `put` of a key above every key in the store is written as an append is,
   once, to the file it stays in, where its value is at most
   `Options::inline_bytes` and the store is in the clear.
-- `settle` also merges what a delete made due and makes again work that was put
-  off, so it may take longer, and it answers `Err` where one of them cannot be
-  done. `commit` no longer answers a merge or a promotion that only wanted room:
-  `Stats::merges_put_off` and `Stats::merge_put_off_for` say so. An open begins
-  what is due by deletes a second after it.
 - An `open` of a large store checks its segments on several cores.
 - A `Db` lends its `Reader` to read through and not to change: it no longer
   implements `DerefMut`.
@@ -101,13 +101,13 @@ the open, and refuses a newer one by its version.
 - A program that depends on the crate no longer builds a shared library beside
   it.
 - Browser: 0.1.0's module does not read a segment this release writes. Deploy the
-  new `supdb.wasm` before publishing one. A segment of a version the module does
-  not know is `Unsupported`, where it was `Damaged`.
+  new `supdb.wasm` before publishing one.
 - Browser: `fetchIntoOpfs` keeps an object as `<escaped name>.object`, where 0.1.0
   kept it under `name`. The old file is left for the page to remove, and the
   browser's cache starts afresh.
-- Browser: a cache throws `SupdbCacheStale` for an object replaced by one of
-  another length or another `ETag`; `versions: false` leaves the `ETag` out.
+- Browser: a cache throws `SupdbCacheStale` for an object of another length than it
+  kept, or of another `ETag` than its first answer since the page opened;
+  `versions: false` leaves the `ETag` out.
 - Browser: `generation` is the whole number, and an error past 2^53. The module's
   `supdb_generation` returns a `u64`.
 - Browser: an answer or an object the module has no memory for is an `Io` error,
@@ -115,21 +115,6 @@ the open, and refuses a newer one by its version.
   worker, and arguments out of range are refused.
 - `lz4_flex` is asked for without its `frame` feature, so a dependent builds
   one crate fewer.
-- An open makes the commits it replays durable before it returns, under every
-  sync policy. An open after a killed buffered store takes longer by that write.
-- The first open of a store 0.1.0 wrote makes each segment's ordered index again:
-  it walks every key and needs room on the disk for the new files.
-- A store in the clear holds a `flock` on its directory beside its `LOCK`. While
-  another program holds an exclusive one there, as `flock DIR program` does, the
-  store does not open; beside a shared one it does.
-- The engine no longer compiles for a target that is 32-bit or big-endian. The
-  browser's module is not touched by this.
-- `Blob::read_all_hashed`, `read_all_fixed_hashed` and `count_hashed`, and
-  `FlatIndex::with_lookup_hashed`, `read_fixed_hashed` and `lookup_full_hashed`,
-  take the key's hash as a `flatindex::IndexHash`, which `blob.key_hash()` gives:
-  `blob.key_hash().map(|h| h.hash(key))`. A segment written now is hashed under a
-  seed of its own, so the number `flatindex::key_hash` gives finds none of its
-  keys; passing one no longer compiles.
 
 ### Removed or renamed
 
@@ -142,19 +127,33 @@ the open, and refuses a newer one by its version.
   `Reader::form_choices` are gone.
 - `ordindex::OrdIndex::open` is no longer public: open a store, or map a file with
   `MmapBytes::open`.
-- `Blob::lookup_hashed` is gone: call `Blob::lookup` or `Blob::with_lookup`.
-- `ordindex::Builder::finish_from`, `OrdIndex::seek_in`, `OrdIndex::top_key_at`
-  and `OrdIndex::heads_all_resident` are no longer public: call
-  `Builder::finish` and `OrdIndex::seek`. `Composer::new` and `Composer::finish`
-  are the crate's own too: build an index with `Builder`.
-- `FlatIndex::decode_record`, `rank_for`, `dir_entries`, `dir_slot_of`,
-  `spare_dir`, `slot_for_insert`, `slot_value` and `set_bump`,
-  `FenceView::region_len`, `flatindex::is_block_section` and
-  `flatindex::decode_blocks` are no longer public: read a key section through
-  `Blob`, or by `FlatIndex::lookup` and `FlatIndex::with_lookup`.
 
 ### Fixed
 
+- A scan through a reader handle beside a writer sees every committed key and its
+  newest values. Under the default options it could leave keys out, or hand over
+  the values they replaced, with no error; point reads were right.
+- A store opened by a relative path stays in its directory when the process changes
+  its own. Its later files, and commits answered `Ok`, went into whatever the same
+  path meant there.
+- A scan over neighbouring keys whose values pass 4 GiB hands over each key's own. It
+  could lose some, hand over another key's, or panic.
+- A `sync` under `SyncPolicy::EveryN` or `Explicit` answers a failure that only the
+  store's own thread was told of. It could answer `Ok` over commits of an ordered
+  load that the device had lost.
+- Commits of an ordered load that no sync has covered are read from memory. Under
+  `EveryN` and `Explicit`, one the device had refused could read as zeroes.
+- A `flush` that fails leaves `SyncPolicy::EveryN(n)`'s count of unsynced commits as
+  it stood. It began the count anew, so a power cut could take nearly twice `n`.
+- A committed empty value may stand anywhere in the live table. At the end of one of
+  its 4 MiB blocks, a read, a scan and the seal panicked.
+- A store whose log file a power cut left short of its first page's header takes
+  commits again. The first commit after the open panicked.
+- An open after a power cut that lost only commits no sync had covered is not
+  refused where a crash came as the store took an old log file into use again.
+- Deleted keys stay deleted, and replaced values replaced, where the note an open
+  leaves of an ordered load's place is damaged or cut short. They could come back
+  after a second crash. Such an open is now refused, or finds the place another way.
 - A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
   raised that far, reads back from a store under a cipher, where it read as
   absent.
@@ -171,27 +170,22 @@ the open, and refuses a newer one by its version.
   partitions could fail with too many open files.
 - An open after a failed sync reads what the device holds, and not what the page
   cache kept of it.
-- A creation makes its directory's own name durable in the parent.
+- A creation makes its directory's own name durable in the parent, and the first
+  commit after a checkpoint is opened makes its log file's name durable. A power
+  cut could take that commit, synced and answered `Ok`.
 - A store whose log file was gone, or had one bit flipped in a commit that later
   ones followed, opened without those commits and with no error. The open now
   refuses a store with no log file, and damage to a commit that a later write
   knew was durable.
 - A read or a scan under `Isolation::Dirty` is of one moment, the staged batch as
-  far as it had come, also where the writer leaves an ordered load meanwhile.
-- A scan at a commit no longer hands over keys of an ordered load that were
-  staged and not committed. One could, by a handle under `Isolation::Latest` or a
-  snapshot, once a seal or a merge landed after the writer, or a handle under
-  `Isolation::Dirty`, had scanned the batch, and also after the batch was rolled
-  back; `read_all` and `count` were right.
+  far as it had come. Where the writer leaves an ordered load meanwhile, it may
+  miss some of the batch.
+- Browser: `ensure` calls that overlap keep what each asked for. A read of a range
+  just ensured could throw `SupdbCacheMiss`.
 - Browser: a slot offset past 32 bits is refused, as natively, where it was cut.
 - Browser: an S3 key may hold any characters, but no segment `.` or `..`.
 - A scan made inside another scan's callback, through the same handle, no longer
   panics in a store larger than memory.
-- A write the device refused while an ordered index was being written was
-  told to nobody, and most range scans then left keys out, with no error, also
-  after a reopen while the system kept the file's pages in memory; point reads
-  were right. The store now answers the failure and takes no further commit until
-  it is reopened, and the first open by this release makes every such index again.
 
 ## 0.1.0 (2026-12-03)
 

@@ -8,9 +8,7 @@
 //! across the boundary, as `mdb_get` does, and nothing holds the store to
 //! it: the engine lends a value for the callback's length, and the read's
 //! pin is gone when the call returns. So a borrow is good only over a store
-//! at rest -- loaded, settled, and since then only read -- and a value read
-//! out of a compact form is good only until the thread's next read, whose
-//! decode takes the same buffer. A commit hands its seal or merge
+//! at rest -- loaded, flushed, and since then only read. A commit hands its seal or merge
 //! to the store's own thread and returns, and that thread frees a sealed
 //! memtable or unmaps a replaced segment at any moment after, with no
 //! further call from the borrower. A binding for a store that is written
@@ -136,28 +134,23 @@ pub unsafe extern "C" fn supdb_capi_commit(h: *mut Handle) -> i32 {
     }
 }
 
-/// Drain: seal the memtable, partition what it sealed, and wait until the
-/// segments answer in its place. A flush alone may return before they do,
-/// with the store's own thread still to free the table a borrow would point
-/// into.
+/// Drain: seal the memtable and partition what it sealed, which is what the
+/// arm's `sync` does before the suite reads.
 ///
 /// # Safety
 /// `h` is live.
 #[no_mangle]
 pub unsafe extern "C" fn supdb_capi_flush(h: *mut Handle) -> i32 {
-    let db = &mut (*h).db;
-    match db.flush().and_then(|()| db.settle()) {
+    match (*h).db.flush() {
         Ok(()) => 0,
         Err(e) => fail(e.to_string(), -1),
     }
 }
 
 /// The first value of `key`, borrowed: `*out` and `*len` describe bytes the
-/// store owns, valid only over a store at rest, one that
-/// `supdb_capi_flush` has returned from and nothing was committed to since,
-/// and until the next commit, flush or close -- or the thread's next read,
-/// for a value decoded out of a compact form, which the caller cannot tell
-/// (the module's docs). A key with more than one value is read a second time and
+/// store owns, valid only over a store at rest, one that a flush has
+/// returned from and nothing was committed to since, and until the next
+/// commit, flush or close (the module's docs). A key with more than one value is read a second time and
 /// its first value copied as it is handed over, into the handle, valid until
 /// the next read on the handle: the read goes on decoding the key's later
 /// values after lending the first, and a later block decoded into the
@@ -258,7 +251,7 @@ pub unsafe extern "C" fn supdb_capi_read_all(
     }
 }
 
-/// xorshift64, the suite's generator, so a C or Python caller draws the
+/// xorshift64*, the suite's generator, so a C or Python caller draws the
 /// keys the suite draws.
 #[inline]
 fn xs(s: &mut u64) -> u64 {
