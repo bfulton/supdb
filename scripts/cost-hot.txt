@@ -115,6 +115,7 @@ supdb::db::zlz4::
 @supdb::db::Reader::settle_due
 @supdb::db::Reader::settle_room
 @supdb::db::Reader::sweep_retired_states
+@supdb::db::Readers::walk_pins_at
 @supdb::db::Readers::pins_walk
 @supdb::db::Db::settle
 @supdb::db::MemTable::census
@@ -806,10 +807,7 @@ scan_at_probe::scans
 +load_buffered: supdb::db::Readers::new 0.486
 +land: supdb::db::Readers::pins_walk 0.0115
 +land_many: supdb::db::Readers::pins_walk 0.0265
-+load_durable: supdb::db::Readers::walk_pins_at 0.0765
-+merge: supdb::db::Readers::walk_pins_at 0.304
 +land: supdb::db::Readers::walk_pins_at 0.739
-+load_buffered: supdb::db::Readers::walk_pins_at 0.758
 +land_many: supdb::db::Readers::walk_pins_at 1.67
 +load_durable: supdb::db::RetireList::sweep_taking 0.0115
 +load_buffered: supdb::db::RetireList::sweep_taking 0.0835

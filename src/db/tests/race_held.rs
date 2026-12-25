@@ -3143,3 +3143,54 @@ fn an_install_that_finds_the_builder_ended_joins_it() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A look at the memory stands for a period in a store, and for no ask in
+/// one that is counted (`Options::idle_sleep` off): the room the fills
+/// have, and the budget a cache has grown to, with the records' place in it
+/// and without.
+#[test]
+fn a_counted_store_looks_at_its_memory_at_every_ask() {
+    const MIB: usize = 1 << 20;
+    for counted in [false, true] {
+        let d = std::env::temp_dir().join(format!("supdb-next-looks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let opts = Options {
+            upkeep: Upkeep::Inline,
+            scan_cache_ahead: false,
+            memory_budget: Some(512 * MIB as u64),
+            zpages: ZPages::Off,
+            idle_sleep: !counted,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        db.put(b"k", b"v");
+        db.commit().unwrap();
+        let op = db.op();
+        let (r, fs) = (&db.r, db.r.fs());
+        // A look no ask is a period past, however long the test is stopped.
+        let ahead = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let mut room = fs.settle_room.get();
+        room.checked = Some(ahead);
+        fs.settle_room.set(room);
+        r.settle_room();
+        let again = fs.settle_room.get().checked != Some(ahead);
+        assert_eq!(again, counted, "the fills' room");
+        let own = db.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
+        fs.auto_own.set(own);
+        fs.auto_grown.set(own + MIB);
+        for credit in [false, true] {
+            fs.auto_credit.set(credit);
+            db.shared
+                .copies_stand
+                .fetch_add(usize::from(credit) as _, AtomicOrdering::Relaxed);
+            db.shared.points_far.store(true, AtomicOrdering::Release);
+            fs.credit_looked.set(Some(ahead));
+            r.hold_budget_look();
+            let again = fs.credit_looked.get() != Some(ahead);
+            assert_eq!(again, counted, "the budget grown, credit {credit}");
+        }
+        drop(op);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

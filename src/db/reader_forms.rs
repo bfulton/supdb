@@ -3549,6 +3549,18 @@ impl Reader {
         list.dedup_by_key(|e| (e.0, e.1));
     }
 
+    /// How long a look at the memory stands for the asks after it: none in
+    /// a store that is counted (`Options::idle_sleep` off), which looks at
+    /// each ask, since how many fall within the period follows the machine.
+    #[inline]
+    fn look_period(&self) -> std::time::Duration {
+        if self.opts.idle_sleep {
+            SETTLE_ROOM_PERIOD
+        } else {
+            std::time::Duration::ZERO
+        }
+    }
+
     /// Whether the fill may build the blocks its settle filed into
     /// (`SettleRoom`): the group's file refaults read at most every
     /// `SETTLE_ROOM_PERIOD` -- from the platform, or the rate a test has
@@ -3567,7 +3579,7 @@ impl Reader {
                     .is_none_or(|b| self.settle_room_bytes(b) > 0);
         } else if r
             .checked
-            .is_none_or(|t| now.duration_since(t) >= SETTLE_ROOM_PERIOD)
+            .is_none_or(|t| now.duration_since(t) >= self.look_period())
         {
             let platform = self.shared.budget(&self.opts);
             let refaults = platform.and_then(|b| b.refaults);
@@ -4281,7 +4293,7 @@ impl Reader {
         }
         let now = std::time::Instant::now();
         let looked = self.fs().credit_looked.get();
-        if looked.is_some_and(|t| now.duration_since(t) < SETTLE_ROOM_PERIOD) {
+        if looked.is_some_and(|t| now.duration_since(t) < self.look_period()) {
             return;
         }
         self.fs().credit_looked.set(Some(now));
@@ -4560,7 +4572,7 @@ impl Reader {
             if fs
                 .credit_looked
                 .get()
-                .is_none_or(|t| now.duration_since(t) >= SETTLE_ROOM_PERIOD)
+                .is_none_or(|t| now.duration_since(t) >= self.look_period())
             {
                 fs.credit_looked.set(Some(now));
                 if let Some(b) = self.grant_page_budget() {
