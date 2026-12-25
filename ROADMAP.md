@@ -549,6 +549,18 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   whose heads tie a sample's (`OrdIndex::floor_stride`), which no bound covers.
   Done when no scan of such a run takes over 100 ms for its settle, with the
   shape in the suite.
+- **A block's build asks the kernel for what it has just been told.** Out of
+  core each piece a block's build reads is asked for ahead of the read
+  (`Reader::pieces_willneed`), and each ask first looks whether the piece's
+  first page is there (`resident_at`, a `mincore`). Beside a writer over three
+  million keys under 1,024 MiB the scanning thread made some seven looks a scan
+  of 500 keys, 6% of its samples, at `b9eddd396`: every look of the thread's,
+  not split by who asked, in a program that is not in this tree. The asks are
+  there for a block whose updates lie in many pieces after a burst, where each
+  page not there is a device round trip taken alone. A build with none of them
+  is unresolved. Done when a page found there is not looked for again at every
+  build, the scans beside a load held at one rate are faster for it, and the
+  first scans after a burst out of core take no more major faults than now.
 
 ### API and bindings
 
