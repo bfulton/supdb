@@ -6,7 +6,7 @@
 #![cfg(target_os = "linux")]
 
 mod common;
-use common::{kv, scratch, vf, wait_for_with};
+use common::{kv, scratch, vf};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -116,22 +116,20 @@ fn bytes(files: &BTreeMap<String, u64>) -> u64 {
     files.values().sum()
 }
 
-/// The store come to rest with no more unlinked than `most`: what a landing
-/// replaced goes a moment after `settle` returns, once the thread that
-/// landed it has ended its own operation.
-fn comes_down_to(dir: &Path, most: u64) {
-    wait_for_with(
-        || bytes(&mapped(dir, true)) <= most,
-        || format!("unlinked past {most} bytes: {:?}", mapped(dir, true)),
+/// The store settled with no more unlinked than `most`: a settle returns
+/// once what a landing replaced is let go of, but for what a pin holds.
+fn is_down_to(dir: &Path, most: u64) {
+    let unlinked = mapped(dir, true);
+    assert!(
+        bytes(&unlinked) <= most,
+        "unlinked past {most} bytes: {unlinked:?}"
     );
 }
 
-/// What waits for a pin no more than `most`, a moment after `settle` too.
-fn waits_come_down_to(db: &Db, most: u64) {
-    wait_for_with(
-        || retired(db) <= most,
-        || format!("{} bytes wait, past {most}", retired(db)),
-    );
+/// What waits for a pin no more than `most`, in a store settled.
+fn waits_are_down_to(db: &Db, most: u64) {
+    let waits = retired(db);
+    assert!(waits <= most, "{waits} bytes wait, past {most}");
 }
 
 /// The handle answers every key with round `round`'s value, by a scan and
@@ -189,7 +187,7 @@ fn a_held_snapshot_keeps_no_form_made_after_it() {
         sees(&r, N, 0);
         put_all(&mut db, N, round, 200);
         db.settle().unwrap();
-        waits_come_down_to(&db, most);
+        waits_are_down_to(&db, most);
         held.push(retired(&db));
     }
     sees(&r, N, 0);
@@ -225,9 +223,9 @@ fn a_held_snapshot_keeps_no_version_between_its_own_and_the_current_one() {
         put_all(&mut db, N, round, 1000);
         db.flush().unwrap();
         db.settle().unwrap();
-        comes_down_to(&dir, own);
+        is_down_to(&dir, own);
         disk.push(bytes(&mapped(&dir, true)));
-        waits_come_down_to(&db, 8 * raw);
+        waits_are_down_to(&db, 8 * raw);
         waits.push(retired(&db));
         used.push(in_use() - start);
     }
@@ -238,7 +236,7 @@ fn a_held_snapshot_keeps_no_version_between_its_own_and_the_current_one() {
     db.put(&key(0), &value(0, 11));
     db.commit().unwrap();
     db.settle().unwrap();
-    comes_down_to(&dir, 0);
+    is_down_to(&dir, 0);
     drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);

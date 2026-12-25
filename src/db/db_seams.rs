@@ -3080,7 +3080,7 @@ impl Db {
         // what offers the spare (`Maint::retire_covered`): wait for them,
         // or the spare is offered after it was taken here and outlives
         // the close.
-        self.settle()?;
+        self.settle_work()?;
         // Nothing will rotate into a spare again.
         if let Some(spare) = self.shared.take_spare() {
             let _ = vault::remove_file(spare);
@@ -3424,7 +3424,7 @@ impl Db {
             // writer has not heard yet too, is this call's answer as it is
             // `settle`'s.
             if self.lost.is_some() || self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-                return self.settle();
+                return self.settle_work();
             }
             return Ok(());
         }
@@ -3432,12 +3432,12 @@ impl Db {
         // its (`Maint::z_step`): this waits for every partition to have
         // its form file or its reason.
         if matches!(self.maint, MaintHome::Away(_)) {
-            self.settle()?;
+            self.settle_work()?;
             self.maint_request(MaintAsk::ZSettle)?;
             return self.z_settle_end().map_err(crate::Error::from);
         }
         for _ in 0..ZSETTLE_ROUNDS {
-            self.settle()?;
+            self.settle_work()?;
             // The segments are held past the pin: a build is seconds, and a
             // pin held across one keeps every state a landing replaces
             // alive.
@@ -3514,7 +3514,7 @@ impl Db {
                     self.z_give(seg);
                 }
             }
-            self.settle()?;
+            self.settle_work()?;
             let live: Vec<String> = {
                 let _op = self.op();
                 self.segs()

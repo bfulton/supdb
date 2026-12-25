@@ -1987,34 +1987,6 @@ pub struct Options {
     /// `supdb-heldpartapplydeaf`.
     #[doc(hidden)]
     pub settle_apply_looks: bool,
-    /// Whether a pass on the upkeep thread gives the writer its upkeep
-    /// back at the pass's next step once the writer wants it: the log is
-    /// read and settled `UPKEEP_YIELD_ENTRIES` entries at a time, after
-    /// what tables frozen since left unsettled, `UPKEEP_YIELD_WRITES`
-    /// writes at a time, the fill stops at its next sixty-four blocks, the
-    /// pass is marked short -- nothing of it published, the commit
-    /// re-posted -- and the rest is the writer's own to file at its look,
-    /// the frozen tables' first. The writer takes
-    /// its upkeep back at every scan and at most of its publishes, waiting
-    /// for the pass in flight, and with the thread filing a burst's
-    /// batches that pass covers whatever was lent
-    /// since the thread's last: at three million keys under a bound the
-    /// first scan after the ten-percent burst waited 30-65 ms for it in
-    /// half the reps and 3-6 in the rest, a pass of two shapes, where the
-    /// arm that waits for the bound settled the same writes itself in
-    /// 20-35. The yield bounds that wait -- in its test the writer's wait
-    /// for a pass over sixty thousand writes went from 40-55 ms to 1-2 --
-    /// and moves the rest of the pass's work to the scan, which under the
-    /// bound read as a trade and not a win: against the pass waited out,
-    /// three pairs in each order at three million keys, the lag point at
-    /// one percent 1.15x and 1.38x, the point at ten 0.62x and 0.78x, the
-    /// two points' bursts and weighted passes summed 8-10% worse both
-    /// times, since the scan then settles a pass's worth of residue
-    /// itself where the thread, left to finish, had it built as well; in
-    /// core level, two passes cut a rep. Off, the default: the writer
-    /// waits a pass out. `supdb-passyield` is the arm that yields.
-    #[doc(hidden)]
-    pub upkeep_yields: bool,
     /// A memtable's hash index, a zeroed block mapped fresh at every
     /// doubling, is populated for writing as it is mapped
     /// (`blocks::Source::alloc`, `MADV_POPULATE_WRITE`), so that the
@@ -4512,7 +4484,6 @@ impl Default for Options {
             upkeep_keep_bytes: UPKEEP_KEEP_BYTES,
             frozen_bytes: 0,
             settle_apply_looks: true,
-            upkeep_yields: false,
             index_populated: true,
             put_in_place: false,
             shared_writers: false,

@@ -290,8 +290,8 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   when an arm runs it in the bounded roster, or a pairing says why not.
 - **The shuffled load's bytes, written and kept.** The suite counts the bytes
   the shuffled load writes (`load-shuffled device_bytes_per_byte`) and no
-  committed row holds them; [`docs/design.md`](docs/design.md) gives a model
-  of them alone. Bytes on disk are read after the ordered load alone, where
+  committed row holds them; [`docs/design.md`](docs/design.md#amplification)
+  gives a model, and the pairings that counted the bytes. Bytes on disk are read after the ordered load alone, where
   LMDB fills its pages. Done when a full row has both for every engine, the
   model beside the first.
 - **Latency past one quantity.** The full rows carry the p50, p99 and p99.9 of
@@ -508,10 +508,23 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   takes some ten times the writer's CPU. The planner's look for promotions and
   one merge in flight where three may run are most of it. Done when it is
   within twice.
+- **A commit waits for a whole merge where the pieces are over their allowance.**
+  A commit that seals waits in `Db::land_seal` until a merge lands
+  (`Db::pieces_over`), all of it at once. With a million keys written three
+  times over under 330 MiB beside four scanning handles, 19 runs that lived had
+  37 commits over 400 ms and 13 over 600, the longest 1.2 s (`pace_probe
+  1000000 alike DIR 4` in `bench/`, at `9aa391dae`, in a memory group of that
+  size); the longest of them wait there. The merges are at work meanwhile. That
+  they are slow because the scans take the cores and the file cache is
+  suspected, not shown. To try: the hold spread over the commits, as the pace's
+  is (`PaceLeft`). Done when no commit of that load waits 400 ms for a merge.
 - **The bounded rewrite's pace moves two and a half times between runs.** The
   room left for tables is computed from two maxima that only rise
   (`room_step`, `Room::copy_most`), so one early peak slows the whole run.
-  Done when ten runs of ten read the fast pace and none is killed.
+  Done when ten runs of ten read the fast pace and none is killed. Letting the
+  step go after 32 to 64 landings was tried (`fd6b28137`) and taken out: three
+  million keys under 276 MiB beside two scanning threads were killed four times
+  of four, against two of four with the step kept.
 - **A commit's sync that waits most of a second in the ten-percent burst under a
   bound.** The writer waits in one `fdatasync` for a seal's writeback in some
   passes of a store of ten million keys. Done when its rate is resolved and
@@ -564,6 +577,39 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   whose heads tie a sample's (`OrdIndex::floor_stride`), which no bound covers.
   Done when no scan of such a run takes over 100 ms for its settle, with the
   shape in the suite.
+- **The commit that freezes a table for a seal takes 65 to 137 ms beside
+  scans.** A writer that never pauses, beside two scanning threads, has one
+  such commit in about 2,200, where the median is under 2 ms. Some 80 ms of it
+  is outside the pace's wait (`Db::hold_within`) and is no sync the writer
+  issues. Done when each part of that commit is named by a count, and none is
+  over 60 ms.
+- **A writer waits while the allocator's freed memory goes back.** `heap::trim`
+  calls `malloc_trim`, which gives an arena's pages back under that arena's
+  lock, and a writer that allocates in it waits. Under `strace`, which makes
+  each call longer, four runs of five at a million keys held the writer 87 to
+  306 ms in a `futex`; how long it waits with no tracer is not measured. Done
+  when it is, and either no commit waits over 60 ms by it or the price is
+  stated in `bench/DESIGN.md`.
+- **Scans beside a writer that never pauses lose about a twelfth to the pace.**
+  With the forms published before the fill the writer commits 44% more and the
+  scans run 8% slower, one run a side. Done when it is read by three runs a
+  side and either cured or stated as the price in `bench/DESIGN.md`.
+- **The writer's wait for its upkeep is as long as the pass's settle.**
+  `Lend::take_back` waits for the pass in flight, and a scan and most publishes
+  ask for it. The fill gives way at its next block, and the settle files every
+  write it was lent first. Read at 30 to 65 ms for the first scan after a burst
+  at three million keys, and once at 255 ms (`finish_hand`). A settle that
+  asked between its steps moved the work to the scan, and is out of the engine.
+  Done when no such wait is over 60 ms, with no write left half settled and the
+  scan after it no slower.
+- **The step the room holds back counts a block cache's grant.**
+  `Room::stepped` takes for the others' growth whatever is held more than at
+  the last reading, what the caches are promised with it, so a grant given and
+  filled between two readings is held back for the store's life as if a
+  neighbour had grown by it. Leaving out every rise of what is promised hides
+  the others' growth where a landing drops a cache's forms under an old grant.
+  Done when what each cache holds past its own budget is counted and taken out
+  at both readings.
 - **A block's build asks the kernel for what it has just been told.** Out of
   core each piece a block's build reads is asked for ahead of the read
   (`Reader::pieces_willneed`), and each ask first looks whether the piece's
@@ -1116,6 +1162,16 @@ Work on what holds the engine, not on the engine itself.
   identical code, and the rule allows what that reads at; a sitting gives each
   arm every predecessor (`run::rep_order`); and each of the rest has a test
   that fails without it, a planted loss's among them.
+- **The bench suite's tests answer ok over a store's thread that panicked.**
+  The engine's test binaries end with 101 where a thread named `supdb-` panics
+  and no test asked for it (`src/db/tests/panics.rs`); the suite's own tests
+  have no such watch. Done when they have it, with a red input.
+- **`pages_asked_for_ahead_stay_inside_the_bound` counts pages where the kernel
+  hands out larger blocks.** The test (`src/crypt.rs`) reads one page over its
+  bound in some runs where anonymous memory comes in blocks of 16 KiB
+  (`hugepages-16kB/enabled` at `always`). Done when the bound is held in what
+  the reader asked for, and the test reads the same with that setting on and
+  off.
 - **A release of the measured commit.** No tag names the commits the README's
   rows were taken at, and a clone lacks them until it fetches the pull
   requests' refs. Done when the owner has tagged and archived a release whose
@@ -1139,10 +1195,11 @@ Work on what holds the engine, not on the engine itself.
   device. An open's time and a load's commit tail are judged; a commit tail that
   doubles is not resolved. Done when each has a check that has caught a planted slowdown and
   passes on code that did not move.
-- **The CPU an operation takes judges nothing.** The duet prints it and fails no
-  change by it. Done when one build has been read against itself over every
-  test (`bench/scripts/duet.py run --judge-cpu`), and the passes where that
-  reads level are judged.
+- **The CPU of every pass but a load judges nothing.** The duet judges a load's
+  (`LOADS_CPU`), prints any other's and fails no change by it. Done when one
+  build has been read against itself over every other test
+  (`bench/scripts/duet.py run --judge-cpu`), and the passes where that reads
+  level are judged.
 - **The scales are named for their size.** `bench run --scale quick` takes most
   of an hour, and `full` is also a length of `perf`. Done when they are `small`
   and `large`, and rows saved under the old names still read.

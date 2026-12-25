@@ -167,6 +167,24 @@ impl World {
     /// over a state another publisher put there first, and the replaced
     /// one retired (`Db::published`); then the operation's end.
     fn publish(&self, slot: usize) {
+        self.replace(slot);
+        self.leave(slot);
+    }
+
+    /// `publish` with a sweep at its end whatever its list waits for: the
+    /// gate that leaves one out (`Readers::blocks`) is held by the models
+    /// that go through `leave`, and beside it the two publishers are not
+    /// explored to three preemptions within a job.
+    fn publish_and_sweep(&self, slot: usize) {
+        self.replace(slot);
+        self.readers.unpin(slot);
+        if self.retired.len() > 0 {
+            self.retired.sweep(&self.readers);
+        }
+    }
+
+    /// A publisher's operation up to its end.
+    fn replace(&self, slot: usize) {
         self.readers.pin(slot);
         let next = self.make();
         loop {
@@ -191,7 +209,6 @@ impl World {
                 break;
             }
         }
-        self.leave(slot);
     }
 
     /// A form's publish (`Reader::publish_form`): pinned, the state
@@ -611,6 +628,23 @@ fn a_pin_holds_what_it_read_beside_another_reader() {
 #[test]
 fn two_publishers_retire_each_replaced_state_once() {
     model(3, || {
+        let w = World::new(2);
+        let (a, b) = (w.claim(), w.claim());
+        let m = w.clone();
+        let maint = loom::thread::spawn(move || m.publish_and_sweep(b));
+        w.publish_and_sweep(a);
+        maint.join().unwrap();
+        w.quiet();
+        w.settled(2);
+    });
+}
+
+/// The same two past the gate each has in front of its sweep (`leave`),
+/// under a bound of one less: either may find it shut by the other's pin, or
+/// both, and what is left is the quiet sweep's.
+#[test]
+fn two_publishers_that_find_the_gate_shut_leave_nothing_behind() {
+    model(2, || {
         let w = World::new(2);
         let (a, b) = (w.claim(), w.claim());
         let m = w.clone();
