@@ -608,12 +608,12 @@ pub struct Options {
     /// `memo_misses`). `supdb-nocachezpagesnomemo` is the arm with it off.
     #[doc(hidden)]
     pub zpages_memo: bool,
-    /// A partition served raw files a written
-    /// key the same way, under the block the ordered index's top level
-    /// names (`OrdIndex::floor_stride`, a sample every block's first rank)
-    /// with its cut left for the build, where the key's head lies strictly
-    /// between two samples and the block holds no form a patch would need
-    /// the cut for; a head that ties a sample takes the exact resolve. The
+    /// On, the writer's settle files a write into a partition served raw under
+    /// the block the ordered index's samples name, without looking for its
+    /// place in the block, as a caller's handle's does out of core. The
+    /// build that walks the block finds the place. A key whose head ties a
+    /// sample's (`OrdIndex::floor_stride`), and one over a form that a patch
+    /// needs the place for, are looked up at once. The
     /// exact resolve was a seek of the heads a written key: the scrambled
     /// E mix's first scans at three million keys in core settled the
     /// 40,827 writes the scrambled write mixes before it left, scattered

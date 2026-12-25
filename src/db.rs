@@ -722,6 +722,10 @@ mod promotions;
 mod failed_merges;
 
 #[cfg(test)]
+#[path = "db/tests/handle_settles.rs"]
+mod handle_settles;
+
+#[cfg(test)]
 #[path = "db/tests/merges_refused.rs"]
 mod merges_refused;
 

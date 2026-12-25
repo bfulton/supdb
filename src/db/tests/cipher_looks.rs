@@ -1134,9 +1134,12 @@ fn a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they
 ///
 /// Keys whose heads are not the whole of them, so that a resolve
 /// reads its record, in a store many times its cache; a backlog the
-/// commits leave unfiled, a write every sixtieth key; then one scan,
-/// through the writer and through a handle of its own, with the
-/// cache's peak over the scan held to its budget and a read's slack.
+/// commits leave unfiled; then one scan, through the writer and through
+/// a handle of its own, with the cache's peak over the scan held to its
+/// budget and a read's slack. The writer's backlog is a write every
+/// sixtieth key, and the handle's one at the first record of each block:
+/// the writes whose block the index's samples do not say, which are those a
+/// handle's settle still reads a record for (`Reader::lazy_block`).
 #[test]
 fn a_reads_settle_ahead_of_its_walk_gives_the_cache_back() {
     for through_handle in [false, true] {
@@ -1198,8 +1201,21 @@ fn a_reads_settle_ahead_of_its_walk_gives_the_cache_back() {
         }
         // A scan first: the block cache is in use and scans are near.
         assert_eq!(scan10(&db, &h, through_handle, &key(0)), 10);
-        let step = 60u32;
-        for (c, i) in (0..n).step_by(step as usize).enumerate() {
+        let backlog: Vec<u32> = if through_handle {
+            let _op = db.op();
+            let mut firsts = Vec::new();
+            let mut lo = 0u32;
+            for s in db.segs().iter().filter(|s| s.level > 0) {
+                let end = lo + s.blob.keys() as u32;
+                firsts.extend((lo..end).step_by(CACHE_BLOCK));
+                lo = end;
+            }
+            assert_eq!(lo, n, "premise: the partitions hold every key");
+            firsts
+        } else {
+            (0..n).step_by(60).collect()
+        };
+        for (c, &i) in backlog.iter().enumerate() {
             db.append(&key(i), &val(i, 1));
             if c % 100 == 99 {
                 db.commit().unwrap();
@@ -1215,7 +1231,7 @@ fn a_reads_settle_ahead_of_its_walk_gives_the_cache_back() {
         // of it but the two commits' that file theirs, where the scan is
         // the writer's; a handle's forms are filed by its own reads.
         if !through_handle {
-            let written = (0..n).step_by(step as usize).count();
+            let written = backlog.len();
             let unfiled = writer_unfiled(&db);
             assert!(
                 unfiled + 200 >= written,
@@ -1281,7 +1297,7 @@ fn a_reads_settle_ahead_of_its_walk_gives_the_cache_back() {
         );
         // And what was written reads back, a key written twice and
         // its neighbour written once.
-        let twice = step * 7;
+        let twice = backlog[7];
         assert_eq!(
             values(&db, &h, through_handle, &key(twice)),
             [val(twice, 0), val(twice, 1)]
