@@ -11139,7 +11139,14 @@ pub(super) fn time_file_decodes(
 #[inline(never)]
 pub fn read_budget(usage: Usage) -> Option<Budget> {
     budget_from(
-        &|p: &Path| std::fs::read_to_string(p).ok(),
+        &|p: &Path| {
+            // Into room for all of it: these files say nothing of their
+            // length, and one read into none takes seven reads for two.
+            let mut text = String::with_capacity(4096);
+            let mut f = std::fs::File::open(p).ok()?;
+            std::io::Read::read_to_string(&mut f, &mut text).ok()?;
+            Some(text)
+        },
         usage == Usage::Read,
     )
 }
@@ -11172,64 +11179,72 @@ fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Bu
     let total = parse_meminfo_total(&meminfo)?;
     let available = parse_meminfo_available(&meminfo);
     let cg = read(Path::new("/proc/self/cgroup")).unwrap_or_default();
-    let mounts = read(Path::new("/proc/mounts")).unwrap_or_default();
-    if let Some(path) = parse_cgroup_v1_path(&cg) {
-        if let Some(mount) = parse_mount(&mounts, "cgroup") {
-            let dir = Path::new(&mount).join(path.trim_start_matches('/'));
-            if let Some(st) = read(&dir.join("memory.stat")).map(|t| parse_stat_v1(&t)) {
-                let limit = st
-                    .limit
-                    .filter(|l| *l < V1_NO_LIMIT)
-                    .unwrap_or(total)
-                    .min(total);
-                let usage = usage
-                    .then(|| read(&dir.join("memory.usage_in_bytes")))
-                    .flatten()
-                    .and_then(|t| t.trim().parse::<u64>().ok());
-                return Some(
-                    Budget::of(limit, st.rss.saturating_add(st.rss_huge), st.refaults)
-                        .with_cache(st.cache)
-                        .with_shmem(st.shmem)
-                        .with_usage(usage)
-                        .within_available(available),
-                );
-            }
-        }
+    // The process's group in a hierarchy: where that is mounted, the group's
+    // directory and its counts. The table of mounts is read only for a
+    // hierarchy that is not at the place it nearly always has, since the
+    // kernel writes out every line of it for whoever reads it.
+    let group = |path: String, usual: &str, kind: &str| {
+        let at = |mount: String| {
+            let mount = std::path::PathBuf::from(mount);
+            let dir = mount.join(path.trim_start_matches('/'));
+            let stat = read(&dir.join("memory.stat"))?;
+            Some((mount, dir, stat))
+        };
+        at(usual.to_string()).or_else(|| {
+            let mounts = read(Path::new("/proc/mounts")).unwrap_or_default();
+            parse_mount(&mounts, kind).and_then(at)
+        })
+    };
+    let v1 = parse_cgroup_v1_path(&cg).and_then(|p| group(p, "/sys/fs/cgroup/memory", "cgroup"));
+    if let Some((_, dir, stat)) = v1 {
+        let st = parse_stat_v1(&stat);
+        let limit = st
+            .limit
+            .filter(|l| *l < V1_NO_LIMIT)
+            .unwrap_or(total)
+            .min(total);
+        let usage = usage
+            .then(|| read(&dir.join("memory.usage_in_bytes")))
+            .flatten()
+            .and_then(|t| t.trim().parse::<u64>().ok());
+        return Some(
+            Budget::of(limit, st.rss.saturating_add(st.rss_huge), st.refaults)
+                .with_cache(st.cache)
+                .with_shmem(st.shmem)
+                .with_usage(usage)
+                .within_available(available),
+        );
     }
-    if let Some(path) = parse_cgroup_v2_path(&cg) {
-        if let Some(mount) = parse_mount(&mounts, "cgroup2") {
-            let mount = Path::new(&mount);
-            let leaf = mount.join(path.trim_start_matches('/'));
-            if let Some(st) = read(&leaf.join("memory.stat")).map(|t| parse_stat_v2(&t)) {
-                let mut limit = total;
-                let mut dir = leaf.as_path();
-                loop {
-                    for f in ["memory.max", "memory.high"] {
-                        if let Some(l) = read(&dir.join(f)).and_then(|t| parse_limit(&t)) {
-                            limit = limit.min(l);
-                        }
-                    }
-                    if dir == mount {
-                        break;
-                    }
-                    match dir.parent() {
-                        Some(p) if p.starts_with(mount) => dir = p,
-                        _ => break,
-                    }
+    let v2 = parse_cgroup_v2_path(&cg).and_then(|p| group(p, "/sys/fs/cgroup", "cgroup2"));
+    if let Some((mount, leaf, stat)) = v2 {
+        let st = parse_stat_v2(&stat);
+        let mut limit = total;
+        let mut dir = leaf.as_path();
+        loop {
+            for f in ["memory.max", "memory.high"] {
+                if let Some(l) = read(&dir.join(f)).and_then(|t| parse_limit(&t)) {
+                    limit = limit.min(l);
                 }
-                let usage = usage
-                    .then(|| read(&leaf.join("memory.current")))
-                    .flatten()
-                    .and_then(|t| t.trim().parse::<u64>().ok());
-                return Some(
-                    Budget::of(limit, st.anon, st.refaults)
-                        .with_cache(st.file)
-                        .with_shmem(st.shmem)
-                        .with_usage(usage)
-                        .within_available(available),
-                );
+            }
+            if dir == mount {
+                break;
+            }
+            match dir.parent() {
+                Some(p) if p.starts_with(&mount) => dir = p,
+                _ => break,
             }
         }
+        let usage = usage
+            .then(|| read(&leaf.join("memory.current")))
+            .flatten()
+            .and_then(|t| t.trim().parse::<u64>().ok());
+        return Some(
+            Budget::of(limit, st.anon, st.refaults)
+                .with_cache(st.file)
+                .with_shmem(st.shmem)
+                .with_usage(usage)
+                .within_available(available),
+        );
     }
     let status = read(Path::new("/proc/self/status"));
     let anon = status
@@ -11375,6 +11390,33 @@ mod tests {
                 _ => return None,
             };
             Some(text)
+        }
+    }
+
+    /// The table of mounts is read for a hierarchy that is not where it
+    /// nearly always is, and only there: a group at the usual place reads as
+    /// it does anywhere else.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_mounts_are_read_for_a_hierarchy_out_of_place_alone() {
+        let gib = 1u64 << 30;
+        for (name, v1, v2, mount, usual) in [
+            ("v1", Some(4 * gib), None, "/cg", "/sys/fs/cgroup/memory"),
+            ("v2", None, Some(4 * gib), "/cg2", "/sys/fs/cgroup"),
+        ] {
+            let base = machine(Some(16 * gib), v1, v2);
+            let mounts = std::cell::Cell::new(0);
+            let read = |p: &Path, in_place: bool| {
+                mounts.set(mounts.get() + usize::from(p == Path::new("/proc/mounts")));
+                match p.strip_prefix(usual) {
+                    Ok(rest) if in_place => base(&Path::new(mount).join(rest)),
+                    _ => base(p),
+                }
+            };
+            let away = budget_from(&|p| read(p, false), true).expect(name);
+            assert_eq!((away.limit, mounts.replace(0)), (4 * gib, 1), "{name}");
+            let there = budget_from(&|p| read(p, true), true).expect(name);
+            assert_eq!((there, mounts.get()), (away, 0), "{name}");
         }
     }
 
