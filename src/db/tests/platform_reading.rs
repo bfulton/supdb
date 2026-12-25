@@ -914,6 +914,99 @@ fn a_table_a_pin_holds_is_out_of_the_tables_room() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The next copy's room is the share of its table a copy has taken at the
+/// most, of the live table at the top that leaves it: an early table's large
+/// copy holds nothing against the tops of a smaller room, a larger room
+/// leaves the larger copy its room, and a second copy standing is the last.
+#[test]
+fn a_copys_room_follows_the_table_it_is_of() {
+    let inject = std::sync::Arc::new(ZInject::new());
+    let opts = Options {
+        zpages_inject: Some(inject.clone()),
+        ..Options::default()
+    };
+    let own = std::sync::Arc::new(StoreBytes::default());
+    let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own);
+    let kept = pool.2.as_ref().unwrap();
+    // The room for the tables and the copies, and the top it gives, a
+    // megabyte each side for the parts a share is counted in.
+    let at = |room: u64| {
+        inject.set_room(room + (1 << 30), 0, 0);
+        let standing = Standing::segs(&[]);
+        opts.room_top(&pool, 1 << 30, 0, standing, Platform::Unread(&pool.3)) as u64
+    };
+    let near = |got: u64, want: u64, what: &str| {
+        assert!(got.abs_diff(want) < 1 << 20, "{what}: {got} and {want}");
+    };
+    near(at(900 << 20), 300 << 20, "no copy yet");
+    let copy = |table: usize, bytes: usize| {
+        let charge = std::sync::Arc::new(blocks::Charge::new(&Default::default()));
+        charge.add(table);
+        CopyCharge::new(&charge, kept, bytes)
+    };
+    // Half of a table of 400 MiB, freed; and a quarter of a small one.
+    drop(copy(400 << 20, 200 << 20));
+    for room in [70u64 << 20, 700 << 20, 7 << 30, 70 << 20] {
+        near(at(room), room * 2 / 7, "half of a table");
+    }
+    drop(copy(8 << 20, 2 << 20));
+    near(at(700 << 20), 200 << 20, "the largest share");
+    // One standing is out of the room, and the next to come beside it.
+    let one = copy(100 << 20, 50 << 20);
+    near(at(750 << 20), 200 << 20, "one standing");
+    let two = copy(100 << 20, 50 << 20);
+    near(at(700 << 20), 200 << 20, "two standing");
+    drop((one, two));
+}
+
+/// A table that comes to its top under a memory stated has the room read
+/// again before it is sealed: the top was read while a table a landing
+/// replaced stood for a scan, which has let go of it since. One under the
+/// platform's reading is sealed at the top it has, with no file read.
+#[test]
+fn a_table_at_its_top_is_read_the_room_again_where_the_memory_is_stated() {
+    for stated in [true, false] {
+        let d = fresh(&format!("attop-{stated}"));
+        let inject = std::sync::Arc::new(ZInject::new());
+        if !stated {
+            inject.set_room(1 << 30, 0, 0);
+        }
+        let opts = Options {
+            zpages_inject: Some(inject),
+            memory_budget: stated.then_some(1 << 30),
+            upkeep: Upkeep::Inline,
+            scan_cache_ahead: false,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        db.put(b"key", b"value");
+        db.commit().unwrap();
+        db.mem_bytes = SEAL_CAP_FLOOR;
+        let op = db.op();
+        let live = db.state().mem.charge.clone();
+        // The top the pinned table left, which the table has come to.
+        live.set_room(live.bytes(), 0);
+        assert!(live.spent(), "the premise");
+        let reads = || {
+            let room = db.shared.table_pool.2.as_ref().unwrap();
+            room.reads.load(AtomicOrdering::Relaxed)
+        };
+        let before = reads();
+        assert_eq!(db.room_floor(), !stated, "stated {stated}: sealed");
+        assert_eq!(reads() - before, u64::from(stated), "stated {stated}");
+        if stated {
+            // And one at the top the room gives it now is sealed.
+            let more = live.left();
+            live.add(more);
+            assert!(db.room_floor(), "at the top the room gives");
+            live.sub(more);
+        }
+        drop(op);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A state names each of its tables once, one in two of its lists with it.
 #[test]
 fn a_replaced_tables_copy_is_left_out_once() {

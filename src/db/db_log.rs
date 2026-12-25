@@ -909,7 +909,11 @@ impl Db {
         }
         // Marked on the way to its top (`blocks::Charge::set_room`): the
         // room read again, which moves the mark on or finds the top here.
-        if !mem.charge.spent() && mem.charge.marked() {
+        // And at the top, where the reading is the store's own counts: the
+        // top may be short by a table a landing replaced that a scan still
+        // held, and has let go of since.
+        let spent = mem.charge.spent();
+        if (!spent && mem.charge.marked()) || (spent && self.opts.memory_budget.is_some()) {
             room_reread(
                 &self.opts,
                 &self.shared,
