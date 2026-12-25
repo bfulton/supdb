@@ -231,12 +231,12 @@ as a later one.
 A **run of ordered ingest** is the path for keys that arrive above the store's
 greatest key with an inline value, while the live table is empty and nothing
 else is staged. After a write of another kind the log takes them, until the
-table is sealed. They are already in their final order, so a commit appends
-them to a segment open for append and syncs that file, and the log is not
-written. The keys wait in an ordered table in memory for reads and scans. When
-the run closes, its file joins level 0 as it is. Under a cipher the file being written is in memory, so the
-batch goes through the log as any commit's does, and the run saves the sort and
-the merge.
+table is sealed. They are already in their final order, so a commit appends them
+to a segment open for append and syncs that file, and the log is not written.
+The keys wait in an ordered table in memory for reads and scans. When the run
+closes, its file joins level 0 as it is. Under a cipher the file being written
+is in memory, so the batch goes through the log as any commit's does, and the
+run saves the sort and the merge.
 
 Under `SyncPolicy::Explicit` a commit's frames are held in the process until
 a `sync`, a rotation or a size cap writes them. A held batch that a durable
@@ -518,19 +518,20 @@ open understands.
 
 An open takes the lock, gives a guarded file its name back, takes the newest
 valid slot, and checks the format version and then the slot against the
-directory before it removes or writes anything else. A slot that cannot be the
-store it refuses. Its segments checked, it removes what the manifest does not name, and
-replays the log and the runs of ordered ingest as one history past the
+directory before it removes or writes anything else. It refuses a slot that
+cannot be the store. Its segments checked, it removes what the manifest does not
+name, and replays the log and the runs of ordered ingest as one history past the
 manifest's sequence, under a cipher from the place the slot names. It reads its
 log and a run's unsynced end from the device, since the page cache keeps what a
 failed writeback lost, and syncs what it replayed before it returns.
 
 A commit that returns `Err` has committed none of its batch, unless a sync
-failed: then what the device holds is not known. Linux reports a writeback error once, so a second
-sync would answer `Ok` over bytes the device never took. A failed sync, a seal
-that fails, and a write that cannot be put back are kept (`Db::lost`), never
-retried: no manifest is written after them, and every later commit, `sync`, `flush` and
-`settle` answers the first failure until the store is reopened. Reads go on.
+failed: then what the device holds is not known. Linux reports a writeback error
+once, so a second sync would answer `Ok` over bytes the device never took. A
+failed sync, a seal that fails, and a write that cannot be put back are kept
+(`Db::lost`), never retried: no manifest is written after them, and every later
+commit, `sync`, `flush` and `settle` answers the first failure until the store
+is reopened. Reads go on.
 
 Two things are still synced after a failure, and neither relies on the sync that
 failed: the directory, once a file whose name that sync may have lost has a

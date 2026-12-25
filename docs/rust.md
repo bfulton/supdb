@@ -268,14 +268,15 @@ Of the filesystem it is on and of the kernel, a store asks:
 
 - a rename within a directory that is atomic, replaces the file of that name, and
   is let through while the file is open;
-- `flock` on a file, and under a cipher on the directory, seen by every process
-  that can open the store;
+- `flock` on a file, and under a cipher on the directory, where the writers of
+  its marker take turns by it, seen by every process that can open the store;
 - files that can be mapped, shared, for reading;
 - `fdatasync` and `fsync` of a file and `fsync` of a directory that return once
   the device holds what they cover. Every promise under *Commits* rests on these,
   and a network filesystem's often do not mean it;
-- under a cipher, memory files (`memfd_create`) and the kernel's random bytes
-  (`getrandom`).
+- under a cipher, memory files (`memfd_create`), their pages [taken
+  back](encryption.md#under-a-cipher-you-supply) (`madvise` with `MADV_REMOVE`), and the
+  kernel's random bytes (`getrandom`).
 
 `Db::create` makes each of these calls but the rename of an open file before it
 returns. Where one is refused it answers an error that names the call and leaves
@@ -318,7 +319,7 @@ refused until the store is reopened.
 
 Every call of a store answers with `supdb::Error`, whose `kind()` is what a
 program matches on. Where the system refused a step, `raw_os_error()` has its
-code, and the text may be the system's words alone, with no file named:
+code, and the text says what the store was doing and to which file:
 
 | `ErrorKind` | What happened |
 |---|---|

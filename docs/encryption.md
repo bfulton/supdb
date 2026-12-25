@@ -194,20 +194,20 @@ cache, so the store gives way itself as the process grows. Where the store's
 memory is stated (`Options::memory_budget`), the cache is that less a margin,
 and at least 64 MiB, or all of a smaller one, whatever the process holds. What
 it holds is counted in whole pages of memory, so a chunk of 4,080 bytes read far
-from any other counts as the two pages it lies in. A size you set is held whatever the process does beside it, except while one read holds
-more than it: what a read is lent stays until the read ends or rests, and a
-key's values are read in one piece, so a key whose values outrun the cache holds
-it past its size for that read. A scan or a cursor made outside any other read
-rests by the bytes of the records it passes, deleted ones among them: four
-mebibytes between two rests, or eight where its keys are so few that no key
-section is read to tell, and at the least one key. A file being written is in
-memory whole until it is sealed into the directory, so beside the cache the
-store holds what it has in flight, a seal's or a merge's output
-(`Options::seal_bytes`, `partition_bytes`). The store's own work waits for a
-cache that has run past its budget, and a read of yours waits only for one
-further past it; while a commit waits for a merge to make room for it, it is the
-other way round. What the cache does not count is what any store holds in the
-process: its unsealed writes and the [block
+from any other counts as the two pages it lies in. A size you set is held
+whatever the process does beside it, except while one read holds more than it:
+what a read is lent stays until the read ends or rests, and a key's values are
+read in one piece, so a key whose values outrun the cache holds it past its size
+for that read. A scan or a cursor made outside any other read rests by the bytes
+of the records it passes, deleted ones among them: four mebibytes between two
+rests, or eight where its keys are so few that no key section is read to tell,
+and at the least one key. A file being written is in memory whole until it is
+sealed into the directory, so beside the cache the store holds what it has in
+flight, a seal's or a merge's output (`Options::seal_bytes`, `partition_bytes`).
+The store's own work waits for a cache that has run past its budget, and a read
+of yours waits only for one further past it; while a commit waits for a merge to
+make room for it, it is the other way round. What the cache does not count is
+what any store holds in the process: its unsealed writes and the [block
 cache](glossary.md#the-standard-terms), merged results of scans, which has a
 budget of its own (`Options::scan_cache_bytes`).
 

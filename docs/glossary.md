@@ -245,8 +245,8 @@ The symbols of the [cost tables](design.md#amplification):
   `Options::seal_bytes`, `Reader::seal_threshold`). (2) Under a cipher,
   *sealed* means encrypted and authenticated (`WAL_HEAD_SEALED`).
 - **landing.** Installing the output of a seal or a merge in the state. A
-  seal lands twice: *readable*, when its segments are published, and
-  *durable*, when their syncs have returned and a manifest names them. Seals
+  seal lands twice: *readable*, when its segments are published, their syncs
+  returned, and *durable*, when a manifest names them. Seals
   land in the order they were handed (`Maint::step_front`,
   `Db::land_seal`).
 - **the segment work.** The background thread that changes the set of
