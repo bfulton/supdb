@@ -45,7 +45,7 @@ const HEARD_MAX: usize = 16;
 
 impl Db {
     /// Buffered until `commit`; visible to this handle's reads immediately,
-    /// which is the read-your-writes contract `Store::read_all` set.
+    /// so the writer reads its own writes.
     ///
     /// A key longer than [`MAX_KEY_LEN`] bytes or a value longer than
     /// [`MAX_VALUE_LEN`] is refused: nothing of it is written, and the next
@@ -1853,7 +1853,7 @@ impl Db {
     /// Replace a key's values with one new value: a delete and an append in
     /// the same batch, so a read after the commit sees the new value alone
     /// and a crash sees both or neither. This is the update YCSB means, and
-    /// what `Store::put` and every single-value engine do; `append` is the
+    /// what every single-value engine does; `append` is the
     /// other verb, and using it for an update piled every Zipfian rewrite
     /// onto its key until each read walked the pile. A put of a key above
     /// every key the store holds replaces nothing and is written as an

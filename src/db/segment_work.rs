@@ -1360,7 +1360,7 @@ pub(super) struct Maint {
     pub(super) manifest_seq: u64,
     /// The store's table of the files it keeps in its data file, where it
     /// is kept in one (`Options::one_file`): told each manifest the device
-    /// holds (`slot_durable`), which is what frees the room no manifest
+    /// holds, which is what frees the room no manifest
     /// from it on lists.
     pub(super) one: Option<std::sync::Arc<onefile::One>>,
     /// What the last look that found nothing left to do had read

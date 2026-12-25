@@ -177,7 +177,7 @@ impl SlotSet {
 pub(super) static NO_SNAPSHOT: std::sync::LazyLock<Snapshot> =
     std::sync::LazyLock::new(Snapshot::default);
 
-/// PROTOTYPE: the arena a snapshot's key bytes and copied runs live in,
+/// The arena a snapshot's key bytes and copied runs live in,
 /// shared by every version of one snapshot and appended to by whichever
 /// thread extends or files into one: the run keeper on its own thread, a
 /// handle carrying a published snapshot forward at a scan, a handle
@@ -447,7 +447,7 @@ impl SnapArena {
         self.tail.load(AtomicOrdering::Relaxed)
     }
 
-    /// PROTOTYPE: the whole chain of `e` appended, oldest chunk first,
+    /// The whole chain of `e` appended, oldest chunk first,
     /// as a count and then each chunk's memtable offset, its length and,
     /// for a value, its bytes, in one contiguous reservation. Returns
     /// where the run starts.
@@ -565,7 +565,7 @@ impl Drop for SnapArena {
 /// records instead of a pointer chase.
 #[derive(Clone, Default)]
 pub(super) struct Snapshot {
-    /// The keys' bytes, and the runs. PROTOTYPE, the runs: each key's
+    /// The keys' bytes, and the runs: each key's
     /// whole chain from the live table and from the frozen one, copied
     /// here when the snapshot is built or extended -- oldest chunk
     /// first, each with the arena offset it has in the memtable and its
@@ -579,7 +579,7 @@ pub(super) struct Snapshot {
     /// through the handle's stale set, fed from the write log past
     /// `log_at`, and read from the chain as before.
     pub(super) arena: std::sync::Arc<SnapArena>,
-    /// PROTOTYPE: whether the runs were copied at all; a filed key has
+    /// Whether the runs were copied at all; a filed key has
     /// none either way.
     pub(super) runs: bool,
     /// The frozen tables' own snapshots (`FrozenSnaps`), where the state
@@ -1121,7 +1121,7 @@ impl Snapshot {
         };
         // The run holds the live table's entries alone and the table
         // gives a key one slot, so no batch key meets a key of the run:
-        // `push_sorted` pushes it. The run between two batch keys is
+        // each is pushed as it comes. The run between two batch keys is
         // sorted already, and is copied whole: the merge that compared
         // every pair was a compare an entry for a batch of a hundred.
         // Each batch key's place is found from the last one's: by walking
@@ -1245,7 +1245,7 @@ impl Snapshot {
         }
         self.ents.partition_point(|e| key(e) < from)
     }
-    /// `push_sorted` with the comparison against the last entry made by
+    /// An entry pushed at the end, its comparison with the last one made by
     /// the caller: `same` folds `e` into it.
     pub(super) fn push_folded(&mut self, e: SnapKey, same: bool) {
         if let (true, Some(last)) = (same, self.ents.last_mut()) {
@@ -1262,7 +1262,7 @@ impl Snapshot {
         self.ents.push(e);
     }
 
-    /// PROTOTYPE: the run at `off` as a read under `wm` sees it, the way
+    /// The run at `off` as a read under `wm` sees it, the way
     /// `MemTable::live_offs_into` sees a chain: chunks at or past the
     /// mark are not there, and everything older than the newest visible
     /// tombstone is dead. Returns the arena range of the live values'

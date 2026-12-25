@@ -453,7 +453,7 @@ The symbols of the [cost tables](design.md#amplification):
 - **arm.** (1) An option kept so that the suite can price a shape against
   the default in one process (`Options`). (2) In the suite: see below.
 - **experiment.** An option that is no default and that no release promises.
-  `PROTOTYPE` in a doc comment marks code of that standing.
+  `PROTOTYPE` in an option's doc comment marks it.
 - **cut, power cut.** A simulated power loss: the tests' file layer keeps
   only what a sync covered, and a *cut* at a *step*, a numbered file call,
   leaves a state such a loss could leave (`tests/cutfs`, `Session::cut_at`,

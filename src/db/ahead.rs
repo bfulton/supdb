@@ -121,7 +121,7 @@ unsafe impl<T: Send + Sync> Send for IdCache<T> {}
 // SAFETY: as `Send`'s.
 unsafe impl<T: Send + Sync> Sync for IdCache<T> {}
 
-/// PROTOTYPE: a snapshot's main run against one partition: where the
+/// A snapshot's main run against one partition: where the
 /// run's positions fall against the partition's block boundaries, and
 /// where each key of the run cuts the partition's walk, encoded as
 /// `Reader::cache_owner_of` encodes a cut. Both are functions of the run and the
@@ -265,11 +265,11 @@ impl SnapBounds {
 }
 pub(super) type SnapById = IdCache<SnapBounds>;
 
-/// PROTOTYPE: per entry of a `PieceBounds`, the piece's ranks against the
+/// Per entry of a `PieceBounds`, the piece's ranks against the
 /// partition, as `BlockTable::piece_ranks` holds them.
 pub(super) type PieceRanks = Vec<Option<std::sync::Arc<Vec<u32>>>>;
 
-/// PROTOTYPE: a builder ahead of the reader in flight: its thread while
+/// A builder ahead of the reader in flight: its thread while
 /// it runs, the forms it sends, the flag that stops it, the write log's
 /// length its forms cover, and the keys written from there on, for the
 /// install to splice into them.
@@ -296,7 +296,7 @@ pub(super) struct Ahead {
     pub(super) posted: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// PROTOTYPE: the keys written since a builder ahead took its watermark,
+/// The keys written since a builder ahead took its watermark,
 /// each as (key offset, key length) in the live memtable's arena, a run
 /// of writes to one key filed once, in key order once settled so an
 /// install finds a block's run of them by two searches. Its memory is
@@ -406,7 +406,7 @@ impl Since {
     }
 }
 
-/// PROTOTYPE: one form built ahead: the mark of the state it was built
+/// One form built ahead: the mark of the state it was built
 /// over (`State::forms_gen`), the partition by name, the block, and the form.
 pub(super) struct Built {
     pub(super) gen: u64,
@@ -436,10 +436,10 @@ pub(super) struct AheadForm {
 /// last block (none where it is open).
 pub(super) type BlockBounds = (Option<Vec<u8>>, Option<Vec<u8>>);
 
-/// PROTOTYPE: forms the builder sends in one message.
+/// Forms the builder sends in one message.
 pub(super) const AHEAD_BATCH: usize = 64;
 
-/// PROTOTYPE: a commit as the builder ahead holds it: the state's mark
+/// A commit as the builder ahead holds it: the state's mark
 /// (`State::forms_gen`), the watermark, the write log's length and the entry
 /// count, all of one commit.
 pub(super) struct AtCommit {
@@ -467,7 +467,7 @@ impl Reader {
         share * 100.0 >= f64::from(pct)
     }
 
-    /// PROTOTYPE: the builder ahead of the reader, on a handle of its
+    /// The builder ahead of the reader, on a handle of its
     /// own: a state under the mark `gen` (`State::forms_gen`) held under the last commit's
     /// watermark `wm`, a snapshot of the `live_len` entries that commit
     /// covers, and every block a piece or an unsealed key overlays built
@@ -688,7 +688,7 @@ pub(super) fn thread_cpu_ns() -> u64 {
 }
 
 impl Reader {
-    /// PROTOTYPE: the keeper's snapshot, over the memtables `k` names,
+    /// The keeper's snapshot, over the memtables `k` names,
     /// carried into the state `st`: unchanged where the memtables are
     /// the same, which is a merge; at a freeze, brought current to the
     /// old live table's end -- a frozen table is complete -- and made the

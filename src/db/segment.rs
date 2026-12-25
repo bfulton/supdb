@@ -1025,14 +1025,12 @@ pub(super) fn z_dead_rename(shared: &Shared, dir: &Path, seg: &Seg) -> Option<Pa
 
 /// A segment's raw form behind one door. `Seg::blob` was the `Blob` itself
 /// and every reader of a partition could read its records through it, with
-/// a form file attached or not, which is how the block path and the merge
-/// path walked a covered partition raw for a week each without a row to
-/// show it. The type forwards only what has no raw footprint -- the key
+/// a form file attached or not. The type forwards only what has no raw footprint -- the key
 /// count, the id, the index size, the advice -- so the compiler lists every
 /// read of the records, and each goes through `Seg::raw` on purpose or
 /// through the form file's dispatch (`part_read_z`, `part_count_z`,
 /// `part_scan_z`, `part_seek_z`, `part_cut_z`, `part_values_z`, `PWalk`).
-/// `grep -n '\.raw()' src/db.rs` is the list of the deliberate reads, in
+/// `grep -rn '\.raw()' src/db` is the list of the deliberate reads, in
 /// these groups: the raw side of each dispatch, which the form file's answer
 /// (none, out of service, a check failed, a record no page holds) falls to;
 /// the pieces'
@@ -1223,7 +1221,7 @@ pub(super) struct Seg {
     /// under the lock of the scans' list, and handed on with the mapping or
     /// the form file (`Maint::advice_follows`).
     pub(super) near: std::sync::atomic::AtomicBool,
-    /// PROTOTYPE: for a level-0 piece aligned to a partition, each of its
+    /// For a level-0 piece aligned to a partition, each of its
     /// keys' rank in that partition, shifted left one, with the low bit
     /// set when the partition holds the key: where the key cuts a block's
     /// walk, found once when the piece is published instead of by a

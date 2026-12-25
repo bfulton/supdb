@@ -1182,7 +1182,7 @@ pub(super) struct MemTable {
     /// piece and turns to the other; an arena is reset -- its pages
     /// reused -- once no head names a chunk in it and every reader pinned
     /// before its last chunk was converted has gone, as an index is
-    /// retired (`upkeep_staging`). A head says which arena with
+    /// retired. A head says which arena with
     /// `REF_ARENA2`.
     pub(super) vals2: ByteArena,
     pub(super) keys: ByteArena,
@@ -4429,7 +4429,7 @@ pub(super) struct Slot {
     /// the raw form as the fence says.
     pub(super) znopage: AtomicU64,
     /// The memo's hits and misses on this handle's thread, taken at each
-    /// dispatch (`zfile::memo_take`).
+    /// dispatch.
     pub(super) zmemohits: AtomicU64,
     pub(super) zmemomisses: AtomicU64,
     /// The point reads' counts from the memo (`zfile::PointCounts`):
@@ -5121,7 +5121,7 @@ impl Readers {
         s.page.store(to, AtomicOrdering::SeqCst);
     }
 
-    /// Whether `slot` says it holds nothing of any file (`page_idle`).
+    /// Whether `slot` says it holds nothing of any file (`page_idle_at`).
     pub(super) fn page_is_idle_at(&self, s: &Slot) -> bool {
         s.page.load(AtomicOrdering::Relaxed) == u64::MAX
     }
@@ -5142,7 +5142,7 @@ impl Readers {
         self.page_set_at(s, u64::MAX);
     }
 
-    /// The end of `page_idle`: what the reader is lent from here it holds.
+    /// The end of `page_idle_at`: what the reader is lent from here it holds.
     pub(super) fn page_back(&self, slot: usize) {
         self.page_back_at(&self.slots[slot]);
     }

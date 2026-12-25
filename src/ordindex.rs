@@ -215,7 +215,7 @@ const TOP_RUN: usize = crate::bytes::WILLNEED_PIECE / HEAD;
 /// word existed.
 const UNIFORM_AT: usize = 32;
 /// Header words: where the facts a segment's open takes from its index lie
-/// and how long they are (`Composer::finish_with`), both 0 where the file
+/// and how long they are (`Composer::finish`), both 0 where the file
 /// carries none, as in every file from before the words. A file that
 /// carries them has its facts between its heads and its checksum, so a
 /// reader from before them finds heads that do not fill the file and
@@ -1097,7 +1097,7 @@ impl OrdIndex {
     }
 
     /// The first rank at or past `from` whose key is not below `key`, or
-    /// `n`: `rank_below` run along the heads, with the prefix's verdict
+    /// `n`: a walk along the heads, with the prefix's verdict
     /// and the query's head taken once. A table walks every key of a
     /// piece against a partition's block boundaries when it is made, a
     /// few keys per boundary; per key this is one sequential word.

@@ -1,20 +1,9 @@
 //! A key index that is read where it lies instead of rebuilt on open.
 //!
-//! The engine this replaced decoded its index into `Vec<(Vec<u8>, Extents)>`
-//! and then hashed it, which cost two things at once. Open was not independent
-//! of key count -- 6.4ms at 100k keys, 1446ms at 10M, so 100x the keys cost
-//! 225x the open -- and the result was 131 bytes per key, resident in every
-//! reader process, shared with nobody. Both are properties of *rebuilding*,
-//! not of the data: the bytes on disk are already an index, and the decode
-//! existed only because the on-disk shape was not one a lookup can use.
-//!
-//! So write a shape a lookup can use. `indexlab` measured ten candidates for
-//! this and the answer was not the elaborate one: `hash+flatfixed` -- an open
-//! addressed hash of (tag, record offset) over a flat blob of records -- beat
-//! the current heap index on point lookups at 10M keys (307ns against 370ns)
-//! while being 1.6x smaller, and unlike the heap index it is mappable and
-//! shared between processes. The two layouts that were *cleverer* about space
-//! were both slower.
+//! The index is an open addressed hash of (tag, record offset) over a flat
+//! blob of records, with a directory of the records in key order beside it.
+//! An open decodes none of it, so its time does not grow with the keys, and
+//! the bytes are the file's own pages, shared by every process that maps it.
 //!
 //! Two things this format pays for deliberately:
 //!
@@ -33,8 +22,7 @@
 //!
 //! Every offset and length below comes out of a file that a corruption
 //! experiment deliberately damages, so every one is checked against the bytes
-//! actually present. The module returns `None` where the shipped decoder used
-//! to panic the calling process.
+//! actually present, and one that does not fit them answers `None`.
 
 use crate::index::{Ext, Exts};
 
@@ -242,7 +230,7 @@ impl std::ops::DerefMut for Aligned {
 }
 
 /// Hash slots for `keys`: the smallest power of two that keeps the table at
-/// or under `HASH_MAX_LOAD`.
+/// or under a load of `HASH_LOAD_NUM` in `HASH_LOAD_DEN`.
 ///
 /// Two things ride on the bound. It keeps an empty slot, where an insert
 /// ends, and it keeps the probe of a key that is not there short; a lookup is
@@ -2703,13 +2691,9 @@ pub fn encode_inline(
     // key the earlier slot, and here it goes to whichever thread arrived
     // first. Every lookup still finds every key.
     //
-    // I wrote "and the file is no longer reproducible byte for byte" here and
-    // then checked it, which was wrong: two *sequential* builds of the same
-    // input already differ, so this introduces no reproducibility that was
-    // there to lose. A superblock timestamp is enough on its own. The claim
-    // that survives is narrower -- the index section's slot order becomes
-    // scheduling-dependent -- and it is not a cost anything in this repository
-    // currently relies on.
+    // The order of the index section's slots then depends on how the threads
+    // ran, and nothing relies on it: two sequential builds of one input
+    // differ already, by the superblock's timestamp.
     let aligned = (out.as_ptr() as usize + hash_off).is_multiple_of(8);
     if !parallel || threads < 2 || all.len() < 64 * 1024 || !aligned {
         let n = all.len();
@@ -3273,7 +3257,7 @@ impl FlatIndex {
 
     /// `record`, plus the record's tail: the bytes of its inline runs, sized
     /// from the extents that name `Ext::INLINE`. Empty for a record without
-    /// one, which is every record `Store` writes.
+    /// one.
     fn record_full<'a, S: Sect<'a>>(
         &self,
         sec: S,
@@ -5075,10 +5059,8 @@ impl MappedBlocks {
 mod block_tests {
     /// Per-chunk checksums must come back out where they went in.
     ///
-    /// `Store::open` reads them from this section to rebuild the appender's
-    /// copy and writes them out again at the next checkpoint. If they came
-    /// back zeroed, the flag saying a block has them would still be set, and
-    /// every reader afterwards would verify live data against zero.
+    /// Zeroed on the way, the flag that says a block has them would still be
+    /// set, and every reader would verify live data against zero.
     #[test]
     fn chunk_checksums_round_trip() {
         let blocks: Vec<crate::block::BlockLoc> = (0..40)

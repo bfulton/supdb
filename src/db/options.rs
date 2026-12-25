@@ -188,6 +188,12 @@ pub(super) const ZPAGES_MIN_BYTES: usize = zfile::ZMIN_RECS;
 /// What a store is made or opened with. `Options::default()` is what the
 /// documents describe, and `Db::create` and `Db::open` refuse a value out of
 /// its bounds by its name.
+/// What a store is opened with. `Options::default()` is the shape every
+/// figure of the README's is of, and a program sets what it needs beside it:
+/// `sync`, when a commit is durable, and `memory_budget`, what the store may
+/// hold in memory, are the two most programs look at. A value out of its
+/// bounds, or a combination no store can be opened in, is refused where the
+/// store opens (`ErrorKind::Unsupported`).
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -451,7 +457,9 @@ pub struct Options {
     /// (`SegmentOptions::write_piece`), so a value below one syncs at each. Zero,
     /// the default, leaves them to the writer's helper thread
     /// (`SegmentOptions::sync_ahead`) and the end. A run of ordered ingest
-    /// takes none: its commits' syncs are its spread.
+    /// takes none: its commits' syncs are its spread. Under a cipher it
+    /// changes nothing: the writer's file is one in memory, and the envelope
+    /// written after it is synced once, at its end.
     pub seal_sync_every: usize,
     /// Promote pieces instead of merging them when nothing needs merging:
     /// a range's pieces whose keys all lie above its partition's last key,
@@ -785,7 +793,7 @@ pub struct Options {
     /// page where the store as loaded stepped: a ninth of the cursor's own
     /// time in a profile of the threaded scans after the mixes at ten
     /// million random ids under 1.25 GiB. The steps are counted
-    /// (`ZPageCounts::cursor_steps`). Off; `supdb-zcursorsteps` is the arm.
+    /// (`ZCounts::cursor_steps`). Off; `supdb-zcursorsteps` is the arm.
     #[doc(hidden)]
     pub zpages_cursor_steps: bool,
     /// A walk of a sparse stride form steps its key by writing
@@ -1715,7 +1723,7 @@ pub struct Options {
     /// thread files.
     pub upkeep: Upkeep,
     /// The upkeep thread stays alert after work: for `UPKEEP_ALERT` after
-    /// its last pass or hand-over it parks for at most `UPKEEP_ALERT_POLL`
+    /// its last pass or hand-over it parks for at most `UPKEEP_ALERT_POLL_US`
     /// at a time, and climbs its back-off to `UPKEEP_POLL_MAX` only once
     /// that has passed, so a batch lent without a wake -- one too small to
     /// wake it for, a hundred writes of a mix -- is filed within a poll

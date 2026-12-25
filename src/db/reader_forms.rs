@@ -944,7 +944,7 @@ impl Reader {
     }
 
     /// A caller's read rested, at a point where it holds nothing it was
-    /// lent: `slot` holds from here (`Readers::page_pin`), and where the
+    /// lent: `slot` holds from here, and where the
     /// read has taken the cache well past its budget it waits for it
     /// first, holding nothing (`pager::Pager::breathe_swamped`). Between
     /// two walks of a long scan (`scan_rested`) and at a look ahead of a
@@ -2843,7 +2843,7 @@ impl Reader {
         }
     }
 
-    /// PROTOTYPE: the build context over this store's own state.
+    /// The build context over this store's own state.
     pub(super) fn build_ctx(&self) -> BuildCtx<'_> {
         BuildCtx {
             rd: self,
@@ -4894,7 +4894,7 @@ impl Reader {
         }
     }
 
-    /// PROTOTYPE: a block leaves the cache: its bytes leave the count and
+    /// A block leaves the cache: its bytes leave the count and
     /// its place in the list goes to the last listed block, whose table
     /// is `table` when it is the one in hand and borrowed otherwise.
     pub(super) fn unlist(&self, p: usize, b: usize, table: &mut BlockTable) -> usize {
@@ -4982,7 +4982,7 @@ impl Reader {
         self.publish_marker(p, b);
     }
 
-    /// PROTOTYPE: bring the cache under its budget by shedding built
+    /// Bring the cache under its budget by shedding built
     /// blocks: of eight drawn at random from the list of built blocks,
     /// the one walked longest ago, again until under. `cur` is the
     /// partition whose table the caller holds, reached through `table`
@@ -5086,7 +5086,7 @@ impl Reader {
         }
     }
 
-    /// PROTOTYPE: the writes since the last scan on the block path, settled:
+    /// The writes since the last scan on the block path, settled:
     /// each distinct key's block dropped from the cache, and a key created
     /// since the snapshot filed under its block when its partition has a
     /// table. The keys are sorted by arena offset so a key written many
@@ -5988,7 +5988,7 @@ impl Reader {
             .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
-    /// PROTOTYPE: a write settled into the block it landed in, in place:
+    /// A write settled into the block it landed in, in place:
     /// the key's run as a build would resolve it -- the partition's values
     /// for an equal key, then the pieces' and the memtables', a tombstone
     /// masking everything older -- spliced into whatever form the block
@@ -6560,7 +6560,7 @@ impl Reader {
             .unwrap_or_else(|| seg.blob.id())
     }
 
-    /// PROTOTYPE: a partition's table, made on its first touch: every
+    /// A partition's table, made on its first touch: every
     /// level-0 piece meeting its range walked once against its block
     /// boundaries, the snapshot walked once, and the keys created since
     /// the snapshot filed by block. Before this every block's build

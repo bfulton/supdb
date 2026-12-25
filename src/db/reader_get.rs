@@ -959,8 +959,8 @@ impl Reader {
     /// every scan's seek believes the index. A rank is checked: its record
     /// is read for the values, and one that does not hold the key sends
     /// the read to the hash and is counted, since the index is checked
-    /// against its segment at open by the key count alone and a rank it
-    /// gave wrongly must not return another key's values. The record is
+    /// against its segment at open by the key count and its row's checksum,
+    /// and a rank it gave wrongly must not return another key's values. The record is
     /// read twice, for its key and then for its values, the second over
     /// lines the first left warm.
     ///
@@ -4492,7 +4492,7 @@ impl Reader {
         }
     }
 
-    /// PROTOTYPE: the writes since this handle last looked, from the
+    /// The writes since this handle last looked, from the
     /// memtable's log: the keys created since the snapshot, for filing,
     /// and every write's key, for settling into the block it landed in
     /// when the cache is in use. A new generation -- a seal, a join, a

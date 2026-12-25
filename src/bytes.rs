@@ -1,7 +1,7 @@
 //! Where a reader's bytes come from.
 //!
-//! The read path used to take `&Mmap` and hand back `&[Ext]` borrowed straight
-//! out of it. That borrow is the entire point of `flatindex` -- an index that
+//! Over a mapping the read path hands back `&[Ext]` borrowed straight out of
+//! the file. That borrow is the entire point of `flatindex` -- an index that
 //! is *addressed* where it lies rather than decoded -- and it is the thing a
 //! byte-source abstraction is most likely to destroy, because the obvious
 //! trait ("give me these bytes in this buffer") forces a copy on every path

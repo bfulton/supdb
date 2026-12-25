@@ -58,9 +58,9 @@ pub enum ErrorKind {
     /// given for a store kept under one, or one given for a store kept in
     /// the clear.
     WrongKey,
-    /// A failure the store keeps until it is opened again (`Db::lost`): it
-    /// answers every commit, sync, flush and settle after it with this, the
-    /// failure it kept under it.
+    /// A failure the store keeps until it is opened again, as a failed sync
+    /// is: every `commit`, `sync`, `flush`, `settle` and `close` after it
+    /// answers this, with the failure's own words in it.
     Kept,
     /// The library's own: one of its threads gone, or a state it should not
     /// reach.

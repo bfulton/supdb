@@ -392,13 +392,12 @@ impl Db {
                 }
             }
             // The directory's own name behind a barrier, and each made for
-            // it, before a slot can land in it: a store that opens stands
-            // under a name a power cut keeps, whatever killed its creation.
-            // A directory found standing is its caller's to have made
-            // durable, where the one it is in is not this process's to read
-            // or is of a filesystem that syncs no directory. One made here
-            // in a directory this process may not read is synced through
-            // itself (`vault::sync_made`).
+            // it, before a slot can land in it. A directory found standing
+            // above the store's own is its maker's to have made durable, and
+            // so is the store's own where the one it is in is not this
+            // process's to read or is of a filesystem that syncs no
+            // directory. One made here in a directory this process may not
+            // read is synced through itself (`vault::sync_made`).
             for p in fresh.iter().rev() {
                 let over = parent_of(p);
                 match vault::sync_dir_alone(over) {
