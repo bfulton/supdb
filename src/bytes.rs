@@ -524,6 +524,36 @@ pub struct MmapBytes {
     /// (`from_memory`): what an advice to drop its pages would leave of it
     /// is zeroes.
     fileless: bool,
+    /// The file's own mapping, where what is lent is a copy of its bytes in
+    /// memory for as long as its sync is owed (`open_store_copied`).
+    #[cfg(target_os = "linux")]
+    copy: Option<Box<Copied>>,
+}
+
+/// What a mapping lent out of a copy in memory waits for: the file's own
+/// mapping, which takes the copy's place in the address space once the
+/// file's sync has answered `Ok` (`MmapBytes::file_back`). Of the mapping it
+/// belongs to and of nothing else, so a mapping dropped before that drops
+/// both, and nothing is mapped over an address another has been given.
+#[cfg(target_os = "linux")]
+struct Copied {
+    /// The file mapped, and what the copy is charged by, until the file
+    /// takes the copy's place.
+    file: std::sync::Mutex<Option<Behind>>,
+}
+
+/// `Copied`'s file and charge.
+#[cfg(target_os = "linux")]
+struct Behind {
+    map: memmap2::Mmap,
+    charge: Option<std::sync::Arc<dyn MapHeld>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Copied {
+    fn file(&self) -> std::sync::MutexGuard<'_, Option<Behind>> {
+        self.file.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// Whether the kernel tells this process which pages of the file at `path`
@@ -863,11 +893,111 @@ impl MmapBytes {
     ///
     /// Opened as every file of a store is (`store_open`).
     pub(crate) fn open_store(path: &std::path::Path) -> Result<MmapBytes> {
+        Ok(MmapBytes::from_map(MmapBytes::store_map(path)?.1))
+    }
+
+    /// A store's file opened and mapped whole.
+    fn store_map(path: &std::path::Path) -> Result<(std::fs::File, memmap2::Mmap)> {
         let file = store_open(std::fs::OpenOptions::new().read(true), path)?;
-        // SAFETY: the store's contract, above.
+        // SAFETY: the store's contract, as `open_store` has it.
         match unsafe { memmap2::Mmap::map(&file) } {
-            Ok(map) => Ok(MmapBytes::from_map(map)),
+            Ok(map) => Ok((file, map)),
             Err(e) => Err(crate::db::vault::unmapped(&file, e)),
+        }
+    }
+
+    /// `open_store`, its bytes lent from a copy of them in memory until the
+    /// file is said to be synced (`file_back`): for a file this process has
+    /// written and not synced, whose pages the kernel may drop unwritten
+    /// where the device refuses them. The copy is read back from the file,
+    /// so whoever asks for one holds it to the file's checksums before a
+    /// byte of it is handed on. The plain mapping where the memory or the
+    /// read is refused, and off Linux, which has no call that puts one
+    /// mapping in another's place.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_store_copied(path: &std::path::Path) -> Result<MmapBytes> {
+        use std::os::unix::fs::FileExt;
+        let (file, map) = MmapBytes::store_map(path)?;
+        let copied = || {
+            let mut to = memmap2::MmapOptions::new().len(map.len()).map_anon()?;
+            let _ = to.advise(memmap2::Advice::HugePage);
+            file.read_exact_at(&mut to, 0)?;
+            to.make_read_only()
+        };
+        Ok(match copied() {
+            Ok(copy) => MmapBytes {
+                copy: Some(Box::new(Copied {
+                    file: std::sync::Mutex::new(Some(Behind { map, charge: None })),
+                })),
+                ..MmapBytes::from_map(copy)
+            },
+            Err(_) => MmapBytes::from_map(map),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn open_store_copied(path: &std::path::Path) -> Result<MmapBytes> {
+        MmapBytes::open_store(path)
+    }
+
+    /// Whether what is lent is a copy in memory still (`open_store_copied`).
+    pub(crate) fn copied(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.copy.as_ref().is_some_and(|c| c.file().is_some());
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    /// `charge` kept for as long as the copy stands, where one does.
+    pub(crate) fn charge_copy(&self, charge: &std::sync::Arc<dyn MapHeld>) {
+        #[cfg(target_os = "linux")]
+        if let Some(c) = &self.copy {
+            if let Some(b) = c.file().as_mut() {
+                b.charge = Some(charge.clone());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = charge;
+    }
+
+    /// The file's own mapping put in the copy's place, under every borrow
+    /// into it: the caller says the file's sync has answered `Ok`, so the
+    /// two hold the same bytes and keep them. A mapping with no copy is left
+    /// as it is, and so is a copy the kernel will not move the file over,
+    /// which holds the same bytes too.
+    ///
+    /// Moved and not mapped again: the move asks nothing of the file system,
+    /// which could refuse a mapping once the range had been taken down, and
+    /// carries the advice the file's mapping was given meanwhile. A reader
+    /// that touches the range while the kernel moves it waits in its fault
+    /// for the address space's lock and finds the file there.
+    pub(crate) fn file_back(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(c) = &self.copy {
+            let mut file = c.file();
+            let Some(b) = file.take() else {
+                return;
+            };
+            let (from, len) = (b.map.as_ptr() as *mut libc::c_void, b.map.len());
+            // SAFETY: both ranges are whole mappings of `len` bytes this
+            // value owns, the file's and the copy's; the copy's is replaced
+            // under one hold of the address space's lock by the same bytes,
+            // read-only as it was, so every borrow into it reads on; and
+            // the file's is owned from here by `own`, which unmaps that
+            // address and length.
+            let at = unsafe {
+                libc::mremap(
+                    from,
+                    len,
+                    len,
+                    libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED,
+                    self.ptr as *mut libc::c_void,
+                )
+            };
+            if at == libc::MAP_FAILED {
+                *file = Some(b);
+                return;
+            }
+            std::mem::forget(b.map);
         }
     }
 
@@ -885,6 +1015,8 @@ impl MmapBytes {
             authenticated: false,
             told: true,
             fileless: false,
+            #[cfg(target_os = "linux")]
+            copy: None,
         }
     }
 
@@ -909,6 +1041,8 @@ impl MmapBytes {
             authenticated: false,
             told: true,
             fileless: false,
+            #[cfg(target_os = "linux")]
+            copy: None,
         }
     }
 
@@ -969,6 +1103,8 @@ impl MmapBytes {
             authenticated: true,
             told: true,
             fileless: false,
+            #[cfg(target_os = "linux")]
+            copy: None,
         }
     }
 
@@ -1055,6 +1191,19 @@ impl MmapBytes {
     #[cfg(all(test, target_os = "linux", not(supdb_emulated)))]
     pub(crate) fn addr(&self) -> usize {
         self.ptr as usize
+    }
+
+    /// `how` said of the mapped file `m`, or of the file whose copy it is:
+    /// the file's mapping carries it to where the copy lies (`file_back`),
+    /// and memory has no use for it.
+    fn advise_file(&self, m: &memmap2::Mmap, how: memmap2::Advice) {
+        #[cfg(target_os = "linux")]
+        if let Some(c) = &self.copy {
+            let file = c.file();
+            let _ = file.as_ref().map_or(m, |b| &b.map).advise(how);
+            return;
+        }
+        let _ = m.advise(how);
     }
 
     /// The mapped file, where this is one. `None` for every other kind,
@@ -1253,17 +1402,13 @@ impl Bytes for MmapBytes {
     }
     fn advise_random(&self) {
         match &self.own {
-            Own::Map(m) => {
-                let _ = m.advise(memmap2::Advice::Random);
-            }
+            Own::Map(m) => self.advise_file(m, memmap2::Advice::Random),
             Own::Paged(p) => p.advise(true),
         }
     }
     fn advise_normal(&self) {
         match &self.own {
-            Own::Map(m) => {
-                let _ = m.advise(memmap2::Advice::Normal);
-            }
+            Own::Map(m) => self.advise_file(m, memmap2::Advice::Normal),
             Own::Paged(p) => p.advise(false),
         }
     }
@@ -1283,6 +1428,12 @@ impl Bytes for MmapBytes {
             return;
         }
         if self.fileless {
+            return;
+        }
+        // A copy's pages are the only ones there are until the file is in
+        // its place, which waits for this look to end.
+        let copy = self.copy.as_ref().map(|c| c.file());
+        if copy.as_ref().is_some_and(|f| f.is_some()) {
             return;
         }
         let Ok(off) = usize::try_from(off) else {
@@ -1383,6 +1534,13 @@ impl Bytes for MmapBytes {
     }
     fn advise_dontneed(&self) {
         if self.fileless {
+            return;
+        }
+        // As `advise_dontneed_range`.
+        #[cfg(target_os = "linux")]
+        let copy = self.copy.as_ref().map(|c| c.file());
+        #[cfg(target_os = "linux")]
+        if copy.as_ref().is_some_and(|f| f.is_some()) {
             return;
         }
         #[cfg(target_os = "linux")]
