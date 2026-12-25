@@ -22089,6 +22089,13 @@ fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() 
         let after = whole(&db);
         assert_eq!(read_vec(&db, b"k003"), vec![b"vZZZZZZZ".to_vec()]);
         drop(db);
+        // With room for all the open lays: how much of the log is past the
+        // last slot turns on when the first life's seal landed, and a commit
+        // that sealed the table would leave no value to write over.
+        let opts = Options {
+            seal_bytes: 1 << 20,
+            ..opts
+        };
         let mut db = Db::open(&d, opts).unwrap();
         assert_eq!(whole(&db), after, "{tag}: the reopened store");
         // And dropped where the live table is the open's, made by its

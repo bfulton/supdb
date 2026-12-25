@@ -2249,11 +2249,11 @@ fn a_kill_leaves_partitions_under_short_names_that_the_open_sweeps_or_keeps_by_t
     );
     let db = Db::open(&c, opts()).expect("the kill at a merge's landing opens");
     hold_store("opened at a merge's landing", &db, &model);
-    let left = short_names(&c);
-    assert!(
-        unnamed.iter().all(|n| !left.contains(n)),
-        "the open left a merge's unnamed outputs: {unnamed:?} in {left:?}"
-    );
+    // Behind the open, by the store's thread.
+    wait_for("the merge's unnamed outputs swept", || {
+        let left = short_names(&c);
+        unnamed.iter().all(|n| !left.contains(n))
+    });
     drop(db);
 
     // A second short name on a partition's file, as a promotion's link
@@ -2271,10 +2271,7 @@ fn a_kill_leaves_partitions_under_short_names_that_the_open_sweeps_or_keeps_by_t
     std::fs::hard_link(c.join(&victim), c.join(&other)).unwrap();
     let db = Db::open(&c, opts()).expect("a store with a promotion's second link opens");
     hold_store("opened with a second link", &db, &model);
-    assert!(
-        !c.join(&other).exists(),
-        "the open left the link no slot names"
-    );
+    wait_for("the link no slot names swept", || !c.join(&other).exists());
     assert!(
         c.join(&victim).exists(),
         "the open removed the name the slot holds"

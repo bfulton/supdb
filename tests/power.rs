@@ -5314,6 +5314,9 @@ fn a_found_logs_seal_past_a_refused_page_publishes_nothing() {
     let opts = Options {
         found_log_bytes: 0,
         direct_ingest: false,
+        // More than the first life writes: a seal of its own lands before the
+        // crash or does not.
+        seal_bytes: 1 << 20,
         ..every(u32::MAX)
     };
     let d = scratch("found-refused");
@@ -5328,6 +5331,11 @@ fn a_found_logs_seal_past_a_refused_page_publishes_nothing() {
     lay(&d, &files_of(&d));
     let mut db = Db::open(&d, opts.clone()).unwrap();
     assert_eq!(db.seal_waits().found_logs, 1, "premise: served");
+    assert_eq!(
+        db.levels(),
+        (0, 0),
+        "premise: the first life sealed nothing"
+    );
     s.fault(Box::new(|what: &str, p: &Path| {
         (what == "sync_file_range" && named(p, "wal-")).then_some(libc::EIO)
     }));
@@ -7153,6 +7161,66 @@ fn a_log_file_an_open_begins_names_what_is_on_the_device_already() {
         }
     }
     assert!(whole, "premise: the last cut is past the open");
+}
+
+/// The log file of a life killed in its first batch stands between the files
+/// before it and the one the next life begins, and it is no file a sync of that
+/// life reaches, since it holds no commit. With the power gone behind a `sync`
+/// it may be there with none of its bytes, its header lost with the rest, and
+/// ends no log: every commit is read, those the `sync` returned for in the file
+/// behind it among them.
+#[test]
+fn a_log_file_of_no_commit_lost_between_two_others_ends_no_log() {
+    for (sync, killed) in [
+        (SyncPolicy::EveryN(u32::MAX), 1),
+        (SyncPolicy::EveryN(u32::MAX), 3),
+        (SyncPolicy::Always, 2),
+    ] {
+        for mode in [Mode::Drop, Mode::Tear(3), Mode::Tear(8)] {
+            let what = format!("{sync:?}, {killed} lives of no commit, {mode:?}");
+            let opts = no_runs(Options {
+                sync,
+                run_spare: false,
+                ..common::files(every(u32::MAX))
+            });
+            let d = scratch("cut-no-commit");
+            let s = cutfs::watch(&[&d]);
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            commit_one(&mut db, 0);
+            // A slot, which says that the log's name is on the device.
+            db.flush().unwrap();
+            commit_one(&mut db, 1);
+            db.crash();
+            let last = || names(&d).into_iter().rfind(|n| n.starts_with("wal-"));
+            let mut empty = Vec::new();
+            for _ in 0..killed {
+                torn_behind(&d);
+                let before = last();
+                let db = Db::open(&d, opts.clone()).unwrap();
+                assert!(last() > before, "{what}: premise: a file begun");
+                db.crash();
+                empty.push(last().unwrap());
+            }
+            torn_behind(&d);
+            let mut db = Db::open(&d, opts.clone()).unwrap();
+            assert!(last().as_ref() > empty.last(), "{what}: premise: another");
+            commit_one(&mut db, 2);
+            db.sync().unwrap();
+            s.cut_now();
+            db.crash();
+            s.restore(mode);
+            if mode == Mode::Drop {
+                for n in &empty {
+                    let held = std::fs::read(d.join(n)).unwrap();
+                    assert!(held.is_empty(), "{what}: premise: {n} holds {}", held.len());
+                }
+            }
+            let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(first_of(&db, 3), 3, "{what}");
+            drop((db, s));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
 }
 
 /// The first slot of a life may be the one that says the store needs the log
