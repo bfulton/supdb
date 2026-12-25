@@ -8,10 +8,11 @@
 //! for the keys it wrote and the offsets of their values, and some hundreds
 //! of those keys are read and compared, byte for byte (`Engine::holds`).
 //!
-//! Each pass's draws are written twice, in the pass and in the function that draws them again:
-//! `run::mix_writes`, `run::beside_writes`, `run::threads_writes`, the
-//! closure in `run::lag_sweep_w` and `ycsb::writes`. A pass changed without
-//! its other refuses a true store, on every engine.
+//! Each pass's draws are written twice, in the pass and in the function that
+//! makes them again: `run::mix_writes`, `run::beside_writes`,
+//! `run::threads_writes`, the closure in `run::lag_sweep_w` and
+//! `ycsb::writes`. A pass changed without its other refuses a true store, on
+//! every engine.
 //!
 //! Nothing of it is in a pass: a pass leaves the function that draws its
 //! writes again (`owe`), and `hold` runs it. The reads stand where no phase
