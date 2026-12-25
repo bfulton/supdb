@@ -3056,6 +3056,170 @@ fn a_seal_after_a_failed_seal_stands_in_the_room_the_failure_was_in() {
     }
 }
 
+/// The same within one life. A form file whose build the device fails is
+/// removed, and the store goes on until the segment work takes the failure
+/// in (`Db::hold_zpage_end`): the segment sealed meanwhile, for which the
+/// data file is made no longer, is laid in the room the form file was in,
+/// and stands after the power goes. The build fails at its sync, or before
+/// it at a write, its pages still dirty and their writeback refused as the
+/// room is looked at; the pages can be given back or not, and the
+/// filesystem zeroes the room or will not, and then the segment is laid
+/// somewhere else.
+#[test]
+fn a_seal_after_a_failed_form_stands_in_the_room_the_form_was_in() {
+    for (form, o) in forms().into_iter().filter(|(_, o)| o.one_file) {
+        for i in 0..8 {
+            let [kept, refused, early] = [1, 2, 4].map(|bit| i & bit != 0);
+            let tag = &format!("{form}-{kept}-{refused}-{early}");
+            let d = scratch(&format!("form-room-{tag}"));
+            let opts = Options {
+                sync: SyncPolicy::Always,
+                seal_bytes: 4 << 20,
+                partition_bytes: Some(8 << 20),
+                zpages: supdb::ZPages::Always,
+                zpages_min_bytes: 0,
+                ..o.clone()
+            };
+            let s = cutfs::watch(&[&d]);
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            db.hold_zpage_build(true);
+            let k = |b: usize, j: usize| format!("b{b:04}-{j:05}").into_bytes();
+            let v = |b: usize, j: usize| {
+                let mut x = (b * 7919 + j) as u64 + 1;
+                let next = |_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                };
+                (0..100).map(next).collect::<Vec<u8>>()
+            };
+            let keys = [12_000, 11_000];
+            let batch = |db: &mut Db, b: usize| {
+                for j in (0..keys[b]).rev() {
+                    db.put(&k(b, j), &v(b, j));
+                }
+                db.commit()
+            };
+            // A reader's view from before the base keeps the room of what is
+            // merged from being free, and the form is laid in room no file
+            // has had: a page refused there alone keeps its block unwritten.
+            batch(&mut db, 0).unwrap();
+            let r = db.reader().unwrap();
+            r.snapshot();
+            db.flush().unwrap();
+            db.settle().unwrap();
+            if kept {
+                s.keep_pages();
+            }
+            let builds = || {
+                let t = std::thread::current();
+                t.name().is_some_and(|n| n.starts_with("supdb-zbuild"))
+            };
+            let mut writes = 0;
+            s.fault(Box::new(move |w: &str, p: &Path| {
+                if !named(p, "store.one") {
+                    return None;
+                }
+                if w == "zero_range" {
+                    return refused.then_some(libc::EOPNOTSUPP);
+                }
+                if !builds() {
+                    return None;
+                }
+                writes += u32::from(w.starts_with("pwrite"));
+                match early {
+                    true => (w.starts_with("pwrite") && writes == 2).then_some(libc::ENOSPC),
+                    false => (w == "fdatasync").then_some(libc::EIO),
+                }
+            }));
+            if early {
+                s.fail_writeback(Box::new(move |w, p| {
+                    builds() && w.starts_with("pwrite") && named(p, "store.one")
+                }));
+            }
+            // The build ends and its failure is not taken in yet.
+            db.hold_zpage_end(true);
+            db.hold_zpage_build(false);
+            let t = std::time::Instant::now();
+            while !db.zpage_end_held() {
+                assert!(t.elapsed().as_secs() < 60, "{tag}: premise: a build ends");
+                std::thread::yield_now();
+            }
+            assert!(s.faults() > 0, "{tag}: premise: it failed");
+            if !refused {
+                db.refuse_one_growth(true);
+            }
+            batch(&mut db, 1).unwrap();
+            // A writeback's error is told to the look where a page was still
+            // to be waited for, and else to the seal, which fails.
+            let sealed = db.flush().is_ok();
+            assert!(sealed || early && !kept, "{tag}: premise: a seal");
+            if sealed {
+                let trail = s.trail();
+                let failed = trail.iter().position(|t| t.contains("the layer fails"));
+                let failed = failed.expect("premise: the failure is told");
+                // What the builder's thread asked for back from there on.
+                let by = trail[failed - 1].split_whitespace().nth(1);
+                let after = &trail[failed..];
+                let room: Vec<_> = after
+                    .iter()
+                    .filter(|t| t.split_whitespace().nth(1) == by)
+                    .filter_map(|t| {
+                        let (at, n) = t
+                            .split_once("dropped(")?
+                            .1
+                            .split_once(')')?
+                            .0
+                            .split_once(',')?;
+                        let (at, n) = (at.parse::<u64>().ok()?, n.parse::<u64>().ok()?);
+                        Some(at..at + n)
+                    })
+                    .collect();
+                assert!(!room.is_empty(), "premise: the room is asked for back");
+                let in_it = Db::one_names(&d).iter().any(|f| {
+                    let (base, _) = Db::one_place(&d, f).expect("it has a place");
+                    room.iter().any(|r| r.contains(&base))
+                });
+                // A sync has failed, or a writeback has at the look: what rode
+                // beside the seal is not taken as covered by its sync.
+                let c = db.stats().one.expect("a store in one file");
+                assert!(c.listed < c.files, "{tag}: an index is listed: {c:?}");
+                if !refused {
+                    assert!(in_it, "{tag}: the seal is laid in the room");
+                } else if kept {
+                    assert!(!in_it, "{tag}: the seal is laid somewhere else");
+                }
+            }
+            s.cut_now();
+            db.hold_zpage_end(false);
+            if early && kept {
+                // The error was told to the look alone, and may be of a file
+                // that rode: none is covered but by the table's sync, which
+                // hears it, and the store keeps it.
+                db.refuse_one_growth(false);
+                let t = std::time::Instant::now();
+                while db.commit().is_ok() {
+                    assert!(t.elapsed().as_secs() < 60, "{tag}: the failure is kept");
+                    std::thread::yield_now();
+                }
+            }
+            drop(r);
+            gone(db, &opts);
+            s.restore(Mode::Drop);
+            drop(s);
+            let db = Db::open(&d, opts.clone())
+                .unwrap_or_else(|e| panic!("{tag}: the open after the cut: {e}"));
+            for (b, &keys) in keys.iter().enumerate() {
+                let n = (0..keys).filter(|&j| read_vec(&db, &k(b, j)) == [v(b, j)]);
+                assert_eq!(n.count(), keys, "{tag}: batch {b} stands");
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
 /// An open that refuses a store kept in one file leaves its data file as it
 /// found it, the free room included whose pages it could not give back.
 #[test]

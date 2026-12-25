@@ -5034,6 +5034,7 @@ impl Maint {
             } else {
                 zfile::build_file(file, &seg_path, &out, id, end, &plan)
             };
+            zbuild_hold_wait(&hold, ZHOLD_END, Some(&io_ev.life));
             // Counted before the wake, so that a turn the wake brings
             // finds the job ended (`ZCounts::job_ends`).
             z_job_end(&io_ev, wake);

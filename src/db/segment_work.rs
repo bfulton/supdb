@@ -205,6 +205,10 @@ pub(super) const ZHOLD_WAITING: u8 = 2;
 /// anything (`Reader::hold_zpage_warm`), its waiting bit beside it as the
 /// build's are.
 pub(super) const ZHOLD_WARM: u8 = 16;
+/// A test's hold on the builder's thread once its build has ended, before
+/// the segment work can take it in (`Db::hold_zpage_end`): a failure is
+/// kept there, and what the store does before it is kept is the test's.
+pub(super) const ZHOLD_END: u8 = 32;
 
 /// A thread of the controller's that a test can hold before it does
 /// anything (`Reader::hold_zpage_thread`): the sampler's before it reads a

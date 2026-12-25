@@ -6231,13 +6231,15 @@ impl File {
     /// this one was made through another description. The pages the
     /// cache holds after, a byte a page as `pages_cached` has them, and none
     /// where the filesystem has no device behind its cache (`in_memory`);
-    /// `None` where they could not be counted.
+    /// `None` where they could not be counted. And whether a writeback
+    /// answered an error.
     #[cfg(target_os = "linux")]
-    pub(crate) fn let_go(&self, at: u64, len: u64) -> Option<Vec<u8>> {
-        let mut pages = None;
+    pub(crate) fn let_go(&self, at: u64, len: u64) -> (Option<Vec<u8>>, bool) {
+        door_waits("looks at the room a file left");
+        let (mut pages, mut failed) = (None, false);
         for ask in 0..=DROP_ASKS {
             if ask > 0 {
-                let _ = self.written_back(at, len);
+                failed |= self.written_back(at, len).is_err();
             }
             self.drop_range(at, len);
             pages = self.pages_cached(at, len);
@@ -6245,10 +6247,10 @@ impl File {
                 break;
             }
             if self.in_memory() {
-                return Some(Vec::new());
+                return (Some(Vec::new()), failed);
             }
         }
-        pages
+        (pages, failed)
     }
 
     /// The pages of `[at, at + len)` the page cache holds, a length of
