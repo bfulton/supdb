@@ -9800,6 +9800,57 @@ fn a_last_key_that_does_not_parse_is_refused_with_no_checks() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// And before the open has removed anything: a segment no slot names, as a
+/// merge's inputs are after a crash, may be the whole copy of keys the
+/// damaged one lost with its end.
+#[test]
+fn an_end_key_that_does_not_parse_is_refused_before_a_file_goes() {
+    let store = |name: &str, rounds: u32, keys: std::ops::Range<u32>| {
+        let d = scratch(name);
+        let o = Options {
+            key_check: supdb::KeyCheck::Never,
+            ..lone_piece_options()
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        for round in 0..rounds {
+            for k in keys.clone().filter(|k| k % rounds == round) {
+                db.append(
+                    format!("key-{k:05}").as_bytes(),
+                    format!("value-{k:05}").as_bytes(),
+                );
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.close().unwrap();
+        let ends = |n: &String| n.ends_with(".sup");
+        let segs: Vec<_> = common::store_names(&d).into_iter().filter(ends).collect();
+        assert_eq!(segs.len(), 1, "premise: one segment: {segs:?}");
+        (o, d.join(&segs[0]), d)
+    };
+    for (n, shown) in [("00000", "first"), ("02999", "last")] {
+        let (o, seg, d) = store(&format!("never-keeps-{shown}"), 3, 0..3000);
+        // An input with neither end: the others of its merge held those.
+        let (_, input, from) = store("never-keeps-input", 1, 100..2900);
+        let whole = std::fs::read(&seg).unwrap();
+        set_key_byte(&d, n, -1, &[0xff]);
+        let beside = d.join("seg-00000000-0000000000000001.sup");
+        std::fs::copy(input, &beside).unwrap();
+        let refused = Db::open(&d, o.clone()).err();
+        let e = refused.expect("a segment without an end key");
+        let still = beside.exists();
+        assert!(still, "{shown}: removed ahead of the refusal: {e}");
+        std::fs::write(seg, &whole).unwrap();
+        Db::open(&d, o).unwrap().close().unwrap();
+        assert!(!beside.exists(), "{shown}: premise: the open removes it");
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&from);
+    }
+}
+
 /// A failed piece is the store's to answer, whatever becomes of the
 /// segment's reader: a level-0 piece whose damaged piece a read met is
 /// promoted by a flush -- the same file opened again under its new name --

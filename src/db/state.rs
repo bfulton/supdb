@@ -2686,10 +2686,11 @@ pub(super) struct RetireList<T> {
     /// so while it stands with no end there is nothing in the list to free,
     /// but for an item it does not hold that came late to the list: that one
     /// waits for the pin to go, whose holder sweeps. A sweep counted beside
-    /// another says none, since it has a part of the list. A sweep that finds the pin standing
-    /// (`PinTable::stands`) leaves the list as it is: read whole at every
-    /// operation's end, a list a long read holds cost each operation what
-    /// every publish since the read began had left in it. Two words, which
+    /// another says none, since it has a part of the list. A sweep that
+    /// finds the pin standing (`PinTable::stands`) leaves the list as it is:
+    /// read whole at every operation's end, a list a long read holds cost
+    /// each operation what every publish since the read began had left in
+    /// it. Two words, which
     /// two sweeps may write one of each: whatever they name stands with no
     /// end when it is believed.
     pub(super) kept_by: crate::sync::AtomicUsize,

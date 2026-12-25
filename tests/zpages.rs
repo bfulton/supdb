@@ -1699,6 +1699,9 @@ fn the_default_is_the_controller_and_an_off_store_makes_nothing() {
     let mut db = Db::create(&dir, off()).unwrap();
     let model = ordered_load(&mut db, 3000, 0x0FF);
     db.zpages_settle().unwrap();
+    // Landed, where the flush answered ahead of it: a scan of the table
+    // walks no segment.
+    db.settle().unwrap();
     let keys: Vec<Vec<u8>> = model.keys().step_by(3).cloned().collect();
     check(&db, &model, &keys, "off");
     check_scan(&db, &model, "off");
@@ -28233,8 +28236,8 @@ fn a_window_of_a_piece_begins_at_its_scan_past_a_lost_record() {
         }
         db.commit().unwrap();
         db.seal().unwrap();
-        db.settle().unwrap();
-        assert_eq!(db.levels(), (1, 1), "premise");
+        // Not settled, which merges a piece of deletes into its partition.
+        common::wait_for("the piece's landing", || db.levels() == (1, 1));
         let r: &Reader = &db;
         assert!(scan_or_damage(r, &keys[0], 1).is_some(), "premise");
         // The number 20001, which the search of the whole piece asks first.

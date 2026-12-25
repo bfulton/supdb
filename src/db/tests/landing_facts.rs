@@ -338,3 +338,45 @@ fn a_landed_table_is_let_go_before_its_segments_are_durable() {
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Nor by the segment work's own pin while it writes the slot that names the
+/// segments: with the seal's thread returned before the landing began, the
+/// table is let go ahead of the slot's sync.
+#[test]
+fn a_landed_table_is_let_go_before_the_slot_that_names_its_segments() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-letgo-slot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(&dir, Options::default()).unwrap();
+    for i in 0..5_000u32 {
+        let k = u64::from(i) * 7919 % 5_000;
+        db.append(format!("key-{k:08}").as_bytes(), &[7; 100]);
+    }
+    db.commit().unwrap();
+    db.hold_readable_landing(true);
+    db.hold_landing_slot(true);
+    db.seal().unwrap();
+    let wait = |done: &dyn Fn() -> bool, what: &str| {
+        crate::bytes::wait_for_with(done, || what.to_string());
+    };
+    let table = {
+        let _op = db.op();
+        std::sync::Arc::downgrade(&db.state().frozen[0])
+    };
+    // Polls enough past the seal's segments for its syncs to have answered
+    // and its thread to be gone, so that its landings are due together.
+    let held = db.seal_waits().readable_held;
+    wait(
+        &|| db.seal_waits().readable_held > held + 200,
+        "the polls past the seal",
+    );
+    db.hold_readable_landing(false);
+    wait(&|| db.frozen_tables() == 0, "the readable landing");
+    let gone = || {
+        db.r.sweep_retired_states();
+        table.strong_count() == 0
+    };
+    wait(&gone, "the landed table let go of");
+    db.hold_landing_slot(false);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

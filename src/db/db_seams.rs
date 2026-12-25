@@ -1068,7 +1068,8 @@ impl Db {
                 SealCounts::add(&c.frozen_byte_waits, 1);
             }
             // No publish says that a table has gone: looked for again.
-            self.r.unpinned(|| std::thread::park_timeout(LET_GO_LOOK));
+            self.r
+                .unpinned(|| parked("waits for a landed table to go", LET_GO_LOOK));
         }
         if waited {
             let ns = t.elapsed().as_nanos() as u64;
@@ -1977,6 +1978,14 @@ impl Db {
     #[doc(hidden)]
     pub fn wal_syncs_traced(&self) -> Vec<(PathBuf, Option<u64>)> {
         self.wal_trace.clone().unwrap_or_default()
+    }
+
+    /// A test's: while `on`, the segment work waits ahead of the slot that
+    /// names a landed seal's segments, as a slow device's sync holds it.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_landing_slot(&self, on: bool) {
+        self.set_seal_hold(SEAL_HOLD_SLOT, on);
     }
 
     /// A test's: while `on`, a slot a buffered drain leaves owed its

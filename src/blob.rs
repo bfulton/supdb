@@ -3162,7 +3162,8 @@ impl<B: Bytes> Blob<B> {
             }
             let mut dec = SCRATCH.try_with(|s| s.dec.take()).unwrap_or_default();
             // What the buffer holds when the callback is called: what it
-            // is put back under.
+            // is put back under, and where its bytes begin. Kept here, since
+            // a thread at its end keeps nothing (`set_dec_at`).
             let mut held = None;
             let r = (|| -> Result<R> {
                 // Reuse when this extent falls inside the span the buffer
@@ -3171,9 +3172,12 @@ impl<B: Bytes> Blob<B> {
                 // directory's and not this reader's; or the block whole. A
                 // read inside another's callback has a buffer of its own,
                 // which is shorter than the block until it has decoded one.
-                let hit = matches!(self.dec_at(), Some((blk, l, h))
-                    if blk == e.block && l <= a && b <= h && dec.len() >= h - l);
-                if !hit {
+                held = self.dec_at().filter(|&(blk, l, h)| {
+                    blk == e.block && l <= a && b <= h && dec.len() >= h - l
+                });
+                let from = if let Some((_, from, _)) = held {
+                    from
+                } else {
                     // One stream is decoded whole for whatever part of it a
                     // read wants, so a writer makes one of no block longer
                     // than a chunk.
@@ -3198,9 +3202,9 @@ impl<B: Bytes> Blob<B> {
                         crate::bytes::fill(&mut dec, n)?;
                     }
                     self.set_dec_at(None);
-                    if loc.chunked {
+                    let (lo, hi) = if loc.chunked {
                         self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
-                        let (lo, hi) = block::read_chunked_range(
+                        block::read_chunked_range(
                             raw,
                             self.chunk,
                             un,
@@ -3208,17 +3212,16 @@ impl<B: Bytes> Blob<B> {
                             b,
                             &mut dec[..n],
                             self.opts.verify_checksums,
-                        )?;
-                        self.set_dec_at(Some((e.block, lo, hi)));
+                        )?
                     } else {
                         self.verify::<false>(e.block, loc, raw, 0, 0, raw.len())?;
                         self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
                         block::decompress_into(raw, &mut dec, un)?;
-                        self.set_dec_at(Some((e.block, 0, un)));
-                    }
-                }
-                held = self.dec_at();
-                let from = held.map_or(0, |(_, from, _)| from);
+                        (0, un)
+                    };
+                    held = Some((e.block, lo, hi));
+                    lo
+                };
                 f(&dec[a - from..b - from])
             })();
             if b - a > SCRATCH_KEEPS {
@@ -3283,11 +3286,12 @@ impl<B: Bytes> Blob<B> {
     /// What the thread holds past `SCRATCH_KEEPS` of another reader's blocks
     /// given back, `dec` among it: the buffer a decode took and is about to
     /// write over. Out of line and where a block is decoded, since a walk
-    /// that decodes nothing has this inlined into its loop.
+    /// that decodes nothing has this inlined into its loop. Nothing where the
+    /// thread's buffers are gone, a read made as it ends.
     #[cold]
     #[inline(never)]
     fn trim_for(&self, dec: &mut Vec<u8>) {
-        SCRATCH.with(|s| {
+        let _ = SCRATCH.try_with(|s| {
             s.dec.set(std::mem::take(dec));
             s.trim(|id| id == self.id.0);
             *dec = s.dec.take();

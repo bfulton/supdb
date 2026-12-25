@@ -215,6 +215,7 @@ impl Maint {
             }
         });
     }
+
     /// What the writer waits for; see `MaintAsk`.
     pub(super) fn answer(&mut self, ask: MaintAsk) -> Result<()> {
         match ask {
@@ -337,10 +338,18 @@ impl Maint {
             SealCounts::add(&self.shared.seal_counts.readable_held, 1);
             return;
         }
-        let op = self.op();
+        let mut op = self.op();
         self.collecting = true;
         self.landed_unasked = true;
-        let mut done = self.collect_seal();
+        let mut done = loop {
+            match self.collect_seal() {
+                Ok(true) => {
+                    drop(op);
+                    op = self.op();
+                }
+                r => break r.map(|_| ()),
+            }
+        };
         if done.is_err() {
             seal_hold_wait(&self.shared, SEAL_HOLD_FAILED);
         }
@@ -865,21 +874,38 @@ impl Maint {
     /// landing while its thread has returned (`land_front`), then the next
     /// front's, and the front's steps towards the readers where its thread
     /// has not yet returned (`step_front`).
-    pub(super) fn collect_seal(&mut self) -> Result<()> {
+    ///
+    /// True where a seal has just landed for readers, and the caller asks
+    /// again, under a new pin where it holds one: the table it landed is held
+    /// by the state that named it, which a pin over the durable part -- the
+    /// slot's sync, the promotions' -- would keep as long, and a writer that
+    /// freezes the next table waits for it (`Db::landed_let_go`). So that
+    /// landing is a step of its own though the thread has returned.
+    pub(super) fn collect_seal(&mut self) -> Result<bool> {
         loop {
             let (readable, sealed) = self.seal_phases_due();
+            let whole = sealed && !self.sealing.front().is_some_and(|j| j.awaits_writer);
+            // Beside a thread that has returned, where its syncs answered:
+            // one that failed is the whole landing's to say.
+            let step = self.sealing.front().is_some_and(|j| match whole {
+                true => j.readable.synced(),
+                false => !j.early_hint,
+            });
+            if readable && step {
+                self.step_front()?;
+                if self.sealing.front().is_some_and(|j| j.landed) {
+                    return Ok(true);
+                }
+                continue;
+            }
             // A run's close whose records the writer is syncing lands
             // durable at the writer's ask alone (`SealJob::awaits_writer`).
-            if sealed && !self.sealing.front().is_some_and(|j| j.awaits_writer) {
+            if whole {
                 let draining = self.sealing.front().is_some_and(|j| j.draining);
                 self.land_front(draining)?;
                 continue;
             }
-            if readable && !self.sealing.front().is_some_and(|j| j.early_hint) {
-                self.step_front()?;
-                continue;
-            }
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -1863,13 +1889,14 @@ impl Maint {
                 return Err(e);
             }
         };
-        if let (false, Some(table)) = (landed, &table) {
+        // The table goes with the landing, ahead of the slot's sync.
+        if let (false, Some(table)) = (landed, table) {
             // What of the readable landing the loop has not come to.
             let opened = match opened {
                 Some(segs) => Ok(segs),
                 None => self.open_placed(&names, &readable),
             };
-            if let Err(e) = opened.and_then(|segs| self.land_readable(&names, segs, table)) {
+            if let Err(e) = opened.and_then(|segs| self.land_readable(&names, segs, &table)) {
                 self.stop_seals(&e);
                 self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
                 return Err(e);
@@ -2139,6 +2166,8 @@ impl Maint {
         // The log files this landing retires counted before the slot that
         // licenses their retirement is written.
         self.slot_needs_log(&wal, self.covered_seq);
+        #[cfg(feature = "testing")]
+        seal_hold_wait(&self.shared, SEAL_HOLD_SLOT);
         if defer_sync {
             // A drain's: the slot written now, its fdatasync once the
             // writer has its answer (`sync_owed_slot`), the retirement
