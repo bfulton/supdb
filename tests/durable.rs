@@ -7123,6 +7123,34 @@ fn a_settle_after_a_run_helpers_failed_sync_answers_it_and_keeps_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A flush after the same failure, which the writer's own sync of the run's
+/// file is told nothing of: the flush is not answered on that sync
+/// (`Options::drain_syncs_beside`), and the failure is its answer, kept.
+#[test]
+fn a_flush_after_a_run_helpers_failed_sync_answers_it_and_keeps_it() {
+    let d = scratch("dur-srhelper-flush");
+    let failed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let opts = Options {
+        segment: SegmentOptions {
+            write_piece: 4096,
+            sync_ahead: 16384,
+            fail_helper_syncs: Some(failed.clone()),
+            ..Default::default()
+        },
+        ..sr_opts(SyncPolicy::EveryN(u32::MAX), base())
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    // One commit, since one after the failure would answer it.
+    sr_commits(&mut db, 0, 3000, 3000);
+    wait_count(&failed, 1, "the run's helper never took its turn at a sync");
+    kept(db.flush(), "the flush after the helper's failed sync");
+    assert_eq!(db.seal_waits().drains_early, 0, "answered early");
+    kept(db.commit(), "a commit of nothing after");
+    kept(db.flush(), "a flush after");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// One 4 KiB page of the file at `path` zeroed in place from `at`, through
 /// a descriptor of the test's own: what the run's mapping reads of a page
 /// whose writeback the device refused, once the cache has dropped it.
@@ -8356,7 +8384,12 @@ fn ss_val(k: u32) -> Vec<u8> {
 /// (`Db::hold_readable_landing`) until the seal thread has returned, so
 /// one poll meets both phases due: a landing that took the job whole
 /// there would name it durable without the writer's word.
-fn ss_failed_presync(tag: &str, both: bool) {
+///
+/// `early` leaves the drain the answer on the presync
+/// (`Options::drain_syncs_beside`): its segment is then given to no reader
+/// before the presync has returned, and the failure keeps the answer away.
+/// Without it the drain answers behind its slot.
+fn ss_failed_presync(tag: &str, both: bool, early: bool) {
     let d = scratch(&format!("dur-ss-presync-{tag}"));
     let opts = Options {
         sync: SyncPolicy::EveryN(1_000_000),
@@ -8366,6 +8399,7 @@ fn ss_failed_presync(tag: &str, both: bool) {
             write_piece: 4096,
             ..Default::default()
         },
+        drain_syncs_beside: early,
         ..base()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -8384,9 +8418,12 @@ fn ss_failed_presync(tag: &str, both: bool) {
     let dd = d.clone();
     let lifter = std::thread::spawn(move || {
         let _lifted = LiftPresync(&h);
-        wait_for("the run's segment published", || {
-            both || h.levels() != (0, 0)
-        });
+        match early {
+            true => wait_for("the presync at its hold", || h.presync_hold_state().1),
+            false => wait_for("the run's segment published", || {
+                both || h.levels() != (0, 0)
+            }),
+        }
         if both {
             // The seal thread's readable signal, its fsyncs and its
             // return given their time with the poll held, then the poll
@@ -8423,6 +8460,10 @@ fn ss_failed_presync(tag: &str, both: bool) {
                 // leaves no count to wait for.
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
+            assert!(
+                !early || h.levels() == (0, 0),
+                "a segment given to readers before its drain's ask"
+            );
             h.hold_presync(false);
         }
     });
@@ -8435,6 +8476,7 @@ fn ss_failed_presync(tag: &str, both: bool) {
         ),
     }
     lifter.join().unwrap();
+    assert_eq!(db.seal_waits().drains_early, 0, "{tag}: answered early");
     let (ino, upto) = db
         .failed_presync_extent()
         .expect("the flush's close ran the injected presync");
@@ -8487,14 +8529,20 @@ fn ss_failed_presync(tag: &str, both: bool) {
 
 #[test]
 fn a_flush_after_a_failed_presync_is_not_ok_over_the_lost_records() {
-    ss_failed_presync("writer", false);
+    ss_failed_presync("writer", false, false);
+}
+
+/// The same, where the presync's `Ok` would have been the drain's answer.
+#[test]
+fn a_flush_after_a_failed_presync_is_not_ok_where_the_presync_would_answer_it() {
+    ss_failed_presync("early", false, true);
 }
 
 /// The same, with the seal thread's two phases met by one poll of the
 /// segment work.
 #[test]
 fn a_flush_after_a_failed_presync_is_not_ok_where_one_poll_lands_its_seal() {
-    ss_failed_presync("both", true);
+    ss_failed_presync("both", true, false);
 }
 
 /// A direct run closed -- by `Db::seal`, or by a flush -- whose seal fails
@@ -16843,10 +16891,9 @@ fn a_merge_whose_helper_sync_failed_lands_nothing() {
 /// answers no drain at its seal's readable landing
 /// (`Options::drain_answers_readable` off), and `presync` closes the run
 /// on the seal thread with its records synced on the writer
-/// (`Options::close_readable_inline` off), whose job waits for the word:
-/// that drain is answered strictly whatever the option says, since an
-/// early answer gives no word and the loop lands no such job. With
-/// neither the drain is answered early, and its slot follows in the loop.
+/// (`Options::close_readable_inline` off), whose job waits for the word.
+/// A drain answered early gives the word with its ask, and its slot
+/// follows in the loop.
 fn do_drain_lands_its_run(tag: &str, inline: bool, strict: bool, presync: bool) {
     let d = scratch(&format!("dur-do-lands-{tag}"));
     let opts = Options {
@@ -16855,7 +16902,7 @@ fn do_drain_lands_its_run(tag: &str, inline: bool, strict: bool, presync: bool) 
         close_readable_inline: !presync,
         ..base()
     };
-    let early = !inline && !strict && !presync;
+    let early = !inline && !strict;
     let mut db = Db::create(&d, opts).unwrap();
     for k in 0..3000u32 {
         db.append(&ss_key(k), &ss_val(k));
@@ -16956,7 +17003,9 @@ fn a_drain_lands_its_run_under_a_cipher() {
 }
 
 /// A store for the presync seams' tests: an ordered load under a policy
-/// that leaves the run's records to the presync, written in small pieces.
+/// that leaves the run's records to the presync, written in small pieces,
+/// whose drain answers behind its slot, so that the loop publishes the run's
+/// segment while the presync is held.
 fn ps_opts() -> Options {
     Options {
         sync: SyncPolicy::EveryN(1_000_000),
@@ -16964,6 +17013,7 @@ fn ps_opts() -> Options {
             write_piece: 4096,
             ..Default::default()
         },
+        drain_syncs_beside: false,
         ..base()
     }
 }

@@ -30787,16 +30787,16 @@ fn a_buffered_flush_syncs_its_log_beside_its_seal_and_answers_readable() {
 
 /// The drains `Options::drain_syncs_beside` leaves to wait for their slot,
 /// each with the option on: one that closed a run of ordered ingest the
-/// policy left unsynced, whose name wants a barrier the seal's own fsync
-/// holds up -- over a log with nothing unsynced, and over one whose frames
-/// from before the run are, so the drain owes the log as well; a log held
+/// policy left unsynced over a log whose frames from before the run are
+/// unsynced too, beside the segment that holds them; a log held
 /// in the process (`SyncPolicy::Explicit`); a store whose segment work is
 /// inline; and one whose flush answers only behind its slot
 /// (`drain_answers_readable` off); and a drain whose seal is a piece over
 /// a partition the store holds, which the drain merges. None pays a sync
 /// beside its seal, none is answered early, and each reopens with every
 /// key. A durable store owes nothing and is answered early with nothing
-/// paid beside.
+/// paid beside, and so is a drain that closed such a run over a log with
+/// nothing unsynced, on the run's own sync (`tests/power.rs`).
 #[test]
 fn a_drain_the_beside_sync_cannot_answer_pays_nothing_beside() {
     for case in [
@@ -30865,13 +30865,13 @@ fn a_drain_the_beside_sync_cannot_answer_pays_nothing_beside() {
             assert_eq!((w.drains_early, w.drains_beside), (1, 1), "{case}: {w:?}");
             drain_load(&mut db, &more);
         }
-        let w = if case == "durable" {
+        let w = if case == "durable" || case == "ordered" {
             held_flush(&mut db)
         } else {
             db.flush().unwrap();
             db.seal_waits()
         };
-        let early = u64::from(case == "durable" || case == "piece");
+        let early = u64::from(["durable", "ordered", "piece"].contains(&case));
         assert_eq!(
             (w.drains_early, w.drains_beside),
             (early, u64::from(case == "piece")),

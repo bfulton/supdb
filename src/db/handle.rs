@@ -1257,7 +1257,8 @@ pub struct Db {
     pub(super) loose_runs: Vec<LooseRun>,
     /// The run a drain in progress closed with a commit unsynced or its
     /// temp name unpromised: nothing's to sync if the drain succeeds, and
-    /// a loose run if it fails (`flush`).
+    /// a loose run if it fails (`flush`); none from where the drain's close
+    /// has made both durable (`Db::drain_run_covered`).
     pub(super) drain_run: Option<LooseRun>,
     pub(super) mem_bytes: usize,
     /// What the open that made this handle replayed (`Stats::open_replayed_log_bytes`):

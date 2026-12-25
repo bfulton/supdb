@@ -1798,10 +1798,9 @@ impl Maint {
         }
         // A run's close whose records the writer synced after the
         // hand-over lands durable at the writer's word alone
-        // (`SealJob::awaits_writer`), and this ask is that word: answered
-        // here, the loop would never land it, and every seal behind it
-        // would wait for the next flush or settle.
-        if self.sealing.front().is_some_and(|f| f.awaits_writer) || !self.seal_placed_wait() {
+        // (`SealJob::awaits_writer`), and this ask is that word: an early
+        // one is made once that sync has returned `Ok`.
+        if !self.seal_placed_wait() {
             return Ok(false);
         }
         let piece = |n: &String| !n.starts_with("par-");
@@ -1817,6 +1816,7 @@ impl Maint {
         }
         if let Some(front) = self.sealing.front_mut() {
             front.draining = false;
+            front.awaits_writer = false;
             front.early = true;
             front.early_hint = false;
             if !front.landed {
