@@ -743,7 +743,48 @@ In memory, a syncing commit made near reads returns once the upkeep thread
 trails by at most a quarter of a percent of the keys, or by one batch where that
 is more (`Options::upkeep_pace_syncs_bp`). A commit that has waited fifty
 milliseconds returns with at most four times that behind. Where a scan is the
-likelier next operation it waits for the whole of its batch, a small one too.
+likelier next operation it waits for the whole of its batch, a small one too. In
+all the commits are held for one second and a quarter of the time and no more
+(`PaceLeft`).
+
+A burst over one, ten and a hundred percent of three million keys, behind
+the writer's own scans, is held for up to 0.40, 0.16 and 1.7 s where nothing
+bounds it, and at any of its commits for at most 0.54 s past a quarter of its
+time so far, so the bound lets none of them go: the first scan after the
+full rewrite takes at most 2.1 ms with it and without. At ten million keys the
+bursts are held for up to 0.79, 1.0 and 3.7 s, and at most 0.58 s past the
+quarter: what comes back grows with the burst's time, so the second does not
+have to.
+`pace_probe 3000000 burst DIR` in `bench/`, and 10000000, three runs a side by
+turns, the bound's side at `47cfe35c6` and the other at `92d8ef64d` with the
+probe laid in.
+
+Beside a handle that scans without a pause no burst ends. Three shuffled
+passes over three million keys under a memory limit of 1,024 MiB, no memory
+stated, four runs a side by turns. `eee5b8bca` has the pace without the bound
+and gives it up for the compact form early in the load:
+
+| | `eee5b8bca` | `92d8ef64d`, no bound | the bound |
+|---|---|---|---|
+| values that do not compress, s | 20-23, one killed | 69-114 | 20-21 |
+| of them held, s | 6-8 | 52-80 | 5 |
+| scanned beside, million entries/s | 2-22 | 77-87 | 69-85 |
+| values all alike, s | all four killed | 41-120 | 25-56 |
+| of them held, s | | 19-79 | 5-6 |
+| scanned beside, million entries/s | | 8-19 | 5-6 |
+
+The bound is bought with those scans: where they are short and at random
+places they read about a third of what they did, by the medians.
+
+Over the same passes in the keys' own order the pace holds the commits for
+about 2 s in all three, and the bound costs and buys nothing: 8.3-11.1 s with it
+against 9.0-9.6 at `92d8ef64d` and 9.3-9.8 at `eee5b8bca` where the values do
+not compress, two runs a side, and 10.2-17.9 against 9.6-13.7 and 11.0-11.4
+where they are all alike, nine runs a side and two at `eee5b8bca`, medians 10.9
+and 10.4 s; the scans read 176-187 million entries/s against 188-223 and
+158-167, and 6.7-14.7 against 6.9-12.0 and 6.2-7.9.
+`pace_probe 3000000 random DIR`, `alike`, `random-ordered` and
+`alike-ordered`, the same commits, each run in a memory group of its own.
 
 - At three million keys under 1.25 GiB the pass after a full rewrite reads 3.29x
   and 2.43x, and the bursts pay 0.70-0.86x. With no bound, at a million and three

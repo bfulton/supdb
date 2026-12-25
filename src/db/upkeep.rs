@@ -257,7 +257,7 @@ pub(super) const UPKEEP_WAKE_WRITES: usize = 256;
 pub(super) const PACE_WAIT_MOST: std::time::Duration = std::time::Duration::from_millis(50);
 /// How many times over the backlog a commit is held to the thread may trail
 /// for the commit to go on after `PACE_WAIT_MOST`. Past it a commit waits
-/// for the thread however long that is.
+/// for the thread for as long as the pace may hold the writer (`PaceLeft`).
 pub(super) const PACE_SHARES: u64 = 4;
 /// How long the upkeep thread finds nothing lent to file before it sleeps
 /// until a lend or a post wakes it (`LEND_ASLEEP`).
@@ -336,6 +336,70 @@ impl PaceRuns {
     pub(super) fn hold_pays(&self) -> bool {
         let (ended, reached) = self.ends_here();
         PACE_READ_WEIGHT * ended > reached
+    }
+}
+
+/// How long the pace may hold the writer in all before it lets it be. With
+/// `PACE_HELD_PART` of the time coming back, the most that a burst over a
+/// hundredth, a tenth or all of three million keys took ahead of it at any of
+/// its commits was 0.54 s (`docs/measurements.md`, "A syncing commit paced in
+/// core"): near twice that, so that none is let go before its end.
+pub(super) const PACE_HELD_MOST: std::time::Duration = std::time::Duration::from_secs(1);
+/// The part of the time gone by that the pace is given back to hold the
+/// writer for, one in this many: a burst over every key is held for an eighth
+/// to a third of its time.
+pub(super) const PACE_HELD_PART: u32 = 4;
+
+/// What the pace may still hold the writer (`Db::hold_within`).
+///
+/// A burst is held so that the scan after it finds its writes filed. Beside a
+/// handle that scans without a pause no burst ends, and the writer would be
+/// held for as long as the thread files (`docs/measurements.md`, "A syncing
+/// commit paced in core"). So the waits are paid for out of `PACE_HELD_MOST`,
+/// which the time gone by fills again at one part in `PACE_HELD_PART`. Spent,
+/// the writer is held for nothing until it is full and the thread is near
+/// again, since a wait for a thread far behind is as long as all it has to
+/// file.
+pub(super) struct PaceLeft {
+    left: std::time::Duration,
+    at: Option<std::time::Instant>,
+    pub(super) spent: bool,
+}
+
+impl Default for PaceLeft {
+    fn default() -> Self {
+        PaceLeft {
+            left: PACE_HELD_MOST,
+            at: None,
+            spent: false,
+        }
+    }
+}
+
+impl PaceLeft {
+    /// How long a commit may be held at `now`, with the thread `near` or not.
+    pub(super) fn at(&mut self, now: std::time::Instant, near: bool) -> std::time::Duration {
+        let gone = now.saturating_duration_since(self.at.replace(now).unwrap_or(now));
+        self.left = (self.left + gone / PACE_HELD_PART).min(PACE_HELD_MOST);
+        if self.spent && near && self.left == PACE_HELD_MOST {
+            self.spent = false;
+        }
+        if self.spent {
+            return std::time::Duration::ZERO;
+        }
+        self.left
+    }
+
+    /// The time gone by counted from `at`, for a test.
+    #[cfg(test)]
+    pub(super) fn since(&mut self, at: std::time::Instant) {
+        self.at = Some(at);
+    }
+
+    /// A commit was held for `held`.
+    pub(super) fn held(&mut self, held: std::time::Duration) {
+        self.left = self.left.saturating_sub(held);
+        self.spent |= self.left.is_zero();
     }
 }
 
@@ -726,6 +790,28 @@ mod copy_build_tests {
 #[cfg(test)]
 mod pace_runs_tests {
     use super::*;
+
+    /// The writer is held for `PACE_HELD_MOST` and a quarter of the time that
+    /// goes by, and spent, for nothing until all of it is there and the thread
+    /// is near.
+    #[test]
+    fn the_pace_holds_the_writer_for_a_part_of_the_time() {
+        let ms = std::time::Duration::from_millis;
+        let t = std::time::Instant::now();
+        let mut p = PaceLeft::default();
+        assert_eq!(p.at(t, false), ms(1000), "whole at first, near or not");
+        p.held(ms(600));
+        assert_eq!(p.at(t + ms(400), false), ms(500));
+        p.held(ms(499));
+        assert_eq!(p.at(t + ms(400), true), ms(1), "not spent yet");
+        p.held(ms(30));
+        assert_eq!(p.at(t + ms(400), true), ms(0));
+        assert_eq!(p.at(t + ms(4396), true), ms(0), "not all of it is back");
+        assert_eq!(p.at(t + ms(4400), false), ms(0), "the thread is far");
+        assert_eq!(p.at(t + ms(9000), true), ms(1000), "and no more than all");
+        p.held(ms(1));
+        assert_eq!(p.at(t + ms(9000), false), ms(999), "far, and not spent");
+    }
 
     /// With nothing on record the odds are the prior's even ones, and an
     /// even chance weighted twice does not pass one: no hold. One run of a
@@ -2111,9 +2197,14 @@ impl Db {
     ///
     /// A pass over the writes alone can be long too, on a machine with other
     /// work for the thread's core: past `PACE_WAIT_MOST` the commit goes on
-    /// where the thread trails by at most `most`.
+    /// where the thread trails by at most `most`. And whatever the thread
+    /// trails by, the commits wait no longer in all than the pace may hold the
+    /// writer (`PaceLeft`): the forms of a thread left far behind are given up
+    /// where the tables kept for it take too much (`Db::ask_abandon`), as
+    /// where no commit waits.
     pub(super) fn hold_within(&mut self, within: u64, most: u64) {
         let t = std::time::Instant::now();
+        let left = self.pace_left.at(t, self.upkeep_behind() <= most);
         let lend = &self.shared.upkeep;
         if self.upkeep_behind() > within {
             lend.paced
@@ -2130,7 +2221,9 @@ impl Db {
         while self.upkeep_behind() > within
             && !lend.caught_up_or_home(std::thread::current())
             && self.upkeep_behind() > within
-            && (self.upkeep_behind() > most || waits_on || t.elapsed() < PACE_WAIT_MOST)
+            && (waits_on
+                || t.elapsed() < left
+                    && (self.upkeep_behind() > most || t.elapsed() < PACE_WAIT_MOST))
         {
             #[cfg(any(test, feature = "testing"))]
             if !std::mem::replace(&mut waited, true) {
@@ -2155,6 +2248,7 @@ impl Db {
         lend.paced.store(0, AtomicOrdering::Relaxed);
         lend.holds.fetch_add(1, AtomicOrdering::Relaxed);
         lend.say_held(t);
+        self.pace_left.held(t.elapsed());
     }
 
     /// Wait for the thread to bring the lent upkeep to the last commit
