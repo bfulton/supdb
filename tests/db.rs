@@ -10553,7 +10553,10 @@ fn a_cache_bound_after_its_tables_were_complete_reads_no_shed_block_as_clean() {
 }
 
 /// With no size and no memory stated the block cache has a budget from the
-/// machine's: none is a cache that grows until the process is killed.
+/// machine's: none is a cache that grows until the process is killed. No
+/// test on Linux can go red for macOS's reading, which is not compiled there;
+/// a `read_budget` that leaves it out fails `lint` there, which finds
+/// `blocks::machine_memory` unused in the macOS build it checks.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_block_cache_is_budgeted_from_the_machines_memory() {
