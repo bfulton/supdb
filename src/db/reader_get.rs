@@ -1477,7 +1477,8 @@ impl Reader {
         // Through `scan_either`, which takes the walk by the piece where a
         // source lends by the piece refuses the walk over a section held
         // whole (`Blob::scan_whole`), in the branch a refused walk takes:
-        // a store under a cipher's segments (`Bytes::piecewise`).
+        // a store under a cipher's segments, and one read through its own
+        // checks (`Bytes::piecewise`).
         let r = if n > 1 && self.shared.raw_ahead.load(AtomicOrdering::Relaxed) {
             blob.prefetch_ranks(rank, n, SCAN_RAW_AHEAD_CAP);
             blob.scan_either(rank, n, &mut *f)

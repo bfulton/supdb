@@ -788,7 +788,6 @@ tests/data/couplings.txt	src/db.rs crypt test	66	70	a store under a cipher ends 
 tests/data/couplings.txt	src/db.rs pager test	79	82	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
 tests/data/couplings.txt	src/db.rs vault::tests test	43	45	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
 tests/data/door.txt	thread src/db.rs *	99	100	a freeze under a stated memory waits, a tenth of a second at most, for a landed table to be freed, asleep between its looks (Db::landed_let_go), and its test holds one from a thread of its own
-tests/data/couplings.txt	src/db.rs piecewise/ASK_PIECES code	0	1	a read's error names its segment, and under a cipher by the kind and the id its name begins with (Seg::shown)
 tests/data/couplings.txt	src/db/vault.rs passes( code	28	29	an error of a file call says the file's place in the directory (vault::said)
 tests/data/door.txt	allow src/db.rs Db::create_in	0	1	the body of Db::create, whose allowance this was, under a generic path's name
 tests/data/door.txt	allow src/db.rs Db::checkpoint_to	0	1	the body of Db::checkpoint, whose allowance this was, under a generic path's name

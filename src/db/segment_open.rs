@@ -1502,10 +1502,14 @@ impl Seg {
         vault::context(e.into(), &format!("{step}, segment {}", self.shown()))
     }
 
+    /// The name a message gives the segment. A segment is under a cipher
+    /// where its source vouches for every byte it lends
+    /// (`Bytes::authenticated`); one read through its own checks
+    /// (`KeyCheck::AtFirstRead`) lends by the piece too, in the clear.
     #[cold]
     #[inline(never)]
     fn shown(&self) -> &str {
-        if !crate::bytes::Bytes::piecewise(self.blob.0.source()) {
+        if !crate::bytes::Bytes::authenticated(self.blob.0.source()) {
             return &self.name;
         }
         let id_ends = self.name.match_indices('-').nth(1);

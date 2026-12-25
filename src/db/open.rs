@@ -1945,8 +1945,11 @@ impl Db {
         // among what goes. One the open takes does not: its file stays until
         // its piece is durable, so the key sections this open does not verify
         // stay so here, left to their first read under `KeyCheck::AtFirstRead`
-        // and to none under `Never`, and a refusal that an ordered index's
-        // making comes to stands behind the run's taking under both.
+        // and to none under `Never`, and a refusal that the open comes to when
+        // it opens the segment stands behind the run's taking: under the
+        // first, of the pieces its first and last key lie in, and under both,
+        // of an ordered index's making. The run's commits are in its piece by
+        // then, and the segment put back, the next open reads them.
         //
         // An empty run file asks for none of it: no run began in it, and it
         // goes once the open has taken the store (`empty_tmps`, below).
