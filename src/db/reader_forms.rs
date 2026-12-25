@@ -3899,6 +3899,8 @@ impl Reader {
                             Err(e) if self.block_not_made(table, b, &e) => continue,
                             Err(_) => return false,
                         };
+                        #[cfg(test)]
+                        super::table_ends::form_copied(seg.raw().key_at(lo));
                         // Held to a copy built from the sources, whatever
                         // the overlay's size there: a form kept across its
                         // partition's rewrite
@@ -3907,7 +3909,10 @@ impl Reader {
                         // having folded them in, and holds an entry of no
                         // values for a key the merge dropped, which the
                         // sources have no key for at all; such a copy is
-                        // held to what the two emit.
+                        // held to what the two emit. Nor where a batch the
+                        // pass filed was dropped meanwhile, which the form
+                        // holds and the sources no longer do
+                        // (`Reader::batch_dropped_in`).
                         #[cfg(debug_assertions)]
                         if let Some(copied) = &copied {
                             let again = ctx
@@ -3915,7 +3920,8 @@ impl Reader {
                                 .expect("the block just read");
                             debug_assert!(
                                 copied.agrees(&again)
-                                    || (self.opts.rebase_recuts_sparse() && copied.emits_as(&again)),
+                                    || (self.opts.rebase_recuts_sparse() && copied.emits_as(&again))
+                                    || self.batch_dropped_in(seg, b),
                                 "a copy from the form disagrees with the build from the sources: block {b}, {}",
                                 copied.disagreement(&again)
                             );
@@ -4864,6 +4870,39 @@ impl Reader {
     ) -> usize {
         self.unlist_kept(p, b, table, retract)
             .map_or(0, |(_, bytes)| bytes)
+    }
+
+    /// Whether a batch that wrote a key of block `b` was taken out of the
+    /// live table since this handle read its log, or one is being taken out:
+    /// where the block's form holds what its sources no longer do. The upkeep
+    /// files a batch while its commit syncs, and a sync that fails puts the
+    /// batch's heads back and logs its keys again (`MemTable::unlink_staged`),
+    /// which the lone key's run in `patch_block` is excused for by its head.
+    ///
+    /// No read takes such a form. It is published at the batch's own
+    /// position, past every commit before the batch and short of the keys
+    /// logged again: a handle takes the forms at its own position alone
+    /// (`scan_blocks`) and none published past it (`canonical`), a snapshot
+    /// none published past its own (`adopt_published`), and the writer has
+    /// the upkeep home and reads the log first. Nor does a commit follow a
+    /// sync that failed (`Db::sync_failed`). A checked build's, asked where
+    /// the two differ.
+    #[cfg(debug_assertions)]
+    fn batch_dropped_in(&self, seg: &Seg, b: usize) -> bool {
+        let mem = self.mem();
+        // The word first: raised before a head moves, and lowered once the
+        // position past the keys is said.
+        if mem.dropping.load(AtomicOrdering::SeqCst) {
+            return true;
+        }
+        let Ok((lo, hi)) = self.block_bounds(seg, b) else {
+            return false;
+        };
+        let to = mem.put_back_to.load(AtomicOrdering::Acquire);
+        (self.fs().log_seen.get()..to).any(|i| {
+            let k = mem.key_of(mem.entry(mem.log_at(i).0));
+            lo.as_deref().is_none_or(|lo| k >= lo) && hi.as_deref().is_none_or(|hi| k < hi)
+        })
     }
 
     /// The form of block `b` unlisted for the copy that takes its place, and

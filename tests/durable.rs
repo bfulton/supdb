@@ -11745,15 +11745,27 @@ fn a_slot_write_torn_over_an_owed_slot_is_kept_and_named_durable_by_nothing_unde
 
 /// Every file of a store directory and its bytes.
 fn os_files(d: &Path) -> BTreeMap<String, Vec<u8>> {
+    os_files_but(d, |e| panic!("a file of a store nothing runs on: {e}"))
+}
+
+/// `os_files` of a store that still runs, whose own work renames and removes
+/// files between the directory's read and theirs: one that is gone is passed
+/// over.
+fn os_files_running(d: &Path) -> BTreeMap<String, Vec<u8>> {
+    os_files_but(d, |e| {
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}")
+    })
+}
+
+/// Every file of `d` that reads, and `not` asked of each that does not.
+fn os_files_but(d: &Path, not: impl Fn(std::io::Error)) -> BTreeMap<String, Vec<u8>> {
     std::fs::read_dir(d)
         .unwrap()
         .flatten()
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .map(|e| {
-            (
-                e.file_name().to_string_lossy().into_owned(),
-                std::fs::read(e.path()).unwrap(),
-            )
+        .filter_map(|e| {
+            let bytes = std::fs::read(e.path()).map_err(&not).ok()?;
+            Some((e.file_name().to_string_lossy().into_owned(), bytes))
         })
         .collect()
 }
@@ -11816,7 +11828,7 @@ fn an_open_whose_slot_sync_fails(tag: &str, base: Options) {
     // as the write left it, and every file written since the copy that
     // the slot may name (under a cipher, the envelopes its manifest image
     // wrote) -- not the files the publish went on to remove.
-    let now = os_files(&d);
+    let now = os_files_running(&d);
     let bytes = now
         .get(OS_SLOTS[slot])
         .cloned()
@@ -21207,6 +21219,9 @@ fn a_rollback_corrects_the_forms_that_took_its_batch() {
         }
         db.commit().unwrap();
         db.flush().unwrap();
+        // The scans below build blocks over the flush's partition, which its
+        // table answers for until it lands.
+        db.settle().unwrap();
         for i in 0..500u32 {
             db.append(format!("p-{:05}", i * 16).as_bytes(), b"live");
         }

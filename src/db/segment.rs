@@ -1413,7 +1413,10 @@ pub(super) struct Seg {
 /// The deletes of a queue or of a bulk delete come in one or two seals,
 /// which are too few pieces to be due by, and their values stand, and are
 /// stepped over by every scan, until a merge. At a quarter a merge writes
-/// at most four keys for each delete it settles.
+/// at most four keys for each delete it settles, and three more. The bound
+/// is of keys and not of bytes, and a delete of a key the partition does not
+/// hold counts as any other, since a seal looks for no older value: one
+/// delete has a partition of a few large values written again whole.
 pub(super) fn dead_due(dels: usize, keys: usize) -> bool {
     dels > 0 && dels >= keys / 4
 }

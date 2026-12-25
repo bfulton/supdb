@@ -11518,11 +11518,20 @@ fn every_step_of_a_flush_answered_on_its_runs_own_sync_reopens_to_what_it_promis
             let mut acked = 0;
             let mut db = Db::create(&d, opts.clone()).unwrap();
             ordered_commits(&mut db, 0, RUN).unwrap();
+            // The seal still in flight as the flush asks: beside other tests
+            // it may be on the device by then, and the flush answered so.
+            db.hold_seal_sync(true);
+            // A flush that waits for the held seal ends, and red: the first,
+            // since the thread keeps the store's memory till then.
+            let _end = at
+                .is_none()
+                .then(|| db.release_seal_after(std::time::Duration::from_secs(20)));
             let from = s.steps();
             db.flush().unwrap();
             if !s.taken() {
                 acked = RUN;
             }
+            db.hold_seal_sync(false);
             assert_eq!(db.seal_waits().drains_early, 1, "{name}: answered early");
             ordered_commits(&mut db, RUN, RUN + 3).unwrap();
             db.sync().unwrap();

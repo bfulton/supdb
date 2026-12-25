@@ -1170,6 +1170,10 @@ pub(super) struct MemTable {
     /// that begins meanwhile, which is of the last commit
     /// (`Reader::dirty_at`).
     pub(super) dropping: crate::sync::AtomicBool,
+    /// The log's length past the keys the last such batch put back, for a
+    /// check of a checked build that met one (`Reader::batch_dropped_in`).
+    #[cfg(debug_assertions)]
+    pub(super) put_back_to: AtomicUsize,
     /// Under `ordered` and `stream`: an
     /// entry is a word of `slim`, and `entries` holds only the fat ones a
     /// word points at with `SLIM_FAT`.
@@ -5634,6 +5638,8 @@ impl MemTable {
             log_range: false,
             leaving: crate::sync::AtomicBool::new(false),
             dropping: crate::sync::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            put_back_to: AtomicUsize::new(0),
             slim_entries: false,
             records: false,
             rewrites: false,
@@ -5903,6 +5909,8 @@ impl MemTable {
             log_range: true,
             leaving: crate::sync::AtomicBool::new(false),
             dropping: crate::sync::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            put_back_to: AtomicUsize::new(0),
             slim_entries: true,
             slim: Slab::new(src(blocks::FOR_SLAB)),
             vals2: ByteArena::new(src(blocks::FOR_ARENA)),
@@ -6859,6 +6867,9 @@ impl MemTable {
             }
             self.log_write(w.by_ref(), id, false);
         }
+        #[cfg(debug_assertions)]
+        self.put_back_to
+            .store(self.log_len(), AtomicOrdering::Release);
         hole += LOGGED * (self.log_len() - log);
         if self.bare_to.load(AtomicOrdering::Relaxed) == log {
             self.bare_to.store(self.log_len(), AtomicOrdering::Relaxed);
