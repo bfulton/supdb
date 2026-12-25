@@ -25,111 +25,9 @@ such citation to its commit.
   the cap of `ZREBUILDS` rebuilds is not held across the return. Done when
   that state is carried or the return waits for it, and the form tests of
   `tests/zpages.rs` pass with the check at first read as the default.
-- [ ] **A read-modify-write inside a read-modify-write's closure, through
-  another handle, leaves the thread waiting on its own hold.**
-  (`Options::shared_writers`, experimental.) A thread says which stripe it
-  holds across a closure in one word (`STRIPE_MARK`), by which a write of
-  its own under the hold is refused and a read of its own served. A
-  `Reader::rmw` made from inside the closure through a second handle, of a
-  key on another stripe, writes its stripe into the word and clears the
-  word at its end, and the outer hold is then nobody's: the closure's next
-  write of the key it holds, through the second handle, waits for the
-  stripe the thread itself holds, for good, where it is refused before the
-  inner call (seen at `b8468908`: `a.rmw(k20, .., |_| { b.rmw(k21, .., |_| {}); b.put(k20, ..) })`
-  gives no answer in ten seconds). Through the handle the outer call was
-  made on, the inner one is refused (`Reader::held_local`), which
-  `tests/handle.rs` holds. Done when a second hold begun under a hold is
-  refused or kept beside the first, with the litmus that waits without it,
-  and the shared writes' probes counted (`scripts/check.sh cost`).
-- [ ] **A store's thread that gives up its count before the store.** The
-  finish build's thread (`ZFinish::build`) makes its count (`Life`), the one
-  a crash and a drop wait for, as a local of its closure and holds the
-  store's `Shared` as a capture, so the count is given up first. Where the
-  store's own drop comes between the two the thread holds the last `Shared`
-  and tears the store down uncounted, at files past the return of whoever
-  waited for it: under a cipher the teardown opens an envelope (a run's
-  memory file unmapped, `vault::Mapped`) and the door's question panics the
-  thread, three times in the 200 seeds of `concurrent_range` under
-  `ZFUZZ_CIPHER=1 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1
-  ZFUZZ_SYNCVARY=1` at `9bb9bcb0`; in the clear the same teardown asks
-  nothing. Done when the store's state goes while the thread is counted, at
-  every spawned closure that holds a `Shared` beside a `Life`, held by a
-  seam that parks a thread between the two drops.
-- [ ] **An open tells a synced run's damaged note from an unsynced
-  run's.** A run of ordered ingest whose note's two sectors both read as
-  zeros held nothing a sync covered under a power cut, since its first sync
-  covered the note and its close writes the same note again, and the open
-  takes nothing of it (`SegmentWriter::walk_run`). Where its markers name
-  a sync, the note was on the device and is damaged since, and the open
-  refuses (`a_closed_run_whose_synced_note_is_damaged_is_refused`); a run
-  of one commit synced has no marker before it that names one, and with
-  its note damaged it is dropped as an unsynced run is: damage read as
-  absence. Done when the open has a witness that a sync covered such a run
-  -- one in the run's own first page or a mark of the log's -- and refuses
-  it, with a test that damages the note of a run of one synced commit.
 
 ### Encryption
 
-- [ ] **A hole in a sealed log that swallowed more than one record, under
-  the nonces the kernel's generator draws.** The look past a record that
-  failed its check (`LogCipher::by_nonce`) finds the record behind it by
-  its nonce: under the failed record's prefix and a greater count, or the
-  last opened record's, or by a count alone, the next of the failed
-  record's or the one past the last opened record's. Where each nonce's
-  eight bytes come from the kernel's generator (`Nonces`, the vDSO), the
-  prefix names no open, and only the count can find a record. Where the
-  hole spans two records or more, the record behind it has neither of
-  those counts. Then the look finds nothing, or a later life's record,
-  which it refuses as above the floor. The walk ends at the hole and the
-  open cuts the file there, with whatever stands behind it. Done when a
-  test builds such a hole, with synced commits behind it under a held
-  log, and the open either holds them or refuses in words that say a
-  durable commit is missing, leaving the directory as it found it.
-- [ ] **An open under a cipher refuses a whole history where a log file's
-  last record fails its tag.** The next file's header links it to the
-  tag of the last record its writer sealed in the file before
-  (`replay_view`); where a power cut tore that record, the walk keeps the
-  record before it, the two links differ, and an open whose next file
-  applies anything refuses it as a file of another history, although
-  what the torn record held is below the floor and the next file goes on
-  from it without a gap. Seed 1056769 of `cipher` (wal-00000001's last
-  record, holding 133..158 under a floor of 159, failed; wal-00000002
-  linked to it and holding 159..240) is refused so, red alone 1 of 12 at
-  cac15cef and 4 of 12 at bbe924ff. Done when such an open holds the
-  store, a file of another history is still refused, and the seed holds
-  at the phase that decides it.
-- [ ] **A dead record behind a hole in a log file whose next file's header
-  a power cut tore, with a later file standing.** The look past a record
-  that failed its check in a log file before the live one takes nothing
-  where the next file's link names the record right before the hole
-  (`Wal::link_after`): that file's writer went on from there, and what
-  stands past the hole is a dead history's. A file's header is written
-  unsynced at a rotation (`Wal::create`), and the first sync by policy
-  makes it durable, so a power cut under a policy that has not synced can
-  take the next file's header and keep the one after it. That next file
-  is not the live one, so no open writes its header again; every open
-  reads it as torn, finds no link, and the look goes on as before the
-  rule, taking the dead record once a seal brings the floor up to it.
-  Done when a test builds it and the open holds the later life's commits.
-- [ ] **An open under a cipher refuses a store whose slot names a log file
-  past one it still replays, behind a log file removed before.** A slot
-  names the oldest log file it needs and that file's link
-  (`Vault::seal_manifest`), and the open holds every other file to the tail
-  of the file listed before it (`replay_view`, and the dry walk before
-  anything is removed). `Maint::slot_needs_log` raises the slot's file past
-  every file waiting to retire, the open's leftovers included, at a slot
-  that does not cover them yet. Where a log file whose records were all
-  below the floor is gone from between, the first file after the gap is
-  held to the tail of the file before the gap, while its own link names the
-  missing file's last record. The open refuses it as a file of another
-  history, though its sequences run on without a hole. Seed 16003249 of
-  `cipher`: slot 7 covers 422 and names wal-00000008; wal-00000002 and
-  wal-00000003 stand, wal-00000004 is gone, and wal-00000005 holds
-  422..441. It is red unforced in 6 of 80 runs at `517a8a8c` and 4 of 60 at
-  `bbe924ff`, and the state its cut laid, banked, is refused in 12 of 12 at
-  each. Done when the slot's link names the file that holds its first
-  record it does not cover, a file of another history is still refused,
-  and that state opens.
 - [ ] **A form builder under a cipher out of the foreground's cores.** The
   first work after the first tag (the owner, 2026-11-29), which ships the
   builder as it is here. Under a cipher the form builder runs in the normal
@@ -139,7 +37,7 @@ such citation to its commit.
   scoped to the builder's files did not cure it: whatever state the starved
   builder shares with the evictor waits on it in turn, a chunk it left
   mid-fill first. Beside the builds, `supdb-cipher`'s scan after the
-  ten-percent burst, ycsb-D and ycsb-E lean slower for it
+  ten-percent burst, the mixes D and E lean slower for it
   (`release/findings/cipher-bound.md` at `07dec03b`). Wanted (the owner,
   2026-11-29):
   nothing the evictor or a read waits on is held by a thread of the idle
@@ -220,9 +118,9 @@ such citation to its commit.
   used, and serves no other scheme) with known answers an adapter can be run
   against, and a store holds the cipher
   it is given to the first of those where it takes it.
-- [ ] **An export and an import in a standard format.** A store under a
-  cipher keeps no reader of an earlier layout (`docs/rust.md`), so the way
-  across a release that moves the layout is the caller's own scan and load.
+- [ ] **An export and an import in a standard format.** What a store holds
+  leaves it by the caller's own scan and enters another by the caller's own
+  load: for another program, or for a release that no longer reads the layout.
   Wanted: one call that writes every key with its values, in key order, as
   JSON Lines, a key a line, streamed; and one that loads such a file into
   an empty store. By default the export finds the likely type of each
@@ -882,11 +780,6 @@ such citation to its commit.
   whole again at 0218c18f and at 6c069e71 green. Done when the
   test's premise is asserted at the fixture through a seam, and its
   placing run reads 0 at a count where base read red.
-- [ ] **A fuzz run that answers ok over a store's thread that panicked.**
-  The run above printed the three panics and passed: a panic on a thread
-  the store made ends that thread and fails nothing. Done when a panic on
-  any thread of a store fails the run that saw it, in the fuzz and in the
-  tests' binaries, with a red input.
 
 ## Low priority
 
@@ -1006,6 +899,12 @@ such citation to its commit.
   and keeps the failure only where that fails too (`Db::guard_names`);
   `docs/design.md`, "Crashes", says so. Done when the owner's rule
   and the source say the same.
+- [ ] **A seal refused for want of a resource ends the store's writes.** A
+  seal whose step is refused a mapping or a descriptor before anything of it
+  is published is kept as a failed sync is, though nothing on the device is
+  in doubt. It could stay at the front of the queue, its table and log
+  standing, and be tried again at the next commit. The steps past the first
+  publish must go on being kept.
 
 ### Encryption
 
@@ -1305,6 +1204,37 @@ such citation to its commit.
   `b3a043dc`). Done when each lead a comparator holds in those rows has its
   pairing, and the scrambled E leads over ids under both policies.
   Design: `docs/measurements.md`, "Beside LMDB over random ids".
+- [ ] **The wait for the device at the reopening of a store that synced
+  nothing.** An open after a process's death writes what the dead process
+  left of its log to the device, waits for it and reads it back before it
+  answers (`vault::from_device`), and syncs it as well under
+  `SyncPolicy::Always` or beside a run it takes, so a store killed with
+  nothing synced reopens slower than it must, most on a slow disk. Sealing
+  the replayed table as the open ends, and resting nothing on the log until
+  that seal's slot lands, would take the wait out of the open. What it has
+  to keep: a commit an earlier life synced is named by the life after it, or
+  one damaged record reads as the log's end. A log file replayed so is
+  relied on by nothing again, since a block whose first write failed may
+  read as zeroes after a rewrite and a good fsync: the log would go on in a
+  new file, where an open goes on in the old one now. Every word that says a
+  sync covered something (a page header, `Db::cipher_mark`, `WAL_CHAINED`)
+  starts from the sequence the slot covers or what the walk found named,
+  whichever is greater. The directory is fsynced before the first slot. A
+  commit whose sync is due has the seal made before it logs its batch. An
+  open that takes a run keeps the whole of today's step, as
+  `SyncPolicy::Always` does and a log too small to be worth a segment. Short
+  of that, the writeback's wait can go behind the replay, its verdict asked
+  before anything the replay made is published or removed; it hides no more
+  of the wait than the replay lasts. Reading the pages again can be spared
+  only on more than their being dirty: one append makes the whole of its
+  folio count as dirty, over bytes whose first write failed. The
+  filesystem's extent map (`FIEMAP`) shows a block whose first write was
+  lost as still unwritten, and says nothing of one written over in place.
+  Done when `supdb-ingest:recover`, shuffled, reads no slower from ten
+  thousand keys to three hundred thousand than an open that takes the log
+  from the page cache, with a power cut at each step between the open and
+  the slot, and a changed bit in a synced commit's record after a life that
+  synced nothing refused.
 - [ ] **An open after a crash, priced by its parts.** An open that finds a
   merge held at its landing by the crash costs over half again an open of
   the same store with no slot synced and nothing checked; folding the check
@@ -1412,30 +1342,6 @@ such citation to its commit.
   the same. The spill is in a function the change reaches that is inlined
   into `scan`. Done when that function is named, the spill is taken out,
   `lag0_probe`'s `scan` reads 414,979 or less, and the bound is gone.
-- [ ] **Readers beside writers that no writer waits for.** Five tests in
-  `tests/db.rs` start readers that loop until a stop the writer sets when
-  its rounds are done, wait for none of them, and hold the sum of their
-  reads to a threshold:
-  `readers_on_threads_keep_answering_through_the_ordered_index`,
-  `readers_through_seals_and_merges`, `reader_threads_over_blocks_tuned`
-  (its lending arms wait once, mid-run, for a scan of each reader's),
-  `reader_handles_across_seals_see_every_value_once_and_in_order` and
-  `readers_on_threads_keep_answering_beside_three_frozen_tables`. A reader
-  given no core passes them where the others read enough, and all of them
-  starved fails them with nothing wrong. Five more cannot fail so and hold
-  nothing beside the writes: `a_retire_list_frees_each_item_once_and_never_early`
-  (`src/db.rs`), whose "never early" is checked in its sweepers' loop
-  alone; the fuzz's `run_concurrent`, whose every value check is its
-  readers'; and
-  `handles_share_the_table_and_the_writer_takes_it_back_round_after_round`
-  (`tests/share.rs`),
-  `handles_on_threads_write_one_live_table_and_every_write_lands` and
-  `handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole`
-  (`tests/shared.rs`), which wait for the watcher's first read after the
-  writers are joined. Each is read off its source; none has been run with
-  its readers starved. Done when each holds its readers' reads beside its
-  writes by a count the writer waits on, as `shared_table::Beside` does,
-  and fails with the wait taken out.
 - [ ] **A keyed read's cost a source.** Every hash of a key is under a
   seed, a table's its own and a file's drawn when the file is written
   (`docs/design.md`, "The segment"). A point read with
@@ -1451,8 +1357,8 @@ such citation to its commit.
   where the pieces have fences and the filter is asked before them, the
   two are level. In the quick gate against `80ca119` at `b8468908b`, two
   sittings (`ci` runs 49818891242 and 49818968650), `read-cold` reads
-  within a tenth in every arm at every size and `ycsbs-D` at three
-  hundred thousand keys in every arm; `ycsbs-D` at a hundred thousand
+  within a tenth in every arm at every size and `mix100s-D` at three
+  hundred thousand keys in every arm; `mix100s-D` at a hundred thousand
   reads 0.96x to 1.00x across the nine arms, one cell of the eighteen
   worse (`supdb-nocache`, 0.963x [0.937, 0.993]) and that cell within in
   the other sitting. Open, each to be priced by a pairing: the filter's
@@ -1763,23 +1669,17 @@ such citation to its commit.
   crash` beside `hostile leak 0 501 close`). Done when a crash frees the
   store's anonymous memory once its threads have ended, or its doc says what
   it keeps.
-- [ ] **The store's threads joined at close.** ThreadSanitizer reports the
-  `go_away` thread and the upkeep thread running after a test's store is
-  dropped (`tests/share.rs`, `tests/jobs_mapped.rs`;
-  `release/findings/unsafe.md` at `07dec03b`, US-9); `scripts/tsan.sh` reads
-  data races, so nothing fails. Done when `close` and `Drop` join both, or
-  each is said detached where it is spawned.
+- [ ] **The store's threads joined at close.** `scripts/tsan.sh` runs with
+  `report_thread_leaks=0`, for threads of a store that outlive its test. That
+  none runs past `close` or the drop is held in the library's own tests
+  (`no_thread_of_a_store_runs_past_its_close_or_its_drop`). Done when the
+  sanitizer reports thread leaks and the `tsan` group passes, or the script
+  says which thread it still leaves out and why.
 - [ ] **What a publish ships.** `publish = false` stands until the owner
   says otherwise. A publish with no `include` ships the suite, the documents
-  and the web reader with the crate; `crate-type` names `cdylib`, so every
-  dependent links a native library it does not use; and `cargo audit` has
-  not been run. Done before a publish: an `include` of the sources, the
-  examples, the manifest, the license and the README; the wasm build in a
-  crate of its own, or the `cdylib` said; `cargo audit` in a workflow.
-- [ ] **An S3 key outside the plain characters.** The browser's S3 reader
-  signs the path encoded and fetches it raw (`web/s3.mjs`), so a key with
-  `?`, `#` or `%` does not reach its object. Done when the path fetched is
-  the path signed, encoded as S3 encodes it, held by a test with such keys.
+  and the web reader with the crate, and `cargo audit` has not been run. Done
+  before a publish: an `include` of the sources, the examples, the manifest,
+  the license and the README; `cargo audit` in a workflow.
 - [ ] **A library's manners in a host process.** The upkeep thread wakes
   every 10 ms for the life of a store (`MAINT_POLL`); the store trims the
   host's heap from a thread of its own (`malloc_trim`); a segment is read
@@ -1789,17 +1689,6 @@ such citation to its commit.
   caller's to turn on or is held to the store's own memory, and a file cut
   short is an error at the read that reaches it, or stays `docs/rust.md`'s
   contract with the reason it costs a read to answer.
-- [ ] **A stopped store that cannot sleep.** Two shapes, found by reading
-  at `98277838` and not counted, keep the segment work's loop polling for
-  the life of the open once the seal queue is stopped (`Shared::wedge`):
-  under `Options::adaptive_shape`, `Maint::shape_if_read` returns early
-  under the stop and leaves `unshaped_wake` set, so a read after the stop
-  holds `Maint::idle_now` false; and a merge that finishes under the stop
-  is held at its landing (`seal_between_phases` reads `seals_stopped`), so
-  `compacting` stays non-empty until the close joins it. Neither gives a
-  wrong answer: only the sleep is lost. Done when a count says whether each
-  shape keeps the loop awake, and a stopped store in either sleeps, each
-  held by a test red without its fix.
 
 ### Tests, checks and tools
 
@@ -1956,28 +1845,6 @@ such citation to its commit.
   open's syncs with nothing failed, and fails each in turn: the open
   answers it, or the store opened keeps it, and the directory reopens to
   what the first store's calls returned.
-- [ ] **The owed slot after a kept failure, held by a test.** A slot a drain
-  wrote and left unsynced is synced after a failure is kept, at the drain's
-  answer, a settle's and the close, and the logs it covers are retired
-  behind it (`Maint::sync_owed_slot`; `docs/design.md`, "Crashes"). No test
-  builds that state. Done when one holds a slot owed (`Db::hold_owed_slot`),
-  keeps a failure of another seal's, and reads the
-  slot synced, its logs retired and the store reopened whole, with the
-  slot's own failed sync beside it retiring nothing.
-- [ ] **The wait for forced forms under a kept failure.** `Db::zpages_settle`
-  answers `Ok` under any form option but `ZPages::Always`, a failure kept
-  or not, where under `Always` it answers the kept failure as the settle
-  inside it does. Done when it answers one whatever the option, or is said
-  not to be among the calls that do.
-- [ ] **A creation's steps that are not syncs failed by a test.** A
-  creation refused at any step after its lock puts back what it made
-  (`put_back`), and `tests/power.rs` fails each of its syncs in turn. Its
-  other steps -- the names it makes and the rename of its first slot, and
-  after the store is made the cache's check and the upkeep thread's start
-  -- are put back by the same code, but nothing fails them: the power-cut
-  layer (`tests/cutfs`) fails syncs alone. Done when the layer fails a name
-  change by a rule as it fails a sync, and the test fails every step of a
-  creation, those after the store is made included.
 - [ ] **The ARM Linux runners' class names no CPU.** The suite reads the
   CPU model from `model name` in `/proc/cpuinfo`, which Linux on ARM does
   not print, so every ARM Linux row reads `unknown` and two machines share
@@ -2003,12 +1870,9 @@ such citation to its commit.
   them in flight at a crash, and the wake of the threads that park between
   turns survives its mutant. Done when each mutant fails.
 - [ ] **Two states of the settle no test builds.** A frozen batch cut by a
-  budget, and the cache's bind at the fill's check. Beside them, no test
-  fails a `State::keeps_short` that reads the position before the kept list:
-  in the seam that holds a freeze beside a look (`Db::look_inside_a_freeze`)
-  the look trims before the publish, where the order makes no difference.
-  Done when a test builds each and its mutant fails, or the path is shown
-  unreachable and removed.
+  budget, and the cache's bind at the fill's check. Done when a test
+  builds each and its mutant fails, or the path is shown unreachable and
+  removed.
 - [ ] **The hosted gates green on main.** Two hosted failures have a
   mechanism forced and fixed here and a hosted cause not named:
   `a_build_ahead_bought_while_in_flight_is_trusted_at_once_where_its_read_back_read_the_device`
@@ -2051,32 +1915,6 @@ such citation to its commit.
   bisect by hunk of the branch's diff against 283d193e, hand-built since
   its halves do not compile apart, names the hunk, before the final count
   against main is read.
-- [ ] **A library function's count that moves with its placement.** Under
-  `read_z`'s toggle `__memcmp_avx2_movbe` takes its longer path when either
-  pointer's page offset, OR-ed with the other's, passes `0xfe0`, so the
-  process's environment moves its count. At `51cbf0b17` the probe binary
-  `sh scripts/cost.sh 80ca119 read_z` builds, run by hand under the
-  script's toggle, read 7,307,907 with four environment variables and
-  8,195,270 with a fifth of 2,088 bytes, 564,117 calls in each from the
-  same callers. That is +4.44 an op against the 2.0 an op and 5% that
-  `scripts/cost-diff.py` allows a library function (`LIB_SLACK`, `LIB_REL`).
-  One whole `cost` of `51cbf0b17` against `80ca119` read red by this line
-  alone; `read_z` of the same pair counted on another machine read
-  green. The same source reads both shapes on either side: `read_z`'s
-  toggle total, base to head, was 827,738,115 to 827,154,922 for
-  0218c18f against its merge-base with main, 4e65e9f7 (`sh scripts/check.sh
-  cost`); 827,151,407 to 827,154,439 for 0218c18f against 20e03ad1
-  (`COST_BASE=20e03ad1 sh scripts/check.sh cost`); 827,152,337 to
-  827,770,085, red by this line at +3.011 an op, for 8e864f77 against
-  c7c85406, whose library sources are 0218c18f's and 20e03ad1's
-  (`COST_BASE=c7c85406 sh scripts/check.sh cost`); and for that pair
-  again 827,722,109 to 827,102,413 and 827,722,109 to 827,722,124 (`sh
-  scripts/cost.sh c7c85406 read_z`, twice). Done when placement cannot move a
-  library function's verdict under a toggle, either because it is read
-  from its calls and the lengths it is handed or because the script counts
-  both sides at a placement it fixes. The guard is a red input: one binary
-  counted against itself under two environments reads green, and a compare
-  the engine really added reads red.
 - [ ] **What no second reader has read.** The last repair of several units
   of the encryption work was read only by whoever launched it: the wall, the
   door, the count, the lists' check, the count against the other line, the
@@ -2096,16 +1934,11 @@ such citation to its commit.
   were shorter than its plain ones. Done when each is, with a known-red run
   for each, a form file among the files changed, and the long ranges run
   under AddressSanitizer.
-- [ ] **Miri in a gate.** Miri found the memtable's index freed under a live
-  borrow, fixed since, and runs in no gate. Every `flatindex` test and
-  `blob::tests::a_segment_reads_wherever_its_bytes_lie` read ok under it, one
-  process a test with `-Zmiri-disable-isolation`, four of them over smaller
-  cases under `cfg(miri)`. The tests of `db::zlz4`, `reserve`, `db::radix`,
-  `db::lockfree`, `db::put_index` and `crypt` that ran out of their ten
-  minutes were not run again, and two tests of the put index have no verdict
-  (`release/findings/unsafe/miri.sh` and `release/findings/unsafe.md` at
-  `07dec03b`). Done when a group of `scripts/check.sh` outside the default set
-  runs the lib's tests under Miri and is green.
+- [ ] **The rest of the unsafe code under Miri.** The `miri` group runs the key
+  index, the block decoder and a segment's reads. Not run under it: `reserve`,
+  `crypt`, `ordindex`, `block`, and in the store the radix index, the memtable
+  without locks and the index of puts. Done when the group runs the tests of
+  each that map no file.
 - [ ] **Formal checks beyond the loom models.** The loom group models the
   pin and epoch rule for freeing a replaced state, the writer and the
   segment work publishing one `State` by compare-and-swap, the retire

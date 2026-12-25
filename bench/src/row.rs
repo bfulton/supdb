@@ -51,7 +51,8 @@ pub struct MachineInfo {
     pub smt_on: bool,
     pub pmu_available: bool,
     pub aslr_disabled: bool,
-    /// `none` on bare metal; otherwise the hypervisor as the host names it
+    /// `none` on bare metal, `unknown` where an ARM host says nothing
+    /// either way; otherwise the hypervisor as the host names it
     /// -- `kvm`, `firecracker`, `vmware` -- or `hypervisor` when it says only
     /// that there is one. A noisy VM is a class like any other.
     pub virtualised: String,
@@ -74,11 +75,44 @@ pub struct MachineInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_cache: Option<String>,
     /// The block device's name (`vda`), from the same lookup. A row from
-    /// a RAM-backed one is never written (`env::ram_backed_device`): the
+    /// a RAM-backed one is never written (`env::ram_backed`): the
     /// device is in every out-of-core rate, and one that is not the
     /// machine's is for the counts alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// The filesystem the stores are on and its mount's options, as the
+    /// kernel lists them (`ext4 rw,relatime`), since what a sync costs is
+    /// the filesystem's as much as the device's. Recorded and no part of
+    /// the class; none in a row from before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesystem: Option<String>,
+}
+
+/// What a commit of the row's workloads holds: the puts of a load's, the
+/// updates of a mix's (`mix100-*`, `mix100s-*` and `threads-*`), whose reads
+/// are not in it, and the operations of YCSB's own (`ycsb1-*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Commits {
+    pub load: u64,
+    pub mix: u64,
+    pub ycsb: u64,
+}
+
+/// What every row from before the field was run with, and holds no `ycsb1`.
+impl Default for Commits {
+    fn default() -> Commits {
+        Commits {
+            load: 1_000,
+            mix: 100,
+            ycsb: 1,
+        }
+    }
+}
+
+impl Commits {
+    fn is_default(&self) -> bool {
+        *self == Commits::default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -137,7 +171,7 @@ impl ColdRefused {
 
 /// A pass the run's limit on a pass's length cut (`cut`, `bench run
 /// --pass-limit`): the arm, the rung and the rep, the phase as the row names
-/// its quantities (`ycsb-B`, `threads-A_3t`), and the operations it made of
+/// its quantities (`mix100-B`, `threads-A_3t`), and the operations it made of
 /// its count over the seconds it ran, which its cell is the rate of.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Cut {
@@ -148,6 +182,19 @@ pub struct Cut {
     pub ops: u64,
     pub count: u64,
     pub secs: f64,
+}
+
+/// The name today of a mix that commits a hundred writes at a time, from the
+/// name a row banked before `ycsb1` calls it by: the cell is the same, and its
+/// history with it, where a name that said YCSB said what it was not.
+fn mix_today(workload: &str) -> Option<String> {
+    let (family, letter) = workload.split_once('-')?;
+    let family = match family {
+        "ycsb" => "mix100",
+        "ycsbs" => "mix100s",
+        _ => return None,
+    };
+    matches!(letter, "A" | "B" | "C" | "D" | "E" | "F").then(|| format!("{family}-{letter}"))
 }
 
 /// A pass the kernel killed under the run's bound (`run::PassOutcome`):
@@ -165,7 +212,7 @@ pub struct Kill {
     pub size: u64,
     pub rep: usize,
     /// The last phase the pass completed, as the row names it
-    /// (`load-shuffled`, `read_2t`, `scan-lag_lag10pct`), or none when
+    /// (`load-shuffled`, `read_2t`, `scan-lag_upd10pct`), or none when
     /// it died in its first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_phase: Option<String>,
@@ -282,11 +329,21 @@ pub struct Row {
     /// (`bench/.cargo/config.toml`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub build: String,
-    /// The roster's arms the row runs without, each with why: an arm that
-    /// cannot take the keys' shape (`engines::left_out`). Absent from the
-    /// file where none is, every row before the field among them.
+    /// What the row is without, each by its arm and with why: an arm of the
+    /// roster that cannot take the keys' shape (`engines::left_out`), and a
+    /// rep's cell with no value to give (`run::SNAPSHOT_HOLD`). Absent from
+    /// the file where there is none, every row before the field among them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<(String, String)>,
+    /// What a commit holds, by workload (`Commits`): absent from the file
+    /// where it is what every row before the field was run with.
+    #[serde(default, skip_serializing_if = "Commits::is_default")]
+    pub commits: Commits,
+    /// Whether each arm's rep ran in a process of its own
+    /// (`run::Plan::fresh_process`): none in a row from before the field,
+    /// which ran as its scale does by default (`Row::own_process`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_process: Option<bool>,
 }
 
 fn default_value_size() -> usize {
@@ -306,6 +363,14 @@ fn is_default_compress(c: &f64) -> bool {
 }
 
 impl Row {
+    /// Whether each arm's rep ran in a process of its own: as recorded, and
+    /// in a row from before the record as the plan's default was, which is
+    /// so under a memory limit and in no other.
+    pub fn own_process(&self) -> bool {
+        self.fresh_process
+            .unwrap_or(self.machine.mem_limit_bytes.is_some())
+    }
+
     /// `<utc>-<sha7>.json`.
     pub fn file_name(&self) -> String {
         let sha7: String = self.sha.chars().take(7).collect();
@@ -342,7 +407,23 @@ impl Row {
 
     pub fn read(path: &Path) -> io::Result<Row> {
         let text = std::fs::read_to_string(path)?;
-        serde_json::from_str(&text).map_err(io::Error::other)
+        let mut row: Row = serde_json::from_str(&text).map_err(io::Error::other)?;
+        let names = row.measurements.iter_mut().map(|m| &mut m.workload);
+        for name in names.chain(row.cut.iter_mut().map(|c| &mut c.phase)) {
+            if let Some(today) = mix_today(name) {
+                *name = today;
+            }
+        }
+        // The drained point of the lag sweep, which writes nothing, is the
+        // cell it was; the points after it are not (`run::lag_suffix`).
+        for m in &mut row.measurements {
+            if m.workload == "scan-lag" {
+                if let Some(base) = m.quantity.strip_suffix("_lag0pct") {
+                    m.quantity = format!("{base}{}", crate::run::lag_suffix(0));
+                }
+            }
+        }
+        Ok(row)
     }
 
     /// Which rows are comparable. Derived here, at read time, from the
@@ -521,6 +602,7 @@ mod tests {
                 rotational: Some(true),
                 write_cache: Some("write back".into()),
                 device: Some("vda".into()),
+                filesystem: Some("ext4 rw,relatime".into()),
             },
             killed: vec![],
             cold_refused: vec![],
@@ -532,6 +614,8 @@ mod tests {
             compress: crate::run::COMPRESS,
             build: "rustflags: -Ctarget-cpu=x86-64-v3".into(),
             left_out: Vec::new(),
+            commits: Default::default(),
+            fresh_process: None,
             measurements: vec![Measurement {
                 workload: "read".into(),
                 arm: "supdb".into(),
@@ -553,6 +637,48 @@ mod tests {
         );
         assert_eq!(back.machine.read_ahead_kb, Some(128));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A banked row's mixes are read under the names they have today, every
+    /// other cell under its own, and a row of today's as it was written.
+    #[test]
+    fn a_banked_rows_mixes_are_read_under_todays_names() {
+        for (banked, today) in [
+            ("ycsb-A", "mix100-A"),
+            ("ycsb-F", "mix100-F"),
+            ("ycsbs-C", "mix100s-C"),
+            ("ycsb1-A", "ycsb1-A"),
+            ("mix100-A", "mix100-A"),
+            ("threads-A", "threads-A"),
+            ("ycsb-A-uniform", "ycsb-A-uniform"),
+            ("read", "read"),
+        ] {
+            let got = mix_today(banked).unwrap_or_else(|| banked.to_string());
+            assert_eq!(got, today);
+        }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("runs/quick");
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        paths.sort();
+        let path = paths.last().unwrap();
+        assert!(std::fs::read_to_string(path)
+            .unwrap()
+            .contains("\"ycsbs-A\""));
+        let row = Row::read(path).unwrap();
+        let has = |w: &str| row.measurements.iter().any(|m| m.workload == w);
+        assert!(has("mix100-A") && has("mix100s-A") && has("read"));
+        assert!(!row
+            .measurements
+            .iter()
+            .any(|m| m.workload.starts_with("ycsb")));
+        let lag = |q: &str| {
+            let mut points = row.measurements.iter().filter(|m| m.workload == "scan-lag");
+            points.any(|m| m.quantity == q)
+        };
+        assert!(lag("entries_per_s_upd0pct") && !lag("entries_per_s_lag0pct"));
+        assert!(lag("entries_per_s_lag1pct") && !lag("entries_per_s_upd1pct"));
     }
 
     /// The keys' shape is a class of its own, after the bound: a row of
@@ -635,6 +761,35 @@ mod tests {
         row.build = "rustflags: -Ctarget-cpu=x86-64-v3".into();
         let back: Row = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
         assert_eq!(back.build, row.build);
+    }
+
+    /// What a commit holds and what filesystem it was made on are read off
+    /// a row from before the fields as what it was run with and as nothing
+    /// known, leave its bytes as they were, and are kept by a row that has
+    /// them.
+    #[test]
+    fn a_rows_commits_and_filesystem_are_kept_and_an_older_rows_are_what_it_ran() {
+        let mut row = Row::read(&first_banked_row()).unwrap();
+        let of = |c: Commits| (c.load, c.mix, c.ycsb);
+        assert_eq!(of(row.commits), (1_000, 100, 1));
+        assert_eq!(row.machine.filesystem, None);
+        assert_eq!((row.fresh_process, row.own_process()), (None, false));
+        let mut bounded = row.clone();
+        bounded.machine.mem_limit_bytes = Some(1 << 30);
+        assert!(bounded.own_process());
+        bounded.fresh_process = Some(false);
+        assert!(!bounded.own_process());
+        let text = serde_json::to_string(&row).unwrap();
+        for field in ["commits\"", "filesystem", "fresh_process"] {
+            assert!(!text.contains(field), "{field}");
+        }
+        let class = row.class();
+        row.commits.mix = 1;
+        row.machine.filesystem = Some("ext4 rw,relatime".into());
+        let back: Row = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
+        assert_eq!(of(back.commits), (1_000, 1, 1));
+        assert_eq!(back.machine.filesystem, row.machine.filesystem);
+        assert_eq!(back.class(), class);
     }
 
     /// A bound is a class of its own, in exact mebibytes, and two bounds

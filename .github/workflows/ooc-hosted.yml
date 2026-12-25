@@ -61,7 +61,7 @@ jobs:
         run: sh bench/scripts/faster.sh
       # `workspace -> target`, the target a path inside its workspace: see
       # the `caches` job of main.yml. The key is the one every job that builds
-      # the suite's binary alone shares: see the `quick` job there.
+      # the suite's binary alone shares: see the `perf-record` job there.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: bench -> target
@@ -70,7 +70,7 @@ jobs:
         run: |
           set -eu
           test "$(stat -f -c %T /sys/fs/cgroup)" = cgroup2fs
-          systemd-run --version | head -1
+          systemd-run --version
           cat /proc/swaps
           free -m
           df -h /tmp .
@@ -79,7 +79,9 @@ jobs:
         run: cargo build --release --bin bench
       - name: The machine, as the row records it
         working-directory: bench
-        run: ./target/release/bench machine | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          set -eo pipefail
+          ./target/release/bench machine | tee -a "$GITHUB_STEP_SUMMARY"
       - name: The bounded run, inside a transient service delegated to it
         working-directory: bench
         env:
@@ -111,8 +113,12 @@ jobs:
         working-directory: bench
         run: |
           set -eu
-          ./target/release/bench gate runs-ci/ooc/*.json --runs runs | tee runs-ci/gate.txt
+          st=0
+          ./target/release/bench gate runs-ci/ooc/*.json --runs runs > runs-ci/gate.txt || st=$?
+          cat runs-ci/gate.txt
           cat runs-ci/gate.txt >> "$GITHUB_STEP_SUMMARY"
+          # 3 is a row it did not judge, which is a report.
+          [ "$st" = 0 ] || [ "$st" = 3 ] || exit "$st"
       - name: The figures from the row
         working-directory: bench
         run: ./target/release/bench figures --runs runs-ci --out runs-ci/figures --scale ooc

@@ -4,11 +4,14 @@ name: fuzz
 # of its switches (scripts/check.sh fuzz: scripts/fuzz.sh, which defines the
 # sets and is asked for them here, so that no list of them is kept twice).
 # After every merge to main (main.yml) and by hand. The gate's groups run
-# seeds 0..24 of the main sets on every change; this is where the seeds after them are run at all.
+# seeds 0..24 of the main sets on every change; this is where the seeds after
+# them are run at all.
 #
-# A run starts at its run number times a million unless a person names the
-# first seed, so successive runs cover new seeds and a run's seeds are named
-# by its number; each job's log and summary say which it covered. A range
+# A run starts at its id times a million unless a person names the first
+# seed, so successive runs cover new seeds and a run's seeds are named by its
+# id, which is the repository's and not the workflow's: a run's number counts
+# from one in each workflow that calls this one. Each job's log and summary
+# say which it covered. A range
 # that fails is banked in the job's artifact with what runs it again -- the
 # commit, the switches, the seeds, the log and the stores it left -- and the
 # job is red. A switch's green is the fuzz's own count that the switch's
@@ -24,7 +27,7 @@ on:
         required: false
         default: '180'
       from:
-        description: 'The first seed (empty: the run number times a million)'
+        description: 'The first seed (empty: the run id times a million)'
         required: false
         default: ''
   workflow_call:
@@ -55,15 +58,18 @@ jobs:
       - name: The sets scripts/fuzz.sh defines
         id: sets
         run: |
+          set -eo pipefail
           sets=$(sh scripts/fuzz.sh sets | jq -R . | jq -sc .)
           [ "$sets" != "[]" ]
           echo "sets=$sets" >> "$GITHUB_OUTPUT"
 
   fuzz:
     needs: sets
+    # Six sets at once, a share of the runners: the rest of main.yml's run and
+    # a request's check want theirs beside them (main.yml's head).
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 6
       matrix:
         set: ${{ fromJSON(needs.sets.outputs.sets) }}
     runs-on: ubuntu-24.04
@@ -82,7 +88,7 @@ jobs:
           FUZZ_SET: ${{ matrix.set }}
           FUZZ_MINUTES: ${{ inputs.minutes || '180' }}
           FUZZ_FROM: ${{ inputs.from }}
-          FUZZ_RUN: ${{ github.run_number }}
+          FUZZ_RUN: ${{ github.run_id }}
         run: sh scripts/check.sh fuzz
       - name: The seeds covered
         if: always()

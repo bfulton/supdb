@@ -47,14 +47,16 @@ pub enum ErrorKind {
     /// open asks before it reaches the lock.
     Locked,
     /// The call is refused as asked: a key or a value longer than a store
-    /// holds, an argument out of its range, a write through a handle that
-    /// holds the stripe it would wait for.
+    /// holds, an argument of a call out of its range, a write through a
+    /// handle that holds the stripe it would wait for.
     Refused,
     /// A store, a file or a mode this release does not read or make: a
-    /// newer release's, or a combination of options it refuses.
+    /// newer release's, an option out of its bounds, or a combination of
+    /// options it refuses.
     Unsupported,
-    /// The cipher does not fit the store: the wrong key, none given for a
-    /// store kept under one, or one given for a store kept in the clear.
+    /// The key or the cipher does not fit the store: the wrong one, none
+    /// given for a store kept under one, or one given for a store kept in
+    /// the clear.
     WrongKey,
     /// A failure the store keeps until it is opened again (`Db::lost`): it
     /// answers every commit, sync, flush and settle after it with this, the
@@ -165,7 +167,7 @@ fn kind_of(e: &std::io::Error) -> ErrorKind {
         K::AlreadyExists => ErrorKind::Exists,
         K::NotFound => ErrorKind::NoStore,
         K::WouldBlock => ErrorKind::Locked,
-        K::InvalidInput | K::Deadlock => ErrorKind::Refused,
+        K::InvalidInput => ErrorKind::Refused,
         K::Unsupported => ErrorKind::Unsupported,
         K::PermissionDenied => ErrorKind::WrongKey,
         K::StorageFull | K::OutOfMemory | K::WriteZero | K::Interrupted => ErrorKind::Io,
@@ -215,7 +217,32 @@ impl From<Error> for std::io::Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.say(f)
+    }
+}
+
+impl Error {
+    /// The error's words, and behind them the limit a caller raises where
+    /// the system's code says one was met and not which. Out of line: laid
+    /// in a caller that words the errors of its reads, it was an
+    /// instruction a read there.
+    #[cold]
+    #[inline(never)]
+    fn say(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)?;
+        #[cfg(unix)]
+        match self.raw_os_error() {
+            Some(libc::EMFILE) => {
+                f.write_str("; the process's limit of open files is `ulimit -n`")?
+            }
+            #[cfg(target_os = "linux")]
+            Some(libc::ENOMEM) => f.write_str(
+                "; a process of many mappings meets this at `vm.max_map_count`, whatever memory \
+                 is free, and `/proc/PID/maps` has a line for each it holds",
+            )?,
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -223,7 +250,7 @@ impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Error")
             .field("kind", &self.kind())
-            .field("words", &self.0.to_string())
+            .field("words", &self.to_string())
             .finish()
     }
 }

@@ -54,8 +54,7 @@ jobs:
       # comparators.sh and this image's compiler: the script keeps the
       # binary in the directory this step carries from run to run, under a
       # key made of the three. GitHub removes a cache nothing has read for
-      # seven days and this job's schedule is weekly, so a scheduled run
-      # may find it gone and build. Restored here and saved by a step of
+      # seven days, and the script builds where it is gone. Restored here and saved by a step of
       # its own after the table: the one action that does both saves only
       # where the job passed, and a cell under the margin fails the job.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -77,7 +76,7 @@ jobs:
           fi
       # `workspace -> target`, the target a path inside its workspace: see
       # the `caches` job of main.yml. The key is the one every job that builds
-      # the suite's binary alone shares: see the `quick` job there.
+      # the suite's binary alone shares: see the `perf-record` job there.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: bench -> target

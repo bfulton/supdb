@@ -5,6 +5,12 @@
 //! that and nothing else.
 #![allow(dead_code)]
 
+// The library's own unit tests have these two as well.
+#[path = "../../src/db/tests/beside.rs"]
+pub mod beside;
+#[path = "../../src/db/tests/panics.rs"]
+pub mod panics;
+
 /// A scratch directory of the caller's own, emptied and made:
 /// `$TMPDIR/supdb-next-<name>.<n>-<pid>`, where `n` counts the asks of the
 /// process, so no two asks share one, whatever names they give, and no two
@@ -21,6 +27,19 @@ pub fn scratch(name: &str) -> std::path::PathBuf {
 /// for a test that hands the path to what makes it.
 pub fn scratch_name(name: &str) -> std::path::PathBuf {
     scratch_name_in(&std::env::temp_dir(), name)
+}
+
+/// The names in the temp directory of this process's scratch places whose
+/// name holds `name`, and of what a test put beside them.
+#[allow(dead_code)]
+pub fn scratch_left(name: &str) -> Vec<String> {
+    let pid = format!("-{}", std::process::id());
+    std::fs::read_dir(std::env::temp_dir())
+        .expect("the temp directory")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(name) && n.contains(&pid))
+        .collect()
 }
 
 /// `scratch` under another root than the temp directory (`/dev/shm`, for
@@ -132,12 +151,24 @@ pub fn with_stride(mut o: supdb::Options) -> supdb::Options {
     o
 }
 
+/// The memory the tests' stores are told they have
+/// (`Options::memory_budget`), whatever the machine has.
+#[allow(dead_code)]
+pub const ROOM: u64 = 8 << 30;
+
 /// The options a test builds on in place of `Options::default()`: the
 /// default, and under the switch (`stride_switch`) the compact form forced
 /// (`ZPages::Always`) with its floor lowered, since the floor declines every
 /// partition a test can afford to write, and the stride form asked for. A
 /// test that names a form keeps it: the switch moves what a test builds on
 /// and nothing it says, so a field a test sets is the test's.
+///
+/// The memory is stated (`ROOM`), room for every table a test freezes. Sized
+/// by a machine or a group with little of it, a writer waited for room in the
+/// frozen list behind landings the test itself held, and never came back. The
+/// stores of the kills, the checkpoints, the leaks, the shared tables and
+/// the older release build on `machine_options`, where a store reads its
+/// machine as a user's does.
 ///
 /// `direct_puts` is off: a test that puts keys in order to have them in the
 /// live table and the log has them there. A test of the puts that are
@@ -147,6 +178,7 @@ pub fn options() -> supdb::Options {
     let o = supdb::Options {
         one_file: one_file_switch(),
         direct_puts: false,
+        memory_budget: Some(ROOM),
         ..supdb::Options::default()
     };
     if !stride_switch() {
@@ -157,6 +189,17 @@ pub fn options() -> supdb::Options {
         zpages_min_bytes: 0,
         ..o
     })
+}
+
+/// `options`, with the memory read from the machine and not stated, as a
+/// store opened with the defaults reads it: for a test that holds no
+/// landing, whose store has to come through on whatever room it finds.
+#[allow(dead_code)]
+pub fn machine_options() -> supdb::Options {
+    supdb::Options {
+        memory_budget: None,
+        ..options()
+    }
 }
 
 /// Whether the tests' stores are kept in one file (`Options::one_file`):
@@ -192,6 +235,134 @@ pub fn files(o: supdb::Options) -> supdb::Options {
         one_file: false,
         ..o
     }
+}
+
+/// What the log does in the middle life of `lives_in_a_log`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MidLife {
+    Commits,
+    /// Rotated, the seal held where it was at the kill: two files whose
+    /// commits no slot covers.
+    Rotates,
+    /// Sealed twice and settled, so that the file it goes on in was
+    /// recycled from the one before.
+    Recycles,
+}
+
+/// `lives` lives of a store under `SyncPolicy::Always`, each opened,
+/// committed to `each` times and left without a close: dropped, or killed
+/// (`kill`), its directory put back as it stood at the last commit. Then
+/// one bit is flipped in the middle of each commit's record in turn, the
+/// last commit's aside: each open is refused, since a page header names
+/// the commit.
+pub fn lives_in_a_log(
+    name: &str,
+    opts: &dyn Fn() -> supdb::Options,
+    (lives, each): (u32, u32),
+    kill: bool,
+    mid: MidLife,
+) {
+    use supdb::Db;
+    assert!(matches!(opts().sync, supdb::SyncPolicy::Always));
+    assert!(kill || mid != MidLife::Rotates, "a drop lands the seal");
+    let d = scratch(name);
+    let copy = |d: &std::path::Path| -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+            .collect()
+    };
+    let back = |files: &[(std::path::PathBuf, Vec<u8>)]| {
+        for e in std::fs::read_dir(&d).unwrap() {
+            std::fs::remove_file(e.unwrap().path()).unwrap();
+        }
+        for (p, b) in files {
+            std::fs::write(p, b).unwrap();
+        }
+    };
+    // The commits no slot covers: each one's log file and the middle of
+    // what it wrote there.
+    let mut at: Vec<(std::path::PathBuf, u64)> = Vec::new();
+    let mut n = 0u32;
+    for life in 0..lives {
+        let mut db = if life == 0 {
+            Db::create(&d, opts()).unwrap()
+        } else {
+            Db::open(&d, opts()).unwrap()
+        };
+        let mut commit = |db: &mut Db, at: &mut Vec<_>| {
+            let (_, _, from) = db.wal_durable();
+            db.put(format!("k{n:04}").as_bytes(), b"value");
+            db.commit().unwrap();
+            let (path, synced, to) = db.wal_durable();
+            assert_eq!(synced, to, "premise: synced at its commit");
+            at.push((path, (from + to) / 2));
+            n += 1;
+        };
+        for _ in 0..each {
+            commit(&mut db, &mut at);
+        }
+        if life == lives / 2 {
+            match mid {
+                MidLife::Commits => {}
+                MidLife::Rotates => {
+                    db.hold_seal_landing(true);
+                    db.seal().unwrap();
+                    commit(&mut db, &mut at);
+                    assert_ne!(at[at.len() - 2].0, at[at.len() - 1].0, "premise: rotated");
+                }
+                MidLife::Recycles => {
+                    let inode = |db: &Db| {
+                        use std::os::unix::fs::MetadataExt;
+                        std::fs::metadata(db.wal_durable().0).unwrap().ino()
+                    };
+                    let first = inode(&db);
+                    for _ in 0..2 {
+                        db.seal().unwrap();
+                        db.settle().unwrap();
+                        at.clear();
+                        commit(&mut db, &mut at);
+                    }
+                    assert_eq!(inode(&db), first, "premise: a file recycled");
+                }
+            }
+        }
+        if kill {
+            let files = copy(&d);
+            db.hold_seal_landing(false);
+            db.crash();
+            back(&files);
+        } else {
+            drop(db);
+        }
+    }
+    let good = copy(&d);
+    let mut lost = Vec::new();
+    for (i, (path, at)) in at.iter().enumerate().take(at.len() - 1) {
+        back(&good);
+        let mut log = std::fs::read(path).unwrap();
+        log[*at as usize] ^= 1;
+        std::fs::write(path, &log).unwrap();
+        if let Ok(db) = Db::open(&d, opts()) {
+            let held = (0..n)
+                .filter(|k| db.count(format!("k{k:04}").as_bytes()).unwrap() == 1)
+                .count();
+            lost.push((i, held));
+            db.crash();
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "{name}: of {n} commits, opened with a flip in the i-th's record holding: {lost:?}"
+    );
+    back(&good);
+    let db = Db::open(&d, opts()).unwrap();
+    for k in 0..n {
+        assert_eq!(db.count(format!("k{k:04}").as_bytes()).unwrap(), 1, "{k}");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A segment file without the part of it that is a function of when it was
@@ -300,14 +471,76 @@ pub fn store_paths(d: impl AsRef<std::path::Path>) -> Vec<std::path::PathBuf> {
 #[allow(dead_code)]
 pub fn store_place(p: impl AsRef<std::path::Path>) -> (std::path::PathBuf, u64, u64) {
     let p = p.as_ref();
+    place_of(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+fn place_of(p: &std::path::Path) -> std::io::Result<(std::path::PathBuf, u64, u64)> {
     match std::fs::metadata(p) {
-        Ok(m) => (p.to_path_buf(), 0, m.len()),
+        Ok(m) => Ok((p.to_path_buf(), 0, m.len())),
         Err(e) => {
             let dir = p.parent().unwrap();
             let name = p.file_name().unwrap().to_string_lossy();
-            let (at, len) =
-                supdb::Db::one_place(dir, &name).unwrap_or_else(|| panic!("{}: {e}", p.display()));
-            (dir.join("store.one"), at, len)
+            let (at, len) = supdb::Db::one_place(dir, &name).ok_or(e)?;
+            Ok((dir.join("store.one"), at, len))
+        }
+    }
+}
+
+/// Whether `p` is a name a file is written under before it has its own
+/// (`.tmp`). A store that runs renames or removes such a file whenever its
+/// writer is done, so one listed and then not there is no fault; a file
+/// under a name of its own is looked for by a test that knows why it stays.
+fn temp_name(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|x| x == "tmp")
+}
+
+/// `store_place` of each of `paths`, listed from a store that may be
+/// running, the temporary names gone since left out.
+#[allow(dead_code)]
+pub fn store_places(
+    paths: &[std::path::PathBuf],
+) -> Vec<(std::path::PathBuf, (std::path::PathBuf, u64, u64))> {
+    paths
+        .iter()
+        .filter_map(|p| {
+            place_of(p)
+                .map_err(|e| assert!(temp_name(p), "{}: {e}", p.display()))
+                .ok()
+                .map(|at| (p.clone(), at))
+        })
+        .collect()
+}
+
+/// The files of the directory `from` copied into `to`, made anew: of a
+/// store that may be running, with the temporary names gone since they were
+/// listed left out.
+#[allow(dead_code)]
+pub fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    copy_dir_with(from, to, |_| true)
+}
+
+/// `copy_dir` of the names `take` says, each asked once the directory has
+/// been listed and before its file is opened.
+#[allow(dead_code)]
+pub fn copy_dir_with(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    mut take: impl FnMut(&std::path::Path) -> bool,
+) {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).unwrap();
+    let listed: Vec<_> = std::fs::read_dir(from)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .collect();
+    for e in listed {
+        let p = e.path();
+        if !e.file_type().unwrap().is_file() || !take(&p) {
+            continue;
+        }
+        if let Err(err) = std::fs::copy(&p, to.join(e.file_name())) {
+            let gone = err.kind() == std::io::ErrorKind::NotFound && temp_name(&p);
+            assert!(gone, "copying {}: {err}", p.display());
         }
     }
 }
@@ -409,7 +642,7 @@ pub fn zpg_mapped_inodes(dir: &std::path::Path) -> Vec<(u64, String)> {
 /// permissions, offset, device and inode, the padding before it trimmed;
 /// none for an anonymous mapping.
 #[cfg(target_os = "linux")]
-fn maps_path(line: &str) -> Option<&str> {
+pub fn maps_path(line: &str) -> Option<&str> {
     let mut rest = line;
     for _ in 0..5 {
         rest = rest.trim_start();
@@ -612,6 +845,67 @@ pub fn written_back(path: impl AsRef<std::path::Path>) {
 }
 
 use ring::aead::{Aad, LessSafeKey, Nonce, Tag, UnboundKey, AES_256_GCM};
+
+/// Which calls a filter refuses.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub enum Calls {
+    All(libc::c_long),
+    /// `mmap` of a file, shared: a store's own memory is mapped still.
+    SharedMaps,
+}
+
+/// From here on `calls` made by this thread, and by the threads it starts,
+/// answer `code`.
+#[cfg(target_os = "linux")]
+pub fn refuse(calls: Calls, code: i32) {
+    const LOAD: u16 = 0x20; // the word of the call's record at `k`
+    const EQ: u16 = 0x15;
+    const ANY_BIT: u16 = 0x45;
+    const ANSWER: u16 = 0x06;
+    let op = |code, k, jt, jf| libc::sock_filter { code, jt, jf, k };
+    let refused = op(ANSWER, 0x0005_0000 | code as u32, 0, 0);
+    let served = op(ANSWER, 0x7fff_0000, 0, 0);
+    // The record: the call's number at 0, its arguments from 16, eight
+    // bytes each.
+    let mut p = match calls {
+        Calls::All(nr) => vec![op(LOAD, 0, 0, 0), op(EQ, nr as u32, 0, 1), refused, served],
+        Calls::SharedMaps => vec![
+            op(LOAD, 0, 0, 0),
+            op(EQ, libc::SYS_mmap as u32, 0, 5),
+            op(LOAD, 16 + 8 * 4, 0, 0),
+            op(EQ, u32::MAX, 3, 0),
+            op(LOAD, 16 + 8 * 3, 0, 0),
+            op(ANY_BIT, libc::MAP_SHARED as u32, 0, 1),
+            refused,
+            served,
+        ],
+    };
+    let prog = libc::sock_fprog {
+        len: p.len() as u16,
+        filter: p.as_mut_ptr(),
+    };
+    // SAFETY: the two calls read `prog` and the instructions it points at,
+    // which stand while they run, and change what this thread may ask.
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        let r = libc::syscall(libc::SYS_seccomp, 1, 0, &prog);
+        assert_eq!(r, 0, "seccomp: {}", std::io::Error::last_os_error());
+    }
+}
+
+/// `f` on a thread whose `calls` answer `code`.
+#[cfg(target_os = "linux")]
+pub fn under<T: Send>(calls: Calls, code: i32, f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            refuse(calls, code);
+            f()
+        })
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}
 
 /// AES-256-GCM, `ring`'s, as the hook takes it: the whole of what a caller
 /// writes.
@@ -826,6 +1120,29 @@ pub fn is_run_file(d: &std::path::Path, name: &str) -> bool {
         && std::fs::metadata(d.join(name)).is_ok_and(|m| m.len() > 0)
 }
 
+/// The end of a forked child, by `_exit`: none of what the parent runs at its
+/// exit is run in its copy. The counts of a coverage build are written at an
+/// exit too, so the child writes its own first, and what it alone reaches
+/// reads as reached (`supdb_cover`, scripts/cover.sh).
+///
+/// # Safety
+/// The caller is a child this process forked, on the thread that forked it.
+#[cfg(unix)]
+#[allow(dead_code)] // of the binaries that fork alone
+pub unsafe fn leave_child(code: i32) -> ! {
+    #[cfg(supdb_cover)]
+    {
+        extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: the profiler runtime's own call, of this process's counts.
+        let wrote = unsafe { __llvm_profile_write_file() };
+        assert_eq!(wrote, 0, "a forked child's counts were not written");
+    }
+    // SAFETY: the caller's.
+    unsafe { libc::_exit(code) }
+}
+
 /// A watchdog's exit: the message on the process's own stderr, past the
 /// harness's capture, then the exit. The harness captures what a test's
 /// threads print, a watchdog's thread among them, so a watchdog that
@@ -856,12 +1173,17 @@ pub struct Watchdog {
 
 impl Watchdog {
     pub fn arm(what: &'static str) -> Watchdog {
+        Watchdog::arm_for(60, what)
+    }
+
+    /// `arm` with a bound of `secs`, for a test of a few small writes.
+    pub fn arm_for(secs: u64, what: &'static str) -> Watchdog {
         let (done, rx) = std::sync::mpsc::channel::<()>();
         let watch = std::thread::spawn(move || {
-            // The drop's hang-up ends the wait; a minute with neither ends
+            // The drop's hang-up ends the wait; the bound with neither ends
             // the process.
             if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                rx.recv_timeout(std::time::Duration::from_secs(60))
+                rx.recv_timeout(std::time::Duration::from_secs(secs))
             {
                 watchdog_exit(what);
             }

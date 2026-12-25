@@ -76,7 +76,7 @@ pub(super) struct MergePlan {
     /// The store's counter each output takes its id from as it is made
     /// (`Emitter::take_id`), and the ids taken.
     pub(super) ids: std::sync::Arc<Shared>,
-    pub(super) taken: Option<std::sync::Arc<std::sync::Mutex<Vec<u64>>>>,
+    pub(super) taken: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     /// Whether an output is ended ahead of a key whose record could take
     /// it past the limit (`Emitter::cut`): off under a test's
     /// `Options::merge_past_recs`; and a test's cut point short of it
@@ -336,7 +336,9 @@ pub(super) fn merge_dir_sync(counts: Option<&Shared>, dir_held: &mut vault::Held
 /// What a merge's walk does at each of its steps about the cache its
 /// inputs are read through (`merge_ranks`): nothing, for a plain store's,
 /// whose inputs are the page cache's; a rest of its hold every
-/// `MERGE_REST` steps, for a store's under a cipher (`pager::Hold`). A
+/// `MERGE_REST` steps, or sooner where a pass waits on it or its streams
+/// have written their share (`Hold::wanted`), for a store's under a cipher
+/// (`pager::Hold`). A
 /// type and not a value, so the walk a plain store's merge runs has no
 /// step counted and nothing asked.
 pub(super) trait MergeRest: Copy {
@@ -382,7 +384,7 @@ impl MergeRest for &pager::Hold {
     #[inline(always)]
     fn step(self, steps: usize) -> bool {
         let idled = self.took_idle();
-        if steps.is_multiple_of(MERGE_REST) {
+        if steps.is_multiple_of(MERGE_REST) || self.wanted() {
             self.rest();
             return true;
         }
@@ -771,7 +773,8 @@ impl<'a> Slicer<'a> {
 ///
 /// `rest` is the merge's hold on a cache its inputs are read through
 /// (`MergeRest`; `pager::Hold`, for a store under a cipher): every
-/// `MERGE_REST` steps the walk rests it, which lets the cache give back
+/// `MERGE_REST` steps, and sooner where it is asked to (`MergeRest::step`),
+/// the walk rests it, which lets the cache give back
 /// what the steps before read, and asks again for the one thing it holds
 /// across a step, each input's key.
 pub(super) fn merge_ranks<R: MergeRest>(
@@ -1041,18 +1044,22 @@ impl Drop for Unlent {
 }
 
 /// The keys of a scan between two rests, in a store under a cipher
-/// (`Reader::scan_rested`): what a scan is lent of the store's files it
-/// holds until its next rest, so this many keys' records and values are
-/// the most a scan of any length keeps the cache from giving back.
+/// (`Reader::scan_rested`), at the most: what a scan is lent of the store's
+/// files it holds until its next rest, so wide records are walked fewer at
+/// a time (`Reader::rest_keys`).
 pub(super) const SCAN_REST: usize = 1024;
+
+/// The bytes of records a scan passes between two rests, at the most
+/// (`Reader::rest_keys`), but for one key's own.
+pub(super) const SCAN_REST_BYTES: u64 = 4 << 20;
 
 /// The keys of the first page of a scan with an end (`Reader::scan_below`).
 pub(super) const RANGE_PAGE: usize = 16;
 
 /// The steps of a merge's walk between two rests of its hold on the
-/// store's cache (`merge_ranks`): what a step reads stays lent until the
-/// next rest, so this many keys' records and values are the most a merge
-/// keeps the cache from giving back.
+/// store's cache (`merge_ranks`), at the most: what a step reads stays lent
+/// until the next rest, and one the cache waits on, or one that has read
+/// megabytes beside it, comes at the next step (`pager::Hold::wanted`).
 pub(super) const MERGE_REST: usize = 256;
 
 /// One output of a merge: the ranks it holds, the fence it must contain,
@@ -1171,7 +1178,7 @@ pub(super) struct Emitter<'a, R: MergeRest> {
     /// and the ids taken, for a refusal's removal of what it wrote
     /// (`remove_merge_leavings`).
     pub(super) ids: &'a Shared,
-    pub(super) taken: Option<&'a std::sync::Mutex<Vec<u64>>>,
+    pub(super) taken: &'a std::sync::Mutex<Vec<u64>>,
     /// The outputs ended ahead of a key whose record could take them past
     /// the key section's limit (`Emitter::cut`), and whether they are: off
     /// under a test's `Options::merge_past_recs`, which reaches the
@@ -1418,7 +1425,7 @@ impl<R: MergeRest> Emitter<'_, R> {
     #[cold]
     pub(super) fn take_id(&mut self) -> u64 {
         let id = self.ids.next_seg.fetch_add(1, AtomicOrdering::Relaxed);
-        if let Some(mut t) = self.taken.and_then(|t| t.lock().ok()) {
+        if let Ok(mut t) = self.taken.lock() {
             t.push(id);
         }
         id
@@ -1635,7 +1642,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         let (lo, hi) = given[pi].clone();
         if from >= to {
             let id = ids.next_seg.fetch_add(1, AtomicOrdering::Relaxed);
-            if let Some(mut t) = taken.as_ref().and_then(|t| t.lock().ok()) {
+            if let Ok(mut t) = taken.lock() {
                 t.push(id);
             }
             let name = merge_output_name(id, end_seq, &lo, hi.as_deref());
@@ -1679,7 +1686,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         w: None,
         end_seq,
         ids: &ids,
-        taken: taken.as_deref(),
+        taken: &taken,
         cuts: 0,
         cut_on,
         cut_at,
@@ -1725,7 +1732,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
             for &(i, rank) in &tied[start..] {
                 blobs[i]
                     .values_at(rank, |v| w.value(v))
-                    .map_err(|e| vault::context(std::io::Error::from(e), "compact read"))?;
+                    .map_err(|e| input_read_failed(&inputs[i], e.into()))?;
             }
             Ok(())
         })
@@ -1759,8 +1766,8 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
     Ok(out)
 }
 
-/// A merge's input refused by its own open as damaged (`ErrorKind::
-/// InvalidData`): its name and the refusal's words, carried in the merge's
+/// A merge's input refused as damaged (`ErrorKind::InvalidData`), by the
+/// merge's open of it or by a read of its values: its name and the refusal's words, carried in the merge's
 /// error so that its landing keeps the damage for the store
 /// (`Maint::join_merge`) and no merge reads the input again.
 #[derive(Debug)]
@@ -1784,6 +1791,25 @@ impl InputDamage {
     /// The damage `e` carries, if it is a merge input's.
     pub(super) fn of(e: &std::io::Error) -> Option<&InputDamage> {
         e.get_ref()?.downcast_ref::<InputDamage>()
+    }
+}
+
+/// A merge's read of a value out of the input `name` that failed: the
+/// input's damage, kept as its open's refusal is, where a block did not
+/// read as it was written, and otherwise the error, the input with it.
+#[cold]
+#[inline(never)]
+pub(super) fn input_read_failed(name: &str, e: std::io::Error) -> std::io::Error {
+    input_failed("compact", name, e)
+}
+
+/// `input_read_failed`, for the work `what` names: a merge's read, or a
+/// promotion's open of a segment under its new name.
+pub(super) fn input_failed(what: &str, name: &str, e: std::io::Error) -> std::io::Error {
+    if e.kind() == std::io::ErrorKind::InvalidData && !vault::is_sync_failure(&e) {
+        InputDamage::error(name, format!("{what} input {name}: {e}"))
+    } else {
+        vault::context(e, &format!("{what} input {name}"))
     }
 }
 

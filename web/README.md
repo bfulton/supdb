@@ -4,7 +4,7 @@ A supdb reader that runs in a browser, over an immutable segment fetched
 from object storage. It reads and never writes.
 
 ```sh
-web/build.sh           # build the module and the floor, print their sizes
+sh web/build.sh        # build the module and the floor, print their sizes
 ```
 
 | path | what |
@@ -17,10 +17,105 @@ web/build.sh           # build the module and the floor, print their sizes
 | `crypt.test.mjs` | holds `crypt.mjs` to the envelope the Rust writer is held to; runs under Node |
 | `cache.test.mjs` | holds `cache.mjs` to its contract over a worker killed at every storage call, and a machine that fails there losing what no flush covered; runs under Node |
 | `fixture.test.mjs` | holds the reader to the segments of the stores under `tests/data/v4`, as the engine's reader lists them; runs under Node |
+| `reader.test.mjs` | holds `supdb.mjs` and `worker.mjs` to what they make of a caller's arguments, a full cache and a failure; runs under Node |
 | `hostile.test.mjs` | holds every open to the damaged segments `tests/hostile.rs` builds: refused, read as written, or an error thrown, never a trap; runs under Node |
 | `cache.time.mjs` | times a plan's fill and a reloaded session's first reads, and counts their flushes; runs under Node |
 | `build.sh` | builds the module and the floor, and prints their sizes |
+| `build-red.sh` | holds `build.sh` to failing where a build left no module |
 | `floor/` | an empty cdylib with the same std surface: the size control |
+
+## From a store to a page
+
+The reader opens one segment, and a store is several files. Publish a store,
+or a range of it, as a segment written from a cursor, whose every record is
+of one state of the store:
+
+```rust,no_run
+use supdb::{Db, SegmentOptions, SegmentWriter};
+
+fn publish(db: &Db, path: &std::path::Path) -> supdb::Result<()> {
+    let mut w = SegmentWriter::create(path, &SegmentOptions::default())?;
+    w.set_inline_max(256); // short values lie in the index and cost no fetch
+    let mut last: Option<Vec<u8>> = None;
+    let mut records = db.cursor(b"", usize::MAX);
+    while let Some((key, value)) = records.next_value()? {
+        if last.as_deref() != Some(key) {
+            if last.is_some() {
+                w.end()?;
+            }
+            w.begin(key)?;
+            last = Some(key.to_vec());
+        }
+        w.value(value);
+    }
+    if last.is_some() {
+        w.end()?;
+    }
+    w.finish(1)
+}
+```
+
+Serve the file and `web/supdb.wasm`. In a module of the page's, or of a
+worker, an object small enough to hold in memory is then:
+
+```js
+import { openMemory } from "./supdb.mjs";
+
+const bytes = async (url) => {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url} answered ${res.status}`);
+  return res.arrayBuffer();
+};
+const reader = await openMemory(await bytes("supdb.wasm"), await bytes("day.sup"));
+reader.count("term");                   // how many values
+reader.lookup("term");                  // the values, each a Uint8Array
+reader.scanCounts("te", 100);           // up to 100 keys from "te" on, with counts
+reader.close();
+```
+
+## The calls
+
+A key is a string, taken as UTF-8, or a `Uint8Array`.
+
+| open | the object is |
+|---|---|
+| `openMemory(wasm, bytes)` | held in memory |
+| `openSyncHandle(wasm, handle)` | a file in OPFS, as `fetchIntoOpfs(url, name)` downloads one; in a worker |
+| `openCached(wasm, cache)` | read by range through a `CachedBytes`; in a worker |
+| `openSparse(wasm, cache, { probe, directory })` | the same, its key index by range too |
+
+`wasm` is the module's bytes, or the `Response` that carries them.
+
+| `SupdbReader`, of the first three | answers |
+|---|---|
+| `lookup(key)` | the key's values in append order, each a `Uint8Array`; `[]` for a key not there |
+| `readConcat(key)` | `{ count, bytes }`, the values back to back |
+| `count(key)` | the number of values |
+| `countFixed(key, width)` | the same where every value is `width` bytes, else `null` |
+| `storedBytes(key)` | the bytes the key's values take in the segment |
+| `scanCounts(from, limit)` | `[{ key, keyBytes, count }]` in key order, `limit` of them or `Infinity` |
+| `scanCountsFixed(from, limit, width)` | the same by `countFixed` |
+| `ensure(keys)` | a promise: once it resolves, reads of these keys fetch nothing |
+| `planRanges(keys)` | `[[offset, length]]`, what `ensure` fetches |
+
+| `SparseReader`, of `openSparse` | answers |
+|---|---|
+| `ensureDict(lo, hi)` | a promise: the keys from `lo` up to `hi`, `null` for no end, can be walked |
+| `dictCounts(lo, hi)` | `[{ key, keyBytes, count }]` of them |
+| `ensureDictValues(lo, hi)` | a promise: their values can be read |
+| `dictReadConcat(key)` | `{ count, bytes }` for a key in an ensured range |
+
+Both have `keys`, `indexBytes`, `generation` and `close()`. A generation past
+2^53, which a number does not hold, is an error.
+
+A failure throws an `Error`. One of the module's has a `kind`, the library's
+(`supdb::ErrorKind`): `Damaged` for bytes that fail a check, `Refused` for a
+wrong call, `Io` for a read the source refused or an answer longer than the
+module has memory for, after which the reader answers on. The rest tell themselves
+apart by `name`: `SupdbCacheMiss` is a read `ensure` did not cover,
+`SupdbCacheBudget` a plan larger than the cache, `SupdbCacheStale` an object
+replaced under it, and `SupdbEncrypted` an encrypted object that does not
+open or check.
 
 ## The one decision everything else follows from
 
@@ -33,6 +128,11 @@ once into the Origin Private File System (OPFS), and every read after goes
 through `FileSystemSyncAccessHandle.read(buf, {at})`, which is synchronous.
 Sync access handles exist only inside a Web Worker, so the reader runs in
 `worker.mjs`.
+
+The worker's `open` message takes an `integrity`, a Subresource Integrity
+string such as `sha384-…`, and the platform then refuses a module at
+`wasmUrl` that does not hash to it, before any of it is compiled. On a page
+of your own, give `fetch` the same option.
 
 Downloading whole holds while an object fits a download budget. Above it,
 shard: a writer that seals one immutable object per period turns a large
@@ -80,12 +180,31 @@ fetches: a read outside what `ensure()` fetched throws `SupdbCacheMiss`,
 because a zero-filled miss would answer a different question. Pages are 64
 KiB by default, the engine's default block size, so one page usually holds
 one block. A range request costs by count, not by size, and `ensure` joins
-adjacent missing pages into one request.
+adjacent missing pages into one request and has up to six in flight. One
+`ensure` runs at a time, in the order asked, and what it fetched stays until
+the next one starts: read what a caller ensured before awaiting anything
+else, since a later `ensure` may evict it. A plan that needs more pages at
+once than the budget holds throws `SupdbCacheBudget`.
 
 The fetcher is a parameter, `(offset, length) -> {bytes, total}`.
 `httpRangeFetcher` covers any server that honours `Range`, and `s3.mjs`
 adds SigV4 for S3. Credentials, the bucket and the object stay with the
-caller and are never stored.
+caller and are never stored. A fetch that never settles holds every later
+`ensure` of its cache, so a timeout belongs in the fetcher.
+
+An object on another origin than the page's needs its server to allow the
+request by CORS: `Access-Control-Allow-Origin` for the page,
+`Access-Control-Allow-Headers` for `range` and, with `s3.mjs`,
+`authorization` and the `x-amz-*` headers, and
+`Access-Control-Expose-Headers: Content-Range`, without which the page cannot
+read the object's length and the first fetch throws. With `ETag` exposed too,
+a cache sees an object replaced by one of the same length, and throws
+`SupdbCacheStale`. Servers that give the same bytes several `ETag`s, as nginx
+does for copies written at several times, need the fetcher's `versions: false`
+(`httpRangeFetcher(url, init, { versions: false })`): the bytes are then held
+to the object's own checksums alone, and one whole object replaced by another
+of its length between two reads is not told as replaced. For a bucket these are
+its CORS rule's `AllowedOrigins`, `AllowedHeaders` and `ExposeHeaders`.
 
 A segment read over ranged HTTP, from a Web Worker:
 
@@ -93,6 +212,8 @@ A segment read over ranged HTTP, from a Web Worker:
 import { openCached } from "./supdb.mjs";
 import { CachedBytes, httpRangeFetcher } from "./cache.mjs";
 
+const wasm = await (await fetch("supdb.wasm")).arrayBuffer();
+const url = "https://bucket.example/day.sup";
 const cache = await CachedBytes.open({
   name: "day",                          // sparse pages persist in OPFS under this name
   fetcher: httpRangeFetcher(url),
@@ -107,9 +228,11 @@ const values = reader.lookup(key);      // then read synchronously, with no miss
 Some reads need no data at all. Every extent carries its record count, so
 `count` and `scanCounts` are sums over the resident extents, and a browser
 ranks a segment's whole term dictionary over ranged HTTP with no fetch after
-open. A run of values up to 256 bytes (`Options::inline_bytes`) lives inside
-its index record (`Ext::INLINE`), so `readAll` of such a key is answered from
-the resident index and its plan is empty.
+open. A run of values short enough lives inside its index record
+(`Ext::INLINE`), so a `lookup` of such a key is answered from the resident
+index and its plan is empty. How short is the publisher's to say: a
+`SegmentWriter` keeps every run in a block until `set_inline_max` is called,
+and a store's segments inline runs up to `Options::inline_bytes`.
 
 `readConcat(key)` returns a key's values back to back in one buffer, with the
 count: one boundary crossing and one copy per key, where `lookup` frames one
@@ -147,12 +270,10 @@ that nothing before made resident.
 A segment's key index carries a checksum row: one CRC32C per piece, a piece
 being the section's intersection with one 16 KiB page of the file. The whole
 reader verifies every piece at open. The sparse reader fetches the row at
-open, rounds every plan out to pieces, and verifies a piece the first time a
-plan's bytes are used, so a damaged directory entry or record is an error,
-not a different answer, even over a partial fetch. A walk over a piece
-already verified reads less than it planned, so `tests/dict.rs` holds reads
-within plans rather than equal to them. A section that names no row is
-refused as damaged.
+open, rounds every plan out to pieces, and verifies a piece each time a plan's
+bytes are used, so a damaged directory entry or record is an error, not a
+different answer, even over a partial fetch. `tests/dict.rs` holds a walk's
+reads equal to its plans. A section that names no row is refused as damaged.
 
 A sparse reader's plans are a few kilobytes and its pages are where its
 bytes go, so the worker's `sparse` source takes a `pageSize`. At 16 KiB a
@@ -269,9 +390,9 @@ value width.
 values are not all the width named. A run whose values share one width is
 stored without length prefixes and its extent says so (`Ext::FIXED`); the
 width is `len / records`, so its count is exact and reading it is a copy of
-its bytes, not a decode. For a run of mixed widths the answer rests on two
-quantities agreeing (`count_fixed`): a check, not a proof, so the caller
-knows its own schema.
+its bytes, not a decode. For any other run a count is answered only where it
+is the run's own (`count_fixed`). That every value has the width named is a
+check there and not a proof, so the caller knows its own schema.
 
 A segment's blocks can be compressed (`SegmentWriter::set_compress`), chunked
 so a point read decompresses one chunk. [LZ4](https://github.com/lz4/lz4) needs repeated bytes, so it pays
@@ -294,8 +415,9 @@ round trips from a page-sized probe:
   plan's first phase is empty and a lookup after open is one round trip, the
   records.
 
-Cold, a search is open, records, postings. A run of up to 256 bytes is inline
-in its index record and costs no postings round trip.
+Cold, a search is open, records, postings. A run the publisher inlined
+(`SegmentWriter::set_inline_max`) is in its index record and costs no
+postings round trip.
 
 ## Size
 

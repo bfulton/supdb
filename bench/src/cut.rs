@@ -6,10 +6,10 @@
 //! after a write takes a checkpoint and a reader of the whole store.
 //!
 //! The limit is one for every arm of the run, read at the same points of
-//! the same loops: in the mixes, single-threaded (`run::ycsb_w`) and on
+//! the same loops: in the mixes, single-threaded (`run::mix_w`) and on
 //! several threads (`run::threaded_mix_w`), every `CHECK_EVERY` operations
 //! a thread, from the pass's own start. Where no limit is set the loops are
-//! the ones without the check, compiled apart (`run::ycsb_w`'s `CUT`), so
+//! the ones without the check, compiled apart (`run::mix_w`'s `CUT`), so
 //! a row of the series pays nothing for it. Every pass the limit cut is
 //! printed as it ends (`passcut`) and named in the row (`row::Cut`), and
 //! the row records the limit.
@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// The operations between two reads of the clock in a pass under a limit:
-/// a commit's worth in the mixes (`run::YCSB_BATCH`).
+/// a commit's worth in the mixes (`run::MIX_BATCH`).
 pub const CHECK_EVERY: u64 = 100;
 
 /// The limit in nanoseconds, zero for none: the process's, set from its
@@ -41,20 +41,28 @@ pub fn on() -> bool {
     LIMIT_NS.load(Ordering::Relaxed) != 0
 }
 
-/// When a pass that started at `start` is past the limit.
+/// Where the limit cuts a pass: short of its count, once it is past the
+/// limit. A thread that has made its share goes on to the pass's minimum as
+/// it would with no limit.
 #[derive(Clone, Copy, Debug)]
-pub struct Deadline(Option<Instant>);
+pub struct Deadline {
+    at: Option<Instant>,
+    count: u64,
+}
 
 impl Deadline {
-    pub fn from(start: Instant) -> Deadline {
+    /// Of a pass of `count` operations, one thread's, that started at
+    /// `start`.
+    pub fn of(start: Instant, count: u64) -> Deadline {
         let ns = LIMIT_NS.load(Ordering::Relaxed);
-        Deadline((ns != 0).then(|| start + Duration::from_nanos(ns)))
+        let at = (ns != 0).then(|| start + Duration::from_nanos(ns));
+        Deadline { at, count }
     }
 
-    /// Past it: one read of the clock.
+    /// Whether the pass stops at `done` operations: one read of the clock.
     #[inline]
-    pub fn passed(&self) -> bool {
-        self.0.is_some_and(|at| Instant::now() >= at)
+    pub fn cuts(&self, done: u64) -> bool {
+        done < self.count && self.at.is_some_and(|at| Instant::now() >= at)
     }
 }
 
@@ -73,4 +81,23 @@ pub fn record(arm: &str, phase: &str, size: u64, made: u64, count: u64, secs: f6
 /// (`run::one_pass`).
 pub fn take() -> Vec<(String, u64, u64, f64)> {
     std::mem::take(&mut *CUTS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pass past the limit is cut short of its count and never at it: the
+    /// clock is read at a pass's last operation too, and one that ended as
+    /// the limit passed was named as cut at its whole count.
+    #[test]
+    fn a_pass_that_made_its_count_is_not_cut() {
+        let now = Instant::now();
+        let of = |at| Deadline { at, count: 200 };
+        let cut = |d: Deadline| [100, 199, 200, 300].map(|done| d.cuts(done));
+        assert_eq!(cut(of(Some(now))), [true, true, false, false]);
+        let later = now + Duration::from_secs(3600);
+        assert_eq!(cut(of(Some(later))), [false; 4]);
+        assert_eq!(cut(of(None)), [false; 4]);
+    }
 }
