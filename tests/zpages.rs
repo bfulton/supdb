@@ -28424,7 +28424,8 @@ fn an_ordered_index_out_of_order_is_built_again() {
 /// common the first is a lost record as any: the scans that come to it are
 /// refused and the others right. An open that finds a file to remove, which a
 /// crash leaves it, refuses for the first of those keys too: the search of a
-/// store it changes goes by both ends.
+/// store it changes goes by both ends. The empty file a store makes ahead of
+/// its next run, which any close may leave, is no such file.
 #[test]
 fn an_open_that_checks_no_key_refuses_a_lost_end_it_searches_by() {
     // Keys that share their first bytes, and keys that share none.
@@ -28432,26 +28433,32 @@ fn an_open_that_checks_no_key_refuses_a_lost_end_it_searches_by() {
     let apart = (0..4000).map(|i| format!("{}/{i:012}", if i < 2000 { "a" } else { "b" }));
     let shapes: [Vec<Vec<u8>>; 2] = [shared.collect(), apart.map(String::into_bytes).collect()];
     let ends = [None, Some(0), Some(1), Some(3999)];
-    for (keys, lost, removes) in shapes.iter().flat_map(|k| {
+    // A merge's input to remove, nothing, and the empty file.
+    let left = [(true, false), (false, false), (false, true)];
+    for (keys, lost, (removes, ahead)) in shapes.iter().flat_map(|k| {
         ends.iter()
-            .flat_map(move |&l| [(k, l, true), (k, l, false)])
+            .flat_map(move |&l| left.map(|left| (k, l, left)))
     }) {
         let common = keys[0][0] == keys[3999][0];
         let refused = lost == Some(3999) || lost == Some(0) && (common || removes);
         let (dir, db) = cached_store("lost-never", keys, ZPages::Off, false);
-        match removes {
-            true => db.crash(),
-            // Opened once more, as the open below will, so that it finds
-            // nothing the last one left.
-            false => {
-                drop(db);
-                let opts = forced_files(|o| o.zpages = ZPages::Off);
-                drop(Db::open(&dir, opts).unwrap());
-            }
-        }
+        // Opened once more, as the open below will, so that it finds nothing
+        // the last one left but what is laid here.
+        drop(db);
+        let opts = forced_files(|o| o.zpages = ZPages::Off);
+        drop(Db::open(&dir, opts).unwrap());
         let par = segment_with(&dir, true, &keys[0]);
+        // A segment no slot names, as a merge's input is after a crash.
+        let input = dir.join("seg-00000000-0000000000000001.sup");
+        if removes {
+            std::fs::copy(&par, &input).unwrap();
+        }
         if let Some(lost) = lost {
             lose_record(&par, keys, lost);
+        }
+        let empty = dir.join("direct-00009999.tmp");
+        if ahead {
+            std::fs::write(&empty, b"").unwrap();
         }
         let listed = || {
             let mut at: Vec<(PathBuf, Vec<u8>)> = std::fs::read_dir(&dir)
@@ -28470,6 +28477,8 @@ fn an_open_that_checks_no_key_refuses_a_lost_end_it_searches_by() {
         match Db::open(&dir, opts) {
             Ok(db) => {
                 assert!(!refused, "opened with record {lost:?} lost");
+                assert!(!empty.exists(), "the open leaves the empty file");
+                assert!(!input.exists(), "the open leaves the merge's input");
                 for from in 0..200 {
                     let got = scan_or_damage(&db, &keys[from], 3);
                     let met = lost.is_some_and(|l| (from..from + 3).contains(&l));
