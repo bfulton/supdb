@@ -793,6 +793,8 @@ impl Db {
                 forms_position_hold: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "testing")]
                 ahead_hold: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                ahead_stands: std::sync::atomic::AtomicBool::new(false),
                 seal_wedged: crate::sync::AtomicBool::new(false),
                 landing_owed: std::sync::atomic::AtomicBool::new(false),
                 owed_wakers: Wakers::new(),
@@ -3106,6 +3108,8 @@ impl Db {
             forms_position_hold: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "testing")]
             ahead_hold: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            ahead_stands: std::sync::atomic::AtomicBool::new(false),
             seal_wedged: crate::sync::AtomicBool::new(false),
             landing_owed: std::sync::atomic::AtomicBool::new(false),
             owed_wakers: Wakers::new(),

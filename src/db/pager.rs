@@ -192,6 +192,20 @@ thread_local! {
     static PUT: Cell<u64> = const { Cell::new(0) };
 }
 
+#[cfg(all(test, feature = "cipher"))]
+thread_local! {
+    /// The chunks this thread has decrypted into the caches of the process:
+    /// its own part of `Counts::fills`.
+    static FILLED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The chunks this thread has decrypted (`FILLED`), for a test of what one
+/// walk reads while the segment work reads beside it.
+#[cfg(all(test, target_os = "linux", feature = "cipher"))]
+pub(crate) fn filled_here() -> u64 {
+    FILLED.get()
+}
+
 /// What this thread has put into the caches (`PUT`), for a test of whose
 /// the chunks read are.
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
@@ -1652,7 +1666,9 @@ impl Pager {
     }
 
     /// A test's: the evictor held between two passes, or let go. Returns
-    /// once it is held: from there nothing is given back.
+    /// once it is held: from there nothing is given back. Asked for by a
+    /// thread that holds nothing it was lent (`Reader::unlent`), which the
+    /// pass it waits out may be waiting for.
     #[cfg(all(feature = "cipher", feature = "testing"))]
     pub(crate) fn hold_evictor(&self, hold: bool) {
         self.hold_evictor[1].store(false, Ordering::SeqCst);
@@ -2719,6 +2735,8 @@ impl Paged {
                             let held = self.page_in(c);
                             claim.filled();
                             Counts::bump(&self.pager.counts.fills);
+                            #[cfg(test)]
+                            FILLED.set(FILLED.get() + 1);
                             PUT.set(PUT.get() + held);
                             self.pager.add(held);
                             return true;

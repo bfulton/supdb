@@ -600,10 +600,11 @@ tests/data/unreached.txt	src/db.rs impl Maint::fn land_front_whole	0	2	the body 
 tests/data/couplings.txt	src/db.rs cipher test	97	116	three tests of cipher_looks under a cipher, and the store the older ones begin from under a name of its own; four tests of a wait over a store under a cipher, and a seam that presses its cache; a hold taken anew, told to the test that counts under one; a failed input named by no key under a cipher
 tests/data/couplings.txt	src/db.rs crypt test	50	65	the same tests, which give their stores a cipher; a failed input named by no key under a cipher
 tests/data/couplings.txt	src/db.rs pager code	51	63	every wait of the store's own threads asks the cache's checked count whether it holds anything (pager::holds_nothing); a snapshot's pin counted out of the thread that took it, and in again as it is let go
-tests/data/couplings.txt	src/db.rs pager test	69	74	the cache pressed to its floor by a test, and a litmus's pin given up by another thread than took it; the test of that count, and a seam that presses the cache
+tests/data/couplings.txt	src/db.rs pager test	69	78	a bounds walk's rest that gives its fill up, beside an evictor a test holds, and the chunks that walk's own thread decrypts; the cache pressed to its floor by a test, and a litmus's pin given up by another thread than took it; the test of that count, and a seam that presses the cache
 tests/data/couplings.txt	src/db.rs unlent/unlend code	30	46	the waits of the store's own threads that did not say that they hold nothing of the cache say so; the joins of the builder and of a warm, and a rotation's zeroes, say that they hold nothing of the cache
 tests/data/couplings.txt	src/db.rs vault (field or module word) test	0	1	an open's looks at the vault's table, by its count
-tests/data/couplings.txt	src/db.rs vault/pager method test	4	5	an open's looks at the vault's table, by its count
+tests/data/couplings.txt	src/db.rs vault/pager method test	4	7	an open's looks at the vault's table, by its count; a cache asked whether it is crowded, for a bounds walk's rest beside an evictor a test holds
+tests/data/couplings.txt	src/db.rs unlent/unlend test	0	1	a test that waits for the evictor to stand gives up what it was lent first
 tests/data/couplings.txt	src/db.rs vault::tests test	35	42	the vault's stand-in cipher given to the same tests' stores; a failed input named by no key under a cipher
 tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	224	232	a form file built cold and its segment, by their names; the envelope whose version word is changed, by its segment's name
 tests/data/couplings.txt	src/db/vault.rs kind of form file code	28	29	whether an envelope is a form file's, told to the cache at its view

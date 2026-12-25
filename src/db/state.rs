@@ -1183,6 +1183,10 @@ pub(super) struct Shared {
     /// builder waits with the forms it has built in hand.
     #[cfg(feature = "testing")]
     pub(super) ahead_hold: std::sync::atomic::AtomicBool,
+    /// A builder ahead has come to `ahead_hold` and stands in it, past every
+    /// place it ends at by itself.
+    #[cfg(test)]
+    pub(super) ahead_stands: std::sync::atomic::AtomicBool,
     /// The segment work's failure is kept (`Shared::wedge`): a seal
     /// failed -- its landing, or the step that makes its segments durable,
     /// which comes before it, or the presync of a
