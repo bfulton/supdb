@@ -9,7 +9,8 @@
 # test   unit tests, under the release profile with the arithmetic and the
 #        invariants checked -- see [profile.checked] in Cargo.toml. In two
 #        halves: test-lib, the library's, the binary's and tests/plan.rs,
-#        and test-runs, every other file of tests/
+#        and test-runs, every other file of tests/; test-build is the
+#        build they share, for a cache
 # lint   clippy -D warnings, rustfmt --check, the shell inside the workflows
 # figures the committed figures under docs/figures/ are what `bench figures`
 #        draws from runs/ (scripts/figures.sh --check), and every figure
@@ -45,6 +46,24 @@ cd "$(dirname "$0")/.."
 groups="${*:-build test lint figures perf}"
 say() { printf '\n== %s ==\n' "$1"; }
 
+# cargo, with the C++ compiled for its ordinary objects alone. The tests link
+# no others (`build.rs`, `whole`), and to compile each file of RocksDB for
+# both takes a cold build past the half of a ci job.
+plain_cargo() {
+  var=CXXFLAGS_$(rustc -vV | sed -n 's/^host: //p' | tr - _)
+  flags=$(sed -n "s/^$var *= *\"\(.*\)\"\$/\1/p" .cargo/config.toml)
+  [ -n "$flags" ] || { echo "check: .cargo/config.toml has no $var" >&2; return 2; }
+  flags=$(printf '%s\n' "$flags" | sed 's/ -flto=auto -ffat-lto-objects / /')
+  case "$flags" in *-flto*) echo "check: $var still asks -flto: $flags" >&2; return 2 ;; esac
+  env "$var=$flags" cargo "$@"
+}
+
+# clippy, with no RocksDB compiled: it links nothing, and the crate's build
+# script compiles nothing where it is told of a directory with the library.
+# In a target directory of its own, or the next build would compile RocksDB
+# again.
+clippy() { ROCKSDB_LIB_DIR=/nonexistent cargo clippy --target-dir target/lint "$@"; }
+
 for g in $groups; do
   case "$g" in
     build)
@@ -55,6 +74,10 @@ for g in $groups; do
       # The two halves below, which the ci tier gives a machine each.
       sh scripts/check.sh test-lib test-runs
       ;;
+    test-build)
+      say test-build
+      plain_cargo test --profile checked --features testing --lib --no-run
+      ;;
     test-runs)
       say test-runs
       # Every file of tests/ but plan.rs, the longest, which test-lib runs.
@@ -62,7 +85,7 @@ for g in $groups; do
       for f in tests/*.rs; do
         [ "$f" = tests/plan.rs ] || set -- "$@" --test "$(basename "$f" .rs)"
       done
-      cargo test --profile checked --features testing --no-fail-fast "$@"
+      plain_cargo test --profile checked --features testing --no-fail-fast "$@"
       ;;
     test-lib)
       say test-lib
@@ -74,13 +97,13 @@ for g in $groups; do
       # (`Db::hold_merge_start`), and the library refuses its tests without
       # the feature.
       # A binary that fails keeps none behind it from running.
-      cargo test --profile checked --features testing --no-fail-fast --lib --bins --test plan
+      plain_cargo test --profile checked --features testing --no-fail-fast --lib --bins --test plan
       # And on the engine built with its cipher (`cipher`), the tests that
       # open the suite's cipher arms, which the default build refuses by
       # name: each asked for by name, since a test renamed is a test this
       # group stopped running and a run of none is green. Linux alone makes
       # a store under a cipher; elsewhere the build is compiled and none run.
-      out=$(cargo test --profile checked --features testing,cipher --lib -- --exact \
+      out=$(plain_cargo test --profile checked --features testing,cipher --lib -- --exact \
         engines::tests::the_dirkey_arm_asks_the_kernel_and_the_cipher_arms_a_cipher \
         engines::tests::the_cipher_arms_differ_from_supdb_cipher_in_their_one_option \
         engines::tests::the_memory_arms_differ_from_supdb_in_their_option_alone 2>&1) || {
@@ -102,17 +125,17 @@ for g in $groups; do
       ;;
     lint)
       say lint
-      cargo clippy --release --features testing --all-targets -- -D warnings
-      cargo clippy --release --features testing,cipher --all-targets -- -D warnings
+      clippy --release --features testing --all-targets -- -D warnings
+      clippy --release --features testing,cipher --all-targets -- -D warnings
       # And the suite as it is timed: the library and the binary on the
       # engine as it ships, without its seams.
-      cargo clippy --release --lib --bins -- -D warnings
+      clippy --release --lib --bins -- -D warnings
       # Without a comparator, with each alone and with none.
       for with in "" lmdb rocksdb faster lmdb,faster; do
-        cargo clippy --release --no-default-features --features "$with" --lib --bins -- -D warnings
+        clippy --release --no-default-features --features "$with" --lib --bins -- -D warnings
       done
       # And the tests and the examples, with none.
-      cargo clippy --release --no-default-features --features testing --all-targets -- -D warnings
+      clippy --release --no-default-features --features testing --all-targets -- -D warnings
       # The first engine's shim (vendor/v0), with the compiler the suite
       # is linted with: its own build is the compiler its directory names
       # (scripts/v0.sh), which installs no clippy. A target of its own,

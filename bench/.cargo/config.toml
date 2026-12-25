@@ -41,7 +41,8 @@
 # language across its own files. The C is LMDB's, whose scans are slower with
 # it (ARMS.md, *One build*), and has not. The objects are ordinary ones too
 # (`-ffat-lto-objects`): every other binary, the tests' among them, links
-# those as they are. On ARM and macOS the Rust alone is optimised so.
+# those as they are, and `scripts/check.sh` builds the tests without the two.
+# On ARM and macOS the Rust alone is optimised so.
 #
 # RocksDB's platform. RocksDB reads what the host has from macros its own
 # build defines after testing the host (`build_tools/build_detect_platform`,

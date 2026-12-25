@@ -126,9 +126,10 @@
 #   cache-suite
 #            the suite's build, which the ci tier's jobs restore from main's
 #            cache: made and not run
-#   bench-lint, bench-test-lib, bench-test-runs
-#            the bench group in three, each a CI job's worth with RocksDB
-#            built from its sources, as where no cache stands
+#   bench-lint, bench-figures, bench-test-lib, bench-test-runs
+#            the bench group in four, each a CI job's worth where no cache
+#            stands: its lint, which compiles no RocksDB, its release build
+#            with the figures, and its tests in two
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
@@ -345,7 +346,7 @@ ALL="build test stride onefile lint wasm ships bench lists"
 DEV="unit perf=5m"
 UNIT_SECONDS=60
 UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
-CI="unit lint wasm ships lists test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs perf=20m"
+CI="unit lint wasm ships lists test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs perf=20m"
 MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan asan miri msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
@@ -841,12 +842,15 @@ for g in $groups; do
       ;;
     cache-suite)
       say "cache-suite"
-      sh bench/scripts/check.sh build
-      (cd bench && cargo test --profile checked --features testing --lib --no-run)
+      sh bench/scripts/check.sh build test-build
       ;;
     bench-lint)
       say "bench-lint"
-      sh bench/scripts/check.sh build lint figures
+      sh bench/scripts/check.sh lint
+      ;;
+    bench-figures)
+      say "bench-figures"
+      sh bench/scripts/check.sh build figures
       ;;
     bench-test-lib)
       say "bench-test-lib"
@@ -1100,7 +1104,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac
