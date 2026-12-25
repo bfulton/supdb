@@ -1631,7 +1631,8 @@ pub(super) struct Shared {
     /// the segment work at the look that first finds the store short
     /// (`Options::forms_fit_when_short`), or a sweep with more to free than
     /// it does itself (`Freer::ready`); the writer's close marks it
-    /// closed and joins the thread, so a start after that is refused.
+    /// closed and joins the thread, so a start after that is refused, as
+    /// one after a crash is.
     pub(super) trimmer: std::sync::Mutex<TrimSlot>,
     pub(super) trim: std::sync::Mutex<Trim>,
     pub(super) trims: AtomicU64,
@@ -2312,7 +2313,11 @@ fn start_trim_thread(
     let held = shared.clone();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = stop.clone();
-    let spawned = thread_named("supdb-trim").spawn(move || trim_loop(&held, &flag, stride));
+    // Counted: the last mapping of a merged segment goes here, and in a
+    // store of one file that looks at the room it leaves in the data file.
+    let builder = thread_named("supdb-trim");
+    let body = move || trim_loop(&held, &flag, stride);
+    let spawned = shared.life.thread(builder, body);
     if let Ok(handle) = spawned {
         let _ = shared.trim_thread.set(handle.thread().clone());
         slot.trimmer = Some(Trimmer {
@@ -3716,6 +3721,21 @@ impl Shared {
         }
         stands.store(false, AtomicOrdering::Release);
         false
+    }
+
+    /// The trim thread told to end, and its slot closed so that nothing
+    /// starts it again; what is left of it, for whoever joins it.
+    pub(super) fn end_trimmer(&self) -> Option<Trimmer> {
+        let taken = {
+            let mut slot = self.trimmer.lock().unwrap_or_else(|e| e.into_inner());
+            slot.closed = true;
+            slot.trimmer.take()
+        }?;
+        taken.stop.store(true, AtomicOrdering::SeqCst);
+        if let Some(t) = self.trim_thread.get() {
+            t.unpark();
+        }
+        Some(taken)
     }
 
     /// The trim thread asked for a look at what the allocator holds free

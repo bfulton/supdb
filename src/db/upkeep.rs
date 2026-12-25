@@ -3163,23 +3163,9 @@ impl Db {
     /// test's hold on it is lifted first.
     pub(super) fn stop_trimmer(&mut self) {
         self.shared.trim_hold.store(false, AtomicOrdering::Release);
-        let taken = {
-            let mut slot = self
-                .shared
-                .trimmer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            slot.closed = true;
-            slot.trimmer.take()
-        };
-        if let Some(mut t) = taken {
-            t.stop.store(true, AtomicOrdering::SeqCst);
-            if let Some(th) = self.shared.trim_thread.get() {
-                th.unpark();
-            }
-            if let Some(h) = t.handle.take() {
-                let _ = self.r.unlent(|| thread_joined("joins the trimmer", h));
-            }
+        let thread = self.shared.end_trimmer().and_then(|t| t.handle);
+        if let Some(h) = thread {
+            let _ = self.r.unlent(|| thread_joined("joins the trimmer", h));
         }
         let sh = &self.shared;
         sh.readers.freer.close(|| sh.free_given());
