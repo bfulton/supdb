@@ -1555,11 +1555,12 @@ impl Drop for Wal {
 ///
 /// The bytes stand under the mapping as long as it does. The file is of the
 /// store whose lock this open holds. A replay's own view is dropped before
-/// anything in this process writes the file, and while a found table keeps
-/// one the store may still cut the file's torn tail, which is past every
-/// byte the table reads, and unlink it, which leaves the mapping its pages:
-/// the store begins a log of its own behind a file read so and writes
-/// nothing in it.
+/// anything in this process writes the file. While a found table keeps one
+/// the store goes on in the file, and what it does there leaves every byte
+/// the table reads as it is: it cuts the torn tail and appends, both past
+/// the last whole batch, writes the file's header and its pages' again,
+/// which hold no record, and unlinks the file, which leaves the mapping its
+/// pages.
 pub(super) struct LogMap(MmapBytes);
 
 impl LogMap {

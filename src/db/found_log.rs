@@ -38,7 +38,7 @@ pub(super) const FOUND_BLOCK: usize = 1 << BLOCK_SHIFT;
 /// number, leave the top bit of their word to say something else. A log is
 /// a few tables' writes, and a table grows with the store
 /// (`Options::seal_max_pct`), so one that long is of a store of several
-/// gigabytes.
+/// gigabytes whose seals are behind.
 pub(super) const FOUND_LOG_MAX: u64 = 1 << 31;
 
 /// Set in the place of a record whose frame is in `Notes::spill`.

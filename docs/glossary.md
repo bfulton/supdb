@@ -215,14 +215,16 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 
 ## Tables and seals
 
-- **table.** A memtable: unsealed writes in memory (`MemTable`).
+- **table.** A memtable: unsealed writes, in memory or, a found log's, in
+  its file (`MemTable`).
 - **live table.** The active memtable (`State::mem`).
 - **frozen table.** An immutable memtable: nothing writes it, and it stays
   readable until its seal lands (`State::frozen`, `FROZEN_CAP`).
 - **found log.** A frozen table whose records are the frames of the log files
   an open found, read where they lie (`FoundLog`,
-  `Options::found_log_bytes`). Until its records are in key order, a scan
-  takes from it the *window* of keys it needs (`Reader::scan_window`).
+  `Options::found_log_bytes`). It stands until the store's next seal, which
+  writes it out first (`Db::seal_found`). Until its records are in key order,
+  a scan takes from it the *window* of keys it needs (`Reader::scan_window`).
 - **shared table.** A live table that handles on any thread may write, an
   experiment. Its write locks are *stripes* (`SharedTable`,
   `Options::shared_writers`).

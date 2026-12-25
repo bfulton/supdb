@@ -1105,7 +1105,7 @@ pub struct Db {
     pub(super) found: Option<FoundTable>,
     /// What the open that made this handle replayed (`Stats::open_replayed_log_bytes`):
     /// the log's bytes it walked, the WAL's valid bytes and the runs'
-    /// files, and the live table's bytes the replay rebuilt. Zero for a
+    /// files, and the bytes of the records it took. Zero for a
     /// store `Db::create` made.
     pub(super) open_replayed: [u64; 2],
     /// The puts that overwrote a value where it lay

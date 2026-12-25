@@ -32,14 +32,13 @@ the open, and refuses a newer one by its version.
   that is not a store is refused and left as found.
 - A `put` of a key above every key in the store is written as an append is,
   once, to the file it stays in.
-- An `open` checks a store's segments on every core.
-- An `open` of a store that was killed reads its log where it lies, on every
-  core, and copies none of it, past a few hundred kilobytes. It returns once
-  every record is checked, and the store's thread writes them out as segments
-  behind it.
-- Under `SyncPolicy::Always` a store drops its log from the page cache only
-  where its files come to more than a quarter of the memory it may use, so
-  that an `open` after the process was killed finds the log there.
+- An `open` checks a store's segments on up to eight threads.
+- An `open` of a store that was not closed reads a log past a few hundred
+  kilobytes where it lies, on up to eight threads, and copies only the
+  records that cross a page's end. It checks every record before it returns.
+- A sync drops the log it covered from the page cache only where the store's
+  files come to more than a quarter of the memory it may use, so that an
+  `open` after the process was killed finds the log there.
 - What a crash left that nothing names is removed behind an `open`, by the
   store's thread, and so is the sync of the manifest it read. If that sync
   fails, the store's next commit, `sync`, `flush` or `settle` answers it.

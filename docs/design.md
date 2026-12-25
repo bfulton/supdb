@@ -185,17 +185,16 @@ The hash table has 8-byte slots, each a tag and the offset of the key's
 record, and is at most three-quarters full. A point read hashes the key,
 probes the table and compares the key in the record it lands on. A run of up
 to `Options::inline_bytes` (256) is in the record itself, so reading it
-touches no block. A key that is not there ends at an empty slot, so a
-partition needs no filter in front of it. The hash is keyed by a seed the
-segment carries, so keys cannot be chosen in advance to share a slot.
+touches no block. A key that is not there ends at an empty slot. The hash is
+keyed by a seed the segment carries, so keys cannot be chosen in advance to
+share a slot.
 
 The index is designed for data in memory, where the unit of transfer is a
 64-byte cache line and the scarce thing is dependent misses. A B-tree's
 fanout buys little there, and its cheap point inserts are never needed,
 since a segment is written whole from sorted input. Fields have fixed
-widths, because decoding a variable-length code costs time on the path where
-latency is the cost. The price is file size, and a little-endian format,
-which the open checks.
+widths, because decoding a variable-length code costs latency. The price is
+file size, and a little-endian format, which the open checks.
 
 The key section's checksums, which cover the values stored inline, are
 verified once: at open by default, or piece by piece at the first read that
@@ -319,15 +318,15 @@ in the same unit.
 **Read.** A point read probes the live table, at most three frozen tables,
 the Bloom filter of each piece over the key's partition, and one partition.
 A range is merged at four pieces, so there are normally up to three, and
-more while merges are behind. The standard formula for a blocked filter of
-this shape gives a false-positive rate near 1.3%, so a piece without the key
-is rarely read. A read of a key last written by `put` stops at the newest
+more while merges are behind. A blocked filter of this shape has a
+false-positive rate near 1.3% by the standard formula. A read of a key last
+written by `put` stops at the newest
 source that holds it. After a `flush` one partition is all there is to
 probe.
 
 A partition lookup touches a hash slot and a record. Where neither page is
-in memory, a read of an inline value therefore takes about two page faults
-from the raw form, and it takes at most one from the compact form.
+in memory, a read of an inline value takes about two page faults from the raw
+form and at most one from the compact form.
 
 **Write.** The seal threshold follows the store's size
 (`Reader::seal_threshold`):
@@ -368,10 +367,10 @@ copy.
 
 **A held snapshot** keeps every file, table and version that was retired
 after it was taken, until it is released. Rewriting the store under a
-snapshot therefore keeps the old store as well, in memory for what was in
-tables and on disk for what was in files. The writer never waits for it.
+snapshot therefore keeps the old store as well, its tables in memory and its
+files on disk. The writer never waits for it.
 
-These are derived from the code. What the suite measures of them is
+What the suite measures of these is
 `device_read_bytes_per_op`, `device_bytes_per_byte` over the ordered load,
 `bytes_on_disk_per_byte` and `held_disk_bytes_per_byte`
 ([`bench/DESIGN.md`](../bench/DESIGN.md)).
@@ -388,8 +387,8 @@ are built:
   with [LZ4](https://github.com/lz4/lz4) and packs the groups into
   4,096-byte pages. The first key of each page and a Bloom filter over every
   key are held in memory, so a point read touches at most one page of the
-  file and decodes one group. It spends CPU on each read to save page
-  faults. It needs a partition whose values are all inline, and a record too
+  file and decodes one group. It needs a partition whose values are all
+  inline, and a record too
   large for a page is read from the raw form. Each handle keeps a small
   cache of decoded groups.
 - The **stride form** is a plain array of values: value `r` is at
@@ -457,13 +456,12 @@ build's length. Files are kept for a time after a switch back, so that a
 return does not pay for the build again. A build may also start ahead, as
 partitions land, once the raw form's pages pass half of `B`
 (`Options::zpages_land_pct`). Its files are not read until the form is
-bought, and since they are built, the predicted saving alone can buy it. A store well inside its memory builds nothing.
+bought, and since they are built, the predicted saving alone can buy it.
 
 A build writes the stride form in place of the compact one where the keys
 and values qualify and the values alone fit in `B`. After that each
 partition may be converted between the two, when the time the other form
 would have saved, on the reads it has had, exceeds the price of building it.
-A store in memory is served raw whatever its keys are.
 
 ## Threads and publishing
 
@@ -481,12 +479,12 @@ holds memory and nothing else. The one exception is a store under a cipher,
 where the cache waits for readers before it frees plaintext it lent them.
 
 The pin and the publisher's sweep are each a store and then a load of the
-other side's word, the store-buffering shape, ordered by sequentially
-consistent accesses. The engine's own code for the pins, the publish and a
-shared table's stripes is written against `src/sync.rs`, which under
-`cfg(loom)` is the atomics of [loom](https://github.com/tokio-rs/loom), a
-model checker, and the models in `src/db/loom_models.rs` explore every
-interleaving their bounds admit (`sh scripts/check.sh loom`).
+other side's word, ordered by sequentially consistent accesses. The code for
+the pins, the publish and a shared table's stripes is written against
+`src/sync.rs`, which under `cfg(loom)` is
+[loom](https://github.com/tokio-rs/loom), a model checker, and the models in
+`src/db/loom_models.rs` explore every interleaving their bounds admit
+(`sh scripts/check.sh loom`).
 
 The threads of a store:
 
@@ -523,31 +521,22 @@ leaves a state the open understands.
 - **A merge** starts only over inputs that a manifest on the device names,
   and its inputs are retired once a manifest names its outputs.
 
-An open takes the lock, takes the newest valid slot, and checks the format
+An open takes the lock and the newest valid slot, and checks the format
 version and then the slot against the directory before it removes or writes
 anything. Where the slot cannot be the store, it refuses and leaves every
 file as found. Then it replays the log and the runs of ordered ingest as one
 history past the manifest's sequence. Under `SyncPolicy::Always` it makes
 what it replayed durable before it returns.
 
-A log past a length is not copied (`Options::found_log_bytes`). The replay
-checks every batch and notes where each record lies in its file, and the
-notes stand as a frozen table over the file's own bytes, which reads answer
-from as from any other. A long file is read in stretches, a thread to each,
-which begins behind the first commit it finds there. A stretch counts only
-where the walk of what comes before it arrives at that commit, and from
-anywhere else it is read again, so the answer is that of one walk from the
-file's start. The open hands the table's seal over before it returns, and the
-store's next commit begins a log file of its own behind the ones found. A
-scan that comes before the seal has put the table in key order takes the
-window of keys it needs in one pass over the notes.
+A long log is not copied (`Options::found_log_bytes`), but for the records
+that cross a page's end. The replay checks it in stretches, on several
+threads, and notes where each record lies. The notes are a frozen table over
+the file until the store's next seal writes it out.
 
-What no caller waits for, the segment work's thread does behind the open,
-before anything else. It syncs both slots as the open read them. Then it
-removes what the manifest does not name, so that the slot a power cut leaves
-names no file that is gone. A sync there that fails is kept, as below. Where
-the log's last file ends in a batch that never committed, the open begins the
-next file behind it, and the thread cuts the old one.
+Behind the open, the segment work syncs both slots as read, and only then
+removes what the manifest does not name, so that neither slot names a file
+that is gone. The open itself syncs the slot it took where the log does not
+name as far.
 
 A commit that returns `Err` has committed none of its batch, unless what
 failed is a sync, after which it is not known what the device holds. A
@@ -558,26 +547,25 @@ that cannot be put back are all kept (`Db::lost`): no manifest is written
 after them, and every later commit, `sync`, `flush` and `settle` answers the
 first failure until the store is reopened. Reads go on.
 
-The tests hold the store to this by cutting its history. A file layer under
-the whole test binary (`tests/cutfs`) keeps only what a sync covered, drops
-or tears the rest by 512-byte sector, and fails a sync as Linux does.
-`tests/power.rs` cuts a store at every step under each sync policy and holds
-each reopen to a prefix of what was committed that holds every promised
-commit. `tests/kill.rs` kills a child that commits without end and finds
-every acknowledged batch.
+The tests cut the store's history. A file layer (`tests/cutfs`) keeps only
+what a sync covered, drops or tears the rest by 512-byte sector, and fails a
+sync as Linux does. `tests/power.rs` cuts a store at every step under each
+sync policy and holds each reopen to a prefix of what was committed, every
+promised commit in it. `tests/kill.rs` kills a child that commits without end
+and finds every acknowledged batch.
 
 One case is given up for speed: damage among the commits of the last sync
 before a crash reads as a torn tail, since nothing durable names them yet.
-Naming them would cost a second sync a commit. `bench/DESIGN.md` states it
-as an acceptable loss.
+Naming them would cost a second sync a commit.
 
 ## Memory
 
 Segments are read through mappings, so their bytes are the kernel's page
 cache, shared between processes and taken back under pressure. The process
-itself holds the unsealed tables, the block cache, the pieces' filters, the
-parts of the form files kept resident, a scan's sorted view of the unsealed
-keys, and what seals and merges have in flight. The tables are bounded by
+itself holds the unsealed tables (a found log's records stay in its file),
+the block cache, the pieces' filters, the parts of the form files kept
+resident, a scan's sorted view of the unsealed keys, and what seals and
+merges have in flight. The tables are bounded by
 the seal threshold and the number of seals in flight. Frozen tables and the
 block cache each have a budget of their own, by default an eighth of memory
 (`Options::frozen_bytes`, `Options::scan_cache_bytes`).
@@ -588,25 +576,23 @@ Crotty, Leis and Pavlo (CIDR 2022, below) give four reasons not to use
 `mmap` in a database. Each, and where this store stands:
 
 - **Transactional safety.** The kernel may write a dirty mapped page back
-  before its transaction commits. Here file mappings are read-only and a
-  named file never changes. All writes to files go through write calls and
-  explicit syncs, so there is no dirty mapped page to write back.
+  before its transaction commits. Here file mappings are read-only, and no
+  byte that is read through one changes. All writes go through write calls
+  and explicit syncs, so there is no dirty mapped page.
 - **I/O stalls.** A read of a page that is not in memory is a page fault,
   and it blocks the calling thread. The store does not remove this: there is
   no asynchronous read, and a caller that wants several reads in flight uses
-  several threads. It reduces the stalls. Mappings are advised as random
-  while the store answers point reads and as the kernel's default while it
-  scans (`ReadAdvice::Adaptive`), out of core a scan asks for its pages
-  ahead with `MADV_WILLNEED`, and the compact form takes a point read to one
-  page. Appending a commit to the log and syncing it read no segment.
+  several threads. It reduces the stalls. Segments' mappings are advised as
+  random for point reads and as the kernel's default for scans
+  (`ReadAdvice::Adaptive`), out of core a scan asks for its pages ahead with
+  `MADV_WILLNEED`, and the compact form takes a point read to one page.
+  Appending a commit to the log and syncing it read no segment.
 - **Error handling.** Checksums are verified as [The segment](#the-segment)
   says, once for each open and not each time the kernel reads a page in, so
   a page that the device returns wrong later, with no error, is not caught.
   An I/O error under a mapped read, or a file cut short by another process,
   arrives as `SIGBUS` and ends the process. The store installs no signal
-  handler, which would be the host program's to do;
-  [the Rust guide](rust.md#a-stores-files) states the contract, and
-  `ROADMAP.md` holds the open work.
+  handler; [the Rust guide](rust.md#a-stores-files) states the contract.
 - **Performance out of core.** The kernel evicts pages on few threads, and
   unmapping a page interrupts the other cores to clear their TLBs. The store
   pays both when it is larger than memory. It lowers the rate: the compact
@@ -620,7 +606,7 @@ buffer and no copy, and an index that is read without being loaded. A store
 under its own cipher keeps its plaintext in a cache of its own and evicts it
 itself (`src/db/pager.rs`). It decrypts from a mapping of the encrypted
 file, so a stall and a `SIGBUS` are the same there, while a wrong byte fails
-the chunk's authentication each time it is decrypted.
+the chunk's authentication.
 
 ## Under a key
 
@@ -673,9 +659,10 @@ reader would refuse it anyway or skip what is new.
 ## How it is held
 
 - **The gate**, `sh scripts/check.sh`, runs every test, then again with a
-  form file serving the store and again with the store in one file, and
-  reads the checked-in stores of every format with a second reader written
-  from [the file layout](layout.md) alone.
+  form file serving the store, with the store in one file, and with every
+  open reading the log it finds in its file, and reads the checked-in stores
+  of every format with a second reader written from
+  [the file layout](layout.md) alone.
 - **The suite**, under `bench/`, measures the engine against
   [LMDB](https://github.com/LMDB/lmdb),
   [RocksDB](https://github.com/facebook/rocksdb) and

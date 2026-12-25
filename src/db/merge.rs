@@ -2463,9 +2463,10 @@ pub struct SealWaits {
     /// stood beside headers naming past the slot, and none otherwise.
     pub log_dry_walks: u64,
     /// One where the open serves the log it found from where its records
-    /// lie, until their seal lands (`Options::found_log_bytes`), and none
-    /// where it laid them in the live table; and the scans that took a
-    /// window of them and not their order (`Reader::scan_window`).
+    /// lie, until the store's next seal has written them out
+    /// (`Options::found_log_bytes`), and none where it laid them in the live
+    /// table; and the scans that took a window of them and not their order
+    /// (`Reader::scan_window`).
     pub found_logs: u64,
     pub windowed_scans: u64,
     pub freeze_ns: u64,
