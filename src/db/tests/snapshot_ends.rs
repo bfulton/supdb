@@ -2039,6 +2039,85 @@ fn a_form_the_writer_lets_go_of_is_retired_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A form the writer alone holds, which no state has published, goes with the
+/// writer's let go: a pass that makes a copy of it, or finds that it comes to
+/// more than one holds, counts nothing among what others keep. One that a
+/// reader's walk holds as well is counted there, once.
+#[test]
+fn a_form_the_writer_alone_holds_is_no_others_to_keep() {
+    let opts = Options {
+        forms_convert_from: 4,
+        forms_convert_reads: 1000,
+        ..inline()
+    };
+    let (dir, mut db) = fixture("snapshot-ends-alone", opts);
+    for i in 0..4000u32 {
+        // The third and the fourth block's copies would hold too much.
+        let long = if i == 129 || i == 193 {
+            FORM_RUN_MAX + 1
+        } else {
+            100
+        };
+        db.put(&i.to_be_bytes(), &vec![1; long]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    sees_all(&db);
+    for i in (0..4000u32).step_by(7) {
+        db.put(&i.to_be_bytes(), &[2; 100]);
+    }
+    db.commit().unwrap();
+    sees_all(&db);
+    let sh = db.shared.clone();
+    let kept = || sh.retired_forms.bytes.load(AtomicOrdering::Relaxed);
+    // By the fill, and by a settle, which finds the block's copy too large.
+    for b in 0..4 {
+        let (filled, walked) = (b < 2, b % 2 == 1);
+        {
+            let _op = db.op();
+            let tables = db.fs().tables.borrow();
+            assert!(tables[0].borrow().as_ref().unwrap().slots[b].is_some());
+            db.publish_marker(0, b);
+        }
+        db.sweep_retired_forms();
+        assert_eq!(kept(), 0, "premise: what the state had is gone");
+        let _op = db.op();
+        let bytes = {
+            let tables = db.fs().tables.borrow();
+            let mut held = tables[0].borrow_mut();
+            let t = held.as_mut().unwrap();
+            let form = t.slots[b].as_ref().unwrap();
+            assert!(matches!(&**form, Cached::Sparse(_)), "premise: deltas");
+            assert_eq!(std::sync::Arc::strong_count(form), 1, "premise: alone");
+            t.reads[b] = 1000;
+            db.fbytes(form)
+        };
+        let slot = |b: usize| {
+            let tables = db.fs().tables.borrow();
+            let held = tables[0].borrow();
+            held.as_ref().unwrap().slots[b].clone()
+        };
+        let walk = walked.then(|| slot(b).unwrap());
+        if filled {
+            let snap = db.fs().scan_keys.borrow().as_ref().unwrap().1.clone();
+            db.complete_forms(&snap);
+            assert!(matches!(slot(b).as_deref(), Some(Cached::Block(_))), "made");
+        } else {
+            let tables = db.fs().tables.borrow();
+            db.convert_settled(0, b, tables[0].borrow_mut().as_mut().unwrap());
+            drop(tables);
+            assert!(slot(b).is_none(), "premise: more than a form holds");
+        }
+        assert_eq!(kept(), if walked { bytes } else { 0 }, "block {b}");
+        drop(walk);
+        drop(_op);
+        db.sweep_retired_forms();
+        sees_all(&db);
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The shed to a budget lets go of a form of another partition than the one
 /// in hand as it does of one of that partition's own.
 #[test]

@@ -1821,6 +1821,11 @@ pub(super) const LET_GO_LOOK: std::time::Duration = std::time::Duration::from_mi
 pub(super) const SETTLE_RUN: usize = 8192;
 pub(super) const SETTLE_LEAD: usize = 65536;
 pub(super) const SETTLE_AHEAD: usize = 64;
+/// The writes over forms a settle for a caller's handle resolves to their cuts
+/// out of core, each a record's page where it is not in memory: some twenty
+/// milliseconds of the device. Past them the form is dropped, and the next walk
+/// of its block builds it.
+pub(super) const HANDLE_EXACT_MOST: u32 = 256;
 /// The settle's planned seeks kept at once (`Options::settle_seek_ahead`,
 /// which is held under it): a ring over the batch's positions.
 pub(super) const SETTLE_PLANS: usize = 16;

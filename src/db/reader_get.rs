@@ -1649,7 +1649,9 @@ impl Reader {
     /// (`ZFile::owner_span`), where they name one, and where the
     /// partition's table holds no form for it that a patch reads the cut
     /// of -- none, or a wide one, which files keys by slot. `None` asks for
-    /// the exact resolve.
+    /// the exact resolve. A form is no reason for one either where the
+    /// settle has resolved the writes it may (`FormsState::exact_left`): the
+    /// settle drops it.
     pub(super) fn lazy_block(
         &self,
         at: usize,
@@ -1680,14 +1682,29 @@ impl Reader {
                 }
             },
             // A raw partition's from the samples alone
-            // (`Options::settle_lazy_raw`).
-            None => sampled(self.opts.settle_lazy_raw)?,
+            // (`Options::settle_lazy_raw`), and for a caller's handle out of
+            // core, whose settle has a bound: its scan settles every write of
+            // the store since its last, wherever its own range lies, and the
+            // exact resolve reads the record of each key whose head ties, an
+            // update's always.
+            None => {
+                let bound = self.fs().exact_left.get() != u32::MAX;
+                sampled(self.opts.settle_lazy_raw || bound)?
+            }
         };
         let tables = self.fs().tables.borrow();
         let held = tables.get(at)?.borrow();
         match held.as_ref() {
             Some(t) => {
-                matches!(t.slots.get(b)?.as_deref(), None | Some(Cached::Wide(_))).then_some(b)
+                let free = matches!(t.slots.get(b)?.as_deref(), None | Some(Cached::Wide(_)));
+                if free {
+                    return Some(b);
+                }
+                let left = self.fs().exact_left.get();
+                if left != 0 && left != u32::MAX {
+                    self.fs().exact_left.set(left - 1);
+                }
+                (left == 0).then_some(b)
             }
             None => Some(b),
         }
@@ -3669,6 +3686,9 @@ impl Reader {
         if self.counted {
             self.hold_budget_look();
         }
+        let bound = self.slot.is_some() && out_of_core(&self.opts, self.shared.zgate.load());
+        let most = if bound { HANDLE_EXACT_MOST } else { u32::MAX };
+        self.fs().exact_left.set(most);
         self.settle_pending()
     }
 
