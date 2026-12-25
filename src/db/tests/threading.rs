@@ -241,9 +241,9 @@ fn a_forked_child_gives_up_what_was_handed_over() {
 
 /// `child` run on a copy of `of` in a forked child, every lock the store's
 /// memory goes back through, and its trim thread's, held by another thread of
-/// this process at the fork: the list of mapped blocks until the fork waits
+/// this process at the fork: each list of mapped blocks until the fork waits
 /// for it, or has returned. One such fork at a time: a second thread that
-/// took the list as the first let it go would hold it from a fork that has
+/// took a list as the first let it go would hold it from a fork that has
 /// the lock its own waits for.
 #[cfg(target_os = "linux")]
 fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
@@ -253,22 +253,20 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
     let (blocks, pieces) = (shared.block_pool.clone(), shared.piece_pool.clone());
     let (held, forked) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
     let over = std::sync::atomic::AtomicBool::new(false);
-    let waited = || super::blocks::LIVE_WAITED.load(super::AtomicOrdering::SeqCst);
     let status = std::thread::scope(|s| {
         s.spawn(|| {
-            let live = super::blocks::live();
-            let before = waited();
             let _locks = (
                 blocks.as_ref().map(|p| p.hold()),
                 pieces.as_ref().map(|p| p.hold()),
                 shared.trimmer.lock().unwrap(),
                 shared.writer_slots.lock().unwrap(),
             );
-            held.wait();
-            while waited() == before && !over.load(super::AtomicOrdering::SeqCst) {
-                std::thread::yield_now();
-            }
-            drop(live);
+            super::blocks::hold_until_asked(
+                || {
+                    held.wait();
+                },
+                || over.load(super::AtomicOrdering::SeqCst),
+            );
             forked.wait();
         });
         held.wait();
@@ -278,6 +276,9 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
             // SAFETY: calls with no memory of this process's in them.
             unsafe {
                 libc::alarm(10);
+                if !super::blocks::lists_are_free() {
+                    libc::_exit(2);
+                }
                 child(std::ptr::read(of));
                 libc::_exit(0);
             }
@@ -289,7 +290,10 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
         assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
         status
     });
-    assert_eq!(status, 0, "the child's end: 14 is its alarm");
+    assert_eq!(
+        status, 0,
+        "the child's end: 14 is its alarm, 512 a list left held"
+    );
 }
 
 /// What `forked_beside_held_locks` copies: a store, or one with a handle.

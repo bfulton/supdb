@@ -21652,6 +21652,10 @@ fn a_table_frozen_behind_a_dropped_batch_seals_its_commits_alone() {
     db.append(b"0", b"kept");
     db.commit().unwrap();
     db.flush().unwrap();
+    // Counted by the thread that landed it, which the flush may return before.
+    wait_for("the first table's landing counted", || {
+        db.seal_waits().publishes == 1
+    });
     // Batches dropped as a read is in progress from before the one table that
     // is made again, so that those after it stay where they lie.
     let held = db.reader().unwrap();
