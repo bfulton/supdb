@@ -256,6 +256,10 @@ the open, and refuses a newer one by its version.
 - A `flush` whose keys fall in many partitions holds a bounded number of files
   open. It held two or more for each, so a store of some five hundred
   partitions could fail with too many open files.
+- A read or a scan of a key whose newest sealed record is damaged after the store
+  was opened gives the damage as an error and hands over nothing of the key. It
+  could hand over the value that record had replaced or deleted, a point read
+  with no error at all.
 - An open after a failed sync reads what the device holds, and not what the page
   cache kept of it.
 - A creation makes its directory's own name durable in the parent, and the first

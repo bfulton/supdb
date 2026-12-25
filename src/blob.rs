@@ -1702,6 +1702,31 @@ macro_rules! indexed {
     };
 }
 
+/// What `Blob::read_once` read of a record.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) enum Values<'a> {
+    /// The one value of the common record.
+    One(&'a [u8]),
+    /// Any other record's extents and tail.
+    Runs(Exts<'a>, &'a [u8]),
+}
+
+/// `Blob::read_once` of a record that is not the common one. Inlined, so
+/// that what it read is not copied out to its caller: a store of such records
+/// asks for the common one in vain at each, and this is what pays for that.
+#[cfg(not(target_family = "wasm"))]
+#[inline(always)]
+fn runs_once<'a>(
+    idx: &FlatIndex,
+    recs: &'a [u8],
+    dir: &'a [u8],
+    rank: usize,
+) -> Option<(Values<'a>, bool)> {
+    let (_, exts, tail) = idx.at_full_in(recs, dir, rank)?;
+    let cuts = exts.iter().any(|e| e.is_tombstone());
+    Some((Values::Runs(exts, tail), cuts))
+}
+
 /// Whether the values of `width` bytes that `runs` hold, run after run, each
 /// stand at or past the one before it as bytes.
 fn ascend(runs: &[&[u8]], width: usize) -> bool {
@@ -2767,13 +2792,25 @@ impl<B: Bytes> Blob<B> {
         Ok(())
     }
 
-    /// `FlatIndex::one_value_at`, of a reader that holds its key section
-    /// whole: `None` sends the caller to `exts_at_full`.
+    /// The record at `rank`, for a caller that asks first whether a delete
+    /// stands in it, answered beside it, and then hands its values over: the
+    /// value itself where the record is the common one
+    /// (`FlatIndex::one_value_in`), in one compare, and any other's extents and
+    /// tail, for `read_ranked`. `None` where it does not read.
     #[cfg(not(target_family = "wasm"))]
     #[inline(always)]
-    pub(crate) fn one_value_at(&self, rank: usize) -> Option<(&[u8], bool)> {
-        let (sec, idx) = self.flat()?;
-        idx.one_value_at(sec, rank)
+    pub(crate) fn read_once(&self, rank: usize) -> Option<(Values<'_>, bool)> {
+        if let Some((sec, idx)) = self.flat() {
+            let (recs, dir) = idx.regions(sec)?;
+            if let Some((value, cuts)) = idx.one_value_in(recs, dir, rank) {
+                return Some((Values::One(value), cuts));
+            }
+            return runs_once(idx, recs, dir, rank);
+        }
+        core::hint::cold_path();
+        let (_, exts, tail) = self.exts_at_full(rank)?;
+        let cuts = exts.iter().any(|e| e.is_tombstone());
+        Some((Values::Runs(exts, tail), cuts))
     }
 
     /// `no_record` for a read, in its own error.
