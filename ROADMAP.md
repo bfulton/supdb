@@ -120,6 +120,8 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   builds its load left. Its p99 is behind RocksDB's at either value and LMDB's
   at the suite's, and its one-thread rate behind LMDB's there
   ([measured](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound)).
+  Over random ids under 1.25 GiB the one-thread rate is 0.58x of LMDB's in one
+  rep, at three times its CPU a read; `supdb-noadvice` reads the same.
   Candidates: builds paced by what the foreground's faults leave of the device,
   and builds finished as the load writes. Done when the pass's rate and p99
   are level or ahead of every comparator, with the load and the passes after
@@ -129,21 +131,28 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   average, each with a round near 0.77. Under 1 GiB Supdb leads at 2.99x and
   2.25x. Done
   when it reads ahead under both.
-- **The pass after a full rewrite under a bound.** LMDB leads it at ten
-  million numbered keys under both bounds, and at three million ids by two and
-  a half to three and a half times. The rows at `5488cd3` read the first
-  ahead, on another CPU model, so whether the engine moved is open. Over ids
-  the arm without advice to the kernel (`supdb-noadvice`) reads it several
-  times faster. Done when the two engines are paired on one host, and it is
-  ahead in both orders with the burst no slower.
-- **Keys of several values, and keys with gaps.** LMDB reads keys of eight
-  values (`multi`) at about twice the rate at ten million keys under both
-  bounds, and with a shorter tail. The stride form holds one value of one
+- **The pass after a full rewrite under a bound.** Over random ids at ten
+  million keys it reads 0.8x to 0.9x of LMDB under 1 GiB and 0.8x to 1.3x under
+  1.25 GiB, in two single reps each (`bench ab --arms supdb,lmdb-nordahead
+  --size 10000000 --bound 1073741824 --keys ids --ops-div 11 --reps 1` at
+  `6755bf0a7`, and at 1342177280).
+  `supdb-noadvice` is no faster: what is left is the merge debt read and written
+  beside it. Done when it is ahead of LMDB in every round of three under both.
+- **Reads beside a rewrite over random ids where the store nearly fits.** At
+  three million keys under 1 GiB they read 0.66x of LMDB's, by the same command.
+  Done when they are ahead.
+- **Keys of several values, and keys with gaps.** Keys of eight values
+  (`multi`) read at 1.4x to 2.1x of `lmdb-nordahead` at ten million keys under
+  both bounds, in one sitting of single reps (`bench ab --arms
+  supdb,lmdb-nordahead --size 10000000 --bound 1073741824 --keys ids --ops-div
+  11 --reps 1` at `6755bf0a7`, and at 1342177280 and over `numbered`); no row
+  holds it yet, and the tail was behind. The stride form holds one value of one
   width a key, so everything else reads raw, or compact where every key of a
   partition holds at most 256 bytes of values, which `multi`'s eight of 100 do
   not. A form for these is
   designed in `docs/runs-form-design.md` at `6889cc8`. Done when it is built,
-  and `multi` and random ids read level with LMDB under both bounds.
+  and rows hold `multi` and random ids level with LMDB or ahead, tail included,
+  under both bounds.
 - **A second layout for larger values.** Supdb chooses a layout, and a write
   path, only for keys whose values take at most `Options::inline_bytes`
   together, 256 by default. Both forms decline a partition that holds one key
@@ -417,9 +426,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   keys in a partition take its scans off the bulk walk, a fifth to a quarter
   slower. Done when they read level with the scans of a settled store, over
   ids and numbered keys.
-- **The ordered load beside the builds ahead.** They cost it 0.85-0.89x at
-  five million keys under 640 MiB, where the shuffled load reads 0.99-1.04x
-  ([measured](docs/measurements.md#builds-ahead-at-the-landings)). Done when
+- **The ordered load beside the builds ahead.** It reads 0.78x to 0.99x of
+  `supdb-nozpages` at ten million keys, with its p99 commit at 1.05x to 1.54x,
+  and the shuffled load 0.81x to 1.04x (`bench ab --arms supdb,supdb-nozpages
+  --size 10000000 --bound 1073741824 --keys ids --ops-div 11 --reps 1` at
+  `6755bf0a7`, medians of three rounds, and so at 1.25 GiB and `numbered`; what
+  each build [buys](docs/measurements.md#builds-ahead-at-the-landings)). Done when
   it reads level, or the [price](bench/DESIGN.md#acceptable-losses) is chosen
   again beside `supdb-noland` in the roster.
 - **A build's flush left to the next commit.** A form build that keeps its file
@@ -485,10 +497,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **A bounded ordered load's commits wait on the compressed copy.** At ten
   million keys the default's p99 commit is about twice `supdb-nozpages`'s under
   either bound, and its rate 0.86. Done when both are level.
-- **The advice to the kernel costs reads at ten million keys under a bound.**
-  `supdb-noadvice` reads several values a key at 1.6 and 4.3 times the
-  default's rate, and scans after a ten-percent burst at 1.8 and 2.9 times.
-  Done when the default is level with it there.
 - **The default trails a fixed cache in the update mixes past memory.** Where
   the mixes A, B, D and F, which commit a hundred writes at a time, are lost to
   `supdb-nocache` or `supdb-cache256tofit`, they read 0.48 to 0.83 of it under
@@ -504,14 +512,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   room left for tables is computed from two maxima that only rise
   (`room_step`, `Room::copy_most`), so one early peak slows the whole run.
   Done when ten runs of ten read the fast pace and none is killed.
-- **A kill beside a rewrite, with no owner.** Under a 256 MiB bound one run in
-  twenty-eight of three million keys is killed in `beside-rewrite`, the group's
-  anonymous memory going from 83 to 252 MB in 0.58 s (`sh bench/scripts/ooc.sh
-  268435456 --arms supdb --top 3000000 --bottom 3000000 --reps 1` at
-  `bfec7abd5`). No segment writer held records or blocks there, and the pass
-  alone is not killed. Candidates: the tables standing frozen; the cached blocks
-  an upkeep pass copies under a reader's pin. Done when the owner is named by
-  count and fifty runs in a row end.
 - **A commit's sync that waits most of a second in the ten-percent burst under a
   bound.** The writer waits in one `fdatasync` for a seal's writeback in some
   passes of a store of ten million keys. Done when its rate is resolved and

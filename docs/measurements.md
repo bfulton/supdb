@@ -534,7 +534,8 @@ are near (`Options::zpages_land_scans_far`). Buying the form is then an attach
   --size 10000000 --bound 1342177280 --ops-div 30 --reps 1`, at `5648ab5`.
 - Two builders (`Options::zpages_ahead_builders`) read C 1.46x and 1.39x over
   one. `bench ab --arms supdb,supdb-zahead2gap --size 10000000 --bound 1342177280
-  --passes load,mixes --ops-div 1 --reps 2`, swapped, at `671ed1d`.
+  --passes load,mixes --ops-div 1 --reps 2`, swapped, at `671ed1d`. Beside a
+  load the second starts only once the first leaves landings waiting.
 
 ### Form files built at a merge's finish
 
