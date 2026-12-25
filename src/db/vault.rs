@@ -5949,8 +5949,10 @@ impl File {
         Ok(())
     }
 
-    /// `File::sync_all`.
-    #[inline]
+    /// `File::sync_all`. A call of its own in every build: laid into a
+    /// merge's loop, where the compiler would put it, it takes registers the
+    /// loop then pays for at every key.
+    #[inline(never)]
     pub(crate) fn sync_all(&self) -> Result<()> {
         match self.kept() {
             Kept::Os(f) => door_sync(f),
