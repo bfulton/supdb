@@ -513,15 +513,34 @@ impl Seg {
     /// index not asked for. The row is held where the open holds it and,
     /// `removes`, where a read would, what is about to go being the one other
     /// copy; whether it was is the answer.
+    ///
+    /// `whole`, of a segment that may hold the records of a file about to go
+    /// (`Db::may_hold`), every byte a read could need is read, and how many is
+    /// the answer beside: its value blocks, and under a cipher its key
+    /// section, whose check is its chunks' tags and is left to the reads
+    /// otherwise (`Bytes::authenticated`). `rest` is called between the reads
+    /// for the thread's hold on the cache. Not under `KeyCheck::Never`.
     #[cold]
     #[inline(never)]
-    pub(super) fn check(dir: &Path, name: &str, opts: &Options, removes: bool) -> Result<bool> {
+    pub(super) fn check(
+        dir: &Path,
+        name: &str,
+        opts: &Options,
+        (removes, whole): (bool, bool),
+        rest: &dyn Fn(),
+    ) -> Result<(bool, u64)> {
         let row = match opts.key_check {
             KeyCheck::AtFirstRead if !removes => KeyRow::Unread,
             KeyCheck::Never => KeyRow::Unread,
             _ => KeyRow::Verify,
         };
         let blob = Seg::map(dir, name, opts.segment.checksums, row)?;
+        let read = match whole && row == KeyRow::Verify {
+            true => blob
+                .reads_whole(rest)
+                .map_err(|e| Seg::refused(dir, name, e.into()))?,
+            false => 0,
+        };
         let last = blob.keys().checked_sub(1);
         if last.is_some_and(|last| [0, last].iter().any(|&i| blob.key_at(i).is_none())) {
             // The checksums say where, if they were not asked.
@@ -532,7 +551,7 @@ impl Seg {
         if !Db::holds_keys_of(dir, name, Db::name_fits) {
             return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
         }
-        Ok(row == KeyRow::Verify)
+        Ok((row == KeyRow::Verify, read))
     }
 
     /// Segment `name` mapped and its superblock read, `verify` and

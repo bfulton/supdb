@@ -3696,6 +3696,8 @@ fn an_open_under_a_cipher_keeps_no_name_of_a_file_that_is_gone() {
         for round in 0..5u32 {
             let mut db = Db::open(&dir, opts()).unwrap();
             assert_eq!(table(&db), own(&db), "one_file {one_file}, open {round}");
+            let walks = db.seal_waits().log_dry_walks;
+            assert_eq!(walks, 0, "one_file {one_file}, open {round}: none is to go");
             for i in 0..200 {
                 db.put(format!("key-{i:04}").as_bytes(), &round.to_le_bytes());
             }
