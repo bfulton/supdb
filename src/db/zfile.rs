@@ -12561,6 +12561,42 @@ mod tests {
         }
     }
 
+    /// A v2 group above the store's that sets no limit has its limit's files
+    /// read and not its statistics, which the kernel gathers over every
+    /// group under it to answer; and has them read once it sets one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_above_with_no_limit_has_its_statistics_unread() {
+        let read = |max: &str| {
+            let files = [
+                ("/proc/self/cgroup", "0::/s/g\n"),
+                (
+                    "/proc/self/mountinfo",
+                    "51 41 0:39 / /cg rw - cgroup2 cgroup2 rw\n",
+                ),
+                ("/cg/s/g/memory.stat", "anon 1048576\nfile 5\nshmem 0\n"),
+                ("/cg/s/g/memory.max", "max\n"),
+                ("/cg/s/memory.stat", "anon 3221225472\nfile 5\nshmem 0\n"),
+                ("/cg/s/memory.max", max),
+            ];
+            let asked = std::cell::RefCell::new(Vec::<String>::new());
+            let b = budget_from(
+                &|p: &Path| {
+                    asked.borrow_mut().push(p.display().to_string());
+                    files_of(&files)(p)
+                },
+                false,
+            );
+            let asked = asked.into_inner();
+            let took = |f: &str| asked.iter().filter(|a| *a == f).count();
+            assert_eq!(took("/cg/s/g/memory.stat"), 1, "the store's own: {asked:?}");
+            assert_eq!(took("/cg/s/memory.max"), 1, "{asked:?}");
+            (took("/cg/s/memory.stat"), b.unwrap().limit)
+        };
+        assert_eq!(read("max\n"), (0, 16 << 30));
+        assert_eq!(read("4294967296\n"), (1, 4 << 30));
+    }
+
     /// The group read is the one with the least left once its shared memory
     /// is out too: one above with a limit four times the store's own, which
     /// others' memory files fill, is the one the store is held to.
