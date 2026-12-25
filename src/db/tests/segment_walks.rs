@@ -58,9 +58,10 @@ fn fill(db: &mut Db, least: usize) -> u32 {
 /// few: what the partitions come to is the state's (`State::part_totals`).
 #[test]
 fn a_commit_and_a_scan_do_not_add_up_the_partitions() {
-    let asked = |parts: usize, upkeep: Upkeep| {
+    let asked = |parts: usize, upkeep: Upkeep, zpages: ZPages| {
         let opts = Options {
             upkeep,
+            zpages,
             ..Options::default()
         };
         let (mut db, d, keys) = partitioned(&format!("commit-{parts}"), parts, opts);
@@ -104,9 +105,14 @@ fn a_commit_and_a_scan_do_not_add_up_the_partitions() {
     };
     // The upkeep on its own thread, and on this one, whose pass is counted.
     for upkeep in [Upkeep::Background(1), Upkeep::Inline] {
-        let (few, many) = (asked(4, upkeep), asked(64, upkeep));
-        for (few, many) in few.into_iter().zip(many) {
-            assert!(many <= few + 8, "{upkeep:?}: {many} segments, {few} of few");
+        for zpages in [Options::default().zpages, ZPages::Always] {
+            let (few, many) = (asked(4, upkeep, zpages), asked(64, upkeep, zpages));
+            for (few, many) in few.into_iter().zip(many) {
+                assert!(
+                    many <= few + 8,
+                    "{upkeep:?}, {zpages:?}: {many} segments, {few} of few"
+                );
+            }
         }
     }
 }

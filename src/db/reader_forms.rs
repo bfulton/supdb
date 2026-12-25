@@ -2445,6 +2445,10 @@ impl Reader {
     /// records and no more (`check_empty_slots`).
     #[cfg(debug_assertions)]
     pub(super) fn check_published(&self, st: &State, at: usize) {
+        // The check's own asks, which a release build does not make, are no
+        // part of what a test counts of a commit or a scan.
+        #[cfg(test)]
+        let asked = crate::blob::KEYS_ASKED.with(|n| n.get());
         #[cfg(all(test, target_os = "linux", feature = "cipher", feature = "testing"))]
         if CHECK_PRESSED.take() {
             self.shared.pager.as_ref().expect("a cipher").press();
@@ -2482,6 +2486,8 @@ impl Reader {
         if self.fs().tables_complete.get() {
             self.check_empty_slots(st, at);
         }
+        #[cfg(test)]
+        crate::blob::KEYS_ASKED.with(|n| n.set(asked));
     }
 
     /// A copy's count of its dead bytes held to the sum over its entries'
