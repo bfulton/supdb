@@ -3271,6 +3271,12 @@ impl Reader {
                 .copies_stand
                 .fetch_sub(1, AtomicOrdering::Release);
         }
+        // And what it said of the writer's cache, which is bound no longer.
+        if half.cache_bound.get() {
+            self.shared
+                .cache_bound_any
+                .store(false, AtomicOrdering::Release);
+        }
         // Its forms go uncounted one by one: the store's count of them whole.
         let gone = half.cache_bytes.get();
         self.shared

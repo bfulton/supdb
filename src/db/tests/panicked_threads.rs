@@ -240,6 +240,30 @@ fn a_caught_panic_of_a_pass_leaves_the_caches_count_true() {
     })
 }
 
+/// The upkeep that takes the place of one a pass left is bound to nothing,
+/// and the store says of its writer's cache what that says.
+#[test]
+fn a_caught_panic_of_a_pass_leaves_no_cache_said_to_be_bound() {
+    ends("the store", || {
+        let d = scratch("bound");
+        let mut db = store(&d);
+        let any = |db: &Db| db.shared.cache_bound_any.load(AtomicOrdering::Acquire);
+        db.r.bind_cache();
+        assert!(any(&db), "the premise");
+        pass_panics(&mut db);
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            db.put(&key(0), b"beside");
+            db.commit().unwrap();
+        }));
+        assert!(said(r).contains("a test's panic"));
+        db.put(&key(0), b"after");
+        db.commit().unwrap();
+        assert_eq!((db.r.fs().cache_bound.get(), any(&db)), (false, false));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    })
+}
+
 /// What a pass left half done is read by nobody: the writes it had taken
 /// off the log and filed into no form are in every scan made after its
 /// panic was caught, the writer's and a handle's, whose forms are the

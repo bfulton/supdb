@@ -64,7 +64,7 @@ struct Stood {
 /// A cache's budget `grown` past the store's own when that was `was`, now
 /// that it is `own`: less by what the memory the store may have has come
 /// down by since (`Db::limit_moved`), and back when that is. The growth is
-/// kept, since a cache that has bound asks for none again.
+/// kept, since a cache asks for none while it is bound.
 fn grown_under(own: usize, was: usize, grown: usize) -> usize {
     grown.saturating_sub(lost_since(own, was))
 }
@@ -4676,7 +4676,10 @@ impl Reader {
         }
         let within = !self.counted && fs.cache_bytes.get() <= self.whole_budget();
         fs.bound_beside.set(within);
-        fs.bound_at.set(fs.cache_bytes.get());
+        // What it holds, or the budget it could not pass where that is more:
+        // a handle is bound by its part with nothing in its cache.
+        fs.bound_at
+            .set(fs.cache_bytes.get().max(self.cache_budget()));
         self.fs().tables_complete.set(false);
         // The writer's tables hold no form for what they shed from here
         // (`Maint::forms_uncovered`); a handle's cache is

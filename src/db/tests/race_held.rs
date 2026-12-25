@@ -2032,6 +2032,44 @@ fn a_cache_bound_by_the_memory_is_free_when_there_is_room_again() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A handle bound by its part of a budget others hold, with nothing in its
+/// own cache, is not free for a room of nothing: the part it could not pass
+/// is what there must be room for.
+#[test]
+fn a_cache_bound_empty_waits_for_room_for_its_part() {
+    let d = std::env::temp_dir().join(format!("supdb-next-bound-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let inject = std::sync::Arc::new(ZInject::new());
+    let opts = Options {
+        zpages_inject: Some(inject.clone()),
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        scan_cache_auto_bytes: 8 << 20,
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    let _in = r.entered();
+    let fs = r.fs();
+    let part = r.cache_budget();
+    assert!(part > 0 && fs.cache_bytes.get() == 0, "the premise");
+    r.bind_cache();
+    let of = |room: usize| {
+        inject.set_budget(room as u64);
+        r.hold_budget_look();
+        !fs.cache_bound.get()
+    };
+    assert_eq!(db.shared.own().unfilled(), fs.unfilled.get(), "premise");
+    assert!(!of(1) && !of(part + part / 4 - 1), "short of its part");
+    assert!(of(part + part / 4));
+    drop(_in);
+    drop((r, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The look at a budget that has bound and the look at one that has grown
 /// each keep their own period: a commit that makes the one makes the other.
 #[test]
