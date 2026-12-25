@@ -993,8 +993,14 @@ processor's reads so there, and what is the engine's reads so on each.
   run leaves their names as its annotations), then those that failed most
   before there was that record (`scripts/duet-seed.txt`), then the rest, the
   smallest stores first. The clock ends a length of `perf`, and the test it
-  cuts has no verdict. `main` runs them all, on twelve machines that each
-  take every twelfth test (`PERF_SHARD`).
+  cuts has no verdict. The first test is carried to its end whatever the clock
+  says, and a later one is begun or gone on with only where its next look can
+  come before the clock ends. A test that ends unsettled is printed with the
+  loss it does not rule out and the one it does, a count with the first alone.
+  Only a run in which no test came to its end has judged nothing, and exits 2;
+  the last line counts the tests that settled, that ended unsettled and that
+  the clock cut. `main` runs them all, on twelve machines that each take every
+  twelfth test (`PERF_SHARD`).
 - **A loss that is meant** is a line of `scripts/slower.txt`, in the change
   that makes it: the test, the rate, the loss as `perf` printed it, and what
   it buys. The rate is then judged as if the base were that much slower, by
