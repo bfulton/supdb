@@ -2045,10 +2045,10 @@ pub(super) fn unless_leaving<T>(
 /// (`Db::drop_where_it_lies`), unless a read that began before may hold it
 /// (`held`): the word that says so set (`MemTable::dropping`), then the
 /// readers asked, each of which is pinned and says it takes a position in
-/// the batch before it reads the word (`takes_staged`). A store-buffering pair: one of the two
-/// sees the other, so a read whose batch is dropped under it began under the
-/// word and is of the last commit. `None` where one may hold it, and nothing
-/// was dropped
+/// the batch before it reads the word (`takes_staged`). A store-buffering
+/// pair: one of the two sees the other, so a read whose batch is dropped
+/// under it began under the word and is of the last commit. `None` where one
+/// may hold it, and nothing was dropped
 /// (`loom_models::a_batch_a_read_holds_is_not_dropped_under_it`).
 #[inline]
 pub(super) fn drop_unread<T>(
