@@ -797,13 +797,37 @@ and 10.4 s; the scans read 176-187 million entries/s against 188-223 and
   supdb,supdb-pacesyncsraw --size 3000000 --bound 1342177280 --passes $ROW,lag
   --ops-div 10 --reps 3`, swapped, at `ac7a816`.
 
-### The upkeep pass does not yield to a scan
+### A small batch settled at its commit
 
-A pass that yields between its steps leaves the scan its work, so the writer
-waits it out (`Options::upkeep_yields` off). Yielding, the pass after a burst at
-three million keys under 1.25 GiB takes 0.82-1.20 s against 62-92 ms.
-`bench ab --arms supdb,supdb-passyield --size 3000000 --bound 1342177280 --passes
-load,lag --ops-div 10 --reps 2`, swapped, at `8fa06a4`.
+With a scan since the last commit, a commit that does not sync settles a small
+batch itself, so that the next scan finds it done, but only where the upkeep
+thread has filed all it was lent before (`Lend::caught_up`). Behind, the thread is
+most often in a pass, and the commit would wait that out and then settle
+everything the thread was behind by. The batch is lent there instead.
+
+A million keys, a burst of twenty thousand writes, a scan, a commit of a hundred
+writes and the next scan of 500 entries, three runs a side by turns: the small
+commit takes 4 µs against 52-56 ms, and the scan after it 49-51 µs against
+88-97. `pace_probe 1000000 behind DIR` in `bench/`, at `9aa391dae` and at
+`146963a90`, before the condition, with the probe laid in.
+
+A commit that seals hands its upkeep over a second time as one that does not
+sync, so a store that syncs every commit gains too. Three shuffled passes over
+three million keys with values all alike, beside one scanning handle under a
+memory limit of 1,024 MiB, five runs a side by turns:
+
+| | before | with the condition |
+|---|---|---|
+| commits waited for a pass, s | 0.5-4.7 | 0.0 |
+| commits over 200, 400 and 600 ms, in all | 12, 5, 4 | 16, 1, 0 |
+| longest commit, ms | 181-946 | 182-518 |
+| time in all, s | 18-39 | 19-44 |
+
+At a million keys under 330 MiB beside four handles it buys nothing that shows:
+9.4 s at the median before and 10.3 with it, the longest commit 1.0 and 1.2 s,
+three of 22 runs killed on each side. The commits there wait for merges.
+`pace_probe 3000000 alike DIR` and `pace_probe 1000000 alike DIR 4`, the same
+commits, each run in a memory group of its own.
 
 ## Crashes
 
