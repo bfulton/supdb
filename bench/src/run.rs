@@ -969,6 +969,9 @@ const READ_SEED: u64 = 7;
 /// The draws of the reads a duet's side makes ahead of the read pass's clock
 /// (`read_phase_w`).
 const READ_LEAD_SEED: u64 = 0x1EAD;
+/// The fewest of them. Over a store of a hundred thousand keys as many reads
+/// as the pass makes left part of what the loads did to the cache.
+const READ_LEAD: u64 = 400_000;
 /// The draws of the pass that times each read (`read_latency_w`).
 const READ_LATENCY_SEED: u64 = 0x7A11;
 /// The workload a point read's latency is under, apart from the rate's.
@@ -4209,8 +4212,8 @@ fn answered(arm: &str, size: u64, pass: &str, got: u64, want: u64) -> Result<(),
 /// reads that went to the raw form post its throughput under the form's
 /// name.
 ///
-/// In a duet each side makes `reads` more first, in no count and no rate. The
-/// two stores share one cache, and the side whose load ended last has pushed
+/// In a duet each side makes as many more first, and `READ_LEAD` at least, in
+/// no count and no rate. The two stores share one cache, and the side whose load ended last has pushed
 /// the other's out of it. The sides do not meet again after them: the one
 /// that came last to that meeting would have been alone with the cache.
 #[allow(clippy::too_many_arguments)]
@@ -4231,11 +4234,12 @@ fn read_phase_w<const N: usize>(
     if crate::duet::on() {
         let mut g = KeyGen::new(KeyDist::Uniform, size, READ_LEAD_SEED);
         let mut bytes = 0u64;
-        for _ in 0..reads {
+        let lead = reads.max(READ_LEAD);
+        for _ in 0..lead {
             km.key_into(g.next(), &mut kb);
             bytes += e.get(&kb)? as u64;
         }
-        answered(arm, size, "read's lead", bytes, reads * value_size as u64)?;
+        answered(arm, size, "read's lead", bytes, lead * value_size as u64)?;
     }
     let c0 = counting.begin();
     let t = now();
@@ -11823,7 +11827,7 @@ mod tests {
     /// thread has met the duet's other side, begun to count a phase's CPU and
     /// read the clock. The first `lies` reads hand back a byte too few.
     struct Paced {
-        reads: Vec<(Vec<u8>, [u64; 3])>,
+        reads: Vec<([u8; 16], [u64; 3])>,
         lies: usize,
     }
 
@@ -11848,7 +11852,7 @@ mod tests {
             Ok(())
         }
         fn get(&mut self, key: &[u8]) -> engines::Res<usize> {
-            self.reads.push((key.to_vec(), Paced::at()));
+            self.reads.push((key.try_into().unwrap(), Paced::at()));
             Ok(VALUE_SIZE - usize::from(self.reads.len() <= self.lies))
         }
         fn range(&mut self, _: &[u8], _: usize) -> engines::Res<usize> {
@@ -11865,16 +11869,16 @@ mod tests {
         }
     }
 
-    /// Each side of a duet reads as many keys as the pass does, of a draw of
-    /// their own, once it has met the other and before it counts its CPU and
-    /// starts its clock, with no meeting between; the pass's own reads, its
-    /// count and its operations are those of a process alone, which makes no
-    /// others. A read ahead of the clock that answers short is refused.
+    /// Each side of a duet reads as many keys as the pass does, `READ_LEAD` at
+    /// least, of a draw of their own, once it has met the other and before it
+    /// counts its CPU and starts its clock, with no meeting between; the pass's
+    /// own reads, its count and its operations are those of a process alone,
+    /// which makes no others. A read ahead of the clock that answers short is
+    /// refused.
     #[test]
     fn a_duets_sides_read_their_stores_ahead_of_the_read_pass() {
-        const READS: usize = 500;
         let page = crate::duet::tests::page("lead");
-        let pass = |side: Option<usize>, lies: usize| {
+        let pass = |side: Option<usize>, reads: u64, lies: usize| {
             if let Some(side) = side {
                 crate::duet::thread_is(&page, side);
             }
@@ -11889,7 +11893,7 @@ mod tests {
                 "paced",
                 1_000,
                 &KeyMap::numbered(),
-                READS as u64,
+                reads,
                 0.0,
                 VALUE_SIZE,
                 &mut counting,
@@ -11899,36 +11903,39 @@ mod tests {
             }
             (got.map(|(made, _)| made), e.reads, counting.ops)
         };
-        let sides = |lies| {
+        let sides = |reads, lies| {
             std::thread::scope(|s| {
                 let pass = &pass;
                 [0, 1]
-                    .map(|side| s.spawn(move || pass(Some(side), lies)))
+                    .map(|side| s.spawn(move || pass(Some(side), reads, lies)))
                     .map(|t| t.join().unwrap())
             })
         };
-        let (made, alone, _) = pass(None, 0);
-        assert_eq!((made, alone.len()), (Ok(READS as u64), READS));
-        assert!(alone.iter().all(|(_, at)| *at == [0, 1, 1]));
-        for (made, reads, ops) in sides(0) {
-            // The side that is done first reads on until the other is.
-            let made = made.unwrap();
-            assert!(made >= READS as u64);
-            assert_eq!(reads.len() as u64, READS as u64 + made);
-            let (lead, timed) = reads.split_at(READS);
-            assert!(lead.iter().all(|(_, at)| *at == [1, 0, 0]), "{:?}", lead[0]);
-            assert!(timed.iter().all(|(_, at)| *at == [1, 1, 1]), "{timed:?}");
-            let keys = |of: &[(Vec<u8>, [u64; 3])]| -> Vec<Vec<u8>> {
-                of[..READS].iter().map(|(key, _)| key.clone()).collect()
-            };
-            assert_eq!(keys(timed), keys(&alone));
-            assert_ne!(keys(lead), keys(timed));
-            assert_eq!(ops, [("read".to_string(), ONE_THREAD.to_string(), made)]);
+        for (reads, ahead) in [(500, READ_LEAD), (READ_LEAD + 1, READ_LEAD + 1)] {
+            let (made, alone, _) = pass(None, reads, 0);
+            assert_eq!((made, alone.len() as u64), (Ok(reads), reads));
+            assert!(alone.iter().all(|(_, at)| *at == [0, 1, 1]));
+            for (made, all, ops) in sides(reads, 0) {
+                // The side that is done first reads on until the other is.
+                let made = made.unwrap();
+                assert!(made >= reads);
+                assert_eq!(all.len() as u64, ahead + made);
+                let (lead, timed) = all.split_at(ahead as usize);
+                let odd =
+                    |of: &[([u8; 16], [u64; 3])], at| of.iter().map(|(_, a)| *a).find(|a| *a != at);
+                assert_eq!(odd(lead, [1, 0, 0]), None);
+                assert_eq!(odd(timed, [1, 1, 1]), None);
+                let same =
+                    |of: &[([u8; 16], [u64; 3])]| of.iter().zip(&alone).all(|(a, b)| a.0 == b.0);
+                assert!(same(timed), "the pass's own keys");
+                assert!(!same(lead), "the pass's keys ahead of it");
+                assert_eq!(ops, [("read".to_string(), ONE_THREAD.to_string(), made)]);
+            }
         }
-        for (made, reads, _) in sides(1) {
+        for (made, all, _) in sides(500, 1) {
             let why = made.unwrap_err();
             assert!(why.contains("read's lead read back"), "{why}");
-            assert_eq!(reads.len(), READS, "timed over a store that lied");
+            assert_eq!(all.len() as u64, READ_LEAD, "timed over a store that lied");
         }
     }
 
