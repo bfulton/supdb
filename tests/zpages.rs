@@ -1826,6 +1826,13 @@ fn a_promotion_that_closes_a_fence_keeps_the_form_file_of_the_partition_it_renam
 /// its data file it lies in (`common::store_place`).
 #[cfg(target_os = "linux")]
 fn evict(path: &Path) {
+    evict_past(path, 0);
+}
+
+/// `evict`, and of a file a store in one file keeps the `past` bytes before
+/// its range and after it too.
+#[cfg(target_os = "linux")]
+fn evict_past(path: &Path, past: u64) {
     use std::os::unix::io::AsRawFd;
     common::reads_landed(path);
     let (file, at, len) = common::store_place(path);
@@ -1834,10 +1841,12 @@ fn evict(path: &Path) {
     // The whole file where it is the path's own; else the pages the file
     // lies in, which are its alone: a file of the data file begins on a
     // page and no other begins before the page it ends in is over.
-    let len = if file == path {
-        0
+    let (at, len) = if file == path {
+        (0, 0)
     } else {
-        len.div_ceil(4096) * 4096
+        let end = at + len.div_ceil(4096) * 4096 + past;
+        let at = at.saturating_sub(past);
+        (at, end - at)
     };
     // SAFETY: a hint about a file this function holds open.
     unsafe {
@@ -1859,10 +1868,19 @@ fn evict(path: &Path) {
 /// (`common::store_place`).
 #[cfg(target_os = "linux")]
 fn unmap_pages(path: &Path) {
+    let zapped = unmap_past(path, 0);
+    assert!(zapped > 0, "no mapping of {} to zap", path.display());
+}
+
+/// `unmap_pages`, with `past` as `evict_past`'s: how many mappings held a
+/// page of it.
+#[cfg(target_os = "linux")]
+fn unmap_past(path: &Path, past: u64) -> usize {
     let (file, at, len) = common::store_place(path);
     let whole = file == path;
     let real = std::fs::canonicalize(&file).unwrap();
-    let (lo, hi) = (at as usize, (at + len) as usize);
+    let lo = at.saturating_sub(past) as usize;
+    let hi = (at + len + past) as usize;
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
     let mut zapped = 0;
     for line in maps.lines() {
@@ -1892,16 +1910,20 @@ fn unmap_pages(path: &Path) {
         assert_eq!(r, 0, "madvise: {}", std::io::Error::last_os_error());
         zapped += 1;
     }
-    assert!(zapped > 0, "no mapping of {} to zap", path.display());
+    zapped
 }
 
 /// The store's file at `path`, which this process maps, out of its page
 /// tables and of the page cache (`put_out_unmapped`).
 #[cfg(target_os = "linux")]
 fn put_out(path: &Path) {
-    put_out_by(path, || {
-        unmap_pages(path);
-        evict(path);
+    put_out_by(path, |past| {
+        assert!(
+            unmap_past(path, past) > 0,
+            "no mapping of {} to zap",
+            path.display()
+        );
+        evict_past(path, past);
     });
 }
 
@@ -1915,20 +1937,39 @@ fn put_out(path: &Path) {
 /// back after is the caller's to look for.
 #[cfg(target_os = "linux")]
 fn put_out_unmapped(path: &Path) {
-    put_out_by(path, || evict(path));
+    put_out_by(path, |past| {
+        if past > 0 {
+            // Its neighbours in the data file may be mapped.
+            unmap_past(path, past);
+        }
+        evict_past(path, past);
+    });
 }
 
+/// The largest run of pages the page cache holds as one (a folio): a huge
+/// page's on x86-64, and as much is asked of elsewhere.
 #[cfg(target_os = "linux")]
-fn put_out_by(path: &Path, drop: impl Fn()) {
+const FOLIO_MOST: u64 = 2 << 20;
+
+/// `drop` asked until the page cache holds no page of `path`. A run of pages
+/// the cache holds as one is dropped whole or not at all, so one that lies
+/// across the edge of a file's range in a store's one data file stays at
+/// every drop of the range: each drop that left a page is followed by one
+/// that reaches twice as far past both edges, from a page to `FOLIO_MOST`,
+/// and the neighbours' pages go no further than that takes.
+#[cfg(target_os = "linux")]
+fn put_out_by(path: &Path, drop: impl Fn(u64)) {
     let len = common::store_len(path) as usize;
     if len == 0 {
         // No page, and no mapping of it to count one by.
         return;
     }
     let left = std::cell::Cell::new(0);
+    let past = std::cell::Cell::new(0);
     common::wait_for_with(
         || {
-            drop();
+            drop(past.get());
+            past.set((past.get() * 2).clamp(4096, FOLIO_MOST));
             left.set(cached_pages(path, 0, len));
             left.get() == 0
         },
@@ -1941,6 +1982,59 @@ fn put_out_by(path: &Path, drop: impl Fn()) {
             )
         },
     );
+}
+
+/// A file of a store in one file is put out where its first and last pages
+/// are held in one run with its neighbours'. The data file read through by
+/// the megabyte is held in such runs, and drops of the file's own range alone
+/// leave some.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_held_in_one_run_with_its_neighbours_is_put_out() {
+    use std::io::Read;
+    let dir = scratch("put-out-edge");
+    let mut db = Db::create(
+        &dir,
+        Options {
+            one_file: true,
+            partition_bytes: Some(1 << 20),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    ordered_load(&mut db, 40_000, 0xED6E);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // The store open: a file in it has a place of its own only then.
+    let one = dir.join("store.one");
+    let files: Vec<PathBuf> = common::store_paths(&dir)
+        .into_iter()
+        .filter(|p| *p != one && common::store_place(p).0 == one)
+        .collect();
+    let mut kept = 0;
+    for p in &files {
+        // Each time from an empty cache, so that the read makes the runs.
+        unmap_past(&one, 0);
+        evict(&one);
+        let mut f = std::fs::File::open(&one).unwrap();
+        let mut buf = vec![0u8; 1 << 20];
+        while f.read(&mut buf).unwrap() > 0 {}
+        let len = common::store_len(p) as usize;
+        for _ in 0..3 {
+            unmap_past(p, 0);
+            evict(p);
+        }
+        kept += usize::from(cached_pages(p, 0, len) > 0);
+        put_out_unmapped(p);
+        assert_eq!(cached_pages(p, 0, len), 0, "{}", p.display());
+    }
+    assert!(
+        kept > 0,
+        "the premise: none of {} files kept a page past drops of its own range",
+        files.len()
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A file put out behind an ask for it stays out once the ask has landed.
@@ -17899,17 +17993,24 @@ fn the_raw_files_come_back_into_the_room_of_forms_given_up() {
             db.zpage_counts().refills == 1
         });
         assert!(db.upkeep_outran(), "{what}: the forms were given up");
-        let c = db.zpage_counts();
+        // Its thread counts once after its last ask, so each count is waited
+        // for and not read beside the pages.
         if room == 0 {
+            common::wait_past(
+                &format!("{what}: the raw files left out"),
+                before.raw_rewarm_short,
+                || db.zpage_counts().raw_rewarm_short,
+            );
+            let c = db.zpage_counts();
             assert_eq!(c.raw_rewarm_files, before.raw_rewarm_files, "{what}: {c:?}");
         } else {
             common::wait_for(&format!("{what}: the raw files back"), || {
                 raw_resident(&dir).1 * 10 >= size * 9
             });
-            let c = db.zpage_counts();
-            assert!(
-                c.raw_rewarm_files > before.raw_rewarm_files,
-                "{what}: {c:?}"
+            common::wait_past(
+                &format!("{what}: the raw files asked for"),
+                before.raw_rewarm_files,
+                || db.zpage_counts().raw_rewarm_files,
             );
         }
         // A tick of refaults short of the pages given up, the ones past

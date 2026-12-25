@@ -872,7 +872,8 @@ pub fn cache_held(path: impl AsRef<std::path::Path>) -> Option<[u64; 3]> {
 /// ask (`WILLNEED`) has begun to read is absent to `mincore` and is passed by
 /// by a drop, and comes in after both. A read of the page waits for it. By a
 /// descriptor of its own advised for reads far apart, so that nothing beside
-/// the file is read ahead.
+/// the file is read ahead, and a page at a time, so that the cache holds
+/// none it brings in as one with a neighbour's.
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 pub fn reads_landed(path: impl AsRef<std::path::Path>) {
@@ -883,7 +884,7 @@ pub fn reads_landed(path: impl AsRef<std::path::Path>) {
     // SAFETY: a hint on an open descriptor.
     let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
     assert_eq!(rc, 0, "fadvise");
-    let (mut buf, mut at, end) = (vec![0u8; 1 << 20], at, at + len);
+    let (mut buf, mut at, end) = ([0u8; 4096], at, at + len);
     while at < end {
         let want = buf.len().min((end - at) as usize);
         match f.read_at(&mut buf[..want], at).unwrap() {

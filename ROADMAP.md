@@ -551,6 +551,23 @@ such citation to its commit.
   (`zselect::Budget::cold_room`). Done when a scan pass after a lull, with
   the form files between the limit less the margin and the limit, is timed
   with both, and the better one stands.
+- [ ] **Pages the store has given up, or not counted, that stand in the
+  cache.** Three places leave clean pages the kernel takes back under
+  pressure, over the page budget until it does. The rewarm's look
+  (`Maint::z_rewarm_look`) counts the raw records and the ordered indexes
+  an ask is still reading in as absent, and finds that much more room than
+  there is. The drop of a partition's records for its form file
+  (`zfile::swap_ahead`) passes by those still being read, which then stand
+  beside the form. Each is bounded by the bytes the asks have in flight.
+  And a drop of a range passes by a run of pages the cache holds as one (a
+  folio) that lies across the range's edge, in a segment's file and in the
+  one data file: at most what of the range lies in two such runs, 2 MiB
+  each at the most, which for a small partition is all of it
+  (`a_file_held_in_one_run_with_its_neighbours_is_put_out` in
+  `tests/zpages.rs` builds the case). No drop is repeated without end over
+  them (`DROP_ASKS`, `REDROP_ASKS`). Done when the look counts what is on
+  its way, and a count under a bound says whether what the drops leave is
+  worth reaching past an edge, or waiting for a read, to take.
 - [ ] **The full rewrite of a store ten times its bound at the writer's
   pace.** Under a bound the writer waits on the merges once the pieces
   standing cost more than a table's share (`Db::pieces_over`;
