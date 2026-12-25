@@ -28224,8 +28224,14 @@ fn a_window_of_a_piece_begins_at_its_scan_past_a_lost_record() {
         let (dir, mut db) = cached_store("lost-window", &keys, ZPages::Off, false);
         let mut held: Vec<Vec<u8>> = (0..40_000).filter(|i| i % 10 != 0).map(key).collect();
         held.push(tail.clone());
+        // Deletes about the record lost and in the window, and values between:
+        // of a quarter of the partition's keys a settle merges the piece.
+        let deleted = |k: &Vec<u8>| {
+            let about = |lo, hi| (key(lo)..key(hi)).contains(k);
+            deletes && (about(19_900, 20_100) || about(29_900, 30_600))
+        };
         for k in &held {
-            if deletes && *k != tail {
+            if deleted(k) {
                 db.delete(k);
             } else {
                 db.append(k, b"piece");
