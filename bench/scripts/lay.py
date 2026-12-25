@@ -4,6 +4,71 @@ import glob, json, math, os, random, re, shutil, statistics as st, subprocess, s
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import duet
 
+T = "/sys/kernel/tracing/"
+TRACED = []
+
+def put(f, v):
+    with open(T + f, "w") as h:
+        h.write(v)
+
+def trace_on(cpu):
+    put("tracing_on", "0"); put("trace", ""); put("buffer_size_kb", "30000"); put("tracing_cpumask", f"{1 << cpu:x}")
+    put("trace_clock", "mono")
+    for e in ("sched_switch", "sched_wakeup", "sched_waking"):
+        put(f"events/sched/{e}/enable", "1")
+    put("tracing_on", "1")
+
+def trace_off(pids, show):
+    put("tracing_on", "0")
+    names, win, ev = {}, {}, []
+    for l in open(T + "trace", errors="replace"):
+        m = re.match(r"\s*(.+)-(\d+)\s+\[(\d+)\]\s+(\S+)\s+([\d.]+): (\w+): (.*)", l)
+        if not m:
+            continue
+        t, kind, rest = float(m[5]) * 1e3, m[6], m[7]
+        if kind == "tracing_mark_write":
+            w = rest.split()
+            if w[0] == "phase":
+                win.setdefault(int(w[2]), []).append((w[1], t))
+            continue
+        ev.append((t, kind, rest))
+    side = {p: s for s, p in enumerate(pids)}
+    # the last before/after of each
+    at = {side[p]: ([t for w, t in v if w == "before"][-1], [t for w, t in v if w == "after"][-1]) for p, v in win.items() if p in side}
+    lo, hi = max(a for a, _ in at.values()), min(b for _, b in at.values())
+    who = {p: ("base", "head")[s] for p, s in side.items()}
+    def name(comm, pid):
+        return who.get(pid) or f"{comm}"
+    out = {"out": {}, "turns": {}, "len": {}, "back": {}}
+    on, prev, lines, wokeby = {}, None, [], {}
+    last_out = {}
+    for t, kind, rest in ev:
+        if not lo <= t <= hi:
+            continue
+        if kind == "sched_switch":
+            m = re.match(r"prev_comm=(.*) prev_pid=(\d+) prev_prio=\d+ prev_state=(\S+) ==> next_comm=(.*) next_pid=(\d+)", rest)
+            a, b = name(m[1], int(m[2])), name(m[4], int(m[5]))
+            tid = {"a": int(m[2]), "b": int(m[5])}
+            if a in ("base", "head"):
+                k = (a, b if b != a else a)
+                out["out"][k] = out["out"].get(k, 0) + 1
+                if tid["a"] in on:
+                    out["len"].setdefault(a, []).append(t - on.pop(tid["a"]))
+                last_out[a] = b
+            if b in ("base", "head"):
+                on[tid["b"]] = t
+                k = (b, a, "resumed" if prev == b else "taken over")
+                out["back"][k] = out["back"].get(k, 0) + 1
+            if a in ("base", "head"):
+                prev = a
+            lines.append(f"{t-lo:9.3f} {a}:{m[2]} {m[3]} -> {b}:{m[5]}")
+        elif kind == "sched_wakeup":
+            m = re.match(r"comm=(.*) pid=(\d+)", rest)
+            lines.append(f"{t-lo:9.3f}      wakes {name(m[1], int(m[2]))}:{m[2]}")
+    TRACED.append(out)
+    if show:
+        print("\n".join(lines[:260]))
+
 def go(bins, wakes, mode, test, cpu, i):
     first, places = i % 2, (0, 1) if i // 2 % 2 else (1, 0)
     arm, passes, size = test.split(":")
@@ -12,19 +77,29 @@ def go(bins, wakes, mode, test, cpu, i):
         page = os.path.join(root, "page")
         open(page, "wb").write(bytes(4096))
         procs = [None, None]
+        traced = mode.startswith("trace")
+        if traced:
+            trace_on(cpu)
         for side in (first, 1 - first):
             d = os.path.join(root, str(places[side]))
             os.makedirs(os.path.join(d, "tmp"))
             os.symlink(duet.build(bins[side], i), os.path.join(d, "bench"))
             env = {k: v for k, v in os.environ.items() if not k.startswith(("SUPDB_", "BENCH_"))}
             env.update(TMPDIR=os.path.join(d, "tmp"), BENCH_DUET_RUN=str(i), PROBE_WAKE=wakes[side], BENCH_LAYOUT="tasks")
-            if mode == "duet":
+            if mode != "solo":
+                if traced:
+                    env["BENCH_MARK"] = T + "trace_marker"
                 env["BENCH_DUET"] = f"{page}:{places[side]}"
             a = ["taskset", "-c", str(cpu), os.path.join(d, "bench"), "run", "--scale", "quick", "--reps", "1", "--min-pass-ms", "200",
                  "--arms", arm, "--top", size, "--bottom", size, "--passes", passes, "--out", d]
             procs[side] = subprocess.Popen(a, env=env, stdout=subprocess.DEVNULL, stderr=open(os.path.join(d, "err"), "wb"))
             if mode == "solo" and procs[side].wait():
                 raise SystemExit("a side failed: " + open(os.path.join(d, "err")).read()[-800:])
+        if traced:
+            pids = [p.pid for p in procs]
+            for p in procs:
+                p.wait()
+            trace_off(pids, mode == "traceshow" and i == 1)
         got = []
         for side in (0, 1):
             d = os.path.join(root, str(places[side]))
@@ -72,4 +147,18 @@ for p, rs in all_.items():
             for c in rs[0][side][what]:
                 v = [r[side][what][c] for r in rs if c in r[side][what]]
                 print(f"    {what} side {side} {c:16} run_us {st.mean(x[0] for x in v)/1e3:9.0f} wait_us {st.mean(x[1] for x in v)/1e3:9.0f} turns {st.mean(x[2] for x in v):7.1f} u {st.mean(x[3] for x in v):5.1f} s {st.mean(x[4] for x in v):5.1f} flt {st.mean(x[5] for x in v):7.1f}")
+    if ":trace" in p:
+        n = len(rs)
+        mine, TRACED[:] = TRACED[:], []
+        for what in ("out", "back"):
+            ks = sorted({k for o in mine for k in o[what]}, key=str)
+            for k in ks:
+                v = sum(o[what].get(k, 0) for o in mine) / n
+                if v >= 0.3: print(f"    trace {what} {' '.join(k):50} {v:7.1f}")
+        for a in ("base", "head"):
+            v = sorted(x for o in mine for x in o["len"].get(a, []))
+            h = [0] * 9
+            for x in v: h[min(8, int(x * 2))] += 1
+            print(f"    trace turns {a} n {len(v)/n:.1f} mean ms {st.mean(v):.2f} by half ms", [round(x / n, 1) for x in h])
+print("sched", subprocess.run("uname -r; cat /sys/kernel/debug/sched/base_slice_ns /sys/kernel/debug/sched/features /proc/sys/kernel/sched_autogroup_enabled /sys/kernel/debug/sched/preempt; grep -E 'CONFIG_HZ=' /boot/config-$(uname -r)", shell=True, capture_output=True, text=True).stdout)
 sys.stdout.flush()

@@ -45,6 +45,9 @@ fn beside(pfns: &[u64], n: usize) -> (usize, usize) {
 }
 
 pub fn look(when: &str) {
+    if let Some(f) = std::env::var_os("BENCH_MARK") {
+        let _ = std::fs::write(f, format!("phase {when} {}", std::process::id()));
+    }
     match std::env::var("BENCH_LAYOUT").as_deref() {
         Ok("files") => {}
         Ok("tasks") => return tasks(when),

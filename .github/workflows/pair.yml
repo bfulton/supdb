@@ -74,6 +74,7 @@ jobs:
           PAIR_SIZES: ${{ inputs.sizes }}
           PAIR_DUETS: ${{ inputs.duets }}
           LAY_PAIRS: ${{ inputs.duets }}
+          DUET_AS: sudo -E
           LAY_RUNS: ${{ inputs.sizes }}
         run: |
           uname -r; cat /sys/kernel/mm/transparent_hugepage/enabled; mount | grep ' / '; lscpu | grep -i 'cache\|model name'; nproc; free -m
