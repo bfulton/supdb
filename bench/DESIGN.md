@@ -898,6 +898,16 @@ of its turn on the CPU and then wait out a whole one of the other's, and a
 load of two turns would read a third slower for what was done before its
 clock.
 
+The point reads' pass follows the load, and the two stores share one cache:
+the side that ended its load last has pushed the other's store out of it, so a
+faster load would read as slower reads. So each side first reads as many keys
+as the pass does, beside the other, and its count and clock start at the end of
+those with no second meeting, after which the side that came last would again
+have had the cache to itself. What stays of it is under one in a hundred, on
+some processors, and still goes against the cheaper load. A duet's rate of
+point reads is thus of a store in use: what a load leaves the first reads after
+it, it does not see. A row's pass follows its load at once.
+
 A load, each of its commits and an open last a few turns or less, and the
 clock of each is less what its thread waited for the CPU, able to run, by the
 kernel's own count (`/proc/thread-self/schedstat`). By the wall an open a
