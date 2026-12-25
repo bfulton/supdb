@@ -59,9 +59,12 @@ the open, and refuses a newer one by its version.
   that is not a store is refused and left as found.
 - A symbolic link, a pipe or a device under the name of a store's file is
   refused, as `ErrorKind::Damaged`. 0.1.0 followed a link.
-- An open after the process that wrote the store was killed first has the device
-  take what that process left of its log, and reads it back from there. It takes
-  longer by that.
+- After the process that wrote a store was killed, no commit the device refused
+  is answered as durable. The open keeps in memory the commits that the log does
+  not say were synced, and the first `sync`, `flush` or commit that syncs reads
+  them back from the device, and takes longer by that; under `SyncPolicy::Always`
+  the open does. The open of a store under a cipher, or killed in a run of
+  ordered appends, has the device take the log and reads it back itself.
 - A `put` of a key above every key in the store is written as an append is,
   once, to the file it stays in, where its value is at most
   `Options::inline_bytes` and the store is in the clear.

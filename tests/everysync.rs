@@ -1382,10 +1382,12 @@ fn the_library_makes_no_raw_call_that_changes_a_file() {
 /// library maps its files to read; what it maps to write is memory in no
 /// directory: the engine's own blocks, anonymous (`blocks`), and the
 /// memory files a store under a cipher keeps its plaintext in (`pager`,
-/// `memfd_create`).
+/// `memfd_create`). Pages of a log file an open found are made the process's
+/// own through a mapping that is private to it (`bytes`,
+/// `MmapBytes::owning`), whose writes reach no file.
 #[test]
 fn the_library_maps_no_file_to_write_through() {
-    const MEMORY: &[&str] = &["src/db/blocks.rs", "src/db/pager.rs"];
+    const MEMORY: &[&str] = &["src/bytes.rs", "src/db/blocks.rs", "src/db/pager.rs"];
     for needle in [
         "MmapMut",
         "map_mut(",
@@ -1406,6 +1408,26 @@ fn the_library_maps_no_file_to_write_through() {
     assert!(
         library_lines("PROT_WRITE").len() >= 2 && !library_lines("Mmap::map(").is_empty(),
         "premise: the scan reads the mappings the library makes"
+    );
+    // The one file named there that maps files opens pages of a mapping in one
+    // place, and is asked to by the walk of a found log alone, of the mapping
+    // that is private to the process.
+    let opens: Vec<_> = library_lines("PROT_WRITE")
+        .into_iter()
+        .filter(|l| l.contains("src/bytes.rs"))
+        .collect();
+    assert_eq!(
+        opens.len(),
+        1,
+        "one place opens a mapped file's pages: {opens:?}"
+    );
+    let asks: Vec<_> = library_lines("map.owning(");
+    assert_eq!(asks.len(), 1, "one caller asks it to: {asks:?}");
+    let private: Vec<_> = library_lines("map_copy_read_only(");
+    assert_eq!(
+        private.len(),
+        1,
+        "one place maps a file privately: {private:?}"
     );
 }
 

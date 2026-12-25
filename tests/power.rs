@@ -1460,29 +1460,15 @@ fn a_checkpoints_first_life_cut_at_any_step_is_not_refused_for_its_log() {
         sync: SyncPolicy::EveryN(1 << 30),
         ..base()
     };
-    let commits = |db: &mut Db, from: usize, to: usize| {
-        for i in from * 3..to * 3 {
-            db.append(&key(i), &val(i));
-            if i % 3 == 2 {
-                db.commit().unwrap();
-            }
-        }
-    };
     let (d, c) = (scratch("cp-life"), scratch("cp-life-of"));
     let checkpointed = |opts: &Options| {
         clear(&d);
         let _ = std::fs::remove_dir_all(&c);
-        let mut db = Db::create(&d, opts.clone()).unwrap();
-        commits(&mut db, 0, 2);
-        db.checkpoint(&c).unwrap();
-        drop(db);
-        let found = files_of(&c);
-        assert!(!found.iter().any(|(n, _)| n.starts_with("wal-")));
-        found
+        checkpoint_of_two(&d, &c, opts)
     };
     let life = |s: &cutfs::Session, opts: &Options| {
         let mut db = Db::open(&d, opts.clone()).unwrap();
-        commits(&mut db, 2, 4);
+        commits_of_three(&mut db, 2, 4);
         db.seal().unwrap();
         db.settle().unwrap();
         s.cut_now();
@@ -1542,6 +1528,75 @@ fn a_checkpoints_first_life_cut_at_any_step_is_not_refused_for_its_log() {
     for p in [&d, &c] {
         let _ = std::fs::remove_dir_all(p);
     }
+}
+
+/// And one cut in its second, behind a first that was killed ahead of any sync:
+/// what stands of the log is one file whose name nothing says is on the device,
+/// and a file begun behind it is one a power cut can keep without it. So that
+/// open has the device take the log, in doubt of it as another store's would be,
+/// and goes on in the file.
+#[test]
+fn a_checkpoints_second_life_cut_at_any_step_is_not_refused_for_its_log() {
+    let opts = no_runs(every(1 << 30));
+    let (d, c) = (scratch("cp-second"), common::scratch_name("cp-second-of"));
+    let found = checkpoint_of_two(&d, &c, &opts);
+    let lives = |s: &cutfs::Session| {
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        commits_of_three(&mut db, 2, 3);
+        db.crash();
+        let from = s.steps();
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        let asked = db.seal_waits().doubted == 0 && !names(&d).contains(&"wal-00000001".into());
+        commits_of_three(&mut db, 3, 5);
+        db.seal().unwrap();
+        db.settle().unwrap();
+        s.cut_now();
+        drop(db);
+        (from, asked)
+    };
+    lay(&d, &found);
+    let s = cutfs::watch(&[&d]);
+    let (from, asked) = lives(&s);
+    assert!(asked, "premise: the second life asked the device");
+    let total = s.steps();
+    for at in from + 1..=total {
+        for mode in std::iter::once(Mode::Drop).chain((0..12).map(|t| Mode::Tear(at * 131 + t))) {
+            s.restore(Mode::Drop);
+            lay(&d, &found);
+            s.restore(Mode::Drop);
+            s.cut_at(at);
+            lives(&s);
+            s.restore(mode);
+            holds_a_prefix(&d, &opts, 2, 5)
+                .unwrap_or_else(|e| panic!("cut before step {at}, {mode:?}: {e}"));
+        }
+    }
+    drop(s);
+    for p in [&d, &c] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+/// Commits `from..to`, three records each.
+fn commits_of_three(db: &mut Db, from: usize, to: usize) {
+    for i in from * 3..to * 3 {
+        db.append(&key(i), &val(i));
+        if i % 3 == 2 {
+            db.commit().unwrap();
+        }
+    }
+}
+
+/// The files of a checkpoint made at `c` of a store at `d` with two commits: no
+/// log among them, and a slot that says so.
+fn checkpoint_of_two(d: &Path, c: &Path, opts: &Options) -> Vec<(String, Vec<u8>)> {
+    let mut db = Db::create(d, opts.clone()).unwrap();
+    commits_of_three(&mut db, 0, 2);
+    db.checkpoint(c).unwrap();
+    drop(db);
+    let found = files_of(c);
+    assert!(!found.iter().any(|(n, _)| n.starts_with("wal-")));
+    found
 }
 
 /// A form file in a store of files is named only once its bytes are
@@ -2648,7 +2703,8 @@ fn an_open_after_a_failed_sync_takes_only_what_the_device_holds() {
 }
 
 /// A log whose pages an open could not give back is copied, synced and named
-/// before the open trusts it, and no step of that loses a commit: a cut
+/// before the open trusts it, where the open asks the device for the log
+/// (`Options::open_in_doubt`), and no step of that loses a commit: a cut
 /// before each of the open's steps, and each of the copy's calls refused,
 /// leave a store that opens with every commit a sync had covered, and the
 /// open that comes through sweeps the copy's temp name.
@@ -2658,6 +2714,10 @@ fn a_held_log_is_copied_with_no_step_that_loses_a_commit() {
     let temp = |d: &Path| names(d).into_iter().any(|n| n.ends_with("held.tmp"));
     let mut left = 0;
     for (form, opts) in forms() {
+        let opts = Options {
+            open_in_doubt: false,
+            ..opts
+        };
         // A store closed with two commits durable in its log, its pages
         // held: the count finds each of a clean file's.
         let make = |tag: &str| {
@@ -4919,28 +4979,48 @@ fn torn_behind(d: &Path) {
     std::io::Write::write_all(&mut f, &[0x5a; 100]).unwrap();
 }
 
-/// Keeps every thread but this one from the sync of a slot until the power is
-/// gone.
+/// Keeps every thread but this one from the sync of a slot until this one waits
+/// for it, or the power is gone.
 fn slots_held(s: &cutfs::Session) {
     let (gone, caller) = (s.flag(), std::thread::current().id());
+    // SAFETY: a call of no argument, which fails for no one.
+    let task = format!("/proc/self/task/{}/status", unsafe { libc::gettid() });
     s.before_ticket(std::sync::Arc::new(move |_: &str, p: &Path| {
         while named(p, "manifest")
             && std::thread::current().id() != caller
             && !gone.load(std::sync::atomic::Ordering::SeqCst)
+            && !waits(&task)
         {
             std::thread::yield_now();
         }
     }));
 }
 
+/// Whether the thread whose `status` of `/proc` is at `task` is asleep, and has
+/// not woken over a run of looks: what waits for a thread of the store sleeps
+/// on, and what meets a lock someone holds, or a file's read, is soon awake.
+fn waits(task: &str) -> bool {
+    let look = || {
+        let status = std::fs::read_to_string(task).unwrap_or_default();
+        let of = |what: &str| {
+            let line = status.lines().find(|l| l.starts_with(what));
+            line.map(str::to_owned)
+        };
+        let asleep = of("State:").is_some_and(|l| l.contains('S'));
+        asleep.then(|| of("voluntary_ctxt_switches:"))
+    };
+    let first = look();
+    first.is_some() && (0..40).all(|_| look() == first)
+}
+
 /// The commits a slot covers stand in the segments it names and in the log's
 /// files, and after a kill between its write and its sync neither is sure to
 /// be on the device. With the power gone the slot before it is back, over a
 /// log without those commits, and the ones behind them stand past a hole,
-/// which the next open refuses or ends before. So an open syncs the slot it
-/// takes where no page of the log says that a sync reached as far, and what
-/// this life promises holds, whatever the store's thread has come to: here
-/// that thread is kept from the slots until the power is gone. The log served
+/// which the next open refuses or ends before. So where no page of the log says
+/// that a sync reached as far as the slot an open takes, what this life promises
+/// waits until the store's thread has synced it, and holds: here that thread is
+/// kept from the slots until someone waits for it or the power is gone. The log served
 /// where it lies and laid in the table; the log one file, with a write the
 /// kill cut short behind it; the promise a run's of ordered ingest, which is
 /// synced apart from the log; and nothing written, where what is promised is
@@ -5013,9 +5093,9 @@ fn a_promise_over_a_slot_no_sync_reached_outlives_the_power() {
 /// The same with the power gone at each step in turn of the open, of a commit
 /// and of its sync: the next open takes the store and reads a prefix of the
 /// commits, every one of them once an open under `Always` has returned, and
-/// the new one with them once its sync has. And a file begun behind a torn
-/// tail, whose first page names what the slot covers as durable, is begun
-/// after the slot's sync.
+/// the new one with them once its sync has. And no file of the log is synced
+/// ahead of the slot: the word laid behind such a sync says of every commit
+/// before it that it is durable.
 #[test]
 fn a_cut_at_every_step_over_a_slot_no_sync_reached_keeps_every_promise() {
     let served = |o: Options| Options {
@@ -5054,10 +5134,10 @@ fn a_cut_at_every_step_over_a_slot_no_sync_reached_keeps_every_promise() {
                     let is = |l: &String| l.contains(what) && l.contains(name);
                     trail.iter().position(is)
                 };
-                let (slot, begun) = (first("sync ", "/manifest"), first("", "/wal-00000001"));
+                let (slot, log) = (first("sync ", "/manifest"), first("sync ", "/wal-"));
                 assert!(
-                    !one || slot.is_some() && begun.is_some() && slot < begun,
-                    "{tag}: the slot's sync is step {slot:?} and the file is begun at {begun:?}"
+                    slot.is_some() && log.is_some() && slot < log,
+                    "{tag}: the slot's sync is step {slot:?} and the log's first {log:?}"
                 );
                 s.cut_now();
             }
@@ -5087,10 +5167,10 @@ fn a_cut_at_every_step_over_a_slot_no_sync_reached_keeps_every_promise() {
 }
 
 /// `SyncPolicy::EveryN` bounds what a power cut takes by the commits since the
-/// last sync, and the count runs on across a process's death: of the commits
-/// of the life before, the ones the slot covers are not in it, and must be on
-/// the device. The power gone before the next sync the policy makes, here the
-/// count of the first life's commits.
+/// last sync, and the count runs on across a process's death: the commits of the
+/// life before are in it, those the slot covers too, which no sync is known to
+/// have reached. The power gone before the next sync the policy makes, here
+/// twice the count of the first life's commits.
 #[test]
 fn a_count_of_commits_across_a_slot_no_sync_reached_bounds_the_loss() {
     for found_log_bytes in [0, usize::MAX] {
@@ -5105,7 +5185,7 @@ fn a_count_of_commits_across_a_slot_no_sync_reached_bounds_the_loss() {
             let opts = Options {
                 found_log_bytes,
                 direct_ingest: false,
-                ..every(n as u32)
+                ..every(2 * n as u32)
             };
             let synced = |l: &String| l.contains("sync ") && l.contains("/wal-");
             let syncs = |s: &cutfs::Session| s.trail().iter().filter(|l| synced(l)).count();
@@ -5115,7 +5195,7 @@ fn a_count_of_commits_across_a_slot_no_sync_reached_bounds_the_loss() {
             while syncs(&s) == before && more != Some(made) {
                 commit_one(&mut db, n + made);
                 made += 1;
-                assert!(made <= n, "premise: the policy syncs");
+                assert!(made <= n, "from {found_log_bytes}: the policy syncs");
             }
             let Some(more) = more else {
                 assert!(made > 1, "premise: commits before the sync");
@@ -5133,8 +5213,9 @@ fn a_count_of_commits_across_a_slot_no_sync_reached_bounds_the_loss() {
             let db = Db::open(&d, opts).unwrap();
             let held = first_of(&db, n + more);
             assert!(
-                n + more - held <= n,
-                "from {found_log_bytes}: {held} held of {n} and {more}, under a count of {n}"
+                n + more - held <= 2 * n,
+                "from {found_log_bytes}: {held} held of {n} and {more}, under a count of {}",
+                2 * n
             );
             drop((db, s));
             let _ = std::fs::remove_dir_all(&d);
@@ -5143,32 +5224,61 @@ fn a_count_of_commits_across_a_slot_no_sync_reached_bounds_the_loss() {
     }
 }
 
-/// Where the open's own sync of the slot fails, nothing this life could
-/// promise would hold: the open is refused, and leaves every commit for the
-/// next.
+/// Where the sync of the slot fails that this life took, nothing it could promise
+/// by that slot would hold: its first sync answers the failure, and every one
+/// after it. An open under `Always` promises what it reads, and asks the device
+/// then: it finds the slot before that one, and in the log every commit the lost
+/// one covered, which it syncs, so that a power cut takes none. Every file found
+/// is left, and every commit, for the next open.
 #[test]
-fn an_open_whose_sync_of_the_slot_fails_is_refused() {
-    let d = scratch("slot-refused");
-    let s = cutfs::watch(&[&d]);
-    let n = killed_before_a_slots_sync(&d, &s, false);
-    let left = names(&d);
-    s.fault(Box::new(|what: &str, p: &Path| {
-        (what == "fdatasync" && named(p, "manifest")).then_some(libc::EIO)
-    }));
-    let opts = Options {
-        found_log_bytes: 0,
-        direct_ingest: false,
-        ..every(u32::MAX)
-    };
-    let e = Db::open(&d, opts.clone()).err();
-    let e = e.expect("an open whose slot is not known to be on the device");
-    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
-    assert_eq!(names(&d), left);
-    s.fault(Box::new(|_, _| None));
-    let db = Db::open(&d, opts).unwrap();
-    assert_eq!(first_of(&db, n), n, "the commits the kill left");
-    drop((db, s));
-    let _ = std::fs::remove_dir_all(&d);
+fn a_life_whose_sync_of_the_slot_fails_promises_nothing() {
+    for (tag, sync) in [
+        ("always", SyncPolicy::Always),
+        ("every", SyncPolicy::EveryN(u32::MAX)),
+        ("explicit", SyncPolicy::Explicit),
+    ] {
+        let d = scratch("slot-refused");
+        let s = cutfs::watch(&[&d]);
+        let n = killed_before_a_slots_sync(&d, &s, false);
+        let left = names(&d);
+        s.fault(Box::new(|what: &str, p: &Path| {
+            (what == "fdatasync" && named(p, "manifest")).then_some(libc::EIO)
+        }));
+        let opts = Options {
+            found_log_bytes: 0,
+            direct_ingest: false,
+            sync,
+            ..base()
+        };
+        match Db::open(&d, opts.clone()) {
+            Ok(db) if sync == SyncPolicy::Always => {
+                assert_eq!(first_of(&db, n), n, "{tag}: read of the log");
+                let w = db.seal_waits();
+                assert_eq!(w.doubted, 0, "{tag}: the device not asked for the slot");
+                s.cut_now();
+                gone(db, &opts);
+                s.restore(Mode::Drop);
+            }
+            Ok(mut db) => {
+                assert_eq!(first_of(&db, n), n, "{tag}: premise: read");
+                for _ in 0..2 {
+                    let e = db
+                        .sync()
+                        .expect_err("a sync over a slot that is not to be had");
+                    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{tag}: {e}");
+                }
+                db.crash();
+            }
+            Err(e) => panic!("{tag}: {e}"),
+        }
+        let now = names(&d);
+        assert!(left.iter().all(|n| now.contains(n)), "{tag}: {now:?}");
+        s.fault(Box::new(|_, _| None));
+        let db = Db::open(&d, opts).unwrap();
+        assert_eq!(first_of(&db, n), n, "{tag}: the commits the kill left");
+        drop((db, s));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// And with nothing promised, the power gone at the life's end: whatever the
@@ -5230,9 +5340,10 @@ fn a_life_over_a_slot_no_sync_reached_promises_nothing_by_its_files() {
 /// An open on a device with no block free, of a log behind whose last commit
 /// a write the kill cut short still stands. The file it would begin for its
 /// own commits takes no byte, so it cuts that tail and goes on in the file it
-/// found; and it hands no seal over, which would find no room either and
-/// stop the store. Three such lives, each of which commits, and one with the
-/// room back, which holds every commit.
+/// found, which one in doubt of the device asks it for first and is refused the
+/// new file once more; and it hands no seal over, which would find no room
+/// either and stop the store. Three such lives, each of which commits, and one
+/// with the room back, which holds every commit.
 #[test]
 fn an_open_on_a_full_device_goes_on_in_the_log_it_found() {
     for (tag, opts) in [
@@ -5279,9 +5390,10 @@ fn an_open_on_a_full_device_goes_on_in_the_log_it_found() {
                 let faults = s.faults();
                 let mut db = Db::open(&d, opts.clone())
                     .unwrap_or_else(|e| panic!("{tag}: the open of life {life}: {e}"));
+                let refused = if opts.one_file { 1 } else { 2 };
                 assert_eq!(
                     s.faults() - faults,
-                    1,
+                    refused,
                     "{tag}: premise: the file begun, refused"
                 );
                 assert_eq!(first_of(&db, n), n, "{tag}: life {life}");
@@ -5290,7 +5402,11 @@ fn an_open_on_a_full_device_goes_on_in_the_log_it_found() {
                     n += 1;
                 }
                 db.sync().unwrap();
-                assert_eq!(s.faults() - faults, 1, "{tag}: nothing else asked for room");
+                assert_eq!(
+                    s.faults() - faults,
+                    refused,
+                    "{tag}: nothing else asked for room"
+                );
                 let len = std::fs::metadata(d.join(&last)).unwrap().len();
                 assert!(len < whole, "{tag}: the tail was cut: {len} of {whole}");
                 db.crash();
@@ -5305,12 +5421,14 @@ fn an_open_on_a_full_device_goes_on_in_the_log_it_found() {
 }
 
 /// A page of a found log that the device refuses is given up by the page
-/// cache like any other, and read again it is what stood there before. So the
-/// log's seal, once it has read every record, publishes none of them where
-/// the kernel says that a page of the file was refused: the store keeps the
-/// failure, and the next open serves what the device holds of them, here all.
+/// cache like any other, and read again it is what stood there before. What no
+/// sync is known to have covered the open keeps on pages of its own, and the
+/// log's seal reads it from there: with every page of the log refused and
+/// given back behind the open, the segment holds each commit the open
+/// answered, and a store that stands on it alone past a crash has them all.
 #[test]
-fn a_found_logs_seal_past_a_refused_page_publishes_nothing() {
+fn a_found_logs_seal_past_refused_pages_holds_every_commit() {
+    use std::os::fd::AsRawFd;
     let opts = Options {
         found_log_bytes: 0,
         direct_ingest: false,
@@ -5326,33 +5444,43 @@ fn a_found_logs_seal_past_a_refused_page_publishes_nothing() {
         commit_one(&mut db, i);
     }
     db.crash();
-    // On the device, by no sync of the store's: that may hand its table to a
-    // seal, and the log then stands for nothing.
-    lay(&d, &files_of(&d));
     let mut db = Db::open(&d, opts.clone()).unwrap();
-    assert_eq!(db.seal_waits().found_logs, 1, "premise: served");
+    let w = db.seal_waits();
+    assert_eq!(
+        (w.found_logs, w.doubted),
+        (1, 1),
+        "premise: served, in doubt"
+    );
     assert_eq!(
         db.levels(),
         (0, 0),
         "premise: the first life sealed nothing"
     );
-    s.fault(Box::new(|what: &str, p: &Path| {
-        (what == "sync_file_range" && named(p, "wal-")).then_some(libc::EIO)
-    }));
-    db.seal().unwrap();
-    let e = db.settle().expect_err("the page the device refused");
-    assert_eq!(s.faults(), 1, "asked once: {e}");
-    assert!(e.to_string().contains("did not reach the device"), "{e}");
-    assert_eq!(db.levels(), (0, 0), "nothing published");
-    assert_eq!(first_of(&db, 20), 20, "the log is still read");
-    commit_refused(&mut db);
-    db.crash();
-    s.fault(Box::new(|_: &str, _: &Path| None));
-    let mut db = Db::open(&d, opts).unwrap();
-    assert_eq!(first_of(&db, 20), 20, "the next open");
+    let log = names(&d).into_iter().find(|n| n.starts_with("wal-"));
+    let log = d.join(log.expect("the log found"));
+    let was = std::fs::read(&log).unwrap();
+    let lost = s.writeback_fails(|n, _| log.ends_with(n));
+    assert_eq!(
+        lost,
+        was.len().div_ceil(4096),
+        "premise: every page refused"
+    );
+    let f = std::fs::File::open(&log).unwrap();
+    // SAFETY: advice, on a descriptor held open.
+    let r = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    assert_eq!(r, 0);
+    let now = std::fs::read(&log).unwrap();
+    assert!(now.iter().all(|&b| b == 0), "premise: and given back");
     db.seal().unwrap();
     db.settle().unwrap();
-    assert_eq!(first_of(&db, 20), 20, "and its seal");
+    assert_eq!(db.seal_waits().doubt_asked, 0, "premise: no sync before it");
+    assert!(!log.exists(), "premise: covered by the slot");
+    assert_eq!(first_of(&db, 20), 20, "the segment's");
+    s.cut_now();
+    db.crash();
+    s.restore(Mode::Drop);
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(first_of(&db, 20), 20, "past a crash");
     drop((db, s));
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -5414,13 +5542,6 @@ fn an_old_error_of_the_logs_writeback_stops_no_seal_of_what_was_read_since() {
     assert_eq!(first_of(&db, 220), n + 1, "the next open");
     drop((db, s));
     let _ = std::fs::remove_dir_all(&d);
-}
-
-/// A store that keeps a failure takes no commit.
-fn commit_refused(db: &mut Db) {
-    db.append(b"refused", b"v");
-    let e = db.commit().expect_err("the kept failure");
-    assert!(e.to_string().contains("until it is reopened"), "{e}");
 }
 
 // -- a reopen that writes, under a cipher ----------------------------------
@@ -6590,11 +6711,13 @@ fn an_open_syncs_what_it_replays_where_its_policy_does_and_the_first_sync_where_
                     logs >= 1 && dirs == 1,
                     "{name}: at the open: {logs}, {dirs}"
                 );
-                // And nothing is owed after it.
+                // And nothing is owed after it, but the file an open in doubt
+                // of the device began behind what it read, and that one's name.
+                let began = usize::from(db.seal_waits().doubted > 0);
                 let from = s.trail().len();
                 db.sync().unwrap();
                 let owed = log_and_dir_syncs(&s.trail().split_off(from), &d);
-                assert_eq!(owed, (0, 0), "{name}: a sync after the open");
+                assert_eq!(owed, (began, began), "{name}: a sync after the open");
             } else {
                 assert_eq!((logs, dirs), (0, 0), "{name}: at the open");
                 let sync = |db: &mut Db| {
@@ -6997,8 +7120,8 @@ fn the_first_rotation_of_a_checkpoints_log_syncs_its_directory() {
 /// commit. The slot says of no log file that its name is behind a barrier
 /// (`MANIFEST_HAS_LOG`), and none was made: the open cuts the tail, syncs the
 /// file and with it the name, and goes on in it, where a store that was created
-/// has it begin the next. Whatever names a cut then takes that no sync of the
-/// directory covered, the store opens and holds a prefix of its commits; a
+/// has each open begin the next. Whatever names a cut then takes that no sync of
+/// the directory covered, the store opens and holds a prefix of its commits; a
 /// second file with the first one's name gone reads as the first retired, and
 /// refused the store.
 #[test]
@@ -7045,11 +7168,11 @@ fn a_torn_first_log_of_a_checkpoint_is_cut_and_no_file_begun_behind_it() {
         let stand = logs(&d);
         assert_eq!(
             stand.len(),
-            if checkpoint { 1 } else { 2 },
+            if checkpoint { 1 } else { 3 },
             "{what}: the files of the log: {stand:?}"
         );
-        // The names no sync of the directory has covered: the second file's
-        // of the store that was created.
+        // The names no sync of the directory has covered: those the two opens of
+        // the store that was created began.
         let owed = &stand[1..];
         let real = std::fs::canonicalize(&d).unwrap();
         let synced = |l: &String| l.contains(" fsync ") && l.ends_with(&*real.to_string_lossy());
@@ -7069,7 +7192,8 @@ fn a_torn_first_log_of_a_checkpoint_is_cut_and_no_file_begun_behind_it() {
                 .unwrap_or_else(|e| panic!("{what}, {gone:?} lost: {e}"));
             assert_eq!(read_vec(&db, b"k"), [b"v"], "{what}, {gone:?} lost");
             let held = first_of(&db, 6);
-            assert_eq!(held, 4, "{what}, {gone:?} lost");
+            let want = if gone.contains(&&owed[0]) { 0 } else { 4 };
+            assert_eq!(held, want, "{what}, {gone:?} lost");
         }
         let db = Db::open(&d, opts.clone()).unwrap();
         assert_eq!(first_of(&db, 6), 6, "{what}: no cut");
@@ -7450,7 +7574,10 @@ fn a_commit_after_an_open_covers_the_name_of_a_log_file_that_held_nothing() {
 /// leaves the directory as found: with nothing else for the open to do,
 /// and with a name for it to sweep, which it has not swept. The log's sync
 /// and the directory's, in the clear and under a cipher, over a store a
-/// life under a policy that syncs nothing left.
+/// life under a policy that syncs nothing left. Refused once, of an open that
+/// asks the device; one in doubt of it asks it then, and fails so where the
+/// directory's sync is refused again, having begun no file either
+/// (tests/doubt.rs refuses each of its calls once).
 #[test]
 fn an_open_that_cannot_sync_what_it_replayed_fails_and_leaves_the_directory_as_found() {
     for (name, opts, due) in [(
@@ -7464,12 +7591,11 @@ fn an_open_that_cannot_sync_what_it_replayed_fails_and_leaves_the_directory_as_f
         every(u32::MAX),
         "supdb.cipher.tmp",
     )])) {
-        for (what, words) in [
-            ("log", "the open could not make durable wal-"),
-            (
-                "directory",
-                "the open could not make durable the directory that names the log",
-            ),
+        let directory = "the open could not make durable the directory that names the log";
+        for (what, words, doubt) in [
+            ("log", "the open could not make durable wal-", false),
+            ("directory", directory, false),
+            ("directory", directory, true),
         ] {
             for planted in [false, true] {
                 let d = scratch(name);
@@ -7500,21 +7626,27 @@ fn an_open_that_cannot_sync_what_it_replayed_fails_and_leaves_the_directory_as_f
                         a_dir_sync(w, p)
                     };
                     if armed && hit {
-                        armed = false;
+                        armed = doubt;
                         return Some(libc::EIO);
                     }
                     None
                 }));
-                let tag = format!("{name}, the {what}'s sync, planted: {planted}");
+                let tag = format!("{name}, the {what}'s sync, planted: {planted}, {doubt}");
                 let always = Options {
                     sync: SyncPolicy::Always,
+                    open_in_doubt: doubt,
                     ..opts.clone()
                 };
                 let e = match Db::open(&d, always) {
                     Ok(_) => panic!("{tag}: opened"),
                     Err(e) => e.to_string(),
                 };
-                assert_eq!(s.faults(), 1, "{tag}: premise, one sync failed");
+                let asked = if doubt && !name.contains("cipher") {
+                    2
+                } else {
+                    1
+                };
+                assert_eq!(s.faults(), asked, "{tag}: premise, a sync failed");
                 assert!(e.contains(words), "{tag}: {e}");
                 let after = files_of(&d);
                 assert!(
@@ -9165,14 +9297,15 @@ struct LivesCut {
 /// leaves it, and the last by a power cut after its last commit returned,
 /// which keeps what a sync covered and nothing else. The store reopened
 /// holds a prefix of the commits. An open lays what it replays in its live
-/// table, or (`serve`) serves the log where it lies.
+/// table, or serves the log where it lies, and asks the device for it, or is
+/// in doubt of it (`(serve, doubt)`).
 fn lives_cut(
     name: &str,
     n: u32,
     lives: &[usize],
     ordered: bool,
     records: usize,
-    serve: bool,
+    (serve, doubt): (bool, bool),
 ) -> LivesCut {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
@@ -9181,6 +9314,7 @@ fn lives_cut(
         // above every key of an empty store.
         direct_puts: ordered,
         found_log_bytes: if serve { 0 } else { usize::MAX },
+        open_in_doubt: doubt,
         ..every(n)
     };
     let total: usize = lives.iter().sum();
@@ -9198,6 +9332,8 @@ fn lives_cut(
                 .filter(|l| l.contains("sync ") && l.contains("/wal-"))
                 .count();
             served += db.seal_waits().found_logs;
+            let in_doubt = db.seal_waits().doubted > 0;
+            assert_eq!(in_doubt, doubt && !ordered, "{name}: premise: in doubt");
         }
         steps.clear();
         for _ in 0..commits {
@@ -9262,7 +9398,8 @@ fn lives_cut(
 /// The count is of commits and not of their records: a history whose
 /// commits hold three records each syncs where one of single records
 /// does, and no sooner. And it is the same whether an open lays the log
-/// it found in its live table or serves it where it lies.
+/// it found in its live table or serves it where it lies; but one in doubt of
+/// the device counts only the commits no page of the log says a sync covered.
 #[test]
 fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
     const N: u32 = 8;
@@ -9291,12 +9428,14 @@ fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
                 lives.push(c.min(left));
                 left -= c.min(left);
             }
-            for serve in [false, true] {
-                // A run is taken as it is whatever becomes of the log.
-                if ordered && serve {
+            for (serve, doubt) in [(false, true), (true, true), (false, false), (true, false)] {
+                // A run is taken as it is whatever becomes of the log, and
+                // synced by the open that finds it.
+                if ordered && (serve || !doubt) {
                     continue;
                 }
-                let got = lives_cut(name, N, &lives, ordered, records, serve);
+                let name = &format!("{name}{}", if doubt { "" } else { "-asked" });
+                let got = lives_cut(name, N, &lives, ordered, records, (serve, doubt));
                 assert_eq!(
                     got.served,
                     if serve { lives.len() as u64 - 1 } else { 0 },
@@ -9318,23 +9457,31 @@ fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
                         "{name}: premise: no open synced a file of the log"
                     );
                     replaying_opens += lives.len() - 1;
-                    // The count, kept here as the store keeps it: an open
-                    // counts every commit its log holds, since it cannot
-                    // tell which of them a sync of another life covered, and
-                    // a commit that brings the count to n syncs and starts
-                    // it again. The loss is the commits since the last such
-                    // sync, and that sync reaches the file they are in.
+                    // The count, kept here as the store keeps it. An open that
+                    // asks the device counts every commit its log holds, since
+                    // it does not tell which of them a sync of another life
+                    // covered, and goes on in the one file; one in doubt counts
+                    // those behind the last that a page of the log says a sync
+                    // covered, and begins a file behind them. A commit that
+                    // brings the count to n syncs and starts it again. The loss
+                    // is the commits since the last such sync, and that sync
+                    // reaches every file they are in, and no other.
                     let (mut count, mut done, mut unsynced) = (0, 0, 0);
-                    let mut synced_last = false;
+                    let mut file = 0;
+                    let mut owed = std::collections::BTreeSet::new();
+                    let mut reached = owed.clone();
                     for (k, &c) in lives.iter().enumerate() {
                         if k > 0 {
-                            count = done;
+                            count = if doubt { unsynced } else { done };
+                            file += usize::from(doubt && unsynced > 0);
                         }
                         for _ in 0..c {
                             (count, done, unsynced) = (count + 1, done + 1, unsynced + 1);
-                            synced_last = count >= n;
-                            if synced_last {
+                            owed.insert(format!("wal-{file:08}"));
+                            reached.clear();
+                            if count >= n {
                                 (count, unsynced) = (0, 0);
+                                reached = std::mem::take(&mut owed);
                             }
                         }
                     }
@@ -9343,11 +9490,16 @@ fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
                         "{name}: lives {lives:?}: the commits lost, and the count's"
                     );
                     let last = got.steps.last().expect("a commit");
+                    let synced: std::collections::BTreeSet<_> = last
+                        .iter()
+                        .filter(|l| l.contains("fdatasync "))
+                        .filter_map(|l| l.rsplit('/').next())
+                        .filter(|n| n.starts_with("wal-"))
+                        .map(str::to_owned)
+                        .collect();
                     assert_eq!(
-                        last.iter()
-                            .any(|l| l.contains("fdatasync ") && l.ends_with("/wal-00000000")),
-                        synced_last,
-                        "{name}: lives {lives:?}: commit {cut}'s sync of wal-00000000: {last:?}"
+                        synced, reached,
+                        "{name}: lives {lives:?}: what commit {cut} synced: {last:?}"
                     );
                 }
             }
@@ -9367,8 +9519,14 @@ fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
     // The controls, one life: seven commits and a cut lose seven, with no
     // sync an open's count could have brought forward, and the eighth
     // syncs them.
-    assert_eq!(lives_cut("lives-7", N, &[7], false, 1, false).lost, 7);
-    assert_eq!(lives_cut("lives-8", N, &[8], false, 1, false).lost, 0);
+    assert_eq!(
+        lives_cut("lives-7", N, &[7], false, 1, (false, true)).lost,
+        7
+    );
+    assert_eq!(
+        lives_cut("lives-8", N, &[8], false, 1, (false, true)).lost,
+        0
+    );
 }
 
 /// The asks of the trail for the pages of files whose names begin with
@@ -9426,6 +9584,9 @@ fn an_open_asks_back_every_page_a_failed_sync_lost_and_few_that_one_covered() {
                     direct_puts: runs,
                     // No seal, whose segment would hold what the log lost.
                     seal_bytes: 4 << 20,
+                    // An open in doubt of the device asks it for nothing, and
+                    // the first sync does (tests/doubt.rs).
+                    open_in_doubt: false,
                     ..o.clone()
                 };
                 let s = cutfs::watch(&[&d]);

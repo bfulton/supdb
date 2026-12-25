@@ -282,6 +282,64 @@ impl Db {
             || self.unframed_to > self.shared.log_covered.load(AtomicOrdering::Acquire)
     }
 
+    /// What the open read of the log in doubt let go where a segment holds it
+    /// by now, and the pages it was kept on with it (`Doubted`).
+    pub(super) fn doubt_trim(&mut self) {
+        let covered = self.shared.log_covered.load(AtomicOrdering::Acquire);
+        if self.doubted.as_mut().is_some_and(|d| !d.trim(covered)) {
+            self.doubted = None;
+        }
+    }
+
+    /// The slot the open took of a store in doubt, where no page of the log
+    /// speaks for what it covers, waited for until the segment work's thread
+    /// has held the device to it (`Maint::slots_owed_synced`): the commits
+    /// below its sequence may be on the device by that slot alone, and every
+    /// word of this life's that a commit is durable says it of them too. The
+    /// failure kept where that thread found the slot is not to be had.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn slot_awaited(&mut self) -> Result<()> {
+        let Some((slot, seq)) = self.slot_unasked else {
+            return Ok(());
+        };
+        let shared = self.shared.clone();
+        let waiting = shared.room_wakers.enter();
+        loop {
+            waiting.arm();
+            if shared.slot_synced[slot].load(AtomicOrdering::Acquire) >= seq {
+                break;
+            }
+            if shared.seal_wedged.load(AtomicOrdering::Acquire) {
+                return Err(self.keep_wedged());
+            }
+            waiting.count_park();
+            let floor = waiting.floor();
+            self.r.unlent(|| std::thread::park_timeout(floor));
+        }
+        self.slot_unasked = None;
+        Ok(())
+    }
+
+    /// `f`, the log file at `p` that was left loose, synced. And where the open
+    /// read commits of it in doubt, which no segment has come to hold since, the
+    /// device held to what it read (`DoubtedFile::synced`).
+    fn loose_synced(&mut self, f: &vault::File, p: &Path) -> Result<()> {
+        let read = self.doubted.as_deref().and_then(|d| d.of(p));
+        let Some(read) = read else {
+            return f.sync_data_at(p);
+        };
+        let anew = read.synced(f)?;
+        SealCounts::add(&self.shared.seal_counts.doubt_asked, 1);
+        SealCounts::add(&self.shared.seal_counts.doubt_anew, u64::from(anew));
+        // Made anew under the name of a file that a landing had retired just
+        // before, which nothing would come to remove.
+        if anew && self.shared.covered_retired(p) {
+            let _ = vault::remove_file(p);
+        }
+        Ok(())
+    }
+
     /// The log's held batches that a manifest on the device covers,
     /// dropped unwritten (`Wal::drop_covered`, `Shared::log_covered`).
     pub(super) fn log_trim(&mut self) {
@@ -363,6 +421,7 @@ impl Db {
         // refuse a batch of this one's, and its header is to say what
         // this file was left with (`SyncPolicy::Explicit`).
         self.log_trim();
+        self.doubt_trim();
         if let Err(e) = self.wal.spill() {
             return Err(self.wal_write_failed(e));
         }
@@ -455,14 +514,15 @@ impl Db {
     /// new file, then the runs of ordered ingest that closed loose, each
     /// file synced and the directory once for the temp names no barrier
     /// has promised, then the files loose rotations closed, each synced
-    /// and forgotten, then the live file's header chained, since nothing
-    /// before it is loose any more, and the live file itself; `unsynced`
-    /// starts over. A loose file a landing has retired meanwhile is
-    /// covered by a durable segment, and its absence is no error; a loose
-    /// run whose segment has landed is synced again for nothing, and its
-    /// temp name, gone, asks for no barrier. The runs are forgotten
-    /// together and only once the barrier is through. A sync of any of
-    /// them that fails is kept (`Db::lost`), never retried: every call
+    /// and forgotten, and those the open read in doubt of the device among them
+    /// held to what it read (`loose_synced`), then the live file's header
+    /// chained, since nothing before it is loose any more, and the live file
+    /// itself; `unsynced` starts over. A loose file a landing has retired
+    /// meanwhile is covered by a durable segment, and its absence is no
+    /// error; a loose run whose segment has landed is synced again for
+    /// nothing, and its temp name, gone, asks for no barrier. The runs are
+    /// forgotten together and only once the barrier is through. A sync of any
+    /// of them that fails is kept (`Db::lost`), never retried: every call
     /// after it answers the kept error.
     pub(super) fn sync_wal(&mut self) -> Result<()> {
         // A wait on the device, in an operation that is pinned through it
@@ -473,6 +533,10 @@ impl Db {
         // builders and the merges beside a burst waited out the cache
         // behind every fdatasync of the log.
         let _io = self.r.unlend();
+        if self.slot_unasked.is_some() {
+            self.slot_awaited()?;
+        }
+        self.doubt_trim();
         self.wal_dir_barrier()?;
         // A run that closed loose is older than the live log, and its sync
         // is kept as the log's is where it fails (`Db::lost`): a sync of a
@@ -509,7 +573,7 @@ impl Db {
                             "injected: a loose log file's fdatasync failed",
                         ))
                     } else {
-                        f.sync_data_at(&p)
+                        self.loose_synced(&f, &p)
                     };
                     if let Err(e) = r {
                         return Err(self.keep_lost(e));
@@ -529,6 +593,7 @@ impl Db {
             }
             self.loose_wals.remove(0);
         }
+        self.doubted = None;
         self.wal.chain(&mut self.wal_trace)?;
         // What the log holds written first (`SyncPolicy::Explicit`), less
         // what a durable segment covers, which the commit every caller has
@@ -598,7 +663,8 @@ impl Db {
 
     /// Whether anything written before the run in progress is behind no
     /// sync: frames of the live log file, a name owed its barrier, a file
-    /// of the log or a run that closed loose. Not the live header's word
+    /// of the log or a run that closed loose, or the slot an open took in doubt
+    /// (`slot_awaited`). Not the live header's word
     /// that a file before it was left loose by itself: every file and run
     /// it can be the word of is on a list here until a sync has covered
     /// it, and one an open found covered by its slot owes nothing; the
@@ -615,6 +681,7 @@ impl Db {
             || self.wal_dir_unsynced
             || !self.loose_wals.is_empty()
             || !self.loose_runs.is_empty()
+            || self.slot_unasked.is_some()
     }
 
     /// The directory fsync a rotation owes its new file, paid once: a

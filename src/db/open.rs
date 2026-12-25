@@ -961,6 +961,8 @@ impl Db {
                 closed_wals: Vec::new(),
                 torn: None,
                 loose_wals: Vec::new(),
+                doubted: None,
+                slot_unasked: None,
                 loose_wal_files: Vec::new(),
                 loose_runs: Vec::new(),
                 drain_run: None,
@@ -1121,8 +1123,8 @@ impl Db {
     /// directory with no segments and only a WAL is a store killed before
     /// its first seal, and it opens -- the brief's P-E. An open is also how
     /// a store that kept a failed sync of its log or of an ordered run's
-    /// file answers commits again (`SyncPolicy`): it reads what the device
-    /// holds, the run's file to its last commit marker. So is a store whose
+    /// file answers commits again (`SyncPolicy`): it reads what the log's
+    /// files hold, and the run's to its last commit marker. So is a store whose
     /// seal failed to make its segments durable: no manifest named them,
     /// and the open replays the log that holds their writes and recovers a
     /// run's from its temp name.
@@ -1131,10 +1133,18 @@ impl Db {
     /// is not taken as durable: after a process kill it is read out of the
     /// page cache, where a power cut can still take it, so the first
     /// `sync` or `flush` after an open that replayed frames makes them
-    /// durable as it would frames committed since. A log file that begins
-    /// with a sector of zeroes, the first page of a file no sync ever
-    /// covered and a power cut lost, is a log with nothing in it; a header
-    /// that is neither a log's nor zeroes over its first sector is refused.
+    /// durable as it would frames committed since. The page cache may even
+    /// hold what the device has refused, and a sync would answer `Ok` over it:
+    /// so what no page of the log says a sync covered the open reads from
+    /// memory of its own (`Options::open_in_doubt`), and that first `sync` or
+    /// `flush`, or the first commit that syncs, holds the device to it, and
+    /// makes the file anew where the two differ. Under a cipher, beside a run
+    /// and where the open has something to write before it returns, it has
+    /// the device take the log's files and reads them back from there first.
+    /// A log file that begins with a sector of zeroes, the first page of a
+    /// file no sync ever covered and a power cut lost, is a log with nothing
+    /// in it; a header that is neither a log's nor zeroes over its first
+    /// sector is refused.
     ///
     /// The manifest slots are read out of the page cache too, and both
     /// are fdatasynced as the open found them before any file the slot it
@@ -1148,20 +1158,24 @@ impl Db {
     ///
     /// No caller waits for either where the segment work has a thread
     /// (`Options::publish_in_background`), in a store of files in the
-    /// clear, but for the slot it takes where that slot covers commits that
-    /// no page of the log says are on the device: the thread syncs both slots
-    /// before anything else it does, and then removes what nothing names. A sync there that fails is the
-    /// answer of the store's next commit, `sync`, `flush` and `settle` and
-    /// of every one after, as a publish's is, with every file left as the
-    /// open found it. The open syncs them itself, and answers that failure,
+    /// clear: the thread syncs both slots before anything else it does, and
+    /// then removes what nothing names. Where the slot the open takes covers
+    /// commits that no page of the log says are on the device, the first
+    /// `sync`, `flush` or commit that syncs waits for that, and an open that
+    /// has the device take the log syncs that slot itself. A sync there that
+    /// fails is the answer of the store's next commit, `sync`, `flush` and
+    /// `settle` and of every one after, as a publish's is, with every file left
+    /// as the open found it. The open syncs them itself, and answers that failure,
     /// where it takes a run or writes a slot, and removes what it found
     /// itself where the file system is short of room.
     ///
     /// Where the log's last file ends in a batch that never committed, or in
-    /// room a writer kept ahead of its commits, what this life commits goes
-    /// to a new file behind it, and the same thread cuts the old one to its
-    /// last commit. Where the new file cannot be made, for want of a block,
-    /// the open cuts the old one itself, and this life goes on in it.
+    /// room a writer kept ahead of its commits, or no page of the log says
+    /// that a sync covered all it holds, what this life commits goes to a new
+    /// file behind it. The same thread cuts the old one to its last commit,
+    /// but where the first sync is yet to hold the device to it. Where the
+    /// new file cannot be made, for want of a block, the open has the device
+    /// take the log and cuts the old one itself, and this life goes on in it.
     ///
     /// The open removes and writes nothing until the slot it takes is held
     /// to the directory, and refuses, with every file left as it found it,
@@ -1190,7 +1204,89 @@ impl Db {
     ///
     /// Options are refused as `Db::create` refuses them, before the
     /// directory is read.
-    pub fn open(dir: &Path, mut opts: Options) -> crate::Result<Db> {
+    pub fn open(dir: &Path, opts: Options) -> crate::Result<Db> {
+        // In doubt of the device where the store lets it be, and whatever such
+        // an open answers but a store is not its last word: a slot or a log
+        // file that does not read as it should may be the page cache's fault
+        // alone. No key is copied for it.
+        if opts.open_in_doubt && matches!(opts.encryption, Encryption::None) {
+            let mut doubted = false;
+            let answer = Db::open_as(dir, opts.clone(), Some(&mut doubted));
+            if answer.is_ok() || !doubted {
+                return answer;
+            }
+        }
+        Db::open_as(dir, opts, None)
+    }
+
+    /// The bytes of the log where an open of the store in `dir` may take the
+    /// log's files and the slots as the page cache has them and ask the device
+    /// nothing of them (`Options::open_in_doubt`), by the names the directory
+    /// lists and the files' lengths alone: what the slots then read as may say
+    /// no yet (`Db::open_as`), and the memory there is.
+    ///
+    /// Not of a store a run of ordered ingest was left in, whose piece the open
+    /// finishes and names in a slot before it returns; nor of one that has a
+    /// guard or the mark of a directory failure to act on, which the open does
+    /// before it has walked the log; nor where the segment work is the
+    /// writer's own, and what the open owes the slots is owed before it returns;
+    /// nor where the live table may be made again from the log's files
+    /// (`Options::put_in_place`). And not where it would gain nothing: of a
+    /// log that holds nothing but its files' headers, or no page of whose end is
+    /// in the page cache, which was read from the device by whoever reads it, or
+    /// of one on a filesystem that is memory; or cost too much, of as many files
+    /// as an open is to leave (`OPEN_LOGS`) or of more bytes than it notes
+    /// (`FOUND_LOG_MAX`). Nor where the threads that walk the log would call
+    /// into a kernel an emulator stands in for (`supdb_emulated`).
+    fn may_doubt(dir: &Path, opts: &Options, names: &[String]) -> Option<u64> {
+        /// Of the last log file, what is looked at in the page cache.
+        const END: u64 = 256 << 10;
+        if !cfg!(target_os = "linux")
+            || cfg!(supdb_emulated)
+            || !opts.open_in_doubt
+            || !opts.publish_in_background
+            || opts.put_in_place
+            || vault::under(dir).is_some()
+        {
+            return None;
+        }
+        let len = |n: &str| vault::len(dir.join(n)).unwrap_or(u64::MAX);
+        let mut listed = names.to_vec();
+        listed.sort_unstable();
+        let logs = Db::log_ids(&listed);
+        let log_len = logs
+            .iter()
+            .map(|&id| vault::len(Db::wal_path(dir, id)).unwrap_or(FOUND_LOG_MAX))
+            .fold(0, u64::saturating_add);
+        let headers = (logs.len() * (WAL_MAGIC.len() + WAL_PAGE_HEAD)) as u64;
+        let may = !listed.iter().any(|n| {
+            n.ends_with(vault::GUARD_SUFFIX)
+                || n == DIR_LOST_MARK
+                || Db::cov_range(n).is_some()
+                || n.starts_with("direct-") && n.ends_with(".tmp") && len(n) > 0
+        }) && MANIFEST_SLOTS
+            .iter()
+            .all(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_ok())
+            && logs.len() < OPEN_LOGS
+            && (headers + 1..FOUND_LOG_MAX).contains(&log_len)
+            && logs.last().is_some_and(|&id| {
+                vault::open(Db::wal_path(dir, id)).is_ok_and(|f| f.end_cached(END))
+            });
+        may.then_some(log_len)
+    }
+
+    /// The answer of an open in doubt (`Options::open_in_doubt`) that came to
+    /// something it can only go on from with what the device holds: `open`
+    /// begins again and asks it.
+    #[cold]
+    fn asks_the_device(what: &str) -> crate::Error {
+        crate::Error::from(err(&format!("the open asks the device: {what}")))
+    }
+
+    /// `open`, once. Where it is given somewhere to say so, it may take the
+    /// log and the slots as the page cache has them (`Db::may_doubt`), and
+    /// says whether it did.
+    fn open_as(dir: &Path, mut opts: Options, doubted: Option<&mut bool>) -> crate::Result<Db> {
         check_options(&mut opts)?;
         let dir = &std::path::absolute(dir)?;
         // No directory: no store, said as an open says it of an empty one,
@@ -1294,8 +1390,37 @@ impl Db {
         // version 2 or 1, gets both slots rewritten in this version below,
         // since a reader of those versions skips a slot it cannot parse for
         // one it can, and would take the older state for the store.
-        let mut heard = Db::from_device(dir)?;
+        let names = vault::names(dir)?;
+        // The platform's one reading for the whole open (`Platform`), taken here
+        // where the log is held to it: what is read of it in doubt is kept in
+        // memory for as long as it is, which is let be of a quarter of what
+        // there is, as the bytes of a log are (`Shared::log_room`).
+        let mut reading = None;
+        let doubt = doubted.is_some()
+            && Db::may_doubt(dir, &opts, &names).is_some_and(|log| {
+                let reading = reading.insert(Platform::read(&opts));
+                log <= Db::resolve_log_room(&opts, Platform::Read(reading))
+            });
+        if let Some(d) = doubted {
+            *d = doubt;
+        }
+        let mut heard = Db::from_device(dir, names, doubt)?;
         let (mut slots, slot_files) = manifest_read_all(dir)?;
+        // Slots the open goes by unasked: both whole, or one beside a file
+        // nothing was written to yet, which say of every segment that it is on
+        // the device, in the layout this release writes.
+        if doubt {
+            let unwritten = slot_files.iter().flatten().filter(|(_, b)| b.is_empty());
+            if slots.len() + unwritten.count() != 2
+                || slots
+                    .iter()
+                    .any(|m| m.format != STORE_FORMAT || !m.pending.is_empty())
+            {
+                return Err(Db::asks_the_device(
+                    "a manifest slot is not whole and plain",
+                ));
+            }
+        }
         // Every slot's version, the older one's too: a slot a newer release
         // wrote is refused whichever slot is the newest, before anything
         // below changes the directory.
@@ -1353,7 +1478,7 @@ impl Db {
             || (slots.is_empty()
                 && slot_files[1 - manifest.slot]
                     .as_ref()
-                    .is_some_and(|f| f.len().is_ok_and(|n| n > 0)));
+                    .is_some_and(|(f, _)| f.len().is_ok_and(|n| n > 0)));
         // Both slots owed an fdatasync before anything unlinks a file the slot
         // read does not name or writes over the other (`SlotsRead`). Paid here
         // where the segment work is the writer's own, and by a store whose
@@ -1376,6 +1501,7 @@ impl Db {
         let take = std::mem::take::<bool>;
         let mut slots_owed = SlotsRead {
             files: slot_files,
+            doubted: doubt,
             taken: manifest.slot,
             seq: manifest.seq,
             fail: [opts.fail_open_slot_sync(), opts.fail_open_other_slot_sync()],
@@ -1593,6 +1719,9 @@ impl Db {
             || (held.is_none() && listed.iter().any(|n| n == DIR_LOST_MARK))
             || (runs_stand && !strays.is_empty())
             || held.as_ref().is_some_and(|h| h.vault().sweep_due());
+        if doubt && (acts || runs_stand) {
+            return Err(Db::asks_the_device("something is to be written first"));
+        }
         // The slots durable before the first of either.
         if acts || runs_stand {
             slots_owed.sync(dir, &mut synced)?;
@@ -1618,11 +1747,13 @@ impl Db {
             runs_stand,
             place,
             expect_seq,
-            sync_replays.then_some(&mut replays),
+            (sync_replays && !doubt).then_some(&mut replays),
         )?;
         // What the walk found the replay will apply is made durable here,
         // before the open removes or writes anything: a sync that fails
-        // leaves the directory as found.
+        // leaves the directory as found. In doubt of the device the replay
+        // itself finds what of it needs a sync, and nothing is removed or
+        // written ahead of that one.
         let mut log_synced: Vec<u64> = Vec::new();
         // Each sync of a log file this open makes, with the length it
         // covered, for a test's trace (`Db::trace_wal_syncs`): made before
@@ -1631,6 +1762,7 @@ impl Db {
         Wal::sync_replayed(
             dir,
             &replays,
+            None,
             &mut log_synced,
             &mut open_synced,
             &mut wal_opened,
@@ -1873,6 +2005,7 @@ impl Db {
             Wal::sync_replayed(
                 dir,
                 &chain,
+                None,
                 &mut log_synced,
                 &mut open_synced,
                 &mut wal_opened,
@@ -1998,8 +2131,7 @@ impl Db {
                 behind.push(dir.join(name));
             }
         }
-        // The platform's one reading for the whole open (`Platform`).
-        let reading = Platform::read(&opts);
+        let reading = reading.unwrap_or_else(|| Platform::read(&opts));
         let platform = Platform::Read(&reading);
         let block_pool: TablePool = (
             opts.block_pool(platform),
@@ -2070,6 +2202,7 @@ impl Db {
         // number is not the one after the record before it begins a
         // batch.
         let mut replayed_commits: Vec<u32> = Vec::with_capacity(wal_ids.len());
+        let mut covered_commits = 0u32;
         let mut last_seq: Option<u64> = None;
         // The numbers the pieces of runs taken at an open hold, here or
         // above: no frame has them, and none is missing.
@@ -2119,7 +2252,7 @@ impl Db {
             .map(|&id| vault::len(Db::wal_path(dir, id)).unwrap_or(0))
             .sum();
         let mut found = (held.is_none()
-            && (opts.found_log_bytes as u64..FOUND_LOG_MAX).contains(&log_len))
+            && (doubt || (opts.found_log_bytes as u64..FOUND_LOG_MAX).contains(&log_len)))
         .then(|| {
             let shape = opts.block_shape(&block_pool);
             let notes = FoundLog::new(shape.seed);
@@ -2141,6 +2274,26 @@ impl Db {
             }
             std::io::Result::Ok(())
         };
+        // In doubt of the device, what the log holds from the greatest sequence
+        // on that one of its pages names is read from pages of the process's own
+        // (`Doubted`): only a sync of the log can have laid a word past what the
+        // slot covers, and that sync covered every file up to there. Where no
+        // page names more than the slot covers nothing is known of any of them,
+        // and all of each is, since a walk comes to what lies past the slot
+        // through what lies before it. Asked of every file ahead of the walk of
+        // the first: they are mapped here, for the walk to go on from.
+        let mut left: Vec<Option<LogMap>> = Vec::new();
+        let mut most = 0;
+        if doubt {
+            for &id in &wal_ids {
+                let log = LogMap::left(&Db::wal_path(dir, id), true)?;
+                if let Some(log) = &log {
+                    most = most.max(log.named_at_ends(id)?);
+                }
+                left.push(log);
+            }
+        }
+        let doubt_from = doubt.then_some(if most > sealed { most } else { 0 });
         for (i, &id) in wal_ids.iter().enumerate() {
             let walk = Wal::walk_of(place, i.checked_sub(1).map(|b| wal_ids[b]), id, &mut link)?;
             if matches!(walk, LogWalk::Covered) {
@@ -2156,11 +2309,25 @@ impl Db {
             #[cfg(feature = "cipher")]
             let had = filled.len();
             let path = Db::wal_path(dir, id);
-            let (next, valid, ended) = match (&mut found, LogMap::open(&path)?) {
+            let log = match left.get_mut(i) {
+                Some(log) => log.take(),
+                None => LogMap::left(&path, false)?,
+            };
+            let (next, valid, ended) = match (&mut found, log) {
                 (Some((_, f)), Some(log)) => {
                     vault::note("replay", &path);
-                    let told = f.read(&path, log, id, from, first, &run_firsts, &mut run_held)?;
+                    let told = f.read(
+                        &path,
+                        log,
+                        id,
+                        from,
+                        doubt_from,
+                        first,
+                        &run_firsts,
+                        &mut run_held,
+                    )?;
                     commits = told.commits;
+                    covered_commits = covered_commits.saturating_add(told.covered);
                     stale_deletes += told.stale;
                     named = named.max(told.named);
                     if told.most > replay_max {
@@ -2267,6 +2434,17 @@ impl Db {
         // A store behind the mark the caller holds, where no walk ahead of
         // the replay was made to say so (`log_named_past_runs`).
         Wal::behind_mark(from, expect_seq)?;
+        // What of the log no sync is known to have covered, where the device
+        // was not asked for it (`Doubted`). A log that ended at a file's start
+        // or in a file with no header is not gone on from without asking, nor
+        // is one whose pages name more than they did as the walk began.
+        let mut doubted = None;
+        if let (true, Some((_, f))) = (doubt, &mut found) {
+            if log_ended || !unread.is_empty() || named > most.max(sealed) {
+                return Err(Db::asks_the_device("the log is not whole"));
+            }
+            doubted = f.doubted().map(Box::new);
+        }
         // A test's liar: the open leaves the live log's tail past where its
         // walk ended, so that this life appends behind it (`KEEP_TAIL`).
         #[cfg(test)]
@@ -2302,6 +2480,22 @@ impl Db {
             && wal_ids.len() < OPEN_LOGS
             && (manifest.has_log || wal_ids != [0]);
         let mut begins = may_begin && torn.is_some();
+        // In doubt of the device this life goes on in the last file only where
+        // a sync of the log covered all it holds, by the log's own word: a page
+        // it would append to may otherwise be one the device refused, and
+        // written again in place such a page may read as zeroes after a sync
+        // that answered `Ok` (`vault::from_device`). A word that is no more than
+        // the slot covers says nothing of the log's pages; and only a file that
+        // holds a batch was written by the life whose word it is.
+        if doubt {
+            begins = doubted.is_some()
+                || named <= sealed
+                || torn.is_some()
+                || applied.last() != Some(&true);
+            if begins && !may_begin {
+                return Err(Db::asks_the_device("no log file is to be begun"));
+            }
+        }
         // The records noted are read where they lie from here on where they
         // come to enough to be worth it, the files' lengths aside. Laid where
         // they do not, as the walk would have laid them. This life goes on in
@@ -2338,7 +2532,12 @@ impl Db {
         // commits past the last sync as `SyncPolicy::EveryN` counts them, and
         // what `SyncPolicy::Always` promises of the commits read. A slot the
         // log speaks for is left to the segment work's thread (`SlotsRead`).
-        if named < sealed {
+        // In doubt this one is too, but under `SyncPolicy::Always`, and what
+        // would rest on it says less until the first sync, which waits for that
+        // thread to have come to it (`Db::slot_awaited`).
+        let slot_unasked =
+            (doubt && !sync_replays && named < sealed).then_some((manifest.slot, manifest.seq));
+        if named < sealed && slot_unasked.is_none() {
             slots_owed.sync_taken(dir, &mut synced)?;
         }
         // What the replay applied it read back, out of the page cache as
@@ -2351,20 +2550,30 @@ impl Db {
         // or where nothing was applied; and not the file the log ends in
         // where a torn tail behind its last commit is cut off below, and
         // synced there, once.
+        // In doubt of the device, the files that hold what no sync is known to
+        // have covered, and the device held to what the walk read of each: past
+        // here nothing of this open is in doubt.
+        let mut asked = (0, 0);
         if sync_replays {
+            let doubted = doubted.take();
             let replayed: Vec<u64> = wal_ids
                 .iter()
                 .zip(&applied)
-                .filter(|&(&id, &a)| a && (begins || Some(id) != torn))
+                .filter(|&(&id, &a)| match &doubted {
+                    Some(d) => d.of(&Db::wal_path(dir, id)).is_some(),
+                    None => a && !doubt && (begins || Some(id) != torn),
+                })
                 .map(|(&id, _)| id)
                 .collect();
-            Wal::sync_replayed(
+            let anew = Wal::sync_replayed(
                 dir,
                 &replayed,
+                doubted.as_deref(),
                 &mut log_synced,
                 &mut open_synced,
                 &mut wal_opened,
             )?;
+            asked = (doubted.map_or(0, |d| d.files.len() as u64), anew);
         }
         #[cfg(feature = "cipher")]
         for (id, end) in heads {
@@ -2390,17 +2599,31 @@ impl Db {
         // (`Db::sync_wal`). Synced alone, the live file's header would be
         // rewritten chained over files a power cut can still cut, and the
         // open after that cut would read the gap as a record lost.
-        let unsynced = |i: usize| applied[i] && !log_synced.contains(&wal_ids[i]);
+        // In doubt of the device those that hold what no sync is known to have
+        // covered, and no other: the rest is on it by the log's own word.
+        let unsynced = |i: usize| match &doubted {
+            _ if !doubt => applied[i] && !log_synced.contains(&wal_ids[i]),
+            Some(d) => d.of(&Db::wal_path(dir, wal_ids[i])).is_some(),
+            None => false,
+        };
         // The commits replay read back from files no sync of this open
         // covered, which `SyncPolicy::EveryN` counts as it counts the
         // commits this life writes: read back is not synced, so the count
         // runs across a process's death, and the n-th commit since the
-        // last sync syncs them with its own.
-        let replayed_unsynced = wal_ids
-            .iter()
-            .zip(&replayed_commits)
-            .filter(|&(id, _)| !log_synced.contains(id))
-            .fold(0u32, |n, (_, &c)| n.saturating_add(c));
+        // last sync syncs them with its own. Those a slot covers that is in
+        // doubt itself are among them, no more than the log's files hold: a file
+        // goes only once such a slot is on the device.
+        let replayed_unsynced = if doubt {
+            let covered = slot_unasked.map_or(0, |_| covered_commits);
+            let past = doubted.as_ref().map_or(0, |d| d.commits());
+            past.saturating_add(covered)
+        } else {
+            wal_ids
+                .iter()
+                .zip(&replayed_commits)
+                .filter(|&(id, _)| !log_synced.contains(id))
+                .fold(0u32, |n, (_, &c)| n.saturating_add(c))
+        };
         let mut loose_wals: Vec<PathBuf> = (0..(live_wal + usize::from(begins)).min(applied.len()))
             .filter(|&i| unsynced(i))
             .map(|i| Db::wal_path(dir, wal_ids[i]))
@@ -2639,8 +2862,10 @@ impl Db {
             .collect();
         // A header written now, for a file begun here, or over one replay
         // found without a header or with nothing behind another's, says
-        // whether a file before it is loose.
-        let kind = if loose_wals.is_empty() {
+        // whether a file before it is loose. So does one behind a slot no sync
+        // is known to have covered, which a power cut may give back older, over
+        // files it then does not cover.
+        let kind = if loose_wals.is_empty() && slot_unasked.is_none() {
             WAL_CHAINED
         } else {
             WAL_LOOSE
@@ -2652,9 +2877,12 @@ impl Db {
         // one commit a life never named one, and a record lost before its
         // last read as the log's end. A name behind no barrier yet, lost,
         // takes this header with it.
-        let durable = named.max(sealed);
+        let durable = match slot_unasked {
+            Some(_) => named,
+            None => named.max(sealed),
+        };
         let known = |loose: &[PathBuf]| {
-            if loose.is_empty() {
+            if loose.is_empty() && slot_unasked.is_none() {
                 from
             } else {
                 durable
@@ -2674,6 +2902,10 @@ impl Db {
             let known = known(&loose_wals);
             match Wal::open_append(&path, id, from, kind, true, known, None, 0) {
                 Ok(w) => fresh = Some(w),
+                Err(_) if doubt => {
+                    let _ = vault::remove_file(&path);
+                    return Err(Db::asks_the_device("a log file could not be begun"));
+                }
                 Err(_) => {
                     let _ = vault::remove_file(&path);
                     let live = Db::wal_path(dir, id - 1);
@@ -3236,8 +3468,14 @@ impl Db {
         )?;
         maint.spares = behind;
         maint.slots_owed = slots_owed;
+        // Not of a file in doubt, which the writer's first sync asks the device
+        // for (`Db::loose_synced`): a cut writes the page the last batch ends in,
+        // and between that sync and what it reads back the device would have what
+        // it reads in its own cache alone. Such a tail goes with its file.
         let torn = torn.filter(|_| begins).map(|id| (id, valid_len));
-        maint.tail = torn.map(|(id, len)| (Db::wal_path(dir, id), len));
+        maint.tail = torn
+            .map(|(id, len)| (Db::wal_path(dir, id), len))
+            .filter(|(p, _)| doubted.as_ref().is_none_or(|d| d.of(p).is_none()));
         maint.found_live = (!begins && live_wal < applied.len() && held.is_none())
             .then(|| Db::wal_path(dir, wal_id));
         if !maint.spares.is_empty() && (short || !r.opts.publish_in_background) {
@@ -3257,6 +3495,8 @@ impl Db {
             closed_wals: Vec::new(),
             torn,
             loose_wals,
+            doubted,
+            slot_unasked,
             loose_wal_files: Vec::new(),
             loose_runs: Vec::new(),
             drain_run: None,
@@ -3368,6 +3608,9 @@ impl Db {
         if db.found.is_some() {
             SealCounts::add(&db.shared.seal_counts.found_logs, 1);
         }
+        SealCounts::add(&db.shared.seal_counts.doubted, u64::from(doubt));
+        SealCounts::add(&db.shared.seal_counts.doubt_asked, asked.0);
+        SealCounts::add(&db.shared.seal_counts.doubt_anew, asked.1);
         Ok(db)
     }
 }

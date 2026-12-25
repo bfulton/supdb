@@ -187,14 +187,21 @@ fn uncommitted_tail_is_lost_whole_and_committed_state_survives() {
     assert_eq!(read_vec(&db, b"volatile"), Vec::<Vec<u8>>::new());
 }
 
+/// Where the header of the log's first page lies in its file. A sync names in
+/// it what it covered, behind itself (`Wal::sync`): of a crash inside a commit
+/// the file has the one from before.
+const FIRST_HEAD: std::ops::Range<usize> = 8..8 + 16;
+
 #[test]
 fn a_torn_tail_loses_its_batch_whole_and_earlier_batches_survive() {
     let d = scratch("torn");
+    let wal = d.join("wal-00000000");
     // The WAL's own window: these keys arrive in order and would go
     // straight into a segment, so the WAL path is held on its arm.
     let mut db = Db::create(&d, wal_arm()).unwrap();
     db.append(b"a", b"1");
     db.commit().unwrap();
+    let head = std::fs::read(&wal).unwrap()[FIRST_HEAD].to_vec();
     db.append(b"b", b"2");
     db.append(b"c", b"3");
     db.commit().unwrap();
@@ -208,10 +215,10 @@ fn a_torn_tail_loses_its_batch_whole_and_earlier_batches_survive() {
     // intact frame back; that was a partial batch replayed as whole. The
     // cut is from the log's tail and not the file's end, which runs on in
     // the zeros a pre-write leaves (`Options::wal_ahead_bytes`).
-    let wal = d.join("wal-00000000");
-    let f = std::fs::OpenOptions::new().write(true).open(&wal).unwrap();
-    f.set_len(tail - 3).unwrap();
-    drop(f);
+    let mut torn = std::fs::read(&wal).unwrap();
+    torn.truncate(tail as usize - 3);
+    torn[FIRST_HEAD].copy_from_slice(&head);
+    std::fs::write(&wal, torn).unwrap();
 
     let db = Db::open(&d, common::options()).unwrap();
     assert_eq!(
@@ -5761,12 +5768,14 @@ fn a_batch_without_its_commit_frame_is_lost_whole() {
     // at it, or inside its last record -- the whole batch is gone, and it
     // stays gone after the next commit rather than being adopted by it.
     let d = scratch("torn-batch");
+    let wal = d.join("wal-00000000");
     // The WAL's own window, on its arm; see `wal_arm`.
     let mut db = Db::create(&d, wal_arm()).unwrap();
     for i in 0..3u32 {
         db.append(format!("a{i}").as_bytes(), b"A");
     }
     db.commit().unwrap();
+    let head = std::fs::read(&wal).unwrap()[FIRST_HEAD].to_vec();
     for i in 0..3u32 {
         db.append(format!("b{i}").as_bytes(), b"B");
     }
@@ -5775,8 +5784,8 @@ fn a_batch_without_its_commit_frame_is_lost_whole() {
     drop(db);
     // Cut from the log's tail, not the file's end: the file runs on in the
     // zeros its pre-write left (`Options::wal_ahead_bytes`).
-    let wal = d.join("wal-00000000");
-    let full = std::fs::read(&wal).unwrap()[..tail].to_vec();
+    let mut full = std::fs::read(&wal).unwrap()[..tail].to_vec();
+    full[FIRST_HEAD].copy_from_slice(&head);
     for cut in [3usize, 17, 17 + 12] {
         let dd = scratch(&format!("torn-batch-{cut}"));
         for e in std::fs::read_dir(&d).unwrap() {
@@ -6346,8 +6355,10 @@ fn a_flipped_byte_anywhere_in_a_batch_loses_that_batch_and_the_ones_after() {
     // batch and every batch after it, and nothing before it. Every byte
     // offset of a three-batch WAL is flipped in turn.
     let d = scratch("flip");
+    let wal = d.join("wal-00000000");
     let mut db = Db::create(&d, common::options()).unwrap();
-    let mut ends = Vec::new();
+    // And the header of the log's first page, as each commit's sync left it.
+    let (mut ends, mut heads) = (Vec::new(), Vec::new());
     for b in 0u32..3 {
         for i in 0..4u32 {
             db.append(
@@ -6360,9 +6371,9 @@ fn a_flipped_byte_anywhere_in_a_batch_loses_that_batch_and_the_ones_after() {
         }
         db.commit().unwrap();
         ends.push(db.wal_durable().2 as usize);
+        heads.push(std::fs::read(&wal).unwrap()[FIRST_HEAD].to_vec());
     }
     drop(db);
-    let wal = d.join("wal-00000000");
     // The file runs on past the last batch in the zeros its pre-write
     // left (`Options::wal_ahead_bytes`); every byte of the batches is
     // flipped, with the zeros behind them as the log leaves them.
@@ -6374,7 +6385,11 @@ fn a_flipped_byte_anywhere_in_a_batch_loses_that_batch_and_the_ones_after() {
         tail < 4096,
         "premise: the three batches in the log's first page"
     );
-    for off in 8 + 16..tail {
+    // The header a commit's sync leaves names that commit. No sync covers it:
+    // a power cut may leave the one the commit's own write laid, which names
+    // the commits before.
+    let cases = [(3, &heads[2]), (2, &heads[1])];
+    for (off, (named, says)) in (FIRST_HEAD.end..tail).flat_map(|o| cases.map(|c| (o, c))) {
         let dd = scratch(&format!("flip-{off}"));
         for e in std::fs::read_dir(&d).unwrap() {
             let e = e.unwrap();
@@ -6383,24 +6398,24 @@ fn a_flipped_byte_anywhere_in_a_batch_loses_that_batch_and_the_ones_after() {
             }
         }
         let mut damaged = full.clone();
+        damaged[FIRST_HEAD].copy_from_slice(says);
         damaged[off] ^= 0x5a;
         std::fs::write(dd.join("wal-00000000"), &damaged).unwrap();
         // The batch that holds this byte, and so the number that survive.
         let survive = ends.iter().position(|&e| off < e).unwrap();
-        // A batch a later commit's page header names, changed, is refused:
-        // a sync covered it. The last batch, which no header names yet,
-        // reads as the log's end.
+        // A batch the page's header names, changed, is refused: a sync covered
+        // it. One it does not name reads as the log's end.
         let db = match Db::open(&dd, common::options()) {
             Ok(db) => db,
-            Err(e) if survive < 2 && e.to_string().contains("a durable commit is missing") => {
+            Err(e) if survive < named && e.to_string().contains("a durable commit is missing") => {
                 let _ = std::fs::remove_dir_all(&dd);
                 continue;
             }
             Err(e) => panic!("offset {off} (batch {survive} damaged): open refused the store: {e}"),
         };
         assert_eq!(
-            survive, 2,
-            "offset {off}: batch {survive}, which a header names, opened"
+            survive, named,
+            "offset {off}: batch {survive}, of {named} the header names, opened"
         );
         for b in 0u32..3 {
             for i in 0..4u32 {
@@ -23836,8 +23851,10 @@ fn holds_all(db: &Reader, want: &BTreeMap<Vec<u8>, Vec<Vec<u8>>>, state: &str) {
 /// A seal that keeps the WAL (`seal_rotates_wal` off) rotates nothing:
 /// the seal ends at the live file's sequence, a reopen replays the file
 /// from the manifest's covered sequence and finds nothing to replay, and
-/// the file rotates only once it passes `seal_bytes`, its unsynced frames
-/// left to the policy's next sync, retiring at the next seal's landing.
+/// a file rotates only once it passes `seal_bytes`, its unsynced frames
+/// left to the policy's next sync, retiring at the next seal's landing, and
+/// with it the file the reopen found, which no sync is known to have reached
+/// and nothing is written behind.
 #[test]
 fn a_seal_that_keeps_the_wal_retires_files_by_sequence() {
     let d = scratch("walseq-retire");
@@ -23880,10 +23897,10 @@ fn a_seal_that_keeps_the_wal_retires_files_by_sequence() {
         "the covered records are not replayed"
     );
     holds_all(&db, &want, "reopened over a WAL that spans the seal");
+    let found = wal_files(&d).len() - 1;
 
-    // Past `seal_bytes` of log -- the first phase's bytes are in the file
-    // still -- the commit rotates, leaving the file loose, while the
-    // memtable is well under the seal.
+    // Past `seal_bytes` of log the commit rotates, leaving the file loose,
+    // while the memtable is well under the seal.
     let levels = db.levels();
     let mut i = 3_000u32;
     while db.seal_waits().wal_rotations == 0 {
@@ -23902,7 +23919,11 @@ fn a_seal_that_keeps_the_wal_retires_files_by_sequence() {
     );
     assert_eq!(db.levels(), levels, "nothing sealed since the reopen");
     assert_eq!(db.unsealed_keys(), (i - 3_000) as usize);
-    assert_eq!(wal_files(&d).len(), 2, "the closed file and the live one");
+    assert_eq!(
+        wal_files(&d).len(),
+        found + 2,
+        "the closed file and the live one"
+    );
     // The next seal covers every record in the closed file, and its
     // landing retires it.
     db.seal().unwrap();

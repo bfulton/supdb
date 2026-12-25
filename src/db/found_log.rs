@@ -379,8 +379,12 @@ struct Noting<'a> {
     /// The sums as the last whole batch left them, the spill's pieces, and
     /// the length of the last.
     whole: (Sums, usize, usize),
-    /// The batches the walk applied a record of.
+    /// The batches the walk applied a record of, and those it applied none of,
+    /// which the slot covers.
     commits: u32,
+    covered: u32,
+    /// The bytes of the longest batch.
+    longest: usize,
     /// The memory the allocator would not give; nothing is noted past it.
     refused: Option<std::io::Error>,
 }
@@ -394,6 +398,8 @@ impl<'a> Noting<'a> {
             keys: Vec::new(),
             whole: (Sums::default(), 0, 0),
             commits: 0,
+            covered: 0,
+            longest: 0,
             refused: None,
         }
     }
@@ -538,9 +544,12 @@ impl Keeper for Noting<'_> {
     }
 
     #[inline(always)]
-    fn batch(&mut self, _: &[u8], _: usize) {
+    fn batch(&mut self, _: &[u8], bytes: usize) {
+        self.longest = self.longest.max(bytes);
         let now = &self.notes.sums;
-        self.commits += u32::from((now.len, now.stale) != (self.whole.0.len, self.whole.0.stale));
+        let applied = (now.len, now.stale) != (self.whole.0.len, self.whole.0.stale);
+        self.commits += u32::from(applied);
+        self.covered += u32::from(!applied);
         let spill = &self.notes.spill;
         self.whole = (*now, spill.len(), spill.last().map_or(0, Vec::len));
     }
@@ -584,8 +593,10 @@ pub(super) struct Told {
     pub(super) ended: bool,
     /// The greatest sequence a page header of the file names.
     pub(super) named: u64,
-    /// The commits applied, and the deletes passed over (`stale_delete`).
+    /// The commits applied, those the slot covers, and the deletes passed over
+    /// (`stale_delete`).
     pub(super) commits: u32,
+    pub(super) covered: u32,
     pub(super) stale: u64,
     /// The greatest key of a record applied; empty for none.
     pub(super) most: Vec<u8>,
@@ -713,6 +724,162 @@ thread_local! {
     pub(super) static AGAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The commits an open read of the log and no sync is known to have covered,
+/// in a store whose open asked the device nothing (`Options::open_in_doubt`):
+/// all the log holds from the greatest sequence on that a page of it names as
+/// durable, or all of it where that is no more than the slot taken covers.
+///
+/// A page of theirs may be one the device refused, which the cache holds
+/// clean: a sync of the file answers `Ok` over it, and it reads as the device
+/// had it before once the cache gives it up. So the walk read them from pages
+/// of the process's own, and what it read stays here until a segment holds it,
+/// or until the first sync that has to answer for it has held the device to it
+/// (`Db::sync_wal`; under `SyncPolicy::Always` the open's own,
+/// `Wal::sync_replayed`): the file synced, its pages given back to the kernel and
+/// read again, and the file made anew where they are something else. Until
+/// then a file of them is what a rotation that left it loose is
+/// (`Db::loose_wals`), and what this life commits goes to a file behind it
+/// whose header says so: a page written again where the first write of it
+/// failed may read as zeroes after a sync that answered `Ok`
+/// (`vault::from_device`), so none of theirs is.
+pub(super) struct Doubted {
+    /// By file, oldest first.
+    pub(super) files: Vec<DoubtedFile>,
+}
+
+/// What an open read of one log file and no sync is known to have covered
+/// (`Doubted`).
+pub(super) struct DoubtedFile {
+    pub(super) path: PathBuf,
+    /// How many commits it is, and the sequence they end below.
+    commits: u32,
+    end: u64,
+    /// Where it lies in the file, in pieces that adjoin, each on pages of the
+    /// process's own under the mapping beside it: from the start of the page the
+    /// first batch begins in to the end of the last.
+    read: Vec<(std::sync::Arc<LogMap>, std::ops::Range<usize>)>,
+    /// Every mapping of the file that stands, each of which lets the file's
+    /// pages go for the kernel to give them back.
+    maps: Vec<std::sync::Arc<LogMap>>,
+}
+
+impl Doubted {
+    /// How many commits they are.
+    pub(super) fn commits(&self) -> u32 {
+        self.files
+            .iter()
+            .fold(0, |n, f| n.saturating_add(f.commits))
+    }
+
+    /// Those of the file at `path`.
+    pub(super) fn of(&self, path: &Path) -> Option<&DoubtedFile> {
+        self.files.iter().find(|f| f.path == path)
+    }
+
+    /// The files let go that hold nothing past the sequence `covered`, which
+    /// segments on the device hold all below; whether any is left.
+    pub(super) fn trim(&mut self, covered: u64) -> bool {
+        self.files.retain(|f| f.end > covered);
+        !self.files.is_empty()
+    }
+}
+
+impl DoubtedFile {
+    /// A test's: where what was read of the file begins and ends in it.
+    #[cfg(test)]
+    pub(super) fn reach(&self) -> (usize, usize) {
+        let ends = self.read.first().zip(self.read.last());
+        ends.map_or((0, 0), |((_, a), (_, b))| (a.start, b.end))
+    }
+
+    /// The file, `f`, synced, and the device held to what the walk read of it:
+    /// whether the file had to be made anew for it (`vault::held_to`). The first
+    /// sync may answer for a writeback of a life before, which nobody was told
+    /// of, and with that error before it has flushed the device: so it is asked
+    /// once more, and what the device holds is seen after it either way.
+    pub(super) fn synced(&self, f: &vault::File) -> Result<bool> {
+        f.sync_data_at(&self.path)
+            .or_else(|_| f.sync_data_at(&self.path))?;
+        let from = self.read.first().map_or(0, |(_, at)| at.start as u64);
+        let want: Vec<&[u8]> = self
+            .read
+            .iter()
+            .map(|(log, at)| &log.bytes()[at.clone()])
+            .collect();
+        vault::held_to(f, &self.path, from, &want, |at| {
+            self.maps.iter().for_each(|m| m.let_go(at));
+        })
+    }
+}
+
+/// How much of a log a walk that reads pages of the process's own makes so
+/// ahead of itself: little enough that what was copied is still in the
+/// processor's cache when the walk comes to it.
+const OWN_PIECE: usize = match cfg!(feature = "testing") {
+    true => 2 * WAL_PAGE as usize,
+    false => 256 << 10,
+};
+
+/// `Wal::replay_frames` of the log file `log`, whose bytes `f` has as far as it
+/// may be read, with every batch from the sequence `f.until` on read from pages
+/// made the process's own before the walk comes to them (`LogMap::owning`), and
+/// those before it from the file's. Answers beside what the walk came to
+/// where it stood when it had come to the first of its own, if it did, and
+/// how many batches were behind it then.
+fn replay_own(
+    log: &LogMap,
+    f: &LogFrames<'_>,
+    mut at: Stand,
+    stop: usize,
+    kept: &mut Noting<'_>,
+    mut fill: impl FnMut(u64, u64) -> Result<u64>,
+) -> Result<(Reached, Option<(Stand, u32)>)> {
+    let buf = f.laid.buf;
+    let to = Wal::replay_frames(f, at, stop, kept, &mut fill)?;
+    // It lies inside a batch, which no word of a log's does: that one has been
+    // read from the file's pages.
+    if f.until.is_some_and(|u| to.next > u.max(at.next)) {
+        return Err(err("the log names a sequence inside a batch as synced"));
+    }
+    if !to.until {
+        return Ok((to, None));
+    }
+    at = Stand {
+        end: to.end,
+        next: to.next,
+    };
+    let first = (at, kept.commits);
+    let f = f.before(None);
+    let mut pages = log.owning(at.end..buf.len())?;
+    let mut own = at.end;
+    loop {
+        // A walk that ran out in the middle of a batch goes through it again
+        // from its start: with twice as much of it, or a long one would be
+        // gone through once for each piece.
+        let more = OWN_PIECE.max(own - at.end);
+        own = (own + more).next_multiple_of(OWN_PIECE).min(buf.len());
+        pages.upto(own)?;
+        // Stopped at a batch that ends short of what there is, so that it is
+        // seldom in the middle of one.
+        let here = match own < buf.len() {
+            true => stop.min(own.saturating_sub(2 * kept.longest)),
+            false => stop,
+        };
+        let to = Wal::replay_frames(&f.over(&buf[..own]), at, here, kept, &mut fill)?;
+        let done = match to.stopped {
+            Some(p) => p >= stop,
+            None => !to.short || own == buf.len(),
+        };
+        if done {
+            return Ok((to, Some(first)));
+        }
+        at = Stand {
+            end: to.end,
+            next: to.next,
+        };
+    }
+}
+
 /// The pages the file `f` is cut at, its first among them: one stretch for
 /// each thread that is to walk it, all of one length.
 fn cuts(f: &LogFrames<'_>) -> Vec<usize> {
@@ -735,17 +902,19 @@ struct Links {
 
 /// The records of the log files an open found, as a table.
 ///
-/// The files are read where they lie for as long as it stands, and what no
-/// sync has covered of them is in the page cache alone until the kernel has
-/// written it back. A page the device refuses then is given up like any other
-/// in time, and read again it is what the device held before. So the seal
-/// that takes the records asks that of each file (`lost_no_page`) before
-/// anyone reads what it made of them.
+/// They are read where the walk read them for as long as it stands: on pages
+/// the device has, as the open took them from it (`Db::from_device`) or as the
+/// log says that a sync covered them, and the rest from pages made the
+/// process's own (`Doubted`).
 pub(super) struct FoundLog {
     /// The stretches of the files that held one, oldest first.
     parts: Vec<Part>,
-    /// A watch on each file, from before its walk.
-    watches: std::sync::Mutex<Vec<vault::Watch>>,
+    /// What the walk read of them in doubt, on pages of the process's own.
+    doubted: Vec<DoubtedFile>,
+    /// The files whose pages the open could not take from the device and
+    /// wrote again where they lay (`vault::Taken::Written`), which is every
+    /// one off Linux.
+    written: Vec<vault::File>,
     len: usize,
     /// The seed the notes' hashes are under, the table's.
     seed: flatindex::Seed,
@@ -759,7 +928,8 @@ impl FoundLog {
     pub(super) fn new(seed: flatindex::Seed) -> FoundLog {
         FoundLog {
             parts: Vec::new(),
-            watches: std::sync::Mutex::new(Vec::new()),
+            doubted: Vec::new(),
+            written: Vec::new(),
             len: 0,
             seed,
             links: std::sync::OnceLock::new(),
@@ -767,14 +937,17 @@ impl FoundLog {
         }
     }
 
-    /// An error where the device refused a page of one of the files since
-    /// before it was walked, which may since have been read as it was before.
-    pub(super) fn lost_no_page(&self) -> Result<()> {
-        let mut watches = self.watches.lock().unwrap_or_else(|e| e.into_inner());
-        let mut lost = watches.iter_mut().map(vault::Watch::lost_no_page);
-        lost.try_for_each(|r| {
-            r.map_err(|e| vault::context(e, "a page of the log did not reach the device"))
-        })
+    /// The files the open wrote again synced: what the records are read from
+    /// is the device's then. Asked by the seal that takes them, before anyone
+    /// reads what it made of them.
+    pub(super) fn on_device(&self) -> Result<()> {
+        self.written.iter().try_for_each(|f| f.sync_data())
+    }
+
+    /// What was read of the files in doubt, taken; none where nothing was.
+    pub(super) fn doubted(&mut self) -> Option<Doubted> {
+        let files = std::mem::take(&mut self.doubted);
+        (!files.is_empty()).then_some(Doubted { files })
     }
 
     /// The log file `log` of id `id`, the one at `path`, which goes on where
@@ -792,6 +965,10 @@ impl FoundLog {
     /// is walked again here, as it is where a thread met anything but whole
     /// batches: what the file holds, and what is wrong with it, is what one
     /// walk of it from its start says.
+    ///
+    /// The batches from the sequence `doubt` on, where there is one, are read
+    /// from pages of the process's own (`replay_own`): `log` is mapped for them
+    /// (`LogMap::open_as`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn read(
         &mut self,
@@ -799,6 +976,7 @@ impl FoundLog {
         log: LogMap,
         id: u64,
         from: u64,
+        doubt: Option<u64>,
         first: bool,
         runs: &[(u64, Vec<u8>)],
         mut fill: impl FnMut(u64, u64) -> Result<u64>,
@@ -809,19 +987,16 @@ impl FoundLog {
         );
         let log = std::sync::Arc::new(log);
         let buf = log.bytes();
-        // The open read every page of the file from the device before this
-        // (`Db::from_device`): what the process before it lost and heard
-        // nothing of is not in what is read here.
-        let mut watch = vault::watch(path)?;
-        watch.let_go_of_old();
-        let watches = self.watches.get_mut();
-        watches.unwrap_or_else(|e| e.into_inner()).push(watch);
+        if !cfg!(target_os = "linux") {
+            self.written.push(vault::open(path)?);
+        }
         let mut told = Told {
             next: from,
             end: 0,
             ended: false,
             named: 0,
             commits: 0,
+            covered: 0,
             stale: 0,
             most: Vec::new(),
         };
@@ -833,6 +1008,7 @@ impl FoundLog {
             told.named = Wal::named_in(buf, id);
             return Ok(told);
         };
+        let f = f.before(doubt);
         let seed = self.seed;
         let cuts = cuts(&f);
         let threads = cuts.len();
@@ -860,7 +1036,7 @@ impl FoundLog {
         let walk = |j: usize| {
             let own = match j {
                 0 => None,
-                _ => LogMap::open(path).ok().flatten(),
+                _ => LogMap::open_as(path, doubt.is_some()).ok().flatten(),
             };
             let own = own.map_or_else(|| log.clone(), std::sync::Arc::new);
             let buf = own.bytes();
@@ -872,11 +1048,11 @@ impl FoundLog {
             };
             let walked = began.and_then(|at| {
                 let mut kept = Noting::new(seed, runs);
-                let to = Wal::replay_frames(&f, at, stop(j), &mut kept, |n, _| Ok(n)).ok()?;
+                let to = replay_own(&own, &f, at, stop(j), &mut kept, |n, _| Ok(n)).ok()?;
                 // A walk that stops at no commit frame came to the log's
                 // end, if all of the file was there for it to read.
-                let whole = to.stopped.is_some() || far == buf.len();
-                (whole && !to.ended).then(|| (at, to, kept.done()))
+                let whole = to.0.stopped.is_some() || far == buf.len();
+                (whole && !to.0.ended).then(|| (at, to, kept.done()))
             });
             let pages = match j {
                 0 => 1..cuts[1],
@@ -893,6 +1069,14 @@ impl FoundLog {
         };
         let mut stand = f.begin();
         let mut stopped = None;
+        let had = self.parts.len();
+        let mut doubted = DoubtedFile {
+            path: path.to_path_buf(),
+            commits: 0,
+            end: from,
+            read: Vec::new(),
+            maps: Vec::new(),
+        };
         for (j, walked) in walks.into_iter().enumerate() {
             let (walked, named, own) = walked?;
             told.named = told.named.max(named);
@@ -907,12 +1091,24 @@ impl FoundLog {
                     #[cfg(test)]
                     AGAIN.with(|n| n.set(n.get() + usize::from(threads > 1)));
                     let mut kept = Noting::new(seed, runs);
-                    let to = Wal::replay_frames(&f, stand, stop(j), &mut kept, &mut fill)?;
+                    let to = replay_own(&log, &f, stand, stop(j), &mut kept, &mut fill)?;
                     (to, kept.done(), log.clone())
                 }
             };
             if let Some(e) = kept.refused {
                 return Err(e);
+            }
+            let (to, first) = to;
+            if let Some((at, before)) = first.filter(|(at, _)| at.end < to.end) {
+                let from = match doubted.read.last() {
+                    None => at.end - at.end % WAL_PAGE as usize,
+                    Some((_, before)) => {
+                        debug_assert_eq!(before.end, at.end, "the pieces adjoin");
+                        at.end
+                    }
+                };
+                doubted.read.push((own.clone(), from..to.end));
+                doubted.commits += kept.commits - before;
             }
             stopped = to.stopped;
             stand = Stand {
@@ -921,7 +1117,19 @@ impl FoundLog {
             };
             told.ended = to.ended;
             told.commits = told.commits.saturating_add(kept.commits);
+            told.covered = told.covered.saturating_add(kept.covered);
             self.take(own, kept.notes, &mut told);
+        }
+        // Nothing the slot does not cover, and it is in doubt of nothing.
+        if stand.next > from && !doubted.read.is_empty() {
+            doubted.end = stand.next;
+            let read = doubted.read.iter().map(|(log, _)| log);
+            for log in self.parts[had..].iter().map(|p| &p.log).chain(read) {
+                if !doubted.maps.iter().any(|m| std::sync::Arc::ptr_eq(m, log)) {
+                    doubted.maps.push(log.clone());
+                }
+            }
+            self.doubted.push(doubted);
         }
         told.next = stand.next;
         told.end = stand.end as u64;
@@ -990,23 +1198,28 @@ impl FoundLog {
     }
 
     /// The bytes the notes take beside the log, what the first order leaves
-    /// (`Links`) counted from the start.
+    /// (`Links`) counted from the start, and those of the log's pages that were
+    /// made the process's own (`Doubted`), which are memory as the notes are for
+    /// as long as the table is read from them.
     pub(super) fn note_bytes(&self) -> usize {
         let spilled = |n: &Notes| n.spill.iter().map(Vec::capacity).sum::<usize>();
-        self.sum(|n| n.blocks.len() * Block::BYTES + spilled(n)) + 8 * self.len
+        let own: usize = self.maps().iter().map(|m| m.own_bytes()).sum();
+        self.sum(|n| n.blocks.len() * Block::BYTES + spilled(n)) + 8 * self.len + own
     }
 
-    /// The mappings the table reads the files through.
+    /// The mappings the table reads the files through, each once.
+    fn maps(&self) -> Vec<&LogMap> {
+        let of = |p: &Part| std::sync::Arc::as_ptr(&p.log);
+        let mut parts: Vec<&Part> = self.parts.iter().collect();
+        parts.sort_unstable_by_key(|p| of(p));
+        parts.dedup_by_key(|p| of(p));
+        parts.into_iter().map(|p| &*p.log).collect()
+    }
+
+    /// How many mappings the table reads the files through.
     #[cfg(test)]
     pub(super) fn mappings(&self) -> usize {
-        let mut all: Vec<_> = self
-            .parts
-            .iter()
-            .map(|p| std::sync::Arc::as_ptr(&p.log))
-            .collect();
-        all.sort_unstable();
-        all.dedup();
-        all.len()
+        self.maps().len()
     }
 
     /// The stretches of files the records were noted in, and the records

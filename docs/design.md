@@ -528,18 +528,19 @@ An open takes the lock and the newest valid slot, and checks the format
 version and then the slot against the directory before it removes or writes
 anything. Where the slot cannot be the store, it refuses, every file
 left as found. Then it replays log and runs as one history past the
-manifest's sequence, under a cipher from the place the slot names. It reads
-them from the device, since the page cache keeps what a failed writeback
-lost, and under `SyncPolicy::Always` syncs them.
+manifest's sequence, under a cipher from the place the slot names.
 
-A long log is not copied (`Options::found_log_bytes`), but for the records
-that cross a page's end. The replay checks it on several threads and notes
-where each record lies: a frozen table over the file, until the next seal
-writes it out.
+The page cache keeps what a failed writeback lost. So commits not known to
+be synced stay in memory (`Options::open_in_doubt`), and the first sync makes
+the file anew where the device's differs: the open's own under
+`SyncPolicy::Always`, or where the kernel tells of a failure. Under a cipher
+or beside a run, the open asks the device.
 
-Behind the open, the segment work syncs both slots as read, and only then
-removes what the manifest does not name, so neither names a missing file. The
-open itself syncs the slot it took where the log names less.
+A long log is not copied (`Options::found_log_bytes`): threads note where
+records lie, a frozen table until a seal.
+
+Behind the open, the segment work syncs both slots, then removes what no
+manifest names; where the log names less than the slot, the first sync waits.
 
 A commit that returns `Err` has committed none of its batch, unless what
 failed is a sync, after which what the device holds is not known. Such a
@@ -558,14 +559,14 @@ promised commit in it. `tests/kill.rs` kills a child that commits without end
 and finds every acknowledged batch.
 
 One case is given up for speed: damage among the commits of the last sync
-before a crash reads as a torn tail, since nothing durable names them yet.
+before a power cut reads as a torn tail, since nothing durable names them yet.
 Naming them would cost a second sync a commit.
 
 ## Memory
 
 Segments are read through mappings, so their bytes are the kernel's page
 cache, shared between processes and taken back under pressure. The process
-itself holds the unsealed tables (a found log's records stay in its file),
+itself holds the unsealed tables (of a found log, what is in doubt),
 two pools of freed blocks, at most 64 MiB each, the block cache, the pieces'
 filters, the parts of the form files kept resident, a scan's sorted view of
 the unsealed keys, and what seals and merges have in flight. The tables are

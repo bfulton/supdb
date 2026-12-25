@@ -55,10 +55,17 @@
 //!   (`errseq_sample` at the open);
 //! - the lost pages stay in the cache, clean, and a read finds them, until
 //!   the file's pages are asked given back (`POSIX_FADV_DONTNEED`): from
-//!   then a read finds what the device holds. A session may answer that ask
-//!   and give back none (`Session::keep_pages`), as a file another process
-//!   maps does. A lost page written again, whatever with, is covered by the
-//!   next sync.
+//!   then a read finds what the device holds, and so does one past any cut
+//!   since, torn or not. A session may answer that ask and give back none
+//!   (`Session::keep_pages`), as a file another process maps does. A lost
+//!   page written again, whatever with and by whatever call, is covered by
+//!   the next sync: but one whose first write is the one that failed stays
+//!   lost, where the cache keeps its pages or the session's files stand on
+//!   ext4 (`Session::unwritten_stays`), until it is given back.
+//!
+//! What failed stays failed past the death of the process (`Session::kill`):
+//! the cache reads as it did and the device holds what it held, and the error
+//! nobody was told goes with the last description.
 //!
 //! What it does not model: a write through an open descriptor of a file
 //! whose last name has gone, whose bytes are kept as they were then; a
@@ -67,9 +74,7 @@
 //! xfs read only, and the block layer's own retries. Nor a file's length
 //! between two appends since its sync, only the synced one and the present
 //! one; nor zeros inside the synced length, which a file cut short and
-//! written again can read after a crash. A page a failed sync lost is told
-//! from one written again by its bytes, so one written again with the same
-//! bytes reads as lost. The name of a watched directory in its parent is
+//! written again can read after a crash. The name of a watched directory in its parent is
 //! outside the session and stands through every cut, and a watch is begun
 //! over a tree at rest: a name made or removed as it begins is not the
 //! layer's to have seen. `tests/kernel.rs`
@@ -123,6 +128,11 @@ pub struct Cut {
     data: HashMap<Id, (Vec<u8>, Option<Vec<u8>>)>,
     /// The sectors written over since each file's last sync (`Over`).
     over: HashMap<Id, Vec<Over>>,
+    /// The pages each file had lost (`Lost`), the length each had been cut to
+    /// since its last sync, and what of each had been written back.
+    lossy: Lossy,
+    cut_to: HashMap<Id, (u64, usize)>,
+    written: HashMap<Id, Back>,
     /// Where each directory stands, by identity: one renamed since its
     /// parent's sync is laid under its old name with what its syncs covered.
     at: HashMap<Id, PathBuf>,
@@ -202,9 +212,53 @@ pub type Hook = Arc<dyn Fn(&str, &Path) + Send + Sync>;
 /// does with it.
 pub type AfterHook = Arc<dyn Fn(&str, &Path, Option<i32>, c_int) + Send + Sync>;
 
+/// A page of a file whose writeback failed: clean in the cache, which goes on
+/// reading what was written to it, and on the device as it was before.
+#[derive(Clone)]
+struct Lost {
+    /// What the device holds of the page, zeroes past the file's synced end.
+    device: Vec<u8>,
+    /// Written over since, and in no sync or writeback since that: the kernel
+    /// gives no such page back.
+    dirty: bool,
+}
+
+impl Lost {
+    /// Whether the write that failed was the page's first, as its being
+    /// nothing but zeroes on the device tells: ext4 leaves its block marked
+    /// unwritten while the page in the cache counts as mapped, so what is
+    /// written over it and synced, each answered `Ok`, reads as zeroes once
+    /// the page is given back.
+    fn first(&self) -> bool {
+        self.device.iter().all(|&b| b == 0)
+    }
+}
+
 /// A sector as it stood before a write went over it: the session's ticket
 /// then, the sector's number and its bytes.
 type Over = (u64, usize, Vec<u8>);
+
+/// The lost pages of each file, by number.
+type Lossy = HashMap<Id, BTreeMap<usize, Lost>>;
+
+/// The pages of a file that writebacks put on the device, by number: each with
+/// the session's ticket as the last of them read it.
+type Back = BTreeMap<usize, (u64, Vec<u8>)>;
+
+const PAGE: usize = 4096;
+
+/// Page `i` of a file's bytes, zeroes past their end.
+fn page_of(b: &[u8], i: usize) -> Vec<u8> {
+    let mut p = vec![0u8; PAGE];
+    if let Some(b) = b.get(i * PAGE..) {
+        let n = b.len().min(PAGE);
+        p[..n].copy_from_slice(&b[..n]);
+    }
+    p
+}
+
+/// The lines of the lives before kept for `Session::whole_trail`.
+const KEPT_PAST: usize = 2000;
 
 /// The states of one sector kept between two syncs of its file.
 const KEPT_OVER: usize = 4;
@@ -223,6 +277,9 @@ struct Sess {
     cut: Option<Cut>,
     taken: Arc<AtomicBool>,
     trail: Vec<String>,
+    /// The trails of the lives a kill or a restore ended, the last of them
+    /// (`KEPT_PAST`).
+    past: Vec<String>,
     counted: Option<Counted>,
     skip: Option<Skip>,
     skipped: u64,
@@ -250,12 +307,27 @@ struct Sess {
     /// The names the last restore laid torn: bytes neither what a sync
     /// covered nor all of what was written, relative to their root.
     torn: Vec<String>,
-    /// Each file a failed sync lost pages of: its synced bytes and its
-    /// bytes when the sync failed, the pages that differ between them lost
-    /// unless written again since.
-    lossy: HashMap<Id, (u64, Vec<u8>, Vec<u8>)>,
+    /// The cuts taken before every step, where a test asked for them, and the
+    /// number each is kept with (`Session::cut_each`, `Session::mark`).
+    each: Option<Vec<Cutoff>>,
+    mark: u64,
+    /// The pages each file lost by a failed sync or writeback, by number, and
+    /// no write has made dirty since, but for a page that stays lost whatever
+    /// is written over it (`Lost::first`).
+    lossy: Lossy,
+    /// The least length each file has been cut to since its last sync, with
+    /// the ticket then: what is written past it lies in blocks of its own.
+    cut_to: HashMap<Id, (u64, usize)>,
+    /// What the device has of each file's pages by a waited `sync_file_range`, or
+    /// by their being given back, since a sync read them: a page that still
+    /// reads so is clean, and no writeback of it can fail. No crash keeps it,
+    /// for no flush was asked for.
+    written: HashMap<Id, Back>,
     /// Whether an ask for a file's pages gives back none.
     keeps: bool,
+    /// Whether a page whose first write failed stays lost, written again or
+    /// not, until it is given back (`Session::unwritten_stays`).
+    unwritten_stays: bool,
     /// The files whose first ask gives back none and every one after it all,
     /// by the start of a name, and whether the first has come
     /// (`Session::keep_pages_once`).
@@ -284,6 +356,16 @@ struct Sess {
     /// with both, for the session's next call from the test to raise.
     compared: u64,
     differed: Vec<String>,
+}
+
+impl Sess {
+    /// This life's trail put behind those before it, `how` it ended last.
+    fn life_over(&mut self, how: String) {
+        self.past.append(&mut self.trail);
+        self.past.push(how);
+        let old = self.past.len().saturating_sub(KEPT_PAST);
+        self.past.drain(..old);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -521,6 +603,11 @@ fn step(sid: usize, what: &str, p: &Path) -> Option<i32> {
         } else {
             None
         };
+        if counted && s.each.is_some() {
+            let (n, what) = (s.steps, format!("{what} {}", p.display()));
+            drop(st);
+            take_each(sid, n, what);
+        }
         (cut, fault)
     };
     if let Some((n, what)) = cut {
@@ -529,36 +616,83 @@ fn step(sid: usize, what: &str, p: &Path) -> Option<i32> {
     fault
 }
 
-/// What a sync covers of a file a failed sync lost pages of: each page
-/// written again since the failure (it differs from the bytes then) as it
-/// stands, and each page dirty at the failure and not written since as it
-/// was synced before. Where the cache kept its pages (`Session::keep_pages`),
-/// a page whose first write is the one that failed stays as it was synced,
-/// zeroes, whatever was written over it since: ext4 leaves its block marked
-/// unwritten while the page counts as mapped, and a later sync of the file
-/// answers `Ok` over it. A file made anew has no such page.
-fn past_loss(synced: &[u8], at: &[u8], now: Vec<u8>, kept: bool) -> Vec<u8> {
-    const PAGE: usize = 4096;
-    let page = |b: &[u8], i: usize| -> Vec<u8> {
-        let mut p = vec![0u8; PAGE];
-        if i < b.len() {
-            let n = (b.len() - i).min(PAGE);
-            p[..n].copy_from_slice(&b[i..i + n]);
+/// What the device holds of file `id` once a writeback of all that is dirty
+/// has come through, `now` its bytes in the cache: those, but for the pages
+/// that are lost.
+fn on_the_device(lossy: &Lossy, id: Id, mut now: Vec<u8>) -> Vec<u8> {
+    for (&i, l) in lossy.get(&id).into_iter().flatten() {
+        if let Some(b) = now.get_mut(i * PAGE..) {
+            let n = b.len().min(PAGE);
+            b[..n].copy_from_slice(&l.device[..n]);
         }
-        p
-    };
-    let mut out = now.clone();
-    let mut i = 0;
-    while i < now.len() {
-        let (c, l, d) = (page(&now, i), page(at, i), page(synced, i));
-        let stuck = kept && d.iter().all(|&b| b == 0);
-        if l != d && (c == l || stuck) {
-            let n = (now.len() - i).min(PAGE);
-            out[i..i + n].copy_from_slice(&d[..n]);
-        }
-        i += PAGE;
     }
-    out
+    now
+}
+
+/// What the device was last given of each page of file `id`, its bytes in the
+/// cache `now`: by a sync that answers `Ok` (`covered`), or by a writeback begun
+/// after it, which a call that `flushes` does not rest on. None of a page that it
+/// was given nothing of since the file was last cut short before it.
+fn given(s: &Sess, id: Id, now: &[u8], flushes: bool) -> Vec<Option<Vec<u8>>> {
+    let (began, mut synced) = covered(s, id);
+    if let Some(&(_, len)) = s.cut_to.get(&id).filter(|c| began <= c.0) {
+        synced.truncate(len);
+    }
+    let back = s.written.get(&id).filter(|_| !flushes);
+    let page = |i: usize| match back.and_then(|b| b.get(&i)) {
+        Some((t, p)) if *t > began => Some(p.clone()),
+        _ => (i * PAGE < synced.len()).then(|| page_of(&synced, i)),
+    };
+    (0..now.len().div_ceil(PAGE)).map(page).collect()
+}
+
+/// The writeback of the pages of file `id` that `fails` takes failed, `now` its
+/// bytes in the cache: each that the device was not given as it stands
+/// (`given`) is lost, whether an earlier failure lost it or not. How many are.
+fn lose_pages(
+    s: &mut Sess,
+    id: Id,
+    now: &[u8],
+    flushes: bool,
+    fails: &mut dyn FnMut(usize) -> bool,
+) -> usize {
+    let mut n = 0;
+    for (i, given) in given(s, id, now, flushes).into_iter().enumerate() {
+        if given.as_ref().is_some_and(|p| *p == page_of(now, i)) || !fails(i) {
+            continue;
+        }
+        let l = Lost {
+            device: given.unwrap_or_else(|| vec![0; PAGE]),
+            dirty: false,
+        };
+        s.lossy.entry(id).or_default().insert(i, l);
+        n += 1;
+    }
+    n
+}
+
+/// The pages of file `id` that a call which failed had to write are lost: of
+/// one that `flushes`, a sync, every page that no sync which answers `Ok` had
+/// read, since what was written back before it waits for its flush too, and of
+/// any other call each that no waited writeback has written either.
+fn lose_all(s: &mut Sess, id: Id, now: &[u8], flushes: bool) {
+    lose_pages(s, id, now, flushes, &mut |_| true);
+    if flushes {
+        s.written.remove(&id);
+    }
+}
+
+/// The pages of file `id` that are lost and written over since in no writeback
+/// under way or done: one has begun.
+fn written_out(s: &mut Sess, id: Id) {
+    for l in s
+        .lossy
+        .get_mut(&id)
+        .into_iter()
+        .flat_map(|l| l.values_mut())
+    {
+        l.dirty = false;
+    }
 }
 
 /// The layer's own read of a file's bytes, for the image a step records:
@@ -616,10 +750,38 @@ fn take(sid: usize, n: u64, what: String) {
         return;
     }
     s.taken.store(true, Ordering::SeqCst);
+    let cut = cut_of(s, n, what);
+    s.cut = Some(cut);
+}
+
+/// A cut before step `n` kept beside the others, and the life goes on
+/// (`Session::cut_each`).
+fn take_each(sid: usize, n: u64, what: String) {
+    let _g = GATE.write().unwrap_or_else(|e| e.into_inner());
+    let mut st = state();
+    let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) else {
+        return;
+    };
+    assert_eq!(s.roots.len(), 1, "one root to lay");
+    let cut = Cutoff {
+        cut: cut_of(s, n, what),
+        root: s.roots[0].clone(),
+        mark: s.mark,
+    };
+    if let Some(each) = &mut s.each {
+        each.push(cut);
+    }
+}
+
+/// Session `s` as a cut before step `n`, the call `what`, finds it.
+fn cut_of(s: &mut Sess, n: u64, what: String) -> Cut {
     let mut cut = Cut {
         dirs: BTreeMap::new(),
         data: HashMap::new(),
         over: s.over.clone(),
+        lossy: s.lossy.clone(),
+        cut_to: s.cut_to.clone(),
+        written: s.written.clone(),
         at: HashMap::new(),
         step: n,
         what,
@@ -669,7 +831,7 @@ fn take(sid: usize, n: u64, what: String) {
         }
         cut.dirs.insert(d, states);
     }
-    s.cut = Some(cut);
+    cut
 }
 
 fn walk(d: &Path, now: &mut BTreeMap<PathBuf, Listing>, paths: &mut HashMap<Id, PathBuf>) {
@@ -688,15 +850,16 @@ fn walk(d: &Path, now: &mut BTreeMap<PathBuf, Listing>, paths: &mut HashMap<Id, 
 /// A call on a descriptor that changes a file's bytes: a step where the
 /// file is in a watched tree, and its call made under the gate.
 fn on_fd(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
-    on_fd_over(fd, what, None, real)
+    on_fd_over(fd, what, None, None, real)
 }
 
-/// `on_fd` of a write of `n` bytes at `at`, or where the descriptor
-/// stands: the sectors it goes over are kept first (`Over`).
+/// `on_fd` of a write at `at`, or where the descriptor stands: the sectors
+/// its `n` bytes go over are kept first (`Over`), where it says how many.
 fn on_fd_over(
     fd: c_int,
     what: &str,
-    span: Option<(Option<i64>, usize)>,
+    at: Option<i64>,
+    n: Option<usize>,
     real: impl FnOnce() -> c_long,
 ) -> c_long {
     if ACTIVE.load(Ordering::Acquire) == 0 {
@@ -712,8 +875,13 @@ fn on_fd_over(
         Some(Some(e)) => failed(e),
         Some(None) => {
             let _g = GATE.read().unwrap_or_else(|e| e.into_inner());
-            if let Some((at, n)) = span {
-                enter(|| keep_over(fd, at, n));
+            let from = enter(|| match at {
+                _ if !writes(what) => 0,
+                Some(at) => at as u64,
+                None => place_of(fd),
+            });
+            if let (Some(from), Some(n)) = (from, n) {
+                enter(|| keep_over(fd, from, n));
             }
             let r = real();
             if r >= 0 && writes(what) {
@@ -721,7 +889,10 @@ fn on_fd_over(
                 // would move.
                 // SAFETY: this thread's own errno.
                 let errno = unsafe { *libc::__errno_location() };
-                enter(|| writeback_failed(fd, what));
+                enter(|| {
+                    written_again(fd, from.unwrap_or(0) as usize, r as usize);
+                    writeback_failed(fd, what)
+                });
                 // SAFETY: as above.
                 unsafe { *libc::__errno_location() = errno };
             }
@@ -731,22 +902,27 @@ fn on_fd_over(
     }
 }
 
-/// The sectors a write of `n` bytes is about to go over, kept as they
+/// Where a write through `fd` that names no place lands: the file's end, for a
+/// descriptor that appends, or the descriptor's own.
+fn place_of(fd: c_int) -> u64 {
+    // SAFETY: two calls that move nothing and take no pointer.
+    unsafe {
+        if libc::fcntl(fd, libc::F_GETFL) & libc::O_APPEND != 0 {
+            return std::fs::metadata(format!("/proc/self/fd/{fd}")).map_or(0, |m| m.len());
+        }
+        libc::syscall(libc::SYS_lseek, fd, 0, libc::SEEK_CUR).max(0) as u64
+    }
+}
+
+/// The sectors a write of `n` bytes at `at` is about to go over, kept as they
 /// stand where the file's last sync did not leave them so.
-fn keep_over(fd: c_int, at: Option<i64>, n: usize) {
+fn keep_over(fd: c_int, at: u64, n: usize) {
     use std::os::unix::fs::FileExt;
     let Some(id) = id_of_fd(fd) else { return };
     let Ok(f) = std::fs::File::open(format!("/proc/self/fd/{fd}")) else {
         return;
     };
     let len = f.metadata().map_or(0, |m| m.len());
-    let at = match at {
-        Some(at) => at as u64,
-        // SAFETY: two calls that move nothing and take no pointer.
-        None if unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_APPEND != 0 => len,
-        // SAFETY: as above.
-        None => unsafe { libc::syscall(libc::SYS_lseek, fd, 0, libc::SEEK_CUR) }.max(0) as u64,
-    };
     let from = at / SECTOR as u64 * SECTOR as u64;
     let to = (at + n as u64).div_ceil(SECTOR as u64) * SECTOR as u64;
     let to = to.min(len);
@@ -847,8 +1023,9 @@ fn dir_writeback_failed(s: &mut Sess, name: &Path, what: &str) {
 /// and has returned read all of that and more. Taken from the newest in
 /// flight wherever one was, the bytes a later sync had covered and
 /// returned over were laid as lost: under load a store in one file has
-/// fdatasyncs of its data file in flight across a hundred steps.
-fn covered(s: &Sess, id: Id) -> Vec<u8> {
+/// fdatasyncs of its data file in flight across a hundred steps. Ahead of them
+/// that sync's ticket, 0 where none has read the file.
+fn covered(s: &Sess, id: Id) -> (u64, Vec<u8>) {
     let done = s
         .images
         .get(&id)
@@ -861,13 +1038,13 @@ fn covered(s: &Sess, id: Id) -> Vec<u8> {
     match (done, flying) {
         (Some((td, d)), Some((tf, f))) => {
             if tf > td {
-                f.clone()
+                (tf, f.clone())
             } else {
-                d.clone()
+                (td, d.clone())
             }
         }
-        (Some((_, b)), None) | (None, Some((_, b))) => b.clone(),
-        (None, None) => Vec::new(),
+        (Some((t, b)), None) | (None, Some((t, b))) => (t, b.clone()),
+        (None, None) => (0, Vec::new()),
     }
 }
 
@@ -889,15 +1066,16 @@ fn writeback_failed(fd: c_int, what: &str) {
     if !rule(what, &p) {
         return;
     }
-    writeback_lost(s, fd, id, what, libc::EIO);
+    let now = own_read_fd(what, fd);
+    lose_all(s, id, &now, false);
+    record(s, id, what, libc::EIO);
 }
 
-/// The writeback of `fd`'s file failed with `e` behind a call that has
-/// answered: the pages dirty now are lost, and every description open on
-/// the file, `fd`'s too, is owed the error, or, where none hears it, the
-/// first sync through one opened after it (`WbRecord`).
-fn writeback_lost(s: &mut Sess, fd: c_int, id: Id, what: &str, e: i32) {
-    let now = own_read_fd(what, fd);
+/// The writeback of file `id` failed with `e` behind a call that has answered,
+/// or with nobody asking, its pages lost (`lose_pages`): every description open
+/// on the file is owed the error, or, where none hears it, the first sync
+/// through one opened after it (`WbRecord`).
+fn record(s: &mut Sess, id: Id, what: &str, e: i32) {
     let open_at: Vec<c_int> = std::fs::read_dir("/proc/self/fd")
         .into_iter()
         .flatten()
@@ -905,12 +1083,6 @@ fn writeback_lost(s: &mut Sess, fd: c_int, id: Id, what: &str, e: i32) {
         .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
         .filter(|&o| id_of_fd(o) == Some(id))
         .collect();
-    // What no sync that answers `Ok` had read is lost, as at a failed
-    // sync (`covered`).
-    let synced = covered(s, id);
-    s.tick += 1;
-    let t = s.tick;
-    s.lossy.entry(id).or_insert((t, synced, now));
     for &o in &open_at {
         s.owed.push((o, id, e));
     }
@@ -931,9 +1103,10 @@ fn writeback_lost(s: &mut Sess, fd: c_int, id: Id, what: &str, e: i32) {
     }
 }
 
-/// A sync of `fd` failed with `e`: the pages dirty now are lost, and every
-/// other description open on the file is owed the error.
-fn lose(sid: usize, fd: c_int, e: i32) {
+/// A sync of `fd`, or a waited writeback, which `flushes` nothing, failed with
+/// `e`: what it had to write is lost (`lose_all`), and every other description
+/// open on the file is owed the error.
+fn lose(sid: usize, fd: c_int, e: i32, flushes: bool) {
     enter(|| {
         let Some(id) = id_of_fd(fd) else { return };
         // A directory has no bytes of its own to lose here: its names
@@ -956,10 +1129,7 @@ fn lose(sid: usize, fd: c_int, e: i32) {
             .collect();
         let mut st = state();
         if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
-            let synced = covered(s, id);
-            s.tick += 1;
-            let t = s.tick;
-            s.lossy.entry(id).or_insert((t, synced, now));
+            lose_all(s, id, &now, flushes);
             for o in others {
                 s.owed.push((o, id, e));
             }
@@ -1019,15 +1189,21 @@ fn begins(fd: c_int, what: &str) {
 
 /// A `sync_file_range`. With a wait (`SYNC_FILE_RANGE_WAIT_BEFORE` or
 /// `_AFTER`) it is a step named `sync_file_range` that reads the file's
-/// writeback error as an `fsync` does: a rule's failure of it loses what a
-/// failed sync loses (`lose`) and is its answer, and it answers an error
+/// writeback error as an `fsync` does: a rule's failure of it loses what is
+/// dirty (`lose`) and is its answer, and it answers an error
 /// owed this description (`owed_error`). With none it only starts a
 /// writeback, a step named `writeback`: Linux answers it before the device
 /// has answered anything, so a rule's failure of it is the writeback
-/// failing behind it (`writeback_lost`) -- the call answers `0`. Nothing
+/// failing behind it (`record`) -- the call answers `0`. Nothing
 /// is recorded as kept either way: the call asks the device for no flush,
-/// so it promises nothing a crash keeps.
-fn on_range(fd: c_int, flags: c_uint, real: impl FnOnce() -> c_long) -> c_long {
+/// so it promises nothing a crash keeps. One that writes and waits leaves the
+/// pages of `[at, at + len)` clean (`came_through`).
+fn on_range(
+    fd: c_int,
+    (at, len): (i64, i64),
+    flags: c_uint,
+    real: impl FnOnce() -> c_long,
+) -> c_long {
     if ACTIVE.load(Ordering::Acquire) == 0 {
         return real();
     }
@@ -1040,14 +1216,14 @@ fn on_range(fd: c_int, flags: c_uint, real: impl FnOnce() -> c_long) -> c_long {
     if waits {
         begins(fd, what);
     }
-    let at = enter(|| {
+    let seen = enter(|| {
         let p = fd_path(fd)?;
         let sid = find(&p)?;
         let fault = step(sid, what, &p);
         Some((sid, fault))
     })
     .flatten();
-    let Some((sid, fault)) = at else {
+    let Some((sid, fault)) = seen else {
         return real();
     };
     let overlay = |s: &mut Sess| s.overlay;
@@ -1060,7 +1236,7 @@ fn on_range(fd: c_int, flags: c_uint, real: impl FnOnce() -> c_long) -> c_long {
         if waits {
             // A system without the call says so and touches nothing.
             if e != libc::ENOSYS && e != libc::EINVAL {
-                lose(sid, fd, e);
+                lose(sid, fd, e, false);
             }
             return failed(e);
         }
@@ -1068,11 +1244,18 @@ fn on_range(fd: c_int, flags: c_uint, real: impl FnOnce() -> c_long) -> c_long {
             let Some(id) = id_of_fd(fd) else { return };
             let mut st = state();
             if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
-                writeback_lost(s, fd, id, what, e);
+                let now = own_read_fd(what, fd);
+                lose_all(s, id, &now, false);
+                record(s, id, what, e);
             }
         });
         return 0;
     }
+    enter(|| {
+        let id = id_of_fd(fd)?;
+        written_out(state().sessions.get_mut(sid)?.as_mut()?, id);
+        Some(())
+    });
     if waits {
         let owed = enter(|| {
             let id = id_of_fd(fd)?;
@@ -1086,7 +1269,42 @@ fn on_range(fd: c_int, flags: c_uint, real: impl FnOnce() -> c_long) -> c_long {
         }
     }
     let _g = GATE.read().unwrap_or_else(|e| e.into_inner());
-    real()
+    // What the call writes is what stood as it began, as a sync's is.
+    let writes = waits && flags & libc::SYNC_FILE_RANGE_WRITE != 0;
+    let read = enter(|| {
+        let id = id_of_fd(fd).filter(|_| writes)?;
+        let mut st = state();
+        let s = st.sessions.get_mut(sid)?.as_mut()?;
+        s.tick += 1;
+        let has = on_the_device(&s.lossy, id, own_read_fd(what, fd));
+        Some((id, s.tick, has))
+    });
+    let r = real();
+    if let (0, Some((id, began, has))) = (r, read.flatten()) {
+        enter(|| {
+            let from = at as usize / PAGE;
+            let to = match len {
+                0 => has.len(),
+                _ => (at + len) as usize,
+            };
+            let mut st = state();
+            let s = st.sessions.get_mut(sid)?.as_mut()?;
+            came_through(s, id, (began, &has), from..to.div_ceil(PAGE));
+            Some(())
+        });
+    }
+    r
+}
+
+/// The device has the `pages` of file `id` as `has`, the file's bytes, held them
+/// at the ticket `began` (`Sess::written`).
+fn came_through(s: &mut Sess, id: Id, (began, has): (u64, &[u8]), pages: std::ops::Range<usize>) {
+    let back = s.written.entry(id).or_default();
+    for i in pages.start..pages.end.min(has.len().div_ceil(PAGE)) {
+        if back.get(&i).is_none_or(|b| b.0 < began) {
+            back.insert(i, (began, page_of(has, i)));
+        }
+    }
 }
 
 /// An `fsync` or `fdatasync`: a step, and where it succeeds what it covered
@@ -1129,7 +1347,7 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
         return real();
     };
     if let Some(e) = fault {
-        lose(sid, fd, e);
+        lose(sid, fd, e, true);
         return failed(e);
     }
     let hook = enter(|| {
@@ -1176,15 +1394,16 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
             }
             (true, None, Some(full))
         } else {
-            let bytes = Some(own_read_fd(what, fd));
-            if let (Some(id), Some(b), Some(s)) = (
-                id,
-                bytes.as_ref(),
-                st.sessions.get_mut(sid).and_then(|s| s.as_mut()),
-            ) {
-                s.inflight.entry(id).or_default().push((ticket, b.clone()));
+            // What it covers is every page but the ones lost and written
+            // by nobody since: those are clean to it.
+            let mut bytes = own_read_fd(what, fd);
+            if let (Some(id), Some(s)) = (id, st.sessions.get_mut(sid).and_then(|s| s.as_mut())) {
+                bytes = on_the_device(&s.lossy, id, bytes);
+                written_out(s, id);
+                let flying = s.inflight.entry(id).or_default();
+                flying.push((ticket, bytes.clone()));
             }
-            (false, id.zip(bytes), None)
+            (false, id.map(|id| (id, bytes)), None)
         };
         drop(st);
         Ok((ticket, seen))
@@ -1222,7 +1441,7 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
     // those in flight (`covered`). Taken off the list here, at the return,
     // it was in neither place for that stretch, a failed sync of another
     // description laid what it had read as lost, and the next sync to
-    // return was laid over that loss (`past_loss`), over a page whose own
+    // return was laid over that loss (`on_the_device`), over a page whose own
     // sync had answered `Ok`.
     let flying = match &seen {
         Some((ticket, (_, Some((id, _)), _))) => Some((*ticket, *id)),
@@ -1267,7 +1486,8 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
     };
     if let Some((ticket, (is_dir, file, names))) = seen {
         if let (Some(a), Some((id, b))) = (&after, &file) {
-            if a != b {
+            let laid = |s: &Sess| on_the_device(&s.lossy, *id, a.clone());
+            if state().sessions[sid].as_ref().map(laid).as_ref() != Some(b) {
                 let mut st = state();
                 if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
                     s.trail.push(format!(
@@ -1328,18 +1548,15 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
             } else if let Some((id, bytes)) = file {
                 if s.ticks.get(&Key::File(id)).is_none_or(|&t| t < ticket) {
                     s.ticks.insert(Key::File(id), ticket);
-                    // A sync that began after a failure covers what the
-                    // failure did not lose; one that began before it, what
-                    // it read.
-                    let bytes = match s.lossy.get(&id) {
-                        Some((t, synced, at)) if ticket > *t => {
-                            past_loss(synced, at, bytes, s.keeps)
-                        }
-                        _ => bytes,
-                    };
                     s.images.insert(id, bytes);
                     if let Some(v) = s.over.get_mut(&id) {
                         v.retain(|o| o.0 > ticket);
+                    }
+                    if s.cut_to.get(&id).is_some_and(|c| c.0 < ticket) {
+                        s.cut_to.remove(&id);
+                    }
+                    if let Some(back) = s.written.get_mut(&id) {
+                        back.retain(|_, b| b.0 > ticket);
                     }
                 }
             }
@@ -1658,7 +1875,7 @@ pub unsafe extern "C" fn syncfs(fd: c_int) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn sync_file_range(fd: c_int, at: i64, len: i64, flags: c_uint) -> c_int {
     // SAFETY: as `fsync`.
-    ret_int(on_range(fd, flags, || unsafe {
+    ret_int(on_range(fd, (at, len), flags, || unsafe {
         libc::syscall(libc::SYS_sync_file_range, fd, at, len, flags)
     }))
 }
@@ -1745,8 +1962,10 @@ pub unsafe extern "C" fn splice(
     n: usize,
     flags: c_uint,
 ) -> isize {
+    // SAFETY: the caller's place to move to, or none.
+    let at = unsafe { to_at.as_ref() }.copied();
     // SAFETY: as `fsync`.
-    on_fd(to, "splice", || unsafe {
+    on_fd_over(to, "splice", at, None, || unsafe {
         libc::syscall(libc::SYS_splice, from, from_at, to, to_at, n, flags)
     }) as isize
 }
@@ -1756,7 +1975,7 @@ pub unsafe extern "C" fn splice(
 #[no_mangle]
 pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize {
     // SAFETY: as `fsync`.
-    on_fd_over(fd, "write", Some((None, n)), || unsafe {
+    on_fd_over(fd, "write", None, Some(n), || unsafe {
         libc::syscall(libc::SYS_write, fd, buf, n)
     }) as isize
 }
@@ -1779,7 +1998,7 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const libc::iovec, n: c_int) ->
     // SAFETY: the caller's array of `n` spans, by the call's contract.
     let len = unsafe { iov_len(iov, n) };
     // SAFETY: as `fsync`.
-    on_fd_over(fd, "writev", Some((None, len)), || unsafe {
+    on_fd_over(fd, "writev", None, Some(len), || unsafe {
         libc::syscall(libc::SYS_writev, fd, iov, n)
     }) as isize
 }
@@ -1789,45 +2008,37 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const libc::iovec, n: c_int) ->
 #[no_mangle]
 pub unsafe extern "C" fn pwrite64(fd: c_int, buf: *const c_void, n: usize, at: i64) -> isize {
     // SAFETY: as `fsync`.
-    let r = on_fd_over(fd, "pwrite", Some((Some(at), n)), || unsafe {
+    on_fd_over(fd, "pwrite", Some(at), Some(n), || unsafe {
         libc::syscall(libc::SYS_pwrite64, fd, buf, n, at)
-    }) as isize;
-    if r > 0 && ACTIVE.load(Ordering::Acquire) != 0 {
-        written_again(fd, at as usize, r as usize);
-    }
-    r
+    }) as isize
 }
 
-/// The pages of `[at, at + n)` a failed sync lost, just written: dirty
-/// again, whatever they were written with, so the next sync covers them.
+/// The pages of `[at, at + n)` that were lost, just written: dirty again,
+/// whatever they were written with, so the next sync covers them, but for a
+/// page that stays lost (`Lost::first`).
 fn written_again(fd: c_int, at: usize, n: usize) {
-    enter(|| {
-        let (Some(p), Some(id)) = (fd_path(fd), id_of_fd(fd)) else {
-            return;
-        };
-        let mut st = state();
-        let Some(sid) = session_of(&st, &p) else {
-            return;
-        };
-        let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) else {
-            return;
-        };
-        if let Some((_, synced, lost)) = s.lossy.get_mut(&id) {
-            let from = at / 4096 * 4096;
-            let to = (at + n).next_multiple_of(4096).min(lost.len());
-            if from < to {
-                if synced.len() < to {
-                    synced.resize(to, 0);
-                }
-                for i in (from..to).step_by(4096) {
-                    let page = i..(i + 4096).min(to);
-                    if !(s.keeps && synced[page.clone()].iter().all(|&b| b == 0)) {
-                        synced[page.clone()].copy_from_slice(&lost[page]);
-                    }
-                }
+    let (Some(p), Some(id)) = (fd_path(fd), id_of_fd(fd)) else {
+        return;
+    };
+    let mut st = state();
+    let Some(sid) = session_of(&st, &p) else {
+        return;
+    };
+    let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) else {
+        return;
+    };
+    let stays = s.keeps || s.unwritten_stays;
+    if let (Some(lost), true) = (s.lossy.get_mut(&id), n > 0) {
+        for i in at / PAGE..(at + n).div_ceil(PAGE) {
+            match lost.get_mut(&i) {
+                Some(l) if stays && l.first() => l.dirty = true,
+                _ => drop(lost.remove(&i)),
             }
         }
-    });
+        if lost.is_empty() {
+            s.lossy.remove(&id);
+        }
+    }
 }
 
 /// # Safety
@@ -1849,50 +2060,68 @@ pub unsafe extern "C" fn posix_fadvise(fd: c_int, at: i64, len: i64, advice: c_i
         let mut st = state();
         let s = st.sessions.get_mut(sid).and_then(|s| s.as_mut())?;
         if s.keeps {
-            return Some(Asked::Kept);
+            return Some((Asked::Kept, sid, id, None));
         }
         let name = p.file_name().unwrap_or_default().to_string_lossy();
         let mut asked = Asked::Kernel;
         if let Some((_, came)) = s.keeps_once.as_mut().filter(|(n, _)| name.starts_with(n)) {
             if !std::mem::replace(came, true) {
-                return Some(Asked::Kept);
+                return Some((Asked::Kept, sid, id, None));
             }
             asked = Asked::All;
         }
-        if let Some((_, synced, lost)) = s.lossy.get_mut(&id) {
-            let now = own_read_fd("an ask for its pages", fd);
-            let device = past_loss(synced, lost, now.clone(), false);
+        if let Some(lost) = s.lossy.get_mut(&id) {
+            let to = std::fs::metadata(format!("/proc/self/fd/{fd}")).map_or(0, |m| m.len());
             // The lost pages of the range alone, each where it lies: another
             // thread may be writing the file's others, or have it mapped.
             let f = std::fs::OpenOptions::new()
                 .write(true)
                 .open(format!("/proc/self/fd/{fd}"))
                 .expect("cutfs: the file opened to lay the device's bytes back");
-            let end = if len == 0 { i64::MAX } else { at + len };
-            for i in (0..now.len()).step_by(4096) {
-                let page = i..(i + 4096).min(now.len());
-                let asked = i as i64 >= at && page.end as i64 <= end.max(at);
-                if asked && device[page.clone()] != now[page.clone()] {
-                    std::os::unix::fs::FileExt::write_all_at(&f, &device[page.clone()], i as u64)
-                        .expect("cutfs: the device's bytes laid back");
-                    // Nothing of it is in the cache alone from here.
-                    if lost.len() < page.end {
-                        lost.resize(page.end, 0);
-                    }
-                    lost[page.clone()].copy_from_slice(&device[page]);
+            let end = if len == 0 {
+                u64::MAX
+            } else {
+                (at + len) as u64
+            };
+            let mut back = Vec::new();
+            lost.retain(|&i, l| {
+                let from = (i * PAGE) as u64;
+                let till = (from + PAGE as u64).min(to);
+                if l.dirty || from < at as u64 || till > end || from >= till {
+                    return true;
                 }
+                let device = &l.device[..(till - from) as usize];
+                std::os::unix::fs::FileExt::write_all_at(&f, device, from)
+                    .expect("cutfs: the device's bytes laid back");
+                // Nothing of it is in the cache alone from here.
+                back.push(i);
+                false
+            });
+            if lost.is_empty() {
+                s.lossy.remove(&id);
+            }
+            // The device reads as it did before the writes it refused: a cut
+            // from here leaves nothing of them.
+            if let Some(v) = s.over.get_mut(&id) {
+                v.retain(|o| !back.contains(&(o.1 * SECTOR / PAGE)));
             }
         }
-        Some(asked)
+        let has = on_the_device(&s.lossy, id, own_read_fd("a drop", fd));
+        s.tick += 1;
+        Some((asked, sid, id, Some((s.tick, has))))
     });
-    match asked.flatten() {
-        Some(Asked::Kept) => 0,
-        Some(Asked::All) => {
+    let Some((asked, sid, id, has)) = asked.flatten() else {
+        return real();
+    };
+    let rc = match asked {
+        Asked::Kept => 0,
+        Asked::Kernel => real(),
+        Asked::All => {
             let asked = Instant::now();
             loop {
                 let rc = real();
                 if rc != 0 || !cached(fd, at, len) {
-                    return rc;
+                    break rc;
                 }
                 assert!(
                     asked.elapsed() < Duration::from_secs(20),
@@ -1901,8 +2130,26 @@ pub unsafe extern "C" fn posix_fadvise(fd: c_int, at: i64, len: i64, advice: c_i
                 std::thread::yield_now();
             }
         }
-        _ => real(),
+    };
+    // The kernel gives a page back once it is written: where the cache has none
+    // left of those asked for, the whole ones of the range and the file's last,
+    // the device has them all.
+    if let (0, Some((began, has))) = (rc, has) {
+        enter(|| {
+            if !cached(fd, at, len) {
+                let mut st = state();
+                let s = st.sessions.get_mut(sid)?.as_mut()?;
+                let end = (at + len) as usize;
+                let to = match len == 0 || end >= has.len() {
+                    true => has.len().div_ceil(PAGE),
+                    false => end / PAGE,
+                };
+                came_through(s, id, (began, &has), (at as usize).div_ceil(PAGE)..to);
+            }
+            Some(())
+        });
     }
+    rc
 }
 
 /// What an ask for a file's pages gives back: none, what the kernel does, or
@@ -1933,12 +2180,15 @@ fn cached(fd: c_int, at: i64, len: i64) -> bool {
             return false;
         }
         let n = (to - from) as usize;
+        // `fd` may be open for writing alone, which no mapping is made of.
+        let read =
+            std::fs::File::open(format!("/proc/self/fd/{fd}")).expect("cutfs: a file to count");
         let m = libc::mmap(
             std::ptr::null_mut(),
             n,
             libc::PROT_READ,
             libc::MAP_SHARED,
-            fd,
+            std::os::fd::AsRawFd::as_raw_fd(&read),
             from,
         );
         assert_ne!(m, libc::MAP_FAILED);
@@ -1961,8 +2211,10 @@ pub unsafe extern "C" fn copy_file_range(
     len: usize,
     flags: u32,
 ) -> isize {
+    // SAFETY: the caller's place to copy to, or none.
+    let at = unsafe { off_out.as_ref() }.copied();
     // SAFETY: as `fsync`.
-    on_fd(fd_out, "copy_file_range", || unsafe {
+    on_fd_over(fd_out, "copy_file_range", at, None, || unsafe {
         libc::syscall(
             libc::SYS_copy_file_range,
             fd_in,
@@ -1993,7 +2245,7 @@ pub unsafe extern "C" fn pwritev(fd: c_int, iov: *const libc::iovec, n: c_int, a
     // SAFETY: the caller's array of `n` spans, by the call's contract.
     let len = unsafe { iov_len(iov, n) };
     // SAFETY: as `fsync`.
-    on_fd_over(fd, "pwritev", Some((Some(at), len)), || unsafe {
+    on_fd_over(fd, "pwritev", Some(at), Some(len), || unsafe {
         libc::syscall(libc::SYS_pwritev, fd, iov, n, at, 0)
     }) as isize
 }
@@ -2002,12 +2254,17 @@ pub unsafe extern "C" fn pwritev(fd: c_int, iov: *const libc::iovec, n: c_int, a
 /// libc's `ftruncate64`.
 #[no_mangle]
 pub unsafe extern "C" fn ftruncate64(fd: c_int, len: i64) -> c_int {
+    let was = match ACTIVE.load(Ordering::Acquire) {
+        0 => None,
+        _ => enter(|| std::fs::metadata(format!("/proc/self/fd/{fd}")).map_or(0, |m| m.len())),
+    }
+    .unwrap_or(0);
     // SAFETY: as `fsync`.
     let r = ret_int(on_fd(fd, "ftruncate", || unsafe {
         libc::syscall(libc::SYS_ftruncate, fd, len)
     }));
-    if r == 0 && len == 0 {
-        emptied(fd);
+    if r == 0 && was > len as u64 {
+        cut_short(fd, len as usize);
     }
     r
 }
@@ -2140,24 +2397,38 @@ fn on_open(dirfd: c_int, path: *const c_char, flags: c_int, mode: c_uint) -> c_i
     let paths = enter(|| vec![resolve(dirfd, path)]).unwrap_or_default();
     let fd = on_names("create", &paths, real) as c_int;
     if fd >= 0 && flags & libc::O_TRUNC != 0 {
-        emptied(fd);
+        cut_short(fd, 0);
     }
     fd
 }
 
-/// A file cut to nothing holds none of the pages a failed sync lost: what
-/// is written from there goes to blocks of its own, as ext4 has it.
-fn emptied(fd: c_int) {
-    if ACTIVE.load(Ordering::Acquire) == 0 {
-        return;
-    }
+/// A file cut short to `len` bytes holds none of the pages past them that were
+/// lost: what is written there goes to blocks of its own, as ext4 has it. The
+/// page its end is in is written, its bytes past the end made zeroes.
+fn cut_short(fd: c_int, len: usize) {
     enter(|| {
         let id = id_of_fd(fd)?;
         for s in state().sessions.iter_mut().flatten() {
-            s.lossy.remove(&id);
+            let least = s.cut_to.get(&id).map_or(len, |c| c.1.min(len));
+            s.cut_to.insert(id, (s.tick, least));
+            if let Some(back) = s.written.get_mut(&id) {
+                back.retain(|&i, _| i * PAGE < len);
+                if let Some((_, last)) = back.get_mut(&(len / PAGE)) {
+                    last[len % PAGE..].fill(0);
+                }
+            }
+            if let Some(lost) = s.lossy.get_mut(&id) {
+                lost.retain(|&i, _| i * PAGE < len);
+                if lost.is_empty() {
+                    s.lossy.remove(&id);
+                }
+            }
         }
         Some(())
     });
+    if !len.is_multiple_of(PAGE) {
+        enter(|| written_again(fd, len, 1));
+    }
 }
 
 // libc's `open` is the layer's `open64`: the compiler refuses a definition
@@ -2243,6 +2514,7 @@ pub fn watch(roots: &[&Path]) -> Session {
             cut: None,
             taken: taken.clone(),
             trail: Vec::new(),
+            past: Vec::new(),
             counted: None,
             skip: None,
             skipped: 0,
@@ -2257,8 +2529,13 @@ pub fn watch(roots: &[&Path]) -> Session {
             wb: HashMap::new(),
             after_sync: None,
             torn: Vec::new(),
+            each: None,
+            mark: 0,
             lossy: HashMap::new(),
+            cut_to: HashMap::new(),
+            written: HashMap::new(),
             keeps: false,
+            unwritten_stays: false,
             keeps_once: None,
             no_lock: None,
             room: None,
@@ -2305,6 +2582,8 @@ fn baseline(s: &mut Sess) {
     s.images.clear();
     s.gone.clear();
     s.over.clear();
+    s.cut_to.clear();
+    s.written.clear();
     s.ticks.clear();
     let mut now = BTreeMap::new();
     let mut paths = HashMap::new();
@@ -2403,6 +2682,12 @@ impl Session {
         self.with(|s| s.trail.clone())
     }
 
+    /// The trails of the lives so far, a kill or a restore between each two,
+    /// and this one's: what a failure past several of them is told by.
+    pub fn whole_trail(&self) -> String {
+        self.with(|s| [&s.past[..], &s.trail[..]].concat().join("\n"))
+    }
+
     /// The trail as it stood when the cut was taken, where one is.
     pub fn cut_trail(&self) -> Option<Vec<String>> {
         self.with(|s| s.cut.as_ref().map(|c| c.trail.clone()))
@@ -2431,6 +2716,41 @@ impl Session {
     /// From here an ask for a file's pages gives back none.
     pub fn keep_pages(&self) {
         self.with(|s| s.keeps = true);
+    }
+
+    /// The session's files stand on ext4: from here a page whose first write
+    /// failed stays lost until it is given back, whatever is written over it
+    /// and synced (`Lost::first`).
+    pub fn unwritten_stays(&self) {
+        self.with(|s| s.unwritten_stays = true);
+    }
+
+    /// The writeback of the pages `fails` takes, each by its file's name and
+    /// its number, fails now with nobody asking, as the kernel's own may at any
+    /// time between a write and a sync: of the pages that no sync has covered
+    /// and no waited writeback has written, each of which the cache may still
+    /// hold dirty. Recorded on each file that loses one as a write's failure is
+    /// (`WbFault`). How many pages are lost by it.
+    pub fn writeback_fails(&self, mut fails: impl FnMut(&str, usize) -> bool) -> usize {
+        let roots = self.with(|s| s.roots.clone());
+        let mut lost = 0;
+        enter(|| {
+            for p in roots.iter().flat_map(|r| std::fs::read_dir(r).unwrap()) {
+                let p = p.unwrap().path();
+                let id = id_of(&p).expect("a listed file stands");
+                let now = std::fs::read(&p).expect("a listed file reads");
+                let name = p.file_name().unwrap().to_string_lossy();
+                self.with(|s| {
+                    let n = lose_pages(s, id, &now, false, &mut |i| fails(&name, i));
+                    if n > 0 {
+                        record(s, id, &format!("file, {name}"), libc::EIO);
+                    }
+                    lost += n;
+                });
+            }
+        })
+        .expect("not inside the layer");
+        lost
     }
 
     /// The next ask for the pages of a file whose name starts so gives back
@@ -2520,22 +2840,15 @@ impl Session {
         for p in roots.iter().flat_map(|r| std::fs::read_dir(r).unwrap()) {
             let p = p.unwrap().path();
             let Some(id) = id_of(&p) else { continue };
-            let Some((synced, lost)) =
-                self.with(|s| s.lossy.get(&id).map(|(_, a, b)| (a.clone(), b.clone())))
-            else {
+            let Some(lost) = self.with(|s| s.lossy.get(&id).cloned()) else {
                 continue;
             };
             let now = std::fs::read(&p).unwrap();
-            let device = past_loss(&synced, &lost, now.clone(), false);
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
             found.extend(
-                (0..now.len())
-                    .step_by(4096)
-                    .filter(|&i| {
-                        let page = i..(i + 4096).min(now.len());
-                        now[page.clone()] != device[page]
-                    })
-                    .map(|i| (name.clone(), i as u64)),
+                lost.iter()
+                    .filter(|&(&i, l)| i * PAGE < now.len() && page_of(&now, i) != l.device)
+                    .map(|(&i, _)| (name.clone(), (i * PAGE) as u64)),
             );
         }
         found
@@ -2551,46 +2864,70 @@ impl Session {
     /// watched tree is left as it stands, and whoever holds it open goes
     /// on. Without a cut taken, one is taken first; it is spent here.
     pub fn restore_into(&self, mode: Mode, to: &Path) {
+        self.cut().lay(mode, to);
+    }
+
+    /// The cut taken, or one taken now where none is, of a session of one root:
+    /// spent here, and the caller's to lay (`Cutoff::lay`, `Session::kill_at`).
+    pub fn cut(&self) -> Cutoff {
         self.cut_now();
         self.check_names();
-        let (cut, root) = self.with(|s| {
+        self.with(|s| {
             assert_eq!(s.roots.len(), 1, "one root to lay");
-            (s.cut.take().expect("a cut was taken"), s.roots[0].clone())
-        });
-        let mut rng = match mode {
-            Mode::Drop => None,
-            Mode::Tear(seed) => Some(Rng(seed | 1)),
-        };
-        enter(|| {
-            lay_at(
-                &cut,
-                &root,
-                to,
-                &mut rng,
-                &mut HashMap::new(),
-                &mut Vec::new(),
-            )
+            Cutoff {
+                cut: s.cut.take().expect("a cut was taken"),
+                root: s.roots[0].clone(),
+                mark: s.mark,
+            }
         })
-        .expect("not inside the layer");
+    }
+
+    /// From here the power is cut before every step and the life goes on, each
+    /// cut kept for `cuts` with the number `mark` had been given last: every
+    /// cut of one history, which a run of it for each cut would take as many
+    /// runs as it has steps.
+    pub fn cut_each(&self) {
+        self.with(|s| s.each = Some(Vec::new()));
+    }
+
+    /// The number every cut from here on is kept with: how many commits the
+    /// calls that have returned promise, say.
+    pub fn mark(&self, n: u64) {
+        self.with(|s| s.mark = n);
+    }
+
+    /// The cuts kept, in their order, and one as it stands; no more are taken.
+    pub fn cuts(&self) -> Vec<Cutoff> {
+        self.check_names();
+        let n = self.steps() + 1;
+        enter(|| take_each(self.sid, n, "the last cut".into())).expect("not inside the layer");
+        self.with(|s| s.each.take())
+            .expect("a cut before each step")
     }
 
     /// Write what stood at the cut into the watched directory, a flat one
     /// whose store is gone, as the death of the process alone leaves it:
     /// every write made is there, and what no sync covered is covered by
-    /// none still, so a cut after it loses that as the first would have.
-    /// The descriptors died with the process, and the session goes on from
-    /// there with no cut.
+    /// none still, so a cut after it loses that as the first would have. A
+    /// page whose writeback had failed is lost still, with nobody to tell: the
+    /// descriptors died with the process, and an error no one was told of with
+    /// the last of them (`WbFault`). The session goes on from there with no
+    /// cut.
     pub fn kill(&self) {
-        self.cut_now();
-        self.check_names();
+        self.kill_at(&self.cut());
+    }
+
+    /// `kill` at a cut a session kept (`cut_each`), this one or another, as
+    /// often as a test asks: one life killed at each of its steps, and one
+    /// killed store met in many ways.
+    pub fn kill_at(&self, at: &Cutoff) {
         enter(|| {
             let mut st = state();
             let s = st.sessions[self.sid].as_mut().expect("the session is open");
             assert_eq!(s.roots.len(), 1, "one root to lay");
-            assert!(s.lossy.is_empty() && s.wb.is_empty(), "no failure to carry");
             let root = s.roots[0].clone();
-            let cut = s.cut.take().expect("a cut was taken");
-            let states = cut.dirs.get(&root).expect("the root was read").clone();
+            let cut = &at.cut;
+            let states = cut.dirs.get(&at.root).expect("the root was read").clone();
             assert!(
                 states.iter().all(|l| l.values().all(|e| !e.dir)),
                 "a flat directory"
@@ -2610,30 +2947,38 @@ impl Session {
                 done.insert(e.id, p);
             }
             baseline(s);
+            let now = |id: Id| ids.get(&id).copied().unwrap_or(id);
+            let lossy = cut.lossy.iter().map(|(&id, l)| (now(id), l.clone()));
+            s.lossy = lossy.collect();
+            WB_LIVE.fetch_sub(s.wb.len(), Ordering::AcqRel);
+            s.wb.clear();
             // The files as the cut knew them, each under the identity it was
-            // laid with; one no name reached at the cut keeps its own.
-            for (id, (synced, present)) in cut.data {
-                match ids.get(&id) {
-                    Some(&new) => {
-                        s.images.insert(new, synced);
-                        if let Some(over) = cut.over.get(&id) {
-                            s.over.insert(new, over.clone());
-                        }
-                    }
-                    None => {
-                        s.images.insert(id, synced);
-                        s.gone.extend(present.map(|b| (id, b)));
-                        if let Some(over) = cut.over.get(&id) {
-                            s.over.insert(id, over.clone());
-                        }
-                    }
+            // laid with; one no name reached at the cut keeps its own. What was
+            // written over before the cut was so before every sync to come,
+            // whichever session counted it.
+            s.tick += 1;
+            let tick = s.tick;
+            let cut_to = cut.cut_to.iter().map(|(&id, c)| (now(id), (tick, c.1)));
+            s.cut_to = cut_to.collect();
+            let back = |(&id, b): (&Id, &Back)| {
+                let b = b.iter().map(|(&i, w)| (i, (tick, w.1.clone())));
+                (now(id), b.collect())
+            };
+            s.written = cut.written.iter().map(back).collect();
+            for (&id, (synced, present)) in &cut.data {
+                s.images.insert(now(id), synced.clone());
+                if let Some(over) = cut.over.get(&id) {
+                    let over = over.iter().map(|o| (tick, o.1, o.2.clone()));
+                    s.over.insert(now(id), over.collect());
+                }
+                if !ids.contains_key(&id) {
+                    s.gone.extend(present.clone().map(|b| (id, b)));
                 }
             }
             let mut states: Vec<Listing> = states;
             for e in states.iter_mut().flat_map(|l| l.values_mut()) {
-                e.id = ids.get(&e.id).copied().unwrap_or(e.id);
+                e.id = now(e.id);
             }
-            let tick = s.tick;
             let d = s.dirs.get_mut(&root).expect("the root was read");
             d.durable = states.remove(0);
             d.since = states.into_iter().map(|l| (tick, l)).collect();
@@ -2642,8 +2987,9 @@ impl Session {
             s.owed.clear();
             s.fault = None;
             s.steps = 0;
+            s.cut = None;
             s.cut_at = None;
-            s.trail.clear();
+            s.life_over("-- killed".into());
             self.taken.store(false, Ordering::SeqCst);
         })
         .expect("not inside the layer")
@@ -2692,7 +3038,7 @@ impl Session {
             s.fault = None;
             s.steps = 0;
             s.cut_at = None;
-            s.trail.clear();
+            s.life_over(format!("-- the power gone, {mode:?}"));
             self.taken.store(false, Ordering::SeqCst);
             lost
         })
@@ -2702,18 +3048,18 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let differed = {
+        // Taken with the layer's lock and dropped without it: a hook may hold
+        // a file, whose close comes here for it.
+        let gone = {
             let mut st = state();
-            let differed = st.sessions[self.sid]
-                .take()
-                .map(|s| {
-                    WB_LIVE.fetch_sub(s.wb.len(), Ordering::AcqRel);
-                    s.differed
-                })
-                .unwrap_or_default();
+            let gone = st.sessions[self.sid].take();
+            if let Some(s) = &gone {
+                WB_LIVE.fetch_sub(s.wb.len(), Ordering::AcqRel);
+            }
             ACTIVE.fetch_sub(1, Ordering::AcqRel);
-            differed
+            gone
         };
+        let differed = gone.map(|s| s.differed).unwrap_or_default();
         // What no restore raised since: raised here, once the session is
         // gone, unless the test is failing already.
         if !std::thread::panicking() {
@@ -2755,6 +3101,57 @@ fn clear(d: &Path) {
         } else {
             std::fs::remove_file(&p).expect("a file removed");
         }
+    }
+}
+
+/// A cut a session kept, of its one root (`Session::cut_each`).
+pub struct Cutoff {
+    cut: Cut,
+    root: PathBuf,
+    /// The number given last before it (`Session::mark`).
+    pub mark: u64,
+}
+
+impl Cutoff {
+    /// The step it was taken before, and its call.
+    pub fn step(&self) -> (u64, &str) {
+        (self.cut.step, &self.cut.what)
+    }
+
+    /// Its state under `mode` written into `to`, an empty directory in no
+    /// watched tree. The names it laid torn (`Session::torn`).
+    pub fn lay(&self, mode: Mode, to: &Path) -> Vec<String> {
+        let mut rng = match mode {
+            Mode::Drop => None,
+            Mode::Tear(seed) => Some(Rng(seed | 1)),
+        };
+        let mut torn = Vec::new();
+        let done = &mut HashMap::new();
+        enter(|| lay_at(&self.cut, &self.root, to, &mut rng, done, &mut torn))
+            .expect("not inside the layer");
+        torn
+    }
+
+    /// The state where the kernel had written back the names and, of the files,
+    /// the ones `came` takes and no other, laid in `to` as `lay` does: each of
+    /// them as it stood, but for its lost pages, and of every other what a sync
+    /// covered.
+    pub fn lay_but(&self, to: &Path, came: impl Fn(&str) -> bool) {
+        enter(|| {
+            let states = self.cut.dirs.get(&self.root).expect("the root was read");
+            for (name, e) in states.last().expect("a state stands") {
+                assert!(!e.dir, "a flat directory");
+                let (synced, present) = &self.cut.data[&e.id];
+                let bytes = match present {
+                    Some(b) if came(&name.to_string_lossy()) => {
+                        &on_the_device(&self.cut.lossy, e.id, b.clone())
+                    }
+                    _ => synced,
+                };
+                std::fs::write(to.join(name), bytes).expect("a file written");
+            }
+        })
+        .expect("not inside the layer")
     }
 }
 

@@ -863,7 +863,8 @@ fn a_store_left_right_after_its_open_keeps_the_log_it_found() {
 /// at a machine's crash can stop: the open serves what is whole of it, and
 /// holds what the same cut holds with its records laid. And a file cut
 /// short that is not the last is to either the log's end where no sync had
-/// reached it, and a record lost where one had.
+/// reached it, and a record lost where one had. So is the last one, cut in the
+/// page where that sync says what it covered.
 #[test]
 fn a_cut_log_served_where_it_lies_holds_what_one_laid_holds() {
     let o = Options {
@@ -935,13 +936,21 @@ fn a_cut_log_served_where_it_lies_holds_what_one_laid_holds() {
         })
     };
     let len = |made: &Path, name: &str| std::fs::metadata(made.join(name)).unwrap().len();
+    let mut refused = 0;
     for synced in [true, false] {
         let (made, n, files) = write("found-cut", synced);
         let end = len(&made, &files[2]);
         let mut held = BTreeSet::new();
         for at in [0, 7, 24, 4_096, end / 2, end - 1, end] {
-            let got = cut(&made, &files[2], at)
-                .map(|g| g.unwrap_or_else(|e| panic!("the last file cut at {at}: {e}")));
+            let got = cut(&made, &files[2], at);
+            if synced && at < end && at / 4_096 == (end - 1) / 4_096 {
+                for e in got.map(|g| g.expect_err("a synced commit cut")) {
+                    assert!(e.contains("a durable commit is missing"), "{at}: {e}");
+                }
+                refused += 1;
+                continue;
+            }
+            let got = got.map(|g| g.unwrap_or_else(|e| panic!("the last file cut at {at}: {e}")));
             let lens = [got[0].len(), got[1].len()];
             assert!(got[0] == got[1], "the last file cut at {at}: {lens:?}");
             held.insert(lens[0]);
@@ -967,7 +976,11 @@ fn a_cut_log_served_where_it_lies_holds_what_one_laid_holds() {
         let _ = std::fs::remove_dir_all(&made);
     }
     // Each copy that opened, but where the log was laid.
-    assert_eq!(served_some.get(), 7 + 7 + 1, "premise: the logs served");
+    assert_eq!(
+        refused, 1,
+        "premise: a cut in the last page of a synced log"
+    );
+    assert_eq!(served_some.get(), 6 + 7 + 1, "premise: the logs served");
 }
 
 /// The log file a life goes on in holds the records its open serves. Once a
@@ -999,18 +1012,20 @@ fn the_file_a_found_log_lies_in_is_never_written_over() {
 }
 
 /// A handle outlives its store, and the table of the log that store found
-/// goes with it, which reads its records in the log's file. The store is
+/// goes with it, which reads its records in the log's file: one its writer had
+/// synced, so that no open begins another behind it. The store is
 /// closed, or killed and its log covered by a life between, and the life
-/// after goes on in the file and serves nothing out of it. That life removes
-/// the file as well, in place of writing the log's next one over it. The
-/// kernel has taken the pages the handle read: with them in memory an open
-/// puts a copy in the file's place, and goes on in that
-/// (`vault::from_device`).
+/// after serves nothing out of the file. It goes on in it where it asks the
+/// device what the file holds, and in doubt of the device, where no page says
+/// more than the slot covers, behind it. That life removes the file as well, in
+/// place of writing the log's next one over it. The kernel has taken the pages
+/// the handle read: with them in memory an open that asks puts a copy in the
+/// file's place, and goes on in that (`vault::from_device`).
 #[cfg(target_os = "linux")]
 #[test]
 fn a_handle_kept_past_its_store_reads_on_as_later_lives_write() {
-    for between in [false, true] {
-        let tag = format!("a life between: {between}");
+    for (between, open_in_doubt) in [(false, false), (true, false), (false, true), (true, true)] {
+        let tag = format!("a life between: {between}, in doubt: {open_in_doubt}");
         let d = scratch("found-outlived");
         let o = Options {
             recycle_wal: true,
@@ -1019,6 +1034,7 @@ fn a_handle_kept_past_its_store_reads_on_as_later_lives_write() {
         let mut m = Model::default();
         let mut db = Db::create(&d, o.clone()).unwrap();
         layered(&mut db, &mut m);
+        db.sync().unwrap();
         db.crash();
         let db = Db::open(&d, served(&o)).unwrap();
         assert_eq!(db.seal_waits().found_logs, 1, "premise: served, {tag}");
@@ -1034,8 +1050,12 @@ fn a_handle_kept_past_its_store_reads_on_as_later_lives_write() {
         let file = the_log(&d);
         at_open.check(&then, &format!("past its store, {tag}"));
         let_go(&d);
-        let mut db = Db::open(&d, sealing_often(laid(o.clone()))).unwrap();
-        if !between {
+        let later = Options {
+            open_in_doubt,
+            ..sealing_often(laid(o.clone()))
+        };
+        let mut db = Db::open(&d, later).unwrap();
+        if !between && !open_in_doubt {
             assert_eq!(the_log(&d), file, "premise: the file the handle reads");
         }
         assert_eq!(db.seal_waits().found_logs, 0, "premise: covered, {tag}");
@@ -1080,11 +1100,13 @@ fn write_over_spares(db: &mut Db, m: &mut Model, d: &Path) {
 
 /// The one log file of the store at `d`: its name and its inode.
 #[cfg(target_os = "linux")]
+#[track_caller]
 fn the_log(d: &Path) -> (std::ffi::OsString, u64) {
     let entries = std::fs::read_dir(d).unwrap().map(|e| e.unwrap());
     let mut logs = entries.filter(|e| e.file_name().to_string_lossy().starts_with("wal-"));
     let one = logs.next().expect("a log file");
-    assert!(logs.next().is_none(), "premise: one log file");
+    let more = logs.next().map(|e| e.file_name());
+    assert_eq!(more, None, "premise: one log file, beside {one:?}");
     (one.file_name(), std::os::unix::fs::DirEntryExt::ino(&one))
 }
 
@@ -1114,7 +1136,8 @@ fn let_go(d: &Path) {
 /// alone, where a commit finds a seal due that the found log is most of, it
 /// retires none of them, and a crash past its landing loses no commit. The
 /// found file goes with the seal where this life's commits begin in the next,
-/// behind an end the crash tore, and stays where they go on in it.
+/// behind an end the crash tore, and stays where they go on in it, behind what
+/// a sync had covered.
 #[test]
 fn the_found_logs_seal_alone_retires_no_file_of_this_lifes() {
     for torn in [false, true] {
@@ -1133,6 +1156,7 @@ fn the_found_logs_seal_alone_retires_no_file_of_this_lifes() {
             m.append(&mut db, &key(i), &[b'f'; 100]);
         }
         db.commit().unwrap();
+        db.sync().unwrap();
         db.crash();
         if torn {
             let entries = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path());

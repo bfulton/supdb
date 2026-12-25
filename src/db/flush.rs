@@ -1333,7 +1333,7 @@ impl Db {
             // Every record of a found log has been read out of its files by
             // now, and nobody has read a piece.
             if let Some(found) = &mem.found {
-                found.lost_no_page()?;
+                found.on_device()?;
             }
             // Phase R: every piece is in place and complete, and the
             // segment work may publish it to readers. Phase D: the fsyncs
@@ -1483,8 +1483,12 @@ impl Db {
     /// is to refuse the slot before it and not answer the store without
     /// them. The slot an open took is one (`Shared::log_covered`): what the
     /// page an earlier process left names is not known, so the first `sync`
-    /// after an open writes the word.
+    /// after an open writes the word. Where the open took it in doubt of the
+    /// device, not before that slot is known to be on it (`slot_awaited`).
     pub(super) fn name_covered(&mut self) -> crate::Result<()> {
+        if self.slot_unasked.is_some() {
+            self.slot_awaited()?;
+        }
         let covered = self.shared.log_covered.load(AtomicOrdering::Acquire);
         if covered > self.wal.named.1 || self.wal.named.0 == u64::MAX {
             self.wal.name_covered(covered)?;
@@ -1704,12 +1708,15 @@ impl Db {
             // loose before it, where the drain's seal is the store's first
             // partition and nothing will stand beside it to merge. That
             // seal is a hashed table's, so the drain closed no run of its
-            // own, which the answer below asks after as well.
+            // own, which the answer below asks after as well. Not of what the
+            // open read in doubt, all of which would be read from the device
+            // for it (`Doubted`), where the seal's own sync covers it.
             if self.opts.drain_syncs_beside
                 && self.opts.drain_answers_readable
                 && away
                 && self.drain_first
                 && !matches!(self.opts.sync, SyncPolicy::Explicit)
+                && self.doubted.is_none()
                 && self.owes_sync()
             {
                 self.sync_wal()?;

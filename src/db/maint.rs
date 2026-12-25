@@ -3688,6 +3688,8 @@ impl Maint {
         for (seq, to) in synced.iter().zip(&self.shared.slot_synced) {
             to.fetch_max(*seq, AtomicOrdering::Release);
         }
+        // For a first sync that waits for it (`Db::slot_awaited`).
+        self.shared.room_wakers.wake();
         Ok(())
     }
 

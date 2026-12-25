@@ -1068,6 +1068,11 @@ pub struct Supdb {
     /// log was read where it lies. `supdb-replay`, and
     /// `supdb-ingestreplay` buffered.
     replay: bool,
+    /// The log and the slots of a killed store taken from the device before an
+    /// open reads them (`Options::open_in_doubt` off), the shape before an open
+    /// kept what no sync had covered and asked at the first sync.
+    /// `supdb-askopen`, and `supdb-ingestaskopen` buffered.
+    askopen: bool,
     /// The mechanisms for a store out of core read it so where the compact
     /// form is installed alone (`Options::out_of_core_installed`).
     /// `supdb-oocz`.
@@ -1662,6 +1667,11 @@ struct Policy {
     /// log was read where it lies. `supdb-replay`, and
     /// `supdb-ingestreplay` buffered.
     replay: bool,
+    /// The log and the slots of a killed store taken from the device before an
+    /// open reads them (`Options::open_in_doubt` off), the shape before an open
+    /// kept what no sync had covered and asked at the first sync.
+    /// `supdb-askopen`, and `supdb-ingestaskopen` buffered.
+    askopen: bool,
     /// The mechanisms for a store out of core read it so where the compact
     /// form is installed alone (`Options::out_of_core_installed`).
     /// `supdb-oocz`.
@@ -1994,6 +2004,7 @@ impl Default for Policy {
             nopacesyncs: false,
             pacesyncs5: false,
             replay: false,
+            askopen: false,
             oocz: false,
             walprefill: false,
             noalert: false,
@@ -3961,6 +3972,32 @@ impl Supdb {
         )
     }
 
+    /// `supdb` whose opens take the log and the slots of a killed store from
+    /// the device before they read them (`Options::open_in_doubt`), the shape
+    /// before.
+    pub fn create_askopen(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                askopen: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` as `supdb-askopen`.
+    pub fn create_ingest_askopen(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                askopen: true,
+                ..Policy::default()
+            },
+        )
+    }
+
     /// `supdb-ingest` as `supdb-noalert`.
     pub fn create_ingest_noalert(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
@@ -4564,6 +4601,7 @@ impl Supdb {
             nopacesyncs,
             pacesyncs5,
             replay,
+            askopen,
             oocz,
             walprefill,
             noalert,
@@ -4963,6 +5001,7 @@ impl Supdb {
             } else {
                 supdb::Options::default().found_log_bytes
             },
+            open_in_doubt: !askopen,
             ..Default::default()
         };
         let opts = match advice {
@@ -5099,6 +5138,7 @@ impl Supdb {
             nopacesyncs,
             pacesyncs5,
             replay,
+            askopen,
             oocz,
             walprefill,
             noalert,
@@ -6448,6 +6488,13 @@ impl Engine for Supdb {
                 "supdb-replay"
             } else {
                 "supdb-ingestreplay"
+            };
+        }
+        if self.askopen {
+            return if self.durable {
+                "supdb-askopen"
+            } else {
+                "supdb-ingestaskopen"
             };
         }
         if self.walprefill {
@@ -9828,6 +9875,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-nopacesyncs"
         | "supdb-pacesyncs5"
         | "supdb-replay"
+        | "supdb-askopen"
         | "supdb-oocz"
         | "supdb-walprefill"
         | "supdb-noalert"
@@ -9920,6 +9968,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestpiece256"
         | "supdb-ingestnoalert"
         | "supdb-ingestreplay"
+        | "supdb-ingestaskopen"
         | "supdb-ingesthold"
         | "lmdb-nosync"
         | "lmdb3-nosync"
@@ -11085,6 +11134,8 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-pacesyncs5" => supdb_arm(Supdb::create_pacesyncs5, dir)?,
         "supdb-replay" => supdb_arm(Supdb::create_replay, dir)?,
         "supdb-ingestreplay" => supdb_arm(Supdb::create_ingest_replay, dir)?,
+        "supdb-askopen" => supdb_arm(Supdb::create_askopen, dir)?,
+        "supdb-ingestaskopen" => supdb_arm(Supdb::create_ingest_askopen, dir)?,
         "supdb-oocz" => supdb_arm(Supdb::create_oocz, dir)?,
         "supdb-walprefill" => supdb_arm(Supdb::create_walprefill, dir)?,
         "supdb-noalert" => supdb_arm(Supdb::create_noalert, dir)?,
@@ -14228,6 +14279,38 @@ mod tests {
                     let so = s.db.as_ref().unwrap().options();
                     assert_eq!(o.found_log_bytes, usize::MAX, "{arm}");
                     assert_ne!(so.found_log_bytes, usize::MAX, "{arm}");
+                    assert_eq!(o.open_in_doubt, so.open_in_doubt, "{arm}");
+                    assert_eq!(o.sync, so.sync, "{arm}");
+                    assert_eq!(
+                        open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
+                        arm
+                    );
+                    assert_eq!(guarantee(arm), guarantee(s.name()), "{arm}");
+                }
+            }
+            {
+                // The log and the slots of a killed store taken from the device
+                // before an open reads them, synced and buffered, each
+                // differing from its sibling by that alone.
+                let sib = Supdb::create_ingest(&dir("askopensib")).unwrap();
+                for (z, s, arm) in [
+                    (
+                        Supdb::create_askopen(&dir("askopen")).unwrap(),
+                        &base,
+                        "supdb-askopen",
+                    ),
+                    (
+                        Supdb::create_ingest_askopen(&dir("ingestaskopen")).unwrap(),
+                        &sib,
+                        "supdb-ingestaskopen",
+                    ),
+                ] {
+                    assert_eq!(z.name(), arm);
+                    assert_eq!(z.features(), s.features(), "{arm}");
+                    let o = z.db.as_ref().unwrap().options();
+                    let so = s.db.as_ref().unwrap().options();
+                    assert!(!o.open_in_doubt && so.open_in_doubt, "{arm}");
+                    assert_eq!(o.found_log_bytes, so.found_log_bytes, "{arm}");
                     assert_eq!(o.sync, so.sync, "{arm}");
                     assert_eq!(
                         open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),

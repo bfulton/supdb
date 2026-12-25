@@ -103,10 +103,11 @@ back while the scan is under way.
   log. Reads go on, and the reopen replays every log no manifest covers.
 - `Options::sync` says when a commit is durable. `Always`, the default, has
   synced it when the call returns. `EveryN(n)` syncs once in `n` commits, so
-  a machine's crash takes at most the last `n`. `Explicit` promises nothing
-  until `sync`, `flush` or `close`, and a crash of the process takes what
-  came after the last of those too. Under each, what a crash leaves is a
-  prefix of the commits, every one whole.
+  a machine's crash takes at most the last `n`, and a crash of the process
+  none, unless the device had refused some of them, which a sync alone is sure
+  to hear of. `Explicit` promises nothing until `sync`, `flush` or `close`, and
+  a crash of the process takes what came after the last of those too. Under
+  each, what a crash leaves is a prefix of the commits, every one whole.
 - Under a policy that syncs at the commit, no other handle reads a batch
   until its sync has returned. Between the syncs of `EveryN`, and under
   `Explicit`, a handle reads a batch from its commit.
@@ -120,12 +121,13 @@ back while the scan is under way.
 
 - The log is laid in 4096-byte pages, each beginning with a header that
   names the commits a sync had made durable when it was written; the page
-  a commit begins in is given a new one at each commit. Damage to a commit
-  a header names is refused at the `open`, the directory as found, and so
-  is the log cut short of a commit a header it keeps names. Damage to the
-  last commit synced, which no header names yet, reads as the log's end, as
-  a torn write does, and so does a cut that takes the headers naming what
-  it took.
+  a commit begins in is given a new one at each commit, and the last page
+  after each sync. Damage to a commit a header names is refused at the
+  `open`, the directory as found, and so is the log cut short of a commit a
+  header it keeps names. The header written after a sync is not synced itself,
+  so a power cut may take it: damage to the last commit synced then reads as
+  the log's end, as a torn write does, and so does a cut that takes the
+  headers naming what it took.
 - Every data block and every piece of the key index is checksummed: a damaged
   key index fails the open, and a damaged block fails the read that reaches
   it, rather than answering wrongly.
@@ -251,6 +253,9 @@ flush and takes no space until the live store's merges retire what the two
 share; elsewhere, and from a store kept in one file, they are copied.
 A checkpoint is of a store in the clear: under either encryption it is
 refused.
+
+A copy of a store's files made in any other way is to be synced by whoever
+makes it. Its log calls synced what was synced in the store it was made of.
 
 ```rust
 db.checkpoint(std::path::Path::new("./store-backup"))?;

@@ -19692,6 +19692,11 @@ impl Draw {
 struct LogCut<'a> {
     snaps: Vec<Option<&'a [u8]>>,
     durable: usize,
+    /// The file as that sync wrote it, in the clear: what the sync covered it
+    /// names behind itself, in the header of the page the log ended in
+    /// (`Wal::sync`), and no sync has covered that until the next. So that
+    /// header is any of its versions too, this one the oldest.
+    unsaid: Option<&'a [u8]>,
     chained_after: bool,
     /// The kind byte as it stood before the step's syncs, where the cut
     /// is before them and the step's `sync_wal` rewrote it chained (after
@@ -19709,8 +19714,17 @@ struct LogCut<'a> {
 }
 
 impl LogCut<'_> {
+    /// The first page some of which the sync does not answer for: the one the
+    /// log ended in where that one's header is in question.
+    fn first(&self) -> usize {
+        match self.unsaid {
+            Some(_) => (self.durable - 1) / CUT_PAGE,
+            None => self.durable / CUT_PAGE,
+        }
+    }
+
     /// The pages past what the sync covered, and each page's versions:
-    /// the distinct contents it had in `snaps`, and zeroes.
+    /// the distinct contents it had in `snaps`, oldest first, and zeroes.
     fn pages(&self) -> Vec<Vec<Vec<u8>>> {
         let longest = self
             .snaps
@@ -19719,12 +19733,11 @@ impl LogCut<'_> {
             .map(|b| b.len())
             .max()
             .unwrap_or(0);
-        let first = self.durable / CUT_PAGE;
         let last = longest.div_ceil(CUT_PAGE);
-        (first..last)
+        (self.first()..last)
             .map(|p| {
                 let mut vs: Vec<Vec<u8>> = vec![Vec::new()];
-                for b in self.snaps.iter().flatten() {
+                for b in self.unsaid.iter().chain(self.snaps.iter().flatten()) {
                     let lo = (p * CUT_PAGE).min(b.len());
                     let hi = ((p + 1) * CUT_PAGE).min(b.len());
                     let v = b[lo..hi].to_vec();
@@ -19758,7 +19771,7 @@ impl LogCut<'_> {
                 }
             }
         }
-        let first = self.durable / CUT_PAGE;
+        let first = self.first();
         let mut file = out;
         for (i, versions) in pages.iter().enumerate() {
             let p = first + i;
@@ -19792,7 +19805,9 @@ impl LogCut<'_> {
                 }
             }
             let at = p * CUT_PAGE;
-            // Below `durable` the page is the sync's, whatever is picked.
+            // Below `durable` the page is the sync's, whatever is picked, but
+            // for a header in question, which is the pick's, and the one the
+            // sync wrote where the pick has none.
             let keep = self.durable.saturating_sub(at);
             if file.len() < at {
                 file.resize(at, 0);
@@ -19800,6 +19815,12 @@ impl LogCut<'_> {
             let mut whole = file[at.min(file.len())..].to_vec();
             whole.truncate(keep);
             whole.extend(page.iter().copied().skip(keep));
+            if let Some(u) = self.unsaid.filter(|_| i == 0) {
+                let h = if p == 0 { log_head(base) } else { 0 };
+                let h = h..h + 16;
+                let of = page.get(h.clone()).unwrap_or(&u[at..][h.clone()]);
+                whole[h].copy_from_slice(of);
+            }
             file.truncate(at);
             file.extend(whole);
         }
@@ -19883,10 +19904,17 @@ type Taken = (
     usize,
 );
 
-/// What the watch of the log's sync (`Db::watch_log_sync`) did in one
+/// The live log file inside a sync of it, its frames written and what the sync
+/// covers not named yet: its name, its end and its bytes.
+type Unsaid = (String, u64, Vec<u8>);
+
+/// What the watch of the log's sync (`Db::watch_log_sync`) saw, and did in one
 /// step of a run that lets its seals go inside a sync.
 #[derive(Default)]
 struct InsideSync {
+    /// The live file inside each sync so far, in the clear: under a cipher a
+    /// sync names nothing behind itself.
+    seen: Vec<Unsaid>,
     /// Set by a step that has a seal at its slot's gate: the next sync of
     /// the live file is the one the seal is let go inside.
     armed: bool,
@@ -20055,33 +20083,42 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
                 move |_: &supdb::db::SlotWrite| g.at_slot_write(),
             )));
         }
-        if landing == CutLanding::Inside {
-            // On the writer's thread, inside the sync: the moment at the
-            // hold, the seal at its gate, which holds the segment work's
-            // thread so that nothing is paused; the seal let go; and the
-            // moment with its slot landed, taken once the segment work has
-            // left the landing it stood in, which is when it answers a
-            // pause.
-            let (g, taken, at) = (gate.clone(), inside.clone(), d.clone());
-            db.watch_log_sync(Some(std::sync::Arc::new(move |db: &Db| {
-                let mut t = taken.lock().unwrap_or_else(|e| e.into_inner());
-                if !std::mem::take(&mut t.armed) {
-                    return;
-                }
-                let take = |db: &Db| {
-                    let files = files_now(&at);
-                    let io = Db::trace_dir_io(&at, true).len();
-                    (files, db.wal_syncs_traced(), io)
-                };
-                t.parked = g.parked();
-                t.unsynced = db.wal_unsynced();
-                t.held = Some(take(db));
-                g.set(GATE_OPEN);
-                let paused = db.pause_segment_work();
-                t.landed = paused.is_some().then(|| take(db));
-                drop(paused);
-            })));
-        }
+        // On the writer's thread, inside the sync: the live file as it is
+        // written. And where a step lets its seal go here, the moment at the
+        // hold, the seal at its gate, which holds the segment work's
+        // thread so that nothing is paused; the seal let go; and the
+        // moment with its slot landed, taken once the segment work has
+        // left the landing it stood in, which is when it answers a
+        // pause.
+        let (g, taken, at) = (gate.clone(), inside.clone(), d.clone());
+        db.watch_log_sync(Some(std::sync::Arc::new(move |db: &Db| {
+            let mut t = taken.lock().unwrap_or_else(|e| e.into_inner());
+            let (path, _, end) = db.wal_durable();
+            let bytes = std::fs::read(&path).unwrap();
+            if bytes.starts_with(b"SUPDBWL") {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                t.seen.push((name, end, bytes));
+            }
+            if !std::mem::take(&mut t.armed) {
+                return;
+            }
+            let take = |db: &Db| {
+                let files = files_now(&at);
+                let io = Db::trace_dir_io(&at, true).len();
+                (files, db.wal_syncs_traced(), io)
+            };
+            t.parked = g.parked();
+            t.unsynced = db.wal_unsynced();
+            t.held = Some(take(db));
+            g.set(GATE_OPEN);
+            let paused = db.pause_segment_work();
+            t.landed = paused.is_some().then(|| take(db));
+            drop(paused);
+        })));
+    };
+    let seen_by_now = || {
+        let t = inside.lock().unwrap_or_else(|e| e.into_inner());
+        t.seen.len()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     db.trace_wal_syncs(true);
@@ -20093,12 +20130,14 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
     // park, to be landed in the next step's window. Per moment: every file
     // of the store, the log's syncs traced so far (both lives), how far
     // the trace of the other fsyncs had come, the commits acknowledged by
-    // then, and whether everything the segment work wrote was landed.
+    // then, whether everything the segment work wrote was landed, and how
+    // many syncs of a live file had been looked into.
     let mut snaps: Vec<BTreeMap<String, Vec<u8>>> = Vec::new();
     let mut traces: Vec<Vec<(PathBuf, Option<u64>)>> = Vec::new();
     let mut ios: Vec<usize> = Vec::new();
     let mut settled: Vec<bool> = Vec::new();
     let mut acked: Vec<usize> = Vec::new();
+    let mut seens: Vec<usize> = Vec::new();
     // And what each moment is of, and its step's number.
     let mut kinds: Vec<(CutMoment, usize)> = Vec::new();
     let mut life_before: Vec<(PathBuf, Option<u64>)> = Vec::new();
@@ -20143,17 +20182,17 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
         db.hold_seal_landing(true);
         // A seal at its slot's gate is let go inside this step's sync,
         // where the step makes one.
-        let ack_before = ack;
+        let (ack_before, seen_before) = (ack, seen_by_now());
         inside.lock().unwrap_or_else(|e| e.into_inner()).armed =
             landing == CutLanding::Inside && park.is_some();
         let log_syncs = db.wal_syncs_traced().len();
         put_batch(&mut db, b, n);
         // `EveryN` counts the commits since its last sync, the kill
         // between them or not: the commits behind no sync, this one with
-        // them. The store's own count is of every commit its open
-        // replayed from a file it did not sync, the synced ones too, so
-        // after the kill its first sync can come sooner than this count
-        // says, and its cadence runs from there. The two agree here
+        // them. The store's own count is of every commit its open read and
+        // cannot say is on the device, some that a sync had covered among
+        // them, so after the kill its first sync can come sooner than this
+        // count says, and its cadence runs from there. The two agree here
         // because the kill leaves k - 1 commits unsynced, which makes the
         // first commit after it due by either count: the premise, held
         // step by step to the log's syncs the store made.
@@ -20220,6 +20259,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
                 ios.push(io);
                 settled.push(whole);
                 acked.push(ack_before);
+                seens.push(seen_before);
                 kinds.push((kind, i));
             }
             let_go_inside += 1;
@@ -20244,6 +20284,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
         ios.push(io);
         settled.push(park.is_none());
         acked.push(ack);
+        seens.push(seen_by_now());
         kinds.push((CutMoment::Step, i));
         // The window. A seal this step's commit began is parked part way
         // where the run parks its seals and the next step is one that can
@@ -20309,6 +20350,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
             ios.push(io);
             settled.push(false);
             acked.push(ack);
+            seens.push(seen_by_now());
             kinds.push((CutMoment::Window, i));
             continue;
         }
@@ -20338,6 +20380,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
         ios.push(io);
         settled.push(true);
         acked.push(ack);
+        seens.push(seen_by_now());
         kinds.push((CutMoment::Window, i));
     }
     pages_laid += db.wal_held().pages;
@@ -20392,14 +20435,19 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
     // moment before it (trace c - 1), and none of the files the step began
     // since, as a step begins a file only after its commit's sync (a
     // rotation's, a seal's) and the file's header names what that sync
-    // covered. After its last sync: the step's syncs too (trace c), every
-    // file the snapshot holds. And one cut after every other moment whose
+    // covered: so the live file as it stood inside that sync, which names
+    // there what it covers as well, once it has. After its last sync: the
+    // step's syncs too (trace c), every file the snapshot holds, and the last
+    // sync's word of what it covered or not, which is behind no sync itself.
+    // And one cut after every other moment whose
     // files are not the moment before's: a window's, with what the landing
     // wrote and retired, or what a parked seal had written by its park;
     // and the two a sync was held for, the step's frames written and the
     // syncs before the live file's returned, with the seal at its slot's
     // gate and then with its slot landed. The cuts inside a landing's own
     // steps are its own tests'.
+    let seen = std::mem::take(&mut inside.lock().unwrap_or_else(|e| e.into_inner()).seen);
+    let mut unsaid_cut = 0u64;
     for (c, after) in (1..snaps.len()).flat_map(|c| [(c, false), (c, true)]) {
         let (kind, step) = kinds[c];
         let window = kind != CutMoment::Step;
@@ -20455,13 +20503,25 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
                 (0..=c).find(|&s| of_name(&traces[s])).unwrap_or(0)
             };
             let begun_here = !after && !snaps[c - 1].contains_key(name);
-            let snaps_of: Vec<Option<&[u8]>> = if begun_here {
+            let mut snaps_of: Vec<Option<&[u8]>> = if begun_here {
                 vec![None]
             } else {
                 (s0..=c)
                     .map(|s| snaps[s].get(name).map(|b| b.as_slice()))
                     .collect()
             };
+            // Before the step's syncs, the live file as the first of them
+            // found it.
+            let mut of_step = seen[seens[c - 1]..seens[c]].iter();
+            let first_in = of_step.find(|(n, ..)| n == name);
+            if let Some((_, _, inside)) = first_in.filter(|_| !after && !begun_here) {
+                *snaps_of.last_mut().unwrap() = Some(inside);
+            }
+            // And as the sync that covered `durable` found it.
+            let mut by_then = seen[..seens[at]].iter().rev();
+            let unsaid = by_then.find(|(n, end, _)| n == name && *end == durable);
+            let unsaid = unsaid.map(|(_, _, b)| b.as_slice());
+            unsaid_cut += u64::from(unsaid.is_some());
             // Before the step's syncs, a kind its `sync_wal` rewrote is as
             // it stood: the step's own trace names the rewrite (`None`).
             let rewritten_here = !after
@@ -20487,6 +20547,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
                 LogCut {
                     snaps: snaps_of,
                     durable: durable as usize,
+                    unsaid,
                     chained_after,
                     kind_before,
                     named,
@@ -20660,6 +20721,11 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
         landing != CutLanding::Quiet || unsynced_cut == 0,
         "{tag}: premise: with every seal landed at every moment, no file is cut short"
     );
+    assert_eq!(
+        unsaid_cut > 0,
+        !seen.is_empty(),
+        "{tag}: premise: a sync's word of what it covered is kept and lost"
+    );
     eprintln!(
         "cutmatrix {tag}: {states} states over {cuts_made} cuts past {landings} landings, \
          {parks} of them parked beside a step and {let_go_inside} let go inside one's sync, \
@@ -20802,10 +20868,14 @@ fn every_honest_power_cut_of_a_paged_log_opens_beside_a_parked_seal_under_a_ciph
 /// kind (plain, in one file, under a cipher): the open refuses, or reads
 /// every commit, or reads a prefix that reaches every sequence a page
 /// header names -- the contract's limit: damage to a commit no header
-/// names, the one that began the last page written and every one after
-/// it, reads as the log's end, and no damage elsewhere does. The open that
+/// names reads as the log's end, and no damage elsewhere does. The open that
 /// takes no account of the headers reads the damage short behind a header
 /// that names more, which the assert below refuses.
+///
+/// Those commits are none where the last sync's own word of what it covered
+/// stands in the last page (`Wal::sync`), of which each byte is changed. Where a
+/// power cut took that word, which no sync has covered, or under a cipher,
+/// where a sync says none, they are the last write's.
 fn damage_matrix(tag: &str, base: Options) {
     let d = scratch(&format!("dur-damage-{tag}"));
     let opts = Options {
@@ -20821,6 +20891,12 @@ fn damage_matrix(tag: &str, base: Options) {
         .map(|i| (char::from_u32(0x200 + i).unwrap(), size(i)))
         .collect();
     let mut db = Db::create(&d, opts.clone()).unwrap();
+    // The log inside each sync, before that one says what it covered.
+    let unsaid = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let put = unsaid.clone();
+    db.watch_log_sync(Some(std::sync::Arc::new(move |db: &Db| {
+        *put.lock().unwrap() = std::fs::read(db.wal_durable().0).unwrap();
+    })));
     for &(b, n) in &batches {
         put_batch(&mut db, b, n);
     }
@@ -20832,7 +20908,9 @@ fn damage_matrix(tag: &str, base: Options) {
     let was = files_now(&d);
     drop(paused);
     drop(db);
-    let file = was[&log].clone();
+    let said = was[&log].clone();
+    let file = std::mem::take(&mut *unsaid.lock().unwrap());
+    assert_eq!(file.len(), said.len(), "{tag}: premise: the last sync's");
     assert!(
         file.len() > 3 * CUT_PAGE,
         "{tag}: premise: a log of four pages or more"
@@ -20843,20 +20921,51 @@ fn damage_matrix(tag: &str, base: Options) {
     for &(_, n) in &batches {
         ends.push(ends.last().unwrap() + 2 * n as u64 + 1);
     }
-    // The greatest sequence a header of the pristine file names, read off
+    // The greatest sequence a header of a pristine file names, read off
     // its pages by their magic.
-    let head = log_head(&file);
-    let named = std::iter::once(head)
-        .chain((1..file.len().div_ceil(CUT_PAGE)).map(|k| k * CUT_PAGE))
-        .filter(|&at| file.get(at..at + 4) == Some(b"SUPG".as_slice()))
-        .map(|at| u64::from_le_bytes(file[at + 4..at + 12].try_into().unwrap()))
-        .max()
-        .unwrap();
+    let named_in = |file: &[u8]| {
+        std::iter::once(log_head(file))
+            .chain((1..file.len().div_ceil(CUT_PAGE)).map(|k| k * CUT_PAGE))
+            .filter(|&at| file.get(at..at + 4) == Some(b"SUPG".as_slice()))
+            .map(|at| u64::from_le_bytes(file[at + 4..at + 12].try_into().unwrap()))
+            .max()
+            .unwrap()
+    };
+    let named = named_in(&file);
     assert!(
-        named > ends[batches.len() / 2],
+        named > ends[batches.len() / 2] && named < ends[batches.len()],
         "{tag}: premise: headers name most of the log"
     );
+    let ciphered = !file.starts_with(b"SUPDBWL");
+    let last = if ciphered { named } else { ends[batches.len()] };
+    assert_eq!(named_in(&said), last, "{tag}: what the last sync says");
     let crash = scratch(&format!("dur-damage-{tag}-cut"));
+    let last_page = (file.len() - 1) / CUT_PAGE * CUT_PAGE;
+    let of_said = if ciphered {
+        0..0
+    } else {
+        last_page..said.len()
+    };
+    let mut after = 0u64;
+    for b in of_said {
+        let _ = std::fs::remove_dir_all(&crash);
+        std::fs::create_dir_all(&crash).unwrap();
+        for (name, bytes) in &was {
+            std::fs::write(crash.join(name), bytes).unwrap();
+        }
+        let mut f = said.clone();
+        f[b] ^= 1 << (b % 8);
+        std::fs::write(crash.join(&log), &f).unwrap();
+        let what = format!("{tag}: byte {b} of {} changed behind the sync", f.len());
+        match Db::open(&crash, opts.clone()) {
+            Err(_) => after += 1,
+            Ok(db) => assert_eq!(a_prefix_of(&db, &batches, &what), batches.len(), "{what}"),
+        }
+    }
+    assert!(
+        ciphered || after > 0,
+        "{tag}: premise: refused in the last page"
+    );
     let (mut refused, mut whole, mut short) = (0u64, 0u64, 0u64);
     for b in 0..file.len() {
         let _ = std::fs::remove_dir_all(&crash);

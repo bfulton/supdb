@@ -5805,6 +5805,40 @@ impl File {
         }
     }
 
+    /// The file mapped whole for reading, as `map` maps it, for this process
+    /// alone: a page of it that is made the process's own
+    /// (`MmapBytes::owning`) is the file's no more.
+    pub(crate) fn map_private(&self) -> Result<MmapBytes> {
+        door("maps a file");
+        let f = self.as_os()?;
+        // SAFETY: as for `map`.
+        let made = unsafe { memmap2::MmapOptions::new().map_copy_read_only(f) };
+        mapped(made).map(MmapBytes::from_map)
+    }
+
+    /// What the kernel keeps of writebacks of the file that failed before
+    /// this description was opened, and has told nobody, told to it here and
+    /// let go: the first sync of the file through a description opened after
+    /// this answers for its own pages alone. The answer is whether there was
+    /// one. Asked of a page past the file's end, so that nothing is written and
+    /// nothing waited for; and not asked where a filesystem has no answer to it.
+    pub(crate) fn let_go_of_old(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let (true, Ok(len)) = (self.ranges_reach_the_device(), self.len()) {
+            let past = len.next_multiple_of(2 << 20);
+            return self.sync_range(past, 1, libc::SYNC_FILE_RANGE_WAIT_BEFORE) != 0
+                && !not_here(&Error::last_os_error());
+        }
+        false
+    }
+
+    /// Whether the page cache holds a page of the file's last `n` bytes, of a
+    /// file some device is to hold; no where the count cannot be made.
+    pub(crate) fn end_cached(&self, n: u64) -> bool {
+        let at = self.len().map_or(0, |len| len.saturating_sub(n));
+        self.cached_pages(at, 0).is_some_and(|held| held > 0) && !self.in_memory()
+    }
+
     /// `File::sync_data`.
     #[inline]
     pub(crate) fn sync_data(&self) -> Result<()> {
@@ -6312,7 +6346,7 @@ impl File {
     /// writes it to no device: Linux's tmpfs and ramfs.
     #[cold]
     #[inline(never)]
-    fn in_memory(&self) -> bool {
+    pub(crate) fn in_memory(&self) -> bool {
         #[cfg(target_os = "linux")]
         if let Some((fd, ..)) = self.fd_range(0, 0) {
             const RAMFS_MAGIC: i64 = 0x8584_58f6;
@@ -6875,7 +6909,7 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// A filesystem that is memory holds every page and has no writeback to fail:
 /// a file there is taken as it is.
 ///
-/// Pages still held, mapped by another process, are copied (`copied_anew`),
+/// Pages still held, mapped by another process, are copied (`made_anew`),
 /// never written again where they lie: ext4 leaves a block whose first write
 /// failed marked unwritten while its page counts as mapped, and the same
 /// bytes written there and fsynced with an `Ok` read as zeroes once the cache
@@ -6937,89 +6971,184 @@ pub(crate) enum Taken {
     Written,
 }
 
-/// The temp names a held file is copied under (`copied_anew`): of a seal's
+/// The temp names a held file is copied under (`made_anew`): of a seal's
 /// form, and of an envelope's under a cipher, which an open sweeps.
 const HELD: &str = "seal-held.tmp";
+/// Another of a seal's form, for the writer's own (`held_to`), whose first sync
+/// may go beside the store's thread and what it takes from the device.
+const ASKED: &str = "seal-asked.tmp";
 #[cfg(feature = "cipher")]
 const HELD_ENVELOPE: &str = "x-held.tmp";
 
 /// `from_device_but` of a file of the directory's own, a copy of it made under
 /// the name `tmp` beside it.
-fn taken(path: &Path, tmp: &str, synced: bool, (head, from): (u64, u64)) -> Result<Taken> {
+fn taken(path: &Path, tmp: &str, synced: bool, but: (u64, u64)) -> Result<Taken> {
     let f = match open(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Taken::Dropped),
         f => f?,
     };
     if cfg!(target_os = "linux") {
-        let len = f.len()?;
-        // A range that ends or begins inside a folio, the run of pages the
-        // cache holds as one, leaves the folio whole, and a folio is aligned
-        // to its own size: where the count finds pages held once they are
-        // written back, the range is taken to wider boundaries, and the file
-        // whole at the last.
-        let steps = [f.block(), 128 << 10, 2 << 20];
-        let parts = |step: u64| {
-            let upto = head.div_ceil(step).saturating_mul(step);
-            let from = from - from % step;
-            match head == 0 || from <= upto {
-                // A length of nothing reaches the file's end, however it grew.
-                true => [None, Some((0, 0))],
-                false => [Some((0, upto)), (from < len).then_some((from, 0))],
-            }
-        };
-        let twice = steps.into_iter().flat_map(|s| [s, s]);
-        let whole = std::iter::repeat_n(u64::MAX, DROP_ASKS as usize + 1);
-        for step in twice.chain(whole) {
-            let mut out = true;
-            for (at, n) in parts(step).into_iter().flatten() {
-                f.drop_range(at, n);
-                if f.cached_pages(at, n) != Some(0) {
-                    out = false;
-                    let _ = f.written_back(at, n);
-                }
-            }
-            if out || f.in_memory() {
-                return Ok(Taken::Dropped);
-            }
+        if given_back(&f, but, |_| ())? {
+            return Ok(Taken::Dropped);
         }
-        let tmp = path.with_file_name(tmp);
-        return copied_anew(&f, path, &tmp, synced)
-            .map(|()| Taken::Copied)
-            .inspect_err(|_| {
-                let _ = remove_file(&tmp);
-            });
+        return as_it_reads(&f, path, tmp, synced).map(|()| Taken::Copied);
     }
-    copy_bytes(&f, &open_write(path)?)?;
+    copy_bytes(&f, &open_write(path)?, 0..f.len()?)?;
     Ok(Taken::Written)
 }
 
-/// `f`, the file at `path`, made anew: its bytes copied to `tmp`, that file
-/// synced and renamed over `path`, and the directory synced, so that a crash
-/// at any step leaves `path` naming one of the two whole. Not `synced`, it is
-/// renamed alone, and a crash may leave `path` torn.
-#[cold]
-#[inline(never)]
-fn copied_anew(f: &File, path: &Path, tmp: &Path, synced: bool) -> Result<()> {
-    let to = create(tmp)?;
-    copy_bytes(f, &to)?;
-    if !synced {
-        return rename(tmp, path);
+/// The pages of `f` given back to the kernel, but those between its first
+/// `head` bytes and the place `from`, and whether it holds none of them after
+/// that: what is read of them then is what the device has. One that is dirty is
+/// written back on the way. `let_go` is told ahead of each ask from which byte
+/// on it is made, for a process that maps pages of the file itself.
+fn given_back(f: &File, (head, from): (u64, u64), let_go: impl Fn(u64)) -> Result<bool> {
+    let len = f.len()?;
+    // A range that ends or begins inside a folio, the run of pages the
+    // cache holds as one, leaves the folio whole, and a folio is aligned
+    // to its own size: where the count finds pages held once they are
+    // written back, the range is taken to wider boundaries, and the file
+    // whole at the last.
+    let steps = [f.block(), 128 << 10, 2 << 20];
+    let parts = |step: u64| {
+        let upto = head.div_ceil(step).saturating_mul(step);
+        let from = from - from % step;
+        // A length of nothing reaches the file's end, however it grew.
+        match from <= upto {
+            true => [None, Some((0, 0))],
+            false => [
+                (head > 0).then_some((0, upto)),
+                (from < len).then_some((from, 0)),
+            ],
+        }
+    };
+    let twice = steps.into_iter().flat_map(|s| [s, s]);
+    let whole = std::iter::repeat_n(u64::MAX, DROP_ASKS as usize + 1);
+    for step in twice.chain(whole) {
+        let mut out = true;
+        for (at, n) in parts(step).into_iter().flatten() {
+            let_go(at);
+            f.drop_range(at, n);
+            if f.cached_pages(at, n) != Some(0) {
+                out = false;
+                let _ = f.written_back(at, n);
+            }
+        }
+        if out || f.in_memory() {
+            return Ok(true);
+        }
     }
-    to.sync_all().map_err(sync_failed)?;
-    rename(tmp, path)?;
-    sync_dir(path.parent().unwrap_or(path))
+    Ok(false)
 }
 
-/// Every byte `f` reads as, written to `to` at its place.
-fn copy_bytes(f: &File, to: &File) -> Result<()> {
-    let len = f.len()?;
+/// The file at `path` made anew: its bytes laid by `lay` into the file `tmp`
+/// beside it, which is synced and renamed over `path`, and the directory
+/// synced, so that a crash at any step leaves `path` naming one of the two
+/// whole. Not `synced`, it is renamed alone, and a crash may leave `path` torn.
+#[cold]
+#[inline(never)]
+fn made_anew(
+    path: &Path,
+    tmp: &str,
+    synced: bool,
+    lay: impl FnOnce(&File) -> Result<()>,
+) -> Result<()> {
+    let tmp = path.with_file_name(tmp);
+    let made = || {
+        let to = create(&tmp)?;
+        lay(&to)?;
+        if !synced {
+            return rename(&tmp, path);
+        }
+        to.sync_all().map_err(sync_failed)?;
+        rename(&tmp, path)?;
+        sync_dir(path.parent().unwrap_or(path))
+    };
+    made().inspect_err(|_| {
+        let _ = remove_file(&tmp);
+    })
+}
+
+/// `f`, the file at `path`, made anew of all it reads as.
+fn as_it_reads(f: &File, path: &Path, tmp: &str, synced: bool) -> Result<()> {
+    let whole = 0..f.len()?;
+    made_anew(path, tmp, synced, |to| copy_bytes(f, to, whole))
+}
+
+/// The bytes `at` that `f` reads as, written to `to` at their place.
+fn copy_bytes(f: &File, to: &File, at: std::ops::Range<u64>) -> Result<()> {
     let mut buf = Vec::new();
-    for at in (0..len).step_by(COPY_STEP) {
-        buf.resize((COPY_STEP as u64).min(len - at) as usize, 0);
-        f.read_exact_at(&mut buf, at)?;
-        to.write_all_at(&buf, at)?;
+    for from in at.clone().step_by(COPY_STEP) {
+        buf.resize((COPY_STEP as u64).min(at.end - from) as usize, 0);
+        f.read_exact_at(&mut buf, from)?;
+        to.write_all_at(&buf, from)?;
     }
     Ok(())
+}
+
+/// `f`, the file at `path`, whose sync has returned `Ok`, held on the device to
+/// what the process read of it: `want`, adjoining pieces of the file in memory of
+/// the process's own, the first from byte `from` on, which is a page's start. A
+/// sync's `Ok` says nothing of a page an earlier writeback lost, which is clean
+/// to the kernel. So the pages are given back and read again, and where the
+/// device has something else, cannot read them, or the kernel holds on to them,
+/// the file is made anew, of its bytes before `from` and then `want`, and ends
+/// where `want` does. The answer is whether the file was made anew. `let_go` is
+/// `given_back`'s.
+///
+/// Nothing writes the file between that sync and this: a page written then would
+/// be the device's to read and in its own cache alone.
+///
+/// A file of the directory's own; none under a cipher.
+pub(crate) fn held_to(
+    f: &File,
+    path: &Path,
+    from: u64,
+    want: &[&[u8]],
+    let_go: impl Fn(u64),
+) -> Result<bool> {
+    if given_back(f, (0, from), let_go)? && reads_as(f, from, want) {
+        return Ok(false);
+    }
+    made_anew(path, ASKED, true, |to| {
+        copy_bytes(f, to, 0..from)?;
+        let mut at = from;
+        for piece in want {
+            to.write_all_at(piece, at)?;
+            at += piece.len() as u64;
+        }
+        Ok(())
+    })?;
+    Ok(true)
+}
+
+/// The file at `path` opened for an open that is to read it out of the page
+/// cache, with what the kernel keeps of its writebacks let go
+/// (`File::let_go_of_old`). Where that was an error, the device has refused some
+/// of the file, no one can say which, and the cache may give those pages up from
+/// here on: so the file is made anew first, on the device, of all the cache still
+/// holds of it. A copy that cannot be made is an error.
+///
+/// A file of the directory's own; none under a cipher.
+pub(crate) fn left(path: &Path) -> Result<File> {
+    let f = open(path)?;
+    if !f.let_go_of_old() {
+        return Ok(f);
+    }
+    as_it_reads(&f, path, HELD, true)?;
+    open(path)
+}
+
+/// Whether `f` reads as `want` from byte `from` on; not where it cannot be read.
+fn reads_as(f: &File, from: u64, want: &[&[u8]]) -> bool {
+    let mut buf = vec![0; COPY_STEP.min(want.iter().map(|w| w.len()).max().unwrap_or(0))];
+    let mut at = from;
+    want.iter().flat_map(|w| w.chunks(COPY_STEP)).all(|piece| {
+        let got = &mut buf[..piece.len()];
+        let read = f.read_exact_at(got, at);
+        at += piece.len() as u64;
+        read.is_ok() && got == piece
+    })
 }
 
 /// What `copy_bytes` reads and writes at once.
@@ -7042,6 +7171,51 @@ pub(crate) fn sync_slot(
     .map_err(|e| sync_failed(wanted(e, SYNCS)))?;
     note_file("sync_slot", path, f);
     Ok(())
+}
+
+/// `sync_slot` of a slot file `f` that the open read as the page cache had it,
+/// `bytes`, having asked the device for nothing: durable as `bytes` when it
+/// returns, whatever became of the writebacks before it.
+///
+/// The first sync may answer for one of a life before, which nobody was told
+/// of, and with that error before it has flushed the device: it is asked once
+/// more. An `Ok` says nothing of a page an earlier writeback lost, which is
+/// clean. So the pages are given back and the file is read from the device
+/// (`from_device`); and a slot that is something else there is written again
+/// over pages mapped afresh, and asked once more.
+pub(crate) fn sync_slot_read(
+    f: &File,
+    path: &Path,
+    bytes: &[u8],
+    failed: Option<std::io::Error>,
+) -> Result<()> {
+    // A test's failure is of every sync of it.
+    let again = failed.is_none();
+    if let Err(e) = sync_slot(f, path, failed) {
+        if !again {
+            return Err(e);
+        }
+        sync_slot(f, path, None)?;
+    }
+    let held = || {
+        from_device(path, true)?;
+        let f = open(path)?;
+        let mut buf = vec![0; bytes.len().min(f.len()? as usize)];
+        f.read_exact_at(&mut buf, 0)?;
+        Result::Ok(buf == bytes)
+    };
+    if held()? {
+        return Ok(());
+    }
+    let f = open_slot(path)?;
+    f.plain().write_all_at(bytes, 0)?;
+    sync_slot(&f, path, None)?;
+    match held()? {
+        true => Ok(()),
+        false => Err(sync_failed(Error::other(
+            "a manifest slot written again and synced does not read as written",
+        ))),
+    }
 }
 
 /// `std::fs::read`: the file's bytes. The tests' only.
@@ -7855,51 +8029,10 @@ impl Watch {
     #[inline]
     pub(crate) fn sync_data(&mut self) -> Result<()> {
         self.f.sync_data()?;
-        self.unmarked()
-    }
-
-    /// An error where a test marked the file since this watch last heard.
-    #[inline]
-    fn unmarked(&mut self) -> Result<()> {
         if IO_SEAMS.load(Ordering::Relaxed) & SEAM_MARK != 0 {
             return heard(file_key(&self.f)?, &mut self.heard, "file").map_err(sync_failed);
         }
         Ok(())
-    }
-
-    /// An error where a page of the file did not reach the device in a
-    /// writeback this watch has not been told of: such a page is clean to
-    /// the kernel, and read again once the cache has given it up it is what
-    /// the device held before. A writeback under way is waited for, and
-    /// nothing else: no page is written for the answer, and no flush asked.
-    /// By the file's sync, which says as much, where that call says nothing
-    /// of its pages, as `File::written_back` has it.
-    pub(crate) fn lost_no_page(&mut self) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        if self.f.ranges_reach_the_device() {
-            let rc = self.f.sync_range(0, 0, libc::SYNC_FILE_RANGE_WAIT_BEFORE);
-            if rc == 0 {
-                return self.unmarked();
-            }
-            let e = Error::last_os_error();
-            if !not_here(&e) {
-                return Err(sync_failed(e));
-            }
-        }
-        self.sync_data()
-    }
-
-    /// The error a writeback of the file left, before this watch was opened,
-    /// for whoever asks after it first: heard here and let go, for a file
-    /// every page of which has been read from the device since
-    /// (`from_device`), of which it says nothing any more. By the question
-    /// `lost_no_page` asks, where it says something of the file's pages, and
-    /// not by a sync where it does not.
-    pub(crate) fn let_go_of_old(&mut self) {
-        #[cfg(target_os = "linux")]
-        if self.f.ranges_reach_the_device() {
-            self.f.sync_range(0, 0, libc::SYNC_FILE_RANGE_WAIT_BEFORE);
-        }
     }
 
     /// The watched file's inode number.
@@ -10985,12 +11118,6 @@ mod sync_marks {
         marked(sync_dir(none), "sync_dir");
         marked(watch(none).unwrap().sync_data(), "Watch::sync_data");
         marked(hold_dir(none).unwrap().sync(), "HeldDir::sync");
-        // That filesystem has no page to write back, and answers so; a device
-        // that has none refuses the question, in a kind of its own.
-        let f = File::os(nowhere().unwrap());
-        let e = Watch { f, heard: 0 }.lost_no_page();
-        let e = e.expect_err("Watch::lost_no_page");
-        assert!(is_sync_failure(&e), "Watch::lost_no_page, unmarked: {e}");
     }
 
     #[test]

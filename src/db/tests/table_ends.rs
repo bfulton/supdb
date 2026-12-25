@@ -383,7 +383,10 @@ pub(super) fn replayed_into_several(
         seal_room: false,
         frozen_bytes: usize::MAX,
         memory_budget: Some(ROOM),
+        // An open in doubt notes the log's records before it lays any, and
+        // serves those of more than one table where they lie.
         found_log_bytes: usize::MAX,
+        open_in_doubt: false,
         ..of
     };
     let wals = || {
@@ -472,11 +475,20 @@ pub(super) fn replayed_into_several(
 
 /// The same logs read where they lie (`FoundLog`): one table over all of
 /// them, which no arena holds, so the open begins no other; and its seal
-/// writes every value once and in its order.
+/// writes every value once and in its order. So are they where the caller asks
+/// for records laid, of an open in doubt, which finds the table too small for
+/// them once it has noted them.
 #[test]
 fn logs_of_more_than_a_table_are_read_where_they_lie() {
+    for found_log_bytes in [0, usize::MAX] {
+        more_than_a_table_served(found_log_bytes);
+    }
+}
+
+fn more_than_a_table_served(found_log_bytes: usize) {
     let dir = std::env::temp_dir().join(format!(
-        "supdb-next-table-ends-served-{}",
+        "supdb-next-table-ends-served-{}-{}",
+        found_log_bytes,
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -486,7 +498,7 @@ fn logs_of_more_than_a_table_are_read_where_they_lie() {
         seal_room: false,
         frozen_bytes: usize::MAX,
         memory_budget: Some(ROOM),
-        found_log_bytes: 0,
+        found_log_bytes,
         ..Options::default()
     };
     const N: usize = 7;
@@ -547,8 +559,9 @@ fn a_pending_slot_keeps_the_logs_an_open_found() {
         ..Options::default()
     };
     let wals = || {
-        let names = crate::db::vault::names(&dir).unwrap();
-        names.iter().filter(|n| n.starts_with("wal-")).count()
+        let mut names = crate::db::vault::names(&dir).unwrap();
+        names.retain(|n| n.starts_with("wal-"));
+        names
     };
     // The log served where it lies, and laid.
     for (served, found_log_bytes) in [(1, 0), (0, usize::MAX)] {
@@ -564,7 +577,7 @@ fn a_pending_slot_keeps_the_logs_an_open_found() {
         }
         db.crash();
         let found = wals();
-        assert!(found >= 3, "{found} files under the tables of the crash");
+        assert!(found.len() >= 3, "{found:?} under the tables of the crash");
         let mut db = Db::open(&dir, opts).unwrap();
         assert_eq!(db.seal_waits().found_logs, served, "premise");
         db.hold_seal_durable(true);
@@ -575,11 +588,15 @@ fn a_pending_slot_keeps_the_logs_an_open_found() {
         crate::bytes::wait_for("the pending slot", || {
             counts.load(AtomicOrdering::Relaxed) > 0
         });
-        assert_eq!(wals(), found, "a pending slot retired a log file, {served}");
+        let now = wals();
+        assert!(
+            found.iter().all(|n| now.contains(n)),
+            "a pending slot retired a log file, {served}: {now:?} of {found:?}"
+        );
         db.hold_seal_durable(false);
         db.flush().unwrap();
         db.close().unwrap();
-        assert_eq!(wals(), 1, "the live file alone stands");
+        assert_eq!(wals().len(), 1, "the live file alone stands");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

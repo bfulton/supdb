@@ -661,13 +661,21 @@ impl Db {
     /// a writeback error is told once to each description open when the
     /// kernel recorded it, and one opened after another party was told
     /// answers `Ok` over what the open read and that failure lost.
-    pub(super) fn from_device(dir: &Path) -> Result<Vec<(String, vault::File)>> {
+    ///
+    /// Where the open is `in_doubt`, which it is of no store with a run or a
+    /// range (`may_doubt`), the slots and the log's files are left as the page
+    /// cache has them.
+    pub(super) fn from_device(
+        dir: &Path,
+        names: Vec<String>,
+        in_doubt: bool,
+    ) -> Result<Vec<(String, vault::File)>> {
         let mut heard = Vec::new();
         let clear = vault::under(dir).is_none();
-        for name in vault::names(dir)? {
-            let log = name.starts_with("wal-") && !name.ends_with(".aside");
+        for name in names {
+            let log = !in_doubt && name.starts_with("wal-") && !name.ends_with(".aside");
             let run = name.starts_with("direct-") && name.ends_with(".tmp");
-            let slot = MANIFEST_SLOTS.contains(&name.as_str());
+            let slot = !in_doubt && MANIFEST_SLOTS.contains(&name.as_str());
             let range = Db::cov_range(&name).is_some();
             let index = clear && name.ends_with(".oidx");
             if log || run || slot || range || index {

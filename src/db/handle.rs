@@ -1083,6 +1083,14 @@ pub struct Db {
     /// synced (`rotate_wal`): synced by the first sync by policy after
     /// them, ahead of the live file, unless a landing retires them first.
     pub(super) loose_wals: Vec<PathBuf>,
+    /// The commits the open read of the log and no sync is known to have
+    /// covered, until they are on the device (`Doubted`).
+    pub(super) doubted: Option<Box<Doubted>>,
+    /// The slot the open took, by its file, and the sequence it holds, where
+    /// what it covers may be on the device by it alone and the device was not
+    /// asked for it: until a sync by policy has waited for that
+    /// (`Db::slot_awaited`).
+    pub(super) slot_unasked: Option<(usize, u64)>,
     /// The log file whose torn tail the segment work's thread cuts behind the
     /// open (`Maint::tail`), by its id, and the length it cuts it to: nothing
     /// maps the file past it from the open on (`remake_live`).

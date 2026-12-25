@@ -2188,6 +2188,9 @@ pub(super) struct SealCounts {
     pub(super) stale_deletes: AtomicU64,
     pub(super) log_dry_walks: AtomicU64,
     pub(super) found_logs: AtomicU64,
+    pub(super) doubted: AtomicU64,
+    pub(super) doubt_asked: AtomicU64,
+    pub(super) doubt_anew: AtomicU64,
     pub(super) windowed_scans: AtomicU64,
     /// Time the writer spent in the seals its commits started: the wait
     /// for room, the freeze, and the seal's writer half.
@@ -2243,6 +2246,9 @@ impl SealCounts {
             stale_deletes: get(&self.stale_deletes),
             log_dry_walks: get(&self.log_dry_walks),
             found_logs: get(&self.found_logs),
+            doubted: get(&self.doubted),
+            doubt_asked: get(&self.doubt_asked),
+            doubt_anew: get(&self.doubt_anew),
             windowed_scans: get(&self.windowed_scans),
             run_spares_made: get(&self.run_spares_made),
             keyseqs_kept: get(&self.keyseqs_kept),
@@ -2495,6 +2501,14 @@ pub struct SealWaits {
     /// (`Reader::scan_window`).
     pub found_logs: u64,
     pub windowed_scans: u64,
+    /// One where the open asked the device nothing of the log and the slots
+    /// it read (`Options::open_in_doubt`); and of the log files whose commits
+    /// no sync was known to have covered then, those a sync has held the
+    /// device to, before any segment held them, and those of them that were
+    /// made anew for it.
+    pub doubted: u64,
+    pub doubt_asked: u64,
+    pub doubt_anew: u64,
     pub freeze_ns: u64,
     /// Freezes by the tables frozen ahead of them, none to
     /// `FROZEN_CAP - 1`, and the waits for room the frozen tables' bytes

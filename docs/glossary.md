@@ -182,9 +182,9 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   over as a later log file, so a commit's sync finds its blocks already
   allocated (`Options::recycle_wal`, `Options::wal_ahead_bytes`).
 - **loose, chained.** A log file is *chained* when everything before it was
-  synced as it began, and *loose* when it was not. The kind byte after its
-  magic says which, and so what a gap at its start means (`WAL_LOOSE`,
-  `WAL_CHAINED`, `WAL_LOOSE_RUN`).
+  known to be synced as it began, and *loose* when it was not. The kind byte
+  after its magic says which, and so what a gap at its start means
+  (`WAL_LOOSE`, `WAL_CHAINED`, `WAL_LOOSE_RUN`).
 - **aside.** A copy of a log file whose first sector read zero, kept beside
   the store and never replayed (`wal-<id>.aside`).
 - **held log.** Under `SyncPolicy::Explicit` a commit's frames stay in the
@@ -226,6 +226,10 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   `Options::found_log_bytes`). It stands until the store's next seal, which
   writes it out first (`Db::seal_found`). Until its records are in key order,
   a scan takes from it the *window* of keys it needs (`Reader::scan_window`).
+- **in doubt.** What an open after a crash read of the log and no page of it
+  says a sync covered: the page cache may hold what the device refused. It
+  stands in the process's own memory until the first sync has held the device
+  to it (`Doubted`, `Options::open_in_doubt`).
 - **shared table.** A live table that handles on any thread may write, an
   experiment. Its write locks are *stripes* (`SharedTable`,
   `Options::shared_writers`).

@@ -924,6 +924,9 @@ impl SlotChoice {
     }
 }
 
+/// A slot's file as it was opened to be read, and what it read as.
+pub(super) type SlotFile = (vault::File, Vec<u8>);
+
 /// The slot files as an open read them, each owed an fdatasync before
 /// anything is unlinked on the word of the slot taken and before any slot is
 /// written. A process kill leaves the page cache whole, so the slot taken may
@@ -945,9 +948,17 @@ impl SlotChoice {
 /// and where no page of the log says that one reached as far, the commits in
 /// them are on the device by that slot alone. The open syncs it then, before
 /// it writes a word that rests on it or returns (`sync_taken`).
+///
+/// Where the open asked the device nothing of them (`Doubted`), what it read is
+/// the page cache's word, and a page there may be one the device refused: each
+/// sync is followed by a look at what the device holds, and a slot that is
+/// something else there is written again (`vault::sync_slot_read`).
 #[derive(Default)]
 pub(super) struct SlotsRead {
-    pub(super) files: [Option<vault::File>; 2],
+    pub(super) files: [Option<SlotFile>; 2],
+    /// Whether they were read as the page cache had them, and the device not
+    /// asked for them (`vault::from_device`).
+    pub(super) doubted: bool,
     /// The slot the open took, and the sequence it holds.
     pub(super) taken: usize,
     pub(super) seq: u64,
@@ -978,8 +989,8 @@ impl SlotsRead {
         Ok(())
     }
 
-    fn sync_one(&self, dir: &Path, f: Option<vault::File>, s: usize) -> Result<()> {
-        let Some(f) = f else {
+    fn sync_one(&self, dir: &Path, f: Option<SlotFile>, s: usize) -> Result<()> {
+        let Some((f, bytes)) = f else {
             return Ok(());
         };
         let (fail, what) = if s == self.taken {
@@ -999,7 +1010,11 @@ impl SlotsRead {
         } else {
             None
         };
-        vault::sync_slot(&f, dir.join(MANIFEST_SLOTS[s]), failed)
+        let path = dir.join(MANIFEST_SLOTS[s]);
+        match self.doubted {
+            true => vault::sync_slot_read(&f, &path, &bytes, failed),
+            false => vault::sync_slot(&f, path, failed),
+        }
     }
 }
 
@@ -1858,20 +1873,20 @@ fn manifest_read(f: &mut vault::File, buf: &mut Vec<u8>) -> Result<()> {
 /// whatever the other slot holds.
 /// The open holds the slot it takes to the directory before it believes
 /// that (`Db::open_refusals`, `Db::unnamed_refusals`). Beside them, each
-/// slot file found, by its index, as it was opened to be read: the open
-/// makes the slot files durable through these descriptors, whatever they
-/// read as.
-pub(super) fn manifest_read_all(dir: &Path) -> Result<(Vec<Manifest>, [Option<vault::File>; 2])> {
+/// slot file found, by its index, as it was opened to be read, and what it
+/// read as: the open makes the slot files durable through these descriptors,
+/// whatever they read as.
+pub(super) fn manifest_read_all(dir: &Path) -> Result<(Vec<Manifest>, [Option<SlotFile>; 2])> {
     let mut valid: Vec<Manifest> = Vec::new();
     let mut torn: Option<std::io::Error> = None;
-    let mut files: [Option<vault::File>; 2] = [None, None];
+    let mut files: [Option<SlotFile>; 2] = [None, None];
     for (i, slot) in MANIFEST_SLOTS.iter().enumerate() {
         let mut buf = Vec::new();
-        match vault::open(dir.join(slot)) {
+        let buf = match vault::open(dir.join(slot)) {
             Ok(mut f) => {
                 manifest_read(&mut f, &mut buf)?;
                 vault::note_file("read_slot", dir.join(slot), &f);
-                files[i] = Some(f);
+                &files[i].insert((f, buf)).1
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
@@ -1879,7 +1894,7 @@ pub(super) fn manifest_read_all(dir: &Path) -> Result<(Vec<Manifest>, [Option<va
         if buf.is_empty() {
             continue;
         }
-        match manifest_open(dir, &buf) {
+        match manifest_open(dir, buf) {
             Ok(m) => valid.push(Manifest { slot: i, ..m }),
             // A newer release's slot beside an older one is not a torn
             // write: the older slot is the state before the newer

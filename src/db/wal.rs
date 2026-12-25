@@ -366,8 +366,9 @@ pub(super) const WAL_AHEAD_COMMIT: u64 = 32 << 10;
 /// frame of the file before it was behind a barrier when this one began,
 /// or there was no file before it, so a gap there is a record lost and the
 /// open refuses. `WAL_LOOSE`: a file before it still held frames no sync
-/// had covered when this one began, frames a power loss can take while
-/// keeping this file's, so a gap there is where the log ends. A rotation
+/// had covered when this one began, or an open had not yet had the device
+/// asked for the slot it took, either of which a power loss can take while
+/// keeping this file's frames, so a gap there is where the log ends. A rotation
 /// writes the kind the policy left it, and the first sync by policy after
 /// a loose rotation syncs the file left loose and rewrites the kind as
 /// chained, since a gap there is damage again from then on
@@ -994,6 +995,9 @@ pub(super) struct LogFrames<'a> {
     /// begins at (`Wal::replay`).
     pub(super) from: u64,
     floor: u64,
+    /// A sequence the walk stops before: at the first batch that begins
+    /// there or past it.
+    pub(super) until: Option<u64>,
 }
 
 impl<'a> LogFrames<'a> {
@@ -1027,6 +1031,7 @@ impl<'a> LogFrames<'a> {
             start: WAL_MAGIC.len() + if paged { WAL_PAGE_HEAD } else { 0 },
             from,
             floor,
+            until: None,
         }))
     }
 
@@ -1039,6 +1044,7 @@ impl<'a> LogFrames<'a> {
             start,
             from,
             floor,
+            until,
         } = self;
         LogFrames {
             laid: Laid { buf, paged },
@@ -1047,7 +1053,14 @@ impl<'a> LogFrames<'a> {
             start,
             from,
             floor,
+            until,
         }
+    }
+
+    /// The same frames for a walk that stops before the sequence `until`, or
+    /// before none.
+    pub(super) fn before(self, until: Option<u64>) -> LogFrames<'a> {
+        LogFrames { until, ..self }
     }
 
     /// Where a walk of the whole file begins.
@@ -1156,6 +1169,12 @@ pub(super) struct Reached {
     /// Where the commit frame lies that the walk was asked to stop behind;
     /// none where the log ended before one.
     pub(super) stopped: Option<usize>,
+    /// Whether it ended where the bytes it was given do, inside a frame:
+    /// given more of the file, it may go on.
+    pub(super) short: bool,
+    /// Whether it stopped before the sequence it was to stop before
+    /// (`LogFrames::until`).
+    pub(super) until: bool,
 }
 
 impl Reached {
@@ -1165,6 +1184,8 @@ impl Reached {
             end,
             ended: false,
             stopped,
+            short: false,
+            until: false,
         }
     }
 
@@ -1174,6 +1195,8 @@ impl Reached {
             end: start,
             ended: true,
             stopped: None,
+            short: false,
+            until: false,
         }
     }
 }
@@ -1677,13 +1700,57 @@ impl Drop for Wal {
 /// pages. A handle keeps the table past its store's end, and the lock with
 /// it: the lives after go on in the file in the same way, and none writes it
 /// over from its start (`Maint::found_live`).
-pub(super) struct LogMap(MmapBytes);
+///
+/// What the file's pages hold and no sync has covered is in the page cache
+/// alone, where a page the device refuses is clean to the kernel, given up
+/// like any other in time, and read again as the device had it before. So of
+/// a log an open asks the device nothing of (`Doubted`), such pages are made
+/// the process's own before the walk reads them (`LogMap::owning`).
+pub(super) struct LogMap {
+    map: MmapBytes,
+    /// The bytes of the file whose pages were made the process's own.
+    own: std::sync::Mutex<Vec<std::ops::Range<usize>>>,
+}
 
 impl LogMap {
     /// The log file at `path`; none where there is no such file, or nothing
     /// in it.
     pub(super) fn open(path: &Path) -> Result<Option<LogMap>> {
-        let file = match vault::open(path) {
+        LogMap::open_as(path, false)
+    }
+
+    /// `open` by the open of a store, of a file the last life left: what the
+    /// kernel keeps of its writebacks is let go. `private` where the open is in
+    /// doubt of the device, which the kernel's word that it refused some of the
+    /// file settles (`vault::left`).
+    pub(super) fn left(path: &Path, private: bool) -> Result<Option<LogMap>> {
+        let file = match private {
+            true => vault::left(path),
+            false => vault::open(path).inspect(|f| {
+                f.let_go_of_old();
+            }),
+        };
+        let log = LogMap::of(file, private)?;
+        // The file's header, and its first page's, are read from the process's
+        // own page then, before anything goes by them: of what an open in
+        // doubt read of a file, the first of its pages is held to the device
+        // with them on it.
+        if let (true, Some(log)) = (private, &log) {
+            let head = WAL_MAGIC.len() + WAL_PAGE_HEAD;
+            log.owning(0..head)?.upto(head)?;
+        }
+        Ok(log)
+    }
+
+    /// `open`, `private` where pages of the file are to be made the process's
+    /// own.
+    pub(super) fn open_as(path: &Path, private: bool) -> Result<Option<LogMap>> {
+        LogMap::of(vault::open(path), private)
+    }
+
+    /// `open_as` of the file as opened.
+    fn of(file: Result<vault::File>, private: bool) -> Result<Option<LogMap>> {
+        let file = match file {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -1698,16 +1765,70 @@ impl LogMap {
         // pages, the kernel's copy into them and their unmapping, a quarter
         // of the open of a store of three hundred thousand keys that was
         // not closed.
-        let map = file.map()?;
+        let map = match private {
+            true => file.map_private()?,
+            false => file.map()?,
+        };
         map.advise_sequential();
-        Ok(Some(LogMap(map)))
+        let own = Default::default();
+        Ok(Some(LogMap { map, own }))
+    }
+
+    /// The pages the file's bytes `at` lie in, to be made the process's own from
+    /// the first of them on (`LogOwning::upto`).
+    pub(super) fn owning(&self, at: std::ops::Range<usize>) -> Result<LogOwning<'_>> {
+        let done = at.start;
+        let pages = self.map.owning(at)?;
+        Ok(LogOwning {
+            log: self,
+            pages,
+            from: done,
+            done,
+        })
+    }
+
+    /// The pages of the file from its byte `from` on taken out of the process,
+    /// but those made its own: the kernel gives back no page that a process
+    /// maps. One read again is the file's again.
+    pub(super) fn let_go(&self, from: u64) {
+        let mut own = self.own.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        own.sort_unstable_by_key(|r| r.start);
+        let mut at = from as usize;
+        for r in own {
+            self.map.unmap_pages(at..r.start);
+            at = at.max(r.end);
+        }
+        self.map.unmap_pages(at..self.map.len() as usize);
+    }
+
+    /// The bytes of the pages made the process's own, whole pages, a page two
+    /// walks made so counted for each.
+    pub(super) fn own_bytes(&self) -> usize {
+        let own = self.own.lock().unwrap_or_else(|e| e.into_inner());
+        own.iter()
+            .map(|r| crate::bytes::pages_of(r.clone()).len())
+            .sum()
+    }
+
+    /// The greatest sequence the first and the last page header of the file
+    /// name as covered by a sync, by its id: no more than all of them do.
+    pub(super) fn named_at_ends(&self, id: u64) -> Result<u64> {
+        let buf = self.bytes();
+        if wal_head_lost(buf) {
+            return Ok(0);
+        }
+        let f = LogFrames::of(buf, wal_in_pages(id, buf)?, id, 0, 0, true)?;
+        let pages = f.map_or(0, |f| f.pages()) as u64;
+        let last = wal_pages_named(buf, id, pages.saturating_sub(1).max(1)..pages);
+        let first = buf.get(WAL_MAGIC.len()..);
+        Ok(last.max(first.and_then(|h| wal_page_durable(h, id, 0)).unwrap_or(0)))
     }
 
     /// The file's bytes.
     #[inline]
     pub(super) fn bytes(&self) -> &[u8] {
-        self.0
-            .slice_at(0, self.0.len() as usize)
+        self.map
+            .slice_at(0, self.map.len() as usize)
             .expect("a mapped file lends all of itself")
     }
 
@@ -1715,7 +1836,33 @@ impl LogMap {
     /// a page read again after the kernel took it brings no run of pages
     /// behind it.
     pub(super) fn read_by_key(&self) {
-        self.0.advise_random();
+        self.map.advise_random();
+    }
+}
+
+/// Pages of a log file being made the process's own ahead of the walk that
+/// reads them (`LogMap::owning`).
+pub(super) struct LogOwning<'a> {
+    log: &'a LogMap,
+    pages: crate::bytes::Owning<'a>,
+    from: usize,
+    done: usize,
+}
+
+impl LogOwning<'_> {
+    /// Those up to the file's byte `end` made so, as the page cache holds them
+    /// now.
+    pub(super) fn upto(&mut self, end: usize) -> Result<()> {
+        let at = std::mem::replace(&mut self.done, end);
+        self.pages.copy(at..end)
+    }
+}
+
+/// And the mapping told which they are.
+impl Drop for LogOwning<'_> {
+    fn drop(&mut self) {
+        let mut own = self.log.own.lock().unwrap_or_else(|e| e.into_inner());
+        own.push(self.from..self.done);
     }
 }
 
@@ -3168,6 +3315,16 @@ impl Wal {
         // file is on the device, and its only caller syncs every file
         // before this one first (`Db::sync_wal`).
         self.durable = self.durable.max(self.handed);
+        // And the page the file ends in names it now, where only the next
+        // write said so: an open after the process's death finds here that
+        // what this sync covered needs no asking after, down to the last
+        // commit (`Doubted`). Behind no sync of its own, as `name_covered` has
+        // it, and no part of this one's answer: a header that could not be
+        // laid is the next write's to lay. Of a log in pages in the clear,
+        // which is the one an open goes by so.
+        if self.paged && self.enc.is_none() {
+            let _ = self.lay_name(self.durable);
+        }
         Ok(())
     }
 
@@ -3231,25 +3388,36 @@ impl Wal {
     #[inline(never)]
     pub(super) fn name_covered(&mut self, covered: u64) -> Result<()> {
         let covered = covered.max(self.named.1);
+        if self.paged && self.fail_next.is_some() {
+            let page = (self.written - 1) / WAL_PAGE;
+            let from = wal_page_from(page * WAL_PAGE, self.head);
+            let h = self.page_header(page, covered);
+            self.named.0 = u64::MAX;
+            return Err(self.fail_injected(from, &h, 0));
+        }
+        self.lay_name(covered)?;
+        self.durable = self.durable.max(covered);
+        Ok(())
+    }
+
+    /// The header of the page the file ends in laid over itself, naming
+    /// `covered`, no less than it names: nothing where it does already. After
+    /// a write that fails what it names is not known.
+    fn lay_name(&mut self, covered: u64) -> Result<()> {
         let page = (self.written - 1) / WAL_PAGE;
+        if self.named == (page, covered) {
+            return Ok(());
+        }
         if self.paged {
             let h = self.page_header(page, covered);
             let from = wal_page_from(page * WAL_PAGE, self.head);
-            let r = if self.fail_next.is_some() {
-                Err(self.fail_injected(from, &h, 0))
-            } else {
-                self.file.write_all_at(&h, from)
-            };
-            if let Err(e) = r {
-                self.named.0 = u64::MAX;
-                return Err(e);
-            }
+            self.named.0 = u64::MAX;
+            self.file.write_all_at(&h, from)?;
             if !self.written.is_multiple_of(WAL_PAGE) {
                 self.tail[..WAL_PAGE_HEAD].copy_from_slice(&h);
             }
         }
         self.named = (page, covered);
-        self.durable = self.durable.max(covered);
         Ok(())
     }
 
@@ -3883,22 +4051,29 @@ impl Wal {
     /// record of its syncs (`Db::open_synced_files`), and `traced` the
     /// same by each file's id with its length, for a test's trace
     /// (`Db::trace_wal_syncs`). A sync that fails fails the open, in
-    /// words that name the file.
+    /// words that name the file. What the open read of one in doubt of the
+    /// device is in `doubted`, and the device held to it: the answer is how many
+    /// of them had to be made anew (`DoubtedFile::synced`).
     pub(super) fn sync_replayed(
         dir: &Path,
         ids: &[u64],
+        doubted: Option<&Doubted>,
         done: &mut Vec<u64>,
         synced: &mut Vec<String>,
         traced: &mut Vec<(u64, u64)>,
-    ) -> Result<()> {
-        let mut any = false;
+    ) -> Result<u64> {
+        let (mut any, mut anew) = (false, 0);
         for &id in ids {
             if done.contains(&id) {
                 continue;
             }
             let path = Db::wal_path(dir, id);
-            vault::open(&path)
-                .and_then(|f| f.sync_data_at(&path))
+            let read = doubted.and_then(|d| d.of(&path));
+            anew += vault::open(&path)
+                .and_then(|f| match read {
+                    Some(read) => read.synced(&f).map(u64::from),
+                    None => f.sync_data_at(&path).map(|()| 0),
+                })
                 .map_err(|e| {
                     vault::reworded(
                         &e,
@@ -3925,7 +4100,7 @@ impl Wal {
             })?;
             synced.push(".".into());
         }
-        Ok(())
+        Ok(anew)
     }
 
     /// The greatest sequence a page header of the log file of id `id`
@@ -4031,9 +4206,10 @@ impl Wal {
 
     /// The batches of the log `f` from where a walk stands, `at`, to the
     /// log's end, or to the first commit frame that begins at the place
-    /// `stop` or past it: each record handed to `keep` as the walk comes to
-    /// it, and each batch once its commit frame has checked. A frame that
-    /// lies whole in a page is read there; one that crosses a page's end,
+    /// `stop` or past it, or to the first batch that begins at the sequence
+    /// `LogFrames::until` or past it: each record handed to `keep` as the walk
+    /// comes to it, and each batch once its commit frame has checked. A frame
+    /// that lies whole in a page is read there; one that crosses a page's end,
     /// one in thirty-four of the suite's records, is gathered beside the
     /// file; and a batch's checksum is taken a stretch at a time, four
     /// whole pages side by side where it holds them (`Laid::crc`).
@@ -4061,6 +4237,7 @@ impl Wal {
             start,
             from,
             floor,
+            until,
         } = f;
         let buf = laid.buf;
         let seed = wal_seed(id);
@@ -4081,6 +4258,7 @@ impl Wal {
         let (mut records, mut first, mut even) = (0u64, 0u64, true);
         // A frame of the batch this release does not read, by its kind.
         let mut odd: Option<u8> = None;
+        let (mut short, mut stopped_before) = (false, false);
         loop {
             // The frame's header where it lies whole, or gathered across a
             // page's end; the walk ends where the stream holds no header.
@@ -4094,6 +4272,7 @@ impl Wal {
                 // The header ends its stretch or crosses it: the body
                 // begins in the next.
                 let Some((h, e)) = laid.header(p, page.len()) else {
+                    short = true;
                     break;
                 };
                 let body_at = laid.past(e);
@@ -4114,6 +4293,7 @@ impl Wal {
                 Some(e) if e <= page.len() => (false, body_at, e),
                 _ => {
                     if laid.left(body_at) < len {
+                        short = true;
                         break;
                     }
                     let spill = keep.spill();
@@ -4124,6 +4304,7 @@ impl Wal {
                     spill.extend_from_slice(&crc.to_le_bytes());
                     let at = spill.len();
                     let Some(e) = laid.gather(body_at, len, spill) else {
+                        short = true;
                         break;
                     };
                     (true, at, e)
@@ -4173,6 +4354,10 @@ impl Wal {
                     // boundary, where it is the tail the file before lost
                     // and the log ends before this file.
                     let numbers = if records == 0 {
+                        if until.is_some_and(|u| seq >= u) {
+                            stopped_before = true;
+                            break;
+                        }
                         Numbers::Rising(seq, seq)
                     } else if even && first.checked_add(records) == Some(seq) {
                         Numbers::Rising(first, seq)
@@ -4213,6 +4398,10 @@ impl Wal {
                 }
                 WAL_PUT | WAL_DEL => {
                     if records == 0 {
+                        if until.is_some_and(|u| seq >= u) {
+                            stopped_before = true;
+                            break;
+                        }
                         first = seq;
                     }
                     even &= seq == first.wrapping_add(records);
@@ -4271,7 +4460,11 @@ impl Wal {
         // The records handed over since the last commit never committed:
         // lost whole.
         keep.lost(buf);
-        Ok(Reached::to(valid_len, committed_seq, None))
+        Ok(Reached {
+            short,
+            until: stopped_before,
+            ..Reached::to(valid_len, committed_seq, None)
+        })
     }
 }
 

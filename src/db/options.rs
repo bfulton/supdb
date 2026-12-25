@@ -263,6 +263,18 @@ pub struct Options {
     /// arm: `supdb-replay` and `supdb-ingestreplay`.
     #[doc(hidden)]
     pub found_log_bytes: usize,
+    /// The open of a store that was not closed takes the log's files and the
+    /// manifest's slots as the page cache has them, and asks the device for
+    /// none of them: what the log says that a sync covered is on the device,
+    /// and the rest it keeps in memory of its own until it is on the device
+    /// again (`Doubted`). Only of a store of files in the clear with no run of
+    /// ordered ingest left in it, among other things (`Db::may_doubt`), and of
+    /// any other the open is as with `false`: the path before it, every page of
+    /// both taken from the device before the open reads it
+    /// (`vault::from_device`), kept as the comparison arm: `supdb-askopen` and
+    /// `supdb-ingestaskopen`.
+    #[doc(hidden)]
+    pub open_in_doubt: bool,
     /// How the store writes its segments (`SegmentOptions`): the block size,
     /// the checksums and the write piece a seal's and a merge's writers use.
     /// Its `seed` is the store's to draw, each file its own as it is
@@ -4260,6 +4272,7 @@ impl Default for Options {
             direct_ingest: true,
             direct_puts: true,
             found_log_bytes: 256 << 10,
+            open_in_doubt: true,
             segment: SegmentOptions::default(),
             hash_seed: None,
             idle_sleep: true,

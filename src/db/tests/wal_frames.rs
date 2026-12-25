@@ -413,7 +413,8 @@ fn a_log_header_the_device_refuses_is_an_error_and_a_short_one_is_not() {
 /// The first sync over a log file begun loose writes its header again as
 /// chained, and the header of its first page keeps the commits it named:
 /// those synced before the file began, which it alone says where no run
-/// closed before it.
+/// closed before it. Looked at inside that sync, which names what it covered
+/// itself once it has.
 #[test]
 fn a_loose_file_chained_names_the_commits_it_named() {
     let dir = std::env::temp_dir().join(format!("supdb-next-chain-named-{}", std::process::id()));
@@ -437,12 +438,23 @@ fn a_loose_file_chained_names_the_commits_it_named() {
     }
     db.rotate_wal().unwrap();
     let (path, id) = (db.wal_durable().0, db.wal_id);
-    let kind = || std::fs::read(&path).unwrap()[WAL_MAGIC.len() - 1];
-    let named = Wal::durable_named(&path, id).unwrap();
-    assert_eq!((kind(), named > 0), (WAL_LOOSE | WAL_PAGED, true));
+    let says = move || {
+        let kind = std::fs::read(&path).unwrap()[WAL_MAGIC.len() - 1];
+        (kind, Wal::durable_named(&path, id).unwrap())
+    };
+    let (kind, named) = says();
+    assert_eq!((kind, named > 0), (WAL_LOOSE | WAL_PAGED, true));
+    let inside = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (put, look) = (inside.clone(), says.clone());
+    db.watch_log_sync(Some(std::sync::Arc::new(move |_: &Db| {
+        *put.lock().unwrap() = Some(look());
+    })));
     db.sync().unwrap();
-    assert_eq!(kind(), WAL_CHAINED | WAL_PAGED, "the premise: chained");
-    assert_eq!(Wal::durable_named(&path, id).unwrap(), named);
+    let inside = inside.lock().unwrap().take();
+    let inside = inside.expect("premise: the live file is synced");
+    assert_eq!(inside, (WAL_CHAINED | WAL_PAGED, named), "chained");
+    assert_eq!(says(), (WAL_CHAINED | WAL_PAGED, db.wal.durable));
+    assert!(db.wal.durable > named, "premise: a commit more");
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -949,14 +961,15 @@ fn a_word_of_what_is_covered_that_fails_is_laid_again() {
         commit(&mut w, "c");
         assert!(named(&w) >= if again { covered } else { before });
         assert_eq!(replayed(&path, 0).unwrap(), ["a=v", "b=v", "c=v"]);
-        // A slot that covers less than the page names takes nothing back,
-        // and what a sync covered since is the next write's to name.
+        // A sync names what it covered as it returns, and a slot that covers
+        // less than the page names takes nothing back.
+        let says = named(&w);
         w.sync().unwrap();
-        let (says, synced) = (named(&w), w.durable);
-        assert!(says > 1, "premise");
+        let synced = w.durable;
         assert!(again || synced > says, "premise: the sync covered more");
+        assert_eq!(named(&w), synced, "and says so");
         w.name_covered(1).unwrap();
-        assert_eq!((named(&w), w.durable), (says, synced));
+        assert_eq!((named(&w), w.durable), (synced, synced));
         drop(w);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

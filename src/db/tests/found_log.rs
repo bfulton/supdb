@@ -140,7 +140,7 @@ fn both(name: &str, logs: &[Vec<Vec<Wrote>>]) -> Both {
         .unwrap();
         assert_eq!((got.0, got.2), (end, false), "premise: every batch applies");
         let told = found
-            .read(&path, log, id as u64, seq, id == 0, &[], |n, _| Ok(n))
+            .read(&path, log, id as u64, seq, None, id == 0, &[], |n, _| Ok(n))
             .unwrap();
         assert_eq!((told.next, told.end, told.ended), got);
         seq = end;
@@ -398,6 +398,14 @@ struct Came {
     parts: usize,
     maps: usize,
     again: usize,
+    /// The records read from pages of the process's own, in doubt of the
+    /// device, and those of such a read that were not.
+    own: usize,
+    left: usize,
+    /// The reads in doubt from inside a batch, which are refused.
+    inside: usize,
+    /// The files the device was held to what was read of them in doubt.
+    asked: usize,
 }
 
 impl std::ops::AddAssign for Came {
@@ -408,6 +416,10 @@ impl std::ops::AddAssign for Came {
         self.parts += c.parts;
         self.maps += c.maps;
         self.again += c.again;
+        self.own += c.own;
+        self.left += c.left;
+        self.inside += c.inside;
+        self.asked += c.asked;
     }
 }
 
@@ -426,12 +438,15 @@ fn read_as_replayed(dir: &Path, file: &[u8], ask: Asked<'_>, when: &str) -> Came
         ended: false,
         named: 0,
         commits: 0,
+        covered: 0,
         stale: 0,
         most: Vec::new(),
     };
     let mut named = 0;
     let mut last: Option<u64> = None;
     let mut recs: Vec<Wrote> = Vec::new();
+    // The number each batch begins with, and the records before it.
+    let mut firsts: Vec<(u64, usize)> = Vec::new();
     let want = Wal::replay(
         LogMap::open(&path).unwrap().as_ref(),
         &path,
@@ -444,7 +459,10 @@ fn read_as_replayed(dir: &Path, file: &[u8], ask: Asked<'_>, when: &str) -> Came
         &mut None,
         &Default::default(),
         |kind, seq, k, v| {
-            told.commits += u32::from(last.map(|s| s + 1) != Some(seq));
+            if last.map(|s| s + 1) != Some(seq) {
+                told.commits += 1;
+                firsts.push((seq, recs.len()));
+            }
             last = Some(seq);
             let del = kind == WAL_DEL;
             if del && stale_delete(runs, seq, k) {
@@ -466,8 +484,40 @@ fn read_as_replayed(dir: &Path, file: &[u8], ask: Asked<'_>, when: &str) -> Came
     let seed = flatindex::Seed::from_words([id, 5]);
     let mut found = FoundLog::new(seed);
     AGAIN.with(|n| n.set(0));
-    let got = found.read(&path, log, id, ask.from, ask.first, runs, fill);
+    let got = found.read(&path, log, id, ask.from, None, ask.first, runs, fill);
     came.again = AGAIN.with(|n| n.get());
+    // And in doubt of the device from a batch on, or from past the last.
+    let nth = (file.len() as u64 ^ ask.from) as usize % (firsts.len() + 1);
+    let end = (u64::MAX, recs.len());
+    let doubt = firsts.get(nth).copied().unwrap_or(end);
+    let log = LogMap::left(&path, true).unwrap().unwrap();
+    let mut own = FoundLog::new(seed);
+    let theirs = own.read(
+        &path,
+        log,
+        id,
+        ask.from,
+        Some(doubt.0),
+        ask.first,
+        runs,
+        fill,
+    );
+    let same = |a: &Result<Told>, b: &Result<Told>| match (a, b) {
+        (Ok(a), Ok(b)) => a.same(b),
+        (Err(a), Err(b)) => (a.kind(), a.to_string()) == (b.kind(), b.to_string()),
+        _ => false,
+    };
+    let inside = |e: &std::io::Error| e.to_string().contains("inside a batch");
+    match &theirs {
+        // A walk from inside a batch is from where no sync's word can be.
+        Err(e) if inside(e) && doubt.0 == ask.from => came.inside = 1,
+        _ => assert!(same(&got, &theirs), "{when}: in doubt from {}", doubt.0),
+    }
+    if theirs.is_ok() {
+        came.own = recs.len() - doubt.1;
+        came.left = doubt.1;
+        read_from_its_own(&own, &path, doubt, &recs, when);
+    }
     let (want, got) = match (want, got) {
         (Ok(want), Ok(got)) => (want, got),
         (Err(want), Err(got)) => {
@@ -504,7 +554,116 @@ fn read_as_replayed(dir: &Path, file: &[u8], ask: Asked<'_>, when: &str) -> Came
     came.records = recs.len();
     came.parts = found.made_of().0;
     came.maps = found.mappings();
+    // The other read of the file lets go of it first: pages one more mapping
+    // holds are not given back.
+    drop(found);
+    if let Ok(told) = &theirs {
+        let batches = firsts.len() - nth;
+        came.asked = asked_of_the_device(own, &path, file, (ask.from, told), batches, when);
+    }
     came
+}
+
+impl Told {
+    fn same(&self, o: &Told) -> bool {
+        (self.next, self.end, self.ended, self.named) == (o.next, o.end, o.ended, o.named)
+            && (self.commits, self.covered) == (o.commits, o.covered)
+            && (self.stale, &self.most) == (o.stale, &o.most)
+    }
+}
+
+/// The records `recs` of the log file at `path`, read into `own` in doubt of
+/// the device from the number `doubt` says on, which the records from the
+/// place it says hold: those read as they did once the file reads as nothing
+/// but zeroes, and the ones before them until then.
+fn read_from_its_own(own: &FoundLog, path: &Path, doubt: (u64, usize), recs: &[Wrote], when: &str) {
+    let alike = |i: usize| {
+        let (k, v) = &recs[i];
+        let r = own.rec(i);
+        assert!(
+            r.key == k && r.del == v.is_none() && r.value == v.as_deref().unwrap_or(&[]),
+            "{when}: record {i}, in doubt from {doubt:?}"
+        );
+    };
+    assert_eq!(own.len(), recs.len(), "{when}: in doubt from {doubt:?}");
+    (0..recs.len()).for_each(alike);
+    let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    let kept = std::fs::read(path).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&f, &vec![0; kept.len()], 0).unwrap();
+    (doubt.1..recs.len()).for_each(alike);
+    std::os::unix::fs::FileExt::write_all_at(&f, &kept, 0).unwrap();
+}
+
+/// What a read in doubt keeps of the log file at `path`, whose bytes are `file`,
+/// to hold the device to, where the slot covers all below the first number of
+/// `told` and `batches` of what was read are in doubt: that many commits, up to
+/// the last batch's end. A file that is on the device as it was read is let be;
+/// one that is not, in one byte of what is in doubt, is made anew with what
+/// was read, and with whatever it holds before that; and so is one whose pages
+/// the kernel does not give back, which may read as the cache has them. Answers
+/// whether there was anything to ask.
+fn asked_of_the_device(
+    mut own: FoundLog,
+    path: &Path,
+    file: &[u8],
+    (from, told): (u64, &Told),
+    batches: usize,
+    when: &str,
+) -> usize {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let read = own.doubted();
+    drop(own);
+    let Some(read) = read else {
+        let none = batches == 0 || told.next == from;
+        assert!(none, "{when}: {batches} batches nobody keeps");
+        return 0;
+    };
+    assert_eq!(
+        read.commits() as usize,
+        batches,
+        "{when}: the commits in doubt"
+    );
+    let kept = read.of(path).expect("the file read");
+    let (at, end) = kept.reach();
+    assert_eq!(end, told.end as usize, "{when}: up to the last batch's end");
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    f.sync_all().unwrap();
+    let ino = |p: &Path| std::fs::metadata(p).unwrap().ino();
+    let was = ino(path);
+    let ask = || {
+        let f = crate::db::vault::open(path).unwrap();
+        kept.synced(&f).unwrap()
+    };
+    assert!(!ask(), "{when}: a file the device has is made anew");
+    assert_eq!(
+        (ino(path), std::fs::read(path).unwrap()),
+        (was, file.to_vec())
+    );
+    let one = at + (told.next as usize).wrapping_mul(7919) % (end - at);
+    f.write_all_at(&[!file[one]], one as u64).unwrap();
+    f.sync_all().unwrap();
+    assert!(ask(), "{when}: byte {one} is not what was read, and let be");
+    assert_ne!(ino(path), was, "{when}: written over where it lies");
+    let anew = |why: &str| {
+        let is = std::fs::read(path).unwrap();
+        assert!(is == file[..end], "{when}: made anew, {why}");
+    };
+    anew("where the device has another byte");
+    // Which a filesystem that is memory has no device to answer for.
+    if !crate::db::vault::open(path).unwrap().in_memory() {
+        let now = ino(path);
+        let other = LogMap::open(path).unwrap().expect("a file with a batch");
+        let read = other.bytes().iter().fold(0u8, |s, b| s.wrapping_add(*b));
+        assert!(ask(), "{when}: held by another mapping, {read}, and let be");
+        assert_ne!(ino(path), now, "{when}: held by another mapping");
+        anew("where the pages are held");
+    }
+    std::fs::write(path, file).unwrap();
+    1
 }
 
 /// Bytes for a value of the log `s`, whose batches end at `ends`, that read
@@ -623,6 +782,10 @@ fn a_log_with_frames_made_up_in_its_values_is_the_log_replayed() {
     assert!(
         all.refused > 20 && all.records > 20_000 && all.parts > 500 && all.again > 40,
         "premise: every answer given often: {all:?}"
+    );
+    assert!(
+        all.own > 5_000 && all.left > 5_000 && all.asked > 50,
+        "premise: both sides of a doubt read often: {all:?}"
     );
 
     let mut pairs = Vec::new();
@@ -1082,10 +1245,27 @@ fn a_found_logs_notes_are_counted_while_it_stands() {
     let log = LogMap::open(&path).unwrap().unwrap();
     let mut found = FoundLog::new(shape.seed);
     found
-        .read(&path, log, 3, 0, true, &[], |n, _| Ok(n))
+        .read(&path, log, 3, 0, None, true, &[], |n, _| Ok(n))
         .unwrap();
     let bytes = found.note_bytes();
     assert!(bytes >= 500 * 16);
+    // In doubt of the device, the pages of the file it is read from too, which
+    // are the process's own.
+    let mut own = FoundLog::new(shape.seed);
+    let log = LogMap::left(&path, true).unwrap().unwrap();
+    let len = log.bytes().len();
+    own.read(&path, log, 3, 0, Some(0), true, &[], |n, _| Ok(n))
+        .unwrap();
+    let page = crate::bytes::os_page_size();
+    let paged = own.note_bytes() - bytes;
+    assert!(
+        (len..=len + 2 * page).contains(&paged),
+        "{paged} bytes of its own, of a file of {len}"
+    );
+    let t = MemTable::of_found(w(), shape.clone(), own, 0);
+    assert_eq!(count.load(AtomicOrdering::Relaxed), bytes + paged);
+    drop(t);
+    assert_eq!(count.load(AtomicOrdering::Relaxed), 0);
     let t = MemTable::of_found(w(), shape, found, 0);
     assert_eq!(count.load(AtomicOrdering::Relaxed), bytes);
     let (records, notes) = (t.arena_used() as u64, bytes as u64);
