@@ -207,7 +207,8 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **greatest key.** The largest key the store has been written, deletes
   included. A key must be above it to join a run (`Db::max_key`).
 - **replay.** Log recovery: at open, applying every batch no manifest covers
-  (`Wal::replay`).
+  (`Wal::replay`). A record is laid in the live table or, in a log past a
+  length, noted where it lies: a *found log*.
 - **sweep.** (1) At open, removing files the manifest does not name
   (`Db::open`). (2) Freeing retired structures that no pinned reader can
   still hold (`RetireList::sweep`).
@@ -218,6 +219,10 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **live table.** The active memtable (`State::mem`).
 - **frozen table.** An immutable memtable: nothing writes it, and it stays
   readable until its seal lands (`State::frozen`, `FROZEN_CAP`).
+- **found log.** A frozen table whose records are the frames of the log files
+  an open found, read where they lie (`FoundLog`,
+  `Options::found_log_bytes`). Until its records are in key order, a scan
+  takes from it the *window* of keys it needs (`Reader::scan_window`).
 - **shared table.** A live table that handles on any thread may write, an
   experiment. Its write locks are *stripes* (`SharedTable`,
   `Options::shared_writers`).
@@ -417,8 +422,9 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **cost.** The group that counts, by function, the instructions a store in
   the clear pays an operation, against the base (`scripts/cost.sh`).
 - **switch.** An environment variable that reruns the tests in another
-  shape: `SUPDB_TEST_STRIDE`, the stride form forced, or
-  `SUPDB_TEST_ONEFILE`, the store in one file.
+  shape: `SUPDB_TEST_STRIDE`, the stride form forced,
+  `SUPDB_TEST_ONEFILE`, the store in one file, or `SUPDB_TEST_FOUND`, every
+  open serving the log it finds where its records lie.
 - **arm.** (1) An option kept so that the suite can price a shape against
   the default in one process (`Options`). (2) In the suite: see below.
 - **experiment, prototype.** Marks in an option's doc, `EXPERIMENT` and

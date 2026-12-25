@@ -1063,11 +1063,16 @@ impl Drop for Wal {
     }
 }
 
-/// A log file an open found, mapped: what its replay walks.
+/// A log file an open found, mapped: what its replay walks, and what the
+/// notes made of the walk read their records from after it (`FoundLog`).
 ///
-/// The bytes stand under the mapping as long as it does: the file is of the
-/// store whose lock this open holds, and the view is dropped before anything
-/// in this process writes the file.
+/// The bytes stand under the mapping as long as it does. The file is of the
+/// store whose lock this open holds. A replay's own view is dropped before
+/// anything in this process writes the file, and while a found table keeps
+/// one the store may still cut the file's torn tail, which is past every
+/// byte the table reads, and unlink it, which leaves the mapping its pages:
+/// the store begins a log of its own behind a file read so and writes
+/// nothing in it.
 pub(super) struct LogMap(MmapBytes);
 
 impl LogMap {
@@ -1084,10 +1089,10 @@ impl LogMap {
         }
         // Read through a mapping and not into a buffer. The frames are
         // parsed where they lie and a record's key and value are copied
-        // once, into the memtable; read whole into a buffer first, a log
-        // of forty megabytes was forty megabytes of fresh pages, the
-        // kernel's copy into them and their unmapping, a quarter of the
-        // open of a killed store of three hundred thousand keys.
+        // once, into the memtable, or not at all; read whole into a buffer
+        // first, a log of forty megabytes was forty megabytes of fresh
+        // pages, the kernel's copy into them and their unmapping, a quarter
+        // of the open of a killed store of three hundred thousand keys.
         let map = file.map()?;
         map.advise_sequential();
         Ok(Some(LogMap(map)))
@@ -1099,6 +1104,13 @@ impl LogMap {
         self.0
             .slice_at(0, self.0.len() as usize)
             .expect("a mapped file lends all of itself")
+    }
+
+    /// The walk is done, and what reads the file from here on goes by key:
+    /// a page read again after the kernel took it brings no run of pages
+    /// behind it.
+    pub(super) fn read_by_key(&self) {
+        self.0.advise_random();
     }
 }
 
@@ -2587,7 +2599,8 @@ impl Wal {
     /// meets the state its recycling left.
     ///
     /// `log` is the file at `path` as `LogMap::open` maps it, whose caller
-    /// says how long the mapping stands.
+    /// says how long the mapping stands: a table read where the records lie
+    /// keeps it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn replay(
         log: Option<&LogMap>,

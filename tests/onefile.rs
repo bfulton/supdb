@@ -488,19 +488,26 @@ fn a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names_in(
     db.settle().unwrap();
     assert_eq!(dump(&db), model);
     db.close().unwrap();
+    copy_files(&whole, &cut);
     // The copy as the page cache held it: the seal's bytes are there and
-    // nothing names them.
-    let w = Db::open(&whole, small(true)).unwrap();
+    // nothing names them. An open that serves the log it finds hands over a
+    // seal of its own, held here until the count is read: the room that one
+    // takes is named.
+    let held = Options {
+        seal_hold_landing: true,
+        ..small(true)
+    };
+    let w = Db::open(&whole, held).unwrap();
     assert_eq!(dump(&w), model);
     let c = w.stats().one.unwrap();
     assert!(
         c.held <= before.held,
         "the open took an unnamed seal's room: {c:?} {before:?}"
     );
+    w.hold_seal_landing(false);
     drop(w);
     // And as a device that never took the file's growth holds it: the
     // data file its length before the seal.
-    copy_files(&whole, &cut);
     let f = std::fs::OpenOptions::new()
         .write(true)
         .open(cut.join("store.one"))

@@ -34,6 +34,7 @@ use common::{kv, scratch, seg_names, vf};
 fn base() -> Options {
     Options {
         one_file: common::one_file_switch(),
+        found_log_bytes: common::found_log_bytes(),
         // A put here is a write to the log (`common::options`).
         direct_puts: false,
         ..Options::default()
@@ -916,7 +917,7 @@ fn a_failed_write_drops_its_batch(tag: &str, opts: Options, after: usize, reopen
         copy_live(&db, &first, &d);
         drop(db);
         let _ = std::fs::remove_dir_all(&first);
-        let db = Db::open(&d, opts.clone()).unwrap();
+        let db = Db::open(&d, common::laid(opts.clone())).unwrap();
         assert_eq!(db.levels(), (0, 0), "{tag}: the log alone holds k0");
         db
     } else {
@@ -4717,7 +4718,7 @@ fn a_rotation_after_a_reopen_leaves_the_replayed_file_loose() {
     let one = life_one(&d, buffered());
     let opts = Options {
         seal_bytes: 4096,
-        ..rotating()
+        ..common::laid(rotating())
     };
     let mut db = life_two(&d, opts.clone());
     assert!(
@@ -4771,7 +4772,7 @@ fn a_rotation_after_a_reopen_leaves_the_replayed_file_loose() {
 fn a_header_an_open_writes_beside_an_unsynced_closed_file_is_loose() {
     let d = scratch("dur-reopen-newhead");
     let crash = scratch("dur-reopen-newhead-cut");
-    let opts = rotating();
+    let opts = common::laid(rotating());
     let (one, _) = rotated_and_killed(&d, opts.clone());
     // The live file's header lost, its page with it.
     let live = d.join(wal_names(&d).last().unwrap());
@@ -5620,6 +5621,7 @@ fn a_zeroed_older_log_file_before_a_chained_one_is_refused_as_damage_under_a_cip
 fn a_sync_after_a_reopen_past_a_torn_tail(tag: &str, opts: Options, cuts: bool) {
     let d = scratch(&format!("dur-reopen-torn-{tag}"));
     let crash = scratch(&format!("dur-reopen-torn-{tag}-cut"));
+    let opts = common::laid(opts);
     let one = life_one(&d, opts.clone());
     {
         let mut f = std::fs::OpenOptions::new()
@@ -5803,7 +5805,7 @@ fn a_sync_after_a_reopen_syncs_every_replayed_older_file_oldest_first() {
     let crash = scratch("dur-reopen-three-cut");
     let opts = Options {
         seal_idle: false,
-        ..rotating()
+        ..common::laid(rotating())
     };
     let m = made(&d);
     let mut db = Db::create(&m, opts.clone()).unwrap();
@@ -14010,7 +14012,7 @@ fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
         &k2,
         Options {
             fail_open_other_slot_sync: true,
-            ..opts.clone()
+            ..common::laid(opts.clone())
         },
     ) {
         Ok(db) if !common::is_cipher(&base) => os_kept_failure(db, tag),
@@ -15174,7 +15176,7 @@ fn dl_reopened_loose_with(
             write_piece: piece,
             ..SegmentOptions::default()
         },
-        ..sr_opts(SyncPolicy::Always, base())
+        ..sr_opts(SyncPolicy::Always, common::laid(base()))
     };
     let val = "x".repeat(100);
     let mut db = Db::create(&made(d), shape(buffered().sync)).unwrap();
@@ -20440,7 +20442,7 @@ fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() 
             upkeep: supdb::Upkeep::Inline,
             wal_hold_bytes: 2 << 10,
             seal_bytes: 16 << 10,
-            ..logged()
+            ..common::laid(logged())
         };
         let opts = ciphered_if(cipher, o);
         let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -20584,7 +20586,7 @@ fn a_batch_that_overwrote_in_place_after_an_open_is_dropped_from_where_the_open_
             upkeep: supdb::Upkeep::Inline,
             wal_hold_bytes: 2 << 10,
             seal_bytes: 16 << 10,
-            ..logged()
+            ..common::laid(logged())
         };
         let opts = ciphered_if(cipher, o);
         let mut db = Db::create(&d, opts.clone()).unwrap();

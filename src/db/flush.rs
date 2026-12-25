@@ -736,7 +736,8 @@ impl Db {
             // it holds every entry: an entry it lacked would be a key the
             // segment never wrote, so a short one is sorted past.
             let have = mem.snaps.best().filter(|h| {
-                let whole = h.ents.len() == mem.len() && h.side.is_empty() && h.fresh.is_empty();
+                let whole =
+                    h.ents.len() == mem.keys_held() && h.side.is_empty() && h.fresh.is_empty();
                 debug_assert!(
                     whole,
                     "a frozen table's snapshot holds every entry of it once"

@@ -25,10 +25,11 @@
 # group's time for no count. Its binary is built, since cargo builds every
 # target, and is left out of the run and of the binaries read.
 #
-# The test group's binaries and not the stride and onefile groups' runs of
-# them: those run the same binaries under a switch, twice the group's time
-# again. A line only a switch's group reaches is a row of the list that
-# says so. COVER_SWITCH names one (SUPDB_TEST_STRIDE or SUPDB_TEST_ONEFILE)
+# The test group's binaries and not the stride, onefile and found groups'
+# runs of them: those run the same binaries under a switch, three times the
+# group's time again. A line only a switch's group reaches is a row of the
+# list that says so. COVER_SWITCH names one (SUPDB_TEST_STRIDE,
+# SUPDB_TEST_ONEFILE or SUPDB_TEST_FOUND)
 # for a run with it set, whose report is that run's and is held to no list.
 #
 # The verdict is the last line, and the exit:
@@ -159,7 +160,7 @@ mkdir -p "$target/raw"
 list=tests/data/unreached.txt
 case "${COVER_SWITCH:-}" in
   '') ;;
-  SUPDB_TEST_STRIDE | SUPDB_TEST_ONEFILE)
+  SUPDB_TEST_STRIDE | SUPDB_TEST_ONEFILE | SUPDB_TEST_FOUND)
     export "$COVER_SWITCH=1"
     echo "cover: under $COVER_SWITCH=1, held to no list"
     list=
@@ -169,7 +170,7 @@ case "${COVER_SWITCH:-}" in
     }
     ;;
   *)
-    echo "cover: did not run: COVER_SWITCH is SUPDB_TEST_STRIDE or SUPDB_TEST_ONEFILE, not '$COVER_SWITCH'"
+    echo "cover: did not run: COVER_SWITCH is SUPDB_TEST_STRIDE, SUPDB_TEST_ONEFILE or SUPDB_TEST_FOUND, not '$COVER_SWITCH'"
     exit 2
     ;;
 esac

@@ -716,6 +716,14 @@ pub(super) struct MemTable {
     /// within a block's writes of it and below the limit. Unbounded until
     /// the writer sets it, before the table is published.
     pub(super) recs_bound: AtomicUsize,
+    /// `entry` is answered by neither slab as it stands: a shared table's
+    /// records (`records`), or a found log's (`found`).
+    pub(super) apart: bool,
+    /// The log a killed store left, for the table an open makes of it
+    /// (`MemTable::of_found`): an ordered table's flags over the log's own
+    /// bytes, so that what asks them reads the records where they lie, with
+    /// nothing in the arenas and the slabs and nothing ever written.
+    pub(super) found: Option<Box<FoundLog>>,
 }
 
 /// `Reader::merge_asks`: a scan the cache did not serve asks for the
@@ -1507,6 +1515,10 @@ pub(super) const NO_CHUNK: u64 = u64::MAX;
 /// The live chunks of a key a point read holds on its own frame
 /// (`MemTable::live_offs_small`).
 pub(super) const LIVE_SMALL: usize = 8;
+
+/// What a found log's record is fetched by ahead of its reading: its
+/// frame's head, a key and the start of a value.
+pub(super) const FOUND_AHEAD: usize = 128;
 
 /// The pieces over a range a point read keeps the records of on its own
 /// frame (`Reader::read_layers`); a range under more takes the general
@@ -4166,6 +4178,9 @@ impl MemTable {
     }
 
     pub(super) fn arena_used(&self) -> usize {
+        if let Some(f) = &self.found {
+            return f.key_bytes() + f.value_bytes();
+        }
         [&self.keys, &self.vals, &self.vals2]
             .iter()
             .map(|a| a.census().0 as usize)
@@ -4175,7 +4190,15 @@ impl MemTable {
     /// What the table holds, for `Reader::memory_census`: the bytes its
     /// arenas have reserved and the bytes of their blocks, the same of its
     /// slabs, and its index's slots -- apart from the snapshots it keeps.
+    ///
+    /// A found log's: the records' bytes as the arenas', which are the
+    /// kernel's pages of the log and not the table's, and the notes as the
+    /// slabs'.
     pub(super) fn census(&self) -> [u64; 5] {
+        if let Some(f) = &self.found {
+            let (a, n) = (self.arena_used() as u64, f.note_bytes() as u64);
+            return [a, a, n, n, 0];
+        }
         let (mut au, mut ac) = (0, 0);
         for a in [&self.keys, &self.vals, &self.vals2] {
             let (u, c) = a.census();
@@ -4282,6 +4305,8 @@ impl MemTable {
             log_range: false,
             slim_entries: false,
             records: false,
+            apart: false,
+            found: None,
             rewrites: false,
             closed: crate::sync::AtomicBool::new(false),
             settled: std::sync::atomic::AtomicBool::new(false),
@@ -4343,6 +4368,7 @@ impl MemTable {
             "a shared table's records name their keys by thirty-two-bit offsets"
         );
         m.records = records;
+        m.apart = records;
         m.rewrites = records && in_place;
         Ok(m)
     }
@@ -4550,11 +4576,40 @@ impl MemTable {
             snaps: FrozenSnaps::new(),
             shared: None,
             records: false,
+            apart: false,
+            found: None,
             rewrites: false,
             closed: crate::sync::AtomicBool::new(false),
             settled: std::sync::atomic::AtomicBool::new(false),
             rewrite_hold: std::sync::atomic::AtomicU8::new(0),
         }
+    }
+
+    /// The table of a log an open found (`FoundLog`), whole and committed:
+    /// `shape` with the seed its notes were hashed under, and `from` the
+    /// sequence the log's records begin at.
+    pub(super) fn of_found(
+        w: Writing<'_>,
+        shape: BlockShape,
+        found: FoundLog,
+        from: u64,
+    ) -> MemTable {
+        debug_assert_eq!(
+            shape.seed.words(),
+            found.seed().words(),
+            "the notes hashed under the table's seed"
+        );
+        let mut t = MemTable::new_ordered(shape, false);
+        t.apart = true;
+        t.from = AtomicU64::new(from);
+        t.tombs = AtomicUsize::new(found.tombs());
+        // Every number below the length is a record's; the slab holds none
+        // of them and is asked for none.
+        t.slim.len.store(found.len(), AtomicOrdering::Release);
+        t.charge.add(found.note_bytes());
+        t.found = Some(Box::new(found));
+        t.commit(w);
+        t
     }
 
     /// The writes so far, for a handle's `log_at`: the entry count where
@@ -4637,7 +4692,10 @@ impl MemTable {
 
     /// Entry `id`, whichever shape it is kept in.
     pub(super) fn entry(&self, id: usize) -> Entry<'_> {
-        if self.records {
+        if self.apart {
+            if let Some(f) = &self.found {
+                return f.entry(id);
+            }
             // The entry's head is its record's offset, plus one.
             let r = self.entries.get(id).head.load(AtomicOrdering::Acquire) - 1;
             return self.rec_entry(r as usize);
@@ -4693,7 +4751,11 @@ impl MemTable {
             if off & KEYS_BIAS == 0 {
                 return self.stream_bytes(off as usize, len as usize);
             }
-            return self.keys.slice((off & !KEYS_BIAS) as usize, len as usize);
+            let off = (off & !KEYS_BIAS) as usize;
+            if let Some(f) = &self.found {
+                return f.rec(off).key;
+            }
+            return self.keys.slice(off, len as usize);
         }
         self.keys.slice(off as usize, len as usize)
     }
@@ -4703,6 +4765,8 @@ impl MemTable {
         if self.keys_in_stream {
             if off & KEYS_BIAS == 0 {
                 self.stream_prefetch(off as usize, len as usize);
+            } else if let Some(f) = &self.found {
+                f.prefetch((off & !KEYS_BIAS) as usize, len as usize);
             } else {
                 self.keys
                     .prefetch((off & !KEYS_BIAS) as usize, len as usize);
@@ -4715,6 +4779,11 @@ impl MemTable {
     /// A hint to fetch an entry's line; nothing is read.
     pub(super) fn prefetch_entry(&self, id: usize) {
         if self.slim_entries {
+            if let Some(f) = &self.found {
+                // Its key's length is in the log, beside the key.
+                f.prefetch(id, FOUND_AHEAD);
+                return;
+            }
             let w: *const u64 = self.slim.get(id);
             prefetch_lines(w as *const u8, std::mem::size_of::<u64>());
             return;
@@ -4736,6 +4805,10 @@ impl MemTable {
             // block cache on indexed the arena's block table by a tagged
             // head: the test that opens a direct run after a landing the
             // writer has not seen, which no stream test had reached.
+            if let Some(f) = &self.found {
+                f.prefetch(off as usize, bytes);
+                return;
+            }
             let at = ((off & !REF_TAGS & !REF_STREAM) >> REF_LEN_BITS) as usize;
             let len = ((off & REF_LEN_MASK) as usize).min(bytes);
             if off & REF_ARENA2 != 0 {
@@ -4748,12 +4821,74 @@ impl MemTable {
         self.vals.prefetch(off as usize, bytes);
     }
 
+    /// How many keys the table holds: its length, and of a found log's
+    /// records, which are not each a key of its own, a count
+    /// (`FoundLog::keys`).
+    pub(super) fn keys_held(&self) -> usize {
+        match &self.found {
+            Some(f) => f.keys(),
+            None => self.len(),
+        }
+    }
+
+    /// Whether this is a found log's table and nobody has made a snapshot of
+    /// it yet, which copies every key.
+    pub(super) fn snapshot_owed(&self) -> bool {
+        self.found.is_some() && self.snaps.best().is_none()
+    }
+
+    /// `FoundLog::window_due` while that snapshot is owed; never of any
+    /// other table.
+    pub(super) fn window_due(&self, limit: usize) -> bool {
+        self.snapshot_owed() && self.found.as_ref().is_some_and(|f| f.window_due(limit))
+    }
+
+    /// `FoundLog::went_through`, and nothing of any other table.
+    pub(super) fn went_through(&self, n: usize) {
+        if let Some(f) = &self.found {
+            f.went_through(n);
+        }
+    }
+
+    /// `FoundLog::window` of the first `upto` entries of any table.
+    pub(super) fn window<'k>(
+        &'k self,
+        upto: usize,
+        from: &'k [u8],
+        want: usize,
+    ) -> (Vec<u32>, Option<&'k [u8]>) {
+        if let Some(f) = &self.found {
+            return f.window(from, want);
+        }
+        let mut least = Least::new(from, want);
+        for i in 0..upto {
+            least.offer(self.key_of(self.entry(i)), i as u32);
+        }
+        least.taken()
+    }
+
+    /// How many values a read of the entry hands over with every write of
+    /// the table visible: its count, and of a found log's record, which
+    /// counts itself, its chain's.
+    pub(super) fn values_held(&self, e: Entry<'_>) -> u64 {
+        match &self.found {
+            Some(_) => self.live_chain(e, SEE_ALL).0.len() as u64,
+            None => u64::from(e.count),
+        }
+    }
+
     pub(super) fn key_bytes(&self) -> usize {
-        self.keys.used()
+        match &self.found {
+            Some(f) => f.key_bytes(),
+            None => self.keys.used(),
+        }
     }
 
     pub(super) fn value_bytes(&self) -> usize {
-        self.vals.used()
+        match &self.found {
+            Some(f) => f.value_bytes(),
+            None => self.vals.used(),
+        }
     }
 
     pub(super) fn tombs(&self) -> usize {
@@ -5866,8 +6001,12 @@ impl MemTable {
 
     pub(super) fn chunk_prev(&self, off: u64) -> u64 {
         if self.stream {
-            // One value a key, in its record: no chain.
-            return NO_CHUNK;
+            // One value a key, in its record: no chain. A found log's
+            // records of one key are one.
+            return match &self.found {
+                Some(f) => f.before(off as usize).map_or(NO_CHUNK, |i| i as u64),
+                None => NO_CHUNK,
+            };
         }
         u64::from_le_bytes(
             self.vals
@@ -5879,7 +6018,10 @@ impl MemTable {
 
     pub(super) fn chunk_len(&self, off: u64) -> u32 {
         if self.stream {
-            return (off & REF_LEN_MASK) as u32;
+            return match &self.found {
+                Some(f) => f.chunk_len(off as usize),
+                None => (off & REF_LEN_MASK) as u32,
+            };
         }
         u32::from_le_bytes(
             self.vals
@@ -5934,7 +6076,18 @@ impl MemTable {
     /// `mapped` is where the sort's two arrays of a record a key and the
     /// order it answers live: fifty-two bytes a
     /// key between them, on the seal's thread, for the length of the sort.
+    ///
+    /// Of a found log's records, each key's newest (`FoundLog::order`).
     pub(super) fn slots_in_key_order(&self, mapped: blocks::Maps) -> blocks::BigVec<u32> {
+        if let Some(f) = &self.found {
+            let kept = f.order(mapped);
+            let mut order =
+                blocks::BigVec::with_capacity(kept.len(), blocks::Site::SortOrder, mapped);
+            for &i in kept {
+                order.push(i);
+            }
+            return order;
+        }
         let n = self.len();
         let mut recs: blocks::BigVec<(u64, u64, u32)> =
             blocks::BigVec::with_capacity(n, blocks::Site::SortRecs, mapped);
@@ -6127,6 +6280,9 @@ impl MemTable {
         let len = self.chunk_len(off as u64);
         debug_assert_ne!(len, TOMB_LEN, "a tombstone has no value");
         if self.stream {
+            if let Some(f) = &self.found {
+                return f.rec(off).value;
+            }
             let off = off as u64;
             let at = ((off & !REF_TAGS & !REF_STREAM) >> REF_LEN_BITS) as usize;
             if off & REF_ARENA2 != 0 {
@@ -6154,6 +6310,9 @@ impl MemTable {
     /// `get` with the hash `prefetch` returned.
     pub(super) fn get_with(&self, hash: u64, key: &[u8], upto: usize) -> Option<Entry<'_>> {
         if self.ordered {
+            if let Some(f) = &self.found {
+                return f.find(hash, key).map(|i| f.entry(i));
+            }
             return self.get(key, upto);
         }
         self.probe_entry(hash, key)
@@ -6172,6 +6331,9 @@ impl MemTable {
     /// every read of the partition's keys fourteen steps to find nothing.
     pub(super) fn slot_of(&self, key: &[u8], upto: usize) -> Option<usize> {
         if self.ordered {
+            if let Some(f) = &self.found {
+                return f.find(self.hash(key), key);
+            }
             let n = self.len().min(upto);
             if n == 0 {
                 return None;
@@ -7876,6 +8038,9 @@ impl KeySource for SealKeys<'_> {
 
 impl Drop for MemTable {
     fn drop(&mut self) {
+        if let Some(f) = &self.found {
+            self.charge.sub(f.note_bytes());
+        }
         let p = self.head.index.load(AtomicOrdering::Relaxed);
         if !p.is_null() {
             // SAFETY: published by this table, owned by it.

@@ -52,6 +52,14 @@
 //!   range whose reopens left no segment's checks to its reads fails, and
 //!   under `ZFUZZ_CIPHER`, whose envelopes are checked as they are read,
 //!   one whose reopens left any.
+//! - `ZFUZZ_FOUND=1`: the `z` store's opens serve the log they find where
+//!   its records lie, whatever its size (`Options::found_log_bytes`), its
+//!   seal held for some milliseconds past the open so that the reads and
+//!   the writes of the steps after it meet the table, and is paged through
+//!   a few keys at a time at each of them, where `r` has every record laid
+//!   in its live table. A flag and not a draw; a range in which no open
+//!   served a log so, or no scan read a window of one, fails. Under
+//!   `ZFUZZ_CIPHER` no store's log is served so, its files being sealed.
 //! - `ZFUZZ_PIN_CFG=n`: every seed runs seed `n`'s configuration (its
 //!   `StrideSteer` with it) and draws its own operations, the ones that
 //!   follow its own configuration's draws, so that a range is that many
@@ -284,6 +292,12 @@ fn one_file_on() -> bool {
 /// its open.
 fn keycheck_on() -> bool {
     env_flag("ZFUZZ_KEYCHECK")
+}
+
+/// Whether the `z` store's opens serve the log they find where its records
+/// lie (`ZFUZZ_FOUND`), where `r` lays them in its live table.
+fn found_on() -> bool {
+    env_flag("ZFUZZ_FOUND")
 }
 
 /// `ZFUZZ_SHARE`: 0 unset, 1 where the seed's own draws hold its log with
@@ -976,7 +990,31 @@ fn opts(c: &Cfg) -> Options {
     if env_flag("ZFUZZ_RECYCLE") {
         o.recycle_wal = true;
     }
+    if found_on() {
+        o.found_log_bytes = usize::MAX;
+    }
     o
+}
+
+/// `opts_z` for a reopen: under `ZFUZZ_FOUND` the store opens with its
+/// seals held, that of the log the open found among them, which the caller
+/// bounds as soon as it has the store (`found_bound`). Not where the
+/// segment work is the writer's own, which would wait inside the open for
+/// a hold no one could lift.
+fn opts_reopened(c: &Cfg) -> Options {
+    Options {
+        seal_hold_landing: found_on() && c.bg,
+        ..opts_z(c)
+    }
+}
+
+/// The hold a reopened `z` store came with (`opts_reopened`) lifted after
+/// none to fifteen milliseconds, by a generator of its own.
+fn found_bound(z: &Db, rng: &mut Rng) {
+    if found_on() {
+        let on = std::time::Duration::from_millis(5 * rng.below(4) as u64);
+        z.hold_seal_landing_until(std::time::Instant::now() + on);
+    }
 }
 
 /// The `z` store's options: the pair's, and under `ZFUZZ_ZPAGES` the
@@ -990,6 +1028,10 @@ fn opts_z(c: &Cfg) -> Options {
     // Under `ZFUZZ_KEYCHECK` its key sections are checked as they are read.
     if keycheck_on() {
         o.key_check = supdb::KeyCheck::AtFirstRead;
+    }
+    // Under `ZFUZZ_FOUND` the log of any size is served where it lies.
+    if found_on() {
+        o.found_log_bytes = 0;
     }
     if zpages_forced() {
         o.zpages = supdb::ZPages::Always;
@@ -3385,6 +3427,11 @@ struct Stats {
     /// And of those, the segments returned to the plain mapping once their
     /// pieces were verified (`Db::key_check_counts`), at the opens' ends.
     returned: u64,
+    /// The logs the `z` store's opens served where they lay and the scans
+    /// that read a window of one (`SealWaits::found_logs`,
+    /// `windowed_scans`), summed over its opens: what says a run under
+    /// `ZFUZZ_FOUND` read through the table.
+    found: [u64; 2],
     /// The reads and scans the `z` store answered through a form file,
     /// summed over its opens: what says a run with the compact form
     /// forced read through one.
@@ -3640,6 +3687,14 @@ fn census_gate(db: &Db, forced: bool) {
     }
 }
 
+/// The logs a store's open served where they lay and the scans of a window
+/// of one, added to the seed's.
+fn count_found(st: &mut Stats, db: &Db) {
+    let w = db.seal_waits();
+    st.found[0] += w.found_logs;
+    st.found[1] += w.windowed_scans;
+}
+
 /// A store's heads copies made and given back, added to the seed's.
 fn count_heads(st: &mut Stats, db: &Db) {
     let (made, given, _) = db.heads_owned_counts();
@@ -3834,6 +3889,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         tailed: [0; 2],
         lazy: 0,
         returned: 0,
+        found: [0; 2],
         abandons: 0,
         cuts: 0,
         bindings: 0,
@@ -3896,6 +3952,9 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     let mut roll_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0004);
     // And the steps of the segment work failed, apart from them all.
     let mut seal_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0005);
+    // `ZFUZZ_FOUND`: how long a reopened store's seals are held and how
+    // many keys a page of it has, apart from them all too.
+    let mut found_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0006);
     for step in 0..cfg.ops as u64 {
         STEP.set(step as i64);
         // By the step and not by a draw: every seed's stream stays as it
@@ -4313,6 +4372,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         z.stats().reader.cache_bindings + r.stats().reader.cache_bindings;
                     st.beside += z.seal_waits().merges_beside + r.seal_waits().merges_beside;
                     st.owed += z.seal_waits().drains_owed + r.seal_waits().drains_owed;
+                    count_found(&mut st, &z);
                     if let Some(c) = z.cipher_counts() {
                         st.evicted += c.cache.evicted_units;
                         st.fills += c.cache.fills;
@@ -4411,12 +4471,13 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         let (how, trail) = power_lay(z, r);
                         st.power[0] += 1;
                         st.power[1] += u64::from(how.starts_with("Tear"));
-                        z = Db::open(&dz, opts_z(&cfg)).map_err(|e| {
+                        z = Db::open(&dz, opts_reopened(&cfg)).map_err(|e| {
                             format!(
                                 "open z after a power cut, {how}: {e}\n  {}",
                                 trail.join("\n  ")
                             )
                         })?;
+                        found_bound(&z, &mut found_rng);
                         r = Db::open(&dr, opts(&cfg)).map_err(|e| {
                             format!(
                                 "open r after a power cut, {how}: {e}\n  {}",
@@ -4476,7 +4537,9 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         z.close().map_err(|e| format!("close z: {e}"))?;
                         r.close().map_err(|e| format!("close r: {e}"))?;
                         power_promise(&model);
-                        z = Db::open(&dz, opts_z(&cfg)).map_err(|e| format!("open z: {e}"))?;
+                        z = Db::open(&dz, opts_reopened(&cfg))
+                            .map_err(|e| format!("open z: {e}"))?;
+                        found_bound(&z, &mut found_rng);
                         r = Db::open(&dr, opts(&cfg)).map_err(|e| format!("open r: {e}"))?;
                         z.set_merge_cut_bytes(cfg.merge_cut);
                         r.set_merge_cut_bytes(cfg.merge_cut);
@@ -4491,7 +4554,9 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         }
                         drop(z);
                         drop(r);
-                        z = Db::open(&dz, opts_z(&cfg)).map_err(|e| format!("open z: {e}"))?;
+                        z = Db::open(&dz, opts_reopened(&cfg))
+                            .map_err(|e| format!("open z: {e}"))?;
+                        found_bound(&z, &mut found_rng);
                         r = Db::open(&dr, opts(&cfg)).map_err(|e| format!("open r: {e}"))?;
                         z.set_merge_cut_bytes(cfg.merge_cut);
                         r.set_merge_cut_bytes(cfg.merge_cut);
@@ -4506,6 +4571,11 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     let probe = all_probe(&pool, &absent);
                     let how = if clean { "a close" } else { "a crash" };
                     note_event(format!("reopen after {how}"), &z, &r);
+                    if found_on() {
+                        let page = 1 + found_rng.below(6);
+                        let name = format!("z, after {how}");
+                        paged_check(&name, &z, &model, page, &mut st.paged, &mut fails);
+                    }
                     check_keys(&format!("z, after {how}"), &z, &model, &probe, &mut fails);
                     check_keys(&format!("r, after {how}"), &r, &model, &probe, &mut fails);
                 }
@@ -4690,6 +4760,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     st.bindings += z.stats().reader.cache_bindings + r.stats().reader.cache_bindings;
     st.beside += z.seal_waits().merges_beside + r.seal_waits().merges_beside;
     st.owed += z.seal_waits().drains_owed + r.seal_waits().drains_owed;
+    count_found(&mut st, &z);
     if let Some(c) = z.cipher_counts() {
         st.evicted += c.cache.evicted_units;
         st.fills += c.cache.fills;
@@ -4828,6 +4899,7 @@ fn run_range() {
     let mut one = 0u64;
     let mut lazy = 0u64;
     let mut returned = 0u64;
+    let mut found = [0u64; 2];
     let mut tailed = [0u64; 2];
     for seed in seeds {
         // The seeds whose held log builds no frames, from the draws alone.
@@ -4863,6 +4935,8 @@ fn run_range() {
                 one += s.one;
                 lazy += s.lazy;
                 returned += s.returned;
+                found[0] += s.found[0];
+                found[1] += s.found[1];
                 tailed[0] += s.tailed[0];
                 tailed[1] += s.tailed[1];
                 zreads += s.zreads;
@@ -5124,6 +5198,24 @@ fn run_range() {
     // `ZFUZZ_CIPHER` their envelopes.
     if one_file_on() && ran > 0 {
         assert!(one > 0, "no store kept a file in its data file");
+    }
+    // And one under `ZFUZZ_FOUND` read through no found log unless an open
+    // served one where it lay and a scan read a window of it. No store
+    // under a cipher does.
+    if found_on() && ran > 0 {
+        eprintln!(
+            "seeds {from}..{to}: logs served where they lay at the reopens {}, scans of a window of one {}",
+            found[0], found[1]
+        );
+        if under_cipher() {
+            assert_eq!(
+                found, [0; 2],
+                "a log under a cipher was served where it lay"
+            );
+        } else {
+            assert!(found[0] > 0, "no reopen served its log where it lay");
+            assert!(found[1] > 0, "no scan read a window of a found log");
+        }
     }
     // And one under `ZFUZZ_KEYCHECK` read through no segment whose checks
     // its open left to its reads unless a reopen left some -- in the clear:

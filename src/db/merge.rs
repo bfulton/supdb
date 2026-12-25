@@ -2161,6 +2161,8 @@ pub(super) struct SealCounts {
     pub(super) wal_set_aside: AtomicU64,
     pub(super) stale_deletes: AtomicU64,
     pub(super) log_dry_walks: AtomicU64,
+    pub(super) found_logs: AtomicU64,
+    pub(super) windowed_scans: AtomicU64,
     /// Time the writer spent in the seals its commits started: the wait
     /// for room, the freeze, and the seal's writer half.
     pub(super) freeze_ns: AtomicU64,
@@ -2214,6 +2216,8 @@ impl SealCounts {
             wal_set_aside: get(&self.wal_set_aside),
             stale_deletes: get(&self.stale_deletes),
             log_dry_walks: get(&self.log_dry_walks),
+            found_logs: get(&self.found_logs),
+            windowed_scans: get(&self.windowed_scans),
             run_spares_made: get(&self.run_spares_made),
             keyseqs_kept: get(&self.keyseqs_kept),
             freeze_ns: get(&self.freeze_ns),
@@ -2458,6 +2462,12 @@ pub struct SealWaits {
     /// one where a run's file that holds something, or a range's name,
     /// stood beside headers naming past the slot, and none otherwise.
     pub log_dry_walks: u64,
+    /// One where the open serves the log it found from where its records
+    /// lie, until their seal lands (`Options::found_log_bytes`), and none
+    /// where it laid them in the live table; and the scans that took a
+    /// window of them and not their order (`Reader::scan_window`).
+    pub found_logs: u64,
+    pub windowed_scans: u64,
     pub freeze_ns: u64,
     /// Freezes by the tables frozen ahead of them, none to
     /// `FROZEN_CAP - 1`, and the waits for room the frozen tables' bytes

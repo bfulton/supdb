@@ -39,7 +39,10 @@
 #            on the build with it, `cipher`), and one with the
 #            `z` store's key sections checked as they are read
 #            (ZFUZZ_KEYCHECK), failing a range whose reopens left no
-#            segment on its checks or returned none to the plain mapping;
+#            segment on its checks or returned none to the plain mapping,
+#            and one with the `z` store's opens serving the log they find
+#            where it lies (ZFUZZ_FOUND), failing a range no open did in or
+#            no scan read a window of such a log in;
 #            and the developer command's tests (supdev/), each verb held to
 #            its child's verdict by stand-in children
 #   unit     the library's unit tests but its litmus tests, which wait
@@ -51,7 +54,8 @@
 #            ranges
 #   modes    the tests of each other shape a store is kept in, once: under
 #            a cipher, with the stride form forced and in one file, and a
-#            range of the fuzz in each. The stride, onefile and cipher groups run
+#            range of the fuzz in each, and with every open serving the log
+#            it finds. The stride, onefile, cipher and found groups run
 #            everything in each, after a merge
 #   stride   on the library built with its cipher (`cipher`), where with
 #            onefile the tests of a store under a cipher run, each group
@@ -86,6 +90,13 @@
 #            segment on its checks. The test group's binaries. Its
 #            own group for the stride group's reason: a switch only a
 #            hand ran holds nothing between two hand runs
+#   found    the tests again with every open serving the log it finds
+#            where its records lie (`Options::found_log_bytes`), which the
+#            engine asks for from a length on that few tests write: every
+#            test that takes its options from tests/common, under
+#            SUPDB_TEST_FOUND, but the tests of what a store holds of a log
+#            it laid in its live table, which say so (`common::laid`). The
+#            test group's binaries, and a group of its own as those two are
 #   lint     clippy at -D warnings, for this host and for the macOS target,
 #            each with the cipher and without, and for the library as it
 #            ships, without the tests' seams and reading no environment
@@ -306,12 +317,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-ALL="build test stride onefile lint wasm ships bench lists"
+ALL="build test stride onefile found lint wasm ships bench lists"
 # The tiers (scripts/tier.py runs one, with its limit in minutes).
 DEV="unit perf=5m"
 UNIT_SECONDS=60
 CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs perf=20m"
-MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan msrv cost perf"
+MAIN="build test stride onefile found cipher lint wasm ships bench lists loom tsan msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
   shift 3
@@ -447,6 +458,34 @@ fuzz_ranges() {
   # none to the plain mapping, fails.
   ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
     cargo test --profile checked --test fuzz fuzz_range -- --exact
+  # The differential fuzz with the `z` store's opens serving the log
+  # they find where its records lie, its seal beside the steps after,
+  # against `r` with every record laid in its live table, under every
+  # sync policy, with the block cache on and the options varied. A
+  # range in which no open served a log, or no scan read a window of
+  # one, fails.
+  ZFUZZ_FOUND=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
+    ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+    cargo test --profile checked --test fuzz fuzz_range -- --exact
+}
+
+# The count that the tests' stores served the logs they found under
+# SUPDB_TEST_FOUND (tests/common, `found_log_bytes`), asked for by name: the
+# tests' own options read the switch, and a helper gone back to the default
+# fails here and not by holding nothing.
+FOUND_NAMED=the_stores_here_serve_the_log_they_find_under_the_switch
+found_ran() { # group [cargo's options...]
+  group=$1
+  shift
+  out=$(SUPDB_TEST_FOUND=1 cargo test --profile checked "$@" --test found_log \
+    "$FOUND_NAMED" -- --exact 2>&1) || {
+    printf '%s\n' "$out"
+    exit 1
+  }
+  printf '%s\n' "$out" | grep -q "^test $FOUND_NAMED \.\.\. ok" || {
+    echo "$group: the count of the logs the tests' stores served did not run" >&2
+    exit 1
+  }
 }
 supdev_tests() {
   # The developer command's tests (supdev/): its verbs against
@@ -520,6 +559,9 @@ for g in $groups; do
         cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       ZFUZZ_ONEFILE=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
+      SUPDB_TEST_FOUND=1 cargo test --profile checked --features cipher --no-fail-fast \
+        --test db --test kill --test runlog
+      found_ran modes --features cipher
       ;;
     stride)
       say "stride"
@@ -583,6 +625,14 @@ for g in $groups; do
         cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       cipher_ran onefile "TMPDIR=$one_tmp SUPDB_TEST_ONEFILE=1"
       rm -rf "$one_tmp"
+      ;;
+    found)
+      say "found"
+      # The library as it ships, as the test group runs it: a store under a
+      # cipher serves no log so.
+      # shellcheck disable=SC2046
+      SUPDB_TEST_FOUND=1 cargo test --profile checked --no-fail-fast --lib $(targets_but)
+      found_ran found
       ;;
     lint)
       say "lint"

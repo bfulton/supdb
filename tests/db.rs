@@ -162,7 +162,7 @@ fn killed_before_first_seal_opens_from_the_wal_alone() {
     db.commit().unwrap();
     drop(db); // no close, no seal: the crash
 
-    let db = Db::open(&d, common::options()).unwrap();
+    let db = Db::open(&d, common::laid(common::options())).unwrap();
     assert_eq!(db.segments(), 0, "nothing was sealed");
     for i in 0u32..500 {
         assert_eq!(
@@ -11331,7 +11331,7 @@ fn a_builder_ahead_of_the_reader_fills_the_cache() {
             scan_block_cache: true,
             scan_cache_ahead: true,
             scan_cache_ahead_min_blocks: 0,
-            ..common::options()
+            ..common::laid(common::options())
         },
     )
     .unwrap();
@@ -17814,7 +17814,7 @@ fn a_segment_the_manifest_does_not_name_is_swept_and_its_wal_replayed() {
         );
     }
 
-    let mut db = Db::open(&d, common::files(wal_arm())).unwrap();
+    let mut db = Db::open(&d, common::laid(common::files(wal_arm()))).unwrap();
     assert_eq!(db.segments(), 0, "nothing the manifest names");
     db.settle().unwrap();
     for name in &moved {
@@ -23130,7 +23130,7 @@ fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
                 ..Default::default()
             },
             // A store in one file keeps no pending name.
-            ..common::files(common::options())
+            ..common::laid(common::files(common::options()))
         };
         let opts = with(checksums);
         let mut db = Db::create(&d, opts.clone()).unwrap();

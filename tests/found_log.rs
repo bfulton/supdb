@@ -1,0 +1,963 @@
+//! A store whose open serves the log it finds where its records lie
+//! (`Options::found_log_bytes`), held to a model and to the same store
+//! opened with every record laid in its live table.
+//!
+//! The open walks the logs once, notes where each record lies, and stands
+//! the notes in its first state as a frozen table, whose seal it hands over
+//! before the store takes a write. So what is tested here is a store in the
+//! moments after such an open: with the table standing (its seal held,
+//! `Options::seal_hold_landing`), with this life's writes over it, with the
+//! seal between its phases, and past its landing; and a crash at each of
+//! them, opened again both ways.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use supdb::{Db, Options, Reader, SyncPolicy, ZPages};
+
+mod common;
+use common::{kv, laid, scratch, vf, wait_for};
+
+/// `o`, the log an open finds served where it lies whatever its size.
+fn served(o: &Options) -> Options {
+    Options {
+        found_log_bytes: 0,
+        ..o.clone()
+    }
+}
+
+/// `served`, with the seal of that log held before it writes anything until
+/// `Db::hold_seal_landing(false)`.
+fn standing(o: &Options) -> Options {
+    Options {
+        seal_hold_landing: true,
+        ..served(o)
+    }
+}
+
+/// The store's options: seals no write of a test reaches by itself, and
+/// partitions small enough that a flush leaves several.
+fn base() -> Options {
+    Options {
+        sync: SyncPolicy::EveryN(u32::MAX),
+        seal_bytes: 1 << 30,
+        partition_bytes: Some(16 << 10),
+        ..common::options()
+    }
+}
+
+/// The ways a scan is answered, each with a sync policy of its own: through
+/// the block cache, through the merge of the store's sources, through form
+/// files with the cache and without it.
+fn arms() -> [(&'static str, Options); 5] {
+    let form = |o: Options| {
+        common::with_stride(Options {
+            zpages: ZPages::Always,
+            zpages_min_bytes: 0,
+            ..o
+        })
+    };
+    [
+        ("cache", base()),
+        (
+            "always",
+            Options {
+                sync: SyncPolicy::Always,
+                ..base()
+            },
+        ),
+        (
+            "merge",
+            Options {
+                sync: SyncPolicy::Explicit,
+                scan_block_cache: false,
+                ..base()
+            },
+        ),
+        ("forms", form(base())),
+        (
+            "bare-forms",
+            form(Options {
+                scan_block_cache: false,
+                ..base()
+            }),
+        ),
+    ]
+}
+
+/// What the store must answer, kept beside it: every key ever written with
+/// its live values in append order, none where a delete took them.
+#[derive(Clone, Default)]
+struct Model(BTreeMap<Vec<u8>, Vec<Vec<u8>>>);
+
+impl Model {
+    fn append(&mut self, db: &mut Db, k: &[u8], v: &[u8]) {
+        db.append(k, v);
+        self.0.entry(k.to_vec()).or_default().push(v.to_vec());
+    }
+    fn put(&mut self, db: &mut Db, k: &[u8], v: &[u8]) {
+        db.put(k, v);
+        self.0.insert(k.to_vec(), vec![v.to_vec()]);
+    }
+    fn delete(&mut self, db: &mut Db, k: &[u8]) {
+        db.delete(k);
+        self.0.insert(k.to_vec(), Vec::new());
+    }
+
+    /// Every way a caller reads the store, held to the model: each key ever
+    /// written and one just above it, by its values and its count; scans
+    /// from everywhere at limits short and long; the whole store in pages,
+    /// by a cursor, under a range and a prefix; and scans and reads made
+    /// inside a scan's callback.
+    fn check(&self, r: &Reader, state: &str) {
+        let show = |k: &[u8]| String::from_utf8_lossy(&k[..k.len().min(40)]).into_owned();
+        for (k, want) in &self.0 {
+            let mut got = Vec::new();
+            let n = r
+                .read_all(k, vf(&mut |v| got.push(v.to_vec())))
+                .unwrap_or_else(|e| panic!("{state}: read of {}: {e}", show(k)));
+            assert!(
+                &got == want && n as usize == want.len(),
+                "{state}: read of {}: {} values where the model has {}",
+                show(k),
+                got.len(),
+                want.len()
+            );
+            assert_eq!(
+                r.count(k).unwrap() as usize,
+                want.len(),
+                "{state}: count of {}",
+                show(k)
+            );
+            let above = [k.as_slice(), b"\x00"].concat();
+            if !self.0.contains_key(&above) {
+                assert_eq!(r.count(&above).unwrap(), 0, "{state}: above {}", show(k));
+            }
+        }
+        let live: Vec<(&[u8], &[Vec<u8>])> = self
+            .0
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        let from_on = |from: &[u8], limit: usize| -> Vec<(&[u8], &[u8])> {
+            let i = live.partition_point(|(k, _)| *k < from);
+            let to = live.len().min(i.saturating_add(limit));
+            live[i..to]
+                .iter()
+                .flat_map(|(k, vs)| vs.iter().map(|v| (*k, v.as_slice())))
+                .collect()
+        };
+        let scan = |from: &[u8], limit: usize| {
+            let want = from_on(from, limit);
+            let mut at = 0;
+            let mut bad = None;
+            let n = r
+                .scan(
+                    from,
+                    limit,
+                    kv(&mut |k, v| {
+                        if want.get(at) != Some(&(k, v)) && bad.is_none() {
+                            bad = Some((at, show(k)));
+                        }
+                        at += 1;
+                    }),
+                )
+                .unwrap();
+            let i = live.partition_point(|(k, _)| *k < from);
+            assert!(
+                bad.is_none() && at == want.len() && n == limit.min(live.len() - i),
+                "{state}: scan from {} limit {limit}: {n} keys and {at} values of {}, {bad:?}",
+                show(from),
+                want.len()
+            );
+        };
+        // Starts at keys, between them, below them all and past the end.
+        let step = self.0.len().div_ceil(48).max(1);
+        let mut starts: Vec<Vec<u8>> = self.0.keys().step_by(step).cloned().collect();
+        starts.extend(self.0.keys().step_by(step).map(|k| [k, &b"+"[..]].concat()));
+        starts.extend([Vec::new(), b"k".to_vec(), b"zzzz".to_vec()]);
+        for from in &starts {
+            for limit in [1, 2, 7, 40] {
+                scan(from, limit);
+            }
+        }
+        for limit in [300, usize::MAX] {
+            for from in starts.iter().step_by(9) {
+                scan(from, limit);
+            }
+        }
+        // The whole store a page at a time, and by a cursor.
+        let whole = from_on(b"", usize::MAX);
+        for page in [3usize, 50] {
+            let mut got: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            let mut from = Vec::new();
+            loop {
+                let p = r
+                    .scan_page(
+                        &from,
+                        page,
+                        kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))),
+                    )
+                    .unwrap();
+                match p.next {
+                    Some(next) => from = next,
+                    None => break,
+                }
+            }
+            assert!(
+                got.iter()
+                    .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                    .eq(whole.iter().copied()),
+                "{state}: the pages of {page}"
+            );
+        }
+        let mut c = r.cursor(b"", usize::MAX);
+        let mut at = 0;
+        while let Some(kv) = c.next_value().unwrap() {
+            assert!(
+                whole.get(at) == Some(&kv),
+                "{state}: the cursor's value {at}"
+            );
+            at += 1;
+        }
+        assert_eq!(at, whole.len(), "{state}: the cursor's values");
+        drop(c);
+        // Under a range and a prefix.
+        if let (Some(lo), Some(hi)) = (live.get(live.len() / 3), live.get(live.len() / 2)) {
+            let mut got = Vec::new();
+            r.scan_range(
+                lo.0,
+                hi.0,
+                20,
+                kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))),
+            )
+            .unwrap();
+            let want: Vec<(Vec<u8>, Vec<u8>)> = from_on(lo.0, 20)
+                .into_iter()
+                .filter(|(k, _)| *k < hi.0)
+                .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                .collect();
+            assert!(got == want, "{state}: a range of twenty keys");
+            let prefix = &lo.0[..lo.0.len().min(4)];
+            let mut n = 0;
+            r.scan_prefix(
+                prefix,
+                usize::MAX,
+                kv(&mut |k, _| {
+                    assert!(k.starts_with(prefix));
+                    n += 1;
+                }),
+            )
+            .unwrap();
+            let want = whole.iter().filter(|(k, _)| k.starts_with(prefix)).count();
+            assert_eq!(n, want, "{state}: the values under a prefix");
+        }
+        // Inside a callback: a scan of a few keys from the one handed over,
+        // and a read of it.
+        let mut inside = 0;
+        r.scan(
+            b"",
+            12,
+            kv(&mut |k, _| {
+                let want = from_on(k, 3);
+                let mut got = Vec::new();
+                r.scan(k, 3, kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))))
+                    .unwrap();
+                assert!(
+                    got.iter()
+                        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                        .eq(want),
+                    "{state}: a scan inside a scan's callback"
+                );
+                assert_eq!(r.count(k).unwrap() as usize, self.0[k].len());
+                inside += 1;
+            }),
+        )
+        .unwrap();
+        assert!(live.is_empty() || inside > 0);
+    }
+
+    /// `check` through the writer and through a handle.
+    fn check_both(&self, db: &Db, state: &str) {
+        self.check(db, &format!("{state}, the writer"));
+        self.check(&db.reader().unwrap(), &format!("{state}, a handle"));
+    }
+}
+
+fn key(i: u32) -> Vec<u8> {
+    format!("k{:05}", i).into_bytes()
+}
+
+/// The keys of `0..n` in an order no key order is.
+fn mixed(n: u32) -> impl Iterator<Item = u32> {
+    (0..n).map(move |i| (i * 7919 + 13) % n)
+}
+
+/// A store with partitions, a piece above them, and then a log of more
+/// commits, of every kind of record over each: values added to and put over
+/// keys that lie in the partitions, in the piece and nowhere; deletes of
+/// such keys, with values after some; keys and values of no bytes, a key
+/// near the longest a page holds and values longer than a page and than
+/// several; and a key of hundreds of values.
+fn layered(db: &mut Db, m: &mut Model) {
+    const N: u32 = 1_000;
+    for i in mixed(N).filter(|i| i % 4 == 0) {
+        m.append(db, &key(i), format!("partition {i}").as_bytes());
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for i in mixed(N).filter(|i| i % 4 == 1 || i % 16 == 0) {
+        m.append(db, &key(i), format!("piece {i}").as_bytes());
+        if i % 5 == 0 {
+            m.append(db, &key(i), format!("piece {i} again").as_bytes());
+        }
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    // The greatest key, in the log alone and then deleted in it: a delete is
+    // what the store's greatest key is after the open.
+    m.append(db, b"zebra", b"in the log alone");
+    db.commit().unwrap();
+    for (n, i) in mixed(N).enumerate() {
+        let k = key(i);
+        match i % 10 {
+            0..=3 => m.append(db, &k, format!("log {i}").as_bytes()),
+            4 => {
+                for j in 0..i % 7 {
+                    m.append(db, &k, format!("log {i} the {j}th").as_bytes());
+                }
+            }
+            5 => m.put(db, &k, format!("put {i}").as_bytes()),
+            6 => m.delete(db, &k),
+            7 => {
+                m.delete(db, &k);
+                m.append(db, &k, format!("after a delete {i}").as_bytes());
+                m.append(db, &k, b"");
+            }
+            _ => {}
+        }
+        if n % 3 == 0 {
+            m.append(db, b"hot", format!("{n}").as_bytes());
+        }
+        if n % 40 == 0 {
+            db.commit().unwrap();
+        }
+    }
+    m.append(db, b"", b"the key of no bytes");
+    m.append(db, &[b'q'; 4_000], &[b'v'; 5_000]);
+    m.append(db, b"long", &[b'w'; 30_000]);
+    m.append(db, b"long", b"");
+    m.delete(db, b"never written");
+    m.delete(db, b"zebra");
+    db.commit().unwrap();
+    db.sync().unwrap();
+}
+
+/// The store's files copied as they stand: what a process's death leaves.
+/// Taken of a store that has crashed (`Db::crash`), whose threads have
+/// ended, or of one whose seal a hold keeps from its files.
+fn copied(from: &Path, name: &str) -> PathBuf {
+    let to = scratch(name);
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_file() {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+    to
+}
+
+fn logs(d: &Path) -> usize {
+    std::fs::read_dir(d)
+        .unwrap()
+        .filter(|e| {
+            let n = e.as_ref().unwrap().file_name();
+            n.to_string_lossy().starts_with("wal-")
+        })
+        .count()
+}
+
+/// The commits of a second life over what the first left: values added to
+/// keys whose others lie in the log it found and below it, puts and deletes
+/// over them, a batch dropped, and keys of its own.
+fn second_life(db: &mut Db, m: &mut Model, tag: &str) {
+    for i in (0..1_000).step_by(17) {
+        m.append(db, &key(i), format!("{tag} {i}").as_bytes());
+    }
+    db.commit().unwrap();
+    for i in (3..1_000).step_by(23) {
+        m.delete(db, &key(i));
+    }
+    for i in (5..1_000).step_by(29) {
+        m.put(db, &key(i), format!("{tag} put {i}").as_bytes());
+    }
+    m.append(db, format!("{tag} own").as_bytes(), tag.as_bytes());
+    db.commit().unwrap();
+    // Dropped whole, out of the table over the one the open found.
+    db.append(&key(1), b"never committed");
+    db.delete(&key(2));
+    db.put(b"never committed", b"v");
+    db.rollback().unwrap();
+    m.0.entry(b"never committed".to_vec()).or_default();
+    // Above every key and below: the greatest key the log held was deleted
+    // in it, and is written again.
+    m.put(db, b"zebra", format!("{tag}, after its delete").as_bytes());
+    m.append(db, b"zebra", b"and once more");
+    m.append(db, b"zz", tag.as_bytes());
+    db.commit().unwrap();
+    db.sync().unwrap();
+}
+
+/// The store after such an open answers every read as the model does and as
+/// the same store with the records laid in its live table: as the table
+/// stands, under a second life's writes, past the seal's landing, and
+/// through a second crash; under each way a scan is answered.
+#[test]
+fn a_log_served_where_it_lies_answers_as_one_laid_in_the_table() {
+    for (arm, o) in arms() {
+        let made = scratch(&format!("found-{arm}"));
+        let mut m = Model::default();
+        let mut db = Db::create(&made, o.clone()).unwrap();
+        layered(&mut db, &mut m);
+        db.crash();
+        let old = copied(&made, &format!("found-{arm}-laid"));
+        // As it was: the records in the live table, and none sealed.
+        let twin = Db::open(&old, laid(o.clone())).unwrap();
+        assert_eq!(twin.seal_waits().found_logs, 0, "{arm}: laid");
+        assert_eq!(twin.frozen_tables(), 0, "{arm}: laid");
+        m.check_both(&twin, &format!("{arm}: laid"));
+
+        let mut db = Db::open(&made, standing(&o)).unwrap();
+        assert_eq!(db.seal_waits().found_logs, 1, "{arm}: served");
+        assert_eq!(db.frozen_tables(), 1, "{arm}: the table the notes are");
+        assert_eq!(db.unsealed_keys(), twin.unsealed_keys(), "{arm}");
+        drop(twin);
+        // A handle with a snapshot of the store as the open left it.
+        let then = db.reader().unwrap();
+        then.snapshot();
+        let at_open = m.clone();
+        m.check_both(&db, &format!("{arm}: standing"));
+        assert!(db.seal_waits().windowed_scans > 0, "{arm}: windows");
+        second_life(&mut db, &mut m, "second");
+        m.check_both(&db, &format!("{arm}: written over"));
+        at_open.check(&then, &format!("{arm}: the snapshot under writes"));
+
+        // A crash here leaves both lives' logs.
+        let mid = copied(&made, &format!("found-{arm}-mid"));
+        for (how, o) in [("served", served(&o)), ("laid", laid(o.clone()))] {
+            let d = copied(&mid, &format!("found-{arm}-mid-{how}"));
+            let db = Db::open(&d, o).unwrap();
+            m.check_both(&db, &format!("{arm}: crashed as it stood, {how}"));
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        db.hold_seal_landing(false);
+        db.settle().unwrap();
+        assert_eq!(db.frozen_tables(), 0, "{arm}: the seal landed");
+        m.check_both(&db, &format!("{arm}: landed"));
+        at_open.check(&then, &format!("{arm}: the snapshot past the landing"));
+        drop(then);
+        second_life(&mut db, &mut m, "third");
+        db.flush().unwrap();
+        m.check_both(&db, &format!("{arm}: flushed"));
+        db.close().unwrap();
+        let db = Db::open(&made, served(&o)).unwrap();
+        assert_eq!(db.seal_waits().found_logs, 0, "{arm}: nothing to serve");
+        m.check_both(&db, &format!("{arm}: closed and opened"));
+        drop(db);
+        for d in [&made, &old, &mid] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+/// A crash at each place the found log's seal can be in, and commits
+/// acknowledged after it: before the seal writes, between its phases, its
+/// segments in place and named by no durable slot, and past its landing.
+/// Opened again both ways, with the log served and laid.
+#[test]
+fn a_crash_around_a_found_logs_seal_loses_nothing() {
+    for (policy, sync) in [
+        ("always", SyncPolicy::Always),
+        ("every", SyncPolicy::EveryN(u32::MAX)),
+    ] {
+        let o = Options { sync, ..base() };
+        for at in ["before", "between", "after"] {
+            let name = format!("found-crash-{policy}-{at}");
+            let d = scratch(&name);
+            let mut m = Model::default();
+            let mut db = Db::create(&d, o.clone()).unwrap();
+            layered(&mut db, &mut m);
+            db.crash();
+            let mut db = Db::open(&d, standing(&o)).unwrap();
+            if at == "between" {
+                db.hold_seal_durable(true);
+            }
+            second_life(&mut db, &mut m, "second");
+            if at != "before" {
+                db.hold_seal_landing(false);
+                wait_for(&format!("{name}: the seal's segments readable"), || {
+                    db.frozen_tables() == 0
+                });
+            }
+            if at == "after" {
+                db.settle().unwrap();
+            }
+            for i in 0..20 {
+                m.append(&mut db, &key(i * 31), b"beside the seal");
+                db.commit().unwrap();
+            }
+            db.sync().unwrap();
+            db.crash();
+            for (how, o) in [("served", served(&o)), ("laid", laid(o.clone()))] {
+                let c = copied(&d, &format!("{name}-{how}"));
+                let mut db = Db::open(&c, o).unwrap();
+                m.check_both(&db, &format!("{name}, {how}"));
+                db.settle().unwrap();
+                m.check_both(&db, &format!("{name}, {how}, settled"));
+                let mut m = m.clone();
+                second_life(&mut db, &mut m, "last");
+                db.flush().unwrap();
+                m.check_both(&db, &format!("{name}, {how}, flushed"));
+                drop(db);
+                let _ = std::fs::remove_dir_all(&c);
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// Lives that each end in a crash before the seal of the log they found has
+/// written anything: every one of them finds the logs of those before it,
+/// their number bounded, and holds every commit.
+#[test]
+fn lives_that_crash_before_the_found_logs_seal_lands_keep_every_commit() {
+    let d = scratch("found-lives");
+    let o = base();
+    let mut m = Model::default();
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    layered(&mut db, &mut m);
+    db.crash();
+    let (mut most, mut laid_at_an_open) = (0, 0);
+    for life in 0..14 {
+        let mut db = Db::open(&d, standing(&o)).unwrap();
+        laid_at_an_open += usize::from(db.seal_waits().found_logs == 0);
+        for i in (life..1_000).step_by(97) {
+            m.append(&mut db, &key(i), format!("life {life}").as_bytes());
+        }
+        m.delete(&mut db, &key(life * 7));
+        db.commit().unwrap();
+        db.sync().unwrap();
+        most = most.max(logs(&d));
+        if life % 5 == 4 {
+            m.check_both(&db, &format!("life {life}"));
+        }
+        db.crash();
+    }
+    assert!(most <= 9, "{most} log files stood at once");
+    assert!(
+        laid_at_an_open > 0,
+        "premise: a life laid what it found, in a log past its bound of files"
+    );
+    let mut db = Db::open(&d, served(&o)).unwrap();
+    m.check_both(&db, "the last life");
+    db.settle().unwrap();
+    m.check_both(&db, "the last life, settled");
+    db.flush().unwrap();
+    m.check_both(&db, "the last life, flushed");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Runs of ordered ingest over a log served where it lies: the open's table
+/// and a run's stand frozen side by side, the run's in key order and the
+/// log's not, and then a run is the live table over both; and a crash of
+/// that store.
+#[test]
+fn a_run_over_a_found_log_stands_beside_it() {
+    for (arm, o) in arms() {
+        let o = Options {
+            direct_puts: true,
+            direct_ingest: true,
+            ..o
+        };
+        let d = scratch(&format!("found-run-{arm}"));
+        let mut m = Model::default();
+        let mut db = Db::create(&d, laid(o.clone())).unwrap();
+        layered(&mut db, &mut m);
+        db.crash();
+        let mut db = Db::open(&d, standing(&o)).unwrap();
+        assert_eq!(db.seal_waits().found_logs, 1, "{arm}: served");
+        // Above every key the store holds, in key order, past a run's first
+        // seal.
+        let up = |i: u32| format!("~{i:06}").into_bytes();
+        for i in 0..600 {
+            m.put(&mut db, &up(i), format!("ordered {i}").as_bytes());
+            if i % 50 == 49 {
+                db.commit().unwrap();
+            }
+        }
+        m.check_both(&db, &format!("{arm}: a run over it"));
+        db.seal().unwrap();
+        assert_eq!(
+            db.frozen_tables(),
+            2,
+            "{arm}: the log's table and the run's"
+        );
+        m.check_both(&db, &format!("{arm}: a run closed over it"));
+        for i in 600..900 {
+            m.put(&mut db, &up(i), format!("ordered {i}").as_bytes());
+        }
+        db.commit().unwrap();
+        db.sync().unwrap();
+        m.check_both(&db, &format!("{arm}: a run over both"));
+        db.crash();
+        for (how, o) in [("served", served(&o)), ("laid", laid(o.clone()))] {
+            let c = copied(&d, &format!("found-run-{arm}-{how}"));
+            let mut db = Db::open(&c, o).unwrap();
+            m.check_both(&db, &format!("{arm}: crashed with runs over it, {how}"));
+            db.flush().unwrap();
+            m.check_both(
+                &db,
+                &format!("{arm}: crashed with runs over it, {how}, flushed"),
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&c);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The bound: a log of fewer bytes is laid in the live table, with nothing
+/// sealed behind the open, and one past it is served where it lies; a log
+/// longer than the bound whose records a slot covers but for a few is laid,
+/// by what is left of it.
+#[test]
+fn a_log_is_served_from_the_bound_on() {
+    let bound = Options::default().found_log_bytes;
+    assert_eq!(bound, 256 << 10, "the engine's own");
+    let o = Options {
+        found_log_bytes: bound,
+        ..base()
+    };
+    let value = [b'x'; 100];
+    let write = |db: &mut Db, m: &mut Model, bytes: usize, from: u32| {
+        for i in 0..(bytes / 106) as u32 {
+            m.append(db, &key(from + i * 7 % 5_003), &value);
+            if i % 100 == 0 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.sync().unwrap();
+    };
+    for (what, bytes, bounded, found) in [
+        ("short of it", bound / 2, bound, 0),
+        ("past it", bound * 3 / 2, bound, 1),
+        ("past it, with none", bound * 3 / 2, usize::MAX, 0),
+    ] {
+        let d = scratch("found-bound");
+        let mut m = Model::default();
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        write(&mut db, &mut m, bytes, 0);
+        db.crash();
+        let db = Db::open(
+            &d,
+            Options {
+                found_log_bytes: bounded,
+                seal_hold_landing: true,
+                ..o.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(db.seal_waits().found_logs, found, "{what}");
+        assert_eq!(db.frozen_tables() as u64, found, "{what}");
+        m.check_both(&db, what);
+        db.hold_seal_landing(false);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    // The file past the bound, and what no slot covers of it short of it.
+    let d = scratch("found-bound-covered");
+    let mut m = Model::default();
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    write(&mut db, &mut m, bound * 3 / 2, 0);
+    db.seal().unwrap();
+    db.settle().unwrap();
+    write(&mut db, &mut m, bound / 4, 100);
+    let log = db.wal_durable().0;
+    db.crash();
+    assert!(
+        std::fs::metadata(&log).unwrap().len() > bound as u64,
+        "premise: the log's file is past the bound"
+    );
+    let db = Db::open(&d, o).unwrap();
+    assert_eq!(db.seal_waits().found_logs, 0, "covered but for a few");
+    m.check_both(&db, "covered but for a few");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store dropped or closed as soon as it is open, its found log's seal
+/// just handed over, and one whose seal fails: the records are the store's
+/// at the next open, and the failure is the writer's to hear.
+#[test]
+fn a_store_left_right_after_its_open_keeps_the_log_it_found() {
+    let made = scratch("found-left");
+    let o = base();
+    let mut m = Model::default();
+    let mut db = Db::create(&made, o.clone()).unwrap();
+    layered(&mut db, &mut m);
+    db.crash();
+    for (how, next) in [
+        ("dropped", served(&o)),
+        ("dropped", laid(o.clone())),
+        ("closed", served(&o)),
+        ("crashed", served(&o)),
+        ("failed", served(&o)),
+        ("failed", laid(o.clone())),
+    ] {
+        let d = copied(&made, &format!("found-left-{how}"));
+        let mut db = Db::open(&d, standing(&o)).unwrap();
+        if how == "failed" {
+            db.fail_next_seal_sync();
+        }
+        db.hold_seal_landing(false);
+        match how {
+            "dropped" => drop(db),
+            "closed" => db.close().unwrap(),
+            "crashed" => db.crash(),
+            _ => {
+                let e = db.flush().expect_err("the flush past a seal that failed");
+                assert!(e.to_string().contains("a test failed"), "{e}");
+                drop(db);
+            }
+        }
+        let db = Db::open(&d, next).unwrap();
+        m.check_both(&db, how);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    let _ = std::fs::remove_dir_all(&made);
+}
+
+/// A log over several files, the last cut back at places a write in flight
+/// at a machine's crash can stop: the open serves what is whole of it, and
+/// holds what the same cut holds with its records laid. And a file cut
+/// short that is not the last is to either the log's end where no sync had
+/// reached it, and a record lost where one had.
+#[test]
+fn a_cut_log_served_where_it_lies_holds_what_one_laid_holds() {
+    let o = Options {
+        seal_bytes: 64 << 10,
+        seal_max_pct: 0,
+        ..base()
+    };
+    // A killed store, how many records it holds, and its log's files.
+    let write = |name: &str, synced: bool| -> (PathBuf, usize, Vec<String>) {
+        let made = scratch(name);
+        let mut db = Db::create(&made, o.clone()).unwrap();
+        // Held, so that no landing retires a file the rotations close.
+        db.hold_seal_landing(true);
+        // Two files closed, and several pages of commits in the one behind.
+        let (mut n, mut behind) = (0u32, 0);
+        while behind < 25 {
+            db.append(&key(n * 7919 % 10_007), format!("value {n}").as_bytes());
+            n += 1;
+            if n.is_multiple_of(20) {
+                db.commit().unwrap();
+                behind += u32::from(db.seal_waits().wal_rotations >= 2);
+            }
+        }
+        if synced {
+            db.sync().unwrap();
+        }
+        db.crash();
+        let mut files: Vec<String> = std::fs::read_dir(&made)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("wal-"))
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 3, "premise: a log of three files: {files:?}");
+        (made, n as usize, files)
+    };
+    let whole = |d: &Path, o: Options| -> supdb::Result<BTreeSet<(Vec<u8>, Vec<u8>)>> {
+        let db = Db::open(d, o)?;
+        let mut all = BTreeSet::new();
+        db.scan(
+            b"",
+            usize::MAX,
+            kv(&mut |k, v| {
+                all.insert((k.to_vec(), v.to_vec()));
+            }),
+        )?;
+        let mut by_read = 0;
+        for (k, v) in &all {
+            db.read_all(k, vf(&mut |x| by_read += usize::from(x == v.as_slice())))?;
+        }
+        assert_eq!(by_read, all.len(), "the reads beside the scan");
+        Ok(all)
+    };
+    // What each open finds in a copy of `made` whose file `name` is cut
+    // there, or the words it refuses the copy in.
+    let cut = |made: &Path, name: &str, at: u64| {
+        [served(&o), laid(o.clone())].map(|o| {
+            let d = copied(made, "found-cut-copy");
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(d.join(name))
+                .unwrap();
+            f.set_len(at).unwrap();
+            let got = whole(&d, o).map_err(|e| e.to_string());
+            let _ = std::fs::remove_dir_all(&d);
+            got
+        })
+    };
+    let len = |made: &Path, name: &str| std::fs::metadata(made.join(name)).unwrap().len();
+    for synced in [true, false] {
+        let (made, n, files) = write("found-cut", synced);
+        let end = len(&made, &files[2]);
+        let mut held = BTreeSet::new();
+        for at in [0, 7, 24, 4_096, end / 2, end - 1, end] {
+            let got = cut(&made, &files[2], at)
+                .map(|g| g.unwrap_or_else(|e| panic!("the last file cut at {at}: {e}")));
+            let lens = [got[0].len(), got[1].len()];
+            assert!(got[0] == got[1], "the last file cut at {at}: {lens:?}");
+            held.insert(lens[0]);
+        }
+        assert!(
+            held.len() > 3,
+            "premise: the cuts lose more and less: {held:?}"
+        );
+        assert_eq!(held.last(), Some(&n), "the whole log");
+        // A record gone from the middle of the log. The files behind the
+        // cut are each marked as begun over one no sync had reached until
+        // a sync reaches them all.
+        let got = cut(&made, &files[1], len(&made, &files[1]) / 2);
+        assert!(got[0] == got[1], "the middle file cut, synced: {synced}");
+        match &got[0] {
+            Err(e) => assert!(synced && e.contains("a durable record is missing"), "{e}"),
+            Ok(all) => assert!(
+                !synced && !all.is_empty() && all.len() < *held.first().unwrap(),
+                "the log ends where it was cut: {} records of {n}",
+                all.len()
+            ),
+        }
+        let _ = std::fs::remove_dir_all(&made);
+    }
+}
+
+/// Handles on threads of their own read and scan a store from its open on,
+/// while the writer commits over the found log, its seal lands and its
+/// segments are merged: every answer over the keys nobody writes again is
+/// the model's.
+#[test]
+fn handles_read_a_found_log_through_its_seals_landing() {
+    let d = scratch("found-threads");
+    let o = base();
+    let mut m = Model::default();
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    layered(&mut db, &mut m);
+    db.crash();
+    let mut db = Db::open(&d, standing(&o)).unwrap();
+    let still: Vec<(Vec<u8>, Vec<Vec<u8>>)> =
+        m.0.iter()
+            .filter(|(k, _)| k.starts_with(b"k"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let passes = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|s| {
+        for t in 0..3usize {
+            let r = db.reader().unwrap();
+            let (still, stop, passes) = (&still, &stop, &passes);
+            s.spawn(move || {
+                let live: Vec<_> = still.iter().filter(|(_, v)| !v.is_empty()).collect();
+                let mut at = t * 331;
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    at = (at * 31 + 7) % still.len();
+                    let (k, want) = &still[at];
+                    let mut got = Vec::new();
+                    r.read_all(k, vf(&mut |v| got.push(v.to_vec()))).unwrap();
+                    assert!(&got == want, "a read beside the landing");
+                    let i = live.partition_point(|(x, _)| x < k);
+                    let limit = [1, 5, 30, 400][at % 4];
+                    // The keys nobody writes again end at the last of them.
+                    let want: Vec<_> = live[i..]
+                        .iter()
+                        .take(limit)
+                        .flat_map(|(k, vs)| vs.iter().map(move |v| (k, v)))
+                        .collect();
+                    let mut n = 0;
+                    r.scan(
+                        k,
+                        limit,
+                        kv(&mut |k, v| {
+                            if k.starts_with(b"k") {
+                                assert!(
+                                    want.get(n).is_some_and(|w| w.0 == k && w.1 == v),
+                                    "a scan beside the landing"
+                                );
+                                n += 1;
+                            }
+                        }),
+                    )
+                    .unwrap();
+                    assert_eq!(n, want.len(), "a scan beside the landing");
+                    passes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+            });
+        }
+        let mut step = |what: &str, f: &mut dyn FnMut(&mut Db)| {
+            let base = passes.load(std::sync::atomic::Ordering::Acquire);
+            f(&mut db);
+            wait_for(what, || {
+                passes.load(std::sync::atomic::Ordering::Acquire) > base + 60
+            });
+        };
+        step("reads of the table as it stands", &mut |_| {});
+        step("reads beside commits", &mut |db| {
+            for i in 0..500u32 {
+                db.append(format!("own {i}").as_bytes(), b"v");
+                db.commit().unwrap();
+            }
+        });
+        step("reads beside the landing", &mut |db| {
+            db.hold_seal_landing(false);
+            db.settle().unwrap();
+        });
+        step("reads beside a flush", &mut |db| db.flush().unwrap());
+        stop.store(true, std::sync::atomic::Ordering::Release);
+    });
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The switch's count (`common::found_log_bytes`): a store built on
+/// `common::options` serves the log it finds exactly where the switch says,
+/// so that the `found` group's green over the tests is read after a count
+/// that their opens did. The group asks for this test by name
+/// (`scripts/check.sh found`).
+#[test]
+fn the_stores_here_serve_the_log_they_find_under_the_switch() {
+    let d = scratch("found-switch");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    for i in mixed(500) {
+        db.append(&key(i), b"v");
+    }
+    db.commit().unwrap();
+    db.sync().unwrap();
+    db.crash();
+    let db = Db::open(&d, common::options()).unwrap();
+    assert_eq!(
+        db.seal_waits().found_logs,
+        u64::from(common::found_log_bytes() == 0),
+        "a store built on the tests' options serves its log only under the switch"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

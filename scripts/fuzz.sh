@@ -47,7 +47,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 VARY="ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1"
-SETS="plain share rollback stride convert onefile onefile-vary onefile-zpages onefile-rollback cipher cipher-rollback"
+SETS="plain share rollback found stride convert onefile onefile-vary onefile-zpages onefile-rollback cipher cipher-rollback"
 
 # A set's switches, then its tests after a colon.
 set_of() {
@@ -55,6 +55,7 @@ set_of() {
     plain)            echo ": fuzz_range concurrent_range" ;;
     share)            echo "ZFUZZ_SHARE=all ZFUZZ_CACHE=all: fuzz_range" ;;
     rollback)         echo "$VARY: fuzz_range" ;;
+    found)            echo "ZFUZZ_FOUND=1 $VARY: fuzz_range" ;;
     stride)           echo "ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1: fuzz_range concurrent_range" ;;
     convert)          echo "ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1: fuzz_range concurrent_range" ;;
     onefile)          echo "ZFUZZ_ONEFILE=1: fuzz_range concurrent_range" ;;
@@ -73,7 +74,7 @@ set_of() {
 # build without it, and the library as it ships in the test group's others.
 build_of() {
   case "$1" in
-    plain | share | rollback) echo "" ;;
+    plain | share | rollback | found) echo "" ;;
     *) echo "--features cipher" ;;
   esac
 }

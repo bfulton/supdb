@@ -102,6 +102,7 @@ mod build;
 mod db_log;
 mod db_seams;
 mod flush;
+mod found_log;
 mod handle;
 mod maint;
 mod maint_forms;
@@ -134,6 +135,7 @@ use ahead::*;
 pub(crate) use block_cache::*;
 use build::*;
 pub use db_seams::*;
+use found_log::*;
 pub use handle::*;
 pub use manifest::*;
 pub use memtable::*;
@@ -570,6 +572,10 @@ mod finish_coding;
 #[cfg(test)]
 #[path = "db/tests/wal_frames.rs"]
 mod wal_frames;
+
+#[cfg(test)]
+#[path = "db/tests/found_log.rs"]
+mod found_log_reads;
 
 #[cfg(test)]
 #[path = "db/tests/drain_rounds.rs"]

@@ -147,6 +147,7 @@ pub fn options() -> supdb::Options {
     let o = supdb::Options {
         one_file: one_file_switch(),
         direct_puts: false,
+        found_log_bytes: found_log_bytes(),
         ..supdb::Options::default()
     };
     if !stride_switch() {
@@ -169,6 +170,32 @@ pub fn options() -> supdb::Options {
 pub fn one_file_switch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SUPDB_TEST_ONEFILE").is_ok_and(|v| v == "1"))
+}
+
+/// The size from which a test's open serves the log it finds where its
+/// records lie (`Options::found_log_bytes`): every size under
+/// `SUPDB_TEST_FOUND=1`, read once, and the engine's own otherwise, which
+/// few tests write a log of. A run under the switch is the one run that has
+/// every reopen of theirs read a log's records in place, seal them and
+/// retire the log beside what the test does next. A test of what a store
+/// holds of a log it replayed -- in the live table, with nothing sealed --
+/// names that open (`laid`).
+pub fn found_log_bytes() -> usize {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("SUPDB_TEST_FOUND").is_ok_and(|v| v == "1")) {
+        return 0;
+    }
+    supdb::Options::default().found_log_bytes
+}
+
+/// `o` with every record an open replays laid in the live table, whatever
+/// the switch says (`found_log_bytes`).
+#[allow(dead_code)]
+pub fn laid(o: supdb::Options) -> supdb::Options {
+    supdb::Options {
+        found_log_bytes: usize::MAX,
+        ..o
+    }
 }
 
 /// `o` as a store of files, whatever the switch says: for a test of the

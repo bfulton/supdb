@@ -667,7 +667,10 @@ copy only at the dense count (`Options::forms_convert_from`), and
 (`Options::forms_convert_reads`), 128 where it is unset, so that unset each
 is a shape of its own; `supdb-zhotfillquiet` is `supdb` with the hot-raw
 fill's quiet looks taking the growth share into their room
-(`Options::zpages_hot_fill_quiet`); `supdb-applydeaf` and
+(`Options::zpages_hot_fill_quiet`); `supdb-replay` and `supdb-ingestreplay`
+are `supdb` and `supdb-ingest` with every record of the log an open finds
+laid in its live table, where theirs reads a log past a length where it
+lies (`Options::found_log_bytes`), for the recovery workloads; `supdb-applydeaf` and
 `supdb-heldpartapplydeaf` are `supdb` and `supdb-heldpart` with the upkeep
 thread's settle hearing the ask to give its forms up only once a batch's
 writes are applied (`Options::settle_apply_looks` off). The forced arm's

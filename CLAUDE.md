@@ -53,9 +53,9 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   pass a loss nobody asked for, or noise.
   Linux alone. `perf` with no length is every test, which `main` shares
   among twelve machines.
-  With no name it runs the groups build, test, stride, onefile, lint, wasm,
-  ships, bench and lists. `perf` is a timing run and needs the machine to
-  itself. Nothing edits the tree until a gate's last line: later groups
+  With no name it runs the groups build, test, stride, onefile, found, lint,
+  wasm, ships, bench and lists. `perf` is a timing run and needs the machine
+  to itself. Nothing edits the tree until a gate's last line: later groups
   compile the tree as it stands.
 - Work in the dev tier, and let the request run the rest. A request merges
   on `ci` and `main-green`. Nothing is run by hand first that the
@@ -112,10 +112,10 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
 - `lint` type-checks every target for macOS from Linux. A Linux-only call,
   and a test that makes a store under a cipher, go behind
   `cfg(target_os = "linux")`.
-- A switch's green (`SUPDB_TEST_STRIDE`, `SUPDB_TEST_ONEFILE`) is read after
-  a count that its mechanism fired. The fuzz runs past the gate's ranges
-  under `ZFUZZ_CIPHER=1` and `ZFUZZ_ONEFILE=1` before a change is called
-  done.
+- A switch's green (`SUPDB_TEST_STRIDE`, `SUPDB_TEST_ONEFILE`,
+  `SUPDB_TEST_FOUND`) is read after a count that its mechanism fired. The
+  fuzz runs past the gate's ranges under `ZFUZZ_CIPHER=1` and
+  `ZFUZZ_ONEFILE=1` before a change is called done.
 - A merge clean by text is read for where one side's mechanism answers an
   ask the other waits on or skips a count the other moves, and then every
   binary runs whole, with `lists`, `cost` and the fuzz.

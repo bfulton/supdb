@@ -117,6 +117,27 @@ jobs:
       - name: The machine, as a row records it
         run: ./bench/target/release/bench machine | tee -a "$GITHUB_STEP_SUMMARY"
 
+  found:
+    # The tests once more with every open serving the log it finds where its
+    # records lie, on the platforms above and on runners of their own: the
+    # job above has no room under its limit for a fourth run of them.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    # The group takes under half an hour on four cores of a developer's
+    # machine; no hosted run is there yet to draw the limit from.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: The tests with every found log served where it lies
+        run: sh scripts/check.sh found
+
   perf:
     # The engine at the run's head against its base: every test of the
     # duet's order (bench/scripts/duet.py), shared by twelve machines, each

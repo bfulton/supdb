@@ -1073,14 +1073,19 @@ impl Reader {
         &self,
         fr: &MemTable,
     ) -> std::io::Result<std::sync::Arc<Snapshot>> {
+        let build = || match &fr.found {
+            // The order its seal takes, by whichever of the two comes first.
+            Some(f) => Snapshot::of_order(fr, f.order(false.into()), false),
+            None => self.build_over(None, Some(fr), 0),
+        };
         if !self.opts.share_snapshot {
             // Each its own, sorted from nothing: what those arms price.
-            return Ok(std::sync::Arc::new(self.build_over(None, Some(fr), 0)?));
+            return Ok(std::sync::Arc::new(build()?));
         }
         if let Some(s) = fr.snaps.best() {
             return Ok(s);
         }
-        let s = std::sync::Arc::new(self.build_over(None, Some(fr), 0)?);
+        let s = std::sync::Arc::new(build()?);
         self.shared
             .frozen_sorts
             .fetch_add(1, AtomicOrdering::Relaxed);
@@ -1738,8 +1743,13 @@ impl Reader {
         }
         // A snapshot the arena cannot be given a block for is none
         // published (`refresh_snapshot_to`): the handle's next read that
-        // takes the cache answers the refusal.
-        if self.segs().first().is_some_and(|s| s.level > 0) {
+        // takes the cache answers the refusal. And none is made ahead of a
+        // scan of a log an open found: a snapshot of it is a copy of every
+        // key, for a table that goes at its seal's landing, and the handle's
+        // scans take windows of it meanwhile (`scan_window`).
+        if self.segs().first().is_some_and(|s| s.level > 0)
+            && !st.frozen.iter().any(|f| f.snapshot_owed())
+        {
             self.refresh_snapshot_to(st.gen, true, moved, true);
         }
         if !self.opts.commit_forms()

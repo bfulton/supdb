@@ -3430,6 +3430,11 @@ impl Reader {
         };
         let none = keys.is_none();
         drop(keys);
+        if none {
+            if let Some(seen) = self.scan_window(from, limit, use_cache, &mut f)? {
+                return Ok(seen);
+            }
+        }
         let moved = self.sync_log() || none;
         // On the merge paths the keys created since the snapshot are filed
         // into its side runs by the scan, from the list the log read
@@ -3554,12 +3559,117 @@ impl Reader {
         limit: usize,
         f: &mut dyn FnMut(&[u8], &[u8]),
     ) -> Result<usize> {
-        let unsealed = self.nested_snapshot()?;
+        self.scan_over(from, limit, &*self.nested_snapshot()?, f)
+    }
+
+    /// The merge of the sources over an order of the unsealed keys that is
+    /// the scan's own (`scan_nested`, `scan_window`).
+    #[inline(never)]
+    fn scan_over(
+        &self,
+        from: &[u8],
+        limit: usize,
+        unsealed: &Snapshot,
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<usize> {
         let mc = unsealed.cursor(from);
         if !self.state().segs_bare && !self.segs().iter().any(|s| s.level == 0) {
-            return self.scan_partitions(from, limit, mc, &unsealed, f);
+            return self.scan_partitions(from, limit, mc, unsealed, f);
         }
-        self.scan_merged(from, limit, mc, &unsealed, f)
+        self.scan_merged(from, limit, mc, unsealed, f)
+    }
+
+    /// A scan by a handle with no snapshot of the unsealed keys, of a store
+    /// whose open found a log, before that log's records are in segments
+    /// (`FoundLog::window_due`): over the unsealed keys it may come to and no
+    /// more, where every other scan has them all in order first. Of a store
+    /// just opened that order is of every record in the log and longer in
+    /// the making than the open was, and it is of use only until the seal
+    /// the open handed over has landed.
+    ///
+    /// The merge under it knows nothing of a window's end, so the window has
+    /// to be one it does not reach: `limit` of its keys hold a value that no
+    /// source below them can take away. None where two windows, the second
+    /// the wider, hold too many deletes for that, and the scan goes on as
+    /// any other.
+    #[cold]
+    #[inline(never)]
+    fn scan_window(
+        &self,
+        from: &[u8],
+        limit: usize,
+        use_cache: bool,
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<Option<usize>> {
+        if !self.frozen().iter().any(|fr| fr.window_due(limit)) {
+            return Ok(None);
+        }
+        for want in [limit + WINDOW_SPARE, 8 * (limit + WINDOW_SPARE)] {
+            if let Some(unsealed) = self.window(from, limit, want)? {
+                if use_cache {
+                    self.note_merged_scan();
+                }
+                SealCounts::add(&self.shared.seal_counts.windowed_scans, 1);
+                return self.scan_over(from, limit, &unsealed, f).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The `want` least keys of every unsealed table at or past `from`, where
+    /// `limit` of them that hold a value come before any key a table may
+    /// hold past its own.
+    fn window(&self, from: &[u8], limit: usize, want: usize) -> Result<Option<Snapshot>> {
+        let (mem, len) = (self.mem(), self.mem_len());
+        let (slots, mut end) = mem.window(len, from, want);
+        let mut snap = Snapshot::of_order(mem, &slots, true)?;
+        for fr in self.frozen() {
+            // The live table's entries are gone through every time.
+            fr.went_through(len);
+            let (slots, last) = fr.window(fr.len(), from, want);
+            let of = Snapshot::of_order(fr, &slots, false)?;
+            snap.bases.push(std::sync::Arc::new(of));
+            end = match (end, last) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        if let Some(end) = end {
+            let mut mc = snap.cursor(from);
+            let mut scratch = Vec::new();
+            let mut held = 0;
+            while held < limit {
+                match snap.peek(mc) {
+                    Some((k, uk)) if k <= end => {
+                        held += usize::from(self.unsealed_value(&uk, &mut scratch));
+                    }
+                    _ => return Ok(None),
+                }
+                snap.advance(&mut mc);
+            }
+        }
+        Ok(Some(snap))
+    }
+
+    /// Whether the unsealed tables hold a value of the key by themselves,
+    /// whatever the segments hold of it: one past the newest delete this
+    /// handle sees.
+    fn unsealed_value(&self, uk: &UKey, scratch: &mut Vec<usize>) -> bool {
+        if uk.mem != u32::MAX {
+            let (mem, wm) = (self.mem(), self.wm());
+            let e = mem.entry(uk.mem as usize);
+            let mut any = false;
+            mem.live_values(e, wm, scratch, &mut ChainCopy::default(), |_| any = true);
+            if any || mem.has_tomb(e, wm) {
+                return any;
+            }
+        }
+        let newest = self
+            .frozen()
+            .iter()
+            .zip(&uk.fz)
+            .rfind(|(_, (slot, _))| *slot != u32::MAX);
+        newest.is_some_and(|(fr, (slot, _))| !fr.is_tomb(MemTable::head(fr.entry(*slot as usize))))
     }
 
     /// `scan_nested` for a callback of the caller's type, which it takes

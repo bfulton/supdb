@@ -1050,6 +1050,11 @@ pub struct Supdb {
     /// The syncing pace at five basis points of the store's keys where
     /// `Options::upkeep_pace_syncs_bp` ships 25. `supdb-pacesyncs5`.
     pacesyncs5: bool,
+    /// Every record of the log an open finds laid in its live table
+    /// (`Options::found_log_bytes` at `usize::MAX`), the shape before a
+    /// log was read where it lies. `supdb-replay`, and
+    /// `supdb-ingestreplay` buffered.
+    replay: bool,
     /// The mechanisms for a store out of core read it so where the compact
     /// form is installed alone (`Options::out_of_core_installed`).
     /// `supdb-oocz`.
@@ -1639,6 +1644,11 @@ struct Policy {
     /// The syncing pace at five basis points of the store's keys where
     /// `Options::upkeep_pace_syncs_bp` ships 25. `supdb-pacesyncs5`.
     pacesyncs5: bool,
+    /// Every record of the log an open finds laid in its live table
+    /// (`Options::found_log_bytes` at `usize::MAX`), the shape before a
+    /// log was read where it lies. `supdb-replay`, and
+    /// `supdb-ingestreplay` buffered.
+    replay: bool,
     /// The mechanisms for a store out of core read it so where the compact
     /// form is installed alone (`Options::out_of_core_installed`).
     /// `supdb-oocz`.
@@ -1970,6 +1980,7 @@ impl Default for Policy {
             formson: false,
             nopacesyncs: false,
             pacesyncs5: false,
+            replay: false,
             oocz: false,
             walprefill: false,
             noalert: false,
@@ -3912,6 +3923,31 @@ impl Supdb {
         )
     }
 
+    /// `supdb` whose opens lay every record of the log they find in the live
+    /// table (`Options::found_log_bytes`), the shape before.
+    pub fn create_replay(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                replay: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb-ingest` as `supdb-replay`.
+    pub fn create_ingest_replay(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: false,
+                durable: false,
+                replay: true,
+                ..Policy::default()
+            },
+        )
+    }
+
     /// `supdb-ingest` as `supdb-noalert`.
     pub fn create_ingest_noalert(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
@@ -4514,6 +4550,7 @@ impl Supdb {
             formson,
             nopacesyncs,
             pacesyncs5,
+            replay,
             oocz,
             walprefill,
             noalert,
@@ -4908,6 +4945,11 @@ impl Supdb {
             // shared mode has none of.
             direct_ingest: !shared,
             direct_puts: !put_log,
+            found_log_bytes: if replay {
+                usize::MAX
+            } else {
+                supdb::Options::default().found_log_bytes
+            },
             ..Default::default()
         };
         let opts = match advice {
@@ -5042,6 +5084,7 @@ impl Supdb {
             formson,
             nopacesyncs,
             pacesyncs5,
+            replay,
             oocz,
             walprefill,
             noalert,
@@ -6377,6 +6420,13 @@ impl Engine for Supdb {
         }
         if self.pacesyncs5 {
             return "supdb-pacesyncs5";
+        }
+        if self.replay {
+            return if self.durable {
+                "supdb-replay"
+            } else {
+                "supdb-ingestreplay"
+            };
         }
         if self.walprefill {
             return "supdb-walprefill";
@@ -9735,6 +9785,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-formson"
         | "supdb-nopacesyncs"
         | "supdb-pacesyncs5"
+        | "supdb-replay"
         | "supdb-oocz"
         | "supdb-walprefill"
         | "supdb-noalert"
@@ -9826,6 +9877,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestmanifestpending"
         | "supdb-ingestpiece256"
         | "supdb-ingestnoalert"
+        | "supdb-ingestreplay"
         | "supdb-ingesthold"
         | "lmdb-nosync"
         | "lmdb3-nosync"
@@ -10981,6 +11033,8 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-formson" => supdb_arm(Supdb::create_formson, dir)?,
         "supdb-nopacesyncs" => supdb_arm(Supdb::create_nopacesyncs, dir)?,
         "supdb-pacesyncs5" => supdb_arm(Supdb::create_pacesyncs5, dir)?,
+        "supdb-replay" => supdb_arm(Supdb::create_replay, dir)?,
+        "supdb-ingestreplay" => supdb_arm(Supdb::create_ingest_replay, dir)?,
         "supdb-oocz" => supdb_arm(Supdb::create_oocz, dir)?,
         "supdb-walprefill" => supdb_arm(Supdb::create_walprefill, dir)?,
         "supdb-noalert" => supdb_arm(Supdb::create_noalert, dir)?,
@@ -14101,6 +14155,36 @@ mod tests {
                 assert_eq!(z.features(), base.features());
                 let o = z.db.as_ref().unwrap().options();
                 assert!(o.upkeep_pace_syncs_bp == 5 && b.upkeep_pace_syncs_bp == 25);
+            }
+            {
+                // Every record an open replays laid in its live table, synced
+                // and buffered, each differing from its sibling by that alone.
+                let sib = Supdb::create_ingest(&dir("replaysib")).unwrap();
+                for (z, s, arm) in [
+                    (
+                        Supdb::create_replay(&dir("replay")).unwrap(),
+                        &base,
+                        "supdb-replay",
+                    ),
+                    (
+                        Supdb::create_ingest_replay(&dir("ingestreplay")).unwrap(),
+                        &sib,
+                        "supdb-ingestreplay",
+                    ),
+                ] {
+                    assert_eq!(z.name(), arm);
+                    assert_eq!(z.features(), s.features(), "{arm}");
+                    let o = z.db.as_ref().unwrap().options();
+                    let so = s.db.as_ref().unwrap().options();
+                    assert_eq!(o.found_log_bytes, usize::MAX, "{arm}");
+                    assert_ne!(so.found_log_bytes, usize::MAX, "{arm}");
+                    assert_eq!(o.sync, so.sync, "{arm}");
+                    assert_eq!(
+                        open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
+                        arm
+                    );
+                    assert_eq!(guarantee(arm), guarantee(s.name()), "{arm}");
+                }
             }
             {
                 let z = Supdb::create_oocz(&dir("oocz")).unwrap();

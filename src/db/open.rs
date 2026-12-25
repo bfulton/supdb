@@ -1889,7 +1889,9 @@ impl Db {
         // Replay's own table, for the index resizes a replayed delete
         // frees through; nothing reads beside it.
         let readers = Readers::new(false);
-        let mut mem_bytes = 0usize;
+        // What the records replayed come to, as the live table counts what
+        // it is written (`Db::mem_bytes`).
+        let mut replayed_bytes = 0usize;
         // SAFETY: the one key of the store this open makes, moved into the
         // `Db` it returns; the replay writes the table with it first.
         let mut wkey = unsafe { WriterKey::new() };
@@ -1945,6 +1947,39 @@ impl Db {
         // where the writer goes on after it.
         let mut link = None;
         let mut links: Vec<Option<vault::Link>> = Vec::with_capacity(wal_ids.len());
+        // A log whose records come to enough is read where it lies from here
+        // on: the walk notes each record and lays none, and the notes are the
+        // table a freeze would have left, whose seal is handed over before
+        // the store takes a write (`FoundLog`). The files' lengths are asked
+        // first, being past what their records come to.
+        let log_len: u64 = wal_ids
+            .iter()
+            .map(|&id| vault::len(Db::wal_path(dir, id)).unwrap_or(0))
+            .sum();
+        let mut found = (opts.publish_in_background
+            && held.is_none()
+            && (opts.found_log_bytes as u64..FOUND_LOG_MAX).contains(&log_len))
+        .then(|| {
+            let shape = opts.block_shape(&block_pool);
+            let notes = FoundLog::new(shape.seed);
+            (shape, notes)
+        });
+        // A record laid into the live table, as the writer that logged it
+        // had it. A block the table cannot be given is the error.
+        let mut lay = |del: bool, k: &[u8], v: &[u8]| -> std::io::Result<()> {
+            let chunks = if del {
+                MemTable::DELETE_BYTES
+            } else {
+                MemTable::append_bytes(v)
+            };
+            mem.room(wkey.writing(), k.len(), chunks, &readers)?;
+            if del {
+                mem.delete(wkey.writing(), mem.hash(k), k, &readers);
+            } else {
+                mem.append(wkey.writing(), mem.hash(k), k, v, &readers);
+            }
+            Ok(())
+        };
         for (i, &id) in wal_ids.iter().enumerate() {
             Wal::link_from_slot(
                 slot_link,
@@ -1954,8 +1989,11 @@ impl Db {
             )?;
             let mut commits = 0u32;
             let path = Db::wal_path(dir, id);
+            let log = LogMap::open(&path)?;
+            let bytes = log.as_ref().map(LogMap::bytes);
+            let mut notes = Notes::new();
             let (next, valid, ended) = Wal::replay(
-                LogMap::open(&path)?.as_ref(),
+                log.as_ref(),
                 &path,
                 id,
                 from,
@@ -1968,6 +2006,7 @@ impl Db {
                         commits = commits.saturating_add(1);
                     }
                     last_seq = Some(seq);
+                    let del = kind == WAL_DEL;
                     // A delete older than a run taken at this open, of a key
                     // at or above the run's first: written by a writer from
                     // before deletes raised the greatest key, which opened
@@ -1975,7 +2014,7 @@ impl Db {
                     // delete masks nothing older than the run, and replayed
                     // above the run's piece it would mask the run. Dropped;
                     // a store written since holds none.
-                    if kind == WAL_DEL
+                    if del
                         && run_firsts
                             .iter()
                             .any(|(start, first)| seq < *start && k >= first.as_slice())
@@ -1987,30 +2026,28 @@ impl Db {
                         replay_max.clear();
                         replay_max.extend_from_slice(k);
                     }
-                    let chunks = if kind == WAL_DEL {
-                        MemTable::DELETE_BYTES
-                    } else {
-                        MemTable::append_bytes(v)
+                    let took = match (&found, bytes) {
+                        (Some((shape, _)), Some(log)) => {
+                            notes.note(log, shape.seed.table_hash(k), del, k, v)
+                        }
+                        _ => lay(del, k, v),
                     };
                     // The first refusal kept: the open answers it once the
                     // file's walk returns, and the table is dropped with it.
-                    if let Err(e) = mem.room(wkey.writing(), k.len(), chunks, &readers) {
+                    if let Err(e) = took {
                         refused.get_or_insert(e);
                         return;
                     }
-                    if kind == WAL_DEL {
-                        mem.delete(wkey.writing(), mem.hash(k), k, &readers);
-                        mem_bytes += k.len() + 16;
-                    } else {
-                        mem.append(wkey.writing(), mem.hash(k), k, v, &readers);
-                        mem_bytes += k.len() + v.len();
-                    }
+                    replayed_bytes += k.len() + if del { 16 } else { v.len() };
                 },
                 &mut run_held,
             )?;
             links.push(link);
             if let Some(e) = refused.take() {
                 return Err(crate::Error::from(e));
+            }
+            if let (Some((_, f)), Some(log)) = (&mut found, log) {
+                f.add(log, notes);
             }
             // A file the log ended at answers no frame of its own applied
             // (`replay_frames`), and the sequence the fill reached.
@@ -2065,13 +2102,35 @@ impl Db {
             .get(live_wal)
             .copied()
             .filter(|&id| vault::len(Db::wal_path(dir, id)).is_ok_and(|len| len > valid_len));
-        let begins = torn.is_some()
-            && keep_tail == 0
+        let may_begin = keep_tail == 0
             && opts.publish_in_background
             && held.is_none()
             && !log_ended
             && valid_len > 0
             && wal_ids.len() < OPEN_LOGS;
+        // The records noted are read where they lie from here on where they
+        // come to enough for a seal of their own, and where this life goes on
+        // in no file they are read from. Laid where they do not, as the walk
+        // would have laid them.
+        let live_read = applied.get(live_wal).copied().unwrap_or(false);
+        let found = match found {
+            Some((shape, f))
+                if f.len() > 0
+                    && f.bytes() >= opts.found_log_bytes
+                    && (may_begin || !live_read) =>
+            {
+                Some((shape, f))
+            }
+            Some((_, f)) => {
+                for i in 0..f.len() {
+                    let r = f.rec(i);
+                    lay(r.del, r.key, r.value)?;
+                }
+                None
+            }
+            None => None,
+        };
+        let begins = may_begin && (torn.is_some() || found.is_some() && live_read);
         // What the replay applied it read back, out of the page cache as
         // readily as off the device. Under `SyncPolicy::Always` it is made
         // durable here, each file it applied a frame of and the directory
@@ -2137,6 +2196,9 @@ impl Db {
         // after. The builder ahead of the reader found it missing, reading
         // a reopened store at its watermark.
         mem.commit(wkey.writing());
+        let found = found.map(|(shape, f)| {
+            std::sync::Arc::new(MemTable::of_found(wkey.writing(), shape, f, sealed))
+        });
         let seal_replayed = opts.shared_writers && !mem.is_empty();
         let mem = if opts.shared_writers && mem.is_empty() {
             opts.live_table(
@@ -2467,7 +2529,8 @@ impl Db {
         let max_key = Db::max_seg_key(&segs).max(replay_max);
         debug_assert_eq!(
             max_key,
-            Db::max_key_of(&segs, &mem),
+            found.iter().fold(Db::max_key_of(&segs, &mem), |k, f| k
+                .max(Db::max_key_of(&[], f))),
             "the greatest key the replay applied is not the table's greatest"
         );
         let ntables = segs.len();
@@ -2487,7 +2550,7 @@ impl Db {
             forms_bytes: AtomicUsize::new(0),
             segs,
             mem: std::sync::Arc::new(mem),
-            frozen: Vec::new(),
+            frozen: found.iter().cloned().collect(),
             gen: 1,
             lives: 0,
             replaced: std::sync::Mutex::new(Vec::new()),
@@ -2655,7 +2718,11 @@ impl Db {
             in_merge: AtomicUsize::new(0),
             in_merge_bytes: AtomicU64::new(0),
             forms_short: std::sync::atomic::AtomicBool::new(false),
-            seal_hold: std::sync::atomic::AtomicU8::new(0),
+            seal_hold: std::sync::atomic::AtomicU8::new(if opts.seal_hold_landing() {
+                SEAL_HOLD_LANDING
+            } else {
+                0
+            }),
             #[cfg(feature = "testing")]
             seal_landing_bound: std::sync::Mutex::new((None, false)),
             #[cfg(feature = "testing")]
@@ -2865,8 +2932,9 @@ impl Db {
             loose_wal_files: Vec::new(),
             loose_runs: Vec::new(),
             drain_run: None,
-            mem_bytes,
-            open_replayed: [replay_log_bytes, mem_bytes as u64],
+            // The live table's, which holds none of a log read where it lies.
+            mem_bytes: if found.is_some() { 0 } else { replayed_bytes },
+            open_replayed: [replay_log_bytes, replayed_bytes as u64],
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
             undo: Undo {
@@ -2957,6 +3025,14 @@ impl Db {
         // reach.
         if seal_replayed {
             db.seal_live(false)?;
+        }
+        // The log read where it lies, sealed as a table the writer froze is:
+        // before this life's first record, so that the seal ends where the
+        // log this open found does, and lands first.
+        if let Some(t) = found {
+            SealCounts::add(&db.shared.seal_counts.found_logs, 1);
+            let _op = db.op();
+            db.seal_table(t)?;
         }
         Ok(db)
     }

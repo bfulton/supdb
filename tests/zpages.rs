@@ -258,6 +258,7 @@ fn forced(extra: impl FnOnce(&mut Options)) -> Options {
         zpages_min_bytes: 0,
         scan_block_cache: false,
         one_file: common::one_file_switch(),
+        found_log_bytes: common::found_log_bytes(),
         ..Options::default()
     });
     extra(&mut o);

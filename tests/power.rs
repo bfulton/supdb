@@ -2295,13 +2295,22 @@ fn every_step_past_a_kill(
 
 /// Power cuts past a kill (ROADMAP, "A log's power cuts held on a device
 /// that loses pages"): through the reopen, its replay, a sync, a seal and
-/// the log's rotation, under each policy.
+/// the log's rotation, under each policy, and where the reopen serves the
+/// log where it lies, its seal handed over beside the sync
+/// (`Options::found_log_bytes`), which a history this short asks for.
 #[test]
 fn every_step_past_a_kill_reopens_to_what_was_acknowledged() {
+    let served = |o: Options| Options {
+        found_log_bytes: 0,
+        ..o
+    };
     for (name, opts) in [
         ("kill-every", every(u32::MAX)),
         ("kill-held", held()),
         ("kill-one", one(every(u32::MAX))),
+        ("kill-every-served", served(every(u32::MAX))),
+        ("kill-held-served", served(held())),
+        ("kill-one-served", served(one(every(u32::MAX)))),
     ] {
         let fails = every_step_past_a_kill(name, opts, 12, None);
         assert!(fails.is_empty(), "{}", fails.join("\n"));
@@ -2689,7 +2698,7 @@ fn a_log_past_the_end_of_history_stays_gone() {
     // in the log the open kept.
     let held = |o: Options| Options {
         seal_bytes: 64 << 20,
-        ..o
+        ..common::laid(o)
     };
     for (name, small, big) in [
         ("past-end", every(1 << 20), held(every(1 << 20))),
@@ -2740,7 +2749,7 @@ fn a_log_past_the_end_of_history_stays_gone() {
             v
         };
         let a = copy(&life0, "a");
-        let mut db = Db::open(&a, small.clone()).unwrap();
+        let mut db = Db::open(&a, common::laid(small.clone())).unwrap();
         // The rotations read off the engine's own count, not the
         // directory's logs: a seal begun after the first rotation lands
         // some commits before the second, and its landing renames life 0's
@@ -5480,14 +5489,23 @@ struct LivesCut {
 /// ordered ingest; every life but the last ended by a drop, as a process's death
 /// leaves it, and the last by a power cut after its last commit returned,
 /// which keeps what a sync covered and nothing else. The store reopened
-/// holds a prefix of the commits.
-fn lives_cut(name: &str, n: u32, lives: &[usize], ordered: bool, records: usize) -> LivesCut {
+/// holds a prefix of the commits. An open lays what it replays in its live
+/// table, or (`sealed`) hands it to a seal.
+fn lives_cut(
+    name: &str,
+    n: u32,
+    lives: &[usize],
+    ordered: bool,
+    records: usize,
+    sealed: bool,
+) -> LivesCut {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
     let opts = Options {
         // A history for the log keeps its first key there too, which is
         // above every key of an empty store.
         direct_puts: ordered,
+        found_log_bytes: if sealed { 0 } else { usize::MAX },
         ..every(n)
     };
     let total: usize = lives.iter().sum();
@@ -5595,7 +5613,19 @@ fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
                 lives.push(c.min(left));
                 left -= c.min(left);
             }
-            let got = lives_cut(name, N, &lives, ordered, records);
+            // The bound alone where each open has what it replayed sealed
+            // beside the commits after it: the log of a life whose seal has
+            // landed is gone, and the open after that counts none of it.
+            if !ordered {
+                let got = lives_cut(name, N, &lives, ordered, records, true);
+                assert!(
+                    got.lost <= n,
+                    "{name}: lives {lives:?} under EveryN({N}), each open's log sealed, cut \
+                     after commit {cut}: {} commits lost",
+                    got.lost
+                );
+            }
+            let got = lives_cut(name, N, &lives, ordered, records, false);
             assert!(
                 got.lost <= n,
                 "{name}: lives {lives:?} under EveryN({N}), cut after commit {cut}: \
@@ -5660,6 +5690,6 @@ fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
     // The controls, one life: seven commits and a cut lose seven, with no
     // sync an open's count could have brought forward, and the eighth
     // syncs them.
-    assert_eq!(lives_cut("lives-7", N, &[7], false, 1).lost, 7);
-    assert_eq!(lives_cut("lives-8", N, &[8], false, 1).lost, 0);
+    assert_eq!(lives_cut("lives-7", N, &[7], false, 1, false).lost, 7);
+    assert_eq!(lives_cut("lives-8", N, &[8], false, 1, false).lost, 0);
 }

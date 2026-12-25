@@ -132,13 +132,15 @@ its descriptors.
 
 ### A store's files
 
-A store's files are the store's alone while it is open. Its segments are
-read through mappings, so a page a read reaches that the file no longer
-holds ends the process with `SIGBUS`, as it does any reader of a mapped
-file: a file cut short or changed by another process under a running
-store, or a media error under a mapped read. The store itself never
-changes a file it has named, and writes its files with calls that return
-their errors, never through a mapping. Answering either cause as an error
+A store's files are the store's alone while it is open. Its segments, and
+the log files an open found, are read through mappings, so a page a read
+reaches that the file no longer holds ends the process with `SIGBUS`, as it
+does any reader of a mapped file: a file cut short or changed by another
+process under a running store, or a media error under a mapped read. The
+store itself never changes a byte it reads so: no segment is written once it
+is named, and of a log file it found it cuts a torn tail alone, which no read
+reaches. It writes its files with calls that return their errors, never
+through a mapping. Answering either cause as an error
 would cost every read: a copy of the bytes in place of the mapping, or a
 handler of the process's signals, which are the host's and not a
 library's to take.

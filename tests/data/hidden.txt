@@ -50,6 +50,7 @@ Options::forms_settle_builds_filed	arm	supdb-ingestsettlebuildsfiled, supdb-sett
 Options::forms_settle_every	arm	supdb-cache64tofitautozpages
 Options::forms_to_fit	arm	supdb-cache256tofit, supdb-cache256tofitnoshed, supdb-cache256tofitnosweep
 Options::forms_trim_bytes	arm	supdb-cache256tofitnotrim, supdb-notrim
+Options::found_log_bytes	arm	supdb-ingestreplay, supdb-replay
 Options::frozen_bytes	arm	supdb-frozencount, supdb-heldpartfrozencount
 Options::hash_seed	suite	set by the suite from SUPDB_HASH_SEED: the count's pin of every seed (scripts/cost.sh)
 Options::heads_owned	arm	supdb-headsmapped

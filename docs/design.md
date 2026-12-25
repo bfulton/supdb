@@ -530,6 +530,14 @@ file as found. Then it replays the log and the runs of ordered ingest as one
 history past the manifest's sequence. Under `SyncPolicy::Always` it makes
 what it replayed durable before it returns.
 
+A log past a length is not copied (`Options::found_log_bytes`). The replay
+checks every batch and notes where each record lies in its file, and the
+notes stand as a frozen table over the file's own bytes, which reads answer
+from as from any other. The open hands that table's seal over before it
+returns, and the store's next commit begins a log file of its own behind the
+ones found. A scan that comes before the seal has put the table in key order
+takes the window of keys it needs in one pass over the notes.
+
 What no caller waits for, the segment work's thread does behind the open,
 before anything else. It syncs both slots as the open read them. Then it
 removes what the manifest does not name, so that the slot a power cut leaves
@@ -718,6 +726,7 @@ The browser reader is under `web/` and the suite under `bench/`.
 | `src/db/options.rs`, `src/db/modes.rs`, `src/db/stats.rs` | what a store is opened with, and what it counts |
 | `src/db/wal.rs`, `src/db/db_log.rs` | the log |
 | `src/db/memtable.rs`, `src/db/snapshot.rs` | the live table and its ordered snapshot |
+| `src/db/found_log.rs` | a log an open found, read where it lies |
 | `src/db/segment.rs`, `src/db/segment_writer.rs`, `src/db/segment_open.rs` | a segment held, written and opened |
 | `src/db/merge.rs` | a merge's plan and walk |
 | `src/db/manifest.rs`, `src/db/open.rs` | the manifest, and a store's open |

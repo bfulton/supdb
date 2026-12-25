@@ -2226,7 +2226,7 @@ impl Reader {
                 _ => fr.get_with(Reader::frozen_hash(fr, key, kw), key, MemTable::ALL),
             };
             if let Some(e) = got {
-                n += u64::from(e.count);
+                n += fr.values_held(e);
             }
         }
         if mem_ix >= start && !mem_empty {
@@ -2245,7 +2245,7 @@ impl Reader {
     /// seal is in flight, the frozen one. A key in both counts twice.
     pub fn unsealed_keys(&self) -> usize {
         let _entered = self.entered();
-        self.mem().len() + self.frozen().iter().map(|f| f.len()).sum::<usize>()
+        self.mem().len() + self.frozen().iter().map(|f| f.keys_held()).sum::<usize>()
     }
 
     pub fn levels(&self) -> (usize, usize) {

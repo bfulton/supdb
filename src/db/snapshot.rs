@@ -786,6 +786,39 @@ impl Snapshot {
             bounds: Default::default(),
         })
     }
+    /// The keys `order` names of a table, each once and in key order, copied
+    /// without their chains: what `Reader::build_over` makes of the table,
+    /// from an order that is taken already. `live` is whether the table is
+    /// the live one, and a frozen one otherwise.
+    pub(super) fn of_order(mem: &MemTable, order: &[u32], live: bool) -> std::io::Result<Snapshot> {
+        let key = |i: u32| mem.key_of(mem.entry(i as usize));
+        let bytes = order.iter().map(|&i| key(i).len()).sum();
+        let arena = SnapArena::with_capacity(bytes, true, mem.block_pool());
+        let (mut off, mut room) = arena.reserve_bytes(bytes)?;
+        let mut ents = Vec::with_capacity(order.len());
+        for &i in order {
+            let k = key(i);
+            let (head, rest) = std::mem::take(&mut room).split_at_mut(k.len());
+            head.copy_from_slice(k);
+            room = rest;
+            let (mem, frozen) = if live { (i, u32::MAX) } else { (u32::MAX, i) };
+            ents.push(SnapKey {
+                off,
+                len: k.len() as u32,
+                mem,
+                frozen,
+                lrun: NO_RUN,
+                frun: NO_RUN,
+            });
+            off += k.len() as u32;
+        }
+        Ok(Snapshot {
+            arena: std::sync::Arc::new(arena),
+            ents,
+            ..Snapshot::default()
+        })
+    }
+
     /// The bytes `from_frozen` writes for a table of `n` keys: the keys,
     /// the values with their chunk headers, and a run header a key --
     /// exactly what the copy writes, since every chunk in the table is in
