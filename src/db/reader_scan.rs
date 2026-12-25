@@ -2026,6 +2026,9 @@ impl Reader {
             seg: &'a Seg,
             rank: usize,
             key: Option<&'a [u8]>,
+            /// The number of the least key its key was found to be this turn
+            /// (`least` below), or `u32::MAX`.
+            at: u32,
         }
         impl Cur<'_> {
             /// Whether the piece has no key left: one whose record does not
@@ -2059,6 +2062,7 @@ impl Reader {
                         seg: s,
                         rank,
                         key: s.raw().key_at(rank),
+                        at: u32::MAX,
                     }
                 })
                 .collect()
@@ -2125,26 +2129,46 @@ impl Reader {
             }
             let nc = l0.len();
             let pkey: Option<&[u8]> = pw.as_ref().and_then(|w| w.key());
+            // Each source's key is compared once a turn: a source keeps the
+            // number of the least key it was found at, and those at the last
+            // number hold the turn's key. The partition's is number 0.
             let mut next: Option<&[u8]> = pkey;
-            for c in &l0 {
-                if let Some(k) = c.key {
-                    if next.is_none_or(|n| k < n) {
-                        next = Some(k);
+            let mut least = 0u32;
+            for c in &mut l0 {
+                let Some(k) = c.key else {
+                    c.at = u32::MAX;
+                    if !c.spent() {
+                        // Asked at the turn that needs the record: the scan whose
+                        // limit the key before it reached is whole.
+                        lost_at(c.seg, c.rank)?;
                     }
-                } else if !c.spent() {
-                    // Asked at the turn that needs the record: the scan whose
-                    // limit the key before it reached is whole.
-                    lost_at(c.seg, c.rank)?;
-                }
+                    continue;
+                };
+                c.at = match next.map_or(Ordering::Less, |n| k.cmp(n)) {
+                    Ordering::Less => {
+                        next = Some(k);
+                        least += 1;
+                        least
+                    }
+                    Ordering::Equal => least,
+                    Ordering::Greater => u32::MAX,
+                };
             }
             let snap = unsealed.peek(mc);
+            let mut in_unsealed = false;
             if let Some((k, _)) = snap {
-                if next.is_none_or(|n| k < n) {
-                    next = Some(k);
+                match next.map_or(Ordering::Less, |n| k.cmp(n)) {
+                    Ordering::Less => {
+                        next = Some(k);
+                        least += 1;
+                        in_unsealed = true;
+                    }
+                    Ordering::Equal => in_unsealed = true,
+                    Ordering::Greater => {}
                 }
             }
             let Some(key) = next else { break };
-            let in_unsealed = snap.is_some_and(|(k, _)| k == key);
+            let in_part = least == 0 && pkey.is_some();
             let snap = snap.map(|(_, sk)| sk);
 
             // Source indices: partition 0, level 0 at 1..=nc, the frozen
@@ -2156,6 +2180,9 @@ impl Reader {
                 .filter(|sk| in_unsealed && sk.mem != u32::MAX)
                 .map(|sk| self.mem().look(self.mem().entry(sk.mem as usize)));
             let mut start = 0usize;
+            // The record the look for a tombstone read last, whose values are
+            // handed over from there.
+            let mut read = None;
             if tombs {
                 if let Some(sk) = snap.filter(|_| in_unsealed) {
                     if look
@@ -2177,9 +2204,11 @@ impl Reader {
                 }
                 if start == 0 {
                     for (j, c) in l0.iter().enumerate().rev() {
-                        if c.seg.tombs && c.key == Some(key) {
-                            if let Some((_, exts)) = c.seg.raw().exts_at(c.rank) {
-                                if exts.iter().any(|e| e.is_tombstone()) {
+                        if c.seg.tombs && c.at == least {
+                            if let Some((_, exts, tail)) = c.seg.raw().exts_at_full(c.rank) {
+                                let cuts = exts.iter().any(|e| e.is_tombstone());
+                                read = Some((j, exts, tail));
+                                if cuts {
                                     start = j + 1;
                                     break;
                                 }
@@ -2200,7 +2229,7 @@ impl Reader {
                 f(key, v)
             };
             let mut over = 0u64;
-            if pkey == Some(key) {
+            if in_part {
                 if STOPS {
                     over += 1;
                 }
@@ -2212,12 +2241,18 @@ impl Reader {
                 padv = true;
             }
             for (j, c) in l0.iter_mut().enumerate() {
-                if c.key == Some(key) {
+                if c.at == least {
                     if STOPS {
                         over += 1;
                     }
                     if j + 1 >= start {
-                        c.seg.raw().values_at(c.rank, &mut emit).map_err(|e| {
+                        match &read {
+                            Some((at, exts, tail)) if *at == j => {
+                                c.seg.raw().read_exts(exts, tail, &mut emit)
+                            }
+                            _ => c.seg.raw().values_at(c.rank, &mut emit),
+                        }
+                        .map_err(|e| {
                             vault::context(std::io::Error::from(e), "segment scan read")
                         })?;
                     }

@@ -32,7 +32,9 @@
 # one wake a sleep, 94 instructions in the point read's probe, a sleep at
 # most every second quiet look -- fell inside a probe's toggle or outside
 # it by the wall clock against valgrind's, so one tree counted twice moved
-# (cost-red's step S). The suite reads the switch and opens its stores with
+# (cost-red's step S). And its forms' looks at the memory, one a tenth of a
+# second at most, are made at every ask, which the work alone sets. The suite
+# reads the switch and opens its stores with
 # `Options::idle_sleep` off, and under it each probe prints
 # `supdb-idle off=1 sleeps=0` on stderr at its end (an engine from before
 # the option read the switch itself and printed it at each store's close),
@@ -83,8 +85,12 @@
 # a probe's toggle collected nothing, or valgrind read no symbols of a
 # probe's binary (said so by name: it can name none of the binary's
 # functions, so a toggle collects nothing and no hot line matches); 2 where
-# BASE names no commit, a build or a probe failed, or the suite's code a
-# toggle counts differs between the two sides. The verdict line is the last
+# BASE names no commit, a build or a probe failed, the suite's code a
+# toggle counts differs between the two sides, the base's stores could not be
+# given a stated memory, the page cache could not be dropped before a run
+# that asks it, a store's threads were let sleep or no line says that they
+# were not, or a load's count follows the segment writer's helper thread
+# where it must not, or names none where it must. The verdict line is the last
 # line: `cost: green` or `cost: RED`.
 # What is hot and its slack are scripts/cost-diff.py's, the one definition:
 # in a probe with a toggle, every function built from source that the

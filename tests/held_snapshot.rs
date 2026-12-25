@@ -213,6 +213,9 @@ fn a_held_snapshot_keeps_no_version_between_its_own_and_the_current_one() {
     put_all(&mut db, N, 0, 1000);
     db.flush().unwrap();
     db.settle().unwrap();
+    // The snapshot's own form file, where one is made, is among what it holds
+    // before that is counted.
+    db.zpages_settle().unwrap();
     let r = db.reader().unwrap();
     r.set_isolation(Isolation::Snapshot);
     let start = in_use();

@@ -71,7 +71,8 @@ impl std::fmt::Debug for CreateSeam {
 /// section, four pieces hashed at a time (`block::crc32_x4`).
 ///
 /// What stays checked under each: a value in a block against its block's
-/// checksum at every read (`SegmentOptions::checksums`), the superblock,
+/// checksum at the first read of it through an open reader
+/// (`SegmentOptions::checksums`), the superblock,
 /// the manifest and the log; and a store under a cipher, whose envelopes
 /// are checked as they are read, verifies no key section under any of the
 /// three (`Bytes::authenticated`). A merge verifies its inputs' sections
@@ -181,6 +182,9 @@ pub(super) const ZPAGES_RETRY_MS: u64 = 60_000;
 /// the field, under `testing`.
 pub(super) const ZPAGES_MIN_BYTES: usize = zfile::ZMIN_RECS;
 
+/// What a store is made or opened with. `Options::default()` is what the
+/// documents describe, and `Db::create` and `Db::open` refuse a value out of
+/// its bounds by its name.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -287,25 +291,33 @@ pub struct Options {
     /// (scripts/cost.sh), whose probes count one tree twice and hold it to
     /// no move, where a sleep, and the read or commit that wakes it, land
     /// inside a probe's toggle or outside it by the wall clock against
-    /// valgrind's. The suite sets it off from `SUPDB_IDLE_SLEEP=off`.
+    /// valgrind's. Off, the forms' looks at the memory are made at every
+    /// ask too, and not once a period (`Reader::looked_at`). The suite sets it off from `SUPDB_IDLE_SLEEP=off`.
     #[doc(hidden)]
     pub idle_sleep: bool,
-    /// The memory the store may take, in bytes, stated by the caller in
-    /// place of the platform's reading. `None`, the default, reads the
-    /// platform: the limit of the control group the process runs in, or
-    /// the machine's memory where there is none, and the group's file
-    /// refaults where it counts them, less what the process and the group
-    /// hold beside the store, at the open and again as the store works. One
-    /// that nobody writes reads nothing, and keeps what it held when a
-    /// neighbour grew. Stated, it is the store's own memory and not the
-    /// process's, and the store reads none of it: every quantity it sizes by
-    /// the memory (the scan cache's share, the table pool, the frozen
-    /// tables' bound, the compact form's budget, and under a cipher the
-    /// cache of its files' plaintext where `StoreCipher::cache_bytes` is
-    /// not set) is sized by this. For a
-    /// caller that knows its memory better than the platform says, and for
-    /// a measurement that has to read the same in two runs. At least 16 MiB,
-    /// and an open refuses less: what a table may hold before it is sealed
+    /// The memory the store may take, in bytes, stated by the caller in place
+    /// of the platform's reading. Stated, it bounds what the store counts of
+    /// its own and not the process, and the store reads no limit of the
+    /// platform: a statement above the limit of the container the process runs
+    /// in is not cut to it. The process holds more than is stated, by the
+    /// amounts below and by what the allocator keeps free, and one past its
+    /// container's limit is killed. So in a container leave at least 256 MiB of
+    /// the limit beside the statement, and more where a scan or a snapshot
+    /// stands long beside writes; where the container has not that much to
+    /// leave, state nothing.
+    ///
+    /// `None`, the default, reads the platform: the limit of the control group
+    /// the process runs in, or the machine's memory where there is none, and
+    /// the group's file refaults where it counts them, less what the process
+    /// and the group hold beside the store, at the open and again as the store
+    /// works. One that nobody writes reads nothing, and keeps what it held when
+    /// a neighbour grew. Stated, every quantity the store sizes by the memory
+    /// (the scan cache's share, the table pool, the frozen tables' bound, the
+    /// compact form's budget, and under a cipher the cache of its files'
+    /// plaintext where `StoreCipher::cache_bytes` is not set) is sized by this.
+    /// For a caller that knows its memory better than the platform says, and
+    /// for a measurement that has to read the same in two runs. At least 16
+    /// MiB, and an open refuses less: what a table may hold before it is sealed
     /// comes out of it, and each merge rewrites a partition for the share of
     /// one such table that falls in it, so under a small budget the cost of
     /// writing a store grows faster than the store.
@@ -351,9 +363,10 @@ pub struct Options {
     /// Whether `flush` partitions what it sealed before it returns, on by
     /// default. Partitioning leaves every later read touching one segment
     /// instead of a Bloom check on each of several overlapping ones, at the
-    /// price of a second pass over what was just sealed inside the flush. Off,
-    /// the flush promotes what it can by link and leaves the rest to the
-    /// background merges, which start once a range holds `l0_trigger` pieces.
+    /// price of rewriting, inside the flush, every partition that a new write
+    /// falls in, however few the writes. Off, the flush promotes what it can
+    /// by link and leaves the rest to a merge in the background, which it
+    /// starts, or which starts when the one already running lands.
     pub partition_on_flush: bool,
     /// The store's open fixes glibc's mmap threshold for the process at
     /// this many bytes (`mallopt(M_MMAP_THRESHOLD)`), where zero leaves the
@@ -1307,8 +1320,9 @@ pub struct Options {
     /// machine's memory -- with forms counted by their buffers' capacity,
     /// as `forms_to_fit` counts them. Below the budget the cache is the
     /// unbounded one exactly: the commit's fill, the tables called
-    /// complete, no per-block bookkeeping. The first time it passes the
-    /// budget it binds, for the store's life: a shed drops the writer's
+    /// complete, no per-block bookkeeping. Where it passes the budget and
+    /// the memory leaves none to grow into it binds, until there is room for
+    /// what it held then and a quarter: a shed drops the writer's
     /// claim that its tables are complete (a reader finds the shed block's
     /// mark and builds it), the bookkeeping the shed chooses by starts,
     /// the commit's fill stops, and forms are built and grown to fit with
@@ -1367,7 +1381,7 @@ pub struct Options {
     /// cache, and a block's copy stands in for its records for every scan:
     /// at three million keys under 1 GiB the lag sweep's full rewrite bound
     /// the budget twenty to sixty megabytes short of a copy for every block,
-    /// the fill and its conversions stop for good at a bind, and the pass
+    /// the fill and its conversions stop while it is bound, and the pass
     /// after it walked a quarter of its blocks as sparse forms over records
     /// the bound had pushed out, 410-520 ms where the arm with no budget
     /// read it in 30 and LMDB in 23-35. A point read needs the records a
@@ -1665,9 +1679,20 @@ pub struct Options {
     #[doc(hidden)]
     pub forms_settle_builds_filed: bool,
     /// Who keeps the writer's upkeep current (`Upkeep`): by default a thread
-    /// of the store's own at level 1, to which every commit hands its writes
-    /// and for which none waits, so no write pays for the reads and the first
-    /// reads after a burst pay for what the thread has not yet filed.
+    /// of the store's own at level 1, to which the commits hand their writes.
+    ///
+    /// With no scan near, no commit waits for it, and the first reads after
+    /// a burst pay for what the thread has not yet filed. With a scan within
+    /// the last two stores' worth of writes and the store in memory, a
+    /// commit that syncs returns once the thread trails it by at most a
+    /// quarter of a percent of the store's keys, or by its own batch where
+    /// that is more, and by nothing where a scan has usually come next.
+    /// Past fifty milliseconds of waiting, four times the share or the batch
+    /// is close enough (`Options::upkeep_pace_syncs_bp`). One that does not
+    /// sync files its writes itself where a scan came since
+    /// the last commit, and a batch of 256 writes or more whenever scans are
+    /// near, except under `SyncPolicy::Explicit`, whose large batches the
+    /// thread files.
     pub upkeep: Upkeep,
     /// The upkeep thread stays alert after work: for `UPKEEP_ALERT` after
     /// its last pass or hand-over it parks for at most `UPKEEP_ALERT_POLL`
@@ -2701,8 +2726,9 @@ pub struct Options {
     /// the install came a second into C where it had come three to four,
     /// and C read 1.46x and 1.39x in two sittings (`docs/measurements.md`,
     /// "Builds ahead at the landings"). The second waits while the writer
-    /// commits with no read between (`Maint::z_loading`), and has the
-    /// drain. 1 is the one builder.
+    /// commits with no read between (`Maint::z_loading`) and the first keeps
+    /// up with the landings (`Maint::z_ahead_queue`), and has the drain. 1
+    /// is the one builder.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_ahead_builders: usize,
@@ -3575,16 +3601,17 @@ impl Options {
     /// table of ordered ingest, which is its run's file and no block of
     /// the store's, takes none either.
     ///
-    /// Four things more are left out. The seals' copies of frozen tables
+    /// Three things more are left out. The seals' copies of frozen tables
     /// standing (`CopyCharge`), which are the tables' bytes by their charge
     /// and none of the three, with the next seal's ahead of it. The tables
     /// replaced that a pin still holds, which are the tables' bytes too and
-    /// none of the three (`Standing`). What the block caches were granted
-    /// and have not filled (`StoreBytes::unfilled`). And, in the reserve's
-    /// place where it is the larger, the step: the most the others and the
-    /// kernel have grown between two readings of this store (`Room`),
-    /// such a grant among it; under a memory stated,
-    /// whose owners are counted and not read, the reserve alone.
+    /// none of the three (`Standing`). And, in the reserve's place where it
+    /// is the larger, the step: the most the others and the kernel have
+    /// grown between two readings of this store (`Room`); under a memory
+    /// stated, whose owners are counted and not read, the reserve alone.
+    /// What the block caches were granted and have not filled
+    /// (`StoreBytes::unfilled`) is not: it is out of what another cache may
+    /// be granted, and gives way to the tables (`Reader::hold_grown`).
     #[cold]
     #[inline(never)]
     pub(super) fn room_top(
@@ -3655,10 +3682,10 @@ impl Options {
                 None => return unread(),
             },
         };
-        // What the block caches were granted and have not taken is in no
-        // reading, and theirs to take unasked.
-        let unfilled = pool.3.unfilled() as u64;
-        let others = anon.saturating_sub(tables).saturating_add(unfilled);
+        // Not what the block caches were granted and have not filled: a
+        // grant is no byte held, and is cut as the tables' bytes come
+        // (`Reader::hold_grown`).
+        let others = anon.saturating_sub(tables);
         let held = others.saturating_add(kernel);
         // What the others may take before the next reading: the most they
         // have between two so far, or the merge's cuts where a store with

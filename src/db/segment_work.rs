@@ -1513,9 +1513,9 @@ pub(super) struct Maint {
     /// at the last model reading, for the rate.
     pub(super) zsel: zselect::ZSelect,
     pub(super) z_auto: bool,
-    /// When a store with no controller last read its memory limit
-    /// (`Maint::limit_look`).
-    pub(super) limit_looked: Option<std::time::Instant>,
+    /// When a store with no controller last read its memory limit, the
+    /// open's own reading the first (`Maint::limit_look`).
+    pub(super) limit_looked: std::time::Instant,
     pub(super) z_trace: bool,
     /// A line on stderr at every merge's start and landing, on the
     /// monotonic clock the suite's lag marks print (`SUPDB_MERGE_TRACE`):
@@ -1627,8 +1627,13 @@ pub(super) struct Maint {
     /// that step found it), none came since the last
     /// (`Shared::write_quiet`), and no handle holds a snapshot, whose reads
     /// no commit finds. A load, beside which one build ahead runs and not
-    /// two.
+    /// two while the one keeps up (`z_ahead_queue`).
     pub(super) z_loading: bool,
+    /// The partitions the last look for a build ahead left waiting for the
+    /// next, and whether the builds fall behind the landings: partitions
+    /// landed while others waited, and the queue has not been empty since
+    /// (`z_prebuild_next`).
+    pub(super) z_ahead_queue: std::cell::Cell<(usize, bool)>,
     pub(super) z_commits_read: u64,
     /// The segments left the kernel's advice for a stretch of commits with
     /// no read between, and where the next step of it begins

@@ -1150,7 +1150,7 @@ impl Db {
     /// one a seal renamed into place and never synced, swept here. The WAL
     /// replays whatever outlived the last seal, torn tail tolerated. A
     /// directory with no segments and only a WAL is a store killed before
-    /// its first seal, and it opens -- the brief's P-E. An open is also how
+    /// its first seal, and it opens. An open is also how
     /// a store that kept a failed sync of its log or of an ordered run's
     /// file answers commits again (`SyncPolicy`): it reads what the device
     /// holds, the run's file to its last commit marker. So is a store whose
@@ -1159,10 +1159,10 @@ impl Db {
     /// run's from its temp name.
     ///
     /// What the open replays from the log is visible from the open on, and
-    /// is not taken as durable: after a process kill it is read out of the
-    /// page cache, where a power cut can still take it, so the first
-    /// `sync` or `flush` after an open that replayed frames makes them
-    /// durable as it would frames committed since. A log file that begins
+    /// under `SyncPolicy::Always` is durable when the open returns. Under the
+    /// other policies the first `sync` or `flush` makes it so: after a
+    /// process kill it is read out of the page cache, where a power cut can
+    /// still take it. A log file that begins
     /// with a sector of zeroes, the first page of a file no sync ever
     /// covered and a power cut lost, is a log with nothing in it; a header
     /// that is neither a log's nor zeroes over its first sector is refused.

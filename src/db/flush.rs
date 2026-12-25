@@ -751,6 +751,21 @@ impl Db {
         self.seal_table(table, end)
     }
 
+    /// Whether the drain under way is answered once its own seal, a hashed
+    /// table's, is in place, that seal's sync still owed: what its writes
+    /// owe a sync is nothing, or is paid beside the seal
+    /// (`Options::drain_syncs_beside`). Asked by the drain for that sync,
+    /// and before it by the seal, which then has no helper to wait for
+    /// (`PieceWriter::helperless`).
+    fn answers_unsynced(&self) -> bool {
+        let beside =
+            self.opts.drain_syncs_beside && !matches!(self.opts.sync, SyncPolicy::Explicit);
+        self.drain_first
+            && self.opts.drain_answers_readable
+            && matches!(self.maint, MaintHome::Away(_))
+            && (beside || !self.owes_sync())
+    }
+
     /// `table`, frozen, written out by a thread of its own as the segments
     /// that hold what was written below sequence `end_seq`.
     #[inline(never)]
@@ -780,6 +795,7 @@ impl Db {
         // fences below are taken from the same state.
         let first_partition = self.seals_first_partition();
         self.drain_first = self.draining && first_partition;
+        let answered_unsynced = self.answers_unsynced();
         // The live partition fences, if any. A seal splits the memtable at
         // them and writes one piece per range, so every piece overlaps only
         // its own range and a later merge touches one partition instead of
@@ -1123,6 +1139,9 @@ impl Db {
                 {
                     let mut w = PieceWriter::create(&tmp, &opts, sync_every, inline_max)
                         .map_err(|e| vault::context(e, "seal create"))?;
+                    if whole && answered_unsynced {
+                        w.helperless();
+                    }
                     if said != 0 {
                         let keys = (at - start) as u64;
                         let share = said / order.len().max(1) as u64 * keys;
@@ -1580,13 +1599,19 @@ impl Db {
         Ok(())
     }
 
-    /// Commit, seal, and wait for the segment: the full drain, for a caller
-    /// entering a read-heavy phase. `seal` alone leaves the frozen memtable
-    /// readable until an eventual join, which is right for a writer that
-    /// keeps committing and wrong for one that stops: the ext-kv adapter
-    /// sealed without draining and every scan walked the 550k-key frozen
-    /// table for the rest of the phase -- the same artifact the seal was
-    /// supposed to remove, back through the side door.
+    /// Commit what is staged, and return once everything committed is in
+    /// partitions. It waits for a merge that is already running, then
+    /// rewrites each partition the new writes fall in; keys above every
+    /// partition become partitions of their own with nothing rewritten. Its
+    /// time therefore depends on how many partitions that is, not on how much
+    /// was written: a few writes scattered over the whole key range rewrite
+    /// the whole store.
+    ///
+    /// It is not needed for durability, which `commit` gives under
+    /// `SyncPolicy::Always` and `sync` under the others. It is for a caller
+    /// about to read a lot, whose reads then look in one segment each. With
+    /// `Options::partition_on_flush` off it writes the new data alone and
+    /// leaves the rewriting to a merge in the background.
     ///
     /// What the open replayed from the log is in the drain's segment like
     /// any other commit, and while the log holds frames no sync covered,
@@ -1663,13 +1688,7 @@ impl Db {
             // partition and nothing will stand beside it to merge. That
             // seal is a hashed table's, so the drain closed no run of its
             // own, which the answer below asks after as well.
-            if self.opts.drain_syncs_beside
-                && self.opts.drain_answers_readable
-                && away
-                && self.drain_first
-                && !matches!(self.opts.sync, SyncPolicy::Explicit)
-                && self.owes_sync()
-            {
+            if self.answers_unsynced() && self.owes_sync() {
                 self.sync_wal()?;
                 SealCounts::add(&self.shared.seal_counts.drains_beside, 1);
                 self.shared.drain_steps.stamp(18);

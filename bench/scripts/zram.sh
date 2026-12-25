@@ -34,7 +34,8 @@ esac
 cmd=${1:-}
 [ $# -gt 0 ] && shift
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-if [ -z "${BIN:-}" ]; then
+GIVEN=${BIN:-}
+if [ -z "$GIVEN" ]; then
   t=$(sh "$HERE/scripts/target.sh" "$HERE") || exit 2
   BIN=$t/release/bench
 fi
@@ -72,7 +73,7 @@ mount "/dev/$DEV" "$MNT" || exit 2
 echo "zram.sh: stores on /dev/$DEV ($SIZE, RAM-backed) at $MNT: the counts are the disk's own, the rates are not" >&2
 case "$cmd" in
   ab) TMPDIR="$MNT" "$BIN" ab "$@" ;;
-  pair.sh|pair) TMPDIR="$MNT" BIN="$BIN" sh "$HERE/scripts/pair.sh" "$@" ;;
+  pair.sh|pair) TMPDIR="$MNT" BIN="$GIVEN" sh "$HERE/scripts/pair.sh" "$@" ;;
 esac
 rc=$?
 echo "zram.sh: done (exit $rc); the device is reset on exit" >&2

@@ -1820,22 +1820,33 @@ fn a_promotion_that_closes_a_fence_keeps_the_form_file_of_the_partition_it_renam
 }
 
 /// The pages of the store's file at `path` dropped from the page cache, as
-/// far as the cache lets a clean page go: the whole of a file of the
+/// far as the cache lets a clean page go, those on their way in at the call
+/// among them (`common::reads_landed`): the whole of a file of the
 /// directory's own, and of a file a store in one file keeps the range of
 /// its data file it lies in (`common::store_place`).
 #[cfg(target_os = "linux")]
 fn evict(path: &Path) {
+    evict_past(path, 0);
+}
+
+/// `evict`, and of a file a store in one file keeps the `past` bytes before
+/// its range and after it too.
+#[cfg(target_os = "linux")]
+fn evict_past(path: &Path, past: u64) {
     use std::os::unix::io::AsRawFd;
+    common::reads_landed(path);
     let (file, at, len) = common::store_place(path);
     let f = std::fs::File::open(&file).unwrap();
     f.sync_all().unwrap();
     // The whole file where it is the path's own; else the pages the file
     // lies in, which are its alone: a file of the data file begins on a
     // page and no other begins before the page it ends in is over.
-    let len = if file == path {
-        0
+    let (at, len) = if file == path {
+        (0, 0)
     } else {
-        len.div_ceil(4096) * 4096
+        let end = at + len.div_ceil(4096) * 4096 + past;
+        let at = at.saturating_sub(past);
+        (at, end - at)
     };
     // SAFETY: a hint about a file this function holds open.
     unsafe {
@@ -1857,10 +1868,19 @@ fn evict(path: &Path) {
 /// (`common::store_place`).
 #[cfg(target_os = "linux")]
 fn unmap_pages(path: &Path) {
+    let zapped = unmap_past(path, 0);
+    assert!(zapped > 0, "no mapping of {} to zap", path.display());
+}
+
+/// `unmap_pages`, with `past` as `evict_past`'s: how many mappings held a
+/// page of it.
+#[cfg(target_os = "linux")]
+fn unmap_past(path: &Path, past: u64) -> usize {
     let (file, at, len) = common::store_place(path);
     let whole = file == path;
     let real = std::fs::canonicalize(&file).unwrap();
-    let (lo, hi) = (at as usize, (at + len) as usize);
+    let lo = at.saturating_sub(past) as usize;
+    let hi = (at + len + past) as usize;
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
     let mut zapped = 0;
     for line in maps.lines() {
@@ -1890,7 +1910,222 @@ fn unmap_pages(path: &Path) {
         assert_eq!(r, 0, "madvise: {}", std::io::Error::last_os_error());
         zapped += 1;
     }
-    assert!(zapped > 0, "no mapping of {} to zap", path.display());
+    zapped
+}
+
+/// The store's file at `path`, which this process maps, out of its page
+/// tables and of the page cache (`put_out_unmapped`).
+#[cfg(target_os = "linux")]
+fn put_out(path: &Path) {
+    put_out_by(path, |past| {
+        assert!(
+            unmap_past(path, past) > 0,
+            "no mapping of {} to zap",
+            path.display()
+        );
+        evict_past(path, past);
+    });
+}
+
+/// The file at `path`, which nothing maps, out of the page cache, held to the
+/// kernel's count (`cached_pages`): a drop leaves a page that is mapped or
+/// still under writeback, so it is asked again until none is held, and the
+/// test fails with the file and the pages left where that does not end. The
+/// count alone would end at an ask of the store's that has not landed, whose
+/// pages neither it nor the drop sees: each drop waits for those first
+/// (`evict`). What reads the file back meanwhile fails it so; what reads it
+/// back after is the caller's to look for.
+#[cfg(target_os = "linux")]
+fn put_out_unmapped(path: &Path) {
+    put_out_by(path, |past| {
+        if past > 0 {
+            // Its neighbours in the data file may be mapped.
+            unmap_past(path, past);
+        }
+        evict_past(path, past);
+    });
+}
+
+/// The envelopes of an open store in `dir` out of this process's page tables
+/// and of the page cache, whether or not a file is mapped.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+fn put_out_envelopes(dir: &Path) {
+    for p in common::store_paths(dir) {
+        if p.file_name().unwrap().to_string_lossy().starts_with("x-") {
+            put_out_by(&p, |past| {
+                unmap_past(&p, past);
+                evict_past(&p, past);
+            });
+        }
+    }
+}
+
+/// The largest run of pages the page cache holds as one (a folio): a huge
+/// page's on x86-64, and as much is asked of elsewhere.
+#[cfg(target_os = "linux")]
+const FOLIO_MOST: u64 = 2 << 20;
+
+/// `drop` asked until the page cache holds no page of `path`. A run of pages
+/// the cache holds as one is dropped whole or not at all, so one that lies
+/// across the edge of a file's range in a store's one data file stays at
+/// every drop of the range: each drop that left a page is followed by one
+/// that reaches twice as far past both edges, from a page to `FOLIO_MOST`,
+/// and the neighbours' pages go no further than that takes.
+#[cfg(target_os = "linux")]
+fn put_out_by(path: &Path, drop: impl Fn(u64)) {
+    let len = common::store_len(path) as usize;
+    if len == 0 {
+        // No page, and no mapping of it to count one by.
+        return;
+    }
+    let left = std::cell::Cell::new(0);
+    let past = std::cell::Cell::new(0);
+    common::wait_for_with(
+        || {
+            drop(past.get());
+            past.set((past.get() * 2).clamp(4096, FOLIO_MOST));
+            left.set(cached_pages(path, 0, len));
+            left.get() == 0
+        },
+        || {
+            let pages = len.div_ceil(4096);
+            format!(
+                "{} left {} of {pages} pages in the cache",
+                path.display(),
+                left.get()
+            )
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn read_by_the_megabyte(path: &Path) {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).unwrap();
+    let mut buf = vec![0u8; 1 << 20];
+    while f.read(&mut buf).unwrap() > 0 {}
+}
+
+/// Whether the page cache holds a file read by the megabyte in runs of pages
+/// that go whole or not at all: a page in the middle of one made at `path`
+/// stays past a drop of that page alone.
+#[cfg(target_os = "linux")]
+fn holds_runs(path: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    const LEN: usize = 4 << 20;
+    // Not the first page of a run of any length but one.
+    const AT: usize = LEN / 2 + 5 * 4096;
+    std::fs::write(path, vec![7u8; LEN]).unwrap();
+    put_out_unmapped(path);
+    read_by_the_megabyte(path);
+    assert_eq!(
+        cached_pages(path, AT, 4096),
+        1,
+        "the premise: the page is in"
+    );
+    let f = std::fs::File::open(path).unwrap();
+    // SAFETY: a hint on an open descriptor.
+    let rc = unsafe {
+        libc::posix_fadvise(
+            f.as_raw_fd(),
+            AT as libc::off_t,
+            4096,
+            libc::POSIX_FADV_DONTNEED,
+        )
+    };
+    assert_eq!(rc, 0, "fadvise");
+    let stays = cached_pages(path, AT, 4096) > 0;
+    std::fs::remove_file(path).unwrap();
+    stays
+}
+
+/// A file of a store in one file is put out where its first and last pages
+/// are held in one run with its neighbours'. The data file read through by
+/// the megabyte is held in such runs, and drops of the file's own range alone
+/// leave some. Whether the filesystem holds such runs is the kernel's (ext4
+/// does from Linux 6.16), so a file of the test's own answers it first: where
+/// it holds none, no drop is short and the files are only put out.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_held_in_one_run_with_its_neighbours_is_put_out() {
+    let dir = scratch("put-out-edge");
+    let runs = holds_runs(&dir.with_extension("runs"));
+    let mut db = Db::create(
+        &dir,
+        Options {
+            one_file: true,
+            partition_bytes: Some(1 << 20),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    ordered_load(&mut db, 40_000, 0xED6E);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // The store open: a file in it has a place of its own only then.
+    let one = dir.join("store.one");
+    let files: Vec<PathBuf> = common::store_paths(&dir)
+        .into_iter()
+        .filter(|p| *p != one && common::store_place(p).0 == one)
+        .collect();
+    assert!(!files.is_empty(), "the premise: files in the data file");
+    let mut kept = 0;
+    for p in &files {
+        // Each time from an empty cache, so that the read makes the runs.
+        unmap_past(&one, 0);
+        evict(&one);
+        read_by_the_megabyte(&one);
+        let len = common::store_len(p) as usize;
+        for _ in 0..3 {
+            unmap_past(p, 0);
+            evict(p);
+        }
+        kept += usize::from(cached_pages(p, 0, len) > 0);
+        put_out_unmapped(p);
+        assert_eq!(cached_pages(p, 0, len), 0, "{}", p.display());
+    }
+    if runs {
+        assert!(
+            kept > 0,
+            "the premise: none of {} files kept a page past drops of its own range",
+            files.len()
+        );
+    } else {
+        eprintln!("this filesystem's cache holds no run of pages as one: no short drop looked for");
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file put out behind an ask for it stays out once the ask has landed.
+/// The pages the ask reads are counted with those that are in by
+/// `cachestat`, and absent to `mincore`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_put_out_behind_an_ask_for_it_stays_out() {
+    use std::os::unix::io::AsRawFd;
+    const LEN: usize = 2 << 20;
+    let dir = scratch("put-out-asked");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("asked");
+    std::fs::write(&file, vec![7u8; LEN]).unwrap();
+    let f = std::fs::File::open(&file).unwrap();
+    let mut on_the_way = 0;
+    for round in 0..50 {
+        put_out_unmapped(&file);
+        // SAFETY: a hint on an open descriptor.
+        let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED) };
+        assert_eq!(rc, 0, "fadvise");
+        on_the_way += usize::from(cached_pages(&file, 0, LEN) < LEN / 4096);
+        put_out_unmapped(&file);
+        let Some([held, _, _]) = common::cache_held(&file) else {
+            eprintln!("not asked: this kernel has no cachestat");
+            return;
+        };
+        assert_eq!(held, 0, "round {round}: pages held or on their way");
+    }
+    assert!(on_the_way > 0, "the premise: no ask was still on its way");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The one partition file of a store's directory.
@@ -2207,8 +2442,7 @@ fn a_point_read_from_the_form_file_touches_no_page_of_the_raw_records() {
     assert!(region_pages > 150, "{region_pages} pages of records");
     assert!(hash_pages >= 16, "{hash_pages} pages of hash");
     for s in [&zfile, &raw] {
-        unmap_pages(&s.seg);
-        evict(&s.seg);
+        put_out(&s.seg);
         let cold = cached(s);
         assert!(
             cold.0 * 4 < region_pages && cold.2 * 4 < hash_pages,
@@ -3418,8 +3652,7 @@ fn a_raw_partitions_heads_are_held_in_memory_out_of_core() {
         // The index files out of the page cache, then scans and a settled
         // batch: the copies are what they read.
         for f in ord_files() {
-            unmap_pages(&f);
-            evict(&f);
+            put_out(&f);
         }
         let (size, before) = resident_under(&dir, "ord-");
         assert!(
@@ -3515,7 +3748,11 @@ fn a_partitions_heads_are_given_back_where_a_form_file_serves_it() {
     let held = db.reader().unwrap();
     held.snapshot();
     db.zgate_set(2);
-    common::wait_for("the copies given back", || db.heads_owned_counts().2 == 0);
+    // Counted after the copy is taken, so waited for with the bytes.
+    common::wait_for("the copies given back", || {
+        let (made, given, bytes) = db.heads_owned_counts();
+        bytes == 0 && given >= made
+    });
     let (made, given, bytes) = db.heads_owned_counts();
     assert_eq!(bytes, 0, "no copy held under the form files");
     assert_eq!(given, made, "every copy made was given back");
@@ -4350,8 +4587,7 @@ fn the_injected_clock_waits_for_a_rewarm_on_its_thread() {
     // Room for the form files together, which the store alone is past.
     inject.set_budget(FORMS_FIT);
     for p in form_files(&dir) {
-        unmap_pages(&p);
-        evict(&p);
+        put_out(&p);
     }
     let (size, cold) = resident_under(&dir, "zpg-");
     assert!(
@@ -4441,8 +4677,7 @@ fn a_rewarm_held_at_a_crash_ends_and_says_so() {
     // Room for the form files together, which the store alone is past.
     inject.set_budget(FORMS_FIT);
     for p in form_files(&dir) {
-        unmap_pages(&p);
-        evict(&p);
+        put_out(&p);
     }
     let (size, cold) = resident_under(&dir, "zpg-");
     assert!(
@@ -4978,8 +5213,7 @@ fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
             for p in common::store_paths(&dir) {
                 if p.to_string_lossy().ends_with(".sup") {
                     common::written_back(&p);
-                    unmap_pages(&p);
-                    evict(&p);
+                    put_out(&p);
                 }
             }
             inject.set_slack(1 << 30);
@@ -5010,8 +5244,7 @@ fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
         let cold = || {
             for p in &files {
                 common::written_back(p);
-                unmap_pages(p);
-                evict(p);
+                put_out(p);
             }
             let left = cached_of(&files);
             assert!(left < 256, "premise, {what}: {left} pages left");
@@ -5172,8 +5405,7 @@ fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
         for p in common::store_paths(&dir) {
             if p.to_string_lossy().ends_with(".sup") || p.to_string_lossy().ends_with(".zpg") {
                 common::written_back(&p);
-                unmap_pages(&p);
-                evict(&p);
+                put_out(&p);
             }
         }
         ticks(&db, 1);
@@ -5234,13 +5466,14 @@ fn a_fill_begins_at_the_step_that_finds_the_room_grown() {
         bytes > mib(44) && bytes < mib(64),
         "premise: {bytes} bytes of files"
     );
+    // The read before the files are put out: its fault brings in as much
+    // around its page as the device reads ahead.
+    assert!(db.count(&spaced_key(9)).unwrap() > 0);
     for p in &files {
         common::written_back(p);
-        unmap_pages(p);
-        evict(p);
+        put_out(p);
     }
     assert!(cached_of(&files) < 256, "premise: out of the cache");
-    assert!(db.count(&spaced_key(9)).unwrap() > 0);
     let looked = |steps: u32, slack: u64| {
         inject.set_slack(slack);
         for _ in 0..steps {
@@ -5251,11 +5484,16 @@ fn a_fill_begins_at_the_step_that_finds_the_room_grown() {
         (c.fills, c.fill_looks)
     };
     // The first `n` bytes of the files brought into the cache, and what of
-    // them it holds.
+    // them it holds: those and no more, whatever the device reads ahead.
     let bring = |n: u64| {
         let mut left = n;
         for p in &files {
-            let mut part = std::io::Read::take(std::fs::File::open(p).unwrap(), left);
+            let f = std::fs::File::open(p).unwrap();
+            let fd = std::os::unix::io::AsRawFd::as_raw_fd(&f);
+            // SAFETY: a hint on an open descriptor.
+            let rc = unsafe { libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_RANDOM) };
+            assert_eq!(rc, 0, "fadvise");
+            let mut part = std::io::Read::take(f, left);
             left -= std::io::copy(&mut part, &mut std::io::sink()).unwrap();
         }
         cached_of(&files) as u64 * 4096
@@ -5460,8 +5698,7 @@ fn a_stretch_of_commits_with_no_read_leaves_the_segments_the_kernels_advice() {
     for p in common::store_paths(&dir) {
         if p.to_string_lossy().ends_with(".sup") {
             common::written_back(&p);
-            unmap_pages(&p);
-            evict(&p);
+            put_out(&p);
         }
     }
     let fill = |db: &Db, slack: u64| {
@@ -5482,8 +5719,7 @@ fn a_stretch_of_commits_with_no_read_leaves_the_segments_the_kernels_advice() {
     // advice, for the point read that ends the phase to put back.
     for p in common::store_paths(&dir) {
         if p.to_string_lossy().ends_with(".sup") {
-            unmap_pages(&p);
-            evict(&p);
+            put_out(&p);
         }
     }
     assert_eq!(fill(&db, 1 << 30), (2, 1), "premise: a second fill");
@@ -5711,6 +5947,7 @@ fn fills_begin_and_end_beside_reads_scans_and_merges() {
                 for p in common::store_paths(&dir) {
                     if p.to_string_lossy().ends_with(".sup") {
                         common::written_back(&p);
+                        // Not `put_out`: the readers read it back meanwhile.
                         unmap_pages(&p);
                         evict(&p);
                     }
@@ -7831,15 +8068,7 @@ fn a_filter_of_another_layout_cannot_attach_and_never_answers_absent() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
-    use std::os::unix::io::AsRawFd;
     let witness = Witness::new("warm");
-    let evict = |p: &Path| {
-        let f = std::fs::File::open(p).unwrap();
-        f.sync_all().unwrap();
-        // SAFETY: a hint on an open descriptor.
-        let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-        assert_eq!(rc, 0, "fadvise");
-    };
     let page = supdb::bytes::os_page_size();
     let resident = |p: &Path| -> (usize, usize) {
         let m = unsafe { MmapBytes::open(p) }.unwrap();
@@ -7877,7 +8106,7 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
     // read between the attach and the warm, which the identity below is
     // of, raced it (one run of a binary's fifty tests).
     for background in [true, false] {
-        evict(&file);
+        put_out_unmapped(&file);
         let (res, all) = resident(&file);
         assert!(res < all / 4, "{res} of {all} resident after the eviction");
         let mut db = Db::open(
@@ -7926,7 +8155,7 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
     // Files the page cache cannot hold are not read: at a budget a byte
     // under the file the warm runs and reads nothing, counted.
     for background in [true, false] {
-        evict(&file);
+        put_out_unmapped(&file);
         let len = std::fs::metadata(&file).unwrap().len();
         let inject = std::sync::Arc::new(supdb::ZInject::new());
         inject.set_budget(len - 1);
@@ -7955,7 +8184,7 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
         check(&db, &model, &keys[..300], "unwarmed");
         db.close().unwrap();
     }
-    evict(&file);
+    put_out_unmapped(&file);
     // The warm off: the settle reads nothing ahead, and the file stays as
     // the attach left it.
     {
@@ -7992,7 +8221,6 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
 #[test]
 #[cfg(feature = "cipher")]
 fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
-    use std::os::unix::io::AsRawFd;
     let cipher = || {
         supdb::Encryption::Cipher(supdb::StoreCipher::new(
             common::Gcm::new(&[0x5b; 32]),
@@ -8019,17 +8247,14 @@ fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
     );
     let (closing, closing_cipher, closing_segs) = (c, db.cipher_counts(), db.segments());
     db.close().unwrap();
-    // The envelopes cold, and the store opened again: the warm asks for the
-    // pages the attach did not read, which are most of the file.
+    // The store opened again, and the envelopes put out once the attach has
+    // read its pages, and with them what the device reads ahead, which on
+    // some is the whole file: the warm asks for them.
     let mut closed = Vec::new();
     for p in common::store_paths(&dir) {
-        let f = std::fs::File::open(&p).unwrap();
-        f.sync_all().unwrap();
-        // SAFETY: a hint on an open descriptor.
-        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
         closed.push((
             p.file_name().unwrap().to_string_lossy().into_owned(),
-            f.metadata().unwrap().len(),
+            common::store_len(&p),
         ));
     }
     let mut db = Db::open(&dir, opts(false)).unwrap();
@@ -8042,6 +8267,7 @@ fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
         db.cipher_counts(),
         db.segments()
     );
+    put_out_envelopes(&dir);
     let fills = db
         .cipher_counts()
         .expect("a store under a cipher")
@@ -8055,7 +8281,7 @@ fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
         "the envelope's cold pages measured: {c:?}"
     );
     // The ask itself, read off the kernel: the form file's envelope, which
-    // the attach left at most half in the cache (the measure above), is in
+    // was at most half in the cache (the measure above), is in
     // it whole once the reads the warm asked for have landed. The ask does
     // not wait for them, so the cache is polled to a bound.
     let envelopes: Vec<PathBuf> = common::store_paths(&dir)
@@ -11638,11 +11864,12 @@ fn a_store_that_gave_a_purchase_up_builds_nothing_ahead_again() {
     assert!(tick_until_built(&db, |c| c.prebuilt >= 1));
     held_at("start");
     // Past the line the rest are left to the purchase: their records are out
-    // of the cache.
+    // of the cache, and so said to the store, since in one file the build of
+    // one partition brings in of the next as much as the device reads ahead.
+    inject.set_records_resident(0.0);
     for p in common::store_paths(&dir) {
         if p.extension().is_some_and(|e| e == "sup") {
-            unmap_pages(&p);
-            evict(&p);
+            put_out(&p);
         }
     }
     inject.set_budget(1 << 20);
@@ -11866,8 +12093,7 @@ fn the_crossing_asks_for_the_raw_pages_of_a_cold_partition_with_no_form_file() {
         };
         if cold {
             for f in &pars {
-                unmap_pages(f);
-                evict(f);
+                put_out(f);
                 assert!(share(f) < 0.1, "{what}: {} out of the cache", f.display());
             }
         }
@@ -12071,8 +12297,7 @@ fn the_crossing_asks_for_what_the_budget_holds() {
             .collect();
         assert!(pars.len() >= 5, "{what}: partitions: {pars:?}");
         for f in &pars {
-            unmap_pages(f);
-            evict(f);
+            put_out(f);
         }
         let (size, cold) = resident_under(&dir, "par-");
         assert!(cold * 10 < size, "{what}: out: {cold} of {size}");
@@ -12115,7 +12340,7 @@ fn the_crossing_asks_for_what_the_budget_holds() {
     let forms: u64 = files.iter().map(common::store_len).sum();
     let cold = || {
         for f in &files {
-            evict(f);
+            put_out_unmapped(f);
         }
         let (size, cold) = resident_under(&dir, "zpg-");
         assert!(cold * 10 < size, "the files out: {cold} of {size}");
@@ -12156,7 +12381,7 @@ fn the_crossing_asks_for_what_the_budget_holds() {
         let what = format!("reopened, a margin of {margin}");
         if common::one_file_switch() {
             // No file in it has a place of its own while no store is open.
-            evict(&dir.join("store.one"));
+            put_out_unmapped(&dir.join("store.one"));
         } else {
             cold();
         }
@@ -12268,7 +12493,7 @@ fn the_builders_turn_comes_at_a_jobs_end_and_not_only_at_a_step() {
 /// slot runs beside the first, and every partition is still built ahead
 /// once, its form file on disk and nothing attached; with one builder the
 /// second slot never runs, nor with two while the writer commits with no
-/// read between.
+/// read between and the one keeps up.
 #[cfg(target_os = "linux")]
 #[test]
 fn two_builds_ahead_run_beside_each_other_and_build_each_partition_once() {
@@ -12316,6 +12541,81 @@ fn two_builds_ahead_run_beside_each_other_and_build_each_partition_once() {
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A load whose partitions land faster than one builder builds them has the
+/// second (`Options::zpages_ahead_builders`): the one alone while every
+/// partition waiting was found at one look, and both once more have landed
+/// with some of those still waiting, though the writer commits on with no
+/// read between; the one again once none waits.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_load_that_outruns_one_builder_has_the_second() {
+    let (dir, mut db, _model, inject, raw) = land_store_with("auto-ahead-behind", 15, |o| {
+        o.partition_bytes = Some(400 << 10);
+    });
+    // A step that finds the writer committing, no read between.
+    let step = |db: &mut Db| {
+        for _ in 0..2 {
+            db.put(&spaced_key(0), b"a commit");
+            db.commit().unwrap();
+        }
+        wait_steps(db, 1);
+    };
+    let mut rng = Rng(0x6B1);
+    let mut land = |db: &mut Db, from: usize| {
+        let at = db.levels().0;
+        for i in from..from + 20_000 {
+            db.append(&spaced_key(i), &suite_value(&mut rng));
+            if i % 100 == 99 {
+                db.commit().unwrap();
+            }
+        }
+        db.flush().unwrap();
+        assert!(db.levels().0 > at + 1, "more partitions landed");
+    };
+    db.hold_zpage_build(true);
+    step(&mut db);
+    // Room for all that lands, each partition past the percent.
+    inject.set_budget(raw * 6);
+    for _ in 0..12 {
+        step(&mut db);
+    }
+    let c = db.zpage_counts();
+    assert!(c.partitions >= 3, "others wait behind the first: {c:?}");
+    assert_eq!((c.build_starts, c.ahead_paired), (1, 0), "one runs: {c:?}");
+
+    land(&mut db, 20_000);
+    db.hold_zpage_build(false);
+    common::wait_for("a second build beside the first", || {
+        step(&mut db);
+        db.zpage_counts().ahead_paired > 0
+    });
+
+    // Every partition built and the queue found empty, the next to land wait
+    // for one builder again.
+    let mut c = db.zpage_counts();
+    common::wait_for("every partition built", || {
+        step(&mut db);
+        c = db.zpage_counts();
+        c.prebuilt >= c.partitions && !building(&c)
+    });
+    assert!(c.ahead_paired > 1, "both to the queue's end: {c:?}");
+    step(&mut db);
+    db.hold_zpage_build(true);
+    land(&mut db, 40_000);
+    for _ in 0..12 {
+        step(&mut db);
+    }
+    let d = db.zpage_counts();
+    assert_eq!(
+        (d.build_starts, d.ahead_paired),
+        (c.build_starts + 1, c.ahead_paired),
+        "one runs again: {d:?}"
+    );
+    db.hold_zpage_build(false);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Builds ahead under a cipher (`Encryption::Cipher`): a store past the
@@ -13177,8 +13477,7 @@ fn builds_ahead_at_landing_read_the_records_residency_and_not_the_directorys() {
     };
     for f in &pars {
         let r = regions_of(f);
-        unmap_pages(f);
-        evict(f);
+        put_out(f);
         let file = std::fs::File::open(f).unwrap();
         // SAFETY: a hint about a file this test holds open: the reads
         // below bring in the pages they ask for and no readahead past them.
@@ -13724,8 +14023,7 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
             // own are out, and would not count in if they stood.
             for p in common::store_paths(&dir) {
                 if p.extension().is_some_and(|e| e == "sup") {
-                    unmap_pages(&p);
-                    evict(&p);
+                    put_out(&p);
                 }
             }
             let keys: Vec<Vec<u8>> = model.keys().take(2000).cloned().collect();
@@ -13859,7 +14157,7 @@ fn a_settle_brings_in_the_form_files_of_partitions_merged_since_the_ask() {
         db.zpage_counts()
     );
     for f in form_files(&dir) {
-        evict(&f);
+        put_out_unmapped(&f);
     }
     let (size, out) = resident_under(&dir, "zpg-");
     assert!(size > 0 && out * 4 < size, "{what}: out: {out} of {size}");
@@ -13931,7 +14229,7 @@ fn standing_records(cipher: bool) {
         if name.starts_with("zpg-") || name.ends_with(".z") {
             forms += common::store_len(&p);
             if cipher {
-                evict(&p);
+                put_out(&p);
             } else {
                 use std::os::unix::fs::FileExt;
                 let (file, at, len) = common::store_place(&p);
@@ -14777,7 +15075,7 @@ fn an_attach_of_form_files_built_ahead_is_bought_on_the_prediction() {
         // takes every page.
         if near {
             for f in form_files(&dir) {
-                evict(&f);
+                put_out_unmapped(&f);
             }
         }
         // Past the budget under the group's pressure: far past it, or two
@@ -16894,8 +17192,7 @@ fn partitions_cached(dir: &Path, out: bool) {
             continue;
         }
         if out {
-            unmap_pages(&p);
-            evict(&p);
+            put_out(&p);
         } else {
             drop(common::store_file(&p));
         }
@@ -17115,21 +17412,11 @@ fn the_controller_serves_the_hottest_partition_raw_within_the_budget() {
             // so that only an ask brings its pages before the wait is out
             // (`Maint::z_hot_back_or_ask`); the served ones' mapped
             // pages stay.
-            for path in common::store_paths(&dir) {
-                if path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("zpg-")
-                {
-                    evict(&path);
-                }
-            }
-            let evicted = resident_under(&dir, "zpg-");
-            assert!(
-                evicted.1 + file_one / 2 <= evicted.0,
-                "{what}: the raw partition's form file out of the cache: {evicted:?} {file_one}"
-            );
+            common::wait_for("the raw partition's form file out of the cache", || {
+                form_files(&dir).iter().for_each(|f| evict(f));
+                let (size, cached) = resident_under(&dir, "zpg-");
+                cached + file_one / 2 <= size
+            });
             inject.set_budget(total);
             hot_look(&db, std::time::Duration::from_millis(200));
             let c = db.zpage_counts();
@@ -17166,12 +17453,10 @@ fn the_controller_serves_the_hottest_partition_raw_within_the_budget() {
                     )
                 },
             );
-            zpgs().for_each(|p| evict(&p));
-            assert!(
-                !db.zpage_hot_asks_in(),
-                "{what}: the asked file out of the cache reads as not in: {:?}",
-                resident_under(&dir, "zpg-")
-            );
+            common::wait_for("the asked file out of the cache read as not in", || {
+                zpgs().for_each(|p| evict(&p));
+                !db.zpage_hot_asks_in()
+            });
             zpgs().for_each(|p| drop(common::store_file(&p)));
             assert!(
                 db.zpage_hot_asks_in(),
@@ -17286,8 +17571,7 @@ fn form_files_the_cache_cannot_hold_are_not_asked_for() {
         .collect();
     let out = |files: &[PathBuf]| {
         for p in files {
-            unmap_pages(p);
-            evict(p);
+            put_out(p);
         }
     };
     let quiet_then_a_scan = |db: &Db, budget: u64| {
@@ -17445,8 +17729,7 @@ fn scans_after_a_quiet_stretch_have_the_cold_form_files_asked_for() {
         // Every form file out of the cache: this process's mappings of it
         // unmapped, then its pages dropped.
         for p in form_files(&dir) {
-            unmap_pages(&p);
-            evict(&p);
+            put_out(&p);
         }
         let (size, cold) = resident_under(&dir, "zpg-");
         assert!(
@@ -17490,8 +17773,7 @@ fn scans_after_a_quiet_stretch_have_the_cold_form_files_asked_for() {
         // files out of the cache again so that there would be something to
         // ask for.
         for p in form_files(&dir) {
-            unmap_pages(&p);
-            evict(&p);
+            put_out(&p);
         }
         let (size, cold) = resident_under(&dir, "zpg-");
         assert!(
@@ -17553,8 +17835,7 @@ fn evict_raw(dir: &Path) -> (u64, u64) {
     for p in common::store_paths(dir) {
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
         if name.starts_with("par-") || name.starts_with("ord-") {
-            unmap_pages(&p);
-            evict(&p);
+            put_out(&p);
         }
     }
     raw_resident(dir)
@@ -17781,17 +18062,24 @@ fn the_raw_files_come_back_into_the_room_of_forms_given_up() {
             db.zpage_counts().refills == 1
         });
         assert!(db.upkeep_outran(), "{what}: the forms were given up");
-        let c = db.zpage_counts();
+        // Its thread counts once after its last ask, so each count is waited
+        // for and not read beside the pages.
         if room == 0 {
+            common::wait_past(
+                &format!("{what}: the raw files left out"),
+                before.raw_rewarm_short,
+                || db.zpage_counts().raw_rewarm_short,
+            );
+            let c = db.zpage_counts();
             assert_eq!(c.raw_rewarm_files, before.raw_rewarm_files, "{what}: {c:?}");
         } else {
             common::wait_for(&format!("{what}: the raw files back"), || {
                 raw_resident(&dir).1 * 10 >= size * 9
             });
-            let c = db.zpage_counts();
-            assert!(
-                c.raw_rewarm_files > before.raw_rewarm_files,
-                "{what}: {c:?}"
+            common::wait_past(
+                &format!("{what}: the raw files asked for"),
+                before.raw_rewarm_files,
+                || db.zpage_counts().raw_rewarm_files,
             );
         }
         // A tick of refaults short of the pages given up, the ones past
@@ -18157,32 +18445,22 @@ fn a_settles_raw_rewarm_under_a_cipher_asks_for_the_envelopes_and_decrypts_nothi
             "{what}: nothing asked of files just written: {c:?}"
         );
         db.close().unwrap();
-        // Every envelope out of the page cache, with no mapping of this
-        // process over it: the store is closed.
-        for p in common::store_paths(&dir) {
-            if p.file_name().unwrap().to_string_lossy().starts_with("x-") {
-                evict(&p);
-            }
-        }
+        let mut db = Db::open(&dir, opts()).unwrap();
+        // Every envelope out of the page tables and the page cache once the
+        // open has read what it reads, and with it what the device reads
+        // ahead, which on some is the whole of a file.
+        put_out_envelopes(&dir);
         let (size, cold) = resident_under(&dir, "x-");
         assert!(
             size > 0 && cold * 10 < size,
             "{what}: the envelopes out of the cache: {cold} of {size}"
-        );
-        let mut db = Db::open(&dir, opts()).unwrap();
-        let (_, opened) = resident_under(&dir, "x-");
-        assert!(
-            opened * 2 < size,
-            "{what}: the open read a few chunks a file: {opened} of {size}"
         );
         let fills = db
             .cipher_counts()
             .expect("a store under a cipher")
             .cache
             .fills;
-        // What the open's few reads left a read of the records to fault
-        // on. The ordered indexes of this store are a few chunks each and
-        // the open has read them whole, so nothing is said of them before.
+        // What is left of the records for a read not to fault on.
         let (recs0, _) = db.raw_mapped_share().expect("the page tables are readable");
         assert!(
             recs0 < 0.5,
@@ -18314,8 +18592,7 @@ fn a_rewarm_due_beside_a_merge_in_flight_waits_for_its_landing() {
         db.scan(b"", 1, kv(&mut |_, _| one += 1)).unwrap();
         advance_tick(&db, ms(100));
         for p in form_files(&dir) {
-            unmap_pages(&p);
-            evict(&p);
+            put_out(&p);
         }
         let r0 = db.zpage_counts().rewarms;
         // 300 ms with no scan, then a scan.
@@ -18424,8 +18701,7 @@ fn a_rewarm_is_asked_for_at_the_turn_after_the_scan_and_not_the_step() {
         db.scan(b"", 1, kv(&mut |_, _| one += 1)).unwrap();
         advance_tick(&db, ms(100));
         for p in form_files(&dir) {
-            unmap_pages(&p);
-            evict(&p);
+            put_out(&p);
         }
         for _ in 0..3 {
             advance_tick(&db, ms(200));
@@ -18970,8 +19246,7 @@ fn a_settle_asks_no_form_file_back_of_a_partition_served_raw() {
     let rewarm = |db: &Db, files: &[PathBuf], what: &str| {
         let was = db.zpage_counts();
         for f in files {
-            unmap_pages(f);
-            evict(f);
+            put_out(f);
         }
         for _ in 0..3 {
             advance_tick(db, ms(100));
@@ -19171,8 +19446,7 @@ fn the_hot_raw_fill_releases_partitions_read_alike_into_the_room_and_gives_them_
             .collect();
         assert!(segs.len() >= partitions as usize, "{what}: {segs:?}");
         for p in &segs {
-            unmap_pages(p);
-            evict(p);
+            put_out(p);
         }
         // Room for two and a half partitions' raw bytes over the growth
         // share and the one the fill leaves for skewed reads.

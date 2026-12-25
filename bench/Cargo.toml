@@ -39,8 +39,9 @@ heed = { version = "0.20", optional = true }
 # turns compression off explicitly. On by default, a comparison that is off
 # by default being one that does not get run, and out of a duet's build
 # (`scripts/duet.sh`), which compares two builds of the engine alone. The allocator is the system's, RocksDB's own guidance being
-# jemalloc: the `rocksdb-jemalloc` feature below builds it on the prefixed
-# jemalloc the crate links, which touches no Rust allocation, and the
+# jemalloc: the `rocksdb-jemalloc` feature below builds it on the jemalloc
+# the crate links, unprefixed, so that on Linux it is the process's `malloc`
+# and the suite's own allocations move with RocksDB's, and the
 # `rocksdb-alloc` workflow pairs the two builds. The build needs libclang
 # for bindgen, and loads it when the build script runs (`bindgen-runtime`):
 # that is the crate's default, and it went with the compression libraries
@@ -113,7 +114,7 @@ testing = ["supdb/testing"]
 # name (`engines::CIPHER_REFUSED`). The binary's stamp says which it
 # linked (`build.rs`, `bench stamp`), and every row carries it.
 cipher = ["supdb/cipher"]
-# LMDB as released, through `heed`: the `lmdb` arms.
+# LMDB's 0.9 line, as `heed` carries it (ARMS.md, *Versions*): the `lmdb` arms.
 lmdb = ["dep:heed"]
 # RocksDB, and FASTER where it builds (Linux on x86-64, `build.rs`).
 rocksdb = ["dep:rocksdb"]
@@ -137,8 +138,8 @@ liar = []
 # `zdecode` built with liblz4 beside the engine's decoder. Off for
 # everything the suite measures.
 lz4-c = ["dep:lz4"]
-# RocksDB on the jemalloc its own guidance names, prefixed, so that only
-# RocksDB's allocations change (`rocksdb-alloc.yml` pairs the builds).
+# RocksDB on the jemalloc its own guidance names, which on Linux is `malloc`
+# for the whole process (`rocksdb-alloc.yml` pairs the builds).
 rocksdb-jemalloc = ["rocksdb", "rocksdb/jemalloc"]
 # `zcodec` built with zstd, Snappy and LZAV (`vendor/lzav`, compiled by
 # `build.rs`) beside LZ4. Off for everything the suite measures.
@@ -148,10 +149,6 @@ codecs = ["lz4-c", "dep:zstd", "dep:snap"]
 # an arena left free and resident was (`src/alloc_census.rs`). A count on
 # every allocation of every arm, so off for everything the suite measures.
 alloc-census = []
-
-[[example]]
-name = "merge_cipher"
-required-features = ["cipher"]
 
 [[example]]
 name = "zdecode"

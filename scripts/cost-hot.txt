@@ -115,6 +115,8 @@ supdb::db::zlz4::
 @supdb::db::Reader::settle_due
 @supdb::db::Reader::settle_room
 @supdb::db::Reader::sweep_retired_states
+@supdb::db::Readers::walk_pins_at
+@supdb::db::RetireList::sweep_taking
 @supdb::db::Readers::pins_walk
 @supdb::db::Db::settle
 @supdb::db::MemTable::census
@@ -537,7 +539,6 @@ scan_at_probe::scans
 # operations that asked the whole list cost less by more.
 +commit_durable: supdb::db::RetireList::sweep_taking 0.0035
 +commit_buffered: supdb::db::RetireList::sweep_taking 0.0325
-+merge: supdb::db::RetireList::sweep_taking 0.0315
 +land: supdb::db::RetireList::sweep_taking 0.0855
 +land_many: supdb::db::RetireList::sweep_taking 0.16
 # A landing finds each partition's pieces by a search a piece and lays them in
@@ -800,13 +801,8 @@ scan_at_probe::scans
 +load_buffered: supdb::db::Readers::new 0.486
 +land: supdb::db::Readers::pins_walk 0.0115
 +land_many: supdb::db::Readers::pins_walk 0.0265
-+load_durable: supdb::db::Readers::walk_pins_at 0.0765
-+merge: supdb::db::Readers::walk_pins_at 0.304
 +land: supdb::db::Readers::walk_pins_at 0.739
-+load_buffered: supdb::db::Readers::walk_pins_at 0.758
 +land_many: supdb::db::Readers::walk_pins_at 1.67
-+load_durable: supdb::db::RetireList::sweep_taking 0.0115
-+load_buffered: supdb::db::RetireList::sweep_taking 0.0835
 # A seal under a stated memory asks, before it freezes, whether the memory holds
 # the next table beside one that landed and is not yet freed.
 +land: supdb::db::Db::landed_let_go 0.0075
@@ -1006,7 +1002,6 @@ scan_at_probe::scans
 # operation that retired last goes on; a merge's start asks whether a build is
 # to stop.
 +land: supdb::db::Maint::z_give_way 0.0015
-+load_buffered: supdb::db::RetireList::sweep_taking 0.0115 adds
 +land: supdb::db::RetireList::sweep_taking 0.0095 adds
 +land_many: supdb::db::RetireList::sweep_taking 0.017 adds
 +load_buffered: supdb::db::StoreBytes::grant 0.0115

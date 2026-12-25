@@ -20,8 +20,9 @@ pub enum Isolation {
     /// Each read sees the writer's staged batch too: what the store's own
     /// reads see, the read-your-writes contract `Db::read_all` set. Each
     /// read and each scan sees the batch as far as it had come when the
-    /// read began, however long it is and whatever is staged meanwhile. A
-    /// read made inside another's callback is of what that one is of, as
+    /// read began, however long it is and whatever is staged meanwhile: of
+    /// a transaction being staged (`Db::begin`), some writes and not others.
+    /// A read made inside another's callback is of what that one is of, as
     /// under any isolation.
     Dirty,
 }
@@ -796,13 +797,15 @@ pub(super) struct FormsState {
     pub(super) reuse: std::cell::Cell<(u32, u32)>,
     pub(super) forms_off: std::cell::Cell<bool>,
     /// The automatic budget (`Options::scan_cache_auto`) has bound: the
-    /// cache passed it once, and from then on this handle keeps it as a
-    /// budget it was given keeps it.
-    /// But not where `bound_beside` says the forms beside the writer's
-    /// cache bound it, whose own were within the budget: then until none
-    /// stand (`Reader::unbind_cache`).
+    /// cache passed it with no room to grow into, and this handle keeps it
+    /// as a budget it was given keeps it, until the memory leaves room for
+    /// the `bound_at` bytes the cache held then (`Reader::unbind_for_room`).
+    /// Where `bound_beside` says the forms beside the writer's cache bound
+    /// it, whose own were within the budget, it is until none stand
+    /// (`Reader::unbind_cache`).
     pub(super) cache_bound: std::cell::Cell<bool>,
     pub(super) bound_beside: std::cell::Cell<bool>,
+    pub(super) bound_at: std::cell::Cell<usize>,
     /// The automatic budget as this handle has grown it into the room the
     /// partitions leave (`Options::scan_cache_auto_room`), zero until it
     /// has: a handle's own, since each handle's cache is its own and the
@@ -826,6 +829,8 @@ pub(super) struct FormsState {
     pub(super) short_turns: std::cell::Cell<u32>,
     /// When the budget was last held to the memory (`Reader::hold_budget_look`).
     pub(super) credit_looked: std::cell::Cell<Option<std::time::Instant>>,
+    /// And when one that has bound was last looked at (`Reader::bound_look`).
+    pub(super) bound_looked: std::cell::Cell<Option<std::time::Instant>>,
     /// `Shared::tables_landed` as the upkeep thread's pass in flight
     /// pinned its state, and what a table landed under the pin costs
     /// (`MemTable::kept_bytes` of the largest table the state stands on),
@@ -883,7 +888,9 @@ pub(super) struct FormsState {
     /// The writes over forms a settle may still resolve to their cuts, for a
     /// caller's handle out of core: past them the form is dropped
     /// (`Reader::lazy_block`, `HANDLE_EXACT_MOST`), counted from the settle's
-    /// start (`Reader::settle_moved`). `u32::MAX` is no bound.
+    /// start (`Reader::settle_moved`), or from where its faults say that the
+    /// records are not in memory (`Reader::resolves_fault`). `u32::MAX` is no
+    /// bound.
     pub(super) exact_left: std::cell::Cell<u32>,
     /// Forms dropped for a write whose cut was left unresolved.
     pub(super) uncut_dropped: std::cell::Cell<u64>,
@@ -1064,12 +1071,14 @@ impl FormsState {
             forms_off: std::cell::Cell::new(false),
             cache_bound: std::cell::Cell::new(false),
             bound_beside: std::cell::Cell::new(false),
+            bound_at: std::cell::Cell::new(0),
             auto_grown: std::cell::Cell::new(0),
             auto_cut: std::cell::Cell::new(0),
             auto_own: std::cell::Cell::new(0),
             auto_credit: std::cell::Cell::new(false),
             auto_base: std::cell::Cell::new(0),
             credit_looked: std::cell::Cell::new(None),
+            bound_looked: std::cell::Cell::new(None),
             pass_landed: std::cell::Cell::new(0),
             pass_unit: std::cell::Cell::new(0),
             abandon_pinned: std::cell::Cell::new(false),
@@ -1152,6 +1161,8 @@ impl FormsCell {
     }
 }
 
+/// A store, open for writing: the one writer, which also reads
+/// (`Db::reader` makes a handle for another thread).
 pub struct Db {
     pub(super) r: Reader,
     /// The store's writer as a value, lent to every write of its tables'
@@ -2418,6 +2429,10 @@ impl Reader {
     /// that holds no frames (`Options::held_frames` off), where a table is
     /// shared with the handle that writes, or `Options::shared_writers`.
     ///
+    /// Made from inside a read's callback, it moves the handle's own reads:
+    /// those begun after it, until the outermost read ends, are of the store
+    /// as it stood at the write.
+    ///
     /// `value` put to `key` from this handle's thread, beside the writer and
     /// every other handle that writes, with no lock between them. Every read
     /// takes it as it lands, and nothing of it is promised until the store's
@@ -3244,6 +3259,12 @@ impl Reader {
             self.shared
                 .copies_stand
                 .fetch_sub(1, AtomicOrdering::Release);
+        }
+        // And what it said of the writer's cache, which is bound no longer.
+        if half.cache_bound.get() {
+            self.shared
+                .cache_bound_any
+                .store(false, AtomicOrdering::Release);
         }
         // Its forms go uncounted one by one: the store's count of them whole.
         let gone = half.cache_bytes.get();

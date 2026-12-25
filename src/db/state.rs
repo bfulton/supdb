@@ -3193,7 +3193,9 @@ impl<T> RetireList<T> {
 
     /// The bytes of what waits in the list: what a sweep handed over waits
     /// for no pin, and is in `bytes` until the trim thread has freed it.
-    fn waiting(&self) -> usize {
+    /// That is read first: freed between the two, it is in neither, and the
+    /// other way round it would be counted as a pin's.
+    pub(super) fn waiting(&self) -> usize {
         let given = self.given_bytes.load(AtomicOrdering::Relaxed);
         (self.bytes.load(AtomicOrdering::Relaxed)).saturating_sub(given)
     }

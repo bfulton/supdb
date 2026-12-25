@@ -147,6 +147,41 @@ fn the_cache_is_charged_with_what_faulting_reads_waited() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The cache is charged up to a second past the last commit that filed into
+/// its forms and no further: with no writer to give the forms up, the faults
+/// are the compact form's to end. The next commit that files is charged for
+/// what is waited after it.
+#[test]
+fn the_cache_is_charged_for_a_second_past_the_last_commit() {
+    let (d, mut db) = store("reads-fault-rest");
+    db.with_maint(|m| {
+        let step = std::time::Duration::from_nanos(1);
+        let kept = std::time::Duration::from_secs(100);
+        let owed = |m: &Maint| m.shared.fault_ns.load(AtomicOrdering::Relaxed);
+        let wait = |m: &Maint| zfile::ZEvents::add(&m.shared.z.read_waits, 500);
+        m.z_misfit_caches = true;
+        m.z_kept = (u64::MAX, std::time::Duration::ZERO);
+        wait(m);
+        assert!(m.z_faults_are_the_caches(kept), "premise: just filed");
+        assert_eq!((owed(m), m.z_kept.1), (500, kept));
+        wait(m);
+        assert!(m.z_faults_are_the_caches(kept + zselect::S1_PERIOD));
+        assert_eq!(owed(m), 1000, "the second is not over");
+        let over = kept + zselect::S1_PERIOD + step;
+        wait(m);
+        assert!(!m.z_faults_are_the_caches(over));
+        assert_eq!(owed(m), 1000, "a writer at rest");
+        m.shared.upkeep.passes.fetch_add(1, AtomicOrdering::Relaxed);
+        wait(m);
+        assert!(m.z_faults_are_the_caches(over + step), "it filed again");
+        assert_eq!(owed(m), 1500);
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A handle whose scans all go by the merged path, no partition there to
 /// hang blocks on or the forms off, is one the forms are published for:
 /// its next scan may take the block path.

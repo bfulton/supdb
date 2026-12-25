@@ -4664,6 +4664,16 @@ impl Maint {
                     && !Db::z_on_disk(&self.dir, &s.name)
             })
             .collect();
+        // Whether the builder keeps up with the landings: partitions waiting
+        // by more than its last look left are partitions landed since, and
+        // where that look left any it had not emptied its queue between two
+        // landings. Until it has none waiting it is behind.
+        let (left, behind) = self.z_ahead_queue.get();
+        let waits = due.len();
+        self.z_ahead_queue.set((
+            waits.saturating_sub(1),
+            waits > 0 && (behind || (left > 0 && waits > left)),
+        ));
         // At landing, the oldest first, by the sequence and then the id a
         // partition was made under -- a direct run's partitions all end at
         // sequence zero -- since the page cache gives up its oldest pages
@@ -4777,9 +4787,12 @@ impl Maint {
         // Held back while the writer commits with no read between
         // (`Maint::z_loading`): a form file's bytes are the device's to
         // flush at the next commit's sync, whoever wrote them, and two
-        // builds at once are twice as many in a commit's way.
+        // builds at once are twice as many in a commit's way. Not where the
+        // one falls behind the landings (`Maint::z_ahead_queue`): what
+        // waits leaves the page cache unbuilt, is read back from the device
+        // for its build, and is built under the first reads.
         if self.opts.zpages_ahead_builders() >= 2
-            && !self.z_loading
+            && (!self.z_loading || self.z_ahead_queue.get().1)
             && self.zahead.is_none()
             && self.zbuild.as_ref().is_some_and(|b| b.dormant)
             && self.z_build_room()
@@ -5263,19 +5276,18 @@ impl Maint {
     }
 
     /// The limit's look of a store whose form is not the controller's to
-    /// choose, and which has no tick: at a landing, once a second at most, a reading being half a dozen small files.
+    /// choose, and which has no tick: at a landing, once a second at most
+    /// and none in the second after the open's own reading, a reading being
+    /// half a dozen small files.
     pub(super) fn limit_look(&mut self) {
         if self.z_auto || self.opts.memory_budget.is_some() {
             return;
         }
         let now = std::time::Instant::now();
-        if self
-            .limit_looked
-            .is_some_and(|t| now.duration_since(t) < zselect::S1_PERIOD)
-        {
+        if now.duration_since(self.limit_looked) < zselect::S1_PERIOD {
             return;
         }
-        self.limit_looked = Some(now);
+        self.limit_looked = now;
         let platform = self.shared.budget_of(&self.opts, zfile::Usage::Read);
         self.limit_note(platform.as_ref());
     }

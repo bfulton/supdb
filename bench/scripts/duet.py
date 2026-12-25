@@ -16,7 +16,7 @@ many orders (`cc-layouts.sh`), of which each run takes the next.
 
 `run` takes the tests in one order: the ones that failed last on GitHub, the
 latest first, then `duet-seed.txt`'s, then the rest, the smallest stores
-first. Each is run until a rate of it is slower, or every one is not slower by
+first. Each is run until every rate of it is slower, or not slower by
 MARGIN (a time by its own, TIMES, and printed as the rate it makes), or LOOKS
 is spent. The first test is carried to its end whatever the clock says. One
 after it whose next look cannot come in what is left of the clock, by a run of
@@ -28,7 +28,10 @@ owed is held past the clock, until a test has failed. Exit 1 where a test is
 slower, 2 where one did not run, none came to its end, or a second sitting
 did not measure in more than half its runs what was slower in the first. A test that ends with
 LOOKS spent and a rate not settled fails nothing: it is printed with the loss
-its runs do not rule out and the one they do.
+its runs do not rule out and the one they do, and, where its runs are of two
+shapes or more, with how many are of each. A cell that a side says it has no
+value for (`Row::left_out`) is not measured in that run; one that one build
+alone lacks run after run ends 2.
 
 A loss that is meant is a line of `slower.txt`, and the test is judged as if
 the base were that much slower. `--spent` is the base's copy of that file:
@@ -102,7 +105,7 @@ SPREAD = 0.004
 
 # The passes a duet can time, in the order they are run.
 PASSES = (
-    "scan lag scan-threaded scan-mixed read mixes beside mixes-scrambled load load-put recover multi"
+    "scan lag scan-threaded scan-mixed read read-absent mixes beside mixes-scrambled load load-put recover multi"
 ).split()
 # The suite's others (`Passes::NAMES`, src/run.rs), each with why not.
 # `threads-held` is no name of a pass: it is the threaded mixes a row runs for
@@ -111,6 +114,8 @@ UNTIMED = {
     "read-cold": "it holds the machine to be steady",
     "read-threaded": "its threads contend across cores, and a duet has one",
     "mixes-threaded": "its threads contend across cores, and a duet has one",
+    "memory": "it reads bytes held, and no rate",
+    "beside-paced": "its writer keeps to a clock, whatever its engine could take",
     "ycsb": "its workloads that write sync at each one, which is the device's rate",
 }
 RATE = re.compile(r"(entries|reads|ops|updates)_per_s")
@@ -127,8 +132,13 @@ CPU = re.compile(r" cpu_us_per_op")
 UNPAIRED = re.compile(
     r"^scan-lag updates_per_s|^(beside-rewrite|multi) reads_per_s(_1t)?$|^(lag-burst|beside-rewrite|multi) cpu_"
 )
-# Read off the store and the calls it made: the same at every run of one
-# build, so one that moved is the change's.
+# Read off the store and the calls it made. One build's runs agree on each to
+# within the hundredth that `verdict` lets pass, but for one that follows time:
+# `replayed_log_bytes`. The writer is killed once its last batch is
+# acknowledged, and where a seal is then landing, the log it covers is replayed
+# in one run and not in the next, so the count is of two shapes. A build that
+# loads faster, or whose seals land later, moves how often it is of each. In
+# a row nothing judges it, nor the live table's bytes (`gate::is_record`).
 COUNTS = re.compile(
     r"^load (handed_bytes_per_byte|bytes_on_disk_per_byte)$"
     r"|^recover\S* (\S*read_bytes|replayed_log_bytes|replayed_table_bytes)$"
@@ -190,12 +200,26 @@ def quantity(m):
     return m["workload"] + " " + m["quantity"]
 
 
+# What a row says of a cell one arm's pass has no value for (`Row::left_out`).
+LEFT_OUT = re.compile(r"(\S+ \S+) at \d+, rep \d+: (.*)")
+
+
+class LeftOut(list):
+    """No ratio of a run: `side` alone (0 the base) said it has no value for
+    the quantity, and `why`."""
+
+    def __init__(self, side, why):
+        super().__init__()
+        self.side, self.why = side, why
+
+
 def judged(q):
     return (lower(q) or bool(RATE.search(q))) and not UNPAIRED.search(q)
 
 
 def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
-    """One process of each of `bins` (base, head): {quantity: [log ratio]}.
+    """One process of each of `bins` (base, head): {quantity: [log ratio]}, or
+    a `LeftOut` for one that a side says it has no value for.
 
     Run `i` says which starts first, which takes which place, and where the
     blocks of both lie in memory (`duet::scatter`).
@@ -232,26 +256,32 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
                     stderr=err,
                 )
         ends = [p.wait() for p in procs]
-        got = []
+        got, left = [], []
         for side, end in enumerate(ends):
             d = os.path.join(root, str(places[side]))
             if end:
                 with open(os.path.join(d, "err"), errors="replace") as f:
                     raise DidNotRun(f"{test}: {('base', 'head')[side]} ended {end}: {f.read()[-1500:]}")
             rows = glob.glob(os.path.join(d, "**", "*.json"), recursive=True)
-            ms = [m for r in rows for m in json.load(open(r))["measurements"]]
+            rows = [json.load(open(r)) for r in rows]
+            ms = [m for r in rows for m in r["measurements"]]
+            said = [LEFT_OUT.match(why) for r in rows for who, why in r.get("left_out", ()) if who == arm]
+            left.append({m[1]: m[2] for m in said if m})
             of = {quantity(m): m["samples"] for m in ms if m["arm"] == arm and judged(quantity(m))}
             # The CPU of a load that only makes the test's store is another test's.
             timed = {q.split()[0] for q in of if RATE.search(q)}
             got.append({q: v for q, v in of.items() if not CPU.search(q) or q.split()[0] in timed})
         # What one side's suite does not record is judged on neither, and
-        # `perf` says so.
+        # `perf` says so; what one side has no value for is no ratio.
+        out = {}
         for q in got[0].keys() ^ got[1].keys():
-            if CPU.search(q):
+            lacks = int(q in got[0])
+            if q in left[lacks]:
+                out[q] = LeftOut(lacks, left[lacks][q])
+            if CPU.search(q) or q in left[lacks]:
                 got[0].pop(q, None), got[1].pop(q, None)
         if got[0].keys() != got[1].keys() or not got[0]:
             raise DidNotRun(f"{test}: the two builds measured {sorted(got[0])} and {sorted(got[1])}")
-        out = {}
         for q in sorted(got[0]):
             b, h = got[0][q], got[1][q]
             if len(b) != len(h) or not b:
@@ -323,6 +353,28 @@ def loss(log):
     return 100 * (1 - math.exp(-log))
 
 
+def shapes(runs):
+    """The shapes `runs` fall into, [(how many, their mean)], the lowest first;
+    none where they are of one.
+
+    Runs are of two shapes or more where the narrowest gap between two shapes
+    is wider than the widest shape. A shape has an eighth of the runs or more,
+    and what lies in none is as many at the most.
+    """
+    xs, few = sorted(runs), max(2, math.ceil(len(runs) / 8))
+    gaps = sorted(range(1, len(xs)), key=lambda i: xs[i - 1] - xs[i])
+    best = []
+    for n in range(1, len(gaps) + 1):
+        ends = [0, *sorted(gaps[:n]), len(xs)]
+        parts = [xs[a:b] for a, b in zip(ends, ends[1:])]
+        least = xs[gaps[n - 1]] - xs[gaps[n - 1] - 1]
+        whole = [p for p in parts if len(p) >= few]
+        if least > max(p[-1] - p[0] for p in parts) and len(whole) > max(1, len(best)):
+            if len(xs) - sum(map(len, whole)) <= few:
+                best = whole
+    return [(len(p), statistics.fmean(p)) for p in best]
+
+
 def ruled_out(q, runs):
     """The least loss that `runs` rule out, in logs: the far end of the interval
     `verdict` calls clear by. None for a count, which is judged by its signs.
@@ -347,7 +399,8 @@ def again(sample, slow, over=lambda: False):
         # From the other end of the orders than the first.
         pairs = sample(i + max(LOOKS) // 2)
         for q in left & pairs.keys():
-            got[q].append(statistics.fmean(pairs[q]))
+            if pairs[q]:
+                got[q].append(statistics.fmean(pairs[q]))
         if i + 1 in LOOKS:
             for q in sorted(left):
                 if 2 * len(got[q]) <= i + 1:
@@ -395,7 +448,9 @@ def settle(sample, over, cpu=False, hopeless=lambda made: False):
     """Runs `sample(i)` until every quantity has its verdict or `over()`.
 
     ({quantity: (verdict, mean, runs, what they rule out)}, whether the clock cut it, or None where
-    it was `hopeless` after that many runs, before its next look). The CPU's
+    it was `hopeless` after that many runs, before its next look). One rate
+    slower ends nothing: it may read level in the second sitting, and another
+    that loses has its verdict from this one alone. The CPU's
     verdict is `read` where `cpu` does not ask for one: it ends nothing, holds
     up nothing and fails nothing.
     """
@@ -404,18 +459,19 @@ def settle(sample, over, cpu=False, hopeless=lambda made: False):
         if over():
             return said, True
         for q, pairs in sample(i).items():
-            got.setdefault(q, []).append(statistics.fmean(pairs))
+            got.setdefault(q, []).extend([statistics.fmean(pairs)] if pairs else [])
         if i + 1 in LOOKS:
             for q, runs in got.items():
+                mean = statistics.fmean(runs) if runs else math.nan
                 if CPU.search(q) and not cpu:
-                    said[q] = ("read", statistics.fmean(runs), len(runs), None)
+                    said[q] = ("read", mean, len(runs), None)
                 elif said.get(q, (None,))[0] is None:
-                    said[q] = (verdict(q, runs, i + 1), statistics.fmean(runs), len(runs), ruled_out(q, runs))
-            # One rate slower is the test's verdict; not slower takes them all.
-            if all(v[0] for v in said.values()) or any(v[0] == "slower" for v in said.values()):
+                    said[q] = (verdict(q, runs, i + 1), mean, len(runs), ruled_out(q, runs))
+            if all(v[0] for v in said.values()):
                 break
         if i + 1 < max(LOOKS) and hopeless(i + 1):
-            return said, None
+            # With a rate slower the test has a verdict, and is not passed over.
+            return said, False if any(v[0] == "slower" for v in said.values()) else None
     return said, False
 
 
@@ -594,6 +650,10 @@ def perf(a, sample=run, pause=time.sleep):
     def allowed(test, q):
         return sum(d.log for d in meant(a.declared, test, q))
 
+    # The runs in which one side alone had no value for a cell: which side,
+    # and what it said.
+    alone = {}
+
     def runs_of(test, ran):
         # Against a base slower by what the change declares. `ran` is given
         # each rate's runs in their order.
@@ -602,7 +662,10 @@ def perf(a, sample=run, pause=time.sleep):
             got = sample([build(a.base, i), build(a.head, i)], test, a.cpu, i)
             lengths.ran(test, time.time() - at)
             for q, xs in got.items():
-                ran.setdefault(q, []).append(statistics.fmean(xs))
+                if isinstance(xs, LeftOut):
+                    alone.setdefault((test, q), []).append((xs.side, xs.why))
+                else:
+                    ran.setdefault(q, []).append(statistics.fmean(xs))
             return {q: [x - allowed(test, q) for x in xs] for q, xs in got.items()}
 
         return pairs
@@ -619,6 +682,8 @@ def perf(a, sample=run, pause=time.sleep):
 
     def shown(test, q, m):
         own = allowed(test, q)
+        if math.isnan(m):
+            return "not measured"
         return percent(m + own) + (f" of {percent(own)} declared" if own else "")
 
     done, slower, once, unsettled, cut = [], [], [], [], None
@@ -674,11 +739,11 @@ def perf(a, sample=run, pause=time.sleep):
         rates = {q.split()[0] for q in said if RATE.search(q)}
         if any(w not in spun and judged(w + " cpu_us_per_op") for w in rates):
             bare.append(test)
-        unsettled += [(test, q, v) for q, v in said.items() if v[0] is None]
+        unsettled += [(test, q, v, shapes(ran.get(q, []))) for q, v in said.items() if v[0] is None]
         word = "slower?" if slow else "ok" if all(v[0] for v in said.values()) else "not settled"
         cells = ", ".join(f"{q} {shown(test, q, m)}" for q, (_, m, *_) in said.items())
-        for q, (_, m, *_) in said.items():
-            for d in meant(a.declared, test, q):
+        for q, (_, m, n_runs, _) in said.items():
+            for d in meant(a.declared, test, q) if n_runs else ():
                 came[d].append(m + allowed(test, q))
         runs = max(v[2] for v in said.values())
         print(f"{word:11} {test}  {runs} runs, {time.time() - at:.0f} s: {cells}", flush=True)
@@ -706,7 +771,9 @@ def perf(a, sample=run, pause=time.sleep):
         print(f"perf: NO VERDICT, and it failed a run lately: {test}")
         if os.environ.get("GITHUB_ACTIONS"):
             print(f"::warning title=perf: no verdict::{test} failed a run lately, and the clock left it none")
-    for test, q, (_, m, n, out) in unsettled:
+    # Cells one build has no value for, run after run, where the other has one.
+    lost = []
+    for test, q, (_, m, n, out), of in unsettled:
         # Rounded up, so that it claims no more than the runs say.
         rest = f"one of {math.ceil(10 * loss(out)) / 10:.1f}% is" if out is not None else "nor any other"
         past = " past the declared" if allowed(test, q) else ""
@@ -714,6 +781,19 @@ def perf(a, sample=run, pause=time.sleep):
             f"perf: not settled after {n} runs, a loss of {loss(margin(q)):.0f}%{past} not ruled out, {rest}: "
             f"{test} {q} {shown(test, q, m)}"
         )
+        if of:
+            said = ", ".join(f"{k} runs about {percent(x)}" for k, x in of)
+            print(f"{'':11} {q} is of {len(of)} shapes: {said}")
+        said = alone.get((test, q), [])
+        sides = [side for side, _ in said]
+        if sides:
+            n_of = [sides.count(side) for side in (0, 1)]
+            print(f"{'':11} {q} had no value on one side alone: the base's in {n_of[0]} runs, the head's in {n_of[1]}")
+            for side, why in sorted(set(said)):
+                print(f"{'':11} {q}: {('the base', 'the head')[side]} in {said.count((side, why))} runs, {why}")
+            # Which side it is, is a coin's to say where the two are alike.
+            if min(flipped([sign * (2 * side - 1) for side in sides]) for sign in (1, -1)) < CHANCE:
+                lost.append((test, q, ("base", "head")[n_of[1] > n_of[0]]))
     for test, slow in once:
         print(f"perf: slower in one sitting and not in the next: {test} {', '.join(slow)}")
     for _, test, slow in owed:
@@ -739,12 +819,14 @@ def perf(a, sample=run, pause=time.sleep):
         return 1
     for test, q in unheld:
         print(f"perf: slower in one sitting and not measured in the next: {test} {q}", file=sys.stderr)
-    if unheld:
+    for test, q, side in lost:
+        print(f"perf: the {side} alone has no value, run after run: {test} {q}", file=sys.stderr)
+    if unheld or lost:
         return 2
     # Last, so that a green run is read by what it judged.
     # Every test is one of the three: what the clock gave no end, cut in its
     # runs, passed over or not begun, is counted by what it lacks.
-    open_ones = len({t for t, _, _ in unsettled})
+    open_ones = len({t for t, *_ in unsettled})
     print(
         f"perf: green: of {len(tests)} tests {len(done) - open_ones} settled, "
         f"{open_ones} ended unsettled, {len(none)} cut by the clock"
@@ -834,6 +916,11 @@ def self_test():
         assert thin == (set() if second else {kept}), (some, thin)
         assert {q: (round(m, 9), n) for q, (m, n) in got.items()} == second, (some, got)
     assert again(at(()), [kept]) == ({}, {kept})
+    # Half the runs is not more than half, and a rate measured at every one and
+    # not settled was measured.
+    halves = lambda i: {kept: [0.02 if i % 4 else -0.1]} if i % 2 else {}
+    assert again(halves, [kept]) == ({}, {kept})
+    assert again(lambda i: {"a ops_per_s": [0.5 * (-1) ** i]}, ["a ops_per_s"]) == ({}, set())
     # A rate some runs lack is judged by those that have it.
     assert [look([0.0] * n) for n in (18, 24, 27)] == [LOOKS[18], LOOKS[18], LOOKS[27]]
     some = lambda i: {"a ops_per_s": [0.0]} | ({"b ops_per_s": [-0.1 + i % 2 / 100]} if i % 10 else {})
@@ -844,6 +931,16 @@ def self_test():
     mixed = lambda i: {"a ops_per_s": [-0.1], "b ops_per_s": [0.02 if i % 40 in range(20, 23) else -0.1], "c ops_per_s": [0.0]}
     assert sorted(again(mixed, ["a ops_per_s", "b ops_per_s", "c ops_per_s"])[0]) == ["a ops_per_s", "b ops_per_s"]
     assert list(again(mixed, ["a ops_per_s", "b ops_per_s", "c ops_per_s"], lambda: True)[0]) == ["a ops_per_s"]
+    # Runs of two shapes and of three, a stray one beside them, and of one.
+    drawn = lambda *at: [x + rng.gauss(0, 0.005) for x in at]
+    assert [n for n, _ in shapes(drawn(*[-0.3] * 13, *[0.0] * 27))] == [13, 27]
+    assert [n for n, _ in shapes(drawn(*[-0.3] * 9, *[0.0] * 20, *[0.3] * 10, 2.0))] == [9, 20, 10]
+    assert shapes([0.0, -0.02] * 20) == [(20, -0.02), (20, 0.0)]
+    assert [n for n, _ in shapes([0.0] * 9 + [0.3] * 9 + [2.0] * 9)] == [9, 9, 9]
+    # Three runs of forty are no shape, nor two where a third lie in none.
+    assert not shapes([-0.3] * 3 + [0.0] * 37) and not shapes([-9.0] * 8 + [9.0] * 8 + list(range(8)))
+    assert not shapes([]) and not shapes([0.0] * 40) and not shapes([0.0] * 38 + [-0.3, 0.3])
+    assert not any(shapes([rng.gauss(0, 0.1) for _ in range(40)]) for _ in range(500))
     # The CPU of every thread is taken, and has a rate's rule where it is judged.
     assert judged("scan cpu_us_per_op") and judged("scan cpu_us_per_op_3t")
     assert not judged("beside-rewrite cpu_us_per_op") and not judged("lag-burst cpu_us_per_op_upd1pct")
@@ -863,11 +960,24 @@ def self_test():
         rs = f.read()
     names = re.search(r"pub const NAMES: \[&'static str; \d+\] = \[(.*?)\];", rs, re.S).group(1)
     names = [n.strip() for n in names.split(",") if n.strip()]
-    names = [n[1:-1] if n[0] == '"' else re.search(rf'pub const {n}: &str = "(.*?)";', rs).group(1) for n in names]
+
+    def constant(name):
+        # A name of run.rs's own, or of the module it is taken from.
+        module, _, name = name.rpartition("::")
+        with open(beside(f"../src/{module or 'run'}.rs")) as f:
+            return re.search(rf'pub const {name}: &str = "(.*?)";', f.read()).group(1)
+
+    names = [n[1:-1] if n[0] == '"' else constant(n) for n in names]
     assert not set(PASSES) & set(UNTIMED)
+    # How a row says it has no value for a cell, as `LEFT_OUT` reads it.
+    assert '"{SNAPSHOT_HOLD} {q}"' in rs and '"{cell} at {size}, rep {rep}: {why}"' in rs
+    assert LEFT_OUT.match(f"{kept} at 10000, rep 1: the snapshot kept less than nothing").groups() == (
+        kept,
+        "the snapshot kept less than nothing",
+    )
     assert sorted(names) == sorted([*PASSES, *UNTIMED]), f"the suite's passes and the duet's: {names}"
     with open(beside("../src/engines.rs")) as f:
-        assert {"supdb", "supdb-ingest", "supdb-heldnoframes"} <= set(roster(f.read()))
+        assert {"supdb", "supdb-nosync", "supdb-ingest", "supdb-heldnoframes"} <= set(roster(f.read()))
     try:
         roster("no roster")
         raise AssertionError("a source with no roster was read as one")
@@ -925,7 +1035,7 @@ def self_test():
         return 0
     # The whole of it over stand-in builds: a row a run, at a rate of theirs.
     with tempfile.TemporaryDirectory() as d:
-        def stand_in(name, rate, code=0, cpu=None, more=False, workload="scan", quantity="entries_per_s"):
+        def stand_in(name, rate, code=0, cpu=None, more=False, workload="scan", quantity="entries_per_s", held=None):
             path = os.path.join(d, name)
             with open(path, "w") as f:
                 f.write(
@@ -937,7 +1047,11 @@ def self_test():
                     f"if {cpu}: m += [dict(m[0], quantity='cpu_us_per_op', samples=[{cpu}, {cpu}])]\n"
                     f"if {cpu}: m += [dict(m[1], workload='load')]\n"
                     f"if {more}: m += [dict(m[0], workload='load')]\n"
-                    "json.dump({'measurements': m}, open(a[a.index('--out') + 1] + '/r.json', 'w'))\n"
+                    f"held, out = {held!r}, []\n"
+                    "if held in ('supdb', 'lmdb'): out = [(held, 'snapshot-hold kept_disk_bytes_per_byte at 10000, rep 1: why')]\n"
+                    "elif held is not None: m += [dict(m[0], workload='snapshot-hold', "
+                    "quantity='kept_disk_bytes_per_byte', samples=[held] * 2)]\n"
+                    "json.dump({'measurements': m, 'left_out': out}, open(a[a.index('--out') + 1] + '/r.json', 'w'))\n"
                 )
             os.chmod(path, 0o755)
             return path
@@ -1001,6 +1115,44 @@ def self_test():
         # A rate one side alone measured is a run that did not compare them.
         code, said = go(a, stand_in("more", 100, more=True), "supdb:scan:10000")
         assert code == 2 and "the two builds measured" in said, said
+        # A cell that one side says it has no value for is not measured in that
+        # run, and the rest is; one it lacks and does not say so is an error.
+        kept_one, left = stand_in("kept", 100, held=1.0), stand_in("left", 100, held="supdb")
+        for side, bins in enumerate(((left, kept_one), (kept_one, left))):
+            got = run(bins, "supdb:lag:10000", 0, 0)
+            assert got == {"scan entries_per_s": [0.0, 0.0], kept: []}, got
+            assert (got[kept].side, got[kept].why) == (side, "why"), vars(got[kept])
+        assert run((left, left), "supdb:lag:10000", 0, 0) == {"scan entries_per_s": [0.0, 0.0]}
+        for silent in (a, stand_in("others", 100, held="lmdb")):
+            code, said = go(silent, kept_one, "supdb:lag:10000")
+            assert code == 2 and "the two builds measured" in said, said
+
+        # Lacking now on one side and now on the other it is judged by the runs
+        # that have it, and is no verdict where those are half or fewer.
+        def lacking(some, side, shift=0.0):
+            has = lambda i: {kept: LeftOut(side(i), f"of {side(i)}") if i % 40 in some else [shift]}
+            return lambda bins, test, cpu, i: {"scan entries_per_s": [0.0]} | has(i)
+
+        turns = lambda i: i // 2 % 2
+        code, said = go(a, b, "supdb:lag:10000", sample=lacking(range(0, 40, 3), turns))
+        assert code == 0 and "1 settled, 0 ended unsettled" in said, said
+        assert go(a, b, "supdb:lag:10000", sample=lacking(range(0, 40, 3), turns, -0.1))[0] == 1
+        code, said = go(a, b, "supdb:lag:10000", sample=lacking(range(40), turns), declared=losses(f"supdb:lag:*\t{kept}\t-5.0%\twhy"))
+        assert code == 0 and "0 settled, 1 ended unsettled" in said and f"{kept} not measured" in said, said
+        assert "on one side alone: the base's in 20 runs, the head's in 20" in said and "nan" not in said, said
+        assert f"{kept}: the base in 20 runs, of 0\n" in said and f"{kept}: the head in 20 runs, of 1\n" in said, said
+        # Where it is one build that lacks it every time, the two are not compared.
+        for side, name in enumerate(("base", "head")):
+            code, said = go(a, b, "supdb:lag:10000", sample=lacking(range(40), lambda i: side))
+            assert code == 2 and f"perf: the {name} alone has no value, run after run: supdb:lag:10000 {kept}" in said, said
+        # Twice the bytes is a loss, by the runs that have them where every
+        # other lacks them too, on either side by turns.
+        for sample, bins in (
+            (run, [stand_in(f"held{v}", 100, held=v) for v in (1.0, 2.0)]),
+            (lambda *of: {"scan entries_per_s": [0.0], kept: LeftOut(of[3] // 2 % 2, "why") if of[3] % 2 else [-0.5]}, (a, b)),
+        ):
+            code, said = go(*bins, "supdb:lag:10000", sample=sample)
+            assert code == 1 and f"SLOWER supdb:lag:10000 {kept}" in said, said
         # Twice the time is a loss, where twice a rate is a gain.
         said = {}
         for q in ("open_ms", "entries_per_s"):
@@ -1021,6 +1173,28 @@ def self_test():
 
         code, said = go(a, b, "supdb:scan:10000", sample=stretch)
         assert code == 0 and "slower in one sitting and not in the next: supdb:scan:10000" in said, said
+        # A rate slower ends no sitting: another that loses, not settled by
+        # then, has its verdict and its second sitting, where the first was luck.
+        ran.clear()
+
+        def beside_luck(bins, test, cpu, i):
+            ran.append(i)
+            wide = 0.11 if len(ran) <= 18 else 0.02
+            return {
+                "scan entries_per_s": [-0.05 + len(ran) % 2 / 100 if len(ran) <= 27 else 0.0],
+                "scan ops_per_s": [-0.1 + wide * (-1) ** len(ran)],
+            }
+
+        code, said = go(a, b, "supdb:scan:10000", sample=beside_luck)
+        assert code == 1 and "SLOWER supdb:scan:10000 scan ops_per_s" in said, said
+        assert "SLOWER supdb:scan:10000 scan entries_per_s" not in said, said
+        # With one slower it has a verdict, and is not passed over for a test
+        # that fits; nor does the clock take the verdict from it.
+        settling = lambda i: {"a ops_per_s": [-0.1 + i % 2 / 100], "b ops_per_s": [0.5 * (-1) ** i]}
+        for over, hopeless in ((lambda: False, lambda made: made >= 18), (lambda: False, lambda made: False)):
+            said, stopped = settle(settling, over, hopeless=hopeless)
+            assert said["a ops_per_s"][0] == "slower" and said["b ops_per_s"][0] is None and stopped is False, said
+        assert settle(lambda i: {"b ops_per_s": [0.5 * (-1) ** i]}, lambda: False, hopeless=lambda made: True)[1] is None
         # What the second sitting does not measure is not green.
         for second in ((0, 1), ()):
             ran.clear()
@@ -1037,7 +1211,7 @@ def self_test():
         five = lambda *_: {"scan entries_per_s": [rng.gauss(-0.05, 0.02)]}
         assert sum(go(a, b, "supdb:scan:10000", sample=five)[0] for _ in range(50)) == 50
         # A rate not settled is named beside one that was slower.
-        both = lambda *_: dict(five(), **{"scan ops_per_s": [rng.gauss(0.0, 0.5)]})
+        both = lambda bins, test, cpu, i: dict(five(), **{"scan ops_per_s": [0.5 * (-1) ** i]})
         code, said = go(a, b, "supdb:scan:10000", sample=both)
         assert code == 1 and re.search(r"not ruled out, one of [\d.]+% is: supdb:scan:10000 scan ops_per_s", said), said
         # Declared, it passes, and a build that loses twice as much does not;
@@ -1236,6 +1410,12 @@ def self_test():
         grew = lambda bins, test, cpu, i: {"load bytes_on_disk_per_byte": [-0.05 if i % 5 < 3 else 0.05]}
         code, said, got = claims(grew)
         assert code == 0 and "a loss of 3% not ruled out, nor any other: " in said and not got, said
+        # Runs of two shapes that settle nothing are counted by shape, in the
+        # rate's own percent and not in what is past the declared.
+        two = lambda bins, test, cpu, i: {"scan ops_per_s": [math.log(0.7 if i % 2 else 1.1)]}
+        code, said, got = claims(two, losses("supdb:scan:*\tscan ops_per_s\t-5.0%\twhy"))
+        assert code == 0 and "scan ops_per_s is of 2 shapes: 20 runs about -30.0%, 20 runs about +10.0%\n" in said, said
+        assert "shapes" not in claims(wild)[1]
         # A smaller size of a pass says nothing against a larger's being short,
         # and a larger size's length nothing of a smaller one's.
         small = "supdb:lag:10000"

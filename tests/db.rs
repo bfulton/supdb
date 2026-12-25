@@ -11891,6 +11891,7 @@ fn a_rotation_reads_one_page_of_the_spare_it_takes() {
     // The spare's head as a store that ran longer leaves it: written back
     // and out of the page cache.
     {
+        common::reads_landed(&spare);
         let f = std::fs::File::open(&spare).unwrap();
         f.sync_all().unwrap();
         // SAFETY: a hint on an open descriptor.
@@ -21019,6 +21020,91 @@ fn scan_path_arms() -> [(&'static str, Options); 5] {
     ]
 }
 
+/// Every scan path over keys in every state each source can hold them in: a
+/// partition, three level-0 pieces, a frozen table and the live one, each
+/// without the key, with a value of it, with its delete, or with its delete
+/// and a value after it, so 4,096 keys, and a few past them that leave each
+/// source ending at a key of its own. A source's record is read once for its
+/// delete and its values both, and which sources hold a scan's next key is
+/// settled in one look at each, so what a key's sources answer is held to the
+/// model for every one of them.
+#[test]
+fn a_scan_reads_a_key_in_every_state_of_every_source() {
+    const SOURCES: u32 = 6;
+    let states = 4u32.pow(SOURCES);
+    let key = |k: u32| format!("key-{k:05}");
+    // Some values lie in a block and the others in line with their record.
+    let val = |k: u32, s: u32| {
+        let len = if (k + s).is_multiple_of(5) { 300 } else { 12 };
+        format!("{k:05}-{s}{}", "x".repeat(len))
+    };
+    for (name, opts) in scan_path_arms() {
+        let d = scratch(&format!("every-state-{name}"));
+        let mut db = Db::create(
+            &d,
+            Options {
+                seal_bytes: 1 << 30,
+                l0_trigger: 1000,
+                direct_ingest: false,
+                ..opts
+            },
+        )
+        .unwrap();
+        let mut m = ScanModel::default();
+        for s in 0..SOURCES {
+            for k in 0..states {
+                let state = k / 4u32.pow(s) % 4;
+                if state >= 2 {
+                    m.delete(&mut db, &key(k));
+                }
+                if state % 2 == 1 {
+                    m.append(&mut db, &key(k), &val(k, s));
+                }
+            }
+            for k in states..states + 2 * (SOURCES - s) {
+                m.append(&mut db, &key(k), &val(k, s));
+            }
+            db.commit().unwrap();
+            match s {
+                0 => {
+                    db.flush().unwrap();
+                    m.flushed();
+                }
+                1..=3 => {
+                    db.seal().unwrap();
+                    db.settle().unwrap();
+                }
+                4 => {
+                    db.hold_seal_landing(true);
+                    db.seal().unwrap();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            db.levels(),
+            (1, 3),
+            "{name}: premise: a partition, three pieces"
+        );
+        assert!(db.in_flight().0, "{name}: premise: a frozen table");
+        let visited = m.visited();
+        let r = db.reader().unwrap();
+        for (who, r) in [("the writer", &*db), ("a handle", &r)] {
+            let state = format!("{name}: {who}");
+            m.compare_scan(r, &visited, b"", usize::MAX, &state);
+            for k in (0..states).step_by(3) {
+                for limit in [1, 2, 9] {
+                    m.compare_scan(r, &visited, key(k).as_bytes(), limit, &state);
+                }
+            }
+        }
+        db.hold_seal_landing(false);
+        drop(r);
+        drop(db);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
 /// The writer's snapshot holds the live table's keys alone over the
 /// frozen table's own as its base, so the landing that seals the frozen
 /// table keeps it with the base dropped: the writer's first scan after
@@ -21736,18 +21822,27 @@ fn a_freeze_past_the_frozen_tables_bytes_waits_for_the_front_to_land() {
 
 /// A store opened with no bound given takes one from the memory
 /// available to the process (`Options::frozen_bytes` at zero): where the
-/// platform says what that is, an eighth of it at most of the machine's,
-/// and no bound where it does not.
+/// platform says what that is, as Linux and macOS do, an eighth of it at most
+/// of the machine's, and no bound where it does not.
 #[test]
 fn the_frozen_tables_bound_is_taken_from_the_memory_available() {
     let d = scratch("frozen-bytes-auto");
     let db = Db::create(&d, common::machine_options()).unwrap();
     let (_, bound) = db.frozen_bytes_held();
-    let total = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
-        let line = m.lines().find(|l| l.starts_with("MemTotal:"))?;
-        let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-        Some(kb * 1024)
-    });
+    let total = if cfg!(target_os = "macos") {
+        let said = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .expect("the machine's memory, by the system's own tool");
+        let total = String::from_utf8_lossy(&said.stdout).trim().parse();
+        Some(total.expect("a count of bytes"))
+    } else {
+        std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
+            let line = m.lines().find(|l| l.starts_with("MemTotal:"))?;
+            let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+            Some(kb * 1024)
+        })
+    };
     match total {
         Some(total) => assert!(
             bound > 0 && bound <= total / 8,

@@ -1,7 +1,6 @@
 //! The forms a reader keeps beside the records -- the overlay's snapshot and
 //! the block cache -- built, brought up to date and given up.
 
-use super::reader_get::blocks_past_lost;
 use super::*;
 
 /// The partition of `parts` table `t`, which stood at place `p`, is over:
@@ -65,7 +64,7 @@ struct Stood {
 /// A cache's budget `grown` past the store's own when that was `was`, now
 /// that it is `own`: less by what the memory the store may have has come
 /// down by since (`Db::limit_moved`), and back when that is. The growth is
-/// kept, since a cache that has bound asks for none again.
+/// kept, since a cache asks for none while it is bound.
 fn grown_under(own: usize, was: usize, grown: usize) -> usize {
     grown.saturating_sub(lost_since(own, was))
 }
@@ -488,10 +487,7 @@ impl Reader {
                         .collect();
                     for slot in filed {
                         let key = st.mem.key_of(st.mem.entry(slot as usize));
-                        let (b, cut) = self.cache_owner_of(seg, key, 0);
-                        if cut == LAZY_CUT {
-                            blocks_past_lost(seg, key, &mut t.unplaced);
-                        }
+                        let (b, cut) = self.filed_owner(seg, key, &mut t.unplaced);
                         if let Some(list) = t.added.get_mut(b) {
                             list.push((slot, cut));
                         }
@@ -2223,7 +2219,7 @@ impl Reader {
             .bytes
             .load(AtomicOrdering::Relaxed);
         let over = self.shared.own().forms_over.load(AtomicOrdering::Relaxed);
-        retired + over > most && self.pins_hold_past(most, retired, over)
+        retired + over > most && self.pins_hold_past(most, over)
     }
 
     /// `held_forms_past` once the counts are past `most`: whether they are
@@ -2231,9 +2227,8 @@ impl Reader {
     /// line, being asked at every write filed.
     #[cold]
     #[inline(never)]
-    fn pins_hold_past(&self, most: usize, retired: usize, over: usize) -> bool {
-        let given = &self.shared.retired_forms.given_bytes;
-        let kept = retired.saturating_sub(given.load(AtomicOrdering::Relaxed));
+    fn pins_hold_past(&self, most: usize, over: usize) -> bool {
+        let kept = self.shared.retired_forms.waiting();
         kept + over > most && (kept > most || self.shared.readers.a_caller_stands())
     }
 
@@ -3506,6 +3501,14 @@ impl Reader {
         list.dedup_by_key(|e| (e.0, e.1));
     }
 
+    /// When a look at the memory was made, for the asks of the period after
+    /// it to go by: never, in a store that is counted (`Options::idle_sleep`
+    /// off), which so looks at each ask, since how many fall within a period
+    /// follows the machine.
+    fn looked_at(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        self.opts.idle_sleep.then_some(now)
+    }
+
     /// Whether the fill may build the blocks its settle filed into
     /// (`SettleRoom`): the group's file refaults read at most every
     /// `SETTLE_ROOM_PERIOD` -- from the platform, or the rate a test has
@@ -3543,7 +3546,7 @@ impl Reader {
                 }
             }
             r.refaults = refaults;
-            r.checked = Some(now);
+            r.checked = self.looked_at(now);
             let budget = self.cache_page_budget();
             r.room = r
                 .faulted
@@ -4223,7 +4226,7 @@ impl Reader {
         if looked.is_some_and(|t| now.duration_since(t) < SETTLE_ROOM_PERIOD) {
             return;
         }
-        self.fs().credit_looked.set(Some(now));
+        self.fs().credit_looked.set(self.looked_at(now));
         if let Some(b) = self.shared.budget(&self.opts) {
             self.hold_grown(&b);
         }
@@ -4322,6 +4325,18 @@ impl Reader {
         false
     }
 
+    /// Whether the store's own budget follows the room the memory leaves
+    /// (`Options::scan_cache_auto_room`): one the caller gave does not, nor
+    /// an automatic one of so many bytes but under a test's budget.
+    fn auto_budget_grows(&self) -> bool {
+        let own = self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
+        let seam = || self.opts.inject().and_then(|i| i.budget()).is_some();
+        self.opts.scan_cache_auto_room()
+            && self.opts.scan_cache_bytes == 0
+            && own > 0
+            && (self.opts.scan_cache_auto_bytes() == 0 || seam())
+    }
+
     /// Where the cache has passed the store's own budget: the room the
     /// partitions leave of the page cache's budget given to it, so the
     /// budget holds the cache and what it may grow into, and true where it
@@ -4337,15 +4352,7 @@ impl Reader {
     /// would read the group's files at every few builds.
     pub(super) fn grow_auto_budget(&self) -> bool {
         let own = self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
-        if !self.opts.scan_cache_auto_room()
-            || self.opts.scan_cache_bytes > 0
-            || own == 0
-            || self.cache_binds()
-        {
-            return false;
-        }
-        let seam = self.opts.inject().and_then(|i| i.budget());
-        if seam.is_none() && self.opts.scan_cache_auto_bytes() > 0 {
+        if self.cache_binds() || !self.auto_budget_grows() {
             return false;
         }
         let Some(page_cache) = self.grant_page_budget() else {
@@ -4475,13 +4482,12 @@ impl Reader {
     /// where a test has set one, as the growth reads it. Either way a cache
     /// left over its budget is brought to it by the settle that follows the
     /// look, whose patches shed to the budget while it has not bound
-    /// (`patch_block`), and bind it there. And a budget what stood beside
-    /// the cache bound is looked at for whether anything does
-    /// (`unbind_cache`).
+    /// (`patch_block`), and bind it there. And a budget that has bound is
+    /// looked at for whether what bound it still stands (`bound_look`).
     pub(super) fn hold_budget_look(&self) {
         let fs = self.fs();
-        if fs.bound_beside.get() {
-            self.unbind_cache();
+        if fs.cache_bound.get() {
+            self.bound_look();
         }
         if !fs.auto_credit.get() {
             if fs.auto_grown.get() > 0 {
@@ -4501,7 +4507,7 @@ impl Reader {
                 .get()
                 .is_none_or(|t| now.duration_since(t) >= SETTLE_ROOM_PERIOD)
             {
-                fs.credit_looked.set(Some(now));
+                fs.credit_looked.set(self.looked_at(now));
                 if let Some(b) = self.grant_page_budget() {
                     self.hold_copies_place(b);
                 }
@@ -4581,13 +4587,13 @@ impl Reader {
     }
 
     /// Whether the budget is kept: a budget given from the start, the
-    /// store's own once it has bound.
+    /// store's own while it is bound.
     pub(super) fn cache_binds(&self) -> bool {
         self.opts.scan_cache_bytes > 0 || self.fs().cache_bound.get()
     }
 
     /// Whether forms are built and grown to fit: `forms_to_fit`, or the
-    /// store's own budget once it has bound.
+    /// store's own budget while it is bound.
     pub(super) fn fits(&self) -> bool {
         self.opts.forms_to_fit || self.fs().cache_bound.get() || self.fits_short()
     }
@@ -4600,7 +4606,8 @@ impl Reader {
 
     /// The store's own budget bound, where the cache has passed it: the
     /// tables' claim to completeness dropped, since a shed leaves a block
-    /// with no form, and kept from here on.
+    /// with no form, and kept until the memory leaves room for what the
+    /// cache holds now (`unbind_for_room`).
     ///
     /// The writer's bound within its whole budget, by the forms that stand
     /// beside it, is bound for as long as any do (`unbind_cache`).
@@ -4611,6 +4618,10 @@ impl Reader {
         }
         let within = !self.counted && fs.cache_bytes.get() <= self.whole_budget();
         fs.bound_beside.set(within);
+        // What it holds, or the budget it could not pass where that is more:
+        // a handle is bound by its part with nothing in its cache.
+        fs.bound_at
+            .set(fs.cache_bytes.get().max(self.cache_budget()));
         self.fs().tables_complete.set(false);
         // The writer's tables hold no form for what they shed from here
         // (`Maint::forms_uncovered`); a handle's cache is
@@ -4625,15 +4636,55 @@ impl Reader {
             .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
-    /// A budget bound by what stood beside the cache (`bind_cache`) free
-    /// again where nothing does: the next fill completes the tables.
+    /// Whether what bound the budget still stands: the forms beside the
+    /// cache, or a memory with no room for what the cache held.
     #[cold]
     #[inline(never)]
+    pub(super) fn bound_look(&self) {
+        if self.fs().bound_beside.get() {
+            self.unbind_cache();
+        } else if self.auto_budget_grows() {
+            self.unbind_for_room();
+        }
+    }
+
+    /// A budget bound by what stood beside the cache (`bind_cache`) free
+    /// again where nothing does: the next fill completes the tables.
     fn unbind_cache(&self) {
         if self.others_bytes() > 0 {
             return;
         }
         self.fs().bound_beside.set(false);
+        self.free_bound();
+    }
+
+    /// A budget the memory bound, free again where the memory leaves room
+    /// for what the cache held as it bound and a quarter: with less, the
+    /// fill that follows would bind it at the same place. Read at most once
+    /// a `SETTLE_ROOM_PERIOD` of its own, whatever the look at a budget
+    /// grown has read (`hold_grown_look`); a test's budget at every look.
+    fn unbind_for_room(&self) {
+        let fs = self.fs();
+        if self.opts.inject().and_then(|i| i.budget()).is_none() {
+            let now = std::time::Instant::now();
+            let looked = fs.bound_looked.get();
+            if looked.is_some_and(|t| now.duration_since(t) < SETTLE_ROOM_PERIOD) {
+                return;
+            }
+            fs.bound_looked.set(self.looked_at(now));
+        }
+        let Some(page_cache) = self.grant_page_budget() else {
+            return;
+        };
+        // What it holds is out of the budget read.
+        let budget = page_cache.saturating_add(fs.cache_bytes.get() as u64);
+        let at = fs.bound_at.get();
+        if self.settle_room_bytes(budget) >= (at + at / 4) as i64 {
+            self.free_bound();
+        }
+    }
+
+    fn free_bound(&self) {
         self.fs().cache_bound.set(false);
         if self.slot.is_none() {
             self.shared
@@ -4935,6 +4986,27 @@ impl Reader {
         settled
     }
 
+    /// A settle for a caller's handle whose resolves wait for the device is
+    /// one out of core, whatever the gate says yet: it takes the bound
+    /// (`HANDLE_EXACT_MOST`) once its thread has faulted
+    /// `HANDLE_FAULTS_MOST` times since its first look.
+    #[inline(never)]
+    fn resolves_fault(&self, first: &mut Option<u64>) {
+        if self.fs().exact_left.get() != u32::MAX {
+            return;
+        }
+        let now = zfile::thread_major_faults();
+        #[cfg(test)]
+        let now = Some(now.unwrap_or(0) + super::handle_settles::faults_added());
+        match (*first, now) {
+            (Some(a), Some(b)) if b.saturating_sub(a) >= HANDLE_FAULTS_MOST => {
+                self.fs().exact_left.set(HANDLE_EXACT_MOST);
+            }
+            (None, _) => *first = now,
+            _ => {}
+        }
+    }
+
     /// `pending` settled, its keys in `src`'s arena: the live table's, or
     /// a table frozen since they were read from its log, whose writes
     /// name no live entry (`settle_pending`).
@@ -5059,6 +5131,8 @@ impl Reader {
             [(usize::MAX, 0, None); SETTLE_PLANS];
         let (mut pre, mut at_pre, mut top_pre, mut slot_pre) = (0usize, 0usize, usize::MAX, last);
         let mut planned = 0u64;
+        // The thread's major faults at the first look, a caller's handle's.
+        let mut faults = None;
         for (n, &(ka, kb, _)) in keyed.iter().enumerate() {
             // A resolve out of core is a major fault a key: the ask to
             // give up is heard between them, not after the batch.
@@ -5066,8 +5140,13 @@ impl Reader {
             if n % 64 == 63 && self.understudy {
                 Reader::upkeep_held(&self.shared, 16);
             }
-            if n % 64 == 63 && self.abandon_asked() {
-                return Ok(());
+            if n % 64 == 63 {
+                if self.abandon_asked() {
+                    return Ok(());
+                }
+                if self.slot.is_some() {
+                    self.resolves_fault(&mut faults);
+                }
             }
             if seek_ahead > 0 && np > 0 {
                 while pre < keyed.len() && pre <= n + seek_ahead {
@@ -6340,10 +6419,7 @@ impl Reader {
             if seg.below_lo(key) || seg.hi.as_ref().is_some_and(|h| key >= h.as_slice()) {
                 continue;
             }
-            let (b, cut) = self.cache_owner_of(seg, key, 0);
-            if cut == LAZY_CUT {
-                blocks_past_lost(seg, key, &mut unplaced);
-            }
+            let (b, cut) = self.filed_owner(seg, key, &mut unplaced);
             added[b].push((slot, cut));
         }
         let filed = added.iter().map(Vec::len).sum();
