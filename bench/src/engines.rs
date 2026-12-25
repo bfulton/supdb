@@ -13282,14 +13282,28 @@ mod tests {
             let items: Vec<(&[u8], &[u8])> = keys.iter().map(|k| (&k[..], &val[..])).collect();
             e.write_batch(&items).unwrap();
         };
-        // One table frozen at a time, its seal's landing held for a while.
+        // One table frozen at a time, its seal held until the writer has
+        // parked for its room, which only a handle's thread can see and end.
         let mut e = supdb_with(&root.join("frozen"), |o| {
+            o.sync = supdb::SyncPolicy::EveryN(u32::MAX);
             o.seal_bytes = 1 << 20;
             o.seal_max_pct = 0;
             o.frozen_bytes = 1;
         });
-        let hold = Instant::now() + Duration::from_millis(300);
-        e.db.as_ref().unwrap().hold_seal_landing_until(hold);
+        e.db.as_ref().unwrap().hold_seal_landing(true);
+        let handle = e.db.as_ref().unwrap().reader().unwrap();
+        let lifter = std::thread::spawn(move || {
+            let parks = || handle.wake_counts().room.0;
+            // Half a minute at most, so that a writer that never parks has an
+            // end, and the test its own words for it.
+            let parked = (0..30_000).any(|_| {
+                std::thread::sleep(Duration::from_millis(1));
+                parks() > 0
+            });
+            std::thread::sleep(Duration::from_millis(5));
+            handle.lift_landing_holds_from_handle();
+            parked
+        });
         let waits = |e: &Supdb| e.db.as_ref().unwrap().seal_waits();
         for i in 0.. {
             assert!(i < 1_000, "no commit waited on the frozen bytes");
@@ -13298,23 +13312,28 @@ mod tests {
                 break;
             }
         }
+        assert!(
+            lifter.join().unwrap(),
+            "the hold ended with no writer parked"
+        );
         let w = waits(&e);
         assert!(w.frozen_byte_wait_ns > 1_000_000, "{w:?}");
         assert_eq!(e.db.as_ref().unwrap().upkeep_counts()[5], 0, "none held");
         assert_eq!(stall(&e), w.join_wait_ns / 1_000);
-        // Commits beside scans, which hold for the thread that files them.
+        // Commits beside scans over a store with partitions, each of which
+        // holds for the thread that files it, if only for as long as it takes
+        // to find the thread done: a disk slower than the thread too brings
+        // the holds to a microsecond, a commit at a time.
         let mut e = supdb_with(&root.join("held"), |_| {});
-        for i in 0..20 {
-            write(&mut e, i * 1_000, 1_000);
-        }
-        e.sync().unwrap();
+        write(&mut e, 0, 20_000);
+        e.db.as_mut().unwrap().flush().unwrap();
         let held = |e: &Supdb| e.db.as_ref().unwrap().upkeep_counts()[5];
-        for i in 0.. {
-            assert!(i < 1_000, "no commit held for the upkeep thread");
-            e.range(b"0", 20_000).unwrap();
-            for j in 0..3 {
-                write(&mut e, (i * 3 + j) * 1_000, 1_000);
-            }
+        for i in 1.. {
+            assert!(i < 1_000, "a thousand holds took no microsecond");
+            e.range(b"0", 1).unwrap();
+            write(&mut e, 0, 1_000);
+            let commits_held = e.db.as_ref().unwrap().upkeep_counts()[4];
+            assert_eq!(commits_held, i, "a commit did not hold");
             if held(&e) > 0 {
                 break;
             }
