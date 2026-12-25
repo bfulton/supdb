@@ -4,17 +4,26 @@
 //! rep after the warmup. The child is this crate's own binary, `bench
 //! one-pass SPEC`, so the test runs it as `run` does.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
+
+mod common;
+
+/// A cell's workload, arm, size and quantity.
+type Cell = (String, String, Option<u64>, String);
+
+/// A cell's workload, arm and quantity.
+fn parts(k: &Cell) -> (&str, &str, &str) {
+    (&k.0, &k.1, &k.3)
+}
 
 fn bench() -> Command {
     Command::new(env!("CARGO_BIN_EXE_bench"))
 }
 
-type Keys = std::collections::BTreeMap<(String, String, Option<u64>, String), usize>;
-
-/// The row a run wrote under `out`, by its cells (`keys_of`).
-fn row_keys(out: &Path) -> Keys {
+/// The row a run wrote under `out`, and the samples of each of its cells.
+fn row_keys(out: &Path) -> (serde_json::Value, BTreeMap<Cell, usize>) {
     let dir = out.join("quick");
     let mut rows: Vec<_> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("no rows under {}: {e}", dir.display()))
@@ -22,72 +31,24 @@ fn row_keys(out: &Path) -> Keys {
         .collect();
     assert_eq!(rows.len(), 1, "one row under {}: {rows:?}", dir.display());
     let text = std::fs::read_to_string(rows.remove(0)).unwrap();
-    keys_of(&serde_json::from_str(&text).unwrap())
-}
-
-/// A row's (workload, arm, size, quantity) to its sample count, a rep whose
-/// cell the row names among what it left out counted with the samples: what a
-/// snapshot kept has no value where two rewrites alike grew the store apart,
-/// which a pass can meet and the next not. A cell missing without a word is
-/// not here.
-fn keys_of(row: &serde_json::Value) -> Keys {
-    let mut keys = Keys::new();
-    for m in row["measurements"].as_array().unwrap() {
-        let key = (
-            m["workload"].as_str().unwrap().to_string(),
-            m["arm"].as_str().unwrap().to_string(),
-            m["size"].as_u64(),
-            m["quantity"].as_str().unwrap().to_string(),
-        );
-        let had = keys.insert(key, m["samples"].as_array().unwrap().len());
-        assert_eq!(had, None, "one cell twice in a row");
-    }
-    for left in row["left_out"].as_array().into_iter().flatten() {
-        // "WORKLOAD QUANTITY at SIZE, rep REP: WHY"; what the row says of an
-        // arm it left out whole is of no cell.
-        let said = left[1].as_str().unwrap();
-        let cell = said.split_once(", rep ").and_then(|(cell, _)| {
-            let (cell, size) = cell.split_once(" at ")?;
-            let (workload, quantity) = cell.split_once(' ')?;
-            Some((workload, quantity, size.parse().ok()?))
-        });
-        if let Some((workload, quantity, size)) = cell {
-            let arm = left[0].as_str().unwrap().to_string();
-            let key = (workload.to_string(), arm, Some(size), quantity.to_string());
-            *keys.entry(key).or_default() += 1;
-        }
-    }
-    keys
-}
-
-/// A cell a row says it has no value for is one of the row's, and one it
-/// lacks without a word is not.
-#[test]
-fn a_cell_named_among_those_left_out_is_one_of_the_rows() {
-    let row = |samples: &[f64], left: serde_json::Value| {
-        let cell = |quantity: &str, samples: &[f64]| {
-            serde_json::json!({
-                "workload": "snapshot-hold", "arm": "supdb", "size": 10000,
-                "quantity": quantity, "samples": samples,
-            })
-        };
-        let mut all = vec![cell("kept_memory_bytes_per_byte", &[1.0])];
-        all.extend((!samples.is_empty()).then(|| cell("kept_disk_bytes_per_byte", samples)));
-        keys_of(&serde_json::json!({"measurements": all, "left_out": left}))
-    };
-    let named = |rep: u32| {
-        let cell = "snapshot-hold kept_disk_bytes_per_byte at 10000";
-        serde_json::json!(["supdb", format!("{cell}, rep {rep}: grew it apart")])
-    };
-    let whole = row(&[1.0], serde_json::json!([]));
-    assert_eq!(whole.len(), 2);
-    assert_eq!(row(&[], serde_json::json!([named(1)])), whole, "named");
-    let without = row(&[], serde_json::json!([]));
-    assert_ne!(without, whole, "without a word");
-    let arm = serde_json::json!([["lmdb", "a key of 600 bytes is past what it takes"]]);
-    assert_eq!(row(&[], arm), without, "an arm's word is of no cell");
-    let two = row(&[1.0, 2.0], serde_json::json!([]));
-    assert_eq!(row(&[1.0], serde_json::json!([named(2)])), two, "a rep's");
+    let row: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let cells = row["measurements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                (
+                    m["workload"].as_str().unwrap().to_string(),
+                    m["arm"].as_str().unwrap().to_string(),
+                    m["size"].as_u64(),
+                    m["quantity"].as_str().unwrap().to_string(),
+                ),
+                m["samples"].as_array().unwrap().len(),
+            )
+        })
+        .collect();
+    (row, cells)
 }
 
 fn run_quick(out: &Path, mode: &str) {
@@ -111,8 +72,11 @@ fn a_pass_in_its_own_process_answers_the_row_the_pass_in_this_one_does() {
     let one = root.join("one");
     run_quick(&fresh, "--fresh-process");
     run_quick(&one, "--one-process");
-    let a = row_keys(&fresh);
-    let b = row_keys(&one);
+    let (of_a, mut a) = row_keys(&fresh);
+    let (of_b, mut b) = row_keys(&one);
+    // What a rep is without by the machine's doing, the row says.
+    common::count_said(&mut a, &of_a, &b, parts);
+    common::count_said(&mut b, &of_b, &a, parts);
     assert!(
         a.keys()
             .any(|(_, arm, size, _)| arm == "supdb" && *size == Some(10000)),

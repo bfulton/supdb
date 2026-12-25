@@ -251,7 +251,7 @@ pub unsafe extern "C" fn supdb_capi_read_all(
     }
 }
 
-/// xorshift64*, the suite's generator, so a C or Python caller draws the
+/// xorshift64, the suite's generator, so a C or Python caller draws the
 /// keys the suite draws.
 #[inline]
 fn xs(s: &mut u64) -> u64 {

@@ -8,7 +8,7 @@
 //!   a hook with a key and a nonce the store derives, and comes back
 //!   ciphertext and a tag. `lmdb3-enc` is that under AES-256-GCM
 //!   (`shim/lmdb_enc.c`), and `lmdb3` the same library with no hook, so the
-//!   pair prices the encryption and `lmdb3` against the released line's
+//!   pair prices the encryption and `lmdb3` against the 0.9 line's
 //!   `lmdb` (the default build's) what the 1.0 line itself moved.
 //! - **RocksDB** encrypts through an `Env` that wraps every file in a
 //!   cipher stream. `rocksdb-tuned-enc` is `rocksdb-tuned` on that Env under
@@ -212,7 +212,7 @@ impl Read3 {
 }
 
 /// LMDB's 1.0 line, plain (`lmdb3`) or encrypted (`lmdb3-enc`), each with
-/// its buffered twin (`-nosync`): `Lmdb`, the released line's arm, again in
+/// its buffered twin (`-nosync`): `Lmdb`, the 0.9 line's arm, again in
 /// every respect but the library under it and the hook -- one database, a
 /// batch a write transaction, a read transaction held across reads and
 /// dropped at a write, a cursor a scan.

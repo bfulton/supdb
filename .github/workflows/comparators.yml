@@ -12,9 +12,9 @@ name: comparators
 # about an arm's configuration, not about the engine, so it gates no merge
 # and is run where a comparator, its options or its build flags change. The
 # two sides are run one after the other, once, and a shared runner moves the
-# load past the margin by itself: read a failure over runs. The flags live in
-# bench/scripts/comparators.sh; the table is the step summary and the
-# artifact.
+# load past the margin by itself: read a failure over runs. db_bench's flags
+# are printed by the arm's own code (`bench db-bench-flags`); the table is
+# the step summary and the artifact.
 
 on:
   workflow_dispatch:
@@ -61,7 +61,7 @@ jobs:
         id: tools
         with:
           path: bench/comparators-tools
-          key: comparators-tools-${{ matrix.runner }}-${{ runner.arch }}-${{ hashFiles('bench/Cargo.lock', 'bench/scripts/comparators.sh') }}
+          key: comparators-tools-${{ matrix.runner }}-${{ runner.arch }}-${{ hashFiles('bench/Cargo.lock', 'bench/.cargo/config.toml', 'bench/scripts/comparators.sh') }}
       # Only where db_bench is to be built: a kept one has gflags linked
       # into it and needs neither. cmake is on the image, and is installed
       # only where it is not.

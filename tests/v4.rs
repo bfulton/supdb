@@ -1,16 +1,18 @@
 //! Stores of this release's formats, written by the engine at
 //! `tests/data/v4/COMMIT` and opened by today's engine.
 //!
-//! `tests/data/v4/` holds four stores (`make.sh` rebuilds them, `gen.rs` is
-//! the program it runs): of files (format 4) and in one file (format 5),
-//! each closed clean and killed. Each holds partitions with their ordered
+//! `tests/data/v4/` holds seven stores (`make.sh` rebuilds them, `gen.rs` is
+//! the program it runs). Four are of files (format 4) and in one file
+//! (format 5), each closed clean and killed. Each holds partitions with their ordered
 //! indexes and form files, both the compact and the stride form. A killed
 //! one also holds a level-0 piece over them, log frames past the last seal
 //! under a seal that never landed, and a run of ordered ingest its writer
 //! was killed in with SIGKILL. `expected.txt` beside each says every key's
 //! values and which batches of the run returned from their commit;
 //! `segments.txt`, beside a store of files, says what each segment file
-//! holds as the engine's reader read it when the store was made.
+//! holds as the engine's reader read it when the store was made. The other
+//! three, `runs-*`, hold a few keys and one history: a run of ordered ingest
+//! with log frames after it, in each state an open meets such a run in.
 //!
 //! Each test opens a copy of a store, reads every key against what is
 //! expected, holds the killed run to every commit that returned and the
@@ -60,6 +62,24 @@ fn fixture_dir(name: &str) -> PathBuf {
 }
 
 fn expected(name: &str) -> Expected {
+    let e = parse_expected(name);
+    // The premise: the fixture says what the test holds it to.
+    assert!(e.keys.len() > 500, "{} keys", e.keys.len());
+    let acked = e.batches.iter().filter(|b| b.0).count();
+    assert!(acked >= 1, "no batch of the run returned");
+    assert!(
+        e.batches[..acked].iter().all(|b| b.0) && e.batches[acked..].iter().all(|b| !b.0),
+        "the returned batches, then the one in flight, last"
+    );
+    assert_eq!(
+        e.batches.len() - acked,
+        usize::from(name.ends_with("crashed")),
+        "a batch in flight in a killed store alone"
+    );
+    e
+}
+
+fn parse_expected(name: &str) -> Expected {
     let text = std::fs::read_to_string(fixture_dir(name).join("expected.txt")).unwrap();
     let mut e = Expected {
         cipher: u8::MAX,
@@ -94,20 +114,7 @@ fn expected(name: &str) -> Expected {
             s => panic!("a line of {s}"),
         }
     }
-    // The premise: the fixture says what the test holds it to.
     assert_eq!(e.cipher, 0, "a store in the clear");
-    assert!(e.keys.len() > 500, "{} keys", e.keys.len());
-    let acked = e.batches.iter().filter(|b| b.0).count();
-    assert!(acked >= 1, "no batch of the run returned");
-    assert!(
-        e.batches[..acked].iter().all(|b| b.0) && e.batches[acked..].iter().all(|b| !b.0),
-        "the returned batches, then the one in flight, last"
-    );
-    assert_eq!(
-        e.batches.len() - acked,
-        usize::from(name.ends_with("crashed")),
-        "a batch in flight in a killed store alone"
-    );
     e
 }
 
@@ -350,6 +357,43 @@ fn a_clean_store_in_one_file_reads_and_writes() {
 #[test]
 fn a_killed_store_in_one_file_reads_and_writes() {
     reads_the_v4_store("onefile-crashed", true);
+}
+
+/// One history, of a run of ordered ingest and log frames after it that
+/// delete a key of the run and add to another, in the three states an open
+/// meets it in: the run under its temporary name, its segment named by the
+/// slot with no range noted, and the range noted. Each is read once and in
+/// order.
+#[test]
+fn a_run_with_log_frames_after_it_reads_the_same_in_each_state() {
+    for (name, tmp, named, noted) in [
+        ("runs-unread", true, false, false),
+        ("runs-named", true, true, false),
+        ("runs-noted", false, true, true),
+    ] {
+        let want = parse_expected(name).keys;
+        assert_eq!(want.len(), 9, "{name}: the keys of the history");
+        let d = copy(name);
+        let names = |p: &str| {
+            std::fs::read_dir(&d)
+                .unwrap()
+                .map(|e| e.unwrap())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(p))
+                .filter(|e| e.metadata().unwrap().len() > 0)
+                .count()
+        };
+        // The premise: the state the fixture is named for.
+        assert_eq!(names("direct-"), usize::from(tmp), "{name}: the run's file");
+        assert_eq!(names("seg-"), usize::from(named), "{name}: its segment");
+        assert_eq!(names("cov-"), usize::from(noted), "{name}: its range");
+        let db = Db::open(&d, options(false)).unwrap_or_else(|e| panic!("{name}: open: {e}"));
+        hold_to(&db, &want, &format!("{name}: opened"));
+        db.close().unwrap();
+        let db = Db::open(&d, options(false)).unwrap_or_else(|e| panic!("{name}: reopen: {e}"));
+        hold_to(&db, &want, &format!("{name}: reopened"));
+        db.close().unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }
 
 #[test]
