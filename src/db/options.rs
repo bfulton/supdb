@@ -244,14 +244,15 @@ pub struct Options {
     /// and an append's in the log, kept as the comparison arm.
     #[doc(hidden)]
     pub direct_puts: bool,
-    /// The log a killed store left is read where it lies once its records
-    /// come to this many bytes: the open's walk notes where each one is, and
-    /// the notes stand as a frozen table whose seal the open hands over
-    /// (`FoundLog`). Under it every record is laid into the live table, as
-    /// it is under a cipher, whose log is read through a buffer, and where
-    /// the segment work is the writer's own. `usize::MAX` is the path before
-    /// it, every record laid at every open, kept as the comparison arm:
-    /// `supdb-replay` and `supdb-ingestreplay`.
+    /// The log of a store that was not closed is read where it lies once its
+    /// records come to this many bytes: the open's walk notes where each one
+    /// is, and the notes stand as a frozen table (`FoundLog`), sealed when the
+    /// live table that would hold the records would be (`Db::found`). Under it
+    /// every record is laid into the live table, as it is under a cipher,
+    /// whose log is read through a buffer, and in a log of two gibibytes or
+    /// more (`FOUND_LOG_MAX`). `usize::MAX` is the path before it, every record
+    /// laid at every open, kept as the comparison arm: `supdb-replay` and
+    /// `supdb-ingestreplay`.
     #[doc(hidden)]
     pub found_log_bytes: usize,
     /// How the store writes its segments (`SegmentOptions`): the block size,
@@ -506,12 +507,6 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub merge_hold_start: bool,
-    /// A test's: the store opens with the hold of its seals' landings set
-    /// (`Db::hold_seal_landing`), so that the seal of a log the open found
-    /// (`Options::found_log_bytes`) writes nothing before a test lets it go.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub seal_hold_landing: bool,
     /// A test's: the first manifest slot the open writes is torn, the
     /// first half of its image written and the write failed, and the open
     /// answers that failure (`Db::tear_next_slot_write` is the segment
@@ -4086,15 +4081,6 @@ impl Options {
         false
     }
     #[cfg(feature = "testing")]
-    pub(super) fn seal_hold_landing(&self) -> bool {
-        self.seal_hold_landing
-    }
-    #[cfg(not(feature = "testing"))]
-    #[inline(always)]
-    pub(super) fn seal_hold_landing(&self) -> bool {
-        false
-    }
-    #[cfg(feature = "testing")]
     pub(super) fn tear_open_slot_write(&self) -> bool {
         self.tear_open_slot_write
     }
@@ -4251,8 +4237,6 @@ impl Default for Options {
             run_opens_below_fence: false,
             #[cfg(feature = "testing")]
             merge_hold_start: false,
-            #[cfg(feature = "testing")]
-            seal_hold_landing: false,
             #[cfg(feature = "testing")]
             tear_open_slot_write: false,
             #[cfg(feature = "testing")]

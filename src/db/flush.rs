@@ -62,6 +62,11 @@ impl Db {
             self.share_seen = self.shared.handle_writes().0;
             self.share_wrote = false;
         }
+        // The table of the log the open found goes first: its records are
+        // older than any this life wrote (`Db::found`).
+        if self.found.is_some() {
+            self.seal_found();
+        }
         // A table a sync handed to a seal is already going: what is live
         // after this is a fresh table, and empty.
         self.take_fresh_mem()?;
@@ -147,7 +152,8 @@ impl Db {
             self.wal.seq += 1;
             self.unframed_to = self.wal.seq;
         }
-        self.seal_table(frozen)
+        self.seal_table(frozen, None);
+        Ok(())
     }
 
     /// Whether a handle alive has written since the store last found the
@@ -612,8 +618,55 @@ impl Db {
         Ok(())
     }
 
+    /// The seal of the table the open made of the log it found, handed over
+    /// where it still stands unsealed (`Db::found`), and its records counted
+    /// toward the threshold no longer.
+    #[cold]
     #[inline(never)]
-    pub(super) fn seal_table(&mut self, table: std::sync::Arc<MemTable>) -> Result<()> {
+    pub(super) fn seal_found(&mut self) {
+        if let Some(f) = self.found.take() {
+            self.mem_bytes -= f.bytes;
+            self.seal_table(f.table, Some(f.end));
+        }
+    }
+
+    /// Whether a commit that found a seal due (`seal_comes_due`) has the
+    /// whole of it in the log's table (`Db::found`), handed over here: what
+    /// this life wrote is not due without it, so the live table goes on
+    /// filling, and its own seal is a whole one.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn seal_found_alone(&mut self, threshold: usize) -> bool {
+        let _op = self.op();
+        self.seal_found();
+        !self.seal_comes_due(threshold)
+    }
+
+    /// Whether what stands unsealed comes to a seal, as a commit asks it.
+    ///
+    /// A shared table counts nothing toward the threshold, which is its cap:
+    /// it seals where a write found it full. And a table full by its records
+    /// (`MemTable::note_records`), which the smallest outrun their count of
+    /// bytes by, or by the room's top (`Db::room_floor`).
+    #[inline(always)]
+    pub(super) fn seal_comes_due(&self, threshold: usize) -> bool {
+        self.mem_bytes >= threshold || {
+            let mem = self.mem();
+            // The room's question of the table the flag was just read
+            // from: its charge's flag, one load on.
+            mem.full() || (mem.charge.full() && self.room_floor())
+        }
+    }
+
+    /// `table` written out by a seal of its own and handed to the segment
+    /// work. What it covers ends at the log's sequence as it stands, and it
+    /// retires the files closed since the seal before it; but at `found`,
+    /// retiring none of them, where the table is the found log's
+    /// (`seal_found`), whose records end there: the files closed since hold
+    /// this life's, and the ones they lie in were left to the segment work
+    /// at the open (`Maint::retiring_wals`).
+    #[inline(never)]
+    pub(super) fn seal_table(&mut self, table: std::sync::Arc<MemTable>, found: Option<u64>) {
         // The file this seal retires, when it rotates one; otherwise the
         // seal ends at the live file's sequence and the files a size
         // rotation closed since the last seal retire with it. The new
@@ -625,12 +678,15 @@ impl Db {
         // rotation's is (`rotate_wal`); the seal itself goes on, since it
         // needs nothing of the new file.
         #[cfg(feature = "testing")]
-        if self.opts.seal_rotates_wal() {
+        if found.is_none() && self.opts.seal_rotates_wal() {
             if let Err(e) = self.rotate_wal() {
                 self.pending_err.get_or_insert(e);
             }
         }
-        let retiring = std::mem::take(&mut self.closed_wals);
+        let (retiring, end_seq) = match found {
+            Some(end) => (Vec::new(), end),
+            None => (std::mem::take(&mut self.closed_wals), self.wal.seq),
+        };
         // First, since it moves the held state to the latest, and the
         // fences below are taken from the same state.
         let first_partition = self.seals_first_partition();
@@ -657,7 +713,6 @@ impl Db {
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
         let ord_durable = self.opts.ord_durable;
-        let end_seq = self.wal.seq;
         let limit = self.partition_limit();
         let mem = table.clone();
         let shared = self.shared.clone();
@@ -1108,7 +1163,6 @@ impl Db {
             Ok(names)
         };
         self.hand_seal(job, table, retiring, None, false);
-        Ok(())
     }
 
     /// Wait for whatever seal and merge are in flight, starting nothing new
@@ -1219,9 +1273,11 @@ impl Db {
         if self.opts.adaptive_shape
             && matches!(self.maint, MaintHome::Away(_))
             && self.mem_handed.is_none()
-            && !self.mem().is_empty()
         {
-            self.hand_tail()?;
+            self.seal_found();
+            if !self.mem().is_empty() {
+                self.hand_tail()?;
+            }
         }
         Ok(())
     }
@@ -1257,7 +1313,7 @@ impl Db {
             // behind it, and the writer's next write froze it into a slot
             // no landing would retire, so every `land_seal` after waited
             // on a seal that did not exist.
-            self.seal_table(table.clone())?;
+            self.seal_table(table.clone(), None);
         }
         self.mem_handed = Some(table);
         self.mem_bytes = 0;

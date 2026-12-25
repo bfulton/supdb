@@ -2,13 +2,14 @@
 //!
 //! The writes no segment holds yet are in the log, and an open after a
 //! crash answers no read before it has them. Laid into a table again each
-//! costs a probe of an index and a copy of its key and its value, which was
-//! four fifths of such an open. The walk that checks the log stands at
+//! costs a probe of an index and a copy of its key and its value. The walk
+//! that checks the log stands at
 //! every record anyway, so it notes where each one lies (`Notes`), and the
 //! notes are a table of their own (`FoundLog`): a frozen table's place in the
 //! store, an ordered table's shape in the code (`MemTable::found`), and for
-//! its bytes the log's, mapped. The open hands it to the seal as the writer
-//! hands over a table it filled, and it goes as that seal lands.
+//! its bytes the log's, mapped. The writer seals it when it would have sealed
+//! the live table those records lay in (`Db::found`), and it goes as that
+//! seal lands.
 //!
 //! Its entries are the log's records, in the order they were written, so a
 //! key written twice is two entries, and a put of a key the store may hold
@@ -35,9 +36,9 @@ pub(super) const FOUND_BLOCK: usize = 1 << BLOCK_SHIFT;
 
 /// The log's bytes from which on an open lays its records into a table as
 /// it always did: a place in a file, and a record's number, leave the top
-/// bit of their word to say something else. A log is a few tables' writes
-/// (`Options::seal_bytes`), so one that long is of a store that asked for
-/// tables of a gigabyte.
+/// bit of their word to say something else. A log is a few tables' writes,
+/// and a table grows with the store (`Options::seal_max_pct`), so one that
+/// long is of a store of several gigabytes.
 pub(super) const FOUND_LOG_MAX: u64 = 1 << 31;
 
 /// Set in the place of a record whose frame is in `Notes::spill`.
@@ -58,10 +59,8 @@ pub(super) const WINDOW_SPARE: usize = 28;
 /// How many times over the windows taken may have gone through the records
 /// before a scan takes their order (`FoundLog::window_due`): about what the
 /// order and the snapshot made of it cost, a look at a record's key counted
-/// as one and at `WORDS_A_LOOK` records' words. The seal the open handed over
-/// is taking that order from the open on, so a scan's window is a search of
-/// it long before the count is reached, unless the seal's thread is kept
-/// from running.
+/// as one and at `WORDS_A_LOOK` records' words. The order a scan takes is the
+/// table's from there on, for every scan after it and for the seal.
 pub(super) const WINDOWS: usize = 8;
 
 /// The records of a `Group`: few enough that their keys' first bytes wait in

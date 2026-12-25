@@ -1133,6 +1133,7 @@ impl Maint {
             spares: Vec::new(),
             slots_read: SlotsRead::default(),
             tail: None,
+            found_live: None,
             compacting: Vec::new(),
             merges_refused: Vec::new(),
             refused: Vec::new(),
@@ -1924,9 +1925,9 @@ impl Maint {
         // open's fallback nothing to replay.
         self.retiring_wals
             .extend(wal.into_iter().map(|path| RetiringWal {
+                found: self.found_live.as_ref() == Some(&path),
                 path,
                 end: 0,
-                found: false,
             }));
         self.retiring_tmps.extend(tmp);
         if (!self.pending_on() || self.pending.is_empty()) && self.slot_sync_due.is_none() {

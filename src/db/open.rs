@@ -7,10 +7,10 @@ use super::*;
 /// work: a gibibyte, past what a seal and the merge behind it write.
 const OPEN_ROOM: u64 = 1 << 30;
 
-/// The log files an open leaves standing before it goes on in the last of
-/// them and begins no other (`Db::open`): a store killed again and again
-/// before its first seal adds one a life until here, and every open walks
-/// each.
+/// The log files an open leaves standing before it cuts a torn tail off the
+/// last of them itself and begins no other behind it (`Db::open`): a store
+/// killed again and again in the middle of a write adds one a life until
+/// here, and every open walks each.
 const OPEN_LOGS: usize = 8;
 
 impl Db {
@@ -845,6 +845,7 @@ impl Db {
                 loose_runs: Vec::new(),
                 drain_run: None,
                 mem_bytes: 0,
+                found: None,
                 open_replayed: [0; 2],
                 puts_in_place: 0,
                 in_place_at: (u64::MAX, u64::MAX),
@@ -1955,15 +1956,15 @@ impl Db {
         let mut links: Vec<Option<vault::Link>> = Vec::with_capacity(wal_ids.len());
         // A log whose records come to enough is read where it lies from here
         // on: the walk notes each record and lays none, and the notes are the
-        // table a freeze would have left, whose seal is handed over before
-        // the store takes a write (`FoundLog`). The files' lengths are asked
-        // first, being past what their records come to.
+        // table a freeze would have left (`FoundLog`), sealed when the live
+        // table that would hold the records would be (`Db::found`). The
+        // files' lengths are asked first, being past what their records come
+        // to.
         let log_len: u64 = wal_ids
             .iter()
             .map(|&id| vault::len(Db::wal_path(dir, id)).unwrap_or(0))
             .sum();
-        let mut found = (opts.publish_in_background
-            && held.is_none()
+        let mut found = (held.is_none()
             && (opts.found_log_bytes as u64..FOUND_LOG_MAX).contains(&log_len))
         .then(|| {
             let shape = opts.block_shape(&block_pool);
@@ -2109,20 +2110,18 @@ impl Db {
             && !log_ended
             && valid_len > 0
             && wal_ids.len() < OPEN_LOGS;
+        let begins = may_begin && torn.is_some();
         // The records noted are read where they lie from here on where they
-        // come to enough for a seal of their own, and where this life goes on
-        // in no file they are read from. Laid where they do not, as the walk
-        // would have laid them.
-        let live_read = applied.get(live_wal).copied().unwrap_or(false);
+        // come to enough to be worth it, the files' lengths aside. Laid where
+        // they do not, as the walk would have laid them. This life goes on in
+        // the last file they lie in, behind them: nothing it writes there, and
+        // no cut of what stood past its last batch, is of a byte they are read
+        // from.
         if let Some((_, f)) = &found {
             replayed_bytes = f.written();
         }
         let found = match found {
-            Some((shape, f))
-                if f.len() > 0
-                    && f.bytes() >= opts.found_log_bytes
-                    && (may_begin || !live_read) =>
-            {
+            Some((shape, f)) if f.len() > 0 && f.bytes() >= opts.found_log_bytes => {
                 Some((shape, f))
             }
             Some((_, f)) => {
@@ -2134,7 +2133,6 @@ impl Db {
             }
             None => None,
         };
-        let begins = may_begin && (torn.is_some() || found.is_some() && live_read);
         // What the slot taken covers is on the device by that slot alone
         // where no page of the log says that a sync reached as far: the files
         // of the log that hold those commits, where any still stand, may be
@@ -2214,6 +2212,8 @@ impl Db {
         // a reopened store at its watermark.
         mem.commit(wkey.writing());
         let found = found.map(|(shape, f)| {
+            // The live table holds none of them, and begins where they end.
+            mem.from.store(from, AtomicOrdering::Relaxed);
             std::sync::Arc::new(MemTable::of_found(wkey.writing(), shape, f, sealed))
         });
         let seal_replayed = opts.shared_writers && !mem.is_empty();
@@ -2736,11 +2736,7 @@ impl Db {
             in_merge: AtomicUsize::new(0),
             in_merge_bytes: AtomicU64::new(0),
             forms_short: std::sync::atomic::AtomicBool::new(false),
-            seal_hold: std::sync::atomic::AtomicU8::new(if opts.seal_hold_landing() {
-                SEAL_HOLD_LANDING
-            } else {
-                0
-            }),
+            seal_hold: std::sync::atomic::AtomicU8::new(0),
             #[cfg(feature = "testing")]
             seal_landing_bound: std::sync::Mutex::new((None, false)),
             #[cfg(feature = "testing")]
@@ -2929,6 +2925,10 @@ impl Db {
         maint.tail = torn
             .filter(|_| begins)
             .map(|id| (Db::wal_path(dir, id), valid_len));
+        maint.found_live = found
+            .as_ref()
+            .filter(|_| !begins)
+            .map(|_| Db::wal_path(dir, wal_id));
         if !maint.spares.is_empty()
             && (!r.opts.publish_in_background
                 || vault::room_left(dir).is_none_or(|n| n < OPEN_ROOM))
@@ -2951,8 +2951,12 @@ impl Db {
             loose_wal_files: Vec::new(),
             loose_runs: Vec::new(),
             drain_run: None,
-            // The live table's, which holds none of a log read where it lies.
-            mem_bytes: if found.is_some() { 0 } else { replayed_bytes },
+            mem_bytes: replayed_bytes,
+            found: found.map(|table| FoundTable {
+                table,
+                end: from,
+                bytes: replayed_bytes,
+            }),
             open_replayed: [replay_log_bytes, replayed_bytes as u64],
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
@@ -3045,13 +3049,8 @@ impl Db {
         if seal_replayed {
             db.seal_live(false)?;
         }
-        // The log read where it lies, sealed as a table the writer froze is:
-        // before this life's first record, so that the seal ends where the
-        // log this open found does, and lands first.
-        if let Some(t) = found {
+        if db.found.is_some() {
             SealCounts::add(&db.shared.seal_counts.found_logs, 1);
-            let _op = db.op();
-            db.seal_table(t)?;
         }
         Ok(db)
     }

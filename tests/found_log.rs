@@ -3,12 +3,11 @@
 //! opened with every record laid in its live table.
 //!
 //! The open walks the logs once, notes where each record lies, and stands
-//! the notes in its first state as a frozen table, whose seal it hands over
-//! before the store takes a write. So what is tested here is a store in the
-//! moments after such an open: with the table standing (its seal held,
-//! `Options::seal_hold_landing`), with this life's writes over it, with the
-//! seal between its phases, and past its landing; and a crash at each of
-//! them, opened again both ways.
+//! the notes in its first state as a frozen table, sealed when the live
+//! table that would hold those records would be. So what is tested here is a
+//! store with that table standing, with this life's writes over it, with its
+//! seal handed over and held, between its phases, and past its landing; and
+//! a crash at each of them, opened again both ways.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -22,15 +21,6 @@ fn served(o: &Options) -> Options {
     Options {
         found_log_bytes: 0,
         ..o.clone()
-    }
-}
-
-/// `served`, with the seal of that log held before it writes anything until
-/// `Db::hold_seal_landing(false)`.
-fn standing(o: &Options) -> Options {
-    Options {
-        seal_hold_landing: true,
-        ..served(o)
     }
 }
 
@@ -429,7 +419,7 @@ fn a_log_served_where_it_lies_answers_as_one_laid_in_the_table() {
         assert_eq!(twin.frozen_tables(), 0, "{arm}: laid");
         m.check_both(&twin, &format!("{arm}: laid"));
 
-        let mut db = Db::open(&made, standing(&o)).unwrap();
+        let mut db = Db::open(&made, served(&o)).unwrap();
         assert_eq!(db.seal_waits().found_logs, 1, "{arm}: served");
         assert_eq!(db.frozen_tables(), 1, "{arm}: the table the notes are");
         assert_eq!(db.unsealed_keys(), twin.unsealed_keys(), "{arm}");
@@ -454,9 +444,17 @@ fn a_log_served_where_it_lies_answers_as_one_laid_in_the_table() {
             let _ = std::fs::remove_dir_all(&d);
         }
 
+        // A seal takes both tables, the log's first: held, both stand
+        // frozen, and the store reads through the two.
+        db.settle().unwrap();
+        assert_eq!(db.frozen_tables(), 1, "{arm}: nothing sealed it yet");
+        db.hold_seal_landing(true);
+        db.seal().unwrap();
+        assert_eq!(db.frozen_tables(), 2, "{arm}: its seal and this life's");
+        m.check_both(&db, &format!("{arm}: both handed over"));
         db.hold_seal_landing(false);
         db.settle().unwrap();
-        assert_eq!(db.frozen_tables(), 0, "{arm}: the seal landed");
+        assert_eq!(db.frozen_tables(), 0, "{arm}: the seals landed");
         m.check_both(&db, &format!("{arm}: landed"));
         at_open.check(&then, &format!("{arm}: the snapshot past the landing"));
         drop(then);
@@ -475,9 +473,10 @@ fn a_log_served_where_it_lies_answers_as_one_laid_in_the_table() {
 }
 
 /// A crash at each place the found log's seal can be in, and commits
-/// acknowledged after it: before the seal writes, between its phases, its
-/// segments in place and named by no durable slot, and past its landing.
-/// Opened again both ways, with the log served and laid.
+/// acknowledged after it: before anything hands it over, before the seal
+/// writes, between its phases, its segments in place and named by no durable
+/// slot, and past its landing. Opened again both ways, with the log served
+/// and laid.
 #[test]
 fn a_crash_around_a_found_logs_seal_loses_nothing() {
     for (policy, sync) in [
@@ -485,22 +484,31 @@ fn a_crash_around_a_found_logs_seal_loses_nothing() {
         ("every", SyncPolicy::EveryN(u32::MAX)),
     ] {
         let o = Options { sync, ..base() };
-        for at in ["before", "between", "after"] {
+        for at in ["standing", "before", "between", "after"] {
             let name = format!("found-crash-{policy}-{at}");
             let d = scratch(&name);
             let mut m = Model::default();
             let mut db = Db::create(&d, o.clone()).unwrap();
             layered(&mut db, &mut m);
             db.crash();
-            let mut db = Db::open(&d, standing(&o)).unwrap();
+            let mut db = Db::open(&d, served(&o)).unwrap();
+            assert_eq!(db.seal_waits().found_logs, 1, "{name}: served");
+            second_life(&mut db, &mut m, "second");
+            db.hold_seal_landing(true);
             if at == "between" {
                 db.hold_seal_durable(true);
             }
-            second_life(&mut db, &mut m, "second");
-            if at != "before" {
+            if at != "standing" {
+                db.seal().unwrap();
+                assert_eq!(db.frozen_tables(), 2, "{name}: both tables handed over");
+            }
+            if at == "between" || at == "after" {
+                // The found log's seal lands first, and the one behind it
+                // waits for that one to be durable.
+                let left = usize::from(at == "between");
                 db.hold_seal_landing(false);
                 wait_for(&format!("{name}: the seal's segments readable"), || {
-                    db.frozen_tables() == 0
+                    db.frozen_tables() == left
                 });
             }
             if at == "after" {
@@ -530,46 +538,125 @@ fn a_crash_around_a_found_logs_seal_loses_nothing() {
     }
 }
 
-/// Lives that each end in a crash before the seal of the log they found has
-/// written anything: every one of them finds the logs of those before it,
-/// their number bounded, and holds every commit.
+/// Lives that each end in a crash with the log they found not sealed: every
+/// one of them serves the records of all those before it, and holds every
+/// commit. Each goes on in the last file it finds; behind a write the crash
+/// cut short it begins one of its own, up to a bound of files, and past that
+/// cuts the piece off the file whose records it is serving.
 #[test]
-fn lives_that_crash_before_the_found_logs_seal_lands_keep_every_commit() {
-    let d = scratch("found-lives");
-    let o = base();
-    let mut m = Model::default();
-    let mut db = Db::create(&d, o.clone()).unwrap();
-    layered(&mut db, &mut m);
-    db.crash();
-    let (mut most, mut laid_at_an_open) = (0, 0);
-    for life in 0..14 {
-        let mut db = Db::open(&d, standing(&o)).unwrap();
-        laid_at_an_open += usize::from(db.seal_waits().found_logs == 0);
-        for i in (life..1_000).step_by(97) {
-            m.append(&mut db, &key(i), format!("life {life}").as_bytes());
-        }
-        m.delete(&mut db, &key(life * 7));
-        db.commit().unwrap();
-        db.sync().unwrap();
-        most = most.max(logs(&d));
-        if life % 5 == 4 {
-            m.check_both(&db, &format!("life {life}"));
-        }
+fn lives_that_crash_before_the_found_logs_seal_keep_every_commit() {
+    for torn in [false, true] {
+        let d = scratch("found-lives");
+        let o = base();
+        let mut m = Model::default();
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        layered(&mut db, &mut m);
         db.crash();
+        let first = logs(&d);
+        let mut most = 0;
+        for life in 0..14 {
+            if torn {
+                use std::io::Write;
+                let last = std::fs::read_dir(&d)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("wal-"))
+                    .max()
+                    .unwrap();
+                let mut f = std::fs::OpenOptions::new().append(true).open(last).unwrap();
+                f.write_all(&vec![0x5a; 700 * (life as usize + 1)]).unwrap();
+            }
+            let mut db = Db::open(&d, served(&o)).unwrap();
+            let state = format!("torn: {torn}, life {life}");
+            assert_eq!(db.seal_waits().found_logs, 1, "{state}: served");
+            for i in (life..1_000).step_by(97) {
+                m.append(&mut db, &key(i), format!("life {life}").as_bytes());
+            }
+            m.delete(&mut db, &key(life * 7));
+            db.commit().unwrap();
+            db.sync().unwrap();
+            most = most.max(logs(&d));
+            if life % 5 == 4 {
+                m.check_both(&db, &state);
+            }
+            db.crash();
+        }
+        assert!(
+            if torn {
+                (6..=9).contains(&most)
+            } else {
+                most == first
+            },
+            "torn: {torn}: {most} log files stood at once, {first} before the lives"
+        );
+        let mut db = Db::open(&d, served(&o)).unwrap();
+        m.check_both(&db, "the last life");
+        db.settle().unwrap();
+        m.check_both(&db, "the last life, settled");
+        db.flush().unwrap();
+        m.check_both(&db, "the last life, flushed");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
-    assert!(most <= 9, "{most} log files stood at once");
+}
+
+/// Lives that each write a little and end without a close write no more to
+/// the store's files than what they commit: the log a life finds is sealed
+/// when the live table that would hold its records would be, which a store
+/// grown past its first tables comes to only every so many lives, and not at
+/// every open.
+#[test]
+fn lives_that_end_without_a_close_seal_as_the_store_grows() {
+    // The segment files the lives made, their bytes, and the logs served.
+    let written = |o: &Options, tag: &str| -> (usize, u64, u64) {
+        let d = scratch(&format!("found-little-{tag}"));
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        let v = [b'v'; 1_000];
+        for i in mixed(4_000) {
+            db.append(&key(i), &v);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.close().unwrap();
+        let segments = || {
+            std::fs::read_dir(&d)
+                .unwrap()
+                .map(|e| e.unwrap())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".sup"))
+                .map(|e| (e.file_name(), e.metadata().unwrap().len()))
+        };
+        let before: BTreeMap<_, _> = segments().collect();
+        let (mut made, mut found) = (BTreeMap::new(), 0);
+        for life in 0..21u32 {
+            let mut db = Db::open(&d, o.clone()).unwrap();
+            found += db.seal_waits().found_logs;
+            for i in 0..50 {
+                db.append(&key((i * 79 + life) % 4_000), &v);
+            }
+            db.commit().unwrap();
+            db.settle().unwrap();
+            made.extend(segments().filter(|(n, _)| !before.contains_key(n)));
+            db.crash();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        (made.len(), made.values().sum(), found)
+    };
+    // A table of six lives' records.
+    let o = common::files(Options {
+        seal_bytes: 330_000,
+        seal_max_pct: 0,
+        ..base()
+    });
+    let laid = written(&laid(o.clone()), "laid");
+    let served = written(&served(&o), "served");
+    assert_eq!(laid.2, 0, "laid");
+    assert!(served.2 > 15, "{served:?}: premise: logs were served");
+    assert!(laid.0 > 0, "{laid:?}: premise: the lives came to a seal");
     assert!(
-        laid_at_an_open > 0,
-        "premise: a life laid what it found, in a log past its bound of files"
+        served.0 <= laid.0 + laid.0 / 4 && served.1 <= laid.1 + laid.1 / 4,
+        "served {served:?} against laid {laid:?}"
     );
-    let mut db = Db::open(&d, served(&o)).unwrap();
-    m.check_both(&db, "the last life");
-    db.settle().unwrap();
-    m.check_both(&db, "the last life, settled");
-    db.flush().unwrap();
-    m.check_both(&db, "the last life, flushed");
-    db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Runs of ordered ingest over a log served where it lies: the open's table
@@ -589,23 +676,39 @@ fn a_run_over_a_found_log_stands_beside_it() {
         let mut db = Db::create(&d, laid(o.clone())).unwrap();
         layered(&mut db, &mut m);
         db.crash();
-        let mut db = Db::open(&d, standing(&o)).unwrap();
+        let mut db = Db::open(&d, served(&o)).unwrap();
         assert_eq!(db.seal_waits().found_logs, 1, "{arm}: served");
-        // Above every key the store holds, in key order, past a run's first
-        // seal.
+        // Above every key the store holds, in key order. They are a table's
+        // like any other while the log's stands unsealed: no run opens over
+        // it. A seal takes both, held so that what comes after stands over
+        // them, and the next ones are a run.
         let up = |i: u32| format!("~{i:06}").into_bytes();
-        for i in 0..600 {
+        for i in 0..100 {
+            m.put(&mut db, &up(i), format!("ordered {i}").as_bytes());
+        }
+        db.commit().unwrap();
+        assert!(!db.live_ordered(), "{arm}: no run over the log's table");
+        m.check_both(&db, &format!("{arm}: keys in order over it"));
+        db.hold_seal_landing(true);
+        db.seal().unwrap();
+        assert_eq!(
+            db.frozen_tables(),
+            2,
+            "{arm}: the log's table and this life's"
+        );
+        for i in 100..600 {
             m.put(&mut db, &up(i), format!("ordered {i}").as_bytes());
             if i % 50 == 49 {
                 db.commit().unwrap();
             }
         }
+        assert!(db.live_ordered(), "{arm}: premise: a run");
         m.check_both(&db, &format!("{arm}: a run over it"));
         db.seal().unwrap();
         assert_eq!(
             db.frozen_tables(),
-            2,
-            "{arm}: the log's table and the run's"
+            3,
+            "{arm}: the log's table, a table's and the run's"
         );
         m.check_both(&db, &format!("{arm}: a run closed over it"));
         for i in 600..900 {
@@ -631,8 +734,8 @@ fn a_run_over_a_found_log_stands_beside_it() {
     }
 }
 
-/// The bound: a log of fewer bytes is laid in the live table, with nothing
-/// sealed behind the open, and one past it is served where it lies; a log
+/// The bound: a log of fewer bytes is laid in the live table, and one past
+/// it is served where it lies; a log
 /// longer than the bound whose records a slot covers but for a few is laid,
 /// by what is left of it.
 #[test]
@@ -668,7 +771,6 @@ fn a_log_is_served_from_the_bound_on() {
             &d,
             Options {
                 found_log_bytes: bounded,
-                seal_hold_landing: true,
                 ..o.clone()
             },
         )
@@ -676,7 +778,6 @@ fn a_log_is_served_from_the_bound_on() {
         assert_eq!(db.seal_waits().found_logs, found, "{what}");
         assert_eq!(db.frozen_tables() as u64, found, "{what}");
         m.check_both(&db, what);
-        db.hold_seal_landing(false);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -701,9 +802,10 @@ fn a_log_is_served_from_the_bound_on() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A store dropped or closed as soon as it is open, its found log's seal
-/// just handed over, and one whose seal fails: the records are the store's
-/// at the next open, and the failure is the writer's to hear.
+/// A store dropped as soon as it is open, which leaves the log as it found
+/// it and writes nothing, one closed, and one whose found log's seal fails:
+/// the records are the store's at the next open, and the failure is the
+/// writer's to hear.
 #[test]
 fn a_store_left_right_after_its_open_keeps_the_log_it_found() {
     let made = scratch("found-left");
@@ -721,13 +823,18 @@ fn a_store_left_right_after_its_open_keeps_the_log_it_found() {
         ("failed", laid(o.clone())),
     ] {
         let d = copied(&made, &format!("found-left-{how}"));
-        let mut db = Db::open(&d, standing(&o)).unwrap();
+        let mut db = Db::open(&d, served(&o)).unwrap();
+        assert_eq!(db.seal_waits().found_logs, 1, "{how}: served");
         if how == "failed" {
             db.fail_next_seal_sync();
         }
-        db.hold_seal_landing(false);
         match how {
-            "dropped" => drop(db),
+            "dropped" => {
+                drop(db);
+                let db = Db::open(&d, served(&o)).unwrap();
+                assert_eq!(db.seal_waits().found_logs, 1, "the log is as it was");
+                drop(db);
+            }
             "closed" => db.close().unwrap(),
             "crashed" => db.crash(),
             _ => {
@@ -863,7 +970,7 @@ fn handles_read_a_found_log_through_its_seals_landing() {
     let mut db = Db::create(&d, o.clone()).unwrap();
     layered(&mut db, &mut m);
     db.crash();
-    let mut db = Db::open(&d, standing(&o)).unwrap();
+    let mut db = Db::open(&d, served(&o)).unwrap();
     let still: Vec<(Vec<u8>, Vec<Vec<u8>>)> =
         m.0.iter()
             .filter(|(k, _)| k.starts_with(b"k"))
@@ -927,8 +1034,9 @@ fn handles_read_a_found_log_through_its_seals_landing() {
             }
         });
         step("reads beside the landing", &mut |db| {
-            db.hold_seal_landing(false);
+            db.seal().unwrap();
             db.settle().unwrap();
+            assert_eq!(db.frozen_tables(), 0, "the log's table landed");
         });
         step("reads beside a flush", &mut |db| db.flush().unwrap());
         stop.store(true, std::sync::atomic::Ordering::Release);

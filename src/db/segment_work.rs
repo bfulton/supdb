@@ -1108,6 +1108,16 @@ impl Drop for SyncHelper {
     }
 }
 
+/// The table of the log an open found, its seal not handed yet
+/// (`Db::found`).
+pub(super) struct FoundTable {
+    pub(super) table: std::sync::Arc<MemTable>,
+    /// The sequence its records end below, which its seal covers up to.
+    pub(super) end: u64,
+    /// What its records come to (`Db::mem_bytes`).
+    pub(super) bytes: usize,
+}
+
 /// A log file waiting to retire (`Maint::retiring_wals`).
 pub(super) struct RetiringWal {
     pub(super) path: PathBuf,
@@ -1151,6 +1161,12 @@ pub(super) struct Maint {
     /// it, where this life's frames went to a file of their own and what
     /// stands past that length is still to be cut (`Maint::open_left`).
     pub(super) tail: Option<(PathBuf, u64)>,
+    /// The live log file the open found and this life goes on in, where a
+    /// table of the open reads its records where they lie (`FoundLog`). It
+    /// retires as the files found before it do (`RetiringWal::found`): kept
+    /// as the spare, the next file of the log would be written over what a
+    /// reader that still holds that table reads.
+    pub(super) found_live: Option<PathBuf>,
     /// A merge a flush that does not partition started in the background:
     /// collected at the first commit after it finishes, where a merge the
     /// seals start waits for the next seal, since a store that has stopped

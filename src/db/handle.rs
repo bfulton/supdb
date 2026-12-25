@@ -1089,7 +1089,16 @@ pub struct Db {
     /// temp name unpromised: nothing's to sync if the drain succeeds, and
     /// a loose run if it fails (`flush`).
     pub(super) drain_run: Option<LooseRun>,
+    /// What stands unsealed and handed to no seal, as the seal threshold
+    /// counts it: the live table's records, and those of `found`.
     pub(super) mem_bytes: usize,
+    /// The table of the log the open found, until its seal is handed over
+    /// (`seal_found`). It stands frozen in the state from the open on, and
+    /// is sealed where the live table that would hold its records would be:
+    /// at the commit that finds the two together due, and by whatever seals
+    /// the live table, just ahead of it. So a life that comes to no seal
+    /// leaves the log as it found it, with its own commits behind.
+    pub(super) found: Option<FoundTable>,
     /// What the open that made this handle replayed (`Stats::open_replayed_log_bytes`):
     /// the log's bytes it walked, the WAL's valid bytes and the runs'
     /// files, and the live table's bytes the replay rebuilt. Zero for a

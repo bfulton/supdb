@@ -703,7 +703,7 @@ pub(super) struct MemTable {
     /// took a number at or past it, and every record the log took past it
     /// is in it or staged. What a drop that cannot copy the table's
     /// committed writes replays the log from (`Db::remake_live`).
-    /// Set by the writer before the table is published.
+    /// Set by the writer before the table's first record.
     pub(super) from: AtomicU64,
     /// The table is full, and its owner freezes it at the next commit:
     /// set once, by whoever filled it -- a shared table's writer that met

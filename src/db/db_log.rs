@@ -800,7 +800,8 @@ impl Db {
     }
 
     /// Whether a commit under the seal threshold seals because the sealer
-    /// is idle (`Options::seal_idle`): no table frozen, none handed, the
+    /// is idle (`Options::seal_idle`): no table frozen but the found log's
+    /// whose seal is not handed (`Db::found`), none handed, the
     /// segment work on its own thread, and the live table hashed and past
     /// `SEAL_CAP_FLOOR`. The state held from the commit's start may still
     /// show a table a landing has since retired; a stale one only waits
@@ -818,7 +819,7 @@ impl Db {
         }
         self.rehold();
         let st = self.state();
-        st.frozen.is_empty() && !st.mem.ordered
+        st.frozen.len() == usize::from(self.found.is_some()) && !st.mem.ordered
     }
 
     /// Whether the commit is in a write-only stretch, counted at its look

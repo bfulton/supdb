@@ -996,27 +996,6 @@ fn opts(c: &Cfg) -> Options {
     o
 }
 
-/// `opts_z` for a reopen: under `ZFUZZ_FOUND` the store opens with its
-/// seals held, that of the log the open found among them, which the caller
-/// bounds as soon as it has the store (`found_bound`). Not where the
-/// segment work is the writer's own, which would wait inside the open for
-/// a hold no one could lift.
-fn opts_reopened(c: &Cfg) -> Options {
-    Options {
-        seal_hold_landing: found_on() && c.bg,
-        ..opts_z(c)
-    }
-}
-
-/// The hold a reopened `z` store came with (`opts_reopened`) lifted after
-/// none to fifteen milliseconds, by a generator of its own.
-fn found_bound(z: &Db, rng: &mut Rng) {
-    if found_on() {
-        let on = std::time::Duration::from_millis(5 * rng.below(4) as u64);
-        z.hold_seal_landing_until(std::time::Instant::now() + on);
-    }
-}
-
 /// The `z` store's options: the pair's, and under `ZFUZZ_ZPAGES` the
 /// compact form forced on with no size floor, so that every partition of
 /// `z` is read and scanned through a form file while `r` reads the raw form
@@ -3952,8 +3931,8 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     let mut roll_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0004);
     // And the steps of the segment work failed, apart from them all.
     let mut seal_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0005);
-    // `ZFUZZ_FOUND`: how long a reopened store's seals are held and how
-    // many keys a page of it has, apart from them all too.
+    // `ZFUZZ_FOUND`: how many keys a page of a reopened store has, apart
+    // from them all too.
     let mut found_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0006);
     for step in 0..cfg.ops as u64 {
         STEP.set(step as i64);
@@ -4471,13 +4450,12 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         let (how, trail) = power_lay(z, r);
                         st.power[0] += 1;
                         st.power[1] += u64::from(how.starts_with("Tear"));
-                        z = Db::open(&dz, opts_reopened(&cfg)).map_err(|e| {
+                        z = Db::open(&dz, opts_z(&cfg)).map_err(|e| {
                             format!(
                                 "open z after a power cut, {how}: {e}\n  {}",
                                 trail.join("\n  ")
                             )
                         })?;
-                        found_bound(&z, &mut found_rng);
                         r = Db::open(&dr, opts(&cfg)).map_err(|e| {
                             format!(
                                 "open r after a power cut, {how}: {e}\n  {}",
@@ -4537,9 +4515,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         z.close().map_err(|e| format!("close z: {e}"))?;
                         r.close().map_err(|e| format!("close r: {e}"))?;
                         power_promise(&model);
-                        z = Db::open(&dz, opts_reopened(&cfg))
-                            .map_err(|e| format!("open z: {e}"))?;
-                        found_bound(&z, &mut found_rng);
+                        z = Db::open(&dz, opts_z(&cfg)).map_err(|e| format!("open z: {e}"))?;
                         r = Db::open(&dr, opts(&cfg)).map_err(|e| format!("open r: {e}"))?;
                         z.set_merge_cut_bytes(cfg.merge_cut);
                         r.set_merge_cut_bytes(cfg.merge_cut);
@@ -4554,9 +4530,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         }
                         drop(z);
                         drop(r);
-                        z = Db::open(&dz, opts_reopened(&cfg))
-                            .map_err(|e| format!("open z: {e}"))?;
-                        found_bound(&z, &mut found_rng);
+                        z = Db::open(&dz, opts_z(&cfg)).map_err(|e| format!("open z: {e}"))?;
                         r = Db::open(&dr, opts(&cfg)).map_err(|e| format!("open r: {e}"))?;
                         z.set_merge_cut_bytes(cfg.merge_cut);
                         r.set_merge_cut_bytes(cfg.merge_cut);

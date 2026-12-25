@@ -1159,10 +1159,16 @@ impl Db {
     /// (`share`) -- and a fence a merge makes is a key the store holds or a
     /// fence that stood, each at or below the run's first key, so the last
     /// partition's fence does not rise above it while the run is open.
+    ///
+    /// Nor does one open while the table of the log the open found stands
+    /// unsealed (`Db::found`), whose records a live table would hold in the
+    /// run's way: a run is a seal of its own, and the older records' goes
+    /// first.
     pub(super) fn run_opens_at(&self, key: &[u8]) -> bool {
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
-        np == 0 || key >= segs[np - 1].lo.as_slice() || self.opts.run_opens_below_fence()
+        self.found.is_none()
+            && (np == 0 || key >= segs[np - 1].lo.as_slice() || self.opts.run_opens_below_fence())
     }
 
     /// Never asked over a shared live table, whose writes go to it before
@@ -1918,18 +1924,7 @@ impl Db {
             // seal's piece does by promotion, so the two paths leave one shape.
             self.note_read_mode();
             let threshold = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
-            // A shared table counts nothing toward the threshold, which is its
-            // cap: it seals where a write found it full.
-            //
-            // And a table full by its records (`MemTable::note_records`),
-            // which the smallest outrun its count of bytes by, or by the
-            // room's top (`Db::room_floor`).
-            // The room's question of the table the flag was just read
-            // from: its charge's flag, one load on.
-            let due = self.mem_bytes >= threshold || {
-                let mem = self.mem();
-                mem.full() || (mem.charge.full() && self.room_floor())
-            };
+            let due = self.seal_comes_due(threshold);
             // For a store that shares on demand as for one that always does:
             // a shared table made after this commit takes the threshold this
             // commit found. No test tells the two apart where the threshold is
@@ -1946,7 +1941,9 @@ impl Db {
                     SealCounts::add(&self.shared.seal_counts.room_seals, 1);
                 }
                 let ts = std::time::Instant::now();
-                tail!(self.seal());
+                if self.found.is_none() || !self.seal_found_alone(threshold) {
+                    tail!(self.seal());
+                }
                 SealCounts::add(
                     &self.shared.seal_counts.freeze_ns,
                     ts.elapsed().as_nanos() as u64,
@@ -2362,7 +2359,7 @@ impl Db {
         self.fs().snap_stale.borrow_mut().clear();
         self.drop_blocks_for(10);
         self.set_mem(std::sync::Arc::new(fresh));
-        self.mem_bytes = bytes;
+        self.mem_bytes = bytes + self.found.as_ref().map_or(0, |f| f.bytes);
         self.recount_max_key();
         SealCounts::add(&self.shared.seal_counts.batches_dropped, 1);
         Ok(())
@@ -2616,12 +2613,7 @@ impl Db {
                 SyncPolicy::EveryN(n) => self.unsynced >= n.max(1),
                 SyncPolicy::Explicit => false,
             };
-            if due
-                && (self.log_unsynced()
-                    || !self.loose_wals.is_empty()
-                    || !self.loose_runs.is_empty()
-                    || self.wal_dir_unsynced)
-            {
+            if due && self.owes_sync() {
                 if let Err(e) = self.sync_wal() {
                     return Err(self.sync_failed(e));
                 }
