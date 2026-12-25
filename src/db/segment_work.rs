@@ -924,8 +924,14 @@ impl<const N: usize> Waiting<'_, N> {
     /// A turn's sleep, to a wake or the floor.
     #[inline(always)]
     pub(super) fn park(&self) {
+        self.park_for(self.of.floor());
+    }
+
+    /// `park`, to a wake or `floor`.
+    #[inline(always)]
+    pub(super) fn park_for(&self, floor: std::time::Duration) {
         self.count_park();
-        parked("waits to be woken", self.of.floor());
+        parked("waits to be woken", floor);
     }
 
     /// The floor this wait parks on (`Wakers::floor`).
@@ -1956,6 +1962,11 @@ pub(super) enum QuietEnd {
 pub(super) trait QuietList {
     fn len_quiet(&self) -> usize;
     fn sweep_past(&self, rd: &Readers);
+    /// `sweep_past`, and whether what is left is held by pins alone, none of
+    /// it in another sweep's hands.
+    fn sweep_whole(&self, rd: &Readers) -> bool;
+    /// Whether everything handed over to be freed is (`RetireList::given_len`).
+    fn given_gone(&self) -> bool;
 }
 
 impl<T> QuietList for RetireList<T> {
@@ -1964,6 +1975,12 @@ impl<T> QuietList for RetireList<T> {
     }
     fn sweep_past(&self, rd: &Readers) {
         self.sweep(rd);
+    }
+    fn sweep_whole(&self, rd: &Readers) -> bool {
+        !self.sweep_holding(rd, |_| false)
+    }
+    fn given_gone(&self) -> bool {
+        self.given_len.load(AtomicOrdering::Acquire) == 0
     }
 }
 
@@ -2045,10 +2062,10 @@ pub(super) fn unless_leaving<T>(
 /// (`Db::drop_where_it_lies`), unless a read that began before may hold it
 /// (`held`): the word that says so set (`MemTable::dropping`), then the
 /// readers asked, each of which is pinned and says it takes a position in
-/// the batch before it reads the word (`takes_staged`). A store-buffering pair: one of the two
-/// sees the other, so a read whose batch is dropped under it began under the
-/// word and is of the last commit. `None` where one may hold it, and nothing
-/// was dropped
+/// the batch before it reads the word (`takes_staged`). A store-buffering
+/// pair: one of the two sees the other, so a read whose batch is dropped
+/// under it began under the word and is of the last commit. `None` where one
+/// may hold it, and nothing was dropped
 /// (`loom_models::a_batch_a_read_holds_is_not_dropped_under_it`).
 #[inline]
 pub(super) fn drop_unread<T>(

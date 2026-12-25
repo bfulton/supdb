@@ -911,6 +911,9 @@ pub(super) struct Shared {
     /// end: the second form's settle (`MaintAsk::ZSettle`), woken at each
     /// job's end.
     pub(super) z_job_wakers: Wakers<2>,
+    /// A settle's wait for what was handed over to be let go of
+    /// (`Shared::let_go`), woken past the frees (`Shared::free_given`).
+    pub(super) given_wakers: Wakers<1>,
     /// A test's: the builder's next build (1) or warm (2) panics as it
     /// starts (`ZJobEnd::panics`).
     #[cfg(test)]
@@ -2709,6 +2712,11 @@ pub(super) struct RetireList<T> {
     pub(super) given: crate::sync::AtomicPtr<RetireNode<T>>,
     /// What of `bytes` is there: garbage, and no pin's to hold.
     pub(super) given_bytes: AtomicUsize,
+    /// How many were handed over and are not let go of yet, in `given` or in
+    /// the hands of who frees them: what a settle waits for
+    /// (`Shared::let_go`). Added to ahead of the hand-over and taken from
+    /// past the frees.
+    pub(super) given_len: crate::sync::AtomicUsize,
     /// The bytes freeing an item gives back, of a list whose items are
     /// handed over (`RetireList::dear`).
     pub(super) cost: fn(&T) -> usize,
@@ -2861,6 +2869,7 @@ impl<T> RetireList<T> {
         self.given
             .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
         self.len.store(0, AtomicOrdering::Relaxed);
+        self.given_len.store(0, AtomicOrdering::Relaxed);
     }
 
     pub(super) fn new() -> RetireList<T> {
@@ -2870,6 +2879,7 @@ impl<T> RetireList<T> {
             bytes: Default::default(),
             given: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
             given_bytes: AtomicUsize::new(0),
+            given_len: crate::sync::AtomicUsize::new(0),
             cost: |_| 0,
             part: |_, _, _| {},
             op_slot: AtomicUsize::new(usize::MAX),
@@ -3089,29 +3099,37 @@ impl<T> RetireList<T> {
     #[cold]
     #[inline(never)]
     pub(super) fn hand(&self, first: *mut RetireNode<T>, freer: &Freer) {
-        let (mut last, mut bytes) = (first, 0);
+        let (mut last, mut bytes, mut n) = (first, 0, 1);
         // SAFETY: the caller's chain, off the list, until the splice.
         unsafe {
             bytes += (self.weight)(&(*last)._item);
             while let Some(next) = (*last).next.as_mut() {
                 last = next;
                 bytes += (self.weight)(&(*last)._item);
+                n += 1;
             }
         }
         // Before the thread can free it.
         self.given_bytes.fetch_add(bytes, AtomicOrdering::Relaxed);
+        self.given_len.fetch_add(n, AtomicOrdering::Relaxed);
         RetireList::splice_onto(&self.given, first, last);
         freer.given(|| self.free_given());
     }
 
     /// What was handed over, freed.
     pub(super) fn free_given(&self) {
-        self.free(
-            self.given
-                .swap(std::ptr::null_mut(), AtomicOrdering::SeqCst),
-            None,
-            &self.given_bytes,
-        );
+        let first = self
+            .given
+            .swap(std::ptr::null_mut(), AtomicOrdering::SeqCst);
+        let (mut p, mut n) = (first, 0);
+        while !p.is_null() {
+            // SAFETY: taken off the list by the swap, so this call's alone.
+            p = unsafe { &*p }.next;
+            n += 1;
+        }
+        self.free(first, None, &self.given_bytes);
+        // Released, so that whoever reads none left finds them let go of.
+        self.given_len.fetch_sub(n, AtomicOrdering::Release);
     }
 
     /// The chain from `p`, which no pin holds, freed, one after another:
@@ -3697,6 +3715,51 @@ impl Shared {
         self.retired_forms.free_given();
         self.retired_z.free_given();
         self.readers.freer.states.free_given();
+        // Past the counts it lowered, whichever thread this is.
+        self.given_wakers.wake();
+    }
+
+    /// Everything replaced before the call that no caller's pin holds let go
+    /// of: a settle's last step (`Db::settle`), outside its operation, whose
+    /// handle pins slot `own`. The engine's own operations end, and the
+    /// sweeps beside this one put back or see off what they have in hand;
+    /// what the sweeps handed over is freed by its thread (`Freer`), which
+    /// is waited for where there is one. What a reader, a snapshot or a
+    /// cursor holds stays in the lists and is not waited for.
+    pub(super) fn let_go(&self, own: Option<usize>) {
+        let (rd, lists) = (&self.readers, self.quiet_lists());
+        let below = rd.epoch.load(AtomicOrdering::SeqCst);
+        let wait = self.given_wakers.enter();
+        loop {
+            // Read before the sweep, which then finds what those pins held
+            // held by none.
+            rd.sync_pins();
+            let pinned = rd.engine_in_flight(below, own);
+            let mut whole = true;
+            for l in &lists {
+                whole &= l.sweep_whole(rd);
+            }
+            if whole && !pinned {
+                break;
+            }
+            wait.park_for(MAINT_LAND_POLL);
+        }
+        // Past the sweeps, which count what they hand over before they count
+        // it out of the list, released: the fence is for the lengths read
+        // above.
+        std::sync::atomic::fence(AtomicOrdering::Acquire);
+        // In any order: only a sweep hands over, and dropping what was handed
+        // over frees it and gives no list anything.
+        let states: &dyn QuietList = &rd.freer.states;
+        let freed = || lists.iter().chain([&states]).all(|l| l.given_gone());
+        loop {
+            wait.arm();
+            // Closed, the giver frees it, or the close does.
+            if freed() || !rd.freer.open.load(AtomicOrdering::Acquire) {
+                break;
+            }
+            wait.park();
+        }
     }
 
     /// A test's hold on the frees (`free_hold`), waited out: whether the
@@ -3811,6 +3874,7 @@ impl Shared {
         self.owed_wakers.set_floor(floor);
         self.merge_wakers.set_floor(floor);
         self.z_job_wakers.set_floor(floor);
+        self.given_wakers.set_floor(floor);
     }
 
     /// The store keeps a failure of its segment work (`Db::lost`): the

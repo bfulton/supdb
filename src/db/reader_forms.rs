@@ -281,7 +281,7 @@ impl Reader {
                     carried.push((table.clone(), writes));
                 }
             }
-            self.fs().keep_frozen(carried);
+            *self.fs().pending_frozen.borrow_mut() = carried;
             self.fs().snap_added.borrow_mut().clear();
             self.fs().snap_stale.borrow_mut().clear();
             self.fs().log_seen.set(0);
@@ -685,15 +685,6 @@ impl Reader {
         self.shared.trim_begun.load(AtomicOrdering::Acquire)
     }
 
-    /// Whether the writer wants its upkeep back while this pass holds it
-    /// (`Options::upkeep_yields`): asked at a pass's steps, so that the
-    /// writer waits for a step and not a pass. Off the thread, never.
-    pub(super) fn upkeep_wanted(&self) -> bool {
-        self.understudy
-            && self.opts.upkeep_yields
-            && self.shared.upkeep.state.load(AtomicOrdering::Acquire) & LEND_WANT != 0
-    }
-
     /// Whether the upkeep thread's fill (`Reader::complete_forms`) is left
     /// for a later pass: the writer has posted a newer commit. The fill
     /// walks every block of every partition at every pass a table is
@@ -737,18 +728,14 @@ impl Reader {
     }
 
     /// Whether the writer wants its upkeep back while this pass's fill
-    /// holds it, where the pass is not one that yields whole
-    /// (`Options::upkeep_yields`): asked at the fill's blocks, so that the
-    /// writer waits for a block's build and not for the fill, the settle
-    /// before it standing and the pass published; the fill goes on at the
-    /// thread's next pass. Waited out, the fill built 143 forms a pass at
-    /// ten million keys under 1.25 GiB, and E's scans waited 735 ms of
-    /// 6.7 s on them (`docs/measurements.md`, "The fill gives the upkeep
+    /// holds it: asked at the fill's blocks, so that the writer waits for a
+    /// block's build and not for the fill, the settle before it standing and
+    /// the pass published; the fill goes on at the thread's next pass. Waited
+    /// out, the fill built 143 forms a pass at ten million keys under
+    /// 1.25 GiB, and E's scans waited 735 ms of 6.7 s on them (`docs/measurements.md`, "The fill gives the upkeep
     /// back"). Off the thread, never.
     pub(super) fn fill_wanted(&self) -> bool {
-        self.understudy
-            && !self.opts.upkeep_yields
-            && self.shared.upkeep.state.load(AtomicOrdering::Acquire) & LEND_WANT != 0
+        self.understudy && self.shared.upkeep.state.load(AtomicOrdering::Acquire) & LEND_WANT != 0
     }
 
     /// The settle's look between the blocks it applies
@@ -1221,7 +1208,7 @@ impl Reader {
         self.fs().fill_owed.set(false);
         self.fs().built.borrow_mut().clear();
         self.fs().pending.borrow_mut().clear();
-        self.fs().keep_frozen(Vec::new());
+        self.fs().pending_frozen.borrow_mut().clear();
     }
 
     /// What the builder ahead has posted, put into the tables, with the keys
@@ -3370,7 +3357,7 @@ impl Reader {
         self.fs().cache_used.set(true);
         let gen = st.gen;
         let t_pass = std::time::Instant::now();
-        let mut moved = self.sync_log() || self.fs().scan_keys.borrow().is_none();
+        let moved = self.sync_log() || self.fs().scan_keys.borrow().is_none();
         // Settle before the snapshot moves, which is the order the scan
         // path takes and the reason it was never wrong. A pending write
         // carries the flag `sync_log` gave it -- created since the
@@ -3386,32 +3373,6 @@ impl Reader {
         // maintained the forms by default, so nothing reached this line.
         if moved {
             self.settle_pending()?;
-        }
-        // On the upkeep thread the read and the settle go in steps
-        // (`Options::upkeep_yields`), each step's writes settled before
-        // the next is read and all of them before the snapshot moves, as
-        // above; between steps the pass asks whether the writer wants its
-        // upkeep back, and gives it back marked short, what it has not
-        // read the writer's own. A first version cut the settle itself
-        // and left writes pending across the refresh below, which filed
-        // them as new into blocks the snapshot held them in already:
-        // three tests read a key twice.
-        while self.understudy
-            && self.opts.upkeep_yields
-            && !self.fs().log_short.get()
-            && !self.abandon_pending()
-        {
-            let more = self.fs().log_seen.get() < self.log_end()
-                || !self.fs().pending_frozen.borrow().is_empty();
-            if !more {
-                break;
-            }
-            if self.upkeep_wanted() {
-                self.fs().log_short.set(true);
-                break;
-            }
-            moved |= self.sync_log();
-            self.settle_pending_more()?;
         }
         let t_settled = std::time::Instant::now();
         self.shared.pass_ns[0].fetch_add(
@@ -3476,7 +3437,6 @@ impl Reader {
         if self.opts.commit_forms_build
             && !self.cache_binds()
             && !self.fs().tables_complete.get()
-            && !self.fs().log_short.get()
             && (self.opts.forms_settle_builds_filed || !self.filing.get())
         {
             if self.opts.scan_cache_ahead() && self.fs().ahead.borrow().is_none() {
@@ -3510,7 +3470,7 @@ impl Reader {
                 if self.abandon_forms() {
                     return Ok(());
                 }
-                if whole && !self.cache_binds() && !self.fs().log_short.get() {
+                if whole && !self.cache_binds() {
                     self.fs().tables_complete.set(true);
                 }
             }
@@ -3540,10 +3500,7 @@ impl Reader {
         // barrier, and forms stamped at the mark before it would be the
         // commit before's, with this one's writes in them.
         let at = self.commit_at().0;
-        if !self.fs().log_short.get()
-            && self.publish_dirty(false, at)
-            && !self.forms_position_held()
-        {
+        if self.publish_dirty(false, at) && !self.forms_position_held() {
             #[cfg(debug_assertions)]
             {
                 self.check_published(st, at);
@@ -3574,7 +3531,7 @@ impl Reader {
         let l0 = &self.segs()[np..];
         let ctx = self.build_ctx();
         for &(pi, b) in blocks {
-            if self.abandon_asked() || self.upkeep_wanted() || self.fill_wanted() {
+            if self.abandon_asked() || self.fill_wanted() {
                 return;
             }
             let (pi, b) = (pi as usize, b as usize);
@@ -3829,10 +3786,6 @@ impl Reader {
                 self.fs().fill_owed.set(true);
                 return false;
             }
-            if self.upkeep_wanted() {
-                self.fs().log_short.set(true);
-                return false;
-            }
             if self.fill_wanted() {
                 self.shared.fill_cuts.fetch_add(1, AtomicOrdering::Relaxed);
                 return false;
@@ -3867,20 +3820,11 @@ impl Reader {
             };
             for b in 0..table.slots.len() {
                 stamp.walked += 1;
-                if b & every == every {
-                    if self.abandon_asked() {
-                        return false;
-                    }
-                    // The writer wants its upkeep back: the fill stops
-                    // here, the table not called complete, and the pass
-                    // is short (`Options::upkeep_yields`).
-                    if self.upkeep_wanted() {
-                        self.fs().log_short.set(true);
-                        return false;
-                    }
+                if b & every == every && self.abandon_asked() {
+                    return false;
                 }
-                // The writer wants its upkeep back and the pass is not one
-                // that yields whole: the fill alone stops here, at a block,
+                // The writer wants its upkeep back: the fill stops here,
+                // at a block,
                 // the table not called complete, the settle before it
                 // standing and the pass published; the fill goes on at the
                 // thread's next pass (`Reader::fill_wanted`). A
@@ -5094,13 +5038,6 @@ impl Reader {
     /// survives the fold.
     pub(super) fn settle_pending(&self) -> Result<()> {
         self.fs().settle_blocks.borrow_mut().clear();
-        self.settle_pending_more()
-    }
-
-    /// `settle_pending` for a later step of one pass (`Options::upkeep_yields`):
-    /// the blocks it files into join the first step's list rather than
-    /// replace it.
-    pub(super) fn settle_pending_more(&self) -> Result<()> {
         // The writes read from tables frozen since, first: each through
         // the table it was read from, which a freeze or a landing has
         // taken out of the live slot but not out of the sources a patch
@@ -5108,22 +5045,9 @@ impl Reader {
         // Every one of them before any of the live table's, on every pass:
         // a patch writes a masked key's run from the one chain its write is
         // in, so a key written in both tables reads as the table settled
-        // last wrote it. Where the pass yields, a step of them at a time,
-        // oldest table first, and the live log is not read while any is
-        // left (`sync_log`): nothing of the live table's is then in hand to
-        // be filed ahead of them, by this pass's next step or by whoever
-        // the rest is left to.
-        let yields = self.understudy && self.opts.upkeep_yields;
-        let mut budget = if yields {
-            UPKEEP_YIELD_WRITES
-        } else {
-            usize::MAX
-        };
+        // last wrote it.
         let carried = std::mem::take(&mut *self.fs().pending_frozen.borrow_mut());
-        let mut rest: PendingFrozen = Vec::new();
-        for (table, mut writes) in carried {
-            let later = writes.split_off(writes.len().min(budget));
-            budget -= writes.len();
+        for (table, writes) in carried {
             if let Err(e) = self.settle_each(&writes, &table) {
                 self.drop_blocks_for(2);
                 return Err(e);
@@ -5131,13 +5055,6 @@ impl Reader {
             if self.abandon_pending() {
                 return Ok(());
             }
-            if !later.is_empty() {
-                rest.push((table, later));
-            }
-        }
-        debug_assert!(rest.is_empty() || self.fs().pending.borrow().is_empty());
-        if yields {
-            self.fs().keep_frozen(rest);
         }
         let mut pending = std::mem::take(&mut *self.fs().pending.borrow_mut());
         if pending.is_empty() {

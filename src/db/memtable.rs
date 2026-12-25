@@ -2680,11 +2680,11 @@ impl ByteArena {
     /// `SEAL_CAP_FLOOR` in it: the commit that seals it there may be waiting
     /// for the table before it to land, and the other writers are not. A
     /// stride never runs across a block: one that would is left unused and
-    /// the next claimed. A range of over half a block takes block-aligned blocks of its own.
-    /// A block the kernel or the allocator will not give is `None` too,
-    /// the error handed to `refused` and the stride's bytes claimed and
-    /// left unused, as a stride's tail is: the refusal is in the branch that
-    /// makes a block, and the fast path asks nothing of it.
+    /// the next claimed. A range of over half a block takes block-aligned
+    /// blocks of its own. A block the kernel or the allocator will not give is
+    /// `None` too, the error handed to `refused` and the stride's bytes claimed
+    /// and left unused, as a stride's tail is: the refusal is in the branch
+    /// that makes a block, and the fast path asks nothing of it.
     pub(super) fn reserve_shared(
         &self,
         stride: &mut (usize, usize),
@@ -5483,6 +5483,21 @@ impl Readers {
             let e = s.epoch.load(AtomicOrdering::SeqCst);
             e != 0 && e != u64::MAX && e < below && !snapshot(i)
         })
+    }
+
+    /// Whether an operation of the engine's own is pinned at an epoch before
+    /// `below`, but for the one of slot `own`: past the caller's barrier
+    /// (`sync_pins`).
+    #[cold]
+    pub(super) fn engine_in_flight(&self, below: u64, own: Option<usize>) -> bool {
+        self.slots
+            .iter()
+            .take(ENGINE_SLOTS)
+            .enumerate()
+            .any(|(i, s)| {
+                let e = s.epoch.load(AtomicOrdering::SeqCst);
+                e != 0 && e != u64::MAX && e < below && Some(i) != own
+            })
     }
 }
 

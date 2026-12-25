@@ -6821,7 +6821,6 @@ impl Engine for Supdb {
             ("scan_ahead_us", ph[4] as f64 / 1e3),
             ("scan_install_us", ph[5] as f64 / 1e3),
             ("upkeep_wait_us", uk[3] as f64),
-            ("upkeep_partial", uk[8] as f64),
             ("upkeep_cpu_us", uk[9] as f64),
             ("maint_cpu_us", st.maint_cpu_us as f64),
             ("convert_build_us", db.convert_us().0 as f64),
@@ -6846,7 +6845,7 @@ impl Engine for Supdb {
             ("forms_rebased", st.forms_rebased as f64),
             ("forms_recut", st.forms_recut as f64),
             ("deltas_recut", st.deltas_recut as f64),
-            ("pin_barriers", uk[10] as f64),
+            ("pin_barriers", uk[8] as f64),
             // Point reads of a partition answered through its ordered
             // index, and the ones that left it for the hash: the writer's
             // own handle's (`Db::ord_point_reads`), so the arm that reads

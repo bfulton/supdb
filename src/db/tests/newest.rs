@@ -79,7 +79,6 @@ fn a_refused_write_passes_as_many_values_at_any_number_of_them() {
             refusals(&mut db, b"a", &mut all);
             db.hold_seal_landing(false);
             db.flush().unwrap();
-            db.shared.await_owed_landing();
             let shape = |db: &Db| {
                 let _op = db.op();
                 let segs = &db.state().segs;
@@ -161,7 +160,8 @@ fn a_tombstone_over_a_partition_answers_from_where_it_lies() {
     }
     db.commit().unwrap();
     db.flush().unwrap();
-    db.shared.await_owed_landing();
+    // A flush may answer before its partition is one a read sees.
+    db.settle().unwrap();
     db.hold_seal_landing(true);
     db.delete(b"a");
     db.put(b"b", b"new");
@@ -180,6 +180,8 @@ fn a_tombstone_over_a_partition_answers_from_where_it_lies() {
     };
     assert_eq!(shape(&db), (1, 0, 1), "premise: over a partition, frozen");
     held(&db);
+    // The landing plans the merge that takes the piece in again.
+    db.hold_merge_landing(true);
     db.hold_seal_landing(false);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while shape(&db).0 > 0 && std::time::Instant::now() < until {
@@ -188,6 +190,7 @@ fn a_tombstone_over_a_partition_answers_from_where_it_lies() {
     }
     assert_eq!(shape(&db), (0, 1, 2), "premise: a piece over a partition");
     held(&db);
+    db.hold_merge_landing(false);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

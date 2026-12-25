@@ -218,6 +218,7 @@ MODELS="
 db::loom_models::a_pin_holds_what_it_read_past_a_publish
 db::loom_models::a_pin_holds_what_it_read_beside_another_reader
 db::loom_models::two_publishers_retire_each_replaced_state_once
+db::loom_models::two_publishers_that_find_the_gate_shut_leave_nothing_behind
 db::loom_models::a_stripe_reader_never_keeps_a_torn_copy
 db::loom_models::a_stripe_hold_excludes_another
 db::loom_models::a_stripe_given_back_unchanged_has_read_before_the_next_hold_writes
@@ -386,6 +387,16 @@ red pin src/db.rs db::loom_models::a_pin_holds_what_it_read_past_a_publish \
 EOF
 
 red publish src/db.rs db::loom_models::two_publishers_retire_each_replaced_state_once \
+  "a state freed twice" <<'EOF'
+    at.compare_exchange(cur, p, AtomicOrdering::SeqCst, AtomicOrdering::Acquire)
+        .is_ok()
+=>
+    let _ = cur;
+    at.swap(p, AtomicOrdering::SeqCst);
+    true
+EOF
+
+red publish-gated src/db.rs db::loom_models::two_publishers_that_find_the_gate_shut_leave_nothing_behind \
   "a state freed twice" <<'EOF'
     at.compare_exchange(cur, p, AtomicOrdering::SeqCst, AtomicOrdering::Acquire)
         .is_ok()

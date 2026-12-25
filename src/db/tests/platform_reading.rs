@@ -1215,7 +1215,8 @@ fn a_freeze_waits_for_a_landed_table_the_memory_does_not_hold_beside_it() {
                 over.store(true, AtomicOrdering::Release);
                 return;
             }
-            db.settle().unwrap();
+            // Without what the pin holds, a handle of the engine's own.
+            db.settle_work().unwrap();
             let tables = shared.own().tables.load(AtomicOrdering::Relaxed);
             let named = {
                 let _e = db.entered();

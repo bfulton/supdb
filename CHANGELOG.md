@@ -122,7 +122,13 @@ the open, and refuses a newer one by its version.
 - A store opens, seals and reopens on a filesystem without hard links. A creation
   where a call the store needs is refused names the call and leaves no store.
 - A store in a child its process forked refuses `commit`, `sync`, `flush`, `seal`,
-  `settle` and `close`, and its drop writes nothing.
+  `settle` and `close`, and its drop writes nothing and waits for no lock another
+  of the parent's threads held.
+- `Reader::rmw` calls its closure once the put is made, with nothing held: the
+  closure may read and write the store through any handle and ask the writer for
+  a commit, a flush or a close. A closure that panics leaves the put standing,
+  where it left the key unwritten, and a read of the key inside the closure sees
+  the new value, where it saw the old.
 - `Db::checkpoint` to a place another checkpoint is being made at answers
   `ErrorKind::Locked`.
 - `count` of a key with many values not yet sealed no longer walks them: its time
@@ -205,6 +211,9 @@ the open, and refuses a newer one by its version.
 - A scan through a reader handle beside a writer sees every committed key and its
   newest values. Under the default options it could leave keys out, or hand over
   the values they replaced, with no error; point reads were right.
+- A read, a scan or a count of a key that another handle writes meanwhile answers
+  one state the key had. It could answer a put's value beside the older ones the
+  put replaced, and two `Reader::rmw` calls could be given the same value.
 - A store opened by a relative path stays in its directory when the process changes
   its own. Its later files, and commits answered `Ok`, went into whatever the same
   path meant there.
