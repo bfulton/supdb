@@ -845,9 +845,9 @@ fn a_forms_block_is_one_hands_at_a_time() {
         let (c, w) = (class.clone(), cell.clone());
         let looker = loom::thread::spawn(move || {
             let idle = c.all(1);
-            c.give(8, idle, |_, _| {
+            c.give(8, idle, |_| {
                 w.with_mut(|v| unsafe { *v = 0 });
-                true
+                Vec::new()
             });
         });
         // The reader's sweep: the form's last bytes, then its drop.

@@ -7,8 +7,8 @@
 //! keeps its pages for that thread's next, and they are given back only by
 //! a walk of every arena under its lock (`heap::trim`). The pool's blocks
 //! are the store's, whichever thread took them: what one frees the next to
-//! ask is given, and what nobody asks for goes back to the kernel a range
-//! at a time, with no lock held.
+//! ask is given, and what nobody asks for goes back to the kernel many
+//! ranges at a call (`blocks::give_runs`), with no lock held.
 //!
 //! A block is of one of `SIZES`, cut from mappings of `CHUNK` bytes
 //! (`blocks::alloc_lent`) that stand until the pool drops, which every buffer
@@ -205,25 +205,30 @@ impl Class {
     }
 
     /// The pages of `idle`, blocks of `size` bytes `idle` or `all` took off
-    /// the stacks, given back by `pages`, neighbours in one call of it, and
-    /// the blocks free again after: with their pages, the first to be given
-    /// at a later look, where it says the kernel left them. Answers the bytes
-    /// it took.
+    /// the stacks, given back by `pages`, which has them as ranges, neighbours
+    /// in one, and answers the places of those the kernel left; and the blocks
+    /// free again after: with their pages, the first to be given at a later
+    /// look, where it left them. Answers the bytes it took.
     pub(super) fn give(
         &self,
         size: usize,
         mut idle: Vec<usize>,
-        mut pages: impl FnMut(usize, usize) -> bool,
+        pages: impl FnOnce(&[(usize, usize)]) -> Vec<usize>,
     ) -> usize {
         if idle.is_empty() {
             return 0;
         }
         idle.sort_unstable();
+        let near = |a: &usize, b: &usize| a + size == *b;
+        let of = |run: &[usize]| (run[0], run.len() * size);
+        let runs: Vec<_> = idle.chunk_by(near).map(of).collect();
+        // In the runs' order.
+        let mut stay = pages(&runs).into_iter().peekable();
         let (mut gone, mut left) = (Vec::with_capacity(idle.len()), Vec::new());
-        for run in idle.chunk_by(|a, b| a + size == *b) {
-            let to = match pages(run[0], run.len() * size) {
-                true => &mut gone,
-                false => &mut left,
+        for (i, run) in idle.chunk_by(near).enumerate() {
+            let to = match stay.next_if_eq(&i) {
+                None => &mut gone,
+                Some(_) => &mut left,
             };
             to.extend_from_slice(run);
         }
@@ -707,7 +712,7 @@ impl FormPool {
     fn give(&self, k: &Class, size: usize, idle: Vec<usize>) -> usize {
         // SAFETY: whole blocks of a mapping of this pool's, off the stacks:
         // nobody has them.
-        let pages = |p, len| unsafe { blocks::give_pages(p as *mut u8, len) };
+        let pages = |runs: &[(usize, usize)]| unsafe { blocks::give_runs(runs) };
         let bytes = k.give(size, idle, pages);
         self.pages_went(bytes);
         self.given.fetch_add(bytes as u64, AtomicOrdering::Relaxed);
@@ -1271,6 +1276,30 @@ mod tests {
         assert_eq!(p.paged_bytes(), p.idle_bytes());
         p.release();
         assert_eq!((p.paged_bytes(), p.resident_bytes()), (0, 0));
+    }
+
+    /// Idle blocks with others in use between them go back in one call, each a
+    /// range of it, and none by a call of its own.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn a_release_names_every_idle_block_in_one_call() {
+        let pool = Some(FormPool::new());
+        let p = pool.as_deref().unwrap();
+        if !SIZES[0].is_multiple_of(p.page) || !blocks::kernel_at_least(6, 15) {
+            return;
+        }
+        const SIZE: usize = 64 << 10;
+        let mut all = blocks(&pool, CHUNK / SIZE, SIZE);
+        all.sort_by_key(|b| b.as_ptr() as usize);
+        let mut i = 0;
+        all.retain(|_| {
+            i += 1;
+            i % 2 == 0
+        });
+        let before = blocks::GIVEN_ALONE.get();
+        assert_eq!(p.release(), CHUNK / 2, "premise: every other block");
+        assert_eq!(blocks::GIVEN_ALONE.get(), before, "a call a block");
+        assert_eq!(p.resident_bytes(), CHUNK / 2);
     }
 
     /// Pages the kernel will not take back stay the block's, counted and idle,

@@ -736,6 +736,121 @@ pub(crate) unsafe fn give_pages(p: *mut u8, len: usize) -> bool {
     }
 }
 
+/// The most ranges one call of `give_runs` names, which is the most the
+/// kernel takes, and the most bytes of them, past which a call has one range:
+/// a mapping made or let go meanwhile waits for the call.
+const RUNS_MOST: usize = 1024;
+const RUNS_BYTES: usize = 4 << 20;
+
+/// `give_pages` of many ranges, each an address and a length, in as few calls
+/// as the kernel has for it. A call tells every processor that runs a thread
+/// of this process to forget the pages, and each stops for it; one that names
+/// many ranges tells them once. Answers the places in `runs` of those the
+/// kernel left.
+///
+/// # Safety
+/// `give_pages`'s, of every range.
+pub(crate) unsafe fn give_runs(runs: &[(usize, usize)]) -> Vec<usize> {
+    give_runs_by(runs, advise_runs, |p, len| {
+        #[cfg(test)]
+        GIVEN_ALONE.set(GIVEN_ALONE.get() + 1);
+        // SAFETY: the caller's range.
+        unsafe { give_pages(p as *mut u8, len) }
+    })
+}
+
+/// Whether the kernel is of a release from `major.minor` on.
+#[cfg(all(test, target_os = "linux", not(supdb_emulated)))]
+pub(crate) fn kernel_at_least(major: u32, minor: u32) -> bool {
+    // SAFETY: zeroes are a `utsname`, which the call fills with strings.
+    let release = unsafe {
+        let mut u: libc::utsname = std::mem::zeroed();
+        assert_eq!(libc::uname(&mut u), 0);
+        std::ffi::CStr::from_ptr(u.release.as_ptr()).to_owned()
+    };
+    let text = release.to_string_lossy();
+    let mut n = text
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|n| n.parse().unwrap_or(0));
+    (n.next().unwrap_or(0), n.next().unwrap_or(0)) >= (major, minor)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The ranges `give_runs` has given by a call of their own.
+    pub(crate) static GIVEN_ALONE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `give_runs`, by `many`, which answers the bytes it gave from the first
+/// range on, and by `one` for a range `many` did not come to the end of: a
+/// kernel without the call gives none by it, and one that refuses a range
+/// stops there.
+fn give_runs_by(
+    runs: &[(usize, usize)],
+    many: impl Fn(&[(usize, usize)]) -> usize,
+    one: impl Fn(usize, usize) -> bool,
+) -> Vec<usize> {
+    let (mut left, mut at) = (Vec::new(), 0);
+    while at < runs.len() {
+        let mut bytes = 0;
+        let fits = |r: &&(usize, usize)| {
+            bytes += r.1;
+            bytes <= RUNS_BYTES
+        };
+        let n = runs[at..].iter().take(RUNS_MOST).take_while(fits).count();
+        let call = &runs[at..at + n.max(1)];
+        // One range is the plain call's, which every kernel has.
+        let mut gave = if n > 1 { many(call) } else { 0 };
+        for (i, &(p, len)) in call.iter().enumerate() {
+            if gave >= len {
+                gave -= len;
+                continue;
+            }
+            gave = 0;
+            if !one(p, len) {
+                left.push(at + i);
+            }
+        }
+        at += call.len();
+    }
+    left
+}
+
+/// One call for the pages of all of `runs`, no more than `RUNS_MOST`, in
+/// their order: the bytes given before the kernel stopped, none where it has
+/// no such call.
+#[cfg(target_os = "linux")]
+fn advise_runs(runs: &[(usize, usize)]) -> usize {
+    // The calling thread's process, by the kernel's name for it and no
+    // descriptor: a forked child's would be its parent's.
+    const PIDFD_SELF: libc::c_int = -10_000;
+    let v: Vec<libc::iovec> = runs
+        .iter()
+        .map(|&(p, len)| libc::iovec {
+            iov_base: p as *mut libc::c_void,
+            iov_len: len,
+        })
+        .collect();
+    // SAFETY: a vector of `v.len()` ranges, which `give_runs`'s caller vouches
+    // for; a kernel that does not know the call or the name answers an error.
+    let gave = unsafe {
+        libc::syscall(
+            libc::SYS_process_madvise,
+            PIDFD_SELF,
+            v.as_ptr(),
+            v.len(),
+            libc::MADV_DONTNEED,
+            0 as libc::c_uint,
+        )
+    };
+    usize::try_from(gave).unwrap_or(0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_runs(_: &[(usize, usize)]) -> usize {
+    0
+}
+
 /// The ordering of a store-buffering pair's accesses (`Charge::add`,
 /// `Charge::set_mark`): sequentially consistent, or relaxed in the bare
 /// copy a litmus runs to show what the ordering is for.
@@ -2699,6 +2814,94 @@ pub(crate) fn machine_memory() -> Option<(u64, u64)> {
 mod tests {
     use super::*;
     use crate::litmus;
+
+    /// Every range is given once: by the call for many as far as it came, and
+    /// one at a time past there, a range it gave a part of among them. A call
+    /// has as many ranges and bytes as it may and no more, a range longer
+    /// than that a call of its own.
+    #[test]
+    fn what_the_call_for_many_leaves_is_given_a_range_at_a_time() {
+        // The longest call, the calls, and what `one` was asked for.
+        let run = |runs: &[(usize, usize)], came: &dyn Fn(usize) -> usize, refuse: usize| {
+            let (calls, ones) = (std::cell::RefCell::default(), std::cell::RefCell::default());
+            let left = give_runs_by(
+                runs,
+                |r| {
+                    let bytes = r.iter().map(|r| r.1).sum();
+                    let calls: &mut Vec<(usize, usize)> = &mut calls.borrow_mut();
+                    calls.push((r.len(), bytes));
+                    came(bytes)
+                },
+                |p, _| {
+                    let ones: &mut Vec<usize> = &mut ones.borrow_mut();
+                    ones.push(p);
+                    p != refuse
+                },
+            );
+            (calls.into_inner(), ones.into_inner(), left)
+        };
+        let short: Vec<_> = (1..=2500).map(|i| (i, 1024)).collect();
+        let (calls, ones, left) = run(&short, &|all| all, 0);
+        assert_eq!(
+            calls.iter().map(|c| c.0).collect::<Vec<_>>(),
+            [1024, 1024, 452]
+        );
+        assert!(ones.is_empty() && left.is_empty(), "{ones:?} {left:?}");
+        // A kernel without the call.
+        let (_, ones, left) = run(&short, &|_| 0, 2000);
+        assert!(ones.iter().eq(short.iter().map(|r| &r.0)), "{}", ones.len());
+        assert_eq!(left, [1999]);
+        // One that stops inside the third range of each call.
+        let few = [(1, 1024), (2, 1024), (3, 1024), (4, 256), (5, 256)];
+        let (_, ones, left) = run(&few, &|_| 2 * 1024 + 512, 4);
+        assert_eq!((ones, left), (vec![3, 4, 5], vec![3]));
+        let long: Vec<_> = (1..=7).map(|i| (i, RUNS_BYTES / 2)).collect();
+        let (calls, ones, _) = run(&long, &|all| all, 0);
+        assert_eq!(calls, vec![(2, RUNS_BYTES); 3]);
+        assert_eq!(ones, [7], "one range alone is the plain call's");
+        let past = [(1, 2 * RUNS_BYTES), (2, 1024), (3, 1024)];
+        let (calls, ones, _) = run(&past, &|all| all, 0);
+        assert_eq!((calls, ones), (vec![(2, 2048)], vec![1]));
+    }
+
+    /// The pages of ranges with memory between them: each range is the
+    /// kernel's fresh page after, what lies between keeps what it held, and a
+    /// range the kernel will not take is told by its place.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn many_ranges_go_in_one_call_and_what_is_between_stays() {
+        let (page, n) = (crate::bytes::os_page_size(), 9);
+        let len = (2 * n * page).max(1 << 20);
+        let p = alloc_lent(len, true).unwrap();
+        // SAFETY: a mapping of `len` bytes, this test's alone.
+        let all = |at: usize| unsafe { p.add(at * page).read() };
+        // SAFETY: as `all`'s.
+        let fill = || unsafe { p.write_bytes(7, len) };
+        let runs: Vec<_> = (0..n).map(|i| (p as usize + 2 * i * page, page)).collect();
+        let fresh = |i: usize| (0..n).filter(|r| *r != i).all(|r| all(2 * r) == 0);
+        let kept = || (0..n).all(|r| all(2 * r + 1) == 7);
+        fill();
+        // SAFETY: pages of the mapping, which nobody else has.
+        assert!(unsafe { give_runs(&runs) }.is_empty());
+        assert!(fresh(n) && kept());
+        // The one call by itself, on a kernel that has it for a process's own
+        // pages (6.15 on, which gives them a name of its own).
+        if kernel_at_least(6, 15) {
+            fill();
+            assert_eq!(advise_runs(&runs), n * page, "the call gave none");
+            assert!(fresh(n) && kept());
+        }
+        fill();
+        let locked = runs[4].0 as *const libc::c_void;
+        // SAFETY: a page of the mapping.
+        if unsafe { libc::mlock(locked, page) } == 0 {
+            // SAFETY: as above.
+            assert_eq!(unsafe { give_runs(&runs) }, [4]);
+            assert!(fresh(4) && kept() && all(8) == 7);
+        }
+        // SAFETY: made above with this length, and done with.
+        unsafe { free_lent(p, len) };
+    }
 
     /// At `vm.max_map_count` the kernel refuses to unmap a block that lies
     /// between others. Its pages go back all the same and nothing counts it;
