@@ -439,6 +439,87 @@ fn a_log_cut_short_of_the_slots_place_goes_on_past_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A place as a slot says it.
+type LogPlace = vault::Place;
+
+/// Every slot of the store at `dir` that says a place sealed again with it
+/// as `to` makes it, as only the store's own key can; why the last is no
+/// slot, where it is none.
+fn places_forged(dir: &Path, to: impl Fn(LogPlace) -> LogPlace) -> Option<String> {
+    let held = Db::open(dir, opts()).unwrap();
+    let v = vault::under(&held.dir).unwrap();
+    let mut forged = Vec::new();
+    for path in MANIFEST_SLOTS.map(|name| dir.join(name)) {
+        let slot = std::fs::read(&path).unwrap();
+        let (manifest, files, place) = v.open_manifest(&slot).unwrap();
+        let Some(place) = place else { continue };
+        let seq = u64::from_le_bytes(slot[9..17].try_into().unwrap());
+        let m = manifest_parse(&manifest).unwrap();
+        v.note_place(m.covered, to(place));
+        let sealed = v.seal_manifest(seq, &manifest, &files, m.covered, m.needs_log);
+        forged.push((path, sealed.unwrap()));
+    }
+    let (_, last) = forged.last().expect("premise: a slot says a place");
+    let refused = manifest_open(&held.dir, last).err().map(|e| e.to_string());
+    drop(held);
+    for (path, sealed) in forged {
+        std::fs::write(path, sealed).unwrap();
+    }
+    refused
+}
+
+/// A slot's place is held to the file it is in, whoever sealed the slot.
+/// One no log has -- inside the header, or past where a store's numbers
+/// end, its file's id too -- is a damaged slot's, and the open takes the
+/// slot before it. One the file ends short of refuses the open where a
+/// commit the slot does not cover stands before it. No open answers a store
+/// without a commit it holds.
+#[test]
+fn a_slots_place_that_no_log_has_is_refused() {
+    let id = |id, p| LogPlace { id, ..p };
+    let at = |at, p| LogPlace { at, ..p };
+    let head = WAL_SEALED_LEN as u64;
+    type To<'a> = &'a dyn Fn(LogPlace, u64) -> LogPlace;
+    let slots: [(&str, To); 7] = [
+        ("max", &|p, _| at(u64::MAX, p)),
+        ("half", &|p, _| at(u64::MAX / 2, p)),
+        ("number", &|p, _| at(NUMBER_END, p)),
+        ("zero", &|p, _| at(0, p)),
+        ("header", &|p, _| at(head - 1, p)),
+        ("id", &|p, _| id(u64::MAX, p)),
+        ("numbered", &|p, _| id(NUMBER_END, p)),
+    ];
+    let short = "before the place the manifest slot says";
+    let walks: [(&str, To, &str); 3] = [
+        ("under", &|p, _| at(NUMBER_END - 1, p), short),
+        ("past", &|p, len| at(len + 1, p), short),
+        ("within", &|p, _| at(p.at + 1, p), "of another history"),
+    ];
+    let slots = slots.map(|(name, to)| (name, to, None));
+    let walks = walks.map(|(name, to, says)| (name, to, Some(says)));
+    for (name, to, says) in slots.into_iter().chain(walks) {
+        let (dir, log, _) = store(&format!("place-forged-{name}"), 4, 12);
+        let len = wal_stream_at(std::fs::metadata(&log).unwrap().len());
+        let refused = places_forged(&dir, |p| {
+            assert!(p.at > head && p.at < len, "premise: {p:?}, {head}, {len}");
+            to(p, len)
+        });
+        let found = std::fs::read(&log).unwrap();
+        let opened = Db::open(&dir, opts());
+        if let Some(says) = says {
+            assert_eq!(refused, None, "{name}: premise: a slot");
+            let e = opened.err().expect(name).to_string();
+            assert!(e.contains(says), "{name}: {e}");
+            assert!(std::fs::read(&log).unwrap() == found, "{name}: the log");
+        } else {
+            let e = refused.expect(name);
+            assert!(e.contains("is none a log has"), "{name}: {e}");
+            holds(&opened.unwrap(), 12).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// What the open makes of each log file by the slot's place: the files
 /// before the place's are covered, that one is read from the place, and the
 /// ones after it whole, each the next of the one before. The place's own
