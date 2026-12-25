@@ -16474,7 +16474,8 @@ fn a_buffered_bursts_batches_are_paced_within_a_share_and_filed_over_it() {
 /// commits that scan ended. A burst with no point read beside it, or with the
 /// writer's own alone, never stands down, nor does any with the option off.
 /// Every key reads as written throughout, through the writer and through a
-/// handle.
+/// handle. With the raw form alone: at the compact form's gate no commit holds
+/// for the thread, burst or not.
 #[test]
 fn a_burst_beside_point_reads_stands_down_until_a_scan() {
     let run = |name: &str, sync: supdb::SyncPolicy, option: bool, by_handle: bool| {
@@ -16486,6 +16487,7 @@ fn a_burst_beside_point_reads_stands_down_until_a_scan() {
                 sync,
                 upkeep: supdb::Upkeep::Background(1),
                 bursts_stand_down: option,
+                zpages: supdb::ZPages::Off,
                 partition_bytes: Some(256 << 10),
                 seal_max_pct: 0,
                 ..common::options()
