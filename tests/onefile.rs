@@ -563,37 +563,6 @@ fn a_checkpoint_of_a_store_in_one_file_is_a_store_of_files() {
     assert_eq!(dump(&copy), at);
 }
 
-#[test]
-fn the_option_is_refused_beside_the_manifest_shapes_it_cannot_keep() {
-    the_option_is_refused_beside_the_manifest_shapes_it_cannot_keep_in(small, "");
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[cfg(feature = "cipher")]
-fn the_option_is_refused_beside_the_manifest_shapes_it_cannot_keep_under_a_cipher() {
-    the_option_is_refused_beside_the_manifest_shapes_it_cannot_keep_in(sealed_small, "sealed-");
-}
-
-fn the_option_is_refused_beside_the_manifest_shapes_it_cannot_keep_in(
-    small: fn(bool) -> Options,
-    tag: &str,
-) {
-    {
-        let (name, o) = (
-            "pending",
-            Options {
-                manifest_pending: true,
-                ..small(true)
-            },
-        );
-        let d = scratch(&format!("{tag}refuse-{name}"));
-        let e = Db::create(&d, o).err().expect("refused");
-        assert!(e.to_string().contains("one_file"), "{name}: {e}");
-        assert!(!d.join("store.one").exists(), "{name}: nothing was made");
-    }
-}
-
 /// `from`'s files copied to `to`, as a process's death leaves them.
 fn copy_files(from: &Path, to: &Path) {
     let _ = std::fs::remove_dir_all(to);
@@ -882,66 +851,6 @@ fn a_store_of_files_stays_one_whatever_the_option_says_in(small: fn(bool) -> Opt
     assert_eq!(dump(&db), model);
     assert!(!d.join("store.one").exists());
     assert!(!own_files(&d).is_empty());
-}
-
-#[test]
-fn a_store_in_one_file_is_refused_under_the_manifest_shapes_it_cannot_keep() {
-    a_store_in_one_file_is_refused_under_the_manifest_shapes_it_cannot_keep_in(small, "");
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[cfg(feature = "cipher")]
-fn a_store_in_one_file_is_refused_under_the_manifest_shapes_it_cannot_keep_under_a_cipher() {
-    a_store_in_one_file_is_refused_under_the_manifest_shapes_it_cannot_keep_in(
-        sealed_small,
-        "sealed-",
-    );
-}
-
-fn a_store_in_one_file_is_refused_under_the_manifest_shapes_it_cannot_keep_in(
-    small: fn(bool) -> Options,
-    tag: &str,
-) {
-    let d = scratch(&format!("{tag}refuse-open"));
-    let mut model = BTreeMap::new();
-    let mut db = Db::create(&d, small(true)).unwrap();
-    load(&mut db, &mut model, 1000, "a");
-    db.flush().unwrap();
-    db.close().unwrap();
-    let before = listing(&d);
-    {
-        let (name, o) = (
-            "pending",
-            Options {
-                one_file: false,
-                manifest_pending: true,
-                ..small(true)
-            },
-        );
-        let e = Db::open(&d, o).err().expect("refused");
-        assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{e}");
-        let e = e.to_string();
-        assert!(
-            e.contains("refused") && e.contains("one file") && e.contains("nothing was removed"),
-            "{name}: {e}"
-        );
-        assert_eq!(listing(&d), before, "{name}");
-    }
-    // And without it, as the store is kept.
-    assert_eq!(
-        dump(
-            &Db::open(
-                &d,
-                Options {
-                    manifest_pending: false,
-                    ..small(true)
-                }
-            )
-            .unwrap()
-        ),
-        model
-    );
 }
 
 #[test]

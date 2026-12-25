@@ -7624,9 +7624,8 @@ pub(crate) const GUARD_SUFFIX: &str = ".guard";
 /// The empty file a store leaves where it kept a directory failure it could
 /// not guard (`Db::guard_names`), or where any other sync of the directory
 /// failed (`sync_dir`, `HeldDir::sync`): the next open makes an entry anew for
-/// every log file, run temp name and range's note it lists, for the slots and
-/// for each segment the slot says may not be durable yet, syncs the directory
-/// and removes it.
+/// every log file, run temp name and range's note it lists and for the slots,
+/// syncs the directory and removes it.
 pub(crate) const DIR_LOST_MARK: &str = "dir-lost";
 
 /// The mark left in `dir` (`DIR_LOST_MARK`). It asks for no sync, since past a
@@ -8408,18 +8407,12 @@ pub(crate) fn sync_made(made: &Path, refused: Error) -> Result<()> {
     }
 }
 
-/// A file's bytes made durable: an fsync of the file through `held`, a
-/// description its caller had of it, or opened for it. The open's, for a
-/// pending segment it adopts, before the slot that names it durable, and for
-/// a range's note, before the run it stands for is removed.
-pub(crate) fn sync_file(path: impl AsRef<Path>, held: Option<&File>) -> Result<()> {
+/// A file's bytes made durable: an fsync of the file, opened for it. The
+/// open's, for a range's note, before the run it stands for is removed.
+pub(crate) fn sync_file(path: impl AsRef<Path>) -> Result<()> {
     door("syncs a file");
     let path = path.as_ref();
-    match held {
-        Some(f) => f.sync_all(),
-        None => open(path)?.sync_all(),
-    }
-    .map_err(sync_failed)?;
+    open(path)?.sync_all().map_err(sync_failed)?;
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
         io_trace("sync_file", path);
     }
@@ -12208,7 +12201,7 @@ mod sync_marks {
         marked(f.plain().sync_data(), "Plain::sync_data");
         marked(f.plain().sync_data_at(none, 0), "Plain::sync_data_at");
         marked(sync_slot(&f, none, None), "sync_slot");
-        marked(sync_file(none, None), "sync_file");
+        marked(sync_file(none), "sync_file");
         marked(sync_dir(none), "sync_dir");
         marked(watch(none).unwrap().sync_data(), "Watch::sync_data");
         marked(hold_dir(none).unwrap().sync(), "HeldDir::sync");

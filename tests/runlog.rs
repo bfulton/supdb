@@ -857,9 +857,8 @@ fn a_runs_name_is_behind_a_barrier_before_its_commits_are_acknowledged() {
     db.crash();
     let _ = std::fs::remove_dir_all(&d);
 
-    // A store whose commits never sync owes the name to nothing: its
-    // flush is answered behind the landing, whose own directory barrier
-    // carries every name in it.
+    // A store whose commits never sync owes the name to its flush, which is
+    // answered on the run's own sync and that barrier, before the landing.
     let d = scratch("name-never");
     let mut db = Db::create(
         &d,
@@ -873,7 +872,8 @@ fn a_runs_name_is_behind_a_barrier_before_its_commits_are_acknowledged() {
         ordered_batch(&mut db, b);
     }
     db.flush().unwrap();
-    assert_eq!(db.seal_waits().run_names, 0);
+    let w = db.seal_waits();
+    assert_eq!((w.run_names, w.drains_early), (1, 1));
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1751,46 +1751,6 @@ fn frames_a_durable_seal_covers_are_never_written() {
     assert!(logged(&db, 0) && logged(&db, 1));
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
-
-    // Where a seal's slot names its segments pending at its readable
-    // landing (`Options::manifest_pending`), that slot covers the seal's
-    // records only if the segments read back whole, and the slot before
-    // otherwise: what is covered whichever an open takes is the seal
-    // before. So the first table's frames go at the second seal's
-    // landing and the second's stay, durable as its segments are.
-    let d = scratch("covered-pending");
-    let opts = || Options {
-        manifest_pending: true,
-        // A store in one file keeps no pending name.
-        ..common::files(explicit())
-    };
-    let mut db = Db::create(&d, opts()).unwrap();
-    logged_batch(&mut db, 0);
-    let a = db.wal_held().held;
-    db.seal().unwrap();
-    db.settle().unwrap();
-    db.commit().unwrap();
-    assert_eq!(
-        db.wal_held().dropped,
-        0,
-        "dropped behind a slot that says pending"
-    );
-    logged_batch(&mut db, 1);
-    let ab = db.wal_held().held;
-    db.seal().unwrap();
-    db.settle().unwrap();
-    db.commit().unwrap();
-    let h = db.wal_held();
-    assert_eq!(
-        (h.dropped, h.held),
-        (a, ab - a),
-        "the seal before the pending one, and no more: {h:?}"
-    );
-    db.crash();
-    let db = Db::open(&d, opts()).unwrap();
-    assert!(logged(&db, 0) && logged(&db, 1));
-    db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A seal's readable landing covers nothing a crash keeps: its segments
@@ -1802,22 +1762,9 @@ fn frames_a_durable_seal_covers_are_never_written() {
 /// open's manifest does not cover, which it refuses as a record lost.
 #[test]
 fn held_frames_wait_for_the_manifest_that_covers_them() {
-    // And where the landing writes a slot that names the segments pending
-    // (`Options::manifest_pending`), which a crash keeps: it covers the
-    // seal's records only if the segments read back whole, and here they
-    // do not -- the crash is given the segment's second half -- so the
-    // open takes the slot before, and the log.
-    for pending in [false, true] {
-        held_frames_wait(pending);
-    }
-}
-
-fn held_frames_wait(pending: bool) {
-    let d = scratch(&format!("readable-{pending}"));
+    let d = scratch("readable");
     let opts = || Options {
-        manifest_pending: pending,
-        // A pending name, and a segment torn in the directory by its
-        // name: a store of files.
+        // A segment torn in the directory by its name: a store of files.
         ..common::files(torn(inline(explicit())))
     };
     let mut db = Db::create(&d, opts()).unwrap();
@@ -1862,15 +1809,10 @@ fn held_frames_wait(pending: bool) {
     assert!(torn > 0, "the seal left no segment to tear");
 
     let db = Db::open(&d, opts()).unwrap_or_else(|e| {
-        panic!(
-            "pending {pending}: the store a crash left between a seal's phases does not open: {e}"
-        );
+        panic!("the store a crash left between a seal's phases does not open: {e}");
     });
     for b in 0..3 {
-        assert!(
-            logged(&db, b),
-            "pending {pending}: batch {b}, synced, is gone"
-        );
+        assert!(logged(&db, b), "batch {b}, synced, is gone");
     }
     db.crash();
     let _ = std::fs::remove_dir_all(&d);
@@ -2225,9 +2167,14 @@ fn a_run_begun_over_something_unsynced_does_not_say_otherwise() {
     );
     let _ = std::fs::remove_dir_all(&d);
 
-    // A drain that fails at its landing, its run unsynced.
+    // A drain that fails at its landing, its run unsynced: one the run's
+    // own sync does not answer.
     let d = scratch("unchained-drain");
-    let mut db = Db::create(&d, buffered()).unwrap();
+    let opts = Options {
+        drain_syncs_beside: false,
+        ..buffered()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
     ordered_batch(&mut db, 0);
     ordered_batch(&mut db, 1);
     db.fail_next_landing();
@@ -2257,6 +2204,36 @@ fn a_run_begun_over_something_unsynced_does_not_say_otherwise() {
     let db = Db::open(&d, inline(buffered())).unwrap();
     assert!(holds(&db, 0), "the batch before the cut");
     assert!(!holds(&db, 1), "the cut took the second batch's end");
+    assert!(values(&db, &key(2 * BATCH)).is_empty(), "a refused commit");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A landing that fails after its flush was answered on the run's own sync:
+/// a settle, which waits for the landing, answers the failure, every call
+/// after it does, and the run, whose every commit the flush covered, is
+/// there after a crash.
+#[test]
+fn a_landing_that_fails_after_its_flush_was_answered_is_kept_and_loses_nothing() {
+    let d = scratch("answered-landing");
+    let mut db = Db::create(&d, buffered()).unwrap();
+    ordered_batch(&mut db, 0);
+    ordered_batch(&mut db, 1);
+    db.fail_next_landing();
+    db.flush().unwrap();
+    assert_eq!(db.seal_waits().drains_early, 1, "premise: answered early");
+    assert_eq!(db.runs_unsynced(), (None, 0), "the answer covered the run");
+    assert!(holds(&db, 0) && holds(&db, 1), "read beside the failure");
+    db.settle()
+        .expect_err("the landing failed and the settle answered Ok");
+    db.flush()
+        .expect_err("a flush after the failed landing answered Ok");
+    db.append(&key(2 * BATCH), &VALUE);
+    db.commit()
+        .expect_err("a commit after the failed landing answered Ok");
+    db.crash();
+    let db = Db::open(&d, inline(buffered())).unwrap();
+    assert!(holds(&db, 0) && holds(&db, 1), "the flush was answered Ok");
     assert!(values(&db, &key(2 * BATCH)).is_empty(), "a refused commit");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);

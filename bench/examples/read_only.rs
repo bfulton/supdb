@@ -153,12 +153,16 @@ fn idle_said() {
 /// Waits for the segment of the sync just answered, as `lag0_probe`'s
 /// `landed` does: no key left unsealed, and no replaced state left for the
 /// reads to look at. Each reading of the counters frees what it can. The
-/// engine's tests hold the two names to its counters.
+/// engine's tests hold the two names to its counters. One that is not there
+/// is read as none, as the suite of a base `scripts/cost.sh` builds this over
+/// may have it.
 fn landed(e: &dyn engines::Engine, arm: &str) {
     let from = Instant::now();
     loop {
         let c = e.counters();
-        if get(&c, "unsealed_keys") + get(&c, "retired_states") == 0.0 {
+        let waits =
+            |(n, v): &(&str, f64)| matches!(*n, "unsealed_keys" | "retired_states") && *v > 0.0;
+        if !c.iter().any(waits) {
             return;
         }
         assert!(from.elapsed().as_secs() < 120, "{arm}: no landing");

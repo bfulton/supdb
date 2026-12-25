@@ -526,7 +526,7 @@ impl Db {
                 // The slot says a log stands (`MANIFEST_HAS_LOG`), whose name
                 // was made before the rename that makes this a slot.
                 let says = MANIFEST_CLEAN | MANIFEST_HAS_LOG;
-                let out = manifest_image(dir, 0, 0, 0, says, &[], &[])?;
+                let out = manifest_image(dir, 0, 0, 0, says, &[])?;
                 let tmp = dir.join(CREATE_TEMP);
                 let f = vault::open_slot(&tmp)?;
                 f.plain().write_all_at(&out, 0)?;
@@ -644,8 +644,6 @@ impl Db {
                 }),
                 #[cfg(feature = "testing")]
                 bare_walks: [AtomicU64::new(0), AtomicU64::new(0)],
-                #[cfg(feature = "testing")]
-                pending_checks: [0, 0],
                 #[cfg(feature = "testing")]
                 pieces_widened: 0,
                 as_older: std::sync::atomic::AtomicBool::new(false),
@@ -1197,9 +1195,7 @@ impl Db {
     /// a segment's envelope has its key in no slot the open can read: it is
     /// swept, and its writes are replayed from the log. An open that passes
     /// over a damaged slot is refused where the log the slot before it needs
-    /// has gone. Under
-    /// `Options::manifest_pending` a pending segment the open reads back
-    /// whole is fsynced, and the directory, before the open writes the slot naming it durable.
+    /// has gone.
     /// A store with one slot file, which the shape before the slots left,
     /// gets the other, the directory fsynced before it is made and after,
     /// before a segment is removed.
@@ -1310,16 +1306,15 @@ impl Db {
         // The manifest is the truth, and every store made by `create` has
         // one from birth; a store without one is refused
         // (`Db::no_slot_refusal`).
-        // The newest valid slot whose pending segments -- named at their
-        // seal's readable landing (`Options::manifest_pending`), which in
-        // a store of an earlier release came before their fsync returned
-        // -- read back whole; a slot whose do
-        // not is the crash window's, and the slot before it is the store,
-        // with the WAL holding the writes since it retires only at the
-        // durable landing. A store from before the flags, any slot of
-        // version 2 or 1, gets both slots rewritten in this version below,
-        // since a reader of those versions skips a slot it cannot parse for
-        // one it can, and would take the older state for the store.
+        // The newest valid slot that marks no name pending
+        // (`MANIFEST_PENDING`), as an option of 0.1.0's had a slot name a
+        // seal's segments before they were durable. One that does is passed
+        // over for the slot before it: the log of a segment so marked was
+        // kept until a later slot named it without the mark. A store from
+        // before the flags, any slot of version 2 or 1, gets both slots
+        // rewritten in this version below, since a reader of those versions
+        // skips a slot it cannot parse for one it can, and would take the
+        // older state for the store.
         //
         // The files whose pages the kernel keeps are read as they are, and
         // copied once the open has decided (`kept`, below).
@@ -1342,39 +1337,16 @@ impl Db {
         let upgrade = slots
             .iter()
             .any(|m| !matches!(m.format, STORE_FORMAT | STORE_FORMAT_ONE));
-        // Only the newest slot's pending names are in doubt: the slot
-        // before it was written by a publish that waited for that seal's
-        // durable landing.
-        // A pending name read back whole has had its key section verified
-        // by that read, which the open's own check does not do again
-        // (`pending_read`).
-        let mut heard_pending: Vec<(String, vault::File)> = Vec::new();
-        let (skipped, pending_read) = match slots.first() {
-            Some(m) if !m.pending.is_empty() => {
-                let decided = kept.len();
-                match Db::pending_whole(
-                    dir,
-                    &opts,
-                    held.is_none(),
-                    &m.pending,
-                    &mut kept,
-                    &mut heard_pending,
-                )? {
-                    true => (false, m.pending.clone()),
-                    false => {
-                        // Swept below, not copied.
-                        kept.truncate(decided);
-                        (true, Vec::new())
-                    }
-                }
-            }
-            _ => (false, Vec::new()),
-        };
-        let passed_over = if skipped {
-            Some(slots.remove(0).seq)
-        } else {
-            None
-        };
+        let marked = slots.first().is_some_and(|m| m.pending);
+        let passed_over = marked.then(|| slots.remove(0).seq);
+        if marked && slots.first().is_none_or(|m| m.pending) {
+            return Err(unsupported(
+                "refused: every manifest slot that can be read names a segment not yet \
+                 durable, as a store of release 0.1.0 under its manifest_pending does, \
+                 and this release takes no such slot; nothing was removed",
+            )
+            .into());
+        }
         // A store with no slot to read is no store a creation made, each of
         // which has one from birth: refused before anything is synced,
         // removed or written (`Db::no_slot_refusal`).
@@ -1383,7 +1355,7 @@ impl Db {
         }
         let manifest: Manifest = slots.remove(0);
         // The slot taken is the newest that checks: the other only where
-        // the newest was passed over for its pending segments, or did not
+        // the newest was passed over for a name it marks pending, or did not
         // check -- the write a power cut tore, which is the newer, since a
         // publish writes the slot an open did not take and the open syncs
         // both before it writes anything. So the sequence the walk of the
@@ -1426,12 +1398,11 @@ impl Db {
         {
             let m = &manifest;
             // The slot taken, and the other whatever it read as -- torn,
-            // older, or newer and passed over for pending segments that did
-            // not read whole -- since a power cut would otherwise hand the
-            // next open what the device holds of it, which may be a state
-            // this open passed over, naming what it sweeps. Each through the
-            // descriptor its read opened; a slot file that is not there is
-            // not made.
+            // older, or newer and passed over -- since a power cut would
+            // otherwise hand the next open what the device holds of it, which
+            // may be a state this open passed over, naming what it sweeps.
+            // Each through the descriptor its read opened; a slot file that is
+            // not there is not made.
             for (s, fail, what) in [
                 (m.slot, opts.fail_open_slot_sync(), "its manifest slot"),
                 (
@@ -1484,11 +1455,6 @@ impl Db {
                     std::io::ErrorKind::NotFound => err(&words(&format!("and {e}"))),
                     _ => vault::reworded(&e, words(&format!("and {e}"))),
                 };
-                if opts.manifest_pending {
-                    return Err(crate::Error::from(unsupported(&words(
-                        "which opens under no manifest_pending",
-                    ))));
-                }
                 match &held {
                     None => {
                         let one = onefile::One::open(dir).map_err(refused)?;
@@ -1587,16 +1553,9 @@ impl Db {
             .filter(|name| matches!(name_kind(name), Some((Named::Segment, _))))
             .cloned()
             .collect();
-        // A slot to write below: pending names verified whole, or a slot
-        // skipped, whose file would otherwise read as the newest at the
-        // next open and be verified again against segments swept here.
-        let had_pending = skipped || !manifest.pending.is_empty();
         // The publish sequence the store is at, moved by every manifest
         // written here and handed to the segment work.
         let mut mseq = manifest.seq;
-        // The pending names the slot taken carries, made durable below
-        // before a slot names them so (`Options::manifest_pending`).
-        let pending: Vec<String> = manifest.pending.clone();
         let taken = MANIFEST_SLOTS[manifest.slot];
         // Under a cipher, where in the log what the slot taken covers ends:
         // the walk begins there, and a slot this open writes says it too.
@@ -1662,7 +1621,7 @@ impl Db {
             Some((Named::Index | Named::Form, _)) => !claimed.contains(n),
             _ => false,
         };
-        let acts = had_pending
+        let acts = marked
             || upgrade
             || !kept.is_empty()
             || MANIFEST_SLOTS
@@ -1736,19 +1695,10 @@ impl Db {
         // holds what the device does, which a failed writeback made another.
         if !kept.is_empty() && Db::copy_held(dir, &kept, &mut heard)? {
             guarded.retain(|n| !kept.contains(n));
-            if read(&manifest_read_all(dir)?.0) != slots_read
-                || !Db::pending_whole(
-                    dir,
-                    &opts,
-                    held.is_none(),
-                    &pending,
-                    &mut Vec::new(),
-                    &mut heard_pending,
-                )?
-            {
+            if read(&manifest_read_all(dir)?.0) != slots_read {
                 return Err(crate::Error::from(err(
-                    "refused: what the manifest's slots name read otherwise once the files the \
-                     kernel keeps in memory were copied; the copies stand in their places, \
+                    "refused: the manifest's slots read otherwise once the files the kernel \
+                     keeps in memory were copied; the copies stand in their places, \
                      and nothing of the store's was removed",
                 )));
             }
@@ -1791,10 +1741,9 @@ impl Db {
         // this open's descriptor says nothing of. Each log file, run temp name
         // and range's note gets its own entry anew, a guard beside it or none:
         // the name may lead past a power cut to the file it was copied from,
-        // where a guard is of no use. So does each file read before the
-        // guards are asked, by a copy in one step: the slots, and the
-        // segments the slot taken says may not be durable yet. The guards go
-        // once the sync has answered, and then the mark.
+        // where a guard is of no use. So do the slots, read before the
+        // guards are asked, by a copy in one step. The guards go once the
+        // sync has answered, and then the mark.
         if listed.iter().any(|n| n == vault::DIR_LOST_MARK) {
             for n in &listed {
                 let anew = Db::log_id(n).is_some()
@@ -1805,10 +1754,7 @@ impl Db {
                 }
             }
             let slots = MANIFEST_SLOTS.iter().map(|s| dir.join(s));
-            for p in slots
-                .filter(|p| vault::exists(p))
-                .chain(pending.iter().map(|n| dir.join(n)))
-            {
+            for p in slots.filter(|p| vault::exists(p)) {
                 vault::made_anew(&p)?;
             }
             vault::sync_dir(dir)?;
@@ -1871,23 +1817,12 @@ impl Db {
         {
             let _ = vault::remove_file(dir.join(onefile::NAME));
         }
-        if had_pending || upgrade {
-            // Every name durable now, in a slot of this version; and the
+        if marked || upgrade {
+            // The store in a slot of this version, over the one passed over,
+            // whose file would read as the newest at the next open; and the
             // other slot too where it was of a version before, so neither
             // reads as the store to a reader of that version -- written
             // once the first is durable, and the first stays the newest.
-            // A pending name the open read back whole was read out of the
-            // page cache, where a kill leaves a seal's segments its fsync
-            // never covered: each made durable here, with the directory's
-            // entries for them, before the slot covers the log frames that
-            // were their writes' only durable copy. Under a cipher a
-            // pending segment's envelope was written and synced before the
-            // slot naming it was (`manifest_image`).
-            if !pending.is_empty() && held.is_none() {
-                Db::sync_pending(dir, &opts, &pending, &heard_pending, &mut open_synced)?;
-                vault::sync_dir(dir)?;
-                open_synced.push(".".into());
-            }
             mseq += 1;
             let to =
                 slot.write_shape(dir, mseq, sealed, (needs_log, says), &live, take(&mut tear))?;
@@ -1903,7 +1838,6 @@ impl Db {
                     needs_log,
                     says,
                     &live,
-                    &[],
                     take(&mut tear),
                 )?;
             }
@@ -2100,7 +2034,7 @@ impl Db {
                 // note a cut tears with the name gone refuses the store.
                 Some((start, _)) if covs.iter().any(|&(a, b)| a <= start && start < b) => {
                     for &(a, b) in covs.iter().filter(|&&(a, b)| a <= start && start < b) {
-                        vault::sync_file(dir.join(Db::cov_name(a, b)), None)?;
+                        vault::sync_file(dir.join(Db::cov_name(a, b)))?;
                     }
                     vault::sync_dir(dir)?;
                     let _ = vault::remove_file(&tmp);
@@ -2580,8 +2514,6 @@ impl Db {
         let store_checks = std::sync::Arc::new(crate::flatindex::StoreChecks::default());
         let mut segs = Vec::with_capacity(live.len());
         let (mut bare_walked, mut bare_found) = (0u64, 0u64);
-        #[cfg(feature = "testing")]
-        let mut pending_again = 0u64;
         let mut jobs = Vec::with_capacity(live.len());
         for name in &live {
             let made = run_facts
@@ -2593,18 +2525,16 @@ impl Db {
         let advise_ord = opts.read_advice != ReadAdvice::Normal;
         let open_one = |(name, made): (&str, Option<(BlockedBloom, Tombs)>)| -> Result<_> {
             let checks = opts.segment.checksums;
-            let mut again = 0u64;
             let mut seg = match made {
                 // A piece this open made of a run, a moment ago.
                 Some(fact) => {
                     Seg::open_landed(dir, name, starts_random, advise_ord, checks, Some(fact))?
                 }
-                // A segment the open checked, or a pending one it read back
-                // whole, a moment ago, its key section verified by that
-                // read: opened as one this process has read, under every
-                // check (`Seg::open`'s `verify_index`), so that nothing
-                // checks it again.
-                None if pending_read.iter().chain(&checked).any(|n| n == name) => Seg::open_full(
+                // A segment the open checked a moment ago, its key section
+                // verified by that read: opened as one this process has
+                // read, under every check (`Seg::open`'s `verify_index`), so
+                // that nothing checks it again.
+                None if checked.iter().any(|n| n == name) => Seg::open_full(
                     dir,
                     name,
                     starts_random,
@@ -2613,18 +2543,15 @@ impl Db {
                     KeyRow::Known,
                     None,
                 )?,
-                None => {
-                    again += u64::from(pending_read.iter().any(|n| n == name));
-                    Seg::open(
-                        dir,
-                        name,
-                        starts_random,
-                        advise_ord,
-                        checks,
-                        opts.key_check,
-                        &store_checks,
-                    )?
-                }
+                None => Seg::open(
+                    dir,
+                    name,
+                    starts_random,
+                    advise_ord,
+                    checks,
+                    opts.key_check,
+                    &store_checks,
+                )?,
             };
             // A partition the slot says nothing of may be one an older
             // release promoted from a piece holding a delete with no value
@@ -2634,7 +2561,7 @@ impl Db {
             } else {
                 None
             };
-            Ok((seg, bare, again))
+            Ok((seg, bare))
         };
         let opened = match &opening {
             None => in_order(open_threads(dir, &live), &jobs, open_one),
@@ -2648,16 +2575,10 @@ impl Db {
             }),
         };
         for opened in opened {
-            let (seg, bare, again) = opened?;
+            let (seg, bare) = opened?;
             segs.push(seg);
             bare_walked += u64::from(bare.is_some());
             bare_found += u64::from(bare == Some(true));
-            #[cfg(feature = "testing")]
-            {
-                pending_again += again;
-            }
-            #[cfg(not(feature = "testing"))]
-            let _ = again;
         }
         // The log is replayed and every segment open, so nothing of what the
         // store holds is refused from here: the free room of its data file
@@ -2953,8 +2874,6 @@ impl Db {
             ),
             #[cfg(feature = "testing")]
             bare_walks: [AtomicU64::new(bare_walked), AtomicU64::new(bare_found)],
-            #[cfg(feature = "testing")]
-            pending_checks: [pending_read.len() as u64, pending_again],
             #[cfg(feature = "testing")]
             pieces_widened: widened,
             as_older: std::sync::atomic::AtomicBool::new(false),

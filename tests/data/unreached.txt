@@ -367,7 +367,6 @@ src/db.rs	impl SegmentWriter::fn say_synced	2	untested
 src/db.rs	impl SegmentWriter::fn set_run_start	2	untested
 src/db.rs	impl Shared::fn offer_spare	2	untested
 src/db.rs	impl State::fn carry_published	2	untested
-src/db.rs	impl SyncHelper::fn start	2	untested
 src/db.rs	impl Txn<'_>::fn is_empty	2	untested
 src/db.rs	impl Wal::fn durable_named	2	untested
 src/db.rs	impl Wal::fn open_append	2	untested
@@ -580,7 +579,6 @@ src/db.rs	impl Slab<MemEntry>::fn peek_shared_head	1	untested
 src/db.rs	impl SnapArena::fn block	1	untested
 src/db.rs	impl Snapshot::fn advance	1	untested
 src/db.rs	impl Snapshot::fn run_visible	1	untested
-src/db.rs	impl SyncHelper::fn wait	1	untested
 src/db.rs	impl Undo::fn begin	1	untested
 src/db.rs	impl Wal::fn fail_injected	1	untested
 src/db.rs	impl Wal::fn place_here	1	untested

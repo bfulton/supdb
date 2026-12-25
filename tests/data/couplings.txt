@@ -690,7 +690,6 @@ src/db.rs	Reader::bring_fs_home	pager	code	1	stays	the wait for a pass of the up
 src/db.rs	Reader::lent_by_pin	pager	code	2	stays	a pin of the store's own slot counted among what its thread holds of the cache, in a checked build
 src/db.rs	Reader::unpinned	pager	code	2	stays	a wait whose slot already says it holds nothing gives up a pin that was counted out: the checked build's count kept to it
 src/db.rs	Readers::held	pager	code	2	stays	what a slot holds of the cache counted for its thread, and beside it whether the slot is the store's own, in a checked build
-src/db.rs	SyncHelper::wait	pager	code	1	stays	the wait for the manifest's syncs held to holding nothing of the cache, in a checked build
 src/db.rs	parked	pager	code	1	stays	every sleep of the store's work to a wake held to holding nothing of the cache, in a checked build
 src/db.rs	slept	pager	code	1	stays	every sleep of the store's work held to holding nothing of the cache, in a checked build
 src/db.rs	thread_joined	pager	code	1	stays	every join of a thread of the store's held to holding nothing of the cache, in a checked build
@@ -702,7 +701,6 @@ src/db.rs	Maint::dir_sync	unlent/unlend	code	1	stays	a sync of the store's direc
 src/db.rs	Maint::front_failed	unlent/unlend	code	1	stays	the join of a seal that failed holds nothing of the cache
 src/db.rs	Maint::join_merge	unlent/unlend	code	1	stays	the join of a merge, which reads its inputs into the cache as it runs, holds nothing of it
 src/db.rs	Maint::join_z_finishes_slow	unlent/unlend	code	1	stays	the wait for the form files' finishes and their rewarm holds nothing of the cache they rest at
-src/db.rs	Maint::land_readable	unlent/unlend	code	2	stays	a pending slot's envelopes and its helper's syncs wait on the device holding nothing of the cache
 src/db.rs	Maint::one_look	unlent/unlend	code	1	stays	the data file's sync in a store kept in one waits on the device holding nothing of the cache
 src/db.rs	Maint::publish_unsynced	unlent/unlend	code	1	stays	a slot's syncs wait on the device holding nothing of the cache
 src/db.rs	Maint::seal_placed_wait	unlent/unlend	code	1	stays	a drain's wait for a seal's segments holds nothing of the cache
@@ -715,9 +713,7 @@ src/db.rs	a_keys_sources_are_read_under_a_hold_of_the_cache	vault::tests	test	1	
 src/db.rs	an_open_looks_at_a_few_files_a_segment	vault::tests	test	1	stays	cipher_looks: the looks an open of a store under a cipher takes at its table of files, by the vault's own count
 src/db.rs	Reader::check_published	cipher	test	1	stays	a test's seam: the cache full at its floor from the check's walk of the bounds on
 src/db.rs	a_join_of_the_builder_holds_nothing_of_the_cache	cipher	test	2	stays	joins the builder ahead over a store under a cipher, where the evictor waits for the joiner's pin
-src/db.rs	a_pending_slot_synced_by_the_segment_work_holds_nothing_of_the_cache	cipher	test	2	stays	a pending slot's syncs made by the segment work over a store under a cipher
 src/db.rs	a_join_of_the_builder_holds_nothing_of_the_cache	crypt	test	3	stays	joins the builder ahead over a store under a cipher, where the evictor waits for the joiner's pin
-src/db.rs	a_pending_slot_synced_by_the_segment_work_holds_nothing_of_the_cache	crypt	test	2	stays	a pending slot's syncs made by the segment work over a store under a cipher
 src/db.rs	a_standing_snapshot_is_no_threads_pin	item used from an encryption module	test	3	stays	reads the checked build's count of the pins the thread holds, before a snapshot, under it and past it
 src/db.rs	Reader::release	pager	code	1	stays	a snapshot's pin, which is no thread's while the snapshot stands, counted in again as it is let go
 src/db.rs	Reader::snapshot_settle	pager	code	1	stays	a snapshot's pin counted out of the thread that took it: the handle may be let go on another
@@ -727,7 +723,6 @@ src/db.rs	Db::next_wal_file	unlent/unlend	code	1	stays	a log laid out in zeroes 
 src/db.rs	Reader::builder_joined	unlent/unlend	code	1	stays	the builder may be resting for the evictor, which waits for the joiner's pin
 src/db.rs	a_standing_snapshot_is_no_threads_pin	use of an encryption module	test	1	stays	reads the checked build's count of the pins the thread holds, before a snapshot, under it and past it
 src/db.rs	a_join_of_the_builder_holds_nothing_of_the_cache	vault::tests	test	1	stays	joins the builder ahead over a store under a cipher, where the evictor waits for the joiner's pin
-src/db.rs	a_pending_slot_synced_by_the_segment_work_holds_nothing_of_the_cache	vault::tests	test	1	stays	a pending slot's syncs made by the segment work over a store under a cipher
 src/db.rs	the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache	cipher	test	2	stays	the writer's own waits for the upkeep it lent, over a store under a cipher
 src/db.rs	the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache	crypt	test	2	stays	the writer's own waits for the upkeep it lent, over a store under a cipher
 src/db.rs	the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache	vault::tests	test	1	stays	the writer's own waits for the upkeep it lent, over a store under a cipher

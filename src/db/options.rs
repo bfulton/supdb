@@ -556,12 +556,6 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub tear_open_slot_write: bool,
-    /// A test's: the open's fsync of the first pending segment it adopts
-    /// fails, as a device error would, and the open answers that failure
-    /// (`Options::manifest_pending`).
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fail_open_pending_sync: bool,
     /// A test's: called by `Db::create` between its first listing of the
     /// directory and the store's lock, where another process could finish
     /// a store in the directory. `None` but in a test.
@@ -2110,9 +2104,7 @@ pub struct Options {
     /// and its form file's, each an extent under the name it had in the
     /// directory, and the manifest that lists their places is sealed as a
     /// slot is (`vault::Vault::one`); `supdb-cipheronefile` and
-    /// `supdb-ingestcipherautoonefile` are those arms. Refused beside the manifest's shape that
-    /// names a segment before its seal is done (`manifest_pending`), which the
-    /// room's reuse rests on. Off; `supdb-onefile` is the arm.
+    /// `supdb-ingestcipherautoonefile` are those arms. Off; `supdb-onefile` is the arm.
     #[doc(hidden)]
     pub one_file: bool,
     /// Whether a fill on the upkeep thread leaves the rest of its
@@ -2155,27 +2147,6 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub drain_names_partition: bool,
-    /// An arm: a seal's manifest written at
-    /// its readable landing. There the segment work writes the
-    /// slot naming the seal's segments as PENDING, first thing, and hands
-    /// its fdatasync and the directory's fsync to a thread kept for it, so
-    /// that they run beside the publish, and the durable landing writes
-    /// nothing. The segments' own fsyncs have returned by then. The open
-    /// takes a pending name only once the segment reads back whole -- its
-    /// key section's checksum row and every block's checksum, so never
-    /// without block checksums (`SegmentOptions::checksums`), where it falls
-    /// back -- and a slot whose pending segments do not is the crash
-    /// window's: the slot before it is the store, the torn segments are
-    /// swept, and the WAL holds the writes, since under this shape a seal's
-    /// WAL and temp name retire only once a slot naming its segments
-    /// durable is itself durable (the next publish, or the close's). Only
-    /// the newest slot's pending names are in doubt. The open and the close
-    /// write a slot with every name durable, the open once it has fsynced
-    /// the pending segments it read back and the directory. Off, the default: the slot written
-    /// at the durable landing. On, `supdb-manifestpending` and
-    /// `supdb-ingestmanifestpending`.
-    #[doc(hidden)]
-    pub manifest_pending: bool,
     /// A flush whose writes were all durable before it -- every commit
     /// synced, by `SyncPolicy::Always`, so that nothing is owed a sync
     /// (`Db::owes_sync`) and the drain's own run of ordered ingest, if it
@@ -2218,12 +2189,12 @@ pub struct Options {
     /// durable, and at ten thousand keys the shuffled load's drain read
     /// 6.5 ms, its seal 3.8 of it, where RocksDB's sync is an fdatasync of
     /// its log alone; the writer waits for the drain anyway, so the sync
-    /// it pays runs beside the seal's work. Not where the drain closed a
-    /// run of ordered ingest the policy left unsynced: the close presyncs
-    /// the run's records already, and its temp name
-    /// wants a barrier of the directory, which waits on the journal commit
-    /// the seal thread's own fsync forces and ended with the strict drain
-    /// it was to cut short. Nor where the drain's seal is not the store's
+    /// it pays runs beside the seal's work. A
+    /// drain that closed a run of ordered ingest the policy left unsynced
+    /// is answered so too, on the sync of the run's records its close makes
+    /// on that thread and, where the run's temp name stands behind none, a
+    /// barrier of the directory (`Db::drain_run_covered`): what a crash
+    /// leaves then is what it leaves of a synced policy's run. Not where the drain's seal is not the store's
     /// first partition: the pieces and merges beside it keep the drain
     /// strict whatever is synced, and at three hundred thousand keys,
     /// where the shuffled load seals before its drain, the sync paid beside
@@ -4152,15 +4123,6 @@ impl Options {
         false
     }
     #[cfg(feature = "testing")]
-    pub(super) fn fail_open_pending_sync(&self) -> bool {
-        self.fail_open_pending_sync
-    }
-    #[cfg(not(feature = "testing"))]
-    #[inline(always)]
-    pub(super) fn fail_open_pending_sync(&self) -> bool {
-        false
-    }
-    #[cfg(feature = "testing")]
     pub(super) fn inject(&self) -> Option<&std::sync::Arc<zfile::ZInject>> {
         self.zpages_inject.as_ref()
     }
@@ -4328,8 +4290,6 @@ impl Default for Options {
             #[cfg(feature = "testing")]
             tear_open_slot_write: false,
             #[cfg(feature = "testing")]
-            fail_open_pending_sync: false,
-            #[cfg(feature = "testing")]
             create_seam: None,
             zpages_eager: true,
             zpages_warm: true,
@@ -4449,7 +4409,6 @@ impl Default for Options {
             rebase_recuts_sparse: true,
             #[cfg(feature = "testing")]
             drain_names_partition: true,
-            manifest_pending: false,
             drain_answers_readable: true,
             drain_syncs_beside: true,
             #[cfg(feature = "testing")]

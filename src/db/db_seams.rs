@@ -1892,8 +1892,7 @@ impl Db {
     }
 
     /// A test's: the next fdatasync of a manifest slot the segment work
-    /// makes -- a publish's own, a drain's owed one, or the sync helper's
-    /// of a pending slot (`Options::manifest_pending`) -- fails, as a
+    /// makes -- a publish's own, or a drain's owed one -- fails, as a
     /// device error would.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -2841,7 +2840,7 @@ impl Db {
         // And what a dead process holds no longer, now that nothing of the
         // store runs: the writer's descriptions of its directory and of
         // its live log file, and, where the segment work is inline, that
-        // work's own and its manifest thread (`Maint::give_up_dead`). Each
+        // work's own (`Maint::give_up_dead`). Each
         // is closed and no owner's drop runs, since a death writes
         // nothing: the log's drop spills what it holds
         // (`SyncPolicy::Explicit`). A write-back error the kernel recorded

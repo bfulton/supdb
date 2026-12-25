@@ -729,9 +729,14 @@ impl Db {
     /// and before it by the seal, which then has no helper to wait for
     /// (`PieceWriter::helperless`).
     fn answers_unsynced(&self) -> bool {
-        let beside =
-            self.opts.drain_syncs_beside && !matches!(self.opts.sync, SyncPolicy::Explicit);
-        self.drain_first && self.drain_early && (beside || !self.owes_sync())
+        self.drain_first && self.drain_early && (self.pays_beside() || !self.owes_sync())
+    }
+
+    /// Whether a drain may pay the sync its writes owe beside its seal
+    /// (`Options::drain_syncs_beside`), and be answered on that sync: not
+    /// over a log held in the process.
+    pub(super) fn pays_beside(&self) -> bool {
+        self.opts.drain_syncs_beside && !matches!(self.opts.sync, SyncPolicy::Explicit)
     }
 
     /// `table`, a hashed memtable whose every write is committed and
@@ -1585,8 +1590,9 @@ impl Db {
     /// the flush answers only once the slot that names the segment is
     /// synced.
     ///
-    /// Where every write was durable before the flush -- under
-    /// `SyncPolicy::Always`, or with the log synced by the flush itself --
+    /// Where every write is durable without the segment -- under
+    /// `SyncPolicy::Always`, or with the log, or an ordered run's file,
+    /// synced by the flush itself --
     /// a flush that writes the store's first segment, with no delete in it
     /// and no more than one partition's worth, is answered once that is
     /// written: the segment takes over from the table once its sync has
@@ -1601,7 +1607,7 @@ impl Db {
     /// landing does not change. A caller that flushes to read fast makes
     /// one before it reads, or `settle`, which waits for the merges too. A
     /// sync that fails after the answer lost nothing the flush promised,
-    /// which the log holds; it is kept, as below, and the table answers
+    /// which the log or the run's file holds; it is kept, as below, and the table answers
     /// the reads until the store is reopened.
     ///
     /// Where the store does not partition on a flush
@@ -1687,8 +1693,9 @@ impl Db {
             // no frame, file or run behind no sync (`owes_sync`), and the
             // drain's own run, which its close keeps aside rather than
             // loose (`drain_run`), with every commit synced and its name
-            // behind a barrier -- covers writes that were all durable
-            // before it.
+            // behind a barrier, before the drain or beside its seal
+            // (`drain_run_covered`) -- covers writes that are all durable
+            // by now.
             // What the drain owes a sync, paid here beside the seal where
             // that is all that keeps it from the early answer
             // (`Options::drain_syncs_beside`): the log and what was left

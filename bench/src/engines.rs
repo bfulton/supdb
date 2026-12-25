@@ -1009,10 +1009,6 @@ pub struct Supdb {
     /// alone it prices what the sweep returns.
     /// `supdb-cache256tofitnosweep`.
     nosweep: bool,
-    /// A seal's manifest slot written at its readable landing, naming its
-    /// segments pending (`Options::manifest_pending`). `supdb-manifestpending`,
-    /// and `supdb-ingestmanifestpending` buffered.
-    manifestpending: bool,
     /// Segments written in 256 KB pieces (`SegmentOptions::write_piece`),
     /// a quarter of the default's fresh pages for the piece buffer.
     /// `supdb-piece256`, and `supdb-ingestpiece256` buffered.
@@ -1594,10 +1590,6 @@ struct Policy {
     /// alone it prices what the sweep returns.
     /// `supdb-cache256tofitnosweep`.
     nosweep: bool,
-    /// A seal's manifest slot written at its readable landing, naming its
-    /// segments pending (`Options::manifest_pending`). `supdb-manifestpending`,
-    /// and `supdb-ingestmanifestpending` buffered.
-    manifestpending: bool,
     /// Segments written in 256 KB pieces (`SegmentOptions::write_piece`),
     /// a quarter of the default's fresh pages for the piece buffer.
     /// `supdb-piece256`, and `supdb-ingestpiece256` buffered.
@@ -1961,7 +1953,6 @@ impl Default for Policy {
             notrim: false,
             noshed: false,
             nosweep: false,
-            manifestpending: false,
             piece256: false,
             passyield: false,
             settlelazyraw: false,
@@ -3692,31 +3683,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with a seal's manifest slot written at its readable landing,
-    /// its segments named pending (`Options::manifest_pending`).
-    pub fn create_manifestpending(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                manifestpending: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-manifestpending`.
-    pub fn create_ingest_manifestpending(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                manifestpending: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` writing its segments in 256 KB pieces
     /// (`SegmentOptions::write_piece`).
     pub fn create_piece256(path: &Path) -> Res<Supdb> {
@@ -4527,7 +4493,6 @@ impl Supdb {
             notrim,
             noshed,
             nosweep,
-            manifestpending,
             piece256,
             passyield,
             settlelazyraw,
@@ -4733,7 +4698,6 @@ impl Supdb {
             },
             forms_fit_shed: !noshed,
             forms_fit_sweep: !nosweep,
-            manifest_pending: manifestpending,
             upkeep_yields: passyield,
             settle_lazy_raw: settlelazyraw,
             zpages_rewarm_trims: rewarmtrim,
@@ -5054,7 +5018,6 @@ impl Supdb {
             notrim,
             noshed,
             nosweep,
-            manifestpending,
             piece256,
             passyield,
             settlelazyraw,
@@ -6351,13 +6314,6 @@ impl Engine for Supdb {
                 "supdb-tofit"
             } else {
                 "supdb-ingesttofit"
-            };
-        }
-        if self.manifestpending {
-            return if self.partition {
-                "supdb-manifestpending"
-            } else {
-                "supdb-ingestmanifestpending"
             };
         }
         if self.piece256 {
@@ -10779,7 +10735,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cache256tofitnotrim"
         | "supdb-cache256tofitnoshed"
         | "supdb-cache256tofitnosweep"
-        | "supdb-manifestpending"
         | "supdb-piece256"
         | "supdb-passyield"
         | "supdb-settlelazyraw"
@@ -10876,7 +10831,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestsyncbeside"
         | "supdb-ingestruncreate"
         | "supdb-ingesttofit"
-        | "supdb-ingestmanifestpending"
         | "supdb-ingestpiece256"
         | "supdb-ingestnoalert"
         | "supdb-ingesthold"
@@ -12058,8 +12012,6 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-cache256tofitnotrim" => supdb_arm(Supdb::create_cache256_tofit_notrim, dir)?,
         "supdb-cache256tofitnoshed" => supdb_arm(Supdb::create_cache256_tofit_noshed, dir)?,
         "supdb-cache256tofitnosweep" => supdb_arm(Supdb::create_cache256_tofit_nosweep, dir)?,
-        "supdb-manifestpending" => supdb_arm(Supdb::create_manifestpending, dir)?,
-        "supdb-ingestmanifestpending" => supdb_arm(Supdb::create_ingest_manifestpending, dir)?,
         "supdb-piece256" => supdb_arm(Supdb::create_piece256, dir)?,
         "supdb-ingestpiece256" => supdb_arm(Supdb::create_ingest_piece256, dir)?,
         "supdb-passyield" => supdb_arm(Supdb::create_passyield, dir)?,
@@ -13330,14 +13282,28 @@ mod tests {
             let items: Vec<(&[u8], &[u8])> = keys.iter().map(|k| (&k[..], &val[..])).collect();
             e.write_batch(&items).unwrap();
         };
-        // One table frozen at a time, its seal's landing held for a while.
+        // One table frozen at a time, its seal held until the writer has
+        // parked for its room, which only a handle's thread can see and end.
         let mut e = supdb_with(&root.join("frozen"), |o| {
+            o.sync = supdb::SyncPolicy::EveryN(u32::MAX);
             o.seal_bytes = 1 << 20;
             o.seal_max_pct = 0;
             o.frozen_bytes = 1;
         });
-        let hold = Instant::now() + Duration::from_millis(300);
-        e.db.as_ref().unwrap().hold_seal_landing_until(hold);
+        e.db.as_ref().unwrap().hold_seal_landing(true);
+        let handle = e.db.as_ref().unwrap().reader().unwrap();
+        let lifter = std::thread::spawn(move || {
+            let parks = || handle.wake_counts().room.0;
+            // Half a minute at most, so that a writer that never parks has an
+            // end, and the test its own words for it.
+            let parked = (0..30_000).any(|_| {
+                std::thread::sleep(Duration::from_millis(1));
+                parks() > 0
+            });
+            std::thread::sleep(Duration::from_millis(5));
+            handle.lift_landing_holds_from_handle();
+            parked
+        });
         let waits = |e: &Supdb| e.db.as_ref().unwrap().seal_waits();
         for i in 0.. {
             assert!(i < 1_000, "no commit waited on the frozen bytes");
@@ -13346,23 +13312,30 @@ mod tests {
                 break;
             }
         }
+        assert!(
+            lifter.join().unwrap(),
+            "the hold ended with no writer parked"
+        );
         let w = waits(&e);
         assert!(w.frozen_byte_wait_ns > 1_000_000, "{w:?}");
         assert_eq!(e.db.as_ref().unwrap().upkeep_counts()[5], 0, "none held");
         assert_eq!(stall(&e), w.join_wait_ns / 1_000);
-        // Commits beside scans, which hold for the thread that files them.
+        // Commits beside scans over a store with partitions, each of which
+        // holds for the thread that files it, if only for as long as it takes
+        // to find the thread done: a disk slower than the thread too brings
+        // the holds to a microsecond, a commit at a time.
         let mut e = supdb_with(&root.join("held"), |_| {});
-        for i in 0..20 {
-            write(&mut e, i * 1_000, 1_000);
-        }
-        e.sync().unwrap();
+        write(&mut e, 0, 20_000);
+        e.db.as_mut().unwrap().flush().unwrap();
+        // The flush is answered before its landing, which makes the partitions.
+        e.db.as_mut().unwrap().settle().unwrap();
         let held = |e: &Supdb| e.db.as_ref().unwrap().upkeep_counts()[5];
-        for i in 0.. {
-            assert!(i < 1_000, "no commit held for the upkeep thread");
-            e.range(b"0", 20_000).unwrap();
-            for j in 0..3 {
-                write(&mut e, (i * 3 + j) * 1_000, 1_000);
-            }
+        for i in 1.. {
+            assert!(i < 1_000, "a thousand holds took no microsecond");
+            e.range(b"0", 1).unwrap();
+            write(&mut e, 0, 1_000);
+            let commits_held = e.db.as_ref().unwrap().upkeep_counts()[4];
+            assert_eq!(commits_held, i, "a commit did not hold");
             if held(&e) > 0 {
                 break;
             }

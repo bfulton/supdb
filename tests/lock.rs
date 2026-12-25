@@ -238,8 +238,7 @@ enum Shape {
     Runs,
     /// Commits in the process, under `SyncPolicy::Explicit`.
     Held,
-    /// The segment work on the writer's thread, with a thread of its own to
-    /// sync the slots.
+    /// The segment work on the writer's thread.
     Inline,
     /// The writer's upkeep out with its thread, which holds it.
     Lent,
@@ -262,7 +261,6 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
             supdb::SyncPolicy::Always
         },
         publish_in_background: !inline,
-        manifest_pending: inline,
         segment: supdb::SegmentOptions {
             write_piece: 64 << 10,
             sync_ahead: 64 << 10,

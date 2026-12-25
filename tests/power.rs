@@ -1652,36 +1652,6 @@ fn a_checkpoints_first_life_cut_at_any_step_is_not_refused_for_its_log() {
         s.cut_now();
         drop(db);
     };
-    // A slot written before its segments are synced (`manifest_pending`)
-    // comes before the directory's sync for their names: one for the
-    // log's comes first. In a store of files, the one such a slot is of.
-    {
-        let pending = common::files(Options {
-            manifest_pending: true,
-            direct_puts: false,
-            run_spare: false,
-            ..opts.clone()
-        });
-        lay(&d, &checkpointed(&pending));
-        let s = cutfs::watch(&[&d]);
-        life(&s, &pending);
-        let root = std::fs::canonicalize(&d).unwrap();
-        let trail = s.trail();
-        let at = |what: &str, p: &Path| {
-            let end = format!(" {what} {}", p.display());
-            trail
-                .iter()
-                .position(|l| l.starts_with('s') && l.ends_with(&end))
-                .unwrap_or_else(|| panic!("no {end}: {trail:#?}"))
-        };
-        let made = at("create", &root.join("wal-00000000"));
-        let slot = at("pwrite", &root.join("manifest.alt"));
-        let barrier = format!(" fsync {}", root.display());
-        assert!(
-            made < slot && trail[made..slot].iter().any(|l| l.ends_with(&barrier)),
-            "the slot says a log stands whose name is behind no barrier: {trail:#?}"
-        );
-    }
     let found = checkpointed(&opts);
     lay(&d, &found);
     let s = cutfs::watch(&[&d]);
@@ -4292,88 +4262,6 @@ fn a_log_file_an_open_does_not_hold_is_synced_behind_its_drop() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// So of a segment the newest slot names pending
-/// (`Options::manifest_pending`): an open that read it whole and names it
-/// durable has synced it through a description older than the loss, and
-/// fails where another party was told of one.
-#[test]
-fn a_pending_segments_loss_told_to_another_party_fails_the_open() {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
-    use std::sync::Arc;
-    let segs = |d: &Path| -> Vec<String> {
-        let seg = |n: &String| n.starts_with("seg-") && !n.ends_with(".tmp");
-        names(d).into_iter().filter(seg).collect()
-    };
-    for loss in [false, true] {
-        let d = scratch("told-pending");
-        let opts = common::files(Options {
-            manifest_pending: true,
-            seal_bytes: 1 << 20,
-            direct_ingest: false,
-            direct_puts: false,
-            ..every(u32::MAX)
-        });
-        let s = cutfs::watch(&[&d]);
-        let mut db = Db::create(&d, opts.clone()).unwrap();
-        for i in (0..200).rev() {
-            db.put(format!("k{i:03}").as_bytes(), &[i as u8; 100]);
-        }
-        db.commit().unwrap();
-        db.hold_seal_durable(true);
-        db.seal().unwrap();
-        common::wait_for("the pending slot", || {
-            let slots = ["manifest", "manifest.alt"].map(|n| std::fs::read(d.join(n)).unwrap());
-            let named = |b: &[u8], n: &str| b.windows(n.len()).any(|w| w == n.as_bytes());
-            segs(&d).iter().any(|n| slots.iter().any(|b| named(b, n)))
-        });
-        db.crash();
-        // The mapping of a store this process crashed outlives it, and keeps
-        // the file's pages, where a killed process's goes with it: the
-        // segment and its ordered index laid anew, for the open to give back
-        // and not to copy.
-        for n in names(&d).into_iter().filter(|n| n.contains("-0000")) {
-            if n.starts_with("wal-") {
-                continue;
-            }
-            let (p, new) = (d.join(&n), d.join("laid-anew"));
-            std::fs::write(&new, std::fs::read(&p).unwrap()).unwrap();
-            std::fs::rename(&new, &p).unwrap();
-        }
-        let mine = Arc::new(AtomicBool::new(false));
-        let party = mine.clone();
-        s.fault(Box::new(move |_: &str, p: &Path| {
-            (party.load(SeqCst) && named(p, "seg-")).then_some(libc::EIO)
-        }));
-        let told = Arc::new(AtomicU32::new(0));
-        let (heard, dir, once) = (told.clone(), d.clone(), AtomicU32::new(0));
-        s.before_sync(Arc::new(move |_: &str, p: &Path| {
-            if loss && named(p, "manifest") && once.fetch_add(1, SeqCst) == 0 {
-                mine.store(true, SeqCst);
-                for n in segs(&dir) {
-                    let r = std::fs::File::open(dir.join(n)).unwrap().sync_all();
-                    heard.fetch_add(u32::from(r.is_err()), SeqCst);
-                }
-                mine.store(false, SeqCst);
-            }
-        }));
-        let opened = Db::open(&d, opts);
-        assert_eq!(told.load(SeqCst) > 0, loss, "premise: somebody is told");
-        match opened {
-            Ok(db) => {
-                assert!(!loss, "opened over a pending segment that is lost");
-                assert_eq!(db.pending_checks().0, 1, "premise: a segment pending");
-            }
-            Err(e) => {
-                assert!(loss, "{e}");
-                let copied = s.trail().iter().any(|t| t.contains("held.tmp"));
-                assert!(!copied, "premise: the segment synced, and no file copied");
-            }
-        }
-        drop(s);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-}
-
 /// The layer's own rule for a `dup`: it is the description it was made of,
 /// so it hears what that one is owed, beside it or once it is closed, and
 /// hears it once.
@@ -4742,66 +4630,6 @@ fn a_held_slot_that_reads_otherwise_once_copied_is_refused() {
         }));
         let e = Db::open(&d, o.clone()).err().expect("the open refuses");
         assert!(*hit.lock().unwrap(), "{form}: premise: a slot's copy cut");
-        assert!(e.to_string().contains("read otherwise"), "{form}: {e}");
-        drop(s);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-}
-
-/// A segment a slot names pending whose copy reads otherwise than the held
-/// file did is not the one the open decided by: the open refuses while the
-/// log that covers it stands, in the clear and under a cipher, whose view of
-/// the envelope copied is of the file that was.
-#[test]
-fn a_held_segment_that_reads_otherwise_once_copied_is_refused() {
-    let files = || common::files(base());
-    let forms = [("files", files())]
-        .into_iter()
-        .chain(ciphered([("cipher", files())]));
-    for (form, o) in forms {
-        let o = Options {
-            manifest_pending: true,
-            seal_bytes: 1 << 20,
-            direct_puts: false,
-            ..o
-        };
-        let d = scratch(&format!("held-segment-otherwise-{form}"));
-        let s = cutfs::watch(&[&d]);
-        let mut db = Db::create(&d, o.clone()).unwrap();
-        for i in (0..50).rev() {
-            db.put(&key(i), &val(i));
-        }
-        db.commit().unwrap();
-        let slots = || ["manifest", "manifest.alt"].map(|n| std::fs::read(d.join(n)).unwrap());
-        let before = slots();
-        db.hold_seal_durable(true);
-        db.seal().unwrap();
-        common::wait_for("the pending slot", || slots() != before);
-        db.crash();
-        s.keep_pages();
-        let hit = std::sync::Arc::new(std::sync::Mutex::new(false));
-        let seen = hit.clone();
-        s.before_sync(std::sync::Arc::new(move |_: &str, p: &Path| {
-            if !p.to_string_lossy().ends_with("-held.tmp") {
-                return;
-            }
-            // Neither a slot nor a log file.
-            let b = std::fs::read(p).unwrap();
-            let other = b.starts_with(b"SUPDBMA") || b.starts_with(b"SUPDBW");
-            let mut hit = seen.lock().unwrap();
-            if !other && !std::mem::replace(&mut *hit, true) {
-                let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
-                f.set_len(9).unwrap();
-            }
-        }));
-        let r = Db::open(&d, o.clone());
-        assert!(
-            *hit.lock().unwrap(),
-            "{form}: premise: a segment's copy harmed"
-        );
-        let e = r
-            .err()
-            .unwrap_or_else(|| panic!("{form}: the open refuses"));
         assert!(e.to_string().contains("read otherwise"), "{form}: {e}");
         drop(s);
         let _ = std::fs::remove_dir_all(&d);
@@ -5186,107 +5014,73 @@ fn every_slot_and_run_a_failed_sync_lost_is_not_taken_by_the_next_open() {
     assert!(failed.contains_key(&("run", "direct-")), "premise: a run's");
 }
 
-/// And of what an open or a seal leaves for the next open: the range a run
-/// was noted by, whose sync failed in the open that took the run, and a
-/// segment a slot names pending (`Options::manifest_pending`), whose fsync
-/// failed behind that slot. One cut short is passed over with its slot, and
-/// where its pages are held it is no file for the open to copy.
+/// And of what an open leaves for the next open: the range a run was noted
+/// by, whose sync failed in the open that took the run.
 #[test]
-fn an_open_after_a_failed_sync_makes_the_range_and_the_pending_segment_again() {
+fn an_open_after_a_failed_sync_makes_the_range_again() {
     let key = |i: usize| format!("k{i:06}").into_bytes();
     for kept in [false, true] {
-        for what in ["range", "pending", "short"] {
-            let tag = &format!("{what}-{kept}");
-            let d = scratch(&format!("lost-{tag}"));
-            let runs = what == "range";
-            let opts = Options {
-                direct_ingest: runs,
-                direct_puts: runs,
-                manifest_pending: !runs,
-                seal_bytes: 1 << 20,
-                ..common::files(base())
-            };
-            let s = cutfs::watch(&[&d]);
-            let mut db = Db::create(&d, opts.clone()).unwrap();
-            for i in 0..400 {
-                db.put(&key(if runs { i } else { 399 - i }), &[7; 100]);
-            }
-            db.commit().unwrap();
-            let mut armed = true;
-            s.fault(Box::new(move |w: &str, p: &Path| {
-                let hit = armed
-                    && match runs {
-                        true => w == "fdatasync" && named(p, "cov-"),
-                        false => w == "fsync" && (named(p, "seg-") || named(p, "seal-")),
-                    };
-                armed &= !hit;
-                hit.then_some(libc::EIO)
-            }));
-            if runs {
-                db.crash();
-                assert!(
-                    Db::open(&d, opts.clone()).is_err(),
-                    "{tag}: the range's sync"
-                );
-                assert!(names(&d).iter().any(|n| n.starts_with("cov-")), "{tag}");
-                // Another's, which no search for the range's run reads.
-                std::fs::create_dir(d.join("direct-x.tmp")).unwrap();
-            } else {
-                let _ = db.flush().and_then(|()| db.settle());
-                db.crash();
-            }
-            assert_eq!(s.faults(), 1, "{tag}: premise");
-            let segs = |n: &String| n.starts_with("seg-") || n.starts_with("pcs-");
-            if what == "short" {
-                let cut: Vec<String> = names(&d).into_iter().filter(segs).collect();
-                assert_eq!(cut.len(), 1, "{tag}: premise: {cut:?}");
-                let f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(d.join(&cut[0]));
-                let f = f.unwrap();
-                f.set_len(f.metadata().unwrap().len() / 2).unwrap();
-            }
-            if kept {
-                s.keep_pages();
-            }
-            let steps = s.trail().len();
-            let holds = |db: &Db| (0..400).all(|i| read_vec(db, &key(i)) == [[7; 100]]);
-            let mut db = Db::open(&d, opts.clone()).expect(tag);
-            assert!(holds(&db), "{tag}: after the failure");
-            // Up to the first removal but a temp name's, which precedes a copy.
-            let moved = |n: &str| {
-                let to = format!("/{n}");
-                let trail = s.trail();
-                let ends = |l: &&String| l.contains("unlink") && !l.contains(".tmp");
-                let mut opened = trail[steps..].iter().take_while(|l| !ends(l));
-                opened.any(|l| l.contains("rename") && l.contains(&to))
-            };
-            assert_eq!(moved("manifest"), kept, "{tag}: premise: a file copied");
-            if what == "short" {
-                assert!(
-                    !moved("seg-") && !moved("pcs-"),
-                    "{tag}: a cut segment copied"
-                );
-            }
-            db.sync().unwrap();
-            s.cut_now();
-            gone(db, &opts);
-            s.restore(Mode::Drop);
-            drop(s);
-            if runs {
-                let covs: Vec<String> = names(&d)
-                    .into_iter()
-                    .filter(|n| n.starts_with("cov-"))
-                    .collect();
-                assert_eq!(covs.len(), 1, "{tag}: {covs:?}");
-                let note = std::fs::read(d.join(&covs[0])).unwrap();
-                assert!(note.ends_with(&key(0)), "{tag}: {note:?}");
-            }
-            let db = Db::open(&d, opts.clone()).expect(tag);
-            assert!(holds(&db), "{tag}: after the cut");
-            drop(db);
-            let _ = std::fs::remove_dir_all(&d);
+        let tag = &format!("range-{kept}");
+        let d = scratch(&format!("lost-{tag}"));
+        let opts = Options {
+            direct_ingest: true,
+            direct_puts: true,
+            seal_bytes: 1 << 20,
+            ..common::files(base())
+        };
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for i in 0..400 {
+            db.put(&key(i), &[7; 100]);
         }
+        db.commit().unwrap();
+        let mut armed = true;
+        s.fault(Box::new(move |w: &str, p: &Path| {
+            let hit = armed && w == "fdatasync" && named(p, "cov-");
+            armed &= !hit;
+            hit.then_some(libc::EIO)
+        }));
+        db.crash();
+        assert!(
+            Db::open(&d, opts.clone()).is_err(),
+            "{tag}: the range's sync"
+        );
+        assert!(names(&d).iter().any(|n| n.starts_with("cov-")), "{tag}");
+        // Another's, which no search for the range's run reads.
+        std::fs::create_dir(d.join("direct-x.tmp")).unwrap();
+        assert_eq!(s.faults(), 1, "{tag}: premise");
+        if kept {
+            s.keep_pages();
+        }
+        let steps = s.trail().len();
+        let holds = |db: &Db| (0..400).all(|i| read_vec(db, &key(i)) == [[7; 100]]);
+        let mut db = Db::open(&d, opts.clone()).expect(tag);
+        assert!(holds(&db), "{tag}: after the failure");
+        // Up to the first removal but a temp name's, which precedes a copy.
+        let moved = |n: &str| {
+            let to = format!("/{n}");
+            let trail = s.trail();
+            let ends = |l: &&String| l.contains("unlink") && !l.contains(".tmp");
+            let mut opened = trail[steps..].iter().take_while(|l| !ends(l));
+            opened.any(|l| l.contains("rename") && l.contains(&to))
+        };
+        assert_eq!(moved("manifest"), kept, "{tag}: premise: a file copied");
+        db.sync().unwrap();
+        s.cut_now();
+        gone(db, &opts);
+        s.restore(Mode::Drop);
+        drop(s);
+        let covs: Vec<String> = names(&d)
+            .into_iter()
+            .filter(|n| n.starts_with("cov-"))
+            .collect();
+        assert_eq!(covs.len(), 1, "{tag}: {covs:?}");
+        let note = std::fs::read(d.join(&covs[0])).unwrap();
+        assert!(note.ends_with(&key(0)), "{tag}: {note:?}");
+        let db = Db::open(&d, opts.clone()).expect(tag);
+        assert!(holds(&db), "{tag}: after the cut");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -6337,27 +6131,6 @@ fn every_step_past_a_kill_reopens_to_what_was_acknowledged() {
         let fails = every_step_past_a_kill(name, opts, 12, None);
         assert!(fails.is_empty(), "{}", fails.join("\n"));
     }
-}
-
-/// An open that adopts a seal's pending segments (`Options::manifest_pending`)
-/// syncs each and the directory before a slot names them durable (ROADMAP,
-/// "The open's directory fsync held on a device"): every step past it
-/// reopens whole, and with the open's directory syncs taken as not made,
-/// the cut finds the names it adopted lost.
-#[test]
-fn the_opens_directory_sync_holds_what_it_adopted() {
-    // A store of files: one kept in one file refuses the pending names.
-    let pending = common::files(Options {
-        manifest_pending: true,
-        ..every(u32::MAX)
-    });
-    let fails = every_step_past_a_kill("kill-pending", pending.clone(), 12, None);
-    assert!(fails.is_empty(), "{}", fails.join("\n"));
-    let fails = every_step_past_a_kill("kill-pending-nodir", pending, 12, Some(a_dir_sync));
-    assert!(
-        !fails.is_empty(),
-        "the open's directory sync taken out lost nothing"
-    );
 }
 
 /// A run of ordered ingest cut beside the log (ROADMAP, "A run's file cut
@@ -8989,69 +8762,59 @@ fn an_open_after_a_failed_sync_of_a_copied_logs_name_makes_it_anew() {
 /// A sync of the directory the segment work asks for and that fails leaves
 /// the mark an open's does, whoever's names it was for: a log file a
 /// rotation made and no barrier had covered, whose commits an open after
-/// it acknowledged and a power cut took with the name, and a segment a slot
-/// names before it is durable (`Options::manifest_pending`), without which
-/// the store was refused.
+/// it acknowledged and a power cut took with the name.
 #[test]
 fn an_open_after_the_segment_works_failed_directory_sync_makes_the_names_anew() {
-    for (name, pending) in [("work-dir-lost", false), ("work-dir-lost-pending", true)] {
-        let opts = Options {
-            recycle_wal: false,
-            run_spare: false,
-            manifest_pending: pending,
-            ..no_runs(common::files(every(u32::MAX)))
-        };
-        let d = scratch(name);
-        let s = cutfs::watch(&[&d]);
-        let mut db = Db::create(&d, opts.clone()).unwrap();
-        db.hold_readable_landing(true);
-        let (at, of) = if pending {
-            ("manifest", "seg-")
-        } else {
-            ("seg-", "wal-")
-        };
-        // The landing's: the slot's write behind the segment's name, or the
-        // segment's name itself.
-        a_dir_sync_lost_after(
-            &s,
-            move |w, p| named(p, at) && (w == "fdatasync" || w == "rename"),
-            of,
-        );
-        let mut made = 0;
-        while !d.join("wal-00000001").exists() {
-            write(&mut db, made);
-            db.commit().unwrap();
-            made += 1;
-        }
-        let segs = |d: &Path| {
-            let of = |n: &String| n.starts_with("seg-") || n.starts_with("pcs-");
-            names(d).iter().filter(|n| of(n)).count()
-        };
+    let name = "work-dir-lost";
+    let opts = Options {
+        recycle_wal: false,
+        run_spare: false,
+        ..no_runs(common::files(every(u32::MAX)))
+    };
+    let d = scratch(name);
+    let s = cutfs::watch(&[&d]);
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_readable_landing(true);
+    // The landing's, behind the segment's name.
+    a_dir_sync_lost_after(
+        &s,
+        move |w, p| named(p, "seg-") && (w == "fdatasync" || w == "rename"),
+        "wal-",
+    );
+    let mut made = 0;
+    while !d.join("wal-00000001").exists() {
         write(&mut db, made);
         db.commit().unwrap();
         made += 1;
-        db.seal().unwrap();
-        db.hold_readable_landing(false);
-        common::wait_for_with(
-            || db.seals_wedged(),
-            || format!("{name}: the queue to stop: {:?}", s.trail()),
-        );
-        assert_eq!(s.faults(), 1, "{name}: premise, one sync failed");
-        assert!(segs(&d) > 0, "{name}: premise: {:?}", names(&d));
-        gone(db, &opts);
-        assert!(d.join("dir-lost").exists(), "{name}: {:?}", names(&d));
-        let mut db = Db::open(&d, opts.clone()).unwrap();
-        assert!(!d.join("dir-lost").exists(), "{name}: {:?}", names(&d));
-        write(&mut db, made);
-        db.commit().unwrap();
-        db.sync().unwrap();
-        s.cut_now();
-        gone(db, &opts);
-        s.restore(Mode::Drop);
-        drop(s);
-        holds_a_prefix(&d, &opts, made + 1, made + 1).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let _ = std::fs::remove_dir_all(&d);
     }
+    let segs = |d: &Path| {
+        let of = |n: &String| n.starts_with("seg-") || n.starts_with("pcs-");
+        names(d).iter().filter(|n| of(n)).count()
+    };
+    write(&mut db, made);
+    db.commit().unwrap();
+    made += 1;
+    db.seal().unwrap();
+    db.hold_readable_landing(false);
+    common::wait_for_with(
+        || db.seals_wedged(),
+        || format!("{name}: the queue to stop: {:?}", s.trail()),
+    );
+    assert_eq!(s.faults(), 1, "{name}: premise, one sync failed");
+    assert!(segs(&d) > 0, "{name}: premise: {:?}", names(&d));
+    gone(db, &opts);
+    assert!(d.join("dir-lost").exists(), "{name}: {:?}", names(&d));
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    assert!(!d.join("dir-lost").exists(), "{name}: {:?}", names(&d));
+    write(&mut db, made);
+    db.commit().unwrap();
+    db.sync().unwrap();
+    s.cut_now();
+    gone(db, &opts);
+    s.restore(Mode::Drop);
+    drop(s);
+    holds_a_prefix(&d, &opts, made + 1, made + 1).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Holds a scan from every key of the first `commits` commits (`write`), and
@@ -11551,6 +11314,360 @@ fn a_drains_presync_after_its_seals_failed_sync_answers_the_failure() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Keys three a commit in order, `n` commits: a run of ordered ingest.
+fn ordered_commits(db: &mut Db, from: usize, to: usize) -> supdb::Result<()> {
+    for c in from..to {
+        for i in c * 3..(c + 1) * 3 {
+            db.append(format!("o{i:05}").as_bytes(), &val(i));
+        }
+        db.commit()?;
+    }
+    Ok(())
+}
+
+/// The commits of `ordered_commits` the store at `d` holds, no hole before
+/// the last: how many.
+fn ordered_held(d: &Path, opts: &Options, most: usize) -> Result<usize, String> {
+    let db = Db::open(d, opts.clone()).map_err(|e| format!("open: {e}"))?;
+    let got: Vec<Vec<Vec<u8>>> = (0..most * 3)
+        .map(|i| read_vec(&db, format!("o{i:05}").as_bytes()))
+        .collect();
+    drop(db);
+    let held = got.iter().take_while(|v| !v.is_empty()).count();
+    let whole = held % 3 == 0
+        && got.iter().enumerate().all(|(i, v)| match i < held {
+            true => *v == [val(i)],
+            false => v.is_empty(),
+        });
+    match whole {
+        true => Ok(held / 3),
+        false => Err(format!(
+            "no prefix of whole commits: {:?}",
+            got.iter().map(|v| v.len()).collect::<Vec<_>>()
+        )),
+    }
+}
+
+/// The commits a run holds as its flush is asked for.
+const RUN: usize = 12;
+
+/// A flush that closed a run no commit's policy had synced is answered on
+/// the writer's own sync of the run's records, and on a barrier of the
+/// directory where the run's name stands behind none
+/// (`Db::drain_run_covered`), with nothing of its segment synced: a power
+/// cut at the answer, the seal's thread held before its first sync, loses
+/// no commit. The controls: the same cut with either taken as not made
+/// loses the run.
+#[test]
+fn a_flush_answered_on_its_runs_own_sync_loses_nothing_at_a_cut() {
+    use std::sync::{Arc, Mutex};
+    for spare in [true, false] {
+        for skipped in ["", "the run's sync", "the barrier"] {
+            if spare && skipped == "the barrier" {
+                continue;
+            }
+            let modes = std::iter::once(Mode::Drop).chain((0..6).map(Mode::Tear));
+            for mode in modes.take(if skipped.is_empty() { 7 } else { 1 }) {
+                let tag = format!("drain-own-sync-{spare}-{skipped}-{mode:?}");
+                let opts = Options {
+                    run_spare: spare,
+                    ..common::files(every(1 << 20))
+                };
+                let d = scratch(&format!("drain-own-sync-{spare}-{}", skipped.len()));
+                let s = cutfs::watch(&[&d]);
+                let mut db = Db::create(&d, opts.clone()).unwrap();
+                ordered_commits(&mut db, 0, RUN).unwrap();
+                db.hold_seal_sync(true);
+                // A flush that waits for the held seal ends, and red.
+                let _end = db.release_seal_after(std::time::Duration::from_secs(20));
+                // The syncs that returned before the answer, the segment
+                // work's of the directory among them: it makes none before
+                // the ask, which the seal's names wait for.
+                let made = Arc::new(Mutex::new(Vec::new()));
+                let seen = made.clone();
+                s.after_sync(Arc::new(move |w: &str, p: &Path, e, _| {
+                    let what = match (a_dir_sync(w, p), named(p, "direct-")) {
+                        (true, _) => "dir",
+                        (_, true) if w == "fdatasync" => "run",
+                        _ => "other",
+                    };
+                    seen.lock().unwrap().push((what, e));
+                }));
+                match skipped {
+                    "" => {}
+                    "the barrier" => s.skip(Box::new(a_dir_sync)),
+                    _ => s.skip(Box::new(|w, p| w == "fdatasync" && named(p, "direct-"))),
+                }
+                let flushed = db.flush();
+                let made = made.lock().unwrap().clone();
+                s.cut_now();
+                let early = db.seal_waits().drains_early;
+                db.hold_seal_sync(false);
+                gone(db, &opts);
+                assert!(flushed.is_ok(), "{tag}: {flushed:?}");
+                assert_eq!(early, 1, "{tag}: answered early");
+                let want: &[(&str, Option<i32>)] = match spare {
+                    true => &[("run", None)],
+                    false => &[("run", None), ("dir", None)],
+                };
+                assert!(
+                    made.starts_with(want),
+                    "{tag}: answered before its own syncs returned: {made:?}"
+                );
+                s.restore(mode);
+                drop(s);
+                let held = ordered_held(&d, &opts, RUN).unwrap_or_else(|e| panic!("{tag}: {e}"));
+                match skipped {
+                    "" => assert_eq!(held, RUN, "{tag}: an answered commit is gone"),
+                    _ => assert!(held < RUN, "{tag}: the control lost nothing"),
+                }
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+    }
+}
+
+/// Every step of such a flush and of what follows it cut, dropped and torn:
+/// the run's close, its landings behind the answer, and the commits after
+/// it, which a sync promises. Each reopen holds every commit a call that
+/// returned before the cut promised. In files, with a barrier of the run's
+/// own, in one file, and under `Always`, whose flush is answered over the
+/// same files.
+#[test]
+fn every_step_of_a_flush_answered_on_its_runs_own_sync_reopens_to_what_it_promised() {
+    let own = |o: Options| Options {
+        run_spare: false,
+        ..o
+    };
+    for (name, opts) in [
+        ("drain-own-steps", common::files(every(1 << 20))),
+        ("drain-own-steps-named", own(common::files(every(1 << 20)))),
+        ("drain-own-steps-one", one(every(1 << 20))),
+        ("drain-own-steps-always", common::files(base())),
+    ] {
+        let d = scratch(name);
+        let s = cutfs::watch(&[&d]);
+        // The commits promised before the cut, and the step the flush was
+        // asked at.
+        let run = |at: Option<u64>| -> (usize, u64) {
+            clear(&d);
+            s.restore(Mode::Drop);
+            if let Some(at) = at {
+                s.cut_at(at);
+            }
+            let mut acked = 0;
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            ordered_commits(&mut db, 0, RUN).unwrap();
+            let from = s.steps();
+            db.flush().unwrap();
+            if !s.taken() {
+                acked = RUN;
+            }
+            assert_eq!(db.seal_waits().drains_early, 1, "{name}: answered early");
+            ordered_commits(&mut db, RUN, RUN + 3).unwrap();
+            db.sync().unwrap();
+            if !s.taken() {
+                acked = RUN + 3;
+            }
+            db.settle().unwrap();
+            s.cut_now();
+            gone(db, &opts);
+            (acked, from)
+        };
+        let (_, from) = run(None);
+        let total = s.steps();
+        s.restore(Mode::Drop);
+        assert!(total > from + 5, "{name}: premise: {from} to {total}");
+        for at in from..=total + 1 {
+            for mode in [Mode::Drop, Mode::Tear(at * 131), Mode::Tear(at * 131 + 1)] {
+                let (acked, _) = run(Some(at));
+                let cut = s.cut_step();
+                s.restore(mode);
+                let held = ordered_held(&d, &opts, RUN + 3);
+                assert!(
+                    held.as_ref().is_ok_and(|&h| h >= acked),
+                    "{name}: cut before step {at} ({cut:?}), {mode:?}: {held:?} of {acked} \
+                     promised\n  {}",
+                    s.trail().join("\n  ")
+                );
+            }
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Each sync a flush answered on its run's own sync leaves behind the
+/// answer, failed in its turn -- the segment's, its index's, the
+/// directory's, the slot's: the flush had answered `Ok`, the failure is
+/// kept and answered by the calls after it, the run's file stands under its
+/// temp name, and a reopen past a power cut holds every commit.
+#[test]
+fn a_sync_that_fails_behind_a_flush_answered_on_its_runs_own_sync_loses_nothing() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use std::sync::Arc;
+    let opts = common::files(every(1 << 20));
+    let mut turns = 0;
+    for turn in 0..50u64 {
+        let d = scratch("drain-own-fails");
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        ordered_commits(&mut db, 0, RUN).unwrap();
+        db.hold_seal_sync(true);
+        let _end = db.release_seal_after(std::time::Duration::from_secs(20));
+        // The syncs of other threads than the writer's, from its presync on.
+        // SAFETY: gettid reads this thread's id.
+        let writer = unsafe { libc::syscall(libc::SYS_gettid) };
+        let (at, hit) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (n, h) = (at.clone(), hit.clone());
+        s.fault(Box::new(move |w, _| {
+            // SAFETY: as above.
+            let other = unsafe { libc::syscall(libc::SYS_gettid) } != writer;
+            let one = other && w.ends_with("sync") && n.fetch_add(1, SeqCst) == turn;
+            one.then(|| {
+                h.fetch_add(1, SeqCst);
+                libc::EIO
+            })
+        }));
+        let flushed = db.flush();
+        let early = db.seal_waits().drains_early;
+        db.hold_seal_sync(false);
+        assert!(flushed.is_ok(), "turn {turn}: {flushed:?}");
+        assert_eq!(early, 1, "turn {turn}: answered early");
+        let settled = db.settle();
+        let failed = hit.load(SeqCst) != 0;
+        if failed {
+            turns += 1;
+            assert!(settled.is_err(), "turn {turn}: the settle after it");
+            assert!(db.flush().is_err(), "turn {turn}: the flush after it");
+            db.append(b"p", b"p");
+            assert!(db.commit().is_err(), "turn {turn}: the commit after it");
+            assert!(db.sync().is_err(), "turn {turn}: the sync after it");
+            assert!(
+                names(&d).iter().any(|n| n.starts_with("direct-")
+                    && std::fs::metadata(d.join(n)).is_ok_and(|m| m.len() > 0)),
+                "turn {turn}: the run's file is gone: {:?}",
+                names(&d)
+            );
+        } else {
+            settled.unwrap();
+        }
+        let trail = s.trail();
+        s.cut_now();
+        gone(db, &opts);
+        s.restore(Mode::Drop);
+        drop(s);
+        let held = ordered_held(&d, &opts, RUN);
+        assert_eq!(held, Ok(RUN), "turn {turn}: {trail:#?}");
+        let _ = std::fs::remove_dir_all(&d);
+        if !failed {
+            break;
+        }
+    }
+    assert!(turns >= 4, "premise: {turns} syncs failed in their turn");
+}
+
+/// What such a flush answers on, failed: the records' sync, and the
+/// barrier of the run's name with the guard's behind it, are the flush's
+/// answer and every call's after it, with no early answer given; a barrier
+/// the guard makes good is not a failure, and a cut at the answer loses
+/// nothing.
+#[test]
+fn a_flush_whose_runs_own_sync_or_barrier_fails_is_not_answered_ok() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use std::sync::Arc;
+    for (what, run, dirs) in [("run", 1, 0), ("guarded", 0, 1), ("barrier", 0, 2)] {
+        let opts = Options {
+            run_spare: false,
+            ..common::files(every(1 << 20))
+        };
+        let d = scratch(&format!("drain-own-refused-{what}"));
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        ordered_commits(&mut db, 0, RUN).unwrap();
+        db.hold_seal_sync(true);
+        let _end = db.release_seal_after(std::time::Duration::from_secs(20));
+        // SAFETY: gettid reads this thread's id.
+        let writer = unsafe { libc::syscall(libc::SYS_gettid) };
+        let left = Arc::new([AtomicU64::new(run), AtomicU64::new(dirs)]);
+        let l = left.clone();
+        s.fault(Box::new(move |w, p| {
+            // SAFETY: as above.
+            let mine = unsafe { libc::syscall(libc::SYS_gettid) } == writer;
+            let i = match (a_dir_sync(w, p), w == "fdatasync" && named(p, "direct-")) {
+                (true, _) => 1,
+                (_, true) => 0,
+                _ => return None,
+            };
+            let take = |n: &AtomicU64| n.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
+            (mine && take(&l[i])).then_some(libc::EIO)
+        }));
+        let flushed = db.flush();
+        let early = db.seal_waits().drains_early;
+        // An answer is cut where it stands, before the seal is let go.
+        if flushed.is_ok() {
+            s.cut_now();
+        }
+        db.hold_seal_sync(false);
+        if what == "guarded" {
+            assert!(flushed.is_ok(), "{what}: {flushed:?}");
+            assert_eq!(early, 1, "{what}");
+        } else {
+            assert!(flushed.is_err(), "{what}: answered Ok");
+            assert_eq!(early, 0, "{what}: answered early");
+            assert!(db.flush().is_err(), "{what}: the flush after it");
+            assert!(db.sync().is_err(), "{what}: the sync after it");
+            assert!(db.settle().is_err(), "{what}: the settle after it");
+        }
+        assert!(
+            left.iter().all(|n| n.load(SeqCst) == 0),
+            "{what}: premise: each failure was met"
+        );
+        s.cut_now();
+        gone(db, &opts);
+        s.restore(Mode::Drop);
+        drop(s);
+        let held = ordered_held(&d, &opts, RUN).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(
+            what != "guarded" || held == RUN,
+            "{what}: {held} of {RUN} commits"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A drain that is answered behind its landings whatever the run's file
+/// holds -- a checkpoint's, and one whose seal is a piece over a partition
+/// the store has -- pays no barrier for its run's name, which its landing's
+/// own carries.
+#[test]
+fn a_drain_answered_behind_its_landings_pays_no_barrier_for_its_runs_name() {
+    let opts = Options {
+        run_spare: false,
+        ..common::files(every(1 << 20))
+    };
+    let d = scratch("drain-own-no-barrier");
+    let paid = |db: &Db| {
+        let w = db.seal_waits();
+        (w.run_names, w.drains_early)
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    ordered_commits(&mut db, 0, RUN).unwrap();
+    let to = d.with_file_name("drain-own-no-barrier-checkpoint");
+    let _ = std::fs::remove_dir_all(&to);
+    db.checkpoint(&to).unwrap();
+    assert_eq!(paid(&db), (0, 0), "the checkpoint's drain");
+    // Keys above the partition the checkpoint left: a run, and a piece.
+    ordered_commits(&mut db, RUN, 2 * RUN).unwrap();
+    db.flush().unwrap();
+    assert_eq!(paid(&db), (0, 0), "the drain of a piece");
+    drop(db);
+    for (at, held) in [(&to, RUN), (&d, 2 * RUN)] {
+        assert_eq!(ordered_held(at, &opts, 2 * RUN), Ok(held));
+        let _ = std::fs::remove_dir_all(at);
+    }
+}
+
 /// A log file a size rotation closed is synced by the next due sync through
 /// the description that wrote it: a writeback error recorded on the file
 /// before the rotation, told to no one (`cutfs::WbFault`), is told to that
@@ -11635,122 +11752,6 @@ fn a_loose_log_is_synced_through_the_description_that_wrote_it() {
         !acknowledged,
         "the due sync of the loose file answered Ok over its failed writeback: {answered:?}"
     );
-}
-
-/// The manifest's sync thread (`supdb-manifest`) syncs the store's
-/// directory through an open of its own, taken when the segment work was
-/// made, and the segment work through its own: a directory entry's failed
-/// writeback (`cutfs::WbFault`) is told once to each.
-#[test]
-fn the_manifest_threads_directory_sync_is_told_on_its_own_open() {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-    use std::sync::{Arc, Mutex};
-    let d = scratch("manifest-helper-dir");
-    let opts = Options {
-        manifest_pending: true,
-        ..common::files(base())
-    };
-    let s = cutfs::watch(&[&d]);
-    let armed = Arc::new(AtomicBool::new(false));
-    {
-        let armed = armed.clone();
-        // A seal's rename of its segment into the directory.
-        s.fail_writeback(Box::new(move |w, p| {
-            w == "rename" && p.extension().is_some_and(|e| e == "sup") && armed.swap(false, SeqCst)
-        }));
-    }
-    let answers: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
-    {
-        let (answers, d) = (answers.clone(), d.clone());
-        s.after_sync(Arc::new(
-            move |w: &str, p: &Path, e: Option<i32>, _fd: libc::c_int| {
-                if w == "fsync" && p == d.as_path() {
-                    let who = std::thread::current()
-                        .name()
-                        .unwrap_or("unnamed")
-                        .to_string();
-                    answers.lock().unwrap().push((who, e.is_some()));
-                }
-            },
-        ));
-    }
-    let mut db = Db::create(&d, opts).unwrap();
-    for i in 0..30 {
-        db.append(&key(i), &val(i));
-        db.commit().unwrap();
-    }
-    db.flush().unwrap();
-    db.settle().unwrap();
-    answers.lock().unwrap().clear();
-    armed.store(true, SeqCst);
-    for i in 30..60 {
-        db.append(&key(i), &val(i));
-        let _ = db.commit();
-    }
-    let flushed = db.flush();
-    let answers = answers.lock().unwrap().clone();
-    let told = |who: &str| answers.iter().filter(|(w, e)| w == who && *e).count();
-    assert_eq!(
-        told("supdb-manifest"),
-        1,
-        "the manifest thread's sync of the directory, told once: {answers:?}"
-    );
-    assert!(
-        flushed.is_err(),
-        "the drain over the failed directory answered Ok"
-    );
-    drop(db);
-    drop(s);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// The parties that sync the store's directory each hold a description of
-/// their own, counted from outside by the descriptors the process holds on
-/// it (`/proc/self/fd`, `cutfs::same_description`): once the manifest's
-/// thread runs, the writer's, the segment work's and the thread's -- three,
-/// where a thread handed a dup of the segment work's would leave two. Read
-/// after a settle, so no merge holds one of its own.
-#[test]
-fn the_manifest_thread_holds_a_directory_description_of_its_own() {
-    use std::os::fd::AsRawFd;
-    let d = scratch("manifest-helper-dir-count");
-    let opts = Options {
-        manifest_pending: true,
-        ..common::files(base())
-    };
-    let mut db = Db::create(&d, opts).unwrap();
-    for i in 0..30 {
-        db.append(&key(i), &val(i));
-        db.commit().unwrap();
-    }
-    db.flush().unwrap();
-    db.settle().unwrap();
-    let probe = std::fs::File::open(&d).unwrap();
-    let ino = probe.metadata().unwrap();
-    let mut held: Vec<libc::c_int> = Vec::new();
-    for e in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
-        let Ok(fd) = e.file_name().to_string_lossy().parse::<libc::c_int>() else {
-            continue;
-        };
-        if fd == probe.as_raw_fd() {
-            continue;
-        }
-        use std::os::unix::fs::MetadataExt;
-        let same = std::fs::metadata(format!("/proc/self/fd/{fd}"))
-            .is_ok_and(|m| m.is_dir() && m.ino() == ino.ino() && m.dev() == ino.dev());
-        if same && !held.iter().any(|&g| cutfs::same_description(g, fd)) {
-            held.push(fd);
-        }
-    }
-    drop(probe);
-    assert_eq!(
-        held.len(),
-        4,
-        "the lock's, the writer's, the segment work's and the manifest thread's \
-         descriptions of the directory, one each: {held:?}"
-    );
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 // -- the count `EveryN` keeps, across a process's death ---------------------
@@ -12286,9 +12287,9 @@ fn an_open_under_a_cipher_frees_an_envelopes_temp_name_before_it_needs_room() {
 /// under a cipher an envelope's and the marker's temp names. Each write and
 /// each file made is refused while it stands, and every open answers with
 /// every key: the copy of a log whose pages the kernel keeps, the copies the
-/// mark of a lost directory sync asks for, the slot written for a pending
-/// segment, the second slot made, a run's finish, a log set aside, and an
-/// ordered index made again. The retired log file and the data file wait for
+/// mark of a lost directory sync asks for, the slot written over one
+/// that marks a name pending, the second slot made, a run's finish, a log set
+/// aside, and an ordered index made again. The retired log file and the data file wait for
 /// the directory's own barrier, and so for the copies and the second slot.
 #[test]
 fn an_open_has_the_room_of_every_file_of_nobodys_at_every_step() {
@@ -12311,7 +12312,7 @@ fn an_open_has_the_room_of_every_file_of_nobodys_at_every_step() {
     let steps = [
         ("kept", "seal-held.tmp", Some("x-held.tmp")),
         ("dir-lost", "seal-held.tmp", Some("x-held.tmp")),
-        ("pending", "manifest", Some("manifest")),
+        ("marked", "manifest", None),
         ("one-slot", "manifest.alt", Some("manifest.alt")),
         ("index", "ord-", None),
         ("run", "cov-", None),
@@ -12339,8 +12340,6 @@ fn an_open_has_the_room_of_every_file_of_nobodys_at_every_step() {
             };
             let run = step == "run";
             let o = Options {
-                manifest_pending: step == "pending",
-                publish_in_background: step == "pending",
                 direct_ingest: run,
                 direct_puts: run,
                 ..o.clone()
@@ -12353,13 +12352,7 @@ fn an_open_has_the_room_of_every_file_of_nobodys_at_every_step() {
                 db.put(&key(i), &[7; 100]);
             }
             db.commit().unwrap();
-            let slots = || ["manifest", "manifest.alt"].map(|n| std::fs::read(made.join(n)));
-            if step == "pending" {
-                let before = slots().map(|b| b.unwrap());
-                db.hold_seal_durable(true);
-                db.seal().unwrap();
-                common::wait_for("the pending slot", || slots().map(|b| b.unwrap()) != before);
-            } else if step != "aside" {
+            if step != "aside" {
                 db.flush().unwrap();
                 db.settle().unwrap();
             }
@@ -12385,6 +12378,19 @@ fn an_open_has_the_room_of_every_file_of_nobodys_at_every_step() {
                 match step {
                     "dir-lost" => std::fs::write(d.join("dir-lost"), []).unwrap(),
                     "one-slot" => std::fs::remove_file(d.join("manifest.alt")).unwrap(),
+                    "marked" => {
+                        let slots = ["manifest", "manifest.alt"].map(|n| d.join(n));
+                        let read = |p| common::plain_slot(&std::fs::read(p).unwrap()).unwrap();
+                        let [a, b] = slots.each_ref().map(read);
+                        let (mut m, older) = match a.seq > b.seq {
+                            true => (a, &slots[1]),
+                            false => (b, &slots[0]),
+                        };
+                        assert!(!m.names.is_empty(), "{tag}: premise: a name to mark");
+                        m.seq += 1;
+                        m.names[0].1 = true;
+                        std::fs::write(older, common::plain_slot_bytes(&m)).unwrap();
+                    }
                     "index" => {
                         let index = |n: &&String| n.starts_with("ord-");
                         for n in names(&d).iter().filter(index) {

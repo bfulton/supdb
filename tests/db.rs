@@ -51,8 +51,8 @@ fn manifest_seq_of(bytes: &[u8]) -> Option<u64> {
     }
 }
 
-/// A manifest's names of this version, each with its pending flag
-/// (`Options::manifest_pending`), read by `common::plain_slot`.
+/// A manifest's names of this version, each with whether it is marked
+/// pending, read by `common::plain_slot`.
 fn manifest_names_v4(bytes: &[u8]) -> Vec<(String, bool)> {
     assert_eq!(bytes[8], 4, "a version-4 manifest");
     common::plain_slot(bytes).expect("a whole slot").names
@@ -25311,225 +25311,6 @@ fn a_commit_that_freezes_leaves_the_carry_to_the_upkeep_thread() {
     std::hint::black_box(sink);
 }
 
-/// Under the arm whose manifest rides the seal's fsync
-/// (`Options::manifest_pending`), the slot naming the seal's segment as
-/// pending is written at the readable landing, past the segment's fsync and
-/// before the slot that names it durable. A crash of an earlier release,
-/// which published before that fsync, leaves a segment that may not be
-/// whole, and the open takes the pending name only once the segment reads
-/// back whole -- never without block checksums -- else the slot before it
-/// is the store and the WAL, which retires only behind a slot naming the
-/// segment durable, replays the writes. The windows, emulated on the files
-/// a seal held between its phases leaves.
-/// A pending segment the open reads back whole (`Options::manifest_pending`)
-/// has had its key section verified by that read, and the open carries the
-/// verdict under every check (`Options::key_check`): it opens the segment
-/// as one it has read and checks nothing of it again -- not at the open,
-/// not at the reads, not at a settle's verify -- and every key reads.
-#[test]
-fn a_pending_segment_read_back_whole_is_not_checked_again() {
-    for check in [
-        supdb::KeyCheck::AtOpen,
-        supdb::KeyCheck::AtFirstRead,
-        supdb::KeyCheck::Never,
-    ] {
-        let d = scratch(&format!("manifest-pending-carried-{check:?}"));
-        // Written checked at first read, so that its piece's ordered index
-        // carries the facts an open checked so leaves the piece to its
-        // reads by, where one without them is opened verified.
-        let opts = Options {
-            key_check: supdb::KeyCheck::AtFirstRead,
-            seal_bytes: 1 << 20,
-            manifest_pending: true,
-            // A store in one file keeps no pending name.
-            ..common::files(common::options())
-        };
-        let mut db = Db::create(&d, opts.clone()).unwrap();
-        let mut m = ScanModel::default();
-        // Written high to low, so the seal is the memtable's.
-        for k in (0..3000u32).rev() {
-            m.append(&mut db, &format!("key-{k:05}"), "v");
-        }
-        db.commit().unwrap();
-        db.hold_seal_durable(true);
-        db.seal().unwrap();
-        wait_for("the piece's publish and its pending slot", || {
-            db.levels().1 == 1
-                && manifest_names_v4(&newest_manifest(&d).1)
-                    .iter()
-                    .any(|(_, p)| *p)
-        });
-        db.crash();
-        let mut db = Db::open(
-            &d,
-            Options {
-                key_check: check,
-                ..opts
-            },
-        )
-        .unwrap();
-        assert_eq!(db.levels(), (0, 1), "{check:?}: premise: the piece taken");
-        assert_eq!(
-            db.pending_checks(),
-            (1, 0),
-            "{check:?}: read back whole once, and not checked again"
-        );
-        assert_eq!(
-            db.segments_checked_as_read(),
-            0,
-            "{check:?}: nothing left to the reads"
-        );
-        m.check(&db, &format!("{check:?}: every key"));
-        db.settle().unwrap();
-        assert_eq!(
-            (db.pieces_hashed(), db.key_check_counts()[1]),
-            (0, 0),
-            "{check:?}: no piece hashed after the open"
-        );
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-}
-
-#[test]
-fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
-    // Torn or whole, with block checksums; and whole without them, which
-    // the open cannot tell from torn and so falls back from, whether it is
-    // opened without them or with them: the segment says its blocks carry
-    // none, so an open with checksums on can verify no more of it.
-    for (torn, checksums, reopened) in [
-        (true, true, true),
-        (false, true, true),
-        (false, false, false),
-        (false, false, true),
-    ] {
-        let d = scratch(&format!("manifest-pending-{torn}-{checksums}-{reopened}"));
-        let with = |checksums| Options {
-            seal_bytes: 1 << 20,
-            manifest_pending: true,
-            segment: supdb::SegmentOptions {
-                checksums,
-                ..Default::default()
-            },
-            // A store in one file keeps no pending name.
-            ..common::files(common::options())
-        };
-        let opts = with(checksums);
-        let mut db = Db::create(&d, opts.clone()).unwrap();
-        let mut m = ScanModel::default();
-        // Written high to low, so the seal is the memtable's and the WAL
-        // holds the writes, not a direct run's.
-        for k in (0..3000u32).rev() {
-            m.append(&mut db, &format!("key-{k:05}"), "v");
-        }
-        db.commit().unwrap();
-        db.hold_seal_durable(true);
-        db.seal().unwrap();
-        // The readable landing writes the slot and publishes the piece,
-        // in whichever order its shape has: wait for both.
-        wait_for("the piece's publish and its pending slot", || {
-            db.levels().1 == 1
-                && manifest_names_v4(&newest_manifest(&d).1)
-                    .iter()
-                    .any(|(_, p)| *p)
-        });
-        assert!(db.in_flight().0, "held before its durable landing");
-        let (_, bytes) = newest_manifest(&d);
-        let names = manifest_names_v4(&bytes);
-        assert_eq!(names.len(), 1, "the slot names the seal's piece: {names:?}");
-        assert!(names[0].1, "named pending until its durable landing");
-        let seg = d.join(&names[0].0);
-        assert!(seg.is_file(), "the piece is in place under its name");
-        // The crash: nothing of the store runs on, the seal thread parked
-        // at its hold; the file is what the page cache held, whole, or
-        // with a run of its records lost.
-        db.crash();
-        if torn {
-            use std::os::unix::fs::FileExt;
-            let f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
-            f.write_all_at(&[0u8; 4096], 8192).unwrap();
-        }
-        let db = Db::open(&d, with(reopened)).unwrap();
-        m.check(
-            &db,
-            &format!(
-                "torn {torn} checksums {checksums} reopened with {reopened}: every key, \
-                 from the piece or the WAL"
-            ),
-        );
-        if torn || !checksums {
-            assert_eq!(
-                db.levels().1,
-                0,
-                "a piece not read back whole is not the store's"
-            );
-            assert!(!seg.exists(), "the untrusted piece is swept as unnamed");
-        } else {
-            assert_eq!(db.levels().1, 1, "the whole piece is the store's");
-        }
-        let (_, bytes) = newest_manifest(&d);
-        assert!(
-            manifest_names_v4(&bytes).iter().all(|(_, p)| !p),
-            "the open leaves every name durable"
-        );
-        drop(db);
-    }
-}
-
-/// A pending piece whose place holds another segment, whole, is not read back
-/// whole: the open takes the slot before it and replays the log, where it was
-/// refused later by the segment's own open.
-#[test]
-fn a_pending_name_over_another_segments_bytes_is_not_the_stores() {
-    let d = scratch("manifest-pending-swapped");
-    let opts = Options {
-        seal_bytes: 64 << 20,
-        partition_bytes: Some(64 << 10),
-        compact: false,
-        manifest_pending: true,
-        // A store in one file keeps no pending name.
-        ..common::files(common::options())
-    };
-    let shaped = Options {
-        compact: true,
-        ..opts.clone()
-    };
-    let mut db = Db::create(&d, shaped).unwrap();
-    let mut m = ScanModel::default();
-    let key = |k: u32| format!("key-{k:05}");
-    for k in (0..3000).rev() {
-        m.append(&mut db, &key(k), &"v".repeat(200));
-    }
-    db.commit().unwrap();
-    db.flush().unwrap();
-    assert!(db.levels().0 > 2, "premise: partitions {:?}", db.levels());
-    db.close().unwrap();
-    let mut db = Db::open(&d, opts.clone()).unwrap();
-    for k in (0..3000).rev() {
-        m.append(&mut db, &key(k), "w");
-    }
-    db.commit().unwrap();
-    db.hold_seal_durable(true);
-    db.seal().unwrap();
-    let pending = || -> Vec<String> {
-        let names = manifest_names_v4(&newest_manifest(&d).1);
-        names.into_iter().filter(|n| n.1).map(|n| n.0).collect()
-    };
-    wait_for("the pieces' publish and their pending slot", || {
-        db.levels().1 > 2 && pending().len() > 2
-    });
-    let names = pending();
-    db.crash();
-    let (a, b) = (d.join(&names[0]), d.join(&names[1]));
-    let bytes = std::fs::read(&b).unwrap();
-    std::fs::write(&a, bytes).unwrap();
-    let db = Db::open(&d, opts).unwrap();
-    m.check(&db, "every key, from the log");
-    assert_eq!(db.levels().1, 0, "no pending piece is the store's");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 /// Word `word` of both of a segment's superblock slots -- 9 is the flags, 16
 /// the magic -- set to `to` under a forged FNV, as another release's file
 /// would carry it.
@@ -25633,24 +25414,21 @@ fn dir_files(d: &std::path::Path) -> Vec<(String, Vec<u8>)> {
 
 /// A segment carrying a superblock flag this release does not know, or whose
 /// slots hold under a version of the magic it does not read, is another
-/// release's: named by the manifest, or named pending by its newest
-/// slot, the store is refused as `Unsupported` -- not taken for damage, and
-/// a pending one not swept as a torn seal -- with every file as it was;
-/// unnamed, it is swept as any unnamed segment is, the store whole from its
+/// release's: named by the manifest, the store is refused as `Unsupported`
+/// -- not taken for damage -- with every file as it was; unnamed, it is swept as any unnamed segment is, the store whole from its
 /// log.
 #[test]
 fn a_segment_of_another_release_is_refused_or_swept_by_where_it_stands() {
     // The superblock's flags word and its magic's version.
     let magic = 0x5355_5044_4200_0008u64;
     let forged = [(9, 1 << 7), (16, magic + 1), (16, magic - 2)];
-    for (at, (word, to)) in ["named", "pending", "unnamed"]
+    for (at, (word, to)) in ["named", "unnamed"]
         .into_iter()
         .flat_map(|at| forged.map(|f| (at, f)))
     {
         let d = scratch(&format!("another-release-{at}-{to:x}"));
         let opts = Options {
             seal_bytes: 1 << 20,
-            manifest_pending: at == "pending",
             // The test forges a segment by its name.
             ..common::files(common::options())
         };
@@ -25672,10 +25450,6 @@ fn a_segment_of_another_release_is_refused_or_swept_by_where_it_stands() {
             db.seal().unwrap();
             wait_for("the seal's publish", || {
                 common::seg_names(&d).len() > before.len()
-                    && (at != "pending"
-                        || manifest_names_v4(&newest_manifest(&d).1)
-                            .iter()
-                            .any(|(_, p)| *p))
             });
             db.crash();
         }
@@ -25708,31 +25482,6 @@ fn a_segment_of_another_release_is_refused_or_swept_by_where_it_stands() {
         }
         let _ = std::fs::remove_dir_all(&d);
     }
-}
-
-/// A clean close leaves no pending name: the seals the close joined are
-/// durable, and the slot says so, so the open after verifies nothing.
-#[test]
-fn a_clean_close_leaves_no_pending_name() {
-    let d = scratch("manifest-pending-close");
-    let opts = Options {
-        seal_bytes: 1 << 20,
-        manifest_pending: true,
-        // A store in one file keeps no pending name.
-        ..common::files(common::options())
-    };
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    for k in (0..2000u32).rev() {
-        db.append(format!("key-{k:05}").as_bytes(), b"v");
-    }
-    db.commit().unwrap();
-    db.seal().unwrap();
-    db.settle().unwrap();
-    db.close().unwrap();
-    let (_, bytes) = newest_manifest(&d);
-    let names = manifest_names_v4(&bytes);
-    assert!(!names.is_empty(), "the slot names the store's segments");
-    assert!(names.iter().all(|(_, p)| !p), "none pending: {names:?}");
 }
 
 /// A store of format 2, the format v0.1.0 wrote: the open rewrites both
@@ -29618,16 +29367,16 @@ fn a_buffered_flush_syncs_its_log_beside_its_seal_and_answers_readable() {
 
 /// The drains `Options::drain_syncs_beside` leaves to wait for their slot,
 /// each with the option on: one that closed a run of ordered ingest the
-/// policy left unsynced, whose name wants a barrier the seal's own fsync
-/// holds up -- over a log with nothing unsynced, and over one whose frames
-/// from before the run are, so the drain owes the log as well; a log held
+/// policy left unsynced over a log whose frames from before the run are
+/// unsynced too, beside the segment that holds them; a log held
 /// in the process (`SyncPolicy::Explicit`); a store whose segment work is
 /// inline; and one whose flush answers only behind its slot
 /// (`drain_answers_readable` off); and a drain whose seal is a piece over
 /// a partition the store holds, which the drain merges. None pays a sync
 /// beside its seal, none is answered early, and each reopens with every
 /// key. A durable store owes nothing and is answered early with nothing
-/// paid beside.
+/// paid beside, and so is a drain that closed such a run over a log with
+/// nothing unsynced, on the run's own sync (`tests/power.rs`).
 #[test]
 fn a_drain_the_beside_sync_cannot_answer_pays_nothing_beside() {
     for case in [
@@ -29696,13 +29445,13 @@ fn a_drain_the_beside_sync_cannot_answer_pays_nothing_beside() {
             assert_eq!((w.drains_early, w.drains_beside), (1, 1), "{case}: {w:?}");
             drain_load(&mut db, &more);
         }
-        let w = if case == "durable" {
+        let w = if case == "durable" || case == "ordered" {
             held_flush(&mut db)
         } else {
             db.flush().unwrap();
             db.seal_waits()
         };
-        let early = u64::from(case == "durable" || case == "piece");
+        let early = u64::from(["durable", "ordered", "piece"].contains(&case));
         assert_eq!(
             (w.drains_early, w.drains_beside),
             (early, u64::from(case == "piece")),

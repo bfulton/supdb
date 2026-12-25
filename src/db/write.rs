@@ -266,29 +266,6 @@ impl Db {
         self.note_over(st);
     }
 
-    /// The open's fsync of each pending segment it took, each recorded in
-    /// `synced` once it returned. Not of its ordered index, which was synced
-    /// before it had its name.
-    pub(super) fn sync_pending(
-        dir: &Path,
-        opts: &Options,
-        pending: &[String],
-        heard: &[(String, vault::File)],
-        synced: &mut Vec<String>,
-    ) -> Result<()> {
-        for name in pending {
-            if opts.fail_open_pending_sync() {
-                return Err(err(&format!(
-                    "a test failed the open's fsync of the pending {name}"
-                )));
-            }
-            let held = heard.iter().find(|(n, _)| n == name).map(|(_, f)| f);
-            vault::sync_file(dir.join(name), held)?;
-            synced.push(name.clone());
-        }
-        Ok(())
-    }
-
     /// The names of a store held to the numbers one counts to
     /// (`NUMBER_END`), those the slot taken gives (`names`) and those of the
     /// log files and runs in the directory (`listed`): the next of each
@@ -735,10 +712,9 @@ impl Db {
     /// whose file is not there by the name it gives back.
     ///
     /// A segment a slot names is none of them: it was named once its fsync
-    /// had returned, and one named before (`Options::manifest_pending`) is
-    /// asked where it is read back (`Db::pending_whole`). Nor is an ordered
-    /// index or a form file, synced before it has its name, or any file of a
-    /// store in one data file, which a slot lists once a sync has covered it.
+    /// had returned. Nor is an ordered index or a form file, synced before it
+    /// has its name, or any file of a store in one data file, which a slot
+    /// lists once a sync has covered it.
     ///
     /// The slots go apart from the rest (`Db::drop_slots`).
     ///
@@ -846,70 +822,6 @@ impl Db {
         Ok(copied)
     }
 
-    /// Whether every segment in `names` reads back whole: its superblock
-    /// and key section's checksum row at the open, and every block's
-    /// checksum over a walk of every record (`Options::manifest_pending`).
-    /// A name that is not there, or a segment that is not whole, is a seal
-    /// whose fsync a crash cut short. A segment of flags this release does
-    /// not know, or of a format version it does not read, is another
-    /// release's, and refuses the store (`ErrorKind::Unsupported`); an
-    /// unnamed one is swept as any unnamed segment is (`unnamed_refusals`),
-    /// its records in the log or in the segments a slot names.
-    ///
-    /// Those whose pages the kernel keeps are added to `kept`
-    /// (`Db::drop_pages`).
-    pub(super) fn pending_whole(
-        dir: &Path,
-        opts: &Options,
-        in_clear: bool,
-        names: &[String],
-        kept: &mut Vec<String>,
-        heard: &mut Vec<(String, vault::File)>,
-    ) -> Result<bool> {
-        let mut whole = true;
-        // Opened before their pages go, for the open's sync of each
-        // (`sync_pending`), as the log's files are (`drop_pages`). Under a
-        // cipher an envelope is synced before a slot names it, and the open
-        // syncs none.
-        heard.clear();
-        for name in names.iter().filter(|_| in_clear) {
-            match vault::open(dir.join(name)) {
-                Ok(f) => heard.push((name.clone(), f)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(not_taken(name, &e)),
-            }
-        }
-        // Not their ordered indexes, which an open makes again from the
-        // segments' keys where they do not check out.
-        for name in names {
-            if vault::drop_pages(dir.join(name)).map_err(|e| not_taken(name, &e))? {
-                kept.push(name.clone());
-            }
-        }
-        for name in names {
-            let read = Db::reads_whole(dir, name).map_err(|e| {
-                // A segment another release made, of flags or of a format
-                // version this reader does not know: not a torn seal, and
-                // not this release's to sweep. The store is refused before
-                // anything is removed.
-                vault::reworded(
-                    &e,
-                    format!(
-                        "refused: the newest manifest slot names {name} pending, a segment \
-                         another release wrote: {e}; nothing was removed"
-                    ),
-                )
-            })?;
-            // Without block checksums a torn block reads as its bytes:
-            // nothing here can tell it from a whole one, so nothing pending
-            // is trusted and the WAL, kept for this, replays; nor a segment
-            // that says its blocks carry none, which a store opened with
-            // checksums on finds where it was written off.
-            whole &= opts.segment.checksums && matches!(read, Some(Ok(())));
-        }
-        Ok(whole)
-    }
-
     /// Whether the segment `name` reads whole, everything its own checksums
     /// cover: opened with its key section's checksum row read, every key
     /// walked, the first and last held to the range its name gives, and every
@@ -945,9 +857,7 @@ impl Db {
         }
         // The limit is a bound the walk never reaches, well under the
         // sum a rank is added to. By the piece under a cipher, whose
-        // segments the whole walk refuses: refused, every pending slot
-        // read as torn and the slot before it, whose log the pending
-        // slot's landing had retired, taken for the store.
+        // segments the whole walk refuses.
         let walk = blob.scan_either(0, u32::MAX as usize, &mut |_, _| {});
         Ok(Some(walk.map(|_| ())))
     }
@@ -3891,8 +3801,9 @@ impl Db {
     /// noted loose (`LooseRun`) for the next sync by policy, and the
     /// frames that follow it start a file whose header says a run was
     /// left so (`wal_after_loose_run`): the open then ends the history at
-    /// the run's lost end. Not at a drain, which answers only once the
-    /// run's segment is durable and writes nothing meanwhile.
+    /// the run's lost end. Not at a drain, which answers only once the run
+    /// is durable, by its segment or by its own file, and writes nothing
+    /// meanwhile.
     pub(super) fn close_run(&mut self, d: Direct, table: std::sync::Arc<MemTable>) -> Result<()> {
         debug_assert_eq!(table.len(), d.committed, "a run closes between batches");
         // The landings' notes of the runs before this one: a store fed by
@@ -3905,8 +3816,9 @@ impl Db {
         // barrier that failed: either way a machine's crash may take the
         // run, and the next sync by policy owes it (`sync_wal`). A drain
         // owes it nothing while it succeeds, since it answers behind the
-        // run's durable landing; the run is kept aside for the one that
-        // fails (`drain_run`).
+        // run's durable landing, or once its own sync and barrier have made
+        // the run durable (`drain_run_covered`); the run is kept aside for
+        // the one that fails (`drain_run`).
         // A logged run is never loose: its commits are frames of the log,
         // which the next sync by policy covers, and its file is a memory
         // file until its envelope (`log_run`).
@@ -3998,6 +3910,15 @@ impl Db {
         // is a memory file, with no watch and nothing a sync makes
         // durable: it has no presync.
         let presync = (self.draining && !inline_readable && !logged).then(|| w.file_written());
+        // Whether that sync, with the barrier the run's name may owe, is all
+        // that keeps the drain from its early answer: the seal's phases are
+        // then the ask's to take (`SealJob::early_hint`). What the log may
+        // owe beside them is asked where the drain is answered
+        // (`Db::flush_drain`). A drain that finds a seal in flight or a
+        // segment in the store waits for its landings: it owes a merge or
+        // a promotion past them, which an early answer would leave undone.
+        let answers =
+            presync.is_some() && self.drain_early && first_partition && self.pays_beside();
         let limit = self.partition_limit();
         // A seal the close can name the store's first partition before
         // its finish, by an upper bound on the finished file's length,
@@ -4195,6 +4116,7 @@ impl Db {
                 let done = finish(w, &keys);
                 after(readable, done)
             };
+            self.hand_early = answers;
             self.hand_seal(job, table, wals, Some(retiring), presync.is_some())
         };
         if handed.is_ok() {
@@ -4226,6 +4148,10 @@ impl Db {
                     f.sync_data()
                 };
                 self.shared.drain_steps.stamp(14);
+                let r = r.and_then(|()| match answers {
+                    true => self.drain_run_covered(),
+                    false => Ok(()),
+                });
                 if let Err(e) = r {
                     self.shared.wedge(KEPT_SEAL, &e);
                     self.presync_failed = Some(e);
@@ -4240,6 +4166,37 @@ impl Db {
             return noted;
         }
         handed.map(|_| ())
+    }
+
+    /// The drain's own run, whose records' sync has just returned `Ok`: its
+    /// temp name put behind a directory barrier where none stands, and the
+    /// run no longer kept aside (`drain_run`), since every commit of it is
+    /// then as durable as a synced policy's run is at its close, and a seal
+    /// that fails after the drain's answer leaves it for the open to
+    /// recover. A failure the run's writer's helper stored is not asked for
+    /// here: the finish on the seal's thread joins the helper before the
+    /// segment is in place, which the early answer waits for. The run's head
+    /// does not say that its sync returned, as a loose run's that a sync by
+    /// policy covered does not: damage to its end before a slot names the
+    /// segment reads as an unsynced tail.
+    fn drain_run_covered(&mut self) -> Result<()> {
+        let Some(run) = self.drain_run.take() else {
+            return Ok(());
+        };
+        if run.named {
+            return Ok(());
+        }
+        // Listed for the barrier alone, which guards the names of the list
+        // where the directory's sync fails (`guard_names`).
+        self.loose_runs.push(run);
+        let barrier = self.dir_barrier();
+        let run = self.loose_runs.pop();
+        if barrier.is_err() {
+            self.drain_run = run;
+        } else {
+            SealCounts::add(&self.shared.seal_counts.run_names, 1);
+        }
+        barrier
     }
 
     /// A run that closed with a commit no sync had covered, or with its
