@@ -23794,12 +23794,21 @@ fn a_seals_copy_is_charged_and_out_of_the_room_as_it_is_made() {
         get(&db, "mem_charged") >= charged_before + bytes,
         "the tables' bytes count the copy"
     );
+    // What the frozen table's own blocks are charged: the tables' bytes less
+    // the copy and the live table's. The copy's share of them is what the
+    // next copy is taken to be of the live table at its top.
+    let frozen = get(&db, "mem_charged") - bytes - get(&db, "mem_live_cap");
+    let share = bytes * 1024 / frozen;
+    assert!(
+        share > 0,
+        "premise: {bytes} bytes copied of {frozen} charged"
+    );
     let reserve = get(&db, "room_reserve");
+    let room = limit - others - kernel - reserve.max((others + kernel).min(limit / 8)) - bytes;
     assert_eq!(
         get(&db, "room_top"),
-        // The copy standing, and the next seal's ahead of it, taken as
-        // the largest made so far, which is this one.
-        (limit - others - kernel - reserve.max((others + kernel).min(limit / 8)) - 2 * bytes) / 3,
+        // Three tables, and the next seal's copy at its share of one.
+        room * 1024 / (3 * 1024 + share),
         "the live table's top leaves the copy out of the room, before the landing"
     );
     db.hold_readable_landing(false);
