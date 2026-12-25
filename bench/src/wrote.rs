@@ -127,7 +127,9 @@ impl<'a> Wrote<'a> {
             if !found {
                 return Err(format!(
                     "{arm} at {size}: after {after} key {k} does not hold the value last \
-                     written under it; a store that answers another is not a measurement"
+                     written under it; a store that answers another is not a measurement \
+                     (nor is a pass whose draws changed in one of their two places, \
+                     bench/src/wrote.rs)"
                 ));
             }
         }
