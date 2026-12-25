@@ -13157,7 +13157,8 @@ mod tests {
         let mut plan = Plan::new(Scale::Quick, vec!["supdb".into()], 2_000, 4);
         plan.min_pass_secs = 0.0;
         plan.passes =
-            Passes::parse("mixes,mixes-scrambled,lag,beside,mixes-threaded,ycsb").unwrap();
+            Passes::parse("mixes,mixes-scrambled,lag,beside,beside-paced,mixes-threaded,ycsb")
+                .unwrap();
         let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
         crate::wrote::HELD.take();
         one_pass("supdb", &root, 2_000, 1, &plan, &payload, None).unwrap();
