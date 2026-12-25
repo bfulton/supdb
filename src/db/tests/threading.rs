@@ -110,14 +110,11 @@ fn a_forked_child_frees_nothing_its_parent_had_replaced() {
         // SAFETY: the child's copy, which ends with it.
         let mut db = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(db) });
         // What the snapshot holds is any sweep's to free from here.
-        // It is counted as this thread's for the unpin to take, as a
-        // release does (`Reader::release`).
-        let pin = h.slot.expect("a handle's slot");
-        #[cfg(debug_assertions)]
-        super::pager::debug_pinned(true);
-        db.shared
-            .readers
-            .unpin_snapshot(&db.shared.readers.slots[pin]);
+        // The slot's words as a release leaves them
+        // (`Readers::unpin_snapshot`), of a pin this thread did not take.
+        let pin = &db.shared.readers.slots[h.slot.expect("a handle's slot")];
+        pin.upto.store(u64::MAX, super::AtomicOrdering::SeqCst);
+        pin.epoch.store(u64::MAX, super::AtomicOrdering::SeqCst);
         assert!(db.commit().is_err());
     });
     forked_beside_held_locks(&(&db, &h), |(_, h)| {
