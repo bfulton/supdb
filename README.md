@@ -165,7 +165,7 @@ Supdb reads through the kernel's page cache, as LMDB does. Its [block cache](doc
 
 <!-- /printed -->
 
-Every engine is [compiled](bench/ARMS.md) for one level of the processor. In the rows here Supdb alone has link-time optimization, which a program [sets for itself](docs/rust.md#building). On x86-64 Linux the suite now gives it to RocksDB and FASTER as well.
+Every engine is [compiled](bench/ARMS.md) for one level of the processor. In the rows here Supdb alone has link-time optimization, which a program [sets for itself](docs/rust.md#building). The suite now gives it to [some competitors](bench/ARMS.md#one-build) as well.
 
 <!-- rows: bench/runs/full/20261219T134122Z-4c44eb6.json bench/runs/full/20261219T180759Z-4c44eb6.json bench/runs/ooc/20261219T114529Z-31ad7f1.json bench/runs/ooc/20261219T163730Z-31ad7f1.json -->
 
