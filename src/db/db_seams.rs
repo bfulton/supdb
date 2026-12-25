@@ -717,9 +717,12 @@ impl Reader {
     #[cfg(feature = "testing")]
     pub(super) fn ahead_held(&self, stop: &std::sync::atomic::AtomicU8) {
         hold_wait(|| {
-            self.shared.ahead_hold.load(AtomicOrdering::Acquire)
-                && stop.load(AtomicOrdering::Relaxed) != AHEAD_STOP
-                && !self.shared.life.dead()
+            let held = self.shared.ahead_hold.load(AtomicOrdering::Acquire);
+            #[cfg(test)]
+            self.shared
+                .ahead_stands
+                .store(held, AtomicOrdering::Release);
+            held && stop.load(AtomicOrdering::Relaxed) != AHEAD_STOP && !self.shared.life.dead()
         });
     }
 
