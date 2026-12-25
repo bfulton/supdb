@@ -68,6 +68,9 @@ the open, and refuses a newer one by its version.
 - An `open` of a large store checks its segments on several cores.
 - A `Db` lends its `Reader` to read through and not to change: it no longer
   implements `DerefMut`.
+- `Reader::scan` over a store larger than memory, where the compact form serves
+  it, asks for its pages together before it reads the first, where it waited
+  for each in turn.
 - A store under a cipher is behind the `cipher` feature, and the tests' seams
   behind `testing`. Neither is on by default.
 - A thread the system refuses is an error, or work done without it, and never a

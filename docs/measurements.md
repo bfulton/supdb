@@ -725,8 +725,7 @@ arms both ways, at `3ff359e`.
 A covered partition's seek and cut use the form's fence, not the ordered
 index's heads and raw records. The overlay walk of a covered partition
 holds its group across unsealed keys through one cursor
-(`ZCursor::walk_until`). A scan's prefetch of the pages a walk will cross
-(`Options::zpages_scan_prefetch`) is left off, as the controller's lever.
+(`ZCursor::walk_until`).
 
 The fence reads the scan pass 1.2x on one thread and 1.1x on two with a
 quarter fewer faults a scan, level on three and across the mixes.
@@ -740,11 +739,85 @@ the loads level.
 `pair.sh supdb-nocachezpages supdb-nocachezpagesrankwalk 3000000 --reps 6
 --passes load,scan,mixes --ops-div 10`, and the same at 10000000 with
 `--bound 1073741824 --passes load,scan,scan-threaded,mixes`, at `18c3a30`.
-The prefetch reads the scan pass straight after a load 1.2x (0.6 against
-0.25 faults a scan) and the warm threaded passes 0.94-0.98x.
-`pair.sh supdb-nocachezpages supdb-nocachezpagesprefetch 10000000 --reps 6
---bound 1073741824 --passes load,scan,scan-threaded,mixes --ops-div 10` at
-`18c3a30`.
+
+### A scan asks for its pages
+
+A scan the compact form serves asks the kernel for the pages it will read
+together, before its seek reads the first of them, and for more as its walk
+comes near the end of what it asked for (`zfile::ZAsk`). A handle's scans ask
+where a look at the page cache has lately found two of a scan's pages or more
+out of it (`ZFile::ask_pays`), so that in memory they ask for nothing.
+
+Ten million keys, 4.3 times a bound of 256 MiB, against the main it is on
+(`60ed0fcf`), twelve pairs of the two builds in both orders: scans of a
+hundred keys read 1.91x on one thread, 1.42x on two and 1.46x on three, and
+over the store the mixes leave 1.52x on two and 1.53x on three; E reads 1.41x
+and the scrambled E 1.47x, each interval clear of 1.19x. The loads and the
+point reads read 0.98-1.07x.
+`PAIR_ROUNDS=6 PAIR_RUN="--scale ooc --top 10000000 --bottom 10000000 --reps 1
+--arms supdb --bound 268435456 --passes
+load,read,read-threaded,scan,scan-threaded,scan-mixed,mixes,mixes-scrambled
+--ops-div 110 --keys numbered" sh bench/scripts/pair-gate.sh 60ed0fcf` at
+`0b5f9c7f`.
+With passes twenty-two times as long (`--passes load,mixes --ops-div 5`,
+twelve pairs again), E reads 1.34x [1.27, 1.46] and the other five 0.95-1.02x.
+The lowest of them is C, the first to run and before any scan: 0.99x of the
+CPU an op and 1.00x of the pages and the bytes, and 1.05x of the device's time
+a read, which rose and fell with the round in all five alike.
+
+Longer scans gain more. Over the form alone (`supdb-nocachezpages`), under the
+same bound, a scan of a thousand keys reads 4.9x, 5,100 a second against
+1,080; of ten thousand 8.1x, 970 against 120; of a million 10x, 12 against
+1.2: the medians of five rounds, no round of them under 4.1x. The engine
+before waits for 14, 134 and 14,100 pages a scan, one after another, and this
+one for one in five hundred scans.
+Asks of 16, 32, 64 and 256 pages, each asking again at half of it, read 0.70x,
+0.74x, 0.93x and 0.88x of 128's over ten thousand keys, and 0.63x, 0.70x,
+0.83x and 0.95x over a million, so that 128 is the most a scan asks for at
+once.
+`cargo run --release --example scan_only supdb-nocachezpages 10000000 1 n-none
+LEN 268435456` in `bench/` at `0b5f9c7f`, over its engine and `60ed0fcf`'s.
+
+Under a bound of 1 GiB the same ten million keys fit but for the records the
+mixes add. Over the store they leave, a scan of a hundred keys reads 1,410
+bytes from the disk on two threads and 1,790 on three, and waits for it 0.26
+and 0.32 times in the engine before and 0.005 and 0.004 in this one: 1.20x
+[1.10, 1.36] and 1.19x [1.04, 1.28]. A scan of a store just loaded reads
+nothing from the disk, and is level: 1.01x on one thread, 1.01x and 1.07x on
+two and three. None of the 25 rates reads worse, in twelve pairs of `--bound
+1073741824 --ops-div 5 --keys ids` in place of those options above, at
+`0b5f9c7f`.
+The loads there are level, 1.03x [0.89, 1.10] in key order and 1.09x [0.97,
+1.15] shuffled, in twelve pairs of `--passes load` whose every process is its
+build in an order of the functions drawn from forty. One order a build read
+the shuffled load at 0.96x over 48 pairs, which other orders do not repeat. At
+thirty thousand to a million keys, forty orders a build, the loads read
+0.99-1.02x.
+
+What is saved is a wait and a call into the kernel, not the bytes, so a reader
+that spends more on a scan gains less. MySup's ranges of a hundred rows, which
+the engine before read with 1.7 requests of the disk and this one with one, and
+which take a server 220-310 µs each, read 1.00x and 1.07x on one thread and
+1.03x and 1.04x on four (its `bench/runs/m2-turns-ranges`).
+
+In memory no test reads slower. Over `supdb` the 24 of `scan`,
+`scan-threaded`, `scan-mixed`, `read`, `mixes`, `beside`, `mixes-scrambled` and
+`lag` at thirty, a hundred and three hundred thousand keys, and over
+`supdb-nocache` and `supdb-nozpages` the 20 of the first five at the last two:
+forty orders of the functions a build, eight to forty of them a test. Ten
+rates did not settle, a loss of 3% not ruled out for them and one of 5.2%
+ruled out, the lowest F and the scrambled B at thirty thousand keys, 0.99x.
+E without the cache at a hundred thousand keys, whose single runs read 0.2x to
+6x, came to 1.33x there and to 0.98x in forty runs more: it says nothing.
+`PERF_BASE=60ed0fcf sh bench/scripts/duet.sh all TEST...` over those tests,
+each `ARM:PASS:SIZE`, at `0b5f9c7f`.
+
+An ask at every scan, with no look, costs a store in memory: over the form
+alone at a million keys, scans of a hundred keys that all ask
+(`Options::zpages_scan_prefetch`) read 0.92x and 0.95x of those that look
+first on one thread, and 0.86-0.87x on two and three.
+`sh bench/scripts/pair.sh supdb-nocachezpages supdb-nocachezpagesprefetch
+1000000 --reps 6 --passes load,scan,scan-threaded` at `0b5f9c7f`.
 
 ### The block cache reads through the form
 

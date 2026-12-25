@@ -2587,10 +2587,10 @@ const ZASK_LEAD: u32 = 64;
 /// The pages a handle's scans go between two looks at whether what one is
 /// about to read is in memory (`ZFile::ask_pays`), in the mean
 /// (`ZMemo::ask_rest`), and the looks its asks stand for after one that
-/// found two pages or more out of it. An ask that finds its pages there is
-/// a call into the kernel for nothing, some hundredths of a scan's time (the
-/// same section), and a second page brought in with the first saves a wait
-/// for the device, which is many such asks.
+/// found two pages or more out of it. An ask that finds its pages there is a
+/// call into the kernel for nothing, 5% to 14% of a scan of a hundred keys
+/// (the same section), and a second page brought in with the first saves a
+/// wait for the device, which is many such asks.
 const ZASK_LOOK: u32 = 256;
 const ZASK_PAID: u32 = 64;
 
