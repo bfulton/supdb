@@ -260,9 +260,9 @@ pub(super) fn zhold_of(opts: &Options) -> u8 {
 /// whether the store is dead, and the count of its threads that write its
 /// files or read them through a mapping -- the segment work's own, a
 /// seal's, a merge's, a form file's builder and its warm, the sampler, the
-/// rewarm, the upkeep thread, the builder ahead and the keeper -- each
-/// counted by
-/// whoever spawns it, before it exists, to its end. A crash marks the
+/// rewarm, the upkeep thread, the builder ahead, the keeper and the trim
+/// thread -- each counted by whoever spawns it, before it exists, to its
+/// end. A crash marks the
 /// store dead and returns once the count is nothing, so that nothing of
 /// the store moves in the directory under whoever opens it next, and
 /// nothing of it reads a file a test then cuts back, as nothing of a dead
