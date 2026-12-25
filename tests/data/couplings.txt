@@ -799,3 +799,8 @@ src/db.rs	the_two_walks_by_the_clock	vault::tests	test	1	stays	the measurement o
 src/db/vault.rs	said	passes(	code	1	stays	an error of a file call shows the file where it lies: a name that passes is its own under a cipher too
 src/db/vault.rs	a_merges_input_with_no_view_yet_is_counted_at_its_length	file name prefix/suffix	test	10	stays	a merge's input the cache has no view of is counted at its length: the test names one segment of a store it opens
 src/db/vault.rs	a_merges_input_with_no_view_yet_is_counted_at_its_length	seg/ord/form ident	test	5	stays	a merge's input the cache has no view of is counted at its length: the test names one segment of a store it opens
+src/db.rs	a_slots_place_that_no_log_has_is_refused	sealed log/manifest	test	1	stays	cipher_holes: a slot's place that no log has, or that its file ends short of, sealed under the store's key by hand
+src/db.rs	places_forged	sealed log/manifest	test	2	stays	cipher_holes: a slot's place that no log has, or that its file ends short of, sealed under the store's key by hand
+src/db.rs	places_forged	vault::under	test	1	stays	cipher_holes: a slot's place that no log has, or that its file ends short of, sealed under the store's key by hand
+src/db.rs	type LogPlace	vault::Place	test	1	stays	cipher_holes: a slot's place that no log has, or that its file ends short of, sealed under the store's key by hand
+src/db.rs	wal_place_may_be	sealed log/manifest	code	1	S6	a place a slot says is held to the sealed header's length before a walk of the log takes it

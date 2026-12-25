@@ -534,7 +534,25 @@ pub(super) fn wal_pages_durable(file: &[u8], id: u64, head: Option<usize>) -> u6
 #[cfg(any(feature = "cipher", test))]
 pub(super) fn wal_stream_at(f: u64) -> u64 {
     let (k, o) = (f / WAL_PAGE, f % WAL_PAGE);
+    debug_assert!(o == 0 || o >= WAL_PAGE_HEAD as u64, "{f} is in a header");
     f - WAL_PAGE_HEAD as u64 * (k + u64::from(o != 0))
+}
+
+/// Whether a log of the store could have the place a slot says, `at` in the
+/// file `id`: one a store counts to, not inside its header, which is
+/// longer where it holds a link (`linked`), and at an offset whose
+/// arithmetic does not wrap (`wal_file_end`). The slot is
+/// sealed under the store's key, and what one says is held to this all the
+/// same: a walk begun inside the header opens no record, and would answer
+/// for the log's end what is its beginning.
+#[cfg(feature = "cipher")]
+pub(super) fn wal_place_may_be(id: u64, linked: bool, at: u64) -> bool {
+    let head = if linked {
+        WAL_SEALED_LEN
+    } else {
+        WAL_SEALED_LEN_V2
+    };
+    id < NUMBER_END && (head as u64..NUMBER_END).contains(&at)
 }
 
 /// The file's offset of the end of a stream's first `s` bytes in a paged
@@ -542,6 +560,7 @@ pub(super) fn wal_stream_at(f: u64) -> u64 {
 /// at a page's end being that page's end and not the next page's stream.
 #[cfg(any(feature = "cipher", test))]
 pub(super) fn wal_file_end(s: u64, head: u64) -> u64 {
+    debug_assert!(s < NUMBER_END, "{s} is no length of a log's stream");
     let room = WAL_PAGE - WAL_PAGE_HEAD as u64;
     if s <= head {
         return head + WAL_PAGE_HEAD as u64;
@@ -3164,11 +3183,18 @@ impl Wal {
                     (None, _) => false,
                 };
             if let Some(p) = placed {
-                if start > head
-                    && (buf.len() < start || buf.tag_before(start) != p.tag)
-                    && enc.reaches(&buf, head, start)
-                {
-                    return Err(Wal::another_history(id));
+                if start > head && (buf.len() < start || buf.tag_before(start) != p.tag) {
+                    let (there, before) = enc.reaches(&buf, head, start, &wal_header(kind));
+                    if there {
+                        return Err(Wal::another_history(id));
+                    }
+                    // Short of the place, by a tear: what stands before it
+                    // is covered (`Vault::note_place`), and a record that is
+                    // not would be passed over.
+                    let held = wal_whole_end(&before, wal_seed(id)).1;
+                    if let Some(s) = held.filter(|&s| s >= floor) {
+                        return Err(Wal::before_the_place(id, s, floor));
+                    }
                 }
             }
             if let Some(gone) = follows.and_then(|w| w.gone).filter(|_| mismatched) {
@@ -3388,6 +3414,19 @@ impl Wal {
         err(&format!(
             "refused: wal-{id:08} was not written after the history the log holds before it: a \
              log file of another history of the store; nothing was removed"
+        ))
+    }
+
+    /// The open's refusal where log file `id` ends short of the place the
+    /// slot says and holds sequence `held` before it, past the `floor` the
+    /// slot covers to.
+    #[cfg(feature = "cipher")]
+    #[cold]
+    fn before_the_place(id: u64, held: u64, floor: u64) -> std::io::Error {
+        err(&format!(
+            "refused: wal-{id:08} holds sequence {held} before the place the manifest slot says \
+             what it covers ends at, and the slot covers to {floor}: the slot is damaged; nothing \
+             was removed"
         ))
     }
 

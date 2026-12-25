@@ -1568,6 +1568,9 @@ pub(super) fn manifest_open(dir: &Path, buf: &[u8]) -> Result<Manifest> {
         manifest_of_version_1(dir, &plain)?;
         let mut m = manifest_parse(&plain)?;
         v.adopt_all(&Db::with_ords(&m.names), files)?;
+        if !place.is_none_or(|p| wal_place_may_be(p.id, p.own.is_some(), p.at)) {
+            return Err(err("manifest's place in the log is none a log has"));
+        }
         m.place = place;
         Ok(m)
     };
