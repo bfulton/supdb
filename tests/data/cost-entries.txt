@@ -21,11 +21,9 @@ Reader::isolation	-	a handle's isolation, read once a handle
 Reader::snapshot	-	pins a snapshot, once a snapshot, not an operation's step
 Reader::release	-	releases a snapshot, once a snapshot
 Reader::seal_threshold	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Reader::advice_random	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::pieces_aligned	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::merge_key_sources	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::merge_ahead	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Reader::ords_advised	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::zpage_heat	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::zpage_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::ord_point_reads	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -35,7 +33,6 @@ Reader::scan_page	-	a scan by the page: `scan` beneath it, which the scan probes
 Reader::scan_range	-	a scan with an end: `scan`'s walk beneath it, a page at a time, which the scan probes count, and a compare and a copy a key; no probe walks by a range
 Reader::scan_prefix	-	the same walk under a prefix
 Reader::cursor	-	a scan held as a cursor: `scan`'s walk beneath it, a page at a time, which the scan probes count, and a copy of each value it hands over; no probe scans by a cursor (bench/examples/cursor_probe prices it beside the callback)
-Reader::block_state	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::canonical_forms	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::stats	-	the store's counts read at no key, entry, block or step of an operation, for the suite's counters between passes and for the tests
 Db::stats	-	the writer's handle on those counts, with the store's own beside them
@@ -67,7 +64,6 @@ Db::checkpoint	-	links a checkpoint, once a call, no key
 Db::frozen_sorts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::snapshot_builds	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::snapshots_stood	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::same_blocks_asked	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::snapshot_extends	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::snapshot_refreshes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::form_takes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -79,7 +75,6 @@ Db::build_kinds	-	a test seam or a counter: reads or sets the store's bookkeepin
 Db::wide_walks	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::copy_starts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::sweep_shortcuts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::sweep_walks	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::settle_density	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::settle_refusals	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::settle_built	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -91,13 +86,10 @@ Db::settle_ahead_asks	-	a test seam or a counter: reads or sets the store's book
 Db::dir_prefetches	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::scan_phases	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::reader_scans	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::forms_position	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::retired_states	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::phase_ns	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::seal_waits	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::segments	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::in_flight	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::wal_durable	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::wal_ahead_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::crash	-	a test seam: drops the store as a crash would
 Db::close	-	closes a store, once a store
@@ -105,16 +97,12 @@ Db::zpages_settle	-	a test seam or a counter: reads or sets the store's bookkeep
 Db::forms_off_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::forms_off_stale_exits	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::convert_us	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::ord_rebuilt	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::heads_owned_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::memory_census	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::forms_by_partition	-	the writer's handle on the same probe's listing, never inside a pass
-Db::run_remaps	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::stream_recycled	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::forms_cloned	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::upkeep_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::mapped_bytes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::mapped_resident_bytes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::mapped_by_length	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Blob::open	-	opens a segment, once a file
 Blob::open_with	-	opens a segment, once a file
@@ -176,12 +164,9 @@ Blob::scan_counts_fixed	-	a caller's walk of counts, no probe counts it (a gap)
 Blob::prefetch_scan	-	an ask or a drop of the page cache, made out of core or at a build; a store in core makes none of them on an operation
 Blob::scan	-	seek and scan_at, one call each, which the scan_at probe counts
 Blob::scan_at	scan_at
-Db::snapshot_lean_builds	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Blob::read_all_fixed_hashed	-	the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
 Blob::slot_table	-	the key index's slot table for a point read that asks for its slots' lines ahead (upstream dbc2a2a): reached through Reader::read_all, whose probes count what the engine inlines of it
 Db::block_pool_counts	-	a test seam that reads the memtables' block pool's counts, read by tests, at no key, entry, block or step of an operation
-Db::block_pool_misses	-	a test seam that reads the block pool's misses, read by tests, at no key, entry, block or step of an operation
-Db::block_pool_on	-	a test seam that reads whether the block pool is on, read by tests, at no key, entry, block or step of an operation
 Db::put_batch	-	a batch of puts pinned once for all of them (upstream dbc2a2a): each is Db::put's path less its pin, which work and land count through Db::put; no probe writes a batch of puts
 Db::puts_in_place	-	a test seam that counts the puts that overwrote in place, read by tests, at no key, entry, block or step of an operation
 Db::wal_held	-	a test seam that reads what a log that holds its commits dropped, spilled and holds, read by tests, at no key, entry, block or step of an operation
@@ -190,11 +175,9 @@ Reader::point_live_ended_reads	-	a test seam that counts the point reads the liv
 Reader::point_placed_reads	-	a test seam that counts the point reads whose record was placed by the fixed read, read by tests, at no key, entry, block or step of an operation
 Db::copy_packs	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::copy_patches	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::live_shared	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::share_counts	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::share_populated	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::shares	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::sharing	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::writer	-	main #30: claims a handle that writes (Options::shared_writers, share_on_write), once a handle
 Reader::put	-	main #30: a write through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put
 Reader::append	-	main #30: a write through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put

@@ -199,6 +199,13 @@ the open, and refuses a newer one by its version.
   `flatindex::decode_blocks` are no longer public: read a key section through
   `Blob`, or by `FlatIndex::lookup` and `FlatIndex::with_lookup`.
 
+- Counters no program needs are no longer public: `Db::block_pool_misses`,
+  `block_pool_on`, `forms_position`, `live_shared`, `mapped_resident_bytes`,
+  `ord_rebuilt`, `phase_ns`, `run_remaps`, `same_blocks_asked`, `sharing`,
+  `snapshot_lean_builds`, `stream_recycled`, `sweep_walks` and `wal_durable`, and
+  `Reader::advice_random`, `block_state` and `ords_advised`. Others that the
+  benchmark suite reads are off the docs' page. `Db::stats` and `Reader::stats`
+  have the counts a program reads.
 - `flatindex` takes the seed a file is hashed under, and its calls for a section
   with room to grow are gone.
 
