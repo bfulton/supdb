@@ -4795,11 +4795,13 @@ pub struct CipherCounts {
     /// Files written to the directory as envelopes, and the plaintext
     /// bytes sealed into them.
     pub persisted: u64,
+    /// The plaintext bytes sealed into those envelopes.
     pub persisted_bytes: u64,
     /// Files whose plaintext the cache took whole from their writer, there
     /// being room for it, and files it left to be read from their
     /// envelopes.
     pub adopted: u64,
+    /// Files the cache left to be read from their envelopes.
     pub left: u64,
     /// Envelopes no manifest named, removed at the open.
     pub swept: u64,
@@ -4825,6 +4827,8 @@ pub struct CipherCounts {
     /// (`RLIMIT_MEMLOCK`): a key in one of them can reach swap. Of the
     /// process, not of this store.
     pub secret_maps: u64,
+    /// Those of the mappings whose lock against swap the platform
+    /// refused.
     pub secret_unlocked: u64,
     /// The cache the store reads through: what it may hold and holds, and
     /// what it has decrypted and given back.

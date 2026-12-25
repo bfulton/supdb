@@ -210,6 +210,7 @@ impl Txn<'_> {
         self.ops.len()
     }
 
+    /// Whether nothing is staged.
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
     }

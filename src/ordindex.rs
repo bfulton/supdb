@@ -309,6 +309,7 @@ impl Default for Builder {
 }
 
 impl Builder {
+    /// A builder with no key.
     pub fn new() -> Builder {
         Builder::new_in(false)
     }
@@ -352,10 +353,12 @@ impl Builder {
         self.n += 1;
     }
 
+    /// Keys pushed so far.
     pub fn len(&self) -> usize {
         self.n
     }
 
+    /// Whether no key has been pushed.
     pub fn is_empty(&self) -> bool {
         self.n == 0
     }
@@ -1247,10 +1250,12 @@ impl OrdIndex {
         self.advised.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Keys the index holds.
     pub fn len(&self) -> usize {
         self.n
     }
 
+    /// Whether the index holds no key.
     pub fn is_empty(&self) -> bool {
         self.n == 0
     }
@@ -1435,6 +1440,7 @@ impl OrdIndex {
         (HEADER + rank * HEAD) / page
     }
 
+    /// The first rank whose head is on a page after `rank`'s own.
     pub fn page_end(&self, rank: usize, page: usize) -> usize {
         ((self.head_page(rank, page) + 1) * page)
             .saturating_sub(HEADER)

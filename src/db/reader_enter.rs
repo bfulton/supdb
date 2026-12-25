@@ -1176,6 +1176,7 @@ impl Reader {
         self.asked.set(isolation);
     }
 
+    /// What a read of this handle sees now (`set_isolation`).
     pub fn isolation(&self) -> Isolation {
         self.isolation_now()
     }

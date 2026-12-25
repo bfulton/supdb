@@ -382,7 +382,9 @@ pub const PRIOR_T_Z_SCAN: f64 = 11.3e-6;
 /// that partition's part of a form.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Population {
+    /// Its bytes.
     pub bytes: u64,
+    /// The touches a page of it takes, in the caller's unit.
     pub touches: f64,
 }
 
@@ -480,7 +482,9 @@ pub fn model_z(budget: u64, resident: u64, z_bytes: u64) -> f64 {
 /// whose point read copies one record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Coding {
+    /// The LZ4 block coding, one block a group.
     Block,
+    /// The record coding with raw tails.
     RawTails,
 }
 
@@ -488,7 +492,9 @@ pub enum Coding {
 /// partitions): its bytes, and the part of it resident whatever the reads do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FormSize {
+    /// The form's bytes.
     pub w_z: u64,
+    /// The bytes of it resident whatever the reads do.
     pub resident: u64,
 }
 
@@ -569,6 +575,7 @@ pub struct FormPart {
     /// What it holds of the page cache in the block form, its form file
     /// and the heads its scans seek, and in the stride form, its values.
     pub block_bytes: u64,
+    /// What it holds of the page cache in the stride form: its values.
     pub stride_bytes: u64,
     /// Its reads a second as the groups of the block form they open: a
     /// block file's decodes and opens, and a stride file's reads counted as
@@ -607,14 +614,19 @@ impl FormPart {
 /// over one through the stride form, which is the decode, and a fault.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FormCosts {
+    /// Seconds a touch through the block form costs over one through the
+    /// stride form.
     pub t_decode: f64,
+    /// Seconds a fault costs.
     pub t_fault: f64,
 }
 
 /// A partition's move between the two forms, by its place in the parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Conversion {
+    /// From the block form to the stride form.
     ToStride(usize),
+    /// From the stride form to the block form.
     ToBlock(usize),
 }
 
@@ -684,8 +696,11 @@ const CONVERSION_CANDIDATES: usize = 16;
 /// is better as it is -- and whether it pays.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PricedMove {
+    /// The move.
     pub conv: Conversion,
+    /// Seconds of a second of wall it saves.
     pub gain: f64,
+    /// Whether it pays.
     pub pays: bool,
 }
 
@@ -1033,11 +1048,19 @@ impl Sampler {
 /// raw through a sweep with `suspended` true from its load's end.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BuyState {
+    /// The rent paid so far toward a build ([`ZSelect::step`]).
     pub excess: f64,
+    /// The sampler's reading, where one stands: the build's price in
+    /// seconds, whether it is an attach's, and the generation it was read
+    /// at.
     pub reading: Option<(f64, bool, u64)>,
+    /// Whether the partitions have stood for [`EAGER_SETTLE`].
     pub stood: bool,
+    /// Whether the eager purchase is spent.
     pub eager_spent: bool,
+    /// Whether building is suspended.
     pub suspended: bool,
+    /// Whether a switch is allowed now.
     pub switch_allowed: bool,
 }
 
@@ -1763,6 +1786,8 @@ impl ZSelect {
         self.eager = on;
     }
 
+    /// Whether the first build is bought on the prediction
+    /// ([`ZSelect::set_eager`]).
     pub fn eager(&self) -> bool {
         self.eager
     }
@@ -2764,9 +2789,13 @@ impl ZSelect {
 /// (`Budget::within_available`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
+    /// The limit in effect, bytes.
     pub limit: u64,
+    /// The anonymous memory charged against it, bytes.
     pub anon: u64,
+    /// The group's file refaults so far, where the platform counts them.
     pub refaults: Option<u64>,
+    /// What the page cache may take, bytes.
     pub budget: u64,
     /// The file pages the group holds now, `None` where the platform does
     /// not say: what `slack` is read from.
@@ -2933,6 +2962,8 @@ pub fn stated_room(memory: u64, others: u64) -> u64 {
 }
 
 impl Budget {
+    /// The budget of these three: the limit less the anonymous memory and
+    /// the margin.
     pub fn of(limit: u64, anon: u64, refaults: Option<u64>) -> Budget {
         Budget {
             limit,
@@ -3137,6 +3168,7 @@ pub struct WindowMax {
 }
 
 impl WindowMax {
+    /// A window of `span` with nothing read in it.
     pub fn new(span: Duration) -> WindowMax {
         WindowMax {
             span,
@@ -3164,6 +3196,7 @@ impl WindowMax {
         self.cur = self.cur.max(v);
     }
 
+    /// The greatest value of the span in progress and the one before it.
     pub fn get(&self) -> u64 {
         self.cur.max(self.prev)
     }
@@ -3292,8 +3325,11 @@ fn unescaped(field: &str) -> String {
 /// total.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatV1 {
+    /// The limit in effect through the hierarchy, bytes.
     pub limit: Option<u64>,
+    /// The anonymous memory, bytes.
     pub rss: u64,
+    /// File pages read back after they were reclaimed, a count.
     pub refaults: Option<u64>,
     /// The page cache the group holds (`cache`), `None` where absent.
     pub cache: Option<u64>,
@@ -3301,6 +3337,7 @@ pub struct StatV1 {
     pub shmem: Option<u64>,
 }
 
+/// What `text`, a v1 group's `memory.stat`, says.
 pub fn parse_stat_v1(text: &str) -> StatV1 {
     let mut s = StatV1::default();
     let (mut rss, mut cache, mut shmem) = (None, None, None);
@@ -3332,7 +3369,9 @@ pub fn parse_stat_v1(text: &str) -> StatV1 {
 /// refaults.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatV2 {
+    /// The anonymous memory, bytes.
     pub anon: u64,
+    /// File pages read back after they were reclaimed, a count.
     pub refaults: Option<u64>,
     /// The file-backed pages the group holds (`file`), `None` where absent.
     pub file: Option<u64>,
@@ -3340,6 +3379,7 @@ pub struct StatV2 {
     pub shmem: Option<u64>,
 }
 
+/// What `text`, a v2 group's `memory.stat`, says.
 pub fn parse_stat_v2(text: &str) -> StatV2 {
     let mut s = StatV2::default();
     for line in text.lines() {

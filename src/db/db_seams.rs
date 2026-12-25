@@ -1374,6 +1374,8 @@ impl Db {
         out
     }
 
+    /// Nanoseconds spent in what a commit does past its log, in landing
+    /// seals, and in landing merges.
     pub fn phase_ns(&self) -> (u64, u64, u64) {
         let c = &self.shared.seal_counts;
         (

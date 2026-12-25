@@ -109,8 +109,11 @@ pub(crate) fn count_step(kind: Steps) {
 /// random keys take.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SlotSteps {
+    /// Steps in building segments' key indexes.
     pub fill: u64,
+    /// Steps in reading them.
     pub lookup: u64,
+    /// Steps in the live table's puts, reads and rebuilds.
     pub live: u64,
 }
 
@@ -661,32 +664,45 @@ pub const HEADER_BYTES: usize = HEADER;
 /// section start and is checked by the caller against the section length.
 #[derive(Clone, Copy, Debug)]
 pub struct Header {
+    /// The section's generation, counted by its writer.
     pub generation: u64,
+    /// Distinct keys.
     pub nkeys: usize,
+    /// Where the hash begins.
     pub hash_off: usize,
+    /// Slots in the hash, a power of two.
     pub hash_cap: usize,
     /// The *live* directory: the buffer `dir_state` publishes when there are
     /// two, else the only one.
     pub dir_off: usize,
     /// Where the directory region begins, live buffer or not.
     pub dir_base: usize,
+    /// Entries a directory buffer has room for.
     pub dir_cap: usize,
+    /// Where the record region begins.
     pub recs_off: usize,
+    /// Bytes of records in it.
     pub recs_len: usize,
     /// The record region's length, slack past its records included.
     pub recs_cap: usize,
+    /// Where the fence's offsets begin.
     pub fence_offs_off: usize,
+    /// Entries in the fence.
     pub fence_n: usize,
+    /// Keys between two entries of the fence.
     pub fence_stride: usize,
     /// Where the checksum row starts, which is also the length of the
     /// content it covers; zero for a section without one.
     pub crc_off: usize,
+    /// The bytes a checksum of the row covers, as a shift.
     pub piece_shift: u32,
     /// How the section's keys hash.
     pub key_hash: KeyHash,
 }
 
 impl Header {
+    /// The header `sec` begins with, or `None` where it is not one this
+    /// release reads.
     pub fn parse(sec: &[u8]) -> Option<Header> {
         if !is_flat(sec) {
             return None;
@@ -909,6 +925,7 @@ pub(crate) fn compact_fixed_tomb_at(buf: &[u8], off: usize) -> Option<CompactFix
     })
 }
 
+/// The record at `off` of `buf`, or `None` where no whole record lies there.
 #[inline]
 pub fn parse_record(buf: &[u8], off: usize) -> Option<ParsedRecord<'_>> {
     parse_record_of(buf, off, |_| true)?
@@ -1102,6 +1119,7 @@ pub trait Sect<'a>: Copy {
     fn range(self, a: usize, b: usize) -> Option<&'a [u8]>;
     /// A little-endian word at `at`.
     fn u32_at(self, at: usize) -> Option<u32>;
+    /// A little-endian word of 64 bits at `at`.
     fn u64_at(self, at: usize) -> Option<u64>;
     /// The record at `off`, parsed (`parse_record`).
     fn record(self, off: usize) -> Option<ParsedRecord<'a>>;
@@ -1721,6 +1739,7 @@ fn slot_rec(packed: u64) -> Option<usize> {
 
 /// What the writer needs to know before it can lay the section out.
 pub struct Plan {
+    /// Slots in the hash, a power of two.
     pub hash_cap: usize,
     /// Entries reserved per directory buffer, and there are two of them when
     /// this exceeds the key count.
@@ -1739,6 +1758,7 @@ pub struct Plan {
     /// key on an index that is about 57, and Supdb already loses the size
     /// axis, so it is opt-in rather than always.
     pub dir_cap: usize,
+    /// Bytes of records.
     pub recs_len: usize,
     /// Record bytes reserved, including slack for in-place updates.
     pub recs_cap: usize,
@@ -1747,10 +1767,15 @@ pub struct Plan {
     /// Fence: number of entries, the stride they were sampled at, where the
     /// offset array starts and where the key blob starts.
     pub fence_n: usize,
+    /// Keys between two entries of the fence.
     pub fence_stride: usize,
+    /// Where the fence's offsets begin.
     pub fence_offs_off: usize,
+    /// Where the fence's keys begin.
     pub fence_blob_off: usize,
+    /// Bytes of the fence's keys.
     pub fence_blob_len: usize,
+    /// The section's length.
     pub total: usize,
     /// Bytes with anything in them. The slack is a trailing run of zeroes that
     /// only in-place updates ever write to, so it does not have to be built in
@@ -2115,6 +2140,7 @@ pub fn stream_trailer<'a>(
 pub trait TrailerBuf: std::ops::DerefMut<Target = [u8]> {
     /// `n` bytes long, the new ones `v`.
     fn resize(&mut self, n: usize, v: u8);
+    /// `s` at the buffer's end.
     fn extend_from_slice(&mut self, s: &[u8]);
 }
 
@@ -2348,12 +2374,19 @@ pub fn plan_inline(
 
 /// Where a section's regions land and how long it is (`section_layout`).
 pub struct SectionLayout {
+    /// Slots in the hash, a power of two.
     pub hash_cap: usize,
+    /// Entries reserved in each directory buffer.
     pub dir_cap: usize,
+    /// Where the fence's offsets begin.
     pub fence_offs_off: usize,
+    /// Where the fence's keys begin.
     pub fence_blob_off: usize,
+    /// Where the record region begins.
     pub recs_off: usize,
+    /// Bytes reserved for records, slack included.
     pub recs_cap: usize,
+    /// The section's length.
     pub total: usize,
 }
 
@@ -2792,11 +2825,16 @@ pub struct FlatIndex {
     fence_blob: (usize, usize),
     fence_n: usize,
     fence_stride: usize,
+    /// The section's generation, counted by its writer.
     pub generation: u64,
+    /// The checkpoint before this one, where the header names one: its
+    /// generation and time, and where its section lies, stored and
+    /// uncompressed.
     pub prev: Option<(u64, u64, u64, u64, u64)>,
     /// The checksum row, when the section carries one: its offset (the
     /// covered length) and piece shift. `Blob::open` verifies it.
     pub crc_off: usize,
+    /// The bytes a checksum of the row covers, as a shift.
     pub piece_shift: u32,
 }
 
@@ -2930,7 +2968,9 @@ impl Seed {
 /// or a version-4 section's keyed hash under the seed it carries.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyHash {
+    /// FNV-1a, a version-3 section's.
     Fnv,
+    /// The keyed hash under a seed, a version-4 section's.
     Seeded(Seed),
 }
 
@@ -3245,6 +3285,7 @@ impl FlatIndex {
         })
     }
 
+    /// Distinct keys.
     pub fn len(&self) -> usize {
         self.nkeys
     }
@@ -3734,6 +3775,7 @@ impl FlatIndex {
         None
     }
 
+    /// Where in the record region the next in-place update lands.
     pub fn bump(&self) -> usize {
         self.bump
     }
@@ -4997,6 +5039,7 @@ impl MappedBlocks {
         (end <= sec.size()).then_some(MappedBlocks { off: BLK_HEADER, n })
     }
 
+    /// How many blocks the table names.
     pub fn len(&self) -> usize {
         self.n
     }

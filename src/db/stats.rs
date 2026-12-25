@@ -762,6 +762,7 @@ pub struct ReaderStats {
     /// The looks that cut a budget grown past the store's own, the memory
     /// come short, and the cuts given back whole since.
     pub cache_cuts: u64,
+    /// Those cuts given back whole since.
     pub cache_cuts_returned: u64,
     /// The times a handle's cache budget was granted the raw records'
     /// place.
@@ -789,16 +790,23 @@ pub struct ReaderStats {
 /// and whether it is the record coding's.
 #[derive(Clone, Debug)]
 pub struct ZHeat {
+    /// The partition's lower fence.
     pub lo: Vec<u8>,
+    /// Its keys.
     pub keys: u64,
+    /// The form file's bytes.
     pub file_bytes: u64,
+    /// Groups decoded from it over its life, a multiple of sixteen.
     pub decodes: u64,
+    /// Nanoseconds those decodes took, where the file times them.
     pub decode_ns: u64,
+    /// Whether the file is in the record coding.
     pub coded: bool,
     /// Whether the form file is a stride file, and the reads it counted as
     /// the groups a block file would have opened for them
     /// (`Options::zpages_stride_convert`); a raw-tailed block file's opens
     /// otherwise.
     pub stride: bool,
+    /// The groups its reads opened, counted as `stride` says.
     pub opens: u64,
 }

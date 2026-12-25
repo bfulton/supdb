@@ -3030,6 +3030,8 @@ impl Db {
         self.r.scan_ns.get()
     }
 
+    /// The scans handles have made, and those of them the block path
+    /// answered.
     pub fn reader_scans(&self) -> (u64, u64) {
         (
             self.shared.rd_scans.load(AtomicOrdering::Relaxed)
