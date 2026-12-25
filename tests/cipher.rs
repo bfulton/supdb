@@ -6538,9 +6538,9 @@ fn a_retired_log_put_back_from_another_history_is_not_read() {
         assert_eq!(got.last(), Some(&v(0, 4)), "a covered file left in place");
     }
     // The copy from before the cut put back, and beside an envelope nobody
-    // names, which the open is to remove. Either is an open that walks the log
-    // ahead of what it acts on (`SealWaits::log_dry_walks`), and reads nothing
-    // of the file there.
+    // names, which the open is to remove and so walks the log ahead of
+    // (`SealWaits::log_dry_walks`). It reads nothing of the file there, nor in
+    // the replay.
     for acts in [false, true] {
         restore(&dir, &ran_on);
         std::fs::write(dir.join(&first), &whole).unwrap();
@@ -6549,7 +6549,7 @@ fn a_retired_log_put_back_from_another_history_is_not_read() {
             std::fs::write(&orphan, b"nobody's").unwrap();
         }
         let db = Db::open(&dir, opts()).unwrap();
-        assert_eq!(db.seal_waits().log_dry_walks, 1, "premise");
+        assert_eq!(db.seal_waits().log_dry_walks, u64::from(acts), "premise");
         assert!(!orphan.exists(), "the orphan swept");
         for i in 0..50 {
             let mut got = Vec::new();
