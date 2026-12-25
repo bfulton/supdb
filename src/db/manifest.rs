@@ -878,9 +878,12 @@ impl SlotChoice {
 /// Paid by the open where it unlinks or writes anything itself, and
 /// otherwise by the segment work's thread before all else it does
 /// (`Maint::open_left`), since a sync of a clean file is still a flush of the
-/// device and an open waited out two. Nothing rests on either until then:
-/// what this life commits is in a log every slot either may be keeps, and no
-/// file leaves the directory.
+/// device and an open waited out two. No file leaves the directory until then,
+/// and what this life commits is in a log every slot either may be keeps. But
+/// the files of that log the slot taken covers whole may be behind no sync,
+/// and where no page of the log says that one reached as far, the commits in
+/// them are on the device by that slot alone. The open syncs it then, before
+/// it writes a word that rests on it or returns (`sync_taken`).
 #[derive(Default)]
 pub(super) struct SlotsRead {
     pub(super) files: [Option<vault::File>; 2],
@@ -893,47 +896,49 @@ pub(super) struct SlotsRead {
 }
 
 impl SlotsRead {
-    /// Whether a sync is owed.
-    pub(super) fn owed(&self) -> bool {
-        self.files.iter().any(Option::is_some)
+    /// Each fdatasynced, the slot taken first, and none owed after. None
+    /// owed after a failure too: a second sync of a file answers `Ok` over
+    /// the pages the first one's failure marked clean.
+    pub(super) fn sync(&mut self, dir: &Path, synced: &mut [u64; 2]) -> Result<()> {
+        let taken = self.sync_taken(dir, synced);
+        let other = self.files[1 - self.taken].take();
+        taken?;
+        self.sync_one(dir, other, 1 - self.taken)
     }
 
-    /// Each fdatasynced, the slot taken first, and none owed after; the
-    /// sequence the slot taken holds put in `synced`, which has it per slot
-    /// file. None owed after a failure too: a second sync of a file answers
-    /// `Ok` over the pages the first one's failure marked clean.
-    pub(super) fn sync(&mut self, dir: &Path, synced: &mut [u64; 2]) -> Result<()> {
-        if !self.owed() {
-            return Ok(());
+    /// The slot taken fdatasynced where it is owed that, and the sequence it
+    /// holds put in `synced`, which has it per slot file.
+    pub(super) fn sync_taken(&mut self, dir: &Path, synced: &mut [u64; 2]) -> Result<()> {
+        let f = self.files[self.taken].take();
+        if f.is_some() {
+            self.sync_one(dir, f, self.taken)?;
+            synced[self.taken] = synced[self.taken].max(self.seq);
         }
-        let mut files = std::mem::take(&mut self.files);
-        for (s, fail, what) in [
-            (self.taken, self.fail[0], "its manifest slot"),
-            (
-                1 - self.taken,
-                self.fail[1],
-                "the manifest slot it did not take",
-            ),
-        ] {
-            let Some(f) = files[s].take() else {
-                continue;
-            };
-            // A test's failure stands in for the fdatasync's own, inside
-            // the call that records the ones that return; the file it
-            // was for named by its inode, so a test can tell the slot
-            // taken from the other.
-            let failed = if fail {
-                Some(err(&format!(
-                    "a test failed the open's fdatasync of {what} (inode {})",
-                    f.ino()?
-                )))
-            } else {
-                None
-            };
-            vault::sync_slot(&f, dir.join(MANIFEST_SLOTS[s]), failed)?;
-        }
-        synced[self.taken] = synced[self.taken].max(self.seq);
         Ok(())
+    }
+
+    fn sync_one(&self, dir: &Path, f: Option<vault::File>, s: usize) -> Result<()> {
+        let Some(f) = f else {
+            return Ok(());
+        };
+        let (fail, what) = if s == self.taken {
+            (self.fail[0], "its manifest slot")
+        } else {
+            (self.fail[1], "the manifest slot it did not take")
+        };
+        // A test's failure stands in for the fdatasync's own, inside
+        // the call that records the ones that return; the file it
+        // was for named by its inode, so a test can tell the slot
+        // taken from the other.
+        let failed = if fail {
+            Some(err(&format!(
+                "a test failed the open's fdatasync of {what} (inode {})",
+                f.ino()?
+            )))
+        } else {
+            None
+        };
+        vault::sync_slot(&f, dir.join(MANIFEST_SLOTS[s]), failed)
     }
 }
 

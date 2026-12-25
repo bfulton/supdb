@@ -1197,11 +1197,12 @@ impl Db {
         // The slot taken is the newest that checks: the other only where
         // the newest was passed over for its pending segments, or did not
         // check -- the write a power cut tore, which is the newer, since a
-        // publish writes the slot an open did not take and the open syncs
-        // both before it writes anything. So the sequence the walk of the
-        // log takes as covered never falls below what an earlier open took
-        // but by damage to a synced slot, and a look past a hole the
-        // earlier open's walk took, below that sequence, is taken again.
+        // publish writes the slot an open did not take, once both are
+        // synced (`SlotsRead`). So the sequence the walk of the log takes as
+        // covered falls below what an earlier open took only by damage to a
+        // synced slot, or where the log says that everything below it was on
+        // the device, and a look past a hole the earlier open's walk took,
+        // below that sequence, is taken again.
         // A fall back past the other slot is counted (`Db::slot_fell_back`).
         debug_assert!(
             passed_over.is_none_or(|s| s >= manifest.seq)
@@ -2134,6 +2135,19 @@ impl Db {
             None => None,
         };
         let begins = may_begin && (torn.is_some() || found.is_some() && live_read);
+        // What the slot taken covers is on the device by that slot alone
+        // where no page of the log says that a sync reached as far: the files
+        // of the log that hold those commits, where any still stand, may be
+        // behind none, and the process that wrote the slot may have died
+        // before its sync. It is synced here then, ahead of everything of
+        // this life that rests on it: the sequence its pages name as on the
+        // device, a header that chains a file over what came before, the
+        // commits past the last sync as `SyncPolicy::EveryN` counts them, and
+        // what `SyncPolicy::Always` promises of the commits read. A slot the
+        // log speaks for is left to the segment work's thread (`SlotsRead`).
+        if named < sealed {
+            slots_read.sync_taken(dir, &mut synced)?;
+        }
         // What the replay applied it read back, out of the page cache as
         // readily as off the device. Under `SyncPolicy::Always` it is made
         // durable here, each file it applied a frame of and the directory
