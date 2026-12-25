@@ -804,6 +804,20 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **The hash table at an exact load.** It is sized to a power of two. An exact
   size costs fewer bytes a key and longer misses, and changes the format. Done
   when both are priced.
+- **The wakes of a segment's helper.** The thread behind a segment's writer is
+  woken at every landing (`AlignedWriter::landed`), and in the suite's `multi`
+  pass at 300,000 values 17 to 29 of about 600 wakes find work. With a wake
+  only where `HelperShared::owes` says yes, as behind a run that gives its
+  blocks up, the ordered load of 300,000 keys was 2.6 to 10.4% faster on eight
+  machines, and `multi`'s appends, eight values a key, were 1.4 to 4.1% slower
+  in nine readings of twelve. The syncs, writeback asks and landings of that
+  pass are the same either way, so the cause is not known, and a duet's two
+  sides share one CPU, whose turns the wakes move as well. That one test in
+  `landed` is the whole change, read by the workflow `pair.yml` with `duets` of
+  `supdb:load:300000 supdb:multi:300000` and the commit before the change as
+  `base`. Next is the same pair one process at a time on GitHub's machines,
+  which tells a loss of the engine's from one of the duet's. Done when the
+  empty wakes are gone with the appends level, or what they buy is named.
 
 ### Performance past memory
 
