@@ -1952,13 +1952,18 @@ fn a_failed_sync_loses_nothing_a_sync_that_answered_had_read_before_its_record()
 }
 
 /// `SegmentWrite::sync_every` spreads a file's syncs through both calls that
-/// take the settings: a file of a megabyte of blocks is synced at least once
-/// for each stretch it names, and with zero only by the finish. The bytes
-/// are the same either way (`tests/segwriter.rs`).
+/// take the settings: a file of a megabyte of blocks, handed over in pieces
+/// shorter than a stretch (`SegmentOptions::write_piece`: a sync is made
+/// where a piece ends), is synced at least once for each stretch it names,
+/// and with zero only by the finish. The bytes are the same either way
+/// (`tests/segwriter.rs`).
 #[test]
 fn a_segments_spread_syncs_are_issued() {
     let d = std::fs::canonicalize(scratch("everysync-spread")).unwrap();
-    let o = supdb::SegmentOptions::default();
+    let o = supdb::SegmentOptions {
+        write_piece: 16 << 10,
+        ..Default::default()
+    };
     let keys: Vec<Vec<u8>> = (0..1024u32).map(|i| i.to_be_bytes().to_vec()).collect();
     let value = [0x5au8; 1024];
     let values: [&[u8]; 1] = [&value];
