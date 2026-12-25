@@ -645,6 +645,7 @@ impl Db {
                 room_wakers: Wakers::new(),
                 merge_wakers: Wakers::new(),
                 z_job_wakers: Wakers::new(),
+                given_wakers: Wakers::new(),
                 #[cfg(test)]
                 panic_zjob: std::sync::atomic::AtomicU8::new(0),
                 #[cfg(test)]
@@ -2840,6 +2841,7 @@ impl Db {
             room_wakers: Wakers::new(),
             merge_wakers: Wakers::new(),
             z_job_wakers: Wakers::new(),
+            given_wakers: Wakers::new(),
             #[cfg(test)]
             panic_zjob: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]

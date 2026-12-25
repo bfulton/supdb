@@ -860,8 +860,14 @@ impl<const N: usize> Waiting<'_, N> {
     /// A turn's sleep, to a wake or the floor.
     #[inline(always)]
     pub(super) fn park(&self) {
+        self.park_for(self.of.floor());
+    }
+
+    /// `park`, to a wake or `floor`.
+    #[inline(always)]
+    pub(super) fn park_for(&self, floor: std::time::Duration) {
         self.count_park();
-        std::thread::park_timeout(self.of.floor());
+        std::thread::park_timeout(floor);
     }
 
     /// The floor this wait parks on (`Wakers::floor`).
@@ -1982,6 +1988,11 @@ pub(super) enum QuietEnd {
 pub(super) trait QuietList {
     fn len_quiet(&self) -> usize;
     fn sweep_past(&self, rd: &Readers);
+    /// `sweep_past`, and whether what is left is held by pins alone, none of
+    /// it in another sweep's hands.
+    fn sweep_whole(&self, rd: &Readers) -> bool;
+    /// Whether everything handed over to be freed is (`RetireList::given_len`).
+    fn given_gone(&self) -> bool;
 }
 
 impl<T> QuietList for RetireList<T> {
@@ -1990,6 +2001,12 @@ impl<T> QuietList for RetireList<T> {
     }
     fn sweep_past(&self, rd: &Readers) {
         self.sweep(rd);
+    }
+    fn sweep_whole(&self, rd: &Readers) -> bool {
+        !self.sweep_holding(rd, |_| false)
+    }
+    fn given_gone(&self) -> bool {
+        self.given_len.load(AtomicOrdering::Acquire) == 0
     }
 }
 

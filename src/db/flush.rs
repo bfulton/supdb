@@ -1336,10 +1336,25 @@ impl Db {
     /// the level-0 count says so). For an experiment that wants a store in a
     /// known shape before it measures.
     ///
+    /// An `Ok` is past the letting go of what was replaced before the call
+    /// and nothing can reach: its files closed and unmapped, their blocks
+    /// the filesystem's again. What a reader, a snapshot or a cursor holds
+    /// is not waited for.
+    ///
     /// A failure the store keeps (`SyncPolicy`, `Db::lost`) is the answer
     /// of the settle that meets it and of every settle after it until the
     /// store is reopened, which waits for nothing.
     pub fn settle(&mut self) -> crate::Result<()> {
+        self.settle_work()?;
+        self.shared.let_go(self.r.pin_slot);
+        Ok(())
+    }
+
+    /// `settle`'s waits for the work in flight, in an operation, which holds
+    /// what that work replaced: all the engine's own callers ask, the close
+    /// among them, which frees what was handed over itself
+    /// (`Db::stop_trimmer`).
+    pub(super) fn settle_work(&mut self) -> crate::Result<()> {
         let _op = self.op();
         // The writer's kept failure first (`Db::lost`); the segment
         // work's, which the writer may not yet have looked at, is the

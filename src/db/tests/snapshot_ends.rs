@@ -2660,7 +2660,8 @@ fn state_left_waiting(db: &mut Db) -> std::sync::Weak<MemTable> {
         db.mem()
     });
     db.seal().unwrap();
-    db.settle().unwrap();
+    // Without the frees, which a test may hold.
+    db.settle_work().unwrap();
     assert!(db.shared.retired.len() > 1, "premise: held by the pin");
     assert!(table.strong_count() > 1, "premise: by more states than one");
     FORMS_FREED.set(0);
@@ -3282,13 +3283,18 @@ fn the_list_of_walked_segments_is_bounded_by_those_alive() {
     );
     let sh = db.shared.clone();
     // Each round's segments beside those alive before it, and the listed.
-    let round = |db: &mut Db, round: u8| {
+    let round = |db: &mut Db, round: u8, held: bool| {
         for i in 0..4_000u32 {
             db.put(&i.to_be_bytes(), &[round; 100]);
         }
         db.commit().unwrap();
         db.flush().unwrap();
-        db.settle().unwrap();
+        // With the frees, but where they are held.
+        if held {
+            db.settle_work().unwrap();
+        } else {
+            db.settle().unwrap();
+        }
         let alive = db.near_alive() + db.segments();
         db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
         (alive, db.near_listed())
@@ -3296,7 +3302,7 @@ fn the_list_of_walked_segments_is_bounded_by_those_alive() {
     let (mut most, mut listed) = (4, 0);
     for n in 0..12 {
         hold_frees(&sh, n > 3);
-        let (alive, l) = round(&mut db, n);
+        let (alive, l) = round(&mut db, n, n > 3);
         (most, listed) = (most.max(alive), l);
         assert!(l <= 2 * most, "{l} listed, {most} alive");
     }
@@ -3306,11 +3312,11 @@ fn the_list_of_walked_segments_is_bounded_by_those_alive() {
     crate::bytes::wait_for("the frees", || db.near_alive() <= 2 * stands);
     // Full once more, and then as long as what is alive now calls for.
     for n in 0..listed / stands + 4 {
-        round(&mut db, n as u8);
+        round(&mut db, n as u8, false);
     }
     let mut most = 4;
     for n in 0..20 {
-        let (alive, l) = round(&mut db, n);
+        let (alive, l) = round(&mut db, n, false);
         most = most.max(alive);
         assert!(l <= 4 * most, "{l} listed, {most} alive");
         assert!(l < listed, "{l} listed, as beside the held");
@@ -3318,4 +3324,219 @@ fn the_list_of_walked_segments_is_bounded_by_those_alive() {
     db.close().unwrap();
     drop(sh);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store whose segment work has a thread, with one segment past what a
+/// sweep frees itself, and that segment, held by the store alone.
+fn store_of_much(name: &str) -> (std::path::PathBuf, Db, std::sync::Weak<Seg>) {
+    let opts = Options {
+        direct_ingest: false,
+        ..threaded()
+    };
+    let (dir, mut db) = fixture(name, opts);
+    rewrite_much(&mut db, 1);
+    db.settle().unwrap();
+    let seg = {
+        let _op = db.op();
+        let seg = &db.segs()[0];
+        assert!(seg.file_bytes() >= FREED_HERE as u64, "premise: much");
+        std::sync::Arc::downgrade(seg)
+    };
+    (dir, db, seg)
+}
+
+/// Every key of `store_of_much`'s written again.
+fn rewrite_much(db: &mut Db, round: u8) {
+    for k in 0..4000u32 {
+        db.put(&k.to_be_bytes(), &[round; 1000]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+}
+
+/// `settle` on another thread, and `stands` on this one, which is to end only
+/// once the settle is seen to wait and answers whether it has returned; then
+/// the settle's return.
+fn settled_beside(db: &mut Db, stands: impl FnOnce(&dyn Fn() -> bool)) {
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            db.settle().unwrap();
+            done.store(true, AtomicOrdering::Release);
+        });
+        stands(&|| done.load(AtomicOrdering::Acquire));
+        crate::bytes::wait_for("the settle", || done.load(AtomicOrdering::Acquire));
+    });
+}
+
+/// A settle returns once what a rewrite replaced is let go of, by the thread
+/// it was handed to. That its file is unmapped then is `tests/held_snapshot.rs`'s.
+#[test]
+fn a_settle_waits_for_what_was_handed_over() {
+    let (dir, mut db, seg) = store_of_much("settle-handed");
+    let sh = db.shared.clone();
+    hold_frees(&sh, true);
+    rewrite_much(&mut db, 2);
+    let parks = || sh.given_wakers.parks.load(AtomicOrdering::Relaxed);
+    let out = || {
+        let given = &sh.readers.freer.states.given_len;
+        given.load(AtomicOrdering::Relaxed)
+    };
+    settled_beside(&mut db, |done| {
+        crate::bytes::wait_for("the hand-over", || done() || out() > 0);
+        let before = parks();
+        crate::bytes::wait_for("the settle's wait", || done() || parks() > before + 3);
+        let out = out();
+        let (early, held) = (done(), seg.strong_count());
+        // Before a failure, which the settle is to end past.
+        hold_frees(&sh, false);
+        assert!(!early, "returned over what is not let go of");
+        assert!(out > 0 && held > 0, "premise: handed over, {out} {held}");
+    });
+    let woken = sh.given_wakers.woken.load(AtomicOrdering::Relaxed);
+    assert!(woken > 0, "ended by the frees, not by its floor");
+    assert_eq!(seg.strong_count(), 0);
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a snapshot holds a settle does not wait for, and leaves as it is;
+/// the one after the release lets it go.
+#[test]
+fn a_settle_waits_for_no_snapshot() {
+    let (dir, mut db, seg) = store_of_much("settle-snapshot");
+    let r = db.reader().unwrap();
+    r.snapshot();
+    rewrite_much(&mut db, 2);
+    settled_beside(&mut db, |done| {
+        let waited = || crate::bytes::wait_for("a settle beside a snapshot", done);
+        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(waited));
+        if let Err(e) = waited {
+            // What such a settle waits for, so that it ends.
+            r.release();
+            std::panic::resume_unwind(e);
+        }
+    });
+    assert!(seg.strong_count() > 0, "the snapshot's");
+    let mut n = 0;
+    r.scan(b"", usize::MAX, |_: &[u8], v: &[u8]| {
+        assert_eq!(v, [1; 1000]);
+        n += 1;
+    })
+    .unwrap();
+    assert_eq!(n, 4000);
+    r.release();
+    db.settle().unwrap();
+    assert_eq!(seg.strong_count(), 0);
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An operation of the engine's own holds what a settle is to let go of, and
+/// ends: it is waited for, where a caller's is not.
+#[test]
+fn a_settle_waits_for_the_engines_operations() {
+    let (dir, mut db, seg) = store_of_much("settle-engine-pin");
+    let sh = db.shared.clone();
+    let slot = sh.readers.claim_engine().unwrap();
+    sh.readers.pin(slot);
+    rewrite_much(&mut db, 2);
+    let asks = || sh.retired_heads.asks.load(AtomicOrdering::Relaxed);
+    let asks = || asks() + sh.retired.asks.load(AtomicOrdering::Relaxed);
+    settled_beside(&mut db, |done| {
+        let before = asks();
+        crate::bytes::wait_for("the settle's sweeps", || done() || asks() > before + 20);
+        let (early, held) = (done(), seg.strong_count());
+        sh.readers.unpin(slot);
+        assert!(!early, "returned over what an operation holds");
+        assert!(held > 0, "premise: held");
+    });
+    assert_eq!(seg.strong_count(), 0);
+    sh.readers.release(slot);
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A list in another's hands as a settle sweeps is waited for: what it holds
+/// is freed or handed over only once it is put back.
+#[test]
+fn a_settle_waits_for_a_list_in_other_hands() {
+    let (dir, mut db, seg) = store_of_much("settle-taken");
+    let sh = db.shared.clone();
+    let r = db.reader().unwrap();
+    r.snapshot();
+    let slept = sh.idle.sleeps.load(AtomicOrdering::Relaxed)
+        + sh.idle.clock_sleeps.load(AtomicOrdering::Relaxed);
+    rewrite_much(&mut db, 2);
+    // In the list, and in nobody's hands but the test's below.
+    crate::bytes::wait_for("the segment work's quiet", || {
+        sh.idle.sleeps.load(AtomicOrdering::Relaxed)
+            + sh.idle.clock_sleeps.load(AtomicOrdering::Relaxed)
+            > slept
+    });
+    let found = || sh.retired.found_taken.load(AtomicOrdering::Relaxed);
+    let go = std::sync::atomic::AtomicBool::new(false);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let is = |f: &std::sync::atomic::AtomicBool| f.load(AtomicOrdering::Acquire);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            crate::bytes::wait_for("the list taken", || is(&go));
+            db.settle().unwrap();
+            done.store(true, AtomicOrdering::Release);
+        });
+        let (mut looked, mut early) = (false, false);
+        sh.retired.census(&sh.readers, |_| {
+            if !std::mem::replace(&mut looked, true) {
+                r.release();
+                let before = found();
+                go.store(true, AtomicOrdering::Release);
+                crate::bytes::wait_for("the settle's sweeps", || {
+                    is(&done) || found() > before + 20
+                });
+                early = is(&done);
+            }
+        });
+        // Where the test took no list, so that the settle ends.
+        go.store(true, AtomicOrdering::Release);
+        assert!(looked, "premise: the snapshot's state in the list");
+        assert!(!early, "returned over a list it did not see");
+        crate::bytes::wait_for("the settle", || is(&done));
+    });
+    assert_eq!(seg.strong_count(), 0);
+    drop(r);
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What was handed over is counted as out until it is let go of, in the list
+/// and in the hands of who frees it.
+#[test]
+fn what_is_handed_over_is_counted_past_its_free() {
+    std::thread_local! {
+        static OUT: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    struct Item(std::sync::Weak<RetireList<Item>>);
+    impl Drop for Item {
+        fn drop(&mut self) {
+            let list = self.0.upgrade().expect("the test's");
+            let out = list.given_len.load(AtomicOrdering::Relaxed);
+            OUT.with_borrow_mut(|o| o.push(out));
+        }
+    }
+    let list = std::sync::Arc::new(RetireList::new());
+    let freer = Freer::default();
+    freer.open.store(true, AtomicOrdering::Release);
+    for n in 1..=3 {
+        let item = Item(std::sync::Arc::downgrade(&list));
+        list.hand(RetireNode::alone(item), &freer);
+        assert_eq!(list.given_len.load(AtomicOrdering::Relaxed), n);
+    }
+    list.free_given();
+    let out = OUT.take();
+    assert!(out.len() == 3 && out.iter().all(|n| *n > 0), "{out:?}");
+    assert_eq!(list.given_len.load(AtomicOrdering::Relaxed), 0);
 }
