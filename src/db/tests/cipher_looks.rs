@@ -3030,3 +3030,57 @@ fn the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A read a segment refuses under a cipher names it by the kind and the id its
+/// name begins with, and by no fence of it, which is a key: in each of several
+/// partitions, by a key and by a scan. The bytes are changed behind their tag
+/// (`vault::tests::LYING`), since the cipher's own check answers for any other
+/// change, in its words.
+#[test]
+fn a_failed_read_under_a_cipher_names_its_segments_id_and_no_key() {
+    let lying = |on| vault::tests::LYING.store(on, AtomicOrdering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("supdb-next-shown-id-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = || Options {
+        encryption: Encryption::Cipher(vault::tests::lying_cipher(3)),
+        partition_bytes: Some(256 << 10),
+        zpages: ZPages::Off,
+        scan_block_cache: false,
+        ..Options::default()
+    };
+    let key = |i: u32| format!("secret-{i:05}").into_bytes();
+    let mut db = Db::create(&dir, opts()).unwrap();
+    for i in 0..400u32 {
+        db.append(&key(i), &vec![i as u8; 5_000]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let op = db.op();
+    let names: Vec<String> = db.r.segs().iter().map(|s| s.name.clone()).collect();
+    drop(op);
+    drop(db);
+    assert!(names.len() > 2, "premise: several partitions: {names:?}");
+    for name in &names {
+        let mut fields = name.trim_end_matches(".sup").splitn(4, '-');
+        let id = format!("{}-{}", fields.next().unwrap(), fields.next().unwrap());
+        let (lo, hi) = fields.nth(1).unwrap().split_once('-').unwrap();
+        let from = (0..400)
+            .map(key)
+            .find(|k| super::segment::hex(k).as_str() >= lo)
+            .expect("premise: a key of the partition's");
+        let db = Db::open(&dir, opts()).unwrap();
+        lying(true);
+        let read = db.read_all(&from, |_| {}).err();
+        let scan = db.scan(&from, 1, |_, _| {}).err();
+        lying(false);
+        for e in [read, scan] {
+            let e = e.expect("premise: a changed byte refused").to_string();
+            assert!(e.contains(&format!("segment {id}: ")), "{id}: {e}");
+            for fence in [lo, hi].iter().filter(|f| !f.is_empty()) {
+                assert!(!e.contains(*fence), "a key in: {e}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

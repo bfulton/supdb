@@ -1165,8 +1165,8 @@ impl Seg {
     }
 
     /// `e`, met by `step` in this segment, with the two named: the segment
-    /// by its file's name, and under a cipher by the first field of it, since
-    /// the rest carries keys.
+    /// by its file's name, and under a cipher by the kind and the id that
+    /// begin it, since the rest carries keys.
     #[cold]
     #[inline(never)]
     pub(super) fn said(&self, step: &str, e: impl Into<std::io::Error>) -> std::io::Error {
@@ -1176,10 +1176,11 @@ impl Seg {
     #[cold]
     #[inline(never)]
     fn shown(&self) -> &str {
-        match crate::bytes::Bytes::piecewise(self.blob.0.source()) {
-            true => self.name.split('-').next().unwrap_or_default(),
-            false => &self.name,
+        if !crate::bytes::Bytes::piecewise(self.blob.0.source()) {
+            return &self.name;
         }
+        let id_ends = self.name.match_indices('-').nth(1);
+        &self.name[..id_ends.map_or(0, |(at, _)| at)]
     }
 
     /// A walk of the segment that gave fewer keys than it holds.

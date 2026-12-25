@@ -9803,6 +9803,43 @@ pub(crate) mod tests {
         StoreCipher::new(Toy::of(&[key; KEY]), Toy::of).key_id(u64::from(key))
     }
 
+    /// The stand-in, changing a byte of each long chunk it decrypts while
+    /// `LYING` is set: damage behind a tag that matches, which the file's own
+    /// checks alone can refuse. For one test's stores at a time.
+    #[cfg(feature = "cipher")]
+    struct Lying(Toy);
+    #[cfg(feature = "cipher")]
+    pub(crate) static LYING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(feature = "cipher")]
+    impl Aead for Lying {
+        fn encrypt(&self, nonce: &[u8; NONCE], aad: &[u8], buf: &mut [u8]) -> [u8; TAG] {
+            self.0.encrypt(nonce, aad, buf)
+        }
+        fn decrypt(
+            &self,
+            nonce: &[u8; NONCE],
+            aad: &[u8],
+            buf: &mut [u8],
+            tag: &[u8; TAG],
+        ) -> bool {
+            let ok = self.0.decrypt(nonce, aad, buf, tag);
+            if buf.len() > 1_000 && LYING.load(Ordering::Relaxed) {
+                let at = buf.len() / 2;
+                buf[at] ^= 0x5a;
+            }
+            ok
+        }
+    }
+
+    /// `cipher` over the stand-in that lies.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn lying_cipher(key: u8) -> StoreCipher {
+        StoreCipher::new(Toy::of(&[key; KEY]), |k: &[u8; KEY]| Lying(Toy::of(k)))
+            .key_id(u64::from(key))
+    }
+
     fn dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("supdb-next-vault-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
