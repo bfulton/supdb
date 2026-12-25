@@ -550,8 +550,7 @@ impl Charge {
         self.bytes.fetch_sub(len, Ordering::Relaxed);
     }
 
-    /// The table's blocks' bytes out now.
-    #[cfg(test)]
+    /// The table's blocks' bytes out now, and its copies' standing.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes.load(Ordering::Relaxed)
     }

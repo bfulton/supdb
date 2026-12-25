@@ -1183,6 +1183,7 @@ impl Db {
             handle,
             readable,
             opened: None,
+            copied: Vec::new(),
             landed: false,
             table,
             wal,
@@ -1191,6 +1192,8 @@ impl Db {
             awaits_writer,
             early: false,
             early_hint: std::mem::take(&mut self.hand_early),
+            early_due: draining && self.answers_unsynced(),
+            dir_owed: false,
             wal_unsynced: self.log_unsynced() || !self.loose_wals.is_empty(),
         };
         // Counted before it is sent, so the count never reads zero with a
@@ -1668,7 +1671,8 @@ impl Db {
             .map_or(0, |p| p.refusal.refused())
     }
 
-    /// A test's: a reading of the seals' copies standing, their bytes and
+    /// A test's: a reading of the seals' copies standing, their bytes with
+    /// an early flush's segments' (`LandingCopy`) and
     /// their count (`CopyCharge`), that outlives the store: zero and zero
     /// once every table that held a copy is freed, the store's close
     /// included.

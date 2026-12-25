@@ -728,7 +728,7 @@ impl Db {
     /// (`Options::drain_syncs_beside`). Asked by the drain for that sync,
     /// and before it by the seal, which then has no helper to wait for
     /// (`PieceWriter::helperless`).
-    fn answers_unsynced(&self) -> bool {
+    pub(super) fn answers_unsynced(&self) -> bool {
         let beside =
             self.opts.drain_syncs_beside && !matches!(self.opts.sync, SyncPolicy::Explicit);
         self.drain_first && self.drain_early && (beside || !self.owes_sync())
@@ -1272,7 +1272,8 @@ impl Db {
             seal_placed(&shared, readable, &names, facts);
             settle(&names, files)?;
             // Until here, and for good where a sync fails, the table
-            // answers.
+            // answers, or the copies in memory an early flush's segments
+            // were published from (`Options::drain_lands_copied`).
             seal_readable(&shared, readable);
             SealCounts::add(&counts.seal_thread_ns, t_job.elapsed().as_nanos() as u64);
             // The directory's entries are made durable by the segment work,
