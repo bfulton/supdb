@@ -1801,14 +1801,16 @@ impl Db {
         // covered, for a test's trace (`Db::trace_wal_syncs`): made before
         // any trace can be on.
         let mut wal_opened: Vec<(u64, u64)> = Vec::new();
-        Wal::sync_replayed(
-            dir,
-            &replays,
-            &heard,
-            &mut log_synced,
-            &mut open_synced,
-            &mut wal_opened,
-        )?;
+        if matches!(opts.sync, SyncPolicy::Always) {
+            Wal::sync_replayed(
+                dir,
+                &replays,
+                &heard,
+                &mut log_synced,
+                &mut open_synced,
+                &mut wal_opened,
+            )?;
+        }
         // From here the open removes and writes, and what is nobody's goes
         // first, but for what went ahead of the copies above.
         if kept.is_empty() {
@@ -2557,14 +2559,16 @@ impl Db {
             .filter(|&(&id, &a)| a && Some(id) != torn)
             .map(|(&id, _)| id)
             .collect();
-        Wal::sync_replayed(
-            dir,
-            &replayed,
-            &heard,
-            &mut log_synced,
-            &mut open_synced,
-            &mut wal_opened,
-        )?;
+        if matches!(opts.sync, SyncPolicy::Always) {
+            Wal::sync_replayed(
+                dir,
+                &replayed,
+                &heard,
+                &mut log_synced,
+                &mut open_synced,
+                &mut wal_opened,
+            )?;
+        }
         #[cfg(feature = "cipher")]
         for (id, end) in heads {
             Wal::note_heads(dir, &[id], &log_synced, Some(end))?;
