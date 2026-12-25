@@ -116,9 +116,6 @@ pub(super) struct Lend {
     /// For a measurement: passes that found another table live than the
     /// one their commit named, and filed nothing.
     pub(super) skipped: AtomicU64,
-    /// Passes cut short for a writer that wants the upkeep back
-    /// (`Options::upkeep_yields`) and re-posted.
-    pub(super) partial: AtomicU64,
     /// The thread's parks, its sleeps with no deadline, and the commits
     /// that woke it from one (`Db::idle_counts`).
     pub(super) parks: AtomicU64,
@@ -942,14 +939,6 @@ mod pace_runs_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
-/// The steps a pass on the upkeep thread reads and settles in where it
-/// yields (`Options::upkeep_yields`): entries of the live log a step, or
-/// writes of the frozen tables' carried tails, which come first. A step is
-/// what a writer waits for, read at about a tenth of a microsecond an entry
-/// and settled at half to one and a half a write: a few milliseconds here.
-pub(super) const UPKEEP_YIELD_ENTRIES: usize = 2048;
-pub(super) const UPKEEP_YIELD_WRITES: usize = 2048;
-
 /// The panic of a pass that unwound raised on this thread: not beside one
 /// it is unwinding with, where a second aborts.
 pub(super) fn raise_pass(unwound: Option<ThreadPanic>) {
@@ -1085,8 +1074,7 @@ impl Lend {
     /// nobody whether the writer wants the upkeep; the fill after it does,
     /// at each block (`Reader::fill_wanted`), and leaves the rest. A caller
     /// that drops the forms has the settle stopped too, at its next block
-    /// (`Reader::bring_fs_home_to_drop`). `Options::upkeep_yields`, off, has
-    /// a settle ask every `UPKEEP_YIELD_WRITES` writes. The pass waits for
+    /// (`Reader::bring_fs_home_to_drop`). The pass waits for
     /// what the writer holds nowhere but at a crowded cache of plaintext, for
     /// a breath (`Pager::breathe`), and puts the upkeep back where it unwinds
     /// too.
@@ -1416,7 +1404,7 @@ impl Reader {
             );
             lend.passes.fetch_add(1, AtomicOrdering::Relaxed);
             match pass {
-                Ok((fs, ran, whole)) => {
+                Ok((fs, ran)) => {
                     // Filed only by a pass that ran, and ran to the commit:
                     // a commit holding for the thread
                     // was let go by passes that
@@ -1424,19 +1412,10 @@ impl Reader {
                     // the tables the state keeps for them, so its first
                     // scan after a burst dropped them and built the store,
                     // in one burst in four.
-                    if ran && whole {
+                    if ran {
                         lend.filed.store(lent, AtomicOrdering::Release);
-                    } else if !ran {
+                    } else {
                         lend.skipped.fetch_add(1, AtomicOrdering::Relaxed);
-                    }
-                    // A pass cut short re-posts the commit before it puts
-                    // the upkeep back, while the word still names this
-                    // thread as the holder: a writer that wants the upkeep
-                    // home takes the posted word with it, and the rest is
-                    // its own to file at its look.
-                    if ran && !whole {
-                        lend.partial.fetch_add(1, AtomicOrdering::Relaxed);
-                        lend.state.fetch_or(LEND_POSTED, AtomicOrdering::Release);
                     }
                     lend.put_back(Some(fs), None)
                 }
@@ -1457,7 +1436,7 @@ impl Reader {
     /// One pass: the writer's upkeep brought to `to` by the commit's own
     /// maintenance, bounded to what `to` names, and the forms and
     /// snapshots it replaced freed where no reader holds them.
-    pub(super) fn upkeep_pass(&mut self, fs: FormsState, to: UpkeepTo) -> (FormsState, bool, bool) {
+    pub(super) fn upkeep_pass(&mut self, fs: FormsState, to: UpkeepTo) -> (FormsState, bool) {
         *self.fs.0.get_mut() = Some(fs);
         // Pinned, and the state held, for the pass: what it walks is not
         // freed under it, and one state answers for all of it. A table a
@@ -1483,11 +1462,8 @@ impl Reader {
         // The pass reads the live log to the commit's position and settles
         // what the frozen tables carry, with no bound on how many writes that
         // is: a writer that wants the upkeep back waits for that, and for one
-        // block of the fill after it (`Reader::fill_wanted`). Under
-        // `Options::upkeep_yields` it waits for one step, and what the pass
-        // left is the writer's own. The position is asked where it is known,
-        // in the log read and the frozen settle.
-        let mut whole = true;
+        // block of the fill after it (`Reader::fill_wanted`). The position
+        // is asked where it is known, in the log read and the frozen settle.
         if ran {
             Reader::upkeep_held(&self.shared, 8);
             self.log_bound.set(to.log);
@@ -1496,11 +1472,6 @@ impl Reader {
             self.force_due.set(to.force);
             self.fs().pass_batch.set(to.big);
             self.fs().pass_lent.set(to.lent);
-            self.fs().log_short.set(false);
-            // The step afresh: the writer may have settled since what a cut
-            // pass left.
-            let left = std::mem::take(&mut *self.fs().pending_frozen.borrow_mut());
-            self.fs().keep_frozen(left);
             // Asked to give the forms up before the pass began: nothing of
             // it is filed, and `settle_due` finds the store outrun.
             if self.abandon_asked() {
@@ -1510,14 +1481,10 @@ impl Reader {
             // A step that found the ask and returned leaves the forms to
             // give up here, before the upkeep goes back to the writer.
             self.abandon_forms();
-            whole = !self.fs().log_short.replace(false);
-            // What a cut left of the frozen tables' tails is owed by the
-            // next read of the log, whoever makes it, the live table
-            // written or not: read as of no state, it carries the tables to
-            // its own (`rebase_tables`) and says that it moved.
-            if !self.fs().pending_frozen.borrow().is_empty() {
-                self.fs().log_gen.set(u64::MAX);
-            }
+            debug_assert!(
+                self.fs().pending_frozen.borrow().is_empty(),
+                "a pass left a frozen table's writes read and in no form"
+            );
             self.fs().pass_batch.set(0);
             self.fs().pass_lent.set(0);
             self.give_up_carried();
@@ -1525,7 +1492,7 @@ impl Reader {
         }
         drop(op);
         let fs = self.lend_fs().expect("the pass holds the upkeep");
-        (fs, ran, whole)
+        (fs, ran)
     }
 }
 
@@ -3025,11 +2992,10 @@ impl Db {
     /// commits that held for their pass, the microseconds they held, and
     /// the microseconds the thread spent in its passes, the passes that
     /// found another table live than their commit's and filed nothing,
-    /// the passes cut short, the microseconds of the passes the thread
-    /// was on a core for, and the barriers the sweeps issued for the pins
-    /// (`Readers`). Atomics only: a read of them takes nothing back from
-    /// the thread.
-    pub fn upkeep_counts(&self) -> [u64; 11] {
+    /// the barriers the sweeps issued for the pins (`Readers`), and the
+    /// microseconds of the passes the thread was on a core for. Atomics only:
+    /// a read of them takes nothing back from the thread.
+    pub fn upkeep_counts(&self) -> [u64; 10] {
         let l = &self.shared.upkeep;
         [
             l.passes.load(AtomicOrdering::Relaxed),
@@ -3040,9 +3006,8 @@ impl Db {
             l.hold_ns.load(AtomicOrdering::Relaxed) / 1000,
             l.busy_ns.load(AtomicOrdering::Relaxed) / 1000,
             l.skipped.load(AtomicOrdering::Relaxed),
-            l.partial.load(AtomicOrdering::Relaxed),
-            l.cpu_ns.load(AtomicOrdering::Relaxed) / 1000,
             self.shared.readers.barriers.load(AtomicOrdering::Relaxed),
+            l.cpu_ns.load(AtomicOrdering::Relaxed) / 1000,
         ]
     }
 }

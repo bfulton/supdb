@@ -2068,176 +2068,17 @@ fn a_burst_lent_to_the_upkeep_thread_is_filed_before_the_first_scan() {
     );
 }
 
-/// A pass the writer wants its upkeep back from gives it back at the pass's
-/// next step (`Options::upkeep_yields`), the rest of the commit's writes the
-/// writer's own to file at its look. The thread's pass is held inside until
-/// a burst of sixty thousand writes is lent and the pass has begun, released
-/// as the scan asks for the upkeep, and the scan reads every key as written:
-/// with the yield the pass is cut, and without it -- the default -- the scan
-/// waits the whole pass out and no pass is cut.
-#[test]
-fn a_pass_the_writer_wants_its_upkeep_back_from_yields_at_its_next_step() {
-    let run = |name: &str, yields: bool| {
-        let d = scratch(name);
-        let mut db = Db::create(
-            &d,
-            Options {
-                upkeep: supdb::Upkeep::Background(1),
-                upkeep_yields: yields,
-                partition_bytes: Some(256 << 10),
-                seal_max_pct: 0,
-                ..common::options()
-            },
-        )
-        .unwrap();
-        let keys = 100_000u32;
-        let key = |k: u32| format!("key-{k:06}").into_bytes();
-        let mut want: HashMap<u32, &str> = HashMap::new();
-        for k in 0..keys {
-            db.append(&key(k), b"0");
-        }
-        db.commit().unwrap();
-        db.flush().unwrap();
-        assert!(db.levels().0 > 0, "partitions for the forms to hang on");
-        let check = |db: &Reader, want: &HashMap<u32, &str>, when: &str| {
-            let mut seen = 0u32;
-            db.scan(
-                &key(0),
-                keys as usize,
-                kv(&mut |k, v| {
-                    let kn: u32 = std::str::from_utf8(&k[4..]).unwrap().parse().unwrap();
-                    let expect = want.get(&kn).copied().unwrap_or("0");
-                    assert_eq!(std::str::from_utf8(v).unwrap(), expect, "key {kn} {when}");
-                    seen += 1;
-                }),
-            )
-            .unwrap();
-            assert_eq!(seen, keys, "every key {when}");
-        };
-        // Reads around, and the forms a scan leaves.
-        check(&db, &want, "before the burst");
-        // The thread's next pass holds inside, pinned, until released.
-        db.hold_upkeep_pinned(true);
-        let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        for _ in 0..60_000 {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            let k = (x % keys as u64) as u32;
-            db.put(&key(k), b"b");
-            want.insert(k, "b");
-        }
-        db.commit().unwrap();
-        wait_for("the pass began", || db.upkeep_holding());
-        // Released as the scan asks for the upkeep: the pass runs on into
-        // the burst's sixty thousand writes with the writer wanting it.
-        db.hold_upkeep_pinned(false);
-        check(&db, &want, "after the burst");
-        let c = db.upkeep_counts();
-        let h = db.reader().unwrap();
-        check(&h, &want, "through a handle after the burst");
-        // Passes cut short, and the microseconds the writer waited.
-        (c[8], c[3])
-    };
-    let (cut_on, wait_on) = run("pass-yield-on", true);
-    let (cut_off, wait_off) = run("pass-yield-off", false);
-    eprintln!("yield: cut {cut_on} waited {wait_on} us; whole: cut {cut_off} waited {wait_off} us");
-    assert!(
-        cut_on >= 1,
-        "the pass gave the upkeep back at a step: cut {cut_on}, waited {wait_on} us"
-    );
-    assert_eq!(
-        cut_off, 0,
-        "without the yield no pass is cut: waited {wait_off} us"
-    );
-}
-
-/// Where a pass yields (`Options::upkeep_yields`), a key written in a table
+/// A key written in a table
 /// frozen since and again in the live one is filed in that order: a scan
 /// answers its newest value, as a get does. Five thousand puts are frozen
 /// with no pass over them, the last thousand made again in the live table,
 /// and the thread's pass files the two together.
 #[test]
-fn a_pass_that_yields_files_a_frozen_tables_writes_before_the_live_ones() {
-    for yields in [true, false] {
-        let mut db = Db::create(
-            &scratch("yield-order"),
-            Options {
-                upkeep: supdb::Upkeep::Background(1),
-                upkeep_yields: yields,
-                sync: supdb::SyncPolicy::Explicit,
-                partition_bytes: Some(256 << 10),
-                seal_max_pct: 0,
-                ..common::options()
-            },
-        )
-        .unwrap();
-        let mut m = ScanModel::default();
-        let key = |k: u32| format!("key-{k:06}");
-        for k in 0..20_000 {
-            m.append(&mut db, &key(k), "0");
-        }
-        db.commit().unwrap();
-        db.flush().unwrap();
-        db.settle().unwrap();
-        m.flushed();
-        m.append(&mut db, &key(0), "1");
-        db.commit().unwrap();
-        m.check_one(&db, b"", usize::MAX, "the forms made");
-        let h = db.reader().unwrap();
-        m.check_one(&h, b"", usize::MAX, "the handle's");
-        // The writes' passes wait until both tables hold them, and the
-        // frozen table stays one a read sees.
-        db.hold_seal_landing(true);
-        db.hold_upkeep_pass(true);
-        // Scattered over the partitions, each key once.
-        let keys: Vec<u32> = (0..5000).map(|i| (i * 7919) % 20_000).collect();
-        for &k in &keys {
-            m.delete(&mut db, &key(k));
-            m.append(&mut db, &key(k), "old");
-        }
-        db.commit().unwrap();
-        wait_for("the pass at its hold", || db.upkeep_holding());
-        db.seal().unwrap();
-        for &k in keys.iter().rev().take(1000) {
-            m.delete(&mut db, &key(k));
-            m.append(&mut db, &key(k), "new");
-        }
-        db.commit().unwrap();
-        // The pass that waited ends at once, the table it was lent for no
-        // longer the live one; the next commit worth a wake files what both
-        // hold.
-        let before = db.upkeep_counts();
-        db.hold_upkeep_pass(false);
-        wait_for("the held pass", || db.upkeep_counts()[0] > before[0]);
-        for k in 0..300 {
-            m.append(&mut db, &key(k), "2");
-        }
-        db.commit().unwrap();
-        wait_for("the pass that files", || {
-            let c = db.upkeep_counts();
-            c[0] - c[7] > before[0] - before[7]
-        });
-        let what = format!("yields {yields}");
-        m.check_one(&h, b"", usize::MAX, &what);
-        m.check_one(&db, b"", usize::MAX, &what);
-        db.hold_seal_landing(false);
-        drop(h);
-    }
-}
-
-/// A pass that yields settles a frozen table's writes a step at a time, and
-/// one cut inside them leaves the rest to the writer, still ahead of the
-/// live table's: a key written in both reads as its newer write, whoever
-/// settles it. The thread's pass waits inside until the scan asks for the
-/// upkeep, so it is cut after its first step.
-#[test]
-fn a_pass_cut_inside_a_frozen_tables_writes_leaves_the_rest_owed() {
+fn a_pass_files_a_frozen_tables_writes_before_the_live_ones() {
     let mut db = Db::create(
-        &scratch("yield-cut"),
+        &scratch("yield-order"),
         Options {
             upkeep: supdb::Upkeep::Background(1),
-            upkeep_yields: true,
             sync: supdb::SyncPolicy::Explicit,
             partition_bytes: Some(256 << 10),
             seal_max_pct: 0,
@@ -2259,16 +2100,17 @@ fn a_pass_cut_inside_a_frozen_tables_writes_leaves_the_rest_owed() {
     m.check_one(&db, b"", usize::MAX, "the forms made");
     let h = db.reader().unwrap();
     m.check_one(&h, b"", usize::MAX, "the handle's");
+    // The writes' passes wait until both tables hold them, and the
+    // frozen table stays one a read sees.
     db.hold_seal_landing(true);
     db.hold_upkeep_pass(true);
+    // Scattered over the partitions, each key once.
     let keys: Vec<u32> = (0..5000).map(|i| (i * 7919) % 20_000).collect();
     for &k in &keys {
         m.delete(&mut db, &key(k));
         m.append(&mut db, &key(k), "old");
     }
     db.commit().unwrap();
-    // The thread has this commit's hand-over, and not the next one's, before
-    // the table it is about is frozen.
     wait_for("the pass at its hold", || db.upkeep_holding());
     db.seal().unwrap();
     for &k in keys.iter().rev().take(1000) {
@@ -2276,31 +2118,22 @@ fn a_pass_cut_inside_a_frozen_tables_writes_leaves_the_rest_owed() {
         m.append(&mut db, &key(k), "new");
     }
     db.commit().unwrap();
-    assert_eq!(db.frozen_tables(), 1);
-    // The pass that waited finds another table live and ends.
+    // The pass that waited ends at once, the table it was lent for no
+    // longer the live one; the next commit worth a wake files what both
+    // hold.
     let before = db.upkeep_counts();
-    db.hold_upkeep_unwanted(true);
     db.hold_upkeep_pass(false);
-    wait_for("the held pass", || db.upkeep_counts()[7] > before[7]);
+    wait_for("the held pass", || db.upkeep_counts()[0] > before[0]);
     for k in 0..300 {
         m.append(&mut db, &key(k), "2");
     }
     db.commit().unwrap();
-    wait_for("the pass that files", || db.upkeep_holding());
-    m.check_one(&db, b"", usize::MAX, "the writer");
-    let c = db.upkeep_counts();
-    assert_eq!(c[8] - before[8], 1, "cut once: {before:?} {c:?}");
-    db.hold_upkeep_unwanted(false);
-    m.check_one(&h, b"", usize::MAX, "the handle");
-    // The rest was the writer's to file, and the thread's next pass reads the
-    // live log again.
-    let _spins = Watchdog::arm("the pass after the cut one never ended");
-    for k in 300..600 {
-        m.append(&mut db, &key(k), "3");
-    }
-    db.commit().unwrap();
-    wait_for("the pass after it", || db.upkeep_counts()[0] > c[0]);
-    m.check_one(&db, b"", usize::MAX, "the writer, after another pass");
+    wait_for("the pass that files", || {
+        let c = db.upkeep_counts();
+        c[0] - c[7] > before[0] - before[7]
+    });
+    m.check_one(&h, b"", usize::MAX, "after the pass");
+    m.check_one(&db, b"", usize::MAX, "after the pass");
     db.hold_seal_landing(false);
     drop(h);
 }
@@ -2388,8 +2221,7 @@ fn the_builder_ahead_leaves_the_partitions_whose_pages_are_not_in_memory() {
 /// inside until the scan asks for the upkeep, so the pass settles the
 /// burst whole and begins its fill -- a form for every block of the store
 /// -- with the writer wanting it, and the scan reads every key as written.
-/// The fill stops at a block and the pass is whole, since the fill's yield
-/// is not the pass's (`upkeep_yields`).
+/// The fill stops at a block.
 #[test]
 fn a_fill_the_writer_wants_its_upkeep_back_from_stops_at_its_next_block() {
     const KEYS: u32 = 300_000;
@@ -2458,22 +2290,17 @@ fn a_fill_the_writer_wants_its_upkeep_back_from_stops_at_its_next_block() {
             let s = db.stats();
             (s.pass_us, s.fill_walked, s.fill_passes, s.fill_cuts)
         };
-        let c = db.upkeep_counts();
         let h = db.reader().unwrap();
         check(&h, &want, "through a handle after the burst");
-        // Fills cut for the writer, the blocks the fill walked, its builds'
-        // microseconds, and the passes cut short.
-        (cuts, walked, steps[3], c[8])
+        // Fills cut for the writer, the blocks the fill walked, and its
+        // builds' microseconds.
+        (cuts, walked, steps[3])
     };
-    let (cuts, walked, build, short) = run("fill-yield");
+    let (cuts, walked, build) = run("fill-yield");
     eprintln!("fill yield: cut {cuts} walked {walked} built {build} us");
     assert!(
         cuts >= 1,
         "the fill stopped at a block for the writer: cut {cuts}, walked {walked}"
-    );
-    assert_eq!(
-        short, 0,
-        "the pass is not cut short: the fill's yield is not the pass's"
     );
 }
 

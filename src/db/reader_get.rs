@@ -4461,17 +4461,8 @@ impl Reader {
             }
         }
         let mem = &st.mem;
-        let mut n = mem.log_end(self.log_bound.get());
+        let n = mem.log_end(self.log_bound.get());
         let seen = self.fs().log_seen.get();
-        // In steps (`FormsState::yield_step`) where the pass yields
-        // (`Options::upkeep_yields`): the caller settles each step before
-        // it reads the next, and asks between them whether the writer
-        // wants its upkeep back. A step is not a short pass.
-        if self.understudy && self.opts.upkeep_yields {
-            let step = self.fs().yield_step.get();
-            debug_assert_eq!(step == 0, !self.fs().pending_frozen.borrow().is_empty());
-            n = n.min(seen.saturating_add(step));
-        }
         if seen == n {
             debug_assert!(
                 moved || self.fs().pending.borrow().is_empty(),

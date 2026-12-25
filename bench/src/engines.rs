@@ -1017,9 +1017,6 @@ pub struct Supdb {
     /// a quarter of the default's fresh pages for the piece buffer.
     /// `supdb-piece256`, and `supdb-ingestpiece256` buffered.
     piece256: bool,
-    /// A pass on the upkeep thread gives the writer its upkeep back at
-    /// its next step, `Options::upkeep_yields` on. `supdb-passyield`.
-    passyield: bool,
     /// A raw partition's settle filing a written key by the ordered index's
     /// samples, its cut left for the build (`Options::settle_lazy_raw` on).
     /// `supdb-settlelazyraw`.
@@ -1606,9 +1603,6 @@ struct Policy {
     /// a quarter of the default's fresh pages for the piece buffer.
     /// `supdb-piece256`, and `supdb-ingestpiece256` buffered.
     piece256: bool,
-    /// A pass on the upkeep thread gives the writer its upkeep back at
-    /// its next step, `Options::upkeep_yields` on. `supdb-passyield`.
-    passyield: bool,
     /// A raw partition's settle filing a written key by the ordered index's
     /// samples, its cut left for the build (`Options::settle_lazy_raw` on).
     /// `supdb-settlelazyraw`.
@@ -1972,7 +1966,6 @@ impl Default for Policy {
             nosweep: false,
             manifestpending: false,
             piece256: false,
-            passyield: false,
             settlelazyraw: false,
             rewarmtrim: false,
             zrewarmturn: None,
@@ -3733,17 +3726,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` whose upkeep passes yield to the writer at their next step.
-    pub fn create_passyield(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                passyield: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` whose settle files a raw partition's written key by the
     /// ordered index's samples (`Options::settle_lazy_raw` on).
     pub fn create_settlelazyraw(path: &Path) -> Res<Supdb> {
@@ -4516,7 +4498,6 @@ impl Supdb {
             nosweep,
             manifestpending,
             piece256,
-            passyield,
             settlelazyraw,
             rewarmtrim,
             zrewarmturn,
@@ -4722,7 +4703,6 @@ impl Supdb {
             forms_fit_shed: !noshed,
             forms_fit_sweep: !nosweep,
             manifest_pending: manifestpending,
-            upkeep_yields: passyield,
             settle_lazy_raw: settlelazyraw,
             zpages_rewarm_trims: rewarmtrim,
             zpages_rewarm_every_turn: zrewarmturn
@@ -5045,7 +5025,6 @@ impl Supdb {
             nosweep,
             manifestpending,
             piece256,
-            passyield,
             settlelazyraw,
             rewarmtrim,
             zrewarmturn,
@@ -6363,9 +6342,6 @@ impl Engine for Supdb {
                 "supdb-ingestpiece256"
             };
         }
-        if self.passyield {
-            return "supdb-passyield";
-        }
         if self.settlelazyraw {
             return "supdb-settlelazyraw";
         }
@@ -6740,10 +6716,7 @@ impl Engine for Supdb {
             ("cache_bindings", st.reader.cache_bindings as f64),
             ("cache_growths", st.reader.cache_growths as f64),
             ("cache_cuts", st.reader.cache_cuts as f64),
-            (
-                "cache_cuts_returned",
-                st.reader.cache_cuts_returned as f64,
-            ),
+            ("cache_cuts_returned", st.reader.cache_cuts_returned as f64),
             ("cache_copies_grants", st.reader.cache_copies_grants as f64),
             (
                 "cache_copies_revokes",
@@ -6902,7 +6875,7 @@ impl Engine for Supdb {
             ("forms_rebased", st.forms_rebased as f64),
             ("forms_recut", st.forms_recut as f64),
             ("deltas_recut", st.deltas_recut as f64),
-            ("pin_barriers", uk[10] as f64),
+            ("pin_barriers", uk[8] as f64),
             // Point reads of a partition answered through its ordered
             // index, and the ones that left it for the hash: the writer's
             // own handle's (`Db::ord_point_reads`), so the arm that reads
@@ -9783,7 +9756,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cache256tofitnosweep"
         | "supdb-manifestpending"
         | "supdb-piece256"
-        | "supdb-passyield"
         | "supdb-settlelazyraw"
         | "supdb-rewarmtrim"
         | "supdb-zrewarmturn"
@@ -11037,7 +11009,6 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestmanifestpending" => supdb_arm(Supdb::create_ingest_manifestpending, dir)?,
         "supdb-piece256" => supdb_arm(Supdb::create_piece256, dir)?,
         "supdb-ingestpiece256" => supdb_arm(Supdb::create_ingest_piece256, dir)?,
-        "supdb-passyield" => supdb_arm(Supdb::create_passyield, dir)?,
         "supdb-settlelazyraw" => supdb_arm(Supdb::create_settlelazyraw, dir)?,
         "supdb-rewarmtrim" => supdb_arm(Supdb::create_rewarmtrim, dir)?,
         "supdb-zrewarmturn" => supdb_arm(Supdb::create_zrewarmturn, dir)?,

@@ -273,7 +273,6 @@ src/db.rs	impl Reader::fn grow_auto_budget	3	untested
 src/db.rs	impl Reader::fn hold_readable_landing_from_handle	3	untested
 src/db.rs	impl Reader::fn part_cut_z	3	untested
 src/db.rs	impl Reader::fn scan_tick	3	untested
-src/db.rs	impl Reader::fn settle_pending_more	3	untested
 src/db.rs	impl Reader::fn shed	3	race	1 by scripts/check.sh cover at b260e6fd0, 3 at 8dd4d4fbf, the function the same in both and no test taken away between: held at the larger until a test holds the state
 src/db.rs	impl Reader::fn snapshot_refused	3	untested
 src/db.rs	impl Reader::fn snapshot_stands	3	race	2 by scripts/check.sh cover at b260e6fd0, 3 at 8dd4d4fbf, the function the same in both and no test taken away between: held at the larger until a test holds the state
