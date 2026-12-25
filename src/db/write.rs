@@ -3936,4 +3936,3 @@ impl Db {
         }
     }
 }
-// The engine against itself: this line is all that differs.
