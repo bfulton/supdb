@@ -28394,9 +28394,16 @@ fn a_scan_inside_a_scans_callback_moves_no_forms() {
 /// lives; back in core they are taken back at the next scan. Every scan
 /// answers as the model through every switch, with writes committed
 /// between the scans, through the writer and through a handle.
+/// Under an upkeep on the thread and one at the commit alike.
 #[test]
 fn scans_that_meet_their_blocks_once_out_of_core_keep_no_forms() {
-    let d = scratch("forms-off-unreused");
+    for upkeep in [supdb::Upkeep::Background(1), supdb::Upkeep::Inline] {
+        scans_that_meet_their_blocks_once_keep_no_forms_under(upkeep);
+    }
+}
+
+fn scans_that_meet_their_blocks_once_keep_no_forms_under(upkeep: supdb::Upkeep) {
+    let d = scratch(&format!("forms-off-unreused-{upkeep:?}"));
     let mut db = Db::create(
         &d,
         Options {
@@ -28404,6 +28411,7 @@ fn scans_that_meet_their_blocks_once_out_of_core_keep_no_forms() {
             scan_forms_off_window: 32,
             scan_forms_off_ghost_bits: 6,
             zpages: supdb::ZPages::Off,
+            upkeep,
             partition_bytes: Some(256 << 10),
             ..common::options()
         },
@@ -28504,7 +28512,7 @@ fn scans_that_meet_their_blocks_once_out_of_core_keep_no_forms() {
     assert_eq!(
         after[1],
         before[1] + 1,
-        "taken back for the handle: {after:?}"
+        "{upkeep:?}: taken back for the handle: {after:?}"
     );
     for i in 0..128 {
         check(
