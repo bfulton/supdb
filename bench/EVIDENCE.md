@@ -514,16 +514,16 @@ at `eee5b8bc`). With the size from which glibc maps held at a new process's
 read 0.11-0.21 in sixty samples.
 
 In a process of its own the open does not depend on what else the run holds.
-The same two commands at `09bd4e4` both read 0.15 ms, forty samples each from
-0.09 to 0.24. supdb's warm opens read there 0.92 to 1.19 of what they read in
-the pass's process, by arm, load and size. A first read costs more, since the
-new process has run none of the engine's code: supdb's 1.3 to 2.5 times as
-much, LMDB's 0.9 to 1.4.
+The same two commands at the commit that brought `bench reopen` both read
+0.15 ms, forty samples each from 0.09 to 0.24. supdb's warm opens read there
+0.92 to 1.19 of what they read in the pass's process, by arm, load and size.
+A first read costs more, since the new process has run none of the engine's
+code: supdb's 1.3 to 2.5 times as much, LMDB's 0.9 to 1.4.
 
 A cold open is of a copy of what the kill left. A copy of the store after its
 warm open has recovered it leaves less to do: at `eee5b8bc`, which opened such
-copies, RocksDB's cold open read 0.21 to 0.41 of what it reads at `09bd4e4`,
-and supdb's after an ordered load 0.55 to 0.68 (the command of six arms).
+copies, RocksDB's cold open read 0.21 to 0.41 of what it reads with it, and
+supdb's after an ordered load 0.55 to 0.68 (the command of six arms).
 
 ## The gates
 
