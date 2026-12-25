@@ -4127,7 +4127,7 @@ impl Shared {
     }
 
     /// Whether the store last advised its segment mappings for reads far
-    /// apart (`Reader::advise_open`).
+    /// apart (`Reader::advise`).
     #[inline(always)]
     pub(super) fn advised_far(&self) -> bool {
         self.advice.load(AtomicOrdering::Relaxed) & ADVICE_FAR != 0

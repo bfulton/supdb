@@ -6187,7 +6187,7 @@ impl Blob<crate::bytes::MmapBytes> {
     /// verifies a piece before it lends it: what a background verify does
     /// so that a reader returns to the plain mapping without waiting for
     /// reads to touch every piece. The pieces are taken `per_ask` at a
-    /// time, each run's span asked of the kernel (`WILLNEED`) once, where
+    /// time, each run's span asked of the kernel (`MADV_WILLNEED`) once, where
     /// its pages are not resident, just before the walk touches it. The
     /// touch that follows reads whatever the kernel did not: the read an
     /// ask starts lands after the call returns, so a count of the span's
