@@ -1450,10 +1450,8 @@ macro_rules! walk_fixed {
             let Ok(h) = <&[u8; 4]>::try_from(h) else {
                 break;
             };
-            // The key's length and the count out of one load.
-            let h = u32::from_le_bytes(*h);
-            let klen = (h & 0xffff) as usize;
-            let n = (h >> 16) as u16;
+            let klen = u16::from_le_bytes([h[0], h[1]]) as usize;
+            let n = u16::from_le_bytes([h[2], h[3]]);
             let key_at = $off + 4;
             // The key's length rounded and not the place, as `parse_record`
             // has it: a record at no multiple of four is read alike.
