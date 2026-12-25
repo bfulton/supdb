@@ -33168,6 +33168,9 @@ fn a_damaged_slot_of_a_piece_beside_a_delete_answers_no_older_value() {
         let d = scratch("slot-beside-delete");
         let opts = Options {
             key_check: supdb::KeyCheck::Never,
+            // Under a seed that gives the damaged slot's tag to the deleted
+            // key as well, its own count meets that slot and is damage.
+            hash_seed: Some([1, 2]),
             // The test damages a segment by its name.
             ..common::files(Options::default())
         };
@@ -33209,16 +33212,25 @@ fn a_damaged_slot_of_a_piece_beside_a_delete_answers_no_older_value() {
         // another key's tag may be the same.
         let recs = key_off + hdr.recs_off;
         let slots = key_off + hdr.hash_off;
-        let mut damaged = 0;
+        let (mut damaged, mut tags) = (0, Vec::new());
         for at in (slots..slots + hdr.hash_cap * 8).step_by(8) {
             let was = u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
             let (tag, rec) = (was >> 56 << 56, was as u32 as usize);
+            if was != 0 && b[recs + rec + 4..].starts_with(b"key-00100") {
+                tags.push(tag);
+            }
             if was != 0 && b[recs + rec + 4..].starts_with(key) {
+                tags.push(tag);
                 b[at..at + 8].copy_from_slice(&(tag | 0xffff_fff0).to_le_bytes());
                 damaged += 1;
             }
         }
         assert_eq!(damaged, 1, "premise: the key's slot damaged");
+        assert_eq!(tags.len(), 1 + usize::from(with_delete), "premise: tags");
+        assert!(
+            !with_delete || tags[0] != tags[1],
+            "premise: one tag for both"
+        );
         std::fs::write(&path, &b).unwrap();
         let db = Db::open(&d, opts).unwrap();
         assert_eq!(db.levels().1, 1, "premise: the piece stands");
