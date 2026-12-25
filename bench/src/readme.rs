@@ -522,6 +522,24 @@ fn allocated(rows: &[Row]) -> String {
     }
 }
 
+/// That the bytes written are of the ordered load alone, where the rows count
+/// them of no other workload; nothing where they do, or count none.
+fn written_of(rows: &[Row]) -> String {
+    let of: BTreeSet<&str> = rows
+        .iter()
+        .flat_map(|r| &r.measurements)
+        .filter(|m| m.quantity == "device_bytes_per_byte")
+        .map(|m| m.workload.as_str())
+        .collect();
+    if of != BTreeSet::from(["load"]) {
+        return String::new();
+    }
+    "\n\nThe ordered load is the only one whose bytes written these rows count. For the shuffled \
+     load and random updates, [pairings beside \
+     RocksDB](docs/measurements.md#bytes-the-device-writes-beside-rocksdb) do."
+        .into()
+}
+
 /// The most memory a store of Supdb's that is counted keeps for a held
 /// snapshot, as a factor of the bytes stored, which is no cell; nothing where
 /// it keeps none or a competitor keeps as much.
@@ -3123,7 +3141,7 @@ pub fn said(rows: &[Row], of: &Beside) -> Result<Vec<Said>, String> {
         one("what a cell rests on", brief(rows, &cells)?),
         one(
             "what it loses",
-            loses(&cells)? + &allocated(rows) + &kept_in_memory(rows),
+            loses(&cells)? + &allocated(rows) + &written_of(rows) + &kept_in_memory(rows),
         ),
         one("the caches beside each other", cache_short),
         one("what a choice is worth", selection(rows)?),
@@ -5851,6 +5869,19 @@ mod tests {
         new.utc = HELD_BYTES_FROM.into();
         assert_eq!(by_what_it_allocated(std::slice::from_ref(&new)), 0);
         assert_eq!(allocated(&[new]), "");
+    }
+
+    #[test]
+    fn the_bytes_written_are_said_to_be_the_ordered_loads_while_no_other_is_counted() {
+        let of = |workloads: &[&'static str]| {
+            let of = workloads.iter();
+            let of = of.map(|w| ("supdb", Durable, *w, "device_bytes_per_byte", 10_000, 1.0));
+            written_of(&[row(&of.collect::<Vec<_>>())])
+        };
+        assert!(of(&["load"]).contains("the only one"));
+        assert_eq!(of(&["load", "load-shuffled"]), "");
+        assert_eq!(of(&["load-shuffled"]), "");
+        assert_eq!(of(&[]), "");
     }
 
     /// A row under a limit says so of a RocksDB that stands and was opened

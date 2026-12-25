@@ -155,6 +155,8 @@ These are the kinds of cell it loses more than half of, and the rates and latenc
 
 RocksDB's stored bytes hold the 4 MiB it allocates for its manifest and gives back when it closes. Without them it would be ahead in 6 more cells.
 
+The ordered load is the only one whose bytes written these rows count. For the shuffled load and random updates, [pairings beside RocksDB](docs/measurements.md#bytes-the-device-writes-beside-rocksdb) do.
+
 In no count is the memory a held snapshot makes it keep: up to 2.4 bytes for each byte stored, where a competitor kept at most 0.007.
 
 <!-- /printed -->

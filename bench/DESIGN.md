@@ -236,6 +236,10 @@ keys are the row's. They read an engine whose application batches its writes.
   so the hot keys are spread over the store, and its latest distribution for
   D. It runs on the store the first family and `scan-mixed` leave.
 
+In D and E of both, each new key takes the number after the greatest. Over
+numbered keys, the default, it so lands above every other key, the shape an
+append path serves. Under `--keys ids` it falls among the loaded ones.
+
 A mix named alone, as *mix A* or *the scrambled A*, is of the second family.
 *Mix A with adjacent hot keys*, or *the plain A*, is of the first.
 

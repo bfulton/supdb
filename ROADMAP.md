@@ -281,8 +281,8 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   when an arm runs it in the bounded roster, or a pairing says why not.
 - **The shuffled load's bytes, written and kept.** The suite counts the bytes
   the shuffled load writes (`load-shuffled device_bytes_per_byte`) and no
-  committed row holds them; [`docs/design.md`](docs/design.md) gives a model
-  of them alone. Bytes on disk are read after the ordered load alone, where
+  committed row holds them; [`docs/design.md`](docs/design.md#amplification)
+  gives a model, and the pairings that counted the bytes. Bytes on disk are read after the ordered load alone, where
   LMDB fills its pages. Done when a full row has both for every engine, the
   model beside the first.
 - **Latency past one quantity.** The full rows carry the p50, p99 and p99.9 of
