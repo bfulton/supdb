@@ -716,6 +716,78 @@ fn a_writer_that_never_pauses_is_held_for_a_part_of_the_time() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A small batch with a scan before it is lent where the thread has an earlier
+/// one still to file (`Db::hand_over_upkeep`): settled at the commit, it would
+/// wait for the pass in flight and settle all that the thread was lent.
+#[test]
+fn a_small_batch_waits_for_no_pass_in_flight() {
+    const KEYS: u32 = 20_000;
+    let (d, db, h) = paced("small-lent", KEYS, 1, false);
+    drop(h);
+    drop(db);
+    let opts = Options {
+        upkeep: Upkeep::Background(1),
+        sync: SyncPolicy::Explicit,
+        seal_max_pct: 0,
+        ..Options::default()
+    };
+    let mut db = Db::open(&d, opts).unwrap();
+    let h = db.reader().unwrap();
+    let shared = db.shared.clone();
+    let count = |c: &std::sync::atomic::AtomicU64| c.load(AtomicOrdering::Relaxed);
+    // With the thread caught up it is settled here, once the scans have the
+    // store's forms made.
+    let small = |db: &mut Db, v| {
+        assert!(100 < UPKEEP_WAKE_WRITES, "the premise: a small batch");
+        let at = count(&shared.settle_gathered);
+        paced_batch(db, KEYS, 100, 0, v);
+        db.commit().unwrap();
+        count(&shared.settle_gathered) - at
+    };
+    let mut here = 0;
+    for _ in 0..8 {
+        whole_count(&h, b'c');
+        db.settle().unwrap();
+        here = small(&mut db, b'c');
+    }
+    assert_eq!(here, 100, "a small batch is settled here");
+    // Behind: a burst's batch in the thread's hands, its pass held.
+    db.hold_upkeep_pass(true);
+    let began = count(&shared.upkeep.begun);
+    paced_batch(&mut db, KEYS, 2_000, 0, b'd');
+    db.commit().unwrap();
+    shared.upkeep.wake();
+    crate::bytes::wait_for("the pass is in flight", || {
+        count(&shared.upkeep.begun) > began
+    });
+    // A wait with no end is given one, past which the test fails.
+    let over = shared.clone();
+    let (ends, ended) = std::sync::mpsc::channel::<()>();
+    let end = std::thread::spawn(move || {
+        let _ = ended.recv_timeout(std::time::Duration::from_secs(20));
+        Db::set_hold_bit(&over.upkeep_hold_at, 1, false);
+    });
+    assert_eq!(whole_count(&h, b'd'), (KEYS, 2_000));
+    let takes = count(&shared.upkeep.takes);
+    assert_eq!(
+        small(&mut db, b'e'),
+        0,
+        "a commit settled the thread's batch"
+    );
+    assert_eq!(
+        count(&shared.upkeep.takes),
+        takes,
+        "it took the upkeep back"
+    );
+    drop(ends);
+    end.join().unwrap();
+    db.settle().unwrap();
+    assert_eq!(whole_count(&h, b'e'), (KEYS, 100));
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The bounds a landing leaves (`TableBounds::keep_last`): the last bases',
 /// at the front and none past them, and nothing to keep where the snapshot
 /// has more bases than were walked.
