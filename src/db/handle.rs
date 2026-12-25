@@ -889,7 +889,9 @@ pub(super) struct FormsState {
     /// The writes over forms a settle may still resolve to their cuts, for a
     /// caller's handle out of core: past them the form is dropped
     /// (`Reader::lazy_block`, `HANDLE_EXACT_MOST`), counted from the settle's
-    /// start (`Reader::settle_moved`). `u32::MAX` is no bound.
+    /// start (`Reader::settle_moved`), or from where its faults say that the
+    /// records are not in memory (`Reader::resolves_fault`). `u32::MAX` is no
+    /// bound.
     pub(super) exact_left: std::cell::Cell<u32>,
     /// Forms dropped for a write whose cut was left unresolved.
     pub(super) uncut_dropped: std::cell::Cell<u64>,
