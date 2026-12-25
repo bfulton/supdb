@@ -2016,7 +2016,7 @@ impl Reader {
             Ok(u64::from(v.is_some()))
         };
         let (segs, mem) = (&st.segs, &*st.mem);
-        let mem_empty = BELOW || mem.is_empty();
+        let mem_empty = BELOW || mem.holds_none();
         let kw = Reader::table_word(st, mem_empty, key);
         let np = segs.partition_point(|s| s.level > 0);
         let at = st.part_of(key);
