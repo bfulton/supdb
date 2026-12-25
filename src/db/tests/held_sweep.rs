@@ -313,6 +313,14 @@ fn a_pin_with_an_end_answers_for_the_list_it_was_read_beside() {
     list.push(4, 12, 5);
     assert_eq!((sweep(), sweep(), list.len()), (1, 0, 1));
 
+    // The later birth is asked of whichever way the two were retired.
+    list.push(2, 13, 8);
+    assert_eq!((sweep(), sweep(), list.len()), (2, 0, 2));
+    rd.slots[a].upto.store(3, AtomicOrdering::SeqCst);
+    assert!(!rd.blocks(&list), "an end short of the one retired first");
+    rd.slots[a].upto.store(6, AtomicOrdering::SeqCst);
+    assert_eq!(list.take_back(&rd, 2, |&i| i == 8), Some(8));
+
     // An end moved short of what it held.
     rd.slots[a].upto.store(3, AtomicOrdering::SeqCst);
     assert!(!rd.blocks(&list), "an end short of the item");
