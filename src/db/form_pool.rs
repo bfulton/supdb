@@ -1150,7 +1150,7 @@ mod tests {
                 _ => (6 << 10) + n / 8 % (250 << 10),
             };
             let mut b = FormBuf::with_capacity(size, &pool);
-            if n / 64 % 4 > 0 {
+            if !(n / 64).is_multiple_of(4) {
                 b.extend_from_slice(&vec![1; size]);
             }
             all.push(b);

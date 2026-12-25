@@ -200,7 +200,7 @@ fn held<T>(list: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 }
 
 /// Whether no thread holds any of `Live`'s lists.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn lists_are_free() -> bool {
     is_free(&LIVE) && is_free(&REFUSED) && is_free(&LENT)
 }
@@ -216,7 +216,7 @@ fn is_free<T>(list: &Mutex<T>) -> bool {
 pub(crate) static WAITED_FOR: AtomicUsize = AtomicUsize::new(0);
 
 /// `WAITED_FOR` of `REFUSED`, `LIVE` and `LENT`.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn lists_at() -> [usize; 3] {
     [
         &REFUSED as *const _ as usize,
@@ -324,7 +324,14 @@ pub(crate) fn forms_paged(bytes: isize) -> usize {
 pub(crate) struct Lent {
     at: usize,
     len: usize,
-    #[cfg_attr(not(any(feature = "cipher", test)), allow(dead_code))] // `coming_bytes` alone asks
+    // `coming_bytes` alone asks.
+    #[cfg_attr(
+        not(any(
+            feature = "cipher",
+            all(test, target_os = "linux", target_env = "gnu", not(supdb_emulated))
+        )),
+        allow(dead_code)
+    )]
     buffer: bool,
 }
 
@@ -437,6 +444,7 @@ pub(crate) fn alloc(len: usize, zeroed: bool, mapped: bool) -> std::io::Result<*
 }
 
 /// A mapping of `len` bytes, counted and on no list yet.
+#[inline(always)]
 fn mapping(len: usize) -> std::io::Result<*mut u8> {
     let p = match take_refused(len) {
         Some(p) => p,
@@ -614,6 +622,7 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
 ///
 /// # Safety
 /// As `free`, of a mapping of `map`'s.
+#[inline(always)]
 unsafe fn let_go(p: *mut u8, len: usize) {
     // SAFETY: mapped by `map` with this length.
     if !unsafe { unmap(p, len) } {

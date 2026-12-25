@@ -953,9 +953,9 @@ scan_at_probe::scans
 +land: supdb::db::Reader::abandon_forms 0.0009
 # What the store holds is summed with its forms' pool, whose blocks nobody has
 # are asked of each class: at a reading of the memory's budget, and at no key.
-+land: supdb::db::Shared::budget_of 0.145
-+land_many: supdb::db::Shared::budget_of 0.301
-+load_buffered: supdb::db::Shared::budget_of 0.184
++land: supdb::db::Shared::budget_of 0.145 adds
++land_many: supdb::db::Shared::budget_of 0.301 adds
++load_buffered: supdb::db::Shared::budget_of 0.184 adds
 +load_durable: supdb::db::Shared::budget_of 0.0232
 +merge: supdb::db::Shared::budget_of 0.0607
 +work: supdb::db::Shared::budget_of 0.0232
@@ -966,28 +966,28 @@ scan_at_probe::scans
 +merge: merge_walk::main 0.501
 # glibc's own upkeep of its free lists, which follows the heap that is left
 # without the forms' buffers in it, and the seal's thread beside it.
-+land_many: malloc_consolidate 33.4
-+land_many: supdb::db::State::carry_published 0.0912
-+land_many: unlink_chunk.isra.0 9.46
++land_many: malloc_consolidate 33.4 adds
++land_many: supdb::db::State::carry_published 0.0912 adds
++land_many: unlink_chunk.isra.0 9.46 adds
 # A form's buffers are blocks of the store's own pool, once a buffer:
 # a block's class found, its stack popped or pushed under a lock, and
 # a mapping cut where it is dry. They took the allocator's arenas and their
 # locks, which a trim of it holds while it walks them.
 +land: alloc::raw_vec::RawVec::grow_one (over the engine) 0.000721
-+land: alloc::raw_vec::RawVec::grow_one 0.0024
-+land_many: alloc::raw_vec::RawVec::grow_one 0.00768
-+land: alloc::raw_vec::RawVecInner::finish_grow 0.00134
-+land_many: alloc::raw_vec::RawVecInner::finish_grow 0.00712
-+land: core::ptr::drop_glue (over the engine) 0.168
-+land_many: core::ptr::drop_glue (over the engine) 0.406
++land: alloc::raw_vec::RawVec::grow_one 0.0024 adds
++land_many: alloc::raw_vec::RawVec::grow_one 0.00768 adds
++land: alloc::raw_vec::RawVecInner::finish_grow 0.00134 adds
++land_many: alloc::raw_vec::RawVecInner::finish_grow 0.00712 adds
++land: core::ptr::drop_glue (over the engine) 0.168 adds
++land_many: core::ptr::drop_glue (over the engine) 0.406 adds
 +land: std::sync::once::Once::call_once_force::{closure#0} (over the engine) 0.0116
 +land_many: std::sync::once::Once::call_once_force::{closure#0} (over the engine) 0.0461
-+land: supdb::db::BuildCtx::built 0.0704
-+land_many: supdb::db::BuildCtx::built 0.164
-+land: supdb::db::BuildCtx::materialize 0.0784
-+land_many: supdb::db::BuildCtx::materialize 0.19
-+land: supdb::db::CopyBuild::new 0.36
-+land_many: supdb::db::CopyBuild::new 0.838
++land: supdb::db::BuildCtx::built 0.0704 adds
++land_many: supdb::db::BuildCtx::built 0.164 adds
++land: supdb::db::BuildCtx::materialize 0.0784 adds
++land_many: supdb::db::BuildCtx::materialize 0.19 adds
++land: supdb::db::CopyBuild::new 0.36 adds
++land_many: supdb::db::CopyBuild::new 0.838 adds
 +land: supdb::db::FormBuf::regrow 0.465
 +land_many: supdb::db::FormBuf::regrow 1.11
 +land: supdb::db::FormBuf::whose 0.333
@@ -1008,12 +1008,12 @@ scan_at_probe::scans
 +land_many: supdb::db::blocks::free 0.00912
 # A buffer's length is of 32 bits, widened at an append: an instruction in two
 # entries.
-+land: supdb::db::CopyBuild::push 0.5
-+land_many: supdb::db::CopyBuild::push 0.999
++land: supdb::db::CopyBuild::push 0.5 adds
++land_many: supdb::db::CopyBuild::push 0.999 adds
 # The carry of a commit's tables lets go of the forms it holds no more, whose
 # buffers are the pool's: compiled otherwise, a quarter of an instruction less
 # in `land`.
-+land_many: supdb::db::Reader::rebase_tables 0.293
++land_many: supdb::db::Reader::rebase_tables 0.293 adds
 # A cut or a seek that stops at a record that does not read says so, and its
 # caller answers the damage: a test a cut of a copied block. The start of a scan
 # through the block cache is laid otherwise for it, 8 fewer an operation in

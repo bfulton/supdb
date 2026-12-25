@@ -607,18 +607,36 @@ EOF
 red chill src/db.rs db::loom_models::a_forms_block_is_one_hands_at_a_time \
   "Causality violation" <<'EOF'
         idle.sort_unstable();
+        let (mut gone, mut left) = (Vec::with_capacity(idle.len()), Vec::new());
         for run in idle.chunk_by(|a, b| a + size == *b) {
-            pages(run[0], run.len() * size);
+            let to = match pages(run[0], run.len() * size) {
+                true => &mut gone,
+                false => &mut left,
+            };
+            to.extend_from_slice(run);
         }
         // The highest first, so that the lowest is the next taken.
-        idle.reverse();
-        self.with(|f| f.cold.extend_from_slice(&idle));
+        gone.reverse();
+        self.with(|f| {
+            f.cold.extend_from_slice(&gone);
+            left.iter().for_each(|&p| f.warm.push_front(p));
+        });
 =>
-        self.with(|f| f.cold.extend_from_slice(&idle));
         idle.sort_unstable();
+        self.with(|f| f.cold.extend_from_slice(&idle));
+        let (mut gone, mut left) = (Vec::with_capacity(idle.len()), Vec::new());
         for run in idle.chunk_by(|a, b| a + size == *b) {
-            pages(run[0], run.len() * size);
+            let to = match pages(run[0], run.len() * size) {
+                true => &mut gone,
+                false => &mut left,
+            };
+            to.extend_from_slice(run);
         }
+        // The highest first, so that the lowest is the next taken.
+        gone.reverse();
+        self.with(|f| {
+            left.iter().for_each(|&p| f.warm.push_front(p));
+        });
 EOF
 
 red slab src/db.rs db::loom_models::a_slab_is_given_up_or_taken_of_never_both \
