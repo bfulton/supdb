@@ -21207,6 +21207,9 @@ fn a_rollback_corrects_the_forms_that_took_its_batch() {
         }
         db.commit().unwrap();
         db.flush().unwrap();
+        // Waited for: a flush can answer before its partition is there, and
+        // a scan until then has no blocks to build.
+        assert_eq!(db.levels(), (1, 0), "{tag}: premise, a partition");
         for i in 0..500u32 {
             db.append(format!("p-{:05}", i * 16).as_bytes(), b"live");
         }
