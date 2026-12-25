@@ -28408,3 +28408,79 @@ fn an_ordered_index_out_of_order_is_built_again() {
         }
     }
 }
+
+/// An open that checks no key refuses a segment whose last record does not
+/// read, or whose first does not where every search takes the keys' common
+/// bytes from it, and leaves the directory as it was. Of keys with none in
+/// common the first is a lost record as any: the scans that come to it are
+/// refused and the others right. An open that finds a file to remove, which a
+/// crash leaves it, refuses for the first of those keys too: the search of a
+/// store it changes goes by both ends.
+#[test]
+fn an_open_that_checks_no_key_refuses_a_lost_end_it_searches_by() {
+    // Keys that share their first bytes, and keys that share none.
+    let shared = (0..4000).map(|i| format!("a/{i:012}").into_bytes());
+    let apart = (0..4000).map(|i| format!("{}/{i:012}", if i < 2000 { "a" } else { "b" }));
+    let shapes: [Vec<Vec<u8>>; 2] = [shared.collect(), apart.map(String::into_bytes).collect()];
+    let ends = [None, Some(0), Some(1), Some(3999)];
+    for (keys, lost, removes) in shapes.iter().flat_map(|k| {
+        ends.iter()
+            .flat_map(move |&l| [(k, l, true), (k, l, false)])
+    }) {
+        let common = keys[0][0] == keys[3999][0];
+        let refused = lost == Some(3999) || lost == Some(0) && (common || removes);
+        let (dir, db) = cached_store("lost-never", keys, ZPages::Off, false);
+        match removes {
+            true => db.crash(),
+            // Opened once more, as the open below will, so that it finds
+            // nothing the last one left.
+            false => {
+                drop(db);
+                let opts = forced_files(|o| o.zpages = ZPages::Off);
+                drop(Db::open(&dir, opts).unwrap());
+            }
+        }
+        let par = segment_with(&dir, true, &keys[0]);
+        if let Some(lost) = lost {
+            lose_record(&par, keys, lost);
+        }
+        let listed = || {
+            let mut at: Vec<(PathBuf, Vec<u8>)> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+                .collect();
+            at.sort();
+            at
+        };
+        let before = listed();
+        let opts = forced_files(|o| {
+            o.zpages = ZPages::Off;
+            o.key_check = supdb::KeyCheck::Never;
+        });
+        match Db::open(&dir, opts) {
+            Ok(db) => {
+                assert!(!refused, "opened with record {lost:?} lost");
+                for from in 0..200 {
+                    let got = scan_or_damage(&db, &keys[from], 3);
+                    let met = lost.is_some_and(|l| (from..from + 3).contains(&l));
+                    assert!(got.is_some() || lost.is_some(), "{from}: damage of nothing");
+                    assert!(got.is_none() || !met, "{from}: Ok over {lost:?}");
+                    let got = got.map(|g| g.into_iter().map(|(k, _)| k).collect::<Vec<_>>());
+                    assert!(
+                        got.is_none_or(|g| g == keys[from..from + 3]),
+                        "{from}: {lost:?}"
+                    );
+                }
+                assert!(scan_or_damage(&db, &keys[200], 3).is_some(), "{lost:?}");
+                drop(db);
+            }
+            Err(e) => {
+                assert!(refused, "record {lost:?}, a file to remove {removes}: {e}");
+                assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{e}");
+                assert!(listed() == before, "the refusal left something");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
