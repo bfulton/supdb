@@ -12,7 +12,7 @@ use supdb::{Db, Options};
 
 mod capped;
 mod common;
-use capped::{capped_store, hold_to, merging, piece_in, until, Fences, Held};
+use capped::{capped_store, hold_to, merging, piece_in, until, until_planned, Fences, Held};
 use common::{kv, partition_fences, scratch, seg_names, vf, wait_for, wait_for_with, wait_past};
 
 /// A merge planned with fences a landing old. The planner takes the
@@ -1641,8 +1641,9 @@ fn a_capped_merge_takes_the_range_that_holds_the_most_pieces() {
     let mut db = Held::new(db);
     db.hold_merge_landing(true);
     let piece = |db: &mut Db, ranges: &[usize], keys: &[Vec<u8>]| {
+        let plans = db.seal_waits().plans;
         piece_in(db, &fences, ranges, keys);
-        until("the seal's landing", &|| !db.in_flight().0);
+        until_planned(db, plans, 1);
     };
     for _ in 0..2 {
         piece(&mut db, &[1], &keys);
@@ -1714,8 +1715,9 @@ fn due_ranges_are_each_merged_once_before_any_is_merged_twice() {
     // Two seals make all three due, and the first merge is held in flight
     // through two more.
     for _ in 0..4 {
+        let plans = db.seal_waits().plans;
         piece(&mut db, &keys);
-        until("the seal's landing", &|| !db.in_flight().0);
+        until_planned(&db, plans, 1);
     }
     assert_eq!(db.stats().merges_in_flight, 1);
     let mut merged: Vec<usize> = Vec::new();
@@ -1732,12 +1734,14 @@ fn due_ranges_are_each_merged_once_before_any_is_merged_twice() {
         until("the plan after a merge", &|| db.merge_plan_waits());
         assert_eq!(db.seal_waits().merges, merges0 + step + 1);
         // The writer goes on: a piece more in every range, handed while
-        // the plan waits and landed beside the merge the plan starts.
+        // the plan waits and landed beside the merge the plan starts: the
+        // plan that waits is made, and the seal's own.
+        let plans = db.seal_waits().plans;
         piece(&mut db, &keys);
         db.hold_merge_landing(true);
         db.hold_merge_plan(false);
         until("the next merge", &|| db.stats().merges_in_flight == 1);
-        until("the seal's landing", &|| !db.in_flight().0);
+        until_planned(&db, plans, 2);
     }
     let mut first = merged[..3].to_vec();
     first.sort_unstable();
