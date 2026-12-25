@@ -291,22 +291,29 @@ pub struct Options {
     /// ask too, and not once a period (`Reader::looked_at`). The suite sets it off from `SUPDB_IDLE_SLEEP=off`.
     #[doc(hidden)]
     pub idle_sleep: bool,
-    /// The memory the store may take, in bytes, stated by the caller in
-    /// place of the platform's reading. `None`, the default, reads the
-    /// platform: the limit of the control group the process runs in, or
-    /// the machine's memory where there is none, and the group's file
-    /// refaults where it counts them, less what the process and the group
-    /// hold beside the store, at the open and again as the store works. One
-    /// that nobody writes reads nothing, and keeps what it held when a
-    /// neighbour grew. Stated, it is the store's own memory and not the
-    /// process's, and the store reads none of it: every quantity it sizes by
-    /// the memory (the scan cache's share, the table pool, the frozen
-    /// tables' bound, the compact form's budget, and under a cipher the
-    /// cache of its files' plaintext where `StoreCipher::cache_bytes` is
-    /// not set) is sized by this. For a
-    /// caller that knows its memory better than the platform says, and for
-    /// a measurement that has to read the same in two runs. At least 16 MiB,
-    /// and an open refuses less: what a table may hold before it is sealed
+    /// The memory the store may take, in bytes, stated by the caller in place
+    /// of the platform's reading. Stated, it bounds what the store counts of
+    /// its own and not the process, and the store reads no limit of the
+    /// platform: a statement above the limit of the container the process runs
+    /// in is not cut to it. The process holds more than is stated, by the
+    /// amounts below and by what the allocator keeps free, and one past its
+    /// container's limit is killed. So in a container leave at least 256 MiB of
+    /// the limit beside the statement, and more where a scan or a snapshot
+    /// stands long beside writes; where the container has not that much to
+    /// leave, state nothing.
+    ///
+    /// `None`, the default, reads the platform: the limit of the control group
+    /// the process runs in, or the machine's memory where there is none, and
+    /// the group's file refaults where it counts them, less what the process
+    /// and the group hold beside the store, at the open and again as the store
+    /// works. One that nobody writes reads nothing, and keeps what it held when
+    /// a neighbour grew. Stated, every quantity the store sizes by the memory
+    /// (the scan cache's share, the table pool, the frozen tables' bound, the
+    /// compact form's budget, and under a cipher the cache of its files'
+    /// plaintext where `StoreCipher::cache_bytes` is not set) is sized by this.
+    /// For a caller that knows its memory better than the platform says, and
+    /// for a measurement that has to read the same in two runs. At least 16
+    /// MiB, and an open refuses less: what a table may hold before it is sealed
     /// comes out of it, and each merge rewrites a partition for the share of
     /// one such table that falls in it, so under a small budget the cost of
     /// writing a store grows faster than the store.

@@ -1482,6 +1482,31 @@ such citation to its commit.
 
 ### Performance past memory
 
+- [ ] **Commits of whole seconds beside a long scan under a small stated
+  memory.** What a caller's pin holds of the tables replaced is left out
+  of the next tables' room (`Standing::replaced`), so beside a scan that
+  stands long the tables are cut at the floor of 1 MiB, the pieces pile
+  up, the scan over them is longer and holds more, and a commit waits on
+  the seals: with 128 MiB stated and no limit on the group the longest was
+  2.4 to 11.0 s over six runs, past 3 s in five
+  (`bench/examples/beside_scans.rs load 3000000 3 128 DIR`, at the commit
+  that adds this item). The term cannot simply go: under a real limit of
+  276 MiB on the group more runs of `writes 3000000 50 STATED DIR` are
+  killed without it. Killed as it is and as changed, by an earlier program
+  of the same load at `392940ff4` and, with nothing stated, `30db09af8`:
+  with the term gone, 10 and 19 of 24 with nothing stated; with the tables
+  held to a quarter of the room, 6 and 15 of 24, the longest commits 0.94
+  and 0.91 s; with it gone under a stated memory alone, 0 and 5 of 6 with
+  120 stated, 8 and 12 of 12 with 140; with it gone beside a pin that has
+  stood 100 ms, 6 and 11 of 11 with 140, though that left no commit past
+  0.24 s in the first load. The pin's age does not part the two loads:
+  near the limit the files leave the page cache, and a scan of 500 keys
+  stands 0.3 to 1 s too. What parts them is whether memory is short, which
+  a store of a stated memory does not read. With the block pool in the
+  room's sum the term is to be priced again, since the pool gives back the
+  memory the term stands for. Done when one tree has no commit past 1 s in
+  the first load and no more runs killed in the second than with the term,
+  at 140 stated and at none.
 - [ ] **The free lists count against a stated memory.** Beside handles that
   scan, a store of a stated memory holds up to its half again and more in the
   allocator's free lists between two trims: 250 MiB resident for 128 stated,
