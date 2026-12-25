@@ -171,8 +171,10 @@ fn crc32_shift(crc: u32, len: u64) -> u32 {
 }
 
 /// The operator for shifting a CRC-32C past `2^k` zero bytes, for every
-/// `k` a length can hold, laid out for its lookups (`Nibbles`).
-static CRC_SHIFTS: std::sync::OnceLock<Vec<Nibbles>> = std::sync::OnceLock::new();
+/// `k` a length can hold, laid out for its lookups (`Nibbles`). In place, and
+/// not a block of its own: the first to want one may be the walk of a log,
+/// which answers for every block it is refused.
+static CRC_SHIFTS: std::sync::OnceLock<[Nibbles; 64]> = std::sync::OnceLock::new();
 
 /// A 32x32 operator over GF(2) as eight tables of sixteen: entry `k` of
 /// table `j` is the operator applied to `k << 4j`, the xor of the rows
@@ -226,7 +228,7 @@ fn gf2_square(mat: &[u32; 32]) -> [u32; 32] {
     sq
 }
 
-fn crc32c_shift_tables() -> Vec<Nibbles> {
+fn crc32c_shift_tables() -> [Nibbles; 64] {
     // The operator for one zero bit, over the reflected Castagnoli
     // polynomial; squared, the operator for one byte; squared again for
     // each further power of two bytes.
@@ -240,15 +242,14 @@ fn crc32c_shift_tables() -> Vec<Nibbles> {
     let even = gf2_square(&odd); // two bits
     let mut byte = gf2_square(&even); // four bits
     byte = gf2_square(&byte); // eight bits: one byte
-    let mut out = Vec::with_capacity(64);
+    let mut out = [[[0u32; 16]; 8]; 64];
     let mut m = byte;
-    for _ in 0..64 {
-        let t = nibbles(&m);
+    for t in &mut out {
+        *t = nibbles(&m);
         let mut sq = [0u32; 32];
         for (s, row) in sq.iter_mut().zip(&m) {
-            *s = nibbles_times(&t, *row);
+            *s = nibbles_times(t, *row);
         }
-        out.push(t);
         m = sq;
     }
     out

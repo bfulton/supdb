@@ -706,8 +706,9 @@ pub(super) fn wal_unlay(file: &[u8], head: usize) -> Vec<u8> {
 
 #[cfg(test)]
 thread_local! {
-    /// The headers and bodies `Laid::gather` copied on this thread, which
-    /// a test of the walk holds to the frames that cross a page's end.
+    /// The headers and bodies a walk copied on this thread (`Laid::header`,
+    /// `Laid::gather`), which a test holds to the frames that cross a page's
+    /// end.
     pub(super) static GATHERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -853,9 +854,12 @@ impl Laid<'_> {
         if p + FRAME_HEADER == e {
             return Some((self.buf[p..e].try_into().unwrap(), e));
         }
-        let mut h = Vec::with_capacity(FRAME_HEADER);
-        let e = self.gather(p, FRAME_HEADER, &mut h)?;
-        Some((h[..].try_into().unwrap(), e))
+        let e = self.skip(p, FRAME_HEADER)?;
+        let mut h = [0; FRAME_HEADER];
+        self.read(p, &mut h)?;
+        #[cfg(test)]
+        GATHERED.with(|g| g.set(g.get() + 1));
+        Some((h, e))
     }
 
     /// The frame at `p`, whatever it holds and whatever holds it to
