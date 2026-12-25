@@ -1995,13 +1995,20 @@ impl Db {
         // behind it take the batch back before the thread's first poll,
         // so its settle runs here and the forms wait for the scans that
         // walk them. `since_scan` is zero only where the scan count moved
-        // since the last commit.
+        // since the last commit. And only while the thread has filed all it
+        // was lent before: behind, it is most often in a pass, which the
+        // settle here would wait out, and then settle whatever the thread
+        // was behind by. That is a commit's to lend as any other's, the one
+        // after a seal's freeze above all, whose own batch is empty. Nothing
+        // begins a pass between the question and the settle but a lend, which
+        // is this thread's to make.
         if level == 1
             && self.opts.upkeep_inline_bursts()
             && !burst_lent
             && !syncs
             && reads_around
             && self.upkeep_since_scan == 0
+            && self.shared.upkeep.caught_up()
         {
             self.upkeep_hand = Hand::Settle;
             return;
