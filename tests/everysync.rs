@@ -1079,6 +1079,10 @@ const CHANGES_NOTHING: &[(&str, &str)] = &[
     ("mincore", "reads a mapping's residency"),
     ("munmap", "unmaps"),
     (
+        "msync",
+        "asks whether a range is mapped; under `MS_ASYNC` it writes nothing",
+    ),
+    (
         "mprotect",
         "protects a mapping; the_library_maps_no_file_to_write_through",
     ),
