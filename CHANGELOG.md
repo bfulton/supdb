@@ -30,6 +30,11 @@ the open, and refuses a newer one by its version.
 - `Txn::put`: replaces a key's values, as `Db::put` does.
 - `Options::memory_budget`: the memory the store may take, stated by the
   caller.
+- `crypt::KeyWrap`: `StoreCipher::new` takes a master key held elsewhere, by a
+  service that wraps and unwraps the store's own.
+- `cipher_store_id`: the id of a store under a cipher, read without its key.
+- `SegmentOptions::seed`: the seed a segment's hashes are keyed by.
+- `Blob::key_hash`: how a file hashes a key, under its own seed.
 - Browser: the worker's `open` takes `integrity`, a Subresource Integrity string
   its module must hash to.
 
@@ -41,7 +46,7 @@ the open, and refuses a newer one by its version.
   batch again first, or it commits an empty batch and is answered `Ok`.
 - A transaction refused because a key or a value is too long also drops what was
   staged before `begin`, as any commit that fails does.
-- Every fallible call answers `supdb::Error`, whose `ErrorKind` tells damage
+- Every call of a store answers `supdb::Error`, whose `ErrorKind` tells damage
   from misuse, a refused store and a failure of the system's. A mistake in a
   call to a `SegmentWriter` is `ErrorKind::Refused`.
 - `SegmentWriter::finish` refuses a segment that is not what its caller wrote:
@@ -94,8 +99,8 @@ the open, and refuses a newer one by its version.
 - An open whose logs hold more than one memtable addresses replays them into
   several, where it was refused.
 - A store past about 11 GiB of data with large values seals more often: the
-  memtable threshold that grows with a store is held to 1 GiB, what one table
-  addresses.
+  memtable threshold that grows with a store is held to 1 GiB, a quarter of what
+  a segment's key section addresses.
 - A store opens, seals and reopens on a filesystem without hard links. A creation
   where a call the store needs is refused names the call and leaves no store.
 - A store in a child its process forked refuses `commit`, `sync`, `flush`, `seal`,
@@ -141,8 +146,15 @@ the open, and refuses a newer one by its version.
 - `ordindex::OrdIndex::open` is no longer public: open a store, or map a file with
   `MmapBytes::open`.
 
+- `flatindex` takes the seed a file is hashed under, and its calls for a section
+  with room to grow are gone.
+
 ### Fixed
 
+- An open passes over a log file that a power cut left empty, where it refused
+  the store.
+- An error at the limit of open files or of memory mappings names the limit and
+  what raises it.
 - A scan through a reader handle beside a writer sees every committed key and its
   newest values. Under the default options it could leave keys out, or hand over
   the values they replaced, with no error; point reads were right.

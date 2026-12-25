@@ -14,16 +14,17 @@ use crate::gate::higher_is_better;
 use crate::row::{Guarantee, Row};
 use crate::stats::Samples;
 use crate::Scale;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
 /// A guarantee's own engine arm, the first of these a comparison has at a
-/// rung: the default where it is durable, and the one arm the engine has
-/// in each of the other two.
-pub const OWN: [&str; 5] = [
+/// rung: the default where it is durable, and the default with its sync
+/// moved where commits are buffered, or `supdb-ingest` in a row without it.
+pub const OWN: [&str; 6] = [
     "supdb",
+    "supdb-nosync",
     "supdb-ingest",
     "supdb-heldnoframes",
     "supdb-held",
@@ -79,17 +80,24 @@ pub const ENCRYPTED: [(&str, [&str; 3]); 2] = [
 ];
 
 /// The comparators a cell is read against, in the order they are said.
-pub const COMPARATORS: [&str; 10] = [
+pub const COMPARATORS: [&str; 17] = [
     "lmdb",
     "lmdb-nordahead",
     "lmdb-writemap",
     "lmdb-nosync",
+    "lmdb-nosync-writemap",
     "rocksdb-tuned",
+    "rocksdb-tuned-memtable",
+    "rocksdb-tuned-smallbuffers",
     "rocksdb-tuned-lz4",
+    "rocksdb-tuned-lz4-block4k",
     "rocksdb-plain",
     "rocksdb-tuned-nosync",
+    "rocksdb-tuned-nosync-memtable",
+    "rocksdb-tuned-nosync-smallbuffers",
     "rocksdb-nosync",
     "faster",
+    "faster-readcache",
 ];
 
 /// What the rounds' mean factor has to be over for the cell to be won.
@@ -131,12 +139,26 @@ impl Verdict {
 pub struct Reps<'a> {
     pub samples: &'a [f64],
     pub whole: usize,
+    /// What the arm took of an offered rate, where the workload offers one
+    /// (`run::BESIDE_RATES`).
+    pub took: Option<Took>,
+}
+
+/// What an arm took of the updates it was offered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Took {
+    /// Whether it held the rate in every rep (`run::held_rate`).
+    pub held: bool,
+    /// The updates a second it made, the median of its reps.
+    pub made: f64,
 }
 
 /// A cell against one comparator: the verdict; the ratio of the two
 /// medians in whichever direction the quantity is good, over one where
 /// the engine is the better, which is the factor a title prints; and the
-/// geometric mean of the rounds' factors, where the arms have rounds.
+/// geometric mean of the rounds' factors, where the arms have rounds. Of
+/// a cell one arm alone held the offered rate in, the factor is the
+/// updates the two made.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Standing {
     pub verdict: Verdict,
@@ -144,6 +166,9 @@ pub struct Standing {
     pub mean: Option<f64>,
     /// The samples each arm holds, the engine's first.
     pub samples: (usize, usize),
+    /// Whether one arm alone held the rate the two were offered, which is
+    /// what the verdict is by.
+    pub by_rate: bool,
 }
 
 /// Read amplification: every byte the device reads an operation, on
@@ -198,11 +223,31 @@ pub(crate) fn base(quantity: &str) -> &str {
 /// device's latency an I/O), the parts of the load's device bytes, the
 /// memory a held snapshot kept, the batches a kill took, the bytes an
 /// open read and the records. So a quantity the suite gains is a
-/// diagnostic until it is named here.
-pub fn diagnostic(quantity: &str) -> bool {
+/// diagnostic until it is named here. And where a row holds the reads
+/// beside updates offered at a rate (`paced`, `is_paced`), those are its
+/// cells of reads beside a writer: how far the arms' reads and commits get
+/// beside a writer that goes as fast as its engine lets it is of another
+/// number of updates on every arm, and of another number of reads, so of
+/// that pass the bytes the device wrote an update are a cell, and the times
+/// and the bytes read an operation are not. The rate offered is none
+/// either.
+pub fn diagnostic(paced: bool, workload: &str, quantity: &str) -> bool {
+    let of_its_reads = is_time(quantity) || base(quantity) == READ_AMPLIFICATION;
+    if (paced && crate::run::is_beside_unpaced(workload) && of_its_reads)
+        || (crate::run::is_beside_paced(workload) && quantity == "updates_per_s")
+    {
+        return true;
+    }
     let base = base(quantity);
     let time = base.ends_with("_per_s") || base.ends_with("_us") || base.ends_with("_ms");
     !(time || base == READ_AMPLIFICATION || AMPLIFICATIONS.contains(&base))
+}
+
+/// Whether a row holds reads beside updates offered at a rate.
+pub fn is_paced(row: &Row) -> bool {
+    row.measurements
+        .iter()
+        .any(|m| crate::run::is_beside_paced(&m.workload))
 }
 
 /// What a sample of the quantity is raised to before it is read, where
@@ -261,8 +306,21 @@ fn ahead(up: bool, a: &[f64], b: &[f64]) -> Option<bool> {
 /// left out that the samples do not name. No standing at all where either
 /// arm has no median above zero. A quantity with a floor (`near_zero`)
 /// has every sample under it raised to it first, and is level where both
-/// medians are under it.
+/// medians are under it. Where the two were offered a rate (`Took`), a cell
+/// goes to the arm that held it where the other did not, and there is none
+/// where neither did.
 pub fn standing(quantity: &str, mine: Reps, theirs: Reps) -> Option<Standing> {
+    if let (Some(m), Some(t)) = (mine.took, theirs.took) {
+        if !(m.held && t.held) {
+            return (m.held || t.held).then(|| Standing {
+                verdict: if m.held { Verdict::Won } else { Verdict::Lost },
+                factor: m.made / t.made,
+                mean: None,
+                samples: (mine.samples.len(), theirs.samples.len()),
+                by_rate: true,
+            });
+        }
+    }
     let up = up(quantity);
     let floor = near_zero(quantity);
     let raised = |r: Reps| -> Vec<f64> {
@@ -282,6 +340,7 @@ pub fn standing(quantity: &str, mine: Reps, theirs: Reps) -> Option<Standing> {
                 factor: 1.0,
                 mean: None,
                 samples,
+                by_rate: false,
             });
         }
     }
@@ -297,6 +356,7 @@ pub fn standing(quantity: &str, mine: Reps, theirs: Reps) -> Option<Standing> {
             factor,
             mean: None,
             samples,
+            by_rate: false,
         });
     }
     let logs: f64 = a
@@ -316,6 +376,7 @@ pub fn standing(quantity: &str, mine: Reps, theirs: Reps) -> Option<Standing> {
         factor,
         mean: Some((logs / a.len() as f64).exp()),
         samples,
+        by_rate: false,
     })
 }
 
@@ -355,6 +416,8 @@ pub struct Cell {
     /// The engine's arm, and the comparator it is held against.
     pub own: String,
     pub comparator: String,
+    /// Whether the comparator stands for its engine in the counts.
+    pub stands: bool,
     pub standing: Standing,
     /// The first version in the same cell against the same comparator,
     /// where the row holds the first version's arms (`FIRST`); none where
@@ -417,8 +480,85 @@ pub fn percent(n: usize, of: usize) -> usize {
     (200 * n + of) / (2 * of)
 }
 
-/// The shares of `cells` (`Shares`): the one count `bench cells` prints
-/// and the README is held to.
+/// RocksDB in a row's counts, tables and figures: the arm that stands for it
+/// where a commit is synced and where it is not, each with the arm of the same
+/// settings run beside it, which is in no count. In memory the arm that keeps
+/// its memtable after a load stands, and under a limit, and in a row of a
+/// build without that arm (`Row::rocksdb_keeps`), the other, which flushes it
+/// in the builds since `7e479bd4b`. The one place that says it.
+pub fn rocksdb_in(row: &Row) -> [(&'static str, &'static str); 2] {
+    let of = [
+        ("rocksdb-tuned-memtable", "rocksdb-tuned"),
+        ("rocksdb-tuned-nosync-memtable", "rocksdb-tuned-nosync"),
+    ];
+    if row.rocksdb_keeps && row.machine.mem_limit_bytes.is_none() {
+        of
+    } else {
+        of.map(|(keeps, flushes)| (flushes, keeps))
+    }
+}
+
+/// Whether a comparator arm stands for its engine in a row's counts: every
+/// one but those that price a setting of it, which are read beside it.
+pub fn stands_for_engine(row: &Row, comparator: &str) -> bool {
+    let rocksdb = rocksdb_in(row);
+    if rocksdb.iter().any(|(stands, _)| *stands == comparator) {
+        return true;
+    }
+    !["lmdb-writemap", "faster-readcache"].contains(&comparator)
+        && !rocksdb.iter().any(|(_, beside)| *beside == comparator)
+        && !crate::engines::prices_rocksdb(comparator)
+}
+
+/// The guarantees in which a row's cells against RocksDB are in no count,
+/// each with why: it holds arms of RocksDB there and not the one that stands
+/// for it.
+pub fn rocksdb_unstood(row: &Row) -> Vec<(Guarantee, String)> {
+    let guarantees = [Guarantee::Durable, Guarantee::Buffered];
+    guarantees
+        .into_iter()
+        .zip(rocksdb_in(row))
+        .filter_map(|(g, (stands, _))| {
+            let of: BTreeSet<&str> = (row.measurements.iter())
+                .filter(|m| m.guarantee == g && COMPARATORS.contains(&m.arm.as_str()))
+                .map(|m| m.arm.as_str())
+                .filter(|a| a.starts_with("rocksdb"))
+                .collect();
+            let other = of.first().filter(|_| !of.contains(stands))?;
+            let why = format!(
+                "{} holds {other} and not {stands}, which stands for RocksDB",
+                row.file_name()
+            );
+            Some((g, why))
+        })
+        .collect()
+}
+
+/// The guarantees in which a row counts nothing against RocksDB and should,
+/// each with why: it holds the wrong arm of it there (`rocksdb_unstood`), or
+/// another comparator and no RocksDB at all.
+pub fn rocksdb_missing(row: &Row) -> Vec<(Guarantee, String)> {
+    let mut out = rocksdb_unstood(row);
+    for (g, (stands, _)) in [Guarantee::Durable, Guarantee::Buffered]
+        .into_iter()
+        .zip(rocksdb_in(row))
+    {
+        let mut of = (row.measurements.iter())
+            .filter(|m| m.guarantee == g && COMPARATORS.contains(&m.arm.as_str()))
+            .peekable();
+        let told = out.iter().any(|(o, _)| *o == g);
+        if !told && of.peek().is_some() && !of.any(|m| m.arm == stands) {
+            let file = row.file_name();
+            let why = format!("{file} holds no {stands}, which stands for RocksDB");
+            out.push((g, why));
+        }
+    }
+    out
+}
+
+/// The shares of `cells` (`Shares`), of the comparators that stand for
+/// their engines: the one count `bench cells` prints and the README is held
+/// to.
 pub fn shares<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> Option<Shares> {
     let mut sh = Shares {
         cells: 0,
@@ -427,7 +567,8 @@ pub fn shares<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> Option<Shares> {
         today_ran: 0,
         first: 0,
     };
-    for c in cells {
+    let of = |c: &&Cell| c.stands;
+    for c in cells.into_iter().filter(of) {
         let won = c.standing.verdict == Verdict::Won;
         sh.cells += 1;
         sh.today += usize::from(won);
@@ -466,32 +607,61 @@ pub(crate) fn is_time(quantity: &str) -> bool {
     !AMPLIFICATIONS.contains(&base(quantity)) && read_amplification(quantity).is_none()
 }
 
-/// The row's durable times, the default's against the best by median of the
-/// layouts held fixed (`FIXED`), one cell each. The best is chosen by the
-/// samples it is then read by, one for each cell and after the fact, which
-/// no fixed layout is: a stricter bar than any one of them.
+/// The row's durable times, the default's against the best of the layouts
+/// held fixed (`FIXED`), one cell each. The best is picked for each round by
+/// the others, the geometric mean of an arm's samples there, and is read by
+/// the round it was not picked on: picked by the rounds it is read by, the
+/// best of several equal arms would be ahead of the default by chance. A
+/// cell has the name of the arm most of its rounds picked. An arm whose
+/// samples are not the default's rounds is not picked.
 pub fn best_fixed(class: &str, row: &Row) -> Vec<Cell> {
     each_cell(class, row, OWN[0], |quantity, at| {
         if !is_time(quantity) {
             return None;
         }
-        let mine = at(OWN[0])?;
-        let up = up(quantity);
-        let median = |r: Reps| Samples::new(r.samples.to_vec()).median();
-        let (best, reps) = FIXED
+        // A rate not held has no time to take a ratio of.
+        let held = |r: &Reps| r.took.is_none_or(|t| t.held);
+        let mine = at(OWN[0]).filter(held)?;
+        let rounds = mine.samples.len();
+        let whole = |r: &Reps| {
+            r.samples.len() == rounds && r.whole == rounds && r.samples.iter().all(|v| *v > 0.0)
+        };
+        let fixed: Vec<(&str, Reps)> = FIXED
             .iter()
             .filter(|f| f.2)
-            .filter_map(|f| Some((f.0, at(f.0)?)))
-            .filter(|(_, r)| median(*r) > 0.0)
-            .max_by(|a, b| {
-                let (a, b) = (median(a.1), median(b.1));
-                if up {
-                    a.total_cmp(&b)
-                } else {
-                    b.total_cmp(&a)
-                }
-            })?;
-        Some(vec![(best.to_string(), standing(quantity, mine, reps)?)])
+            .filter_map(|f| Some((f.0, at(f.0).filter(held)?)))
+            .filter(|(_, r)| whole(r))
+            .collect();
+        if fixed.is_empty() || rounds < 2 || !whole(&mine) {
+            return None;
+        }
+        let up = up(quantity);
+        let picked: Vec<(&str, f64)> = (0..rounds)
+            .filter_map(|round| {
+                let others = |r: &Reps| -> f64 {
+                    let of = r.samples.iter().enumerate().filter(|(i, _)| *i != round);
+                    let logs: f64 = of.map(|(_, v)| v.ln()).sum();
+                    if up {
+                        logs
+                    } else {
+                        -logs
+                    }
+                };
+                let best = fixed
+                    .iter()
+                    .max_by(|a, b| others(&a.1).total_cmp(&others(&b.1)))?;
+                Some((best.0, best.1.samples[round]))
+            })
+            .collect();
+        let times = |arm: &str| picked.iter().filter(|p| p.0 == arm).count();
+        let most = fixed.iter().map(|f| f.0).max_by_key(|a| times(a))?;
+        let samples: Vec<f64> = picked.iter().map(|p| p.1).collect();
+        let best = Reps {
+            samples: &samples,
+            whole: rounds,
+            took: None,
+        };
+        Some(vec![(most.to_string(), standing(quantity, mine, best)?)])
     })
 }
 
@@ -508,7 +678,7 @@ fn each_cell(
 ) -> Vec<Cell> {
     let (comparisons, _) = comparisons(row, &[]);
     let mut cells = Vec::new();
-    for c in comparisons.iter().filter(|c| !diagnostic(&c.quantity)) {
+    for c in comparisons.iter().filter(|c| !c.diagnostic) {
         let Some(mine) = c.curves.iter().find(|k| k.arm == own) else {
             continue;
         };
@@ -524,6 +694,7 @@ fn each_cell(
                     quantity: c.quantity.clone(),
                     size,
                     own: own.to_string(),
+                    stands: stands_for_engine(row, &comparator),
                     comparator,
                     standing,
                     first: None,
@@ -544,9 +715,11 @@ pub struct Regret {
     pub p90: f64,
 }
 
-/// The regret of `best_fixed`'s cells, none where there is no cell.
+/// The regret of `best_fixed`'s cells by the mean of their rounds, none
+/// where there is no cell.
 pub fn regret(cells: &[Cell]) -> Option<Regret> {
-    let over = Samples::new(cells.iter().map(|c| 1.0 / c.standing.factor).collect());
+    let factor = |c: &Cell| c.standing.mean.unwrap_or(c.standing.factor);
+    let over = Samples::new(cells.iter().map(|c| 1.0 / factor(c)).collect());
     (!cells.is_empty()).then(|| Regret {
         cells: cells.len(),
         median: over.median(),
@@ -592,8 +765,8 @@ pub fn render_fixed(rows: &[(String, Row)], list: bool) -> String {
     if let Some(r) = regret(&best) {
         let _ = writeln!(
             s,
-            "  against the best fixed layout of each cell, chosen after the fact, over {} times: \
-             {:.2}x its time at the median, {:.2}x at the 90th percentile",
+            "  against the best fixed layout of each cell, picked on the other rounds than the one \
+             compared, over {} times: {:.2}x its time at the median, {:.2}x at the 90th percentile",
             r.cells, r.median, r.p90
         );
     }
@@ -695,7 +868,7 @@ pub fn of_row(class: &str, row: &Row, taken: &[Guarantee]) -> (Vec<Cell>, Vec<Gu
         if !gave.contains(&c.guarantee) {
             gave.push(c.guarantee);
         }
-        if diagnostic(&c.quantity) {
+        if c.diagnostic {
             continue;
         }
         let mut sizes: Vec<u64> = c
@@ -720,6 +893,7 @@ pub fn of_row(class: &str, row: &Row, taken: &[Guarantee]) -> (Vec<Cell>, Vec<Gu
                     size,
                     own: own.to_string(),
                     comparator: comparator.to_string(),
+                    stands: stands_for_engine(row, comparator),
                     standing,
                     first: has_first.then(|| first_at(&c.quantity, &c.curves, size, comparator)),
                 });
@@ -729,16 +903,35 @@ pub fn of_row(class: &str, row: &Row, taken: &[Guarantee]) -> (Vec<Cell>, Vec<Gu
     (cells, gave)
 }
 
+/// The cells of one scale, and what is in none of them.
+#[derive(Default)]
+pub struct Read {
+    pub cells: Vec<Cell>,
+    /// By class, why a row's cells against RocksDB of a guarantee are not
+    /// among the cells (`rocksdb_missing`).
+    pub refused: Vec<(String, Guarantee, String)>,
+}
+
 /// Every cell of `scale` under `runs/`, each class's from the rows its
-/// figures are drawn from.
-pub fn of_runs(runs: &Path, scale: Scale) -> io::Result<Vec<Cell>> {
-    let mut cells = Vec::new();
+/// figures are drawn from. In a guarantee whose arm that stands for RocksDB
+/// the row lacks, what it holds of RocksDB is in no cell, and why is kept.
+pub fn of_runs(runs: &Path, scale: Scale) -> io::Result<Read> {
+    let mut read = Read::default();
     newest_rows(runs, scale, |class, row, taken| {
-        let (c, gave) = of_row(class, row, taken);
-        cells.extend(c);
+        let mut unstood = rocksdb_missing(row);
+        unstood.retain(|(g, _)| !taken.contains(g));
+        let (mut c, gave) = of_row(class, row, taken);
+        c.retain(|c| {
+            !c.comparator.starts_with("rocksdb") || unstood.iter().all(|(g, _)| *g != c.guarantee)
+        });
+        read.cells.extend(c);
+        let of = unstood
+            .into_iter()
+            .map(|(g, why)| (class.to_string(), g, why));
+        read.refused.extend(of);
         Ok(gave)
     })?;
-    Ok(cells)
+    Ok(read)
 }
 
 pub(crate) fn guarantee_word(g: Guarantee) -> &'static str {
@@ -756,6 +949,7 @@ fn line(c: &Cell) -> String {
     // The rounds' mean where the arms have rounds, and the reps
     // each holds where they have not.
     let by = match c.standing.mean {
+        _ if c.standing.by_rate => "one alone held the rate offered, by its updates".into(),
         Some(mean) => format!("{mean:>8.3}x over {} rounds", c.standing.samples.0),
         None if c.standing.verdict == Verdict::Level => "next to nothing on both sides".to_string(),
         None => format!(
@@ -790,11 +984,14 @@ fn line(c: &Cell) -> String {
 
 /// The cells of one scale as `bench cells` prints them: class by class,
 /// the rows read, the counts by comparator, and with `list` every cell on
-/// a line of its own. A diagnostic (`diagnostic`) is no cell and is not
-/// here.
-pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
+/// a line of its own. What a class's rows hold and is in no cell is said
+/// under it. A diagnostic (`diagnostic`) is no cell and is not here.
+pub fn render(scale: Scale, read: &Read, list: bool) -> String {
     let mut by_class: BTreeMap<&str, Vec<&Cell>> = BTreeMap::new();
-    for c in cells {
+    for (class, ..) in &read.refused {
+        by_class.entry(class).or_default();
+    }
+    for c in &read.cells {
         by_class.entry(&c.class).or_default().push(c);
     }
     let mut s = String::new();
@@ -813,6 +1010,10 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
                 guarantee_word(g),
                 &sha[..sha.len().min(7)]
             );
+        }
+        for (_, g, why) in read.refused.iter().filter(|r| r.0 == class) {
+            let g = guarantee_word(*g);
+            let _ = writeln!(s, "  {g} not counted against RocksDB: {why}");
         }
         // By comparator in the order they are said, each with its own arm.
         for comp in COMPARATORS {
@@ -960,17 +1161,22 @@ mod tests {
             scale: Scale::Quick,
             machine: machine(),
             killed: vec![],
+            memory_killed: vec![],
             cold_refused: vec![],
             cut: vec![],
             pass_limit_secs: None,
+            min_pass_secs: None,
             resumptions: vec![],
             keys: Default::default(),
             value_size: crate::run::VALUE_SIZE,
             compress: crate::run::COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
+            opened: Vec::new(),
+            asked: None,
             commits: Default::default(),
             fresh_process: None,
+            rocksdb_keeps: false,
             measurements: measurements
                 .iter()
                 .map(
@@ -995,6 +1201,7 @@ mod tests {
         let reps = |samples| Reps {
             samples,
             whole: samples.len(),
+            took: None,
         };
         standing(named(up), reps(mine), reps(theirs))
     }
@@ -1152,7 +1359,11 @@ mod tests {
     /// ratio still said.
     #[test]
     fn arms_whose_samples_are_not_the_same_rounds_are_unpaired() {
-        let reps = |samples, whole| Reps { samples, whole };
+        let reps = |samples, whole| Reps {
+            samples,
+            whole,
+            took: None,
+        };
         let (m, c) = ([300.0; 5], [100.0; 5]);
         let unpaired = |mine, theirs| {
             let s = standing("reads_per_s", mine, theirs).expect("a standing");
@@ -1198,13 +1409,342 @@ mod tests {
     fn a_snapshot_that_kept_nothing_stands_ahead_of_one_that_kept_its_store() {
         let q = "kept_disk_bytes_per_byte";
         let verdict = |m: &[f64], c: &[f64]| {
-            let of = |samples, whole| Reps { samples, whole };
+            let of = |samples, whole| Reps {
+                samples,
+                whole,
+                took: None,
+            };
             standing(q, of(m, 3), of(c, 3)).map(|s| (s.verdict, s.factor))
         };
         let (none, store) = ([0.0; 3], [2.5; 3]);
         assert_eq!(verdict(&store, &none), Some((Verdict::Lost, 0.02)));
         assert_eq!(verdict(&none, &store), Some((Verdict::Won, 50.0)));
         assert_eq!(verdict(&none, &[0.04; 3]), Some((Verdict::Level, 1.0)));
+    }
+
+    /// The times of a pass whose writer goes at its engine's own rate are
+    /// no cell of a row that holds an offered rate, where the device's bytes
+    /// are; and a row without one is counted by them.
+    #[test]
+    fn the_times_beside_a_writer_are_cells_where_every_arm_has_the_same_updates() {
+        let d = Durable;
+        let unpaced = |arm| {
+            [
+                (
+                    arm,
+                    d,
+                    "beside-rewrite",
+                    "reads_per_s",
+                    10_000,
+                    &[1.0; 3][..],
+                ),
+                (arm, d, "beside-rewrite", "updates_per_s", 10_000, &[1.0; 3]),
+                (
+                    arm,
+                    d,
+                    "beside-rewrite",
+                    "device_bytes_per_byte",
+                    10_000,
+                    &[1.0; 3],
+                ),
+            ]
+        };
+        let paced = |arm| {
+            [
+                (arm, d, "beside-10k", "reads_per_s", 10_000, &[1.0; 3][..]),
+                (arm, d, "beside-10k", "updates_per_s", 10_000, &[1e4; 3]),
+            ]
+        };
+        let old = [unpaced("supdb"), unpaced("lmdb")].concat();
+        let new = [&old[..], &paced("supdb"), &paced("lmdb")].concat();
+        let of = |ms: &[M]| {
+            let r = row("1", ms);
+            let mut of: Vec<_> = of_row("c", &r, &[])
+                .0
+                .into_iter()
+                .map(|c| (c.workload, c.quantity))
+                .collect();
+            of.sort();
+            of.iter()
+                .map(|(w, q)| format!("{w} {q}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of(&old),
+            [
+                "beside-rewrite device_bytes_per_byte",
+                "beside-rewrite reads_per_s",
+                "beside-rewrite updates_per_s"
+            ]
+        );
+        assert_eq!(
+            of(&new),
+            [
+                "beside-10k reads_per_s",
+                "beside-rewrite device_bytes_per_byte"
+            ]
+        );
+        assert!(diagnostic(true, "beside", "commit_p99_us"));
+        assert!(diagnostic(true, "beside-rewrite", READ_AMPLIFICATION));
+        assert!(!diagnostic(false, "beside", READ_AMPLIFICATION));
+        assert!(!diagnostic(true, "beside-30k", READ_AMPLIFICATION));
+        assert!(!diagnostic(true, "beside-30k", "commit_p99_us"));
+    }
+
+    /// A rate offered is won by the arm that held it in every rep where the
+    /// other did not, whatever the samples, and by neither where neither
+    /// did; one whose row has no rate made is a rung without the arm.
+    #[test]
+    fn an_offered_rate_one_arm_alone_held_is_that_arms_cell() {
+        let of = |ours: &[f64], theirs: Option<&[f64]>| -> Vec<(Verdict, f64)> {
+            let mut ms: Vec<M> = Vec::new();
+            for (arm, made) in [("supdb", Some(ours)), ("lmdb", theirs)] {
+                let Some(made) = made else { continue };
+                let reads = made.iter().filter(|m| **m >= 95_000.0).count();
+                ms.push((arm, Durable, "beside-100k", "updates_per_s", 10_000, made));
+                if reads > 0 {
+                    let r = &[1.0; 3][..reads];
+                    ms.push((arm, Durable, "beside-100k", "reads_per_s", 10_000, r));
+                }
+            }
+            let r = row("1", &ms);
+            let cells = of_row("c", &r, &[]).0;
+            assert!(cells.iter().all(|c| c.quantity == "reads_per_s"));
+            for c in &cells {
+                assert_eq!(c.standing.by_rate, c.standing.verdict != Verdict::Level);
+                assert_eq!(line(c).contains("one alone held"), c.standing.by_rate);
+            }
+            cells
+                .iter()
+                .map(|c| (c.standing.verdict, c.standing.factor))
+                .collect()
+        };
+        let (held, missed) = ([95_000.0; 3], [38_000.0; 3]);
+        // A rep missed is a rate not held.
+        let once = [95_000.0, 94_999.0, 95_000.0];
+        assert_eq!(of(&held, Some(&held)), [(Verdict::Level, 1.0)]);
+        assert_eq!(of(&held, Some(&missed)), [(Verdict::Won, 2.5)]);
+        assert_eq!(of(&missed, Some(&held)), [(Verdict::Lost, 0.4)]);
+        assert_eq!(of(&held, Some(&once)), [(Verdict::Won, 1.0)]);
+        assert_eq!(of(&once, Some(&held)), [(Verdict::Lost, 1.0)]);
+        assert_eq!(of(&missed, Some(&missed)), []);
+        assert_eq!(of(&once, Some(&once)), []);
+        assert_eq!(of(&held, None), []);
+        // The best fixed layout is of the arms that have the time.
+        let fixed = |ours: &[f64], theirs: &[f64]| {
+            let (w, q) = ("beside-100k", "reads_per_s");
+            let r = row(
+                "1",
+                &[
+                    ("supdb", Durable, w, "updates_per_s", 10_000, ours),
+                    ("supdb", Durable, w, q, 10_000, &[1.0; 2]),
+                    ("supdb-nocache", Durable, w, "updates_per_s", 10_000, theirs),
+                    ("supdb-nocache", Durable, w, q, 10_000, &[1.0; 2]),
+                ],
+            );
+            let of = best_fixed("c", &r);
+            of.iter().filter(|c| c.quantity == q).count()
+        };
+        let (held, once) = ([95_000.0; 2], [95_000.0, 1.0]);
+        assert_eq!(fixed(&held, &held), 1);
+        assert_eq!((fixed(&held, &once), fixed(&once, &held)), (0, 0));
+    }
+
+    /// The RocksDB that keeps its memtable stands in a row in memory, the one
+    /// that flushes it under a limit and in a row of a build without the first,
+    /// on a later day too, and in each the other is a cell and in no share.
+    #[test]
+    fn a_rows_limit_and_build_say_which_rocksdb_stands() {
+        let (keeps, flushes) = ("rocksdb-tuned-memtable", "rocksdb-tuned");
+        let nosync = ("rocksdb-tuned-nosync-memtable", "rocksdb-tuned-nosync");
+        let q = "reads_per_s";
+        let at = |arm, g, v: &'static [f64; 3]| (arm, g, "read", q, 10_000, &v[..]);
+        let ms = [
+            at("supdb", Durable, &[2.0; 3]),
+            at(keeps, Durable, &[9.0; 3]),
+            at(flushes, Durable, &[1.0; 3]),
+            at("supdb-nosync", Buffered, &[2.0; 3]),
+            at(nosync.0, Buffered, &[9.0; 3]),
+            at(nosync.1, Buffered, &[1.0; 3]),
+        ];
+        let mut limited = keeping(&ms);
+        limited.machine.mem_limit_bytes = Some(1 << 30);
+        let of = [
+            (keeping(&ms), true),
+            (row("20270101T000000Z", &ms), false),
+            (limited, false),
+        ];
+        for (r, keeps_stands) in of {
+            let cells = of_row("c", &r, &[]).0;
+            assert_eq!(cells.len(), 4);
+            for c in &cells {
+                let stands = c.comparator.ends_with("-memtable") == keeps_stands;
+                assert_eq!(c.stands, stands, "{} of {}", c.comparator, r.utc);
+                assert_eq!(stands_for_engine(&r, &c.comparator), stands);
+            }
+            let won = cells
+                .iter()
+                .filter(|c| c.stands)
+                .map(|c| c.standing.verdict);
+            let verdict = if keeps_stands {
+                Verdict::Lost
+            } else {
+                Verdict::Won
+            };
+            assert!(won.eq([verdict; 2]), "{cells:?}");
+            assert_eq!(rocksdb_unstood(&r), []);
+        }
+        assert!(COMPARATORS.contains(&keeps) && COMPARATORS.contains(&nosync.0));
+        // The long passes in memory run the one that stands there.
+        let long = crate::long::ARMS.iter().find(|a| a.starts_with("rocksdb"));
+        assert_eq!(long, Some(&rocksdb_in(&keeping(&ms))[0].0));
+    }
+
+    /// A row that holds RocksDB and not the arm that stands for it is named
+    /// with both, a guarantee at a time, and of its cells against RocksDB those
+    /// of that guarantee alone are in no count.
+    #[test]
+    fn a_row_without_the_arm_that_stands_for_rocksdb_is_named_and_not_counted() {
+        let q = "reads_per_s";
+        let at = |arm, g| (arm, g, "read", q, 10_000, &[1.0; 3][..]);
+        let of = keeping;
+        let own = [at("supdb", Durable), at("lmdb", Durable)];
+        assert_eq!(rocksdb_unstood(&of(&own)), [], "no RocksDB");
+        let without = of(&[own[0], own[1], at("rocksdb-tuned", Durable)]);
+        let [(Durable, why)] = &rocksdb_unstood(&without)[..] else {
+            panic!("not the durable guarantee alone");
+        };
+        assert!(
+            why.ends_with(
+                "holds rocksdb-tuned and not rocksdb-tuned-memtable, which stands for RocksDB"
+            ),
+            "{why}"
+        );
+        // The arm of the other guarantee stands for neither.
+        let buffered = of(&[
+            own[0],
+            at("rocksdb-tuned-memtable", Durable),
+            at("supdb-nosync", Buffered),
+            at("rocksdb-nosync", Buffered),
+        ]);
+        let [(Buffered, why)] = &rocksdb_unstood(&buffered)[..] else {
+            panic!("not the buffered guarantee alone");
+        };
+        assert!(why.contains("not rocksdb-tuned-nosync-memtable,"), "{why}");
+        assert_eq!(rocksdb_missing(&buffered), rocksdb_unstood(&buffered));
+        // One with another comparator and no RocksDB is told of apart, and
+        // one with none, or with the arm that stands, is not.
+        let missing = |ms: &[M]| {
+            let all = rocksdb_missing(&of(ms)).into_iter();
+            all.map(|(g, why)| (g, why.split_once(" holds ").unwrap().1.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let none = |arm| format!("no {arm}, which stands for RocksDB");
+        assert_eq!(missing(&own), [(Durable, none("rocksdb-tuned-memtable"))]);
+        let nosync = [
+            at("rocksdb-tuned-memtable", Durable),
+            at("lmdb-nosync", Buffered),
+        ];
+        let buffered_alone = (Buffered, none("rocksdb-tuned-nosync-memtable"));
+        assert_eq!(missing(&nosync), [buffered_alone]);
+        assert_eq!(missing(&own[..1]), []);
+        assert_eq!(missing(&[own[1], nosync[0]]), []);
+        // Counted from a directory, the row gives its cell of LMDB alone.
+        // The other holds its durable cell and not its buffered one, and a row
+        // of RocksDB alone gives none and is said to be there.
+        let alone = of(&[own[0], at("rocksdb-tuned", Durable)]);
+        for (r, wants, why) in [
+            (
+                &without,
+                &["lmdb"][..],
+                "durable not counted against RocksDB",
+            ),
+            (
+                &buffered,
+                &["rocksdb-tuned-memtable"],
+                "buffered not counted against RocksDB",
+            ),
+            (&alone, &[], "durable not counted against RocksDB"),
+        ] {
+            let dir =
+                std::env::temp_dir().join(format!("supdb-cells-unstood-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            r.write(&dir).unwrap();
+            let read = of_runs(&dir, r.scale).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            let named: Vec<_> = read.cells.iter().map(|c| c.comparator.as_str()).collect();
+            assert_eq!(named, wants);
+            let text = render(r.scale, &read, false);
+            assert!(
+                text.starts_with(&format!("quick {}\n", r.class())),
+                "{text}"
+            );
+            assert_eq!(text.matches("not counted against RocksDB").count(), 1);
+            assert!(text.contains(why), "{text}");
+        }
+    }
+
+    fn printed(cells: &[Cell], list: bool) -> String {
+        let read = Read {
+            cells: cells.to_vec(),
+            refused: Vec::new(),
+        };
+        render(Scale::Quick, &read, list)
+    }
+
+    /// A refusal is of a row whose cells would have counted: an older row's
+    /// is not said where a newer one gave the guarantee.
+    #[test]
+    fn a_refusal_is_not_said_of_a_row_a_newer_one_stands_before() {
+        let at = |arm| (arm, Durable, "read", "reads_per_s", 10_000, &[1.0; 3][..]);
+        let old = keeping(&[at("supdb"), at("rocksdb-tuned")]);
+        let mut new = keeping(&[at("supdb"), at("rocksdb-tuned-memtable")]);
+        new.utc = "20260102T000000Z".into();
+        let dir = std::env::temp_dir().join(format!("supdb-cells-older-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        old.write(&dir).unwrap();
+        new.write(&dir).unwrap();
+        let read = of_runs(&dir, new.scale).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((read.cells.len(), read.refused.len()), (1, 0));
+    }
+
+    /// A row in memory of a build whose RocksDB that keeps its memtable stands.
+    fn keeping(ms: &[M]) -> Row {
+        Row {
+            rocksdb_keeps: true,
+            ..row("20260101T000000Z", ms)
+        }
+    }
+
+    /// The arms that price a comparator's setting are read as cells and are
+    /// in no engine's share.
+    #[test]
+    fn an_arm_that_prices_a_setting_stands_for_no_engine() {
+        let main = ["lmdb", "lmdb-nordahead", "lmdb-nosync", "rocksdb-tuned"];
+        let more = ["rocksdb-tuned-lz4", "rocksdb-plain", "rocksdb-tuned-nosync"];
+        let prices = [
+            "lmdb-writemap",
+            "rocksdb-tuned-memtable",
+            "rocksdb-tuned-nosync-memtable",
+            "rocksdb-tuned-smallbuffers",
+            "rocksdb-tuned-lz4-block4k",
+            "rocksdb-tuned-nosync-smallbuffers",
+            "faster-readcache",
+        ];
+        for c in COMPARATORS {
+            let stands = main.contains(&c) || more.contains(&c);
+            let stands =
+                stands || ["lmdb-nosync-writemap", "rocksdb-nosync", "faster"].contains(&c);
+            assert_eq!(stands_for_engine(&row("1", &[]), c), stands, "{c}");
+            assert_eq!(!stands, prices.contains(&c), "{c}");
+        }
+        let q = "reads_per_s";
+        let at = |arm| (arm, Durable, "read", q, 10_000, &[1.0; 3][..]);
+        let r = row("1", &[at("supdb"), at(FIRST[0]), at("lmdb"), at(prices[1])]);
+        let cells = of_row("c", &r, &[]).0;
+        assert_eq!(cells.len(), 2);
+        assert_eq!(shares(&cells).unwrap().cells, 1);
     }
 
     /// The cells are the times and three amplifications; a bounded
@@ -1221,7 +1761,7 @@ mod tests {
             "refaults_per_op_upd10pct",
             "read_us_per_io",
         ] {
-            assert!(diagnostic(q), "{q}");
+            assert!(diagnostic(false, "read", q), "{q}");
         }
         for q in [
             "reads_per_s",
@@ -1232,12 +1772,14 @@ mod tests {
             READ_AMPLIFICATION,
             "device_read_bytes_per_op_3t",
         ] {
-            assert!(!diagnostic(q), "{q}");
+            assert!(!diagnostic(false, "read", q), "{q}");
         }
         // Every one of the five counts is a diagnostic, and so is what
         // the list of cells does not name: a quantity the suite gains is
         // one until it is named a cell.
-        assert!(crate::run::COUNTS.iter().all(|(q, _)| diagnostic(q)));
+        assert!(crate::run::COUNTS
+            .iter()
+            .all(|(q, _)| diagnostic(false, "read", q)));
         for q in [
             "handed_bytes_per_byte",
             "fs_bytes_per_byte",
@@ -1253,7 +1795,7 @@ mod tests {
             "a_quantity_nobody_named",
             "ops",
         ] {
-            assert!(diagnostic(q), "{q}");
+            assert!(diagnostic(false, "read", q), "{q}");
         }
         // The times, by their names, under any suffix; and space under
         // a held snapshot.
@@ -1276,7 +1818,7 @@ mod tests {
             "held_disk_bytes_per_byte",
             "kept_disk_bytes_per_byte",
         ] {
-            assert!(!diagnostic(q), "{q}");
+            assert!(!diagnostic(false, "read", q), "{q}");
         }
         assert!(!up("held_disk_bytes_per_byte") && !up("kept_disk_bytes_per_byte"));
         // An amplification is a cost, read amplification by its parts'
@@ -1298,7 +1840,11 @@ mod tests {
     #[test]
     fn read_amplification_next_to_nothing_on_both_sides_is_level() {
         let read = |mine: &[f64], theirs: &[f64]| {
-            let reps = |samples| Reps { samples, whole: 3 };
+            let reps = |samples| Reps {
+                samples,
+                whole: 3,
+                took: None,
+            };
             standing(READ_AMPLIFICATION, reps(mine), reps(theirs)).expect("a standing")
         };
         let s = read(&[0.0, 0.0, 0.004], &[0.9, 0.0, 0.5]);
@@ -1319,7 +1865,11 @@ mod tests {
         assert_eq!(read(&[500.0; 3], &[0.0; 3]).verdict, Verdict::Lost);
         // And no other quantity has the floor: a cost of nothing on both
         // sides has no standing.
-        let reps = |samples| Reps { samples, whole: 3 };
+        let reps = |samples| Reps {
+            samples,
+            whole: 3,
+            took: None,
+        };
         assert!(standing("p50_us", reps(&[0.0; 3]), reps(&[0.0; 3])).is_none());
     }
 
@@ -1330,7 +1880,11 @@ mod tests {
     #[test]
     fn an_engine_that_kept_no_disk_under_a_snapshot_is_held_against_one_that_did() {
         let kept = |mine: &[f64], theirs: &[f64]| {
-            let reps = |samples| Reps { samples, whole: 3 };
+            let reps = |samples| Reps {
+                samples,
+                whole: 3,
+                took: None,
+            };
             standing("held_disk_bytes_per_byte", reps(mine), reps(theirs)).expect("a standing")
         };
         let s = kept(&[5.0; 3], &[0.0; 3]);
@@ -1382,12 +1936,37 @@ mod tests {
                 ("reads_per_s", "supdb-nocache", 0.96)
             ]
         );
+        // Three equal arms, each the best of one round: picked by the round it
+        // is read by, the best would be ahead in every one, and picked by the
+        // others it is not. An arm with a round missing is not picked.
+        let q = "reads_per_s";
+        let mut chance: Vec<M> = Vec::new();
+        for (arm, samples) in [
+            ("supdb", &[100.0, 100.0, 100.0][..]),
+            ("supdb-nozpages", &[120.0, 100.0, 100.0]),
+            ("supdb-nocache", &[100.0, 120.0, 100.0]),
+            ("supdb-cache256", &[100.0, 100.0, 120.0]),
+            ("supdb-cache256tofit", &[900.0, 900.0]),
+        ] {
+            chance.push((arm, Durable, "read", q, 10_000, samples));
+        }
+        let of = best_fixed("c", &row("20260101T000000Z", &chance));
+        assert_eq!(of.len(), 1);
+        assert_eq!(of[0].standing.mean, Some(1.0), "{of:?}");
+
         let g = regret(&best).unwrap();
         let (fast, slow) = (1.0 / 0.96, 4.0);
         assert_eq!(g.cells, 2);
         assert!((g.median - (fast + slow) / 2.0).abs() < 1e-9, "{g:?}");
         assert!((g.p90 - (fast + 0.9 * (slow - fast))).abs() < 1e-9, "{g:?}");
         assert_eq!(regret(&[]), None);
+        // Over its rounds' mean, as its verdict is, and not its median's round.
+        let one: [M; 2] = [
+            ("supdb", Durable, "read", q, 10_000, &[100.0, 100.0, 800.0]),
+            ("supdb-nocache", Durable, "read", q, 10_000, &[100.0; 3]),
+        ];
+        let g = regret(&best_fixed("c", &row("20260101T000000Z", &one))).unwrap();
+        assert!((g.median - 0.5).abs() < 1e-9, "{g:?}");
 
         let rows = [("c".to_string(), r)];
         let text = render_fixed(&rows, true);
@@ -1740,7 +2319,7 @@ mod tests {
         ];
         let (before, _) = of_row("c", &row("20260101T000000Z", &ms), &[]);
         assert!(before.iter().all(|c| c.first.is_none()));
-        let text = render(Scale::Quick, &before, false);
+        let text = printed(&before, false);
         assert!(!text.contains("first version"), "{text}");
         assert_eq!(shares(&before), None);
 
@@ -1818,7 +2397,7 @@ mod tests {
             [(2, 5), (1, 3), (0, 3), (1, 8), (3, 8)].map(|(n, of)| percent(n, of)),
             [40, 33, 0, 13, 38]
         );
-        let text = render(Scale::Quick, &cells, false);
+        let text = printed(&cells, false);
         assert!(
             text.contains(
                 "  the first version, supdb-v0, against lmdb: won 0, mixed win 0, level 0, \
@@ -2004,7 +2583,7 @@ mod tests {
             .all(|c| c.class == "c" && c.utc == r.utc && c.sha == r.sha));
         // The stored bytes are a cell like any other, here a lost one,
         // and the counts are of every cell.
-        let text = render(Scale::Quick, &cells, true);
+        let text = printed(&cells, true);
         assert!(
             text.contains(
                 "  supdb against lmdb: won 2, mixed win 1, level 0, mixed loss 0, lost 2, unpaired 1, of 6 cells\n"
@@ -2086,7 +2665,7 @@ mod tests {
         // written.
         new.write(&dir).expect("the newer row is written");
         old.write(&dir).expect("the older row is written");
-        let cells = of_runs(&dir, Scale::Quick).expect("the rows read");
+        let cells = of_runs(&dir, Scale::Quick).expect("the rows read").cells;
         let got: Vec<(&str, &str, Verdict, f64)> = cells
             .iter()
             .map(|c| {
@@ -2109,8 +2688,11 @@ mod tests {
         assert_eq!(cells[0].class, new.class());
         // No row of another scale, and none at all where the directory
         // is not there.
-        assert!(of_runs(&dir, Scale::Full).expect("no rows").is_empty());
-        let text = render(Scale::Quick, &cells, true);
+        assert!(of_runs(&dir, Scale::Full)
+            .expect("no rows")
+            .cells
+            .is_empty());
+        let text = printed(&cells, true);
         assert_eq!(
             text,
             format!(
@@ -2125,8 +2707,8 @@ mod tests {
                 class = new.class()
             )
         );
-        assert_eq!(render(Scale::Quick, &cells, false).lines().count(), 5);
-        assert_eq!(render(Scale::Quick, &cells, true).lines().count(), 8);
+        assert_eq!(printed(&cells, false).lines().count(), 5);
+        assert_eq!(printed(&cells, true).lines().count(), 8);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

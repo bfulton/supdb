@@ -493,6 +493,7 @@ src/lib.rs	<item>	item used from an encryption module	code	10	stays	the crate ro
 src/lib.rs	<item>	pager	code	1	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
 src/lib.rs	<item>	use of an encryption module	code	2	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
 src/lib.rs	mod crypt	crypt	code	1	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
+src/not_lent.rs	<item>	crypt	code	1	stays	the path of docs/encryption.md, whose examples rustdoc compiles here; no item of the encryption side is named
 src/ordindex.rs	InMemory::<item>	paged	test	1	stays	a test of the reader over the seam's Paging
 src/ordindex.rs	OrdIndex::head_absent	piecewise/ASK_PIECES	code	1	stays	the lazy top's assertion for a map read by the piece (the ordered index's skip is left, g1.md change 2)
 src/ordindex.rs	OrdIndex::mapped_heads	piecewise/ASK_PIECES	code	1	stays	no heads lent from a mapping read by the piece (R2's dispatch)

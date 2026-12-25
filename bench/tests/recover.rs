@@ -60,7 +60,11 @@ fn a_row_carries_both_recoveries_for_every_arm() {
     // arm that lost a batch it acknowledged fails the run, so a row at all
     // is every durable store whole.
     let durable = ["supdb", "lmdb", "rocksdb-tuned"];
-    let buffered = ["supdb-ingest", "lmdb-nosync", "rocksdb-tuned-nosync"];
+    let buffered = [
+        "supdb-nosync",
+        "lmdb-nosync-writemap",
+        "rocksdb-tuned-nosync",
+    ];
     // And the arm of the third guarantee that reopens a store: nothing
     // promised until a sync, the roster's arm of it. `faster`, beside it in
     // the roster, runs no recovery workload.
