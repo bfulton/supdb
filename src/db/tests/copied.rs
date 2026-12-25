@@ -35,7 +35,7 @@ fn values(k: u32) -> impl Iterator<Item = Vec<u8>> {
     let len = match k {
         // One value of its key.
         150 => 100_000,
-        _ if k % 7 == 0 => 700,
+        _ if k.is_multiple_of(7) => 700,
         _ => 20,
     };
     (0..=k % 3).map(move |v| vec![(k + v) as u8; len])
@@ -288,7 +288,7 @@ fn a_copy_lies_where_the_files_huge_pages_do() {
     std::fs::create_dir_all(&dir).unwrap();
     for len in [5_000_123, 2 << 20, 300_000] {
         let path = dir.join("par-0.sup");
-        let bytes: Vec<u8> = (0..len).map(|i: usize| (i * 31 >> 3) as u8).collect();
+        let bytes: Vec<u8> = (0..len).map(|i: usize| ((i * 31) >> 3) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let fresh = MmapBytes::open_store(&path).unwrap();
         let past = |m: &MmapBytes| m.slice_at(0, 1).unwrap().as_ptr() as usize % (2 << 20);
