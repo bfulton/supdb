@@ -3298,7 +3298,8 @@ fn a_close_frees_what_waits_for_the_device_with_nothing_lent() {
             }
             db.commit().unwrap();
             db.flush().unwrap();
-            db.settle().unwrap();
+            // Its own work alone: a settle waits for the frees held below.
+            db.settle_work().unwrap();
         };
         round(&mut db, 0);
         let first = {
