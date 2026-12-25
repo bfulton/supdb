@@ -288,7 +288,7 @@ pub struct Options {
     /// no move, where a sleep, and the read or commit that wakes it, land
     /// inside a probe's toggle or outside it by the wall clock against
     /// valgrind's. Off, the forms' looks at the memory are made at every
-    /// ask too, and not once a period (`Reader::look_period`). The suite sets it off from `SUPDB_IDLE_SLEEP=off`.
+    /// ask too, and not once a period (`Reader::looked_at`). The suite sets it off from `SUPDB_IDLE_SLEEP=off`.
     #[doc(hidden)]
     pub idle_sleep: bool,
     /// The memory the store may take, in bytes, stated by the caller in

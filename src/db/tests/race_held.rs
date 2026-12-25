@@ -3167,13 +3167,11 @@ fn a_counted_store_looks_at_its_memory_at_every_ask() {
         db.commit().unwrap();
         let op = db.op();
         let (r, fs) = (&db.r, db.r.fs());
-        // A look no ask is a period past, however long the test is stopped.
-        let ahead = std::time::Instant::now() + std::time::Duration::from_secs(3600);
         let mut room = fs.settle_room.get();
-        room.checked = Some(ahead);
+        (room.checked, room.room) = (None, false);
         fs.settle_room.set(room);
-        r.settle_room();
-        let again = fs.settle_room.get().checked != Some(ahead);
+        assert!(r.settle_room(), "looked, with room");
+        let again = fs.settle_room.get().checked.is_none();
         assert_eq!(again, counted, "the fills' room");
         let own = db.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
         fs.auto_own.set(own);
@@ -3184,9 +3182,9 @@ fn a_counted_store_looks_at_its_memory_at_every_ask() {
                 .copies_stand
                 .fetch_add(usize::from(credit) as _, AtomicOrdering::Relaxed);
             db.shared.points_far.store(true, AtomicOrdering::Release);
-            fs.credit_looked.set(Some(ahead));
+            fs.credit_looked.set(None);
             r.hold_budget_look();
-            let again = fs.credit_looked.get() != Some(ahead);
+            let again = fs.credit_looked.get().is_none();
             assert_eq!(again, counted, "the budget grown, credit {credit}");
         }
         drop(op);

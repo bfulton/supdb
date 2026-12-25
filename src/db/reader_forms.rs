@@ -3549,16 +3549,12 @@ impl Reader {
         list.dedup_by_key(|e| (e.0, e.1));
     }
 
-    /// How long a look at the memory stands for the asks after it: none in
-    /// a store that is counted (`Options::idle_sleep` off), which looks at
-    /// each ask, since how many fall within the period follows the machine.
-    #[inline]
-    fn look_period(&self) -> std::time::Duration {
-        if self.opts.idle_sleep {
-            SETTLE_ROOM_PERIOD
-        } else {
-            std::time::Duration::ZERO
-        }
+    /// When a look at the memory was made, for the asks of the period after
+    /// it to go by: never, in a store that is counted (`Options::idle_sleep`
+    /// off), which so looks at each ask, since how many fall within a period
+    /// follows the machine.
+    fn looked_at(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        self.opts.idle_sleep.then_some(now)
     }
 
     /// Whether the fill may build the blocks its settle filed into
@@ -3579,7 +3575,7 @@ impl Reader {
                     .is_none_or(|b| self.settle_room_bytes(b) > 0);
         } else if r
             .checked
-            .is_none_or(|t| now.duration_since(t) >= self.look_period())
+            .is_none_or(|t| now.duration_since(t) >= SETTLE_ROOM_PERIOD)
         {
             let platform = self.shared.budget(&self.opts);
             let refaults = platform.and_then(|b| b.refaults);
@@ -3598,7 +3594,7 @@ impl Reader {
                 }
             }
             r.refaults = refaults;
-            r.checked = Some(now);
+            r.checked = self.looked_at(now);
             let budget = self.cache_page_budget();
             r.room = r
                 .faulted
@@ -4293,10 +4289,10 @@ impl Reader {
         }
         let now = std::time::Instant::now();
         let looked = self.fs().credit_looked.get();
-        if looked.is_some_and(|t| now.duration_since(t) < self.look_period()) {
+        if looked.is_some_and(|t| now.duration_since(t) < SETTLE_ROOM_PERIOD) {
             return;
         }
-        self.fs().credit_looked.set(Some(now));
+        self.fs().credit_looked.set(self.looked_at(now));
         if let Some(b) = self.shared.budget(&self.opts) {
             self.hold_grown(&b);
         }
@@ -4572,9 +4568,9 @@ impl Reader {
             if fs
                 .credit_looked
                 .get()
-                .is_none_or(|t| now.duration_since(t) >= self.look_period())
+                .is_none_or(|t| now.duration_since(t) >= SETTLE_ROOM_PERIOD)
             {
-                fs.credit_looked.set(Some(now));
+                fs.credit_looked.set(self.looked_at(now));
                 if let Some(b) = self.grant_page_budget() {
                     self.hold_copies_place(b);
                 }

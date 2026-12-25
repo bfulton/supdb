@@ -116,6 +116,7 @@ supdb::db::zlz4::
 @supdb::db::Reader::settle_room
 @supdb::db::Reader::sweep_retired_states
 @supdb::db::Readers::walk_pins_at
+@supdb::db::RetireList::sweep_taking
 @supdb::db::Readers::pins_walk
 @supdb::db::Db::settle
 @supdb::db::MemTable::census
@@ -544,7 +545,6 @@ scan_at_probe::scans
 # operations that asked the whole list cost less by more.
 +commit_durable: supdb::db::RetireList::sweep_taking 0.0035
 +commit_buffered: supdb::db::RetireList::sweep_taking 0.0325
-+merge: supdb::db::RetireList::sweep_taking 0.0315
 +land: supdb::db::RetireList::sweep_taking 0.0855
 +land_many: supdb::db::RetireList::sweep_taking 0.16
 # A landing finds each partition's pieces by a search a piece and lays them in
@@ -809,8 +809,6 @@ scan_at_probe::scans
 +land_many: supdb::db::Readers::pins_walk 0.0265
 +land: supdb::db::Readers::walk_pins_at 0.739
 +land_many: supdb::db::Readers::walk_pins_at 1.67
-+load_durable: supdb::db::RetireList::sweep_taking 0.0115
-+load_buffered: supdb::db::RetireList::sweep_taking 0.0835
 # The split of a file's name is called where it was inlined into the reading of
 # a field, read in `land`, whose calls and source are as they were; over many
 # partitions it was not read apart.
@@ -1007,7 +1005,6 @@ scan_at_probe::scans
 # operation that retired last goes on; a merge's start asks whether a build is
 # to stop.
 +land: supdb::db::Maint::z_give_way 0.0015
-+load_buffered: supdb::db::RetireList::sweep_taking 0.0115 adds
 +land: supdb::db::RetireList::sweep_taking 0.0095 adds
 +land_many: supdb::db::RetireList::sweep_taking 0.017 adds
 +load_buffered: supdb::db::StoreBytes::grant 0.0115
