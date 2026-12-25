@@ -64,6 +64,8 @@ use std::path::Path;
 pub struct DirKey([u8; 32]);
 
 impl DirKey {
+    /// The key of these bytes. They should be random: nothing here
+    /// strengthens a password.
     pub fn new(raw: [u8; 32]) -> DirKey {
         DirKey(raw)
     }

@@ -135,6 +135,7 @@ pub const TAG: usize = 16;
 /// kilobyte to sixteen megabytes. The upper bound is what a hostile header
 /// can make a reader allocate.
 pub const MIN_CHUNK_SHIFT: u32 = 9;
+/// The largest chunk a header may name, as a shift (`MIN_CHUNK_SHIFT`).
 pub const MAX_CHUNK_SHIFT: u32 = 24;
 /// The chunk `EncryptOptions::default` writes: four kilobytes stored, a
 /// page, so that a read of one chunk faults one page of the stored object
@@ -424,6 +425,7 @@ impl Header {
         1 << self.chunk_shift
     }
 
+    /// The stored chunk's size, as a shift.
     pub fn chunk_shift(&self) -> u32 {
         self.chunk_shift
     }
@@ -1675,6 +1677,7 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
         Ok(e)
     }
 
+    /// The envelope's header, as its tag was checked.
     pub fn header(&self) -> &Header {
         &self.hdr
     }

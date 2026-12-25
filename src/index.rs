@@ -13,8 +13,11 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Ext {
+    /// The block's place in the file's table, or `INLINE`.
     pub block: u32,
+    /// Where in the block the run begins.
     pub off: u32,
+    /// The run's bytes.
     pub len: u32,
     /// Offset of the last record inside this extent. Without it, reading the
     /// newest value means walking every record in the run. Four bytes buy an
@@ -40,6 +43,7 @@ impl Ext {
     /// run as prefixed.
     pub const FIXED: u32 = 1 << 30;
 
+    /// Whether the run's values share one width (`FIXED`).
     #[inline]
     pub fn is_fixed(&self) -> bool {
         self.count & Ext::FIXED != 0
@@ -76,6 +80,7 @@ impl Ext {
     /// than answering wrongly.
     pub const INLINE: u32 = u32::MAX;
 
+    /// Whether the run lies in its record (`INLINE`).
     #[inline]
     pub fn is_inline(&self) -> bool {
         self.block == Ext::INLINE
@@ -111,6 +116,8 @@ impl Ext {
         self.count & !(Ext::TOMBSTONE | Ext::FIXED)
     }
 
+    /// Whether the run supersedes every older value of its key
+    /// (`TOMBSTONE`).
     #[inline]
     pub fn is_tombstone(&self) -> bool {
         self.count & Ext::TOMBSTONE != 0
@@ -123,7 +130,9 @@ impl Ext {
 /// Either reads as `[Ext]`.
 #[derive(Clone, Copy, Debug)]
 pub enum Exts<'a> {
+    /// The record's extents, where they lie in the file.
     Borrowed(&'a [Ext]),
+    /// A compact record's one extent, rebuilt.
     One(Ext),
 }
 
@@ -153,13 +162,17 @@ impl PartialEq<&[Ext]> for Exts<'_> {
 /// Extents of a single key. Inline until the key needs more than one.
 #[derive(Clone, Debug, Default)]
 pub enum Extents {
+    /// No extent.
     #[default]
     None,
+    /// One, inline.
     One(Ext),
+    /// Two or more.
     Many(Vec<Ext>),
 }
 
 impl Extents {
+    /// Add an extent after those there.
     pub fn push(&mut self, e: Ext) {
         match self {
             Extents::None => *self = Extents::One(e),
@@ -168,6 +181,7 @@ impl Extents {
         }
     }
 
+    /// The extents, in the order they were added.
     pub fn as_slice(&self) -> &[Ext] {
         match self {
             Extents::None => &[],

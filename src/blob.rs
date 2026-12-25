@@ -121,9 +121,13 @@ pub const SX_BYTES: usize = SX_WORDS * 8 + flatindex::HEADER_BYTES + 8;
 /// A decoded superblock extension. Offsets are absolute.
 #[derive(Clone, Copy, Debug)]
 pub struct SuperExt {
+    /// Where the fence lies, and its length.
     pub fence: (u64, u64),
+    /// Where the directory lies, and its length.
     pub dir: (u64, u64),
+    /// Where the hash lies, and its length.
     pub hash: (u64, u64),
+    /// Where the key section's checksum row lies, and its length.
     pub row: (u64, u64),
     /// The block table, when it lives in the head reserve.
     pub table_copy: Option<(u64, u64)>,
@@ -142,6 +146,7 @@ pub struct SuperExt {
     /// does not. A reader from before the word ignores it and a segment
     /// from before it wrote zero there, which reads as `None`.
     pub payload: Option<u64>,
+    /// A copy of the key section's header (`flatindex::Header::parse`).
     pub header: [u8; flatindex::HEADER_BYTES],
 }
 
@@ -2068,6 +2073,7 @@ impl<B: Bytes> Blob<B> {
         }
     }
 
+    /// How many blocks the file's table names.
     pub fn blocks(&self) -> usize {
         self.blocks.len()
     }
@@ -5471,6 +5477,7 @@ fn fence_region(h: &flatindex::Header, sec_len: usize) -> Result<(usize, usize)>
     Ok(flatindex::fence_span(h, sec_len))
 }
 
+/// `open_sparse_ranges_opts` for a source: its first bytes read from it.
 pub fn sparse_open_ranges_via_opts<B: Bytes>(
     src: &B,
     directory: bool,
@@ -5480,6 +5487,8 @@ pub fn sparse_open_ranges_via_opts<B: Bytes>(
     open_sparse_ranges_opts(&head, src.len(), directory)
 }
 
+/// `open_sparse_fence_ranges_opts` for a source: its first bytes, and the key
+/// section's header, read from it.
 pub fn sparse_fence_ranges_via_opts<B: Bytes>(
     src: &B,
     directory: bool,
@@ -5793,6 +5802,7 @@ impl<B: Bytes> SparseBlob<B> {
         }
     }
 
+    /// Distinct keys in the file.
     pub fn keys(&self) -> usize {
         self.blob.keys()
     }
@@ -5803,10 +5813,13 @@ impl<B: Bytes> SparseBlob<B> {
         &self.blob.src
     }
 
+    /// Bytes of the key index the reader addresses, held or not.
     pub fn index_bytes(&self) -> usize {
         self.blob.index_bytes()
     }
 
+    /// The generation of the checkpoint this reader opened, and when it
+    /// was written, in seconds since the Unix epoch.
     pub fn version(&self) -> (u64, u64) {
         self.blob.version()
     }
@@ -6035,6 +6048,8 @@ impl<B: Bytes> SparseBlob<B> {
         self.blob.ranges_for_exts(exts)
     }
 
+    /// Every value in `exts`, in order, `tail` being the one `exts` came
+    /// with (`Blob::read_exts`). Returns how many.
     pub fn read_exts<F: FnMut(&[u8])>(
         &self,
         exts: &[Ext],

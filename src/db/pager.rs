@@ -632,6 +632,7 @@ pub struct PagerCounts {
     /// now: whole pages of the platform's, so that a chunk read by itself is
     /// the pages it lies in.
     pub budget: u64,
+    /// What the cache holds now, bytes, in whole pages.
     pub held: u64,
     /// The most it has held.
     pub peak: u64,
@@ -642,6 +643,7 @@ pub struct PagerCounts {
     pub adopted_bytes: u64,
     /// Units given back, and the memory they held.
     pub evicted_units: u64,
+    /// The memory those units held, bytes.
     pub evicted_bytes: u64,
     /// Units marked and taken back by a reader before their pages went.
     pub rescues: u64,
@@ -650,6 +652,8 @@ pub struct PagerCounts {
     /// Passes of the evictor, and those that found nothing to give back
     /// with the cache over its budget or whose pages the kernel kept.
     pub passes: u64,
+    /// Passes that found nothing to give back with the cache over its
+    /// budget, or whose pages the kernel kept.
     pub stalls: u64,
     /// Units whose pages the kernel would not take back when asked to
     /// (`madvise` with `MADV_REMOVE`), each time it was asked: they stay
@@ -664,6 +668,7 @@ pub struct PagerCounts {
     /// what it was lent until it ends or rests, so a long wait is one
     /// long read, and the cache holds what was read during it.
     pub waited_us: u64,
+    /// The longest one wait, microseconds.
     pub longest_wait_us: u64,
     /// Waits of a reader for the cache to come back from well past its
     /// budget, each twenty milliseconds at most (`StoreCipher::cache_bytes`).
@@ -682,6 +687,8 @@ pub struct PagerCounts {
     /// times the budget was lowered between two readings for memory the
     /// process had claimed since (`StoreCipher::cache_bytes` unset).
     pub rooms: u64,
+    /// Times the budget was lowered between two readings for memory the
+    /// process had claimed since.
     pub gave_way: u64,
     /// What the last reading of the room kept back from the budget for
     /// the cache's own overshoot, bytes.
@@ -692,6 +699,7 @@ pub struct PagerCounts {
     /// Of `evicted_units` and `evicted_bytes`, the units a drop of their
     /// file's pages gave back (`Paged::forget`), and their plaintext.
     pub dropped_units: u64,
+    /// The plaintext those units held, bytes.
     pub dropped_bytes: u64,
     /// The evictor's thread id (`gettid`), 0 before its first look and off
     /// Linux: what a test reads `/proc/self/task` by to hold that a store's
