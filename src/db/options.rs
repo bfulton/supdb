@@ -1307,8 +1307,9 @@ pub struct Options {
     /// machine's memory -- with forms counted by their buffers' capacity,
     /// as `forms_to_fit` counts them. Below the budget the cache is the
     /// unbounded one exactly: the commit's fill, the tables called
-    /// complete, no per-block bookkeeping. The first time it passes the
-    /// budget it binds, for the store's life: a shed drops the writer's
+    /// complete, no per-block bookkeeping. Where it passes the budget and
+    /// the memory leaves none to grow into it binds, until there is room for
+    /// what it held then and a quarter: a shed drops the writer's
     /// claim that its tables are complete (a reader finds the shed block's
     /// mark and builds it), the bookkeeping the shed chooses by starts,
     /// the commit's fill stops, and forms are built and grown to fit with
