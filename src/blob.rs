@@ -1450,13 +1450,14 @@ macro_rules! walk_fixed {
             let Ok(h) = <&[u8; 4]>::try_from(h) else {
                 break;
             };
-            let klen = u16::from_le_bytes([h[0], h[1]]) as usize;
-            let n = u16::from_le_bytes([h[2], h[3]]);
+            // The key's length and the count out of one load.
+            let h = u32::from_le_bytes(*h);
+            let klen = (h & 0xffff) as usize;
+            let n = (h >> 16) as u16;
             let key_at = $off + 4;
             // The key's length rounded and not the place, as `parse_record`
             // has it: a record at no multiple of four is read alike.
-            let padded = klen + (klen.wrapping_neg() & 3);
-            let e_at = key_at + padded;
+            let e_at = $off + ((4 + klen + 3) & !3);
             // The compact record: a four-byte header where the full
             // record has its extent, and the run straight after it.
             let (k, a, elen, records) = if n == flatindex::COMPACT {
