@@ -1812,7 +1812,9 @@ impl Reader {
         key: &[u8],
         unplaced: &mut Vec<(u32, u32)>,
     ) -> (usize, u32) {
-        let far = self.slot.is_some() && out_of_core(&self.opts, self.shared.zgate.load());
+        let far = self.slot.is_some()
+            && (self.fs().exact_left.get() != u32::MAX
+                || out_of_core(&self.opts, self.shared.zgate.load()));
         if let Some(b) = far.then(|| seg.ord.floor_stride(key)).flatten() {
             self.fs().lazy_cuts.add(0, 1);
             return (b, LAZY_CUT);

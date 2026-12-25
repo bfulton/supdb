@@ -4962,6 +4962,27 @@ impl Reader {
         settled
     }
 
+    /// A settle for a caller's handle whose resolves wait for the device is
+    /// one out of core, whatever the gate says yet: it takes the bound
+    /// (`HANDLE_EXACT_MOST`) once its thread has faulted
+    /// `HANDLE_FAULTS_MOST` times since its first look.
+    #[inline(never)]
+    fn resolves_fault(&self, first: &mut Option<u64>) {
+        if self.fs().exact_left.get() != u32::MAX {
+            return;
+        }
+        let now = zfile::thread_major_faults();
+        #[cfg(test)]
+        let now = now.map(|n| n + super::handle_settles::faults_added());
+        match (*first, now) {
+            (Some(a), Some(b)) if b.saturating_sub(a) >= HANDLE_FAULTS_MOST => {
+                self.fs().exact_left.set(HANDLE_EXACT_MOST);
+            }
+            (None, _) => *first = now,
+            _ => {}
+        }
+    }
+
     /// `pending` settled, its keys in `src`'s arena: the live table's, or
     /// a table frozen since they were read from its log, whose writes
     /// name no live entry (`settle_pending`).
@@ -5086,6 +5107,8 @@ impl Reader {
             [(usize::MAX, 0, None); SETTLE_PLANS];
         let (mut pre, mut at_pre, mut top_pre, mut slot_pre) = (0usize, 0usize, usize::MAX, last);
         let mut planned = 0u64;
+        // The thread's major faults at the first look, a caller's handle's.
+        let mut faults = None;
         for (n, &(ka, kb, _)) in keyed.iter().enumerate() {
             // A resolve out of core is a major fault a key: the ask to
             // give up is heard between them, not after the batch.
@@ -5093,8 +5116,13 @@ impl Reader {
             if n % 64 == 63 && self.understudy {
                 Reader::upkeep_held(&self.shared, 16);
             }
-            if n % 64 == 63 && self.abandon_asked() {
-                return Ok(());
+            if n % 64 == 63 {
+                if self.abandon_asked() {
+                    return Ok(());
+                }
+                if self.slot.is_some() {
+                    self.resolves_fault(&mut faults);
+                }
             }
             if seek_ahead > 0 && np > 0 {
                 while pre < keyed.len() && pre <= n + seek_ahead {
