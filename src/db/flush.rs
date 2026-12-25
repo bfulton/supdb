@@ -1840,7 +1840,8 @@ impl Db {
     /// once it has its name, so a link is a copy that shares its blocks:
     /// the checkpoint costs the flush and a link a file whatever the
     /// store's size, and takes no space of its own until this store's
-    /// merges retire what the two share. Where `dest` is on another
+    /// merges retire what the two share. A store kept in one file is copied.
+    /// Where `dest` is on another
     /// filesystem, or one that has no links, the files are copied and
     /// synced instead.
     ///
@@ -2782,7 +2783,7 @@ impl Db {
         self.run_seed = Some(seed);
     }
 
-    /// PROTOTYPE: the puts this store's writer has made over the value a
+    /// The puts this store's writer has made over the value a
     /// put left where it lay, since the open (`Options::put_in_place`).
     pub fn puts_in_place(&self) -> u64 {
         self.puts_in_place
@@ -3089,7 +3090,7 @@ impl Db {
         self.shared.readers.slots.iter().count()
     }
 
-    /// PROTOTYPE: how many states a publish replaced are still held for a
+    /// How many states a publish replaced are still held for a
     /// reader, for a test to hold the reader table to its word.
     pub fn retired_states(&self) -> usize {
         self.shared.retired.len()

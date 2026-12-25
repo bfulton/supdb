@@ -1,12 +1,6 @@
 //! The key index.
 //!
-//! Uppend spent 402 bytes per key to record ten 30-bit file offsets, against
-//! an information-theoretic floor of 3.75 bytes -- 107x, and the single
-//! largest reason it lost the space axis on shallow keys. The cause was
-//! structural: every key was handed a minimum block of eight position slots
-//! plus a 24-byte header whether it held ten positions or one.
-//!
-//! So the common case is inlined. A key whose values fit in one sealed extent
+//! The common case is inlined. A key whose values fit in one sealed extent
 //! -- which is every key in a shallow workload -- carries that extent inline
 //! and allocates nothing else. Only a key that outgrows one extent gets a
 //! spilled vector.
@@ -23,9 +17,8 @@ pub struct Ext {
     pub off: u32,
     pub len: u32,
     /// Offset of the last record inside this extent. Without it, reading the
-    /// newest value means walking every record in the run -- 267 of them in
-    /// the deep shape, which is why read_last measured 105k/s against
-    /// Uppend's 363k. Four bytes buys an O(1) answer.
+    /// newest value means walking every record in the run. Four bytes buy an
+    /// O(1) answer.
     pub last: u32,
     /// How many records the run holds, with the top bit reserved as the
     /// tombstone flag (`Ext::TOMBSTONE`). Four more bytes per extent buy an
@@ -77,11 +70,9 @@ impl Ext {
 
     /// A `block` of this value means the run is INLINE: its bytes sit in the
     /// index record itself, after the extents, at `off` within that tail.
-    /// A read of such a run never consults the block table or a block --
-    /// two cache misses fewer per lookup at a million keys, which is what
-    /// the read lead needed past the arrangement ceiling.
-    /// Only the segment writer produces them; `Store` never does, and a
-    /// reader from before this extension errors on the block id rather
+    /// A read of such a run never consults the block table or a block, and
+    /// is spared their misses. Only the segment writer produces them, and a
+    /// reader that does not know the value errors on the block id rather
     /// than answering wrongly.
     pub const INLINE: u32 = u32::MAX;
 

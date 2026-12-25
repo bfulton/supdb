@@ -708,9 +708,9 @@ pub struct Stats {
     /// Snapshots the seal thread set on the table it was writing.
     pub seal_table_snapshots: u64,
     /// The writer's tables dropped whole, by the site that asked: 1 the log
-    /// read when the rebase refused, 2 a settle's error, 3 a refill, 4 a
+    /// read when the rebase refused, 2 a settle's error, 4 a
     /// direct run's close, 5 a freeze, 6 a freeze's carry, 7 the upkeep's
-    /// abandon, 8 the forms given up, 10 a batch dropped, 11 a run's batch
+    /// abandon, 8 the forms given up, 9 a test's drop (`Db::drop_forms`), 10 a batch dropped, 11 a run's batch
     /// cut out of a table that stands, 12 a handle that had read the log
     /// past where it reads now.
     pub forms_drops: [u64; 16],

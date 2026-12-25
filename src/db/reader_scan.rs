@@ -152,7 +152,7 @@ impl Reader {
         (e.at <= bound && !matches!(*e.form, Cached::Wide(_))).then(|| e.form.clone())
     }
 
-    /// PROTOTYPE: the scan over partitions and everything above them,
+    /// The scan over partitions and everything above them,
     /// block by block: a cached copy is walked, a clean block is walked in
     /// the partition, a sparse one with its deltas, and a block not yet
     /// seen is built first.
@@ -931,7 +931,7 @@ impl Reader {
         }
     }
 
-    /// PROTOTYPE: the cache's blocks by kind, for a measurement: clean,
+    /// The cache's blocks by kind, for a measurement: clean,
     /// sparse, copies, wide.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -1014,7 +1014,7 @@ impl Reader {
         drop(op);
     }
 
-    /// PROTOTYPE: the cache's size, for a measurement: blocks held and
+    /// The cache's size, for a measurement: blocks held and
     /// bytes of keys and values in them.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -1158,7 +1158,7 @@ impl Reader {
         self.cache_binds()
     }
 
-    /// PROTOTYPE: the most bytes any one built block holds, the slack a
+    /// The most bytes any one built block holds, the slack a
     /// budget allows since the block in hand is never shed.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -1186,7 +1186,7 @@ impl Reader {
         )
     }
 
-    /// PROTOTYPE: how many blocks the cache holds as wide, for a test to
+    /// How many blocks the cache holds as wide, for a test to
     /// hold the count that makes one to its definition.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
