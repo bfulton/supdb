@@ -1497,14 +1497,31 @@ macro_rules! walk_fixed {
                 };
                 // Its two halves out of one load.
                 let cb = u32::from_le_bytes(*cb);
-                if cb & u32::from(flatindex::C_FIXED) << 16 == 0 {
+                let says = (cb >> 16) as u16;
+                let elen = (cb & 0xffff) as usize;
+                // One value of a live record is the common one: it is known
+                // by one compare and handed over here, with none of what the
+                // others are asked.
+                if says == flatindex::C_FIXED | 1 {
+                    let Some(run) = $recs.get(e_at + 4..e_at + 4 + elen) else {
+                        break;
+                    };
+                    if elen == 0 {
+                        break;
+                    }
+                    $past = e_at + 4 + elen;
+                    $f(k, run);
+                    words.next();
+                    continue;
+                }
+                if says & flatindex::C_FIXED == 0 {
                     break;
                 }
                 (
                     k,
                     e_at + 4,
-                    (cb & 0xffff) as usize,
-                    (cb >> 16 & u32::from(!(flatindex::C_FIXED | flatindex::C_TOMB))) as usize,
+                    elen,
+                    (says & !(flatindex::C_FIXED | flatindex::C_TOMB)) as usize,
                 )
             } else if n == 1 {
                 let Some(to) = $recs.get(..e_at + 20) else {
