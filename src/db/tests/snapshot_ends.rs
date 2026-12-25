@@ -580,6 +580,9 @@ fn a_landings_live_table_is_stamped() {
 fn a_snapshots_scans_look_at_what_is_replaced_in_place_and_keep_its_end() {
     let (dir, mut db) = fixture("ends-scan", Options::default());
     fill(&mut db, 1);
+    // A flush may answer before its partition is one a read sees, and a
+    // form is a partition's.
+    db.settle().unwrap();
     sees(&db, 1);
     db.put(&5u32.to_be_bytes(), &[1; 100]);
     db.commit().unwrap();
