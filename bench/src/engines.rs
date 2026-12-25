@@ -10131,6 +10131,10 @@ impl Engine for Faster {
     fn get(&mut self, key: &[u8]) -> Res<usize> {
         faster_get(self.h, key)
     }
+    fn holds(&mut self, key: &[u8], value: &[u8]) -> Res<bool> {
+        // `faster_get` copies the value to its own array, not `consume`'s.
+        Ok(self.get(key)? == value.len() && FASTER_OUT.with(|o| o.borrow().as_slice() == value))
+    }
     fn range(&mut self, _from: &[u8], _n: usize) -> Res<usize> {
         Err("FASTER has no ordered scan".to_string())
     }
@@ -13626,6 +13630,40 @@ mod tests {
         assert!(faster_cache_sizes(small).is_err());
     }
 
+    /// An engine says of a key whether it holds a value, wherever its get
+    /// copies one: not another of the same length, and nothing of a key it
+    /// has not.
+    #[test]
+    fn an_engine_says_whether_it_holds_a_value() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-holds-{}", std::process::id()));
+        let sizing = Sizing {
+            keys: 1_000,
+            ..Sizing::map(1)
+        };
+        for arm in [
+            "supdb",
+            "supdb-cursor",
+            "lmdb",
+            "rocksdb-tuned",
+            #[cfg(faster)]
+            "faster",
+            "proto-shared",
+        ] {
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let mut e = open_sized(arm, &root, &sizing).unwrap();
+            let (old, new) = ([1u8; 100], [2u8; 100]);
+            e.write_batch(&[(&sixteen(1), &old), (&sixteen(2), &old)])
+                .unwrap();
+            e.update_batch(&[(&sixteen(1), &new)]).unwrap();
+            for (k, v, held) in [(1, &new, true), (1, &old, false), (2, &old, true)] {
+                assert_eq!(e.holds(&sixteen(k), v).unwrap(), held, "{arm} {k}");
+            }
+            assert!(!e.holds(&sixteen(3), &old).unwrap(), "{arm}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// FASTER with its read cache answers as it does without, over a log
     /// longer than its memory, and is the arm its row names.
     #[cfg(faster)]
@@ -13693,7 +13731,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[cfg(faster)]
     fn sixteen(i: u64) -> [u8; 16] {
         format!("{i:016}").into_bytes().try_into().unwrap()
     }
