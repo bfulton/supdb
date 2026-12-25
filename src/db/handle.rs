@@ -20,8 +20,9 @@ pub enum Isolation {
     /// Each read sees the writer's staged batch too: what the store's own
     /// reads see, the read-your-writes contract `Db::read_all` set. Each
     /// read and each scan sees the batch as far as it had come when the
-    /// read began, however long it is and whatever is staged meanwhile. A
-    /// read made inside another's callback is of what that one is of, as
+    /// read began, however long it is and whatever is staged meanwhile: of
+    /// a transaction being staged (`Db::begin`), some writes and not others.
+    /// A read made inside another's callback is of what that one is of, as
     /// under any isolation.
     Dirty,
 }
@@ -1056,6 +1057,8 @@ impl FormsCell {
     }
 }
 
+/// A store, open for writing: the one writer, which also reads
+/// (`Db::reader` makes a handle for another thread).
 pub struct Db {
     pub(super) r: Reader,
     /// The store's writer as a value, lent to every write of its tables'
@@ -2210,6 +2213,10 @@ impl Reader {
     /// documented options open: it takes `SyncPolicy::Explicit` over a log
     /// that holds no frames (`Options::held_frames` off), where a table is
     /// shared with the handle that writes, or `Options::shared_writers`.
+    ///
+    /// Made from inside a read's callback, it moves the handle's own reads:
+    /// those begun after it, until the outermost read ends, are of the store
+    /// as it stood at the write.
     ///
     /// `value` put to `key` from this handle's thread, beside the writer and
     /// every other handle that writes, with no lock between them. Every read

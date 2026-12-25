@@ -1,14 +1,15 @@
-//! The form's LZ4 decoder priced against liblz4's, on the form's own pages.
+//! The form's LZ4 decoder (`db::zlz4`) priced against `lz4_flex`'s and
+//! liblz4's, on the form's own pages.
 //!
 //! A form read's largest fixed cost is the decode of the page's group
-//! (`lz4_flex::block::decompress_into`, which the engine links; the bounded
-//! profile put it at a third of a point read's samples and more of a scan's).
+//! (the bounded profile put it at a third of a point read's samples and more
+//! of a scan's).
 //! This builds a store under the forced form (`supdb-nocachezpages`) in the
 //! suite's shape -- `size` keys in key order, values of a hundred bytes at
 //! the suite's compressibility, `Batch` flushes of a thousand and the `sync`
 //! the suite's load ends in -- reads every compressed group of every page of
-//! its form files back, decodes each with the engine's decoder and with
-//! liblz4's `LZ4_decompress_safe` (the `lz4` crate), requires the two to
+//! its form files back, decodes each with the engine's decoder, `lz4_flex`'s
+//! and liblz4's `LZ4_decompress_safe` (the `lz4` crate), requires them all to
 //! agree byte for byte with the group's `ulen`, and times each over the
 //! groups:
 //!
@@ -19,10 +20,12 @@
 //!   own instruction cost with nothing of the bytes' placement in it.
 //!
 //! Prints each decoder's median ns a group and ns a decoded byte over the
-//! rounds, and the C decoder's share of the engine's. For an instruction
-//! count, `--count flex` or `--count c` decodes every group once with that
-//! decoder and exits, for `valgrind --tool=callgrind` with
-//! `--toggle-collect=zdecode::decode_all_flex` (or `_c`).
+//! rounds, and each one's share of the others'. For an instruction
+//! count, `--count` decodes every group once with one decoder and exits: `flex`,
+//! `c`, or the engine's own as `ours`, into the decoded length alone, `paged`,
+//! with its slack behind the page, or `flat`, its flat loop. That is for
+//! `valgrind --tool=callgrind` with `--toggle-collect=zdecode::decode_all_flex`
+//! (or `_c`, `_ours`, `_roomy`, `_flat`).
 //!
 //! Then the lever the count pointed at, priced here before it was built and
 //! kept to price the cut again: a point read decodes one group of a page
@@ -52,7 +55,7 @@
 //! group beside it. The summary counts the sequences a group's payload
 //! holds, the tokens a decoder parses, whichever encoder wrote it.
 //!
-//!     cargo run --release --features lz4-c --example zdecode -- [--size N] [--rounds N] [--split k,...] [--pages N] [--count flex|c] [--hc LEVEL] [--rhc ATTEMPTS:SEQCOST:SKIP[:LAZY[:SPARSE[:GREEDY]]]]
+//!     cargo run --release --features lz4-c --example zdecode -- [--size N] [--rounds N] [--split k,...] [--pages N] [--count flex|c|ours|paged|flat] [--hc LEVEL] [--rhc ATTEMPTS:SEQCOST:SKIP[:LAZY[:SPARSE[:GREEDY]]]]
 use std::hint::black_box;
 use std::path::Path;
 use std::time::Instant;

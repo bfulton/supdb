@@ -678,6 +678,68 @@ fn a_dbs_own_reads_take_no_isolation() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// An isolation set to the one a handle has moves nothing, but for
+/// `Snapshot`, which is taken again; and `snapshot` keeps the one held. Each
+/// is asked inside a read's callback, after a commit the read began before,
+/// and outside any.
+#[test]
+fn an_isolation_set_again_changes_nothing_but_a_snapshot() {
+    let d = common::scratch("handle-isolation-again");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    let r = db.reader().unwrap();
+    let read = |r: &Reader| {
+        let mut got = Vec::new();
+        r.read_all(b"k", vf(&mut |v| got.push(v.to_vec()))).unwrap();
+        got
+    };
+    let mut n = 0u32;
+    let mut put = |db: &mut Db| {
+        n += 1;
+        db.put(b"k", n.to_string().as_bytes());
+        db.commit().unwrap();
+        vec![n.to_string().into_bytes()]
+    };
+    use Isolation::{Dirty, Latest, Snapshot};
+    for (had, set, moves) in [
+        (Latest, Some(Latest), false),
+        (Dirty, Some(Dirty), false),
+        (Latest, Some(Dirty), true),
+        (Dirty, Some(Latest), true),
+        (Snapshot, Some(Snapshot), true),
+        (Snapshot, None, false),
+    ] {
+        let ask = |r: &Reader| match set {
+            Some(to) => r.set_isolation(to),
+            None => r.snapshot(),
+        };
+        let what = format!("{had:?}, then {set:?}");
+        let before = put(&mut db);
+        r.set_isolation(had);
+        let (mut inside, mut after) = (Vec::new(), Vec::new());
+        r.read_all(
+            b"k",
+            vf(&mut |_| {
+                after = put(&mut db);
+                ask(&r);
+                inside = read(&r);
+            }),
+        )
+        .unwrap();
+        let want = if moves { &after } else { &before };
+        assert_eq!(&inside, want, "{what}: inside the read");
+        // Outside, a snapshot kept is still of its taking, and any other
+        // read is of the store as it is.
+        let last = put(&mut db);
+        ask(&r);
+        let want = if set.is_none() { &before } else { &last };
+        assert_eq!(&read(&r), want, "{what}: outside any");
+        r.release();
+    }
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A scan begun under `Dirty` over a staged write, and from its callback
 /// the handle set back to `Latest` and the store scanned again: the scan
 /// inside reads the log short of where the one it is in read it, and
