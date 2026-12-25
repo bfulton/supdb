@@ -1272,7 +1272,8 @@ impl Db {
             seal_placed(&shared, readable, &names, facts);
             settle(&names, files)?;
             // Until here, and for good where a sync fails, the table
-            // answers.
+            // answers, or the copies in memory an early flush's segments
+            // were published from (`Options::drain_lands_copied`).
             seal_readable(&shared, readable);
             SealCounts::add(&counts.seal_thread_ns, t_job.elapsed().as_nanos() as u64);
             // The directory's entries are made durable by the segment work,

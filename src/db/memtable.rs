@@ -98,7 +98,8 @@ pub(super) struct Room {
     /// The reserve the last reading left out (`merge_reserve`).
     pub(super) reserve: AtomicU64,
     /// The seals' copies standing, in bytes and by count, and the most of
-    /// each that stood at once.
+    /// each that stood at once; the bytes with those of the copies an early
+    /// flush's segments are lent from (`LandingCopy`).
     pub(super) copies: AtomicUsize,
     pub(super) copies_n: AtomicUsize,
     pub(super) copies_peak: AtomicUsize,
@@ -412,6 +413,47 @@ impl Drop for CopyCharge {
             .copies
             .fetch_sub(self.bytes, AtomicOrdering::Relaxed);
         self.room.copies_n.fetch_sub(1, AtomicOrdering::Relaxed);
+    }
+}
+
+/// The copies in memory a drain's segments are lent from until their syncs
+/// have answered (`Maint::landing_copy`), charged to the drain's table and
+/// to the seals' copies standing until the last of them is given back. Not
+/// one of the count a reading takes the next seal's copy from, nor the
+/// largest it takes it to be: a seal makes none of these.
+pub(super) struct LandingCopy {
+    table: std::sync::Arc<blocks::Charge>,
+    room: Option<std::sync::Arc<Room>>,
+    bytes: usize,
+}
+
+impl LandingCopy {
+    pub(super) fn new(
+        table: &std::sync::Arc<blocks::Charge>,
+        room: Option<&std::sync::Arc<Room>>,
+        bytes: usize,
+    ) -> LandingCopy {
+        table.add(bytes);
+        if let Some(room) = room {
+            let now = room.copies.fetch_add(bytes, AtomicOrdering::Relaxed) + bytes;
+            room.copies_peak.fetch_max(now, AtomicOrdering::Relaxed);
+        }
+        LandingCopy {
+            table: table.clone(),
+            room: room.cloned(),
+            bytes,
+        }
+    }
+}
+
+impl crate::bytes::MapHeld for LandingCopy {}
+
+impl Drop for LandingCopy {
+    fn drop(&mut self) {
+        self.table.sub(self.bytes);
+        if let Some(room) = &self.room {
+            room.copies.fetch_sub(self.bytes, AtomicOrdering::Relaxed);
+        }
     }
 }
 
