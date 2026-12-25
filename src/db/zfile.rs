@@ -12154,15 +12154,12 @@ pub fn read_budget(_usage: Usage) -> Option<Budget> {
 /// the platform does not say -- held under what the machine has available,
 /// which has such memory out of it already, and less what the store's
 /// large buffers have mapped and not touched, which no reading of the
-/// process's memory sees until they are written (`blocks::mapped_bytes`
-/// less `blocks::mapped_resident_bytes`). `None` where the platform gives
-/// no reading.
+/// process's memory sees until they are written (`blocks::coming_bytes`).
+/// `None` where the platform gives no reading.
 #[cfg(feature = "cipher")]
 pub(crate) fn unreclaimable_slack(held: u64) -> Option<i64> {
     let b = read_budget(Usage::Left)?;
-    let coming =
-        super::blocks::mapped_bytes().saturating_sub(super::blocks::mapped_resident_bytes());
-    Some(slack_of(&b, held, coming as u64))
+    Some(slack_of(&b, held, super::blocks::coming_bytes() as u64))
 }
 
 /// `unreclaimable_slack` over a reading: `coming` the bytes mapped and not

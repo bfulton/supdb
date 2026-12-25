@@ -1853,7 +1853,7 @@ impl Reader {
         // may look: the store's threads sleep on this release.
         self.shared.trim_swept();
         if forms > 0 {
-            if forms >= self.opts.forms_trim_bytes {
+            if forms >= self.opts.forms_trim_bytes && self.shared.forms_are_heaps() {
                 start_trimmer(&self.shared, &self.opts);
             }
             if self.fs_home() {

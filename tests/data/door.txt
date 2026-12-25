@@ -82,6 +82,7 @@ cfgout	src/db.rs	racy_copy_out	1	not x86_64, or the tsan group (supdb_tsan): the
 cfgout	src/db.rs	racy_copy_out_seen	1	not x86_64, or the tsan group (supdb_tsan): the shared table's copies by atomics the sanitizer sees, where x86_64 copies in assembly (copy_bytewise)
 cfgout	src/db.rs	racy_cut	1	not x86_64, or the tsan group (supdb_tsan): the shared table's copies by atomics the sanitizer sees, where x86_64 copies in assembly (copy_bytewise)
 cfgout	src/db.rs	prefetch_lines	1	not x86_64: no prefetch
+cfgout	src/db.rs	FormPool::resident_bytes	1	not Linux: no kernel is asked what of a mapping is resident, and every mapped byte is the answer
 cfgout	src/db/zfile.rs	<file>	2	not Linux: drop_behind and ask_ahead do nothing
 cfgout	src/db/zfile.rs	ask_file	1	not Linux: nothing asked
 cfgout	src/db/zfile.rs	drop_written_range	1	not Linux: nothing dropped

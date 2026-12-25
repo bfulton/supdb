@@ -128,6 +128,57 @@ fn a_forked_child_frees_nothing_its_parent_had_replaced() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The same of forms longer than the pool's longest block, each buffer a
+/// mapping of its own: those a scan of the writer's left with it, and those
+/// a handle's did, dropped in the child with either.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_child_leaves_the_long_forms_mappings_to_its_parent() {
+    let d = std::env::temp_dir().join(format!("supdb-next-fork-long-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = super::Options {
+        seal_bytes: 64 << 20,
+        scan_cache_bytes: 64 << 20,
+        zpages: super::ZPages::Off,
+        upkeep: super::Upkeep::Inline,
+        ..super::Options::default()
+    };
+    let mut db = super::Db::create(&d, opts).unwrap();
+    let write = |db: &mut super::Db, step: usize| {
+        for i in (0..512u32).step_by(step) {
+            db.put(format!("k{i:06}").as_bytes(), &[step as u8; 8 << 10]);
+        }
+        db.commit().unwrap();
+    };
+    write(&mut db, 1);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let h = db.reader().unwrap();
+    write(&mut db, 2);
+    for _ in 0..3 {
+        h.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
+        db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
+    }
+    let own = db.shared.own();
+    let long = own.formed().expect("forms were built").long_bytes();
+    assert!(long > 0, "premise: forms mapped by themselves");
+    forked_beside_held_locks(&db, drop);
+    forked_beside_held_locks(&(&db, &h), |(_, h)| {
+        // SAFETY: the child's copy, which ends with it.
+        drop(unsafe { std::ptr::read(h) });
+        // One of the child's own, whose mappings go on the list the fork
+        // came beside a holder of.
+        let pool = Some(super::form_pool::FormPool::new());
+        for len in [64 << 10, 300 << 10] {
+            let mut form = super::form_pool::FormBuf::<u8>::with_capacity(len, &pool);
+            form.push(1);
+        }
+    });
+    drop(h);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The same of a handle that has written to a table it shares with the
 /// writer, which leaves the list of those that have.
 #[cfg(target_os = "linux")]
@@ -241,9 +292,9 @@ fn a_forked_child_gives_up_what_was_handed_over() {
 
 /// `child` run on a copy of `of` in a forked child, every lock the store's
 /// memory goes back through, and its trim thread's, held by another thread of
-/// this process at the fork: the list of mapped blocks until the fork waits
-/// for it, or has returned. One such fork at a time: a second thread that
-/// took the list as the first let it go would hold it from a fork that has
+/// this process at the fork: the lists of mapped blocks until the fork waits
+/// for them, or has returned. One such fork at a time: a second thread that
+/// took the lists as the first let them go would hold them from a fork that has
 /// the lock its own waits for.
 #[cfg(target_os = "linux")]
 fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
@@ -253,11 +304,13 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
     let (blocks, pieces) = (shared.block_pool.clone(), shared.piece_pool.clone());
     let (held, forked) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
     let over = std::sync::atomic::AtomicBool::new(false);
-    let waited = || super::blocks::LIVE_WAITED.load(super::AtomicOrdering::SeqCst);
+    let waited = &super::blocks::WAITED_FOR;
     let status = std::thread::scope(|s| {
         s.spawn(|| {
-            let live = super::blocks::live();
-            let before = waited();
+            let mut refused = Some(super::blocks::refused_ones());
+            let mut live = Some(super::blocks::live());
+            let mut lent = Some(super::blocks::lent());
+            waited.store(0, super::AtomicOrdering::SeqCst);
             let _locks = (
                 blocks.as_ref().map(|p| p.hold()),
                 pieces.as_ref().map(|p| p.hold()),
@@ -265,10 +318,18 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
                 shared.writer_slots.lock().unwrap(),
             );
             held.wait();
-            while waited() == before && !over.load(super::AtomicOrdering::SeqCst) {
+            // Each let go once the fork waits for it, so that one it does not
+            // wait for is held in the child.
+            let at = super::blocks::lists_at();
+            while !over.load(super::AtomicOrdering::SeqCst) {
+                match waited.load(super::AtomicOrdering::SeqCst) {
+                    w if w == at[0] => drop(refused.take()),
+                    w if w == at[1] => drop(live.take()),
+                    w if w == at[2] => drop(lent.take()),
+                    _ => {}
+                }
                 std::thread::yield_now();
             }
-            drop(live);
             forked.wait();
         });
         held.wait();
@@ -278,6 +339,9 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
             // SAFETY: calls with no memory of this process's in them.
             unsafe {
                 libc::alarm(10);
+                if !super::blocks::lists_are_free() {
+                    libc::_exit(2);
+                }
                 child(std::ptr::read(of));
                 libc::_exit(0);
             }

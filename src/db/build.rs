@@ -1637,10 +1637,11 @@ impl<'s> BuildCtx<'s> {
         self.prefetch_overlay(ov);
         // Sized once from the key count: a buffer grown by doubling from
         // empty reallocates several times for a block of a few keys.
+        let pool = self.rd.shared.own().form_pool();
         let mut blk = SparseBlock {
-            keys: Vec::with_capacity(ov.over.len() * 24),
-            ents: Vec::with_capacity(ov.over.len()),
-            vals: Vec::with_capacity(ov.over.len() * 128),
+            keys: FormBuf::with_capacity(ov.over.len() * 24, pool),
+            ents: FormBuf::with_capacity(ov.over.len(), pool),
+            vals: FormBuf::with_capacity(ov.over.len() * 128, pool),
             refused: None,
         };
         let mut rank = ranks.start;
@@ -1901,6 +1902,7 @@ impl<'s> BuildCtx<'s> {
             (n * 16, n * 128, n),
             self.packs(),
             room,
+            self.rd.shared.own().form_pool(),
         ));
         let mut current: Vec<u8> = Vec::with_capacity(32);
         let mut open = false;
@@ -1975,6 +1977,7 @@ impl<'s> BuildCtx<'s> {
             ),
             self.packs(),
             room,
+            self.rd.shared.own().form_pool(),
         );
         // Every key once, then its values, as `copy_block` opens them: an
         // entry opens on a key change, and a key without values -- a
@@ -2004,7 +2007,7 @@ impl<'s> BuildCtx<'s> {
             pr.scan(from, want, &mut rec)?;
             Ok(())
         };
-        for e in &sb.ents {
+        for e in sb.ents.iter() {
             let cut = (e.cut as usize).clamp(rank, hi);
             if cut > rank {
                 stream(&mut blk, &mut current, &mut open, rank, cut - rank)?;

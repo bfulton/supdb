@@ -110,6 +110,12 @@
 #                     unset, and the slot is empty behind it;
 #   the stop's order  the answer swapped in before the flag is raised: a
 #                     commit takes the answer and reads the flag unset;
+#   the chill         a form's block free again before its pages are given
+#                     back (`Class::give`): a buffer writes the block while
+#                     the kernel takes its pages;
+#   the slab          a slab given up and left on its length's list
+#                     (`Parts::put`): the next to ask has a part of a block
+#                     that is another buffer's;
 #   the filing        the waiter taken before what is filed is told
 #                     (`tell_and_take`): a commit names itself behind the
 #                     swap, reads the old count and waits for a word
@@ -234,6 +240,8 @@ db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
 db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind
 db::loom_models::a_leave_that_reads_no_list_beside_another_leaves_nothing_behind
 db::loom_models::an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind
+db::loom_models::a_forms_block_is_one_hands_at_a_time
+db::loom_models::a_slab_is_given_up_or_taken_of_never_both
 db::loom_models::an_item_a_later_owner_asks_for_is_held_for_the_readers_of_the_first
 db::loom_models::what_is_handed_over_beside_a_close_is_freed_by_one_of_the_two
 db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for
@@ -653,6 +661,52 @@ red take-back src/db.rs db::loom_models::an_item_taken_back_beside_a_leaves_swee
         }
         let _ = pins;
         found
+EOF
+
+red chill src/db.rs db::loom_models::a_forms_block_is_one_hands_at_a_time \
+  "Causality violation" <<'EOF'
+        idle.sort_unstable();
+        let (mut gone, mut left) = (Vec::with_capacity(idle.len()), Vec::new());
+        for run in idle.chunk_by(|a, b| a + size == *b) {
+            let to = match pages(run[0], run.len() * size) {
+                true => &mut gone,
+                false => &mut left,
+            };
+            to.extend_from_slice(run);
+        }
+        // The highest first, so that the lowest is the next taken.
+        gone.reverse();
+        self.with(|f| {
+            f.cold.extend_from_slice(&gone);
+            left.iter().for_each(|&p| f.warm.push_front(p));
+        });
+=>
+        idle.sort_unstable();
+        self.with(|f| f.cold.extend_from_slice(&idle));
+        let (mut gone, mut left) = (Vec::with_capacity(idle.len()), Vec::new());
+        for run in idle.chunk_by(|a, b| a + size == *b) {
+            let to = match pages(run[0], run.len() * size) {
+                true => &mut gone,
+                false => &mut left,
+            };
+            to.extend_from_slice(run);
+        }
+        // The highest first, so that the lowest is the next taken.
+        gone.reverse();
+        self.with(|f| {
+            left.iter().for_each(|&p| f.warm.push_front(p));
+        });
+EOF
+
+red slab src/db.rs db::loom_models::a_slab_is_given_up_or_taken_of_never_both \
+  " beside " <<'EOF'
+            if !full {
+                open.unlink(h);
+            }
+            self.slabs
+=>
+            let _ = full;
+            self.slabs
 EOF
 
 red birth src/db.rs db::loom_models::an_item_a_later_owner_asks_for_is_held_for_the_readers_of_the_first \

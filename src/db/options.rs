@@ -2656,7 +2656,8 @@ pub struct Options {
     /// asks once a second, by a count of the kernel's that takes no lock of
     /// the allocator's, and before it sleeps; and a handle that has freed
     /// this many bytes of forms, by a snapshot's release or, with
-    /// `forms_to_fit`, by a shed or by dropping its tables, asks at once.
+    /// `forms_to_fit`, by a shed or by dropping its tables, asks at once
+    /// where those bytes are the allocator's.
     /// Forms given up until a scan that come to a stride ask as well,
     /// fitted or not, and the raw form's files are asked back into the
     /// page cache after that trim.
@@ -2665,11 +2666,14 @@ pub struct Options {
     /// available up to a sixteenth, so a cache that frees what its next
     /// build takes again is left its pages; a store that has gone quiet
     /// gives back all but the stride. A close gives back what the store leaves, past a stride.
-    /// A freed form goes back to the arena its thread took it from,
-    /// and an arena gives memory to the system only from its top: the
-    /// forms a burst's patches built on the upkeep thread and the scans
-    /// after it shed stay as small free chunks in an arena nothing
-    /// allocates from any more, resident beside a cache that has shrunk.
+    /// The forms' buffers are blocks of the store's own pool and not the
+    /// allocator's (`form_pool`): what of them nobody asks for goes back at
+    /// the same looks, whatever this says, and every idle one before a trim
+    /// for room or for quiet. This is for the rest: the handles' memos, by
+    /// which alone the segment work and a close then ask, and
+    /// the buffers a machine of large pages has no block for, which go back
+    /// to the arena their thread took them from, and an arena gives memory to
+    /// the system only from its top.
     /// The trim runs on a thread of its own, so the segment work (a
     /// seal's landing, a flush's answer, a merge's publish) does not wait
     /// for it; but it returns each arena's pages with that arena's lock
@@ -2682,6 +2686,12 @@ pub struct Options {
     /// build still links.
     #[doc(hidden)]
     pub forms_trim_bytes: usize,
+    /// The forms' buffers are cut from blocks of the store's own
+    /// (`FormPool`), which any thread's next form takes again and which go
+    /// back to the system with no lock of the allocator's held. Off, they are
+    /// the allocator's, and go back by the trim alone.
+    #[doc(hidden)]
+    pub form_pool: bool,
     /// The forms are built and grown to fit, with their three parts
     /// (`forms_fit_shed`, `forms_fit_sweep`, `forms_trim_bytes`), while
     /// the store is short of memory and not otherwise: while its
@@ -4546,6 +4556,7 @@ impl Default for Options {
             forms_fit_shed: true,
             forms_fit_sweep: true,
             forms_trim_bytes: 32 << 20,
+            form_pool: true,
             forms_fit_when_short: true,
             wal_hold_bytes: 64 << 20,
             held_frames: true,

@@ -1521,8 +1521,8 @@ pub(super) struct Maint {
     pub(super) watch_rest: std::time::Duration,
     /// The state's generation, its log's committed length and the caches'
     /// bytes at the last look at what is resident (`trim_ask`), and whether
-    /// that look found them moved with a trim's worth resident: the clock's
-    /// to look at again (`clock_due`).
+    /// that look found them moved with a trim's worth resident or a block of
+    /// the forms' pool idle: the clock's to look at again (`clock_due`).
     pub(super) trim_stands: Option<(u64, usize, usize)>,
     pub(super) trim_clock: bool,
     /// When `trim_ask` last looked.

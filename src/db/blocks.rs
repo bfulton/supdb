@@ -31,7 +31,7 @@
 // The door (scripts/door/clippy.toml, tests/data/door.txt): the engine's anonymous blocks.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// A block of at least this many bytes is mapped where its source maps;
@@ -161,35 +161,69 @@ pub(crate) fn big_maps() -> Vec<(&'static str, usize)> {
         .collect()
 }
 
-/// The mapped blocks alive, each by its address and length, for the
-/// resident count and the census by length (`by_length`). A block comes
-/// and goes once per megabytes written, so the lock is nobody's wait.
+/// The mapped blocks alive but the forms' (`LENT`), each by its address and
+/// length, for the resident count and the census by length (`by_length`). A
+/// block comes and goes once per megabytes written, each a system call or two
+/// beside which the lock is short.
 static LIVE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 pub(crate) fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `LIVE` held across a `fork` (`db::forked`), so that a child gives its
-/// copies of the mapped blocks back as its parent would: whichever thread had
-/// the list lets it go first. Nothing is taken or waited for under it, so it
-/// is taken last.
+/// `LIVE`, `REFUSED` and `LENT` held across a `fork` (`db::forked`), so that
+/// a child gives its copies of the mapped blocks back, and makes forms of its
+/// own, as its parent would: whichever thread had a list lets it go first.
+/// Nothing else is taken or waited for under any, nor one under another but
+/// here, so they are taken last.
 pub(crate) struct Live {
-    _list: std::sync::MutexGuard<'static, Vec<(usize, usize)>>,
+    _refused: std::sync::MutexGuard<'static, Vec<(usize, usize)>>,
+    _live: std::sync::MutexGuard<'static, Vec<(usize, usize)>>,
+    _lent: std::sync::MutexGuard<'static, Vec<Lent>>,
 }
 
 pub(crate) fn hold_live() -> Live {
-    #[cfg(test)]
-    if let Err(std::sync::TryLockError::WouldBlock) = LIVE.try_lock() {
-        LIVE_WAITED.fetch_add(1, Ordering::SeqCst);
+    Live {
+        _refused: held(&REFUSED),
+        _live: held(&LIVE),
+        _lent: held(&LENT),
     }
-    Live { _list: live() }
 }
 
-/// The times `hold_live` found the list held: a test's thread that holds it
-/// as another forks knows by it that the fork has come to the list.
+/// A list of `Live`'s, taken for a fork.
+fn held<T>(list: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
+    #[cfg(test)]
+    if !is_free(list) {
+        WAITED_FOR.store(list as *const _ as usize, Ordering::SeqCst);
+    }
+    list.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether no thread holds any of `Live`'s lists.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn lists_are_free() -> bool {
+    is_free(&LIVE) && is_free(&REFUSED) && is_free(&LENT)
+}
+
 #[cfg(test)]
-pub(crate) static LIVE_WAITED: AtomicUsize = AtomicUsize::new(0);
+fn is_free<T>(list: &Mutex<T>) -> bool {
+    !matches!(list.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// The list `hold_live` last found held, by its address: a test's thread
+/// that holds them as another forks knows by it which the fork waits for.
+#[cfg(test)]
+pub(crate) static WAITED_FOR: AtomicUsize = AtomicUsize::new(0);
+
+/// `WAITED_FOR` of `REFUSED`, `LIVE` and `LENT`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn lists_at() -> [usize; 3] {
+    [
+        &REFUSED as *const _ as usize,
+        &LIVE as *const _ as usize,
+        &LENT as *const _ as usize,
+    ]
+}
 
 /// The stores' block pools, for the census to ask which blocks they hold
 /// idle (`by_length`), each joined where it is made (`BlockPool::joined`).
@@ -226,7 +260,8 @@ pub(crate) type LengthCount = (usize, usize, usize, usize);
 /// it where the kernel cannot be asked.
 pub(crate) fn by_length() -> Vec<LengthCount> {
     let idle = idle_blocks();
-    let blocks: Vec<(usize, usize)> = live().clone();
+    let mut blocks: Vec<(usize, usize)> = live().clone();
+    blocks.extend(lent().iter().map(|m| (m.at, m.len)));
     let mut by: std::collections::BTreeMap<usize, (usize, usize, usize)> = Default::default();
     for (p, len) in blocks {
         let e = by.entry(len).or_default();
@@ -262,16 +297,100 @@ pub(crate) fn mapped_bytes() -> usize {
 }
 
 /// The bytes of the mapped blocks alive that the kernel has resident, in
-/// whole pages, read from the kernel for each block (`resident_of`): what
-/// the resident count beyond the allocator's use takes out, since these
-/// are anonymous bytes the allocator knows nothing of. A block that goes
-/// between the listing and its read counts nothing.
+/// whole pages: what the resident count beyond the allocator's use takes
+/// out, since these are anonymous bytes the allocator knows nothing of. Read
+/// from the kernel for each block (`resident_of`), but the forms', which are
+/// as many as the caches hold and are counted (`forms_paged`). A block that
+/// goes between the listing and its read counts nothing.
 #[cfg(target_os = "linux")]
 pub(crate) fn mapped_resident_bytes() -> usize {
     let blocks: Vec<(usize, usize)> = live().clone();
+    let read = |&(p, len): &(usize, usize)| resident_of(p as *mut u8, len);
+    let read: usize = blocks.iter().map(read).sum();
+    read + forms_paged(0)
+}
+
+/// The bytes of the forms' pools that may be resident, process-wide.
+static FORMS_PAGED: AtomicUsize = AtomicUsize::new(0);
+
+/// So many bytes more of a forms' pool with pages, or fewer; answers what
+/// there were.
+pub(crate) fn forms_paged(bytes: isize) -> usize {
+    FORMS_PAGED.fetch_add(bytes as usize, Ordering::Relaxed)
+}
+
+/// A mapping of a forms' pool's, by address and length: a buffer's own where
+/// `buffer`, and one blocks are cut from where not.
+pub(crate) struct Lent {
+    at: usize,
+    len: usize,
+    // `coming_bytes` alone asks.
+    #[cfg_attr(
+        not(any(
+            feature = "cipher",
+            all(test, target_os = "linux", target_env = "gnu", not(supdb_emulated))
+        )),
+        allow(dead_code)
+    )]
+    buffer: bool,
+}
+
+/// The forms' pools' mappings alive (`alloc_lent`), in place of `LIVE`: as
+/// many as the caches hold, and counted by what may be resident of them
+/// (`FORMS_PAGED`).
+static LENT: Mutex<Vec<Lent>> = Mutex::new(Vec::new());
+
+pub(crate) fn lent() -> std::sync::MutexGuard<'static, Vec<Lent>> {
+    LENT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A mapping of `len` bytes for a forms' pool, freed by `free_lent`: for one
+/// buffer, or to cut blocks from. A block of the latter's is counted by its
+/// own pages, so no page past it is to come with them.
+pub(crate) fn alloc_lent(len: usize, buffer: bool) -> std::io::Result<*mut u8> {
+    debug_assert!(maps(len, true), "a pool's mapping");
+    let p = mapping(len)?;
+    #[cfg(target_os = "linux")]
+    if !buffer {
+        // SAFETY: advice over the mapping just made. Not checked: a kernel
+        // without it has no larger page to give.
+        unsafe { libc::madvise(p as *mut libc::c_void, len, libc::MADV_NOHUGEPAGE) };
+    }
+    let at = p as usize;
+    lent().push(Lent { at, len, buffer });
+    Ok(p)
+}
+
+/// A mapping of `alloc_lent`'s given back.
+///
+/// # Safety
+/// As `free`.
+pub(crate) unsafe fn free_lent(p: *mut u8, len: usize) {
+    {
+        let mut l = lent();
+        if let Some(i) = l.iter().rposition(|m| m.at == p as usize) {
+            l.swap_remove(i);
+        }
+    }
+    // SAFETY: the caller's.
+    unsafe { let_go(p, len) };
+}
+
+/// The bytes the process is about to take: those of the mapped blocks whose
+/// pages the kernel has not given yet. The forms' pools' mappings are left
+/// out: a pool's block has no pages where nobody has asked for it, and is
+/// written as it is taken.
+#[cfg(any(
+    feature = "cipher",
+    all(test, target_os = "linux", target_env = "gnu", not(supdb_emulated))
+))]
+pub(crate) fn coming_bytes() -> usize {
+    let mut blocks: Vec<(usize, usize)> = live().clone();
+    let of = |m: &Lent| m.buffer.then_some((m.at, m.len));
+    blocks.extend(lent().iter().filter_map(of));
     blocks
         .iter()
-        .map(|&(p, len)| resident_of(p as *mut u8, len))
+        .map(|&(p, len)| len.saturating_sub(block_resident(p, len)))
         .sum()
 }
 
@@ -317,12 +436,22 @@ fn maps(len: usize, mapped: bool) -> bool {
 pub(crate) fn alloc(len: usize, zeroed: bool, mapped: bool) -> std::io::Result<*mut u8> {
     assert!(len > 0, "a block of no bytes");
     if maps(len, mapped) {
-        let p = map(len).ok_or_else(refused)?;
-        MAPPED.fetch_add(len, Ordering::Relaxed);
+        let p = mapping(len)?;
         live().push((p as usize, len));
         return Ok(p);
     }
     heap(len, zeroed)
+}
+
+/// A mapping of `len` bytes, counted and on no list yet.
+#[inline(always)]
+fn mapping(len: usize) -> std::io::Result<*mut u8> {
+    let p = match take_refused(len) {
+        Some(p) => p,
+        None => map(len).ok_or_else(refused)?,
+    };
+    MAPPED.fetch_add(len, Ordering::Relaxed);
+    Ok(p)
 }
 
 /// `len` bytes from the global allocator, aligned to a cache line and
@@ -474,19 +603,274 @@ pub(crate) unsafe fn populate_write(p: *mut u8, len: usize) {
 pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
     if maps(len, mapped) {
         {
+            // From the end, where what was mapped last stands.
             let mut l = live();
-            if let Some(i) = l.iter().position(|&(a, n)| a == p as usize && n == len) {
+            if let Some(i) = l.iter().rposition(|&(a, n)| a == p as usize && n == len) {
                 l.swap_remove(i);
             }
         }
-        // SAFETY: mapped by `map` with this length.
-        unsafe { unmap(p, len) };
-        MAPPED.fetch_sub(len, Ordering::Relaxed);
+        // SAFETY: the caller's.
+        unsafe { let_go(p, len) };
         return;
     }
     let layout = std::alloc::Layout::from_size_align(len, ALIGN).expect("block layout");
     // SAFETY: allocated by `alloc` with this layout.
     unsafe { std::alloc::dealloc(p, layout) };
+}
+
+/// A mapping taken off its list unmapped, or put by.
+///
+/// # Safety
+/// As `free`, of a mapping of `map`'s.
+#[inline(always)]
+unsafe fn let_go(p: *mut u8, len: usize) {
+    // SAFETY: mapped by `map` with this length.
+    if !unsafe { unmap(p, len) } {
+        // SAFETY: the caller has done with it.
+        if !unsafe { keep_refused(p, len) } {
+            // Resident still, and so counted still.
+            live().push((p as usize, len));
+            return;
+        }
+    } else if !REFUSED_NONE.load(Ordering::Relaxed) {
+        unmap_refused();
+    }
+    MAPPED.fetch_sub(len, Ordering::Relaxed);
+}
+
+/// The mappings freed that the kernel would not unmap, by address and
+/// length. Of a process at `vm.max_map_count` it refuses to take one out of
+/// the middle of a run of neighbours it keeps as one, which would make two of
+/// it. Their pages have gone back, so they are in neither `LIVE` nor
+/// `MAPPED`: addresses alone, for the next block of their length, or
+/// unmapped once the kernel unmaps another.
+static REFUSED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Whether `REFUSED` holds none, so that no other block asks for its lock.
+static REFUSED_NONE: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn refused_ones() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+    REFUSED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A mapping the kernel would not unmap put by without its pages: false
+/// where it would not take those either, as of a process that locks its
+/// memory.
+///
+/// # Safety
+/// A mapping of `map`'s of this length that nobody reads or writes again.
+#[cold]
+unsafe fn keep_refused(p: *mut u8, len: usize) -> bool {
+    // Elsewhere the advice may leave the bytes, and a new block is zeroes.
+    // SAFETY: the caller's.
+    if cfg!(not(target_os = "linux")) || !unsafe { give_pages(p, len) } {
+        return false;
+    }
+    let mut kept = refused_ones();
+    kept.push((p as usize, len));
+    REFUSED_NONE.store(false, Ordering::Relaxed);
+    true
+}
+
+/// A mapping of `len` bytes put by, zeroed as a new one is.
+fn take_refused(len: usize) -> Option<*mut u8> {
+    if REFUSED_NONE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut kept = refused_ones();
+    let i = kept.iter().position(|&(_, n)| n == len)?;
+    let (p, _) = kept.swap_remove(i);
+    REFUSED_NONE.store(kept.is_empty(), Ordering::Relaxed);
+    Some(p as *mut u8)
+}
+
+/// What was put by unmapped, now that the kernel has unmapped a block, as
+/// far as it goes.
+#[cold]
+fn unmap_refused() {
+    let mut kept = refused_ones();
+    // SAFETY: mappings of `map`'s, which nobody but this list has.
+    while let Some((p, len)) = kept.pop() {
+        if !unsafe { unmap(p as *mut u8, len) } {
+            kept.push((p, len));
+            break;
+        }
+    }
+    REFUSED_NONE.store(kept.is_empty(), Ordering::Relaxed);
+}
+
+/// The kernel's page, in bytes.
+pub(crate) fn page_size() -> usize {
+    #[cfg(unix)]
+    {
+        // SAFETY: a constant's read.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as usize
+    }
+    #[cfg(not(unix))]
+    {
+        4096
+    }
+}
+
+/// The pages of the `len` bytes at `p` given back to the kernel, and the
+/// range still mapped: fresh pages stand there at the next touch. False where
+/// the kernel left them, as of a process that locks its memory.
+///
+/// # Safety
+/// `[p, p + len)` is whole pages inside a block mapped by `alloc`, whose
+/// bytes nobody reads or writes until this returns nor reads after it.
+pub(crate) unsafe fn give_pages(p: *mut u8, len: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    let how = libc::MADV_DONTNEED;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let how = libc::MADV_FREE;
+    #[cfg(unix)]
+    {
+        // SAFETY: the caller's range.
+        unsafe { libc::madvise(p as *mut libc::c_void, len, how) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (p, len);
+        true
+    }
+}
+
+/// The most ranges one call of `give_runs` names, which is the most the
+/// kernel takes, and the most bytes of them, past which a call has one range:
+/// a mapping made or let go meanwhile waits for the call.
+const RUNS_MOST: usize = 1024;
+const RUNS_BYTES: usize = 4 << 20;
+
+/// `give_pages` of many ranges, each an address and a length, in as few calls
+/// as the kernel has for it. A call tells every processor that runs a thread
+/// of this process to forget the pages, and each stops for it; one that names
+/// many ranges tells them once. Answers the places in `runs` of those the
+/// kernel left.
+///
+/// # Safety
+/// `give_pages`'s, of every range.
+pub(crate) unsafe fn give_runs(runs: &[(usize, usize)]) -> Vec<usize> {
+    give_runs_by(runs, advise_runs, |p, len| {
+        #[cfg(test)]
+        GIVEN_ALONE.set(GIVEN_ALONE.get() + 1);
+        // SAFETY: the caller's range.
+        unsafe { give_pages(p as *mut u8, len) }
+    })
+}
+
+/// Whether the kernel is of a release from `major.minor` on.
+#[cfg(all(test, target_os = "linux", not(supdb_emulated)))]
+pub(crate) fn kernel_at_least(major: u32, minor: u32) -> bool {
+    // SAFETY: zeroes are a `utsname`, which the call fills with strings.
+    let release = unsafe {
+        let mut u: libc::utsname = std::mem::zeroed();
+        assert_eq!(libc::uname(&mut u), 0);
+        std::ffi::CStr::from_ptr(u.release.as_ptr()).to_owned()
+    };
+    let text = release.to_string_lossy();
+    let mut n = text
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|n| n.parse().unwrap_or(0));
+    (n.next().unwrap_or(0), n.next().unwrap_or(0)) >= (major, minor)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The ranges `give_runs` has given by a call of their own.
+    pub(crate) static GIVEN_ALONE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `give_runs`, by `many`, which answers the bytes it gave from the first
+/// range on, and by `one` for a range `many` did not come to the end of: a
+/// kernel without the call gives none by it, and one that refuses a range
+/// stops there.
+fn give_runs_by(
+    runs: &[(usize, usize)],
+    many: impl Fn(&[(usize, usize)]) -> usize,
+    one: impl Fn(usize, usize) -> bool,
+) -> Vec<usize> {
+    let (mut left, mut at) = (Vec::new(), 0);
+    while at < runs.len() {
+        let mut bytes = 0;
+        let fits = |r: &&(usize, usize)| {
+            bytes += r.1;
+            bytes <= RUNS_BYTES
+        };
+        let n = runs[at..].iter().take(RUNS_MOST).take_while(fits).count();
+        let call = &runs[at..at + n.max(1)];
+        // One range is the plain call's, which every kernel has.
+        let mut gave = if n > 1 { many(call) } else { 0 };
+        for (i, &(p, len)) in call.iter().enumerate() {
+            if gave >= len {
+                gave -= len;
+                continue;
+            }
+            gave = 0;
+            if !one(p, len) {
+                left.push(at + i);
+            }
+        }
+        at += call.len();
+    }
+    left
+}
+
+/// One call for the pages of all of `runs`, no more than `RUNS_MOST`, in
+/// their order: the bytes given before the kernel stopped, none where it has
+/// no such call. It takes this process by that name from Linux 6.15 on, and
+/// tells the processors once for the whole call from 6.16 on.
+#[cfg(target_os = "linux")]
+fn advise_runs(runs: &[(usize, usize)]) -> usize {
+    // The calling thread's process, by the kernel's name for it and no
+    // descriptor: a forked child's would be its parent's.
+    const PIDFD_SELF: libc::c_int = -10_000;
+    let v: Vec<libc::iovec> = runs
+        .iter()
+        .map(|&(p, len)| libc::iovec {
+            iov_base: p as *mut libc::c_void,
+            iov_len: len,
+        })
+        .collect();
+    static NONE: AtomicBool = AtomicBool::new(false);
+    // SAFETY: a vector of `v.len()` ranges, which `give_runs`'s caller vouches
+    // for; a kernel that does not know the call or the name answers an error.
+    let call = || unsafe {
+        libc::syscall(
+            libc::SYS_process_madvise,
+            PIDFD_SELF,
+            v.as_ptr(),
+            v.len(),
+            libc::MADV_DONTNEED,
+            0 as libc::c_uint,
+        )
+    };
+    unless_none(&NONE, || {
+        usize::try_from(call()).map_err(|_| std::io::Error::last_os_error().raw_os_error())
+    })
+}
+
+/// What `call` gave, none where it failed, and `none` set by a failure that
+/// says no later one will do better: no such call (`ENOSYS`), no such name of
+/// a process (`EBADF`), or a filter's refusal (`EPERM`). `EINVAL` is a range's,
+/// of locked pages, and the next ranges are others. Set, `none` is the answer
+/// without a call.
+#[cfg(target_os = "linux")]
+fn unless_none(none: &AtomicBool, call: impl FnOnce() -> Result<usize, Option<i32>>) -> usize {
+    if none.load(Ordering::Relaxed) {
+        return 0;
+    }
+    call().unwrap_or_else(|e| {
+        if matches!(e, Some(libc::ENOSYS | libc::EBADF | libc::EPERM)) {
+            none.store(true, Ordering::Relaxed);
+        }
+        0
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_runs(_: &[(usize, usize)]) -> usize {
+    0
 }
 
 /// The ordering of a store-buffering pair's accesses (`Charge::add`,
@@ -661,7 +1045,8 @@ impl Charge {
     }
 
     /// The mark set to `at`: full at once where the table's blocks are
-    /// there already.
+    /// there already, so that the commit that takes the flag (`asked`) reads
+    /// this mark or a later one.
     fn set_mark(&self, at: usize) {
         self.set_mark_in::<true>(at)
     }
@@ -673,7 +1058,7 @@ impl Charge {
     fn set_mark_in<const FENCED: bool>(&self, at: usize) {
         self.mark.store(at, pair_order::<FENCED>());
         if self.bytes.load(pair_order::<FENCED>()) >= at {
-            self.full.store(true, Ordering::Relaxed);
+            self.full.store(true, Ordering::Release);
         }
     }
 
@@ -2416,11 +2801,11 @@ fn alloc_huge(len: usize) -> std::io::Result<*mut u8> {
     Ok(p)
 }
 
+/// Whether the kernel unmapped it.
 #[cfg(unix)]
-unsafe fn unmap(p: *mut u8, len: usize) {
+unsafe fn unmap(p: *mut u8, len: usize) -> bool {
     // SAFETY: the caller's, see `free`.
-    let r = unsafe { libc::munmap(p as *mut libc::c_void, len) };
-    debug_assert_eq!(r, 0, "block: munmap failed");
+    unsafe { libc::munmap(p as *mut libc::c_void, len) == 0 }
 }
 
 #[cfg(not(unix))]
@@ -2432,10 +2817,11 @@ fn map(len: usize) -> Option<*mut u8> {
 }
 
 #[cfg(not(unix))]
-unsafe fn unmap(p: *mut u8, len: usize) {
+unsafe fn unmap(p: *mut u8, len: usize) -> bool {
     let layout = std::alloc::Layout::from_size_align(len, ALIGN).expect("block layout");
     // SAFETY: the caller's, see `free`.
     unsafe { std::alloc::dealloc(p, layout) };
+    true
 }
 
 /// `vm_flags` where it must not be asked: qemu-user dies of the file's read
@@ -2526,6 +2912,213 @@ pub(crate) fn map_of(bytes: &[u8]) -> std::io::Result<crate::bytes::MmapBytes> {
 mod tests {
     use super::*;
     use crate::litmus;
+
+    /// Every range is given once: by the call for many as far as it came, and
+    /// one at a time past there, a range it gave a part of among them. A call
+    /// has as many ranges and bytes as it may and no more, a range longer
+    /// than that a call of its own.
+    #[test]
+    fn what_the_call_for_many_leaves_is_given_a_range_at_a_time() {
+        // The longest call, the calls, and what `one` was asked for.
+        let run = |runs: &[(usize, usize)], came: &dyn Fn(usize) -> usize, refuse: usize| {
+            let (calls, ones) = (std::cell::RefCell::default(), std::cell::RefCell::default());
+            let left = give_runs_by(
+                runs,
+                |r| {
+                    let bytes = r.iter().map(|r| r.1).sum();
+                    let calls: &mut Vec<(usize, usize)> = &mut calls.borrow_mut();
+                    calls.push((r.len(), bytes));
+                    came(bytes)
+                },
+                |p, _| {
+                    let ones: &mut Vec<usize> = &mut ones.borrow_mut();
+                    ones.push(p);
+                    p != refuse
+                },
+            );
+            (calls.into_inner(), ones.into_inner(), left)
+        };
+        let short: Vec<_> = (1..=2500).map(|i| (i, 1024)).collect();
+        let (calls, ones, left) = run(&short, &|all| all, 0);
+        assert_eq!(
+            calls.iter().map(|c| c.0).collect::<Vec<_>>(),
+            [1024, 1024, 452]
+        );
+        assert!(ones.is_empty() && left.is_empty(), "{ones:?} {left:?}");
+        // A kernel without the call.
+        let (_, ones, left) = run(&short, &|_| 0, 2000);
+        assert!(ones.iter().eq(short.iter().map(|r| &r.0)), "{}", ones.len());
+        assert_eq!(left, [1999]);
+        // One that stops inside the third range of each call.
+        let few = [(1, 1024), (2, 1024), (3, 1024), (4, 256), (5, 256)];
+        let (_, ones, left) = run(&few, &|_| 2 * 1024 + 512, 4);
+        assert_eq!((ones, left), (vec![3, 4, 5], vec![3]));
+        let long: Vec<_> = (1..=7).map(|i| (i, RUNS_BYTES / 2)).collect();
+        let (calls, ones, _) = run(&long, &|all| all, 0);
+        assert_eq!(calls, vec![(2, RUNS_BYTES); 3]);
+        assert_eq!(ones, [7], "one range alone is the plain call's");
+        let past = [(1, 2 * RUNS_BYTES), (2, 1024), (3, 1024)];
+        let (calls, ones, _) = run(&past, &|all| all, 0);
+        assert_eq!((calls, ones), (vec![(2, 2048)], vec![1]));
+    }
+
+    /// A kernel without the call for many ranges is asked once, and one that
+    /// refused a range is asked again for the next.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_kernel_without_the_call_for_many_is_asked_once() {
+        for (e, again) in [
+            (libc::ENOSYS, false),
+            (libc::EBADF, false),
+            (libc::EPERM, false),
+            (libc::EINVAL, true),
+        ] {
+            let none = AtomicBool::new(false);
+            assert_eq!(unless_none(&none, || Err(Some(e))), 0);
+            let mut asked = false;
+            let gave = unless_none(&none, || {
+                asked = true;
+                Ok(8)
+            });
+            assert_eq!((asked, gave), (again, if again { 8 } else { 0 }), "{e}");
+        }
+    }
+
+    /// The pages of ranges with memory between them: each range is the
+    /// kernel's fresh page after, what lies between keeps what it held, and a
+    /// range the kernel will not take is told by its place.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn many_ranges_go_in_one_call_and_what_is_between_stays() {
+        let (page, n) = (crate::bytes::os_page_size(), 9);
+        let len = (2 * n * page).max(1 << 20);
+        let p = alloc_lent(len, true).unwrap();
+        // SAFETY: a mapping of `len` bytes, this test's alone.
+        let all = |at: usize| unsafe { p.add(at * page).read() };
+        // SAFETY: as `all`'s.
+        let fill = || unsafe { p.write_bytes(7, len) };
+        let runs: Vec<_> = (0..n).map(|i| (p as usize + 2 * i * page, page)).collect();
+        let fresh = |i: usize| (0..n).filter(|r| *r != i).all(|r| all(2 * r) == 0);
+        let kept = || (0..n).all(|r| all(2 * r + 1) == 7);
+        fill();
+        // SAFETY: pages of the mapping, which nobody else has.
+        assert!(unsafe { give_runs(&runs) }.is_empty());
+        assert!(fresh(n) && kept());
+        // The one call by itself, on a kernel that has it for a process's own
+        // pages (6.15 on, which gives them a name of its own).
+        if kernel_at_least(6, 15) {
+            fill();
+            assert_eq!(advise_runs(&runs), n * page, "the call gave none");
+            assert!(fresh(n) && kept());
+        }
+        fill();
+        let locked = runs[4].0 as *const libc::c_void;
+        // SAFETY: a page of the mapping.
+        if unsafe { libc::mlock(locked, page) } == 0 {
+            // SAFETY: as above.
+            assert_eq!(unsafe { give_runs(&runs) }, [4]);
+            assert!(fresh(4) && kept() && all(8) == 7);
+        }
+        // SAFETY: made above with this length, and done with.
+        unsafe { free_lent(p, len) };
+    }
+
+    /// At `vm.max_map_count` the kernel refuses to unmap a block that lies
+    /// between others. Its pages go back all the same and nothing counts it;
+    /// the next block of its length is that one, zeroed; and once there is
+    /// room for a mapping more, freeing any block unmaps what was put by. It
+    /// runs in a process of its own, whose mappings it uses up.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn a_block_the_kernel_will_not_unmap_gives_its_pages_back() {
+        const ALONE: &str = "SUPDB_TEST_BLOCKS_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "db::blocks::tests::a_block_the_kernel_will_not_unmap_gives_its_pages_back";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads=1", "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && text.contains("1 passed"),
+                "in a process of its own: {text}"
+            );
+            return;
+        }
+        const LEN: usize = 4 << 20;
+        let block = || {
+            let p = alloc(LEN, false, true).unwrap();
+            // SAFETY: a block just made.
+            unsafe { p.write_bytes(7, LEN) };
+            p as usize
+        };
+        // Eight that lie together, of more: the first may fill holes.
+        let mut all: Vec<usize> = (0..40).map(|_| block()).collect();
+        all.sort_unstable();
+        let from = all
+            .windows(8)
+            .position(|w| w[7] - w[0] == 7 * LEN)
+            .expect("premise: eight neighbours");
+        let at: Vec<usize> = all.drain(from..from + 8).collect();
+        for p in all {
+            // SAFETY: made by `block`, and read no more.
+            unsafe { free(p as *mut u8, LEN, true) };
+        }
+        let mapped = mapped_bytes();
+        let mut pages = Vec::with_capacity(1 << 20);
+        let mut full = false;
+        while pages.len() < pages.capacity() {
+            let prot = [libc::PROT_NONE, libc::PROT_READ][pages.len() % 2];
+            // SAFETY: a page of nothing, anywhere.
+            let p = unsafe {
+                let how = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+                libc::mmap(std::ptr::null_mut(), 4096, prot, how, -1, 0)
+            };
+            if p == libc::MAP_FAILED {
+                full = true;
+                break;
+            }
+            pages.push(p);
+        }
+        for &p in &at[2..6] {
+            // SAFETY: made by `block`, and read no more.
+            unsafe { free(p as *mut u8, LEN, true) };
+        }
+        let left: usize = at[2..6]
+            .iter()
+            .map(|&p| resident_of(p as *mut u8, LEN))
+            .sum();
+        let put_by = refused_ones().len();
+        let counted = mapped_bytes();
+        let listed = live().iter().filter(|b| at[2..6].contains(&b.0)).count();
+        let again = alloc(LEN, true, true).map(|p| p as usize);
+        for p in pages {
+            // SAFETY: a page mapped above.
+            unsafe { libc::munmap(p, 4096) };
+        }
+        assert!(full, "premise: a kernel that counts mappings");
+        assert!(put_by > 0, "premise: an unmapping refused");
+        assert_eq!((left, listed), (0, 0));
+        assert_eq!(counted, mapped - 4 * LEN);
+        let again = again.expect("a block put by needs no mapping more");
+        assert!(at[2..6].contains(&again));
+        // SAFETY: a block of `LEN` bytes, just given.
+        let bytes = unsafe { std::slice::from_raw_parts(again as *const u8, LEN) };
+        assert!(bytes.iter().all(|&b| b == 0));
+        for p in [at[0], at[1], at[6], at[7], again] {
+            // SAFETY: made by `alloc`, and read no more.
+            unsafe { free(p as *mut u8, LEN, true) };
+        }
+        assert!(refused_ones().is_empty() && REFUSED_NONE.load(Ordering::Relaxed));
+        assert_eq!(mapped_bytes(), mapped - 8 * LEN);
+        let mut byte = 0u8;
+        for &p in &at {
+            // SAFETY: a question of an address, which writes `byte` alone.
+            let r = unsafe { libc::mincore(p as *mut libc::c_void, 4096, &mut byte) };
+            assert_eq!(r, -1, "unmapped");
+        }
+    }
 
     /// The machine's reading moves with what the process writes, and is
     /// under the machine's memory.

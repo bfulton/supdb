@@ -144,6 +144,11 @@ pub(super) struct StoreBytes {
     pub(super) memos_most: AtomicU64,
     /// The pools of given-back blocks: the tables' and the pieces'.
     pub(super) pools: [std::sync::OnceLock<std::sync::Arc<blocks::BlockPool>>; 2],
+    /// The pool of the forms' buffers (`StoreBytes::form_pool`), made for
+    /// the first of them. The buffers out are counted where the forms are,
+    /// the writer's and the handles', by the count the caches are held to
+    /// (`Reader::fbytes`), and what is idle or a slab's free parts here.
+    pub(super) forms: std::sync::OnceLock<Pool>,
 }
 
 /// Forms made that no cache counts yet, in the store's count of them
@@ -257,6 +262,9 @@ impl StoreBytes {
     pub(super) fn floored(&self, opts: &Options, auto: usize) -> AtomicUsize {
         let floor = auto.max(opts.scan_cache_bytes);
         self.cache_floor.store(floor, AtomicOrdering::Relaxed);
+        if !opts.form_pool {
+            let _ = self.forms.set(None);
+        }
         let memos = opts.memory_budget.map_or(0, zselect::stated_memos);
         self.memos_most.store(memos, AtomicOrdering::Relaxed);
         // A store that keeps no room grants nothing by its readings, and one
@@ -273,11 +281,22 @@ impl StoreBytes {
         AtomicUsize::new(auto)
     }
 
+    /// The pool a form's buffers are of.
+    #[inline]
+    pub(super) fn form_pool(&self) -> &Pool {
+        self.forms.get_or_init(|| Some(FormPool::new()))
+    }
+
+    /// The same, where a form has been built.
+    pub(super) fn formed(&self) -> Option<&FormPool> {
+        self.forms.get()?.as_deref()
+    }
+
     /// What each owner holds, bytes. A form published to the handles that
     /// one of them took is in the forms' count and its cache's both, and of
     /// a memory stated a file its writer announced and reads back is in the
     /// plaintext and in what was announced: counted twice, to the safe side.
-    pub(super) fn by_owner(&self) -> [(&'static str, u64); 10] {
+    pub(super) fn by_owner(&self) -> [(&'static str, u64); 11] {
         let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed) as u64;
         let kept = |i: usize| self.pools[i].get().map_or(0, |p| p.counts().0) as u64;
         [
@@ -291,6 +310,11 @@ impl StoreBytes {
             ("plaintext", self.plaintext.load(AtomicOrdering::Relaxed)),
             ("tables' pool", kept(0)),
             ("pieces' pool", kept(1)),
+            (
+                "forms' pool",
+                self.formed()
+                    .map_or(0, |p| p.idle_bytes() + p.slack_bytes()) as u64,
+            ),
             ("handles' memos", self.memos.load(AtomicOrdering::Relaxed)),
             (
                 "forms pins keep",
@@ -347,6 +371,12 @@ impl StoreBytes {
         }
         let held = ld(&self.writers) + self.forms_beside(ld(&self.cache_floor));
         handles + grown.saturating_sub(held)
+    }
+
+    /// The bytes of the forms' pool's idle blocks.
+    #[cfg(test)]
+    pub(super) fn forms_idle(&self) -> u64 {
+        self.formed().map_or(0, |p| p.idle_bytes()) as u64
     }
 
     /// The memory as the store reads it: the caller's statement

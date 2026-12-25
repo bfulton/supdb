@@ -999,6 +999,8 @@ pub struct Supdb {
     /// off (`Options::forms_trim_bytes` zero): against `tofit` alone it
     /// prices what the trim returns. `supdb-cache256tofitnotrim`.
     notrim: bool,
+    /// The forms' buffers from the allocator (`Options::form_pool` off).
+    noformpool: bool,
     /// With `tofit`, the budget not kept after a patch
     /// (`Options::forms_fit_shed` off): against `tofit` alone it prices
     /// what keeping it where the forms grow returns.
@@ -1577,6 +1579,8 @@ struct Policy {
     /// off (`Options::forms_trim_bytes` zero): against `tofit` alone it
     /// prices what the trim returns. `supdb-cache256tofitnotrim`.
     notrim: bool,
+    /// The forms' buffers from the allocator (`Options::form_pool` off).
+    noformpool: bool,
     /// With `tofit`, the budget not kept after a patch
     /// (`Options::forms_fit_shed` off): against `tofit` alone it prices
     /// what keeping it where the forms grow returns.
@@ -1945,6 +1949,7 @@ impl Default for Policy {
             timers: false,
             tofit: false,
             notrim: false,
+            noformpool: false,
             noshed: false,
             nosweep: false,
             piece256: false,
@@ -2659,6 +2664,18 @@ impl Supdb {
             path,
             Policy {
                 notrim: true,
+                ..Policy::default()
+            },
+        )
+    }
+
+    /// `supdb` whose forms take their buffers from the allocator
+    /// (`Options::form_pool` off): what the store's own pool of them is worth.
+    pub fn create_noformpool(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                noformpool: true,
                 ..Policy::default()
             },
         )
@@ -4473,6 +4490,7 @@ impl Supdb {
             timers,
             tofit,
             notrim,
+            noformpool,
             noshed,
             nosweep,
             piece256,
@@ -4677,6 +4695,7 @@ impl Supdb {
             } else {
                 supdb::Options::default().forms_trim_bytes
             },
+            form_pool: !noformpool,
             forms_fit_shed: !noshed,
             forms_fit_sweep: !nosweep,
             settle_lazy_raw: settlelazyraw,
@@ -4996,6 +5015,7 @@ impl Supdb {
             timers,
             tofit,
             notrim,
+            noformpool,
             noshed,
             nosweep,
             piece256,
@@ -6003,6 +6023,9 @@ impl Engine for Supdb {
         }
         if self.notrim {
             return "supdb-notrim";
+        }
+        if self.noformpool {
+            return "supdb-noformpool";
         }
         if self.zhotline {
             return "supdb-zhotline";
@@ -10739,6 +10762,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-hold"
         | "supdb-noyield"
         | "supdb-notrim"
+        | "supdb-noformpool"
         | "supdb-zhotline"
         | "supdb-zhotgrowth5"
         | "supdb-zhotfillquiet"
@@ -11456,6 +11480,7 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestpmd" => supdb_arm(Supdb::create_ingest_pmd, dir)?,
         "supdb-noyield" => supdb_arm(Supdb::create_noyield, dir)?,
         "supdb-notrim" => supdb_arm(Supdb::create_notrim, dir)?,
+        "supdb-noformpool" => supdb_arm(Supdb::create_noformpool, dir)?,
         "supdb-zhotline" => supdb_arm(Supdb::create_zhotline, dir)?,
         "supdb-zhotgrowth5" => supdb_arm(Supdb::create_zhotgrowth5, dir)?,
         "supdb-settlebuildsfiled" => supdb_arm(

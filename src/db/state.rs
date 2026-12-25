@@ -1645,6 +1645,9 @@ pub(super) struct Shared {
     /// for but what turnover lets stand (`Trim::rest`); or that of a store about to go quiet, whose freed memory
     /// nothing is about to take again (`TrimFor`).
     pub(super) trim_for_room: std::sync::atomic::AtomicBool,
+    /// The forms' pool's idle blocks alone asked back
+    /// (`Shared::idle_for_room`), with no look at the allocator.
+    pub(super) idle_wanted: std::sync::atomic::AtomicBool,
     pub(super) trim_for_quiet: std::sync::atomic::AtomicBool,
     /// The bytes of forms the callers' handles left as they went
     /// (`Reader::leave_forms`) since the segment work last looked at what
@@ -1654,8 +1657,8 @@ pub(super) struct Shared {
     /// caches hold: told to the trim at the segment work's next look
     /// (`Trim::freed`).
     pub(super) memos_freed: AtomicUsize,
-    /// The most the store has held in its caches since its last trim
-    /// (`Shared::own_bytes`): the most of the allocator's free memory that
+    /// The most the store's forms have held of the allocator's since its last
+    /// trim (`Shared::own_bytes`): the most of the allocator's free memory that
     /// is the store's own, and what the segment work's looks
     /// (`Maint::trim_ask`) and its close (`TrimAtClose`) trim by.
     pub(super) own_most: AtomicUsize,
@@ -1863,9 +1866,11 @@ pub(super) mod heap {
     /// The allocator's count walks every free chunk under its arena's lock.
     pub fn resident() -> Option<super::Resident> {
         let f = mallinfo2()?;
-        let anon = resident_anon()?;
-        // SAFETY: reads the allocator's own totals under its own locks.
-        let mi = unsafe { f() };
+        let blocks = super::blocks::mapped_resident_bytes;
+        let ((anon, mi), blocks) = super::with_most_of(blocks, || {
+            // SAFETY: reads the allocator's own totals under its own locks.
+            Some((resident_anon()?, unsafe { f() }))
+        })?;
         // The engine's own mapped blocks are anonymous bytes the
         // allocator knows nothing of, so what of them
         // is resident comes out too, read from the kernel and never the
@@ -1874,7 +1879,7 @@ pub(super) mod heap {
         // arena of thirty-two megabytes as seven.
         let beyond = anon
             .saturating_sub(mi.uordblks.saturating_add(mi.hblkhd))
-            .saturating_sub(super::blocks::mapped_resident_bytes());
+            .saturating_sub(blocks);
         Some(super::Resident { beyond, anon })
     }
 
@@ -1915,6 +1920,19 @@ pub(super) mod heap {
     pub fn trim() {}
 
     pub fn set_mmap_threshold(_bytes: usize) {}
+}
+
+/// What `read` answers and the more of `count` before it and after: what
+/// is to come out of a reading made beside threads that move the count
+/// is under neither side of it, so a block whose pages went or came
+/// meanwhile is never taken for memory the allocator holds free.
+pub(super) fn with_most_of<T>(
+    count: impl Fn() -> usize,
+    read: impl FnOnce() -> Option<T>,
+) -> Option<(T, usize)> {
+    let before = count();
+    let t = read()?;
+    Some((t, before.max(count())))
 }
 
 /// The process's anonymous bytes resident, and those of them the allocator
@@ -2012,7 +2030,7 @@ impl Trim {
 
     /// Whether a look at the allocator could find a trim due, asked without
     /// one: where the anonymous bytes resident (`anon`) are as many, and
-    /// have grown and the caches' bytes (`cached`) have shrunk by half of
+    /// have grown and the forms' part of the allocator's (`cached`) has shrunk by half of
     /// what the last look was short of it, or that look is old. The half is
     /// for what is freed that the caches do not count.
     pub(super) fn worth(
@@ -2124,9 +2142,22 @@ impl Trim {
 /// (`Trim::look`). Pages, not chunks: glibc releases
 /// the whole pages inside every free chunk of every arena, not only a
 /// heap's top.
+///
+/// What the forms' pool holds idle goes first, all of it, where the trim is
+/// not the stride's: the forms were given up, the store is short, or it has
+/// gone quiet.
 pub(super) fn trim_free_memory(shared: &Shared, stride: usize, of: TrimFor) {
     let t = std::time::Instant::now();
-    let read = || heap::resident().map(|r| (r, shared.cached_bytes(), std::time::Instant::now()));
+    if of != TrimFor::Stride {
+        if let Some(pool) = shared.own().formed() {
+            pool.release_beside(|| shared.free_given());
+        }
+    }
+    let read = || {
+        let (mut r, pool) = with_most_of(|| shared.pool_paged(), heap::resident)?;
+        r.anon = r.anon.saturating_sub(pool);
+        Some((r, shared.heap_forms(), std::time::Instant::now()))
+    };
     let gave = Trim::look_of(
         &shared.trim,
         stride,
@@ -2139,7 +2170,7 @@ pub(super) fn trim_free_memory(shared: &Shared, stride: usize, of: TrimFor) {
         shared.trims.fetch_add(1, AtomicOrdering::Relaxed);
         shared
             .own_most
-            .store(shared.cached_bytes(), AtomicOrdering::Relaxed);
+            .store(shared.heap_forms(), AtomicOrdering::Relaxed);
         shared
             .trim_returned
             .fetch_add(gave as u64, AtomicOrdering::Relaxed);
@@ -2232,6 +2263,11 @@ pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, s
         let refills = taken(&shared.trim_refills);
         let quiet = taken(&shared.trim_for_quiet) || refills;
         shared.free_given();
+        if shared.idle_wanted.swap(false, AtomicOrdering::AcqRel) {
+            if let Some(pool) = shared.own().formed() {
+                pool.release_beside(|| shared.free_given());
+            }
+        }
         if looks {
             shared.trim_begun.fetch_add(1, AtomicOrdering::Release);
             while shared.trim_hold.load(AtomicOrdering::Acquire)
@@ -2301,7 +2337,7 @@ pub(super) fn start_trimmer(shared: &std::sync::Arc<Shared>, opts: &Options) {
 
 /// `start_trimmer` whatever the stride: one of zero asks no look of the
 /// thread, which frees what it is handed all the same (`Freer`).
-fn start_trim_thread(
+pub(super) fn start_trim_thread(
     shared: &std::sync::Arc<Shared>,
     stride: usize,
     mut slot: std::sync::MutexGuard<'_, TrimSlot>,
@@ -2532,6 +2568,13 @@ pub(super) const FREED_HERE: usize = 1 << 20;
 /// The least a form counts for toward it: a mark has no bytes, nor one the
 /// writer's cache keeps any to give back, and each is a free all the same.
 pub(super) const FREED_LEAST: usize = 256;
+
+/// What one list has handed over and is not freed yet at most, in bytes of
+/// forms (`RetireList::given_bytes`), for a sweep to hand it more: past it a
+/// sweep frees what it finds itself. The thread that frees also trims, for
+/// as long as that takes, and nothing else holds what waits for it to any
+/// bound.
+pub(super) const GIVEN_MOST: usize = 32 << 20;
 
 /// Whom a sweep hands what it is not to free itself (`RetireList::see_off`):
 /// the trim thread, started by the first sweep that asks. Not where the
@@ -3059,12 +3102,14 @@ impl<T> RetireList<T> {
     }
 
     /// The chain from `first`, items no pin holds, freed: by this thread
-    /// where it is little, and otherwise by the one that is there for it.
+    /// where it is little or that one is far behind (`GIVEN_MOST`), and
+    /// otherwise by the one that is there for it.
     fn see_off(&self, first: *mut RetireNode<T>, pins: &impl PinTable) {
         let freer = pins.freer();
         let freer = freer.filter(|f| f.open.load(AtomicOrdering::Acquire));
         if let Some(f) = freer {
-            if self.dear(first) && f.ready() {
+            let waits = self.given_bytes.load(AtomicOrdering::Relaxed);
+            if waits < GIVEN_MOST && self.dear(first) && f.ready() {
                 self.hand(first, f);
                 return;
             }
@@ -3488,6 +3533,10 @@ pub(super) const PANIC_SETTLE: u8 = 2;
 #[cfg(test)]
 pub(super) const PANIC_AHEAD: u8 = 4;
 
+/// The idle bytes of the forms' pool asked back for a room: fewer wait for
+/// the pool's look.
+pub(super) const IDLE_LEAST: u64 = 16 << 20;
+
 impl Shared {
     /// The memory as the store reads it now (`StoreBytes::budget`), with
     /// its own memory files out of the budget (`zselect::Budget::beside`).
@@ -3501,7 +3550,35 @@ impl Shared {
         // What is written between the two readings is in both.
         let files = self.mem_files();
         let b = self.table_pool.3.budget(opts, usage)?;
-        Some(files.map_or(b, |f| b.beside(f)))
+        let b = files.map_or(b, |f| b.beside(f));
+        self.idle_for_room(b.budget);
+        Some(b)
+    }
+
+    /// The forms' idle blocks asked back where they are more than half of
+    /// the `room` a reading of the memory leaves. A form is built in an idle
+    /// block before it takes a page of the kernel's, so a store with room
+    /// keeps them to the pool's look (`FormPool::look`), a second and more;
+    /// in one without, the page cache is evicted for blocks nobody has. The
+    /// trim thread gives them and takes no look at the allocator for them;
+    /// one that has not started takes the ask as it does. Until a reading
+    /// finds room, who takes a page for a form gives one of them back itself
+    /// (`FormPool::make_room`).
+    pub(super) fn idle_for_room(&self, room: u64) {
+        let Some(pool) = self.own().formed() else {
+            return;
+        };
+        let idle = pool.idle_bytes() as u64;
+        let short = idle >= IDLE_LEAST && idle > room / 2;
+        pool.set_short(short);
+        if !short {
+            return;
+        }
+        if !self.idle_wanted.swap(true, AtomicOrdering::AcqRel) {
+            if let Some(t) = self.trim_thread.get() {
+                t.unpark();
+            }
+        }
     }
 
     /// What `st` names, for a reading of the tables' room: each table once,
@@ -3587,25 +3664,51 @@ impl Shared {
         stride > 0 && self.handles_freed.load(AtomicOrdering::SeqCst) >= stride.div_ceil(2)
     }
 
-    /// The most the store has held since its last trim, what the caches
-    /// hold now counted in: asked by a handle that goes before its forms do
+    /// The most of the allocator's memory the store's forms have held since
+    /// its last trim, what they hold now counted in: asked by a handle that goes before its forms do
     /// (`Reader::leave_forms`), by the segment work's looks and at the
     /// close.
     pub(super) fn own_bytes(&self) -> usize {
-        let now = self.cached_bytes();
+        let now = self.heap_forms();
         self.own_most
             .fetch_max(now, AtomicOrdering::Relaxed)
             .max(now)
     }
 
     /// What the caches hold, the writer's and the handles', and the
-    /// replaced forms that wait for a pin, whose fall is most of what the
-    /// allocator is given back at once (`Trim::worth`).
+    /// replaced forms that wait for a pin.
     pub(super) fn cached_bytes(&self) -> usize {
         let own = self.own();
         own.handles.load(AtomicOrdering::Relaxed)
             + own.writers.load(AtomicOrdering::Relaxed)
             + self.retired_forms.bytes.load(AtomicOrdering::Relaxed)
+    }
+
+    /// The bytes of the forms' pool that may be resident, which no trim gives
+    /// back (`FormPool::paged_bytes`).
+    fn pool_paged(&self) -> usize {
+        self.own().formed().map_or(0, |p| p.paged_bytes())
+    }
+
+    /// The process's anonymous bytes resident, less the forms' pool's.
+    pub(super) fn resident_anon(&self) -> Option<usize> {
+        let (anon, pool) = with_most_of(|| self.pool_paged(), heap::resident_anon)?;
+        Some(anon.saturating_sub(pool))
+    }
+
+    /// The allocator's bytes of the forms' buffers, whose fall is what a trim
+    /// may find to give back: every form's with no pool of them.
+    pub(super) fn heap_forms(&self) -> usize {
+        match self.own().formed() {
+            Some(pool) => pool.heap_bytes(),
+            None => self.cached_bytes(),
+        }
+    }
+
+    /// Whether forms freed go to the allocator, whose pages a trim gives
+    /// back, and not to the forms' pool alone.
+    pub(super) fn forms_are_heaps(&self) -> bool {
+        self.own().formed().is_none_or(|p| p.leaves_some())
     }
 
     /// The reads the handles made of a store with pieces and no partition

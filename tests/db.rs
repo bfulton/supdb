@@ -10912,7 +10912,8 @@ fn a_scanned_stores_cache_takes_the_raw_records_place() {
             }
         };
         // A block a round where the squeeze is to come at the grant, so
-        // that the cache is then little past the budget it crossed.
+        // that the cache is then little past the budget it crossed, and few
+        // rounds between two scans, whose builds are what crosses it.
         let (rounds, blocks) = if case == Case::SqueezedEarly {
             (480u32, 1u32)
         } else {
@@ -10924,7 +10925,7 @@ fn a_scanned_stores_cache_takes_the_raw_records_place() {
             }
             inject.set_budget(budget(&db));
             db.commit().unwrap();
-            if blocks > 1 || round % 16 == 0 {
+            if blocks > 1 || round % 4 == 0 {
                 m.check_scans(&db, &format!("{name}: round {round}"));
             }
             if case == Case::SqueezedEarly && db.stats().reader.cache_copies_grants > 0 {
@@ -11727,7 +11728,11 @@ fn a_cache_kept_to_fit_gives_the_allocator_back_the_pages_its_sheds_freed() {
     // The requests the trim thread took up and the trims it made.
     let run = |fit: bool, stride: usize, asks: bool| -> (u64, u64) {
         let name = format!("trim-{fit}-{stride}");
-        let (db, m) = burst_into_forms_with(&name, 8 << 10, fit, |o| o.forms_trim_bytes = stride);
+        let (db, m) = burst_into_forms_with(&name, 8 << 10, fit, |o| {
+            o.forms_trim_bytes = stride;
+            // The allocator's, for the frees to be of it.
+            o.form_pool = false;
+        });
         // Asked at a shed, made at the thread's next turn: past none, the
         // count a store starts at, since the burst that asks is the
         // fixture's.
@@ -12021,7 +12026,11 @@ fn the_segment_work_goes_on_while_a_trim_is_in_progress() {
         "trim-held",
         8 << 10,
         true,
-        |o| o.forms_trim_bytes = 1,
+        |o| {
+            o.forms_trim_bytes = 1;
+            // The allocator's, for the frees to be of it.
+            o.form_pool = false;
+        },
         |db| db.hold_trim(true),
     );
     // The burst's first shed asked for a trim, and the thread is at the

@@ -14,6 +14,9 @@
 //!   last pin that held it has left (`a_pin_holds_*`, `two_publishers_*`);
 //! - a stripe's holds exclude each other, and a reader never keeps a copy
 //!   a hold overlapped (`a_stripe_*`);
+//! - a block of the forms' pool is one buffer's at a time, or the hand's
+//!   that gives its pages back (`a_forms_block_*`), and a slab of parts is
+//!   given up or has a part out, never both (`a_slab_*`);
 //! - a read under a commit's mark finds what was stored in the table before
 //!   that mark (`a_read_beside_a_dropped_batch_*`);
 //! - the writer's upkeep is one side's at a time, and neither side sleeps
@@ -35,8 +38,8 @@ use super::{
     release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept, seq_write_begin, shared_lock,
     shared_release, shared_unlock, stop_over, sweep_quiet_lists, take_waiting, takes_staged,
     tell_and_take, unless_leaving, waiter_named, waiter_out, write_begins, write_is_out,
-    write_nests, write_reads_closed, CommitMarks, Freer, QuietEnd, QuietList, Readers, RetireList,
-    RetireNode, LEND_BUSY, REACHED_OPEN,
+    write_nests, write_reads_closed, Class, CommitMarks, Freer, Parts, QuietEnd, QuietList,
+    Readers, RetireList, RetireNode, LEND_BUSY, REACHED_OPEN, SLAB_BYTES,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -825,6 +828,88 @@ fn an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind() {
         leaver.join().unwrap();
         assert!(matches!(back, None | Some(1)), "{back:?}");
         assert_eq!(list.len(), 0, "an item left behind past every pin");
+    });
+}
+
+/// A form's buffer dropped by a reader beside a build that asks for one
+/// and a look that gives idle pages back: whoever has the block writes it,
+/// the kernel's fresh page among them, and what one wrote the next finds
+/// done. Nothing is lost: the block is free at the end.
+#[test]
+fn a_forms_block_is_one_hands_at_a_time() {
+    model(2, || {
+        let class = Arc::new(Class::new());
+        let cell = Arc::new(UnsafeCell::new(0u32));
+        class.grow(std::iter::once(8), 1);
+        let (had, _) = class.take().expect("the one block");
+        let (c, w) = (class.clone(), cell.clone());
+        let builder = loom::thread::spawn(move || {
+            if let Some((p, _)) = c.take() {
+                w.with_mut(|v| unsafe { *v += 1 });
+                c.put(p);
+            }
+        });
+        let (c, w) = (class.clone(), cell.clone());
+        let looker = loom::thread::spawn(move || {
+            let idle = c.all(1);
+            c.give(8, idle, |_| {
+                w.with_mut(|v| unsafe { *v = 0 });
+                Vec::new()
+            });
+        });
+        // The reader's sweep: the form's last bytes, then its drop.
+        cell.with_mut(|v| unsafe { *v += 1 });
+        class.put(had);
+        builder.join().unwrap();
+        looker.join().unwrap();
+        assert_eq!(class.take().map(|b| b.0), Some(had), "the block lost");
+        assert_eq!(class.take(), None, "the block twice");
+    });
+}
+
+/// A slab's memory: `len` bytes from a multiple of `len`.
+struct Slab(std::ptr::NonNull<u8>, std::alloc::Layout);
+
+impl Slab {
+    fn new(len: usize) -> Slab {
+        let of = std::alloc::Layout::from_size_align(len, len).unwrap();
+        // SAFETY: a layout of some length.
+        let p = unsafe { std::alloc::alloc_zeroed(of) };
+        Slab(std::ptr::NonNull::new(p).expect("a slab's bytes"), of)
+    }
+}
+
+impl Drop for Slab {
+    fn drop(&mut self) {
+        // SAFETY: made in `new` with this layout.
+        unsafe { std::alloc::dealloc(self.0.as_ptr(), self.1) };
+    }
+}
+
+/// The last part of a slab out given back beside a take of another: the
+/// taker has a part of the slab, whose head it finds as the giver left it,
+/// or none and the slab is the giver's, a block nobody has. Never both.
+#[test]
+fn a_slab_is_given_up_or_taken_of_never_both() {
+    model(2, || {
+        let slab = Slab::new(SLAB_BYTES);
+        let parts = Arc::new(Parts::new(SLAB_BYTES));
+        let had = parts.take_of(slab.0, 1024) as usize;
+        let p = parts.clone();
+        let taker = loom::thread::spawn(move || p.take(1024).map(|p| p as usize));
+        // SAFETY: the part taken above, which nobody else has.
+        let up = unsafe { parts.put(had as *mut u8, 1024) };
+        let got = taker.join().unwrap();
+        assert!(up.is_some() != got.is_some(), "{up:?} beside {got:?}");
+        if let Some(p) = got {
+            // SAFETY: the taker's, which has done with it.
+            let up = unsafe { parts.put(p as *mut u8, 1024) };
+            assert_eq!(up, Some(slab.0), "the last part's");
+        }
+        assert!(
+            parts.take(1024).is_none(),
+            "a slab given up is still listed"
+        );
     });
 }
 

@@ -58,6 +58,8 @@ fn key(i: usize) -> Vec<u8> {
 fn rounds(handles: usize) -> (usize, usize) {
     let d = common::scratch_name(&format!("copies-at-once-{handles}"));
     let opts = Options {
+        // The allocator's, which is what is counted here.
+        form_pool: false,
         scan_cache_bytes: BUDGET,
         seal_bytes: 1 << 30,
         ..common::options()

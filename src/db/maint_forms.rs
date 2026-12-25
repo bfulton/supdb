@@ -5179,7 +5179,9 @@ impl Maint {
             .store(short, AtomicOrdering::Release);
     }
 
-    /// Once a second (`second_look`), whether what is resident beyond the
+    /// Once a second (`second_look`), the forms' blocks nobody has asked for
+    /// given back (`FormPool::look`), every idle one where the store stood
+    /// since the look before; and whether what is resident beyond the
     /// allocator's use may have come to a stride past what the last trim
     /// left (`Trim::worth`): one read of the kernel's and no lock of the
     /// allocator's, and only where it says so the trim thread, started by
@@ -5196,10 +5198,6 @@ impl Maint {
     /// it nothing to give back; or for one whose handles left half a stride
     /// of memos since the last look, which are in no count of what it held.
     pub(super) fn trim_ask(&mut self, now: std::time::Instant) {
-        let stride = self.opts.forms_trim_bytes;
-        if stride == 0 {
-            return;
-        }
         if self
             .trim_last
             .is_some_and(|t| now.saturating_duration_since(t) < SHORT_LOOK_PERIOD)
@@ -5217,19 +5215,29 @@ impl Maint {
             trim.freed = trim.freed.wrapping_add(memos);
             trim.memos_left()
         };
-        if self.shared.own_bytes() < stride && memos < stride.div_ceil(2) {
-            self.trim_clock = false;
-            return;
-        }
-        let Some(anon) = heap::resident_anon() else {
-            return;
-        };
         let cached = self.shared.cached_bytes();
         let stands = {
             let _op = self.op();
             (self.state().gen, self.mem().committed_log(), cached)
         };
         let stood = self.trim_stands.replace(stands) == Some(stands) && left == 0;
+        self.trim_clock = false;
+        if let Some(pool) = self.shared.own().formed() {
+            if stood {
+                pool.release();
+            } else {
+                pool.look();
+                self.trim_clock = pool.idle_bytes() > 0;
+            }
+        }
+        let stride = self.opts.forms_trim_bytes;
+        let small = self.shared.own_bytes() < stride && memos < stride.div_ceil(2);
+        if stride == 0 || small {
+            return;
+        }
+        let Some(anon) = self.shared.resident_anon() else {
+            return;
+        };
         let of = if stood {
             TrimFor::Quiet
         } else {
@@ -5240,8 +5248,8 @@ impl Maint {
             trim.saw(anon);
             *trim
         };
-        self.trim_clock = !stood && trim.could(anon, stride);
-        if !trim.worth(anon, cached, stride, of, now) {
+        self.trim_clock |= !stood && trim.could(anon, stride);
+        if !trim.worth(anon, self.shared.heap_forms(), stride, of, now) {
             return;
         }
         start_trimmer(&self.shared, &self.opts);

@@ -633,17 +633,19 @@ fn a_snapshots_scans_look_at_what_is_replaced_in_place_and_keep_its_end() {
 }
 
 /// The forms a snapshot's state held are asked of the allocator at its
-/// release, by a store that fits no forms and so had no trim thread.
+/// release, by a store that fits no forms and so had no trim thread; and
+/// where they are the forms' pool's it is asked nothing.
 #[test]
 fn a_snapshots_release_asks_for_what_it_freed_to_be_given_back() {
     if !Db::trim_supported() {
         return;
     }
-    for stride in [1, 1 << 40] {
+    for (stride, form_pool) in [(1, false), (1 << 40, false), (1, true)] {
         let (dir, mut db) = fixture(
             "ends-trim",
             Options {
                 forms_trim_bytes: stride,
+                form_pool,
                 // No segment work's thread, whose own look would ask.
                 ..inline()
             },
@@ -667,12 +669,15 @@ fn a_snapshots_release_asks_for_what_it_freed_to_be_given_back() {
         r.snapshot();
         fill(&mut db, 2);
         r.release();
-        if stride == 1 {
+        if stride == 1 && !form_pool {
             crate::bytes::wait_for("the look the release asked for", || {
                 db.shared.trim_begun.load(AtomicOrdering::Acquire) > 0
             });
         } else {
-            assert!(db.shared.trim_thread.get().is_none(), "less than a stride");
+            let none = db.shared.trim_thread.get().is_none();
+            assert!(none, "stride {stride}, pool {form_pool}");
+            let asked = db.shared.trim_wanted.load(AtomicOrdering::Acquire);
+            assert!(!asked, "stride {stride}, pool {form_pool}");
         }
         drop(r);
         drop(db);
@@ -1796,9 +1801,15 @@ fn the_forms_a_standing_cursor_holds_are_bounded() {
 /// writer's table, the handles', the state, what waits retired, and the
 /// retired states last.
 fn forms_of(db: &Db, owners: &[&str]) -> usize {
+    // As the store counts them (`Reader::fbytes`).
+    let counted = if db.opts.counts_capacity() {
+        "_cap"
+    } else {
+        "_len"
+    };
     db.memory_census()
         .iter()
-        .filter(|(k, _)| k.ends_with("_len") && owners.iter().any(|o| k.starts_with(o)))
+        .filter(|(k, _)| k.ends_with(counted) && owners.iter().any(|o| k.starts_with(o)))
         .map(|(_, v)| *v as usize)
         .sum()
 }
@@ -1997,7 +2008,12 @@ fn a_store_with_no_budget_bounds_what_a_standing_cursor_holds() {
 /// drop of all it holds leaves none to that publish.
 #[test]
 fn a_form_the_writer_lets_go_of_is_retired_once() {
-    let (dir, mut db) = published("snapshot-ends-leave", inline());
+    // The forms the allocator's, for what the close trims by to be of them.
+    let opts = Options {
+        form_pool: false,
+        ..inline()
+    };
+    let (dir, mut db) = published("snapshot-ends-leave", opts);
     for i in (0..4000u32).step_by(7) {
         db.put(&i.to_be_bytes(), &[2; 100]);
     }
@@ -3060,6 +3076,38 @@ fn forms_handed_over_are_no_pins_to_answer_for() {
     assert!(!db.r.held_forms_past(), "for the thread");
     hold_frees(&sh, false);
     crate::bytes::wait_for("the frees", || counts() == (0, 0));
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What waits for the thread that frees is bounded, however long that thread
+/// is at something else: past the bound a sweep frees what it finds itself.
+#[test]
+fn a_sweep_frees_its_own_past_what_waits_for_the_thread() {
+    let (dir, db) = fixture("aside-most", threaded());
+    let sh = db.shared.clone();
+    let waits = || {
+        let given = &sh.retired_forms.given_bytes;
+        given.load(AtomicOrdering::Relaxed)
+    };
+    form_swept(&sh, FREED_HERE);
+    assert!(sh.trim_thread.get().is_some(), "premise: started");
+    crate::bytes::wait_for("nothing waiting", || waits() == 0);
+    hold_frees(&sh, true);
+    FORMS_FREED.set(0);
+    for _ in 0..GIVEN_MOST / (4 << 20) {
+        form_swept(&sh, 4 << 20);
+    }
+    assert_eq!((waits(), FORMS_FREED.get()), (GIVEN_MOST, 0), "handed over");
+    for n in 1..4 {
+        form_swept(&sh, 4 << 20);
+        assert_eq!((waits(), FORMS_FREED.get()), (GIVEN_MOST, n));
+    }
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("the frees", || waits() == 0);
+    form_swept(&sh, 4 << 20);
+    assert_eq!(FORMS_FREED.get(), 3, "the thread's again");
     db.close().unwrap();
     drop(sh);
     let _ = std::fs::remove_dir_all(&dir);
