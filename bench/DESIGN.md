@@ -275,7 +275,11 @@ each batch of a rewrite, since what a store holds as it is read is what its
 merges have left, and one merge more or fewer is another figure. One entry is scanned
 before the process's memory is read, since supdb keeps the tables a rewrite
 replaced until its upkeep looks at them, which a scan brings; so the figure is
-of a store that is scanned as well as written. Pages of its file an engine may
+of a store that is scanned as well as written. Files a store removed count while
+it still holds them, and are counted once it gives no more of them back: supdb's
+own thread lets go the last mapping of a file a merge replaced, and a settle
+does not wait for it. Where files are still going after a tenth of a second the
+quantity is left out. Pages of its file an engine may
 write again are not counted as its store's: LMDB takes a rewrite's pages from
 its free list, and its file can keep its length while the snapshot keeps the
 whole store it replaced. A quantity whose control does not settle, or which
