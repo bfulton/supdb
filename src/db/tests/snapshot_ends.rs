@@ -3278,6 +3278,48 @@ fn a_close_that_joins_the_trim_thread_holds_nothing_of_the_cache() {
     }
 }
 
+/// What the trim thread was handed and had not freed goes at the close, on
+/// the writer's thread and in its operation: a merged segment of a store of
+/// one file whose device failed a write waits there for its room to be
+/// written back, which a checked build refuses over anything lent.
+#[test]
+fn a_close_frees_what_waits_for_the_device_with_nothing_lent() {
+    for (name, opts) in each_store() {
+        let opts = Options {
+            one_file: true,
+            publish_in_background: true,
+            ..opts
+        };
+        let (dir, mut db) = fixture(&format!("close-frees-{name}"), opts);
+        let sh = db.shared.clone();
+        let round = |db: &mut Db, round: u8| {
+            for i in 0..40_000u32 {
+                db.put(&i.to_be_bytes(), &[round; 100]);
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+        };
+        round(&mut db, 0);
+        let first = {
+            let _op = db.op();
+            std::sync::Arc::downgrade(&db.state().segs[0])
+        };
+        hold_frees(&sh, true);
+        round(&mut db, 1);
+        assert!(sh.trim_thread.get().is_some(), "premise: the thread");
+        assert_eq!(first.strong_count(), 1, "premise: handed, not freed");
+        // As a failed sync of the data file leaves it.
+        let one = db.one_table().expect("premise: one file");
+        let file = one.reopen(&one.names().remove(0), false);
+        file.expect("its file").unwrap().mark_failed();
+        drop((sh, one));
+        drop(db);
+        assert_eq!(first.strong_count(), 0, "{name}: freed by the close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The list of the segments scans walked lets the dead go where it is full:
 /// it is bounded by twice what was alive, what replaced states hold until the
 /// trim thread frees them among that, and comes down again after them.
