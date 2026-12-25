@@ -4,6 +4,21 @@
 use super::*;
 use std::collections::BTreeMap;
 
+thread_local! {
+    /// The major faults each look of a settle on this thread finds past those
+    /// of the look before, where a test says so.
+    static FAULTS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// What `Reader::resolves_fault` adds to the thread's own count.
+pub(super) fn faults_added() -> u64 {
+    FAULTS.with(|f| {
+        let (each, so_far) = f.get();
+        f.set((each, so_far + each));
+        so_far + each
+    })
+}
+
 fn key(k: u32) -> Vec<u8> {
     // Of several lengths, so that no head alone says a key is the one asked.
     let mut key = format!("key-{k:06}").into_bytes();
@@ -134,6 +149,114 @@ fn a_handles_settle_reads_no_more_records_than_its_bound() {
         nudge();
         assert_eq!(counts(), before, "{what}: filed so or dropped in core");
         whole(&want, "past a settle in core");
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A store of `keys` keys in partitions of a few thousand, all in the
+/// partitions, whose gate is the test's to set.
+fn store(name: &str, keys: u32) -> (PathBuf, Db, BTreeMap<Vec<u8>, Vec<u8>>) {
+    let d = std::env::temp_dir().join(format!(
+        "supdb-next-handle-settles-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    let o = Options {
+        partition_bytes: Some(256 << 10),
+        l0_trigger: 100,
+        upkeep: Upkeep::Inline,
+        commit_forms: false,
+        memory_budget: Some(8 << 30),
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, o).unwrap();
+    let mut model = BTreeMap::new();
+    for k in 0..keys {
+        db.put(&key(k), &[b'0'; 100]);
+        model.insert(key(k), vec![b'0'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert!(db.levels().0 >= 4, "premise: partitions apart");
+    (d, db, model)
+}
+
+/// A handle's first walk of a partition files the keys created since its
+/// snapshot by the heads out of core, reading no record for them, and at
+/// their exact places in core. Either way it answers what was written.
+#[test]
+fn a_handles_first_walk_of_a_partition_reads_no_record_for_a_created_key() {
+    const KEYS: u32 = 20_000;
+    for gate in [zselect::GATE_CENSUS, zselect::GATE_RAW] {
+        let (d, mut db, mut model) = store(&format!("walk-{gate}"), KEYS);
+        db.shared.zgate.store(gate);
+        let h = db.reader().unwrap();
+        // The snapshot, and a table of the first partition alone.
+        assert_eq!(h.scan(b"", 10, |_, _| ()).unwrap(), 10);
+        let mut created = 0;
+        for k in (KEYS / 2..KEYS).step_by(37) {
+            let new = [key(k), b"-new".to_vec()].concat();
+            db.put(&new, b"created");
+            model.insert(new, b"created".to_vec());
+            created += 1;
+        }
+        db.commit().unwrap();
+        // Settled at a scan of the first partition, which no table of theirs
+        // takes; then the walk of theirs.
+        assert_eq!(h.scan(b"", 10, |_, _| ()).unwrap(), 10);
+        let before = h.fs().lazy_cuts.get()[0];
+        let mut got = Vec::new();
+        h.scan(b"", usize::MAX, |k, v| got.push((k.to_vec(), v.to_vec())))
+            .unwrap();
+        let filed = h.fs().lazy_cuts.get()[0] - before;
+        assert!(got.iter().map(|(k, v)| (k, v)).eq(&model), "gate {gate}");
+        match gate == zselect::GATE_CENSUS {
+            // But the few whose heads tie a sample's.
+            true => assert!(filed > created * 9 / 10, "{filed} of {created}"),
+            false => assert_eq!(filed, 0, "in core"),
+        }
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A handle's settle whose resolves wait for the device takes the bound of
+/// one out of core though the gate says in core, and one whose resolves do not
+/// keeps every place exact.
+#[test]
+fn a_handles_settle_that_faults_is_one_out_of_core() {
+    const KEYS: u32 = 32_000;
+    for each in [0, HANDLE_FAULTS_MOST / 4] {
+        let (d, mut db, mut model) = store(&format!("faults-{each}"), KEYS);
+        db.shared.zgate.store(zselect::GATE_RAW);
+        let h = db.reader().unwrap();
+        assert_eq!(h.scan(b"", 10, |_, _| ()).unwrap(), 10);
+        for k in (5..KEYS).step_by(20) {
+            db.put(&key(k), b"written");
+            model.insert(key(k), b"written".to_vec());
+        }
+        db.commit().unwrap();
+        FAULTS.with(|f| f.set((each, 0)));
+        assert_eq!(h.scan(b"", 10, |_, _| ()).unwrap(), 10);
+        FAULTS.with(|f| f.set((0, 0)));
+        let filed = h.fs().lazy_cuts.get()[0];
+        let written = u64::from(KEYS / 20);
+        match each {
+            0 => assert_eq!(filed, 0, "a settle that faults not"),
+            // All from the fifth look on, but the few whose heads tie.
+            _ => assert!(
+                (written * 6 / 10..=written - (5 * 64 - 1)).contains(&filed),
+                "{filed} of {written}"
+            ),
+        }
+        let mut got = Vec::new();
+        h.scan(b"", usize::MAX, |k, v| got.push((k.to_vec(), v.to_vec())))
+            .unwrap();
+        assert!(got.iter().map(|(k, v)| (k, v)).eq(&model), "each {each}");
         drop(h);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);

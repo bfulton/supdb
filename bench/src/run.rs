@@ -714,6 +714,8 @@ pub(crate) fn now() -> Instant {
 thread_local! {
     /// How many times this thread has read the clock through `now`.
     pub(crate) static CLOCK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many phases this thread has begun to count the CPU of.
+    static CPU_STARTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A timed pass's operations from `start`: `count` of them, and then, while
@@ -964,6 +966,9 @@ pub(crate) fn threaded_workloads() -> Vec<String> {
 /// The seeds the read and scan passes draw their keys with, named once
 /// since `replay_row` draws the same keys for a model of a store.
 const READ_SEED: u64 = 7;
+/// The draws of the reads a duet's side makes ahead of the read pass's clock
+/// (`read_phase_w`).
+const READ_LEAD_SEED: u64 = 0x1EAD;
 /// The draws of the pass that times each read (`read_latency_w`).
 const READ_LATENCY_SEED: u64 = 0x7A11;
 /// The workload a point read's latency is under, apart from the rate's.
@@ -3267,6 +3272,9 @@ enum Kept {
     Apart,
     /// It read under nothing by more than the controls agree to.
     UnderNothing,
+    /// The files the store removed were still being given back when they were
+    /// counted (`held_still`).
+    GivingBack,
 }
 
 impl Kept {
@@ -3275,6 +3283,7 @@ impl Kept {
             Kept::Bytes(_) => None,
             Kept::Apart => Some("the last two rewrites with nothing held grew it apart"),
             Kept::UnderNothing => Some("the snapshot kept less than nothing"),
+            Kept::GivingBack => Some("still giving files back"),
         }
     }
 }
@@ -3836,6 +3845,8 @@ impl<'a> Counting<'a> {
     /// Starts the phase's CPU: what `begin` does, for a phase no count is
     /// read around.
     fn start_cpu(&self) {
+        #[cfg(test)]
+        CPU_STARTS.with(|c| c.set(c.get() + 1));
         self.cpu_in.set(None);
         self.cpu_at.set(Some(Self::cpu_now()));
     }
@@ -4201,6 +4212,11 @@ fn answered(arm: &str, size: u64, pass: &str, got: u64, want: u64) -> Result<(),
 /// a forced arm read through its form, asked here and not left to the row:
 /// reads that went to the raw form post its throughput under the form's
 /// name.
+///
+/// In a duet each side makes `reads` more first, in no count and no rate. The
+/// two stores share one cache, and the side whose load ended last has pushed
+/// the other's out of it. The sides do not meet again after them: the one
+/// that came last to that meeting would have been alone with the cache.
 #[allow(clippy::too_many_arguments)]
 fn read_phase_w<const N: usize>(
     e: &mut dyn Engine,
@@ -4215,8 +4231,17 @@ fn read_phase_w<const N: usize>(
     let mut kb = [0u8; N];
     let mut g = KeyGen::new(KeyDist::Uniform, size, READ_SEED);
     let mut bytes = 0u64;
-    let c0 = counting.begin();
     phase_mark(arm, "read", "start");
+    if crate::duet::on() {
+        let mut g = KeyGen::new(KeyDist::Uniform, size, READ_LEAD_SEED);
+        let mut bytes = 0u64;
+        for _ in 0..reads {
+            km.key_into(g.next(), &mut kb);
+            bytes += e.get(&kb)? as u64;
+        }
+        answered(arm, size, "read's lead", bytes, reads * value_size as u64)?;
+    }
+    let c0 = counting.begin();
     let t = now();
     let reads = stretch(t, reads, min, |_, n| {
         for _ in 0..n {
@@ -6466,6 +6491,28 @@ pub(crate) const HOLD_SLACK: f64 = 0.05;
 /// between two rewrites of one store.
 const HOLD_SLACK_MEMORY: f64 = 0.5;
 
+/// The looks `held_still` takes at most, a millisecond apart.
+const HELD_LOOKS: usize = 100;
+
+/// The bytes of the files a store removed and still holds, once it gives no
+/// more of them back: supdb's own thread lets go the last mapping of a file a
+/// merge replaced, and `settle` does not wait for it. None are left, or what
+/// is left stood still for the second half of `HELD_LOOKS` looks; `None` where
+/// it did not.
+fn held_still(look: &mut dyn FnMut() -> u64) -> Option<u64> {
+    let (mut now, mut same) = (look(), 0);
+    for _ in 1..HELD_LOOKS {
+        if now == 0 {
+            return Some(0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let next = look();
+        same = if next == now { same + 1 } else { 0 };
+        now = next;
+    }
+    (now == 0 || same >= HELD_LOOKS / 2).then_some(now)
+}
+
 /// What a snapshot held across a rewrite of the store keeps, on the store
 /// the lag sweep leaves: the store rewritten, every key updated once in key
 /// order in the plan's batches, with nothing held (the control) until two
@@ -6481,7 +6528,7 @@ const HOLD_SLACK_MEMORY: f64 = 0.5;
 /// scanned by one entry: supdb keeps the tables its landings replaced until
 /// the writer's upkeep looks at them, which it does for a scan. It is the
 /// bytes of its files on disk, with the files it removed and still holds open
-/// or mapped (`held_deleted_bytes`) and less what it may write again
+/// or mapped (`held_deleted_bytes`, `held_still`) and less what it may write again
 /// (`Engine::reusable_bytes`), and the process's anonymous bytes after the
 /// allocator's free pages are given back. The cell is what the held rewrite
 /// grew the footprint by less what the last control did, per byte stored. An
@@ -6500,9 +6547,24 @@ fn snapshot_hold(
     plan: &Plan,
     payload: &Payload,
 ) -> Result<Option<SnapshotHeld>, String> {
+    let look = &mut || held_deleted_bytes(dir);
+    snapshot_hold_by(e, arm, look, size, km, plan, payload)
+}
+
+/// `snapshot_hold` with the count of the files removed and held given.
+#[allow(clippy::too_many_arguments)]
+fn snapshot_hold_by(
+    e: &mut dyn Engine,
+    arm: &str,
+    look: &mut dyn FnMut() -> u64,
+    size: u64,
+    km: &KeyMap,
+    plan: &Plan,
+    payload: &Payload,
+) -> Result<Option<SnapshotHeld>, String> {
     by_width!(
         plan.keys.key_len(),
-        snapshot_hold_w::<N>(e, arm, dir, size, km, plan, payload)
+        snapshot_hold_w::<N>(e, arm, look, size, km, plan, payload)
     )
 }
 
@@ -6511,7 +6573,7 @@ fn snapshot_hold(
 fn snapshot_hold_w<const N: usize>(
     e: &mut dyn Engine,
     arm: &str,
-    dir: &Path,
+    look: &mut dyn FnMut() -> u64,
     size: u64,
     km: &KeyMap,
     plan: &Plan,
@@ -6522,7 +6584,8 @@ fn snapshot_hold_w<const N: usize>(
         Some(hold) => drop(hold),
         None => return Ok(None),
     }
-    let settled = |e: &mut dyn Engine| -> Result<[i64; 2], String> {
+    let mut giving_back = false;
+    let mut settled = |e: &mut dyn Engine| -> Result<[i64; 2], String> {
         e.sync()?;
         e.settle()?;
         e.compact()?;
@@ -6530,8 +6593,10 @@ fn snapshot_hold_w<const N: usize>(
         km.key_into(0, &mut first);
         e.range(&first, 1)?;
         e.settle()?;
+        let held = held_still(look);
+        giving_back |= held.is_none();
         release_freed_memory();
-        let disk = (e.size_bytes() + held_deleted_bytes(dir)) as i64 - e.reusable_bytes()? as i64;
+        let disk = (e.size_bytes() + held.unwrap_or(0)) as i64 - e.reusable_bytes()? as i64;
         Ok([disk, anon_resident_bytes().unwrap_or(0) as i64])
     };
     let mut vrng = Rng::new(0x5A9);
@@ -6590,7 +6655,11 @@ fn snapshot_hold_w<const N: usize>(
         }
     };
     let held = SnapshotHeld {
-        disk: kept(0),
+        disk: if giving_back {
+            Kept::GivingBack
+        } else {
+            kept(0)
+        },
         memory: kept(1),
     };
     let line = |i: usize, kept: Kept| {
@@ -11851,6 +11920,119 @@ mod tests {
         assert_eq!(latency_phase("read"), READ_LATENCY);
     }
 
+    /// An engine that records, at each read, the key and how many times the
+    /// thread has met the duet's other side, begun to count a phase's CPU and
+    /// read the clock. The first `lies` reads hand back a byte too few.
+    struct Paced {
+        reads: Vec<(Vec<u8>, [u64; 3])>,
+        lies: usize,
+    }
+
+    impl Paced {
+        fn at() -> [u64; 3] {
+            [
+                crate::duet::met(),
+                CPU_STARTS.with(|c| c.get()),
+                CLOCK_READS.with(|c| c.get()),
+            ]
+        }
+    }
+
+    impl Engine for Paced {
+        fn name(&self) -> &'static str {
+            "paced"
+        }
+        fn features(&self) -> engines::Features {
+            rewriting(0, false).features()
+        }
+        fn write_batch(&mut self, _: &[(&[u8], &[u8])]) -> engines::Res<()> {
+            Ok(())
+        }
+        fn get(&mut self, key: &[u8]) -> engines::Res<usize> {
+            self.reads.push((key.to_vec(), Paced::at()));
+            Ok(VALUE_SIZE - usize::from(self.reads.len() <= self.lies))
+        }
+        fn range(&mut self, _: &[u8], _: usize) -> engines::Res<usize> {
+            Ok(0)
+        }
+        fn sync(&mut self) -> engines::Res<()> {
+            Ok(())
+        }
+        fn size_bytes(&self) -> u64 {
+            0
+        }
+        fn thread_reader(&self) -> engines::Res<engines::ReaderOpener> {
+            Err("no reader".into())
+        }
+    }
+
+    /// Each side of a duet reads as many keys as the pass does, of a draw of
+    /// their own, once it has met the other and before it counts its CPU and
+    /// starts its clock, with no meeting between; the pass's own reads, its
+    /// count and its operations are those of a process alone, which makes no
+    /// others. A read ahead of the clock that answers short is refused.
+    #[test]
+    fn a_duets_sides_read_their_stores_ahead_of_the_read_pass() {
+        const READS: usize = 500;
+        let page = crate::duet::tests::page("lead");
+        let pass = |side: Option<usize>, lies: usize| {
+            if let Some(side) = side {
+                crate::duet::thread_is(&page, side);
+            }
+            let from = Paced::at();
+            let mut counting = Counting::new(None, Path::new("."), None).unwrap();
+            let mut e = Paced {
+                reads: Vec::new(),
+                lies,
+            };
+            let got = read_phase(
+                &mut e,
+                "paced",
+                1_000,
+                &KeyMap::numbered(),
+                READS as u64,
+                0.0,
+                VALUE_SIZE,
+                &mut counting,
+            );
+            for (_, at) in &mut e.reads {
+                *at = std::array::from_fn(|i| at[i] - from[i]);
+            }
+            (got.map(|(made, _)| made), e.reads, counting.ops)
+        };
+        let sides = |lies| {
+            std::thread::scope(|s| {
+                let pass = &pass;
+                [0, 1]
+                    .map(|side| s.spawn(move || pass(Some(side), lies)))
+                    .map(|t| t.join().unwrap())
+            })
+        };
+        let (made, alone, _) = pass(None, 0);
+        assert_eq!((made, alone.len()), (Ok(READS as u64), READS));
+        assert!(alone.iter().all(|(_, at)| *at == [0, 1, 1]));
+        for (made, reads, ops) in sides(0) {
+            // The side that is done first reads on until the other is.
+            let made = made.unwrap();
+            assert!(made >= READS as u64);
+            assert_eq!(reads.len() as u64, READS as u64 + made);
+            let (lead, timed) = reads.split_at(READS);
+            assert!(lead.iter().all(|(_, at)| *at == [1, 0, 0]), "{:?}", lead[0]);
+            assert!(timed.iter().all(|(_, at)| *at == [1, 1, 1]), "{timed:?}");
+            let keys = |of: &[(Vec<u8>, [u64; 3])]| -> Vec<Vec<u8>> {
+                of[..READS].iter().map(|(key, _)| key.clone()).collect()
+            };
+            assert_eq!(keys(timed), keys(&alone));
+            assert_ne!(keys(lead), keys(timed));
+            assert_eq!(ops, [("read".to_string(), ONE_THREAD.to_string(), made)]);
+        }
+        for (made, reads, _) in sides(1) {
+            let why = made.unwrap_err();
+            assert!(why.contains("read's lead read back"), "{why}");
+            assert_eq!(reads.len(), READS, "timed over a store that lied");
+        }
+    }
+
     /// The passes on one thread -- the reads, the timed reads, the scans and
     /// the scans after each burst -- hold what the engine handed back to what
     /// the store holds, a store smaller than a scan included, and post no rate
@@ -13943,6 +14125,75 @@ mod tests {
         assert!(cell(&mut none).is_none());
         assert_eq!(none.records, 0, "nothing rewritten");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The files a store removed are counted once it gives no more of them
+    /// back: those let go a look after another are no part of the cell, one
+    /// that stays is, and where they are still going at the last look the cell
+    /// is left out in a word of its own, never read early.
+    #[test]
+    fn the_snapshot_cell_waits_for_the_files_a_store_gives_back() {
+        let mut plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
+        plan.batch = 100;
+        let payload = Payload::new(plan.value_size, plan.compress, 0xE3);
+        let size = GROWING_KEYS;
+        let km = plan.keymap(size);
+        let stored = (size * (KEY_SIZE + plan.value_size) as u64) as f64;
+        // What the looks after a rewrite find, by the look: `held` whether a
+        // snapshot is.
+        let cell = |found: fn(usize, bool) -> u64| {
+            let mut e = growing(|_, _| (0, 0));
+            let held = e.held.clone();
+            let mut looks = 0;
+            let mut look = || {
+                let at = found(looks, held.load(std::sync::atomic::Ordering::SeqCst));
+                looks = if at == 0 { 0 } else { looks + 1 };
+                at
+            };
+            snapshot_hold_by(&mut e, "growing", &mut look, size, &km, &plan, &payload)
+                .unwrap()
+                .expect("a cell")
+                .disk
+        };
+        let whole = Kept::Bytes((1 << 20) as f64 / stored);
+        // Given back over seven looks with nothing held; under the hold what
+        // the snapshot keeps stays.
+        let got = cell(|n, held| match (n, held) {
+            (_, true) => (1 << 20) + (7u64.saturating_sub(n as u64) << 20),
+            (n, false) => 7u64.saturating_sub(n as u64) << 20,
+        });
+        assert_eq!(got, whole);
+        // Going at every look, to the last.
+        let got = cell(|n, _| (1 << 30) - n as u64);
+        assert_eq!(got, Kept::GivingBack);
+        let left = SnapshotHeld {
+            disk: got,
+            memory: Kept::Bytes(0.0),
+        };
+        let why: Vec<_> = left.left_out().collect();
+        assert_eq!(
+            why,
+            [("kept_disk_bytes_per_byte", "still giving files back")]
+        );
+        // The looks' two ends: still for the second half, and for less.
+        let still = |from: usize| {
+            let mut n = 0;
+            held_still(&mut || {
+                n += 1;
+                1 + from.saturating_sub(n) as u64
+            })
+        };
+        assert_eq!(still(HELD_LOOKS / 2), Some(1));
+        assert_eq!(still(HELD_LOOKS / 2 + 1), None);
+        let mut one = 0;
+        assert_eq!(
+            held_still(&mut || {
+                one += 1;
+                0
+            }),
+            Some(0)
+        );
+        assert_eq!(one, 1, "nothing held is waited for by no look more");
     }
 
     /// The files a store removed and holds: one held open is counted by its

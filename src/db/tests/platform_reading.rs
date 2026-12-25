@@ -713,11 +713,53 @@ fn a_made_and_an_opened_store_size_the_cache_by_what_is_left() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The tables' room is what the others leave, less the tables replaced that
-/// a pin holds and what the block caches were granted and have not taken;
-/// and a store no pin holds a table of reads the room it did.
+/// What a block cache was granted and has not filled is no byte held: a
+/// table's top is what it is without it, and no step is seen where it comes
+/// or goes. What the cache fills of it is both.
 #[test]
-fn a_table_a_pin_holds_and_a_grant_not_taken_are_out_of_the_tables_room() {
+fn a_grant_not_filled_is_out_of_no_tables_room_and_no_step() {
+    const MIB: u64 = 1 << 20;
+    const LIMIT: u64 = 3 << 30;
+    let d = std::env::temp_dir().join(format!("supdb-next-granted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_room(LIMIT, 900 * MIB, 0);
+    let opts = Options {
+        zpages_inject: Some(inject.clone()),
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        ..Options::default()
+    };
+    let db = Db::create(&d, opts.clone()).unwrap();
+    let pool = db.shared.table_pool.clone();
+    let (room, own) = (pool.2.as_ref().unwrap(), db.shared.own());
+    let read = || {
+        let platform = Platform::Unread(&pool.3);
+        let top = opts.room_top(&pool, 0, 0, Standing::segs(&[]), platform) as u64;
+        (top, room.step.load(AtomicOrdering::Relaxed))
+    };
+    let was = read();
+    assert_eq!(was.1, 0, "the premise: no step yet");
+    // A caller's handle's grant, and the writer's.
+    for of in [&own.handles_unfilled, &own.writer_grown] {
+        of.store(1500 * MIB as usize, AtomicOrdering::Relaxed);
+        assert_eq!(own.unfilled() as u64, 1500 * MIB, "the premise: granted");
+        assert_eq!(read(), was);
+        of.store(0, AtomicOrdering::Relaxed);
+        assert_eq!(read(), was);
+    }
+    inject.set_room(LIMIT, 1200 * MIB, 0);
+    let filled = read();
+    assert_eq!(filled.1, 300 * MIB);
+    assert!(filled.0 < was.0);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The tables' room is what the others leave, less the tables replaced that
+/// a pin holds; and a store no pin holds a table of reads the room it did.
+#[test]
+fn a_table_a_pin_holds_is_out_of_the_tables_room() {
     const LIMIT: u64 = 3 << 30;
     let d = std::env::temp_dir().join(format!("supdb-next-pinned-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -832,12 +874,6 @@ fn a_table_a_pin_holds_and_a_grant_not_taken_are_out_of_the_tables_room() {
     }
     let of = &db.shared.retired_forms.bytes;
     assert!(std::sync::Arc::ptr_eq(of, &db.shared.own().forms_kept));
-    let (_, all) = named(&db);
-    let unfilled = &db.shared.own().handles_unfilled;
-    unfilled.fetch_add(90 << 20, AtomicOrdering::Relaxed);
-    let less = all - named(&db).1;
-    unfilled.fetch_sub(90 << 20, AtomicOrdering::Relaxed);
-    assert_eq!(less, 30 << 20);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

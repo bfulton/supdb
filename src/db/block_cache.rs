@@ -1820,6 +1820,9 @@ pub(super) const SETTLE_AHEAD: usize = 64;
 /// milliseconds of the device. Past them the form is dropped, and the next walk
 /// of its block builds it.
 pub(super) const HANDLE_EXACT_MOST: u32 = 256;
+/// The major faults that say a handle's settle reads records which are not in
+/// memory (`Reader::resolves_fault`).
+pub(super) const HANDLE_FAULTS_MOST: u64 = 32;
 /// The settle's planned seeks kept at once (`Options::settle_seek_ahead`,
 /// which is held under it): a ring over the batch's positions.
 pub(super) const SETTLE_PLANS: usize = 16;

@@ -21918,18 +21918,27 @@ fn a_freeze_past_the_frozen_tables_bytes_waits_for_the_front_to_land() {
 
 /// A store opened with no bound given takes one from the memory
 /// available to the process (`Options::frozen_bytes` at zero): where the
-/// platform says what that is, an eighth of it at most of the machine's,
-/// and no bound where it does not.
+/// platform says what that is, as Linux and macOS do, an eighth of it at most
+/// of the machine's, and no bound where it does not.
 #[test]
 fn the_frozen_tables_bound_is_taken_from_the_memory_available() {
     let d = scratch("frozen-bytes-auto");
     let db = Db::create(&d, common::machine_options()).unwrap();
     let (_, bound) = db.frozen_bytes_held();
-    let total = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
-        let line = m.lines().find(|l| l.starts_with("MemTotal:"))?;
-        let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-        Some(kb * 1024)
-    });
+    let total = if cfg!(target_os = "macos") {
+        let said = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .expect("the machine's memory, by the system's own tool");
+        let total = String::from_utf8_lossy(&said.stdout).trim().parse();
+        Some(total.expect("a count of bytes"))
+    } else {
+        std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
+            let line = m.lines().find(|l| l.starts_with("MemTotal:"))?;
+            let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+            Some(kb * 1024)
+        })
+    };
     match total {
         Some(total) => assert!(
             bound > 0 && bound <= total / 8,

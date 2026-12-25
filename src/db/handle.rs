@@ -834,6 +834,8 @@ pub(super) struct FormsState {
     pub(super) short_turns: std::cell::Cell<u32>,
     /// When the budget was last held to the memory (`Reader::hold_budget_look`).
     pub(super) credit_looked: std::cell::Cell<Option<std::time::Instant>>,
+    /// And when one that has bound was last looked at (`Reader::bound_look`).
+    pub(super) bound_looked: std::cell::Cell<Option<std::time::Instant>>,
     /// `Shared::tables_landed` as the upkeep thread's pass in flight
     /// pinned its state, and what a table landed under the pin costs
     /// (`MemTable::kept_bytes` of the largest table the state stands on),
@@ -891,7 +893,9 @@ pub(super) struct FormsState {
     /// The writes over forms a settle may still resolve to their cuts, for a
     /// caller's handle out of core: past them the form is dropped
     /// (`Reader::lazy_block`, `HANDLE_EXACT_MOST`), counted from the settle's
-    /// start (`Reader::settle_moved`). `u32::MAX` is no bound.
+    /// start (`Reader::settle_moved`), or from where its faults say that the
+    /// records are not in memory (`Reader::resolves_fault`). `u32::MAX` is no
+    /// bound.
     pub(super) exact_left: std::cell::Cell<u32>,
     /// Forms dropped for a write whose cut was left unresolved.
     pub(super) uncut_dropped: std::cell::Cell<u64>,
@@ -1092,6 +1096,7 @@ impl FormsState {
             auto_credit: std::cell::Cell::new(false),
             auto_base: std::cell::Cell::new(0),
             credit_looked: std::cell::Cell::new(None),
+            bound_looked: std::cell::Cell::new(None),
             pass_landed: std::cell::Cell::new(0),
             pass_unit: std::cell::Cell::new(0),
             abandon_pinned: std::cell::Cell::new(false),

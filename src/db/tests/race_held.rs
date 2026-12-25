@@ -2032,6 +2032,42 @@ fn a_cache_bound_by_the_memory_is_free_when_there_is_room_again() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The look at a budget that has bound and the look at one that has grown
+/// each keep their own period: a commit that makes the one makes the other.
+#[test]
+fn a_bound_budgets_look_puts_the_grown_ones_off_by_nothing() {
+    let d = std::env::temp_dir().join(format!("supdb-next-bound-looks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let op = db.op();
+    let fs = db.r.fs();
+    db.shared.auto_cache_bytes.store(1, AtomicOrdering::Relaxed);
+    fs.auto_grown.set(2);
+    fs.bound_at.set(1 << 60);
+    fs.cache_bound.set(true);
+    fs.credit_looked.set(None);
+    db.r.bound_look();
+    let looked = fs.bound_looked.get();
+    assert!(looked.is_some() && fs.cache_bound.get(), "the premise");
+    assert!(
+        fs.credit_looked.get().is_none(),
+        "the grown one's is its own"
+    );
+    db.r.hold_budget_look();
+    assert!(fs.credit_looked.get().is_some());
+    assert_eq!(fs.bound_looked.get(), looked, "within its period");
+    drop(op);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Under a stated memory a pin's forms take a quarter of what the writer's
 /// cache was granted of it and not of what it may be granted, and a cache
 /// that comes to the rest asks for more.
@@ -3241,4 +3277,53 @@ fn an_install_that_finds_the_builder_ended_joins_it() {
     }
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A look at the memory stands for a period in a store, and for no ask in
+/// one that is counted (`Options::idle_sleep` off): the room the fills
+/// have, and the budget a cache has grown to, with the records' place in it
+/// and without.
+#[test]
+fn a_counted_store_looks_at_its_memory_at_every_ask() {
+    const MIB: usize = 1 << 20;
+    for counted in [false, true] {
+        let d = std::env::temp_dir().join(format!("supdb-next-looks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let opts = Options {
+            upkeep: Upkeep::Inline,
+            scan_cache_ahead: false,
+            memory_budget: Some(512 * MIB as u64),
+            zpages: ZPages::Off,
+            idle_sleep: !counted,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        db.put(b"k", b"v");
+        db.commit().unwrap();
+        let op = db.op();
+        let (r, fs) = (&db.r, db.r.fs());
+        let mut room = fs.settle_room.get();
+        (room.checked, room.room) = (None, false);
+        fs.settle_room.set(room);
+        assert!(r.settle_room(), "looked, with room");
+        let again = fs.settle_room.get().checked.is_none();
+        assert_eq!(again, counted, "the fills' room");
+        let own = db.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
+        fs.auto_own.set(own);
+        fs.auto_grown.set(own + MIB);
+        for credit in [false, true] {
+            fs.auto_credit.set(credit);
+            db.shared
+                .copies_stand
+                .fetch_add(usize::from(credit) as _, AtomicOrdering::Relaxed);
+            db.shared.points_far.store(true, AtomicOrdering::Release);
+            fs.credit_looked.set(None);
+            r.hold_budget_look();
+            let again = fs.credit_looked.get().is_none();
+            assert_eq!(again, counted, "the budget grown, credit {credit}");
+        }
+        drop(op);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

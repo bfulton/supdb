@@ -32,7 +32,9 @@
 # one wake a sleep, 94 instructions in the point read's probe, a sleep at
 # most every second quiet look -- fell inside a probe's toggle or outside
 # it by the wall clock against valgrind's, so one tree counted twice moved
-# (cost-red's step S). The suite reads the switch and opens its stores with
+# (cost-red's step S). And its forms' looks at the memory, one a tenth of a
+# second at most, are made at every ask, which the work alone sets. The suite
+# reads the switch and opens its stores with
 # `Options::idle_sleep` off, and under it each probe prints
 # `supdb-idle off=1 sleeps=0` on stderr at its end (an engine from before
 # the option read the switch itself and printed it at each store's close),

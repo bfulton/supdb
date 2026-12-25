@@ -287,25 +287,33 @@ pub struct Options {
     /// (scripts/cost.sh), whose probes count one tree twice and hold it to
     /// no move, where a sleep, and the read or commit that wakes it, land
     /// inside a probe's toggle or outside it by the wall clock against
-    /// valgrind's. The suite sets it off from `SUPDB_IDLE_SLEEP=off`.
+    /// valgrind's. Off, the forms' looks at the memory are made at every
+    /// ask too, and not once a period (`Reader::looked_at`). The suite sets it off from `SUPDB_IDLE_SLEEP=off`.
     #[doc(hidden)]
     pub idle_sleep: bool,
-    /// The memory the store may take, in bytes, stated by the caller in
-    /// place of the platform's reading. `None`, the default, reads the
-    /// platform: the limit of the control group the process runs in, or
-    /// the machine's memory where there is none, and the group's file
-    /// refaults where it counts them, less what the process and the group
-    /// hold beside the store, at the open and again as the store works. One
-    /// that nobody writes reads nothing, and keeps what it held when a
-    /// neighbour grew. Stated, it is the store's own memory and not the
-    /// process's, and the store reads none of it: every quantity it sizes by
-    /// the memory (the scan cache's share, the table pool, the frozen
-    /// tables' bound, the compact form's budget, and under a cipher the
-    /// cache of its files' plaintext where `StoreCipher::cache_bytes` is
-    /// not set) is sized by this. For a
-    /// caller that knows its memory better than the platform says, and for
-    /// a measurement that has to read the same in two runs. At least 16 MiB,
-    /// and an open refuses less: what a table may hold before it is sealed
+    /// The memory the store may take, in bytes, stated by the caller in place
+    /// of the platform's reading. Stated, it bounds what the store counts of
+    /// its own and not the process, and the store reads no limit of the
+    /// platform: a statement above the limit of the container the process runs
+    /// in is not cut to it. The process holds more than is stated, by the
+    /// amounts below and by what the allocator keeps free, and one past its
+    /// container's limit is killed. So in a container leave at least 256 MiB of
+    /// the limit beside the statement, and more where a scan or a snapshot
+    /// stands long beside writes; where the container has not that much to
+    /// leave, state nothing.
+    ///
+    /// `None`, the default, reads the platform: the limit of the control group
+    /// the process runs in, or the machine's memory where there is none, and
+    /// the group's file refaults where it counts them, less what the process
+    /// and the group hold beside the store, at the open and again as the store
+    /// works. One that nobody writes reads nothing, and keeps what it held when
+    /// a neighbour grew. Stated, every quantity the store sizes by the memory
+    /// (the scan cache's share, the table pool, the frozen tables' bound, the
+    /// compact form's budget, and under a cipher the cache of its files'
+    /// plaintext where `StoreCipher::cache_bytes` is not set) is sized by this.
+    /// For a caller that knows its memory better than the platform says, and
+    /// for a measurement that has to read the same in two runs. At least 16
+    /// MiB, and an open refuses less: what a table may hold before it is sealed
     /// comes out of it, and each merge rewrites a partition for the share of
     /// one such table that falls in it, so under a small budget the cost of
     /// writing a store grows faster than the store.
@@ -2738,8 +2746,9 @@ pub struct Options {
     /// the install came a second into C where it had come three to four,
     /// and C read 1.46x and 1.39x in two sittings (`docs/measurements.md`,
     /// "Builds ahead at the landings"). The second waits while the writer
-    /// commits with no read between (`Maint::z_loading`), and has the
-    /// drain. 1 is the one builder.
+    /// commits with no read between (`Maint::z_loading`) and the first keeps
+    /// up with the landings (`Maint::z_ahead_queue`), and has the drain. 1
+    /// is the one builder.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_ahead_builders: usize,
@@ -3612,16 +3621,17 @@ impl Options {
     /// table of ordered ingest, which is its run's file and no block of
     /// the store's, takes none either.
     ///
-    /// Four things more are left out. The seals' copies of frozen tables
+    /// Three things more are left out. The seals' copies of frozen tables
     /// standing (`CopyCharge`), which are the tables' bytes by their charge
     /// and none of the three, with the next seal's ahead of it. The tables
     /// replaced that a pin still holds, which are the tables' bytes too and
-    /// none of the three (`Standing`). What the block caches were granted
-    /// and have not filled (`StoreBytes::unfilled`). And, in the reserve's
-    /// place where it is the larger, the step: the most the others and the
-    /// kernel have grown between two readings of this store (`Room`),
-    /// such a grant among it; under a memory stated,
-    /// whose owners are counted and not read, the reserve alone.
+    /// none of the three (`Standing`). And, in the reserve's place where it
+    /// is the larger, the step: the most the others and the kernel have
+    /// grown between two readings of this store (`Room`); under a memory
+    /// stated, whose owners are counted and not read, the reserve alone.
+    /// What the block caches were granted and have not filled
+    /// (`StoreBytes::unfilled`) is not: it is out of what another cache may
+    /// be granted, and gives way to the tables (`Reader::hold_grown`).
     #[cold]
     #[inline(never)]
     pub(super) fn room_top(
@@ -3692,10 +3702,10 @@ impl Options {
                 None => return unread(),
             },
         };
-        // What the block caches were granted and have not taken is in no
-        // reading, and theirs to take unasked.
-        let unfilled = pool.3.unfilled() as u64;
-        let others = anon.saturating_sub(tables).saturating_add(unfilled);
+        // Not what the block caches were granted and have not filled: a
+        // grant is no byte held, and is cut as the tables' bytes come
+        // (`Reader::hold_grown`).
+        let others = anon.saturating_sub(tables);
         let held = others.saturating_add(kernel);
         // What the others may take before the next reading: the most they
         // have between two so far, or the merge's cuts where a store with

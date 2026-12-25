@@ -1,7 +1,6 @@
 //! The forms a reader keeps beside the records -- the overlay's snapshot and
 //! the block cache -- built, brought up to date and given up.
 
-use super::reader_get::blocks_past_lost;
 use super::*;
 
 /// The partition of `parts` table `t`, which stood at place `p`, is over:
@@ -488,10 +487,7 @@ impl Reader {
                         .collect();
                     for slot in filed {
                         let key = st.mem.key_of(st.mem.entry(slot as usize));
-                        let (b, cut) = self.cache_owner_of(seg, key, 0);
-                        if cut == LAZY_CUT {
-                            blocks_past_lost(seg, key, &mut t.unplaced);
-                        }
+                        let (b, cut) = self.filed_owner(seg, key, &mut t.unplaced);
                         if let Some(list) = t.added.get_mut(b) {
                             list.push((slot, cut));
                         }
@@ -3550,6 +3546,14 @@ impl Reader {
         list.dedup_by_key(|e| (e.0, e.1));
     }
 
+    /// When a look at the memory was made, for the asks of the period after
+    /// it to go by: never, in a store that is counted (`Options::idle_sleep`
+    /// off), which so looks at each ask, since how many fall within a period
+    /// follows the machine.
+    fn looked_at(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        self.opts.idle_sleep.then_some(now)
+    }
+
     /// Whether the fill may build the blocks its settle filed into
     /// (`SettleRoom`): the group's file refaults read at most every
     /// `SETTLE_ROOM_PERIOD` -- from the platform, or the rate a test has
@@ -3587,7 +3591,7 @@ impl Reader {
                 }
             }
             r.refaults = refaults;
-            r.checked = Some(now);
+            r.checked = self.looked_at(now);
             let budget = self.cache_page_budget();
             r.room = r
                 .faulted
@@ -4280,7 +4284,7 @@ impl Reader {
         if looked.is_some_and(|t| now.duration_since(t) < SETTLE_ROOM_PERIOD) {
             return;
         }
-        self.fs().credit_looked.set(Some(now));
+        self.fs().credit_looked.set(self.looked_at(now));
         if let Some(b) = self.shared.budget(&self.opts) {
             self.hold_grown(&b);
         }
@@ -4584,7 +4588,7 @@ impl Reader {
                 .get()
                 .is_none_or(|t| now.duration_since(t) >= SETTLE_ROOM_PERIOD)
             {
-                fs.credit_looked.set(Some(now));
+                fs.credit_looked.set(self.looked_at(now));
                 if let Some(b) = self.grant_page_budget() {
                     self.hold_copies_place(b);
                 }
@@ -4714,7 +4718,7 @@ impl Reader {
     /// cache, or a memory with no room for what the cache held.
     #[cold]
     #[inline(never)]
-    fn bound_look(&self) {
+    pub(super) fn bound_look(&self) {
         if self.fs().bound_beside.get() {
             self.unbind_cache();
         } else if self.auto_budget_grows() {
@@ -4735,16 +4739,17 @@ impl Reader {
     /// A budget the memory bound, free again where the memory leaves room
     /// for what the cache held as it bound and a quarter: with less, the
     /// fill that follows would bind it at the same place. Read at most once
-    /// a `SETTLE_ROOM_PERIOD`, a test's budget at every look.
+    /// a `SETTLE_ROOM_PERIOD` of its own, whatever the look at a budget
+    /// grown has read (`hold_grown_look`); a test's budget at every look.
     fn unbind_for_room(&self) {
         let fs = self.fs();
         if self.opts.inject().and_then(|i| i.budget()).is_none() {
             let now = std::time::Instant::now();
-            let looked = fs.credit_looked.get();
+            let looked = fs.bound_looked.get();
             if looked.is_some_and(|t| now.duration_since(t) < SETTLE_ROOM_PERIOD) {
                 return;
             }
-            fs.credit_looked.set(Some(now));
+            fs.bound_looked.set(self.looked_at(now));
         }
         let Some(page_cache) = self.grant_page_budget() else {
             return;
@@ -5089,6 +5094,27 @@ impl Reader {
         settled
     }
 
+    /// A settle for a caller's handle whose resolves wait for the device is
+    /// one out of core, whatever the gate says yet: it takes the bound
+    /// (`HANDLE_EXACT_MOST`) once its thread has faulted
+    /// `HANDLE_FAULTS_MOST` times since its first look.
+    #[inline(never)]
+    fn resolves_fault(&self, first: &mut Option<u64>) {
+        if self.fs().exact_left.get() != u32::MAX {
+            return;
+        }
+        let now = zfile::thread_major_faults();
+        #[cfg(test)]
+        let now = Some(now.unwrap_or(0) + super::handle_settles::faults_added());
+        match (*first, now) {
+            (Some(a), Some(b)) if b.saturating_sub(a) >= HANDLE_FAULTS_MOST => {
+                self.fs().exact_left.set(HANDLE_EXACT_MOST);
+            }
+            (None, _) => *first = now,
+            _ => {}
+        }
+    }
+
     /// `pending` settled, its keys in `src`'s arena: the live table's, or
     /// a table frozen since they were read from its log, whose writes
     /// name no live entry (`settle_pending`).
@@ -5213,6 +5239,8 @@ impl Reader {
             [(usize::MAX, 0, None); SETTLE_PLANS];
         let (mut pre, mut at_pre, mut top_pre, mut slot_pre) = (0usize, 0usize, usize::MAX, last);
         let mut planned = 0u64;
+        // The thread's major faults at the first look, a caller's handle's.
+        let mut faults = None;
         for (n, &(ka, kb, _)) in keyed.iter().enumerate() {
             // A resolve out of core is a major fault a key: the ask to
             // give up is heard between them, not after the batch.
@@ -5220,8 +5248,13 @@ impl Reader {
             if n % 64 == 63 && self.understudy {
                 Reader::upkeep_held(&self.shared, 16);
             }
-            if n % 64 == 63 && self.abandon_asked() {
-                return Ok(());
+            if n % 64 == 63 {
+                if self.abandon_asked() {
+                    return Ok(());
+                }
+                if self.slot.is_some() {
+                    self.resolves_fault(&mut faults);
+                }
             }
             if seek_ahead > 0 && np > 0 {
                 while pre < keyed.len() && pre <= n + seek_ahead {
@@ -6499,10 +6532,7 @@ impl Reader {
             if seg.below_lo(key) || seg.hi.as_ref().is_some_and(|h| key >= h.as_slice()) {
                 continue;
             }
-            let (b, cut) = self.cache_owner_of(seg, key, 0);
-            if cut == LAZY_CUT {
-                blocks_past_lost(seg, key, &mut unplaced);
-            }
+            let (b, cut) = self.filed_owner(seg, key, &mut unplaced);
             added[b].push((slot, cut));
         }
         let filed = added.iter().map(Vec::len).sum();
