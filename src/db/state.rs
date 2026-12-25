@@ -807,6 +807,7 @@ pub(super) struct Shared {
     pub(super) ahead_cold: AtomicU64,
     /// Ordered indexes the open rebuilt from their segments
     /// (`Seg::open_ord`); see `Db::ord_rebuilt`.
+    #[cfg(feature = "testing")]
     pub(super) ord_rebuilt: AtomicU64,
     /// Ordered indexes a live store rebuilt as it installed a segment it
     /// wrote, a seal's, a merge's or a promotion's; see
@@ -3800,6 +3801,13 @@ impl Shared {
             let spare = unsafe { Box::from_raw(p) };
             let _ = vault::remove_file(*spare);
         }
+    }
+
+    /// Whether the store last advised its segment mappings for reads far
+    /// apart (`Reader::advise_open`).
+    #[inline(always)]
+    pub(super) fn advised_far(&self) -> bool {
+        self.advice.load(AtomicOrdering::Relaxed) & ADVICE_FAR != 0
     }
 
     /// Every wait's floor (`Reader::set_wait_floor`).

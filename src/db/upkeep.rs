@@ -2521,6 +2521,7 @@ impl Db {
 
     /// Microseconds the fill's dense conversions spent building their
     /// copies, and in the whole conversion, over the store's life.
+    #[doc(hidden)]
     pub fn convert_us(&self) -> (u64, u64) {
         (
             self.shared.convert_build_ns.load(AtomicOrdering::Relaxed) / 1000,
@@ -2636,6 +2637,8 @@ impl Db {
     /// Ordered indexes this open made again from their segments' keys: those
     /// missing, damaged or describing another segment, and those an older
     /// release wrote, which gave an index its name unsynced.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn ord_rebuilt(&self) -> u64 {
         self.shared.ord_rebuilt.load(AtomicOrdering::Relaxed)
     }
@@ -2699,6 +2702,7 @@ impl Db {
     /// Partitions' ordered-index heads copied into anonymous memory over
     /// the store's life, copies given back, and the bytes of the copies
     /// the live segments hold now (`Options::heads_owned`).
+    #[doc(hidden)]
     pub fn heads_owned_counts(&self) -> (u64, u64, u64) {
         self.await_landing();
         let _e = self.r.entered();
@@ -2735,6 +2739,7 @@ impl Db {
 
     /// `Reader::memory_census` with the table a `sync` handed to a seal
     /// without freezing it, which only the writer holds.
+    #[doc(hidden)]
     pub fn memory_census(&self) -> Vec<(String, u64)> {
         let handed: Vec<_> = self.mem_handed.iter().cloned().collect();
         let mut c = self.r.memory_census_with(&handed);
@@ -2772,6 +2777,7 @@ impl Db {
     }
 
     /// The writer's block cache by partition (`Reader::forms_by_partition`).
+    #[doc(hidden)]
     pub fn forms_by_partition(&self) -> Vec<String> {
         self.r.forms_by_partition()
     }
@@ -2797,12 +2803,16 @@ impl Db {
 
     /// Direct runs whose segment mapping the writer grew past the file's
     /// end for a recycled record stream, over this store's life.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn run_remaps(&self) -> u64 {
         self.shared.run_remaps.load(AtomicOrdering::Relaxed)
     }
 
     /// Blocks of a direct run's record stream given up for recycling
     /// once the file held them, over this store's life.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn stream_recycled(&self) -> u64 {
         self.shared.stream_recycled.load(AtomicOrdering::Relaxed)
     }
@@ -2822,6 +2832,7 @@ impl Db {
 
     /// Patches that copied a form shared with a published copy before
     /// writing it, over the store's life.
+    #[doc(hidden)]
     pub fn forms_cloned(&self) -> u64 {
         self.shared.forms_cloned.load(AtomicOrdering::Relaxed)
     }
@@ -3119,6 +3130,7 @@ impl Db {
     /// was on a core for, and the barriers the sweeps issued for the pins
     /// (`Readers`). Atomics only: a read of them takes nothing back from
     /// the thread.
+    #[doc(hidden)]
     pub fn upkeep_counts(&self) -> [u64; 11] {
         let l = &self.shared.upkeep;
         [
@@ -3208,6 +3220,7 @@ impl Db {
     /// unmapped, process-wide: zero past every
     /// store's close, which the leak test holds it to, and what the suite
     /// reads beside the allocator's bytes in use.
+    #[doc(hidden)]
     pub fn mapped_bytes() -> usize {
         blocks::mapped_bytes()
     }
@@ -3237,6 +3250,8 @@ impl Db {
     /// (`Db::resident_beyond_use`) takes out, since a mapped page never
     /// touched is resident nowhere; the mapped bytes whole where the kernel
     /// cannot be asked.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn mapped_resident_bytes() -> usize {
         blocks::mapped_resident_bytes()
     }
@@ -3250,12 +3265,14 @@ impl Db {
     /// say alone which are the engine's. It takes the list's lock for a
     /// copy and asks the kernel each block's pages, and takes nothing of a
     /// store's, so a thread beside a pass can read it. For the suite.
+    #[doc(hidden)]
     pub fn mapped_by_length() -> Vec<(usize, usize, usize, usize)> {
         blocks::by_length()
     }
     /// The jobs' large mappings standing now, by site and in bytes,
     /// process-wide (`blocks::big_live`): what of `mapped_by_length` is a
     /// job's array and not a table's block. For the suite.
+    #[doc(hidden)]
     pub fn mapped_by_site() -> Vec<(&'static str, usize)> {
         blocks::big_live()
     }

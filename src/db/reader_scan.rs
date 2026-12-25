@@ -1142,6 +1142,7 @@ impl Reader {
 
     /// The bytes this handle's block cache holds in the blocks it has built,
     /// which its budget (`Options::scan_cache_bytes`) is of.
+    #[doc(hidden)]
     pub fn block_cache_bytes(&self) -> usize {
         let _e = self.entered_home();
         self.fs().cache_bytes.get()
@@ -1207,6 +1208,7 @@ impl Reader {
     /// owner reached, so `census_cap` is a figure to hold against the
     /// allocator's bytes in use; what it leaves out is the segment work's
     /// own, the threads' stacks and every handle but this one.
+    #[doc(hidden)]
     pub fn memory_census(&self) -> Vec<(String, u64)> {
         self.memory_census_with(&[])
     }
@@ -1220,6 +1222,7 @@ impl Reader {
     /// and of its ordered index resident. It takes the writer's upkeep home
     /// as the census does, so it is read where a pass is not timed, or
     /// where the pass it precedes is a probe's.
+    #[doc(hidden)]
     pub fn forms_by_partition(&self) -> Vec<String> {
         self.await_landing();
         let _e = self.entered_home();

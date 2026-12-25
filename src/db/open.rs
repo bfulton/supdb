@@ -647,6 +647,7 @@ impl Db {
                 fill_deferred: AtomicU64::new(0),
                 fill_owed_due: AtomicU64::new(0),
                 ahead_cold: AtomicU64::new(0),
+                #[cfg(feature = "testing")]
                 ord_rebuilt: AtomicU64::new(0),
                 ord_rebuilt_at_install: AtomicU64::new(0),
                 key_returns: Default::default(),
@@ -2726,6 +2727,7 @@ impl Db {
                 }
             }
         }
+        #[cfg(feature = "testing")]
         let ord_rebuilt = segs.iter().filter(|s| s.ord_rebuilt).count() as u64;
         let seg_ids: Vec<(u64, u64)> = live
             .iter()
@@ -2951,6 +2953,7 @@ impl Db {
             fill_deferred: AtomicU64::new(0),
             fill_owed_due: AtomicU64::new(0),
             ahead_cold: AtomicU64::new(0),
+            #[cfg(feature = "testing")]
             ord_rebuilt: AtomicU64::new(ord_rebuilt),
             ord_rebuilt_at_install: AtomicU64::new(0),
             key_returns: Default::default(),

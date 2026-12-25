@@ -2656,6 +2656,8 @@ impl Reader {
     /// `None` where this handle holds no table for the partition, and for
     /// the partition a scan is walking, asked from inside its callback,
     /// which has the forms in hand.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn block_state(&self, key: &[u8]) -> Option<(usize, usize, bool, u32, &'static str)> {
         self.await_landing();
         let _e = self.entered_home();
@@ -2750,6 +2752,7 @@ impl Reader {
 
     /// The canonical forms table's size: forms held, their
     /// bytes, how many walks took one, and whether the table is complete.
+    #[doc(hidden)]
     pub fn canonical_forms(&self) -> (usize, usize, usize, bool) {
         let _e = self.entered();
         let st = self.state();

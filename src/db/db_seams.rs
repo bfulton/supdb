@@ -18,6 +18,7 @@ impl Reader {
     /// This handle's seeks that hinted their stride window's directory
     /// (`Reader::scan_seek`); the writer's own count is
     /// `Db::dir_prefetches`.
+    #[doc(hidden)]
     pub fn dir_prefetches(&self) -> u64 {
         self.fs().dir_prefetches.get()
     }
@@ -1376,6 +1377,8 @@ impl Db {
 
     /// Nanoseconds spent in what a commit does past its log, in landing
     /// seals, and in landing merges.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn phase_ns(&self) -> (u64, u64, u64) {
         let c = &self.shared.seal_counts;
         (
@@ -1386,6 +1389,7 @@ impl Db {
     }
 
     /// The seal phase decomposed; see `SealWaits`.
+    #[doc(hidden)]
     pub fn seal_waits(&self) -> SealWaits {
         self.shared.seal_counts.waits()
     }
@@ -2529,6 +2533,7 @@ impl Db {
     /// (`share`), the shared tables it left at the price of a freeze once
     /// their rent was paid (`unshare`), and the seals that made the next
     /// table the one writer's for want of a handle that writes.
+    #[doc(hidden)]
     pub fn share_counts(&self) -> [u64; 3] {
         let c = &self.shared.share_counts;
         [
@@ -2540,6 +2545,7 @@ impl Db {
 
     /// The bytes of the shared tables made whole at their install,
     /// over the store's life.
+    #[doc(hidden)]
     pub fn share_populated(&self) -> u64 {
         self.shared.share_populated.load(AtomicOrdering::Relaxed)
     }
@@ -2548,6 +2554,7 @@ impl Db {
     /// on demand (`Options::share_on_write`, where it acts): a handle's
     /// write is then answered `false` by the one writer's table, and made
     /// again after a commit it lands in a shared one.
+    #[doc(hidden)]
     pub fn shares(&self) -> bool {
         self.shared.shares
     }
@@ -2556,6 +2563,8 @@ impl Db {
     /// store's state, live or frozen (`State::sharing`): the store is then
     /// read as one opened with `Options::shared_writers` is, its block
     /// cache standing down.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn sharing(&self) -> bool {
         let _op = self.look();
         self.r.sharing()
@@ -2565,6 +2574,8 @@ impl Db {
     /// goes into: where a store that shares on demand has left it, the
     /// state may hold shared tables still on their way to the segments
     /// (`sharing`), and a handle's write asks again.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn live_shared(&self) -> bool {
         let _op = self.look();
         self.mem().shared.is_some()
@@ -2726,6 +2737,7 @@ impl Db {
     /// the segment work and not yet durable -- its segments may be
     /// published to readers already (`Shared::in_seal`) -- and a merge in
     /// flight. A crash experiment records the state it died in with these.
+    #[doc(hidden)]
     pub fn in_flight(&self) -> (bool, bool) {
         (
             self.shared.in_seal.load(AtomicOrdering::Acquire) > 0,
@@ -2770,6 +2782,8 @@ impl Db {
     /// may take; a crash experiment takes a random amount of it, because a process
     /// kill alone leaves the page cache intact and cannot tell `EveryN` from
     /// `Always`.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn wal_durable(&self) -> (PathBuf, u64, u64) {
         // Where the file is, which for a store under a cipher is not the
         // path the engine names it by.
@@ -2782,6 +2796,7 @@ impl Db {
 
     /// The log's pre-writes and the writer's time on them in nanoseconds:
     /// the zeros' writes, made inline on the writer's thread.
+    #[doc(hidden)]
     pub fn wal_ahead_counts(&self) -> (u64, u64) {
         (
             self.wal_ahead_done.0 + self.wal.ahead_writes,
@@ -2792,6 +2807,7 @@ impl Db {
     /// The store's pool of blocks its tables gave back or its runs' helpers
     /// made: the bytes it holds, and the blocks its tables took from it and
     /// gave back to it over its life. Zeros where it keeps none.
+    #[doc(hidden)]
     pub fn block_pool_counts(&self) -> (usize, usize, usize) {
         self.shared
             .block_pool
@@ -2813,7 +2829,7 @@ impl Db {
     /// The blocks the store's tables asked of its pool that it held none
     /// of the length of, so mapped fresh, and their bytes, over its life.
     /// Zeros where it keeps none.
-    pub fn block_pool_misses(&self) -> (usize, usize) {
+    pub(super) fn block_pool_misses(&self) -> (usize, usize) {
         self.shared
             .block_pool
             .as_ref()
@@ -2822,6 +2838,8 @@ impl Db {
 
     /// Whether the store's pool of given-back blocks keeps blocks now;
     /// false where it has none.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn block_pool_on(&self) -> bool {
         self.shared.block_pool.as_ref().is_some_and(|p| p.is_on())
     }
@@ -2833,6 +2851,7 @@ impl Db {
     /// that writes every commit. The held bytes are as the last commit,
     /// sync or rotation left them: a landing since has dropped nothing
     /// until the writer next looks.
+    #[doc(hidden)]
     pub fn wal_held(&self) -> WalHeld {
         WalHeld {
             held: (self.wal.batch_at - self.wal.held_from) as u64,
@@ -3473,7 +3492,7 @@ impl Db {
                 // Every partition has its form file or its reason, unless a
                 // merge the settle's joins started is still to land: its
                 // outputs are partitions nobody has looked at.
-                if self.in_flight().1 {
+                if self.shared.in_merge.load(AtomicOrdering::Acquire) > 0 {
                     continue;
                 }
                 break;
@@ -3593,6 +3612,7 @@ impl Db {
     /// `Options::scan_forms_off_unreused`: the times a handle gave its
     /// forms up for the merge path, the times one took them back, and the
     /// scans made without them, over every handle of the store.
+    #[doc(hidden)]
     pub fn forms_off_counts(&self) -> [u64; 3] {
         [
             self.shared.forms_off_entries.load(AtomicOrdering::Relaxed),
@@ -3603,6 +3623,7 @@ impl Db {
 
     /// `Options::scan_forms_off_stale_writes`: the times the writer took
     /// its forms back at a commit, its reading of the scans gone stale.
+    #[doc(hidden)]
     pub fn forms_off_stale_exits(&self) -> u64 {
         self.shared.forms_off_stale.load(AtomicOrdering::Relaxed)
     }

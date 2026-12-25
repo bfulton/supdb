@@ -79,7 +79,6 @@ tests/data/couplings.txt	src/db/zfile.rs vault::expect code	0	2	a form file's bu
 tests/data/cost-entries.txt	Blob::read_all_fixed_hashed	0	1	upstream dbc2a2a: the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
 tests/data/cost-entries.txt	Blob::slot_table	0	1	upstream dbc2a2a: the key index's slot table for a point read that asks for its slots' lines ahead, reached through Reader::read_all, whose probes count what the engine inlines of it
 tests/data/cost-entries.txt	Db::block_pool_counts	0	1	upstream dbc2a2a: a test seam that reads the memtables' block pool's counts, read by tests, at no key, entry, block or step of an operation
-tests/data/cost-entries.txt	Db::block_pool_misses	0	1	upstream dbc2a2a: a test seam that reads the block pool's misses, read by tests, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::block_pool_on	0	1	upstream dbc2a2a: a test seam that reads whether the block pool is on, read by tests, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::put_batch	0	1	upstream dbc2a2a: a batch of puts pinned once for all of them (upstream dbc2a2a): each is Db::put's path less its pin, which work and land count through Db::put; no probe writes a batch of puts
 tests/data/cost-entries.txt	Db::puts_in_place	0	1	upstream dbc2a2a: a test seam that counts the puts that overwrote in place, read by tests, at no key, entry, block or step of an operation
@@ -795,3 +794,66 @@ tests/data/door.txt	allow src/db.rs Db::checkpoint_to	0	1	the body of Db::checkp
 tests/data/couplings.txt	src/db.rs cipher test	140	143	cipher_looks: a read refused under a cipher names its segment by its id and by no key
 tests/data/couplings.txt	src/db.rs crypt test	87	89	cipher_looks: a read refused under a cipher names its segment by its id and by no key
 tests/data/couplings.txt	src/db.rs vault::tests test	53	54	cipher_looks: a read refused under a cipher names its segment by its id and by no key
+tests/data/hidden.txt	Db::block_pool_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::blocks_built	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::build_kinds	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::canonical_tries	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::convert_us	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::copy_packs	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::copy_patches	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::copy_starts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::dir_prefetches	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::form_takes	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::forms_by_partition	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::forms_cloned	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::forms_events	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::forms_off_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::forms_off_stale_exits	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::forms_walks	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::frozen_sorts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::heads_owned_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::in_flight	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::lazy_cuts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::mapped_by_length	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::mapped_by_site	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::mapped_bytes	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::memory_census	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::patch_asks	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::puts_in_place	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::reader_scans	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::retired_states	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::scan_phases	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::seal_waits	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::seeks_planned	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::settle_ahead_asks	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::settle_built	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::settle_density	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::settle_refusals	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::settle_shed	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::share_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::share_populated	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::shares	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::snapshot_builds	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::snapshot_extends	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::snapshot_refreshes	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::snapshots_stood	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::sweep_shortcuts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::upkeep_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::wal_ahead_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::wal_held	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::wide_walks	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::block_cache_bytes	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::canonical_forms	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::dir_prefetches	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::forms_by_partition	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::memory_census	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::merge_ahead	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::merge_key_sources	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::ord_point_reads	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::pieces_aligned	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::point_lean_reads	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::point_live_ended_reads	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::point_placed_reads	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::seal_threshold	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::zpage_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::zpage_heat	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable

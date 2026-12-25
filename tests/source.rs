@@ -10156,7 +10156,7 @@ mod tests {
 // (scripts/ratchet.py): a new hidden item is growth, declared or refused.
 
 /// The classes a row of `tests/data/hidden.txt` may give.
-/// A count the suite reads has none: it is a field of `Stats` or
+/// A new count the suite reads needs none: it is a field of `Stats` or
 /// `ReaderStats`, documented, or a test's under the feature.
 const HIDDEN_CLASSES: [&str; 3] = ["arm", "suite", "internal"];
 
