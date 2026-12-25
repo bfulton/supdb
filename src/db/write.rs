@@ -841,8 +841,10 @@ impl Db {
         chain.sort_unstable();
         let mut at = sealed;
         for (i, &id) in chain.iter().enumerate() {
+            let path = Db::wal_path(dir, id);
             let (next, _, ended) = Wal::replay(
-                &Db::wal_path(dir, id),
+                LogMap::open(&path)?.as_ref(),
+                &path,
                 id,
                 at,
                 at,
@@ -1008,8 +1010,10 @@ impl Db {
         let mut link = None;
         for (i, &id) in chain.iter().enumerate() {
             Wal::link_from_slot(slot_link, i.checked_sub(1).map(|b| chain[b]), id, &mut link)?;
+            let path = Db::wal_path(dir, id);
             let (next, _, e) = Wal::replay(
-                &Db::wal_path(dir, id),
+                LogMap::open(&path)?.as_ref(),
+                &path,
                 id,
                 at,
                 if sealed_floor { sealed } else { at },
@@ -2420,6 +2424,7 @@ impl Db {
             for &id in &ids {
                 let path = Db::wal_path(&self.dir, id);
                 next = Wal::replay(
+                    LogMap::open(&path)?.as_ref(),
                     &path,
                     id,
                     next,

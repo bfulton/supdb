@@ -1,6 +1,7 @@
 //! The write-ahead log: its files, its frames and their replay.
 
 use super::*;
+use crate::bytes::Bytes;
 
 /// A note of the superblock page: its kind, its number, and the CRC of
 /// the two.
@@ -1059,6 +1060,45 @@ impl Drop for Wal {
             return;
         }
         let _ = self.spill();
+    }
+}
+
+/// A log file an open found, mapped: what its replay walks.
+///
+/// The bytes stand under the mapping as long as it does: the file is of the
+/// store whose lock this open holds, and the view is dropped before anything
+/// in this process writes the file.
+pub(super) struct LogMap(MmapBytes);
+
+impl LogMap {
+    /// The log file at `path`; none where there is no such file, or nothing
+    /// in it.
+    pub(super) fn open(path: &Path) -> Result<Option<LogMap>> {
+        let file = match vault::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if file.len()? == 0 {
+            return Ok(None);
+        }
+        // Read through a mapping and not into a buffer. The frames are
+        // parsed where they lie and a record's key and value are copied
+        // once, into the memtable; read whole into a buffer first, a log
+        // of forty megabytes was forty megabytes of fresh pages, the
+        // kernel's copy into them and their unmapping, a quarter of the
+        // open of a killed store of three hundred thousand keys.
+        let map = file.map()?;
+        map.advise_sequential();
+        Ok(Some(LogMap(map)))
+    }
+
+    /// The file's bytes.
+    #[inline]
+    pub(super) fn bytes(&self) -> &[u8] {
+        self.0
+            .slice_at(0, self.0.len() as usize)
+            .expect("a mapped file lends all of itself")
     }
 }
 
@@ -2545,10 +2585,12 @@ impl Wal {
     /// at this open, since the policy that wrote the directory was the
     /// last open's: a store that recycled and is opened recycling nothing
     /// meets the state its recycling left.
-    // The door (tests/data/door.txt): the log mapped through a handle vault::open gave.
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    ///
+    /// `log` is the file at `path` as `LogMap::open` maps it, whose caller
+    /// says how long the mapping stands.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn replay(
+        log: Option<&LogMap>,
         path: &Path,
         id: u64,
         from: u64,
@@ -2560,29 +2602,10 @@ impl Wal {
         fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
         vault::note("replay", path);
-        let file = match vault::open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((from, 0, false)),
-            Err(e) => return Err(e),
-        };
-        if file.len()? == 0 {
+        let Some(log) = log else {
             return Ok((from, 0, false));
-        }
-        // Read through a mapping and not into a buffer. The frames are
-        // parsed where they lie and a record's key and value are copied
-        // once, into the memtable; read whole into a buffer first, a log
-        // of forty megabytes was forty megabytes of fresh pages, the
-        // kernel's copy into them and their unmapping, a quarter of the
-        // open of a killed store of three hundred thousand keys.
-        //
-        // SAFETY: a read-only view of a file this open holds the store's
-        // lock over; nothing in this process writes it while the view
-        // stands, and the view is dropped before the caller truncates or
-        // appends to the file.
-        let mapped = unsafe { memmap2::Mmap::map(file.as_os()?)? };
-        #[cfg(unix)]
-        let _ = mapped.advise(memmap2::Advice::Sequential);
-        let buf: &[u8] = &mapped;
+        };
+        let buf = log.bytes();
         let walked = Wal::replay_view(path, buf, id, from, floor, first, link, apply, fill)?;
         // What the file's page headers name, for the caller that holds
         // them to where the history ends: read through this view and
@@ -2917,21 +2940,8 @@ impl Wal {
     /// a header would. A file whose first sector is lost is read for the
     /// headers of its pages past the first, the sector having taken the
     /// kind with it.
-    // The door (tests/data/door.txt): the log mapped through a handle vault::open gave.
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     pub(super) fn durable_named(path: &Path, id: u64) -> Result<u64> {
-        let file = match vault::open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(e),
-        };
-        if file.len()? == 0 {
-            return Ok(0);
-        }
-        // SAFETY: as `replay`'s view: a read-only view of a file this open
-        // holds the store's lock over, dropped before anything writes it.
-        let mapped = unsafe { memmap2::Mmap::map(file.as_os()?)? };
-        Ok(Wal::named_in(&mapped, id))
+        Ok(LogMap::open(path)?.map_or(0, |log| Wal::named_in(log.bytes(), id)))
     }
 
     /// `durable_named` of a log file's bytes, `buf`.

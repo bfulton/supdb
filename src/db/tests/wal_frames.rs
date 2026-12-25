@@ -438,6 +438,7 @@ fn replayed(path: &Path, from: u64) -> Result<Vec<String>> {
     let mut got = Vec::new();
     let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     Wal::replay(
+        LogMap::open(path)?.as_ref(),
         path,
         7,
         from,

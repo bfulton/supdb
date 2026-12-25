@@ -898,6 +898,16 @@ impl MmapBytes {
         }
     }
 
+    /// The kernel told that a mapped file is about to be walked from its
+    /// first byte to its last, so that it reads further ahead of the walk;
+    /// a paged mapping's pager reads what it is asked for.
+    pub(crate) fn advise_sequential(&self) {
+        #[cfg(unix)]
+        if let Some(m) = self.map() {
+            let _ = m.advise(memmap2::Advice::Sequential);
+        }
+    }
+
     /// `slice_at` for a range the bounds check did not pass: past the end
     /// of a mapped file, or any range of a paged mapping, which is asked
     /// of its pager here. Out of line and cold, so a mapped file's

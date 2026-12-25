@@ -1759,8 +1759,10 @@ impl Db {
                     )
                 };
                 for (i, &id) in chain.iter().enumerate() {
+                    let path = Db::wal_path(dir, id);
                     let (next, _, e) = Wal::replay(
-                        &Db::wal_path(dir, id),
+                        LogMap::open(&path)?.as_ref(),
+                        &path,
                         id,
                         at,
                         at,
@@ -1951,8 +1953,10 @@ impl Db {
                 &mut link,
             )?;
             let mut commits = 0u32;
+            let path = Db::wal_path(dir, id);
             let (next, valid, ended) = Wal::replay(
-                &Db::wal_path(dir, id),
+                LogMap::open(&path)?.as_ref(),
+                &path,
                 id,
                 from,
                 if held.is_some() { sealed } else { from },
