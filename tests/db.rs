@@ -8244,7 +8244,8 @@ fn a_merge_refuses_a_segment_whose_keys_share_a_blocks_bytes() {
 #[test]
 fn a_scan_hands_no_run_out_for_two_keys_of_a_piece_that_deletes() {
     // Through the block cache, and by the walk that merges the sources.
-    [true, false].map(piece_that_deletes_shares_a_run);
+    piece_that_deletes_shares_a_run(true);
+    piece_that_deletes_shares_a_run(false);
 }
 
 fn piece_that_deletes_shares_a_run(cache: bool) {
