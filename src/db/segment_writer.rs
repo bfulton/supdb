@@ -2158,7 +2158,7 @@ pub struct SegmentWriter {
     /// section, as of the last marker made: what a marker names
     /// (`marker_bytes`).
     pub(super) mark_synced: u32,
-    /// LZ4 the blocks, as `Store` does when `SegmentOptions::compress` is set. A
+    /// LZ4 the blocks. A
     /// block above the chunk size is compressed chunk by chunk with its own
     /// directory, so a point read decompresses one chunk rather than the
     /// block; one that does not shrink is written verbatim. Inline runs live
@@ -2295,7 +2295,7 @@ pub(super) const HELD_CAP: usize = 1 << 20;
 /// The layouts the writer produces. Same format, same readers, one
 /// difference: what streams during the pass.
 ///
-/// `BlocksFirst` is what `Store` also writes -- data blocks as they fill,
+/// `BlocksFirst` -- data blocks as they fill,
 /// then the block table and the key section built whole at the end. It is
 /// right when values live in blocks, because the blocks stream and the
 /// kernel writes them back behind the pass.
@@ -2470,7 +2470,7 @@ impl HeldBlocks {
     }
 }
 
-/// One superblock slot, field for field what `store::Super::encode` writes:
+/// One superblock slot, field by field:
 /// sixteen little-endian u64 fields, the magic in native order as the
 /// byte-order mark, and the FNV-1a of the fields and the magic.
 pub(super) fn superblock(fields: &[u64; 16]) -> [u8; crate::format::SUPER_BYTES] {
@@ -3628,7 +3628,7 @@ impl SegmentWriter {
 
     /// Store runs up to `bytes` long inline in the index record, and write
     /// the segment records-first so they stream. Zero keeps every run in a
-    /// block and the blocks-first layout `Store` writes. Must be set before
+    /// block and the blocks-first layout. Must be set before
     /// the first key: changed after it, `finish` refuses.
     pub fn set_inline_max(&mut self, bytes: usize) {
         self.late |= self.mode.is_some() && bytes != self.inline_max;
@@ -4076,7 +4076,7 @@ impl SegmentWriter {
             // A run that does not fit beside what is staged starts a new
             // block; a run larger than a whole block takes an empty builder
             // and is a block by itself, so a key's values stay contiguous --
-            // the same rule `Store` applies through the same `BlockBuilder`.
+            // by `BlockBuilder`'s rule.
             if self.builder.would_overflow(n) {
                 self.flush_block()?;
             }
@@ -5240,56 +5240,31 @@ pub struct SegmentOptions {
     /// where it has 65,536 keys or more. On by default, and of no effect on a
     /// records-first segment, whose records are written as their keys come.
     pub parallel_index: bool,
-    /// A record whose one run is inline and short written compact, a
+    /// A record whose one run is inline and short is written compact, a
     /// four-byte header in place of its twenty-byte extent
-    /// (`flatindex::COMPACT`). Readers take either form. On by default:
-    /// the suite's record is sixteen bytes smaller, its store a tenth, and
-    /// a scan walks fewer bytes a key; off writes every record with its
-    /// extent, as before format 0007. `supdb-fullrec` prices it.
+    /// (`flatindex::COMPACT`): a smaller file, and fewer bytes for a scan to
+    /// walk. Readers take either form. On by default; off writes every
+    /// record with its extent.
     pub compact_records: bool,
-    /// The size of the pieces the writer hands the file, each written
-    /// whole at a multiple of its size; the page cache sizes a folio by
-    /// the write that makes it, so it is the folio size too. A megabyte:
-    /// a writer's piece is the write path's to pick, and a page the
-    /// writer makes for the reader's sake is work on the write path for
-    /// the other side. At 2 MB the folios are PMD-sized and a mapping
-    /// takes each with one page-table entry, which was to save a scan its
-    /// address translation and was never measured to on this machine; a
-    /// 2 MB folio takes a whole free 2 MB block, which a guest whose
-    /// balloon reports free memory has handed back to its host, and the
-    /// write pays the host's fault for every page of it. `supdb-pmd` and
-    /// `supdb-ingestpmd` price 2 MB. From 4 KiB to 64 MiB; an open refuses
-    /// any other.
+    /// The size of the pieces the writer hands the file, each written whole
+    /// at a multiple of its size. The page cache sizes a folio by the write
+    /// that makes it, so this is the folio's size too: at 2 MiB a mapping
+    /// takes a folio with one page-table entry, and the kernel needs a whole
+    /// free block of 2 MiB for each. A mebibyte by default. From 4 KiB to
+    /// 64 MiB; an open refuses any other.
     pub write_piece: usize,
-    /// A thread behind the writer, started once the file is this long
-    /// (`WriterHelper`): it syncs the file for every this many bytes the
-    /// writer has handed it past what is synced, and it hashes the key
-    /// section's checksum pieces as they land, so the finish re-reads
-    /// nothing. The writeback hint moves a piece to the device, and only
-    /// an fsync makes the device flush its own cache: the fsync that
-    /// closes a segment paid 24 ms for 40 MB whose writeback had long
-    /// finished, and the row's re-read of the section 11 ms more, both
-    /// inside the sync a load ends with, while the writer's own pace
-    /// leaves a thread time for both beside it. Zero leaves it all to the
-    /// close, as a seal does that a flush is answered over unsynced
-    /// (`PieceWriter::helperless`). On by default.
-    /// Eight megabytes, and a run under that is synced whole at its
-    /// close: a thirty-thousand-key load's close syncs 3 ms of records
-    /// on the writer's path, and a lower threshold was priced to take
-    /// that off it. At a megabyte the close's sync fell to half a
-    /// millisecond, but a thread started at a ten-thousand-key run's last
-    /// piece was mid-sync at the close and the drain read 0.3 ms later
-    /// than with no thread; at two the close's sync at thirty thousand
-    /// fell to 1.3 ms and the finish ended 1.5 to 2 ms later with the
-    /// thread beside it, the load 0.87x and 0.89x of the eight-megabyte
-    /// shape in two sittings. What the thread's sync saves the close, its
-    /// presence beside the writer's last pieces and the finish costs
-    /// more at those sizes, by a mechanism the stamps did not name.
-    /// On Linux a run whose commits are not synced starts the thread at four
-    /// megabytes, or half of this where that is less, and syncs and hashes
-    /// no sooner: the thread waits for writebacks there, and what they give
-    /// back is the memory of the run's table (`RUN_BACK`). Past four megabytes
-    /// it also makes the blocks the table takes next (`HelperShared::stock`).
+    /// A thread behind the writer, started once the file is this long: it
+    /// syncs the file for every this many bytes the writer has handed it past
+    /// what is synced, and it hashes the key section's checksum pieces as
+    /// they land. The sync that closes the file then has little left to
+    /// flush, and the finish reads nothing back. A file that ends shorter is
+    /// synced whole at its close, with no thread started for it. Eight
+    /// mebibytes by default; zero leaves all of it to the close.
+    ///
+    /// On Linux a run of ordered ingest whose commits are not synced starts
+    /// the thread at four mebibytes, or half of this where that is less, and
+    /// syncs and hashes no sooner: the thread waits for writebacks there,
+    /// which give the memory of the run's table back.
     pub sync_ahead: u64,
     /// A test's: every fdatasync the helper thread of a writer made with
     /// these options would issue is skipped and reported as `EIO`, as a
@@ -5647,13 +5622,8 @@ impl Default for SegmentOptions {
 
 /// How a piece gets written.
 ///
-/// This was an enum: `SegmentWriter`, or the general `Store` path it
-/// replaced, kept behind an option so a measurement could interleave the
-/// two in one process and price the change honestly. That comparison is
-/// settled and the old path is gone, so what is left is a thin shim that
-/// keeps `flush` and `merge` reading as a sequence of begin/value/end calls.
-///
-/// A piece's writer: the segment, the ordered index composed beside it
+/// A thin shim that keeps `flush` and `merge` reading as a sequence of
+/// begin/value/end calls: the segment, the ordered index composed beside it
 /// from the keys as they are written, whether a key ended with a
 /// tombstone, and whether the keys are deferred -- kept by the table that
 /// streams them and handed to the finish, the ordered index composed from
@@ -5773,9 +5743,9 @@ pub(super) fn row_crc_in(blob: &Blob<MmapBytes>) -> u32 {
 /// as four little-endian words, the blocks, and a CRC-32C of all of it.
 /// What its open takes rather than walking the piece's records
 /// (`Seg::bloom_and_tombs`), and refuses where they do not check out
-/// (`stored_facts`) or are another piece's (`Seg::open_first_read`): an
-/// index is bound to its piece by its key count alone, and a Bloom of
-/// another piece's keys answers present keys absent with nothing raised.
+/// (`stored_facts`) or are another piece's (`Seg::open_first_read`): a
+/// Bloom of another piece's keys answers present keys absent with nothing
+/// raised.
 pub(super) fn piece_facts(bloom: &BlockedBloom, tombs: Tombs, row: u32) -> Vec<u8> {
     let mut v = Vec::with_capacity(FACT_WORDS * 8 + bloom.blocks.len() * 64 + 4);
     v.extend_from_slice(&BLOOM_SIG.to_le_bytes());

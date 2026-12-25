@@ -290,11 +290,11 @@ impl Txn<'_> {
     pub fn abort(self) {}
 }
 
-/// PROTOTYPE: per level-0 piece meeting a partition's range, its index in
+/// Per level-0 piece meeting a partition's range, its index in
 /// the level and the first rank not below each block's lower bound, as
 /// `BlockTable::pieces` holds them.
 pub(super) type PieceBounds = Vec<(usize, std::sync::Arc<Vec<u32>>)>;
-/// PROTOTYPE: a piece's run over one block, as a build merges it: the
+/// A piece's run over one block, as a build merges it: the
 /// piece's index in the level, the run of its ranks, and its ranks
 /// against the partition when it has them.
 pub(super) type PieceRun<'a> = (usize, std::ops::Range<usize>, Option<&'a [u32]>);
