@@ -171,7 +171,7 @@ impl World {
     /// `publish` with a sweep at its end whatever its list waits for: the
     /// gate that leaves one out (`Readers::blocks`) is held by the models
     /// that go through `leave`, and beside it the two publishers are not
-    /// explored to their bound within a job.
+    /// explored to three preemptions within a job.
     fn publish_and_sweep(&self, slot: usize) {
         self.replace(slot);
         self.readers.unpin(slot);
@@ -630,6 +630,23 @@ fn two_publishers_retire_each_replaced_state_once() {
         let m = w.clone();
         let maint = loom::thread::spawn(move || m.publish_and_sweep(b));
         w.publish_and_sweep(a);
+        maint.join().unwrap();
+        w.quiet();
+        w.settled(2);
+    });
+}
+
+/// The same two past the gate each has in front of its sweep (`leave`),
+/// under a bound of one less: either may find it shut by the other's pin, or
+/// both, and what is left is the quiet sweep's.
+#[test]
+fn two_publishers_that_find_the_gate_shut_leave_nothing_behind() {
+    model(2, || {
+        let w = World::new(2);
+        let (a, b) = (w.claim(), w.claim());
+        let m = w.clone();
+        let maint = loom::thread::spawn(move || m.publish(b));
+        w.publish(a);
         maint.join().unwrap();
         w.quiet();
         w.settled(2);
