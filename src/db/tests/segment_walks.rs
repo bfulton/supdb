@@ -307,10 +307,14 @@ fn an_idle_plan_is_made_again_past_a_refused_thread_and_a_failed_merge() {
     refuse(&db);
     assert!(planned(&mut db));
     assert_eq!(flying(&mut db), 0, "premise: refused again");
+    // In flight until it is failed: the plan that starts a merge looks again,
+    // and joins one that has ended.
+    db.hold_merge_landing(true);
     assert!(planned(&mut db), "due still");
     assert_eq!(flying(&mut db), 1, "and started");
     assert!(planned(&mut db), "the store with a merge in flight");
     assert!(!planned(&mut db), "looked at");
+    db.hold_merge_landing(false);
     let failed = db.with_maint(|m| {
         let fails = std::thread::spawn(|| Err(err("the merge failed (injected)")));
         let made = std::mem::replace(&mut m.compacting[0].handle, fails);
