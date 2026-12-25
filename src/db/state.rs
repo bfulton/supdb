@@ -3722,6 +3722,8 @@ impl Shared {
         // it out of the list, released: the fence is for the lengths read
         // above.
         std::sync::atomic::fence(AtomicOrdering::Acquire);
+        // In any order: only a sweep hands over, and dropping what was handed
+        // over frees it and gives no list anything.
         let states: &dyn QuietList = &rd.freer.states;
         let freed = || lists.iter().chain([&states]).all(|l| l.given_gone());
         loop {
