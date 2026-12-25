@@ -201,10 +201,11 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.runner }}
-    # A leg builds the comparators and runs the whole roster eight times
-    # over at four rungs, the reads beside an offered rate two seconds an
-    # arm of it; a job with no limit runs to GitHub's six hours.
-    timeout-minutes: 180
+    # A leg builds the comparators and runs the whole roster six times over
+    # at four rungs, a warmup and five reps, the reads beside an offered rate
+    # two seconds an arm of it, and one hosted machine takes half as long
+    # again as another; a job with no limit runs to GitHub's six hours.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

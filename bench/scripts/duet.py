@@ -43,7 +43,8 @@ passes and the arms both suites have, each other named in a line and not run,
 and a quantity is judged, left out or less-is-better by what either suite says
 of its name.
 
-The CPU an operation took is printed and judged only under `--judge-cpu`.
+The CPU an operation took is judged of a load (LOADS_CPU). Any other's is
+printed, and judged only under `--judge-cpu`.
 
 `chances` prints what a first sitting says of a count that grew, by how far its
 runs part.
@@ -120,11 +121,12 @@ UNTIMED = {
 }
 RATE = re.compile(r"(entries|reads|ops|updates)_per_s")
 # The CPU an operation takes over every thread of its process, fewer the
-# better, printed beside the rates, and judged as one under `--judge-cpu`
-# alone. The two sides share a CPU, so a thread one of
-# them runs beside its pass takes as much from the other as from its own, and
-# their rates' ratio stands: this is the quantity that thread is in.
+# better, printed beside the rates and judged as one: a load's always, any
+# other's under `--judge-cpu` alone. The two sides share a CPU, so a thread
+# one of them runs beside its pass takes as much from the other as from its
+# own, and their rates' ratio stands: this is the quantity that thread is in.
 CPU = re.compile(r" cpu_us_per_op")
+LOADS_CPU = re.compile(r"^load(-shuffled|-put)? cpu_us_per_op$")
 # A burst of a few hundred updates, over before the two sides have shared it;
 # and readers beside writers on one CPU, whose rate is the kernel's division of
 # it between them.
@@ -450,8 +452,8 @@ def settle(sample, over, cpu=False, hopeless=lambda made: False):
     ({quantity: (verdict, mean, runs, what they rule out)}, whether the clock cut it, or None where
     it was `hopeless` after that many runs, before its next look). One rate
     slower ends nothing: it may read level in the second sitting, and another
-    that loses has its verdict from this one alone. The CPU's
-    verdict is `read` where `cpu` does not ask for one: it ends nothing, holds
+    that loses has its verdict from this one alone. The CPU's verdict is `read`
+    where it is no load's and `cpu` does not ask for one: it ends nothing, holds
     up nothing and fails nothing.
     """
     got, said = {}, {}
@@ -463,7 +465,7 @@ def settle(sample, over, cpu=False, hopeless=lambda made: False):
         if i + 1 in LOOKS:
             for q, runs in got.items():
                 mean = statistics.fmean(runs) if runs else math.nan
-                if CPU.search(q) and not cpu:
+                if CPU.search(q) and not cpu and not LOADS_CPU.search(q):
                     said[q] = ("read", mean, len(runs), None)
                 elif said.get(q, (None,))[0] is None:
                     said[q] = (verdict(q, runs, i + 1), mean, len(runs), ruled_out(q, runs))
@@ -1102,6 +1104,21 @@ def self_test():
         code, said = go(a, b, "supdb:scan:10000", sample=noisy)
         assert code == 0 and "  8 runs" in said and "not settled" not in said, said
         assert "not settled" in go(a, b, "supdb:scan:10000", sample=noisy, cpu=True)[1]
+        # A load's is judged unasked, and with it a load that is no slower by
+        # its rate; the declared part of a rise is let pass, and no more.
+        for w in ("load", "load-shuffled", "load-put"):
+            made = dict(workload=w, quantity="ops_per_s")
+            less, more = stand_in("less", 100, cpu=10.0, **made), stand_in("more_cpu", 100, cpu=10.4, **made)
+            test = "supdb:load-put:10000" if w == "load-put" else "supdb:load:10000"
+            code, said = go(less, more, test)
+            assert code == 1 and f"SLOWER {test} {w} cpu_us_per_op -3.8%" in said, said
+            assert go(more, less, test)[0] == 0
+            line = f"{test}\t{w} cpu_us_per_op\t-{{}}%\ta helper's CPU for the load's time"
+            assert go(less, more, test, declared=losses(line.format("3.8")))[0] == 0
+            assert go(less, more, test, declared=losses(line.format("1")))[0] == 1
+        noisy_load = lambda *_: {"load ops_per_s": [0.0], "load cpu_us_per_op": [apart.gauss(0.0, 0.5)]}
+        assert "not settled" in go(a, b, "supdb:load:10000", sample=noisy_load)[1]
+        assert not any(LOADS_CPU.search(q) for q in ("scan cpu_us_per_op", "load cpu_us_per_op_1t", "mixA cpu_us_per_op"))
         # And where a side does not record it, that is said once, and the
         # rate is judged still.
         two = ("supdb:scan:10000", "supdb:lag:10000")

@@ -1098,8 +1098,16 @@ reads so there, and what is the engine's reads so on each.
   runs (`scripts/duet.py chances`).
 - **The CPU** each operation took, over every thread of its process, is printed
   beside the rates. The sides share a CPU, so a thread one of them runs beside
-  its pass slows both alike, and the ratio of their rates does not see it. It
-  fails nothing, but under `duet.py run --judge-cpu`.
+  its pass slows both alike, and the ratio of their rates does not see it. A
+  load's is judged as a rate is, the ordered, the shuffled and the one of puts
+  (`LOADS_CPU`). Any other's fails nothing, but under `duet.py run
+  --judge-cpu`. A load's counts the thread that loads and every helper alike,
+  for as long as the load is timed. Work a load leaves running when its clock
+  stops is in no load's CPU. A load that hands work to a helper and ends sooner
+  reads slower here where the two together took more, whatever its rate says.
+  Where that is meant it is declared as any loss is, its rate
+  `load cpu_us_per_op`, its loss as `perf` printed it (4% more CPU is -3.8%),
+  and its reason the time it bought.
 - **Times** are judged by the same rule, less being better, and printed as the
   rate they make, so twice the time is -50%: the open of a store a run left
   (`recover open_ms`) and a load's `commit_p99_us`. One run says less of either
@@ -1110,9 +1118,14 @@ reads so there, and what is the engine's reads so on each.
 - **The order** is the tests that failed on GitHub most recently, then a list of
   those that failed most before that record began (`scripts/duet-seed.txt`),
   then the rest, the smallest stores first. The clock ends a length of `perf`,
-  and a test it cuts has no verdict, but the first runs to its end whatever the
-  clock says. A run may pass with nothing settled; its last line says so. `main`
-  runs them all, a twelfth on each of twelve machines (`PERF_SHARD`).
+  and the test it cuts has no verdict. The first test is carried to its end
+  whatever the clock says, and a later one is begun or gone on with only where
+  its next look can come before the clock ends. A test that ends unsettled is
+  printed with the loss it does not rule out and the one it does, a count with
+  the first alone. Only a run in which no test came to its end has judged
+  nothing, and exits 2; the last line counts the tests that settled, that ended
+  unsettled and that the clock cut. `main` runs them all, a twelfth on each of
+  twelve machines (`PERF_SHARD`).
 - **A loss that is meant** is a line of `scripts/slower.txt`, in the change
   that makes it: the test, the rate, the loss, and what it buys. The rate is
   judged as if the base were that much slower, so a change that loses more

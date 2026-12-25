@@ -92,7 +92,7 @@ Options::shared_writers	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsha
 Options::snapshot_carry	arm	supdb-snapcarry
 Options::upkeep_alert	arm	supdb-heldinline, supdb-heldnoalert, supdb-ingestnoalert
 Options::upkeep_pace_syncs_bp	arm	supdb-nopacesyncs, supdb-pacesyncs5
-Options::upkeep_yields	arm	supdb-passyield
+Options::upkeep_yields	internal	set by the tests alone: its arm is gone from the suite, and it goes next
 Options::wal_ahead_bytes	arm	supdb-walprefill
 Options::zpages_ask_dropped	arm	supdb-zaskdropped, supdb-zloadend, supdb-znoaskdropped
 Options::zpages_build_eager	arm	supdb-nocacheautozpageseager
