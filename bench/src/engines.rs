@@ -1009,17 +1009,10 @@ pub struct Supdb {
     /// alone it prices what the sweep returns.
     /// `supdb-cache256tofitnosweep`.
     nosweep: bool,
-    /// A seal's manifest slot written at its readable landing, naming its
-    /// segments pending (`Options::manifest_pending`). `supdb-manifestpending`,
-    /// and `supdb-ingestmanifestpending` buffered.
-    manifestpending: bool,
     /// Segments written in 256 KB pieces (`SegmentOptions::write_piece`),
     /// a quarter of the default's fresh pages for the piece buffer.
     /// `supdb-piece256`, and `supdb-ingestpiece256` buffered.
     piece256: bool,
-    /// A pass on the upkeep thread gives the writer its upkeep back at
-    /// its next step, `Options::upkeep_yields` on. `supdb-passyield`.
-    passyield: bool,
     /// A raw partition's settle filing a written key by the ordered index's
     /// samples, its cut left for the build (`Options::settle_lazy_raw` on).
     /// `supdb-settlelazyraw`.
@@ -1091,10 +1084,6 @@ pub struct Supdb {
     /// The segment work driven inline by the writer, as before
     /// `Options::publish_in_background`. `supdb-inlinemaint`.
     inlinemaint: bool,
-    /// The ordered index fsynced where it is written, as before
-    /// `Options::ord_durable`. `supdb-oidxsync`, and `supdb-ingestoidxsync`
-    /// buffered.
-    oidxsync: bool,
     /// A store with no partitions partitioned once it is read,
     /// `Options::adaptive_shape`. `supdb-ingestshape`.
     shape: bool,
@@ -1598,17 +1587,10 @@ struct Policy {
     /// alone it prices what the sweep returns.
     /// `supdb-cache256tofitnosweep`.
     nosweep: bool,
-    /// A seal's manifest slot written at its readable landing, naming its
-    /// segments pending (`Options::manifest_pending`). `supdb-manifestpending`,
-    /// and `supdb-ingestmanifestpending` buffered.
-    manifestpending: bool,
     /// Segments written in 256 KB pieces (`SegmentOptions::write_piece`),
     /// a quarter of the default's fresh pages for the piece buffer.
     /// `supdb-piece256`, and `supdb-ingestpiece256` buffered.
     piece256: bool,
-    /// A pass on the upkeep thread gives the writer its upkeep back at
-    /// its next step, `Options::upkeep_yields` on. `supdb-passyield`.
-    passyield: bool,
     /// A raw partition's settle filing a written key by the ordered index's
     /// samples, its cut left for the build (`Options::settle_lazy_raw` on).
     /// `supdb-settlelazyraw`.
@@ -1679,10 +1661,6 @@ struct Policy {
     /// The segment work driven inline by the writer, as before
     /// `Options::publish_in_background`. `supdb-inlinemaint`.
     inlinemaint: bool,
-    /// The ordered index fsynced where it is written, as before
-    /// `Options::ord_durable`. `supdb-oidxsync`, and `supdb-ingestoidxsync`
-    /// buffered.
-    oidxsync: bool,
     /// A store with no partitions partitioned once it is read,
     /// `Options::adaptive_shape`. `supdb-ingestshape`.
     shape: bool,
@@ -1945,7 +1923,6 @@ impl Default for Policy {
             l0: None,
             asympin: false,
             inlinemaint: false,
-            oidxsync: false,
             heldfiles: false,
             mmapthr: false,
             nofitshort: false,
@@ -1970,9 +1947,7 @@ impl Default for Policy {
             notrim: false,
             noshed: false,
             nosweep: false,
-            manifestpending: false,
             piece256: false,
-            passyield: false,
             settlelazyraw: false,
             rewarmtrim: false,
             zrewarmturn: None,
@@ -3433,32 +3408,6 @@ impl Supdb {
         )
     }
 
-    /// The ordered index fsynced where it is written, as before
-    /// `Options::ord_durable`: against `supdb` it prices the fsync of a
-    /// file the open can rebuild, on every seal's and merge's landing.
-    pub fn create_oidxsync(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                oidxsync: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` fsyncing the ordered index, as `supdb-oidxsync`.
-    pub fn create_ingest_oidxsync(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                oidxsync: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` whose forms are never fitted for want of memory
     /// (`Options::forms_fit_when_short` off): against `supdb` it prices the
     /// fit under a bound, with the in-core shape the same in both.
@@ -3727,31 +3676,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with a seal's manifest slot written at its readable landing,
-    /// its segments named pending (`Options::manifest_pending`).
-    pub fn create_manifestpending(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                manifestpending: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-manifestpending`.
-    pub fn create_ingest_manifestpending(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                manifestpending: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` writing its segments in 256 KB pieces
     /// (`SegmentOptions::write_piece`).
     pub fn create_piece256(path: &Path) -> Res<Supdb> {
@@ -3772,17 +3696,6 @@ impl Supdb {
                 partition: false,
                 durable: false,
                 piece256: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose upkeep passes yield to the writer at their next step.
-    pub fn create_passyield(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                passyield: true,
                 ..Policy::default()
             },
         )
@@ -4538,7 +4451,6 @@ impl Supdb {
             l0,
             asympin,
             inlinemaint,
-            oidxsync,
             heldfiles,
             mmapthr,
             nofitshort,
@@ -4563,9 +4475,7 @@ impl Supdb {
             notrim,
             noshed,
             nosweep,
-            manifestpending,
             piece256,
-            passyield,
             settlelazyraw,
             rewarmtrim,
             zrewarmturn,
@@ -4720,7 +4630,6 @@ impl Supdb {
             commit_forms_build: !settle,
             // The forms carried across a seal, or the table started
             // afresh at every publish as it was.
-            ord_durable: oidxsync,
             forms_convert_yield: !noyield,
             // The upkeep where the arm puts it, or where the engine does.
             upkeep: upkeep.unwrap_or(supdb::Options::default().upkeep),
@@ -4770,8 +4679,6 @@ impl Supdb {
             },
             forms_fit_shed: !noshed,
             forms_fit_sweep: !nosweep,
-            manifest_pending: manifestpending,
-            upkeep_yields: passyield,
             settle_lazy_raw: settlelazyraw,
             zpages_rewarm_trims: rewarmtrim,
             zpages_rewarm_every_turn: zrewarmturn
@@ -5067,7 +4974,6 @@ impl Supdb {
             l0,
             asympin,
             inlinemaint,
-            oidxsync,
             heldfiles,
             mmapthr,
             nofitshort,
@@ -5092,9 +4998,7 @@ impl Supdb {
             notrim,
             noshed,
             nosweep,
-            manifestpending,
             piece256,
-            passyield,
             settlelazyraw,
             rewarmtrim,
             zrewarmturn,
@@ -6231,13 +6135,6 @@ impl Engine for Supdb {
         if self.asympin {
             return "supdb-asympin";
         }
-        if self.oidxsync {
-            return if self.partition {
-                "supdb-oidxsync"
-            } else {
-                "supdb-ingestoidxsync"
-            };
-        }
         if self.convert16 {
             return if self.partition {
                 "supdb-convert16"
@@ -6398,22 +6295,12 @@ impl Engine for Supdb {
                 "supdb-ingesttofit"
             };
         }
-        if self.manifestpending {
-            return if self.partition {
-                "supdb-manifestpending"
-            } else {
-                "supdb-ingestmanifestpending"
-            };
-        }
         if self.piece256 {
             return if self.partition {
                 "supdb-piece256"
             } else {
                 "supdb-ingestpiece256"
             };
-        }
-        if self.passyield {
-            return "supdb-passyield";
         }
         if self.settlelazyraw {
             return "supdb-settlelazyraw";
@@ -10798,7 +10685,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cache256"
         | "supdb-l0"
         | "supdb-asympin"
-        | "supdb-oidxsync"
         | "supdb-mmapthr"
         | "supdb-nofitshort"
         | "supdb-bglow"
@@ -10823,9 +10709,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cache256tofitnotrim"
         | "supdb-cache256tofitnoshed"
         | "supdb-cache256tofitnosweep"
-        | "supdb-manifestpending"
         | "supdb-piece256"
-        | "supdb-passyield"
         | "supdb-settlelazyraw"
         | "supdb-rewarmtrim"
         | "supdb-zrewarmturn"
@@ -10911,7 +10795,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-shapeidle"
         | "supdb-ingestpmd"
         | "supdb-ingestnoyield"
-        | "supdb-ingestoidxsync"
         | "supdb-ingestsettleconvertquiet"
         | "supdb-ingestmmapthr"
         | "supdb-ingestnoland"
@@ -10921,7 +10804,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestsyncbeside"
         | "supdb-ingestruncreate"
         | "supdb-ingesttofit"
-        | "supdb-ingestmanifestpending"
         | "supdb-ingestpiece256"
         | "supdb-ingestnoalert"
         | "supdb-ingesthold"
@@ -11553,8 +11435,6 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestleave" => supdb_arm(Supdb::create_ingest_leave, dir)?,
         "supdb-l0" => supdb_arm(Supdb::create_l0, dir)?,
         "supdb-asympin" => supdb_arm(Supdb::create_asympin, dir)?,
-        "supdb-oidxsync" => supdb_arm(Supdb::create_oidxsync, dir)?,
-        "supdb-ingestoidxsync" => supdb_arm(Supdb::create_ingest_oidxsync, dir)?,
         "supdb-inlinemaint" => supdb_arm(Supdb::create_inlinemaint, dir)?,
         "supdb-ingestinline" => supdb_arm(Supdb::create_ingest_inline, dir)?,
         "supdb-ingestsync" => supdb_arm(Supdb::create_ingest_sync, dir)?,
@@ -12105,11 +11985,8 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-cache256tofitnotrim" => supdb_arm(Supdb::create_cache256_tofit_notrim, dir)?,
         "supdb-cache256tofitnoshed" => supdb_arm(Supdb::create_cache256_tofit_noshed, dir)?,
         "supdb-cache256tofitnosweep" => supdb_arm(Supdb::create_cache256_tofit_nosweep, dir)?,
-        "supdb-manifestpending" => supdb_arm(Supdb::create_manifestpending, dir)?,
-        "supdb-ingestmanifestpending" => supdb_arm(Supdb::create_ingest_manifestpending, dir)?,
         "supdb-piece256" => supdb_arm(Supdb::create_piece256, dir)?,
         "supdb-ingestpiece256" => supdb_arm(Supdb::create_ingest_piece256, dir)?,
-        "supdb-passyield" => supdb_arm(Supdb::create_passyield, dir)?,
         "supdb-settlelazyraw" => supdb_arm(Supdb::create_settlelazyraw, dir)?,
         "supdb-rewarmtrim" => supdb_arm(Supdb::create_rewarmtrim, dir)?,
         "supdb-zrewarmturn" => supdb_arm(Supdb::create_zrewarmturn, dir)?,
