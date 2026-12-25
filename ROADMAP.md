@@ -549,6 +549,18 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   whose heads tie a sample's (`OrdIndex::floor_stride`), which no bound covers.
   Done when no scan of such a run takes over 100 ms for its settle, with the
   shape in the suite.
+- **A block's build asks the kernel for what it has just been told.** Out of
+  core each piece a block's build reads is asked for ahead of the read
+  (`Reader::pieces_willneed`), and each ask first looks whether the piece's
+  first page is there (`resident_at`, a `mincore`). Beside a writer over three
+  million keys under 1,024 MiB the scanning thread made some seven looks a scan
+  of 500 keys, 6% of its samples, at `b9eddd396`: every look of the thread's,
+  not split by who asked, in a program that is not in this tree. The asks are
+  there for a block whose updates lie in many pieces after a burst, where each
+  page not there is a device round trip taken alone. A build with none of them
+  is unresolved. Done when a page found there is not looked for again at every
+  build, the scans beside a load held at one rate are faster for it, and the
+  first scans after a burst out of core take no more major faults than now.
 
 ### API and bindings
 
@@ -923,6 +935,17 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   (`zselect::Budget::cold_room`). Done when a scan pass after a lull, with
   the form files between the limit less the margin and the limit, is timed
   with both, and the better one stands.
+- **Pages given up, or not counted, that stand in the cache.** Three places
+  leave clean pages over the page budget until the kernel takes them. The
+  rewarm's look (`Maint::z_rewarm_look`) counts what an ask is still reading
+  in as absent, and finds that much more room than there is. The drop of a
+  partition's records for its form file (`zfile::swap_ahead`) passes by those
+  still being read. A drop of a range passes by a run of pages the cache holds
+  as one across the range's edge, at most 2 MiB at each: for a small partition
+  all of it (`a_file_held_in_one_run_with_its_neighbours_is_put_out` in
+  `tests/zpages.rs`). No drop is repeated without end (`DROP_ASKS`,
+  `REDROP_ASKS`). Done when the look counts what is on its way, and a count
+  under a bound says whether what the drops leave is worth taking.
 - **The free lists count against a stated memory.** Beside handles that
   scan, a store of a stated memory holds up to its half again and more in the
   allocator's free lists between two trims: 250 MiB resident for 128 stated,

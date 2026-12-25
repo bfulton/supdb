@@ -1826,6 +1826,13 @@ fn a_promotion_that_closes_a_fence_keeps_the_form_file_of_the_partition_it_renam
 /// its data file it lies in (`common::store_place`).
 #[cfg(target_os = "linux")]
 fn evict(path: &Path) {
+    evict_past(path, 0);
+}
+
+/// `evict`, and of a file a store in one file keeps the `past` bytes before
+/// its range and after it too.
+#[cfg(target_os = "linux")]
+fn evict_past(path: &Path, past: u64) {
     use std::os::unix::io::AsRawFd;
     common::reads_landed(path);
     let (file, at, len) = common::store_place(path);
@@ -1834,10 +1841,12 @@ fn evict(path: &Path) {
     // The whole file where it is the path's own; else the pages the file
     // lies in, which are its alone: a file of the data file begins on a
     // page and no other begins before the page it ends in is over.
-    let len = if file == path {
-        0
+    let (at, len) = if file == path {
+        (0, 0)
     } else {
-        len.div_ceil(4096) * 4096
+        let end = at + len.div_ceil(4096) * 4096 + past;
+        let at = at.saturating_sub(past);
+        (at, end - at)
     };
     // SAFETY: a hint about a file this function holds open.
     unsafe {
@@ -1859,10 +1868,19 @@ fn evict(path: &Path) {
 /// (`common::store_place`).
 #[cfg(target_os = "linux")]
 fn unmap_pages(path: &Path) {
+    let zapped = unmap_past(path, 0);
+    assert!(zapped > 0, "no mapping of {} to zap", path.display());
+}
+
+/// `unmap_pages`, with `past` as `evict_past`'s: how many mappings held a
+/// page of it.
+#[cfg(target_os = "linux")]
+fn unmap_past(path: &Path, past: u64) -> usize {
     let (file, at, len) = common::store_place(path);
     let whole = file == path;
     let real = std::fs::canonicalize(&file).unwrap();
-    let (lo, hi) = (at as usize, (at + len) as usize);
+    let lo = at.saturating_sub(past) as usize;
+    let hi = (at + len + past) as usize;
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
     let mut zapped = 0;
     for line in maps.lines() {
@@ -1892,16 +1910,20 @@ fn unmap_pages(path: &Path) {
         assert_eq!(r, 0, "madvise: {}", std::io::Error::last_os_error());
         zapped += 1;
     }
-    assert!(zapped > 0, "no mapping of {} to zap", path.display());
+    zapped
 }
 
 /// The store's file at `path`, which this process maps, out of its page
 /// tables and of the page cache (`put_out_unmapped`).
 #[cfg(target_os = "linux")]
 fn put_out(path: &Path) {
-    put_out_by(path, || {
-        unmap_pages(path);
-        evict(path);
+    put_out_by(path, |past| {
+        assert!(
+            unmap_past(path, past) > 0,
+            "no mapping of {} to zap",
+            path.display()
+        );
+        evict_past(path, past);
     });
 }
 
@@ -1915,20 +1937,53 @@ fn put_out(path: &Path) {
 /// back after is the caller's to look for.
 #[cfg(target_os = "linux")]
 fn put_out_unmapped(path: &Path) {
-    put_out_by(path, || evict(path));
+    put_out_by(path, |past| {
+        if past > 0 {
+            // Its neighbours in the data file may be mapped.
+            unmap_past(path, past);
+        }
+        evict_past(path, past);
+    });
 }
 
+/// The envelopes of an open store in `dir` out of this process's page tables
+/// and of the page cache, whether or not a file is mapped.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+fn put_out_envelopes(dir: &Path) {
+    for p in common::store_paths(dir) {
+        if p.file_name().unwrap().to_string_lossy().starts_with("x-") {
+            put_out_by(&p, |past| {
+                unmap_past(&p, past);
+                evict_past(&p, past);
+            });
+        }
+    }
+}
+
+/// The largest run of pages the page cache holds as one (a folio): a huge
+/// page's on x86-64, and as much is asked of elsewhere.
 #[cfg(target_os = "linux")]
-fn put_out_by(path: &Path, drop: impl Fn()) {
+const FOLIO_MOST: u64 = 2 << 20;
+
+/// `drop` asked until the page cache holds no page of `path`. A run of pages
+/// the cache holds as one is dropped whole or not at all, so one that lies
+/// across the edge of a file's range in a store's one data file stays at
+/// every drop of the range: each drop that left a page is followed by one
+/// that reaches twice as far past both edges, from a page to `FOLIO_MOST`,
+/// and the neighbours' pages go no further than that takes.
+#[cfg(target_os = "linux")]
+fn put_out_by(path: &Path, drop: impl Fn(u64)) {
     let len = common::store_len(path) as usize;
     if len == 0 {
         // No page, and no mapping of it to count one by.
         return;
     }
     let left = std::cell::Cell::new(0);
+    let past = std::cell::Cell::new(0);
     common::wait_for_with(
         || {
-            drop();
+            drop(past.get());
+            past.set((past.get() * 2).clamp(4096, FOLIO_MOST));
             left.set(cached_pages(path, 0, len));
             left.get() == 0
         },
@@ -1943,11 +1998,109 @@ fn put_out_by(path: &Path, drop: impl Fn()) {
     );
 }
 
+#[cfg(target_os = "linux")]
+fn read_by_the_megabyte(path: &Path) {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).unwrap();
+    let mut buf = vec![0u8; 1 << 20];
+    while f.read(&mut buf).unwrap() > 0 {}
+}
+
+/// Whether the page cache holds a file read by the megabyte in runs of pages
+/// that go whole or not at all: a page in the middle of one made at `path`
+/// stays past a drop of that page alone.
+#[cfg(target_os = "linux")]
+fn holds_runs(path: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    const LEN: usize = 4 << 20;
+    // Not the first page of a run of any length but one.
+    const AT: usize = LEN / 2 + 5 * 4096;
+    std::fs::write(path, vec![7u8; LEN]).unwrap();
+    put_out_unmapped(path);
+    read_by_the_megabyte(path);
+    assert_eq!(
+        cached_pages(path, AT, 4096),
+        1,
+        "the premise: the page is in"
+    );
+    let f = std::fs::File::open(path).unwrap();
+    // SAFETY: a hint on an open descriptor.
+    let rc = unsafe {
+        libc::posix_fadvise(
+            f.as_raw_fd(),
+            AT as libc::off_t,
+            4096,
+            libc::POSIX_FADV_DONTNEED,
+        )
+    };
+    assert_eq!(rc, 0, "fadvise");
+    let stays = cached_pages(path, AT, 4096) > 0;
+    std::fs::remove_file(path).unwrap();
+    stays
+}
+
+/// A file of a store in one file is put out where its first and last pages
+/// are held in one run with its neighbours'. The data file read through by
+/// the megabyte is held in such runs, and drops of the file's own range alone
+/// leave some. Whether the filesystem holds such runs is the kernel's (ext4
+/// does from Linux 6.16), so a file of the test's own answers it first: where
+/// it holds none, no drop is short and the files are only put out.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_held_in_one_run_with_its_neighbours_is_put_out() {
+    let dir = scratch("put-out-edge");
+    let runs = holds_runs(&dir.with_extension("runs"));
+    let mut db = Db::create(
+        &dir,
+        Options {
+            one_file: true,
+            partition_bytes: Some(1 << 20),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    ordered_load(&mut db, 40_000, 0xED6E);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // The store open: a file in it has a place of its own only then.
+    let one = dir.join("store.one");
+    let files: Vec<PathBuf> = common::store_paths(&dir)
+        .into_iter()
+        .filter(|p| *p != one && common::store_place(p).0 == one)
+        .collect();
+    assert!(!files.is_empty(), "the premise: files in the data file");
+    let mut kept = 0;
+    for p in &files {
+        // Each time from an empty cache, so that the read makes the runs.
+        unmap_past(&one, 0);
+        evict(&one);
+        read_by_the_megabyte(&one);
+        let len = common::store_len(p) as usize;
+        for _ in 0..3 {
+            unmap_past(p, 0);
+            evict(p);
+        }
+        kept += usize::from(cached_pages(p, 0, len) > 0);
+        put_out_unmapped(p);
+        assert_eq!(cached_pages(p, 0, len), 0, "{}", p.display());
+    }
+    if runs {
+        assert!(
+            kept > 0,
+            "the premise: none of {} files kept a page past drops of its own range",
+            files.len()
+        );
+    } else {
+        eprintln!("this filesystem's cache holds no run of pages as one: no short drop looked for");
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A file put out behind an ask for it stays out once the ask has landed.
 /// The pages the ask reads are counted with those that are in by
-/// `cachestat`, and absent to `mincore`. Not under qemu-user
-/// (`supdb_emulated`), whose ask passes nothing to the kernel.
-#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+/// `cachestat`, and absent to `mincore`.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_file_put_out_behind_an_ask_for_it_stays_out() {
     use std::os::unix::io::AsRawFd;
@@ -5313,12 +5466,14 @@ fn a_fill_begins_at_the_step_that_finds_the_room_grown() {
         bytes > mib(44) && bytes < mib(64),
         "premise: {bytes} bytes of files"
     );
+    // The read before the files are put out: its fault brings in as much
+    // around its page as the device reads ahead.
+    assert!(db.count(&spaced_key(9)).unwrap() > 0);
     for p in &files {
         common::written_back(p);
         put_out(p);
     }
     assert!(cached_of(&files) < 256, "premise: out of the cache");
-    assert!(db.count(&spaced_key(9)).unwrap() > 0);
     let looked = |steps: u32, slack: u64| {
         inject.set_slack(slack);
         for _ in 0..steps {
@@ -5329,11 +5484,16 @@ fn a_fill_begins_at_the_step_that_finds_the_room_grown() {
         (c.fills, c.fill_looks)
     };
     // The first `n` bytes of the files brought into the cache, and what of
-    // them it holds.
+    // them it holds: those and no more, whatever the device reads ahead.
     let bring = |n: u64| {
         let mut left = n;
         for p in &files {
-            let mut part = std::io::Read::take(std::fs::File::open(p).unwrap(), left);
+            let f = std::fs::File::open(p).unwrap();
+            let fd = std::os::unix::io::AsRawFd::as_raw_fd(&f);
+            // SAFETY: a hint on an open descriptor.
+            let rc = unsafe { libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_RANDOM) };
+            assert_eq!(rc, 0, "fadvise");
+            let mut part = std::io::Read::take(f, left);
             left -= std::io::copy(&mut part, &mut std::io::sink()).unwrap();
         }
         cached_of(&files) as u64 * 4096
@@ -8087,11 +8247,11 @@ fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
     );
     let (closing, closing_cipher, closing_segs) = (c, db.cipher_counts(), db.segments());
     db.close().unwrap();
-    // The envelopes cold, and the store opened again: the warm asks for the
-    // pages the attach did not read, which are most of the file.
+    // The store opened again, and the envelopes put out once the attach has
+    // read its pages, and with them what the device reads ahead, which on
+    // some is the whole file: the warm asks for them.
     let mut closed = Vec::new();
     for p in common::store_paths(&dir) {
-        put_out_unmapped(&p);
         closed.push((
             p.file_name().unwrap().to_string_lossy().into_owned(),
             common::store_len(&p),
@@ -8107,6 +8267,7 @@ fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
         db.cipher_counts(),
         db.segments()
     );
+    put_out_envelopes(&dir);
     let fills = db
         .cipher_counts()
         .expect("a store under a cipher")
@@ -8120,7 +8281,7 @@ fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
         "the envelope's cold pages measured: {c:?}"
     );
     // The ask itself, read off the kernel: the form file's envelope, which
-    // the attach left at most half in the cache (the measure above), is in
+    // was at most half in the cache (the measure above), is in
     // it whole once the reads the warm asked for have landed. The ask does
     // not wait for them, so the cache is polled to a bound.
     let envelopes: Vec<PathBuf> = common::store_paths(&dir)
@@ -11703,7 +11864,9 @@ fn a_store_that_gave_a_purchase_up_builds_nothing_ahead_again() {
     assert!(tick_until_built(&db, |c| c.prebuilt >= 1));
     held_at("start");
     // Past the line the rest are left to the purchase: their records are out
-    // of the cache.
+    // of the cache, and so said to the store, since in one file the build of
+    // one partition brings in of the next as much as the device reads ahead.
+    inject.set_records_resident(0.0);
     for p in common::store_paths(&dir) {
         if p.extension().is_some_and(|e| e == "sup") {
             put_out(&p);
@@ -17899,17 +18062,24 @@ fn the_raw_files_come_back_into_the_room_of_forms_given_up() {
             db.zpage_counts().refills == 1
         });
         assert!(db.upkeep_outran(), "{what}: the forms were given up");
-        let c = db.zpage_counts();
+        // Its thread counts once after its last ask, so each count is waited
+        // for and not read beside the pages.
         if room == 0 {
+            common::wait_past(
+                &format!("{what}: the raw files left out"),
+                before.raw_rewarm_short,
+                || db.zpage_counts().raw_rewarm_short,
+            );
+            let c = db.zpage_counts();
             assert_eq!(c.raw_rewarm_files, before.raw_rewarm_files, "{what}: {c:?}");
         } else {
             common::wait_for(&format!("{what}: the raw files back"), || {
                 raw_resident(&dir).1 * 10 >= size * 9
             });
-            let c = db.zpage_counts();
-            assert!(
-                c.raw_rewarm_files > before.raw_rewarm_files,
-                "{what}: {c:?}"
+            common::wait_past(
+                &format!("{what}: the raw files asked for"),
+                before.raw_rewarm_files,
+                || db.zpage_counts().raw_rewarm_files,
             );
         }
         // A tick of refaults short of the pages given up, the ones past
@@ -18275,32 +18445,22 @@ fn a_settles_raw_rewarm_under_a_cipher_asks_for_the_envelopes_and_decrypts_nothi
             "{what}: nothing asked of files just written: {c:?}"
         );
         db.close().unwrap();
-        // Every envelope out of the page cache, with no mapping of this
-        // process over it: the store is closed.
-        for p in common::store_paths(&dir) {
-            if p.file_name().unwrap().to_string_lossy().starts_with("x-") {
-                put_out_unmapped(&p);
-            }
-        }
+        let mut db = Db::open(&dir, opts()).unwrap();
+        // Every envelope out of the page tables and the page cache once the
+        // open has read what it reads, and with it what the device reads
+        // ahead, which on some is the whole of a file.
+        put_out_envelopes(&dir);
         let (size, cold) = resident_under(&dir, "x-");
         assert!(
             size > 0 && cold * 10 < size,
             "{what}: the envelopes out of the cache: {cold} of {size}"
-        );
-        let mut db = Db::open(&dir, opts()).unwrap();
-        let (_, opened) = resident_under(&dir, "x-");
-        assert!(
-            opened * 2 < size,
-            "{what}: the open read a few chunks a file: {opened} of {size}"
         );
         let fills = db
             .cipher_counts()
             .expect("a store under a cipher")
             .cache
             .fills;
-        // What the open's few reads left a read of the records to fault
-        // on. The ordered indexes of this store are a few chunks each and
-        // the open has read them whole, so nothing is said of them before.
+        // What is left of the records for a read not to fault on.
         let (recs0, _) = db.raw_mapped_share().expect("the page tables are readable");
         assert!(
             recs0 < 0.5,
