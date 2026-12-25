@@ -560,9 +560,11 @@ fn crafted(s: &Stream, ends: &[usize], draw: &mut impl FnMut(u64) -> u64) -> Vec
 /// and over gaps that a run fills and that nothing does, read as they replay:
 /// each as it is or damaged. Among them a value of nothing but commits of the
 /// last numbers there are, one behind another, where a thread that began
-/// behind the first of two counted on past the second; and one of zeros and
-/// ones as long as a stretch, every place of which names a frame that ends in
-/// the file.
+/// behind the first of two counted on past the second; one of zeros and ones
+/// as long as a stretch, every place of which names a frame that ends in the
+/// file; and one of commits that are each followed by the header of a frame
+/// as long as the rest of it, which a thread that begins there copies no more
+/// of than a stretch or two.
 #[test]
 fn a_log_with_frames_made_up_in_its_values_is_the_log_replayed() {
     let dir = std::env::temp_dir().join(format!("supdb-next-found-made-{}", std::process::id()));
@@ -625,7 +627,21 @@ fn a_log_with_frames_made_up_in_its_values_is_the_log_replayed() {
     }
     let mut draw = draws(9);
     let mask = (0..200_000).map(|_| draw(2) as u8).collect();
-    for (name, long) in [("the last numbers", pairs), ("a mask", mask)] {
+    let mut rests = Vec::new();
+    while rests.len() < 199_000 {
+        let at = rests.len();
+        wal_frame(&mut rests, at, 1 << 40, wal_seed(3), WAL_COMMIT, &[], &[]);
+        let rest = 200_000 - rests.len() - FRAME_HEADER;
+        rests.extend_from_slice(&(rest as u32).to_le_bytes());
+        rests.extend_from_slice(&[0; 4]);
+    }
+    rests.resize(200_000, 0);
+    let long = [
+        ("the last numbers", pairs),
+        ("a mask", mask),
+        ("the rest of the value", rests),
+    ];
+    for (name, long) in long {
         let mut s = Stream::new(WAL_CHAINED, 3, 1);
         s.batch(&[(b"before".to_vec(), Some(vec![1; 9]))]);
         s.batch(&[(b"long".to_vec(), Some(long))]);
@@ -894,6 +910,10 @@ fn a_log_read_in_stretches_is_the_log_replayed() {
     );
     let long = of_name("batches longer than a stretch");
     premise(long.parts < 8, "a stretch no batch ends in");
+    premise(
+        long.again > 0,
+        "a batch that ends past the stretch behind a thread's own",
+    );
     premise(
         all.refused > 100 && all.ended > 20 && all.records > 100_000 && all.parts > 1_000,
         "every answer given often",

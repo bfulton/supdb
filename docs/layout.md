@@ -370,7 +370,7 @@ A frame is `len u32 ‖ crc u32 ‖ body[len]`. `len` counts the body in stream 
 
 | Kind | Value | Payload | `crc` |
 |---|---|---|---|
-| `WAL_PUT` | 0 | `klen` uvarint, the key, then the value: the rest of the body. The record adds one value to the key. | 0 |
+| `WAL_PUT` | 0 | `klen` uvarint (≤ 65535), the key, then the value: the rest of the body. The record adds one value to the key. | 0 |
 | `WAL_DEL` | 1 | `klen` uvarint, then the key; nothing follows it. The record ends every value of the key. | 0 |
 | `WAL_COMMIT` | 2 | `batch_crc u32`. `len` is always 13. | `crc32c(body) ^ wal_seed(id)` |
 
@@ -402,7 +402,7 @@ The file may end at the last frame. It may also go on with zeros, which read as 
 4. Read the 8-byte frame header, gathering across a page header if one splits it. Stop if the file ends first.
 5. Stop if `len < 9`, or if fewer stream bytes remain than `len`.
 6. For a commit frame (kind 2, `len` 13): stop if its `crc` fails, or if `batch_crc` fails. Otherwise the batch is whole. Its frames with a sequence below the file's start sequence (below) are passed over. The rest must run on from the walk's next sequence, with no gap but one the table below allows. Apply each such record. The next sequence becomes the commit's sequence plus 1. The next batch starts after the commit.
-7. For a record frame (kind 0 or 1), keep it for its batch. It is malformed if `crc` is not 0, the uvarint does not decode, the key runs past `len`, or a delete has bytes after its key. A malformed frame inside a batch that verifies makes the open fail.
+7. For a record frame (kind 0 or 1), keep it for its batch. It is malformed if `crc` is not 0, the uvarint does not decode, `klen` is over 65535, the key runs past `len`, or a delete has bytes after its key. A malformed frame inside a batch that verifies makes the open fail.
 8. Any other kind, or kind 2 with `len` other than 13, is malformed and passed by `len`.
 9. Frames after the last good commit belong to a batch that never committed, and are dropped.
 

@@ -763,6 +763,16 @@ impl FoundLog {
             Some(page) => page * WAL_PAGE as usize,
             None => usize::MAX,
         };
+        // How far a thread may read: the first to the file's end, for it
+        // begins where the log does, and every other to the end of the
+        // stretch behind its own. A value's bytes can be made to say that
+        // what follows them is one record, and eight threads that each
+        // copied the rest of the file would hold it as many times over. A
+        // batch that does end further on is walked here.
+        let reach = |j: usize| match cuts.get(j + 2) {
+            Some(page) if j > 0 => page * WAL_PAGE as usize,
+            _ => usize::MAX,
+        };
         // What a thread makes of stretch `j`: where it began, what it came
         // to and what it noted, where it met nothing but whole batches; and
         // the greatest sequence a header of its pages names, read behind the
@@ -777,7 +787,8 @@ impl FoundLog {
             };
             let own = own.map_or_else(|| log.clone(), std::sync::Arc::new);
             let buf = own.bytes();
-            let f = f.over(buf);
+            let far = reach(j).min(buf.len());
+            let f = f.over(&buf[..far]);
             let began = match j {
                 0 => Some(f.begin()),
                 _ => f.behind(cuts[j] * WAL_PAGE as usize, stop(j)),
@@ -785,7 +796,10 @@ impl FoundLog {
             let walked = began.and_then(|at| {
                 let mut kept = Noting::new(seed, runs);
                 let to = Wal::replay_frames(&f, at, stop(j), &mut kept, |n, _| Ok(n)).ok()?;
-                (!to.ended).then(|| (at, to, kept.done()))
+                // A walk that stops at no commit frame came to the log's
+                // end, if all of the file was there for it to read.
+                let whole = to.stopped.is_some() || far == buf.len();
+                (whole && !to.ended).then(|| (at, to, kept.done()))
             });
             let pages = match j {
                 0 => 1..cuts[1],
