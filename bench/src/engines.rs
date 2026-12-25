@@ -6821,7 +6821,6 @@ impl Engine for Supdb {
             ("scan_ahead_us", ph[4] as f64 / 1e3),
             ("scan_install_us", ph[5] as f64 / 1e3),
             ("upkeep_wait_us", uk[3] as f64),
-            ("upkeep_partial", uk[8] as f64),
             ("upkeep_cpu_us", uk[9] as f64),
             ("maint_cpu_us", st.maint_cpu_us as f64),
             ("convert_build_us", db.convert_us().0 as f64),
