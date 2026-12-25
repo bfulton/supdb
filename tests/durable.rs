@@ -22719,8 +22719,8 @@ fn temps(d: &Path) -> Vec<String> {
     v
 }
 
-/// Rounds of 200 keys, each committed, sealed and settled: the settles'
-/// answers.
+/// Rounds of 400 keys, each committed, sealed and settled: the first
+/// refusal of each, whichever call was told it.
 fn rounds(db: &mut Db, from: u32, n: u32) -> Vec<Result<(), String>> {
     let mut out = Vec::new();
     for round in from..from + n {
@@ -22731,8 +22731,15 @@ fn rounds(db: &mut Db, from: u32, n: u32) -> Vec<Result<(), String>> {
             );
         }
         db.commit().unwrap();
-        db.seal().unwrap();
-        out.push(db.settle().map_err(|e| e.to_string()));
+        // The commit hands a seal of its own, and with the segment work on a
+        // thread the merge it makes due can be refused before the seal here,
+        // which then answers the refusal and seals nothing: asked again.
+        let heard = db.seal();
+        if heard.is_err() {
+            db.seal().unwrap();
+        }
+        let settled = db.settle();
+        out.push(heard.and(settled).map_err(|e| e.to_string()));
     }
     out
 }
