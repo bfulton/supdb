@@ -1627,8 +1627,13 @@ pub(super) struct Maint {
     /// that step found it), none came since the last
     /// (`Shared::write_quiet`), and no handle holds a snapshot, whose reads
     /// no commit finds. A load, beside which one build ahead runs and not
-    /// two.
+    /// two while the one keeps up (`z_ahead_queue`).
     pub(super) z_loading: bool,
+    /// The partitions the last look for a build ahead left waiting for the
+    /// next, and whether the builds fall behind the landings: partitions
+    /// landed while others waited, and the queue has not been empty since
+    /// (`z_prebuild_next`).
+    pub(super) z_ahead_queue: std::cell::Cell<(usize, bool)>,
     pub(super) z_commits_read: u64,
     /// The segments left the kernel's advice for a stretch of commits with
     /// no read between, and where the next step of it begins

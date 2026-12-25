@@ -1356,6 +1356,7 @@ impl Maint {
             fill_refused: 0,
             fill_faults: 0,
             z_loading: false,
+            z_ahead_queue: std::cell::Cell::new((0, false)),
             z_commits_read: 0,
             quiet: Vec::new(),
             quiet_at: 0,

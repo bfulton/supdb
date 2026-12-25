@@ -12268,7 +12268,7 @@ fn the_builders_turn_comes_at_a_jobs_end_and_not_only_at_a_step() {
 /// slot runs beside the first, and every partition is still built ahead
 /// once, its form file on disk and nothing attached; with one builder the
 /// second slot never runs, nor with two while the writer commits with no
-/// read between.
+/// read between and the one keeps up.
 #[cfg(target_os = "linux")]
 #[test]
 fn two_builds_ahead_run_beside_each_other_and_build_each_partition_once() {
@@ -12316,6 +12316,81 @@ fn two_builds_ahead_run_beside_each_other_and_build_each_partition_once() {
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A load whose partitions land faster than one builder builds them has the
+/// second (`Options::zpages_ahead_builders`): the one alone while every
+/// partition waiting was found at one look, and both once more have landed
+/// with some of those still waiting, though the writer commits on with no
+/// read between; the one again once none waits.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_load_that_outruns_one_builder_has_the_second() {
+    let (dir, mut db, _model, inject, raw) = land_store_with("auto-ahead-behind", 15, |o| {
+        o.partition_bytes = Some(400 << 10);
+    });
+    // A step that finds the writer committing, no read between.
+    let step = |db: &mut Db| {
+        for _ in 0..2 {
+            db.put(&spaced_key(0), b"a commit");
+            db.commit().unwrap();
+        }
+        wait_steps(db, 1);
+    };
+    let mut rng = Rng(0x6B1);
+    let mut land = |db: &mut Db, from: usize| {
+        let at = db.levels().0;
+        for i in from..from + 20_000 {
+            db.append(&spaced_key(i), &suite_value(&mut rng));
+            if i % 100 == 99 {
+                db.commit().unwrap();
+            }
+        }
+        db.flush().unwrap();
+        assert!(db.levels().0 > at + 1, "more partitions landed");
+    };
+    db.hold_zpage_build(true);
+    step(&mut db);
+    // Room for all that lands, each partition past the percent.
+    inject.set_budget(raw * 6);
+    for _ in 0..12 {
+        step(&mut db);
+    }
+    let c = db.zpage_counts();
+    assert!(c.partitions >= 3, "others wait behind the first: {c:?}");
+    assert_eq!((c.build_starts, c.ahead_paired), (1, 0), "one runs: {c:?}");
+
+    land(&mut db, 20_000);
+    db.hold_zpage_build(false);
+    common::wait_for("a second build beside the first", || {
+        step(&mut db);
+        db.zpage_counts().ahead_paired > 0
+    });
+
+    // Every partition built and the queue found empty, the next to land wait
+    // for one builder again.
+    let mut c = db.zpage_counts();
+    common::wait_for("every partition built", || {
+        step(&mut db);
+        c = db.zpage_counts();
+        c.prebuilt >= c.partitions && !building(&c)
+    });
+    assert!(c.ahead_paired > 1, "both to the queue's end: {c:?}");
+    step(&mut db);
+    db.hold_zpage_build(true);
+    land(&mut db, 40_000);
+    for _ in 0..12 {
+        step(&mut db);
+    }
+    let d = db.zpage_counts();
+    assert_eq!(
+        (d.build_starts, d.ahead_paired),
+        (c.build_starts + 1, c.ahead_paired),
+        "one runs again: {d:?}"
+    );
+    db.hold_zpage_build(false);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Builds ahead under a cipher (`Encryption::Cipher`): a store past the

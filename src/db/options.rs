@@ -2728,8 +2728,9 @@ pub struct Options {
     /// the install came a second into C where it had come three to four,
     /// and C read 1.46x and 1.39x in two sittings (`docs/measurements.md`,
     /// "Builds ahead at the landings"). The second waits while the writer
-    /// commits with no read between (`Maint::z_loading`), and has the
-    /// drain. 1 is the one builder.
+    /// commits with no read between (`Maint::z_loading`) and the first keeps
+    /// up with the landings (`Maint::z_ahead_queue`), and has the drain. 1
+    /// is the one builder.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_ahead_builders: usize,
