@@ -129,18 +129,21 @@ pub(crate) fn marked(kind: ErrorKind, e: std::io::Error) -> std::io::Error {
 
 /// The system's answer to a call on a file: `words` say what was being done
 /// and to which, and `cause` is the answer.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
 struct OfFile {
     words: String,
     cause: std::io::Error,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl fmt::Display for OfFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.words, self.cause)
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl std::error::Error for OfFile {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.cause)
@@ -149,12 +152,14 @@ impl std::error::Error for OfFile {
 
 /// `cause` with `words` before it, of its kind.
 #[cold]
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn of_file(cause: std::io::Error, words: String) -> std::io::Error {
     std::io::Error::new(cause.kind(), OfFile { words, cause })
 }
 
 /// Whether `e` is the system's answer, or a bare kind, and neither it nor an
 /// error under it says the file it was about.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn wants_file(e: &std::io::Error) -> bool {
     if e.get_ref().is_some() && raw_code(e).is_none() {
         return false;
