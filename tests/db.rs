@@ -9634,10 +9634,11 @@ fn a_last_key_that_does_not_parse_is_refused_with_no_checks() {
 fn an_end_key_that_does_not_parse_is_refused_before_a_file_goes() {
     let store = |name: &str, rounds: u32, keys: std::ops::Range<u32>| {
         let d = scratch(name);
-        let o = Options {
+        // A store of files: its segments are looked for by their names.
+        let o = common::files(Options {
             key_check: supdb::KeyCheck::Never,
             ..lone_piece_options()
-        };
+        });
         let mut db = Db::create(&d, o.clone()).unwrap();
         for round in 0..rounds {
             for k in keys.clone().filter(|k| k % rounds == round) {
