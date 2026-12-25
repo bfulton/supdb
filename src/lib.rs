@@ -95,6 +95,8 @@
 //! - The store's writer is `&mut Db`, which a callback of a read through
 //!   `&Db` does not have.
 
+// Every public item says what it is.
+#![cfg_attr(not(test), warn(missing_docs))]
 // Every `unsafe` of the library says why it is sound.
 #![cfg_attr(not(test), warn(clippy::undocumented_unsafe_blocks))]
 
