@@ -41,6 +41,15 @@ commit's `bench`. In the commands:
 - An arm is a `supdb-` name. [`bench/ARMS.md`](../bench/ARMS.md) says what the
   suite's arms are, and `bench/src/engines.rs` at the cited commit has the rest.
   The *buffered arm* is `supdb-ingest`, and the *held arm* `supdb-heldnoframes`.
+- An arm may set an option that a program cannot. These of the options named
+  here are public behind the `testing` feature alone: `ahead_in_core_scans_div`,
+  `ahead_out_of_core_scans`, `merge_chains`, `merge_chains_writes`,
+  `merge_parallel`, `rebase_recuts_sparse`, `recycle_wal`, `scan_cache_auto`,
+  `scan_cache_auto_room`, `scan_cache_copies_fit`, `scan_forms_off_stale_writes`,
+  `upkeep_inline_bursts`, `zpages_ahead_builders`, `zpages_attach_eager`,
+  `zpages_build_at_finish`, `zpages_hot_raw`, `zpages_land_scans_far` and
+  `zpages_point_part`. Others the crate's documentation leaves out
+  (`#[doc(hidden)]`): they are the suite's too, and may change in any release.
 
 ## The segment
 
@@ -854,7 +863,7 @@ conversion drops its file as it writes it and asks for it back
 14-22 MB to 9.3-9.7, and the two-thread reads read 1.30x and 1.19x.
 `pair.sh supdb-zstridealldropagaincdrop supdb-zstridealldropagain 10000000
 --bound 1073741824 --passes $ROW --reps 6 --ops-div 10`, at `9e47454`, read by
-`python3 scripts/groupmem.py`, whose head has the steps.
+today's `python3 scripts/groupmem.py`, whose head has the steps.
 
 ### Forms fitted when the store is short of memory
 

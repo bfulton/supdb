@@ -52,7 +52,7 @@ Look elsewhere, or read [the design](docs/design.md) first:
 - For many threads or several processes writing: a store has [one writer and one process](docs/design.md#the-data-model-and-the-api).
 - Where a restart must be quick: an open reads [every key section](docs/design.md#the-segment).
 - Where [disk space](docs/design.md#amplification) matters more than reads.
-- Where a store is several times the size of memory: point reads there are [level with LMDB's](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound), and their tail is longer.
+- Where a store is several times the size of memory: point reads there are [within a tenth of LMDB's](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound), and their tail is longer.
 - For readers beside a steady writer: FASTER [reads faster](#results) in memory, and LMDB many times faster in a store of about a third of its memory limit.
 - In a container whose memory is a small fraction of the store: at ten times its limit a mixed load [has been killed](ROADMAP.md#evidence).
 - Where a media error must not end the process: files are [read through mappings](docs/design.md#reading-through-a-mapping), and one arrives as `SIGBUS`.

@@ -74,6 +74,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   the page cache, with a power cut at each step between the open and the slot,
   and a changed bit in a synced commit's record refused after a life that synced
   nothing.
+- **The log read back at the reopening of a store that synced.** Under
+  `SyncPolicy::Always` an open after a process's death writes back, drops and
+  reads again a log that process had synced (`vault::from_device`): nothing tells
+  the open so, and a cached page may hide a writeback that failed. Done when
+  `supdb:recover` at 10,000 and 30,000 keys, in both orders, reads no slower than
+  an open that takes the log from the page cache, with every refused writeback of
+  `tests/power.rs` still found by the open.
 - **The forms stood down through point operations.** On one thread FASTER leads
   mixes A and F with adjacent hot keys and scrambled mix D at every size in
   memory, and the smaller sizes of most others, because the scans' forms are
@@ -944,10 +951,11 @@ Work on what holds the engine, not on the engine itself.
   device. An open's time and a load's commit tail are judged; a commit tail that
   doubles is not resolved. Done when each has a check that has caught a planted slowdown and
   passes on code that did not move.
-- **The CPU an operation takes judges nothing.** The duet prints it and fails no
-  change by it. Done when one build has been read against itself over every
-  test (`bench/scripts/duet.py run --judge-cpu`), and the passes where that
-  reads level are judged.
+- **The CPU of every pass but a load judges nothing.** The duet judges a load's
+  (`LOADS_CPU`), prints any other's and fails no change by it. Done when one
+  build has been read against itself over every other test
+  (`bench/scripts/duet.py run --judge-cpu`), and the passes where that reads
+  level are judged.
 - **The scales are named for their size.** `bench run --scale quick` takes most
   of an hour, and `full` is also a length of `perf`. Done when they are `small`
   and `large`, and rows saved under the old names still read.

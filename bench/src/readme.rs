@@ -2809,6 +2809,15 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
                 .into(),
         );
     }
+    let clocked = |m: &Measurement| m.workload == "read" && m.quantity == "reads_per_s";
+    if rows.iter().any(|r| r.measurements.iter().any(clocked)) {
+        said.push(
+            "The time of a point read on one thread holds two reads of the clock in these rows, \
+             for every engine, which brings their rates closer together than they are. The suite \
+             now times each read in a pass of its own ([how](DESIGN.md#workloads))."
+                .into(),
+        );
+    }
     // Which RocksDB the rows in memory have, where it is the older one.
     if rows.iter().any(flushes_in_memory) {
         said.push(
@@ -5716,7 +5725,7 @@ mod tests {
         let all: Vec<_> = crate::engines::ARMS_EVERYWHERE
             .into_iter()
             .filter(|a| cells::COMPARATORS.contains(a))
-            .map(|a| (a, Durable, "read", "reads_per_s", 10_000, 1.0))
+            .map(|a| (a, Durable, "read", "reads_per_s_1t", 10_000, 1.0))
             .collect();
         let buffered = |gone: &[&str], buffer: Option<[f64; 2]>| {
             let of: Vec<_> = all
@@ -5785,6 +5794,21 @@ mod tests {
         assert_eq!(says(&[of(Some("the kernel's pages"))]), Ok(true));
         assert_eq!(says(&[of(Some("pages of 2 MiB"))]), Ok(false));
         assert!(says(&[of(None), of(Some("pages of 2 MiB"))]).is_err());
+        // A rate whose window held the clock is said, and of any row.
+        let clocked = |quantity: &str| {
+            let mut r = of(Some("pages of 2 MiB"));
+            for m in r.measurements.iter_mut().filter(|m| m.workload == "read") {
+                m.quantity = quantity.into();
+            }
+            r
+        };
+        let said = |rows: &[Row]| {
+            absent(rows)
+                .unwrap()
+                .is_some_and(|s| s.contains("the clock"))
+        };
+        assert!(!said(&[clocked("reads_per_s_1t")]));
+        assert!(said(&[clocked("reads_per_s_1t"), clocked("reads_per_s")]));
     }
 
     /// The bytes RocksDB allocated ahead are taken off the rows that counted
