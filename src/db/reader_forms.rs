@@ -80,7 +80,7 @@ thread_local! {
     /// A test's: this thread's next settle of a write or more given up at
     /// its first look and failed past it.
     pub(super) static SETTLE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// A test's: the cache full at its floor from this thread's next check of
+    /// A test's: the cache pressed from this thread's next check of
     /// a publish on, and the bounds of its snapshot's run the check's to walk.
     pub(super) static CHECK_PRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -837,8 +837,8 @@ impl Reader {
     /// A look's rest inside one of the writer's own operations, in a store
     /// under a cipher: `build_rest`, while the writer has worked off what
     /// its fills have rested (`WriterRests`). Past that, with the cache
-    /// crowded still, and wherever the cache is full at the least its room
-    /// leaves it (`pager::Pager::pressed`), the forms are given up as the
+    /// crowded still, and wherever the cache is full of what others leave of
+    /// a room (`pager::Pager::pressed`), the forms are given up as the
     /// thread's pass gives its own (`abandon_forms`): the caller's commit
     /// waits for them, and the reads can do without. Whether they are. The
     /// first look of a fill comes ahead of the first block it reads.

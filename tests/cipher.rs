@@ -5842,9 +5842,9 @@ fn a_rewrap_writes_over_the_marker_it_read_and_no_other() {
 /// (`StoreCipher::merges_beside_cache`, `pager::Stream`) decrypts them into a
 /// buffer of its own and fills nothing of them into the cache, where the
 /// same merge through the cache fills every chunk of them; and the store
-/// reads as itself after either. Nor does one of a store whose cache has the
-/// least its room leaves it, which nothing tells to: a stated memory of the
-/// floor's own size. The settle that folds the fifth round's
+/// reads as itself after either. Nor does one of a store whose cache is given
+/// what others leave of a stated memory, which nothing tells to, where the
+/// inputs do not fit it. The settle that folds the fifth round's
 /// piece is the merge; what else it reads (the seal's landing, the
 /// indexes) is the same in both.
 #[test]

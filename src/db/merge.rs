@@ -356,9 +356,8 @@ pub(super) trait MergeRest: Copy {
     fn unheld<T>(self, wait: impl FnOnce() -> T) -> T;
 
     /// The input at `path`: a plain store's mapping; under a cipher, read
-    /// beside the store's cache under the hold where the store's cipher
-    /// says so (`StoreCipher::merges_beside_cache`, `pager::Stream`), else
-    /// the cache's view.
+    /// beside the store's cache under the hold where the hold says so
+    /// (`pager::Hold::beside`, `pager::Stream`), else the cache's view.
     fn open_input(self, path: &Path) -> Result<MmapBytes>;
 }
 
@@ -395,11 +394,7 @@ impl MergeRest for &pager::Hold {
     }
 
     fn open_input(self, path: &Path) -> Result<MmapBytes> {
-        if self.beside() {
-            vault::stream(path, self)
-        } else {
-            vault::map(path)
-        }
+        vault::stream(path, self)
     }
 
     fn unheld<T>(self, wait: impl FnOnce() -> T) -> T {
@@ -860,6 +855,17 @@ pub(super) fn merge_ranks<R: MergeRest>(
                 .binary_search_by_key(&w, |&(j, _)| j)
                 .unwrap_or_else(|at| at);
             tied.insert(at, (w, 0));
+            if joins.live.len() >= ordered_from() {
+                return ordered_ranks(
+                    Ordered::from(joins, |a, b| cur[a].cmp(&cur[b])),
+                    Walk { rank, steps },
+                    &first,
+                    cur,
+                    key,
+                    rest,
+                    f,
+                );
+            }
         }
         let Some(k) = min else {
             return Ok(());
@@ -870,6 +876,174 @@ pub(super) fn merge_ranks<R: MergeRest>(
             cur[i] = key(i, rank[i])?;
             if cur[i].is_none() {
                 joins.leave(i);
+            }
+        }
+    }
+}
+
+/// The inputs in a merge's walk at once (`MergeJoins::live`) from which it
+/// keeps them in the order of their keys (`Ordered`) to its end, where a
+/// walk of fewer compares them all at each key. Asked as an input joins,
+/// and at no key. Where the clock has the ordered walk ahead and not where
+/// its count of instructions first is (`the_two_walks_by_the_clock`).
+pub(super) const ORDERED: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's: this thread's `ORDERED`, and the walks it handed over.
+    pub(super) static ORDERED_HERE: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((ORDERED, 0)) };
+}
+
+/// `ORDERED`, or a test's own.
+fn ordered_from() -> usize {
+    #[cfg(test)]
+    return ORDERED_HERE.get().0;
+    #[cfg(not(test))]
+    ORDERED
+}
+
+/// The inputs a walk of many has reached and that are not spent, by the key
+/// each stands at and then by input order, the least last: the next key's
+/// inputs are at the end, oldest first, and an input that goes on is put
+/// back by a search of the others' keys.
+struct Ordered {
+    /// `MergeJoins::waiting`.
+    waiting: Vec<usize>,
+    live: Vec<usize>,
+}
+
+impl Ordered {
+    /// The inputs of a walk that compared them all, each of the live put in
+    /// its place.
+    fn from(joins: MergeJoins, cmp: impl Fn(usize, usize) -> std::cmp::Ordering + Copy) -> Ordered {
+        #[cfg(test)]
+        ORDERED_HERE.set((ORDERED_HERE.get().0, ORDERED_HERE.get().1 + 1));
+        let mut o = Ordered {
+            live: Vec::with_capacity(joins.live.len() + joins.waiting.len()),
+            waiting: joins.waiting,
+        };
+        joins.live.into_iter().for_each(|i| o.put(i, cmp));
+        o
+    }
+
+    /// Input `i` among the live, by its key as `cmp` orders the inputs'.
+    fn put(&mut self, i: usize, cmp: impl Fn(usize, usize) -> std::cmp::Ordering) {
+        let before = |&j: &usize| cmp(j, i).then(j.cmp(&i)).is_gt();
+        let at = self.live.partition_point(before);
+        self.live.insert(at, i);
+    }
+
+    /// The input to join next, where the walk has reached its first key:
+    /// where no live input stands at a lesser one, as `cmp` orders the first
+    /// key of its first input against the key its second stands at.
+    fn join(&mut self, cmp: impl Fn(usize, usize) -> std::cmp::Ordering) -> Option<usize> {
+        let w = *self.waiting.last()?;
+        if self.live.last().is_some_and(|&m| cmp(w, m).is_gt()) {
+            return None;
+        }
+        self.waiting.pop()
+    }
+
+    /// The live input that stands at the least key, the oldest of them,
+    /// taken out, where `at` says it stands at the key asked for.
+    fn take(&mut self, at: impl Fn(usize) -> bool) -> Option<usize> {
+        self.live.pop_if(|i| at(*i))
+    }
+}
+
+/// Where a walk stands as it is handed on: each input's rank, and the steps
+/// it has made.
+struct Walk {
+    rank: Vec<usize>,
+    steps: usize,
+}
+
+/// `merge_ranks` from where `ORDERED` inputs are in the walk, between two
+/// steps: what it holds handed on.
+fn ordered_ranks<'a, R: MergeRest>(
+    mut joins: Ordered,
+    Walk {
+        mut rank,
+        mut steps,
+    }: Walk,
+    first: &[Vec<u8>],
+    mut cur: Vec<Option<&'a [u8]>>,
+    key: impl Fn(usize, usize) -> Result<Option<&'a [u8]>>,
+    rest: R,
+    mut f: impl FnMut(&[u8], &[(usize, usize)]) -> Result<()>,
+) -> Result<()> {
+    let mut tied: Vec<(usize, usize)> = Vec::with_capacity(first.len());
+    loop {
+        steps += 1;
+        if rest.step(steps) {
+            for &i in joins.live.iter().chain(tied.iter().map(|(i, _)| i)) {
+                cur[i] = key(i, rank[i])?;
+            }
+        }
+        // The inputs the step before took on go back here and not there:
+        // each is compared with the others' keys, which `f` may have let go
+        // of (`MergeRest::unheld`) and the rest above asks for again.
+        for (i, _) in tied.drain(..) {
+            if cur[i].is_some() {
+                joins.put(i, |a, b| cur[a].cmp(&cur[b]));
+            }
+        }
+        while let Some(w) = joins.join(|w, m| Some(first[w].as_slice()).cmp(&cur[m])) {
+            cur[w] = key(w, 0)?;
+            if cur[w].is_none() {
+                return Err(err("segment key walk: a waiting input with no key"));
+            }
+            joins.put(w, |a, b| cur[a].cmp(&cur[b]));
+        }
+        let Some((m, k)) = joins.take(|_| true).and_then(|m| Some((m, cur[m]?))) else {
+            return Ok(());
+        };
+        tied.push((m, rank[m]));
+        while let Some(i) = joins.take(|i| cur[i] == Some(k)) {
+            tied.push((i, rank[i]));
+        }
+        f(k, &tied)?;
+        for &(i, _) in &tied {
+            rank[i] += 1;
+            cur[i] = key(i, rank[i])?;
+        }
+    }
+}
+
+/// `merge_keys` from where `ORDERED` inputs are in the walk, as
+/// `ordered_ranks` is of `merge_ranks`.
+fn ordered_keys<R: MergeRest>(
+    mut joins: Ordered,
+    Walk {
+        mut rank,
+        mut steps,
+    }: Walk,
+    mut bufs: Vec<Vec<u8>>,
+    fill: impl Fn(usize, usize, &mut Vec<u8>) -> Result<bool>,
+    rest: R,
+    mut f: impl FnMut(&[u8], &[(usize, usize)]) -> Result<()>,
+) -> Result<()> {
+    let mut tied: Vec<(usize, usize)> = Vec::with_capacity(bufs.len());
+    loop {
+        steps += 1;
+        let _ = rest.step(steps);
+        while let Some(w) = joins.join(|w, m| bufs[w].cmp(&bufs[m])) {
+            joins.put(w, |a, b| bufs[a].cmp(&bufs[b]));
+        }
+        let Some(m) = joins.take(|_| true) else {
+            return Ok(());
+        };
+        tied.clear();
+        tied.push((m, rank[m]));
+        while let Some(i) = joins.take(|i| bufs[i] == bufs[m]) {
+            tied.push((i, rank[i]));
+        }
+        f(&bufs[m], &tied)?;
+        for &(i, _) in &tied {
+            rank[i] += 1;
+            if fill(i, rank[i], &mut bufs[i])? {
+                joins.put(i, |a, b| bufs[a].cmp(&bufs[b]));
             }
         }
     }
@@ -1021,6 +1195,16 @@ pub(super) fn merge_keys<R: MergeRest>(
                 .binary_search_by_key(&w, |&(j, _)| j)
                 .unwrap_or_else(|at| at);
             tied.insert(at, (w, 0));
+            if joins.live.len() >= ordered_from() {
+                return ordered_keys(
+                    Ordered::from(joins, |a, b| bufs[a].cmp(&bufs[b])),
+                    Walk { rank, steps },
+                    bufs,
+                    fill,
+                    rest,
+                    f,
+                );
+            }
         }
         let Some(m) = min else {
             return Ok(());

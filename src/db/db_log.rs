@@ -909,7 +909,11 @@ impl Db {
         }
         // Marked on the way to its top (`blocks::Charge::set_room`): the
         // room read again, which moves the mark on or finds the top here.
-        if !mem.charge.spent() && mem.charge.marked() {
+        // And at the top, where the reading is the store's own counts: the
+        // top may be short by a table a landing replaced that a scan still
+        // held, and has let go of since.
+        let spent = mem.charge.spent();
+        if (!spent && mem.charge.marked()) || (spent && self.opts.memory_budget.is_some()) {
             room_reread(
                 &self.opts,
                 &self.shared,
@@ -920,7 +924,10 @@ impl Db {
         mem.charge.asked();
         let due = mem.charge.spent() || mem.doubling_passes_top(|slots| slots / 16);
         // Asked again for a seal that waits, and for a doubling further off:
-        // counted at the next commit, which reads nothing for it.
+        // counted at the next commit, which reads no file for it. Under a
+        // stated memory a table at its top whose seal waits is read the
+        // room again at each, off the store's counts and its segments'
+        // lengths.
         if due || mem.doubling_passes_top(|_| SLAB_BLOCK) {
             mem.charge.ask();
         }

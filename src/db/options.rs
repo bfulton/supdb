@@ -3625,16 +3625,16 @@ impl Options {
         // And a table replaced that a pin still holds, with its copy: it is
         // none of the three either, and stands until the pin goes.
         let (replaced, copies) = standing.replaced(tables as usize, copies);
-        let mut copies = copies as u64;
-        // And the copy the next seal will make, taken as the largest one
-        // made so far, while fewer than two stand: the kept table's and
+        // And the copy the next seal will make, of the live table at the top
+        // this gives it, while fewer than two stand: the kept table's and
         // the frozen one's are the most that do, one frozen table standing
         // at a time in reach (`Db::frozen_room`). A top given with one
         // copy standing was given the room the next took half a second
         // later, in the full rewrite of thirty million keys under 332 MiB.
-        if kept.copies_n.load(AtomicOrdering::Relaxed) < 2 {
-            copies = copies.saturating_add(kept.copy_most.load(AtomicOrdering::Relaxed) as u64);
-        }
+        let coming = match kept.copies_n.load(AtomicOrdering::Relaxed) {
+            0 | 1 => kept.copy_share.load(AtomicOrdering::Relaxed),
+            _ => 0,
+        };
         let unread = || {
             kept.unread();
             usize::MAX
@@ -3694,9 +3694,11 @@ impl Options {
         let room = limit
             .saturating_sub(held)
             .saturating_sub(back)
-            .saturating_sub(copies)
+            .saturating_sub(copies as u64)
             .saturating_sub(replaced as u64);
-        let top = usize::try_from(room / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX - 1);
+        let parts = (TABLES_AT_THE_FLOORS * COPY_WHOLE).saturating_add(coming);
+        let top = u128::from(room) * u128::from(COPY_WHOLE) / u128::from(parts);
+        let top = usize::try_from(top).unwrap_or(usize::MAX - 1);
         kept.read(top, reserve, back);
         let part = self.memory_budget.map_or(0, zselect::stated_least);
         let each = self.inject().map_or(0, |i| i.room_piece());
