@@ -3060,6 +3060,126 @@ fn an_empty_run_the_open_removes_stays_gone() {
     }
 }
 
+/// The file by which an open notes a run it took, with the run's first key in
+/// it (`Db::write_cov`), is whole or not there. A power cut inside the open
+/// that wrote it once left it under its name with zeros for the key; the
+/// next open then held every delete of the log's from before the run to be
+/// one of a key past the run's first, and passed it over, and the keys those
+/// had deleted or replaced read as before. The open of a store killed with
+/// such a run behind such deletes, cut before each of its steps, dropped and
+/// torn: every open after reads what the store held. And a file an older
+/// release's open left so is not believed.
+#[test]
+fn a_run_noted_by_an_open_cut_short_brings_no_deleted_key_back() {
+    let opts = Options {
+        // The deletes in the log at every open, and not in a segment.
+        seal_bytes: 1 << 20,
+        ..every(u32::MAX)
+    };
+    let d = scratch("cut-range");
+    let s = cutfs::watch(&[&d]);
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut held = std::collections::BTreeMap::new();
+    let key = |i: usize| format!("k{i:04}").into_bytes();
+    // Out of order, so that they go through the log.
+    for i in (0..20).rev() {
+        db.put(&key(i), b"first");
+        held.insert(key(i), vec![b"first".to_vec()]);
+    }
+    db.commit().unwrap();
+    for i in 0..15 {
+        if i % 3 == 0 {
+            db.delete(&key(i));
+            held.remove(&key(i));
+        } else {
+            db.put(&key(i), b"second");
+            held.insert(key(i), vec![b"second".to_vec()]);
+        }
+    }
+    db.commit().unwrap();
+    // A run begins over no other write of the live table's: this one's
+    // records stay in the log, their seal not landed.
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    for i in 20..60 {
+        db.append(&key(i), b"run");
+        held.insert(key(i), vec![b"run".to_vec()]);
+        db.commit().unwrap();
+    }
+    assert!(db.live_ordered(), "premise: the last of them in a run");
+    db.crash();
+    let found = files_of(&d);
+    assert!(
+        found.iter().any(|(n, _)| n.starts_with("direct-")) && held.len() == 55,
+        "premise: a run behind the log: {:?}",
+        names(&d)
+    );
+    let reads = |what: &str| {
+        let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{what}: refused: {e}"));
+        let mut got = std::collections::BTreeMap::new();
+        for i in 0..60 {
+            let v = read_vec(&db, &key(i));
+            if !v.is_empty() {
+                got.insert(key(i), v);
+            }
+        }
+        assert!(got == held, "{what}: {:?}", names(&d));
+        let dropped = db.seal_waits().stale_deletes;
+        assert_eq!(dropped, 0, "{what}: a delete held to be older than the run");
+        db.crash();
+    };
+    let lay_again = || {
+        s.restore(Mode::Drop);
+        lay(&d, &found);
+        s.restore(Mode::Drop);
+    };
+    lay_again();
+    let before = s.steps();
+    drop(Db::open(&d, opts.clone()).unwrap());
+    let total = s.steps() - before;
+    lay_again();
+    reads("no cut");
+    let noted: Vec<String> = names(&d)
+        .into_iter()
+        .filter(|n| n.starts_with("cov-"))
+        .collect();
+    assert_eq!(
+        noted.len(),
+        1,
+        "premise: the run's range noted: {:?}",
+        names(&d)
+    );
+    let mut at_the_note = 0;
+    for at in 1..=total + 1 {
+        for mode in std::iter::once(Mode::Drop).chain((0..6).map(|i| Mode::Tear(at * 131 + i))) {
+            lay_again();
+            s.cut_at(at);
+            let db = Db::open(&d, opts.clone()).unwrap();
+            s.cut_now();
+            let cut = s.cut_step();
+            db.crash();
+            s.restore(mode);
+            at_the_note += usize::from(cut.as_ref().is_some_and(|(_, w)| w.contains("cov-")));
+            reads(&format!("cut before {cut:?}, {mode:?}"));
+        }
+    }
+    assert!(
+        at_the_note >= 14,
+        "premise: cuts at the note's own steps: {at_the_note}"
+    );
+    // As an open of 0.2.0 left it, whose directory's sync took the name and
+    // no sync the bytes.
+    lay_again();
+    reads("the run taken");
+    let path = d.join(&noted[0]);
+    let first = std::fs::read(&path).unwrap();
+    assert_eq!(first, key(20), "premise: the run's first key");
+    std::fs::write(&path, vec![0; first.len()]).unwrap();
+    reads("a note of zeros");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 // -- a reopen that writes, under a cipher ----------------------------------
 
 /// Every file of `d` with its bytes, by name.
@@ -3075,7 +3195,6 @@ fn files_of(d: &Path) -> Vec<(String, Vec<u8>)> {
 
 /// `d` made to hold exactly `files`, each synced and the names with them:
 /// what the layer takes as on the device.
-#[cfg(feature = "cipher")]
 fn lay(d: &Path, files: &[(String, Vec<u8>)]) {
     use std::io::Write;
     for e in std::fs::read_dir(d).unwrap().flatten() {

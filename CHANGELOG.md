@@ -51,6 +51,11 @@ the open, and refuses a newer one by its version.
 - A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
   raised that far, reads back from a store opened under
   `KeyCheck::AtFirstRead`, where it read as absent.
+- A scan under `Isolation::Dirty` could answer without writes made around the
+  end of a seal, until the store's next commit.
+- A power cut during the `open` of a store that was killed while appending
+  keys in order could leave keys reading as they had before they were
+  replaced or deleted, where those writes had not reached a segment yet.
 
 ## 0.1.0 (2026-12-03)
 

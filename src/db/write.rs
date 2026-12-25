@@ -621,17 +621,40 @@ impl Db {
     /// The range `[a, b)` a run this open took holds noted (`cov_name`),
     /// with the run's first key in the file: the next open reads the run's
     /// place from it where the temp name is gone, for the replay's order of
-    /// a delete before the run (`Db::open`, `stale_deletes`).
+    /// a delete before the run (`Db::open`, `stale_deletes`). Whole on the
+    /// device before it has its name: a power cut leaves zeros where bytes
+    /// no sync covered would be, and by a key of zeros every delete before
+    /// the run was one the replay drops, so that what those had taken out
+    /// read again.
     pub(super) fn write_cov(dir: &Path, a: u64, b: u64, first: &[u8]) -> Result<()> {
         if a < b {
-            let mut f = vault::create(dir.join(Db::cov_name(a, b)))?;
+            let name = Db::cov_name(a, b);
+            let tmp = dir.join(format!("{name}.tmp"));
+            let mut f = vault::create(&tmp)?;
             if !first.is_empty() {
                 f.write_all(first)?;
                 f.sync_data()?;
             }
+            drop(f);
+            vault::rename(&tmp, dir.join(name))?;
             vault::sync_dir(dir)?;
         }
         Ok(())
+    }
+
+    /// The run's first key as its range's file holds it (`write_cov`), and
+    /// none where the file holds none, or a key that a power cut may have
+    /// left there: releases to 0.2.0 wrote the key under the file's own
+    /// name, and of a sector that did not reach the device a cut leaves
+    /// zeros. A run whose first key is not known has no delete dropped for
+    /// it, which is right for every store a release wrote: its writer opens
+    /// a run past every key it has deleted.
+    pub(super) fn cov_first(path: &Path) -> Option<Vec<u8>> {
+        const SECTOR: usize = 512;
+        let mut first = Vec::new();
+        vault::open(path).ok()?.read_to_end(&mut first).ok()?;
+        let held = |s: &[u8]| s.iter().any(|&b| b != 0);
+        (!first.is_empty() && first.chunks(SECTOR).all(held)).then_some(first)
     }
 
     /// The run `id` an open recovered, made a piece where it lies and

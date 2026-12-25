@@ -11208,7 +11208,7 @@ fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Bu
             .flatten()
             .and_then(|t| t.trim().parse::<u64>().ok());
         return Some(
-            Budget::of(limit, st.rss.saturating_add(st.rss_huge), st.refaults)
+            Budget::of(limit, st.rss, st.refaults)
                 .with_cache(st.cache)
                 .with_shmem(st.shmem)
                 .with_usage(usage)
@@ -11378,7 +11378,7 @@ mod tests {
                     (None, None) => String::new(),
                 },
                 "/cg/g/memory.stat" => format!(
-                    "rss {anon}\nrss_huge 0\nhierarchical_memory_limit {}\n",
+                    "rss {anon}\nrss_huge {anon}\nhierarchical_memory_limit {}\n",
                     v1?
                 ),
                 "/cg2/g/memory.stat" => {

@@ -2666,6 +2666,14 @@ mod tests {
             keep_bytes: 16 * 4080,
         };
         let e = Encrypted::open_with(SliceBytes(&stored), Toy::new(11), &bound).unwrap();
+        // Page for page: a kernel may hand private memory out by runs of
+        // pages, and then holds the rest of the last run asked for as well.
+        // SAFETY: the mapping lives as long as the reader; no byte changes.
+        let rc = unsafe {
+            let map = &e.kept.as_ref().unwrap().map;
+            libc::madvise(map.as_mut_ptr().cast(), map.len(), libc::MADV_NOHUGEPAGE)
+        };
+        assert_eq!(rc, 0);
         assert!(
             e.slice_at(0, p.len()).is_none(),
             "the whole object is past the bound"

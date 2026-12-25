@@ -460,7 +460,7 @@ impl Db {
                 forms_moved: std::sync::atomic::AtomicBool::new(false),
                 snap: AtomicPtr::new(std::ptr::null_mut()),
                 reader_scans: AtomicU64::new(0),
-                forms_at: AtomicUsize::new(usize::MAX),
+                forms_at: AtomicUsize::new(FORMS_NOWHERE),
                 forms_complete: std::sync::atomic::AtomicBool::new(false),
                 scans: AtomicU64::new(0),
                 forms_bytes: AtomicUsize::new(0),
@@ -1412,7 +1412,10 @@ impl Db {
             .iter()
             .filter(|n| !live.contains(n))
             .chain(listed.iter().filter(|n| {
-                (n.starts_with("compact-") || n.starts_with("seal-")) && n.ends_with(".tmp")
+                ["compact-", "seal-", "cov-"]
+                    .iter()
+                    .any(|p| n.starts_with(p))
+                    && n.ends_with(".tmp")
             }))
             .map(|n| dir.join(n))
             .chain(
@@ -1615,13 +1618,7 @@ impl Db {
                 if b <= sealed {
                     let _ = vault::remove_file(dir.join(&name));
                 } else {
-                    // The run's first key, where the open that took it
-                    // wrote one; a range noted before it did is empty.
-                    let mut first = Vec::new();
-                    if let Ok(mut f) = vault::open(dir.join(&name)) {
-                        let _ = f.read_to_end(&mut first);
-                    }
-                    if !first.is_empty() {
+                    if let Some(first) = Db::cov_first(&dir.join(&name)) {
                         run_firsts.push((a, first));
                     }
                     covs.push((a, b));
@@ -2585,7 +2582,7 @@ impl Db {
             forms_moved: std::sync::atomic::AtomicBool::new(false),
             snap: AtomicPtr::new(std::ptr::null_mut()),
             reader_scans: AtomicU64::new(0),
-            forms_at: AtomicUsize::new(usize::MAX),
+            forms_at: AtomicUsize::new(FORMS_NOWHERE),
             forms_complete: std::sync::atomic::AtomicBool::new(false),
             scans: AtomicU64::new(0),
             forms_bytes: AtomicUsize::new(0),

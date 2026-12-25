@@ -15,7 +15,7 @@
 
 mod common;
 use common::{kv, vf};
-use supdb::{Db, Isolation, Options, Reader};
+use supdb::{Db, Isolation, Options, Reader, SyncPolicy, Upkeep};
 
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
@@ -648,6 +648,87 @@ fn a_handle_set_back_from_dirty_reads_no_staged_write() {
             db.commit().expect("commit");
             same(&all.plain(&r), &dirty, &format!("{what}: committed"));
         }
+    }
+}
+
+/// A scan under `Dirty` right after a seal has landed, by a handle claimed
+/// before and by one claimed after: it reads the write staged since the
+/// landing, and it reads what a burst of commits before the landing wrote.
+///
+/// A landing carries the forms published for the handles into the state it
+/// publishes, where nothing vouches for them before the writer's next
+/// commit (`State::forms_at`). The position that says so was the one a read
+/// under `Dirty` reads to, so such a scan took them for the blocks, and
+/// answered neither.
+#[test]
+fn a_dirty_scan_past_a_landing_reads_to_the_logs_end() {
+    let all = Call::Scan(b"".to_vec(), usize::MAX);
+    for burst in [false, true] {
+        let what = format!("burst {burst}");
+        let d = common::scratch("handle-dirty-landing");
+        let mut db = Db::create(
+            &d,
+            Options {
+                sync: SyncPolicy::EveryN(u32::MAX),
+                seal_bytes: 1 << 30,
+                partition_bytes: Some(16 << 10),
+                // Each commit files its writes itself, or files none.
+                upkeep: Upkeep::Inline,
+                ..common::options()
+            },
+        )
+        .expect("create");
+        let mut held = std::collections::BTreeMap::new();
+        for i in 0..2_000 {
+            db.append(&key(i), b"sealed");
+            held.insert(key(i), b"sealed".to_vec());
+        }
+        db.commit().expect("commit");
+        db.flush().expect("flush");
+        db.settle().expect("settle");
+        for i in (0..2_000).step_by(3) {
+            db.put(&key(i), b"landing");
+            held.insert(key(i), b"landing".to_vec());
+        }
+        db.commit().expect("commit");
+        db.hold_seal_landing(true);
+        db.seal().expect("seal");
+        // The writer's scan makes the forms, and a handle claimed after it
+        // has them published.
+        all.plain(&db);
+        let before = db.reader().expect("a handle");
+        before.set_isolation(Isolation::Dirty);
+        all.plain(&before);
+        if burst {
+            for i in 0..8_000 {
+                let v = format!("burst {}", i / 2_000).into_bytes();
+                db.put(&key(i % 2_000), &v);
+                held.insert(key(i % 2_000), v);
+                if i % 100 == 99 {
+                    db.commit().expect("commit");
+                }
+            }
+        }
+        db.hold_seal_landing(false);
+        common::wait_for("the seal's landing", || db.frozen_tables() == 0);
+        // The premise: published forms, and no commit they are current to.
+        let (forms, ..) = db.canonical_forms();
+        assert!(forms > 0, "{what}: no form was carried");
+        assert_eq!(db.forms_position(), usize::MAX, "{what}: vouched for");
+        if !burst {
+            db.put(&key(6), b"staged");
+            held.insert(key(6), b"staged".to_vec());
+        }
+        let want = Answer::Scan(held.len(), held.into_iter().collect());
+        same(
+            &all.plain(&before),
+            &want,
+            &format!("{what}: claimed before"),
+        );
+        // A claim over nothing staged publishes the forms again.
+        let after = db.reader().expect("a handle");
+        after.set_isolation(Isolation::Dirty);
+        same(&all.plain(&after), &want, &format!("{what}: claimed after"));
     }
 }
 

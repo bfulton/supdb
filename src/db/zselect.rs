@@ -2847,13 +2847,13 @@ pub fn parse_mount(text: &str, kind: &str) -> Option<String> {
 }
 
 /// What a v1 group's `memory.stat` says: the limit in effect through the
-/// hierarchy, the anonymous memory (`rss` and `rss_huge`) and the file
-/// refaults, each `None` where the key is absent.
+/// hierarchy, the anonymous memory (`rss`, in which the huge pages are that
+/// `rss_huge` names again) and the file refaults, each `None` where the key
+/// is absent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatV1 {
     pub limit: Option<u64>,
     pub rss: u64,
-    pub rss_huge: u64,
     pub refaults: Option<u64>,
     /// The page cache the group holds (`cache`), `None` where absent.
     pub cache: Option<u64>,
@@ -2872,7 +2872,6 @@ pub fn parse_stat_v1(text: &str) -> StatV1 {
         match k {
             "hierarchical_memory_limit" => s.limit = Some(v),
             "rss" => s.rss = v,
-            "rss_huge" => s.rss_huge = v,
             "cache" => s.cache = Some(v),
             "shmem" => s.shmem = Some(v),
             "workingset_refault_file" | "workingset_refault" => s.refaults = Some(v),
@@ -3099,14 +3098,13 @@ mod tests {
             Some("/sys/fs/cgroup/unified")
         );
         assert_eq!(parse_mount("none /x tmpfs rw 0 0\n", "cgroup"), None);
-        let stat = "cache 1024\nrss 2048\nrss_huge 4096\nshmem 512\nmapped_file 7\n\
+        let stat = "cache 1024\nrss 4096\nrss_huge 2048\nshmem 512\nmapped_file 7\n\
                     workingset_refault_file 99\nhierarchical_memory_limit 1073741824\n";
         assert_eq!(
             parse_stat_v1(stat),
             StatV1 {
                 limit: Some(1 << 30),
-                rss: 2048,
-                rss_huge: 4096,
+                rss: 4096,
                 refaults: Some(99),
                 cache: Some(1024),
                 shmem: Some(512),

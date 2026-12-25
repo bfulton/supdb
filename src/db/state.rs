@@ -254,7 +254,7 @@ pub(super) struct State {
     /// writer commits several times before a handle reads again.
     pub(super) reader_scans: AtomicU64,
     /// The write log position every canonical form is
-    /// current to, `usize::MAX` while the table is not maintained.
+    /// current to, `FORMS_NOWHERE` while the table is not maintained.
     pub(super) forms_at: AtomicUsize,
     /// Whether every block an unsealed key overlays has a
     /// canonical form, so a null slot is a clean block.
@@ -273,6 +273,13 @@ pub(super) struct State {
     pub(super) scans: AtomicU64,
     pub(super) forms_bytes: AtomicUsize,
 }
+
+/// The forms' position while nothing vouches for them (`State::forms_at`):
+/// no reader's. A commit's is a length of the write log, and a handle under
+/// `Isolation::Dirty` reads to `usize::MAX`, which this was once too: a scan
+/// under `Dirty` then took the forms a landing had carried as current to
+/// all it read, and answered without the writes they lacked.
+pub(super) const FORMS_NOWHERE: usize = usize::MAX - 1;
 
 /// What a reader takes for a published form newer than the position it
 /// reads at: a wide mark, which every reader of a slot builds its own for.
