@@ -4973,7 +4973,7 @@ impl Reader {
         }
         let now = zfile::thread_major_faults();
         #[cfg(test)]
-        let now = now.map(|n| n + super::handle_settles::faults_added());
+        let now = Some(now.unwrap_or(0) + super::handle_settles::faults_added());
         match (*first, now) {
             (Some(a), Some(b)) if b.saturating_sub(a) >= HANDLE_FAULTS_MOST => {
                 self.fs().exact_left.set(HANDLE_EXACT_MOST);
