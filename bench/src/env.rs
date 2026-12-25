@@ -780,6 +780,14 @@ fn cpu_and_memory() -> (String, usize, u64) {
     )
 }
 
+/// The machine's memory in bytes, or an error where the host does not say.
+pub fn memory_bytes() -> Result<u64, String> {
+    match cpu_and_memory().2 {
+        0 => Err("this host does not say its memory".to_string()),
+        kib => Ok(kib * 1024),
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 fn kernel() -> String {
     trimmed("/proc/sys/kernel/osrelease").unwrap_or_default()
