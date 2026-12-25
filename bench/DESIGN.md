@@ -925,13 +925,13 @@ processor's reads so there, and what is the engine's reads so on each.
 - **Where memory lies** is another in every run too, and on both sides alike. A
   block lies where the ones before it left off, so a build has each at one
   place of its page run after run, and the next, which keeps a field more or
-  is started by a longer path, has it at another: commits that changed nothing
-  a read runs were level, three and seven in a hundred slower at point reads
-  on one CPU model. So both sides are started by paths of one length, and each
-  gives up a block of every heap before it does anything, as long as the run
-  says (`duet::scatter`), which moves what comes after by up to a page. To
-  sample a layout as one samples a rate is Curtsinger and Berger's,
-  *Stabilizer* (2013).
+  is started by a longer path, has it at another, and can read slower for that
+  alone. So both sides are started by paths of one length, and each gives up a
+  block of every heap before it does anything, as long as the run says
+  (`duet::scatter`), which moves what is carved from the heap after it by up to
+  a page. A block the allocator maps on its own is at one place of its page in
+  every run. To sample a layout as one samples a rate is Curtsinger and
+  Berger's, *Stabilizer* (2013).
 - **The verdict** is read after 8, 12, 18, 27 and 40 runs, by Student's t over
   the runs' log ratios: slower at one in a hundred thousand and by two in a
   hundred at least, or not slower by three in a hundred at one in a hundred.
@@ -950,10 +950,18 @@ processor's reads so there, and what is the engine's reads so on each.
   does not cut a second sitting while no test has failed.
   A rate that is neither is run again, and after 40 is printed as not
   settled: a loss of three in a hundred was not ruled out. That fails
-  nothing. A rate that reads slower on code that did not move is deleted.
-- **Counts** are judged beside the rates and are the same at every run of one
-  build: the bytes a load hands to the files and those it leaves there, and
-  the bytes an open reads and replays. One that grew by a hundredth is the
+  nothing. Where its runs are of two shapes or more it is printed with how many
+  are of each. The first sitting goes on until each of its rates is slower, not
+  slower or not settled, so that one slower by luck hides no other. A cell that
+  one side has no value for in a run is not measured in it, and one that a
+  build alone lacks run after run is a run that did not compare the two, exit
+  2. A rate that reads slower on code that did not move is deleted.
+- **Counts** are judged beside the rates, and one build's runs agree on each
+  to within a hundredth: the bytes a load hands to the files and those it
+  leaves there, and the bytes an open reads and replays. The log an open
+  replays is the one that follows time: the writer is killed once its last
+  batch is acknowledged, and a seal that is landing then has its log replayed
+  in one run and not in the next. One that grew by a hundredth is the
   change's. One that was not the same at every run is the change's by the
   signs, clear where no run or no more than half of them grew by a hundredth,
   and otherwise not settled, as a rate is. What that can see is a matter of how
