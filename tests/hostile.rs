@@ -575,6 +575,42 @@ fn a_scan_is_refused_at_a_record_that_runs_on_into_the_next() {
     }
 }
 
+/// A run of values of one width that says it has bytes and no value, values
+/// and no byte, or neither, in both shapes of a record: a scan is refused
+/// there and hands out nothing of it.
+#[test]
+fn a_scan_is_refused_at_a_run_with_no_byte_or_no_value() {
+    for len in [60usize, 20_000] {
+        let m: Model = (0..3)
+            .map(|i| (vec![b'a' + i], vec![vec![7u8; len]]))
+            .collect();
+        let good = written("hostile-run-of-none", &m, 40_000, |_| ());
+        let (at, e_at) = record_at(&good, 1);
+        let compact = good[at + 2..at + 4] == 0x8000u16.to_le_bytes();
+        assert_eq!(compact, len == 60, "premise: the record's shape");
+        for (bytes, count) in [(0, 1), (0, 0), (len, 0)] {
+            let mut b = good.clone();
+            if compact {
+                b[e_at..e_at + 2].copy_from_slice(&(bytes as u16).to_le_bytes());
+                b[e_at + 2..e_at + 4].copy_from_slice(&(0x4000u16 | count).to_le_bytes());
+            } else {
+                let count = supdb::index::Ext::FIXED | u32::from(count);
+                b[e_at + 8..e_at + 12].copy_from_slice(&(bytes as u32).to_le_bytes());
+                b[e_at + 16..e_at + 20].copy_from_slice(&count.to_le_bytes());
+            }
+            forge_row(&mut b);
+            let blob = Blob::open(SliceBytes(&b)).unwrap();
+            for (from, before) in [(0, 1), (1, 0)] {
+                let mut n = 0;
+                let r = blob.scan_at(from, 3, kv(&mut |_, _| n += 1));
+                let what = format!("{len} as {count} values of {bytes} bytes, from {from}");
+                assert!(r.is_err(), "{what}: {r:?}");
+                assert_eq!(n, before, "{what}");
+            }
+        }
+    }
+}
+
 /// Two rows of the block table that name the same bytes are two blocks to a
 /// walk that holds what it hands out apart by block and offset: every read
 /// that touches either is refused, by whichever reader, and the other blocks
