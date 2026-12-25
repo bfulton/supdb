@@ -5276,19 +5276,18 @@ impl Maint {
     }
 
     /// The limit's look of a store whose form is not the controller's to
-    /// choose, and which has no tick: at a landing, once a second at most, a reading being half a dozen small files.
+    /// choose, and which has no tick: at a landing, once a second at most
+    /// and none in the second after the open's own reading, a reading being
+    /// half a dozen small files.
     pub(super) fn limit_look(&mut self) {
         if self.z_auto || self.opts.memory_budget.is_some() {
             return;
         }
         let now = std::time::Instant::now();
-        if self
-            .limit_looked
-            .is_some_and(|t| now.duration_since(t) < zselect::S1_PERIOD)
-        {
+        if now.duration_since(self.limit_looked) < zselect::S1_PERIOD {
             return;
         }
-        self.limit_looked = Some(now);
+        self.limit_looked = now;
         let platform = self.shared.budget_of(&self.opts, zfile::Usage::Read);
         self.limit_note(platform.as_ref());
     }

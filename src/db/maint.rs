@@ -1261,6 +1261,7 @@ impl Maint {
                 .slot_watching
                 .fetch_or(SLOT_TOLD_ONE, AtomicOrdering::AcqRel);
         }
+        let now = std::time::Instant::now();
         Ok(Maint {
             r,
             dir: dir.to_path_buf(),
@@ -1314,7 +1315,8 @@ impl Maint {
                 sel
             },
             z_auto,
-            limit_looked: None,
+            // By the open, whose reading sized the store (`Platform`).
+            limit_looked: now,
             z_trace: switch!("SUPDB_ZPAGES_TRACE"),
             merge_trace: switch!("SUPDB_MERGE_TRACE"),
             plan_marks: [0.0; 4],
@@ -1328,7 +1330,7 @@ impl Maint {
             trim_last: None,
             floor_look: false,
             z_last_collect: None,
-            z_epoch: std::time::Instant::now(),
+            z_epoch: now,
             z_last_step: None,
             z_last_s1: None,
             z_refaults: None,
