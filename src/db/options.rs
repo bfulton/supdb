@@ -1734,11 +1734,16 @@ pub struct Options {
     pub held_bursts_lend: bool,
     /// A syncing commit's batch of a burst lent and paced, within this
     /// share of the store's keys in basis points, while the store is in
-    /// core: the
-    /// commit returns, after its fsync, once the upkeep thread trails by
-    /// at most the share or the batch, whichever is larger, or by at most
-    /// four of these once it has waited fifty milliseconds. A syncing
-    /// commit lends every batch, since the thread works through the
+    /// core: the commit returns, after its fsync, once the upkeep thread
+    /// trails by at most the share or the batch, whichever is larger, or by
+    /// at most four of these once it has waited fifty milliseconds. In all
+    /// the commits are held for one second and a quarter of the time and no
+    /// more, so that a writer beside a handle that never stops scanning is
+    /// not held for as long as the thread files: three passes over three
+    /// million keys under 1,024 MiB take 20-21 s where they took 69-114, and
+    /// where the values are all alike 25-56 s for 41-120, the scans beside
+    /// them then reading 5-6 million entries/s for 8-19. A syncing commit
+    /// lends every batch, since the thread works through the
     /// fsync, and nothing bounded how far it trailed, so the first scan
     /// after the lag sweep's full rewrite at three million keys met the
     /// burst's last stretch unfiled: it waited up to 40 ms for the thread's

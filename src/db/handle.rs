@@ -1459,6 +1459,8 @@ pub struct Db {
     pub(super) unscanned: Unscanned,
     /// The runs of commits between scans.
     pub(super) pace_runs: PaceRuns,
+    /// What the pace may still hold the writer.
+    pub(super) pace_left: PaceLeft,
     /// The pre-writes the log's closed files made and the writer's time on
     /// them (`Wal::ahead_writes`), for `Db::wal_ahead_counts`.
     pub(super) wal_ahead_done: (u64, u64),
@@ -1791,8 +1793,8 @@ pub(super) enum Hand {
     /// Lent, and the commit returns once the thread trails by at most
     /// the first of these many writes, a share of the store's keys: a
     /// burst's batches are filed on the thread's core behind the writer's
-    /// commits. Or after `PACE_WAIT_MOST` by at most the second, which the
-    /// thread is never further behind than by the batch lent last.
+    /// commits. Or after `PACE_WAIT_MOST` by at most the second; and by any
+    /// number, once the pace has held the writer for all it may (`PaceLeft`).
     Pace(u64, u64),
 }
 

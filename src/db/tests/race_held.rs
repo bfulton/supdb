@@ -649,6 +649,70 @@ fn a_paced_commits_wait_has_an_end_until_the_backlog_has_none() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The commits of a writer that never pauses are held for no more in all than
+/// the pace may hold it (`PaceLeft`): with the thread at a stand they go on
+/// from there, further past the thread than any commit waits for it otherwise.
+/// Once all of that time is back a commit waits again, where the thread is
+/// near.
+#[test]
+fn a_writer_that_never_pauses_is_held_for_a_part_of_the_time() {
+    const KEYS: u32 = 20_000;
+    let (d, mut db, h) = paced("pace-part", KEYS, 1, true);
+    db.hold_upkeep_pass(true);
+    let shared = db.shared.clone();
+    let share = u64::from(KEYS) * db.opts.upkeep_pace_syncs_bp as u64 / 10_000;
+    let batch = 200;
+    assert!(share < u64::from(batch), "the premise: {share}");
+    // A wait with no end is given one, past which the test fails.
+    let over = shared.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        Db::set_hold_bit(&over.upkeep_hold_at, 1, false);
+    });
+    let t = std::time::Instant::now();
+    let mut commits = 0;
+    while !db.pace_left.spent {
+        paced_batch(&mut db, KEYS, batch, commits % 100, b'c');
+        db.commit().unwrap();
+        commits += 1;
+        assert!(t.elapsed().as_secs() < 20, "commit {commits} waited");
+    }
+    assert!(t.elapsed() >= PACE_HELD_MOST, "the premise: they waited");
+    let held = || shared.upkeep.held_back.load(AtomicOrdering::Relaxed);
+    let past = u64::from(batch) * PACE_SHARES;
+    let at = held();
+    while db.upkeep_behind() <= past {
+        paced_batch(&mut db, KEYS, batch, commits % 100, b'c');
+        db.commit().unwrap();
+        commits += 1;
+        // Time let by here gives none of it back.
+        db.pace_left.held(PACE_HELD_MOST);
+    }
+    assert_eq!(held(), at, "a commit waited with none of the time left");
+    // All of it back, with the thread still where it stood.
+    let ago = std::time::Instant::now().checked_sub(PACE_HELD_MOST * (PACE_HELD_PART + 1));
+    db.pace_left
+        .since(ago.expect("a clock that has run a while"));
+    paced_batch(&mut db, KEYS, batch, 0, b'c');
+    db.commit().unwrap();
+    assert_eq!(held(), at, "a commit waited for a thread far behind");
+    // And with the thread near.
+    Db::set_hold_bit(&shared.upkeep_hold_at, 1, false);
+    db.settle().unwrap();
+    db.hold_upkeep_pass(true);
+    // One batch may stand unfiled, and two may not.
+    for i in 0..2 {
+        paced_batch(&mut db, KEYS, batch, i, b'd');
+        db.commit().unwrap();
+    }
+    assert!(held() > at, "no commit waits again");
+    db.hold_upkeep_pass(false);
+    assert_eq!(whole_count(&h, b'd'), (KEYS, 2 * batch));
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The bounds a landing leaves (`TableBounds::keep_last`): the last bases',
 /// at the front and none past them, and nothing to keep where the snapshot
 /// has more bases than were walked.

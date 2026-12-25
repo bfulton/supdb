@@ -1142,7 +1142,36 @@ store's keys or by its own batch, whichever is more
 stops only at the compact form's gate. A commit that has waited fifty
 milliseconds returns with at most four times that behind. Where a scan is
 the likelier next operation it waits for the whole of its batch, a small
-one too.
+one too. In all the commits are held for one second and a quarter of the
+time and no more (`PaceLeft`).
+
+A burst over one, ten and a hundred percent of three million keys, behind
+the writer's own scans, is held for up to 0.40, 0.16 and 1.7 s where nothing
+bounds it, and at any of its commits for at most 0.54 s past a quarter of its
+time so far, so the bound lets none of them go: the first scan after the
+full rewrite takes at most 2.1 ms with it and without.
+`pace_probe 3000000 burst DIR` in `bench/`, three runs a side by turns, the
+bound's side at the commit that adds the probe and the other at `92d8ef64d`
+with the probe laid in.
+
+Beside a handle that scans without a pause no burst ends. Three shuffled
+passes over three million keys under a memory limit of 1,024 MiB, no memory
+stated, four runs a side by turns. `eee5b8bca` has the pace without the bound
+and gives it up for the compact form early in the load:
+
+| | `eee5b8bca` | `92d8ef64d`, no bound | the bound |
+|---|---|---|---|
+| values that do not compress, s | 20-23, one killed | 69-114 | 20-21 |
+| of them held, s | 6-8 | 52-80 | 5 |
+| scanned beside, million entries/s | 2-22 | 77-87 | 69-85 |
+| values all alike, s | all four killed | 41-120 | 25-56 |
+| of them held, s | | 19-79 | 5-6 |
+| scanned beside, million entries/s | | 8-19 | 5-6 |
+
+The bound is bought with those scans: where they are short and at random
+places they read about a third of what they did, by the medians.
+`pace_probe 3000000 random DIR` and `alike`, the same commits, each run in a
+memory group of its own.
 
 At three million keys under 1.25 GiB the full rewrite's pass reads 3.29x
 and 2.43x, after ten percent 1.02x and 1.41x, after one percent 1.20x and
