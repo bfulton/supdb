@@ -45,8 +45,10 @@ fn beside(pfns: &[u64], n: usize) -> (usize, usize) {
 }
 
 pub fn look(when: &str) {
-    if std::env::var_os("BENCH_LAYOUT").is_none() {
-        return;
+    match std::env::var("BENCH_LAYOUT").as_deref() {
+        Ok("files") => {}
+        Ok("tasks") => return tasks(when),
+        _ => return,
     }
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
     let mut seen = std::collections::BTreeMap::new();
@@ -161,5 +163,31 @@ pub fn look(when: &str) {
             .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
             .collect::<Vec<_>>()
     );
+    eprint!("{out}");
+}
+
+fn tasks(when: &str) {
+    let mut out = String::new();
+    if let Ok(d) = std::fs::read_dir("/proc/self/task") {
+        for t in d.flatten() {
+            let of = |f: &str| std::fs::read_to_string(t.path().join(f)).unwrap_or_default();
+            let stat = of("stat");
+            let f: Vec<&str> = stat
+                .rsplit(')')
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect();
+            let _ = writeln!(
+                out,
+                "layout {when} task {} sched {} utime {} stime {} minflt {}",
+                of("comm").trim().replace(' ', "_"),
+                of("schedstat").trim(),
+                f.get(11).unwrap_or(&"-"),
+                f.get(12).unwrap_or(&"-"),
+                f.get(7).unwrap_or(&"-")
+            );
+        }
+    }
     eprint!("{out}");
 }
