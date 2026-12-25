@@ -799,3 +799,4 @@ tests/data/couplings.txt	src/db.rs crypt test	89	93	cipher_looks: an open under 
 tests/data/couplings.txt	src/db.rs vault (field or module word) test	1	3	cipher_looks: an open under a cipher takes from its table the names of files that are gone and the names a promotion replaced, held to the table and to what the open read
 tests/data/couplings.txt	src/db.rs vault::tests test	54	56	cipher_looks: an open under a cipher takes from its table the names of files that are gone and the names a promotion replaced, held to the table and to what the open read
 tests/data/couplings.txt	src/db.rs vault/pager method code	31	32	the open asks the vault whether a name it finds takes a file with it (Vault::name_alone), before it checks the store for a removal
+tests/data/couplings.txt	src/db.rs vault::check code	3	4	an open that is to remove a merge's inputs asks the cache for a kept failure before it takes what the merge wrote as read (Seg::check)

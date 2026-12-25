@@ -236,6 +236,7 @@ found. Each row is held by the tests it names, of `tests/cipher.rs`,
 | a byte of the marker | the `open` is refused | `the_marker_refuses_what_is_not_the_store` |
 | a byte of a segment's envelope header | the `open` is refused | `a_changed_version_word_in_a_stores_envelope_is_damage` |
 | a byte of a segment's or ordered index's chunk | the read that first wants it is an error, and so is every read and write after it; where the `open` itself reads an index's chunk, the index is made again from the segment | `a_changed_byte_is_refused_or_is_where_the_log_ends` |
+| a byte of a segment a merge wrote, where a crash left the merge's inputs beside it | the `open` is refused, and the inputs stay: it reads the segment whole before it removes them. Not under `KeyCheck::Never`, where they go unread | `an_open_removes_no_merges_input_before_its_output_has_read` |
 | a byte of a form file | the form goes out of service, and reads go to the segment | `a_changed_byte_in_a_form_file_takes_the_form_out_of_service_and_not_the_store` |
 | an index, or another segment, put under a segment's name | its first chunk fails its check | `a_file_in_another_kinds_place_fails_its_check` |
 | a segment put under its index's name | the check fails, and the index is made again | `a_file_in_another_kinds_place_fails_its_check` |
