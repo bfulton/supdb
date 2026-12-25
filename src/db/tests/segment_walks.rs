@@ -874,3 +874,202 @@ fn bounds_over_a_lost_record_are_not_kept() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A store in partitions whose fills build the forms they file into and keep
+/// a budget, with the seam that sets whether there is room for them.
+fn filled(name: &str, freeze_settles: bool) -> (Db, std::path::PathBuf, std::sync::Arc<ZInject>) {
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_refault_rate(0.0);
+    let opts = Options {
+        publish_in_background: false,
+        upkeep: Upkeep::Inline,
+        l0_trigger: 1,
+        zpages: ZPages::Off,
+        scan_cache_bytes: 1 << 30,
+        freeze_settles,
+        zpages_inject: Some(inject.clone()),
+        ..Options::default()
+    };
+    let (db, d, keys) = partitioned(name, 8, opts);
+    assert_eq!(keys, FILLED, "premise");
+    db.scan(b"", keys as usize, |_, _| ()).unwrap();
+    (db, d, inject)
+}
+
+const FILLED: u32 = 8 * 1100;
+
+/// `key` written and filed at its commit, which builds the form of its block.
+fn write_one(db: &mut Db, key: &[u8]) {
+    db.append(key, b"again");
+    db.commit().unwrap();
+}
+
+/// The partitions the list of the fills' forms names, and how many the
+/// writer's tables are of.
+fn listed(db: &Db) -> (Vec<u32>, usize) {
+    in_op(db, |_| {
+        let list = db.fs().settle_built_at.borrow();
+        let tables = db.fs().tables.borrow().len();
+        (list.iter().map(|e| e.0).collect(), tables)
+    })
+}
+
+/// The first partition rewritten into several, or those into fewer, which
+/// moves every partition after them, by a merge that lands over the live table
+/// `key_after` was written into: how many partitions
+/// there are then. The writer's tables are carried at its next look at the log
+/// and not before.
+fn split_or_join(db: &mut Db, split: bool, key_after: &[u8]) -> usize {
+    let before = in_op(db, |st| st.parts);
+    for k in 0..12_000u32 {
+        let k = [&key(1)[..], &k.to_be_bytes()].concat();
+        match split {
+            true => db.put(&k, b"new"),
+            false => db.delete(&k),
+        }
+    }
+    db.commit().unwrap();
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    write_one(db, key_after);
+    db.hold_seal_landing(false);
+    let gen = db.fs().log_gen.get();
+    db.settle().unwrap();
+    let now = in_op(db, |st| st.parts);
+    assert_eq!(now > before, split, "premise: {before} partitions, {now}");
+    assert_eq!(db.fs().log_gen.get(), gen, "premise: tables not carried");
+    now
+}
+
+/// The list of the forms the fills built moves with the tables its places are
+/// of: a form no scan has walked is listed where its partition stands after a
+/// landing has moved it, one a scan had walked before is listed no more, and
+/// the room gone sheds the first and not the second. A drop of the tables
+/// leaves no list of them.
+#[test]
+fn the_list_of_the_fills_forms_moves_with_their_tables() {
+    for freeze_settles in [false, true] {
+        let (mut db, d, inject) = filled("fills-list", freeze_settles);
+        let (walked, last) = (key(FILLED / 2), key(FILLED - 1));
+        write_one(&mut db, &walked);
+        write_one(&mut db, &last);
+        let parts = in_op(&db, |st| st.parts as u32);
+        assert_eq!(listed(&db).0.len(), 2, "premise: two forms built");
+        assert_eq!(listed(&db).0[1], parts - 1, "premise: one in the last");
+        db.scan(&walked, 1, |_, _| ()).unwrap();
+        for split in [true, false] {
+            let now = split_or_join(&mut db, split, &last);
+            db.scan(b"", 1, |_, _| ()).unwrap();
+            let segs = in_op(&db, |st| st.segs.len());
+            assert_eq!(listed(&db).1, segs, "premise: the tables were carried");
+            let of = listed(&db).0;
+            assert_eq!(of.last(), Some(&(now as u32 - 1)), "{split}: {of:?}");
+            let middle = in_op(&db, |st| {
+                st.segs[..st.parts].partition_point(|s| !s.below_lo(&walked)) as u32 - 1
+            });
+            assert!(!of.contains(&middle), "{split}: {of:?}, a walked form");
+        }
+        let form = |key: &[u8]| db.block_state(key).map(|s| s.4);
+        assert_eq!(listed(&db).0.len(), 1, "premise: the walked one is not");
+        assert_eq!(form(&walked), Some("sparse"), "premise");
+        assert_eq!(form(&last), Some("sparse"), "premise");
+        inject.set_refault_rate(1000.0);
+        in_op(&db, |_| assert!(!db.settle_room()));
+        assert_eq!(
+            (form(&walked), form(&last)),
+            (Some("sparse"), Some("unbuilt"))
+        );
+        assert_eq!((db.settle_shed(), listed(&db).0), (1, vec![]));
+        // Again with room, and the tables dropped.
+        inject.set_refault_rate(0.0);
+        write_one(&mut db, &last);
+        assert_eq!(listed(&db).0.len(), 1, "premise: built again");
+        in_op(&db, |_| db.drop_blocks());
+        assert_eq!(listed(&db).0, []);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The room gone and asked for, over a state the writer's tables are not
+/// carried to: the forms listed are shed.
+fn no_room(db: &Db, inject: &ZInject) {
+    let (gen, shed) = (db.fs().log_gen.get(), db.settle_shed());
+    inject.set_refault_rate(1000.0);
+    in_op(db, |st| {
+        assert_ne!(st.gen, gen, "premise: the tables are not carried");
+        assert!(!db.settle_room());
+    });
+    inject.set_refault_rate(0.0);
+    assert!(db.settle_shed() > shed, "nothing shed");
+    assert_eq!(listed(db).0, []);
+}
+
+/// The room gone at the first ask after a landing, before a look at the log
+/// has carried the tables: what is published of a form shed is withdrawn where
+/// its partition stands now, and nothing at the place its table has.
+#[test]
+fn a_shed_before_the_tables_are_carried_withdraws_the_forms_own_copy() {
+    let (mut db, d, inject) = filled("fills-uncarried", false);
+    let h = db.reader().unwrap();
+    h.scan(b"", 1, |_, _| ()).unwrap();
+    let last = key(FILLED - 1);
+    let published = |db: &Db| {
+        in_op(db, |st| {
+            let slots = st.forms.iter().flat_map(|f| f.iter());
+            slots
+                .filter(|s| !s.load(AtomicOrdering::Relaxed).is_null())
+                .count()
+        })
+    };
+    split_or_join(&mut db, true, &last);
+    assert_eq!(db.published_kind(&last), Some("sparse"), "premise");
+    assert_eq!(published(&db), 1, "premise");
+    no_room(&db, &inject);
+    assert_eq!(db.published_kind(&last), Some("wide"), "not withdrawn");
+    assert_eq!(published(&db), 1, "a mark at another's place");
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// As above in a store whose partitions were more when the form was listed,
+/// fewer when the tables were last carried and are more again: the shed goes
+/// by where the form's table stands, and the store answers every write.
+#[test]
+fn a_shed_goes_by_the_tables_there_are_and_not_by_the_partitions() {
+    let (mut db, d, inject) = filled("fills-fewer", false);
+    let h = db.reader().unwrap();
+    h.scan(b"", 1, |_, _| ()).unwrap();
+    let last = key(FILLED - 1);
+    let more = split_or_join(&mut db, true, &last);
+    // A block near the end that held no form, listed at its partition's place
+    // among the more.
+    write_one(&mut db, &key(FILLED - 40));
+    let place = listed(&db).0.pop().expect("premise: a form built") as usize;
+    let fewer = split_or_join(&mut db, false, &last);
+    write_one(&mut db, &last);
+    let again = split_or_join(&mut db, true, &last);
+    let tables = listed(&db).1;
+    assert!(
+        tables <= place && place < more && more <= again,
+        "premise: {more} {fewer} {again}, {tables} tables, a form at {place}"
+    );
+    no_room(&db, &inject);
+    write_one(&mut db, &last);
+    let mut want: BTreeMap<_, _> = (0..FILLED).map(|k| (key(k), 1)).collect();
+    *want.get_mut(&last).unwrap() += 5;
+    *want.get_mut(&key(FILLED - 40)).unwrap() += 1;
+    for r in [&*db, &h] {
+        let mut seen = BTreeMap::new();
+        r.scan(b"", usize::MAX, |k, _| {
+            *seen.entry(k.to_vec()).or_insert(0) += 1
+        })
+        .unwrap();
+        seen.retain(|k, _| want.contains_key(k));
+        assert!(seen == want, "a scan answers other values");
+    }
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

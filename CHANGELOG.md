@@ -242,6 +242,9 @@ the open, and refuses a newer one by its version.
   files hold. A read could answer that a good file was damaged, or zeroes.
 - The writer's block cache makes room for the forms readers still hold and the
   ones being built, and no longer empties itself during a long pass.
+- A store short of memory whose partitions a merge has made more or fewer no longer
+  panics with an index out of bounds. A `commit`, or the writer's next scan, could;
+  no acknowledged write was lost.
 - A batch of more than one memtable addresses is refused at its `commit`, where
   it panicked. One whose keys pass what a segment's key section holds is sealed
   in several segments, where the store acknowledged it and then sealed nothing
