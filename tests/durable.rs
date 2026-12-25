@@ -24451,6 +24451,9 @@ fn an_open_removes_no_merges_input_before_its_output_has_opened() {
 #[test]
 fn an_open_removes_no_merges_input_before_its_output_has_read() {
     for (cipher, value) in [(false, 100), (false, 3000), (true, 100), (true, 3000)] {
+        if cipher && cipher_arm().is_none() {
+            continue;
+        }
         for check in [supdb::KeyCheck::AtOpen, supdb::KeyCheck::AtFirstRead] {
             an_output_reads_before_its_inputs_go(cipher, value, check);
         }
@@ -24464,6 +24467,9 @@ fn an_open_removes_no_merges_input_before_its_output_has_read() {
 #[test]
 fn an_open_reads_no_segment_that_holds_none_of_what_it_removes() {
     for cipher in [false, true] {
+        if cipher && cipher_arm().is_none() {
+            continue;
+        }
         let d = scratch("dur-inputs-beside");
         let opts = || Options {
             l0_trigger: 1,
@@ -24471,12 +24477,10 @@ fn an_open_reads_no_segment_that_holds_none_of_what_it_removes() {
             partition_bytes: Some(256 << 10),
             publish_in_background: false,
             direct_ingest: false,
-            encryption: if cipher {
-                Encryption::Cipher(StoreCipher::new(Gcm::new(&[0x5a; 32]), Gcm::new))
-            } else {
-                Encryption::None
-            },
-            ..common::files(base())
+            ..common::files(match cipher {
+                true => cipher_arm().expect("run where there is one").1,
+                false => base(),
+            })
         };
         let segment = |n: &str| (n.starts_with("x-") && !n.ends_with(".o")) || n.ends_with(".sup");
         let segs = || -> std::collections::BTreeMap<String, Vec<u8>> {
@@ -24539,12 +24543,10 @@ fn an_output_reads_before_its_inputs_go(cipher: bool, value: usize, check: supdb
         l0_trigger,
         publish_in_background: false,
         key_check: check,
-        encryption: if cipher {
-            Encryption::Cipher(StoreCipher::new(Gcm::new(&[0x5a; 32]), Gcm::new))
-        } else {
-            Encryption::None
-        },
-        ..common::files(base())
+        ..common::files(match cipher {
+            true => cipher_arm().expect("run where there is one").1,
+            false => base(),
+        })
     };
     let files = || -> Files {
         std::fs::read_dir(&d)

@@ -538,7 +538,7 @@ impl Seg {
         let read = match whole && row == KeyRow::Verify {
             true => blob
                 .reads_whole(rest)
-                .map_err(|e| Seg::refused(dir, name, e.into()))?,
+                .map_err(|e| Seg::refused(dir, name, e))?,
             false => 0,
         };
         let last = blob.keys().checked_sub(1);
