@@ -624,9 +624,8 @@ pub(super) struct SealJob {
     /// A drain answered once this seal's segments were in place
     /// (`Options::drain_answers_readable`), its landings left to
     /// the loop: landed whole at the stop where the loop has not come to
-    /// it (`Maint::stop`), as a strict drain's is before its answer. When
-    /// it was answered.
-    pub(super) early: Option<std::time::Instant>,
+    /// it (`Maint::stop`), as a strict drain's is before its answer.
+    pub(super) early: bool,
     /// A drain's seal whose segments the writer puts in place before the
     /// drain's request is sent (`Options::close_readable_inline`), with
     /// the request to ask its answer there: the loop leaves the seal's
@@ -639,12 +638,8 @@ pub(super) struct SealJob {
     /// The seal of a drain that is to be answered ahead of the segments'
     /// syncs (`Db::answers_unsynced`), said at the hand-over: the drain asks
     /// for its answer only once it has synced what it owes the log, and on
-    /// a device slow to that the loop has opened the segments before, and
-    /// leaves the names' sync until behind the answer (`dir_owed`).
+    /// a device slow to that the loop has opened the segments before.
     pub(super) early_due: bool,
-    /// The names of its segments still to be made durable in the directory:
-    /// left for a read's ask to go ahead of (`Maint::names_wait`).
-    pub(super) dir_owed: bool,
     /// The log held frames not yet synced when the seal was handed over:
     /// a drain of such a seal is answered only behind a durable slot,
     /// since nothing else covers them.
@@ -677,12 +672,37 @@ pub(super) enum MaintAsk {
 /// no timeout (`Maint::second_look`).
 pub(super) const MAINT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// How long after a flush's answer its segments' names wait for a read to
-/// ask for the segments before their sync (`Maint::names_wait`): the reads
-/// of a caller that flushes and then reads begin well inside it, and the
-/// sync it holds back still ends beside the segments' own on a device slow
-/// enough for a read to notice.
-pub(super) const NAMES_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
+/// The sync of a seal's names in the directory on a thread of its own
+/// (`Maint::names_begin`), and what it answered once it is joined. Joined
+/// where it is dropped, so that no path leaves it behind.
+pub(super) struct NamesSync {
+    pub(super) thread: Option<std::thread::JoinHandle<Result<()>>>,
+    pub(super) answer: Result<()>,
+    /// The spare run file made ahead of it (`Maint::run_spare_make`).
+    pub(super) spare: Option<u64>,
+}
+
+impl NamesSync {
+    /// Joined, and its answer, the same to each that asks: the kernel
+    /// reported a failure to this sync alone, so who syncs the directory
+    /// after it through the same description would hear nothing of it.
+    pub(super) fn wait(&mut self) -> Result<()> {
+        if let Some(t) = self.thread.take() {
+            self.answer = thread_joined("joins the sync of a seal's names", t)
+                .unwrap_or_else(|_| Err(err("the sync of a seal's names panicked")));
+        }
+        self.answer
+            .as_ref()
+            .map_err(|e| vault::reworded(e, e.to_string()))
+            .copied()
+    }
+}
+
+impl Drop for NamesSync {
+    fn drop(&mut self) {
+        let _ = self.wait();
+    }
+}
 
 /// The segment work's sleep with no deadline (`Maint::fall_asleep`), as a
 /// timeout: one call for both of its sleeps.
@@ -1259,7 +1279,12 @@ pub(super) struct Maint {
     /// another party's fsync reported first -- the writer's barrier, a
     /// merge's -- is reported here at the next, and the seal that meets
     /// it fails, since its segments' names may be what that fsync lost.
-    pub(super) dir_held: vault::HeldDir,
+    /// Shared with the thread of a seal's names' sync (`names`) alone, and
+    /// taken here only once that has ended (`Maint::dir_held`).
+    pub(super) dir_held: std::sync::Arc<std::sync::Mutex<vault::HeldDir>>,
+    /// The front seal's names' sync, from its beginning until the seal's
+    /// slot may be written (`Maint::names_begin`, `Maint::names_end`).
+    pub(super) names: Option<NamesSync>,
     /// A failure this description reported to a fsync that was no seal's
     /// own -- a promotion's, the spare run file's -- while a seal was in
     /// flight: kept for that seal's sync of the directory, which answers

@@ -1468,7 +1468,7 @@ impl Reader {
     /// nobody reads after asks for none and pays for none.
     #[cold]
     #[inline(never)]
-    fn ask_copy(&self) {
+    pub(super) fn ask_copy(&self) {
         let n = self.copy_reads.get() + 1;
         self.copy_reads.set(n % COPY_ASKS);
         if n < COPY_ASKS {

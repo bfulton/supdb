@@ -413,6 +413,12 @@ impl Maint {
     pub(super) fn sync_dir_and_spare(&mut self) -> Result<()> {
         let made = self.run_spare_make();
         self.dir_sync()?;
+        self.run_spare_synced(made);
+        Ok(())
+    }
+
+    /// The spare `made` ahead of a sync of the directory that has returned.
+    pub(super) fn run_spare_synced(&mut self, made: Option<u64>) {
         // A test's hold between the sync and the slot's step
         // (`Db::hold_spare_named`): the window a run may begin in, taking
         // the file as one it made itself.
@@ -420,7 +426,6 @@ impl Maint {
             std::thread::park_timeout(std::time::Duration::from_millis(1));
         }
         self.run_spare_named(made);
-        Ok(())
     }
 
     /// A store opened has no landing to make its first spare at: made
@@ -448,7 +453,7 @@ impl Maint {
         {
             // A test's failure of the directory's sync
             // (`Db::fail_next_spare_sync`), left as a real one leaves it.
-            self.dir_held.failed_here();
+            self.dir_held().failed_here();
             let e = vault::sync_failed(std::io::Error::other(
                 "the directory's sync failed (injected)",
             ));

@@ -351,3 +351,91 @@ fn a_refused_move_leaves_the_bytes_where_they_were() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// The sync of a seal's names, on its own thread or, where the system
+/// refuses one, on the segment work's: a failure told to it is told by the
+/// kernel to nobody after, so whoever syncs the directory behind it through
+/// the same description is given it too, and so is the seal, which writes no
+/// slot. One told to another's sync ahead of it is the seal's as well.
+#[test]
+fn a_names_syncs_failure_is_told_to_all_it_concerns() {
+    for refused in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-copied-names-{refused}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            publish_in_background: false,
+            run_spare: true,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        let shared = db.shared.clone();
+        let _op = db.op();
+        let MaintHome::Here(m) = &mut db.maint else {
+            panic!("premise: the segment work is here");
+        };
+        *shared.run_spare() = RunSpare::Wanted(1 << 20);
+        for fails in [false, true] {
+            shared
+                .fail_seal_dir_sync
+                .store(fails, AtomicOrdering::Release);
+            if refused {
+                shared
+                    .refuse_threads
+                    .fetch_or(REFUSE_NAMES, AtomicOrdering::AcqRel);
+            }
+            m.names_begin().unwrap();
+            let names = m.names.as_ref().expect("begun");
+            assert_eq!(names.thread.is_none(), refused, "{fails}");
+            assert_eq!(m.dir_sync().is_err(), fails, "refused {refused}");
+            assert_eq!(m.names_end().is_err(), fails, "refused {refused}");
+            // The next run's file made ahead of it is ready behind it.
+            assert!(matches!(*shared.run_spare(), RunSpare::Ready(_)));
+            m.names_end().expect("none begun, and nothing to say");
+            m.dir_sync().expect("told once, and asked anew");
+        }
+        m.dir_unheard = Some(err("told to a promotion's sync"));
+        let e = m.names_begin().expect_err("the seal's as well");
+        assert!(e.to_string().contains("a promotion's"), "{e}");
+        assert!(m.names.is_none(), "and none is begun");
+        drop(_op);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The read that asks for a landing's segments from memory wakes the segment
+/// work, which would else find the ask at the end of its poll.
+#[test]
+fn an_ask_for_a_copy_wakes_the_segment_work() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-copied-wakes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        publish_in_background: false,
+        ..Options::default()
+    };
+    let db = Db::create(&dir, opts).unwrap();
+    // This thread stands for the segment work's, which this store has none
+    // of: the wake is its park's one way out ahead of the time.
+    db.shared.maint_thread.set(std::thread::current()).unwrap();
+    let r = db.reader().unwrap();
+    let ask = &db.shared.copy_ask;
+    ask.store(COPY_OPEN, AtomicOrdering::Release);
+    let woken = || {
+        let at = std::time::Instant::now();
+        std::thread::park_timeout(std::time::Duration::from_secs(20));
+        at.elapsed() < std::time::Duration::from_secs(10)
+    };
+    // A wake left from before this test is spent.
+    std::thread::current().unpark();
+    std::thread::park();
+    while ask.load(AtomicOrdering::Acquire) == COPY_OPEN {
+        r.ask_copy();
+    }
+    assert!(woken(), "asked, and nobody woken");
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

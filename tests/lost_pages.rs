@@ -393,10 +393,14 @@ fn a_look_and_a_writer_both_waiting_for_a_landing_get_it() {
 }
 
 /// Whether a sync of `p` is the segment work's of the directory `d` with a
-/// segment's name in it.
+/// segment's name in it, on its own thread or on the names'
+/// (`Maint::names_begin`).
 fn names_a_segment(d: &Path, p: &Path) -> bool {
     p == d
-        && std::thread::current().name() == Some("supdb-maint")
+        && matches!(
+            std::thread::current().name(),
+            Some("supdb-maint" | "supdb-names")
+        )
         && !common::seg_names(d).is_empty()
 }
 
@@ -443,8 +447,6 @@ fn a_flush_held(
         }));
     }
     let mut db = Db::create(d, opts).unwrap();
-    // The names' sync goes behind the ask, however late a test's comes.
-    db.set_names_wait(std::time::Duration::from_secs(120));
     for n in 0..KEYS {
         db.append(&key((n * 171) % KEYS), &val((n * 171) % KEYS));
     }
@@ -623,11 +625,27 @@ fn a_reader_reads_on_as_the_files_take_their_copies_places() {
 /// finds every key.
 #[test]
 fn a_names_sync_that_fails_behind_the_publish_is_kept() {
+    // The slots as they stand, and the logs' names.
+    fn kept_beside(d: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut v = Vec::new();
+        for e in std::fs::read_dir(d).unwrap() {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            if name.starts_with("manifest") {
+                v.push((name.clone(), std::fs::read(d.join(&name)).unwrap()));
+            } else if name.starts_with("wal-") {
+                v.push((name, Vec::new()));
+            }
+        }
+        v.sort();
+        v
+    }
     let d = scratch("copy-dir-fails");
     let opts = common::files(Options::default());
     let (s, mut db, go) = a_held_flush(&d, opts.clone(), false, || ());
     let r = db.reader().unwrap();
     assert_eq!(r.levels(), (1, 0), "published ahead of both");
+    let held = kept_beside(&d);
+    assert!(!held.is_empty(), "premise");
     s.fault(Box::new({
         let d = d.clone();
         move |_: &str, p: &Path| names_a_segment(&d, p).then_some(libc::EIO)
@@ -635,6 +653,7 @@ fn a_names_sync_that_fails_behind_the_publish_is_kept() {
     go.store(true, SeqCst);
     common::wait_for("the seal's end", || !db.in_flight().0);
     assert_eq!(db.seal_waits().copies_back, 0, "no file put back");
+    assert_eq!(kept_beside(&d), held, "no slot written and no log let go");
     db.append(b"k", b"v");
     assert!(db.commit().is_err(), "the failure is kept");
     assert_eq!(r.levels(), (1, 0));
@@ -648,11 +667,11 @@ fn a_names_sync_that_fails_behind_the_publish_is_kept() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A seal that ends before its flush has asked is landed whole with its
-/// name's sync still owed, which that landing makes before its slot: one
-/// that fails there is the flush's own answer.
+/// A seal that ends before its flush has asked is landed whole, and that
+/// landing waits for its name's sync before its slot: one that fails is the
+/// flush's own answer.
 #[test]
-fn a_names_sync_owed_at_the_whole_landing_is_made_there() {
+fn a_names_sync_is_waited_for_at_the_whole_landing() {
     let d = scratch("copy-dir-whole");
     let opts = common::files(Options::default());
     let s = cutfs::watch(&[&d]);
@@ -688,8 +707,8 @@ fn a_names_sync_owed_at_the_whole_landing_is_made_there() {
 
 /// The segment work comes to the segment before the flush has asked for its
 /// answer, as it does on a device slow to the log's sync, which the flush
-/// makes first: it leaves the directory's sync of the segment's name until
-/// behind the publish, where it could answer neither the flush nor a read's
+/// makes first: the directory's sync of the segment's name is another
+/// thread's, or the segment work could answer neither the flush nor a read's
 /// ask before the device had answered it.
 #[cfg(all(target_os = "linux", not(supdb_emulated)))]
 #[test]
@@ -698,7 +717,6 @@ fn a_names_sync_keeps_neither_a_flush_nor_an_ask_waiting() {
     let opts = common::files(Options::default());
     let s = cutfs::watch(&[&d]);
     let mut db = Db::create(&d, opts).unwrap();
-    db.set_names_wait(std::time::Duration::from_secs(120));
     for n in 0..KEYS {
         db.append(&key(n * 171 % KEYS), &val(n * 171 % KEYS));
     }
@@ -738,6 +756,154 @@ fn a_names_sync_keeps_neither_a_flush_nor_an_ask_waiting() {
     drop(db);
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A power cut at each side of the names' sync and of the segment's, behind
+/// a flush answered early whose segment is read from memory, leaves every
+/// commit: the log goes on holding them until both have answered.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cut_beside_a_names_sync_leaves_every_commit() {
+    for (tag, names, segment) in [
+        ("before-both", false, false),
+        ("names-first", true, false),
+        ("segment-first", false, true),
+        ("behind-both", true, true),
+    ] {
+        let d = scratch(&format!("copy-cut-{tag}"));
+        let opts = Options {
+            sync: SyncPolicy::Always,
+            ..common::files(Options::default())
+        };
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for n in 0..KEYS {
+            db.append(&key((n * 171) % KEYS), &val((n * 171) % KEYS));
+        }
+        db.commit().unwrap();
+        let go = Arc::new(AtomicBool::new(false));
+        let done = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
+        let which = {
+            let d = d.clone();
+            move |w: &str, p: &Path| match () {
+                _ if names_a_segment(&d, p) => Some(0),
+                _ if w == "fsync" && a_segment(p) => Some(1),
+                _ => None,
+            }
+        };
+        s.before_sync({
+            let (go, which) = (go.clone(), which.clone());
+            Arc::new(move |w: &str, p: &Path| {
+                if which(w, p).is_some_and(|i| ![names, segment][i]) {
+                    common::wait_for("the hold lifted", || go.load(SeqCst));
+                }
+            })
+        });
+        s.after_sync({
+            let done = done.clone();
+            Arc::new(move |w: &str, p: &Path, _, _| {
+                if let Some(i) = which(w, p) {
+                    done[i].store(true, SeqCst);
+                }
+            })
+        });
+        db.flush().unwrap();
+        let r = db.reader().unwrap();
+        if !(names && segment) {
+            asks(&r, ASKS);
+            assert!(db.in_flight().0, "{tag}: premise: not landed");
+        }
+        for (i, free) in [names, segment].into_iter().enumerate() {
+            if free {
+                common::wait_for("the sync let go", || done[i].load(SeqCst));
+            } else {
+                assert!(!done[i].load(SeqCst), "{tag}: premise: held");
+            }
+        }
+        if names && segment {
+            common::wait_for("the landing", || !db.in_flight().0);
+        }
+        for mode in [
+            cutfs::Mode::Drop,
+            cutfs::Mode::Tear(1),
+            cutfs::Mode::Tear(2),
+        ] {
+            s.cut_now();
+            let laid = scratch(&format!("copy-cut-laid-{tag}"));
+            std::fs::create_dir_all(&laid).unwrap();
+            s.restore_into(mode, &laid);
+            let back = Db::open(&laid, opts.clone()).unwrap();
+            let bad = wrong(&back.reader().unwrap(), KEYS);
+            assert!(bad.is_empty(), "{tag} {mode:?}: {bad:?}");
+            drop(back);
+            let _ = std::fs::remove_dir_all(&laid);
+        }
+        go.store(true, SeqCst);
+        common::wait_for("the landing", || !db.in_flight().0);
+        assert!(wrong(&r, KEYS).is_empty(), "{tag}");
+        drop(r);
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A store dropped or crashed while its names' sync is on the device ends
+/// only once that has ended, its seal's segment failed beside it or not: the
+/// directory is another open's from then on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_ends_behind_its_names_sync() {
+    for (crash, fails) in [(false, false), (true, false), (false, true), (true, true)] {
+        let d = scratch(&format!("copy-ends-{crash}-{fails}"));
+        let s = cutfs::watch(&[&d]);
+        let opts = common::files(Options::default());
+        let mut db = Db::create(&d, opts).unwrap();
+        for n in 0..KEYS {
+            db.append(&key((n * 171) % KEYS), &val((n * 171) % KEYS));
+        }
+        db.commit().unwrap();
+        let begun = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let (ended, ends) = std::sync::mpsc::channel::<()>();
+        let ends = std::sync::Mutex::new(ends);
+        // On the device until the store has ended, which it may not, or for
+        // as long as an end that waits for nothing takes many times over.
+        s.before_sync({
+            let (begun, done, d) = (begun.clone(), done.clone(), d.clone());
+            Arc::new(move |w: &str, p: &Path| {
+                if fails && w == "fsync" && a_segment(p) {
+                    common::wait_for("the names' sync begun", || begun.load(SeqCst));
+                }
+                if names_a_segment(&d, p) {
+                    begun.store(true, SeqCst);
+                    let ended = ends.lock().unwrap();
+                    let _ = ended.recv_timeout(std::time::Duration::from_secs(2));
+                    done.store(true, SeqCst);
+                }
+            })
+        });
+        s.fault(Box::new(move |w: &str, p: &Path| {
+            (fails && w == "fsync" && a_segment(p)).then_some(libc::EIO)
+        }));
+        let _ = db.flush();
+        common::wait_for("the names' sync begun", || begun.load(SeqCst));
+        if fails {
+            common::wait_for("the seal's failure", || db.seals_wedged());
+        }
+        assert!(!done.load(SeqCst), "premise");
+        match crash {
+            true => db.crash(),
+            false => drop(db),
+        }
+        assert!(
+            done.load(SeqCst),
+            "crash {crash}, fails {fails}: ended ahead of its thread"
+        );
+        drop(ended);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// A flush nobody reads after copies nothing, and neither do a look or two:
@@ -942,12 +1108,20 @@ fn a_segment_no_copy_is_taken_of_waits_for_its_sync() {
     ];
     for (name, opts) in shapes {
         let d = scratch(&format!("copy-not-{name}"));
+        let s = cutfs::watch(&[&d]);
+        let apart = Arc::new(AtomicU64::new(0));
+        s.before_sync({
+            let apart = apart.clone();
+            Arc::new(move |_: &str, _: &Path| {
+                let names = std::thread::current().name() == Some("supdb-names");
+                apart.fetch_add(u64::from(names), SeqCst);
+            })
+        });
         let mut db = Db::create(&d, opts).unwrap();
         for n in 0..KEYS {
             db.append(&key((n * 171) % KEYS), &val((n * 171) % KEYS));
         }
         db.commit().unwrap();
-        db.set_names_wait(std::time::Duration::from_secs(120));
         db.hold_seal_sync(true);
         let _release = db.release_seal_after(std::time::Duration::from_secs(30));
         db.flush().unwrap();
@@ -959,7 +1133,16 @@ fn a_segment_no_copy_is_taken_of_waits_for_its_sync() {
         assert!(!db.copy_ask_open(), "{name}");
         assert_eq!(db.seal_waits().landings_copied, 0, "{name}");
         assert!(wrong(&db.reader().unwrap(), KEYS).is_empty(), "{name}");
+        // The names' sync is a thread's where a read could ask, and the
+        // segment work's own everywhere else, the next flush included.
+        assert_eq!(apart.load(SeqCst), u64::from(lends), "{name}");
+        db.append(&key(0), b"more");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert_eq!(apart.load(SeqCst), u64::from(lends), "{name}");
         drop(db);
+        drop(s);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

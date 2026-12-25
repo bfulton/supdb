@@ -445,19 +445,8 @@ impl Maint {
         if seal || merge {
             MAINT_LAND_POLL
         } else {
-            self.names_wait().unwrap_or(MAINT_POLL)
+            MAINT_POLL
         }
-    }
-
-    /// What is left of the time the front seal's names wait for a read to
-    /// ask for its segments (`NAMES_WAIT`) before their sync, which a read
-    /// would then wait out: `None` where nothing is opened and answered. The
-    /// loop sleeps it out, woken by the ask.
-    fn names_wait(&self) -> Option<std::time::Duration> {
-        let s = self.sealing.front()?;
-        let from = s.early.filter(|_| s.dir_owed && s.opened.is_some())?;
-        let wait = self.shared.names_wait_ns.load(AtomicOrdering::Relaxed);
-        Some(std::time::Duration::from_nanos(wait).saturating_sub(from.elapsed()))
     }
 
     /// The loop's look at itself, once a second, in the turn the look at
@@ -828,15 +817,12 @@ impl Maint {
         self.sealing.front().map_or((false, false), |s| {
             (
                 match &s.opened {
-                    // The directory's sync, left to a flush's answer
-                    // first where one is to be asked for.
-                    _ if s.landed => s.dir_owed && (s.early.is_some() || !s.early_due),
+                    _ if s.landed => false,
                     None => s.readable.placed().is_some(),
                     Some(segs) => {
                         s.readable.synced()
                             || Maint::all_copied(segs, &s.copied)
                             || self.copy_asked()
-                            || self.names_wait().is_some_and(|w| w.is_zero())
                     }
                 },
                 s.handle.is_finished(),
@@ -874,21 +860,14 @@ impl Maint {
         let Some(front) = self.sealing.front() else {
             return Ok(());
         };
-        let copied = |f: &SealJob| {
-            f.opened
-                .as_ref()
-                .is_some_and(|segs| Maint::all_copied(segs, &f.copied))
-        };
-        let done = if front.landed {
-            self.front_dir_sync()
-        } else if front.opened.is_none() {
-            self.open_front()
-        } else if front.readable.synced() || copied(front) {
+        let ready = front
+            .opened
+            .as_ref()
+            .is_some_and(|segs| front.readable.synced() || Maint::all_copied(segs, &front.copied));
+        let done = if ready {
             self.land_front_readable()
-        } else if self.copy_asked() {
-            self.open_front()
         } else {
-            self.front_dir_sync()
+            self.open_front()
         };
         done.map_err(|e| self.front_failed(e))
     }
@@ -896,10 +875,10 @@ impl Maint {
     /// Everything of the front seal's readable landing that shows nothing
     /// to a reader, made once its segments are in place and beside their
     /// syncs: the segments opened, over pages the kernel still holds, and
-    /// their names in the directory synced. After a flush answered ahead of
-    /// that the names' sync waits a moment first (`names_wait`), so that a
-    /// read which asks for the segments from memory (`Reader::ask_copy`)
-    /// does not wait for the device: they are then opened again, copied
+    /// their names in the directory synced. Where a flush is answered ahead of
+    /// that the names' sync goes to a thread (`names_begin`), so that a read
+    /// which asks for the segments from memory (`Reader::ask_copy`) does not
+    /// wait for the device: they are then opened again, copied
     /// (`landing_copy`), and published ahead of it.
     /// Dropped where a sync of the segments fails before they are
     /// published, and the table answers for good.
@@ -908,12 +887,8 @@ impl Maint {
             return Ok(());
         };
         let asked = self.copy_asked();
-        // Opened again, the names are owed or synced as they were.
-        let dir_owed = match front.opened {
-            Some(_) => front.dir_owed,
-            None => front.early_due && self.lends_copies(),
-        };
-        let dir_sync = front.opened.is_none() && !dir_owed;
+        // Opened again, the names' sync is made or on its way.
+        let (first, early) = (front.opened.is_none(), front.early_due);
         let readable = front.readable.clone();
         let names = readable.placed().cloned().unwrap_or_default();
         let t = std::time::Instant::now();
@@ -926,28 +901,19 @@ impl Maint {
         if asked {
             self.copy_ask(COPY_SHUT);
         }
-        if dir_sync {
+        if first && early && self.lends_copies() {
+            self.names_begin()?;
+        } else if first {
             self.seal_dir_sync()?;
         }
         if let Some(s) = self.sealing.front_mut() {
-            (s.copied, s.opened, s.dir_owed) = (copied, Some(segs), dir_owed);
+            (s.copied, s.opened) = (copied, Some(segs));
         }
         SealCounts::add(
             &self.shared.seal_counts.seal_ns,
             t.elapsed().as_nanos() as u64,
         );
         Ok(())
-    }
-
-    /// The sync of the front seal's names in the directory, which waited for
-    /// a read's ask or that its publish went ahead of. A failure is the
-    /// seal's, as one of its segments' own syncs is: readers keep the copies,
-    /// and no manifest names them.
-    fn front_dir_sync(&mut self) -> Result<()> {
-        if let Some(s) = self.sealing.front_mut() {
-            s.dir_owed = false;
-        }
-        self.seal_dir_sync()
     }
 
     /// Whether a flush's segments may be read from memory ahead of their
@@ -1282,7 +1248,7 @@ impl Maint {
         // segments named by a synced slot and nothing for the open to
         // recover. The seals handed after it are joined and left, as every
         // seal in flight at a drop is.
-        if self.sealing.front().is_some_and(|j| j.early.is_some()) {
+        if self.sealing.front().is_some_and(|j| j.early) {
             let op = self.op();
             if let Err(e) = self.land_front(false) {
                 self.post(e);
@@ -1472,7 +1438,7 @@ impl Maint {
         slot: SlotChoice,
         (needs_log, has_log): (u64, bool),
     ) -> Result<Maint> {
-        let dir_held = vault::hold_dir(dir)?;
+        let dir_held = std::sync::Arc::new(std::sync::Mutex::new(vault::hold_dir(dir)?));
         r.shared
             .manifest_seq
             .store(manifest_seq, AtomicOrdering::Release);
@@ -1496,6 +1462,7 @@ impl Maint {
             r,
             dir: dir.to_path_buf(),
             dir_held,
+            names: None,
             dir_unheard: None,
             one,
             one_seen: (0, 0),
@@ -1867,7 +1834,7 @@ impl Maint {
         }
         if let Some(front) = self.sealing.front_mut() {
             front.draining = false;
-            front.early = Some(std::time::Instant::now());
+            front.early = true;
             front.early_hint = false;
             if !front.landed {
                 self.shared
@@ -1906,7 +1873,6 @@ impl Maint {
             readable,
             opened,
             copied,
-            dir_owed,
             wal_unsynced,
             ..
         } = job;
@@ -1947,15 +1913,6 @@ impl Maint {
                 return Err(e);
             }
         };
-        // Every sync has answered: the files take their copies' places,
-        // under the readers of a segment published from memory.
-        for seg in &copied {
-            seg.file_back();
-        }
-        if !copied.is_empty() {
-            SealCounts::add(&self.shared.seal_counts.copies_back, 1);
-        }
-        drop(copied);
         if !landed {
             // What of the readable landing the loop has not come to.
             let opened = match opened {
@@ -1970,13 +1927,22 @@ impl Maint {
                 return Err(e);
             }
         }
-        if dir_owed {
-            if let Err(e) = self.seal_dir_sync() {
-                self.stop_seals(&e);
-                self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
-                return Err(e);
-            }
+        // Nothing the names' sync covers is let go, and no slot written,
+        // ahead of its answer.
+        if let Err(e) = self.names_end() {
+            self.stop_seals(&e);
+            self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
+            return Err(e);
         }
+        // Every sync has answered: the files take their copies' places,
+        // under the readers of a segment published from memory.
+        for seg in &copied {
+            seg.file_back();
+        }
+        if !copied.is_empty() {
+            SealCounts::add(&self.shared.seal_counts.copies_back, 1);
+        }
+        drop(copied);
         let defer = draining && !wal_unsynced;
         let out = self.land_durable(t, wal, tmp, defer);
         self.shared.drain_steps.stamp(11);
@@ -2097,12 +2063,23 @@ impl Maint {
         std::sync::Arc::ptr_eq(st.frozen.first().unwrap_or(&st.mem), table)
     }
 
+    /// The segment work's own description of the store's directory, once a
+    /// sync of a seal's names through it has ended: one party's, used by one
+    /// thread at a time.
+    pub(super) fn dir_held(&self) -> std::sync::MutexGuard<'_, vault::HeldDir> {
+        self.dir_held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The store's directory fsynced through the segment work's own
     /// description (`dir_held`): every fsync of the directory it makes --
     /// a seal's names, a promotion's, the spare run file's.
     pub(super) fn dir_sync(&mut self) -> Result<()> {
+        // A failure told to the names' sync is told to nobody after it.
+        if let Some(n) = &mut self.names {
+            n.wait()?;
+        }
         let _io = self.r.unlend();
-        let r = self.dir_held.sync();
+        let r = self.dir_held().sync();
         if let Err(e) = &r {
             self.dir_failed_beside(e);
         }
@@ -2137,21 +2114,72 @@ impl Maint {
     /// alone. A failure leaves the segments unnamed, the state a crash
     /// before the slot leaves: the WAL holds the writes.
     pub(super) fn seal_dir_sync(&mut self) -> Result<()> {
-        // A failure the description reported beside this seal, to a fsync
-        // that was not its own, is this one's answer.
+        if self.seal_dir_asked()? {
+            return Maint::seal_dir_failed(&mut self.dir_held());
+        }
+        self.sync_dir_and_spare()
+    }
+
+    /// What a seal's sync of the directory asks first. A failure the
+    /// description reported beside this seal, to a fsync that was not its
+    /// own, is this one's answer. Whether a test fails it.
+    fn seal_dir_asked(&mut self) -> Result<bool> {
         if let Some(e) = self.dir_unheard.take() {
             return Err(e);
         }
-        if self.shared.fail_seal_dir_sync.load(AtomicOrdering::Relaxed)
-            && self
-                .shared
-                .fail_seal_dir_sync
-                .swap(false, AtomicOrdering::AcqRel)
-        {
-            self.dir_held.failed_here();
-            return Err(err("a test failed this seal's directory fsync"));
-        }
-        self.sync_dir_and_spare()
+        let fails = &self.shared.fail_seal_dir_sync;
+        Ok(fails.load(AtomicOrdering::Relaxed) && fails.swap(false, AtomicOrdering::AcqRel))
+    }
+
+    /// A test's failure of it.
+    #[cold]
+    fn seal_dir_failed(dir: &mut vault::HeldDir) -> Result<()> {
+        dir.failed_here();
+        Err(err("a test failed this seal's directory fsync"))
+    }
+
+    /// `seal_dir_sync` begun on a thread of its own, beside the segments'
+    /// syncs, for a seal whose reads may ask for its segments from memory
+    /// (`Reader::ask_copy`): the ask is this thread's to answer, and made
+    /// here the sync would leave it for as long as the device takes. Made
+    /// here all the same where the system has no thread to give. `names_end`
+    /// has its answer.
+    pub(super) fn names_begin(&mut self) -> Result<()> {
+        debug_assert!(self.names.is_none(), "one seal's names at a time");
+        let fails = self.seal_dir_asked()?;
+        let spare = self.run_spare_make();
+        let dir = self.dir_held.clone();
+        let sync = move || {
+            let mut dir = dir.lock().unwrap_or_else(|e| e.into_inner());
+            match fails {
+                true => Maint::seal_dir_failed(&mut dir),
+                false => dir.sync(),
+            }
+        };
+        let builder = self.shared.store_thread("supdb-names", REFUSE_NAMES);
+        let (thread, answer) = match self.shared.life.thread(builder, sync.clone()) {
+            Ok(t) => (Some(t), Ok(())),
+            Err(_) => (None, sync()),
+        };
+        self.names = Some(NamesSync {
+            thread,
+            answer,
+            spare,
+        });
+        Ok(())
+    }
+
+    /// The answer of the sync `names_begin` began, waited for, ahead of the
+    /// slot that names the segments; `Ok` where none was begun. A failure is
+    /// the seal's, as one of its segments' own syncs is: readers keep what
+    /// they were given, and no manifest names it.
+    pub(super) fn names_end(&mut self) -> Result<()> {
+        let Some(mut names) = self.names.take() else {
+            return Ok(());
+        };
+        names.wait()?;
+        self.run_spare_synced(names.spare);
+        Ok(())
     }
 
     /// The pieces' bounds against the partitions they meet

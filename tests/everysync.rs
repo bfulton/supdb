@@ -73,6 +73,10 @@ const PER: usize = 4;
 struct Shape {
     commits: usize,
     fixed: bool,
+    /// Whether a flush comes behind the first commit, ahead of any other
+    /// seal: the one that makes the store's first partition, answered ahead
+    /// of its syncs.
+    early: bool,
 }
 
 impl Shape {
@@ -163,8 +167,9 @@ fn workload(
     for c in 0..n {
         for j in 0..PER {
             let (k, v) = (shape.key(c, j), shape.val(c, j));
-            // A put leaves a run, so the first third makes none.
-            if (c + j) % 5 == 0 && (c * 3) / n > 0 {
+            // A put leaves a run, so the first third makes none, but for
+            // the commit whose flush is to seal a table.
+            if (c + j) % 5 == 0 && (c * 3) / n > 0 || shape.early && c == 0 {
                 db.put(&k, &v);
             } else {
                 db.append(&k, &v);
@@ -177,6 +182,10 @@ fn workload(
             told.done = c + 1;
         }
         told.call(format!("commit {c}"), always, before, r);
+        if c == 0 && shape.early {
+            let before = made();
+            told.call("the first flush".into(), true, before, db.flush());
+        }
         // The controller's clock, where the arm holds it: a tick a commit,
         // which is what reads the store past its budget.
         if let Some(inject) = &opts.zpages_inject {
@@ -404,6 +413,7 @@ fn arms() -> Vec<Arm> {
     let shape = Shape {
         commits: 120,
         fixed: false,
+        early: false,
     };
     let of = |o: &Options| -> Vec<&'static str> {
         let own = if o.one_file { KINDS_ONE } else { KINDS_FILES };
@@ -448,6 +458,20 @@ fn arms() -> Vec<Arm> {
     wide.shape.fixed = true;
     wide.kinds.extend(KINDS_WIDE);
     v.push(wide);
+    // The names of the first flush's segments, synced on a thread of their
+    // own (`Maint::names_begin`), where a read may ask for a copy of them.
+    #[cfg(target_os = "linux")]
+    v.push(Arm {
+        name: "early",
+        opts: common::files(base(SyncPolicy::Always)),
+        shape: Shape {
+            commits: 30,
+            fixed: false,
+            early: true,
+        },
+        kinds: vec!["fsync dir by supdb-names"],
+        finish: false,
+    });
     // The form under the controller, as shipped, past a budget nothing
     // fits: a merge builds each output's form file as the output is
     // finished, on a thread of the merge's making that no collector of
@@ -861,6 +885,7 @@ fn a_form_builds_refused_write_is_tried_again_and_kept_by_nothing() {
     let shape = Shape {
         commits: 40,
         fixed: true,
+        early: false,
     };
     let mut armed = true;
     // The partition whose form file's write is refused, by the id and the
@@ -941,6 +966,7 @@ fn a_form_file_is_synced_through_the_handle_that_wrote_it() {
     let shape = Shape {
         commits: 40,
         fixed: false,
+        early: false,
     };
     let zpg = |p: &Path| {
         p.file_name()
