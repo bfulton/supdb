@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::workload::{db_key_into, KeyDist, KeyGen, Payload, Rng};
 
+/// A counter's name and the one an older engine gives it: `scripts/cost.sh`
+/// builds this probe over its base's engine as well as over the head's.
+const RENAMED: (&str, &str) = ("zpage_form_files_at_end", "zpage_form files_at_end");
+
 /// The probe's own heap, in glibc's place, with every block at a page's start.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "probe_heap/mod.rs"]
@@ -22,8 +26,16 @@ const HEAP_LEAST: usize = 4096;
 #[repr(align(4096))]
 struct PageStart([u8; 16]);
 
+/// A counter by its name: zero of an engine that counts nothing, and a panic
+/// for a name not among an engine's counters, which a count renamed would
+/// otherwise read as none.
 fn get(c: &[(&'static str, f64)], n: &str) -> f64 {
-    c.iter().find(|(m, _)| *m == n).map_or(0.0, |x| x.1)
+    let named = |m: &str| m == n || (n == RENAMED.0 && m == RENAMED.1);
+    match c.iter().find(|(m, _)| named(m)) {
+        Some((_, v)) => *v,
+        None if !c.iter().any(|(m, _)| *m == "segments") => 0.0,
+        None => panic!("read_only: the engine has no counter named {n}"),
+    }
 }
 
 fn shape(c: &[(&'static str, f64)]) -> String {
@@ -53,7 +65,7 @@ fn form(c: &[(&'static str, f64)]) -> String {
     format!(
         "parts {:.0} files {:.0} stride_files {:.0} reads {:.0} stride_reads {:.0} checks {:.0} cursor {:.0} raw {:.0} builds {:.0} stride_builds {:.0} declined [{}]",
         get(c, "zpage_partitions_at_end"),
-        get(c, "zpage_form files_at_end"),
+        get(c, "zpage_form_files_at_end"),
         get(c, "zpage_stride_files_at_end"),
         get(c, "zpage_reads"),
         get(c, "zpage_stride_reads"),
@@ -138,6 +150,26 @@ fn idle_said() {
     }
 }
 
+/// Waits for the segment of the sync just answered, as `lag0_probe`'s
+/// `landed` does: no key left unsealed, and no replaced state left for the
+/// reads to look at. Each reading of the counters frees what it can. The
+/// engine's tests hold the two names to its counters. One that is not there
+/// is read as none, as the suite of a base `scripts/cost.sh` builds this over
+/// may have it.
+fn landed(e: &dyn engines::Engine, arm: &str) {
+    let from = Instant::now();
+    loop {
+        let c = e.counters();
+        let waits =
+            |(n, v): &(&str, f64)| matches!(*n, "unsealed_keys" | "retired_states") && *v > 0.0;
+        if !c.iter().any(waits) {
+            return;
+        }
+        assert!(from.elapsed().as_secs() < 120, "{arm}: no landing");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn main() {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     heap::placed(4096);
@@ -176,6 +208,7 @@ fn main() {
         buf.flush(e.as_mut()).unwrap();
         e.sync().unwrap();
         let load_ms = tl.elapsed().as_secs_f64() * 1e3;
+        landed(e.as_ref(), &arm);
         let c0 = e.counters();
         let (r1, w1, u1) = pass(e.as_mut(), size, kb);
         if counters_between == "c" {

@@ -649,6 +649,145 @@ fn a_paced_commits_wait_has_an_end_until_the_backlog_has_none() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The commits of a writer that never pauses are held for no more in all than
+/// the pace may hold it (`PaceLeft`): with the thread at a stand they go on
+/// from there, further past the thread than any commit waits for it otherwise.
+/// Once all of that time is back a commit waits again, where the thread is
+/// near.
+#[test]
+fn a_writer_that_never_pauses_is_held_for_a_part_of_the_time() {
+    const KEYS: u32 = 20_000;
+    let (d, mut db, h) = paced("pace-part", KEYS, 1, true);
+    db.hold_upkeep_pass(true);
+    let shared = db.shared.clone();
+    let share = u64::from(KEYS) * db.opts.upkeep_pace_syncs_bp as u64 / 10_000;
+    let batch = 200;
+    assert!(share < u64::from(batch), "the premise: {share}");
+    // A wait with no end is given one, past which the test fails.
+    let over = shared.clone();
+    let (ends, ended) = std::sync::mpsc::channel::<()>();
+    let end = std::thread::spawn(move || {
+        let _ = ended.recv_timeout(std::time::Duration::from_secs(30));
+        Db::set_hold_bit(&over.upkeep_hold_at, 1, false);
+    });
+    let t = std::time::Instant::now();
+    let mut commits = 0;
+    while !db.pace_left.spent {
+        paced_batch(&mut db, KEYS, batch, commits % 100, b'c');
+        db.commit().unwrap();
+        commits += 1;
+        assert!(t.elapsed().as_secs() < 20, "commit {commits} waited");
+    }
+    assert!(t.elapsed() >= PACE_HELD_MOST, "the premise: they waited");
+    let held = || shared.upkeep.held_back.load(AtomicOrdering::Relaxed);
+    let past = u64::from(batch) * PACE_SHARES;
+    let at = held();
+    while db.upkeep_behind() <= past {
+        paced_batch(&mut db, KEYS, batch, commits % 100, b'c');
+        db.commit().unwrap();
+        commits += 1;
+        // Time let by here gives none of it back.
+        db.pace_left.held(PACE_HELD_MOST);
+    }
+    assert_eq!(held(), at, "a commit waited with none of the time left");
+    // All of it back, with the thread still where it stood.
+    let ago = std::time::Instant::now().checked_sub(PACE_HELD_MOST * (PACE_HELD_PART + 1));
+    db.pace_left
+        .since(ago.expect("a clock that has run a while"));
+    paced_batch(&mut db, KEYS, batch, 0, b'c');
+    db.commit().unwrap();
+    assert_eq!(held(), at, "a commit waited for a thread far behind");
+    // And with the thread near.
+    Db::set_hold_bit(&shared.upkeep_hold_at, 1, false);
+    db.settle().unwrap();
+    db.hold_upkeep_pass(true);
+    // One batch may stand unfiled, and two may not.
+    for i in 0..2 {
+        paced_batch(&mut db, KEYS, batch, i, b'd');
+        db.commit().unwrap();
+    }
+    assert!(held() > at, "no commit waits again");
+    db.hold_upkeep_pass(false);
+    assert_eq!(whole_count(&h, b'd'), (KEYS, 2 * batch));
+    drop(ends);
+    end.join().unwrap();
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A small batch with a scan before it is lent where the thread has an earlier
+/// one still to file (`Db::hand_over_upkeep`): settled at the commit, it would
+/// wait for the pass in flight and settle all that the thread was lent.
+#[test]
+fn a_small_batch_waits_for_no_pass_in_flight() {
+    const KEYS: u32 = 20_000;
+    let (d, db, h) = paced("small-lent", KEYS, 1, false);
+    drop(h);
+    drop(db);
+    let opts = Options {
+        upkeep: Upkeep::Background(1),
+        sync: SyncPolicy::Explicit,
+        seal_max_pct: 0,
+        ..Options::default()
+    };
+    let mut db = Db::open(&d, opts).unwrap();
+    let h = db.reader().unwrap();
+    let shared = db.shared.clone();
+    let count = |c: &std::sync::atomic::AtomicU64| c.load(AtomicOrdering::Relaxed);
+    // With the thread caught up it is settled here, once the scans have the
+    // store's forms made.
+    let small = |db: &mut Db, v| {
+        const { assert!(100 < UPKEEP_WAKE_WRITES, "the premise: a small batch") };
+        let at = count(&shared.settle_gathered);
+        paced_batch(db, KEYS, 100, 0, v);
+        db.commit().unwrap();
+        count(&shared.settle_gathered) - at
+    };
+    let mut here = 0;
+    for _ in 0..8 {
+        whole_count(&h, b'c');
+        db.settle().unwrap();
+        here = small(&mut db, b'c');
+    }
+    assert_eq!(here, 100, "a small batch is settled here");
+    // Behind: a burst's batch in the thread's hands, its pass held.
+    db.hold_upkeep_pass(true);
+    let began = count(&shared.upkeep.begun);
+    paced_batch(&mut db, KEYS, 2_000, 0, b'd');
+    db.commit().unwrap();
+    shared.upkeep.wake();
+    crate::bytes::wait_for("the pass is in flight", || {
+        count(&shared.upkeep.begun) > began
+    });
+    // A wait with no end is given one, past which the test fails.
+    let over = shared.clone();
+    let (ends, ended) = std::sync::mpsc::channel::<()>();
+    let end = std::thread::spawn(move || {
+        let _ = ended.recv_timeout(std::time::Duration::from_secs(20));
+        Db::set_hold_bit(&over.upkeep_hold_at, 1, false);
+    });
+    assert_eq!(whole_count(&h, b'd'), (KEYS, 2_000));
+    let takes = count(&shared.upkeep.takes);
+    assert_eq!(
+        small(&mut db, b'e'),
+        0,
+        "a commit settled the thread's batch"
+    );
+    assert_eq!(
+        count(&shared.upkeep.takes),
+        takes,
+        "it took the upkeep back"
+    );
+    drop(ends);
+    end.join().unwrap();
+    db.settle().unwrap();
+    assert_eq!(whole_count(&h, b'e'), (KEYS, 100));
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The bounds a landing leaves (`TableBounds::keep_last`): the last bases',
 /// at the front and none past them, and nothing to keep where the snapshot
 /// has more bases than were walked.
@@ -2773,7 +2912,9 @@ fn a_copy_from_deltas_where_forms_fit_holds_no_room() {
         db.append(&key(k), format!("p{k}").as_bytes());
     }
     db.commit().unwrap();
+    // The keys in their partitions, whose blocks are what a scan builds.
     db.flush().unwrap();
+    db.settle().unwrap();
     DELTA_COPIES.with(|c| c.borrow_mut().clear());
     let before = db.forms_events()[13];
     for off in [0u32, 3, 6, 9, 12] {
@@ -3207,7 +3348,30 @@ fn a_shared_rmw_of_a_key_the_table_lacks_spreads_and_a_full_tables_refuses() {
 /// which the reads after say.
 #[test]
 fn an_install_that_finds_the_builder_ended_joins_it() {
-    let d = std::env::temp_dir().join(format!("supdb-next-race-held-ahead-{}", std::process::id()));
+    builder_joined("ahead", false, Options::default());
+}
+
+/// The same under a cipher, where a checked build asks of each join of the
+/// builder, the install's and the stop's, whether it holds anything of the
+/// cache the builder may be resting for.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+#[test]
+fn a_join_of_the_builder_holds_nothing_of_the_cache() {
+    for (name, stops) in [("ahead-sealed", false), ("ahead-stopped", true)] {
+        let encryption = crate::db::Encryption::Cipher(vault::tests::cipher(9));
+        let base = Options {
+            encryption,
+            ..Options::default()
+        };
+        builder_joined(name, stops, base);
+    }
+}
+
+fn builder_joined(name: &str, stops: bool, base: Options) {
+    let d = std::env::temp_dir().join(format!(
+        "supdb-next-race-held-{name}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         seal_bytes: 1 << 20,
@@ -3222,7 +3386,7 @@ fn an_install_that_finds_the_builder_ended_joins_it() {
         // first, and the window is the test's alone.
         upkeep: Upkeep::Inline,
         zpages: ZPages::Auto,
-        ..Options::default()
+        ..base
     };
     let mut db = Db::create(&d, opts).unwrap();
     let key = |k: u32| format!("key-{k:05}").into_bytes();
@@ -3260,6 +3424,25 @@ fn an_install_that_finds_the_builder_ended_joins_it() {
         installed0,
         "premise: the scan that started the builder installed nothing"
     );
+    if stops {
+        // The builder stands in the hold with its first forms: one that has
+        // not pinned its state yet ends by itself once the state moves on.
+        crate::bytes::wait_for("the builder in its hold", || {
+            db.shared.ahead_stands.load(AtomicOrdering::Acquire)
+        });
+        // The scan of a state after its own, which finds it running, stops
+        // it for one of that state's.
+        let stopped = db.forms_events()[3];
+        db.append(&key(1), b"last");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.scan(&key(0), 3, |_, _| ()).unwrap();
+        assert!(db.forms_events()[3] > stopped, "stopped while it ran");
+        db.hold_ahead(false);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    }
     db.hold_ahead(false);
     let ended =
         || {

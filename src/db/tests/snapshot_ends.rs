@@ -140,6 +140,7 @@ fn fill(db: &mut Db, round: u8) {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    db.shared.await_owed_landing();
 }
 
 /// Every key read by a scan with the one round's value.
@@ -883,6 +884,18 @@ fn waits(sh: &Shared) -> [usize; 5] {
     sh.quiet_lists().map(|l| l.len_quiet())
 }
 
+/// Nothing is left in any list, and what was is freed. Waited for: a sweep of
+/// the segment work's, going quiet, may have a list in its hands, and frees
+/// what it took on its own thread.
+fn all_gone(sh: &Shared) {
+    let left = std::cell::Cell::new([0; 5]);
+    let gone = || {
+        left.set(waits(sh));
+        left.get() == [0; 5]
+    };
+    crate::bytes::wait_for_with(gone, || format!("the lists to empty: {:?}", left.get()));
+}
+
 /// A store whose scans publish its forms, round 1 in it.
 fn published(name: &str, opts: Options) -> (std::path::PathBuf, Db) {
     let (dir, mut db) = fixture(name, opts);
@@ -949,7 +962,7 @@ fn a_snapshots_scan_keeps_no_more_than_the_snapshot() {
         kept.push(most);
         sees(&r, 1);
         r.release();
-        assert_eq!(waits(&sh), [0; 5]);
+        all_gone(&sh);
         drop(r);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1109,7 +1122,7 @@ fn a_snapshot_taken_inside_a_read_keeps_what_one_between_reads_does() {
         }
         kept.push(seen);
         r.release();
-        assert_eq!(waits(&sh), [0; 5]);
+        all_gone(&sh);
         drop(r);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1301,7 +1314,7 @@ fn what_a_snapshot_keeps_of_a_segment_serves_it_again() {
     assert!(!z_take_back(&sh, &seg));
     assert_eq!(sh.retired_z.len(), 3);
     r.release();
-    assert_eq!(waits(&sh), [0; 5]);
+    all_gone(&sh);
     drop((seg, other, r));
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1442,11 +1455,7 @@ fn what_is_replaced_beside_a_standing_cursor_goes_whatever_its_files_are() {
         sees(&r, 1);
         drop(c);
         sees(&r, 13);
-        assert_eq!(
-            waits(&db.shared),
-            [0; 5],
-            "{name}: and nothing once it goes"
-        );
+        all_gone(&db.shared);
         drop((r, db));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1518,7 +1527,7 @@ fn a_returned_segment_takes_nothing_an_older_snapshot_walks() {
     r.scan(b"", usize::MAX, &mut f).unwrap();
     assert_eq!(n, 4000);
     r.release();
-    assert_eq!(waits(&sh), [0; 5]);
+    all_gone(&sh);
     drop((old, r));
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1771,7 +1780,7 @@ fn the_forms_a_standing_cursor_holds_are_bounded() {
     }
     assert_eq!(n, 4000);
     drop(c);
-    assert_eq!(waits(&sh), [0; 5]);
+    all_gone(&sh);
     assert_eq!(kept(), 0);
     // A handle's claim publishes what was owed, with no write between.
     let last = db.reader().unwrap();
@@ -1899,7 +1908,7 @@ fn freezes_beside_a_standing_cursor_keep_a_share_of_the_forms() {
     }
     assert_eq!(n, 4000);
     drop(c);
-    assert_eq!(waits(&sh), [0; 5]);
+    all_gone(&sh);
     drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1944,7 +1953,7 @@ fn forms_dropped_whole_beside_a_standing_cursor_are_counted() {
         "{before} bytes of forms a round before the cursor and {most} beside it"
     );
     drop(c);
-    assert_eq!(waits(&sh), [0; 5]);
+    all_gone(&sh);
     drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2078,6 +2087,7 @@ fn a_form_the_writer_alone_holds_is_no_others_to_keep() {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    db.shared.await_owed_landing();
     sees_all(&db);
     for i in (0..4000u32).step_by(7) {
         db.put(&i.to_be_bytes(), &[2; 100]);
@@ -2519,7 +2529,7 @@ fn nothing_is_built_beside_a_standing_cursor_past_the_share() {
         );
         while c.next_value().unwrap().is_some() {}
         drop(c);
-        assert_eq!(waits(&sh), [0; 5]);
+        all_gone(&sh);
         look(&db, 8);
         let after = forms_allocated(&db);
         assert!(
@@ -2539,9 +2549,15 @@ fn copies_a_share(name: &str, budget: usize, opts: Options) {
     let (r, o) = (db.reader().unwrap(), db.reader().unwrap());
     // Forms are published for a handle that scans.
     sees(&o, 1);
-    // The forms copies of what the table holds, and published.
-    let filed = |db: &mut Db, round: u8| {
+    // The forms copies of what the table holds, and published. Where no pin
+    // is in the way what the flush replaced is gone before the scan: the
+    // writer's tables keep a form across it that nobody else holds, and of
+    // those a state on its way out still holds, a share.
+    let filed = |db: &mut Db, round: u8, alone: bool| {
         fill(db, round);
+        if alone {
+            all_gone(&sh);
+        }
         sees(db, round);
         db.put(&5u32.to_be_bytes(), &[round; 100]);
         db.commit().unwrap();
@@ -2549,9 +2565,9 @@ fn copies_a_share(name: &str, budget: usize, opts: Options) {
         db.state().forms_bytes.load(AtomicOrdering::Relaxed)
     };
     // With no pin in the way every form is copied and published again.
-    filed(&mut db, 1);
-    let stood = filed(&mut db, 2);
-    assert_eq!(filed(&mut db, 2), stood);
+    filed(&mut db, 1, true);
+    let stood = filed(&mut db, 2, true);
+    assert_eq!(filed(&mut db, 2, true), stood);
     let before = forms_allocated(&db);
     assert!(
         before > budget / 2 && stood == before,
@@ -2567,7 +2583,7 @@ fn copies_a_share(name: &str, budget: usize, opts: Options) {
     assert!(c.next_value().unwrap().is_some());
     let mut most = 0;
     for round in 3..9 {
-        filed(&mut db, round);
+        filed(&mut db, round, false);
         most = most.max(forms_allocated(&db));
         sees(&db, round);
         most = most.max(forms_allocated(&db));
@@ -2585,10 +2601,27 @@ fn copies_a_share(name: &str, budget: usize, opts: Options) {
     }
     assert_eq!(n, 4000);
     drop(c);
-    assert_eq!(waits(&sh), [0; 5]);
+    all_gone(&sh);
     // With the pin gone the writes are filed and published as before it.
-    filed(&mut db, 9);
-    assert_eq!(filed(&mut db, 10), stood, "published again");
+    filed(&mut db, 9, true);
+    let again = filed(&mut db, 10, true);
+    let own = sh.own();
+    let counts = [
+        &sh.retired_forms.bytes,
+        &sh.retired_forms.given_bytes,
+        &own.forms_over,
+        &own.forms_held,
+        &own.forms_made,
+    ]
+    .map(|n| n.load(AtomicOrdering::Relaxed));
+    assert_eq!(
+        again,
+        stood,
+        "published again: forms waiting, handed over, copied, held and made {counts:?}, {} shed, \
+         a caller's pin {}",
+        db.fs().sheds.get(),
+        sh.readers.a_caller_stands()
+    );
     assert_eq!(forms_allocated(&db), before, "filed again");
     sees(&o, 10);
     drop((r, o));

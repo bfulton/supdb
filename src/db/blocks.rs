@@ -1297,7 +1297,7 @@ impl Source {
         }
         if maps(len, self.mapped) && !self.maps_huge(len) {
             if let Some(pool) = &self.pool {
-                if pool.give(p, len) {
+                if pool.give(p, len) || pool.give_for_longer(p, len) {
                     return;
                 }
             }
@@ -1316,8 +1316,9 @@ impl Source {
 /// once every dozen updates -- and the table after it asks for the same
 /// lengths: arena blocks of four megabytes, slab blocks, an index that
 /// doubles from a thousand slots. The pool keeps at most `cap` bytes, the
-/// rest unmapped as before, and none while it is off (`set_on`): what it
-/// holds is resident memory the store's other tenants, the page cache's
+/// rest unmapped but where a longer block than any an arena is made of
+/// can go for it (`BlockPool::give_for_longer`); and none while it is off
+/// (`set_on`): what it holds is resident memory the store's other tenants, the page cache's
 /// among them, cannot have, so the store turns it off out of core. Its
 /// blocks stay mapped and counted (`mapped_bytes`, `LIVE`), and go back to
 /// the kernel when it is turned off or dropped, which is the last table's
@@ -1515,6 +1516,41 @@ impl BlockPool {
         }
         held.give(p as usize, len);
         self.bytes.fetch_add(len, Ordering::Relaxed);
+        true
+    }
+
+    /// `give` for a table's block where the pool is on and at its cap: kept
+    /// in the place of longer blocks past an arena's own length, the
+    /// longest first, which go back to the kernel; false, and nothing
+    /// moved, where those held leave no room. A length past an arena's
+    /// block that is no doubling, as an index's is, is one value's own, which
+    /// the next table asks for only where it is given a value of that very
+    /// length, and the lengths every table
+    /// asks for are the shorter ones: with each kept in the order it came,
+    /// a dozen such values were the pool's for the store's life and every
+    /// table after them mapped its blocks fresh.
+    #[cold]
+    #[inline(never)]
+    fn give_for_longer(&self, p: *mut u8, len: usize) -> bool {
+        if !self.on.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut held = self.held();
+        let over = (self.bytes.load(Ordering::Relaxed) + len).saturating_sub(self.cap());
+        let Some(out) = held.take_longest(len.max(1 << super::ARENA_SHIFT), over) else {
+            return false;
+        };
+        held.give(p as usize, len);
+        let gone: usize = out.iter().map(|&(_, n)| n).sum();
+        self.bytes.fetch_add(len, Ordering::Relaxed);
+        self.bytes.fetch_sub(gone, Ordering::Relaxed);
+        self.gives.fetch_add(1, Ordering::Relaxed);
+        drop(held);
+        for (p, n) in out {
+            // SAFETY: a block a source mapped with this length and gave
+            // here, read by nobody since.
+            unsafe { free(p as *mut u8, n, true) };
+        }
         true
     }
 
@@ -1721,6 +1757,35 @@ impl Held {
         Some((p, n))
     }
 
+    /// Blocks of `bytes` bytes or more together, taken from the lengths
+    /// above `len` that are no power of two, the longest first; `None`, and nothing taken, where
+    /// those hold fewer.
+    fn take_longest(&mut self, len: usize, bytes: usize) -> Option<Vec<(usize, usize)>> {
+        let mut lens: Vec<(usize, usize)> = self
+            .lens()
+            .filter(|(n, q)| *n > len && !n.is_power_of_two() && !q.is_empty())
+            .map(|(n, q)| (*n, q.len()))
+            .collect();
+        if lens.iter().map(|&(n, k)| n * k).sum::<usize>() < bytes {
+            return None;
+        }
+        lens.sort_unstable();
+        let (mut out, mut got) = (Vec::new(), 0);
+        while got < bytes {
+            let (n, _) = *lens.last()?;
+            match self.stack(n).pop() {
+                Some(p) => {
+                    out.push((p, n));
+                    got += n;
+                }
+                None => {
+                    lens.pop();
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// How many blocks are held: a test's.
     #[cfg(test)]
     fn len(&self) -> usize {
@@ -1761,6 +1826,7 @@ impl Drop for BlockPool {
 // SAFETY: the held blocks are addresses, owned by the pool and handed to
 // one owner at a time under its lock.
 unsafe impl Send for BlockPool {}
+// SAFETY: as `Send`'s.
 unsafe impl Sync for BlockPool {}
 
 /// A block from `alloc(old, _, mapped)` made `new` bytes long, its first
@@ -2848,6 +2914,16 @@ pub(crate) fn machine_memory() -> Option<(u64, u64)> {
     None
 }
 
+/// `bytes` in a mapping of memory, read as a mapped file is: outside what a
+/// store counts of its blocks.
+#[cold]
+#[inline(never)]
+pub(crate) fn map_of(bytes: &[u8]) -> std::io::Result<crate::bytes::MmapBytes> {
+    let mut m = memmap2::MmapMut::map_anon(bytes.len())?;
+    m.copy_from_slice(bytes);
+    Ok(crate::bytes::MmapBytes::from_memory(m.make_read_only()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3070,6 +3146,101 @@ mod tests {
         assert!(after >= before + (32 << 20), "{before} then {after}");
         assert!(after < total, "{after} of {total}");
         drop(held);
+    }
+
+    /// Memory with no file behind it keeps its bytes under both advices to
+    /// drop its pages, and a mapped file lets its pages go to the same ones.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn memory_with_no_file_keeps_its_bytes_under_an_advice_to_drop_them() {
+        use crate::bytes::{Bytes, MmapBytes};
+        let bytes = vec![7u8; 4 * crate::bytes::os_page_size()];
+        let path = std::env::temp_dir().join(format!("supdb-next-fileless-{}", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        for whole in [false, true] {
+            let drop_in = |m: &MmapBytes| {
+                assert_eq!(m.slice_at(0, bytes.len()).unwrap(), &bytes[..]);
+                assert_eq!(m.mapped_share(0, bytes.len()), Some(1.0));
+                match whole {
+                    true => m.advise_dontneed(),
+                    false => m.advise_dontneed_range(0, bytes.len()),
+                }
+                m.mapped_share(0, bytes.len())
+            };
+            let file = MmapBytes::open_store(&path).unwrap();
+            assert_eq!(drop_in(&file), Some(0.0), "premise: the advice is taken");
+            let m = map_of(&bytes).unwrap();
+            assert_eq!(drop_in(&m), Some(1.0));
+            assert_eq!(m.slice_at(0, bytes.len()).unwrap(), &bytes[..]);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// An index's block, whose length is a doubling the next table of that
+    /// size asks for, keeps its place in a full pool.
+    #[test]
+    fn a_full_pool_keeps_an_indexs_block() {
+        const LEN: usize = 1 << 20;
+        let pool = std::sync::Arc::new(BlockPool::new(16 * LEN, true));
+        let src = Source::new(true, Some(pool.clone()));
+        let round = |n: usize| {
+            let p = src.alloc(n * LEN, false).unwrap();
+            // SAFETY: from this source's `alloc` with this length.
+            unsafe { src.free(p, n * LEN) };
+        };
+        round(16);
+        assert_eq!(pool.counts().0, 16 * LEN, "premise: the index's, held");
+        round(1);
+        let takes = pool.counts().1;
+        round(16);
+        assert_eq!(pool.counts().1, takes + 1, "the next index's, taken");
+    }
+
+    /// A table's block finds room in a pool at its cap where longer blocks
+    /// than an arena's stand, and as few of them as make it go, the longest first; a block
+    /// longer than all held, or one the longer ones together leave no room,
+    /// is not kept and moves nothing; and a pool that is off keeps none.
+    #[test]
+    fn a_full_pool_gives_up_its_longer_blocks_for_a_shorter() {
+        const LEN: usize = 1 << 20;
+        assert_eq!(4 * LEN, 1 << super::super::ARENA_SHIFT);
+        let pool = std::sync::Arc::new(BlockPool::new(16 * LEN, true));
+        let src = Source::new(true, Some(pool.clone()));
+        let held = || {
+            let mut l: Vec<usize> = pool.held().blocks().iter().map(|b| b.1 / LEN).collect();
+            l.sort_unstable();
+            l
+        };
+        let round = |lens: &[usize]| {
+            let ps: Vec<_> = lens
+                .iter()
+                .map(|&n| (src.alloc(n * LEN, false).unwrap(), n * LEN))
+                .collect();
+            for (p, len) in ps {
+                // SAFETY: from this source's `alloc` with this length.
+                unsafe { src.free(p, len) };
+            }
+        };
+        round(&[5, 6, 4]);
+        assert_eq!(held(), [4, 5, 6], "premise: one short of the cap");
+        round(&[7]);
+        assert_eq!(held(), [4, 5, 6], "a longer block takes no place");
+        round(&[1, 2]);
+        assert_eq!(held(), [1, 2, 4, 5], "the longest went, and it alone");
+        round(&[3, 3]);
+        assert_eq!(held(), [1, 2, 3, 3, 4], "the next longest");
+        assert_eq!(pool.counts().0, 13 * LEN, "the bytes held");
+        round(&[2]);
+        assert_eq!(held(), [1, 2, 3, 3, 4], "one of its own length is taken");
+        round(&[3, 3, 3, 3]);
+        let full = held();
+        assert_eq!(full, [1, 2, 3, 3, 3, 4], "an arena's block stays");
+        round(&[3; 6]);
+        assert_eq!(held(), full, "no longer block stands, and nothing moves");
+        pool.on.store(false, Ordering::Relaxed);
+        round(&[1, 1]);
+        assert!(held().len() < full.len(), "off, a pool keeps none");
+        pool.on.store(true, Ordering::Relaxed);
     }
 
     /// The pool's held blocks by length (`Held`) answer every ask as the

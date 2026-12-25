@@ -8,7 +8,7 @@
 /// CRC-32C (Castagnoli) over stored bytes.
 ///
 /// Nothing outside the 120-byte superblock used to be checksummed, so a bit
-/// flip, a torn write, or a reused slot produced silently wrong data. LZ4 will
+/// flip or a torn write produced silently wrong data. LZ4 will
 /// decode many corrupted inputs into plausible bytes, so a successful
 /// decompression is not evidence of integrity.
 ///
@@ -140,6 +140,9 @@ pub fn crc32_resume(prev: u32, data: &[u8]) -> u32 {
 /// second is the whole's.
 #[inline]
 pub fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
+    if cfg!(supdb_guided) {
+        return GUIDED_SUM as u32;
+    }
     if len2 == 0 {
         return crc1;
     }
@@ -254,7 +257,15 @@ fn crc32c_shift_tables() -> Vec<Nibbles> {
     out
 }
 
+/// Every checksum of the engine, in the build the `guided` group of
+/// scripts/check.sh makes (`supdb_guided`) and in no other: a changed file
+/// reaches the parser behind its checksum there.
+pub(crate) const GUIDED_SUM: u64 = 0x5afe_c0de_5afe_c0de;
+
 fn crc32_from(init: u32, data: &[u8]) -> u32 {
+    if cfg!(supdb_guided) {
+        return GUIDED_SUM as u32;
+    }
     #[allow(unused_imports)]
     use std::sync::atomic::Ordering;
     #[cfg(target_arch = "aarch64")]
@@ -300,6 +311,9 @@ fn crc32_from(init: u32, data: &[u8]) -> u32 {
 /// one a cycle. The open's verification of a key section hashes its pieces
 /// four at a time (`flatindex::verify_pieces_with`).
 pub fn crc32_x4(data: [&[u8]; 4]) -> [u32; 4] {
+    if cfg!(supdb_guided) {
+        return [GUIDED_SUM as u32; 4];
+    }
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         use std::sync::atomic::Ordering;
@@ -366,8 +380,7 @@ pub struct BlockLoc {
     pub off: u64,
     pub stored: u32,
     pub uncompressed: u32,
-    /// Space reserved for this block; >= stored, rounded to a size class so
-    /// the slot can be handed to a later block of similar size.
+    /// Equal to `stored` in every segment written, and ignored by readers.
     pub cap: u32,
     /// Payload is compressed in fixed-size chunks with a directory, so a
     /// point read decompresses one chunk instead of the whole block.
@@ -384,18 +397,11 @@ pub struct BlockLoc {
     /// Per-chunk checksums for this block are stored in the block table.
     ///
     /// When set, a read verifies only the chunks its extent touches instead of
-    /// the whole block. `write_block` chunks the *compressed* path for exactly
+    /// the whole block. The writer chunks the *compressed* path for exactly
     /// this reason -- decompressing 64KiB to reach 960 bytes was 68x read
     /// amplification -- and the same argument was never made about the
     /// checksum, which hashed 64KiB to hand back 100 bytes.
     pub chunk_crc: bool,
-    /// This block holds a single key's extent.
-    ///
-    /// A solo block can never produce a cache hit for another key, so caching
-    /// one is pure loss: it costs an allocation and evicts a shared block that
-    /// would have been reused. Solo blocks decompress into a per-thread
-    /// scratch buffer and are never retained.
-    pub solo: bool,
 }
 
 impl BlockLoc {
@@ -414,7 +420,7 @@ pub struct BlockBuilder {
 impl BlockBuilder {
     pub fn new(cap: usize) -> Self {
         BlockBuilder {
-            buf: Vec::with_capacity(cap),
+            buf: Vec::with_capacity(cap.min(1 << 16)),
             cap,
         }
     }
@@ -440,8 +446,11 @@ impl BlockBuilder {
         off
     }
 
+    /// The block, and room for the next one of its length: never for the
+    /// whole target, which a caller may set to gigabytes.
     pub fn take(&mut self) -> Vec<u8> {
-        std::mem::replace(&mut self.buf, Vec::with_capacity(self.cap))
+        let next = Vec::with_capacity(self.buf.len().min(self.cap).min(1 << 20));
+        std::mem::replace(&mut self.buf, next)
     }
 }
 
@@ -490,9 +499,12 @@ pub fn decompress_into(src: &[u8], dst: &mut Vec<u8>, uncompressed: usize) -> cr
 ///
 /// The chunk size is the read-amplification dial. A wide key holds under a
 /// kilobyte, so a 4 KiB chunk inflates 4 KiB to hand back 960 bytes. Smaller
-/// chunks decompress less per read and compress slightly worse; the reader
-/// takes the size from the block header, so this is a write-time choice and
-/// old blocks stay readable.
+/// chunks decompress less per read and compress slightly worse.
+///
+/// It is part of the format: what a file whose flags name no other size is
+/// cut at (`format::chunk_of`), and what a verbatim block's checksum row is
+/// cut at in every file. A file of another size names it by
+/// `format::chunk_flags`.
 pub const CHUNK: usize = 4096;
 
 /// The most an LZ4 block decodes to, per stored byte. A sequence of
@@ -507,9 +519,9 @@ pub const LZ4_MAX_RATIO: usize = 255;
 /// How many chunk checksums a block may carry beside it.
 ///
 /// Sixteen covers a 64KiB block at `CHUNK` bytes each, which is every packed
-/// block. A solo block holding one oversized value can exceed it and falls
-/// back to the whole-block checksum -- correctly, because a solo block holds a
-/// single key's extent, so verifying all of it *is* verifying what was read.
+/// block. A block of one oversized extent can exceed it and falls back to the
+/// whole-block checksum -- correctly, because it holds a single key's extent,
+/// so verifying all of it *is* verifying what was read.
 pub const MAX_CHUNK_CRCS: usize = 16;
 
 /// Per-chunk checksums for a block stored verbatim.
@@ -580,9 +592,9 @@ pub fn chunk_header_len(n: usize) -> usize {
 }
 
 /// Decode the chunks of a chunked block that `a..b` of its uncompressed
-/// bytes lie in, each into its place in `dst`, and answer the span decoded:
-/// from the first of those chunks' start to the last one's end. Nothing
-/// else of `dst` is written.
+/// bytes lie in into `dst`, end to end from its start, and answer the span
+/// decoded: from the first of those chunks' start to the last one's end.
+/// Nothing else of `dst` is written.
 ///
 /// The directory is held to the file and to the block before any of it is
 /// believed: `chunk` is the chunk size the file's superblock names. Its
@@ -602,14 +614,12 @@ pub fn read_chunked_range(
     dst: &mut [u8],
     verify: bool,
 ) -> crate::Result<(usize, usize)> {
-    // These bytes may not be a chunk directory at all -- under Retain::Reclaim
-    // the space a superseded value occupied can have been written over. Decode
-    // defensively and report it, rather than trusting a length read out of
-    // whatever now lives here.
+    // Damaged bytes may be no chunk directory at all: read defensively and
+    // reported, no length of theirs trusted.
     let bad = |what: &str| {
         crate::Error::from(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("not a valid chunked block ({what}); its space may have been reused"),
+            format!("not a valid chunked block ({what})"),
         ))
     };
     if blk.len() < 8 {
@@ -637,7 +647,17 @@ pub fn read_chunked_range(
     if n != uncompressed.div_ceil(cs) {
         return Err(bad("the chunk count is not the block's length in chunks"));
     }
-    if a > b || b > uncompressed || uncompressed > dst.len() {
+    let first = a / cs;
+    let last = (b.saturating_sub(1)) / cs;
+    // Where chunk `i` ends: the last one's end may be past what a 32-bit host
+    // counts.
+    let past = |i: usize| {
+        (i + 1)
+            .checked_mul(cs)
+            .map_or(uncompressed, |p| p.min(uncompressed))
+    };
+    let end = past(last);
+    if a > b || b > uncompressed || end.saturating_sub(first * cs) > dst.len() {
         return Err(bad("a range outside the block"));
     }
     let start = |i: usize| -> usize {
@@ -651,8 +671,6 @@ pub fn read_chunked_range(
                 .unwrap(),
         )
     };
-    let first = a / cs;
-    let last = (b.saturating_sub(1)) / cs;
     for i in first..=last {
         let (s0, s1) = (start(i), start(i + 1));
         // The end checked without a wrap: a start is any 32 bits, and on a
@@ -668,8 +686,8 @@ pub fn read_chunked_range(
         if verify && crc32(raw) != stored_crc(i) {
             return Err(bad("chunk checksum mismatch"));
         }
-        let lo = i * cs;
-        let hi = ((i + 1) * cs).min(uncompressed);
+        let lo = (i - first) * cs;
+        let hi = past(i) - first * cs;
         if raw.len() == hi - lo {
             dst[lo..hi].copy_from_slice(raw);
         } else {
@@ -682,12 +700,25 @@ pub fn read_chunked_range(
             }
         }
     }
-    Ok((first * cs, ((last + 1) * cs).min(uncompressed)))
+    Ok((first * cs, end))
 }
 
 #[cfg(test)]
 mod checksum_tests {
     use super::*;
+
+    /// A builder's room is what its blocks take and not the target it cuts
+    /// them at, which a caller may set to gigabytes.
+    #[test]
+    fn a_builder_reserves_what_its_blocks_take() {
+        let mut b = BlockBuilder::new(u32::MAX as usize);
+        for len in [10usize, 3 << 20, 100_000, 0] {
+            assert!(b.buf.capacity() <= 1 << 20, "{}", b.buf.capacity());
+            b.push(&vec![7; len]);
+            assert_eq!(b.take().len(), len);
+        }
+        assert!(BlockBuilder::new(4096).buf.capacity() < 8192);
+    }
 
     /// Four inputs hashed together answer what each answers alone, on the
     /// path the CPU takes and on the tables, for every mix of lengths: equal
@@ -917,7 +948,7 @@ mod checksum_tests {
                     Ok((lo, hi)) => {
                         assert!(lo <= a && b <= hi, "{a}..{b} answered as {lo}..{hi}");
                         assert!(
-                            out[lo..hi] == src[lo..hi],
+                            out[..hi - lo] == src[lo..hi],
                             "{a}..{b} decoded wrongly with Ok"
                         );
                         right += 1;
@@ -989,7 +1020,7 @@ mod checksum_tests {
                     let mut out = vec![0xa5u8; src.len()];
                     match read_chunked_range(damaged, file, src.len(), a, b, &mut out, true) {
                         Err(_) => refused += 1,
-                        Ok((lo, hi)) if lo <= a && b <= hi && out[lo..hi] == src[lo..hi] => {}
+                        Ok((lo, hi)) if lo <= a && b <= hi && out[..hi - lo] == src[lo..hi] => {}
                         Ok(_) => return None,
                     }
                 }
@@ -1094,8 +1125,8 @@ mod checksum_tests {
                     Err(_) => refused += 1,
                 }
                 assert!(
-                    dst[..a].iter().chain(&dst[z..]).all(|&c| c == 0xA5),
-                    "written outside chunk {i}"
+                    dst[z - a..].iter().all(|&c| c == 0xA5),
+                    "written past chunk {i}"
                 );
             }
         }
@@ -1144,14 +1175,19 @@ mod checksum_tests {
                     ((last + 1) * chunk).min(src.len()),
                     "chunks of {chunk}, {a}..{b}"
                 );
-                assert!(out[lo..hi] == src[lo..hi]);
-                assert!(out[..lo].iter().chain(&out[hi..]).all(|&x| x == 0xa5));
+                assert!(out[..hi - lo] == src[lo..hi]);
+                assert!(out[hi - lo..].iter().all(|&x| x == 0xa5));
+                let mut short = vec![0u8; (hi - lo).saturating_sub(1)];
+                let short = read_chunked_range(&blk, chunk, src.len(), a, b, &mut short, true);
+                assert_eq!(short.is_err(), hi > lo, "a buffer a byte short");
             }
             let mut out = vec![0u8; src.len()];
             assert!(
                 read_chunked_range(&blk, chunk, src.len(), 8000, 8193, &mut out, true).is_err()
             );
-            assert!(read_chunked_range(&blk, chunk, src.len() + 1, 0, 1, &mut out, true).is_err());
+            assert!(
+                read_chunked_range(&blk, chunk, src.len() + 1, 8191, 8192, &mut out, true).is_err()
+            );
         }
     }
 

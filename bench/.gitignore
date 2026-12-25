@@ -41,3 +41,5 @@ perf.data*
 # pin and the lockfile are this repository's.
 /vendor/v0-engine
 /vendor/v0/target
+# The builds with a release of LMDB (scripts/lmdb-release.sh).
+/target-lmdb-*

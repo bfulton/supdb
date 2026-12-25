@@ -53,7 +53,7 @@ pub(super) struct Lend {
     /// this word, so nothing waits on anything but a pass in flight: the
     /// thread is niced, and a lock the writer took at every commit was a
     /// lock the thread could be preempted holding.
-    pub(super) state: std::sync::atomic::AtomicU32,
+    pub(super) state: crate::sync::AtomicU32,
     /// The upkeep while it is lent and not out: filled by the writer
     /// before it sets `LEND_LENT` and by the thread before it clears
     /// `LEND_BUSY`, emptied by whoever the word hands it to.
@@ -151,6 +151,115 @@ pub(super) const LEND_POSTED: u32 = 8;
 /// sides, so neither can miss the other's write: the thread's set fails
 /// over a post made first, and a post made after reads the bit.
 pub(super) const LEND_ASLEEP: u32 = 16;
+
+// The operations on the word, each a hand-over or an ask, and on the slot of
+// whoever waits: functions of their own, for the models of
+// `db::loom_models` to run (`a_lent_upkeep_*`) with a cell and a thread of
+// the model's.
+
+/// The writer's: the upkeep in the cell, lent with a commit named. Whether
+/// the thread sleeps with no deadline, whose bit this takes down.
+#[inline(always)]
+pub(super) fn lend_out(word: &crate::sync::AtomicU32) -> bool {
+    word.swap(LEND_LENT | LEND_POSTED, AtomicOrdering::AcqRel) & LEND_ASLEEP != 0
+}
+
+/// The writer's: a later commit named. Whether the thread sleeps, read after
+/// the post on the same word: a sleep the thread began before the post shows
+/// here, and one after it was refused (`lend_sleeps`).
+#[inline(always)]
+pub(super) fn lend_posts(word: &crate::sync::AtomicU32) -> bool {
+    word.fetch_or(LEND_POSTED, AtomicOrdering::Release);
+    word.load(AtomicOrdering::Relaxed) & LEND_ASLEEP != 0
+}
+
+/// The sleep's bit taken down, by the writer who wakes the thread and by the
+/// thread awake. Whether it was up.
+#[inline(always)]
+pub(super) fn lend_rouses(word: &crate::sync::AtomicU32) -> bool {
+    word.fetch_and(!LEND_ASLEEP, AtomicOrdering::AcqRel) & LEND_ASLEEP != 0
+}
+
+/// The writer's: the upkeep taken out of the cell, over the word `s` that
+/// named no pass in flight; or not, where the word has moved. The sleep's
+/// bit stays for the lend after to find, and a commit no pass has begun on
+/// is dropped.
+#[inline(always)]
+pub(super) fn lend_home(word: &crate::sync::AtomicU32, s: u32) -> bool {
+    word.compare_exchange(
+        s,
+        s & LEND_ASLEEP,
+        AtomicOrdering::Acquire,
+        AtomicOrdering::Relaxed,
+    )
+    .is_ok()
+}
+
+/// The writer's: the upkeep asked back of the pass in flight, by a waiter
+/// already named (`waiter_named`). Whether the pass is still in flight, and
+/// will find the waiter as it ends.
+#[inline(always)]
+pub(super) fn lend_wants(word: &crate::sync::AtomicU32) -> bool {
+    word.fetch_or(LEND_WANT, AtomicOrdering::AcqRel) & LEND_BUSY != 0
+}
+
+/// The thread's: the upkeep taken out of the cell for a pass, where a commit
+/// is named, nothing is out, and the writer is not waiting for it.
+#[inline(always)]
+pub(super) fn lend_taken(word: &crate::sync::AtomicU32) -> bool {
+    let s = word.load(AtomicOrdering::Acquire);
+    s == LEND_LENT | LEND_POSTED
+        && word
+            .compare_exchange(
+                s,
+                LEND_LENT | LEND_BUSY,
+                AtomicOrdering::Acquire,
+                AtomicOrdering::Relaxed,
+            )
+            .is_ok()
+}
+
+/// The thread's: the upkeep in the cell again, handed on. Whoever waits is
+/// read after it (`waiter_out`).
+#[inline(always)]
+pub(super) fn lend_back(word: &crate::sync::AtomicU32) {
+    word.fetch_and(!LEND_BUSY, AtomicOrdering::AcqRel);
+}
+
+/// The thread's: its sleep with no deadline begun, refused over a word that
+/// names something to do.
+#[inline(always)]
+pub(super) fn lend_sleeps(word: &crate::sync::AtomicU32) -> bool {
+    let s = word.load(AtomicOrdering::Acquire);
+    s & (LEND_POSTED | LEND_BUSY | LEND_WANT | LEND_ASLEEP) == 0
+        && word
+            .compare_exchange(
+                s,
+                s | LEND_ASLEEP,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Relaxed,
+            )
+            .is_ok()
+}
+
+/// `t` named as who waits for the end of a pass, in place of one named
+/// before.
+#[inline(always)]
+pub(super) fn waiter_named<T>(slot: &crate::sync::AtomicPtr<T>, t: T) {
+    let old = slot.swap(Box::into_raw(Box::new(t)), AtomicOrdering::AcqRel);
+    if !old.is_null() {
+        // SAFETY: made by `Box::into_raw` here, and swapped out once.
+        drop(unsafe { Box::from_raw(old) });
+    }
+}
+
+/// Whoever waits, taken out of the slot.
+#[inline(always)]
+pub(super) fn waiter_out<T>(slot: &crate::sync::AtomicPtr<T>) -> Option<T> {
+    let p = slot.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
+    // SAFETY: as in `waiter_named`.
+    (!p.is_null()).then(|| *unsafe { Box::from_raw(p) })
+}
 
 // SAFETY: the cell is reached only by the holder the state word names,
 // and each hand-over is a release by the one side and an acquire by the
@@ -257,7 +366,7 @@ pub(super) const UPKEEP_WAKE_WRITES: usize = 256;
 pub(super) const PACE_WAIT_MOST: std::time::Duration = std::time::Duration::from_millis(50);
 /// How many times over the backlog a commit is held to the thread may trail
 /// for the commit to go on after `PACE_WAIT_MOST`. Past it a commit waits
-/// for the thread however long that is.
+/// for the thread for as long as the pace may hold the writer (`PaceLeft`).
 pub(super) const PACE_SHARES: u64 = 4;
 /// How long the upkeep thread finds nothing lent to file before it sleeps
 /// until a lend or a post wakes it (`LEND_ASLEEP`).
@@ -336,6 +445,70 @@ impl PaceRuns {
     pub(super) fn hold_pays(&self) -> bool {
         let (ended, reached) = self.ends_here();
         PACE_READ_WEIGHT * ended > reached
+    }
+}
+
+/// How long the pace may hold the writer in all before it lets it be. With
+/// `PACE_HELD_PART` of the time coming back, the most that a burst over a
+/// hundredth, a tenth or all of three million keys took ahead of it at any of
+/// its commits was 0.54 s (`docs/measurements.md`, "A syncing commit paced in
+/// core"): near twice that, so that none is let go before its end.
+pub(super) const PACE_HELD_MOST: std::time::Duration = std::time::Duration::from_secs(1);
+/// The part of the time gone by that the pace is given back to hold the
+/// writer for, one in this many: a burst over every key is held for an eighth
+/// to a third of its time.
+pub(super) const PACE_HELD_PART: u32 = 4;
+
+/// What the pace may still hold the writer (`Db::hold_within`).
+///
+/// A burst is held so that the scan after it finds its writes filed. Beside a
+/// handle that scans without a pause no burst ends, and the writer would be
+/// held for as long as the thread files (`docs/measurements.md`, "A syncing
+/// commit paced in core"). So the waits are paid for out of `PACE_HELD_MOST`,
+/// which the time gone by fills again at one part in `PACE_HELD_PART`. Spent,
+/// the writer is held for nothing until it is full and the thread is near
+/// again, since a wait for a thread far behind is as long as all it has to
+/// file.
+pub(super) struct PaceLeft {
+    left: std::time::Duration,
+    at: Option<std::time::Instant>,
+    pub(super) spent: bool,
+}
+
+impl Default for PaceLeft {
+    fn default() -> Self {
+        PaceLeft {
+            left: PACE_HELD_MOST,
+            at: None,
+            spent: false,
+        }
+    }
+}
+
+impl PaceLeft {
+    /// How long a commit may be held at `now`, with the thread `near` or not.
+    pub(super) fn at(&mut self, now: std::time::Instant, near: bool) -> std::time::Duration {
+        let gone = now.saturating_duration_since(self.at.replace(now).unwrap_or(now));
+        self.left = (self.left + gone / PACE_HELD_PART).min(PACE_HELD_MOST);
+        if self.spent && near && self.left == PACE_HELD_MOST {
+            self.spent = false;
+        }
+        if self.spent {
+            return std::time::Duration::ZERO;
+        }
+        self.left
+    }
+
+    /// The time gone by counted from `at`, for a test.
+    #[cfg(test)]
+    pub(super) fn since(&mut self, at: std::time::Instant) {
+        self.at = Some(at);
+    }
+
+    /// A commit was held for `held`.
+    pub(super) fn held(&mut self, held: std::time::Duration) {
+        self.left = self.left.saturating_sub(held);
+        self.spent |= self.left.is_zero();
     }
 }
 
@@ -727,6 +900,28 @@ mod copy_build_tests {
 mod pace_runs_tests {
     use super::*;
 
+    /// The writer is held for `PACE_HELD_MOST` and a quarter of the time that
+    /// goes by, and spent, for nothing until all of it is there and the thread
+    /// is near.
+    #[test]
+    fn the_pace_holds_the_writer_for_a_part_of_the_time() {
+        let ms = std::time::Duration::from_millis;
+        let t = std::time::Instant::now();
+        let mut p = PaceLeft::default();
+        assert_eq!(p.at(t, false), ms(1000), "whole at first, near or not");
+        p.held(ms(600));
+        assert_eq!(p.at(t + ms(400), false), ms(500));
+        p.held(ms(499));
+        assert_eq!(p.at(t + ms(400), true), ms(1), "not spent yet");
+        p.held(ms(30));
+        assert_eq!(p.at(t + ms(400), true), ms(0));
+        assert_eq!(p.at(t + ms(4396), true), ms(0), "not all of it is back");
+        assert_eq!(p.at(t + ms(4400), false), ms(0), "the thread is far");
+        assert_eq!(p.at(t + ms(9000), true), ms(1000), "and no more than all");
+        p.held(ms(1));
+        assert_eq!(p.at(t + ms(9000), false), ms(999), "far, and not spent");
+    }
+
     /// With nothing on record the odds are the prior's even ones, and an
     /// even chance weighted twice does not pass one: no hold. One run of a
     /// single commit between scans makes the next first commit a hold; its
@@ -827,6 +1022,9 @@ mod pace_runs_tests {
         }
         db.commit().unwrap();
         db.flush().unwrap();
+        // The flush is answered before its landing, and a scan before the
+        // landing ends no run.
+        db.settle().unwrap();
         let held_back = |db: &Db| db.shared.upkeep.held_back.load(AtomicOrdering::Relaxed);
         let mut held = Vec::new();
         for run in 0..3 {
@@ -893,15 +1091,15 @@ pub(super) fn tell_and_take<T>(
     waiter.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel)
 }
 
-/// The waiter's side of `tell_and_take`: the waiter named before, for its
-/// owner to free, and how far the thread has filed.
+/// The waiter's side of `tell_and_take`: `me` named in the place of whoever
+/// was before, and how far the thread has filed.
 pub(super) fn name_and_read<T>(
     filed: &crate::sync::AtomicU64,
     waiter: &crate::sync::AtomicPtr<T>,
-    me: *mut T,
-) -> (*mut T, u64) {
-    let old = waiter.swap(me, AtomicOrdering::AcqRel);
-    (old, filed.load(AtomicOrdering::Acquire))
+    me: T,
+) -> u64 {
+    waiter_named(waiter, me);
+    filed.load(AtomicOrdering::Acquire)
 }
 
 impl Lend {
@@ -926,10 +1124,7 @@ impl Lend {
         // SAFETY: the state is clear, so the cell is the writer's.
         unsafe { *self.cell.get() = Some(fs) };
         self.to.store(to);
-        let was = self
-            .state
-            .swap(LEND_LENT | LEND_POSTED, AtomicOrdering::AcqRel);
-        if was & LEND_ASLEEP != 0 {
+        if lend_out(&self.state) {
             self.wake_asleep(true);
         }
     }
@@ -937,10 +1132,7 @@ impl Lend {
     /// A later commit to bring the lent upkeep to.
     pub(super) fn post(&self, to: UpkeepTo) {
         self.to.store(to);
-        self.state.fetch_or(LEND_POSTED, AtomicOrdering::Release);
-        // Read after the post, on the same word: a sleep the thread began
-        // before the post shows here, and one after it was refused.
-        if self.state.load(AtomicOrdering::Relaxed) & LEND_ASLEEP != 0 {
+        if lend_posts(&self.state) {
             self.wake_asleep(false);
         }
     }
@@ -951,7 +1143,7 @@ impl Lend {
     #[cold]
     #[inline(never)]
     pub(super) fn wake_asleep(&self, taken: bool) {
-        if taken || self.state.fetch_and(!LEND_ASLEEP, AtomicOrdering::AcqRel) & LEND_ASLEEP != 0 {
+        if taken || lend_rouses(&self.state) {
             self.wakes.fetch_add(1, AtomicOrdering::Relaxed);
             self.wake();
         }
@@ -964,19 +1156,11 @@ impl Lend {
     }
 
     pub(super) fn set_waiter(&self, t: std::thread::Thread) {
-        let (old, _) = name_and_read(&self.filed, &self.waiter, Box::into_raw(Box::new(t)));
-        if !old.is_null() {
-            // SAFETY: made by `Box::into_raw` here, and swapped out once.
-            drop(unsafe { Box::from_raw(old) });
-        }
+        name_and_read(&self.filed, &self.waiter, t);
     }
 
     pub(super) fn take_waiter(&self) -> Option<std::thread::Thread> {
-        let p = self
-            .waiter
-            .swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
-        // SAFETY: as in `set_waiter`.
-        (!p.is_null()).then(|| *unsafe { Box::from_raw(p) })
+        waiter_out(&self.waiter)
     }
 
     pub(super) fn take_panic(&self) -> Option<ThreadPanic> {
@@ -1018,16 +1202,7 @@ impl Lend {
                 // In the cell: taken by clearing the word, which also
                 // drops whatever commit no pass has begun on, and keeps
                 // the thread's sleep for the lend after to find.
-                if self
-                    .state
-                    .compare_exchange(
-                        s,
-                        s & LEND_ASLEEP,
-                        AtomicOrdering::Acquire,
-                        AtomicOrdering::Relaxed,
-                    )
-                    .is_err()
-                {
+                if !lend_home(&self.state, s) {
                     continue;
                 }
                 drop(self.take_waiter());
@@ -1048,7 +1223,7 @@ impl Lend {
             self.set_waiter(std::thread::current());
             #[cfg(test)]
             race_held::lend_seam(self, race_held::TakeAt::Ask);
-            if self.state.fetch_or(LEND_WANT, AtomicOrdering::AcqRel) & LEND_BUSY == 0 {
+            if !lend_wants(&self.state) {
                 continue;
             }
             #[cfg(test)]
@@ -1061,18 +1236,9 @@ impl Lend {
     /// it to, when a commit is named, nothing is out, and the writer is
     /// not waiting for it.
     pub(super) fn take_out(&self) -> Option<(FormsState, UpkeepTo)> {
-        let s = self.state.load(AtomicOrdering::Acquire);
-        if s != LEND_LENT | LEND_POSTED {
+        if !lend_taken(&self.state) {
             return None;
         }
-        self.state
-            .compare_exchange(
-                s,
-                LEND_LENT | LEND_BUSY,
-                AtomicOrdering::Acquire,
-                AtomicOrdering::Relaxed,
-            )
-            .ok()?;
         // SAFETY: the word names the thread as the holder.
         let fs = unsafe { (*self.cell.get()).take() }.expect("a lent upkeep is in the cell");
         // Taken after the post was consumed, so it is that commit or one
@@ -1099,7 +1265,7 @@ impl Lend {
                 drop(unsafe { Box::from_raw(old) });
             }
         }
-        self.state.fetch_and(!LEND_BUSY, AtomicOrdering::AcqRel);
+        lend_back(&self.state);
         if let Some(w) = self.take_waiter() {
             w.unpark();
         }
@@ -1168,6 +1334,7 @@ impl Reader {
             zmemo: self.opts.handle_memo(&self.shared.table_pool.3),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
+            lists_at: std::cell::Cell::new(LISTS_LOOK),
             attn: std::cell::Cell::new(0),
             slot: None,
             pin_slot,
@@ -1266,17 +1433,7 @@ impl Reader {
                     && last_pass.elapsed() >= UPKEEP_IDLE_AFTER
                     && self.opts.idle_sleep
                 {
-                    let s = lend.state.load(AtomicOrdering::Acquire);
-                    asleep = s & (LEND_POSTED | LEND_BUSY | LEND_WANT | LEND_ASLEEP) == 0
-                        && lend
-                            .state
-                            .compare_exchange(
-                                s,
-                                s | LEND_ASLEEP,
-                                AtomicOrdering::AcqRel,
-                                AtomicOrdering::Relaxed,
-                            )
-                            .is_ok();
+                    asleep = lend_sleeps(&lend.state);
                 }
                 // Asleep, the park has no deadline but one past any
                 // store's life; the stop and the crash unpark it after
@@ -1286,7 +1443,7 @@ impl Reader {
                 // a read in flight holds what is left, it polls at its
                 // back-off's top until none does.
                 if asleep && shared.sweep_quiet(false) == QuietEnd::Floor {
-                    lend.state.fetch_and(!LEND_ASLEEP, AtomicOrdering::AcqRel);
+                    lend_rouses(&lend.state);
                     asleep = false;
                 }
                 let wait = if asleep {
@@ -1305,7 +1462,7 @@ impl Reader {
                 }
                 lend.parked_us.store(0, AtomicOrdering::Relaxed);
                 if asleep {
-                    lend.state.fetch_and(!LEND_ASLEEP, AtomicOrdering::AcqRel);
+                    lend_rouses(&lend.state);
                     idle = UPKEEP_POLL_MIN;
                     last_pass = std::time::Instant::now();
                 } else {
@@ -1628,7 +1785,7 @@ pub(super) fn merge_runs<'a>(
         let r = tree[1];
         let at = runs[r].0;
         debug_assert!(
-            at + 1 >= runs[r].1 || held[at].0 < held[at + 1].0,
+            cfg!(supdb_guided) || at + 1 >= runs[r].1 || held[at].0 < held[at + 1].0,
             "a piece's keys over a block are in key order"
         );
         out.push(held[at]);
@@ -1909,13 +2066,20 @@ impl Db {
         // behind it take the batch back before the thread's first poll,
         // so its settle runs here and the forms wait for the scans that
         // walk them. `since_scan` is zero only where the scan count moved
-        // since the last commit.
+        // since the last commit. And only while the thread has filed all it
+        // was lent before: behind, it is most often in a pass, which the
+        // settle here would wait out, and then settle whatever the thread
+        // was behind by. That is a commit's to lend as any other's, the one
+        // after a seal's freeze above all, whose own batch is empty. Nothing
+        // begins a pass between the question and the settle but a lend, which
+        // is this thread's to make.
         if level == 1
             && self.opts.upkeep_inline_bursts()
             && !burst_lent
             && !syncs
             && reads_around
             && self.upkeep_since_scan == 0
+            && self.shared.upkeep.caught_up()
         {
             self.upkeep_hand = Hand::Settle;
             return;
@@ -2021,8 +2185,13 @@ impl Db {
     /// held for until the thread has filed it. Whether it was left lent
     /// with no pass waited for.
     pub(super) fn finish_hand(&mut self) -> bool {
-        if self.fs_home() && !matches!(self.upkeep_hand, Hand::Inline | Hand::File | Hand::Settle) {
-            self.hand_over_upkeep(false);
+        let own = matches!(self.upkeep_hand, Hand::Inline | Hand::File | Hand::Settle);
+        if self.fs_home() {
+            if !own {
+                self.hand_over_upkeep(false);
+            }
+        } else if own {
+            self.r.fs_back();
         }
         match std::mem::take(&mut self.upkeep_hand) {
             Hand::Lend => true,
@@ -2053,6 +2222,7 @@ impl Db {
                         self.r.form_not_made(&e);
                     }
                 }
+                self.r.abandon_forms();
                 false
             }
             // A burst's batch lent: the thread brought within a share of
@@ -2111,9 +2281,14 @@ impl Db {
     ///
     /// A pass over the writes alone can be long too, on a machine with other
     /// work for the thread's core: past `PACE_WAIT_MOST` the commit goes on
-    /// where the thread trails by at most `most`.
+    /// where the thread trails by at most `most`. And whatever the thread
+    /// trails by, the commits wait no longer in all than the pace may hold the
+    /// writer (`PaceLeft`): the forms of a thread left far behind are given up
+    /// where the tables kept for it take too much (`Db::ask_abandon`), as
+    /// where no commit waits.
     pub(super) fn hold_within(&mut self, within: u64, most: u64) {
         let t = std::time::Instant::now();
+        let left = self.pace_left.at(t, self.upkeep_behind() <= most);
         let lend = &self.shared.upkeep;
         if self.upkeep_behind() > within {
             lend.paced
@@ -2130,7 +2305,9 @@ impl Db {
         while self.upkeep_behind() > within
             && !lend.caught_up_or_home(std::thread::current())
             && self.upkeep_behind() > within
-            && (self.upkeep_behind() > most || waits_on || t.elapsed() < PACE_WAIT_MOST)
+            && (waits_on
+                || t.elapsed() < left
+                    && (self.upkeep_behind() > most || t.elapsed() < PACE_WAIT_MOST))
         {
             #[cfg(any(test, feature = "testing"))]
             if !std::mem::replace(&mut waited, true) {
@@ -2147,14 +2324,19 @@ impl Db {
             // Holding nothing of the store's files for the wait
             // (`Reader::unlent`): the thread waited for reads them through
             // the cache this operation's pin would otherwise hold shut.
-            self.r
-                .unlent(|| std::thread::park_timeout(std::time::Duration::from_millis(1)));
+            self.r.unlent(|| {
+                parked(
+                    "holds a commit for the upkeep's pass",
+                    std::time::Duration::from_millis(1),
+                )
+            });
         }
         #[cfg(test)]
         race_held::lend_seam(lend, race_held::TakeAt::Paced);
         lend.paced.store(0, AtomicOrdering::Relaxed);
         lend.holds.fetch_add(1, AtomicOrdering::Relaxed);
         lend.say_held(t);
+        self.pace_left.held(t.elapsed());
     }
 
     /// Wait for the thread to bring the lent upkeep to the last commit
@@ -2174,8 +2356,12 @@ impl Db {
             // Holding nothing of the store's files for the wait
             // (`Reader::unlent`): the thread waited for reads them through
             // the cache this operation's pin would otherwise hold shut.
-            self.r
-                .unlent(|| std::thread::park_timeout(std::time::Duration::from_millis(1)));
+            self.r.unlent(|| {
+                parked(
+                    "holds a commit for the upkeep's pass",
+                    std::time::Duration::from_millis(1),
+                )
+            });
         }
         lend.holds.fetch_add(1, AtomicOrdering::Relaxed);
         lend.say_held(t);
@@ -2203,8 +2389,12 @@ impl Db {
             // pass it waited for: the pass's builds filled the cache, the
             // evictor waited for this pin, and the pass waited a breath
             // for the evictor and gave its forms up.
-            self.r
-                .unlent(|| std::thread::sleep(std::time::Duration::from_micros(50)));
+            self.r.unlent(|| {
+                slept(
+                    "waits for the upkeep's last pass",
+                    std::time::Duration::from_micros(50),
+                )
+            });
         }
         self.take_back_upkeep();
     }
@@ -2212,9 +2402,7 @@ impl Db {
     /// The upkeep home, after the pass in flight: what the writer's own
     /// publishes do before they swap the state.
     pub(super) fn take_back_upkeep(&self) {
-        if !self.fs_home() {
-            let _ = self.fs();
-        }
+        self.r.fs_back();
     }
 
     /// A test's: the upkeep thread's next pass fails before its first
@@ -2252,7 +2440,7 @@ impl Db {
             self.shared.upkeep.wake();
             if let Some(h) = u.handle.take() {
                 // And a panic outside a pass, at the thread's own end.
-                unwound = unwound.or(h.join().err());
+                unwound = unwound.or(self.r.unlent(|| thread_joined("joins the upkeep", h)).err());
             }
         }
         unwound
@@ -2262,8 +2450,10 @@ impl Db {
     /// counts among them (`Stats`). It loads counters and pins the
     /// published state for the tables it keeps; it takes nothing back from
     /// the background threads, so it can be read beside them, and a read of
-    /// it moves none of the counts.
+    /// it moves none of the counts. It waits for the segment of a flush
+    /// already answered (`Db::flush`).
     pub fn stats(&self) -> Stats {
+        self.await_landing();
         let sh = &self.shared;
         let ld = |a: &AtomicU64| a.load(AtomicOrdering::Relaxed);
         let arr = |a: &[AtomicU64; 16]| {
@@ -2299,6 +2489,11 @@ impl Db {
             heads_beside_copies: ld(&sh.heads_events[2]),
             merges_in_flight: sh.in_merge.load(AtomicOrdering::Acquire),
             merge_in_flight_bytes: sh.in_merge_bytes.load(AtomicOrdering::Acquire),
+            merges_put_off: ld(&sh.merges_put_off),
+            merge_put_off_for: match sh.merge_put_off_for.load(AtomicOrdering::Relaxed) {
+                0 => None,
+                code => Some(code),
+            },
             open_replayed_log_bytes: self.open_replayed[0],
             open_replayed_table_bytes: self.open_replayed[1],
             forms_rebased: ld(&sh.forms_rebased),
@@ -2318,6 +2513,8 @@ impl Db {
             table_lives,
             upkeep_look_lives: sh.upkeep_lives.load(AtomicOrdering::Relaxed),
             replaced_kept,
+            unlinks_failed: ld(&sh.seal_counts.unlinks_failed),
+            unlinks_owed: ld(&sh.seal_counts.unlinks_owed),
             one,
         }
     }
@@ -2339,6 +2536,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn level0_facts_walked(&self) -> (u64, u64) {
+        self.await_landing();
         let _entered = self.entered();
         let l0 = self.segs().iter().filter(|s| s.level == 0);
         let (walked, all) = l0.fold((0u64, 0u64), |(w, a), s| {
@@ -2355,6 +2553,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn segments_checked_as_read(&self) -> u64 {
+        self.await_landing();
         let _entered = self.entered();
         self.segs()
             .iter()
@@ -2390,6 +2589,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn key_piece_asks(&self) -> u64 {
+        self.await_landing();
         let _entered = self.entered();
         self.segs()
             .iter()
@@ -2433,8 +2633,9 @@ impl Db {
         self.shared.slot_fell_back
     }
 
-    /// Ordered indexes this open found missing, torn or describing another
-    /// segment and rebuilt from their segments' keys (`Options::ord_durable`).
+    /// Ordered indexes this open made again from their segments' keys: those
+    /// missing, damaged or describing another segment, and those an older
+    /// release wrote, which gave an index its name unsynced.
     pub fn ord_rebuilt(&self) -> u64 {
         self.shared.ord_rebuilt.load(AtomicOrdering::Relaxed)
     }
@@ -2478,6 +2679,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn piece_names(&self) -> Vec<String> {
+        self.await_landing();
         let _op = self.look();
         self.segs()
             .iter()
@@ -2494,22 +2696,11 @@ impl Db {
         self.mem().ordered
     }
 
-    /// A test's: the pending segments the open read back whole before it
-    /// took the slot naming them (`Options::manifest_pending`), and of
-    /// those the ones it opened under its own check (`Options::key_check`)
-    /// after -- hashed again at the open, left to the reads, or left to a
-    /// form file's build -- which verify again what the read back had.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn pending_checks(&self) -> (u64, u64) {
-        let [read, again] = self.shared.pending_checks;
-        (read, again)
-    }
-
     /// Partitions' ordered-index heads copied into anonymous memory over
     /// the store's life, copies given back, and the bytes of the copies
     /// the live segments hold now (`Options::heads_owned`).
     pub fn heads_owned_counts(&self) -> (u64, u64, u64) {
+        self.await_landing();
         let _e = self.r.entered();
         let bytes: usize = self.r.segs().iter().map(|s| s.heads_bytes()).sum();
         (
@@ -2994,9 +3185,7 @@ impl Db {
                 th.unpark();
             }
             if let Some(h) = t.handle.take() {
-                // A wait inside the close's operation, under which a cache
-                // gives back as under the segment work's join.
-                let _ = self.r.unlent(|| h.join());
+                let _ = self.r.unlent(|| thread_joined("joins the trimmer", h));
             }
         }
         let sh = &self.shared;

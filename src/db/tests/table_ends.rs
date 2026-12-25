@@ -431,14 +431,14 @@ fn logs_of_more_than_a_table_replay_into_several() {
         (2, 6, 5, 2, 1),
         (1, 7, 3, 6, 1),
     ] {
-        replayed_into_several(
-            Options::default(),
-            "",
-            (first, n, top),
-            filled,
-            live,
-            |_| (),
-        );
+        // And where a seal rotates the log it ends at.
+        for (seal_rotates_wal, name) in [(false, ""), (true, "-rotates")] {
+            let of = Options {
+                seal_rotates_wal,
+                ..Options::default()
+            };
+            replayed_into_several(of, name, (first, n, top), filled, live, |_| ());
+        }
     }
 }
 
@@ -549,54 +549,6 @@ pub(super) fn replayed_into_several(
     holds(&db, n + 1, "closed and opened");
     drop(db);
     ARENA_TOP.with(|t| t.set(ARENA_BLOCKS));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Under `Options::manifest_pending` the slot that names a seal's segments
-/// before their sync retires none of the log files the open found, which
-/// the slot before it needs where a power cut leaves the segments torn;
-/// the slot that names them durable does.
-#[test]
-fn a_pending_slot_keeps_the_logs_an_open_found() {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-table-ends-pending-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    let opts = Options {
-        direct_ingest: false,
-        manifest_pending: true,
-        seal_bytes: 1 << 20,
-        memory_budget: Some(ROOM),
-        ..Options::default()
-    };
-    let wals = || {
-        let names = crate::db::vault::names(&dir).unwrap();
-        names.iter().filter(|n| n.starts_with("wal-")).count()
-    };
-    let mut db = Db::create(&dir, opts.clone()).unwrap();
-    db.hold_seal_landing(true);
-    for i in 0..3 {
-        db.put(format!("k{i}").as_bytes(), &vec![i; 2 << 20]);
-        db.commit().unwrap();
-    }
-    db.crash();
-    let found = wals();
-    assert!(found >= 3, "{found} files under the tables of the crash");
-    let mut db = Db::open(&dir, opts).unwrap();
-    db.hold_seal_durable(true);
-    db.seal().unwrap();
-    // Counted once the pending slot has landed and what it retires has
-    // gone.
-    let counts = &db.shared.seal_counts.publish_ns;
-    crate::bytes::wait_for("the pending slot", || {
-        counts.load(AtomicOrdering::Relaxed) > 0
-    });
-    assert_eq!(wals(), found, "a pending slot retired a log file");
-    db.hold_seal_durable(false);
-    db.flush().unwrap();
-    db.close().unwrap();
-    assert_eq!(wals(), 1, "the live file alone stands");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

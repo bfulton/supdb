@@ -40,6 +40,49 @@ fn an_open_reads_the_platform_once() {
     }
 }
 
+/// A landing in the second after the open reads the platform no more: the
+/// open's reading sized the store a moment ago, and the first landing of
+/// every short load took it again. One later than that reads it once.
+#[test]
+fn a_landing_beside_the_open_reads_no_platform() {
+    let d = fresh("landing-beside-open");
+    let opts = Options {
+        zpages: ZPages::Off,
+        publish_in_background: false,
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    };
+    let opened = std::time::Instant::now();
+    let (db, created) = reads_of(|| Db::create(&d, opts).unwrap());
+    assert_eq!(created, 1, "a create");
+    let landing = |mut db: Db, key: &[u8]| {
+        db.put(key, b"v");
+        db.commit().unwrap();
+        let landed = db.shared.tables_landed.load(AtomicOrdering::Acquire);
+        let (db, reads) = reads_of(|| {
+            db.flush().unwrap();
+            db
+        });
+        let now = db.shared.tables_landed.load(AtomicOrdering::Acquire);
+        assert!(now > landed, "premise: a table landed on this thread");
+        (db, reads)
+    };
+    let (mut db, beside) = landing(db, b"a");
+    // None, unless the machine took the second over the open and this.
+    assert!(
+        beside == 0 || opened.elapsed() >= zselect::S1_PERIOD,
+        "{beside} readings at a landing beside the open"
+    );
+    let MaintHome::Here(m) = &mut db.maint else {
+        panic!("premise: inline");
+    };
+    m.limit_looked = opened.checked_sub(zselect::S1_PERIOD).unwrap();
+    let (db, later) = landing(db, b"b");
+    assert_eq!(later, 1, "a landing a second on");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Every quantity a store takes from the memory limit is taken again from
 /// one that has moved (`Db::limit_moved`): the kept tables' bytes, the
 /// frozen tables', the block cache's own budget, the two pools' caps, what a

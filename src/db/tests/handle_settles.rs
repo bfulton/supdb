@@ -180,6 +180,7 @@ fn store(name: &str, keys: u32) -> (PathBuf, Db, BTreeMap<Vec<u8>, Vec<u8>>) {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    db.shared.await_owed_landing();
     assert!(db.levels().0 >= 4, "premise: partitions apart");
     (d, db, model)
 }

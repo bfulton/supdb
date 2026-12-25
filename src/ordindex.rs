@@ -39,14 +39,12 @@
 //! either mix keeps the tie search. The word sits in a header slot older
 //! files hold as zero and older readers never read, so the magic stays.
 //!
-//! It is consulted where `Db::scan` walks the partitions in bulk -- no
-//! level-0 piece, the unsealed keys laid over the walk -- because that is
-//! the only walk that starts with one seek per partition rather than a
-//! merge. A store with a level-0 piece, one being written faster than it
-//! seals, does not use it at all. That is worth knowing before attributing
-//! a scan change to it. Nothing about the value bytes is duplicated: measured,
-//! separating values from keys is a wash on a scan that reads them, and the
-//! whole win is on the seek and on walks that do not.
+//! A scan's start seeks each partition and each level-0 piece through its
+//! own index; a block's build cuts its overlay by it; a merge reads its
+//! inputs' keys off it; and a point read is answered by it under
+//! `Options::point_via_ord`. Nothing about the value bytes is duplicated:
+//! measured, separating values from keys is a wash on a scan that reads them,
+//! and the whole win is on the seek and on walks that do not.
 //!
 //! **Storing more than this does not make a scan faster, and it was tried.**
 //! Two larger levels were built and measured in the engine over 300k keys,
@@ -162,13 +160,10 @@
 //!
 //! It is a companion file rather than a region of the segment because that
 //! leaves the segment format, and the browser reader over it, untouched. It
-//! is written before its segment is renamed into place and is required to
-//! exist, so a segment a reader can see always has one. There is no fallback
-//! to the old seek: a companion missing or failing its checksum fails the
-//! open, which is what every other structure in this format does with
-//! damage. A fallback would be the slow path taken silently, and a check
-//! that reports a verdict it has not earned is how every gate here has
-//! broken.
+//! is written before its segment is renamed into place, so a segment a
+//! reader can see always has one. It is a function of its segment: where it
+//! is missing or fails its checksum, the open makes it again from the
+//! segment, and no read goes on without it.
 
 use crate::block::crc32;
 use crate::bytes::{Bytes, MmapBytes};
@@ -242,6 +237,12 @@ const FACTS_LEN_AT: usize = 48;
 const SOURCE_AT: usize = 56;
 /// The flag a bound index's source word carries above the row's CRC.
 const SOURCE_BOUND: u64 = 1 << 32;
+/// The flag of an index whose sync answered `Ok` before the file had its
+/// name, as every one the store writes does: what an open finds under the
+/// name is then on the device. An index without it was named unsynced, by a
+/// release from before the flag, and is made again from its segment; that
+/// release refuses an index with it and makes it again the same way.
+const SOURCE_SYNCED: u64 = 1 << 33;
 
 fn bad(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, format!("ordered index: {msg}"))
@@ -374,7 +375,7 @@ impl Builder {
     /// `finish_bound` for the store's own jobs: the bytes in the buffer
     /// they were composed in, a mapping where the builder's arrays are.
     pub(crate) fn finish_bound_in(self, row_crc: u32) -> IndexBytes {
-        self.finish_source(SOURCE_BOUND | u64::from(row_crc))
+        self.finish_source(SOURCE_BOUND | SOURCE_SYNCED | u64::from(row_crc))
     }
 
     fn finish_source(mut self, source: u64) -> IndexBytes {
@@ -391,13 +392,8 @@ impl Builder {
         )
     }
 
-    /// `finish` for keys a caller holds elsewhere -- `n` of them, in key
-    /// order, `key_at(i)` the i-th -- through the one `Composer` `finish`
-    /// also runs its own copies through, so the two produce the same bytes.
-    pub fn finish_from<'a>(n: usize, key_at: &dyn Fn(usize) -> &'a [u8]) -> Vec<u8> {
-        Builder::finish_from_source(n, key_at, 0, crate::db::blocks::PieceMaps::Heap).to_vec()
-    }
-
+    /// The index of `n` keys in key order, `key_at(i)` the i-th, through a
+    /// `Composer`.
     fn finish_from_source<'a>(
         n: usize,
         key_at: &dyn Fn(usize) -> &'a [u8],
@@ -461,14 +457,9 @@ pub struct Composer {
 }
 
 impl Composer {
-    /// For `n` keys, the first and the last of them.
-    pub fn new(n: usize, first: &[u8], last: &[u8]) -> Composer {
-        Composer::new_in(n, first, last, crate::db::blocks::Maps::Heap)
-    }
-
-    /// `new` for the store's own jobs: the index composed in a mapping of
-    /// its own where `maps` says the job's arrays are and the index is
-    /// large, eight bytes a key, which a seal's or a merge's thread
+    /// For `n` keys, the first and the last of them: the index composed in a
+    /// mapping of its own where `maps` says the job's arrays are and the index
+    /// is large, eight bytes a key, which a seal's or a merge's thread
     /// otherwise takes from its arena and leaves there free and resident
     /// when the index is written -- sixteen megabytes of an arena's top at
     /// thirty million keys, which no trim returns.
@@ -536,22 +527,11 @@ impl Composer {
         self.pushed = n;
     }
 
-    /// The file's bytes: a header, one head a key, a checksum. Bound to no
-    /// segment: an index a store opens is bound (`finish_bound`).
-    pub fn finish(self) -> Vec<u8> {
-        self.finish_source(0).to_vec()
-    }
-
-    /// `finish`, the index bound to the segment whose key-section checksum
-    /// row has the CRC-32C `row_crc` (`SOURCE_AT`).
-    pub fn finish_bound(self, row_crc: u32) -> Vec<u8> {
-        self.finish_bound_in(row_crc).to_vec()
-    }
-
-    /// `finish_bound` for the store's own jobs: the bytes in the buffer
-    /// they were composed in.
+    /// The file's bytes -- a header, one head a key, a checksum -- in the
+    /// buffer they were composed in, bound to the segment whose key-section
+    /// checksum row has the CRC-32C `row_crc` (`SOURCE_AT`).
     pub(crate) fn finish_bound_in(self, row_crc: u32) -> IndexBytes {
-        self.finish_source(SOURCE_BOUND | u64::from(row_crc))
+        self.finish_source(SOURCE_BOUND | SOURCE_SYNCED | u64::from(row_crc))
     }
 
     fn finish_source(mut self, source: u64) -> IndexBytes {
@@ -750,6 +730,19 @@ impl OrdIndex {
         Self::over(crate::db::vault::map(path)?, keys, Some(row_crc)).map_err(crate::Error::from)
     }
 
+    /// `open_bound` of an index that has no file, its `bytes` in memory: one an
+    /// open composed and had no room to write.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn open_in_memory(
+        bytes: &[u8],
+        keys: usize,
+        row_crc: u32,
+    ) -> crate::Result<OrdIndex> {
+        Self::over(crate::db::blocks::map_of(bytes)?, keys, Some(row_crc))
+            .map_err(crate::Error::from)
+    }
+
     /// `open` over a mapping already made: out of line, so that the counts
     /// name it whatever opens an index (`scripts/cost-hot.txt`).
     #[inline(never)]
@@ -790,8 +783,10 @@ impl OrdIndex {
             return Err(bad("describes a different segment"));
         }
         if let Some(crc) = row_crc {
-            if rd(SOURCE_AT) != SOURCE_BOUND | u64::from(crc) {
-                return Err(bad("is bound to another segment's key section, or to none"));
+            if rd(SOURCE_AT) != SOURCE_BOUND | SOURCE_SYNCED | u64::from(crc) {
+                return Err(bad(
+                    "is bound to another segment's key section or to none, or was named unsynced",
+                ));
             }
         }
         // The word is absent, or a length the prefix and the head bound.
@@ -801,7 +796,7 @@ impl OrdIndex {
             0 => None,
             w => {
                 let l = (w - 1) as usize;
-                if l < pfx || l > pfx + HEAD {
+                if l < pfx || pfx.checked_add(HEAD).is_some_and(|most| l > most) {
                     return Err(bad("uniform length is outside the prefix and the head"));
                 }
                 Some(l)
@@ -968,6 +963,17 @@ impl OrdIndex {
         self.uniform_len.is_some()
     }
 
+    /// The index, where its prefix is the one its segment's `first` and `last`
+    /// keys share, as its writer took it. Under any other the heads are of
+    /// other bytes than a seek takes from its query, and a scan would begin
+    /// past keys it was asked for.
+    pub(crate) fn of_ends(self, first: &[u8], last: &[u8]) -> crate::Result<OrdIndex> {
+        if self.n > 0 && self.pfx != common_prefix(first, last) {
+            return Err(bad("its prefix is not the one its segment's keys share").into());
+        }
+        Ok(self)
+    }
+
     /// Learn the common prefix from the segment's first key, which every
     /// key starts with, so the seek's prefix check is a compare against
     /// these bytes and not a record read. A first key shorter than the
@@ -976,19 +982,6 @@ impl OrdIndex {
     pub fn learn_prefix(&mut self, first_key: &[u8]) {
         let m = self.pfx.min(first_key.len());
         self.prefix = Some(first_key[..m].to_vec());
-    }
-
-    /// The key of `rank` from the top level alone, read from no page:
-    /// `Some` where the rank is one the top level holds, every
-    /// `TOP_STRIDE`th, and the heads are whole keys (`whole_key_at`). A
-    /// block's first rank is one: the block cache's boundaries are its keys
-    /// (`Reader::cache_key_at`), each a record on a page of its own out of
-    /// core where the top level has it in memory.
-    pub fn top_key_at<'b>(&self, rank: usize, buf: &'b mut Vec<u8>) -> Option<&'b [u8]> {
-        if !rank.is_multiple_of(TOP_STRIDE) {
-            return None;
-        }
-        self.whole_key_at(rank, buf)
     }
 
     /// The key at `rank` from its head alone, written into `buf`: `Some`
@@ -1355,28 +1348,6 @@ impl OrdIndex {
         }
     }
 
-    /// `seek` within ranks `lo..hi`: the first rank there whose key is
-    /// not below `key`, or `hi` when none is. The search runs over the
-    /// range's heads alone -- a block's sixty-four are eight lines, hot
-    /// after the block's first build -- and reads a key only to break a
-    /// tie, as `seek` does. A block's build asked this of the records
-    /// before, a gallop and a binary search of parsed keys for each of
-    /// the block's overlay keys.
-    pub fn seek_in<'a>(
-        &self,
-        lo: usize,
-        hi: usize,
-        key: &[u8],
-        key_at: impl Fn(usize) -> Option<&'a [u8]>,
-    ) -> usize {
-        self.seek_in_exact(lo, hi, key, key_at).0
-    }
-
-    /// The stride of heads a seek for `key` will search, from the top
-    /// level alone (`seek_exact_hint`'s window): `None` where the key does
-    /// not carry the common prefix, or the prefix is not learned, since the
-    /// seek then reads no head for it. For a reader asking for the stride's
-    /// page ahead of the seek (`willneed_heads`).
     /// The stride of the top level whose ranks hold `key`'s floor -- the
     /// last rank whose key is at or below it, or rank 0 below the first --
     /// read off the samples alone, where the key's head lies strictly
@@ -1405,6 +1376,12 @@ impl OrdIndex {
         Some(t.saturating_sub(1))
     }
 
+    /// The stride of heads a seek for `key` will search, from the top
+    /// level alone (`seek_exact_hint`'s window), as its first rank and its
+    /// end: `None` where the key does not carry the common prefix, or the
+    /// prefix is not learned, since the seek then reads no head for it. For
+    /// a reader asking for the stride's page ahead of the seek
+    /// (`willneed_heads`).
     pub fn stride_window(&self, key: &[u8]) -> Option<(usize, usize)> {
         if self.n == 0 {
             return None;
@@ -1441,20 +1418,6 @@ impl OrdIndex {
         self.map.advise_willneed(off, (hi - lo) * HEAD)
     }
 
-    /// Whether every page of the heads is in memory now, by one question
-    /// of the mapping (`Bytes::resident_share`, one `mincore` for a mapped
-    /// file): what a reader about to ask for the heads a run or a stride at
-    /// a time looks at first, since each of those asks reads its own
-    /// page's residency with a call of its own (`willneed_heads`), and over
-    /// an index that is resident whole they are calls and nothing else.
-    /// False where the source will not say.
-    pub fn heads_all_resident(&self) -> bool {
-        if self.n == 0 || self.heads_owned() {
-            return true;
-        }
-        self.map.resident_share(HEADER as u64, self.n * HEAD) == Some(1.0)
-    }
-
     /// Every head asked of the kernel, resident or not: for a release under
     /// the hot-raw policy, which brings the index back whole. The bytes
     /// submitted.
@@ -1478,7 +1441,15 @@ impl OrdIndex {
             .div_ceil(HEAD)
     }
 
-    /// `seek_in`, and whether the key at the rank it answers is `key`
+    /// `seek` within ranks `lo..hi`: the first rank there whose key is
+    /// not below `key`, or `hi` when none is. The search runs over the
+    /// range's heads alone -- a block's sixty-four are eight lines, hot
+    /// after the block's first build -- and reads a key only to break a
+    /// tie, as `seek` does. A block's build asked this of the records
+    /// before, a gallop and a binary search of parsed keys for each of
+    /// the block's overlay keys.
+    ///
+    /// Beside the rank, whether the key at it is `key`
     /// where the heads can say: `Some(true)` for the key itself;
     /// `Some(false)` for a rank whose head differs from the query's, for
     /// one that ties it where a head is a whole key and the query is not
@@ -2174,6 +2145,52 @@ mod tests {
         p
     }
 
+    /// An index of another prefix than its segment's keys share, its checksum
+    /// made to match, seeks past keys: it is refused beside those keys, and a
+    /// prefix no length can lie past is refused at the open.
+    #[test]
+    fn an_index_of_another_prefix_than_its_keys_share_is_refused() {
+        let owned: Vec<Vec<u8>> = (0u32..100)
+            .map(|i| format!("key-{i:05}").into_bytes())
+            .collect();
+        let keys: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let good = build(&keys);
+        let shared = u64::from_le_bytes(good[16..24].try_into().unwrap());
+        assert_eq!(shared, 7, "premise: `key-000`");
+        let open = |pfx: u64| {
+            let mut b = good.clone();
+            b[16..24].copy_from_slice(&pfx.to_le_bytes());
+            let body = b.len() - 4;
+            let crc = crc32(&b[..body]).to_le_bytes();
+            b[body..].copy_from_slice(&crc);
+            let p = write(&b, &format!("pfx-{pfx}"));
+            let ord = OrdIndex::open(&p, keys.len());
+            let _ = std::fs::remove_file(&p);
+            ord
+        };
+        let (first, last) = (keys[0], keys[99]);
+        let ord = open(shared).unwrap().of_ends(first, last).unwrap();
+        assert_eq!(ord.seek_exact(keys[50], resolver(&keys)).0, 50);
+        for pfx in [6, 8] {
+            let ord = open(pfx).expect("the open has no keys to hold it to");
+            let at = ord.seek_exact(keys[50], resolver(&keys)).0;
+            assert_ne!(at, 50, "premise: a seek under {pfx} errs");
+            assert!(ord.of_ends(first, last).is_err(), "{pfx}");
+        }
+        assert!(open(u64::MAX).is_err());
+        // And one the word of the keys' one length agrees with.
+        let mut b = good.clone();
+        b[16..24].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+        b[UNIFORM_AT..UNIFORM_AT + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let body = b.len() - 4;
+        let crc = crc32(&b[..body]).to_le_bytes();
+        b[body..].copy_from_slice(&crc);
+        let p = write(&b, "pfx-uniform");
+        let ord = OrdIndex::open(&p, keys.len());
+        let _ = std::fs::remove_file(&p);
+        assert!(ord.unwrap().of_ends(first, last).is_err());
+    }
+
     /// An index whose checksum holds over facts that do not lie where the
     /// header says they must -- straight after heads that start straight
     /// after the header, and up to the checksum -- is refused: a check
@@ -2262,13 +2279,10 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
-    /// `seek_in_exact` answers `seek_in`'s rank, which is the window's
-    /// lower bound, and says whether the key at it is the query wherever
-    /// the heads can: always over keys of one length, and never wrongly
-    /// over keys of two lengths whose heads tie, where it leaves the
-    /// records to say.
+    /// A head is its key where every key is of one length that fits it, once
+    /// the prefix is learned, and answers no key anywhere else.
     #[test]
-    fn the_top_level_answers_a_strides_first_key_as_the_records_do() {
+    fn a_head_that_is_a_whole_key_answers_it_as_the_records_do() {
         let uniform: Vec<Vec<u8>> = (0..3000u32)
             .map(|i| format!("k{:08}", i * 3).into_bytes())
             .collect();
@@ -2281,21 +2295,20 @@ mod tests {
             let mut idx = OrdIndex::open(&p, refs.len()).expect("opens");
             let mut buf = Vec::new();
             // The prefix unlearned: nothing is answered.
-            assert!(idx.top_key_at(0, &mut buf).is_none(), "{name}");
+            assert!(idx.whole_key_at(0, &mut buf).is_none(), "{name}");
             idx.learn_prefix(refs[0]);
             for (r, want) in refs.iter().enumerate() {
-                let got = idx.top_key_at(r, &mut buf).map(<[u8]>::to_vec);
+                let got = idx.whole_key_at(r, &mut buf).map(<[u8]>::to_vec);
                 match got {
                     Some(k) => {
                         assert_eq!(name, "uniform", "a mixed index answers nothing");
-                        assert_eq!(r % TOP_STRIDE, 0, "only a stride's first rank: {r}");
                         assert_eq!(k.as_slice(), *want, "rank {r}");
                     }
-                    None => assert!(name == "mixed" || r % TOP_STRIDE != 0, "{name} rank {r}"),
+                    None => assert_eq!(name, "mixed", "rank {r}"),
                 }
             }
             assert!(
-                idx.top_key_at(refs.len(), &mut buf).is_none(),
+                idx.whole_key_at(refs.len(), &mut buf).is_none(),
                 "past the end"
             );
             std::fs::remove_file(&p).ok();
@@ -2332,6 +2345,10 @@ mod tests {
         std::fs::remove_file(&p).ok();
     }
 
+    /// `seek_in_exact` answers the window's lower bound, and says whether the
+    /// key at it is the query wherever the heads can: always over keys of one
+    /// length, and never wrongly over keys of two lengths whose heads tie,
+    /// where it leaves the records to say.
     #[test]
     fn the_windowed_seek_says_whether_its_rank_is_the_key() {
         let uniform: Vec<Vec<u8>> = (0..300u32)
@@ -2364,11 +2381,6 @@ mod tests {
                         let want = lo + refs[lo..hi].partition_point(|k| *k < q.as_slice());
                         let q = String::from_utf8_lossy(q);
                         assert_eq!(r, want, "{name}: [{lo}, {hi}) {q}");
-                        assert_eq!(
-                            r,
-                            idx.seek_in(lo, hi, q.as_bytes(), resolver(&refs)),
-                            "{name}: [{lo}, {hi}) {q}: the two seeks agree"
-                        );
                         let is = r < hi && refs[r] == q.as_bytes();
                         match exact {
                             Some(e) => {
@@ -2650,7 +2662,7 @@ mod tests {
                 if let Some(plan) = idx.plan_seek(q, &mut t) {
                     assert_eq!(idx.seek_exact_planned(plan, q, resolver(&keys)), a);
                 }
-                assert_eq!(idx.seek_in(0, keys.len(), q, resolver(&keys)), a.0);
+                assert_eq!(idx.seek_in_exact(0, keys.len(), q, resolver(&keys)).0, a.0);
                 from = a.0;
                 out.push(a);
             }
@@ -2662,7 +2674,6 @@ mod tests {
         // SAFETY: a whole copy of the heads, alive until the reset below.
         unsafe { idx.set_heads(copy.as_ptr()) };
         assert!(idx.heads_owned());
-        assert!(idx.heads_all_resident(), "a copy is resident");
         assert_eq!(idx.willneed_heads(0, keys.len()), 0, "and asks nothing");
         assert_eq!(answers(&idx), mapped, "through the copy");
         idx.reset_heads();
@@ -2785,60 +2796,6 @@ mod tests {
             std::sync::atomic::AtomicUsize::new(0),
             0..0,
         )))
-    }
-
-    /// Whether every head is in memory is asked of the source, for either
-    /// kind of mapping: an index read by the piece over a source that holds
-    /// all of it answers yes, as a mapped index just written does, and one
-    /// over a source that holds part of it no. Asked of a mapping's lent
-    /// slice, it answered no for ever.
-    #[test]
-    fn the_heads_resident_are_asked_of_the_source_for_either_kind() {
-        let owned: Vec<Vec<u8>> = (0u32..2_000)
-            .map(|i| format!("{:016}", i * 3).into_bytes())
-            .collect();
-        let keys: Vec<&[u8]> = owned.iter().map(|k| k.as_slice()).collect();
-        let p = write(&build(&keys), "heads-resident");
-        let mapped = OrdIndex::open(&p, keys.len()).expect("opens");
-        let over = |share: f64| {
-            OrdIndex::over(
-                in_memory(std::fs::read(&p).unwrap(), share, 0..u64::MAX),
-                keys.len(),
-                None,
-            )
-            .expect("opens by the piece")
-        };
-        assert!(mapped.heads_all_resident(), "a file just written");
-        assert!(
-            over(1.0).heads_all_resident(),
-            "a source that holds all of it"
-        );
-        assert!(
-            !over(0.99).heads_all_resident(),
-            "one that holds most of it"
-        );
-        assert!(!over(0.0).heads_all_resident(), "one that holds none of it");
-        // The question is of the heads' own bytes, by their place in the
-        // file: the header's being out says nothing of them, and the last
-        // head's being out is an answer of no.
-        let cold = |range: std::ops::Range<u64>| {
-            OrdIndex::over(
-                in_memory(std::fs::read(&p).unwrap(), 0.0, range),
-                keys.len(),
-                None,
-            )
-            .expect("opens by the piece")
-        };
-        let heads_end = (HEADER + keys.len() * HEAD) as u64;
-        assert!(
-            cold(0..HEADER as u64).heads_all_resident(),
-            "a source whose header alone is out"
-        );
-        assert!(
-            !cold(heads_end - 1..heads_end).heads_all_resident(),
-            "a source whose last head is out"
-        );
-        let _ = std::fs::remove_file(&p);
     }
 
     /// An index read by the piece answers every seek as the mapped one

@@ -18,7 +18,12 @@
 //!   that gives its pages back (`a_forms_block_*`), and a slab of parts is
 //!   given up or has a part out, never both (`a_slab_*`);
 //! - a read under a commit's mark finds what was stored in the table before
-//!   that mark (`a_read_beside_a_dropped_batch_*`).
+//!   that mark (`a_read_beside_a_dropped_batch_*`);
+//! - the writer's upkeep is one side's at a time, and neither side sleeps
+//!   through the other's hand-over (`a_lent_upkeep_*`);
+//! - a slot that says it holds nothing of the store's files, and then that
+//!   it holds again, holds what it reads from there past an eviction
+//!   (`a_hold_taken_again_*`).
 //!
 //! A state a model frees is not given back to the allocator until the
 //! model's run ends, so that a protocol the model breaks is reported by
@@ -27,12 +32,14 @@
 //! memory.
 
 use super::{
-    asleep_seen, close_to_writes, cursor_end_gone, look_lives, look_stands, move_and_sweep,
-    name_and_read, publish_over, put_where_empty, raise_asleep, release_and_sweep, retire_bumped,
-    retire_in, seq_begin, seq_kept, seq_write_begin, shared_lock, shared_release, shared_unlock,
-    stop_over, sweep_quiet_lists, take_waiting, tell_and_take, write_begins, write_is_out,
+    asleep_seen, close_to_writes, cursor_end_gone, cut_leaving, drop_unread, lend_back, lend_home,
+    lend_out, lend_posts, lend_rouses, lend_sleeps, lend_taken, lend_wants, look_lives,
+    look_stands, move_and_sweep, name_and_read, publish_over, put_where_empty, raise_asleep,
+    release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept, seq_write_begin, shared_lock,
+    shared_release, shared_unlock, stop_over, sweep_quiet_lists, take_waiting, takes_staged,
+    tell_and_take, unless_leaving, waiter_named, waiter_out, write_begins, write_is_out,
     write_nests, write_reads_closed, Class, CommitMarks, Freer, Looks, Parts, QuietEnd, QuietList,
-    Readers, RetireList, RetireNode, REACHED_OPEN, SLAB_BYTES,
+    Readers, RetireList, RetireNode, LEND_BUSY, REACHED_OPEN, SLAB_BYTES,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -141,10 +148,10 @@ impl World {
     }
 
     /// An engine thread's operation's end (`Reader::leave_by`): the
-    /// unpin, and the gate with its sweep.
+    /// unpin, and the gates with their sweep (`Reader::sweep_retired_states`).
     fn leave(&self, slot: usize) {
         self.readers.unpin(slot);
-        if self.retired.len() > 0 {
+        if self.retired.len() > 0 && !self.readers.blocks(&self.retired) {
             self.retired.sweep(&self.readers);
             let len = self.retired.len();
             self.log
@@ -1072,15 +1079,20 @@ fn a_commit_that_waits_beside_the_word_of_its_filing_is_woken_or_reads_it() {
     model(2, || {
         let filed = Arc::new(AtomicU64::new(3));
         let waiter = Arc::new(AtomicPtr::new(std::ptr::null_mut::<u8>()));
-        let me = std::ptr::NonNull::<u8>::dangling().as_ptr();
         let (f, w) = (filed.clone(), waiter.clone());
         let thread = loom::thread::spawn(move || tell_and_take(&f, 4, &w));
-        let (_, read) = name_and_read(&filed, &waiter, me);
+        let read = name_and_read(&filed, &waiter, 7u8);
         let took = thread.join().unwrap();
         assert!(
-            took == me || read == 4,
+            !took.is_null() || read == 4,
             "a commit left waiting for a word already told"
         );
+        let left = waiter_out(&waiter);
+        assert!(left.is_some() == took.is_null());
+        if !took.is_null() {
+            // SAFETY: made by `waiter_named`, and swapped out once.
+            drop(unsafe { Box::from_raw(took) });
+        }
     });
 }
 
@@ -1165,5 +1177,264 @@ fn a_read_beside_a_dropped_batch_never_reads_its_chunk() {
         let at = head.load(Acquire) - 1;
         assert!(at != 12 || at >= wm, "a dropped chunk read as a commit's");
         writer.join().unwrap();
+    });
+}
+
+/// A read under `Isolation::Dirty` beside the writer that leaves a run
+/// (`cut_leaving`, `unless_leaving`, as `Db::close_direct_under` and
+/// `Reader::dirty_at` make them), the run of one committed entry and one
+/// staged: the read waits, or its position has both.
+#[test]
+fn a_read_beside_a_runs_cut_is_not_short() {
+    model(2, || {
+        let leaving = Arc::new(AtomicBool::new(false));
+        let len = Arc::new(AtomicU64::new(2));
+        let (l, n) = (leaving.clone(), len.clone());
+        let writer = loom::thread::spawn(move || {
+            cut_leaving(&l, || n.store(1, Release));
+        });
+        let at = unless_leaving(&leaving, || len.load(Acquire));
+        assert!(at != Some(1), "a position short of the staged entry");
+        writer.join().unwrap();
+    });
+}
+
+/// A read under `Isolation::Dirty` beside the writer that takes the batch
+/// out of its table where it lies (`drop_unread`, `takes_staged`, as
+/// `Db::drop_where_it_lies` and `Reader::dirty_at` make them): the batch
+/// stays under a read that took a position in it, and a read that took none
+/// is of the commit.
+#[test]
+fn a_batch_a_read_holds_is_not_dropped_under_it() {
+    model(2, || {
+        let dropping = Arc::new(AtomicBool::new(false));
+        let staged = Arc::new(AtomicU64::new(0));
+        let batch = Arc::new(AtomicU64::new(1));
+        let (d, s, b) = (dropping.clone(), staged.clone(), batch.clone());
+        let writer = loom::thread::spawn(move || {
+            drop_unread(&d, || s.load(SeqCst) != 0, || b.store(0, Release));
+        });
+        if takes_staged(&staged, 1, &dropping) {
+            // Twice, as a read's later page looks again: dropped before it
+            // began or not at all.
+            let first = batch.load(Acquire);
+            assert!(batch.load(Acquire) == first, "a batch gone under its read");
+        }
+        writer.join().unwrap();
+    });
+}
+
+/// Whoever waits for a pass: its thread, whose handle the waker reads as it
+/// was written, which loom holds by the cell.
+struct Waiter {
+    thread: loom::thread::Thread,
+    written: UnsafeCell<()>,
+}
+
+impl Waiter {
+    fn me() -> Waiter {
+        let w = Waiter {
+            thread: loom::thread::current(),
+            written: UnsafeCell::new(()),
+        };
+        w.written.with_mut(|_| ());
+        w
+    }
+
+    fn wake(self) {
+        self.written.with(|_| ());
+        self.thread.unpark();
+    }
+}
+
+/// The upkeep's cell and the word it is lent by, with the waiter's slot, as
+/// `Lend` has them, over a cell of loom's: a thread that reads or writes the
+/// cell beside the other, or not ordered after it, is loom's to report.
+struct Lent {
+    word: AtomicU32,
+    waiter: AtomicPtr<Waiter>,
+    /// The commits filed.
+    cell: UnsafeCell<u32>,
+    /// The commit named last.
+    to: AtomicU32,
+}
+
+impl Lent {
+    fn new() -> Arc<Lent> {
+        Arc::new(Lent {
+            word: AtomicU32::new(0),
+            waiter: AtomicPtr::new(std::ptr::null_mut()),
+            cell: UnsafeCell::new(0),
+            to: AtomicU32::new(0),
+        })
+    }
+
+    /// `Lend::lend`, to the commit `to`: whether the thread was asleep.
+    fn lend(&self, to: u32) -> bool {
+        // The writer's to fill, which loom holds as a write.
+        self.cell.with_mut(|_| ());
+        self.to.store(to, Relaxed);
+        lend_out(&self.word)
+    }
+
+    /// A pass, where there is one to make (`Lend::take_out`,
+    /// `Lend::put_back`): the commit it filed to.
+    fn pass(&self) -> Option<u32> {
+        if !lend_taken(&self.word) {
+            return None;
+        }
+        let to = self.to.load(Relaxed);
+        // SAFETY: the word names the thread, and loom holds the claim.
+        self.cell.with_mut(|c| unsafe { *c = to });
+        lend_back(&self.word);
+        if let Some(w) = waiter_out(&self.waiter) {
+            w.wake();
+        }
+        Some(to)
+    }
+
+    /// `Lend::take_back`: the commits filed. Its park has no deadline here,
+    /// where the store's has one of a millisecond: a wake that is missed is
+    /// a thread loom finds blocked for good.
+    fn take_back(&self) -> u32 {
+        loop {
+            let s = self.word.load(Acquire);
+            if s & LEND_BUSY == 0 {
+                if !lend_home(&self.word, s) {
+                    continue;
+                }
+                drop(waiter_out(&self.waiter));
+                // SAFETY: the word is clear, and loom holds the claim.
+                return self.cell.with_mut(|c| unsafe { *c });
+            }
+            waiter_named(&self.waiter, Waiter::me());
+            if !lend_wants(&self.word) {
+                continue;
+            }
+            loom::thread::park();
+        }
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        drop(waiter_out(&self.waiter));
+    }
+}
+
+/// The upkeep lent, taken back beside the thread's pass and lent again: each
+/// side has the cell alone while the word names it, sees what the other left
+/// in it, and a writer that waits for a pass is woken by its end.
+#[test]
+fn a_lent_upkeep_is_one_sides_at_a_time() {
+    model(3, || {
+        let l = Lent::new();
+        l.lend(1);
+        let t = l.clone();
+        let thread = loom::thread::spawn(move || t.pass());
+        let filed = l.take_back();
+        l.lend(2);
+        let again = l.take_back();
+        let passed = thread.join().unwrap();
+        assert!(filed <= 1 && again >= filed, "the upkeep came back older");
+        assert_eq!(
+            passed.is_some(),
+            again != 0,
+            "a pass that filed nothing the writer sees"
+        );
+    });
+}
+
+/// The upkeep thread's turns (`Reader::keep_upkeep`), its sleep with no
+/// deadline taken at once, until it has filed the commit `last`.
+fn files_to(l: Arc<Lent>, last: u32) -> loom::thread::JoinHandle<()> {
+    loom::thread::spawn(move || {
+        while l.pass() != Some(last) {
+            if lend_sleeps(&l.word) {
+                loom::thread::park();
+                lend_rouses(&l.word);
+            }
+            loom::thread::yield_now();
+        }
+    })
+}
+
+/// The thread going to its sleep beside a lend and a post: the last commit
+/// named is filed, whichever way they cross, since the sleep is refused over
+/// a post made before it and a post made after it wakes the thread. A wake
+/// that is missed is two threads loom finds blocked.
+#[test]
+fn a_lent_upkeep_is_brought_to_the_last_commit_past_a_sleep() {
+    model(3, || {
+        let l = Lent::new();
+        let thread = files_to(l.clone(), 2);
+        if l.lend(1) {
+            thread.thread().unpark();
+        }
+        l.to.store(2, Relaxed);
+        if lend_posts(&l.word) && lend_rouses(&l.word) {
+            thread.thread().unpark();
+        }
+        thread.join().unwrap();
+        assert_eq!(l.take_back(), 2, "a commit named and never filed");
+    });
+}
+
+/// The upkeep taken back from a thread that sleeps: the lend after still
+/// finds the sleep and ends it.
+#[test]
+fn a_lent_upkeep_taken_back_past_a_sleep_wakes_at_the_next_lend() {
+    model(3, || {
+        let l = Lent::new();
+        let thread = files_to(l.clone(), 2);
+        for to in [1, 2] {
+            if l.lend(to) {
+                thread.thread().unpark();
+            }
+            if to == 1 {
+                l.take_back();
+            }
+        }
+        thread.join().unwrap();
+        assert_eq!(l.take_back(), 2, "a commit named and never filed");
+    });
+}
+
+/// A read over a cursor at rest beside an eviction (`Reader::enter_marked`,
+/// `Reader::leave_marked`; `pager::Pager::give`): the slot stays pinned
+/// and says it holds nothing of the store's files; each read says it holds
+/// again, looks whether the unit is lent from, reads it where it is, and
+/// says it holds nothing; the evictor marks the unit, moves the epoch on,
+/// and frees the unit once no slot says it has held since before the move.
+/// A reader that finds the unit marked reads nothing here, where the
+/// engine's takes it back.
+#[test]
+fn a_hold_taken_again_over_a_cursor_holds_what_it_reads_beside_an_eviction() {
+    model(3, || {
+        let w = World::new(1);
+        let slot = w.claim();
+        let lent = Arc::new(AtomicBool::new(true));
+        let unit = w.make() as usize;
+        w.readers.pin(slot);
+        w.readers.page_set_at(&w.readers.slots[slot], u64::MAX);
+        let (r, l) = (w.clone(), lent.clone());
+        let reader = loom::thread::spawn(move || {
+            let s = &r.readers.slots[slot];
+            for _ in 0..2 {
+                r.readers.page_pin_at(s);
+                if l.load(SeqCst) {
+                    read(unit as *mut Payload);
+                }
+                r.readers.page_set_at(s, u64::MAX);
+            }
+        });
+        lent.store(false, SeqCst);
+        let era = w.readers.bump();
+        while w.readers.oldest_lent() < era {
+            loom::thread::yield_now();
+        }
+        drop(Gone(unit as *mut Payload));
+        reader.join().unwrap();
+        assert!(dead(unit as *mut Payload), "the unit was not freed");
     });
 }

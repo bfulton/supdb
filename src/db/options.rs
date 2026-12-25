@@ -71,7 +71,8 @@ impl std::fmt::Debug for CreateSeam {
 /// section, four pieces hashed at a time (`block::crc32_x4`).
 ///
 /// What stays checked under each: a value in a block against its block's
-/// checksum at every read (`SegmentOptions::checksums`), the superblock,
+/// checksum at the first read of it through an open reader
+/// (`SegmentOptions::checksums`), the superblock,
 /// the manifest and the log; and a store under a cipher, whose envelopes
 /// are checked as they are read, verifies no key section under any of the
 /// three (`Bytes::authenticated`). A merge verifies its inputs' sections
@@ -107,7 +108,9 @@ pub enum KeyCheck {
     /// checks out is opened verified, as `AtOpen` opens it. The ordered
     /// indexes are checked at the open under every setting.
     AtFirstRead,
-    /// Never: what the section holds is read unchecked by the open and by
+    /// Never, but by an open that has to compose a segment's ordered index
+    /// again, which verifies the section it takes the keys from: what it
+    /// holds is read unchecked by any other open and by
     /// every read after it -- its keys, each record's extents and every
     /// value held inline in a record -- so damage there is answered as the
     /// store's, a key or a value that was not written or a key not found, or
@@ -115,9 +118,10 @@ pub enum KeyCheck {
     /// record it cannot read is refused, and never ends there as if the keys
     /// had; so may one be that ends short of it or begins past it, since a
     /// cached block is made whole, and a level-0 piece laid whole against the
-    /// partition under it. The
-    /// open still reads each segment's first and last key, and refuses the
-    /// store where the last one's record does not parse.
+    /// partition under it. The open still reads each segment's first and last
+    /// key, and refuses the store where the last one's record does not parse,
+    /// or the first one's where the segment's keys begin with the same bytes,
+    /// and an open that removes a file refuses for either.
     Never,
 }
 
@@ -181,6 +185,9 @@ pub(super) const ZPAGES_RETRY_MS: u64 = 60_000;
 /// the field, under `testing`.
 pub(super) const ZPAGES_MIN_BYTES: usize = zfile::ZMIN_RECS;
 
+/// What a store is made or opened with. `Options::default()` is what the
+/// documents describe, and `Db::create` and `Db::open` refuse a value out of
+/// its bounds by its name.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -276,7 +283,9 @@ pub struct Options {
     /// where without them each draws its own that nobody can predict
     /// (`Options::draw_seed`). For a count that must walk the same index in
     /// two builds (`scripts/cost.sh`) and a test that holds two stores to
-    /// one byte, and for nothing a store anyone can reach should run under.
+    /// one byte, and for nothing a store anyone can reach should run under:
+    /// a one-file store gives up with it what tells one job's file from
+    /// another's in the same place (`Db::segment_opts`).
     /// The suite sets it from `SUPDB_HASH_SEED=A,B` where that is set.
     #[doc(hidden)]
     pub hash_seed: Option<[u64; 2]>,
@@ -347,9 +356,17 @@ pub struct Options {
     /// held. And under a cipher the
     /// plaintext, which gives way to the others at its cache's next look, a
     /// fraction of a second behind them.
+    ///
+    /// Under a cipher the segments a seal or a merge writes stand in memory
+    /// until their envelopes are written, over the cache's bound where it is
+    /// smaller than they are: after a flush answered before that
+    /// (`Db::flush`) for a moment longer than the call. A merge writes files
+    /// of up to `partition_bytes`, whatever is stated here. A caller who has
+    /// to hold near a small budget states `partition_bytes` as a share of it.
     pub memory_budget: Option<u64>,
     /// How many overlapping level-0 segments a range takes before a
-    /// partitioning merge, 4 by default.
+    /// partitioning merge, 4 by default. Fewer are merged where the deletes
+    /// in them come to a quarter of the range's keys.
     pub l0_trigger: usize,
     /// The measurement instrument: false keeps every segment in the
     /// unrouted L0 fan, which is milestone 3's behaviour exactly.
@@ -359,9 +376,12 @@ pub struct Options {
     /// Whether `flush` partitions what it sealed before it returns, on by
     /// default. Partitioning leaves every later read touching one segment
     /// instead of a Bloom check on each of several overlapping ones, at the
-    /// price of a second pass over what was just sealed inside the flush. Off,
-    /// the flush promotes what it can by link and leaves the rest to the
-    /// background merges, which start once a range holds `l0_trigger` pieces.
+    /// price of rewriting, inside the flush, every partition that a new write
+    /// falls in, however few the writes. Off, the flush promotes what it can
+    /// by link and leaves the rest to a merge in the background, which it
+    /// starts, or which starts when the one already running lands. A merge
+    /// that fails for want of room is made again, and told to no call but a
+    /// `settle` that waits for it (`Stats::merges_put_off` counts it).
     pub partition_on_flush: bool,
     /// The store's open fixes glibc's mmap threshold for the process at
     /// this many bytes (`mallopt(M_MMAP_THRESHOLD)`), where zero leaves the
@@ -425,9 +445,13 @@ pub struct Options {
     /// the store's other threads' requests and never starves. Linux only,
     /// and nothing under a scheduler that weighs none.
     pub background_io: BackgroundIo,
-    /// The bytes a segment's writer streams between fdatasyncs, so its dirty
-    /// pages leave in slices rather than in one flush at the end. Zero, the
-    /// default, syncs at the end only.
+    /// The bytes a segment's writer hands its file between fdatasyncs of its
+    /// own, so its dirty pages leave in slices rather than in one flush at
+    /// the end; it hands them a piece at a time
+    /// (`SegmentOptions::write_piece`), so a value below one syncs at each. Zero,
+    /// the default, leaves them to the writer's helper thread
+    /// (`SegmentOptions::sync_ahead`) and the end. A run of ordered ingest
+    /// takes none: its commits' syncs are its spread.
     pub seal_sync_every: usize,
     /// Promote pieces instead of merging them when nothing needs merging:
     /// a range's pieces whose keys all lie above its partition's last key,
@@ -437,6 +461,13 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub promote: bool,
+    /// Whether small neighbouring partitions are made one, and an empty one
+    /// gives its range to a neighbour (`Maint::join_ranges`). False leaves
+    /// each as the promotion or the merge that made it did, for a test that
+    /// needs one to stand.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub join_partitions: bool,
     /// Whether a flush that does not partition (`partition_on_flush`
     /// false) schedules the partitioning it skipped: what promotion alone
     /// turns into partitions -- a lone tombstone-free piece that fits one,
@@ -568,12 +599,6 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub tear_open_slot_write: bool,
-    /// A test's: the open's fsync of the first pending segment it adopts
-    /// fails, as a device error would, and the open answers that failure
-    /// (`Options::manifest_pending`).
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fail_open_pending_sync: bool,
     /// A test's: called by `Db::create` between its first listing of the
     /// directory and the store's lock, where another process could finish
     /// a store in the directory. `None` but in a test.
@@ -982,10 +1007,8 @@ pub struct Options {
     pub zpages_cross_asks_raw: bool,
     /// The drop of a served partition's ordered index from the
     /// page cache (`zpages_drop_raw`) is made again a second later, for the
-    /// pages that were dirty at the first. The index is written unsynced
-    /// and never fsynced (`ord_durable`), so the indexes of the load's last
-    /// landings are still dirty when the form is installed over them; the
-    /// advice starts their writeback and leaves them, and they stand in
+    /// pages the first left: one under writeback, or held for a moment by
+    /// another. They stand in
     /// the page cache, read by nothing, until a reclaim takes them. Where
     /// the group is at its limit that is soon. Where it is not they stay:
     /// at ten million keys under 1 GiB the store whose load is built in
@@ -1223,13 +1246,15 @@ pub struct Options {
     /// refuses a larger one.
     pub inline_bytes: usize,
     /// Target bytes per partition: how many partitions the first partitioning
-    /// cuts, and how many keys one holds before a merge splits it. 64 MiB by
-    /// default; `None` takes `seal_bytes`, or 1 KiB where that is less, and an
-    /// open refuses less than 1 KiB. A partition is a file, an index and a
-    /// mapping, and a seal whose keys touch every partition writes a piece for
-    /// each, so partitions much smaller than the default are for small stores:
-    /// the first partitioning cuts no more than one for each thousand keys, or
-    /// 4,096 where that is more.
+    /// cuts, and how many keys one holds before a merge splits it. A target
+    /// below 4 MiB is not held to where it would leave a partition fewer
+    /// than a thousand keys. 64 MiB by default; `None` takes `seal_bytes`, or
+    /// 1 KiB where that is less, and an open refuses less than 1 KiB. A
+    /// partition is a file, an index and a mapping, and a seal whose keys
+    /// touch every partition writes a piece for each, so partitions much
+    /// smaller than the default are for small stores: the first partitioning
+    /// cuts no more than one for each thousand keys, or 4,096 where that is
+    /// more.
     pub partition_bytes: Option<usize>,
     /// How reads advise the kernel about the segment mappings (`ReadAdvice`);
     /// `Adaptive` by default.
@@ -1674,9 +1699,20 @@ pub struct Options {
     #[doc(hidden)]
     pub forms_settle_builds_filed: bool,
     /// Who keeps the writer's upkeep current (`Upkeep`): by default a thread
-    /// of the store's own at level 1, to which every commit hands its writes
-    /// and for which none waits, so no write pays for the reads and the first
-    /// reads after a burst pay for what the thread has not yet filed.
+    /// of the store's own at level 1, to which the commits hand their writes.
+    ///
+    /// With no scan near, no commit waits for it, and the first reads after
+    /// a burst pay for what the thread has not yet filed. With a scan within
+    /// the last two stores' worth of writes and the store in memory, a
+    /// commit that syncs returns once the thread trails it by at most a
+    /// quarter of a percent of the store's keys, or by its own batch where
+    /// that is more, and by nothing where a scan has usually come next.
+    /// Past fifty milliseconds of waiting, four times the share or the batch
+    /// is close enough (`Options::upkeep_pace_syncs_bp`). One that does not
+    /// sync files its writes itself where a scan came since
+    /// the last commit, and a batch of 256 writes or more whenever scans are
+    /// near, except under `SyncPolicy::Explicit`, whose large batches the
+    /// thread files.
     pub upkeep: Upkeep,
     /// The upkeep thread stays alert after work: for `UPKEEP_ALERT` after
     /// its last pass or hand-over it parks for at most `UPKEEP_ALERT_POLL`
@@ -1743,11 +1779,13 @@ pub struct Options {
     pub held_bursts_lend: bool,
     /// A syncing commit's batch of a burst lent and paced, within this
     /// share of the store's keys in basis points, while the store is in
-    /// core: the
-    /// commit returns, after its fsync, once the upkeep thread trails by
-    /// at most the share or the batch, whichever is larger, or by at most
-    /// four of these once it has waited fifty milliseconds. A syncing
-    /// commit lends every batch, since the thread works through the
+    /// core: the commit returns, after its fsync, once the upkeep thread
+    /// trails by at most the share or the batch, whichever is larger, or by
+    /// at most four of these once it has waited fifty milliseconds. In all
+    /// the commits are held for one second and a quarter of the time and no
+    /// more, so that a writer beside a handle that never stops scanning is
+    /// not held for as long as the thread files. A syncing commit
+    /// lends every batch, since the thread works through the
     /// fsync, and nothing bounded how far it trailed, so the first scan
     /// after the lag sweep's full rewrite at three million keys met the
     /// burst's last stretch unfiled: it waited up to 40 ms for the thread's
@@ -2124,14 +2162,13 @@ pub struct Options {
     /// The store's, chosen where it is made: a store opens the way its
     /// manifest says it is kept, whatever this says, and a store of files
     /// is not rewritten. A checkpoint of a store kept so is a store of
-    /// files, each copied out. Under `Encryption::Cipher` the files kept
+    /// files: what the data file holds is copied out, and a run's segment,
+    /// a file of the directory's, is linked as a store of files links it. Under `Encryption::Cipher` the files kept
     /// there are the store's envelopes, a segment's, its ordered index's
     /// and its form file's, each an extent under the name it had in the
     /// directory, and the manifest that lists their places is sealed as a
     /// slot is (`vault::Vault::one`); `supdb-cipheronefile` and
-    /// `supdb-ingestcipherautoonefile` are those arms. Refused beside the manifest's shape that
-    /// names a segment before its sync (`manifest_pending`), which the
-    /// room's reuse rests on. Off; `supdb-onefile` is the arm.
+    /// `supdb-ingestcipherautoonefile` are those arms. Off; `supdb-onefile` is the arm.
     #[doc(hidden)]
     pub one_file: bool,
     /// Whether a fill on the upkeep thread leaves the rest of its
@@ -2174,50 +2211,28 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub drain_names_partition: bool,
-    /// An arm: a seal's manifest riding its
-    /// fsync. At the seal's readable landing the segment work writes the
-    /// slot naming the seal's segments as PENDING, first thing, and hands
-    /// its fdatasync and the directory's fsync to a thread kept for it, so
-    /// that they would share the journal commit the seal thread's fsync
-    /// forces beside them, and the durable landing writes nothing. The open
-    /// takes a pending name only once the segment reads back whole -- its
-    /// key section's checksum row and every block's checksum, so never
-    /// without block checksums (`SegmentOptions::checksums`), where it falls
-    /// back -- and a slot whose pending segments do not is the crash
-    /// window's: the slot before it is the store, the torn segments are
-    /// swept, and the WAL holds the writes, since under this shape a seal's
-    /// WAL and temp name retire only once a slot naming its segments
-    /// durable is itself durable (the next publish, or the close's). Only
-    /// the newest slot's pending names are in doubt. The open and the close
-    /// write a slot with every name durable, the open once it has fsynced
-    /// the pending segments it read back, their ordered indexes under
-    /// `ord_durable`, and the directory. On this machine the shape
-    /// bought nothing: a thread woken from idle reaches its first syscall
-    /// about a millisecond on, past the seal's fsync it was to overlap,
-    /// spawned or parked alike, and three shapes read the drain at ten
-    /// thousand keys within a few percent either way. Off, the default: the
-    /// slot written after the seal's fsync returns, one round trip behind
-    /// it. On, `supdb-manifestpending` and `supdb-ingestmanifestpending`.
-    #[doc(hidden)]
-    pub manifest_pending: bool,
     /// A flush whose writes were all durable before it -- every commit
     /// synced, by `SyncPolicy::Always`, so that nothing is owed a sync
     /// (`Db::owes_sync`) and the drain's own run of ordered ingest, if it
     /// closed one, has every commit synced and its name behind a barrier
-    /// -- is answered once its seal's segments are published, and the
-    /// rest of the seal's landing follows in the segment work's loop: the
-    /// directory's fsync of the segments' names, the seal's fsyncs, its
-    /// manifest slot and the retirement of the log and the temp name it
-    /// covers. Its durability never rested on them: a run of ordered
-    /// ingest synced its records and markers at every commit and keeps its
-    /// temp name until a slot names its segment, so an open after a crash
-    /// finishes the run again from it, and a memtable's frames were synced
-    /// in the log, which retires only behind that slot and replays where it
-    /// was not. What the strict drain waited for after the publish was the
-    /// directory's fsync at the readable landing, which waits on the
-    /// journal commit the seal's own fsync forces, and then the join: at
-    /// ten thousand keys 1.1 to 1.8 ms of the shuffled load's drain of 5.6
-    /// and 0.5 of the ordered load's 1.9, with the fsync done inside it.
+    /// -- is answered once its seal's segments are written, and the rest
+    /// follows behind the answer: the segments' syncs, on the seal's
+    /// thread, their opens and the directory's fsync of their names beside
+    /// those in the segment work's loop, and then the landings. The
+    /// segments take over from the table once their syncs have returned,
+    /// so a reader is given bytes from memory or from a file whose sync
+    /// answered `Ok`; what reports the store's segments waits for that
+    /// moment (`Shared::await_owed_landing`). The flush's durability never
+    /// rested on them: a run of ordered ingest synced its records and
+    /// markers at every commit and keeps its temp name until a slot names
+    /// its segment, so an open after a crash finishes the run again from
+    /// it, and a memtable's frames were synced in the log, which retires
+    /// only behind that slot and replays where it was not. A sync that
+    /// fails behind the answer is kept and told as every kept failure is
+    /// (`Db::lost`). Answered behind the segments' sync instead, the loads
+    /// of ten thousand to a hundred thousand keys, which end in a flush,
+    /// waited for the device to take the whole segment once more than
+    /// they had to.
     /// Only where the segment work has a thread of its own (inline, nothing
     /// would land the seal until the writer's next operation), where the
     /// drain's seal is the one in flight and leaves no level-0 piece and no
@@ -2238,12 +2253,12 @@ pub struct Options {
     /// durable, and at ten thousand keys the shuffled load's drain read
     /// 6.5 ms, its seal 3.8 of it, where RocksDB's sync is an fdatasync of
     /// its log alone; the writer waits for the drain anyway, so the sync
-    /// it pays runs beside the seal's work. Not where the drain closed a
-    /// run of ordered ingest the policy left unsynced: the close presyncs
-    /// the run's records already, and its temp name
-    /// wants a barrier of the directory, which waits on the journal commit
-    /// the seal thread's own fsync forces and ended with the strict drain
-    /// it was to cut short. Nor where the drain's seal is not the store's
+    /// it pays runs beside the seal's work. A
+    /// drain that closed a run of ordered ingest the policy left unsynced
+    /// is answered so too, on the sync of the run's records its close makes
+    /// on that thread and, where the run's temp name stands behind none, a
+    /// barrier of the directory (`Db::drain_run_covered`): what a crash
+    /// leaves then is what it leaves of a synced policy's run. Not where the drain's seal is not the store's
     /// first partition: the pieces and merges beside it keep the drain
     /// strict whatever is synced, and at three hundred thousand keys,
     /// where the shuffled load seals before its drain, the sync paid beside
@@ -2255,14 +2270,14 @@ pub struct Options {
     #[doc(hidden)]
     pub drain_syncs_beside: bool,
     /// A drain's close of a direct run whose every commit is synced runs
-    /// on the writer up to the segment being readable -- the trailer, the
-    /// ordered index, the link, the readable signal -- with the seal's
-    /// thread spawned before it starts and left the fsyncs alone. The
+    /// on the writer up to the segment being in place -- the trailer, the
+    /// ordered index, the link -- with the seal's thread spawned before it
+    /// starts and left the fsyncs and the readable signal alone. The
     /// writer waits for the drain anyway, the run owes no records' sync to
     /// work beside, and the seal thread spawned at the hand-over cost the
     /// close its spawn and its first turn ahead of the finish, 120 µs of a
     /// 1.2 ms drain at ten thousand keys. Its readable signal
-    /// comes before the flush's ask for the drain, so the seal carries the
+    /// may come before the flush's ask for the drain, so the seal carries the
     /// ask's early answer as a hint and the loop leaves its readable
     /// landing to the ask (`SealJob::early_hint`). The drain is answered
     /// 0.12 ms sooner at ten thousand keys, and the ordered load reads
@@ -2337,13 +2352,15 @@ pub struct Options {
     /// at the full rewrite of ten million keys under 1.25 GiB, seventeen a
     /// range, a page of each in every block's build, with one merge in
     /// flight and nothing to start the next. A write-only stretch keeps
-    /// its seals' plans: chained through a burst as well, the merges ran
+    /// its seals' plans until a range holds twice the trigger's pieces or is
+    /// due by its deletes (`Reader::range_behind`): chained through a burst as well, the merges ran
     /// beside the burst's writes and the burst paid a seventh. The chain
     /// plans at the base trigger (`l0_trigger`) and not the one reads
     /// lower, which paces the seals' plans and gave a chain no pace: it
     /// rewrote partitions to fold a piece or two each while the
     /// ten-percent pass read, a quarter slower for it. Off, a test's: a
-    /// landing plans nothing.
+    /// landing plans nothing, and neither an open nor a settle merges what
+    /// is due by its deletes.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub merge_chains: bool,
@@ -2496,19 +2513,6 @@ pub struct Options {
     /// `supdb-ingestsealputone`.
     #[doc(hidden)]
     pub seal_lays_runs: bool,
-    /// Whether a segment's ordered index is fsynced when it is written. The
-    /// index is a function of the segment's keys and nothing else, so a
-    /// store that finds it missing, torn or describing another segment at
-    /// open rebuilds it from the segment, byte for byte, and counts the
-    /// rebuild (`Db::ord_rebuilt`); its fsync bought the durability of a
-    /// file the store regenerates, at a device round trip on every seal's,
-    /// merge's and drain's landing -- 0.4 ms of a drain of 3.5 at ten
-    /// thousand keys, where the segment's own fsync is 1.2. Off, the
-    /// default, the index is written and renamed into place unsynced.
-    /// On, the fsync, kept for pricing as `supdb-oidxsync` and
-    /// `supdb-ingestoidxsync`.
-    #[doc(hidden)]
-    pub ord_durable: bool,
     /// Bytes the mapping of a direct run's segment starts with; zero, the
     /// default, twice `seal_bytes`. The mapping grows when the run's file
     /// outgrows it. For a test of the growth.
@@ -3365,19 +3369,6 @@ impl Options {
     /// the builds at a merge's output finish -- so that no site restates
     /// the option. A conversion's plan asks for the form its partition is
     /// not served in (`Maint::z_start`).
-    /// Whether a build whose file rides the data file's sync
-    /// (`BuildPlan::rides`) syncs it once named all the same
-    /// (`BuildPlan::sync`): a build that drops its output, whose pages are
-    /// written back as it goes, and every build where the partition's raw
-    /// pages are dropped behind the form (`zpages_drop_raw`). A page of the
-    /// data file still dirty at a drop is left in the cache by the advice,
-    /// and at the drop a second on too where nothing has synced the file
-    /// between (`zpages_drop_again`): the build's sync, before the attach
-    /// whose drop it is, is the one the drops stand on.
-    pub(super) fn z_build_syncs(&self, drop_output: bool) -> bool {
-        drop_output || self.zpages_drop_raw
-    }
-
     pub(super) fn z_stride_ask(&self) -> zfile::StrideAsk {
         match self.zpages_stride {
             ZStride::Off | ZStride::Chosen => zfile::StrideAsk::No,
@@ -3754,8 +3745,6 @@ impl Options {
             && !self.adaptive_shape
     }
 
-    /// How a table's blocks are made, for `MemTable::new`.
-    /// How the store's tables make their blocks, from `pool`, the store's.
     /// The cap a fresh shared live table's values take: `shared_table_bytes`
     /// where it is set, and otherwise the seal's `threshold`.
     pub(super) fn shared_cap(&self, threshold: usize) -> usize {
@@ -4022,6 +4011,15 @@ impl Options {
         true
     }
     #[cfg(feature = "testing")]
+    pub(crate) fn join_partitions(&self) -> bool {
+        self.join_partitions
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn join_partitions(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn compact(&self) -> bool {
         self.compact
     }
@@ -4256,15 +4254,6 @@ impl Options {
         false
     }
     #[cfg(feature = "testing")]
-    pub(super) fn fail_open_pending_sync(&self) -> bool {
-        self.fail_open_pending_sync
-    }
-    #[cfg(not(feature = "testing"))]
-    #[inline(always)]
-    pub(super) fn fail_open_pending_sync(&self) -> bool {
-        false
-    }
-    #[cfg(feature = "testing")]
     pub(super) fn inject(&self) -> Option<&std::sync::Arc<zfile::ZInject>> {
         self.zpages_inject.as_ref()
     }
@@ -4285,6 +4274,7 @@ impl Options {
         }
     }
 
+    /// How the store's tables make their blocks, from `pool`, the store's.
     pub(super) fn block_shape(&self, pool: &TablePool) -> BlockShape {
         BlockShape {
             index_populated: self.index_populated,
@@ -4387,6 +4377,8 @@ impl Default for Options {
             partition_bytes: Some(64 << 20),
             #[cfg(feature = "testing")]
             promote: true,
+            #[cfg(feature = "testing")]
+            join_partitions: true,
             flush_schedules: true,
             asym_pins: false,
             point_via_ord: false,
@@ -4414,8 +4406,6 @@ impl Default for Options {
             merge_hold_start: false,
             #[cfg(feature = "testing")]
             tear_open_slot_write: false,
-            #[cfg(feature = "testing")]
-            fail_open_pending_sync: false,
             #[cfg(feature = "testing")]
             create_seam: None,
             zpages_eager: true,
@@ -4536,7 +4526,6 @@ impl Default for Options {
             rebase_recuts_sparse: true,
             #[cfg(feature = "testing")]
             drain_names_partition: true,
-            manifest_pending: false,
             drain_answers_readable: true,
             drain_syncs_beside: true,
             #[cfg(feature = "testing")]
@@ -4558,7 +4547,6 @@ impl Default for Options {
             bounds_by_heads: true,
             land_bounds_read: true,
             seal_lays_runs: true,
-            ord_durable: false,
             #[cfg(feature = "testing")]
             direct_map_bytes: DIRECT_MAP_BYTES,
             #[cfg(feature = "testing")]

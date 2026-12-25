@@ -179,7 +179,7 @@ pub const ZFILL_TURNS: u32 = 12;
 pub const ZGROW_ROUNDS: u32 = 1;
 
 // The page header's fields.
-const P_CRC: usize = 0;
+pub(super) const P_CRC: usize = 0;
 const P_TAG: usize = 4;
 const P_FIRST: usize = 8;
 const P_COUNT: usize = 12;
@@ -869,6 +869,12 @@ impl GroupBuf {
 }
 
 impl GroupBuf {
+    /// The buffer sized as a decode of `n` bytes sizes it.
+    #[cfg(test)]
+    pub(crate) fn sized(&mut self, n: usize) {
+        self.bytes_for(n);
+    }
+
     /// The first `n` bytes and up to `slack` more, as many as the buffer's
     /// whole pages hold past `n`: room for a decoder's wide copies past a
     /// group's end that grows the buffer no further than the group does.
@@ -912,6 +918,14 @@ impl GroupBuf {
             Some(c) => c.len(),
             None => self.words.len() * 8,
         }
+    }
+
+    /// Whether the buffer's own words hold more than a page. A slab's cell
+    /// never does: the slab is one block of a size fixed before its first
+    /// group, whatever each cell holds.
+    #[inline]
+    pub(crate) fn past_a_page(&self) -> bool {
+        self.words.len() > ZPAGE / 8
     }
 
     /// Whether a slab's cell holds the bytes (`in_cell`).
@@ -1046,6 +1060,11 @@ pub fn decode_group_with<'a>(
     if g.stored {
         if (payload.as_ptr() as usize).is_multiple_of(std::mem::align_of::<crate::index::Ext>()) {
             return Ok(payload);
+        }
+        // Held equal by the page's check, which a trusted view of bytes that
+        // changed since is not (`view_trusted`).
+        if payload.len() != ulen {
+            return Err(ZError::DecodedLen);
         }
         let out = buf.bytes_for(ulen);
         out.copy_from_slice(payload);
@@ -1718,6 +1737,7 @@ impl<'a> CodedRec<'a> {
 }
 
 pub const REC_CUT: ZError = ZError::Walk("a coded record does not parse");
+const PREFIX_PAST: ZError = ZError::Walk("a coded record's prefix is longer than the first head");
 
 pub fn coded_rec(payload: &[u8], count: usize, i: usize) -> Result<CodedRec<'_>, ZError> {
     if i >= count || count > ZMAX_COUNT || payload.len() < 2 * count {
@@ -1915,9 +1935,7 @@ pub fn check_coded_group(
         let r = coded_rec(payload, count, i)?;
         ulen = ulen.checked_add(r.ulen).ok_or(REC_CUT)?;
         if !coded_key_into(head0, &r, &mut cur) {
-            return Err(ZError::Walk(
-                "a coded record's prefix is longer than the first head",
-            ));
+            return Err(PREFIX_PAST);
         }
         if i == 0 && first.is_some_and(|f| f != cur.as_slice()) {
             return Err(ZError::Walk("the first key is not the one named for it"));
@@ -1966,10 +1984,10 @@ pub fn record_group_seek(payload: &[u8], count: usize, key: &[u8]) -> Result<Gro
             payload[2 * index],
             payload[2 * index + 1],
         ]));
-        // Held by the page's first check, which bytes that changed since are
-        // not: the compare slices the first head by it.
+        // Of a page verified once whose bytes have changed since, as the
+        // walks of a coded group ask it.
         if r.plen > head0.len() {
-            return Err(REC_CUT);
+            return Err(PREFIX_PAST);
         }
         match cmp_coded_key(head0, &r, key) {
             Ordering::Less => {}
@@ -2056,10 +2074,16 @@ impl Images for SegImages<'_> {
             return &[];
         };
         let off = off as usize;
-        match record_key_next(self.recs, off) {
-            Some((_, next)) => self.recs.get(off..next).unwrap_or(&[]),
-            None => &[],
+        let Some((_, end)) = record_key_next(self.recs, off) else {
+            return &[];
+        };
+        // A record that runs on into the next is no image of a page: the
+        // reads of it refuse it, and a page would hand it out.
+        let last = rank + 1 >= self.nkeys;
+        if !last && crate::flatindex::word_at(self.dir, rank + 1).is_none_or(|next| end > next) {
+            return &[];
         }
+        self.recs.get(off..end).unwrap_or(&[])
     }
 }
 
@@ -5518,7 +5542,7 @@ mod tests {
                 for _ in 0..k {
                     if rng.below(3) == 0 {
                         exts.push(Ext {
-                            block: rng.below(1000) as u32,
+                            block: (200 * exts.len() + rng.below(200)) as u32,
                             off: rng.below(65_536) as u32,
                             len: 1 + rng.below(200) as u32,
                             last: 0,
@@ -5828,6 +5852,13 @@ mod tests {
         refused(&p, "a prefix past the first head");
         let mut b = GroupBuf::new();
         assert!(decode_record(&p, count, 2, &mut b).is_err());
+        // By a byte, of a record that parses: only its prefix is wrong.
+        let head0 = coded_first(&payload, count).unwrap().0.len();
+        p[plen_at] = head0 as u8 + 1;
+        let r = coded_rec(&p, count, 2).expect("premise: it parses");
+        assert!(r.plen > head0, "premise");
+        let sought = record_group_seek(&p, count, b"0000000000000003");
+        assert!(sought.is_err(), "sought to {sought:?}");
         // An image length that is not whole words, and one the tail passes.
         let mut p = payload.clone();
         let (_, _, ulen_at, _) = fields_of(&payload, 1);
@@ -9704,6 +9735,46 @@ mod tests {
             }
         }
         assert!(coded > 0, "a record-coded group in the page");
+    }
+
+    /// A stored group whose directory entry changed under a verified page, so
+    /// that its two lengths differ: refused where it is copied out, wherever
+    /// the page lies, and no reader takes the process down.
+    #[test]
+    fn a_stored_group_of_two_lengths_is_refused_and_not_copied() {
+        let mut rng = Rng::new(31);
+        let noise: Vec<Vec<u8>> = (0..40).map(|_| rng.bytes(124)).collect();
+        let mut s = FillScratch::new();
+        let mut page = [0u8; ZPAGE];
+        let Fill::Page(_) = fill_page(&noise, 0, 3, &mut s, &mut page) else {
+            panic!("a page")
+        };
+        let g = view_trusted(&page).unwrap().group(0).unwrap();
+        assert!(g.stored && !g.coded);
+        for shorter in [false, true] {
+            let mut held = Al::new(&vec![0u8; ZPAGE + 8]);
+            let at = ZHDR + 6;
+            let words = u16::from_le_bytes([page[at], page[at + 1]]);
+            let changed = if shorter { words - 1 } else { words + 1 };
+            page[at..at + 2].copy_from_slice(&changed.to_le_bytes());
+            assert!(
+                view_checked(&page).is_err(),
+                "the premise, a page no check passes"
+            );
+            // SAFETY: `held` owns that many initialised bytes and nothing
+            // else borrows them.
+            let room = unsafe {
+                std::slice::from_raw_parts_mut(held.words.as_mut_ptr() as *mut u8, ZPAGE + 8)
+            };
+            room[1..1 + ZPAGE].copy_from_slice(&page);
+            let v = view_trusted(&room[1..1 + ZPAGE]).unwrap();
+            assert_eq!(v.group(0).unwrap().ulen as usize, usize::from(changed) * 4);
+            assert_eq!(
+                decode_group_with(&v, 0, &mut GroupBuf::new(), true),
+                Err(ZError::DecodedLen)
+            );
+            page[at..at + 2].copy_from_slice(&words.to_le_bytes());
+        }
     }
 
     /// Bytes that changed under a verified page, as the partial seek's test

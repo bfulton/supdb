@@ -43,7 +43,8 @@ passes and the arms both suites have, each other named in a line and not run,
 and a quantity is judged, left out or less-is-better by what either suite says
 of its name.
 
-The CPU an operation took is printed and judged only under `--judge-cpu`.
+The CPU an operation took is judged of a load (LOADS_CPU). Any other's is
+printed, and judged only under `--judge-cpu`.
 
 `chances` prints what a first sitting says of a count that grew, by how far its
 runs part.
@@ -105,7 +106,7 @@ SPREAD = 0.004
 
 # The passes a duet can time, in the order they are run.
 PASSES = (
-    "scan lag scan-threaded scan-mixed read mixes beside mixes-scrambled load load-put recover multi"
+    "scan lag scan-threaded scan-mixed read read-absent mixes beside mixes-scrambled load load-put recover multi"
 ).split()
 # The suite's others (`Passes::NAMES`, src/run.rs), each with why not.
 # `threads-held` is no name of a pass: it is the threaded mixes a row runs for
@@ -114,21 +115,24 @@ UNTIMED = {
     "read-cold": "it holds the machine to be steady",
     "read-threaded": "its threads contend across cores, and a duet has one",
     "mixes-threaded": "its threads contend across cores, and a duet has one",
+    "memory": "it reads bytes held, and no rate",
+    "beside-paced": "its writer keeps to a clock, whatever its engine could take",
     "ycsb": "its workloads that write sync at each one, which is the device's rate",
 }
 RATE = re.compile(r"(entries|reads|ops|updates)_per_s")
 # The CPU an operation takes over every thread of its process, fewer the
-# better, printed beside the rates, and judged as one under `--judge-cpu`
-# alone. The two sides share a CPU, so a thread one of
-# them runs beside its pass takes as much from the other as from its own, and
-# their rates' ratio stands: this is the quantity that thread is in.
+# better, printed beside the rates and judged as one: a load's always, any
+# other's under `--judge-cpu` alone. The two sides share a CPU, so a thread
+# one of them runs beside its pass takes as much from the other as from its
+# own, and their rates' ratio stands: this is the quantity that thread is in.
 CPU = re.compile(r" cpu_us_per_op")
+LOADS_CPU = re.compile(r"^load(-shuffled|-put)? cpu_us_per_op$")
 # A burst of a few hundred updates, over before the two sides have shared it;
 # and readers beside writers on one CPU, whose rate is the kernel's division of
 # it between them.
 # So is the CPU of a burst, and of readers and writers an operation of both.
 UNPAIRED = re.compile(
-    r"^scan-lag updates_per_s|^(beside-rewrite|multi) reads_per_s(_1t)?$|^(lag-burst|beside-rewrite|multi) cpu_"
+    r"^scan-lag updates_per_s|^beside-rewrite reads_per_s(_1t)?$|^(lag-burst|beside-rewrite|multi) cpu_"
 )
 # Read off the store and the calls it made. One build's runs agree on each to
 # within the hundredth that `verdict` lets pass, but for one that follows time:
@@ -199,16 +203,16 @@ def quantity(m):
 
 
 # What a row says of a cell one arm's pass has no value for (`Row::left_out`).
-LEFT_OUT = re.compile(r"(\S+ \S+) at \d+, rep \d+: ")
+LEFT_OUT = re.compile(r"(\S+ \S+) at \d+, rep \d+: (.*)")
 
 
 class LeftOut(list):
     """No ratio of a run: `side` alone (0 the base) said it has no value for
-    the quantity."""
+    the quantity, and `why`."""
 
-    def __init__(self, side):
+    def __init__(self, side, why):
         super().__init__()
-        self.side = side
+        self.side, self.why = side, why
 
 
 def judged(q):
@@ -264,7 +268,7 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
             rows = [json.load(open(r)) for r in rows]
             ms = [m for r in rows for m in r["measurements"]]
             said = [LEFT_OUT.match(why) for r in rows for who, why in r.get("left_out", ()) if who == arm]
-            left.append({m[1] for m in said if m})
+            left.append({m[1]: m[2] for m in said if m})
             of = {quantity(m): m["samples"] for m in ms if m["arm"] == arm and judged(quantity(m))}
             # The CPU of a load that only makes the test's store is another test's.
             timed = {q.split()[0] for q in of if RATE.search(q)}
@@ -275,7 +279,7 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
         for q in got[0].keys() ^ got[1].keys():
             lacks = int(q in got[0])
             if q in left[lacks]:
-                out[q] = LeftOut(lacks)
+                out[q] = LeftOut(lacks, left[lacks][q])
             if CPU.search(q) or q in left[lacks]:
                 got[0].pop(q, None), got[1].pop(q, None)
         if got[0].keys() != got[1].keys() or not got[0]:
@@ -448,8 +452,8 @@ def settle(sample, over, cpu=False, hopeless=lambda made: False):
     ({quantity: (verdict, mean, runs, what they rule out)}, whether the clock cut it, or None where
     it was `hopeless` after that many runs, before its next look). One rate
     slower ends nothing: it may read level in the second sitting, and another
-    that loses has its verdict from this one alone. The CPU's
-    verdict is `read` where `cpu` does not ask for one: it ends nothing, holds
+    that loses has its verdict from this one alone. The CPU's verdict is `read`
+    where it is no load's and `cpu` does not ask for one: it ends nothing, holds
     up nothing and fails nothing.
     """
     got, said = {}, {}
@@ -461,7 +465,7 @@ def settle(sample, over, cpu=False, hopeless=lambda made: False):
         if i + 1 in LOOKS:
             for q, runs in got.items():
                 mean = statistics.fmean(runs) if runs else math.nan
-                if CPU.search(q) and not cpu:
+                if CPU.search(q) and not cpu and not LOADS_CPU.search(q):
                     said[q] = ("read", mean, len(runs), None)
                 elif said.get(q, (None,))[0] is None:
                     said[q] = (verdict(q, runs, i + 1), mean, len(runs), ruled_out(q, runs))
@@ -648,7 +652,8 @@ def perf(a, sample=run, pause=time.sleep):
     def allowed(test, q):
         return sum(d.log for d in meant(a.declared, test, q))
 
-    # The runs in which one side alone had no value for a cell: which side.
+    # The runs in which one side alone had no value for a cell: which side,
+    # and what it said.
     alone = {}
 
     def runs_of(test, ran):
@@ -660,7 +665,7 @@ def perf(a, sample=run, pause=time.sleep):
             lengths.ran(test, time.time() - at)
             for q, xs in got.items():
                 if isinstance(xs, LeftOut):
-                    alone.setdefault((test, q), []).append(xs.side)
+                    alone.setdefault((test, q), []).append((xs.side, xs.why))
                 else:
                     ran.setdefault(q, []).append(statistics.fmean(xs))
             return {q: [x - allowed(test, q) for x in xs] for q, xs in got.items()}
@@ -781,10 +786,13 @@ def perf(a, sample=run, pause=time.sleep):
         if of:
             said = ", ".join(f"{k} runs about {percent(x)}" for k, x in of)
             print(f"{'':11} {q} is of {len(of)} shapes: {said}")
-        sides = alone.get((test, q), [])
+        said = alone.get((test, q), [])
+        sides = [side for side, _ in said]
         if sides:
             n_of = [sides.count(side) for side in (0, 1)]
             print(f"{'':11} {q} had no value on one side alone: the base's in {n_of[0]} runs, the head's in {n_of[1]}")
+            for side, why in sorted(set(said)):
+                print(f"{'':11} {q}: {('the base', 'the head')[side]} in {said.count((side, why))} runs, {why}")
             # Which side it is, is a coin's to say where the two are alike.
             if min(flipped([sign * (2 * side - 1) for side in sides]) for sign in (1, -1)) < CHANCE:
                 lost.append((test, q, ("base", "head")[n_of[1] > n_of[0]]))
@@ -954,14 +962,24 @@ def self_test():
         rs = f.read()
     names = re.search(r"pub const NAMES: \[&'static str; \d+\] = \[(.*?)\];", rs, re.S).group(1)
     names = [n.strip() for n in names.split(",") if n.strip()]
-    names = [n[1:-1] if n[0] == '"' else re.search(rf'pub const {n}: &str = "(.*?)";', rs).group(1) for n in names]
+
+    def constant(name):
+        # A name of run.rs's own, or of the module it is taken from.
+        module, _, name = name.rpartition("::")
+        with open(beside(f"../src/{module or 'run'}.rs")) as f:
+            return re.search(rf'pub const {name}: &str = "(.*?)";', f.read()).group(1)
+
+    names = [n[1:-1] if n[0] == '"' else constant(n) for n in names]
     assert not set(PASSES) & set(UNTIMED)
     # How a row says it has no value for a cell, as `LEFT_OUT` reads it.
-    assert '"{SNAPSHOT_HOLD} {q} at {size}, rep {rep}"' in rs and '"{cell}: {why}"' in rs
-    assert LEFT_OUT.match(f"{kept} at 10000, rep 1: the snapshot kept less than nothing")[1] == kept
+    assert '"{SNAPSHOT_HOLD} {q}"' in rs and '"{cell} at {size}, rep {rep}: {why}"' in rs
+    assert LEFT_OUT.match(f"{kept} at 10000, rep 1: the snapshot kept less than nothing").groups() == (
+        kept,
+        "the snapshot kept less than nothing",
+    )
     assert sorted(names) == sorted([*PASSES, *UNTIMED]), f"the suite's passes and the duet's: {names}"
     with open(beside("../src/engines.rs")) as f:
-        assert {"supdb", "supdb-ingest", "supdb-heldnoframes"} <= set(roster(f.read()))
+        assert {"supdb", "supdb-nosync", "supdb-ingest", "supdb-heldnoframes"} <= set(roster(f.read()))
     try:
         roster("no roster")
         raise AssertionError("a source with no roster was read as one")
@@ -1086,6 +1104,21 @@ def self_test():
         code, said = go(a, b, "supdb:scan:10000", sample=noisy)
         assert code == 0 and "  8 runs" in said and "not settled" not in said, said
         assert "not settled" in go(a, b, "supdb:scan:10000", sample=noisy, cpu=True)[1]
+        # A load's is judged unasked, and with it a load that is no slower by
+        # its rate; the declared part of a rise is let pass, and no more.
+        for w in ("load", "load-shuffled", "load-put"):
+            made = dict(workload=w, quantity="ops_per_s")
+            less, more = stand_in("less", 100, cpu=10.0, **made), stand_in("more_cpu", 100, cpu=10.4, **made)
+            test = "supdb:load-put:10000" if w == "load-put" else "supdb:load:10000"
+            code, said = go(less, more, test)
+            assert code == 1 and f"SLOWER {test} {w} cpu_us_per_op -3.8%" in said, said
+            assert go(more, less, test)[0] == 0
+            line = f"{test}\t{w} cpu_us_per_op\t-{{}}%\ta helper's CPU for the load's time"
+            assert go(less, more, test, declared=losses(line.format("3.8")))[0] == 0
+            assert go(less, more, test, declared=losses(line.format("1")))[0] == 1
+        noisy_load = lambda *_: {"load ops_per_s": [0.0], "load cpu_us_per_op": [apart.gauss(0.0, 0.5)]}
+        assert "not settled" in go(a, b, "supdb:load:10000", sample=noisy_load)[1]
+        assert not any(LOADS_CPU.search(q) for q in ("scan cpu_us_per_op", "load cpu_us_per_op_1t", "mixA cpu_us_per_op"))
         # And where a side does not record it, that is said once, and the
         # rate is judged still.
         two = ("supdb:scan:10000", "supdb:lag:10000")
@@ -1104,7 +1137,8 @@ def self_test():
         kept_one, left = stand_in("kept", 100, held=1.0), stand_in("left", 100, held="supdb")
         for side, bins in enumerate(((left, kept_one), (kept_one, left))):
             got = run(bins, "supdb:lag:10000", 0, 0)
-            assert got == {"scan entries_per_s": [0.0, 0.0], kept: []} and got[kept].side == side, got
+            assert got == {"scan entries_per_s": [0.0, 0.0], kept: []}, got
+            assert (got[kept].side, got[kept].why) == (side, "why"), vars(got[kept])
         assert run((left, left), "supdb:lag:10000", 0, 0) == {"scan entries_per_s": [0.0, 0.0]}
         for silent in (a, stand_in("others", 100, held="lmdb")):
             code, said = go(silent, kept_one, "supdb:lag:10000")
@@ -1113,7 +1147,7 @@ def self_test():
         # Lacking now on one side and now on the other it is judged by the runs
         # that have it, and is no verdict where those are half or fewer.
         def lacking(some, side, shift=0.0):
-            has = lambda i: {kept: LeftOut(side(i)) if i % 40 in some else [shift]}
+            has = lambda i: {kept: LeftOut(side(i), f"of {side(i)}") if i % 40 in some else [shift]}
             return lambda bins, test, cpu, i: {"scan entries_per_s": [0.0]} | has(i)
 
         turns = lambda i: i // 2 % 2
@@ -1123,10 +1157,19 @@ def self_test():
         code, said = go(a, b, "supdb:lag:10000", sample=lacking(range(40), turns), declared=losses(f"supdb:lag:*\t{kept}\t-5.0%\twhy"))
         assert code == 0 and "0 settled, 1 ended unsettled" in said and f"{kept} not measured" in said, said
         assert "on one side alone: the base's in 20 runs, the head's in 20" in said and "nan" not in said, said
+        assert f"{kept}: the base in 20 runs, of 0\n" in said and f"{kept}: the head in 20 runs, of 1\n" in said, said
         # Where it is one build that lacks it every time, the two are not compared.
         for side, name in enumerate(("base", "head")):
             code, said = go(a, b, "supdb:lag:10000", sample=lacking(range(40), lambda i: side))
             assert code == 2 and f"perf: the {name} alone has no value, run after run: supdb:lag:10000 {kept}" in said, said
+        # Twice the bytes is a loss, by the runs that have them where every
+        # other lacks them too, on either side by turns.
+        for sample, bins in (
+            (run, [stand_in(f"held{v}", 100, held=v) for v in (1.0, 2.0)]),
+            (lambda *of: {"scan entries_per_s": [0.0], kept: LeftOut(of[3] // 2 % 2, "why") if of[3] % 2 else [-0.5]}, (a, b)),
+        ):
+            code, said = go(*bins, "supdb:lag:10000", sample=sample)
+            assert code == 1 and f"SLOWER supdb:lag:10000 {kept}" in said, said
         # Twice the time is a loss, where twice a rate is a gain.
         said = {}
         for q in ("open_ms", "entries_per_s"):

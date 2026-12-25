@@ -225,6 +225,13 @@ pub fn machine_options() -> supdb::Options {
     }
 }
 
+/// Whether an open can tell the pages of a file the kernel would not give
+/// back, which it can on Linux alone. Anywhere else it takes every file as
+/// held: it writes each again and syncs it before it trusts one, and walks
+/// its log ahead of the replay, as it does wherever it is to write.
+#[allow(dead_code)]
+pub const PAGES_COUNTED: bool = cfg!(target_os = "linux");
+
 /// Whether the tests' stores are kept in one file (`Options::one_file`):
 /// `SUPDB_TEST_ONEFILE=1`, read once. The option is off in the engine, so
 /// a run of the tests under the switch is the one run that takes every
@@ -265,12 +272,10 @@ pub fn defaults() -> supdb::Options {
     }
 }
 
-/// `o` as a store of files, whatever the switch says: for a test of the
-/// directory's own files.
-#[allow(dead_code)]
 /// Whether `o` is a store under a cipher (`Encryption::Cipher`): never,
 /// in a build of the library without the `cipher` feature, which has no
 /// such variant.
+#[allow(dead_code)]
 pub fn is_cipher(o: &supdb::Options) -> bool {
     #[cfg(feature = "cipher")]
     return matches!(o.encryption, supdb::Encryption::Cipher(_));
@@ -281,6 +286,9 @@ pub fn is_cipher(o: &supdb::Options) -> bool {
     }
 }
 
+/// `o` as a store of files, whatever the switch says: for a test of the
+/// directory's own files.
+#[allow(dead_code)]
 pub fn files(o: supdb::Options) -> supdb::Options {
     supdb::Options {
         one_file: false,
@@ -300,8 +308,9 @@ pub enum MidLife {
     Recycles,
 }
 
-/// `lives` lives of a store under `SyncPolicy::Always`, each opened,
-/// committed to `each` times and left without a close: dropped, or killed
+/// `lives` lives of a store, each opened, committed to `each` times, every
+/// commit synced by its policy or by a `sync` after it, and left without a
+/// close: dropped, or killed
 /// (`kill`), its directory put back as it stood at the last commit. Then
 /// one bit is flipped in the middle of each commit's record in turn, the
 /// last commit's aside: each open is refused, since a page header names
@@ -314,7 +323,6 @@ pub fn lives_in_a_log(
     mid: MidLife,
 ) {
     use supdb::Db;
-    assert!(matches!(opts().sync, supdb::SyncPolicy::Always));
     assert!(kill || mid != MidLife::Rotates, "a drop lands the seal");
     let d = scratch(name);
     let copy = |d: &std::path::Path| -> Vec<(std::path::PathBuf, Vec<u8>)> {
@@ -346,8 +354,11 @@ pub fn lives_in_a_log(
             let (_, _, from) = db.wal_durable();
             db.put(format!("k{n:04}").as_bytes(), b"value");
             db.commit().unwrap();
+            if !matches!(opts().sync, supdb::SyncPolicy::Always) {
+                db.sync().unwrap();
+            }
             let (path, synced, to) = db.wal_durable();
-            assert_eq!(synced, to, "premise: synced at its commit");
+            assert_eq!(synced, to, "premise: every commit synced");
             at.push((path, (from + to) / 2));
             n += 1;
         };
@@ -867,6 +878,33 @@ pub fn cache_held(path: impl AsRef<std::path::Path>) -> Option<[u64; 3]> {
     Some([st[0], st[1], st[2]])
 }
 
+/// Every page of the store's file at `path` read in, wherever it lies
+/// (`store_place`), so that none is on its way when this returns: a page an
+/// ask (`WILLNEED`) has begun to read is absent to `mincore` and is passed by
+/// by a drop, and comes in after both. A read of the page waits for it. By a
+/// descriptor of its own advised for reads far apart, so that nothing beside
+/// the file is read ahead, and a page at a time, so that the cache holds
+/// none it brings in as one with a neighbour's.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn reads_landed(path: impl AsRef<std::path::Path>) {
+    use std::os::unix::fs::FileExt;
+    use std::os::unix::io::AsRawFd;
+    let (file, at, len) = store_place(path);
+    let f = std::fs::File::open(file).unwrap();
+    // SAFETY: a hint on an open descriptor.
+    let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+    assert_eq!(rc, 0, "fadvise");
+    let (mut buf, mut at, end) = ([0u8; 4096], at, at + len);
+    while at < end {
+        let want = buf.len().min((end - at) as usize);
+        match f.read_at(&mut buf[..want], at).unwrap() {
+            0 => break,
+            n => at += n as u64,
+        }
+    }
+}
+
 /// The store's file at `path` written back and waited for, wherever it
 /// lies (`store_place`): `sync_file_range` with both waits through a
 /// descriptor of the caller's own, which waits out a writeback in flight,
@@ -903,6 +941,8 @@ pub enum Calls {
     All(libc::c_long),
     /// `mmap` of a file, shared: a store's own memory is mapped still.
     SharedMaps,
+    /// `madvise` with this advice.
+    Advice(libc::c_int),
 }
 
 /// From here on `calls` made by this thread, and by the threads it starts,
@@ -927,6 +967,14 @@ pub fn refuse(calls: Calls, code: i32) {
             op(EQ, u32::MAX, 3, 0),
             op(LOAD, 16 + 8 * 3, 0, 0),
             op(ANY_BIT, libc::MAP_SHARED as u32, 0, 1),
+            refused,
+            served,
+        ],
+        Calls::Advice(advice) => vec![
+            op(LOAD, 0, 0, 0),
+            op(EQ, libc::SYS_madvise as u32, 0, 3),
+            op(LOAD, 16 + 8 * 2, 0, 0),
+            op(EQ, advice as u32, 0, 1),
             refused,
             served,
         ],

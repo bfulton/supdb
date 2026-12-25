@@ -30,6 +30,10 @@ fn todays() -> BTreeSet<(String, String, bool)> {
     assert!(status.success(), "{status}");
     let row = rows(&out.join("quick")).remove(0);
     let _ = std::fs::remove_dir_all(&out);
+    // Linux alone says a process's anonymous bytes.
+    let untold = (["load", "read", "scan", "mix"].iter())
+        .filter(|_| !cfg!(target_os = "linux"))
+        .map(|p| ("memory".into(), format!("anon_peak_bytes_{p}"), false));
     row.measurements
         .iter()
         .filter(|m| m.size.is_some())
@@ -42,6 +46,7 @@ fn todays() -> BTreeSet<(String, String, bool)> {
                 threads.is_some_and(|n| n > 1),
             )
         })
+        .chain(untold)
         .collect()
 }
 
@@ -99,7 +104,7 @@ fn a_row_of_todays_roster_holds_what_every_window_looks_for() {
             }
         }
         let report = gate::gate(&row, &runs).unwrap();
-        full += usize::from(report.prior_rows >= gate::MIN_HISTORY);
+        full += usize::from(report.prior_rows + report.other_minimum >= gate::MIN_HISTORY);
         assert!(report.gone.is_empty(), "{class}: {:#?}", report.gone);
     }
     assert!(full >= 2, "the premise, classes of a full window: {full}");

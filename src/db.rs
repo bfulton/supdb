@@ -20,10 +20,9 @@
 //! a log append and one fdatasync where the policy syncs (`SyncPolicy`):
 //! the batch is durable whole, or its frame fails its check and replay
 //! stops before it. A seal writes its segment under a temp name, renames
-//! it into place and publishes it to readers, then fsyncs it, and only
-//! then writes the manifest slot that names it; no manifest is written
-//! while a seal's segments are published and unsynced, and seals land in
-//! the order they were handed. The log is kept across seals and rotates
+//! it into place, fsyncs it, publishes it to readers, and only then
+//! writes the manifest slot that names it. Until the publish the frozen
+//! table answers for it, and seals land in the order they were handed. The log is kept across seals and rotates
 //! by size; a log file is retired once a durable manifest covers every
 //! record in it. A crash between any two steps leaves a segment the
 //! manifest does not name, swept at open, beside a log that replays it,
@@ -75,6 +74,10 @@ pub(crate) mod blocks;
 // loom`).
 #[cfg(all(test, loom))]
 mod loom_models;
+// The parsers no public function reaches alone, for the fuzzers under fuzz/
+// (`sh scripts/check.sh guided`).
+#[cfg(supdb_guided)]
+pub mod guided;
 mod zfile;
 /// The stride form's token for `MmapBytes::lend_whole_map`, named here for
 /// the seam, which cannot reach into this private module; made in `zfile`
@@ -162,31 +165,18 @@ pub use segment_work::{
 #[cfg(feature = "testing")]
 pub use wal::PartitionRange;
 
-/// Write a segment's ordered index, and make it durable where `durable`
-/// says so (`Options::ord_durable`).
+/// Write a segment's ordered index, synced, under its name.
 ///
-/// The caller renames the segment into place AFTER this returns, which is
-/// the whole ordering: a segment that exists has an index, so a reader never
-/// meets one without. A crash between the two leaves an index no segment
-/// names, which the orphan sweep at open removes. Unsynced, a crash may
-/// also leave the index missing or torn beside a segment the manifest
-/// names, and `Seg::open` rebuilds it from the segment's keys then: the
-/// index is a function of them and nothing else (`ordindex::Builder`), so
-/// its fsync bought the durability of a file the store can regenerate, at
-/// a device round trip on every seal's, drain's and merge's landing.
-fn write_ord(dir: &Path, seg_name: &str, bytes: &[u8], durable: bool) -> Result<()> {
+/// The sync has answered `Ok` before the index has its name, so that what an
+/// open finds under the name is on the device (`ordindex::SOURCE_SYNCED`),
+/// and what the store that wrote it reads there is what the device holds. A
+/// crash between this and the segment's own rename leaves an index no
+/// segment names, which the orphan sweep at open removes.
+fn write_ord(dir: &Path, seg_name: &str, bytes: &[u8]) -> Result<()> {
     let (f, tmp, name) = write_ord_tmp(dir, seg_name, bytes)?;
-    if durable {
-        f.sync_all()?;
-    } else {
-        // In a store kept in one file a manifest lists the index only once
-        // a sync has covered it, and it asks for none of its own: the next
-        // sync of the store's data file covers it (`vault::File::ride`).
-        f.ride();
-    }
+    f.sync_all()?;
     drop(f);
-    vault::rename(&tmp, dir.join(&name))?;
-    Ok(())
+    vault::rename(&tmp, dir.join(&name))
 }
 
 /// The CRC-32C of a segment's key-section checksum row, which its ordered
@@ -200,21 +190,65 @@ fn key_row_crc(blob: &Blob<MmapBytes>) -> Result<u32> {
     })
 }
 
-/// `write_ord` with the fsync left to the caller: the index is renamed
-/// into place unsynced and its file handed back, for a seal that publishes
-/// its segment to readers before it pays the fsyncs (`Db::seal`). The
-/// ordering with the segment's own rename holds as above; what changes is
-/// that a crash before the sync may leave a torn index under its final
-/// name, which is why nothing names the segment durably -- the manifest --
-/// until the caller has synced both, and why a segment the manifest does
-/// not name is swept at open with its index.
-fn write_ord_unsynced(dir: &Path, seg_name: &str, bytes: &[u8]) -> Result<vault::File> {
-    let (f, tmp, name) = write_ord_tmp(dir, seg_name, bytes)?;
-    // Covered by the sync of the segment it was written beside, in a store
-    // kept in one file (`vault::File::ride`).
-    f.ride();
-    vault::rename(&tmp, dir.join(&name))?;
-    Ok(f)
+/// A segment's ordered index written and not yet synced, which stands under
+/// its temp name until it is (`sync_landing`).
+struct OrdAhead {
+    file: vault::File,
+    tmp: PathBuf,
+    name: PathBuf,
+}
+
+/// The ordered index of a segment about to be synced, its bytes on their way
+/// to the device: `sync_landing` syncs the two and gives the index its name.
+///
+/// `None` for a store under a cipher, whose index is a memory file until its
+/// envelope is written beside its segment's (`vault::persist`), and has its
+/// name now.
+fn write_ord_ahead(dir: &Path, seg_name: &str, bytes: &[u8]) -> Result<Option<OrdAhead>> {
+    let (file, tmp, name) = write_ord_tmp(dir, seg_name, bytes)?;
+    let name = dir.join(name);
+    if vault::under(dir).is_some() {
+        vault::rename(&tmp, &name)?;
+        return Ok(None);
+    }
+    // In a store kept in one file the segment's sync is one of the data
+    // file, which holds the index too.
+    if !file.ride() {
+        file.start_writeback(0, 0);
+    }
+    Ok(Some(OrdAhead { file, tmp, name }))
+}
+
+/// Segments and their ordered indexes made durable, each through the handle
+/// that wrote it and each answer read, and the indexes then given their
+/// names: `synced` is told of each segment's.
+///
+/// The indexes' bytes are with the device before the first segment's fsync,
+/// whose flush covers them, so that an index's own finds nothing to write.
+/// One thread and not two: two fsyncs side by side shared no flush, and
+/// where a landing is small each waited out the other's journal commit.
+fn sync_landing(
+    made: Vec<(vault::File, Option<OrdAhead>)>,
+    mut synced: impl FnMut(),
+) -> Result<()> {
+    let own = |o: &&OrdAhead| !o.file.rides();
+    for o in made.iter().filter_map(|(_, o)| o.as_ref()).filter(own) {
+        o.file.written_back(0, 0)?;
+    }
+    for (seg, _) in &made {
+        seg.sync_all()?;
+        synced();
+    }
+    for o in made.iter().filter_map(|(_, o)| o.as_ref()).filter(own) {
+        o.file.sync_all()?;
+    }
+    for (_, o) in made {
+        if let Some(OrdAhead { file, tmp, name }) = o {
+            drop(file);
+            vault::rename(&tmp, name)?;
+        }
+    }
+    Ok(())
 }
 
 /// The index written to its temp name: the file, the temp path, and the
@@ -231,6 +265,8 @@ fn write_ord_tmp(
     Ok((f, tmp, name))
 }
 
+#[cold]
+#[inline(never)]
 fn err(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
 }
@@ -248,12 +284,25 @@ fn page_of_no_values() -> std::io::Error {
 
 /// A call refused as asked (`ErrorKind::Refused`): the caller's to change,
 /// with nothing wrong with the store's bytes.
+#[cold]
+#[inline(never)]
 fn misuse(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)
 }
 
+/// The library's own failure (`ErrorKind::Internal`): one of its threads
+/// gone, or a state it should not reach, with nothing wrong with the
+/// store's bytes and nothing the caller asked wrongly.
+#[cold]
+#[inline(never)]
+fn internal(msg: &str) -> std::io::Error {
+    std::io::Error::other(msg)
+}
+
 /// Options this release does not make a store under
 /// (`ErrorKind::Unsupported`).
+#[cold]
+#[inline(never)]
 fn unsupported(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Unsupported, msg)
 }
@@ -403,9 +452,15 @@ mod value_bound {
 #[inline(never)]
 fn write_refused(key: usize, value: usize) -> std::io::Error {
     let what = if key > MAX_KEY_LEN {
-        format!("a key of {key} bytes is longer than the {MAX_KEY_LEN} a store holds")
+        format!(
+            "a key of {key} bytes is longer than the {MAX_KEY_LEN} a store holds: nothing \
+             staged with it was committed"
+        )
     } else {
-        format!("a value of {value} bytes is longer than the {MAX_VALUE_LEN} a store holds")
+        format!(
+            "a value of {value} bytes is longer than the {MAX_VALUE_LEN} a store holds: \
+             nothing staged with it was committed"
+        )
     };
     std::io::Error::new(std::io::ErrorKind::InvalidInput, what)
 }
@@ -431,10 +486,14 @@ fn checkpoint_tmp(dest: &Path) -> Result<PathBuf> {
 /// and held by its `LOCK` until the checkpoint is durable or taken back: a
 /// second checkpoint to `dest` meanwhile, whose files would mix with this
 /// one's, is refused with nothing removed. What a process that died left
-/// at `tmp` is held first and then removed.
+/// at `tmp` is held first and then removed. Where the filesystem has no lock
+/// to give (`vault::not_here`) the directory's own making keeps a second
+/// checkpoint out, and none is held; what stands at `tmp` there may be one
+/// being made, so it is refused by its name. Any other failure to hold the
+/// directory takes it back.
 // The door (tests/data/door.txt): the caller's destination, as `Maint::checkpoint_into`'s.
 #[allow(clippy::disallowed_methods)]
-fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<StoreLock> {
+fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<Option<StoreLock>> {
     let elsewhere = |e: std::io::Error| match e.kind() {
         // A directory gone from under the take is another checkpoint's
         // removal of what it read as left over.
@@ -448,8 +507,19 @@ fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<StoreLock> {
     };
     match std::fs::symlink_metadata(tmp) {
         Ok(m) if m.is_dir() => {
-            let left = StoreLock::take(tmp).map_err(elsewhere)?;
-            std::fs::remove_dir_all(tmp)?;
+            let left = StoreLock::take(tmp).map_err(|e| {
+                if !vault::not_here(&e) {
+                    return elsewhere(e);
+                }
+                let what = format!(
+                    "a checkpoint to {} would be built at {}, which stands and cannot be locked \
+                     here: remove it if no checkpoint is being made: {e}",
+                    dest.display(),
+                    tmp.display()
+                );
+                vault::reworded(&e, what)
+            })?;
+            std::fs::remove_dir_all(tmp).map_err(|e| vault::said(e, "removing", tmp))?;
             drop(left);
         }
         Ok(_) => {
@@ -462,10 +532,26 @@ fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<StoreLock> {
             ))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Err(e) => return Err(vault::said(e, "reading", tmp)),
     }
-    std::fs::create_dir(tmp).map_err(elsewhere)?;
-    StoreLock::take(tmp).map_err(elsewhere)
+    std::fs::create_dir(tmp).map_err(|e| elsewhere(vault::said(e, "making the directory", tmp)))?;
+    match StoreLock::take(tmp) {
+        Ok(held) => Ok(Some(held)),
+        Err(e) if vault::not_here(&e) => Ok(None),
+        Err(e) => {
+            // Another's by now where the lock is held or the directory gone.
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::NotFound
+            ) {
+                // Never more than was made here: a directory with anything
+                // else in it stands.
+                let _ = std::fs::remove_file(tmp.join(StoreLock::NAME));
+                let _ = std::fs::remove_dir(tmp);
+            }
+            Err(elsewhere(e))
+        }
+    }
 }
 
 /// One file of a checkpoint: `name` in `from` made `name` in `to`, by a
@@ -555,6 +641,9 @@ mod held_part;
 #[cfg(test)]
 #[path = "db/tests/seg_missing.rs"]
 mod seg_missing;
+#[cfg(test)]
+#[path = "db/tests/segment_names.rs"]
+mod segment_names;
 
 #[cfg(test)]
 #[path = "db/tests/walk_count.rs"]
@@ -571,6 +660,10 @@ mod piece_words;
 #[cfg(test)]
 #[path = "db/tests/snap_arena.rs"]
 mod snap_arena;
+
+#[cfg(test)]
+#[path = "db/tests/held_sweep.rs"]
+mod held_sweep;
 
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
 #[path = "db/tests/cipher_looks.rs"]
@@ -599,6 +692,9 @@ mod newest;
 #[cfg(test)]
 #[path = "db/tests/dirty.rs"]
 mod dirty;
+#[cfg(test)]
+#[path = "db/tests/kept_memory.rs"]
+mod kept_memory;
 #[cfg(test)]
 #[path = "db/tests/table_ends.rs"]
 mod table_ends;
@@ -725,6 +821,9 @@ mod promotions;
 #[cfg(test)]
 #[path = "db/tests/failed_merges.rs"]
 mod failed_merges;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "db/tests/unlinks.rs"]
+mod unlinks;
 
 #[cfg(test)]
 #[path = "db/tests/handle_settles.rs"]

@@ -79,6 +79,7 @@ fn a_refused_write_passes_as_many_values_at_any_number_of_them() {
             refusals(&mut db, b"a", &mut all);
             db.hold_seal_landing(false);
             db.flush().unwrap();
+            db.shared.await_owed_landing();
             let shape = |db: &Db| {
                 let _op = db.op();
                 let segs = &db.state().segs;
@@ -160,6 +161,7 @@ fn a_tombstone_over_a_partition_answers_from_where_it_lies() {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    db.shared.await_owed_landing();
     db.hold_seal_landing(true);
     db.delete(b"a");
     db.put(b"b", b"new");

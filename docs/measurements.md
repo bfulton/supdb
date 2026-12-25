@@ -1,1523 +1,1037 @@
 # Measurements
 
-The measurements each decision of [the design](design.md) stands on, under
-the same section names. Each figure is cited as the command that reproduces
-it at the commit it ran at. Main is merged by squash, so a cited commit lives
-in its pull request's history, which a clone reaches with
-`git fetch origin '+refs/pull/*/head:refs/remotes/pull/*'`. An arm a command
-names that `bench/src/engines.rs` does not hold is run at that commit. How
-each quantity is measured, what a pairing's two orders and sittings are, and
-what resolves a cell, is in [`bench/DESIGN.md`](../bench/DESIGN.md).
+What each decision of [the design](design.md) stands on, under the same
+section names: the choice, the figures that settled it, and the command and
+commit that reproduce them. The figures are of those commits. Where the engine
+stands today is in the committed rows (`cargo supdev cells`).
 
-A ratio is the rate of the shape a sentence names over the shape it is set
-against, given for each of the two orders a pairing runs; a time is given as
-a time. "The row's passes" are
-`load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled`.
-"The full rewrite" of a lag sweep is as many updates as the store has keys,
-drawn uniformly at the commits cited here, which wrote 63% of them. A mix, "A"
-to "F", is in the proportions of YCSB's workload of that letter and commits a
-hundred writes at a time.
-"Out of core" is a store larger than the memory bound it runs under
-(`--bound`, in bytes: 671088640 is 640 MiB, 1073741824 is 1 GiB, 1342177280
-is 1.25 GiB).
+**Reading a figure.** A ratio is a rate over the rate of the shape it is set
+against, one for each of the two orders a pairing runs, so above one is
+faster; a time is given as a time. How a pairing is run and what resolves a
+cell are in [`bench/DESIGN.md`](../bench/DESIGN.md#what-holds-a-change).
+
+**Running a command.** Main is merged by squash, so a cited commit is in its
+pull request's history, which `git fetch origin
+'+refs/pull/*/head:refs/remotes/pull/*'` brings to a clone. Build `bench` at
+that commit, since an arm may have left the suite since. A commit older than
+`00c5af0b` holds no `bench/scripts/pair.sh`: run today's with `BIN` set to that
+commit's `bench`. In the commands:
+
+- `$ROW` is
+  `load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled`.
+- `--bound` is in bytes: 671088640 is 640 MiB, 1073741824 is 1 GiB and
+  1342177280 is 1.25 GiB. A store larger than its bound is *out of core*.
+- The variables that only print counts are left out. A count of the lag sweep
+  is printed under `SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1`, one of the mixes
+  under `SUPDB_MIX_KINDS=1 SUPDB_MIX_COUNTERS=1`, and the controller's steps
+  under `SUPDB_ZPAGES_TRACE=1`.
+- A mix, A to F, is in the proportions of YCSB's workload of that letter and
+  commits a hundred writes at a time. The bare letter A, or the plain A, is
+  `mix100-A`, whose hot keys are the lowest ones, and that family's D draws
+  uniformly. The scrambled A is `mix100s-A`, whose keys are drawn as YCSB draws
+  them. The README and the tables here call the second *mix A* and the first
+  *mix A with adjacent hot keys*.
+- The *full rewrite* of the lag sweep is as many updates as the store has keys,
+  drawn with repeats at the commits cited here, which wrote 63% of them.
+- "Swapped" is the same command with its two arms the other way round, and "in
+  the row's order" is the same with `--passes $ROW,lag`. `--ops-div N` runs one
+  Nth of a pass's operations.
+- `pair.sh` unsets every `SUPDB_` variable the shell exported. One goes before
+  the arms, as in `pair.sh SUPDB_LAG_COUNTERS=1 A B SIZE`.
+- An arm is a `supdb-` name. [`bench/ARMS.md`](../bench/ARMS.md) says what the
+  suite's arms are, and `bench/src/engines.rs` at the cited commit has the rest.
+  The *buffered arm* is `supdb-ingest`, and the *held arm* `supdb-heldnoframes`.
 
 ## The segment
 
 ### Key section checksums verified four pieces at a time
 
-The key section's checksum row holds a CRC32C a 16 KiB piece, and the open
-verifies the pieces four at a time (`block::crc32_x4`), since the open reads
-the whole section and one CRC stream leaves the core's multiplier idle.
-
-Over a key section of 418 MB held in memory, three million keys of the
-suite's shape, verification takes 38 ms at 11.0-11.1 GB/s four at a time,
-against 70-71 ms at 5.9-6.0 GB/s a piece at a time; one core sums the same
-bytes a word at a time at 9.8-10.2 GB/s.
-
-`cargo run --release --example verify_rate -- 3000000 9`, two rounds each
-alternated, over the engine at `b3a043d` and at `5091257`.
+The open reads the whole key section, and one CRC stream leaves the core's
+multiplier idle, so its 16 KiB pieces are checked four at a time
+(`block::crc32_x4`). Over 418 MB of key section in memory that takes 38 ms
+against 70-71 a piece at a time.
+`cargo run --release --example verify_rate -- 3000000 9`, at `5091257`; a
+piece at a time is the same example built over the engine at `b3a043d`.
 
 ## Writing
 
 ### Recycled log files, written ahead a run of small commits at a time
 
-A retired log file is taken again as a later one (`Options::recycle_wal`),
-so a commit's sync overwrites allocated blocks and carries no change of the
-file's size through the journal. Where a run of small commits does not fit
-what is pre-written, the commit pre-writes a mebibyte of zeros ahead of it
-(`Options::wal_ahead_bytes`); a commit over 32 KiB appends, pre-writes
-nothing and ends the run, because pre-writing pays for small commits and
-loses from about 48-56 KiB up.
+A sync of a log that overwrites blocks it already has changes no file size, so
+nothing goes through the journal. A retired log file is therefore taken again
+(`Options::recycle_wal`), and a run of small commits writes a mebibyte of zeros
+ahead of itself (`Options::wal_ahead_bytes`). A commit over 32 KiB appends.
 
-The device's prices: a pre-written log reads 1.4-1.8x of an appended one at
-four to twenty-four kilobytes a commit, 1.1-1.3x at thirty-two and forty,
-0.96x and 1.20x at forty-eight, 0.92-0.97x at fifty-six and sixty-four, and
-0.59-0.85x from eighty up. A megabyte of zeros written and flushed adds
-2.3-2.8 ms to a megabyte of a load's commits, and a megabyte pre-written in
-four steps costs 0.6-2.2 ms more than in one.
-`cargo run --release --example walsync` in `bench/`, two sittings an hour
-apart, at `f50d31e`.
-
-Recycling: the commits of A and F and their scrambled forms take 0.26-0.48
-ms against 0.48-0.72 for an appended log at three million keys and
-0.33-0.42 against 0.47-0.69 at ten million, and those mixes read 1.1-2.1x,
-B and D 1.06-1.16x; the lag passes, the reads and the scans sit within
-their sittings' spread, and mix C reads 0.81-1.09x with its gets level.
-`SUPDB_MIX_KINDS=1 SUPDB_LAG_COUNTERS=1 bench ab --arms supdb,supdb-walappend
---size 3000000 --bound 1342177280 --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag
---ops-div 10 --reps 2`, both orders, and at `--size 10000000` one rep each
-way, at `91bf79f`.
-
-Against an appended log the run rule reads, at a hundred thousand keys, A
-1.27x, D 1.25x, F 1.76x and the scrambled A and F 1.48x and 1.27x, nine and
-ten pairs of ten, and at three hundred thousand A, F and their scrambled
-forms 1.23-1.33x; nothing resolves at ten thousand. Pre-writing ahead of
-every commit from a file's first byte, the alternative, costs B 0.32-0.40x
-at ten thousand keys and 0.57x at thirty, and the full rewrite's burst
-0.76-0.86x, for A 1.27-1.60x and F 1.15-1.4x.
-`bench ab --arms supdb,supdb-walappend --size N --reps 12`, one sitting of
-ten reps at a hundred thousand and of eight at three hundred thousand, at
-`f50d31e`; the alternative,
-`bench ab --arms supdb,supdb-walappend --size 10000 --reps 12`, both orders,
-and `--size 30000` and `300000`, at `f33f68b`.
+- The device: a log written ahead takes commits of 4-24 KB at 1.4-1.8x of an
+  appended one, 32-40 KB at 1.1-1.3x, 56-64 KB at 0.92-0.97x, and 80 KB and up
+  at 0.59-0.85x. `cargo run --release --example walsync` in `bench/`, two
+  sittings, at `f50d31e`.
+- Recycling: A, F and their scrambled forms read 1.1-2.1x at three and ten
+  million keys, B and D 1.06-1.16x, and the reads and scans level.
+  `bench ab --arms supdb,supdb-walappend --size 3000000 --bound 1342177280
+  --passes $ROW,lag --ops-div 10 --reps 2`, swapped, and `--size 10000000
+  --reps 1`, at `91bf79f`.
+- The rule by runs: 1.23-1.76x on A, F and their scrambled forms at a hundred
+  and three hundred thousand keys, and nothing resolved at ten thousand.
+  `bench ab --arms supdb,supdb-walappend --size N --reps 12`, at `f50d31e`.
+- Writing ahead of every commit instead costs B 0.32-0.57x at ten to thirty
+  thousand keys and the full rewrite's burst 0.76-0.86x. The same command at
+  `f33f68b`.
 
 ### A log held in the process
 
-Under `SyncPolicy::Explicit` a commit's frames are held in the process
-until a `sync`, a rotation, the cap (`Options::wal_hold_bytes`) or the
-drop, and frames a seal made durable are dropped unwritten. It is the
-guarantee [FASTER](https://www.microsoft.com/en-us/research/project/faster/) gives, so the held arms are the ones paired with it.
-
-Against the same store syncing nothing at its commits, no cell is further
-from level than 0.84x or 1.13x in either sitting; the read passes on two
-and three threads read 1.03-1.13x at the two larger rungs.
+Under `SyncPolicy::Explicit` a commit's frames stay in the process until a
+`sync`, a rotation, the cap (`Options::wal_hold_bytes`) or the drop, and frames
+a seal made durable are never written. Against the same store that writes its
+log and syncs nothing, no cell is outside 0.84-1.13x.
 `bench/scripts/pair.sh supdb-held supdb-ingest SIZE --reps 6 --passes
-load,read,read-threaded,mixes,mixes-scrambled` at ten thousand, a hundred
-thousand and three hundred thousand keys, at `03a59d7`.
+load,read,read-threaded,mixes,mixes-scrambled` at ten, a hundred and three
+hundred thousand keys, at `03a59d7`.
 
 ### A held log that builds no frames
 
-Under the held log a store may build no frames at all
-(`Options::held_frames` off), where a `sync` is a `flush`, and what no drain
-covered is lost at a drop. It is the arm matched to FASTER's guarantee
-(`supdb-heldnoframes`); the default builds frames.
+With `Options::held_frames` off a `sync` is a `flush`, and a drop loses what no
+drain covered, which is the guarantee
+[FASTER](https://www.microsoft.com/en-us/research/project/faster/) gives
+(`supdb-heldnoframes`). The default builds frames.
 
-An update of the held arm counts 808 instructions, 120 of them building a
-put's two frames and 30 the batch's CRC; with no frames it counts 597,
-against FASTER's 555.
-`point_ops supdb-held 100000 1 zipf 1` under callgrind toggled on
-`point_ops::phase_updates`, at `f0f01e6`.
-
-With no frames A reads 1.13x and 1.12x, F 1.20x and 1.12x, D 1.06x and
-1.10x, the scrambled A, D and F 1.07-1.31x and the update bursts
-1.12-1.14x; the read-only mix and the threaded reads read 0.90-0.94x in
-both orders, which the option cannot reach (placement, unresolved).
-`pair.sh supdb-heldnoframes supdb-held 300000 --reps 4 --passes
-load,read,read-threaded,mixes,mixes-scrambled,lag`, at `f0f01e6`.
+- An update counts 597 instructions against 808 with frames and FASTER's 555.
+  `point_ops supdb-held 100000 1 zipf 1` under callgrind toggled on
+  `point_ops::phase_updates`, at `f0f01e6`.
+- D, F and the scrambled A, D and F read 1.06-1.31x, A and the update bursts
+  1.12-1.14x. `pair.sh supdb-heldnoframes supdb-held 300000 --reps 4 --passes
+  load,read,read-threaded,mixes,mixes-scrambled,lag`, at `f0f01e6`.
 
 ### An update in one reservation, from a pool of blocks
 
-`MemTable::put` takes one reservation and the slot its probe found, and a
-chunk's header and value go in with one block lookup. The tables' blocks
-come from a store-owned pool (`blocks::BlockPool`) by exact length, capped
-at 64 MiB or a sixty-fourth of the memory limit and kept only while the
-controller's gate is at the raw form, so an update does not pay fresh pages.
+`MemTable::put` takes one reservation and the slot its probe found, and its
+blocks come from a pool the store owns (`blocks::BlockPool`), so an update
+pays for no fresh page.
 
-An update of the held arm counts 801 instructions against FASTER's 555.
-Made with a tombstone and its value laid over it, two reservations and five
-lookups of a block, it counts 978.
-`point_ops ARM 100000 1 zipf 1` under callgrind toggled on
-`point_ops::phase_updates`, at `88705d0` and at `33d6e8c`.
-
-With the pool the durable arm reads the scrambled A 1.11x and 1.33x, the
-only cell past the floor in both orders, and the rest 0.93x to 1.17x either
-way.
-`pair.sh supdb supdb-nopool 300000 --reps 6 --passes
-load,read,read-threaded,mixes,mixes-scrambled`, at `1ef6f05`.
+- It counts 801 instructions, against 978 as a tombstone with a value laid over
+  it. `point_ops ARM 100000 1 zipf 1` under callgrind toggled on
+  `point_ops::phase_updates`, at `88705d0` and at `33d6e8c`.
+- The pool reads the scrambled A 1.11x and 1.33x and resolves nothing else.
+  `pair.sh supdb supdb-nopool 300000 --reps 6 --passes
+  load,read,read-threaded,mixes,mixes-scrambled`, at `1ef6f05`.
 
 ### A put above every key is written as an append
 
-A put of a key the store does not hold needs no delete ahead of it, and a
-key above the store's greatest is one it does not hold, by one compare
-(`Options::direct_puts`). The put then goes where an append goes: into the
-run of ordered ingest, never through the log. A load of a hundred-byte
-values by put, in key order, reads 1.5x and 1.6x the load that logs each put at
-three hundred thousand keys, in fourteen pairs of fourteen over both
-orders, and 1.4x and 1.6x at a million in ten of ten, with the
-ninety-ninth percentile of a commit at a third to a half. The load by
-append in the same sittings, which the option does not reach, read
-0.97-1.07x. Beside the comparators at three hundred thousand keys the load
-by put reads 1.5x RocksDB's and 1.1x and 1.2x LMDB's, ten pairs of ten
-each. `bench/scripts/pair.sh supdb supdb-putlog 300000 --passes
-load,load-put --reps 7`, and `1000000 --reps 5`, and `supdb rocksdb-tuned`
-and `supdb lmdb` at `300000 --reps 5`, at `650e6be1`.
+A put of a key above the store's greatest needs no delete ahead of it, which
+one compare establishes (`Options::direct_puts`), so it goes where an append
+goes: into the run of ordered ingest and never through the log. A load by put in
+key order reads 1.4-1.6x of the load that logs each put, with the p99 of a
+commit at a third to a half, 1.5x RocksDB's and 1.1-1.2x LMDB's.
+`bench/scripts/pair.sh supdb supdb-putlog 300000 --passes load,load-put --reps
+7`, `1000000 --reps 5`, and `supdb rocksdb-tuned` and `supdb lmdb` at `300000
+--reps 5`, at `650e6be1`.
 
 ### The seal lays runs a batch at a time
 
-A seal piece of keys that each hold one inline value is laid 64 KiB of
-records at a time (`Options::seal_lays_runs`, `flatindex::record_into_lean`)
-and written in one write; other pieces go a record at a time.
-
-The shuffled load's drain reads 3.89 and 3.95 ms against 4.12 and 4.38 at
-ten thousand keys and 46.8 and 44.1 against 47.6 and 48.9 at a hundred
-thousand; the shuffled load 1.03x and 1.07x at ten thousand and 1.01x and
-1.03x at a hundred thousand, inside the lean of the ordered load beside it,
-which the option cannot reach and which reads 0.91x and 1.10x.
-`sh bench/scripts/pair.sh SUPDB_LOAD_PHASES=1 supdb supdb-sealputone SIZE
+A seal of keys that each hold one inline value lays 64 KiB of records at a time
+(`Options::seal_lays_runs`). The shuffled load's drain takes 3.9 ms against
+4.1-4.4 at ten thousand keys and 44-47 against 48-49 at a hundred thousand; the
+load itself does not resolve.
+`bench/scripts/pair.sh SUPDB_LOAD_PHASES=1 supdb supdb-sealputone SIZE
 --passes load --reps 24` at `7da3b4a`.
 
 ### A live table every handle writes
 
-Under the held log with no frames, a handle's write to the one writer's
-table is refused and the writer's next commit installs a shared table
-every handle writes with no lock (`Options::share_on_write`); a store goes
-back to the one writer's table at a seal with no writing handle. The shared
-table is populated whole when it is installed (`MemTable::populate_shared`),
-a put or delete recycles the range it replaces by epoch tag, and a
-same-length put overwrites in place under a sequence lock.
+With frames off, a handle's first write makes the writer's next commit install
+a shared table that every handle writes with no lock
+(`Options::share_on_write`), and a seal with no writing handle goes back to the
+one writer's table.
 
-Populated at its install against left to its writes, A on one thread takes
-569-576 page faults against 1,342-1,349 and 0-4 ms in the kernel against
-24-78 at three hundred thousand keys, 193-195 against 579-581 and 0 against
-0-19 at a hundred thousand, and 16-17 against 400-401 and 0 against 0-2.7 at
-ten thousand.
-`SUPDB_THREADED_COUNTERS=1 bench run --scale quick --top SIZE --bottom SIZE
---reps 5 --arms supdb-heldnoframes,supdb-heldnopopulate,faster --out DIR`,
-at `2c0a1b1`.
-
-Against the one writer's table, the threaded mixes at two and three threads
-read 1.4x to 9.5x in both orders at every rung, the read-modify-write mixes
-on one thread 2.3x to 4.1x, A with uniform keys on one thread 1.07x to
-1.62x, and A on one thread 0.92x and 1.02x, 1.02x and 1.12x, and 0.87x and
-0.89x from the largest rung down.
-`pair.sh supdb-heldnoframes supdb-heldnoshare SIZE --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,recover,mixes-threaded
---reps 4` at ten, a hundred and three hundred thousand keys, at `2c0a1b1`.
-
-Recycling the replaced range reads the scrambled A at three threads 1.62x
-and 1.85x of a table that only appends, the uniform A and RMW moving by an
-eighth or less
-(`pair.sh supdb-heldshared supdb-heldsharednorecycle 300000`, at `7b895b9`).
-Overwriting in place reads the uniform RMW at three threads 1.24x in both
-orders, the RMW 1.17x by the mean, and A within a sixteenth either way
-(`pair.sh supdb-heldsharedbig supdb-heldsharedbignoinplace 300000`, at
-`80bf367`).
-
-A scan that finds the shared table idle closes it and settles it past
-every pin (`Reader::leave_idle`, `Reader::settle_idle`), so the scans after
-the writes stop reach the one writer's rate: at a hundred thousand keys the
-sixth pass after the writes reads 633-1,167 thousand scans of a hundred
-entries a second, against 86-122 with the table left standing and 156-1,225
-for the one writer's table; at three hundred thousand 557-884, against
-84-106 and 230-1,015.
-`SHARE_LEFT_KEEP=1 share_left supdb-heldnoframes,supdb-heldnoshare SIZE 2 2
-6`, the probe at `6e5f487` over the engine at `b535880` and at `6e5f487`,
-two sittings.
+- Against the one writer's table the threaded mixes read 1.4x to 9.5x on two and
+  three threads, the read-modify-write mixes on one 2.3x to 4.1x, and A on one
+  0.87x to 1.12x. `pair.sh supdb-heldnoframes supdb-heldnoshare SIZE --passes
+  $ROW,lag,recover,mixes-threaded --reps 4` at ten, a hundred and three hundred
+  thousand keys, at `2c0a1b1`.
+- The table is populated when it is installed, which takes A 569-576 page faults
+  against 1,342-1,349 at three hundred thousand keys. `bench run --scale quick
+  --top SIZE --bottom SIZE --reps 5 --arms
+  supdb-heldnoframes,supdb-heldnopopulate,faster --out DIR` under
+  `SUPDB_THREADED_COUNTERS=1`, at `2c0a1b1`.
+- A replaced range is used again by epoch, which reads the scrambled A on three
+  threads 1.62x and 1.85x (`pair.sh supdb-heldshared supdb-heldsharednorecycle
+  300000`, at `7b895b9`), and a same-length put is written in place, which reads
+  the uniform read-modify-write on three 1.24x (`pair.sh supdb-heldsharedbig
+  supdb-heldsharedbignoinplace 300000`, at `80bf367`).
+- A scan that finds the table idle closes it (`Reader::settle_idle`), so the
+  sixth pass after the writes reads 557-1,167 thousand scans a second against
+  84-122 with it left standing. `SHARE_LEFT_KEEP=1 share_left
+  supdb-heldnoframes,supdb-heldnoshare SIZE 2 2 6`, at `6e5f487`.
 
 ### The shared table's operations
 
-A key whose live chain is one put's is read from the slot to the record by
-one block lookup, its record's next lines asked for at the slot
-(`MemTable::ask_record`), and the table's arena and index sit on 2
-MiB-aligned `MADV_HUGEPAGE` mappings (`blocks::map_huge`). A store of a
-partition and the live table is read by those two alone
-(`Reader::read_lone`), and a read-modify-write of an absent key probes
-once.
+A key whose chain is one put is read by one lookup from its slot, with the
+record's next lines asked for there (`MemTable::ask_record`).
 
-On one thread a get takes 184-191 ns, a put 204-209 and an RMW 200-271,
-against FASTER's 210-217, 224-233 and 228-240; with the record not asked
-ahead 210-216, 235-242 and 212-227; through the layered path 334-340,
-266-269 and 285-296.
-`shared_ops ARMS 300000 15 zipf`, three sittings, at `c75da23`.
-They count 442, 464 and 488 instructions, the layered path 1,521, 729 and
-912, FASTER 378, 416 and 483 (callgrind toggled on `shared_ops::phase_gets`,
-`phase_puts` and `phase_rmws`, one round, at `c75da23`).
-
-Over a split store a read that falls through executes 696 instructions,
-789 with the fences' bytes and 978 by the placed read, against FASTER's 371
-(callgrind toggled on `shared_ops::phase_gets`, `SHARED_OPS_SPLIT=1
-SHARED_OPS_ONLY=gets shared_ops ARM 300000 1 zipf`, at `9fb49d9`); it takes
-112-220 ns, 144-262 without the slot's ask, against FASTER's 122-205
-(`... shared_ops
-supdb-heldsharedbig,supdb-heldsharedbignofall,supdb-heldsharedbigfallalways,faster
-300000 6 zipf` and the arms the other way round, four sittings each, at
-`9fb49d9`).
+- On one thread a get takes 184-191 ns, a put 204-209 and a read-modify-write
+  200-271, against FASTER's 210-217, 224-233 and 228-240. `shared_ops ARMS
+  300000 15 zipf`, three sittings, at `c75da23`. They count 442, 464 and 488
+  instructions against 378, 416 and 483, under callgrind toggled on
+  `shared_ops::phase_gets`, `phase_puts` and `phase_rmws`.
+- A read that falls through to the sealed store counts 696 against FASTER's 371.
+  `SHARED_OPS_SPLIT=1 SHARED_OPS_ONLY=gets shared_ops ARM 300000 1 zipf`, at
+  `9fb49d9`.
 
 ## Compaction and routing
 
 ### Two merges in flight
 
-A merge rewrites the ranges due, and two run at once over disjoint ranges
-(`Options::merge_parallel`, `MERGE_PARALLEL`), so a burst's merge debt is
-paid sooner; one is a test's shape (`supdb-mergeone`).
-
-At ten million keys under 1.25 GiB the full rewrite's pass reads 1.56x and
-1.88x, the clean store's 1.14x and 1.53x, the pass after one percent 1.61x
-and level, after ten percent 0.97x and 0.95x; bursts 0.82-1.32x; the mixes
-level to a tenth ahead. At three million keys every lag pass reads
-1.13-1.80x and the bursts 1.05-1.11x. In core at a million keys the lag
-sweep is within noise and F reads 1.23x in four of four.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 SUPDB_LAG_MARK=1 SUPDB_ZPAGES_TRACE=1
-bench ab --arms supdb,supdb-mergeone --size 10000000 --bound 1342177280
---passes load,lag --ops-div 10 --reps 2`, and with the arms swapped in the
-row's whole order, at `7bc2e15`; in core `--passes load,lag,mixes --reps 4`.
+Two merges run at once over disjoint ranges (`Options::merge_parallel`), so a
+burst's debt is paid sooner. At ten million keys under 1.25 GiB the pass after a
+full rewrite reads 1.56x and 1.88x of one merge's and the bursts 0.82-1.32x; at
+three million every pass reads 1.13-1.80x and the bursts 1.05-1.11x.
+`bench ab --arms supdb,supdb-mergeone --size 10000000 --bound 1342177280
+--passes load,lag --ops-div 10 --reps 2`, swapped and in the row's order, at
+`7bc2e15`.
 
 ### The merge chain runs through a burst's writes
 
-A merge's landing plans the next while reads are around
-(`Options::merge_chains`), and the chain runs through a burst's writes
-(`Options::merge_chains_writes`), so a full rewrite does not leave its
-pieces standing for the pass after it.
-
-Divided by ten, the full rewrite's pass reads 3.12x (488,000 against
-157,000 entries a second), with 33-36 pieces standing against 104 and
-0.26-0.31 GB read against 1.71-1.75; the burst pays 0.74x (313,000 against
-424,000 updates a second); the passes after one and ten percent read 1.08x
-and 1.21x. In the row's whole order the full rewrite's pass reads 2.95x and
-its burst 0.68x. No merge lands in the row's mixes (`merges_landed` 0).
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 SUPDB_LAG_MARK=1 SUPDB_ZPAGES_TRACE=1
-bench ab --arms supdb,supdb-chainwrites --size 10000000 --bound 1342177280
---passes load,lag --ops-div 10 --reps 2`, at `05008c0`. Undivided
-(`--ops-div 1`) the full rewrite's pass reads 1.47x (10.1-10.7 s against
-14.8-15.1 and [LMDB](https://github.com/LMDB/lmdb)'s 9.1) and the weighted sum 0.995x.
+A merge's landing plans the next (`Options::merge_chains`), through a burst's
+writes too (`Options::merge_chains_writes`), so a full rewrite leaves few pieces
+for the pass after it: 33-36 against 104. In one sitting of each command that
+pass reads 3.12x and the burst pays 0.74x; over the row's whole order (`$ROW,lag`)
+they read 2.95x and 0.68x; and undivided (`--ops-div 1`) the pass reads 1.47x,
+the burst 0.73x, and the sweep's weighted sum is level.
+`bench ab --arms supdb,supdb-chainwrites --size 10000000 --bound 1342177280
+--passes load,lag --ops-div 10 --reps 2`, at `05008c0`.
 
 ### A third merge in quiet stretches
 
-While the writer's commits see no read and the compact form is installed,
-the merge room rises from two to three (`Options::merge_parallel_quiet`); a
-merge started under it runs to its landing. A third merge at all times
-leans the passes after the smaller bursts behind.
+A third merge may start while the writer's commits see no read and the compact
+form is installed (`Options::merge_parallel_quiet`).
 
-Three at all times, against two, read the passes after ten and one percent
-over random ids under 1 GiB 0.95x and 0.71x, and 0.89x and 0.94x
-(`pair.sh supdb-boundsleanmerge3 supdb-boundslean 10000000 --bound
-1073741824 --keys ids --reps 2 --ops-div 10`, both orders, at `58d2e11`).
-Kept to quiet stretches with the form installed, 45 and 54 merges run past
-two, and the full rewrite's pass over ids under 1.25 GiB reads 1.14x and
-1.29x of the engine without the third merge and 1.21x and 1.11x of LMDB's,
-every cell ahead of LMDB in every pair.
-`pair.sh supdb-boundsleanquiet3 lmdb-nordahead 10000000 --bound 1342177280
---passes load,lag --keys ids --reps 2 --ops-div 10` at `4d6eef0`.
+- At all times it costs: the passes after the ten- and one-percent bursts read
+  0.71-0.95x over random ids under 1 GiB. `pair.sh supdb-boundsleanmerge3
+  supdb-boundslean 10000000 --bound 1073741824 --keys ids --reps 2 --ops-div
+  10`, swapped, at `58d2e11`.
+- In quiet stretches the full rewrite's pass over ids under 1.25 GiB reads 1.21x
+  and 1.11x of LMDB's. `pair.sh supdb-boundsleanquiet3
+  lmdb-nordahead 10000000 --bound 1342177280 --passes load,lag --keys ids --reps
+  2 --ops-div 10`, at `4d6eef0`.
 
 ### Seals and merges at the normal I/O class
 
-Seal and merge threads keep the normal I/O class (`Options::background_io`,
-`Normal`): under a bound a merge's reads are the readers' deferred, and a
-class that serves readers first serves them the pieces.
-
-At the idle class the full rewrite's pass reads 31.8-32.0 s against
-10.4-11.2 in both reps, with 160 pieces standing against 6, 4.4 GB read
-against 2.7 and 360,000 major faults against 96,000; the pass after ten
-percent 4.3 s against 3.6-3.8.
-`SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 SUPDB_ZPAGES_TRACE=1
-bench ab --arms supdb,supdb-bgidle --size 10000000 --bound 1342177280
---passes load,lag --ops-div 1 --reps 2` at `f473092`.
+Under a bound, a merge's reads are the readers' own work deferred, so the
+threads keep the normal class (`Options::background_io`). In the idle class the
+full rewrite's pass takes 31.8-32.0 s against 10.4-11.2, with 160 pieces
+standing against 6.
+`bench ab --arms supdb,supdb-bgidle --size 10000000 --bound 1342177280 --passes
+load,lag --ops-div 1 --reps 2` at `f473092`.
 
 ### A merge keeps the records it rewrites in the cache
 
-A merge drops nothing behind its walk: its inputs are read by every scan
-until its landing, so their pages stay.
-
-A merge that drops the records it has rewritten reads the full rewrite's
-burst in 14.2 s against 20.9 and its pass in 6.0 s against 0.38, with 59
-merges landed against 100.
-`SUPDB_LAG_COUNTERS=1 SUPDB_MERGE_TRACE=1 sh bench/scripts/pair.sh supdb
-supdb-mergedropsrecords 10000000 --bound 1342177280 --passes load,lag
---ops-div 10 --reps 1` at `e32e2ec`.
+A merge's inputs are read by every scan until it lands, so it drops none of
+their pages. Dropping them takes the full rewrite's burst from 20.9 s to 14.2
+and its pass from 0.38 s to 6.0.
+`bench/scripts/pair.sh supdb supdb-mergedropsrecords 10000000 --bound
+1342177280 --passes load,lag --ops-div 10 --reps 1`, at `e32e2ec`.
 
 ## Reading
 
 ### A point read placed by the state
 
-A point read of a written store asks for its sources in the order of their
-cost (`Reader::read_placed`): the state places the partition and the pieces
-(`State::placing`), the partition's slot and the pieces' filters are asked
-for as soon as the key is hashed, and the live table, the frozen tables,
-the pieces and the partition are read after.
+A read asks for its sources in the order of their cost (`Reader::read_placed`):
+the partition's slot and the pieces' filters as soon as the key is hashed, then
+the live table, the frozen tables, the pieces and the partition.
 
-A get counts 838 instructions where a get over the layers as one counts
-1,052, against 497 for a get of the store just loaded and 417 for FASTER's.
-`POINT_OPS_LAND=1` and callgrind toggled on `point_ops::phase_reads_dirty`
-(`point_ops ARM 100000 1 zipf 1`), at `95d2404`.
-
-The scrambled B reads 1.10x and 1.15x, C 1.05x and 1.15x, D 1.11x and
-1.21x, F 1.08x and 1.13x, A 0.98x and 1.08x; the first family's D 1.00x
-and 1.14x and F 0.98x and 1.09x; the loads, the read passes and the mixes
-that run with no seal within 0.94x and 1.03x.
-`bench/scripts/pair.sh supdb-ingest supdb-ingestlayersasone 300000 --reps 6
---passes load,read,read-threaded,mixes,mixes-scrambled`, at `95d2404`.
+- A get of a written store counts 838 instructions against 1,052 over the layers
+  as one, 497 for a store just loaded and 417 for FASTER. `POINT_OPS_LAND=1
+  point_ops ARM 100000 1 zipf 1` under callgrind toggled on
+  `point_ops::phase_reads_dirty`, at `95d2404`.
+- The scrambled B, C, D and F read 1.05-1.21x and A 0.98x and 1.08x.
+  `bench/scripts/pair.sh supdb-ingest supdb-ingestlayersasone 300000 --reps 6
+  --passes load,read,read-threaded,mixes,mixes-scrambled`, at `95d2404`.
 
 ### A record asked for at its slot
 
 A segment read waits on three loads: the slot, the record's header and the
-value. Once the slot names the record, its lines past the first are asked
-for out to the section's mean record length (`FlatIndex::ask_record`).
+value. Once the slot names the record its next lines are asked for
+(`FlatIndex::ask_record`).
 
-The slot's load takes 34 of the read's 225 samples, the header's 107 and
-the first load from the value 61.
-`SUPDB_LAG_MARK=1 perf record -e cpu-clock -F 4999 -k CLOCK_MONOTONIC` over
-`bench ab --arms supdb-heldnoframes,faster --size 300000 --reps 1 --passes
-load,read,mixes,mixes-scrambled`, at `2ce2ccf`.
-
-With the ask the read pass reads 1.18x and 1.31x, eight pairs of eight in
-the sitting whose scan pass reads level, and the mixes 1.04-1.44x, but A at
-0.88x and 0.95x, unresolved.
-`pair.sh supdb supdb-norecordahead 300000 --passes
-load,read,scan,mixes,mixes-scrambled --reps 8`, at `2c110bf`.
+- The header's load holds 107 of a read's 225 samples, the value's 61 and the
+  slot's 34. `perf record -e cpu-clock -F 4999 -k CLOCK_MONOTONIC` over `bench ab
+  --arms supdb-heldnoframes,faster --size 300000 --reps 1 --passes
+  load,read,mixes,mixes-scrambled`, at `2ce2ccf`.
+- With the ask the read pass reads 1.18x and 1.31x and the mixes but A
+  1.04-1.44x; A reads 0.88x and 0.95x, unresolved. `pair.sh supdb
+  supdb-norecordahead 300000 --passes load,read,scan,mixes,mixes-scrambled
+  --reps 8`, at `2c110bf`.
 
 ### What filing a write costs
 
-The upkeep's settle (`Reader::maintain_forms`) gathers a batch's writes once
-into key order, sorted by their prefix words alone, rebuilds keys of
-sixteen bytes or fewer from those words, writes a put over a copy whose
-entries are its block's records in place, and converts a sparse form the
-batch takes to the dense count before the batch is spliced in. A store
-nothing has scanned files nothing.
+The upkeep's settle (`Reader::maintain_forms`) sorts a batch once by its keys'
+prefix words, and writes a put over a packed copy in place. A store nothing has
+scanned files nothing.
 
-Filing 111,000 writes counts 374 million instructions, 3,400 a write
-(against 431 million and 3,900 for the settle that sorts by key offset):
-patches through `patch_block` 66 million, conversions of dense forms 33,
-the fill beyond them 18, the prefix sort 25, the snapshot's refresh 50 and
-the log's read 20. The batch sorted twice counts 396 million, every patch
-staged 404, the conversions left to the fill 389.
-`valgrind --tool=callgrind --collect-atstart=no
---toggle-collect='<supdb::db::Reader>::maintain_forms'
-bench/target/release/examples/lag_only ARM 100000 1`, at `3f4f23f`.
-
-The load of the write holds 6.4% of the thread and the first reads of the
-key's bytes 5.9%.
-`perf record -e cpu-clock -F 20000 -k CLOCK_MONOTONIC` over
-`SUPDB_LAG_MARK=1 lag_only supdb-heldnoframes 300000 4`, addresses through
-`llvm-addr2line -i`, at `3e4605c`.
-
-Against the settle that sorts by key offset, the held arm's weighted lag
-time reads 0.86x and 0.76x at ten thousand keys, 0.81x and 0.71x at a
-hundred thousand and 0.71x and 0.74x at three hundred thousand, and the
-pass after the full rewrite 1.19x and 1.76x, 2.67x and 2.40x, and 2.40x and
-1.54x; the buffered arm's weighted time 0.99x and 0.92x, 0.88x and 1.01x,
-and 0.89x and 1.02x (time, lower better).
-`pair.sh A B SIZE --passes load,read,mixes,mixes-scrambled,lag --reps 5`
-over `supdb-heldnoframes supdb-heldsettlefat` and `supdb-ingest
-supdb-ingestsettlefat`, at `3f4f23f`.
+- Filing 111,000 writes counts 3,400 instructions a write, against 3,900 for a
+  settle that sorts by the keys' offsets. `valgrind --tool=callgrind
+  --collect-atstart=no --toggle-collect='<supdb::db::Reader>::maintain_forms'
+  bench/target/release/examples/lag_only ARM 100000 1`, at `3f4f23f`.
+- Against that settle the held arm's weighted lag time is 0.71-0.86x at ten to
+  three hundred thousand keys, and the pass after a full rewrite reads 1.19-2.67x.
+  The buffered arm's time is 0.88-1.02x. `pair.sh supdb-heldnoframes
+  supdb-heldsettlefat SIZE --passes load,read,mixes,mixes-scrambled,lag --reps
+  5`, and `supdb-ingest supdb-ingestsettlefat`, at `3f4f23f`.
 
 ### A copy identified by its keys
 
-A merge counts, for each output, the keys no input partition held; an
-output with none, at the same fences and count, takes the partition's key sequence
-(`Seg::keyseq`, `Options::identity_by_keys`), so a carried copy keeps its
-identity across the merge and a patch or a scan's start lands at a rank.
-
-At three million keys every patch of the burst and every start of the pass
-after it is at a rank, where without it a quarter to a third of the patches
-and a third of the starts search; the upkeep thread's settle is a sixth to
-a fifth shorter on its own clock, and the burst is faster in both orders in
-core and under both bounds.
-`bench/scripts/pair.sh SUPDB_LAG_COUNTERS=1 supdb supdb-identityblob
-3000000 --reps 3 --passes load,lag`, and with `--bound 1073741824 --reps 4
---ops-div 10` and `--bound 1342177280 --reps 4 --ops-div 10`, at `d317c79`.
+A merge whose output holds the keys its input partition held passes on the
+partition's key sequence (`Seg::keyseq`, `Options::identity_by_keys`), so a
+copy keeps its place across the merge and a patch or a scan starts at a rank.
+Without it a quarter to a third of the patches, and a third of the starts,
+search. The settle is a sixth to a fifth shorter, and the burst is faster in
+both orders in memory and under both bounds.
+`bench/scripts/pair.sh supdb supdb-identityblob 3000000 --reps 3 --passes
+load,lag`, and with `--bound 1073741824` and `--bound 1342177280` at `--reps 4
+--ops-div 10`, at `d317c79`.
 
 ### Packed copies
 
-A copy whose keys share one length, each with one value of one length, is
-one stream of fixed-size records (`Options::copy_packed`,
-`CachedBlock::fixed`), a fifth smaller than three buffers; a same-length
-patch writes in place and any other write unpacks the block.
+A copy whose keys share one length, and whose values share one, is one stream of
+fixed-size records (`Options::copy_packed`), a fifth smaller than three buffers.
 
-The pass after the full rewrite, every walk of it a copy's, reads
-1.15-1.58x in eight sittings of eight, the E mix 1.09-1.17x and the
-scrambled E 1.10-1.31x at ten and thirty thousand keys, the threaded scans
-after the mixes 1.03-1.12x, and the bursts level.
-`bench/scripts/pair.sh supdb-ingestcopypacked supdb-ingest 300000 --passes
-load,lag --reps 10`, the same with `supdb-copypacked supdb`, and
-`supdb-ingestcopypacked supdb-ingest` at 10000 and at 30000 with `--reps
-8`, at `eb589ec`.
-A and F read 0.97-1.00x buffered, C 0.98x and 0.99x, and E 1.08x in both
-sittings, forty pairs of forty-eight, and 1.10x and 1.11x durable.
-`SUPDB_MIX_KINDS=1 bench/scripts/pair.sh supdb-ingest supdb-ingestcopythree
-30000 --passes load,mixes --reps 24`, and `supdb supdb-copythree`, at
-`001781d`.
+- The pass after a full rewrite reads 1.15-1.58x, E 1.09-1.17x and the scrambled
+  E 1.10-1.31x at ten and thirty thousand keys, the bursts level.
+  `bench/scripts/pair.sh supdb-ingestcopypacked supdb-ingest 300000 --passes
+  load,lag --reps 10`, the same of `supdb-copypacked supdb`, and at 10000 and
+  30000 with `--reps 8`, at `eb589ec`.
+- The other mixes are level, 0.97-1.00x. `bench/scripts/pair.sh supdb-ingest
+  supdb-ingestcopythree 30000 --passes load,mixes --reps 24`, at `001781d`.
 
 ### A settle's conversion leaves the fill its walk
 
-A settle that converts a form its batch grows dense marks the tables for
-the fill (`Options::settle_convert_fills`), so the light forms beside it
-are converted by the fill's walk and the scans walk copies.
-
-Leaving the walk to the fill, at ten thousand keys the scrambled E reads
-1.34x and 1.35x durable (30
-pairs of 32) and 1.11x and 1.28x buffered (26 of 32); at thirty thousand
-1.13x and 1.00x, at a hundred thousand 1.06x and 1.01x, at three hundred
-thousand 0.94x and 1.00x.
-`pair.sh supdb-settleconvertquiet supdb 10000 --passes P --reps 16`, the
-buffered pair the same, and the rungs above with `--reps 12`, `16` and
-`8`, P the row's passes, at `3b419ea9`.
-Under the held log in memory at a hundred thousand keys the mixes and the
-lag sweep read 0.89 to 1.23 and the read and scan passes 0.89 to 1.18, and
-at three million keys under 1 GiB the mixes 0.75 to 1.13, within the arm's
-spread against itself (0.84 to 1.20).
-`pair.sh supdb-heldnfsettleconvertquiet supdb-heldnoframes 100000 --passes
-P --reps 12`, and `--passes load,lag --reps 8`; `pair.sh
-supdb-heldpartsettleconvertquiet supdb-heldpart 3000000 --bound 1073741824
---passes P --ops-div 10 --reps 8`; `pair.sh supdb-heldpart supdb-heldpart`,
-the same options, `--reps 6`; at `44ed27e3`.
+A settle that converts a form its batch made dense marks the table for the fill
+(`Options::settle_convert_fills`), so the fill converts the light forms beside
+it. The scrambled E at ten thousand keys reads 1.34x durable and 1.11x and 1.28x
+buffered, at thirty thousand 1.13x and 1.00x, and above that level.
+`pair.sh supdb-settleconvertquiet supdb 10000 --passes $ROW --reps 16`, and the
+rungs above with `--reps 12`, `16` and `8`, at `3b419ea9`.
 
 ### The snapshot built at the scan, not kept at the commits
 
-The first scan after a burst sorts the burst's unsealed keys; the snapshot
-is not kept current at the commits, since what it holds is memory the
-bound would give the page cache.
-
-Kept at the commits it reads the pass after the full rewrite 0.82x and
-0.84x under 1 GiB and 0.62x and 0.44x under 1.25 GiB, with 173 snapshot
-builds a sweep against three and 70-80 MB more anonymous memory.
-`SUPDB_LAG_COUNTERS=1 bench/scripts/pair.sh supdb-snapkept supdb 10000000
---bound 1073741824 --reps 3 --ops-div 10 --passes load,lag`, and under
-1342177280, at `8876f01`.
+The first scan after a burst sorts the burst's unsealed keys. A snapshot kept
+current at the commits would hold memory the bound gives the page cache. Kept
+so, the pass after the full rewrite reads 0.82x and 0.84x under 1 GiB and 0.62x
+and 0.44x under 1.25 GiB, with 70-80 MB more anonymous memory.
+`bench/scripts/pair.sh supdb-snapkept supdb 10000000 --bound 1073741824 --reps 3
+--ops-div 10 --passes load,lag`, and under 1342177280, at `8876f01`.
 
 ### The builder ahead, started by the scans it serves
 
-In core the builder ahead starts once a state's scans number an eighth of
-its blocks (`Options::ahead_in_core_scans_div`); out of core only for
-partitions whose pages the cache holds, and only once a state has been
-scanned a hundred thousand times (`Options::ahead_out_of_core_scans`).
+In memory the builder ahead starts once a state's scans number an eighth of its
+blocks (`Options::ahead_in_core_scans_div`); out of core once they pass a
+hundred thousand (`Options::ahead_out_of_core_scans`), and only over partitions
+the cache holds.
 
-At three million keys under 1.25 GiB the pass after a ten-percent burst
-reads 13-20 ms without the builder in twelve passes of twelve and 20-32
-with it in seven of twelve, the builder's forms installed in one step of
-3-7 ms inside the pass; the builder's thread spends 13-34 ms of it in
-`Snapshot::extend`.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 bench ab --arms supdb,supdb-noahead
---size 3000000 --bound 1342177280 --passes load,lag --ops-div 10 --reps 6`,
-both orders, at `f50d31e`.
-In core without the builder every lag pass reads within spread at a
-hundred thousand, three hundred thousand and a million keys, and E 0.82x at
-a million in four pairs of five
-(`bench ab --arms supdb,supdb-noahead --size N`, ten, eight and five reps,
-at `cbfbaee`).
-Out of core E reads 1.10x and 1.07x with the builder in two sittings
-(`bench ab --arms supdb,supdb-aheadooc --size 10000000 --bound 1342177280
---passes load,mixes --ops-div 1 --reps 2` at `1f4d2b2`) and 1.04x and 0.98x
-in two more (`--arms supdb,supdb-aheadincore` at `8f5aaf2`); on the lag
-sweep it never starts (`ahead_starts` 0) and the weighted sum reads 1.02x
-(`--arms supdb,supdb-aheadincore --passes load,lag --ops-div 10 --reps 1`
-at `8f5aaf2`).
+- Started at a state's first scan, it takes the pass after a ten-percent burst
+  at three million keys under 1.25 GiB from 13-20 ms to 20-32 in seven of
+  twelve. `bench ab --arms supdb,supdb-noahead --size 3000000 --bound 1342177280
+  --passes load,lag --ops-div 10 --reps 6`, swapped, at `f50d31e`.
+- In memory, E without the builder reads 0.82x at a million keys, and the lag
+  passes are level. `bench ab --arms supdb,supdb-noahead --size N`, at
+  `cbfbaee`.
+- Out of core E does not resolve, 0.98-1.10x in four sittings. `bench ab --arms
+  supdb,supdb-aheadooc --size 10000000 --bound 1342177280 --passes load,mixes
+  --ops-div 1 --reps 2` at `1f4d2b2`, and `--arms supdb,supdb-aheadincore` at
+  `016ee12a`.
 
 ### Sparse forms recut across a merge
 
-The look that carries a table across a merge recuts each sparse form's
-deltas against the new partition and keeps it (`Options::rebase_recuts_sparse`),
-and no block is shed while the commit's fill stands to undo it
-(`Reader::prune_settle_built`), so the full rewrite builds no form twice.
-
-At three million keys under 1.25 GiB each form is built once, 47,000 a
-burst, against up to 100,000 with 100 MB more memory and a burst a second
-longer; the pass reads 15-41 ms against 15-136 in fifteen sweeps each
-(medians 20 and 27.5), with no major fault and 2-7 sparse forms against
-100-2,000.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 SUPDB_MIX_EVENTS=1 bench ab --arms
-supdb,supdb-rebasedropsshed --size 3000000 --bound 1342177280 --passes
-load,lag --ops-div 10 --reps 6`, the arms either way, and `--passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag
---reps 3`, at `ac36b0b`.
+As a merge lands, each sparse form is recut against the new partition and kept
+(`Options::rebase_recuts_sparse`), so a full rewrite builds no form twice: 47,000
+builds a burst against up to 100,000 at three million keys under 1.25 GiB, and
+the pass after it in 15-41 ms against 15-136.
+`bench ab --arms supdb,supdb-rebasedropsshed --size 3000000 --bound 1342177280
+--passes load,lag --ops-div 10 --reps 6`, swapped, at `ac36b0b`.
 
 ### The settle's asks ahead
 
-The settle asks for what its resolves will touch, five ways, each its own
-option: the stride of heads a raw resolve will search, named from the top
-level (`Options::settle_seek_ahead`); the form header by slot
-(`settle_form_ahead`); a copy's patch by the key's cut
-(`settle_patch_at_cut`); the written value's lines (`settle_value_ahead`);
-and the block table's lines (`settle_table_ahead`).
+The settle asks for what its next steps touch: the stride of heads a search
+reads (`Options::settle_seek_ahead`), the form's header
+(`settle_form_ahead`), a copy's patch by the key's cut (`settle_patch_at_cut`),
+the value's lines (`settle_value_ahead`) and the block table's
+(`settle_table_ahead`). Together they take its step from 7.8-8.2 s to 4.9-5.0 at
+three million keys under 1.25 GiB, and the bursts read 1.12-1.21x in both
+orders. Taken away alone, none moves the burst by a tenth, which one pairing does
+not resolve: 1.07x for the search's ask, 1.02-1.03x for the patch's, and less for
+the other three.
+`bench ab --arms supdb,supdb-settlenoahead --size 3000000 --bound 1342177280
+--passes load,lag --ops-div 10 --reps 5`, swapped, at `4b8ff45`.
 
-All five against none: the settle's step takes 4.9-5.0 s against 7.8-8.2,
-the writer is held 1.4 s against 2.8-3.2, the full rewrite's burst reads
-1.17x and 1.21x, the ten-percent burst 1.17x and 1.20x, the one-percent
-1.13x and 1.12x, and the pass after the full rewrite 16.5 and 17.6 ms
-against 21.0 and 22.4. Alone, the planned seek reads the burst 1.07x in
-both orders and the patch by cut 1.02-1.03x; the header, value and table
-asks are each within 4% and unresolved. In core at three hundred thousand
-keys the full rewrite's burst reads 1.03x and 1.07x, the rest within 5%.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 SUPDB_MIX_EVENTS=1 SUPDB_LAG_MARK=1
-SUPDB_ZPAGES_TRACE=1 bench ab --arms supdb,supdb-settlenoahead --size
-3000000 --bound 1342177280 --passes load,lag --ops-div 10 --reps 5`, and
-the arms the other way, each option's arm in its place for the one alone;
-in core `bench ab --arms supdb,supdb-settlenoahead --size 300000 --passes
-load,lag --reps 30`, both orders; at `4b8ff45`.
+### A commit made near reads files its batch, and builds what it filed into
 
-### A commit near reads files its batch and builds what it filed into
+A commit made [near reads](glossary.md#readers-and-publishing) files its batch
+into the blocks' forms (`Options::forms_settle_every`), and its fill builds the
+blocks that held no form (`Options::forms_settle_builds`) while the bound leaves
+room for them (`SettleRoom`).
 
-A commit near reads files its batch whatever the backlog
-(`Options::forms_settle_every`) and its fill builds the blocks the settle
-filed into that held no form (`Options::forms_settle_builds`), only while
-the budget the bound leaves exceeds what reads keep resident (`SettleRoom`).
-
-Against the forced form with eight partitions raw-tailed, E reads
-1.07-1.17x in four sittings, every other cell level or faster, nothing
-faulting.
-`pair.sh supdb-cache64tofitzpageshot8dropsettleevery
-supdb-cache64tofitzpageshot8drop 5000000 --reps 5 --bound 671088640
---passes read,read-threaded,scan,scan-threaded,mixes --ops-div 10` and the
-same of `...settlebuilds`, each run twice, at `16679e4`.
-In the row's order under 1.25 GiB the scrambled E reads 1.33x and 1.20x at
-ten million keys and 1.56x and 1.48x at three million, every pair of four
-sittings, E 1.13x, 1.05x, 1.13x and 1.29x; the scrambled A gives 0.81-0.86x
-in all four, and the one-percent burst at ten million 0.68x with the pass
-after it 0.86x.
-`bench ab --arms supdb,supdb-settlebuilds --size 10000000 --bound
-1342177280 --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
---ops-div 10 --reps 3`, the arms the other way, both orders at `--size
-3000000 --reps 4`, and with `lag` at `--reps 3`, at `0e3f284`.
-In core nothing resolves; the scrambled D reads 0.87-0.93x in all four
-sittings and the scrambled E 0.84-0.97x.
-`bench ab --arms supdb,supdb-settlelate --size N --reps 12` at ten thousand
-keys, a hundred thousand in both orders, and three hundred thousand, at
-`f33f68b`.
+- Under 1.25 GiB the scrambled E reads 1.20-1.56x at three and ten million keys
+  and E 1.05-1.29x; the scrambled A pays 0.81-0.86x and the one-percent burst at
+  ten million 0.68x. `bench ab --arms supdb,supdb-settlebuilds --size 10000000
+  --bound 1342177280 --passes $ROW --ops-div 10 --reps 3`, swapped, `--size
+  3000000 --reps 4`, and with `lag`, at `0e3f284`.
+- In memory it does not resolve, the scrambled D and E leaning 0.84-0.97x.
+  `bench ab --arms supdb,supdb-settlelate --size N --reps 12` at ten, a hundred
+  and three hundred thousand keys, at `f33f68b`.
 
 ### Scan forms given up where blocks are not reused
 
-Out of core the writer measures at each scan's start whether its block was
-a recent scan's start; under an eighth it gives its forms up and takes the
-merge path until the share passes a quarter
-(`Options::scan_forms_off_unreused`). It takes them back at a run of 512
-writes in small commits with no scan between
-(`Options::scan_forms_off_stale_writes`).
+Out of core the writer counts how often a scan starts in a block a recent scan
+started in, and below an eighth it gives its forms up and scans by a merge
+(`Options::scan_forms_off_unreused`), taking them back past a quarter.
 
-At ten million keys under 1.25 GiB the full rewrite's pass reads 2.2-2.6x,
-after ten percent 1.4-2.2x, after one percent 1.3-1.5x, the bursts
-1.05-1.2x, the scan-mixed and threaded passes level, mix E 1.02x and the
-scrambled E 0.89-1.01x over five sittings.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 bench ab --arms supdb,supdb-formsoff
---size 10000000 --bound 1342177280 --passes load,lag --ops-div 10 --reps 2`,
-and in the row's whole order with `lag`, `--reps 3`, at `d422a8a`.
-Kept through stale writes, E's scans build 14,500 sparse forms and the
-builder ahead 19,800, with 7,100 first touches in half a second.
-`SUPDB_MIX_COUNTERS=1 SUPDB_MIX_EVENTS=1 SUPDB_ZPAGES_TRACE=1 bench ab
---arms supdb,supdb-formsoffkept --size 10000000 --bound 1342177280
---passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
---ops-div 10 --reps 1` at `3ff359e`.
+- At ten million keys under 1.25 GiB the full rewrite's pass reads 2.2-2.6x, the
+  passes after ten and one percent 1.3-2.2x and the bursts 1.05-1.2x; the
+  scrambled E pays 0.89-1.01x over five sittings. `bench ab --arms
+  supdb,supdb-formson --size 10000000 --bound 1342177280 --passes load,lag
+  --ops-div 10 --reps 2`, and `$ROW,lag` at `--reps 3`, at `d422a8a`.
+- A run of 512 writes with no scan takes them back as well
+  (`Options::scan_forms_off_stale_writes`); kept through it, E builds 14,500
+  forms of its own. `bench ab --arms supdb,supdb-formsoffkept --size 10000000
+  --bound 1342177280 --passes $ROW --ops-div 10 --reps 1`, at `3ff359e`.
 
 ### The fill gives the upkeep back
 
-The complete-table fill gives the writer its upkeep back at its next block,
-the settle before it whole and the pass published, and a fill is left for a
-later pass while the writer has posted a newer commit, owed to the
-thread's next pass (`FormsState::fill_owed`).
+The fill hands the writer its upkeep back at the next block, and is left for a
+later pass while the writer has posted a newer commit
+(`FormsState::fill_owed`).
 
-Giving it back at the next block, E reads 0.98x and the scans wait 60 ms
-against 788.
-`SUPDB_MIX_KINDS=1 SUPDB_MIX_COUNTERS=1 SUPDB_MIX_EVENTS=1 SUPDB_LAG_MARK=1
-SUPDB_ZPAGES_TRACE=1 bench ab --arms supdb,supdb-fillholds --size 10000000
---bound 1342177280 --passes load,mixes --ops-div 1 --reps 2` at `1f4d2b2`.
-Leaving it while a commit is posted, at three million keys under 1.25 GiB
-the pass after one percent reads 1.12-1.84x, its burst 1.16-1.63x, the
-other bursts 1.00-1.14x, A, F and the scrambled A 1.05-1.44x, the two-thread
-scans beside the mixes 0.85-0.99x; the first scan waits 0.2-0.8 ms and
-settles nothing.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 bench ab --arms supdb,supdb-fillposted
---size 3000000 --bound 1342177280 --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag
---ops-div 10 --reps 2` at `d22c2ad`, three sittings, both orders.
+- Handing it back at once keeps E level and takes its scans' waits from 788 ms
+  to 60. `bench ab --arms supdb,supdb-fillholds --size 10000000 --bound
+  1342177280 --passes load,mixes --ops-div 1 --reps 2`, at `1f4d2b2`.
+- Leaving it reads the pass after one percent 1.12-1.84x at three million keys
+  under 1.25 GiB, its burst 1.16-1.63x, and the two-thread scans beside the
+  mixes 0.85-0.99x. `bench ab --arms supdb,supdb-fillposted --size 3000000
+  --bound 1342177280 --passes $ROW,lag --ops-div 10 --reps 2`, three sittings,
+  swapped, at `d22c2ad`.
 
 ### Block boundaries placed by the ordered index's heads
 
-A walk places a block boundary by its head where the head is not the whole
-key, reading the record only on a tie (`Options::bounds_by_heads`), and a
-landing leaves its pieces' bounds where no table stands to read them
-(`Options::land_bounds_read`). Without them a lag sweep over random ids
-under 1 GiB is killed by its bound.
-
-Without both, the full rewrite's burst over ids under 1 GiB is killed in
-every rep.
-`bench ab --arms supdb,supdb --size 10000000 --bound 1073741824 --passes
-load,lag --keys ids --reps 1 --ops-div 10` at `b1ffdf6`.
-With both, every lag cell under 1 GiB reads ahead of LMDB in every pair but
-the full rewrite's pass (0.99x and 0.93x); the heads alone read the pass
-after ten percent 0.46x and 0.60x, and the landing's gate alone the full
-rewrite's pass 0.64x and 0.81x. Under 1.25 GiB with both the full
-rewrite's burst reads 1.24x and 1.30x of the arm without, the pass after ten
-percent 1.35x and 1.57x, and the pass after the full rewrite 0.86x and
-0.87x.
-`pair.sh A B 10000000 --bound N --keys ids --reps 2 --ops-div 10`, both
-orders, over `supdb-boundslean`, `supdb-boundsheads`,
-`supdb-landboundsread`, `supdb` and `lmdb-nordahead`, at `00745f1`.
+A walk places a boundary by its head, and reads the record only on a tie
+(`Options::bounds_by_heads`); a landing leaves its pieces' bounds where nothing
+stands to read them (`Options::land_bounds_read`). Without both, a full rewrite
+over random ids at ten million keys under 1 GiB is killed in every rep.
+`bench ab --arms supdb,supdb --size 10000000 --bound 1073741824 --passes load,lag
+--keys ids --reps 1 --ops-div 10`, at `b1ffdf6`. Each alone leaves a pass slow,
+0.46-0.81x of LMDB's, that both together bring level.
+`pair.sh A B 10000000 --bound N --keys ids --reps 2 --ops-div 10`, swapped, over
+`supdb-boundslean`, `supdb-boundsheads`, `supdb-landboundsread`, `supdb` and
+`lmdb-nordahead`, at `00745f1`.
 
 ## Forms
 
 ### The compact form, out of core and in core
 
-The compact form holds a partition's records in groups LZ4-compressed into
-4 KiB pages, with a resident fence and filter. It wins every read cell out
-of core and loses every read cell in core to the decode, so it is entered
-by the controller, never by default.
+The compact form holds a partition's records in groups, LZ4-compressed into 4
+KiB pages, with a resident fence and filter. A new store never starts in it. The
+controller enters it, because it wins every read cell out of core and loses
+every one in memory to the decode.
 
-Out of core at ten million keys under 1 GiB, the scan pass reads 9.6-10.4x
-on one thread and 6.1-6.7x on two and three, with no fault a scan against
-the raw form's 3.1 and 1.6; point reads 2.7-2.8x, 4.0-4.4x and 5.0-5.1x;
-A 1.4x, B 2.3-2.5x, C 4.3x, D 3.6-4.0x, F 1.5-1.6x; E 1.12x with its
-faults down twenty-fold; the loads 0.74-0.79x.
-`pair.sh supdb-nocache supdb-nocachezpages 10000000 --reps 6 --bound
-1073741824 --passes load,read,read-threaded,scan,scan-threaded,mixes
---ops-div 10` at `18c3a30`.
-In core at three million keys the scans read 0.30x on one thread and 0.25x
-on two and three, point reads 0.17-0.19x, the mixes 0.19-0.74x.
-`pair.sh supdb-nocache supdb-nocachezpages 3000000 --reps 6 --passes
-load,read,scan,scan-threaded,mixes --ops-div 10` at `18c3a30`.
+- Ten million keys under 1 GiB: scans 6.1-10.4x, point reads 2.7-5.1x, C 4.3x, B
+  and D 2.3-4.0x, A and F 1.4-1.6x, E 1.12x, the loads 0.74-0.79x. `pair.sh
+  supdb-nocache supdb-nocachezpages 10000000 --reps 6 --bound 1073741824
+  --passes load,read,read-threaded,scan,scan-threaded,mixes --ops-div 10`, at
+  `18c3a30`.
+- Three million keys in memory: scans 0.25-0.30x, point reads 0.17-0.19x, the
+  mixes 0.19-0.74x. The same at `3000000`, with no bound.
 
 ### Form files built as partitions land
 
-A form file is built on the store's idle-priority thread as each landing
-makes its partition (`Options::zpages_eager`), so a sync that ends a load
-does not build them, and an attached file is warmed into the page cache
-(`Options::zpages_warm`).
-
-The ordered load reads 1.2-1.3x with builds at the landings, its closing
-sync about 0.5 s against 1.6, with the commits up by a tenth of the
-difference; the shuffled load reads level, 4-8 builds of 25 superseded, a
-third more build bytes.
-`pair.sh supdb-nocachezpagessettle supdb-nocachezpages 3000000 --reps 6
---passes load --ops-div 10` at `18c3a30`, the sync and the commits read
-with `SUPDB_LOAD_PHASES=1`.
+Under `ZPages::Always`, which is not the default, an idle-priority thread builds
+a partition's form file as it lands (`Options::zpages_eager`), so the sync that
+ends a load does not: the ordered load reads 1.2-1.3x, its sync about 0.5 s
+against 1.6. The shuffled load is level, with 4-8 builds of 25 thrown away.
+`pair.sh supdb-nocachezpagessettle supdb-nocachezpages 3000000 --reps 6 --passes
+load --ops-div 10`, at `18c3a30`.
 
 ### The handle's memo of decoded groups
 
-Each reader handle keeps a memo of decoded groups (`Options::zpages_memo`,
-8 MiB), consulted only for verified pages. A point read's first touch of a
-group decodes only as far as its walk reads, into its own buffer
-(`Options::zpages_point_part`), and the memo takes a group at its second
-touch; a walk's first touch goes to its cursor's own buffer; a handle keeps
-where the keys it read lie (`Options::zpages_point_keys`); and a walk's
-decode goes only as far as the walk reads.
+Each reader handle keeps 8 MiB of decoded groups (`Options::zpages_memo`). A
+group enters it at its second touch; a first touch decodes only as far as the
+read goes (`Options::zpages_point_part`), and a handle remembers where its keys
+lay (`Options::zpages_point_keys`).
 
-In core at three million keys the memo reads Zipfian C about 1.5x and E
-about 3x, six pairs of six in both sittings, uniform point reads level by
-mean with p99 a fifth higher.
-`pair.sh supdb-nocachezpages supdb-nocachezpagesnomemo 3000000 --reps 6
---passes load,read,mixes --ops-div 10` at `18c3a30`.
-
-The three levers together, against the memo that decodes a group whole at
-every miss, read the read pass 1.15x and 0.94x, on two threads 1.72x and
-1.22x, on three 1.37x and 1.23x; C 1.28x and 1.45x, B 1.39x and 1.00x, D
-1.20x and 1.36x; the scrambled C 1.26x and 1.31x, B 1.13x and 1.17x, A 1.16x
-both, D 1.18x and 0.95x, F 1.27x and 1.06x; E 1.07x and 1.33x, the
-scrambled E 1.19x and 0.90x; the single-threaded scan pass 1.39x and 1.06x.
-The partial decode alone reads the read pass 1.39x and 1.24x and C 1.38x
-and 1.21x; the key table answers 84,000 of C's 167,000 reads and reads C
-1.02x, 1.05x, 1.09x and 1.19x in four sittings, D 0.95-0.98x.
-`bench ab --arms supdb,ARM --size 10000000 --bound 1342177280 --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
---ops-div 10 --reps 3`, and the arms the other way, at `f0093bd`.
-
-The walk's partial decode opens 0.65 groups a scan in part at 59% of their
-bytes in the scrambled E and 0.88 at 58% in E; a sitting decodes 4.35 GB
-of 7.5. By rate it is unresolved (scan pass 0.93x and 1.00x, E 1.04x and
-1.00x); the count is the verdict.
-`SUPDB_MIX_COUNTERS=1 SUPDB_MIX_EVENTS=1 bench ab --arms
-supdb,supdb-zwalkwhole --size 10000000 --bound 1342177280 --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
---ops-div 10 --reps 1`, and without the counters at `--reps 4` with the
-arms both ways, at `3ff359e`.
+- The memo reads the Zipfian C about 1.5x and E about 3x in memory at three
+  million keys, uniform reads level. `pair.sh supdb-nocachezpages
+  supdb-nocachezpagesnomemo 3000000 --reps 6 --passes load,read,mixes --ops-div
+  10`, at `18c3a30`.
+- The partial decode reads the read pass 1.39x and 1.24x and C 1.38x and 1.21x
+  over a whole decode, and the key table C 1.02-1.19x. `bench ab --arms
+  supdb,supdb-zpointwhole --size 10000000 --bound 1342177280 --passes $ROW
+  --ops-div 10 --reps 3` and the same of `supdb,supdb-znopointkeys`, swapped, at
+  `f0093bd`.
+- A walk's partial decode opens 0.65-0.88 groups a scan in part, at 58-59% of
+  their bytes; its rate does not resolve. `bench ab --arms supdb,supdb-zwalkwhole
+  --size 10000000 --bound 1342177280 --passes $ROW --ops-div 10 --reps 1`, at
+  `3ff359e`.
 
 ### The fence's seek and the cursor's walk
 
-A covered partition's seek and cut use the form's fence, not the ordered
-index's heads and raw records. The overlay walk of a covered partition
-holds its group across unsealed keys through one cursor
-(`ZCursor::walk_until`). A scan's prefetch of the pages a walk will cross
-(`Options::zpages_scan_prefetch`) is left off, as the controller's lever.
+A covered partition is searched by its form's fence, and a walk holds its group
+across unsealed keys through one cursor (`ZCursor::walk_until`).
 
-The fence reads the scan pass 1.2x on one thread and 1.1x on two with a
-quarter fewer faults a scan, level on three and across the mixes.
-`pair.sh supdb-nocachezpages supdb-nocachezpagesheads 10000000 --reps 6
---bound 1073741824 --passes load,scan,scan-threaded,mixes --ops-div 10` at
-`18c3a30`.
-The cursor reads E 1.8-1.9x of a walk by rank in core at three million
-keys and 1.6x out of core at ten million under 1 GiB, six pairs of six every
-time, with group opens 14 and 27 times fewer; scans, the other mixes and
-the loads level.
-`pair.sh supdb-nocachezpages supdb-nocachezpagesrankwalk 3000000 --reps 6
---passes load,scan,mixes --ops-div 10`, and the same at 10000000 with
-`--bound 1073741824 --passes load,scan,scan-threaded,mixes`, at `18c3a30`.
-The prefetch reads the scan pass straight after a load 1.2x (0.6 against
-0.25 faults a scan) and the warm threaded passes 0.94-0.98x.
-`pair.sh supdb-nocachezpages supdb-nocachezpagesprefetch 10000000 --reps 6
---bound 1073741824 --passes load,scan,scan-threaded,mixes --ops-div 10` at
-`18c3a30`.
+- The fence reads the scan pass 1.2x on one thread and 1.1x on two, against the
+  ordered index's heads. `pair.sh supdb-nocachezpages supdb-nocachezpagesheads
+  10000000 --reps 6 --bound 1073741824 --passes load,scan,scan-threaded,mixes
+  --ops-div 10`, at `18c3a30`.
+- The cursor reads E 1.8-1.9x in memory and 1.6x out of core, against a walk by
+  rank. `pair.sh supdb-nocachezpages supdb-nocachezpagesrankwalk 3000000 --reps 6
+  --passes load,scan,mixes --ops-div 10`, and the first command's bound and
+  passes, at `18c3a30`.
+- Asking for a walk's pages ahead (`Options::zpages_scan_prefetch`) stays off: it
+  reads the first scan pass 1.2x and the warm ones 0.94-0.98x. The first command
+  with `supdb-nocachezpagesprefetch`, at `18c3a30`.
 
 ### The block cache reads through the form
 
-The block cache's builds and walks of a covered partition go through the
-form file, since a second form may accompany the records only if the other
-paths never touch them; copies of often-walked blocks are not made beside
-the form.
+The block cache builds from the form file where a partition has one, because a
+second form pays only if the other paths leave the records alone.
 
-At five million keys under 640 MiB the cache reading raw beside the form
-loses every read cell, the mixes 0.2-0.65x, C taking 0.21 faults a read
-against 0.001.
-`pair.sh supdb-nocacheautozpages supdb-cache64tofitautozpages 5000000
---reps 3 --bound 671088640 --passes
-read,read-threaded,scan,scan-threaded,mixes --ops-div 10` at `3df2036`.
-Through the form, against the controller with no cache every mix wins, E
-1.4x and 1.8x (scans 6-8 µs against 11-13) and D a quarter, the rest within
-a sixth, with no faults; against the cache reading raw the mixes read
-1.7-5.6x.
-`pair.sh A supdb-cache64tofitautozpages 5000000 --reps 3 --bound 671088640
---passes read,read-threaded,scan,scan-threaded,mixes --ops-div 10` at
-`642840f`, A each of `supdb-nocacheautozpages` and
-`supdb-cache64tofitautozpagesraw`.
-Promoting copies beside the form loses every mix, E 0.7-0.8x and the point
-mixes a third to a half, faulting where the form faults on none.
-`pair.sh supdb-cache64tofitautozpages supdb-cache64tofitautozpagespromote
-5000000 --reps 3 --bound 671088640 --passes
-read,read-threaded,scan,scan-threaded,mixes --ops-div 10` at `436040c`.
+- Reading raw records beside the form loses every read cell at five million keys
+  under 640 MiB, the mixes at 0.2-0.65x. `pair.sh supdb-nocacheautozpages
+  supdb-cache64tofitautozpages 5000000 --reps 3 --bound 671088640 --passes
+  read,read-threaded,scan,scan-threaded,mixes --ops-div 10`, at `3df2036`.
+- Through the form every mix beats the store with no cache, E at 1.4x and 1.8x.
+  The same command at `642840f`.
+- Copies of often-walked blocks are not made beside the form: they read E
+  0.7-0.8x. `pair.sh supdb-cache64tofitautozpages
+  supdb-cache64tofitautozpagespromote 5000000`, the same options, at `436040c`.
 
 ### The controller
 
-`ZPages::Auto`, the default, runs a selector that reads no clock: it models
-whether the raw form fits the memory the platform gives the store, counts
-the handles' major faults only where it may not, and buys the form when
-the faults it would save have paid for the build. A read asks one word, the
-gate.
+[The design](design.md) gives the rules of `ZPages::Auto`, the default.
 
-In memory at a hundred thousand and three hundred thousand keys, twelve
-pairs a sitting and two sittings swapped, nothing is marked under Holm, no
-mark keeps its sign, and no build, sample, window or install happens.
-`pair.sh supdb supdb-autozpages 100000 --reps 12`, and at 300000, at
-`ed734a8`.
-At five million keys under 640 MiB the controller loads faster than the
-forced form, installs in every rep, and reads level with it after the
-install, the rent paid twenty-odd seconds after the first read and the
-install 30-45 s after.
-`SUPDB_ZPAGES_TRACE=1 pair.sh supdb-nocachezpages supdb-nocacheautozpages
-5000000 --reps 3 --bound 671088640 --passes
-load,read,read-threaded,scan,scan-threaded,mixes --ops-div 10` at
-`9f24e20`.
+- In memory it does nothing: no cell resolves, and no build, sample or install
+  happens. `pair.sh supdb supdb-autozpages 100000 --reps 12`, and at 300000, two
+  sittings, at `ed734a8`.
+- At five million keys under 640 MiB it installs the form in every rep, 30-45 s
+  after the first read, and is level with the forced form from then on. `pair.sh
+  supdb-nocachezpages supdb-nocacheautozpages 5000000 --reps 3 --bound 671088640
+  --passes load,read,read-threaded,scan,scan-threaded,mixes --ops-div 10`, at
+  `9f24e20`.
 
 ### Builds ahead at the landings
 
-Once the raw populations pass half the budget (`Options::zpages_land_pct`),
-builds ahead start at the landings, oldest partition first, never beside a
-merge, and wait from the store's first scan until a seal finds two stores'
-worth of writes since (`Options::zpages_land_scans_far`). Past the
-selector's line a build drops its records and keeps its file; with files on
-disk the purchase is an attach bought on the model
-(`Options::zpages_attach_eager`). Two builds run at once
-(`Options::zpages_ahead_builders`).
+Once the raw records pass half the memory for file pages (*the budget* from here
+on, and *M_p* in the design; `Options::zpages_land_pct`) form files are built as
+partitions land, the oldest first and never beside a merge, and wait while scans
+are near (`Options::zpages_land_scans_far`). Buying the form is then an attach
+(`Options::zpages_attach_eager`).
 
-At five million keys under 640 MiB, against the controller with no builds
-ahead, the install comes 2.2 s after the load against 40-80, the read pass
-reads 1.31-1.39x, the threaded reads 6.3-7.9x, the scan pass 7.9-8.8x; the
-ordered load 0.85-0.89x and the shuffled 0.99-1.04x. At three million keys
-reads and scans are level.
-`SUPDB_ZPAGES_TRACE=1 pair.sh A B 5000000 --reps 3 --bound 671088640
---passes load,read,read-threaded,scan,scan-threaded,mixes --ops-div 10` at
-`5971f16`, over the arms `supdb-cache64tofitautozpages...` the entry's
-options take away one at a time, the first and the last at 3000000 as
-well.
-Waiting while scans are near, at ten million keys under 1.25 GiB the pass
-after ten percent reads 2.2x and 1.4x in two sittings, the sweep's weighted
-sum 1.71x and 1.03x, the read and scan passes after the load level or
-ahead.
-`bench ab --arms supdb,supdb-landnearscans --size 10000000 --bound
-1342177280 --ops-div 30 --reps 1`, at `5648ab5`.
-Two builders put 24 of 28 files on disk at the load's end against 19-22,
-the install a second into C against 3-4, and read C 1.46x and 1.39x, ahead
-in all four pairs.
-`SUPDB_MIX_KINDS=1 SUPDB_LAG_MARK=1 SUPDB_ZPAGES_TRACE=1 bench ab --arms
-supdb,supdb-zahead2gap --size 10000000 --bound 1342177280 --passes
-load,mixes --ops-div 1 --reps 2` at `671ed1d`, and with the arms swapped.
+- At five million keys under 640 MiB the form is in 2.2 s after the load against
+  40-80: the read pass reads 1.31-1.39x, threaded reads 6.3-7.9x and scans
+  7.9-8.8x. The ordered load pays 0.85-0.89x, and the shuffled one reads
+  0.99-1.04x. `pair.sh
+  supdb-cache64tofitautozpagesdropland50 supdb-cache64tofitautozpagesdrop 5000000
+  --reps 3 --bound 671088640 --passes
+  load,read,read-threaded,scan,scan-threaded,mixes --ops-div 10`, at `5971f16`.
+- Waiting while scans are near reads the pass after ten percent 2.2x and 1.4x at
+  ten million keys under 1.25 GiB. `bench ab --arms supdb,supdb-landnearscans
+  --size 10000000 --bound 1342177280 --ops-div 30 --reps 1`, at `5648ab5`.
+- Two builders (`Options::zpages_ahead_builders`) read C 1.46x and 1.39x over
+  one. `bench ab --arms supdb,supdb-zahead2gap --size 10000000 --bound 1342177280
+  --passes load,mixes --ops-div 1 --reps 2`, swapped, at `671ed1d`. Beside a
+  load the second starts only once the first leaves landings waiting.
 
 ### Form files built at a merge's finish
 
-A merge's thread starts a builder over each output it renames in
-(`Options::zpages_build_at_finish`), where the store is past the land
-share, past its budget or installed, so the form covers what the merges
-write.
-
-At ten million keys under 1.25 GiB, undivided, the form is installed at
-the sweep's first point every rep, and every pass is faster in all eight
-pairs but the full rewrite's, which is level: the clean store's 2.4-3.0 s
-against 3.5-3.8, after one percent 1.4-1.6 against 1.8-2.8, after ten
-percent 7.0-7.9 against 9.1-10.4; bursts within 6%, loads level.
-`SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 SUPDB_ZPAGES_TRACE=1
-bench ab --arms supdb,supdb-zfinish --size 10000000 --bound 1342177280
---passes load,lag --ops-div 1 --reps 2`, and the arms the other way, at
-`4dc34f1`.
+A merge's thread starts a build of each output it renames in
+(`Options::zpages_build_at_finish`), where the store is past the share above, so
+the form covers what merges write. At ten million keys under 1.25 GiB every pass
+of the sweep but the full rewrite's is faster in all eight pairs (the clean
+store's 2.4-3.0 s against 3.5-3.8), with the bursts within 6%.
+`bench ab --arms supdb,supdb-zfinish --size 10000000 --bound 1342177280 --passes
+load,lag --ops-div 1 --reps 2`, swapped, at `4dc34f1`.
 
 ### The hot partitions served raw
 
-The budget's spare room goes to the hottest partitions' raw form
-(`Options::zpages_hot_raw`): a partition past the median by half is
-released from its form file in two looks, its raw pages asked and the file
-retired once nine tenths are resident. The release is asked into the room
-the group measures (`Options::zpages_hot_raw_slack`), and a partition goes
-back to its form in the same two steps.
+The budget's spare room goes to the hottest partitions' raw records
+(`Options::zpages_hot_raw`): one half again hotter than the median is released
+from its form once nine tenths of its raw pages are resident, and goes back in
+the same two steps.
 
-In core the compact form answers a point read at 2.6x the raw form's time
-and a scan of fifty at 2.5x (C 0.38x, E 0.39x, every file resident).
-`bench ab --arms supdb,supdb-cache64tofitzpages --size 3000000 --passes
-load,mixes --reps 2` at `49a7551`.
-At ten million keys under 1.25 GiB in the row's pass order the policy
-releases three or four partitions inside C and B, and reads E 1.34x and
-1.38x in two sittings and F 1.08-1.22x, C and D swapping sign.
-`SUPDB_MIX_KINDS=1 SUPDB_LAG_MARK=1 SUPDB_ZPAGES_TRACE=1 bench ab --arms
-supdb,supdb-znohotraw --size 10000000 --bound 1342177280 --passes
-load,read,read-threaded,scan,scan-threaded,mixes --ops-div 10 --reps 2` at
-`b23ee73`.
-Asked into the measured room, six partitions are released a rep against
-three, E reads 1.05x in both reps (304,000 against 288,000 operations a
-second) and D 1.06-1.07x, with B 0.75x in one sitting.
-`bench ab --arms supdb,supdb-zhotline` in the same shape at `96c35b6`.
-Going back in two steps reads the scrambled E 1.72x (96,600 against 56,100
-operations a second), with no major fault against 0.084 an operation, in
-both reps.
-`bench ab --arms supdb,supdb-zbacknow --size 10000000 --bound 1342177280
---passes load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
---ops-div 10 --reps 2` at `05008c0`.
+- In memory the form answers a point read at 2.6x the raw form's time and a scan
+  of fifty at 2.5x, which is what there is to win. `bench ab --arms
+  supdb,supdb-cache64tofitzpages --size 3000000 --passes load,mixes --reps 2`, at
+  `49a7551`.
+- At ten million keys under 1.25 GiB the policy reads E 1.34x and 1.38x and F
+  1.08-1.22x. `bench ab --arms supdb,supdb-znohotraw --size 10000000 --bound
+  1342177280 --passes load,read,read-threaded,scan,scan-threaded,mixes --ops-div
+  10 --reps 2`, at `b23ee73`.
+- Going back in two steps reads the scrambled E 1.72x, and 1.21x in a second
+  sitting with the arms swapped and the lag sweep after the mixes. `bench ab --arms
+  supdb,supdb-zbacknow --size 10000000 --bound 1342177280 --passes $ROW --ops-div
+  10 --reps 2`, at `05008c0`.
 
 ### Groups in a page, and the codec
 
-A form page holds up to sixteen groups, each compressed on its own and cut
-at 2 KiB of records (`zpages::ZGROUP_BYTES`), with a directory of the
-groups, so a point read decodes one group and the memo's entry is a group.
-The groups are [LZ4](https://github.com/lz4/lz4), by the engine's own encoder and decoder (`db::zlz4`):
-no other codec pays at this group size, and the lazy parse is kept out of
-the builds the install waits for.
+A form page holds up to sixteen groups of 2 KiB of records
+(`zpages::ZGROUP_BYTES`), each compressed alone, so a point read decodes one.
+They are [LZ4](https://github.com/lz4/lz4) by the engine's own coder
+(`db::zlz4`), because no other codec pays at this size.
 
-A page holds 7,230 bytes decoded from 4,040, at 17,600 instructions a page
-against liblz4's 14,400; split into four groups it takes 6% more bytes
-(0.590 against 0.558) and its point decode falls from 3.6 µs to 1.0; into
-eight, 12% more and 0.55 µs; into sixteen, 24% and 0.32; scans level.
-`cargo run --release --features lz4-c --example zdecode -- --size 300000
---split 1,2,4,8,16,32` in `bench/` at `02c2d64`.
-The greedy parse stores 0.593 of the records; zstd 0.55-0.58 at levels -3
-to 3 and 0.51 with a dictionary, decoding 1.5-2.3x slower; Snappy decodes
-1.2x slower; LZAV takes 0.89 of the time at 0.580 for 1.3x the encoder's
-CPU; a better LZ4 parse 0.78-0.80 of the time at 0.569 for 2.3-3x.
-`cargo run --release --features codecs --example zcodec -- --size 300000`
-in `bench/` at `cd2ee19`.
-The engine's decoder executes 3,355 instructions a group against liblz4's
-3,438 and [`lz4_flex`](https://github.com/PSeitz/lz4_flex)'s 4,112, cold at 0.84-0.88 of `lz4_flex`'s time, and no
-cell reads slower in both orders.
-`cargo run --release --features lz4-c --example zdecode -- --size 1000000
---rounds 11`, and `pair.sh supdb-cache64tofitzpagesdropflexdec
-supdb-cache64tofitzpagesdrop 5000000 --reps 5 --bound 671088640 --passes
-read,read-threaded,scan,scan-threaded,mixes --ops-div 10`, at `16b6893`.
-The fence is searched over its words by a tree whose descent answers the
-untied case without reading a key (`ZFence::above_by_word_wide`); the
-search takes 3.9% of E's thread against 6.3% over the keys, E reading
-1.05x and C 1.10x in the same rep.
-`perf record -e cpu-clock -F 499` over `SUPDB_MIX_KINDS=1 SUPDB_MIX_EVENTS=1
-SUPDB_LAG_MARK=1 SUPDB_ZPAGES_TRACE=1 bench ab --arms supdb,supdb-fencekeys
---size 10000000 --bound 1342177280 --passes load,mixes --ops-div 1 --reps
-1` at `016ee12`, cut to each arm's E window.
+- A page as one group decodes in 3.6 µs; as four it takes 1.0 µs and 6% more
+  bytes, as eight 0.55 and 12%, as sixteen 0.32 and 24%. `cargo run --release
+  --features lz4-c --example zdecode -- --size 300000 --split 1,2,4,8,16,32` in
+  `bench/`, at `02c2d64`.
+- LZ4's fast parse stores 0.593 of the records. Zstandard stores 0.51-0.58 and
+  decodes 1.5-2.3x slower; Snappy decodes 1.2x slower; LZAV takes 0.89 of the
+  time for 1.3x the encoder's CPU. `cargo run --release --features codecs
+  --example zcodec -- --size 300000` in `bench/`, at `cd2ee19`.
+- The engine's decoder counts 3,355 instructions a group against
+  [`lz4_flex`](https://github.com/PSeitz/lz4_flex)'s 4,112 and liblz4's 3,438.
+  `cargo run --release --features lz4-c --example zdecode -- --size 1000000
+  --rounds 11`, at `16b6893`.
+- The fence is searched by words before keys (`ZFence::above_by_word_wide`), 3.9%
+  of E's thread against 6.3%. `perf record -e cpu-clock -F 499` over `bench ab
+  --arms supdb,supdb-fencekeys --size 10000000 --bound 1342177280 --passes
+  load,mixes --ops-div 1 --reps 1`, at `016ee12`.
 
 ### The coding is the selector's
 
-A group is block-coded, or record-coded with its tails raw where the model
-predicts the raw tails fault nothing within the fill share of the budget
-(`zselect::choose_coding`, `FORM_FILL` 85%); each form file names its own
-coding. A reading taken before the store has served a read picks the block
-coding. The controller does not re-code a served partition.
+A form file is coded in blocks, or by record with its values left raw where the
+model says those fault nothing within the fill share of the budget
+(`zselect::choose_coding`, `FORM_FILL` 85%). It names its own coding, and the
+controller does not change a file it serves.
 
-Picked at the whole budget, one pass of four builds 29 raw-tail files and
-refaults 4,000-28,000 pages a second, C taking 8.8 s against 3.2-3.4 and E
-13.3 against 5.9-6.7 (`SUPDB_MIX_KINDS=1 SUPDB_LAG_MARK=1
-SUPDB_ZPAGES_TRACE=1 bench ab --arms supdb,supdb-mergeahead --size 10000000
---bound 1342177280 --passes load,mixes --ops-div 1 --reps 2` at
-`cb4f02a`); at the fill share the block coding is picked in all four, C
-taking 3.0-3.8 s, D 3.9-4.7 and E 5.7-6.1 (the same command at `a12f8a2`).
-At five million keys the selector's coding reads level with the options'
-under 640 MiB, picks raw tails at the 720 MiB edge, and reads 1.2-7.7x at
-736 MiB.
-`pair.sh supdb-cache64tofitautozpagescodingfixed
-supdb-cache64tofitautozpages 5000000 --reps 5 --bound N --passes
-read,read-threaded,scan,scan-threaded,mixes --ops-div 10` for N 671088640,
-754974720 and 771751936, at `04f1808`.
-Re-coding hot partitions to raw tails under the controller reads E 0.87x
-in both reps, with 0.0135 faults against none.
-`SUPDB_MIX_KINDS=1 SUPDB_LAG_MARK=1 SUPDB_ZPAGES_TRACE=1 bench ab --arms
-supdb,supdb-zrecodeauto --size 10000000 --bound 1342177280 --passes
-load,mixes --ops-div 1 --reps 2` at `bd6d9f4`.
+- Chosen at the whole budget, one pass of four builds 29 raw files that do not
+  fit, and C takes 8.8 s against 3.2-3.4. `bench ab --arms supdb,supdb-mergeahead
+  --size 10000000 --bound 1342177280 --passes load,mixes --ops-div 1 --reps 2`,
+  at `cb4f02a`; at the fill share all four pick blocks, at `a12f8a2`.
+- At five million keys raw values are picked at 720 MiB, and read 1.2-7.7x at 736
+  MiB. `pair.sh supdb-cache64tofitautozpagescodingfixed
+  supdb-cache64tofitautozpages 5000000 --reps 5 --bound N --passes
+  read,read-threaded,scan,scan-threaded,mixes --ops-div 10`, N 671088640,
+  754974720 and 771751936, at `04f1808`.
+- Coding hot partitions again reads E 0.87x, in one sitting. `bench ab --arms
+  supdb,supdb-zrecodeauto --size 10000000 --bound 1342177280 --passes load,mixes
+  --ops-div 1 --reps 2`, at `bd6d9f4`.
 
 ### The raw files dropped once a form serves
 
-Once a form file serves a partition its raw file and ordered index are
-dropped from the page cache (`Options::zpages_drop_raw`), and dropped again
-a second later (`Options::zpages_drop_again`), so an index left dirty at
-the install does not linger. A second drop that finds pages of the index
-still dirty or under writeback, by the kernel's count (`cachestat`), is
-owed again after twice its wait, six asks at most.
+Once a form serves a partition its raw file and ordered index are dropped from
+the page cache (`Options::zpages_drop_raw`), and the index again a second later
+(`Options::zpages_drop_again`), since it is written unsynced and a dirty page
+does not go. A drop that finds pages
+still dirty by the kernel's count is owed again, six times at most.
 
-The drop frees the key section's 85 MiB and the ordered index's 38 MiB
-beside the form's 373; a form with four partitions raw-tailed faults
-nothing where it faulted 0.013, and the read pass reads 1.07-1.10x.
-`SUPDB_MIX_CENSUS=1 pair.sh supdb-cache64tofitzpages A 5000000 --reps 5
---bound 671088640 --passes read,read-threaded,scan,scan-threaded,mixes
---ops-div 10` at `90530a9`, A each of `supdb-cache64tofitzpagesdrop` and
-`supdb-cache64tofitzpageshot4drop`.
-The second drop on the default finds 6 MB a rep under 1 GiB and 16 MB under
-1.25 GiB; under 1.25 GiB B reads 1.14x and 1.09x, C 1.07x and 1.23x, D 1.09x
-both, the scrambled A 0.92x both and the scrambled D 0.92x and 0.88x; under
-1 GiB B 0.91x and 0.94x and the scrambled E 1.19x and 1.13x.
-`pair.sh supdb-zdropagain supdb 10000000 --bound 1073741824` and the same
-at `--bound 1342177280`, the row's passes, `--reps 3 --ops-div 10`, at
-`585f4e4`.
+- The drop frees 123 MiB beside a form of 373, and reads the read pass
+  1.07-1.10x. `pair.sh supdb-cache64tofitzpages A 5000000 --reps 5 --bound
+  671088640 --passes read,read-threaded,scan,scan-threaded,mixes --ops-div 10`, A
+  each of `supdb-cache64tofitzpagesdrop` and `supdb-cache64tofitzpageshot4drop`,
+  at `90530a9`.
+- The second reads B, C and D 1.07-1.23x and the scrambled A and D 0.88-0.92x
+  under 1.25 GiB; under 1 GiB B 0.91x and 0.94x and the scrambled E 1.19x and
+  1.13x. `pair.sh supdb-zdropagain supdb 10000000 --bound N --passes $ROW --reps
+  3 --ops-div 10`, at `585f4e4`.
 
 ### The stride form
 
-For a partition whose keys are a fixed prefix and a run of numbers, each
-with one value of one width, the stride form holds the values alone at
-their stride, so a point read parses the key's number and reads one or two
-pages. A build asks for it where the partitions' values and the level-0
-pieces fit the budget read at that build, or are past it by no more than
-the block form's decodes are worth, where the block form is no smaller,
-and where no budget can be read (`Options::zpages_stride_room`); with the form
-installed a look converts a partition between forms once the saving would
-repay the build (`Options::zpages_stride_convert`), the conversion's file
-dropped as written and asked back where it is taken in
-(`Options::zpages_convert_drops_output`). Forms order one way by read cost
-(stride, raw, block) and the other by bytes (block, stride, raw), so a form
-is chosen by fit.
+Where a partition's keys are a fixed prefix and a run of numbers, each with one
+value of one width, the stride form holds the values alone, so a point read
+computes its value's place and reads one or two pages. A build asks for it where
+the values and the level-0 pieces fit the budget, or are past it by no more than
+the block form's decodes are worth, where the block form is no smaller, and
+where no budget can be read (`Options::zpages_stride_room`), and the segment work
+converts a partition once the saving would repay it
+(`Options::zpages_stride_convert`).
 
-At three million keys under 1.25 GiB, where all fit, stride point reads
-read 1.2x of raw on one thread and 1.7-1.85x on two and three, C 1.9-2.2x,
-D 1.5-1.7x, scans level; raw keeps E (stride 0.7-0.8x) and A (0.7-0.8x); the
-block form trails raw everywhere, reads 2.7-3x. At ten million keys under
-1.25 GiB the stride form takes no fault and leads the block form in every
-cell but one shuffled load, reads 2.9-4.6x and C 3.6x.
-`pair.sh A B SIZE --bound BYTES --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
---reps 1 --ops-div 10`, one rep an order, A and B among
-`supdb-cache64tofitzstridedrop`, `supdb-cache64tofitzpagesdrop`,
-`supdb-cache64tofit` and `supdb-nozpages`, at `3a99f41`.
-
-Asked by room, at ten million keys under 1.25 GiB 29 partitions take the
-stride form and four are refused, and against the block form every cell
-reads ahead in both orders but B (0.96x and 1.21x): C 3.1x, scans
-2.1-2.3x, threaded reads 2.8-3.4x, E 1.9x and 1.6x.
-`pair.sh supdb-zstrideroom supdb 10000000 --bound 1342177280 --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
---reps 1 --ops-div 10` at `c78fc75`.
-Converting in after a block load (`ZStride::Chosen`) is worse: under 1.25
-GiB threaded reads read 0.78-0.94x, C 0.90x and 0.59x, E 0.72x and 0.59x
-(`pair.sh supdb-zstrideconv supdb 10000000 --bound 1342177280`, the row's
-passes, `--reps 1 --ops-div 10`, at `52c6d51`).
-
-With all its options, against the block form alone at ten million keys
-under 1.25 GiB, every cell reads ahead in both orders, the shuffled load
-among them, but the ordered load (0.94x and 0.99x): the read pass 2.16x and
-2.28x and 3.5-3.8x on two and three threads, scans 1.79-2.24x, C 3.77x and
-2.42x, D 2.63x and 2.76x, B 1.40x and 2.12x, A 1.22x and 1.15x, E 1.13x
-both, F 1.05x and 1.14x, the scrambled mixes 1.23-3.07x; the lag sweep's
-weighted time 0.95x of the block form's in both orders, and under 1 GiB
-0.98x and 0.97x. At three million keys under 1.25 GiB no build runs in the
-row's passes, and in core no form is built at any rung.
-`pair.sh supdb-zstridealldropagaincdrop supdb` at `9e47454`, `--ops-div 10`,
-`10000000 --bound 1342177280` with the row's passes `--reps 4`, with
-`--passes load,lag --reps 3`, under `--bound 1073741824 --passes load,lag
---reps 3`, at `3000000 --bound 1342177280`, and in core at `300000`,
-`100000` and `10000` with `--reps 5`.
+- At ten million keys under 1.25 GiB, against the block form alone, every cell
+  taken but the ordered load read ahead in both orders of the arms: reads
+  2.16-3.8x, scans 1.79-2.24x, C 3.77x and 2.42x, D 2.63x and 2.76x, A 1.22x and
+  1.15x, E 1.13x, the scrambled mixes 1.23-3.07x. `pair.sh
+  supdb-zstridealldropagaincdrop supdb 10000000 --bound 1342177280 --passes $ROW
+  --ops-div 10 --reps 4`, at `9e47454`.
+- Neither load is told apart from the block form's there: the ordered 0.97x
+  [0.93, 1.01] and the shuffled 0.97x [0.94, 1.00], at 95% over the pairs, each
+  behind in 12 of 16 pairs. The processor time an operation is 0.64x in order,
+  and 0.99x and 0.92x shuffled. The bytes on disk, read after the ordered load
+  alone, are 1.12-1.13x, the difference all form files. `pair.sh supdb
+  supdb-zloadend 10000000 --bound 1342177280 --passes load --ops-div 10 --reps 8
+  --pairs load`, two sittings with the arms swapped in the second, at
+  `cf6f8ed23`.
+- At three million keys under 1.25 GiB, where every form fits, it reads point
+  reads 1.2-1.85x of the raw form, C 1.9-2.2x and D 1.5-1.7x, and A and E
+  0.7-0.8x. `pair.sh A B SIZE --bound BYTES --passes $ROW --reps 1 --ops-div 10`,
+  A and B among `supdb-cache64tofitzstridedrop`, `supdb-cache64tofitzpagesdrop`,
+  `supdb-cache64tofit` and `supdb-nozpages`, at `3a99f41`.
+- Converting in after a load of block forms (`ZStride::Chosen`) is worse, C 0.90x
+  and 0.59x. `pair.sh supdb-zstrideconv supdb 10000000 --bound 1342177280
+  --passes $ROW --reps 1 --ops-div 10`, at `52c6d51`.
+- In memory no form is built. The first command at `300000`, `100000` and
+  `10000` with no bound.
 
 ### The load's end: dropped files asked back, the crossing's raw ask
 
-A form file its build dropped is asked for whole where the build is taken
-in past the line (`Options::zpages_ask_dropped`); the crossing asks for the
-raw pages of partitions it has no form file for ahead of the form files
-(`Options::zpages_cross_asks_raw`); and the builder's turn comes at a
-job's end (`Options::zpages_drive_at_job_end`).
+A form file its build dropped is asked for whole where it is taken into use
+(`Options::zpages_ask_dropped`), and as a load crosses the budget the raw pages
+of partitions with no form file are asked for first
+(`Options::zpages_cross_asks_raw`).
 
-After the load at ten million keys under 1.25 GiB the one-thread read pass
-takes 26,407 major faults in 5.5 s, 22,067 of them in two form files
-(`perf record -e major-faults -c 1 -d -k CLOCK_MONOTONIC` over `bench ab
---arms supdb-zstrideroomconv,supdb --size 10000000 --bound 1342177280
---passes load,read --reps 1 --ops-div 10`, at `c24b7cd`); with the ask
-3,550 in 3.4 s, none in a form file (`--arms
-supdb-zstrideroomconvaskhot,supdb-zaskdropped` at `1e7ba94`).
-Under 1 GiB the three read the one-thread read pass 1.33x and 1.24x (every
-pair of six) at 0.008 and 0.010 faults against 0.031 and 0.029; under 1.25
-GiB 1.05x and 1.02x; at three million keys none acts.
-`pair.sh supdb-zloadend supdb 10000000 --bound 1073741824 --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
---reps 3 --ops-div 10`, the same at `--bound 1342177280`, and
-`supdb-zloadend supdb 3000000 --bound 1342177280`, at `aef7a0a`.
-On the lag sweep at ten million keys under 1.25 GiB the three take the
-weighted sum in 0.92x and 0.75x of the time without them, and read the pass
-after the full rewrite 1.24x and 2.51x.
-`pair.sh supdb-zloadend supdb 10000000 --bound 1342177280 --passes load,lag
---reps 3 --ops-div 10`, at `585f4e4`.
+- The first read pass after a load of ten million keys under 1.25 GiB takes 3,550
+  major faults against 26,407, of which 22,067 were in two form files. `perf
+  record -e major-faults -c 1 -d -k CLOCK_MONOTONIC` over `bench ab --arms
+  supdb-zstrideroomconv,supdb --size 10000000 --bound 1342177280 --passes
+  load,read --reps 1 --ops-div 10`, at `c24b7cd`, and `--arms
+  supdb-zstrideroomconvaskhot,supdb-zaskdropped` at `1e7ba94`.
+- That pass reads 1.33x and 1.24x under 1 GiB and level under 1.25 GiB. `pair.sh
+  supdb-zloadend supdb 10000000 --bound 1073741824 --passes $ROW --reps 3
+  --ops-div 10`, and `--bound 1342177280`, at `aef7a0a`.
+- The lag sweep takes 0.92x and 0.75x of the time. `pair.sh supdb-zloadend supdb
+  10000000 --bound 1342177280 --passes load,lag --reps 3 --ops-div 10`, at
+  `585f4e4`.
 
 ### The settle names a covered key's block by the top level
 
-A covered partition's settle asks the ordered index's top level, one
-sample a block in memory (`OrdIndex::floor_stride`), for a key's block, and
-the form's span only on a tie.
-
-At ten million keys under 1.25 GiB the pass after one percent reads 1.46x
-and 1.72x, its first scan 36-106 ms against 129-212; after ten percent
-1.04x and 1.19x; after the full rewrite 1.13x and 0.88x.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 SUPDB_LAG_MARK=1 SUPDB_ZPAGES_TRACE=1
-bench ab --arms supdb-settlespan,supdb --size 10000000 --bound 1342177280
---passes load,lag --ops-div 10 --reps 2` at `9a9f812`, and with the arms
-swapped in the row's whole order.
+The settle finds a covered key's block from the ordered index's top level, in
+memory (`OrdIndex::floor_stride`), and asks the form only on a tie. The pass after
+one percent reads 1.46x and 1.72x at ten million keys under 1.25 GiB, its first
+scan 36-106 ms against 129-212, and after ten percent 1.04x and 1.19x.
+`bench ab --arms supdb-settlespan,supdb --size 10000000 --bound 1342177280
+--passes load,lag --ops-div 10 --reps 2`, and swapped in the row's order, at
+`9a9f812`.
 
 ### The sparse stride form, an arm
 
-For keys whose numbers have gaps, a sparse stride form holds the values at
-their stride and each key's number in order after them, a key's place found
-by interpolation over resident samples (`Options::zpages_stride_sparse`). It
-stays off: asked at every build it overshoots under 1 GiB, and the rule
-that asks it within the fill share moves nothing there.
-
-Over random ids at ten million keys, asked at every build, the read pass
-reads 1.38x and 1.96x under 1.25 GiB and the scrambled E 0.53x and 0.66x;
-under 1 GiB 44 partitions are built sparse and 24 converted back, the read
-pass reading 0.68x and 0.60x.
-`pair.sh supdb-zsparse supdb 10000000` with the row's passes and `--keys
-ids --reps 3 --ops-div 10`, at `6d692f4`.
-Asked free within the fill share and by the rent past it, under 1.25 GiB
-4-6 partitions move, E reads 1.03x and 1.00x, D 1.28x and 1.09x, C 0.93x
-both; under 1 GiB nothing moves.
-`pair.sh supdb-zsparse supdb 10000000 --bound N` with the row's passes,
-`--keys ids --reps 3 --ops-div 10`, at `529a062`.
+For numbers with gaps, a stride form holds the values at their stride and each
+key's number beside them (`Options::zpages_stride_sparse`). It is off. Asked at
+every build over ten million random ids, it reads the read pass 1.38x and 1.96x
+and the scrambled E 0.53x and 0.66x under 1.25 GiB, and overshoots under 1 GiB,
+the read pass at 0.68x and 0.60x (`pair.sh supdb-zsparse supdb 10000000 --bound N
+--passes $ROW --keys ids --reps 3 --ops-div 10`, at `6d692f4`). Asked within the
+fill share it moves four to six partitions under 1.25 GiB and none under 1 GiB
+(the same at `529a062`).
 
 ## Threads and publishing
 
 ### Bursts lent to the upkeep thread under the held log
 
-Under the held log a burst's batches are lent to the upkeep thread and
-never filed by a commit or waited for (`Options::held_bursts_lend`); the
-first scan after waits out and settles what was not filed. A buffered
-commit with reads around files a burst's batch itself
-(`Options::upkeep_inline_bursts`).
+Under the held log a burst's batches go to the upkeep thread, and the first scan
+after files what the thread had not (`Options::held_bursts_lend`). A buffered
+commit made near reads files its own (`Options::upkeep_inline_bursts`).
 
-At three hundred thousand keys, medians of four, the lent arm's burst
-takes 100 ms with the writer's CPU at 96 and the scan pass after it 84 ms,
-against 297, 278 and 9.4 for the arm that files; FASTER's burst there is
-130 ms.
-`SUPDB_LAG_COUNTERS=1 bench ab --arms A,B --size 300000 --passes load,lag
---reps 4`, at `3f413cd`.
-Lent against filed, at three hundred and a hundred thousand keys the bursts
-read 1.9x to 3.6x and the passes after them 0.70x to 0.92x after one
-percent rewritten, 0.31x to 0.58x after ten and 0.09x to 0.18x after a
-hundred; the weighted time reads 0.78x to 0.92x.
-`pair.sh supdb-heldnoframes supdb-heldfiles SIZE --passes
-load,read,mixes,mixes-scrambled,lag --reps 5`, at `3f413cd`.
-For buffered commits, lending every batch against filing it inline reads
-the sweep's weighted sum at 0.88-0.90x, 0.74x, 0.61x, 0.55x and 0.43x of
-the inline fill's at ten thousand, a hundred thousand, three hundred
-thousand, a million and three million keys, the bursts 1.4-4x faster and
-the passes after the tenth and the full rewrite 1.8-3.5x slower.
-`pair.sh SUPDB_LAG_COUNTERS=1 supdb-ingest supdb-ingestlendbursts SIZE
---passes load,lag --reps 8` at `37ea8f2`.
+- Lent, a burst at three hundred thousand keys takes 100 ms and the pass after it
+  84; filed by the commits, 297 and 9.4. `bench ab --arms
+  supdb-heldnoframes,supdb-heldfiles --size 300000 --passes load,lag --reps 4`, at
+  `3f413cd`.
+- At a hundred and three hundred thousand keys the bursts read 1.9-3.6x and the
+  passes after them 0.70-0.92x, 0.31-0.58x and 0.09-0.18x after one, ten and a
+  hundred percent; the sweep's weighted time is 0.78-0.92x. `pair.sh
+  supdb-heldnoframes supdb-heldfiles SIZE --passes
+  load,read,mixes,mixes-scrambled,lag --reps 5`, at `3f413cd`.
+- For buffered commits, filing keeps the passes 1.8-3.5x faster and gives up
+  bursts 1.4-4x faster and a weighted sum of 0.43-0.90x. `pair.sh supdb-ingest
+  supdb-ingestlendbursts SIZE --passes load,lag --reps 8`, at `37ea8f2`.
 
 ### The pass after a lent burst
 
-The writer's upkeep is lent and never shared, so the thread cannot file
-beside the scan that holds it, and settling only what the scan walks cannot
-bring the pass after a lent burst level with a filed store's: the pass
-walks 1-1/e of the keys, and so that share of the unfiled trail.
-
-At three hundred thousand keys 176 to 229 thousand of the 300 thousand
-writes are lent and not filed, 0.630 of them in the keys the pass walks; at
-a hundred thousand, 1 to 80 thousand of 100 thousand, 0.631 to 0.638 of
-them.
+The upkeep work has one holder at a time, so nothing else files writes while a
+scan holds it, and the scan files only the keys it walks. A pass of random scans
+walks 1-1/e of the keys (0.632), and it filed that share of what the burst had
+left: 0.630 at three hundred thousand keys.
 `LAG_TRAIL=1 LAG_PCTS=0,100 bench/target/release/examples/lag_only
-supdb-heldnoframes SIZE 4`, at `c57cda5`.
-Given time, the pass catches the filed store: at three hundred thousand
-keys 6.0-9.3 ms a hundred milliseconds after the burst against 7.2-9.6 for
-`supdb-heldfiles`, and 17.5-24.5 at sixty milliseconds; the thread is busy
-0.44 to 0.72 µs a write against the writer's burst at 0.26 to 0.52.
-`LAG_WAIT_MS=W` beside the same command, the filed arm without it, at
-`c57cda5`.
+supdb-heldnoframes SIZE 4`, at `c57cda5`. Given a tenth of a second first, the
+pass is level with a filed store's, 6.0-9.3 ms against 7.2-9.6 (`LAG_WAIT_MS=W`
+before the same command).
 
 ### A syncing commit paced in core
 
-A syncing commit's batch of a burst near reads returns after its fsync
-once the upkeep thread trails by at most a quarter of a percent of the
-store's keys or by its own batch, whichever is more
-(`Options::upkeep_pace_syncs_bp`), while the store is in core; the pace
-stops only at the compact form's gate. A commit that has waited fifty
-milliseconds returns with at most four times that behind. Where a scan is
-the likelier next operation it waits for the whole of its batch, a small
-one too.
+In memory, a syncing commit made near reads returns once the upkeep thread
+trails by at most a quarter of a percent of the keys, or by one batch where that
+is more (`Options::upkeep_pace_syncs_bp`). A commit that has waited fifty
+milliseconds returns with at most four times that behind. Where a scan is the
+likelier next operation it waits for the whole of its batch, a small one too. In
+all the commits are held for one second and a quarter of the time and no more
+(`PaceLeft`).
 
-At three million keys under 1.25 GiB the full rewrite's pass reads 3.29x
-and 2.43x, after ten percent 1.02x and 1.41x, after one percent 1.20x and
-1.39x; the bursts pay 0.77x and 0.86x for the full rewrite and 0.70-0.85x
-for the smaller two.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 bench ab --arms supdb-nopacesyncs,supdb
---size 3000000 --bound 1342177280 --passes load,lag --ops-div 10 --reps 3`
-at `71554b8`, and with the arms swapped in the row's whole order at `--reps
-2`. In core with no bound at a million and three hundred thousand keys the
-full rewrite's pass reads 1.43x and 1.20x and the burst 0.83x and 0.91x.
-Pacing on to the compact form's gate, against stopping at the census, reads
-the full rewrite's pass 5.3x and 15.0x (15-25 ms against 37-392) and the
-burst 0.85x and 0.83x.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 bench ab --arms
-supdb,supdb-pacesyncsraw --size 3000000 --bound 1342177280 --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag
---ops-div 10 --reps 3` at `ac7a816`, and again with the arms swapped.
+A burst over one, ten and a hundred percent of three million keys, behind
+the writer's own scans, is held for up to 0.40, 0.16 and 1.7 s where nothing
+bounds it, and at any of its commits for at most 0.54 s past a quarter of its
+time so far, so the bound lets none of them go: the first scan after the
+full rewrite takes at most 2.1 ms with it and without. At ten million keys the
+bursts are held for up to 0.79, 1.0 and 3.7 s, and at most 0.58 s past the
+quarter: what comes back grows with the burst's time, so the second does not
+have to.
+`pace_probe 3000000 burst DIR` in `bench/`, and 10000000, three runs a side by
+turns, the bound's side at `47cfe35c6` and the other at `92d8ef64d` with the
+probe laid in.
+
+Beside a handle that scans without a pause no burst ends. Three shuffled
+passes over three million keys under a memory limit of 1,024 MiB, no memory
+stated, four runs a side by turns. `eee5b8bca` has the pace without the bound
+and gives it up for the compact form early in the load:
+
+| | `eee5b8bca` | `92d8ef64d`, no bound | the bound |
+|---|---|---|---|
+| values that do not compress, s | 20-23, one killed | 69-114 | 20-21 |
+| of them held, s | 6-8 | 52-80 | 5 |
+| scanned beside, million entries/s | 2-22 | 77-87 | 69-85 |
+| values all alike, s | all four killed | 41-120 | 25-56 |
+| of them held, s | | 19-79 | 5-6 |
+| scanned beside, million entries/s | | 8-19 | 5-6 |
+
+The bound is bought with those scans: where they are short and at random
+places they read about a third of what they did, by the medians.
+
+Over the same passes in the keys' own order the pace holds the commits for
+about 2 s in all three, and the bound costs and buys nothing: 8.3-11.1 s with it
+against 9.0-9.6 at `92d8ef64d` and 9.3-9.8 at `eee5b8bca` where the values do
+not compress, two runs a side, and 10.2-17.9 against 9.6-13.7 and 11.0-11.4
+where they are all alike, nine runs a side and two at `eee5b8bca`, medians 10.9
+and 10.4 s; the scans read 176-187 million entries/s against 188-223 and
+158-167, and 6.7-14.7 against 6.9-12.0 and 6.2-7.9.
+`pace_probe 3000000 random DIR`, `alike`, `random-ordered` and
+`alike-ordered`, the same commits, each run in a memory group of its own.
+
+- At three million keys under 1.25 GiB the pass after a full rewrite reads 3.29x
+  and 2.43x, and the bursts pay 0.70-0.86x. With no bound, at a million and three
+  hundred thousand keys, the pass reads 1.43x and 1.20x and the burst 0.83x and
+  0.91x. `bench ab --arms supdb-nopacesyncs,supdb --size 3000000 --bound
+  1342177280 --passes load,lag --ops-div 10 --reps 3`, and swapped in the row's
+  order, at `71554b8`.
+- The pace holds until the compact form comes in. Stopped at the first sign of
+  pressure instead, the pass takes 37-392 ms against 15-25. `bench ab --arms
+  supdb,supdb-pacesyncsraw --size 3000000 --bound 1342177280 --passes $ROW,lag
+  --ops-div 10 --reps 3`, swapped, at `ac7a816`.
 
 ### The upkeep pass does not yield to a scan
 
-The writer waits a pass in flight out (`Options::upkeep_yields` off): a
-pass that yields between its steps leaves the scan its work.
-
-At three million keys under 1.25 GiB the scans after the first take 4.6-5.5
-µs against LMDB's 8; the yielding pass reads 0.82-1.20 s against 62-92 ms
-in both orders.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 SUPDB_MIX_EVENTS=1 bench ab --arms
-supdb,supdb-passyield --size 3000000 --bound 1342177280 --passes load,lag
---ops-div 10 --reps 2` at `8fa06a4`, both orders.
+A pass that yields between its steps leaves the scan its work, so the writer
+waits it out (`Options::upkeep_yields` off). Yielding, the pass after a burst at
+three million keys under 1.25 GiB takes 0.82-1.20 s against 62-92 ms.
+`bench ab --arms supdb,supdb-passyield --size 3000000 --bound 1342177280 --passes
+load,lag --ops-div 10 --reps 2`, swapped, at `8fa06a4`.
 
 ## Crashes
 
-### An open reads its segments on every core
+### An open checks its segments on up to eight threads
 
-An open under `KeyCheck::AtOpen` reads and checks each segment's key
-section, most of the store, and the segments are independent, so they go to
-a thread a core. At three million shuffled keys, cold, the open reads its
-462 MB in 163-199 ms against 253-268 ms held to one core, and warm in 15 ms
-in two of three against 43-57, in three alternated sittings; the first
-thousand point reads after it cost the same 0.6 ms. The rest of the cold
-open is the device's. `RESTART_SHUFFLED=1 cargo run --release --example
-restart -- DIR 3000000 2 supdb:open`, and the same under `taskset -c 0`, at
-`650e6be1`.
+An open under `KeyCheck::AtOpen` checks each segment's key section, most of the
+store, on a thread a core, eight at most, and a store under 16 MiB on one. At
+three million shuffled keys a cold open reads its 462 MB in 163-199 ms against
+253-268 on one core. The rest of a cold open is the device's.
+`RESTART_SHUFFLED=1 cargo run --release --example restart -- DIR 3000000 2
+supdb:open`, and under `taskset -c 0`, at `650e6be1`.
 
 ### A run finished in place at the open
 
-A run of ordered ingest left under its temporary name is finished in place
-at the open (`SegmentWriter::resume_run`): the walk keeps each committed
-record's offset over a mapping and the finish writes the index behind the
-records, so the piece is the run's own file.
-
-The open that copies the run counts 754 million instructions, 85% of it
-taking the runs; finished in place it counts 180 million, and takes 62-75
-ms against 190-290 under either policy, six alternated pairs of six.
-`bench/examples/reopen.rs`, whose head has the steps: `bench crash-load`
-killed at its last line, a copy of the store for each open, the probe under
-`valgrind --tool=callgrind` or `strace -f -T -y`; at `072d722` and at
+An open finishes a run of ordered ingest in its own file, writing the index
+behind the records (`SegmentWriter::resume_run`). It counts 180 million
+instructions against 754 for one that copies the run, and takes 62-75 ms against
+190-290.
+`bench/examples/reopen.rs`, whose head has the steps, at `072d722` and at
 `c7fc5ce`.
 
 ## Memory
 
 ### The frozen tables bounded by bytes
 
-Frozen tables awaiting their seals are bounded by bytes as well as count
-(`Options::frozen_bytes`, by default an eighth of the memory available): a
-commit whose seal would freeze past the bound waits for the oldest's
-readable landing, and a table counts at twice its capacity.
-
-At ten million keys under 1 GiB, the count alone is killed in three sweeps
-of twelve and the bound in none of 24; the anonymous memory at the full
-rewrite's end is 334-550 MB against 478-884; 26-35 freezes wait a sweep;
-the clean store's pass reads 1.02-2.1x and the pass after the one-percent
-burst 1.16-3.3x.
-`SUPDB_LAG_COUNTERS=1 bench/scripts/pair.sh supdb-heldpart
-supdb-heldpartfrozencount 10000000 --bound 1073741824 --reps 3 --ops-div 10
---passes load,lag`, twice, and `pair.sh supdb-heldpart supdb-heldpart` in
-the same shape, at `a22f7eb`.
+A commit whose seal would freeze past an eighth of the available memory waits for
+the oldest seal to land (`Options::frozen_bytes`). At ten million keys under 1
+GiB a bound by count alone is killed in three sweeps of twelve and this one in
+none of 24, and the clean store's pass reads 1.02-2.1x.
+`bench/scripts/pair.sh supdb-heldpart supdb-heldpartfrozencount 10000000 --bound
+1073741824 --reps 3 --ops-div 10 --passes load,lag`, twice, at `a22f7eb`.
 
 ### The upkeep pass gives up its forms when asked
 
-The settle's apply loop hears the writer's ask between writes
-(`Options::settle_apply_looks`), so in a full rewrite out of core the
-upkeep pass gives its forms and pin up instead of holding them through the
-burst.
-
-At ten million keys under 1.25 GiB the store holds at its peak 1,170 MB of
-1,280 MiB, 852 MB of it the engine's blocks out of 1,158 MB anonymous.
-`SUPDB_BLOCKS_WATCH=10 SUPDB_LAG_MARK=1 bench run --scale ooc --bound
-1342177280 --arms supdb-heldpart --bottom 10000000 --reps 3`, at `3e09327`.
-A deaf loop gives its forms up 0.7-1.9 s into the burst in seven of eight
-reps and is killed in the eighth
-(`SUPDB_TABLES_TRACE=1 SUPDB_BLOCKS_WATCH=10 SUPDB_LAG_MARK=1 bench run
---scale ooc --bound 1342177280 --arms supdb-heldpartapplydeaf --bottom
-10000000 --reps 8`, at `d682bb7`); with the look, 0.8-1.2 s into each of
-eight full rewrites at a peak of 638-802 MB (the same with `--arms
-supdb-heldpart`, at `09e3bc5`), and paired, none killed in sixteen with
-peaks of 648-778 MB against 607-911
-(`SUPDB_LAG_MARK=1 sh bench/scripts/pair.sh supdb-heldpart
-supdb-heldpartapplydeaf 10000000 --bound 1342177280 --passes load,lag
---ops-div 10 --reps 4`, at `09e3bc5`).
+The settle looks between writes for the writer's ask
+(`Options::settle_apply_looks`), so in a full rewrite out of core it gives its
+forms up at once instead of holding them through the burst. Deaf to it, a rewrite
+of ten million keys under 1.25 GiB is killed in one rep of eight (`bench run
+--scale ooc --bound 1342177280 --arms supdb-heldpartapplydeaf --bottom 10000000
+--reps 8`, at `d682bb7`). With the look none is, and the peak is 638-802 MB (the
+same of `supdb-heldpart`, at `09e3bc5`).
 
 ### The engine's blocks and jobs' arrays mapped from the kernel
 
-Memtable blocks, slabs, hash indexes and snapshot arenas of 128 KB or more
-are mapped from the kernel and unmapped at their drop (`blocks::MAP_FROM`),
-and a job's large vectors grow as an engine mapping from 128 KB
-(`blocks::BigVec`), so a landing or a job's end returns its memory at once
-and no ended thread's arena keeps it.
+Blocks, indexes and a job's vectors of 128 KB or more are mapped from the kernel
+(`blocks::MAP_FROM`, `blocks::BigVec`), so dropping one returns its memory and no
+ended thread's arena keeps it.
 
-With glibc told to map a megabyte and over and trim past four, the process
-holds 0-135 MB beyond use at every point of the lag sweep, against
-150-620 MB beyond use and 1.3 GB anonymous as the library leaves glibc.
-`GLIBC_TUNABLES=glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=4194304`
-around `bench ab --arms supdb,supdb-nocache --size 10000000 --passes
-load,lag --reps 1 --ops-div 10` under `SUPDB_LAG_COUNTERS=1`, beside the
-same run without it, at `f2381c3`.
-With the jobs' arrays mapped, at ten million keys under 1 GiB the pass
-after ten percent reads 1.58x and 0.92x and after the full rewrite 1.27x
-and 1.62x in the row's whole order, and 1.47x, 1.30x, 1.20x and 1.16x in
-the lag sweep alone; at three million keys the process holds 21-30 MB
-after the load against 45-108.
-`SUPDB_LAG_COUNTERS=1 bench/scripts/pair.sh supdb-jobsmapped supdb 10000000
---bound 1073741824 --reps 2 --ops-div 10`, the same under 1342177280, and at
-three million keys with `--reps 6 --passes load,lag` under each bound, at
-`ca2306e`.
-In memory the loads read 0.98-1.08x, where identical arms read 0.83-1.19x
-apart (`pair.sh supdb-jobsmapped supdb 300000 --reps 6`, `pair.sh supdb
-supdb 300000 --reps 6`, `pair.sh supdb-jobsmapped supdb 3000000 --reps 3
---ops-div 10`, at `c7570a9`).
+- Left to glibc as it ships, the process holds 150-620 MB more than it uses
+  through the lag sweep, against 0-135 with large blocks mapped.
+  `GLIBC_TUNABLES=glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=4194304
+  bench ab --arms supdb,supdb-nocache --size 10000000 --passes load,lag --reps 1
+  --ops-div 10`, and without it, at `f2381c3`.
+- Mapping the jobs' arrays reads the pass after a full rewrite 1.16-1.62x at ten
+  million keys under 1 GiB, and holds 21-30 MB after a load of three million
+  against 45-108. `bench/scripts/pair.sh supdb-jobsmapped supdb 10000000 --bound
+  1073741824 --reps 2 --ops-div 10`, and at three million with `--reps 6 --passes
+  load,lag`, at `ca2306e`. In memory the loads are level (`pair.sh
+  supdb-jobsmapped supdb 300000 --reps 6`, at `c7570a9`).
 
 ### The allocator's threshold is the process's
 
-The library sets no allocator threshold (`Options::malloc_mmap_threshold`
-zero): that is the process's to set. `supdb-mmapthr` prices what freed
-resident bytes cost, and a handle's memo kept in one engine-mapped slab
-(`Options::zpages_memo_slab`) is an arm, a win over ids that is no default
-over numbered keys.
+The library sets no allocator threshold (`Options::malloc_mmap_threshold` zero),
+since the allocator is the host's.
 
-The threshold reads, over random ids at ten million keys under 1 GiB, the
-scrambled mixes 1.05x-1.45x, the scrambled E 1.36x and 1.28x at 0.26
-against 0.38 faults, the threaded scans after the mixes 1.34x-1.43x and E
-1.32x and 1.07x, ahead in both pairs of both orders in twelve cells and
-behind in none.
-`pair.sh supdb-mmapthr supdb 10000000 --bound 1073741824` with the row's
-passes, `--keys ids --reps 2 --ops-div 10` at `b1ffdf6`, both orders.
-Over numbered keys it reads the one-thread read pass 1.42x and 1.29x with a
-fifth and a half of the faults, and A 0.90x and 0.94x, B 0.94x and 0.91x.
-`pair.sh supdb-mmapthr supdb 10000000 --bound 1073741824`, the row's
-passes, `--reps 3 --ops-div 10`, at `585f4e4`.
-The memo in slabs over ids reads the scans after the mixes 1.35x and 1.30x
-on two threads and 1.87x and 1.50x on three, the scrambled mixes 1.19x-1.85x;
-over numbered keys under 1 GiB the scrambled C 0.91x and 0.81x and the
-scrambled F 0.91x and 0.84x.
-`pair.sh supdb-zmemoslab supdb 10000000 --bound 1073741824`, the row's
-passes, `--reps 2 --ops-div 10`, with and without `--keys ids`, both
-orders, at `b1ffdf6`.
+- One would pay over random ids: at ten million keys under 1 GiB the scrambled
+  mixes read 1.05-1.45x and the scans after them 1.34-1.43x. `pair.sh
+  supdb-mmapthr supdb 10000000 --bound 1073741824 --passes $ROW --keys ids --reps
+  2 --ops-div 10`, swapped, at `b1ffdf6`. Over numbered keys the one-thread reads
+  gain 1.42x and 1.29x and A and B lose 0.90-0.94x (without `--keys ids`, at
+  `585f4e4`).
+- A handle's memo in one mapped slab (`Options::zpages_memo_slab`) divides the
+  same way: over ids the scrambled mixes read 1.19-1.85x, and over numbered keys
+  the scrambled C and F 0.81-0.91x. `pair.sh supdb-zmemoslab supdb 10000000
+  --bound 1073741824 --passes $ROW --reps 2 --ops-div 10`, with and without
+  `--keys ids`, swapped, at `b1ffdf6`.
 
 ### The log drops synced frames from the page cache
 
-The log drops its frames from the page cache a megabyte at a time once a
-sync has covered them, never the page holding its tail (`drop_synced`), so
-a log nothing reads does not hold the bound's room.
-
-At ten million keys under 1.25 GiB the log holds 2 MiB of the cache four
-seconds into E against 101-102; the form stays resident whole, E's faults
-fall from 0.027 and 0.034 an operation to none, and E reads 1.53x and
-1.22x, ahead in all four pairs; the six mixes take 10% and 3% less time,
-and the write mixes' commits 2-10% more.
-`SUPDB_MIX_KINDS=1 SUPDB_LAG_MARK=1 bench ab --arms supdb,supdb-waldrop
---size 10000000 --bound 1342177280 --passes load,mixes --ops-div 1 --reps
-2` at `7389614`, and `--arms supdb-waldrop,supdb`.
+The log drops what a sync covered from the page cache, a megabyte at a time
+(`drop_synced`). At ten million keys under 1.25 GiB it holds 2 MiB there against
+101-102, the form stays resident, and E reads 1.53x and 1.22x; the write mixes'
+commits take 2-10% longer.
+`bench ab --arms supdb,supdb-waldrop --size 10000000 --bound 1342177280 --passes
+load,mixes --ops-div 1 --reps 2`, swapped, at `7389614`.
 
 ### The group's kernel memory
 
-A memory group is bounded on usage that includes kernel memory: a page
-cached because it was written carries a buffer head a block for as long as
-it stays, one read back carries none. So a conversion's form file is
-dropped as written and asked back (`Options::zpages_convert_drops_output`).
-
-The kernel memory of the stride arm's group reads 14 to 22 MB against
-10.8-11.3 for the block form's, 111,000 buffer heads (11.5 MB) above it.
-`python3 scripts/groupmem.py sample OUT` beside `SUPDB_MIX_COUNTERS=1
-SUPDB_MIX_KINDS=1 bench ab --arms supdb-zstridealldropagain,supdb --size
-10000000 --bound 1073741824 --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
---reps 1 --ops-div 10` under `SUPDB_LAG_MARK=1`, and `scripts/groupmem.py
-table OUT ERR`, at `8a65673`.
-With the output dropped, the kernel memory reads 9.3-9.7 MB and every
-conversion is asked back; on the stride arm the two-thread reads read
-1.30x and 1.19x, the scrambled E 1.35x and 1.20x, and the scrambled D's
-faults fall to none from 0.0053.
+A memory group is charged for kernel memory too, and a page cached because it was
+written carries a buffer head a block, where one read back carries none. So a
+conversion drops its file as it writes it and asks for it back
+(`Options::zpages_convert_drops_output`): the group's kernel memory falls from
+14-22 MB to 9.3-9.7, and the two-thread reads read 1.30x and 1.19x.
 `pair.sh supdb-zstridealldropagaincdrop supdb-zstridealldropagain 10000000
---bound 1073741824` with the row's passes, `--reps 6 --ops-div 10`, at
-`9e47454`.
+--bound 1073741824 --passes $ROW --reps 6 --ops-div 10`, at `9e47454`, read by
+`python3 scripts/groupmem.py`, whose head has the steps.
 
 ### Forms fitted when the store is short of memory
 
-Forms are fitted to their budget only where the store is short of memory
-(`Options::forms_fit_when_short`): the segment work asks once a second
-whether the partitions' raw bytes exceed the controller's budget.
-
-At ten million keys under 1.25 GiB E reads 1.11x and 1.31x, ahead in all
-four pairs, with a half and three fifths of the major faults; the point
-mixes read 0.78x (C) to 1.11x (A), unresolved.
-`SUPDB_MIX_KINDS=1 SUPDB_LAG_MARK=1 bench ab --arms supdb,supdb-fitshort
---size 10000000 --bound 1342177280 --passes load,mixes --ops-div 1 --reps
-2` at `6658da4`.
-On the lag sweep with no compact form the one-percent pass reads 1.2 and
-1.9 s against 2.0 and 3.2, the full rewrite level, and the weighted sum
-0.89x of the time in both pairs; the loads level.
-`SUPDB_SCAN_OPS=1 SUPDB_LAG_COUNTERS=1 SUPDB_LAG_MARK=1 SUPDB_MERGE_TRACE=1
-bench ab --arms supdb-nozpages,supdb-nozpagesfitshort --size 10000000
---bound 1342177280 --passes load,lag --ops-div 1 --reps 2` at `6658da4`.
+The segment work asks once a second whether the partitions' raw bytes exceed the
+budget, and fits the forms only where they do (`Options::forms_fit_when_short`).
+The trim thread starts at the first look that finds it short.
+At ten million keys under 1.25 GiB E reads 1.11x and 1.31x and the point mixes do
+not resolve.
+`bench ab --arms supdb,supdb-fitshort --size 10000000 --bound 1342177280 --passes
+load,mixes --ops-div 1 --reps 2`, at `6658da4`.
 
 ### The block cache's budget grows into the room
 
-The block cache's budget is drawn from the memory available, an eighth of
-the group's bound or the machine's (`Options::scan_cache_auto`), grows into
-the room the partitions leave of the controller's page-cache budget
-(`Options::scan_cache_auto_room`), and is granted the raw records' place
-when a copy of every unserved block fits and no point read is near
-(`Options::scan_cache_copies_fit`).
+The block cache, which holds merged results of scans, takes an eighth of the
+memory available (`Options::scan_cache_auto`),
+grows into the room the partitions leave (`Options::scan_cache_auto_room`), and
+takes the raw records' place where a copy of every block fits and no point read
+is near (`Options::scan_cache_copies_fit`).
 
-At three million keys under 1.25 GiB the pass after the full rewrite takes
-433 ms against LMDB's 27 with the cache's own budget of an eighth; with no
-budget of its own it takes 36-38 ms against 452-559 (12.6x).
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 bench ab --arms supdb,lmdb-nordahead
---size 3000000 --bound 1342177280 --passes load,lag --ops-div 10 --reps 1`
-at `6ae0570`; `--arms supdb,supdb-cachenoauto`, `--reps 2`, at `034edc8`.
-Grown into the room the pass reads 6.7x and 9.1x (45-80 ms against
-304-525) and the weighted sum 2.0x.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 bench ab --arms supdb,supdb-cacheeighth
---size 3000000 --bound 1342177280 --passes load,lag --ops-div 10 --reps 2`,
-two sittings, at `7310dd0`.
-With copies fitted and the merge chain's gate, the pass takes 14-27 ms in
-11 of 12 against 64-832, the burst reading 1.23-1.25x
-(`pair.sh supdb-copiesfitchain supdb` in the same shape at `e57fc5c`), and
-reads 1.08-1.13x of LMDB's pass, with the burst 1.22-1.24x of [RocksDB](https://github.com/facebook/rocksdb)'s
-(`pair.sh supdb-copiesfitchain lmdb-nordahead` and `rocksdb-tuned-lz4`, at
-`3f46cb4`).
+- An eighth alone takes the pass after a full rewrite 433 ms at three million keys
+  under 1.25 GiB, against LMDB's 27, and no limit at all 36-38. `bench ab --arms
+  supdb,lmdb-nordahead --size 3000000 --bound 1342177280 --passes load,lag
+  --ops-div 10 --reps 1`, at `6ae0570`, and `--arms supdb,supdb-cachenoauto` at
+  `034edc8`.
+- Grown into the room the pass takes 45-80 ms against 304-525 (`--arms
+  supdb,supdb-cacheeighth --reps 2`, at `7310dd0`), and with copies fitted 14-27
+  in 11 of 12 against 64-832 (`pair.sh supdb-copiesfitchain supdb` in the same
+  shape, at `e57fc5c`).
 
 ### Heads held in memory for partitions left raw
 
-A partition the controller leaves to the raw form has its ordered index's
-heads copied into the process (`Options::heads_owned`) and the mapping's
-pages let go, and so does a store whose misfit is the block cache's own
-bytes far from point reads; under the raw gate the heads are copied once
-the store's files pass the fill share of the budget.
+A partition left to the raw form has its ordered index's heads copied into the
+process and the mapping's pages let go (`Options::heads_owned`), once the store's
+files pass the fill share of the budget.
 
-At three million keys under 1.25 GiB the settle's step takes 3.4 s against
-4.5 and 3.3 against 4.6 and the burst reads 1.04x and 1.06x.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 SUPDB_MIX_EVENTS=1 bench ab --arms
-supdb,supdb-headsmapped --size 3000000 --bound 1342177280 --passes load,lag
---ops-div 10 --reps 8`, and the arms the other way, at `7b90eb8`.
-The heads line at the fill share, with packed copies, copies every
-partition's heads in 12 of 12 sweeps with no pass over 15.4 ms; in the
-row's whole order the pass reads ahead in 26 of 30 pairs, 1.32x and 1.34x
-by geometric mean, and E 1.13x and 1.17x, with the scrambled A at 0.95x and
-0.93x, unresolved.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 bench/scripts/pair.sh
-supdb-copypackedheads supdb 3000000 --bound 1342177280 --reps 6 --ops-div
-10 --passes load,lag`, and in the row's whole order with `lag`, at
-`a71258f`.
+- The settle's step takes 3.3-3.4 s against 4.5-4.6 at three million keys under
+  1.25 GiB. `bench ab --arms supdb,supdb-headsmapped --size 3000000 --bound
+  1342177280 --passes load,lag --ops-div 10 --reps 8`, swapped, at `7b90eb8`.
+- With packed copies, the pass after a full rewrite reads 1.32x and 1.34x in the
+  row's order and E 1.13x and 1.17x. `bench/scripts/pair.sh
+  supdb-copypackedheads supdb 3000000 --bound 1342177280 --reps 6 --ops-div 10
+  --passes $ROW,lag`, at `a71258f`.
 
 ### Files asked back for the scans
 
-Out of core with the form installed, scans that return after a quiet second
-have the form files under nine tenths resident asked for whole on a thread
-of their own, once no merge is in flight; a settle waits for the files the
-store has asked for and asks again for those still short; and the raw
-form's files are asked for within the group's room and mapped into the
-page tables. The ask does not trim the allocator first
-(`Options::zpages_rewarm_trims` off): pages given back are fresh pages the
-bursts pay for.
+Out of core, scans that come back after a quiet second have the form files under
+nine tenths resident asked for whole on a thread of their own, once no merge is
+in flight, and the raw files within the group's room.
 
-Of a pass's 11,939 major faults 11,600 are in the form files and eleven of
-29 files are read cold (`perf record -e major-faults -c 1 -g -d` between the
-pass's lag marks, at `52b488c`). Asked back, at ten million keys under 1.25
-GiB the pass after ten percent reads 1.24x at 0.35 faults a scan against
-0.62, after one percent 1.21x, the full rewrite 0.99x; in the row's whole
-order after ten percent 1.81x.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 SUPDB_LAG_MARK=1 SUPDB_ZPAGES_TRACE=1
-bench ab --arms supdb-norewarm,supdb --size 10000000 --bound 1342177280
---passes load,lag --ops-div 10 --reps 2` at `cd01ed1`, and in the row's
-whole order with `lag`.
-At three million keys under 1 GiB the raw files asked back and mapped read
-the clean store's pass at 12-15 ms by the median, no cold rep in 27,
-against 121-201 in every rep, and 1.6x the ask without the mapping.
-`SUPDB_LAG_COUNTERS=1 bench/scripts/pair.sh supdb-zrewarmrawmaps supdb
-3000000 --bound 1073741824 --reps 8 --ops-div 10 --passes load,lag`, and
-against `supdb-zrewarmraw`, at `4c0e886`.
-Trimming before the ask returns 79-170 MB at each rewarm and reads the full
-rewrite's pass 1.29x and 1.12x, but the pass after ten percent 0.80x and
-0.73x and the bursts 0.84-0.88x.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 bench ab --arms
-supdb,supdb-rewarmnotrim --size 10000000 --bound 1342177280 --passes
-load,lag --ops-div 10 --reps 2`, and the arms swapped at `--reps 3`, at
-`0f23188`, where the trim is that tree's default.
+- Of the 11,939 major faults of a pass, 11,600 are in the form files (`perf record
+  -e major-faults -c 1 -g -d` between the pass's marks, at `52b488c`). Asked back,
+  the passes after one and ten percent read 1.21-1.81x at ten million keys under
+  1.25 GiB. `bench ab --arms supdb-norewarm,supdb --size 10000000 --bound
+  1342177280 --passes load,lag --ops-div 10 --reps 2`, and in the row's order, at
+  `cd01ed1`.
+- Raw files asked back and mapped read the clean store's pass in 12-15 ms against
+  121-201 at three million keys under 1 GiB. `bench/scripts/pair.sh
+  supdb-zrewarmrawmaps supdb 3000000 --bound 1073741824 --reps 8 --ops-div 10
+  --passes load,lag`, at `4c0e886`.
+- The allocator is not trimmed first (`Options::zpages_rewarm_trims`). Trimmed,
+  the full rewrite's pass reads 1.29x and 1.12x, and the pass after ten percent
+  0.80x and 0.73x. `bench ab --arms supdb-rewarmtrim,supdb --size 10000000
+  --bound 1342177280 --passes load,lag --ops-div 10 --reps 2`, swapped, at
+  `0f23188`.
 
 ## Beside the comparators
 
+The committed rows hold every cell against each comparator. Here is what they do
+not say: why a cell stands where it does, and a shape they do not hold.
+
+### Beside RocksDB and LMDB in memory
+
+What one read costs each engine at a million keys, over the store its ordered
+load leaves: a point read, a scan of a hundred entries, and a scan of fifty after
+the updates of mixes B, A and F, whose hot keys are adjacent. The instructions,
+the loads and stores and the misses of a 48 KiB first-level cache are
+callgrind's; the time is of one run without it.
+
+| | Supdb | LMDB | RocksDB, memtable kept | RocksDB, flushed |
+|---|---|---|---|---|
+| Point read, instructions | 546 | 2,064 | 10,257 | 10,102 |
+| loads and stores | 225 | 817 | 5,570 | 5,583 |
+| first-level misses | 4 | 20 | 36 | 36 |
+| nanoseconds | 333 | 1,022 | 2,865 | 2,935 |
+| Scan of 100, instructions | 8,190 | 17,260 | 136,371 | 141,963 |
+| loads and stores | 3,297 | 7,206 | 79,213 | 82,312 |
+| first-level misses | 219 | 224 | 279 | 317 |
+| nanoseconds | 2,538 | 3,407 | 13,286 | 14,093 |
+| Scan of 50 after the updates, instructions | 4,152 | 9,774 | 577,738 | 657,547 |
+| loads and stores | 1,821 | 4,073 | 301,954 | 342,823 |
+| first-level misses | 80 | 82 | 1,298 | 1,391 |
+| nanoseconds | 846 | 1,199 | 64,043 | 69,846 |
+
+RocksDB's own counters say what the instructions are spent on, here with the
+memtable kept. A point read compares 20 keys. A scan of a hundred seeks 3 sorted
+sources and compares 215 keys, two an entry. After the updates a scan of fifty
+steps over 313 entries, takes 264 steps in a memtable, seeks a source 83 times
+and compares 1,974 keys.
+
+The instructions give the direction of each factor and not its size. RocksDB
+takes 19, 17 and 139 times Supdb's and 9, 5 and 76 times the time; LMDB 3.8, 2.1
+and 2.4 times and 3.1, 1.3 and 1.4. On the scan of a hundred the three miss the
+first level about as often, so what a miss costs is a like part of each and the
+instructions are the rest.
+
+`valgrind --tool=callgrind --cache-sim=yes --collect-atstart=no
+--toggle-collect='read_cost::measured' target/release/examples/read_cost ARM
+1000000 get 20000`, and `scan 2000` and `mix 2000`, and each without valgrind, at
+`804436a97`. RocksDB's counters are on in its columns, and the example links
+RocksDB without the suite's optimisation across its files.
+
 ### Beside FASTER in memory
 
-The held arms share FASTER's guarantee. A cell FASTER wins is an open
-target in `ROADMAP.md`.
-
-With the table following who writes it, ours over FASTER's at three
-hundred, a hundred and ten thousand keys, on one, two and three threads: A
-1.08, 1.18, 1.27 | 1.09, 1.03, 1.25 | 1.00, 1.00, 1.07; A uniform 1.13,
-0.99, 1.02 | 0.99, 1.08, 1.01 | 1.13, 1.13, 1.04; RMW 1.12, 1.14, 0.92 |
-1.10, 1.14, 1.15 | 1.09, 1.12, 1.26; RMW uniform 1.23, 1.22, 0.93 | 1.13,
-1.29, 1.00 | 1.26, 1.18, 1.04; ours in 91 pairs of 120 at each of the two
-larger rungs and 75 at the smallest; F 0.50 to 0.77 at every rung in both
-orders, and the lag sweep's bursts 0.29 to 0.93.
-`pair.sh supdb-heldnoframes faster SIZE --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,recover,mixes-threaded
---reps 5`, at `2c0a1b1`.
-Every threaded cell reads ours in both orders of two sittings, the least
-1.03x and 1.12x, and 1.09x and 1.08x.
-The same command, and with `--reps 10`, at `ac33a8c`.
-
-On one thread, the point mixes trail FASTER for three reasons, each found
-by taking it away: the forms filed beside the writer, puts that append,
-and the get itself. A write of A costs 193 ns in the held arm, 115 with no
-block cache and 130 in FASTER at a hundred thousand keys, and 208, 138 and
-166 at three hundred thousand; with no cache F's write is 158 ns and
-overwriting 78, against FASTER's 85.
-`pair.sh SUPDB_MIX_KINDS=1 ARM faster SIZE --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled`,
-`--reps 12` at a hundred thousand keys and `--reps 8` at three hundred
-thousand, at `02bab06`.
+On one thread the point mixes trail FASTER for three reasons, each found by
+taking it away: the forms filed beside the writer, puts that append, and the get
+itself. At a hundred thousand keys a write of A costs 193 ns in the held arm, 115
+with no block cache and 130 in FASTER. With no cache F's write costs 158 ns, and
+78 when it overwrites in place, against FASTER's 85.
+`pair.sh SUPDB_MIX_KINDS=1 ARM faster SIZE --passes $ROW`, `--reps 12` at a
+hundred thousand keys and `--reps 8` at three hundred thousand, at `02bab06`.
 
 ### Beside FASTER out of core
 
-The bounded roster runs FASTER beside `supdb-heldpart`, with FASTER's index
-and in-memory tail divided from the bound. The compact form keeps the
-store's point-read population in the page cache, where FASTER reads each
-miss of its tail from the device.
-
-At ten million keys under 1 GiB, FASTER over ours: the ordered load 0.40x
-and the shuffled load 2.6x; the read pass on one, two and three threads
-0.27x, 0.07x and 0.06x; A, B, C, D and F 0.09x, 0.02x, 0.02x, 0.09x and
-0.07x; the scrambled A, B, C, D and F 0.17x, 0.09x, 0.06x, 0.47x and 0.19x;
-the update bursts at one, ten and a hundred percent 1.15x, 1.96x and 1.48x.
-FASTER holds a 256 MiB index and a 448 MiB tail of 1.36 GB of records.
+The compact form keeps the keys that point reads touch in the page cache, where
+FASTER reads each miss of its in-memory tail from the device. Under 1 GiB at ten
+million keys FASTER holds a 256 MiB index and a 448 MiB tail of 1.36 GB of
+records. It takes the shuffled load and the full rewrite's burst, which cost it an
+append and no merge, and trails on the ordered load.
 `bench ab --arms supdb-heldpart,faster --size 10000000 --bound 1073741824
---ops-div 10 --reps 2 --passes
-load,read,read-threaded,mixes,mixes-scrambled,lag`, at `49db8b5`.
-
-### Beside LMDB out of core, numbered keys
-
-Out of core the comparison is LMDB with its readahead off
-(`lmdb-nordahead`), the configuration its documentation gives for a store
-larger than memory.
-
-At ten million keys every cell of these pairings read ahead of LMDB in both
-orders at both bounds, the loads among them; the banked bounded rows say
-where a cell stands now (`bench cells`). Under 1.25 GiB: E 1.65x and
-1.50x, the scrambled D and E 1.8-2.2x, scans 2.1-3.0x, C 2.6x and 3.1x,
-one-thread reads 3.4x and 3.3x, threaded 5.4-5.9x, B and D 3.3-3.7x, A, F
-and their scrambled forms 9-17x. Under 1 GiB: E 2.2x and 1.7x, the scrambled D and E 2.6-3.3x, C 3.3x and 3.4x,
-one-thread reads 5.0x and 4.0x, scans 5.6-9.5x, the rest 3.7-12x.
-`pair.sh supdb-zstrideall lmdb-nordahead 10000000 --bound 1342177280
---passes load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
---reps 2 --ops-div 10`, and `--bound 1073741824`, at `aef7a0a`.
-On the lag sweep under 1.25 GiB the pass after the full rewrite reads 1.7
-and 2.7 times LMDB's (496 and 334 ms against 831 and 912), the clean
-store's 2.2-2.5x, after one percent 1.8-2.1x, after ten percent 2.9-3.3x.
-`SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 SUPDB_LAG_MARK=1 SUPDB_ZPAGES_TRACE=1
-bench ab --arms supdb,lmdb-nordahead --size 10000000 --bound 1342177280
---passes load,lag --reps 2 --ops-div 10`, at `aef7a0a`.
-Under 1 GiB every lag cell reads ahead, the pass after the full rewrite
-1.26x and 1.11x.
-`pair.sh supdb lmdb-nordahead 10000000 --bound 1073741824 --passes load,lag
---reps 2 --ops-div 10`, at `4fbfe69`.
+--ops-div 10 --reps 2 --passes load,read,read-threaded,mixes,mixes-scrambled,lag`,
+at `49db8b5`.
 
 ### Beside LMDB and RocksDB at four times the bound
 
@@ -1537,18 +1051,18 @@ is the comparator's latency over ours.
 | Scans of 100, 1 thread | 1.46 | 1.60 | 1.52 | 1.21 | 1.34 | 1.37 |
 | Scans of 100, 2 threads | 1.80 | 1.85 | 1.82 | 2.54 | 2.59 | 2.74 |
 | Scans of 100, 3 threads | 1.79 | 1.82 | 1.79 | 2.35 | 2.49 | 2.46 |
-| Mix A | 2.96 | 1.70 | 1.68 | 3.34 | 1.62 | 1.78 |
-| Mix B | 1.15 | 1.50 | 1.56 | 1.20 | 1.48 | 1.45 |
-| Mix C | 1.18 | 1.47 | 1.57 | 1.06 | 1.43 | 1.37 |
-| Mix D | 0.98 | 1.41 | 1.62 | 1.02 | 1.38 | 1.36 |
-| Mix E | 1.25 | 4.84 | 5.01 | 1.17 | 4.40 | 4.21 |
-| Mix F | 1.60 | 1.57 | 1.62 | 1.70 | 1.50 | 1.66 |
-| Mix A, scrambled | 2.95 | 1.58 | 1.65 | 2.78 | 1.39 | 1.53 |
-| Mix B, scrambled | 1.07 | 1.41 | 1.58 | 1.16 | 1.35 | 1.59 |
-| Mix C, scrambled | 0.99 | 1.44 | 1.57 | 1.03 | 1.50 | 1.70 |
-| Mix D, scrambled | 1.22 | 1.44 | 1.60 | 1.08 | 1.45 | 1.43 |
-| Mix E, scrambled | 1.09 | 1.62 | 1.68 | 1.05 | 1.56 | 1.61 |
-| Mix F, scrambled | 1.90 | 1.60 | 1.66 | 1.54 | 1.44 | 1.53 |
+| Mix A, hot keys adjacent | 2.96 | 1.70 | 1.68 | 3.34 | 1.62 | 1.78 |
+| Mix B, hot keys adjacent | 1.15 | 1.50 | 1.56 | 1.20 | 1.48 | 1.45 |
+| Mix C, hot keys adjacent | 1.18 | 1.47 | 1.57 | 1.06 | 1.43 | 1.37 |
+| Mix D, uniform | 0.98 | 1.41 | 1.62 | 1.02 | 1.38 | 1.36 |
+| Mix E, hot keys adjacent | 1.25 | 4.84 | 5.01 | 1.17 | 4.40 | 4.21 |
+| Mix F, hot keys adjacent | 1.60 | 1.57 | 1.62 | 1.70 | 1.50 | 1.66 |
+| Mix A | 2.95 | 1.58 | 1.65 | 2.78 | 1.39 | 1.53 |
+| Mix B | 1.07 | 1.41 | 1.58 | 1.16 | 1.35 | 1.59 |
+| Mix C | 0.99 | 1.44 | 1.57 | 1.03 | 1.50 | 1.70 |
+| Mix D | 1.22 | 1.44 | 1.60 | 1.08 | 1.45 | 1.43 |
+| Mix E | 1.09 | 1.62 | 1.68 | 1.05 | 1.56 | 1.61 |
+| Mix F | 1.90 | 1.60 | 1.66 | 1.54 | 1.44 | 1.53 |
 
 The first pass of reads runs beside the form builds the load left: at the
 suite's values supdb reads 260 to 320 MB in the background during its
@@ -1557,6 +1071,10 @@ pass's p99, and its rate beside LMDB at the suite's values, are behind for it
 (`ROADMAP.md`). A read takes fewer major faults than LMDB's at either value,
 0.78 and 0.81 against 0.84.
 
+Both RocksDB arms are here without a retired log kept to write over. The
+arms keep one, and run mix F faster for it ([the
+pairing](../bench/EVIDENCE.md#recycled-logs-under-a-memory-limit)).
+
 `sh bench/scripts/ooc.sh 268435456 --top 10000000 --bottom 10000000 --reps 3
 --arms supdb,lmdb-nordahead,rocksdb-tuned,rocksdb-tuned-lz4 --passes
 read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled`, and with
@@ -1564,53 +1082,44 @@ read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled`, and with
 
 ### Beside LMDB over random ids
 
-Over random 64-bit ids (`--keys ids`) every stride build declines, the
-block form serves, and the hot-raw policy is what is left for a skewed mix.
-
-At three million ids under 1.25 GiB every cell reads ahead of LMDB in every
-pair of both orders, 1.4x-13x.
-`pair.sh supdb lmdb-nordahead 3000000 --bound 1342177280` with the row's
-passes, `--keys ids --reps 3 --ops-div 10` at `aa1f2cb`.
-At ten million ids under 1.25 GiB the store reads ahead in every write mix
-1.9x-10x, D and E 2.0x-2.4x, the ordered load 1.3x and the shuffled load
-11x, threaded reads 1.34x-1.43x; and behind in the threaded scans after the
-mixes, 0.91x and 0.86x on two threads and 0.88x and 0.86x on three, and the
-three-thread scan pass, 0.95x and 0.94x.
-`pair.sh supdb lmdb-nordahead 10000000 --bound 1342177280 --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
---keys ids --reps 3 --ops-div 10` at `9bfc436`, both orders.
-Under 1 GiB: the ordered load 1.2x and the shuffled load 10x, reads
-2.7x-6.8x, scans 4.6x-8.2x, the scans after the mixes 2.6x-3.1x, the mixes
-2.1x-9.7x; the scrambled E 0.68x and 0.76x at 0.40 faults an operation.
-`pair.sh supdb lmdb-nordahead 10000000 --bound 1073741824` with the row's
-passes, `--keys ids --reps 2 --ops-div 10` at `b1ffdf6`.
-Under 1.5 GiB: ahead on the ordered and shuffled loads, threaded reads
-1.6x-2.0x, write mixes 2.3x-13x, D 1.4x and 2.6x, E 1.2x and 2.0x; behind
-in both orders on the one-thread scan pass, 0.28x and 0.54x, the threaded
-scans after the mixes, 0.64x-0.77x, and the scrambled C, 0.79x and 0.92x.
-`pair.sh supdb lmdb-nordahead 10000000 --bound 1610612736` with the row's
-passes, `--keys ids --reps 2 --ops-div 10` at `aa1f2cb`, both orders.
-On the lag sweep under 1 GiB the pass after the full rewrite reads 0.93x
-and 0.60x of LMDB's, after ten percent 1.35x and 0.91x, every other cell
-ahead in every pair.
-`pair.sh supdb lmdb-nordahead 10000000 --bound 1073741824 --passes load,lag
---keys ids --reps 2 --ops-div 10`, at `4fbfe69`.
+Over random 64-bit ids (`--keys ids`) no dense stride form can be built, so the
+block form serves, and hot partitions served raw are what is left for a skewed
+mix. The newest bounded rows of ids are those at `5488cd3`. Under 1.25 GiB at
+ten million ids they read the one-thread scan pass at 0.94x of LMDB's, the
+threaded scans after the mixes level, and every point read and mix ahead on
+average, C with adjacent hot keys behind in one round of three; at three million
+they read the pass after a full rewrite behind. The older row at `a728c4c`, of
+an older engine, has LMDB ahead in the one-thread reads and in both C. With a
+bound of 1.5 GiB, which no row holds, the one-thread scan pass read 0.28x and
+0.54x, the threaded scans after the mixes 0.64-0.77x and the scrambled C 0.79x
+and 0.92x. `pair.sh supdb lmdb-nordahead 10000000 --bound 1610612736 --passes
+$ROW --keys ids --reps 2 --ops-div 10`, swapped, at `aa1f2cb`.
 
 ### The buffered scrambled E beside LMDB in memory
 
-The buffered scrambled E at the small rungs is the cell under a comparator
-in the quick rows: the scans after the first are level with LMDB's, and the
-cell is the first scan's take-back of the upkeep and the commits.
+At the small sizes the cell is the first scan and the commits. The scans after the
+first are level with LMDB's, 1.00 ms against 1.05 for 1,585 of them at ten
+thousand keys. A commit takes 70-95 µs against 27-42, and the first scan 41-242
+against 2.4.
+`pair.sh supdb-ingest lmdb-nosync N --passes $ROW --reps 8`, at `16d68eb`.
 
-The scans after the first take 1.00 ms against LMDB's 1.05 for 1,585 scans
-at ten thousand keys; 4.4 and 4.1 against 4.2 and 4.5 at thirty thousand;
-17.0 and 15.1 against 18.4 and 16.2 at a hundred thousand; 52.9 and 48.8
-against 61.1 and 53.6 at three hundred thousand. Every commit takes 70-95
-µs against 27-42, and the first scan at ten thousand keys 41-242 µs
-(100-140 by the median) against LMDB's 2.4.
-`pair.sh SUPDB_MIX_KINDS=1 supdb-ingest lmdb-nosync N --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
---reps 8`, at `16d68eb`.
+### Bytes the device writes beside RocksDB
+
+The bytes the device wrote for a byte of keys and values given it, every
+commit durable, against RocksDB's tuned arm (`device_bytes_per_byte`,
+`bench/scripts/pair.sh supdb rocksdb-tuned SIZE --passes load,beside
+--reps 3`, at `ed701d3a`). A second sitting's figure is given where it
+differs.
+
+| Workload | Keys | Supdb | RocksDB |
+|---|---|---|---|
+| Every key updated once, in a random order (`beside-rewrite`) | 300K | 6.1 | 2.1 |
+| | 1M | 6.5 | 3.1 |
+| | 3M | 5.1 | 3.7 |
+| Loaded shuffled (`load-shuffled`) | 300K | 3.7 | 2.1 |
+| | 1M | 3.8 | 2.1 |
+| | 3M | 5.7 to 6.1 | 2.7 |
+| Loaded in order (`load`) | each | 1.4 | 2.1 |
 
 ## The build
 
@@ -1627,16 +1136,17 @@ thousand keys the two sittings are given apart:
 | Shuffled load | 0.81 | 0.84 | |
 | Point reads | 0.99 | 0.98 | 0.98 |
 | Scans | 0.91 | 0.91 | 0.89 |
-| Mix A, scrambled | 0.93 | 0.92 | 0.96 |
-| Mix B, scrambled | 0.92 | 0.90 | 0.95 |
-| Mix C, scrambled | 0.92 | 0.91 | 0.96 |
-| Mix D, scrambled | 0.90 | 0.89 | 0.90 |
-| Mix E, scrambled | 0.86 | 0.91 | 0.89 |
-| Mix F, scrambled | 0.87 | 0.83 | 0.85 |
+| Mix A | 0.93 | 0.92 | 0.96 |
+| Mix B | 0.92 | 0.90 | 0.95 |
+| Mix C | 0.92 | 0.91 | 0.96 |
+| Mix D | 0.90 | 0.89 | 0.90 |
+| Mix E | 0.86 | 0.91 | 0.89 |
+| Mix F | 0.87 | 0.83 | 0.85 |
 
 A hundred thousand keys' loads and mix E spread by a tenth between runs. Both
 builds are for the suite's machine level, so what the baseline level costs
-beside this is not in the table.
+beside this is not in the table. The second build turns link-time optimization
+off whole (`LTO=off`), where cargo's default still optimizes within a crate.
 
 Two builds of the suite at `1e3c10ca`, each linked in forty orders as
 `bench/scripts/duet.sh` links them, the second with
