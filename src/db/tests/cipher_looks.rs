@@ -3654,3 +3654,119 @@ fn a_failed_read_under_a_cipher_names_its_segments_id_and_no_key() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An open under a cipher lists what either slot holds, the older one's
+/// segments among it, whose files the last landing retired: with no file
+/// standing under one it is out of the store's table once the store is
+/// open, however often the store is opened, written and closed, and in a
+/// store kept in one file as in one of files.
+#[test]
+fn an_open_under_a_cipher_keeps_no_name_of_a_file_that_is_gone() {
+    for one_file in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-cipher-gone-{one_file}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = || Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(3)),
+            one_file,
+            l0_trigger: 1,
+            direct_ingest: false,
+            publish_in_background: false,
+            ..Options::default()
+        };
+        // The segments and the indexes the store's table names, and those
+        // that are its own.
+        let table = |db: &Db| {
+            let mut n = vault::names(db.vault.as_ref().unwrap().dir()).unwrap();
+            n.retain(|n| matches!(name_kind(n), Some((Named::Segment | Named::Index, _))));
+            n.sort_unstable();
+            n
+        };
+        let own = |db: &Db| {
+            let _op = db.op();
+            let mut n: Vec<String> = db.segs().iter().map(|s| s.name.clone()).collect();
+            n.extend(n.clone().iter().filter_map(|n| Db::ord_name_for(n)));
+            n.sort_unstable();
+            n
+        };
+        drop(Db::create(&dir, opts()).unwrap());
+        let mut last = Vec::new();
+        for round in 0..5u32 {
+            let mut db = Db::open(&dir, opts()).unwrap();
+            assert_eq!(table(&db), own(&db), "one_file {one_file}, open {round}");
+            for i in 0..200 {
+                db.put(format!("key-{i:04}").as_bytes(), &round.to_le_bytes());
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+            let now = own(&db);
+            assert!(
+                !now.is_empty() && last.iter().all(|n| !now.contains(n)),
+                "premise: every round retires the segments before it: {last:?}, {now:?}"
+            );
+            last = now;
+            db.close().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A promotion's old name and its new one are over one file, and the older
+/// slot holds the old one after a clean close: a reopen takes the name from
+/// the table and has no file to remove, so it neither walks the log ahead of
+/// a removal nor reads a key section for one.
+#[test]
+fn an_open_under_a_cipher_removes_nothing_for_a_name_a_promotion_replaced() {
+    for one_file in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-cipher-renamed-{one_file}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = || Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(3)),
+            one_file,
+            seal_bytes: 64 << 10,
+            partition_bytes: Some(64 << 10),
+            l0_trigger: 2,
+            direct_ingest: false,
+            publish_in_background: false,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts()).unwrap();
+        for i in 0..4000 {
+            db.put(format!("key-{i:06}").as_bytes(), &[7; 100]);
+            if i % 50 == 49 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert!(db.promotions().0 > 0, "premise: a promotion");
+        db.close().unwrap();
+        let db = Db::open(&dir, opts()).unwrap();
+        let mut live = {
+            let _op = db.op();
+            db.segs().iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+        };
+        let own = db.vault.as_ref().unwrap().dir();
+        let mut table = vault::names(&own).unwrap();
+        table.retain(|n| matches!(name_kind(n), Some((Named::Segment, _))));
+        table.sort_unstable();
+        live.sort_unstable();
+        assert_eq!(table, live, "one_file {one_file}: the names it holds");
+        assert_eq!(db.seal_waits().log_dry_walks, 0, "one_file {one_file}");
+        let size: u64 = live.iter().map(|n| vault::len(own.join(n)).unwrap()).sum();
+        let read = db.cipher_counts().unwrap().cache.fills * 4096;
+        assert!(
+            2 * read < size,
+            "one_file {one_file}: {read} bytes read at the open of {size}"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

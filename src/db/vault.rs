@@ -1877,6 +1877,9 @@ impl Vault {
     pub(crate) fn sweep_due(&self) -> bool {
         match *self {}
     }
+    pub(crate) fn name_alone(&self, _name: &str, _kept: &dyn Fn(&str) -> bool) -> bool {
+        match *self {}
+    }
     pub(crate) fn unmapped(&self, _mem: &Arc<Descriptor>) {
         match *self {}
     }
@@ -4456,6 +4459,20 @@ impl Vault {
     /// an open decides its refusals before it sweeps (`Db::open`).
     pub(crate) fn sweep_due(&self) -> bool {
         self.sweep_as(true).map_or(true, |n| n > 0)
+    }
+
+    /// Whether `name` goes from the table with no file under it: it has none,
+    /// or one that a name `kept` answers for is over too, as the name a
+    /// promotion replaced and the one it gave are.
+    pub(crate) fn name_alone(&self, name: &str, kept: &dyn Fn(&str) -> bool) -> bool {
+        let files = self.files();
+        let disk = files.get(name).and_then(|e| e.disk.as_ref());
+        if disk.is_some_and(|d| files.over(d).iter().any(|n| kept(n))) {
+            return true;
+        }
+        drop(files);
+        self.len(name)
+            .is_err_and(|e| e.kind() == ErrorKind::NotFound)
     }
 
     /// `sweep`, or with `dry` the count of what it would remove.

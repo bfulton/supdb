@@ -795,3 +795,8 @@ tests/data/door.txt	allow src/db.rs Db::checkpoint_to	0	1	the body of Db::checkp
 tests/data/couplings.txt	src/db.rs cipher test	140	143	cipher_looks: a read refused under a cipher names its segment by its id and by no key
 tests/data/couplings.txt	src/db.rs crypt test	87	89	cipher_looks: a read refused under a cipher names its segment by its id and by no key
 tests/data/couplings.txt	src/db.rs vault::tests test	53	54	cipher_looks: a read refused under a cipher names its segment by its id and by no key
+tests/data/couplings.txt	src/db.rs cipher test	143	152	cipher_looks: an open under a cipher takes from its table the names of files that are gone and the names a promotion replaced, held to the table and to what the open read
+tests/data/couplings.txt	src/db.rs crypt test	89	93	cipher_looks: an open under a cipher takes from its table the names of files that are gone and the names a promotion replaced, held to the table and to what the open read
+tests/data/couplings.txt	src/db.rs vault (field or module word) test	1	3	cipher_looks: an open under a cipher takes from its table the names of files that are gone and the names a promotion replaced, held to the table and to what the open read
+tests/data/couplings.txt	src/db.rs vault::tests test	54	56	cipher_looks: an open under a cipher takes from its table the names of files that are gone and the names a promotion replaced, held to the table and to what the open read
+tests/data/couplings.txt	src/db.rs vault/pager method code	31	32	the open asks the vault whether a name it finds takes a file with it (Vault::name_alone), before it checks the store for a removal

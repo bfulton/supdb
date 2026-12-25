@@ -1671,6 +1671,17 @@ impl Db {
         // and the ranges' are none of theirs.
         let sweeps = held.as_ref().is_some_and(|h| h.vault().sweep_due());
         let named = Among::of(&live);
+        // Under a cipher the listing has every name a slot holds, the older
+        // one's among them: names of files the last landing retired, and the
+        // names a promotion replaced, over files the slot taken names by
+        // others. Such a name takes no file with it, and is no reason to
+        // check the store or to walk its log ahead of a removal.
+        let alone = |n: &str| {
+            held.as_ref()
+                .is_some_and(|h| h.vault().name_alone(n, &|n| named.has(n)))
+        };
+        let (on_disk, retired): (Vec<String>, Vec<String>) =
+            on_disk.into_iter().partition(|n| named.has(n) || !alone(n));
         // The ordered indexes and the form files the slot's segments claim:
         // any other goes, as a temp name does (below).
         let claimed: std::collections::HashSet<String> = live
@@ -1680,7 +1691,7 @@ impl Db {
             .collect();
         let goes = |n: &str| match name_kind(n) {
             Some((Named::Temp, _)) => true,
-            Some((Named::Index | Named::Form, _)) => !claimed.contains(n),
+            Some((Named::Index | Named::Form, _)) => !claimed.contains(n) && !alone(n),
             _ => false,
         };
         let acts = marked
@@ -1981,6 +1992,10 @@ impl Db {
             if let Some(h) = &held {
                 h.vault().sweep()?;
             }
+        }
+        // The names alone, which the store's table would hold until it closes.
+        for name in &retired {
+            let _ = vault::remove_file(dir.join(name));
         }
         for name in stray {
             let _ = vault::remove_file(dir.join(name));
@@ -2629,6 +2644,10 @@ impl Db {
                 vault::remove_file(dir.join(ord))?;
                 seg = read(None)?;
             }
+            // The greatest key, which the store counts from: one that does
+            // not read refuses the open, whatever checks it was opened on.
+            // Learned here, where the chunk that holds it was just read.
+            seg.learn_last()?;
             // A partition the slot says nothing of may be one an older
             // release promoted from a piece holding a delete with no value
             // after it (`MANIFEST_CLEAN`): its records walked once, here.
@@ -2655,11 +2674,6 @@ impl Db {
             segs.push(seg);
             bare_walked += u64::from(bare.is_some());
             bare_found += u64::from(bare == Some(true));
-        }
-        // The greatest key of each, which the store counts from: one that
-        // does not read refuses the open, whatever checks it was opened on.
-        for s in segs.iter_mut() {
-            s.learn_last()?;
         }
         // The log is replayed and every segment open, so nothing of what the
         // store holds is refused from here: the free room of its data file

@@ -105,6 +105,14 @@ src/db.rs	Wal::write_sealed	vault::under	code	1	S6	the place in the sealed log a
 src/db.rs	a_failed_read_under_a_cipher_names_its_segments_id_and_no_key	cipher	test	3	stays	cipher_looks: a read that a segment refuses under a cipher names it by its id and by no key, over the stand-in that changes bytes behind their tag
 src/db.rs	a_failed_read_under_a_cipher_names_its_segments_id_and_no_key	crypt	test	2	stays	cipher_looks: a read that a segment refuses under a cipher names it by its id and by no key, over the stand-in that changes bytes behind their tag
 src/db.rs	a_failed_read_under_a_cipher_names_its_segments_id_and_no_key	vault::tests	test	2	stays	cipher_looks: a read that a segment refuses under a cipher names it by its id and by no key, over the stand-in that changes bytes behind their tag
+src/db.rs	an_open_under_a_cipher_keeps_no_name_of_a_file_that_is_gone	cipher	test	4	stays	cipher_looks: the names the store's table holds after an open, held to the segments and indexes that are its own
+src/db.rs	an_open_under_a_cipher_keeps_no_name_of_a_file_that_is_gone	crypt	test	2	stays	cipher_looks: the names the store's table holds after an open, held to the segments and indexes that are its own
+src/db.rs	an_open_under_a_cipher_keeps_no_name_of_a_file_that_is_gone	vault (field or module word)	test	1	stays	cipher_looks: the names the store's table holds after an open, held to the segments and indexes that are its own
+src/db.rs	an_open_under_a_cipher_keeps_no_name_of_a_file_that_is_gone	vault::tests	test	1	stays	cipher_looks: the names the store's table holds after an open, held to the segments and indexes that are its own
+src/db.rs	an_open_under_a_cipher_removes_nothing_for_a_name_a_promotion_replaced	cipher	test	5	stays	cipher_looks: an open over a slot that holds a promotion's old name, held to the chunks the cache read and to the names of the store's table
+src/db.rs	an_open_under_a_cipher_removes_nothing_for_a_name_a_promotion_replaced	crypt	test	2	stays	cipher_looks: an open over a slot that holds a promotion's old name, held to the chunks the cache read and to the names of the store's table
+src/db.rs	an_open_under_a_cipher_removes_nothing_for_a_name_a_promotion_replaced	vault (field or module word)	test	1	stays	cipher_looks: an open over a slot that holds a promotion's old name, held to the chunks the cache read and to the names of the store's table
+src/db.rs	an_open_under_a_cipher_removes_nothing_for_a_name_a_promotion_replaced	vault::tests	test	1	stays	cipher_looks: an open over a slot that holds a promotion's old name, held to the chunks the cache read and to the names of the store's table
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	cipher	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	sealed log/manifest	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	vault/pager method	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
@@ -151,7 +159,7 @@ src/db.rs	Db::open	dirkey	code	3	stays	the open names the mode; S5 takes one cip
 src/db.rs	Db::open	paged	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	pager	code	6	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	vault (field or module word)	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
-src/db.rs	Db::open	vault/pager method	code	8	stays	the open names the mode; S5 takes one cipher token (cipher_controller call); and asks the vault whether its sweep is due before it decides its refusals (Vault::sweep_due)
+src/db.rs	Db::open	vault/pager method	code	9	stays	the open names the mode; S5 takes one cipher token (cipher_controller call); and asks the vault whether its sweep is due before it decides its refusals (Vault::sweep_due); and whether a name it finds takes a file with it (Vault::name_alone)
 src/db.rs	Db::open	vault::Held	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	vault::fitted	code	1	stays	the open gives its listing the slot's name for each segment the directory holds under a shorter one, a name past what a directory takes, before any check or sweep reads the listing
 src/db.rs	Db::open	vault::Vault	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
