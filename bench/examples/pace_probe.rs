@@ -7,7 +7,8 @@
 //! commits were held, the most of that at any commit past a quarter of the
 //! burst's time so far, and the first scan after it.
 //!
-//! `random` and `alike`: the keys written three times over in a shuffled order
+//! `random` and `alike`: the keys written three times over in a shuffled order,
+//! or with `-ordered` after the name in the keys' own,
 //! beside a handle that scans without a pause, 200,000 entries from the start
 //! over values that do not compress, or 500 from a random key over values all
 //! alike. The time in all, the longest commit, how long the commits were held
@@ -15,7 +16,7 @@
 //! second after the first time over. A bound on memory is the caller's to set
 //! around it.
 //!
-//!     pace_probe KEYS burst|random|alike DIR
+//!     pace_probe KEYS burst|random|alike|random-ordered|alike-ordered DIR
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 use supdb::{Db, Options};
@@ -94,7 +95,7 @@ fn burst(db: &mut Db, keys: u64) {
     }
 }
 
-fn beside(db: &mut Db, keys: u64, random: bool) {
+fn beside(db: &mut Db, keys: u64, random: bool, ordered: bool) {
     let r = db.reader().unwrap();
     let (stop, seen) = (AtomicBool::new(false), AtomicU64::new(0));
     let (stop, seen) = (&stop, &seen);
@@ -115,7 +116,12 @@ fn beside(db: &mut Db, keys: u64, random: bool) {
         let mut v = Value([7; 100], random.then_some(1));
         let (t, mut longest, mut first) = (Instant::now(), 0f64, (0f64, 0));
         for i in 0..keys * 3 {
-            db.put(&shuffled(i, keys), v.next());
+            let k = if ordered {
+                key(i % keys)
+            } else {
+                shuffled(i, keys)
+            };
+            db.put(&k, v.next());
             if i % BATCH == BATCH - 1 {
                 let c = Instant::now();
                 db.commit().unwrap();
@@ -147,9 +153,11 @@ fn main() {
     let mut db = Db::create(dir, Options::default()).unwrap();
     match a[2].as_str() {
         "burst" => burst(&mut db, keys),
-        "random" => beside(&mut db, keys, true),
-        "alike" => beside(&mut db, keys, false),
-        other => panic!("{other}: burst, random or alike"),
+        "random" => beside(&mut db, keys, true, false),
+        "alike" => beside(&mut db, keys, false, false),
+        "random-ordered" => beside(&mut db, keys, true, true),
+        "alike-ordered" => beside(&mut db, keys, false, true),
+        other => panic!("{other}: no such shape"),
     }
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();

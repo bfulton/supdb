@@ -1149,10 +1149,13 @@ A burst over one, ten and a hundred percent of three million keys, behind
 the writer's own scans, is held for up to 0.40, 0.16 and 1.7 s where nothing
 bounds it, and at any of its commits for at most 0.54 s past a quarter of its
 time so far, so the bound lets none of them go: the first scan after the
-full rewrite takes at most 2.1 ms with it and without.
-`pace_probe 3000000 burst DIR` in `bench/`, three runs a side by turns, the
-bound's side at the commit that adds the probe and the other at `92d8ef64d`
-with the probe laid in.
+full rewrite takes at most 2.1 ms with it and without. At ten million keys the
+bursts are held for up to 0.79, 1.0 and 3.7 s, and at most 0.58 s past the
+quarter: what comes back grows with the burst's time, so the second does not
+have to.
+`pace_probe 3000000 burst DIR` in `bench/`, and 10000000, three runs a side by turns, the
+bound's side at `47cfe35c6` and the other at `92d8ef64d` with the probe laid
+in.
 
 Beside a handle that scans without a pause no burst ends. Three shuffled
 passes over three million keys under a memory limit of 1,024 MiB, no memory
@@ -1170,8 +1173,16 @@ and gives it up for the compact form early in the load:
 
 The bound is bought with those scans: where they are short and at random
 places they read about a third of what they did, by the medians.
-`pace_probe 3000000 random DIR` and `alike`, the same commits, each run in a
-memory group of its own.
+
+Over the same passes in the keys' own order the pace holds the commits for
+about 2 s in all three, and the bound costs and buys nothing: 8.3-11.1 s with it
+against 9.0-9.6 at `92d8ef64d` and 9.3-9.8 at `eee5b8bca` where the values do
+not compress, two runs a side, and 10.2-17.9 against 9.6-13.7 and 11.0-11.4
+where they are all alike, nine runs a side and two at `eee5b8bca`, medians 10.9
+and 10.4 s; the scans read 176-187 million entries/s against 188-223 and
+158-167, and 6.7-14.7 against 6.9-12.0 and 6.2-7.9.
+`pace_probe 3000000 random DIR`, `alike`, `random-ordered` and
+`alike-ordered`, the same commits, each run in a memory group of its own.
 
 At three million keys under 1.25 GiB the full rewrite's pass reads 3.29x
 and 2.43x, after ten percent 1.02x and 1.41x, after one percent 1.20x and

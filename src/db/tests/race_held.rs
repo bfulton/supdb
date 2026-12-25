@@ -665,8 +665,9 @@ fn a_writer_that_never_pauses_is_held_for_a_part_of_the_time() {
     assert!(share < u64::from(batch), "the premise: {share}");
     // A wait with no end is given one, past which the test fails.
     let over = shared.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(30));
+    let (ends, ended) = std::sync::mpsc::channel::<()>();
+    let end = std::thread::spawn(move || {
+        let _ = ended.recv_timeout(std::time::Duration::from_secs(30));
         Db::set_hold_bit(&over.upkeep_hold_at, 1, false);
     });
     let t = std::time::Instant::now();
@@ -708,6 +709,8 @@ fn a_writer_that_never_pauses_is_held_for_a_part_of_the_time() {
     assert!(held() > at, "no commit waits again");
     db.hold_upkeep_pass(false);
     assert_eq!(whole_count(&h, b'd'), (KEYS, 2 * batch));
+    drop(ends);
+    end.join().unwrap();
     drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);

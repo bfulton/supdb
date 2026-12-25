@@ -1739,10 +1739,7 @@ pub struct Options {
     /// at most four of these once it has waited fifty milliseconds. In all
     /// the commits are held for one second and a quarter of the time and no
     /// more, so that a writer beside a handle that never stops scanning is
-    /// not held for as long as the thread files: three passes over three
-    /// million keys under 1,024 MiB take 20-21 s where they took 69-114, and
-    /// where the values are all alike 25-56 s for 41-120, the scans beside
-    /// them then reading 5-6 million entries/s for 8-19. A syncing commit
+    /// not held for as long as the thread files. A syncing commit
     /// lends every batch, since the thread works through the
     /// fsync, and nothing bounded how far it trailed, so the first scan
     /// after the lag sweep's full rewrite at three million keys met the
