@@ -162,13 +162,10 @@
 //!
 //! It is a companion file rather than a region of the segment because that
 //! leaves the segment format, and the browser reader over it, untouched. It
-//! is written before its segment is renamed into place and is required to
-//! exist, so a segment a reader can see always has one. There is no fallback
-//! to the old seek: a companion missing or failing its checksum fails the
-//! open, which is what every other structure in this format does with
-//! damage. A fallback would be the slow path taken silently, and a check
-//! that reports a verdict it has not earned is how every gate here has
-//! broken.
+//! is written before its segment is renamed into place, so a segment a
+//! reader can see always has one. It is a function of its segment: where it
+//! is missing or fails its checksum, the open makes it again from the
+//! segment, and no read goes on without it.
 
 use crate::block::crc32;
 use crate::bytes::{Bytes, MmapBytes};

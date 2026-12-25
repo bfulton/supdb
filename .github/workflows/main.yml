@@ -63,8 +63,8 @@ jobs:
     # orderings that ARM's weaker model does not.
     #
     # macOS is here because the tree carries `cfg(target_os = "linux")`
-    # guards -- the I/O priority path in `src/db.rs` -- whose other side
-    # nothing else compiles, and because the mapped read path runs over a
+    # guards -- the I/O priority path in `src/db/modes.rs` -- whose other
+    # side nothing else runs, and because the mapped read path runs over a
     # second kernel's mmap. A path only one arm exercises is a path nothing
     # tests. macos-latest is arm64, and a public repository pays nothing
     # for it.

@@ -105,7 +105,7 @@ SPREAD = 0.004
 
 # The passes a duet can time, in the order they are run.
 PASSES = (
-    "scan lag scan-threaded scan-mixed read mixes beside mixes-scrambled load load-put recover multi"
+    "scan lag scan-threaded scan-mixed read read-absent mixes beside mixes-scrambled load load-put recover multi"
 ).split()
 # The suite's others (`Passes::NAMES`, src/run.rs), each with why not.
 # `threads-held` is no name of a pass: it is the threaded mixes a row runs for
@@ -114,6 +114,8 @@ UNTIMED = {
     "read-cold": "it holds the machine to be steady",
     "read-threaded": "its threads contend across cores, and a duet has one",
     "mixes-threaded": "its threads contend across cores, and a duet has one",
+    "memory": "it reads bytes held, and no rate",
+    "beside-paced": "its writer keeps to a clock, whatever its engine could take",
     "ycsb": "its workloads that write sync at each one, which is the device's rate",
 }
 RATE = re.compile(r"(entries|reads|ops|updates)_per_s")
@@ -954,14 +956,21 @@ def self_test():
         rs = f.read()
     names = re.search(r"pub const NAMES: \[&'static str; \d+\] = \[(.*?)\];", rs, re.S).group(1)
     names = [n.strip() for n in names.split(",") if n.strip()]
-    names = [n[1:-1] if n[0] == '"' else re.search(rf'pub const {n}: &str = "(.*?)";', rs).group(1) for n in names]
+
+    def constant(name):
+        # A name of run.rs's own, or of the module it is taken from.
+        module, _, name = name.rpartition("::")
+        with open(beside(f"../src/{module or 'run'}.rs")) as f:
+            return re.search(rf'pub const {name}: &str = "(.*?)";', f.read()).group(1)
+
+    names = [n[1:-1] if n[0] == '"' else constant(n) for n in names]
     assert not set(PASSES) & set(UNTIMED)
     # How a row says it has no value for a cell, as `LEFT_OUT` reads it.
-    assert '"{SNAPSHOT_HOLD} {q} at {size}, rep {rep}"' in rs and '"{cell}: {why}"' in rs
+    assert '"{SNAPSHOT_HOLD} {q}"' in rs and '"{cell} at {size}, rep {rep}: {why}"' in rs
     assert LEFT_OUT.match(f"{kept} at 10000, rep 1: the snapshot kept less than nothing")[1] == kept
     assert sorted(names) == sorted([*PASSES, *UNTIMED]), f"the suite's passes and the duet's: {names}"
     with open(beside("../src/engines.rs")) as f:
-        assert {"supdb", "supdb-ingest", "supdb-heldnoframes"} <= set(roster(f.read()))
+        assert {"supdb", "supdb-nosync", "supdb-ingest", "supdb-heldnoframes"} <= set(roster(f.read()))
     try:
         roster("no roster")
         raise AssertionError("a source with no roster was read as one")
@@ -1127,6 +1136,14 @@ def self_test():
         for side, name in enumerate(("base", "head")):
             code, said = go(a, b, "supdb:lag:10000", sample=lacking(range(40), lambda i: side))
             assert code == 2 and f"perf: the {name} alone has no value, run after run: supdb:lag:10000 {kept}" in said, said
+        # Twice the bytes is a loss, by the runs that have them where every
+        # other lacks them too, on either side by turns.
+        for sample, bins in (
+            (run, [stand_in(f"held{v}", 100, held=v) for v in (1.0, 2.0)]),
+            (lambda *of: {"scan entries_per_s": [0.0], kept: LeftOut(of[3] // 2 % 2) if of[3] % 2 else [-0.5]}, (a, b)),
+        ):
+            code, said = go(*bins, "supdb:lag:10000", sample=sample)
+            assert code == 1 and f"SLOWER supdb:lag:10000 {kept}" in said, said
         # Twice the time is a loss, where twice a rate is a gain.
         said = {}
         for q in ("open_ms", "entries_per_s"):
