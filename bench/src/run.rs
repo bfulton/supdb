@@ -4215,14 +4215,30 @@ fn read_phase_w<const N: usize>(
     let mut kb = [0u8; N];
     let mut g = KeyGen::new(KeyDist::Uniform, size, READ_SEED);
     let mut bytes = 0u64;
+    if let Ok(us) = std::env::var("BENCH_LATE") {
+        std::thread::sleep(std::time::Duration::from_micros(us.parse().unwrap()));
+    }
+    let parts = std::env::var_os("BENCH_LAYOUT").is_some();
+    let mut part = Vec::with_capacity(64);
     crate::layout::look("before");
     let c0 = counting.begin();
     phase_mark(arm, "read", "start");
     let t = now();
     let reads = stretch(t, reads, min, |_, n| {
-        for _ in 0..n {
-            km.key_into(g.next(), &mut kb);
-            bytes += e.get(&kb)? as u64;
+        let mut left = n;
+        while left > 0 {
+            let now = if parts { left.min(15_000) } else { left };
+            if parts && part.len() < 64 && now == 15_000 {
+                part.push(thread_cpu_us());
+            }
+            for _ in 0..now {
+                km.key_into(g.next(), &mut kb);
+                bytes += e.get(&kb)? as u64;
+            }
+            left -= now;
+        }
+        if parts && part.len() < 64 {
+            part.push(thread_cpu_us());
         }
         Ok(())
     })?;
@@ -4232,6 +4248,12 @@ fn read_phase_w<const N: usize>(
     crate::layout::look("after");
     if std::env::var_os("BENCH_LAYOUT").is_some() {
         eprintln!("layout rate {:.0}", reads as f64 / read_s);
+        let each: Vec<String> = part
+            .windows(2)
+            .take(20)
+            .map(|w| (w[1] - w[0]).to_string())
+            .collect();
+        eprintln!("layout parts {}", each.join(","));
     }
     answered(arm, size, "read", bytes, reads * value_size as u64)?;
     zpages_refusal(arm, size, ZStage::Read, e.zpages_state())?;

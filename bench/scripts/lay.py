@@ -94,6 +94,8 @@ def go(bins, wakes, mode, test, cpu, i, key):
             env.update(TMPDIR=os.path.join(d, "tmp"), BENCH_DUET_RUN=str(i), PROBE_WAKE=wakes[side], BENCH_LAYOUT="tasks")
             if mode == "jit":
                 env["BENCH_JITTER"] = str(random.Random(f"{i} {side}").randrange(20000))
+            if mode == "late" and side == 1:
+                env["BENCH_LATE"] = "10000"
             if mode != "solo":
                 if traced:
                     env["BENCH_MARK"] = T + "trace_marker"
@@ -121,6 +123,7 @@ def go(bins, wakes, mode, test, cpu, i, key):
             err = open(os.path.join(d, "err"), errors="replace").read()
             rates = [float(x) for x in re.findall(r"^layout rate (\S+)", err, re.M)]
             if rates: q["rate0"], q["rate1"] = rates[0], rates[-1]
+            q["parts"] = [[int(x) for x in l.split(",")] for l in re.findall(r"^layout parts (\S+)", err, re.M)][-1]
             t = {}
             for w, c, run, wait, turns, u, s, f in re.findall(r"^layout (before|after) task (\S+) sched (\d+) (\d+) (\d+) utime (\S+) stime (\S+) minflt (\S+)", err, re.M):
                 t.setdefault((w, c), []).append((int(run), int(wait), int(turns), int(u), int(s), int(f)))
@@ -139,17 +142,21 @@ for i in range(runs):
     for p in pairs:
         name, sides, mode, *test = p.split(":")
         a, b = sides.split(",")
-        dirs = {"b": base, "h": head}
+        dirs = {"b": base, "h": head, **dict(x.split("=") for x in os.environ.get("LAY_DIRS", "").split())}
         r = go([dirs[a[0]], dirs[b[0]]], [a[1:] or "0", b[1:] or "0"], mode, ":".join(test) or "supdb-ingest:read:300000", cpu, i, p)
         all_[p].append(r)
 for p, rs in all_.items():
     print("pair", p, "runs", len(rs))
     for q in sorted(rs[0][0]):
-        if q in ("tasks", "load") or not (q.startswith("rate") or duet.judged(q)): continue
+        if q in ("tasks", "load", "parts") or not (q.startswith("rate") or duet.judged(q)): continue
         x = [math.log(r[1][q] / r[0][q]) * (-1 if duet.lower(q) else 1) for r in rs if r[0].get(q) and r[1].get(q)]
         if len(x) < 3: continue
         m, e = st.mean(x), st.stdev(x) / len(x) ** 0.5
         print(f"  {q:34} {100*m:+6.2f} +- {100*e:4.2f}  median {100*st.median(x):+6.2f}  even {100*st.mean(x[::2]):+5.2f} odd {100*st.mean(x[1::2]):+5.2f} place0 {100*st.mean([v for k, v in enumerate(x) if k//2%2==0]):+5.2f} place1 {100*st.mean([v for k, v in enumerate(x) if k//2%2]):+5.2f}")
+    print("  absolute rate1, medians", [round(st.median(r[s]["rate1"] for r in rs)) for s in (0, 1)], "mean of logs", [round(100 * st.mean(math.log(r[s]["rate1"]) for r in rs), 2) for s in (0, 1)])
+    k = min(len(r[s]["parts"]) for r in rs for s in (0, 1))
+    print("  cpu a part of 15000 reads, head over base in percent", [round(100 * st.mean(math.log(r[1]["parts"][i] / r[0]["parts"][i]) for r in rs), 1) for i in range(k)])
+    print("  cpu_us a part, base", [round(st.mean(r[0]["parts"][i] for r in rs)) for i in range(k)])
     for what in ("load", "tasks"):
         for side in (0, 1):
             for c in rs[0][side][what]:
