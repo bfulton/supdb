@@ -4218,6 +4218,14 @@ fn read_phase_w<const N: usize>(
     if let Ok(us) = std::env::var("BENCH_LATE") {
         std::thread::sleep(std::time::Duration::from_micros(us.parse().unwrap()));
     }
+    if std::env::var_os("BENCH_WARM").is_some() {
+        phase_mark(arm, "read", "start");
+        let mut g = KeyGen::new(KeyDist::Uniform, size, READ_SEED ^ 1);
+        for _ in 0..size {
+            km.key_into(g.next(), &mut kb);
+            std::hint::black_box(e.get(&kb)?);
+        }
+    }
     let parts = std::env::var_os("BENCH_LAYOUT").is_some();
     let mut part = Vec::with_capacity(64);
     crate::layout::look("before");
