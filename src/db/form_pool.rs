@@ -16,7 +16,8 @@
 //! `warm`, whose pages are resident, the last given back taken first, and
 //! `cold`, whose pages the kernel has. What lay at the bottom of `warm`
 //! untouched since the last two looks is what `look` gives back, a share at
-//! a time, and `release` gives back all of it.
+//! a time; `release` gives back all that is idle, and `release_most` as much
+//! as a store is over by, the longest idle first.
 //!
 //! A buffer too small for a block has a part of one: a slab is a block of
 //! one of `SLABS` cut into parts of one of `PARTS`, and a block nobody has
@@ -123,6 +124,14 @@ pub(super) struct Class {
     warm: AtomicUsize,
 }
 
+/// The looks a class's blocks have been left alone over.
+#[derive(Clone, Copy)]
+pub(super) enum Looks {
+    Two,
+    One,
+    None,
+}
+
 impl Class {
     pub(super) fn new() -> Class {
         Class {
@@ -192,19 +201,27 @@ impl Class {
         out
     }
 
-    /// The warm blocks longest idle, `most` of them, as `idle` answers some.
-    pub(super) fn all(&self, most: usize) -> Vec<usize> {
+    /// The warm blocks longest idle, `most` of them, as `idle` answers some: of
+    /// those nobody has asked for since the look before the last (`Two`) or
+    /// since the last (`One`), or of all.
+    pub(super) fn oldest(&self, unasked: Looks, most: usize) -> Vec<usize> {
         let mut out = Vec::with_capacity(most);
         self.with(|f| {
-            let n = f.warm.len().min(most);
+            let due = match unasked {
+                Looks::Two => f.low.min(f.was),
+                Looks::One => f.low,
+                Looks::None => f.warm.len(),
+            };
+            let n = due.min(most);
             out.extend(f.warm.drain(..n));
-            f.low = f.warm.len();
-            f.was = 0;
+            // They were the bottom of what either mark is of.
+            f.low = f.low.saturating_sub(n);
+            f.was = f.was.saturating_sub(n);
         });
         out
     }
 
-    /// The pages of `idle`, blocks of `size` bytes `idle` or `all` took off
+    /// The pages of `idle`, blocks of `size` bytes `idle` or `oldest` took off
     /// the stacks, given back by `pages`, which has them as ranges, neighbours
     /// in one, and answers the places of those the kernel left; and the blocks
     /// free again after: with their pages, the first to be given at a later
@@ -636,30 +653,34 @@ impl FormPool {
 
     /// Every idle block's pages given back.
     pub(super) fn release(&self) -> usize {
-        self.release_beside(|| ())
+        self.release_most(self.idle_bytes(), || ())
     }
 
-    /// `release`, `GIVE_MOST` at a time, with `beside` called after each: the
-    /// whole of a store's idle blocks takes the kernel a tenth of a second
-    /// and more, and the thread that gives them has other work that waits.
-    pub(super) fn release_beside(&self, mut beside: impl FnMut()) -> usize {
+    /// The pages of `most` bytes of the idle blocks given back, and of no
+    /// more than the last of them is over: the blocks longest idle first by
+    /// the looks, and of one age the longest blocks, which are the fewest
+    /// ranges. They go `GIVE_MOST` at a time, with `beside` called after
+    /// each: a store's idle blocks take the kernel a tenth of a second and
+    /// more, and the thread that gives them has other work that waits.
+    pub(super) fn release_most(&self, most: usize, mut beside: impl FnMut()) -> usize {
         if self.left_to_parent() {
             return 0;
         }
-        let mut bytes = 0;
-        for (k, &size) in self.classes.iter().zip(&SIZES) {
-            // What was idle as the class's turn came: blocks come back
-            // meanwhile, and are the next release's.
-            let mut due = k.warm.load(AtomicOrdering::Relaxed);
-            while due > 0 {
-                let n = due.min(GIVE_MOST / size);
-                let idle = k.all(n);
-                if idle.is_empty() {
-                    break;
+        // What the kernel leaves is counted off as what it takes is, or the
+        // blocks it leaves would be asked of it without an end.
+        let (mut left, mut bytes) = (most, 0);
+        for unasked in [Looks::Two, Looks::One, Looks::None] {
+            for (k, &size) in self.classes.iter().zip(&SIZES).rev() {
+                while left > 0 {
+                    let n = left.div_ceil(size).min(GIVE_MOST / size);
+                    let idle = k.oldest(unasked, n);
+                    if idle.is_empty() {
+                        break;
+                    }
+                    left = left.saturating_sub(idle.len() * size);
+                    bytes += self.give(k, size, idle);
+                    beside();
                 }
-                due -= n;
-                bytes += self.give(k, size, idle);
-                beside();
             }
         }
         bytes
@@ -698,7 +719,7 @@ impl FormPool {
                 .div_ceil(size)
                 .min(k.warm.load(AtomicOrdering::Relaxed));
             if n > 0 {
-                gave += self.give(k, size, k.all(n));
+                gave += self.give(k, size, k.oldest(Looks::None, n));
             }
             if gave >= most {
                 break;
@@ -1278,6 +1299,52 @@ mod tests {
         assert_eq!((p.paged_bytes(), p.resident_bytes()), (0, 0));
     }
 
+    /// A release of so many bytes takes the blocks longest idle, by the looks,
+    /// and of one age the longest blocks; those it leaves keep the age they
+    /// have, so that the look after takes them as if there had been none.
+    #[test]
+    fn a_release_of_some_takes_the_longest_idle_first() {
+        let pool = Some(FormPool::new());
+        let p = pool.as_deref().unwrap();
+        const KB: usize = 1 << 10;
+        let (old, mid, new) = (16 * KB, 32 * KB, 64 * KB);
+        if !old.is_multiple_of(p.page) {
+            return;
+        }
+        let idle = |size| {
+            p.classes[class_of(size).unwrap()]
+                .warm
+                .load(AtomicOrdering::Relaxed)
+        };
+        let has = || [idle(old), idle(mid), idle(new), idle(2 * new)];
+        // Four blocks of each, left alone over two looks, one and none.
+        let (a, b, c, d) = (
+            blocks(&pool, 4, old),
+            blocks(&pool, 4, mid),
+            blocks(&pool, 4, new),
+            blocks(&pool, 4, 2 * new),
+        );
+        drop(a);
+        assert_eq!(p.look(), 0);
+        drop(b);
+        assert_eq!(p.look(), 0);
+        drop((c, d));
+        assert_eq!(has(), [4; 4], "premise");
+        let mut beside = 0;
+        assert_eq!(p.release_most(0, || beside += 1), 0);
+        assert_eq!(p.release_most(2 * old, || beside += 1), 2 * old);
+        assert_eq!((has(), beside), ([2, 4, 4, 4], 1), "the oldest");
+        // A byte past a block is the next one's whole.
+        assert_eq!(p.release_most(2 * old + 1, || ()), 2 * old + mid);
+        assert_eq!(has(), [0, 3, 4, 4], "then those of one look");
+        assert_eq!(p.release_most(3 * mid + 2 * new, || ()), 3 * mid + 2 * new);
+        assert_eq!(has(), [0, 0, 4, 3], "the longest of an age first");
+        assert_eq!((p.look(), p.release_most(new, || ())), (0, 2 * new));
+        assert_eq!(p.look(), 0, "one look old");
+        assert_eq!(p.look(), 4 * new + 2 * 2 * new, "their age is their own");
+        assert_eq!(has(), [0; 4]);
+    }
+
     /// Idle blocks with others in use between them go back in one call, each a
     /// range of it, and none by a call of its own.
     #[cfg(all(target_os = "linux", not(supdb_emulated)))]
@@ -1285,7 +1352,7 @@ mod tests {
     fn a_release_names_every_idle_block_in_one_call() {
         let pool = Some(FormPool::new());
         let p = pool.as_deref().unwrap();
-        if !SIZES[0].is_multiple_of(p.page) || !blocks::kernel_at_least(6, 15) {
+        if !SIZES[0].is_multiple_of(p.page) || !blocks::many_go_at_once() {
             return;
         }
         const SIZE: usize = 64 << 10;

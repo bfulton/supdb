@@ -1635,9 +1635,9 @@ pub(super) struct Shared {
     /// for but what turnover lets stand (`Trim::rest`); or that of a store about to go quiet, whose freed memory
     /// nothing is about to take again (`TrimFor`).
     pub(super) trim_for_room: std::sync::atomic::AtomicBool,
-    /// The forms' pool's idle blocks alone asked back
-    /// (`Shared::idle_for_room`), with no look at the allocator.
-    pub(super) idle_wanted: std::sync::atomic::AtomicBool,
+    /// The bytes of the forms' pool's idle blocks asked back by the last
+    /// reading (`Shared::idle_for_room`), with no look at the allocator.
+    pub(super) idle_wanted: AtomicUsize,
     pub(super) trim_for_quiet: std::sync::atomic::AtomicBool,
     /// The bytes of forms the callers' handles left as they went
     /// (`Reader::leave_forms`) since the segment work last looked at what
@@ -2133,14 +2133,15 @@ impl Trim {
 /// the whole pages inside every free chunk of every arena, not only a
 /// heap's top.
 ///
-/// What the forms' pool holds idle goes first, all of it, where the trim is
-/// not the stride's: the forms were given up, the store is short, or it has
-/// gone quiet.
+/// What the forms' pool holds idle goes first, all of it, where the forms
+/// were given up or the store has gone quiet. For a room that fell short it
+/// is asked by what the reading left (`Shared::idle_for_room`), and a
+/// stride's frees take none.
 pub(super) fn trim_free_memory(shared: &Shared, stride: usize, of: TrimFor) {
     let t = std::time::Instant::now();
-    if of != TrimFor::Stride {
+    if of == TrimFor::Quiet {
         if let Some(pool) = shared.own().formed() {
-            pool.release_beside(|| shared.free_given());
+            pool.release_most(pool.idle_bytes(), || shared.free_given());
         }
     }
     let read = || {
@@ -2253,9 +2254,10 @@ pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, s
         let refills = taken(&shared.trim_refills);
         let quiet = taken(&shared.trim_for_quiet) || refills;
         shared.free_given();
-        if shared.idle_wanted.swap(false, AtomicOrdering::AcqRel) {
+        let over = shared.idle_wanted.swap(0, AtomicOrdering::AcqRel);
+        if over > 0 {
             if let Some(pool) = shared.own().formed() {
-                pool.release_beside(|| shared.free_given());
+                pool.release_most(over, || shared.free_given());
             }
         }
         if looks {
@@ -3510,6 +3512,16 @@ pub(super) const PANIC_AHEAD: u8 = 4;
 /// the pool's look.
 pub(super) const IDLE_LEAST: u64 = 16 << 20;
 
+/// The bytes of `idle` that are too many for the `room` a reading leaves,
+/// where they are more than half of it and not a few: what is given is room
+/// again, so with `x` of them gone the rest is half of `room + x`.
+pub(super) fn idle_over(idle: u64, room: u64) -> usize {
+    if idle < IDLE_LEAST || idle <= room / 2 {
+        return 0;
+    }
+    (2 * idle - room).div_ceil(3) as usize
+}
+
 impl Shared {
     /// The memory as the store reads it now (`StoreBytes::budget`), with
     /// its own memory files out of the budget (`zselect::Budget::beside`).
@@ -3529,10 +3541,12 @@ impl Shared {
     }
 
     /// The forms' idle blocks asked back where they are more than half of
-    /// the `room` a reading of the memory leaves. A form is built in an idle
-    /// block before it takes a page of the kernel's, so a store with room
-    /// keeps them to the pool's look (`FormPool::look`), a second and more;
-    /// in one without, the page cache is evicted for blocks nobody has. The
+    /// the `room` a reading of the memory leaves, as many as leave the rest
+    /// half of the room with them given (`idle_over`). A form is built in an
+    /// idle block before it takes a page of the kernel's, and much of what a
+    /// store in work has idle is taken again within a second, so what the
+    /// room holds is kept to the pool's look (`FormPool::look`); past that
+    /// the page cache is evicted for blocks nobody has. The
     /// trim thread gives them and takes no look at the allocator for them;
     /// one that has not started takes the ask as it does. Until a reading
     /// finds room, who takes a page for a form gives one of them back itself
@@ -3542,12 +3556,12 @@ impl Shared {
             return;
         };
         let idle = pool.idle_bytes() as u64;
-        let short = idle >= IDLE_LEAST && idle > room / 2;
-        pool.set_short(short);
-        if !short {
+        let over = idle_over(idle, room);
+        pool.set_short(over > 0);
+        if over == 0 {
             return;
         }
-        if !self.idle_wanted.swap(true, AtomicOrdering::AcqRel) {
+        if self.idle_wanted.swap(over, AtomicOrdering::AcqRel) == 0 {
             if let Some(t) = self.trim_thread.get() {
                 t.unpark();
             }

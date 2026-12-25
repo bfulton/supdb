@@ -123,18 +123,19 @@ fn a_store_at_rest_gives_its_idle_blocks_back() {
     }
 }
 
-/// A look for a room that fell short, or of a store gone quiet, gives every
-/// idle block back first; a handle's frees come to a stride and take none.
+/// A look of a store gone quiet gives every idle block back first. A handle's
+/// frees come to a stride and take none, nor does a room that fell short,
+/// whose reading asks for as many as it is short by.
 #[test]
-fn a_trim_for_a_room_takes_the_idle_blocks() {
-    let (db, d) = fixture("form-blocks-room", Upkeep::Inline, 0);
+fn a_trim_of_a_quiet_store_takes_the_idle_blocks() {
+    let (db, d) = fixture("form-blocks-quiet", Upkeep::Inline, 0);
     let own = db.shared.own();
     for of in [TrimFor::Stride, TrimFor::Room, TrimFor::Quiet] {
         drop(FormBuf::<u8>::with_capacity(64 << 10, own.form_pool()));
         let pool = own.formed().expect("made by the first");
         assert!(pool.idle_bytes() > 0);
         trim_free_memory(&db.shared, usize::MAX, of);
-        assert_eq!(pool.idle_bytes() == 0, of != TrimFor::Stride, "{of:?}");
+        assert_eq!(pool.idle_bytes() == 0, of == TrimFor::Quiet, "{of:?}");
     }
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
@@ -164,21 +165,29 @@ fn a_reading_short_of_room_asks_the_idle_blocks_back() {
                 ..Options::default()
             })),
         }
-        sh.idle_wanted.swap(false, AtomicOrdering::Relaxed)
+        sh.idle_wanted.swap(0, AtomicOrdering::Relaxed)
     };
     idle(own, IDLE_LEAST - (256 << 10));
-    assert!(!asked(Some(0)) && !asked(None), "a few");
+    assert_eq!((asked(Some(0)), asked(None)), (0, 0), "a few");
     own.formed().expect("made").release();
     idle(own, IDLE_LEAST);
-    assert!(!asked(Some(2 * IDLE_LEAST)), "room");
-    assert!(asked(Some(2 * IDLE_LEAST - 2)), "less than twice");
-    assert!(asked(None), "by the store's own reading");
+    assert_eq!(asked(Some(2 * IDLE_LEAST)), 0, "room");
+    assert_eq!(asked(Some(2 * IDLE_LEAST - 2)), 1, "less than twice");
+    assert!(asked(None) > 0, "by the store's own reading");
+    // With what is asked for given, and room by as much, a reading asks for
+    // no more; and with a byte less it does.
+    for (idle, room) in [(64, 0), (64, 40), (64, 127), (17, 3)] {
+        let (idle, room) = (idle << 20, room << 20);
+        let over = idle_over(idle, room) as u64;
+        let fits = |x: u64| idle - x <= (room + x) / 2;
+        assert!(fits(over) && !fits(over - 1), "{over} of {idle} for {room}");
+    }
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The trim thread gives the idle blocks it is asked for, whatever the
-/// stride, and looks at the allocator for no such ask.
+/// The trim thread gives as many of the idle blocks as it is asked for,
+/// whatever the stride, and looks at the allocator for no such ask.
 #[test]
 fn an_ask_for_the_idle_blocks_is_answered_without_a_look() {
     for stride in [1 << 40, 0] {
@@ -188,8 +197,14 @@ fn an_ask_for_the_idle_blocks_is_answered_without_a_look() {
         crate::bytes::wait_for("the trim thread", || sh.trim_thread.get().is_some());
         let looks = sh.trim_begun.load(AtomicOrdering::Acquire);
         idle(sh.own(), IDLE_LEAST);
+        let given = || sh.own().formed().expect("made").given();
+        let before = given();
         sh.idle_for_room(0);
-        crate::bytes::wait_for("the idle blocks given", || sh.own().forms_idle() == 0);
+        crate::bytes::wait_for("the idle blocks given", || given() > before);
+        // Two thirds, to the end of the last block.
+        let two = IDLE_LEAST * 2 / 3;
+        crate::bytes::wait_for("the ask answered", || given() - before >= two);
+        assert!(given() - before < two + (256 << 10), "{}", given() - before);
         assert_eq!(sh.trim_begun.load(AtomicOrdering::Acquire), looks);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
@@ -277,7 +292,7 @@ fn a_release_leaves_the_blocks_it_has_not_come_to() {
     idle(&own, 16 << 20);
     let p = own.formed().expect("made");
     let (all, mut left) = (p.idle_bytes(), Vec::new());
-    assert_eq!(p.release_beside(|| left.push(p.idle_bytes())), all);
+    assert_eq!(p.release_most(all, || left.push(p.idle_bytes())), all);
     let falls = left.windows(2).all(|w| w[0] - w[1] <= 4 << 20);
     assert!(
         left.len() >= 4 && all - left[0] <= 4 << 20 && falls,

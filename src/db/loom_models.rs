@@ -31,7 +31,7 @@ use super::{
     name_and_read, publish_over, put_where_empty, raise_asleep, release_and_sweep, retire_bumped,
     retire_in, seq_begin, seq_kept, seq_write_begin, shared_lock, shared_release, shared_unlock,
     stop_over, sweep_quiet_lists, take_waiting, tell_and_take, write_begins, write_is_out,
-    write_nests, write_reads_closed, Class, CommitMarks, Freer, Parts, QuietEnd, QuietList,
+    write_nests, write_reads_closed, Class, CommitMarks, Freer, Looks, Parts, QuietEnd, QuietList,
     Readers, RetireList, RetireNode, REACHED_OPEN, SLAB_BYTES,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
@@ -844,7 +844,7 @@ fn a_forms_block_is_one_hands_at_a_time() {
         });
         let (c, w) = (class.clone(), cell.clone());
         let looker = loom::thread::spawn(move || {
-            let idle = c.all(1);
+            let idle = c.oldest(Looks::None, 1);
             c.give(8, idle, |_| {
                 w.with_mut(|v| unsafe { *v = 0 });
                 Vec::new()

@@ -759,20 +759,36 @@ pub(crate) unsafe fn give_runs(runs: &[(usize, usize)]) -> Vec<usize> {
     })
 }
 
-/// Whether the kernel is of a release from `major.minor` on.
+/// Whether a call for many ranges is answered here, asked for one page by a
+/// call of the tests' own: a kernel has it or not, and a container's filter
+/// lets it through or not.
 #[cfg(all(test, target_os = "linux", not(supdb_emulated)))]
-pub(crate) fn kernel_at_least(major: u32, minor: u32) -> bool {
-    // SAFETY: zeroes are a `utsname`, which the call fills with strings.
-    let release = unsafe {
-        let mut u: libc::utsname = std::mem::zeroed();
-        assert_eq!(libc::uname(&mut u), 0);
-        std::ffi::CStr::from_ptr(u.release.as_ptr()).to_owned()
+pub(crate) fn many_go_at_once() -> bool {
+    let page = crate::bytes::os_page_size();
+    let p = alloc_lent(1 << 20, true).unwrap();
+    let v = libc::iovec {
+        iov_base: p.cast(),
+        iov_len: page,
     };
-    let text = release.to_string_lossy();
-    let mut n = text
-        .split(|c: char| !c.is_ascii_digit())
-        .map(|n| n.parse().unwrap_or(0));
-    (n.next().unwrap_or(0), n.next().unwrap_or(0)) >= (major, minor)
+    const PIDFD_SELF: libc::c_int = -10_000;
+    // SAFETY: a page of the mapping made above, which nobody else has.
+    let gave = unsafe {
+        p.write_bytes(7, page);
+        libc::syscall(
+            libc::SYS_process_madvise,
+            PIDFD_SELF,
+            &v as *const libc::iovec,
+            1usize,
+            libc::MADV_DONTNEED,
+            0u32,
+        )
+    };
+    // SAFETY: made above with this length, and done with.
+    unsafe { free_lent(p, 1 << 20) };
+    if gave != page as libc::c_long {
+        eprintln!("skipped: no call for many ranges here");
+    }
+    gave == page as libc::c_long
 }
 
 #[cfg(test)]
@@ -2928,9 +2944,8 @@ mod tests {
         // SAFETY: pages of the mapping, which nobody else has.
         assert!(unsafe { give_runs(&runs) }.is_empty());
         assert!(fresh(n) && kept());
-        // The one call by itself, on a kernel that has it for a process's own
-        // pages (6.15 on, which gives them a name of its own).
-        if kernel_at_least(6, 15) {
+        // The one call by itself, where it is let through.
+        if many_go_at_once() {
             fill();
             assert_eq!(advise_runs(&runs), n * page, "the call gave none");
             assert!(fresh(n) && kept());
