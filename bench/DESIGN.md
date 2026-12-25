@@ -925,13 +925,13 @@ processor's reads so there, and what is the engine's reads so on each.
 - **Where memory lies** is another in every run too, and on both sides alike. A
   block lies where the ones before it left off, so a build has each at one
   place of its page run after run, and the next, which keeps a field more or
-  is started by a longer path, has it at another: commits that changed nothing
-  a read runs were level, three and seven in a hundred slower at point reads
-  on one CPU model. So both sides are started by paths of one length, and each
-  gives up a block of every heap before it does anything, as long as the run
-  says (`duet::scatter`), which moves what comes after by up to a page. To
-  sample a layout as one samples a rate is Curtsinger and Berger's,
-  *Stabilizer* (2013).
+  is started by a longer path, has it at another, and can read slower for that
+  alone. So both sides are started by paths of one length, and each gives up a
+  block of every heap before it does anything, as long as the run says
+  (`duet::scatter`), which moves what is carved from the heap after it by up to
+  a page. A block the allocator maps on its own is at one place of its page in
+  every run. To sample a layout as one samples a rate is Curtsinger and
+  Berger's, *Stabilizer* (2013).
 - **The verdict** is read after 8, 12, 18, 27 and 40 runs, by Student's t over
   the runs' log ratios: slower at one in a hundred thousand and by two in a
   hundred at least, or not slower by three in a hundred at one in a hundred.
