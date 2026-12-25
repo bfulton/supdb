@@ -31,7 +31,7 @@ fn options(seal_bytes: usize) -> Options {
 }
 
 /// Every value of `k`, oldest first, through `db`.
-fn values(db: &Db, k: &[u8]) -> Vec<Vec<u8>> {
+fn values(db: &supdb::Reader, k: &[u8]) -> Vec<Vec<u8>> {
     let mut got = Vec::new();
     db.read_all(k, vf(&mut |v| got.push(v.to_vec())))
         .unwrap_or_else(|e| panic!("read of {:?}: {e}", String::from_utf8_lossy(k)));
@@ -2664,6 +2664,38 @@ enum LetGo {
     ScanPut,
 }
 
+/// A snapshot is its handle's and no thread's: one taken on this thread is
+/// let go on another, or goes with its handle there.
+#[test]
+fn a_snapshot_is_let_go_and_dropped_on_another_thread() {
+    let d = scratch("snapshot-moves");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    for drops in [false, true] {
+        db.put(b"k", b"0");
+        db.commit().unwrap();
+        let r = db.reader().unwrap();
+        r.snapshot();
+        db.put(b"k", b"1");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let r = r;
+                assert_eq!(values(&r, b"k"), vec![b"0".to_vec()], "{drops}");
+                if !drops {
+                    r.release();
+                    assert_eq!(values(&r, b"k"), vec![b"1".to_vec()]);
+                }
+            });
+        });
+        db.put(b"k", b"2");
+        db.flush().unwrap();
+        assert_eq!(values(&db, b"k"), vec![b"2".to_vec()]);
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A freeze waits out a write made inside an operation that began under a
 /// snapshot, once the snapshot has been let go there: the slot's pin is the
 /// snapshot's still, and the write is in flight all the same. The write is
@@ -3505,7 +3537,7 @@ fn a_callback_asks_anything_of_the_store_and_waits_for_nothing() {
                 db.sync().unwrap();
                 other.release();
                 // Refused in a store under a cipher, and at once.
-                match db.checkpoint(&copies.join(call)) {
+                match db.checkpoint(copies.join(call)) {
                     Ok(()) => assert!(!what.contains("cipher"), "{what}"),
                     Err(e) => assert!(
                         what.contains("cipher") && e.kind() == supdb::ErrorKind::Unsupported,

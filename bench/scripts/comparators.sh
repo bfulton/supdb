@@ -103,7 +103,7 @@ fi
 # The LMDB tool, against the vendored LMDB, at the level the suite's LMDB is
 # compiled at (`cc` with the release profile's opt-level) and its flags.
 # shellcheck disable=SC2086 # a list of flags
-if ! cc -O3 $cflags -o "$out/tools/lmdb_bench" tools/lmdb_bench.c "$lmdb_src/mdb.c" "$lmdb_src/midl.c" \
+if ! cc -O3 -DNDEBUG $cflags -o "$out/tools/lmdb_bench" tools/lmdb_bench.c "$lmdb_src/mdb.c" "$lmdb_src/midl.c" \
     -I"$lmdb_src" -lpthread 2> "$out/tools/cc.log"; then
   echo "comparators: building lmdb_bench failed" >&2
   cat "$out/tools/cc.log" >&2
@@ -115,36 +115,36 @@ cargo build --release --bin bench || exit 2
 t=$(sh scripts/target.sh) || exit 2
 "$t/release/bench" run --scale quick --out "$out" --arms rocksdb-tuned,lmdb || exit 2
 
-# The tools at the quick ladder's rungs. db_bench: the tuned arm's options
-# (compression off, a 256 MB block cache with the index and filter blocks
-# in it, ten Bloom bits a key, write buffers a thirty-second of the
-# rung's records between 64 KiB and 128 MB, four deep and merged two at a
-# time, files of two buffers, a first level of thirty-two, level 0
-# compacting at eight files, four background jobs: `rocks_write_buffer`),
+# The tools at the quick ladder's rungs. db_bench: the options `bench
+# db-bench-flags` prints from the arm's own code,
 # the load in synced batches of a thousand, N point reads, and seeks with
-# 99 nexts each for the suite's scans of a hundred entries. The suite's
-# load waits for the compactions its flushes queued and fillseq does not,
-# so the tool's load is the faster by that wait. lmdb_bench: the suite's
+# 99 nexts each for the suite's scans of a hundred entries. The arm's load
+# ends in a flush and the wait for what it queued, so that its reads are of
+# files, and db_bench is told the same: without it every rung here is read
+# from the first memtable. It prints no time for its flush, which its store's
+# `LOG` holds and the table adds to its load. lmdb_bench: the suite's
 # map size and shapes, `MDB_APPEND` at its ordered load as the suite's,
 # in its own doc.
 for n in 10000 30000 100000 300000; do
   rm -rf "$out/tools/dbb"
-  wb=$((n * 116 / 32))
-  [ "$wb" -lt 65536 ] && wb=65536
-  [ "$wb" -gt 134217728 ] && wb=134217728
-  if ! "$db_bench" --benchmarks=fillseq,readrandom,seekrandom --num="$n" --reads="$n" \
+  opts=$("$t/release/bench" db-bench-flags rocksdb-tuned "$n") || exit 2
+  # shellcheck disable=SC2086 # a list of flags
+  if ! "$db_bench" --benchmarks=fillseq,flush,waitforcompaction,readrandom,seekrandom --num="$n" --reads="$n" \
       --key_size=16 --value_size=100 --batch_size=1000 --sync=1 --seek_nexts=99 \
-      --compression_type=none --cache_size=268435456 --bloom_bits=10 \
-      --cache_index_and_filter_blocks=1 --write_buffer_size="$wb" \
-      --target_file_size_base=$((2 * wb)) --max_bytes_for_level_base=$((32 * wb)) \
-      --max_write_buffer_number=4 --min_write_buffer_number_to_merge=2 \
-      --level0_file_num_compaction_trigger=8 --max_background_jobs=4 --threads=1 \
+      $opts --threads=1 \
       --verify_checksum=0 --statistics=0 --histogram=0 --db="$out/tools/dbb" \
       --use_existing_db=0 > "$out/tools/rocksdb-$n.txt" 2>&1; then
     echo "comparators: db_bench failed at $n" >&2
     tail -n 20 "$out/tools/rocksdb-$n.txt" >&2
     exit 2
   fi
+  # The two run one configuration, by the options files each store wrote.
+  if ! apart=$("$t/release/bench" db-bench-apart rocksdb-tuned "$n" "$out/tools/dbb" 2>&1); then
+    echo "comparators: db_bench's store at $n is not opened as rocksdb-tuned's is" >&2
+    echo "$apart" >&2
+    exit 2
+  fi
+  grep EVENT_LOG "$out/tools/dbb/LOG" > "$out/tools/rocksdb-$n-events.txt" || exit 2
   rm -rf "$out/tools/lmdb" && mkdir -p "$out/tools/lmdb" || exit 2
   # `lmdb_map_gb`: three times the payload, at least 8 GB; 8 at every quick rung.
   if ! "$out/tools/lmdb_bench" "$out/tools/lmdb" "$n" 8 1000 100 > "$out/tools/lmdb-$n.txt" 2>&1; then

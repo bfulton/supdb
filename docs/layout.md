@@ -1,8 +1,8 @@
 # File layout
 
-This document gives the byte layout of every file a supdb store writes in the clear. Store format 4 is a store of files. Store format 5 is a store kept in one file. [`scripts/layout.py`](../scripts/layout.py) is a reader of the two written from this document alone, and the checks hold it to the stores in the clear under [`tests/data/v4`](../tests/data/v4).
+This document gives the byte layout of every file a supdb store writes in the clear. Store format 4 is a store of files. Store format 5 is a store kept in one file. [`scripts/layout.py`](../scripts/layout.py) is a reader of the two written from this document alone, and the checks hold it to the stores in the clear under [`tests/data/v4`](../tests/data/v4). None of those stores has an ordered index's facts (section 8.1); in a form file, a record with no page, a group stored verbatim or record-coded (section 9.2), the sparse version or a codec but the first (section 9.3); or a slot that is torn, pending or a newer release's. What this document says of those has been read against the source, and no check holds it.
 
-Under a cipher, segments, ordered indexes and form files are envelopes. [`tests/data/crypt-v2.bin`](../tests/data/crypt-v2.bin) holds the envelope's layout on record, and [`src/crypt.rs`](../src/crypt.rs) writes it. The plaintext inside an envelope is the layout given here. The log and the slots are sealed in layouts of their own, which [`src/db/vault.rs`](../src/db/vault.rs) gives and this document does not. Section 2.4 names the cipher's own files.
+Under a cipher, segments, ordered indexes and form files are envelopes. [`tests/data/crypt-v2.bin`](../tests/data/crypt-v2.bin) holds the envelope's layout on record, and [`src/crypt.rs`](../src/crypt.rs) writes it. The plaintext inside an envelope is the layout given here. The log and the slots are sealed in layouts of their own, which section 2.4 gives beside the names of the cipher's own files.
 
 ## 1. Conventions
 
@@ -104,31 +104,33 @@ The last sequence has literals only and no offset. The container always gives th
 
 ### 2.1 Every name
 
-A number in a name of a log, a spare, a run or a `cov-` range is written with exactly the digits its grammar gives. A file whose name differs in any byte is not the store's: the open passes over it and leaves it.
+A number in a name of a log, a spare, a run or a `cov-` range is zero-padded as its grammar says and written in no other way. A file whose name differs in any byte is not the store's: the open passes over it and leaves it.
 
 | Name | Grammar | What it is | Format 5 |
 |---|---|---|---|
-| `LOCK` | literal | The store's lock, held by `flock`. 0 bytes; never read. | directory |
+| `LOCK` | literal | The store's lock, held by `flock`, as the directory itself is for a store in the clear, where its filesystem allows it. 0 bytes; never read. | directory |
 | `manifest` | literal | Manifest slot 0 (section 3). | directory |
 | `manifest.alt` | literal | Manifest slot 1. | directory |
 | `manifest.tmp` | literal | A creation's first slot before its rename. | directory |
 | `wal-<id>` | `wal-{id:08}` | A log file (section 5). | directory |
 | `wal-<id>.aside` | `wal-{id:08}.aside` | A copy of a log whose first sector read zero. Never replayed. | directory |
 | `spare-<id>` | `spare-{id:08}` | A log file kept for reuse. Never replayed; the open removes it. | directory |
-| `seg-<id>-<end>.sup` | `seg-{id:08}-{end:016}.sup` | A segment of level 0 that holds the writes below sequence `end`. | extent |
-| `par-<id>-<end>-<lo>-<hi>.sup` | `par-{id:08}-{end:016}-{hex lo}-{hex hi}.sup` | A partition: a segment that holds keys in `[lo, hi)`. An empty `hi` means no upper bound. | extent |
-| `pcs-<id>-<end>-<lo>-<hi>.sup` | as `par-` | A piece: a segment of level 0 cut on the partitions' fences, or at the key section's limit. | extent (a run's piece: directory) |
+| `seg-<id>-<end>.sup` | `seg-{id:08}-{end:016}.sup` | A segment of level 0 that holds the writes below sequence `end`. | extent (one that began as a run: directory) |
+| `par-<id>-<end>-<lo>-<hi>.sup` | `par-{id:08}-{end:016}-{hex lo}-{hex hi}.sup` | A partition: a segment that holds keys in `[lo, hi)`. An empty `hi` means no upper bound. | extent (one that began as a run: directory) |
+| `pcs-<id>-<end>-<lo>-<hi>.sup` | as `par-` | A piece: a segment of level 0 cut on the partitions' fences, or at the key section's limit. | extent (one that began as a run: directory) |
 | `ord-<id>-<end>.oidx` | `ord-{id:08}-{end:016}.oidx` | The ordered index of the segment with the same `id` and `end` (section 8). | extent |
 | `zpg-<id>-<end>.zpg` | `zpg-{id:08}-{end:016}.zpg` | The form file of the segment with the same `id` and `end` (section 9). | extent |
 | `direct-<id>.tmp` | `direct-{id:08}.tmp` | A run of ordered ingest (section 7). An empty file of this name is the next run's spare. | directory |
 | `cov-<a>-<b>` | `cov-{a:016}-{b:016}` | A run that an open took holds the sequences `[a, b)`. Its bytes are in section 7.7. | directory |
-| `seal-<id>.tmp`, `compact-<id>.tmp` | `{id:08}` | A segment before its rename. The open removes it. | extent |
+| `seal-<id>.tmp`, `compact-<id>.tmp` | `{id:08}` | A segment before its rename, or an open's copy of a run whose file has another name (section 7.6). The open removes it. | extent |
+| `seal-held.tmp`, `x-held.tmp` | literal | An open's copy of a file whose pages the kernel keeps, before its rename; the second under a cipher. The open removes it. | directory |
 | `<name>.tmp` | any name above | A file before its rename. The open removes it. | as the name |
 | `zpg-dead-<n>.zpg` | `zpg-dead-{n:08}.zpg` | A retired form file awaiting removal. | extent |
-| `dir-lost` | literal | Marks a failed directory sync. Empty. | directory |
+| `dir-lost` | literal | Marks a failed directory sync. Empty, and in the clear under a cipher too. | directory |
 | `<name>.guard` | any name | A hard link made after a failed directory sync. | directory |
+| `<name>.guard.guard` | any name | A guarded file caught between its two names, as an open made its entry anew. The open reads it as the guard. | directory |
 | `store.one` | literal | The data file of a store in one file (section 4). In a store of files, the open removes it. | directory |
-| `manifest.prev-*` | prefix | A spare slot of a manifest shape this release does not write. The open removes it. | directory |
+| `manifest.prev-<n>` | `{n}` | A spare slot of a manifest shape this release does not write. The open removes it. | directory |
 
 A name in the "extent" column is a file in format 4. In format 5 it is an extent of `store.one`, found through the manifest's table (section 3.4). Everything else is a file of the directory in both formats.
 
@@ -164,7 +166,7 @@ ext    = the last ".xxx" of the name, if it is at most 8 bytes and holds no '-';
 
 A sealed log is one chain of records over all its files. A record is `len u32 ‖ nonce (12) ‖ ciphertext ‖ tag (16)`, laid in the log's stream (section 5.2). Its tag covers, beside the ciphertext, `id u64 ‖ offset u64 ‖ len u32 ‖ previous (16)`: the file's id, where in the file's stream the record begins, and the tag of the record before it. A file's header holds the file's link, 16 bytes at offset 16: the tag of the last record sealed before the file, or that file's own link where it held none, or zeroes in the store's first file. A file's first record has the link as its previous tag.
 
-A slot's plaintext is `image_len u32 ‖ image ‖ place (49) ‖ files`. The place is where in the log the sequences the slot covers end:
+A slot's `sealed` is `salt (16) ‖ nonce (12) ‖ ciphertext ‖ tag (16)`. Its plaintext is `image_len u32 ‖ image ‖ place (49) ‖ files`, where `files` is, for each named segment, `token (16) ‖ len u8 ‖ wrapped key (len)`. The place is where in the log the sequences the slot covers end:
 
 | Offset | Size | Type | Field | Value |
 |---|---|---|---|---|
@@ -174,7 +176,7 @@ A slot's plaintext is `image_len u32 ‖ image ‖ place (49) ‖ files`. The pl
 | 25 | 8 | u64 | `at` | Where in the file's stream the last record before the place ends. |
 | 33 | 16 | bytes | `tag` | That record's tag, or the file's link where the place is before its first record. |
 
-A place is exact where no record behind it holds a sequence the slot covers. An open reads the log from the place. It reads no file of a smaller id, and no record before `at`. The file the place is in may be begun again there: its header then holds the place's `tag` as its link, and it is read from its first record. A record that does not open behind the place ends the file's walk. Where flag 8 is set and the file is the log's last, an open refuses a file whose first 512 bytes are zeroes.
+A place is exact where no record behind it holds a sequence the slot covers. An open reads the log from the place. Of a file of a smaller id it reads the page headers alone, for what they name durable (section 5.6), and it reads no record before `at`. The file the place is in may be begun again there: its header then holds the place's `tag` as its link, and it is read from its first record. A record that does not open behind the place ends the file's walk. Where flag 8 is set and the file is the log's last, an open refuses a file whose first 512 bytes are zeroes.
 
 v0.1.0 wrote sealed logs of magic `"SUPDBWE"`, with no link in the header and no previous tag under a record's, and slots of magic `"SUPDBMAE\x01"`, with no place.
 
@@ -250,8 +252,8 @@ A worked example with `seq` 7, `covered` 9, `needs_log` 3 and the clean bit set 
 A creation's slot in a store of files is 53 bytes: `seq` 0, `covered` 0, no names, format 4, `needs_log` 0, and both bits of `checks`.
 
 ```
-53 55 50 44 42 4d 41 4e 04 | 00×8 | 1c 00 00 00 | 81 20 67 e1 |
-00×8 | 00 00 00 00 | 04 00 00 00 | 00×8 | 01 00 00 00
+53 55 50 44 42 4d 41 4e 04 | 00×8 | 1c 00 00 00 | 00 03 00 5e |
+00×8 | 00 00 00 00 | 04 00 00 00 | 00×8 | 03 00 00 00
 ```
 
 ### 3.4 The table of places (format 5)
@@ -279,7 +281,7 @@ The table body is the bytes `[16, 16 + tbody_len)`. Each row is:
 
 A missing table, a wrong magic, a failed CRC or a malformed row tears the slot. Rows are in this order:
 
-1. One row for each manifest name the table holds, in the manifest's order. A run's `pcs-` link is a directory file and has no row.
+1. One row for each manifest name the table holds, in the manifest's order. A segment that began as a run is a directory file and has no row.
 2. After all of them, for each name in the same order, its `ord-` row and then its `zpg-` row. A side row is present only when a sync has covered that file.
 
 Two rows may share a `base`, and then they share a `len`. Otherwise extents do not overlap. Each extent, its `len` rounded up to a multiple of 4096, lies inside `[1 MiB, L)`, where `L` is the length of `store.one`, rounded up the same way. The table's `end` is not used for this check.
@@ -288,20 +290,20 @@ A file that ends in its own CRC-32C, as an ordered index does, has `head_crc` eq
 
 ### 3.5 Which slot an open takes
 
-1. Each slot is read whole. A missing or empty file is skipped. A newer release's slot refuses the store. A torn slot is set aside.
+1. Each slot is read whole. A missing or empty file is skipped. A newer release's slot refuses the store. A torn slot is set aside, and so is one whose `seq` or `covered` is 2⁶² or more, or that names anything but one plain file of the directory (an empty name, `.`, `..`, a name with a separator).
 2. The valid slots are ordered by `seq`, the greater first. On equal `seq`, `manifest` comes before `manifest.alt`.
 3. `format` must be 2, 3, 4 or 5 in every valid slot. Formats 3 and 5 are a store in one file and need a table.
-4. If the first slot has pending names and they do not all read back whole, it is passed over for the next. A pending segment reads back whole when all of these hold: it is in the directory, it opens (section 6.1) with its key section's checksum row verified (section 6.10), its superblock flag bit 0 is clear, and every block's CRC verifies over a walk of every record. A pending segment that carries superblock flags this release does not know refuses the store.
+4. If the first slot has pending names and they do not all read back whole, it is passed over for the next. A pending segment reads back whole when all of these hold: it is in the directory, it opens (section 6.1) with its key section's checksum row verified (section 6.10), its superblock flag bit 0 is clear, and every block's CRC verifies over a walk of every record. A pending segment of another release refuses the store: one of superblock flags this release does not know, or whose superblock slot holds under another version of the magic (section 6.1).
 5. With no valid slot, the open fails with the torn slot's error. A store with no slot at all is refused.
 6. If `needs_log` is not 0 and `wal-{needs_log:08}` is missing, the open refuses. Where it is 0 in a slot of format 4 or 5, `wal-00000000` is needed once any later `wal-` file is in the directory. A checkpoint's slot is written before that file is made. The open refuses too where bit 1 of `checks` is set and the directory holds no `wal-` file.
-7. In a store of files, each named segment must be in the directory. In a store in one file, each segment row's `head_crc` must match the bytes at its place. Otherwise the open refuses.
+7. In a store of files, each named segment must be in the directory. In a store in one file, each segment row's `head_crc` must match the bytes at its place. Each named segment's keys must lie in the range its name gives (section 2). A piece may hold keys below its low fence, and where its high fence is empty all of them may be. Otherwise the open refuses. The slot holds a segment to its name's range and no closer: two segments whose keys fit each other's names, exchanged whole, are not told apart. It refuses too where a number in a named segment's name, or in the name of a `wal-`, `direct-` or `cov-` file of the directory, is 2⁶² or more.
 8. A segment file the slot does not name is one a crash left, and the open removes it. The open refuses instead where such a file shows that the slot is not the store's newest. That is so in two cases, each for a file of `seg-`, `par-` or `pcs-` name:
    - Its `end` is above `covered`, it carries a run's note (section 6.3), and no `direct-` file of its id stands.
-   - It opens, and its last key is in no segment that may hold it: none the slot names, and no unnamed one whose id has a `direct-` file. This is asked of a file with a merge note whose `end` is above `covered`, and of a file whose `end` is at most `covered` and whose id is above every named segment's.
+   - It opens, and its last key is in no segment that may hold it: none the slot names, and no unnamed one whose id has a `direct-` file. This is asked of a file with a merge note whose `end` is above `covered`, of a file whose `end` is `covered` and whose run's note starts at or past it, and of a file whose `end` is at most `covered` and whose id is above every named segment's.
 
 The open also refuses for what it finds in the log (section 5.6) and in a run (sections 7.3 to 7.5).
 
-Every named segment has an ordered index (section 8). A missing ordered index, or one that fails a check of section 8, is not damage: the open builds it again from the segment. A form file (section 9) is optional. A missing form file, or one that fails a check of section 9, is not damage: it is not used, and reads go to the segment.
+Every named segment has an ordered index (section 8). A missing ordered index, or one that fails a check of section 8, is not damage: the open builds it again from the segment, and reads over it in memory where there is no room to write it. A form file (section 9) is optional. A missing form file, or one that fails a check of section 9, is not damage: it is not used, and reads go to the segment.
 
 ### 3.6 What a slot makes live
 
@@ -399,9 +401,9 @@ A frame is `len u32 ‖ crc u32 ‖ body[len]`. `len` counts the body in stream 
 | `WAL_DEL` | 1 | `klen` uvarint, then the key; nothing follows it. The record ends every value of the key. | 0 |
 | `WAL_COMMIT` | 2 | `batch_crc u32`. `len` is always 13. | `crc32c(body) ^ wal_seed(id)` |
 
-- A replace (`put`) is logged as a `WAL_DEL` and a `WAL_PUT` of the same key in one batch.
+- A replace (`put`) is logged as a `WAL_DEL` and a `WAL_PUT` of the same key in one batch. A `put` of a key above every key of the store has nothing to replace, and is one `WAL_PUT`.
 - A batch is one or more record frames followed by one commit frame.
-- Every frame takes the next sequence number, the commit frame included. Inside a file, sequences rise by one from frame to frame. A run's records take numbers between two batches, and those numbers are then missing from the log. The walk fills them from the run (section 5.6).
+- Every frame takes the next sequence number, the commit frame included. Inside a file, sequences rise by one from frame to frame. A run's records take numbers between two batches, and those numbers are then missing from the log. The walk fills them from the run (section 5.6). Under `SyncPolicy::Explicit` batches that a durable manifest covers may be missing too, a gap below `covered`.
 - `batch_crc = crc32c(stream bytes from the start of the frame after the previous commit frame, or the file's first frame, to the commit frame's start) ^ wal_seed(id)`. Every frame in that span counts, a malformed one passed by `len` included. Page headers are not included.
 
 The first 84 bytes of a new file with id 0 and `durable` 0 hold one batch: add `v` to `k` (seq 0), delete `k` (seq 1), and the commit (seq 2).
@@ -451,13 +453,15 @@ A segment (`seg-`, `par-` and `pcs-` files, and a finished run) is one file:
 | Region | Start | Length |
 |---|---|---|
 | Superblock page | 0 | 4096 |
-| Key section, its checksum row last | `key_off` = 4096 | superblock field 4 |
-| Data blocks, in table order, unpadded | right after the key section | each block's stored length |
+| Data blocks 0 to `m` − 1, in table order, each at its table offset, up to 7 zero bytes between two of them | 4096 | each block's stored length |
+| Zero padding | | to a multiple of 8 |
+| Key section, its checksum row last | `key_off` | superblock field 4 |
+| Data blocks `m` to the last, in table order, unpadded | right after the key section | each block's stored length |
 | Zero padding | | to a multiple of 8 |
 | Block table | `blk_off` | `16 + 96·nblocks` |
 | End of file | superblock field 12 | |
 
-Every segment a store writes has this order, called *records first*, but for a store opened with `Options::inline_bytes` at 0, whose segments are blocks first. Section 6.13 gives that shape and the others a reader accepts.
+Every segment a store writes has this order, but for a store opened with `Options::inline_bytes` at 0, whose segments are blocks first. `m` is 0, and `key_off` 4096, in a run and in a segment whose blocks, as it was written, never came to more than both its records and the lesser of a mebibyte and sixteen times the block size: this order is called *records first*. No field names `m`: a reader takes each region from its offset. Section 6.13 gives the blocks-first shape and the others a reader accepts.
 
 ### 6.1 Superblock page
 
@@ -485,13 +489,13 @@ Each superblock slot holds 16 `u64` fields followed by a magic and a checksum:
 | 0 | 8 | u64 | 0 `generation` | 1 in a store's segments | Picks the slot. |
 | 8 | 8 | u64 | 1 `history_from` | = generation | Ignored. |
 | 16 | 8 | u64 | 2 `timestamp` | Unix time in seconds | Bound into the form file (section 9.1). |
-| 24 | 8 | u64 | 3 `key_off` | 4096 | Used. |
+| 24 | 8 | u64 | 3 `key_off` | 4096, or past the blocks ahead of the section | Used. |
 | 32 | 8 | u64 | 4 `key_stored` | Key section length, checksum row included | Used. |
 | 40 | 8 | u64 | 5 `key_uncompressed` | = field 4 | Must equal field 4. |
 | 48 | 8 | u64 | 6 `blk_off` | Block table offset, a multiple of 8 | Used. |
 | 56 | 8 | u64 | 7 `blk_stored` | `16 + 96·nblocks` | Used. |
 | 64 | 8 | u64 | 8 `blk_uncompressed` | = field 7 | Must equal field 7. |
-| 72 | 8 | u64 | 9 `flags` | Bit 0 (`SB_NO_BLOCK_SUMS`): blocks carry no CRCs. Bits 8-15: the chunk size of the file's chunked blocks (section 6.11) as a power of two, 9 to 16, and 0 for 4096; 12 is not written. 0 with the default `Options::segment`. | Any other bit set, or a chunk size the reader does not know: the segment is refused. |
+| 72 | 8 | u64 | 9 `flags` | Bit 0 (`SB_NO_BLOCK_SUMS`): blocks carry no CRCs. Bits 8-15: the chunk size of the file's chunked blocks (section 6.11) as a power of two, 9 to 16, and 0 for 4096, which has no other form: a reader refuses 12. 0 with the default `Options::segment`. | Any other bit set, or a chunk size the reader does not know: the segment is refused. |
 | 80 | 8 | u64 | 10 | 0 | Ignored. |
 | 88 | 8 | u64 | 11 | 0 | Ignored. |
 | 96 | 8 | u64 | 12 `high_water` | File length | A file shorter than this is refused. |
@@ -501,7 +505,7 @@ Each superblock slot holds 16 `u64` fields followed by a magic and a checksum:
 | 128 | 8 | u64 | magic | `0x5355504442000008` (`format::MAGIC`); bytes `08 00 00 42 44 50 55 53` | Must equal it, or `0x5355504442000007` (section 11). |
 | 136 | 8 | u64 | checksum | Superblock FNV of slot bytes 0..136 | Must match. |
 
-A slot is valid when its magic and checksum hold. If both slots are valid, the reader takes the one with the greater `generation`, and slot A on a tie. If one is valid, the reader takes it. Nothing compares the two slots, so a damaged slot A beside a valid slot B is silent damage. If neither is valid, the file is not a segment. The superblock's magic and the key section's version must agree: `…0008` goes with section version 4.
+A slot is valid when its magic and checksum hold. If both slots are valid, the reader takes the one with the greater `generation`, and slot A on a tie. If one is valid, the reader takes it. Nothing compares the two slots, so a damaged slot A beside a valid slot B is silent damage. If neither is valid, the file is not a segment; where a slot's checksum holds under the magic of another version (its low 16 bits not 7 or 8, the rest the same), it is another release's segment. The superblock's magic and the key section's version must agree: `…0008` goes with section version 4.
 
 Also required: `key_off + key_stored ≤ high_water` and `blk_off + blk_stored ≤ high_water`.
 
@@ -534,11 +538,11 @@ The extension is 20 `u64` words, then a 192-byte copy of the key-section header,
 | 1184 | | header copy | Byte copy of the key section's 192-byte header |
 | 1376 | | checksum | Superblock FNV of page bytes 1024..1376 |
 
-The "next region" for word 3 is the nearest of `hash_off`, `dir_off`, `recs_off`, `crc_off` and the section's length that lies past `fence_offs_off`. A wrong magic, a different generation or a failed checksum means "no extension". That is not an error, because every word is also derivable from the segment itself.
+The "next region" for word 3 is the nearest of `hash_off`, `dir_off`, `recs_off`, `crc_off` and the section's length that lies past `fence_offs_off`. A wrong magic, a different generation or a failed checksum means "no extension". That is not an error, because every word is also derivable from the segment itself. An extension that is taken must agree with the segment: words 2 to 9 with the places the header gives, word 10 and 11 with the superblock's block table, and the header copy with the key section's header. A reader refuses the file otherwise. One that fetches by range compares the header where it reads the key section's first piece.
 
 Words 10 to 17 are 0 in every segment a store writes. Section 6.13 gives the head reserve they describe. A reader takes each copy as absent when its word 11, 13, 15 or 16 is 0. A reader uses the fence's copy only when its length equals word 3.
 
-Word 18 is the sum over the segment's records of `klen·count + the value bytes`, plus `klen + 16` for a record whose tombstone flag is set. `count` is the record's value count. This is the memtable's count of a put (key and value) and of a delete (key and 16). The store's open reads it as the segment's data size, to size its work. No open checks it against the records. With word 18 at 0, the store takes five sevenths of the file's length instead (`DATA_PER_FILE`).
+Word 18 is the sum over the segment's records of `klen·count + the value bytes`, plus `klen + 16` for a record whose tombstone flag is set. `count` is the record's value count. This is the memtable's count of a put (key and value) and of a delete (key and 16). The store's open reads it as the segment's data size, to size its work. No open checks it against the records, and one takes no more than 2⁴⁸ from it. With word 18 at 0, the store takes five sevenths of the file's length instead (`DATA_PER_FILE`).
 
 ### 6.3 Notes at 2048 and 3072
 
@@ -594,12 +598,12 @@ The key section starts at `key_off`. Offsets in this section are from the sectio
 | 136 | 8 | u64 | `fence_stride` | Section 6.8; 16 when `nkeys` is 0 | See section 6.8. |
 | 144 | 8 | u64 | `dir_cap` | 0 | 0: one directory at `dir_off`. Non-zero: see section 6.13. |
 | 152 | 8 | u64 | `dir_state` | 0 | Read only when `dir_cap` is not 0. |
-| 160 | 8 | u64 | `crc_off` | Checksum row offset = length of the content it covers | Must lie in `[192, len]`, with `len` as for `hash_off`. 0 (no row) is refused. |
+| 160 | 8 | u64 | `crc_off` | Checksum row offset = length of the content it covers | Must lie in `[192, len]`, with `len` as for `hash_off`, and past every region it covers. 0 (no row) is refused. |
 | 168 | 8 | u64 | `piece_shift` | 14 | Must be in 10..=24. |
 | 176 | 8 | u64 | `seed_w0` | Seed word 0 | Used by the seeded hash. |
 | 184 | 8 | u64 | `seed_w1` | Seed word 1 | Used by the seeded hash. |
 
-The hash table, the directory (`[dir_off, dir_off + 4·nkeys)`) and the record region must each lie in `[192, len]`, and no two of them may overlap. Otherwise the section is refused.
+The hash table, the directory (`[dir_off, dir_off + 4·nkeys)`) and the record region must each lie in `[192, len]`, and no two of them may overlap. Each of them, and the fence, must end at or before `crc_off`. Otherwise the section is refused.
 
 ### 6.5 Key section: region order
 
@@ -618,7 +622,9 @@ Gaps between regions are zero and are covered by the checksum row. The section's
 
 ### 6.6 Records
 
-A key has exactly one record. Records are 4-aligned, each a multiple of 4 bytes long, and appear in key order. The directory and the hash table give their offsets.
+A key has exactly one record. Records are 4-aligned, each a multiple of 4 bytes long, and appear in key order. The directory and the hash table give their offsets. Each record ends at or before the next one's offset. A reader that verifies a section it holds whole refuses one whose directory does not ascend. Every walk of the records, and every read by rank, refuses a record running over the next, or two keys naming the same bytes of a block; a read by key reads its own record alone. No reader asks a record's offset to be a multiple of 4: a compact record elsewhere reads as one at a multiple would, and one of the other shape is refused.
+
+The order of the keys is the writer's word. A reader holds the section to its checksum and not to its order, so a file whose keys are out of order under checksums made to match opens; a reader that holds the section whole, the native one or the browser's, reads it without an error and finds only some of its keys, and one that reads the dictionary by range refuses a range where it meets keys out of order. No reader leaves the file for it.
 
 Every record starts:
 
@@ -640,7 +646,7 @@ If bit 15 of `n` is set and `n` is not exactly `0x8000`, the record is malformed
 | E + 4 | `L` | bytes | The run (section 6.7) |
 | E + 4 + `L` | | zero | Pad to a multiple of 4 |
 
-The record's length is `align4(4 + klen) + 4 + align4(L)`. Bit 14 maps to the extent's FIXED flag and bit 15 to TOMBSTONE. A count greater than `max(L, 1)` is malformed. A delete with no values is `L` = 0 and `c` = `0x8000`.
+The record's length is `align4(4 + klen) + 4 + align4(L)`. Bit 14 maps to the extent's FIXED flag and bit 15 to TOMBSTONE. A count greater than `max(L, 1)`, or 0 beside a run that is not empty, is malformed. A delete with no values is `L` = 0 and `c` = `0x8000`.
 
 Examples:
 
@@ -683,6 +689,8 @@ A **run** is a key's values in order.
 
 A single non-empty value is FIXED. A record with no values has an empty run.
 
+A record's block extents ascend by block and offset, and none begins before the last one's end. Its inline extents' lengths come to no more than T. A run that is not empty has a count of at least 1. Otherwise the record is malformed.
+
 When a key has several extents, its values are the runs read in extent order and concatenated. A TOMBSTONE flag on any of them marks the record as a tombstone.
 
 Example, a block extent of block 0 at offset 8 holding `x`, `yy`, `zzz`: `00000000 08000000 09000000 05000000 03000000`.
@@ -698,7 +706,7 @@ Example, a block extent of block 0 at offset 8 holding `x`, `yy`, `zzz`: `000000
 - The blob follows the offsets directly: the keys of rank 0, stride, 2·stride and so on, concatenated with no padding.
 - Fence key `i` = `blob[offs[i] : offs[i + 1]]`.
 
-A reader drops the fence and searches the whole directory when any of these fails: `fence_n` ≠ 0, `fence_stride` ≠ 0, `fence_n` ≤ `nkeys`, `fence_n` = ⌈nkeys / stride⌉, the arrays lie in the section, and they overlap no other region.
+A reader drops the fence and searches the whole directory when any of these fails: `fence_n` ≠ 0, `fence_stride` ≠ 0, `fence_n` ≤ `nkeys`, `fence_n` = ⌈nkeys / stride⌉, the arrays lie in the section, and they overlap no other region. A reader that reads the section by range refuses a segment whose `fence_offs_off` or whose blob's end lies outside the section. Any reader refuses one whose blob ends past `crc_off` and inside the section.
 
 ### 6.9 Hash table
 
@@ -735,7 +743,7 @@ The table entry tells the block's form. There is no codec byte.
 | Form | Test | Stored bytes |
 |---|---|---|
 | plain | `stored == uncompressed` | The payload. Every block a store writes is plain. |
-| LZ4 | `stored ≠ uncompressed`, flag bit 1 clear | One LZ4 block (section 1.2) of `stored` bytes, decoding to `uncompressed` bytes |
+| LZ4 | `stored ≠ uncompressed`, flag bit 1 clear | One LZ4 block (section 1.2) of `stored` bytes, decoding to `uncompressed` bytes, which are at most a chunk size (`cs` below); a longer one is refused |
 | chunked | `stored ≠ uncompressed`, flag bit 1 set | Chunk header, then chunks (below) |
 
 Chunked layout, with `cs` the file's chunk size (superblock flags bits 8-15; 4096 in a store) and `n` = ⌈uncompressed / cs⌉:
@@ -778,7 +786,11 @@ Entry `i`, at `16 + 32i`:
 
 Chunk row `i`, at `16 + 32·nblocks + 64i`: sixteen `u32`. For a plain block of at most 16 × 4096 bytes, with block CRCs on, word `j` is the CRC-32C of stored bytes `[4096j, min(4096(j + 1), stored))`, flag bit 2 is set, and unused words are 0. Otherwise bit 2 is clear, bit 3 is set, word 0 is the CRC-32C of the entry's 32 bytes and the other words are 0; a segment written by an earlier build may have bits 2 and 3 both clear and a row of zeros. A reader may verify a part of a plain block by the chunks it spans, or the whole block by `crc`.
 
-The table carries no checksum of its own, and the entry of a block with chunk checksums is held to nothing but those. An entry with bit 3 set is held to its checksum before its block is decoded, or verified whole where it is plain; bit 2 set on a block that is not plain, or bit 1 on one that is plain and verified whole, is damage.
+No block takes bytes of the key section. Where a block's row names such bytes, the reads of that block fail, whatever checksums hold there. Where superblock flag bit 0 is set, no read verifies a block, and the open refuses the file.
+
+Nor do two blocks take the same bytes. The reads of a block fail where another block's row names any of its bytes, and the open refuses the file where superblock flag bit 0 is set or the reader was told to verify no block.
+
+The table carries no checksum of its own, and the entry of a block with chunk checksums is held to nothing but those. Where superblock flag bit 0 is clear, an entry with bit 3 set is held to its checksum before its block is decoded, or verified whole where it is plain; bit 2 set on a block that is not plain, or bit 1 on one that is plain and verified whole, is damage.
 
 ### 6.13 Shapes a store does not write by default
 
@@ -834,7 +846,9 @@ A run is a file `direct-{id:08}.tmp`: a records-first segment written while it g
 |---|---|---|
 | 0 | 2048 | Zero |
 | 2048 | 32 | The run's note (section 6.3) |
-| 2080 | 992 | Zero |
+| 2080 | 480 | Zero |
+| 2560 | 24 | The word that a sync of the run returned (section 6.3), or zero |
+| 2584 | 488 | Zero |
 | 3072 | 32 | The same note again |
 | 3104 | 992 | Zero |
 | 4096 | 192 | Zero: the place of the section header |
@@ -864,7 +878,7 @@ Example: with seed `0x0123456789ABCDEF`, `crc32c(seed)` is `0x65B0D823`. The rec
 
 ### 7.3 Where the run ends
 
-1. Find the note: 2048, then 3072 (section 6.3). With no valid note, a run whose id has a `pcs-` or `seg-` file and whose section header is whole is placed by that file's name: its `start` is the end sequence in the name less the records the walk reads. This is asked of an unseeded run alone, since the walk needs the seed. Any other run with no valid note has no place in the history, and its records are not read. If its id is not a named segment's, walk it as step 2 does, holding each marker to its `len` and `count` alone, since the seed was in the note. A marker whose `named` is not 0 says a sync covered the note, so the note is damaged and the open refuses. Otherwise the open removes the file.
+1. Find the note: 2048, then 3072 (section 6.3). With no valid note, an unseeded run is placed by its segment's name where section 11 says so. Any other run with no valid note has no place in the history, and its records are not read. If its id is not a named segment's, walk it as step 2 does, holding each marker to its `len` and `count` alone, since the seed was in the note. The word at 2560 (section 6.3), or a marker whose `named` is not 0, says a sync covered the note, so the note is damaged and the open refuses. Otherwise the open removes the file.
 2. From `p` = 4288, while `p + 4 ≤ length`:
    - If `klen` and `n` are both 0, it is a marker. Require `p + 24 ≤ length`, the tag `SUPE`, `len == p − batch start`, `count` equal to the records parsed so far, and the CRC. If all hold, the commit point is `p + 24`. Otherwise stop.
    - Otherwise parse a record: one extent, inline, not a tombstone, wholly inside the file. Otherwise stop.
@@ -884,7 +898,7 @@ A run's records take sequence numbers one each, from the note's `start`, in file
 
 ### 7.6 The run once it joins
 
-When a run closes, or an open resumes it, the file is cut at its last good marker and finished as a segment in place, with generation 1:
+When a run closes, or an open resumes it, the file is cut at its last good marker and finished as a segment in place, with generation 1. A file with another name than its own and its guard's, which may be a checkpoint's, is first copied under `seal-<id>.tmp`, synced and renamed over the run's name, and the copy is finished:
 
 - The superblock page is written whole: slots, extension, the note again at 2048 and 3072, and the word at 2560 where the file had it.
 - The section header is written at 4096. Its `recs_len` covers the whole stream, markers included.
@@ -892,11 +906,11 @@ When a run closes, or an open resumes it, the file is cut at its last good marke
 
 The directory and the hash table name only records, so no reader lands on a marker. A scan walks the directory, never the record region. The checksum row covers the markers.
 
-The finished file is linked under a `seg-`, `pcs-` or `par-` name, and gets its ordered index. That `pcs-` link stays a directory file in format 5. Where the filesystem refuses links, the file is copied under `seal-<id>.tmp`, synced and renamed instead, and in a store kept in one file the copy is in the data file, as a seal's output is.
+The finished file is linked under a `seg-` name, or a `pcs-` one once the store has partitions, and gets its ordered index. In format 5 the link stays a directory file, under the `par-` name of a later promotion too. Where the filesystem refuses links, the file is copied under `seal-<id>.tmp`, synced and renamed instead, and in a store kept in one file the copy is in the data file, as a seal's output is.
 
 ### 7.7 The range an open notes, `cov-<a>-<b>`
 
-`"SUPDBCOV" ‖ crc u32 ‖ key`: the key of the run's first record, and `crc` the CRC-32 of the key. An open refuses a note whose CRC fails, or whose key is in no named segment, unless the run's temp file still holds all `b - a` records. A file without the magic is a key alone, as store formats 2 and 3 have it. An empty file names the range and no key.
+`"SUPDBCOV" ‖ crc u32 ‖ key`: the key of the run's first record, and `crc` the CRC-32C of the key. An open refuses a note whose CRC fails, or whose key is in no named segment, unless the run's temp file still holds all `b - a` records. A file without the magic is a key alone, as store formats 2 and 3 have it. An empty file names the range and no key.
 
 ## 8. Ordered index `ord-<id>-<end>.oidx`
 
@@ -904,12 +918,12 @@ The finished file is linked under a `seg-`, `pcs-` or `par-` name, and gets its 
 |---|---|---|---|---|---|
 | 0 | 8 | u64 | magic | `0x3244524F44505553`; bytes `"SUPDORD2"` | Must equal it. |
 | 8 | 8 | u64 | `n` | Key count | Must equal the segment's `nkeys`. |
-| 16 | 8 | u64 | `pfx` | Common prefix length of the first and last key; 0 when `n` is 0 | Used. |
+| 16 | 8 | u64 | `pfx` | Common prefix length of the first and last key; 0 when `n` is 0 | Must be that of the segment's first and last key. |
 | 24 | 8 | u64 | `heads_at` | 64 | Must be 64. |
 | 32 | 8 | u64 | `uniform` | `L + 1` when every key has one length `L` and `L ≤ pfx + 8`; else 0 | 0 = none. Otherwise `pfx ≤ uniform − 1 ≤ pfx + 8`. |
 | 40 | 8 | u64 | `facts_at` | 0, or `64 + 8n` when facts follow | Both facts words 0: no facts. |
 | 48 | 8 | u64 | `facts_len` | 0, or the facts' length | Otherwise `facts_at == 64 + 8n` and `facts_at + facts_len == length − 4`. |
-| 56 | 8 | u64 | `source` | `(1 << 32) \| row CRC` of the segment (section 6.10) | Must equal it as a whole `u64`. |
+| 56 | 8 | u64 | `source` | `(3 << 32) \| row CRC` of the segment (section 6.10). Bit 32: bound to the segment. Bit 33: the file was synced before it had its name. | Must equal it as a whole `u64`; an index without bit 33, which an older release wrote, is built again. |
 | 64 | 8·`n` | u64 **big-endian** | heads | Head of the key of each rank | Used. |
 | 64 + 8n | `facts_len` | | facts | Section 8.1 | |
 | length − 4 | 4 | u32 | `crc` | CRC-32C of bytes `[0, length − 4)` | Must match. |
@@ -924,7 +938,7 @@ Facts are present only when the store checks sections at first read.
 |---|---|---|---|---|
 | 0 | 8 | u64 | `sig` | 2 (`BLOOM_SIG`) |
 | 8 | 8 | u64 | `blocks` | `max(1, ⌈10·n / 512⌉)` |
-| 16 | 8 | u64 | `flags` | Bit 0: a tombstone. Bit 1: a record with no value. Above 3 is refused. |
+| 16 | 8 | u64 | `flags` | Bit 0: a tombstone. Bit 1: a record with no value. Bits 2 and up: how many have none. A count past the keys, or not 0 without bit 1 or 0 with it, is refused: the records are read. |
 | 24 | 8 | u64 | `row` | The segment's row CRC, zero-extended |
 | 32 | 64·`blocks` | | Bloom blocks | Each block is 8 `u64` words |
 | end | 4 | u32 | `crc` | CRC-32C of the facts' preceding bytes |
@@ -1119,7 +1133,7 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | File | Field | Writer writes | Rule |
 |---|---|---|---|
 | manifest | Body bytes past `checks`, inside `body_len` | Nothing | ignored, under a checksum |
-| manifest | `checks` bits 1-31 | 0 | ignored, under a checksum |
+| manifest | `checks` bits 2-31 | 0 | ignored, under a checksum |
 | manifest | Name kind values 3..0x7F | Never | checked: kinds 0 to 2 only; any other tears the slot |
 | manifest | `hi` tag values 2..255 | Never | checked: 0 or 1 only; any other tears the slot |
 | manifest | Bytes past the image (or past the table) | A stale tail | ignored, under the rule below |
@@ -1141,9 +1155,9 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | segment | Superblock field 15 `index_gen` | = generation | ignored, under a checksum |
 | segment | Superblock field 9 bits 1-7 and 16-63 | 0 | refused if set |
 | segment | Superblock fields 5, 8 | = fields 4, 7 | checked equal to fields 4 and 7 |
-| segment | Slot B | Copy of slot A | used only when slot A is invalid; a damaged slot A is therefore silent damage |
+| segment | Slot B | Copy of slot A | used only when slot A is invalid (section 6.1) |
 | segment | Page bytes 144..512, 656..1024, 1384..2048, 2080..2560, 2584..3072, 3104..4096 | 0 | ignored, under the rule below |
-| segment | Extension words 6, 7 (`hash`) | Written | ignored, under a checksum |
+| segment | Extension words 6, 7 (`hash`) | Written | checked equal to what the section's header gives |
 | segment | Extension words 10-17 | 0 | used: a zero length or offset means no copy (section 6.2) |
 | segment | Extension words 14, 17, high 32 bits | 0 | ignored, under a checksum |
 | segment | Extension word 18 `payload` | The records' byte count (section 6.2) | used as the segment's data size; not checked against the records |
@@ -1160,18 +1174,18 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | segment | Gaps between key-section regions | 0 | ignored, under a checksum |
 | segment | Fence pad up to the next region | 0 | ignored, under a checksum |
 | segment | `Ext.last` | Set | used only to read the last value; not checked against the run |
-| segment | Zero pad before the block table | 0 | ignored, under the rule below |
-| segment | Block entry `cap` | = `stored` | ignored, under the rule below |
-| segment | Block entry flags bit 0 | 0 | ignored, under the rule below |
-| segment | Block entry flags bits 3-7 | 0 | ignored, under the rule below |
-| segment | Block entry pad (25..32) | 0 | ignored, under the rule below |
-| segment | Chunk row words past the block's chunks; whole row when flag bit 2 is clear | 0 | ignored, under the rule below |
+| segment | Zero pads between two blocks, before the key section and before the block table | 0 | ignored, under the rule below |
+| segment | Block entry `cap` | = `stored` | ignored; under the entry's checksum where flag bit 3 is set, else under the rule below |
+| segment | Block entry flags bit 0 | 0 | as `cap` |
+| segment | Block entry flags bits 4-7 | 0 | as `cap` |
+| segment | Block entry pad (25..32) | 0 | as `cap` |
+| segment | Chunk row words past the block's chunks where flag bit 2 is set; past word 0 where bit 3 is; the whole row where neither is | 0 | ignored, under the rule below |
 | segment | Block entry `crc` of a chunked block | CRC of the stored bytes | ignored, under the rule below |
 | run | Marker bytes 0..4 | 0 | checked zero: they identify the marker |
-| run | Marker `named` | Set | used only by the search past the end (section 7.4) |
-| ordered index | `source` bits 33-63 | 0 | checked zero, as part of the whole word |
+| run | Marker `named` | Set | used where a run has no valid note (section 7.3) and by the search past the end (section 7.4) |
+| ordered index | `source` bits 34-63 | 0 | checked zero, as part of the whole word |
 | ordered index | `uniform`, `facts_at`, `facts_len` when unused | 0 | used: 0 means absent |
-| ordered index | Facts `flags` bits 2-63 | 0 | refused if set |
+| ordered index | Facts `flags` bits 2-63 | How many records have no value | used: a count past the keys, or at odds with bit 1, is refused, and the records are read (section 8.1) |
 | ordered index | Facts `row` bits 32-63 | 0 | checked zero, as part of the whole word |
 | form file | Page byte 23 | 0 | checked zero |
 | form file | Page `stored` bits ≥ `groups` | 0 | checked zero |
@@ -1198,7 +1212,7 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 - Store format 1, and slot magics `\x01` and `\x02`: refused.
 - Segment superblock magic `0x5355504442000007` with section version 3: the same layout, but keys hash by the superblock FNV of section 1.1 and the seed words are ignored.
 - A segment with no extension, or one whose extension words 10 to 18 are zero: read. A zero in words 10 to 18 reads as absent (section 6.2).
-- A run with an unseeded note: kinds `0x5355504452554E31` and `…4E32`, 24 bytes at 2048 only (`kind ‖ start ‖ crc32c(bytes 0..16)` as `u64`), and no copy at 3072. Where the note does not read, the run takes its place from a `seg-` or `pcs-` name of its id, if one stands and the run reads whole to the end its section header gives: `start` is the name's `end` less the count of records.
+- A run with an unseeded note: kinds `0x5355504452554E31` and `…4E32`, 24 bytes at 2048 only (`kind ‖ start ‖ crc32c(bytes 0..16)` as `u64`), and no copy at 3072. Where the note does not read, the run takes its place from a `seg-` or `pcs-` name of its id, if one stands and the run reads whole to the end its section header gives: `start` is the name's `end` less the count of records the walk reads.
 - A run with `SUPD` markers: `0 u32 ‖ "SUPD" ‖ crc32c(batch) u32 ‖ len u32 ‖ count u64`, with no seed.
 - Ordered index `SUPDORD1`, block form `ZPG1` or version 1: refused, and rebuilt from the segment.
 

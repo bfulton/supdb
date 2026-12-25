@@ -34,6 +34,18 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 | read view, session | handle | |
 | checkpoint by hard link | checkpoint | |
 
+The symbols of the [cost tables](design.md#amplification):
+
+| symbol | what it counts |
+|---|---|
+| *N*, *D* | the keys a store holds, and their key and value bytes |
+| *B* | keys a page of 4,096 bytes |
+| *k* | keys a scan reads |
+| *M_t* | the seal threshold, in key and value bytes (`Reader::seal_threshold`) |
+| *M_p* | the memory for file pages, in the controller's model |
+| *L*, *R*, *M* | another LSM-tree's levels, the ratio between their sizes, and its filters' bits |
+| *h* | a B-tree's height |
+
 ## Data
 
 - **key, value.** Byte strings of at most `MAX_KEY_LEN` and `MAX_VALUE_LEN`
@@ -65,8 +77,12 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   own index (`Blob` reads one, `SegmentWriter` writes one).
 - **superblock.** A segment's first 4,096 bytes: a header, written twice,
   and an extension that says where every region lies (`format::SUPER`).
-- **records first.** The order of a segment a store writes: superblock, key
-  section, blocks, block table (`Layout::RecordsFirst`).
+- **records first.** The order of a segment whose runs lie mostly in its
+  records: superblock, key section, blocks, block table
+  (`Layout::RecordsFirst`). A seal and a merge write the blocks ahead of the
+  key section where they outweigh its records (`Layout::RecordsHeld`), and
+  with `Options::inline_bytes` at 0 the blocks always come first
+  (`Layout::BlocksFirst`).
 - **magic.** The bytes at the head of a file that say what it is and at
   which version (`format::MAGIC`).
 - **key section.** The index: header, records, fence, directory, hash table
@@ -152,7 +168,8 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   into new partitions, for the ranges that are due (`MergePlan`,
   `Merging`).
 - **promotion.** A trivial move: a piece whose keys all lie above its
-  partition's last key becomes a partition by rename (`Options::promote`).
+  partition's last key becomes a partition by rename
+  (`Maint::promote_ranges`).
 - **bare.** Of a record: holding no value. A partition holds none
   (`Seg::bare`).
 - **job.** One unit of background work: a merge, or a form file's build
@@ -168,19 +185,19 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   the log's files and the runs of ordered ingest. A manifest says which
   sequence its segments cover (`Manifest::covered`).
 - **page.** (1) 4,096 bytes of the log, beginning with a header that names
-  the sequence a sync had made durable when the page was begun (`WAL_PAGE`,
+  the sequence that was durable when the header was last written (`WAL_PAGE`,
   `WAL_PAGE_HEAD`). (2) One page of a paged scan (`Page`,
   `Reader::scan_page`).
 - **torn.** Cut short by a crash. A *torn tail* is a last batch whose check
   fails, where replay stops. A torn manifest slot is passed over for the
-  other (`Sealed::Torn`).
+  other (`manifest_read_all`).
 - **sync policy.** When a commit syncs: at every commit, at every n-th, or
   only when asked (`SyncPolicy`).
 - **rotation.** The live log file swapped for the next one, by size
   (`Db::rotate_wal`).
 - **recycle, spare.** A retired log file is kept as a *spare* and written
   over as a later log file, so a commit's sync finds its blocks already
-  allocated (`Options::recycle_wal`, `Options::wal_ahead_bytes`).
+  allocated (`Options::wal_ahead_bytes`).
 - **loose, chained.** A log file is *chained* when everything before it was
   synced as it began, and *loose* when it was not. The kind byte after its
   magic says which, and so what a gap at its start means (`WAL_LOOSE`,
@@ -202,9 +219,9 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **run note.** 32 bytes in a run's superblock page, written twice, that say
   the sequence the run starts at, its seed, and whether everything before it
   was synced as it began (`run_note`).
-- **coverage file.** A file, `cov-<a>-<b>`, that says a piece an open
-  made from a run holds the sequences from `a` to below `b`
-  (`Db::cov_name`).
+- **coverage file.** A file, `cov-<a>-<b>`, that says a piece an open made
+  from a run holds the sequences from `a` to below `b`. It holds the run's
+  first key under a CRC (`Db::cov_name`).
 - **greatest key.** The largest key the store has been written, deletes
   included. A key must be above it to join a run (`Db::max_key`).
 - **replay.** Log recovery: at open, applying every batch no manifest covers
@@ -228,30 +245,30 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   `Options::seal_bytes`, `Reader::seal_threshold`). (2) Under a cipher,
   *sealed* means encrypted and authenticated (`WAL_HEAD_SEALED`).
 - **landing.** Installing the output of a seal or a merge in the state. A
-  seal lands twice: *readable*, when its segments are published, and
-  *durable*, when their syncs have returned and a manifest names them. Seals
-  land in the order they were handed (`Maint::land_front_readable`,
+  seal lands twice: *readable*, when its segments are published, their syncs
+  returned, and *durable*, when a manifest names them. Seals
+  land in the order they were handed (`Maint::step_front`,
   `Db::land_seal`).
 - **the segment work.** The background thread that changes the set of
   segments: landings, merges, promotions, manifests (`Maint`).
-- **settle.** (1) Wait for the seals and merges in flight (`Db::settle`).
+- **settle.** (1) Wait for the seals and merges in flight, and merge what
+  was put off and what is due by its deletes (`Db::settle`).
   (2) File recent writes into the block cache (`Reader::settle_pending`,
   `tests/settle.rs`).
 - **retire.** Take out of use what something newer has replaced
   (`Maint::retire_covered`, `Maint::retire_seg`, `RetireList`).
 - **owed.** Left for a later step and recorded where it was left: a sync not
   yet made, a fill not yet done (`Db::owes_sync`).
-- **kept, lost.** A failed sync, a seal that fails, or a log write that
-  cannot be cut back is *kept*: every later commit, `sync`, `flush` and
-  `settle` answers it until the store is reopened. Nothing is retried, and
-  reads go on. The segment work's own kept failure is a *wedge*
-  (`Db::lost`, `Db::keep_lost`, `Shared::wedge`).
+- **kept, lost.** A failure [answered until the store is
+  reopened](rust.md#commits) (`Db::lost`, `Db::keep_lost`). The segment work's
+  own is a *wedge* (`Shared::wedge`).
 - **guard, dir-lost.** Where the directory's sync for a new log file's or
   run's name fails, the name is given a second entry, the *guard*
   `<name>.guard`, and the directory is synced again; an open gives a guarded
   file its name back. Where that fails too the failure is kept, and the
-  empty file `dir-lost` tells the next open (`Db::guard_names`,
-  `DIR_LOST_MARK`).
+  empty file `dir-lost` tells the next open, which makes the names anew
+  (`Db::guard_names`, `vault::DIR_LOST_MARK`). Any other failed sync of the
+  directory leaves `dir-lost` at once (`vault::sync_dir`).
 
 ## The manifest and the open
 
@@ -332,7 +349,7 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   (`ZSelect::dwell`).
 - **hot raw.** With the compact form serving, the partitions whose reads
   cost the most served from the raw form, within the memory budget
-  (`Options::zpages_hot_raw`).
+  (`zselect::Budget`).
 - **memo.** A handle's cache of decoded groups (`ZMemo`).
 - **sparse.** (1) The stride form for keys with gaps, off by default
   (`zpages::StrideSparse`). (2) A reader that fetches only the ranges a read
@@ -374,6 +391,10 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **read-modify-write.** Read a key and put a value with no write of the key
   between (`Reader::rmw`).
 
+- **near reads.** Said of a commit when the store has been scanned since its
+  open and no more than twice its keys have been written since the last scan
+  (`reads_around`).
+
 ## Encryption
 
 - **in the clear.** Of a store: under no key (`Encryption::None`).
@@ -400,22 +421,29 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **room.** (1) The memory the process may still use, as the platform
   reports it (`pager::Room`). (2) In a one-file store, free space a writer
   is given (`One::expect`).
+- **nonce.** The number a cipher takes beside the key, which must never repeat
+  under one key (`crypt::Aead`).
+- **token.** The random name a file of a store under a cipher goes by in the
+  directory, bound into its envelope (`vault::disk_name`).
 - **budget.** A bound in bytes on what one owner may hold
-  (`StoreCipher::cache_bytes`, `Options::scan_cache_bytes`).
+  (`StoreCipher::cache_bytes`, `Options::scan_cache_bytes`). In the
+  measurements of the form files it is the memory for file pages, *M_p* in the
+  design.
 - **door.** The rule that every file, mapping, advice, sync and `/proc` read
   in the library goes through seven modules: `vault`, `bytes`, `pager`,
-  `crypt`, `dirkey`, `blocks` and `onefile` (`scripts/door/`,
-  `tests/data/door.txt`).
+  `crypt`, `dirkey`, `blocks` and `onefile` (`scripts/door/`), apart from the
+  places `tests/data/door.txt` lists.
 - **wall.** The rule that no form module names the encryption and no
-  encryption module names a form (`tests/data/couplings.txt`).
+  encryption module names a form, apart from the places
+  `tests/data/couplings.txt` lists.
 
 ## Checks
 
 - **gate.** The checks a change must pass (`scripts/check.sh`).
 - **group.** One named part of the gate, such as `build`, `test` or `lint`.
 - **base.** The commit a change is made on (`scripts/base.sh`).
-- **lists.** The lists under `tests/data` that may only shrink. A *raise* is
-  a growth declared in `scripts/raises.txt` (`scripts/ratchet.py`).
+- **lists.** The lists under `tests/data`, which grow only by a *raise*, a line
+  of `scripts/raises.txt` (`scripts/ratchet.py`).
 - **cost.** The group that counts, by function, the instructions a store in
   the clear pays an operation, against the base (`scripts/cost.sh`).
 - **switch.** An environment variable that reruns the tests in another
@@ -423,8 +451,8 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   `SUPDB_TEST_ONEFILE`, the store in one file.
 - **arm.** (1) An option kept so that the suite can price a shape against
   the default in one process (`Options`). (2) In the suite: see below.
-- **experiment, prototype.** Marks in an option's doc, `EXPERIMENT` and
-  `PROTOTYPE`: not a default, and not promised.
+- **experiment.** An option that is no default and that no release promises.
+  `PROTOTYPE` in a doc comment marks code of that standing.
 - **cut, power cut.** A simulated power loss: the tests' file layer keeps
   only what a sync covered, and a *cut* at a *step*, a numbered file call,
   leaves a state such a loss could leave (`tests/cutfs`, `Session::cut_at`,
@@ -437,7 +465,7 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **fixture.** A store checked in under `tests/data` to be read by each
   release (`tests/data/v0.1.0`, `tests/data/v4`).
 - **second reader.** A reader of a store written from `docs/layout.md`
-  alone, which reads the fixtures (`scripts/layout.py`).
+  alone, which reads the fixtures in the clear (`scripts/layout.py`).
 
 ## The suite
 
@@ -448,7 +476,20 @@ Each is specified in [`bench/DESIGN.md`](../bench/DESIGN.md).
   (`bench/src/engines.rs`).
 - **ladder, rung.** The store sizes a run measures, and one of them.
 - **scale.** Which ladder: `quick`, `full`, or `ooc`, under a memory bound.
-- **rep.** One repetition of the arms at a rung.
+- **bounded row.** A row of the `ooc` scale: each pass runs in a memory cgroup
+  of a given size.
+- **duet.** The engine with a change timed beside the engine without it, two
+  builds run at once on one CPU. It gates a merge (`scripts/check.sh perf`).
+- **burst.** A run of updates that the scan passes of the lag sweep follow: one
+  percent of the keys, ten, or all of them.
+- **lag sweep.** The `scan-lag` workload: each burst, timed beside the scans
+  after it. Its first scans come before any burst: the *clean store's* pass.
+- **drain.** The work a `sync` or `flush` finishes before it answers: the
+  run's close, the seals and their landings (`Db::flush_drain`).
+- **refault.** A page the kernel reclaimed under memory pressure and had to
+  read back.
+- **rep.** One run of every workload by one arm at one rung.
+- **round.** The reps taken together, one of each arm.
 - **row.** One run's file of raw samples, under `bench/runs/`
   (`bench/src/row.rs`). To *bank* one is to commit it.
 - **cell.** One quantity of one arm in one workload at one rung.
@@ -466,8 +507,10 @@ Each is specified in [`bench/DESIGN.md`](../bench/DESIGN.md).
 - **ordered load, shuffled load.** The same keys loaded in key order and in
   shuffled order. Quoted together.
 - **mix.** A workload of [YCSB](https://github.com/brianfrankcooper/YCSB)'s
-  proportions that commits a hundred writes at a time, `mix100` over the key
-  space and `mix100s` under YCSB's own distributions. YCSB's workloads, a
-  commit an operation, are `ycsb1`.
+  proportions that commits a hundred writes at a time. *Mix A*, also *the
+  scrambled A*, draws its keys as YCSB does (`mix100s-A`). *Mix A with adjacent
+  hot keys*, also *the plain A*, favours the lowest keys (`mix100-A`), and that
+  family's D draws uniformly. YCSB's workloads, a commit an operation, are
+  `ycsb1`.
 - **acceptable loss.** A quantity the design is willing to lose, stated with
   what it buys.

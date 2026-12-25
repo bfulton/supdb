@@ -416,3 +416,132 @@ fn a_core_file_and_swap_hold_no_key() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sixteen bytes of a key, as they are looked for: never as they are.
+type Window = (u64, u64);
+
+/// `b`'s first sixteen bytes, masked before they are kept anywhere.
+#[inline(never)]
+fn window(b: &[u8]) -> Window {
+    let (x, y) = b[..16].split_at(8);
+    (
+        u64::from_le_bytes(x.try_into().unwrap()) ^ 0x9e37_79b9_7f4a_7c15,
+        u64::from_le_bytes(y.try_into().unwrap()) ^ 0xc2b2_ae3d_27d4_eb4f,
+    )
+}
+
+/// How far into a key its window is taken: past what the allocator writes
+/// at the head of a block that is freed.
+const INTO: usize = 8;
+
+/// A cipher that panics at the encryption its count comes to, of a key,
+/// with the key left in the buffer as it was given, and keeps the window
+/// of that key.
+struct Leaves {
+    inner: Gcm,
+    left: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    kept: std::sync::Arc<Mutex<Option<Window>>>,
+}
+
+impl supdb::crypt::Aead for Leaves {
+    fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
+        use std::sync::atomic::Ordering;
+        if buf.len() == 32 && self.left.fetch_sub(1, Ordering::SeqCst) == 1 {
+            *self.kept.lock().unwrap() = Some(window(&buf[INTO..]));
+            panic!("a test's panic of a cipher with a key in its hands");
+        }
+        self.inner.encrypt(nonce, aad, buf)
+    }
+    fn decrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], tag: &[u8; 16]) -> bool {
+        self.inner.decrypt(nonce, aad, buf, tag)
+    }
+}
+
+/// Where `looked` lies in this process's memory that a core file takes, but
+/// for the bytes the scan reads into.
+fn windows_held(looked: &[Window]) -> Vec<(u64, Window)> {
+    use std::os::unix::fs::FileExt;
+    let mem = std::fs::File::open("/proc/self/mem").unwrap();
+    let mut bytes = vec![0u8; 1 << 20];
+    let own = bytes.as_ptr() as u64..bytes.as_ptr() as u64 + bytes.len() as u64;
+    let mut out = Vec::new();
+    for r in regions(std::process::id()) {
+        if !r.readable || r.name.starts_with("[v") || r.flags.iter().any(|f| f == "dd") {
+            continue;
+        }
+        let mut at = r.start;
+        while at < r.end {
+            let n = ((r.end - at) as usize).min(bytes.len());
+            if mem.read_exact_at(&mut bytes[..n], at).is_ok() {
+                for i in 0..n.saturating_sub(15) {
+                    let w = window(&bytes[i..]);
+                    if looked.contains(&w) && !own.contains(&(at + i as u64)) {
+                        out.push((at + i as u64, w));
+                    }
+                }
+            }
+            // The pieces overlap by what a window reaches.
+            at += if n == bytes.len() {
+                n as u64 - 15
+            } else {
+                n as u64
+            };
+        }
+    }
+    out
+}
+
+/// A cipher that panics as it wraps a key, and leaves the key in the buffer
+/// it was given, leaves it nowhere: the store's own key under the caller's
+/// cipher, and a file's under the store's. The call that made the key
+/// answers the panic or raises it, and the buffer goes back to the
+/// allocator zeroed.
+#[test]
+fn a_cipher_that_panics_as_it_wraps_a_key_leaves_it_nowhere() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    for (what, outer, inner) in [("the store's key", 1, 0), ("a file's key", 0, 1)] {
+        let dir = common::scratch("keydump-wrap");
+        let kept = std::sync::Arc::new(Mutex::new(None));
+        let cipher = |key: &[u8; 32], nth: i64| Leaves {
+            inner: Gcm::new(key),
+            left: std::sync::Arc::new(AtomicI64::new(nth)),
+            kept: kept.clone(),
+        };
+        let left = std::sync::Arc::new(AtomicI64::new(inner));
+        let c = {
+            let (left, kept) = (left.clone(), kept.clone());
+            StoreCipher::new(cipher(&[17; 32], outer), move |key: &[u8; 32]| Leaves {
+                inner: Gcm::new(key),
+                left: left.clone(),
+                kept: kept.clone(),
+            })
+        };
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Db::create(
+                dir.join("store"),
+                Options {
+                    encryption: Encryption::Cipher(c),
+                    ..options()
+                },
+            )
+            .map(drop)
+        }));
+        assert!(
+            !matches!(made, Ok(Ok(()))),
+            "{what}: a store made under a key no wrap of which was made"
+        );
+        assert!(left.load(Ordering::SeqCst) <= 0);
+        let key = kept.lock().unwrap().take();
+        let key = key.unwrap_or_else(|| panic!("{what}: the premise: a wrap that panicked"));
+        // What the scan is held to finding.
+        let sentinel = Box::new(*b"a window in heap");
+        let held = windows_held(&[key, window(&*sentinel)]);
+        assert!(
+            held.contains(&(&*sentinel as *const _ as u64, window(&*sentinel))),
+            "{what}: the scan did not read the heap"
+        );
+        let whole: Vec<_> = held.iter().filter(|(_, w)| *w == key).collect();
+        assert!(whole.is_empty(), "{what}: left in memory at {whole:x?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

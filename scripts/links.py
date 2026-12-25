@@ -15,7 +15,10 @@ fragment and names a Markdown file, the fragment must be a heading of that
 file as GitHub makes its anchor: lowercased, punctuation dropped, spaces to
 hyphens, a repeated heading numbered.
 
-Exit 0 green, 1 where a link does not resolve.
+A list whose items a wrap has run into one paragraph, `... an end. - Another`,
+is refused as well: a page is read here whole, code left out.
+
+Exit 0 green, 1 where a link does not resolve or a list has run together.
 """
 import os
 import re
@@ -34,6 +37,9 @@ ATTR = re.compile(r"\b(href|src|srcset)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'
 FENCE = re.compile(r"^[ \t]*((`|~)\2{2,})(?!\2)[^\n]*\n(?:.*?\n)??[ \t]*\1\2*[ \t]*$", re.M | re.S)
 # A span runs over a line's end and not over a blank line.
 SPAN = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\1(?!`)", re.S)
+# An item's dash behind a sentence's end, where only a line's start makes it one.
+# What closes the sentence may stand in emphasis, a quote or a bracket.
+RUN_ON = re.compile(r"[.?!:][*_\"')]* +-\s+(?=(\S[^\n]{0,40}))")
 HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$", re.M)
 
 
@@ -87,6 +93,11 @@ def broken(name, text, read, exists):
     return out
 
 
+def run_on(name, text):
+    """A line for each item of a list that stands inside a paragraph."""
+    return [f"links: {name}: a list's item inside a paragraph: {m!r}" for m in RUN_ON.findall(prose(text))]
+
+
 def red():
     files = {
         "a/x.md": "# One two\n\n## A `b` c, d!\n\n## Twice\n\n## Twice\n",
@@ -136,6 +147,19 @@ def red():
         if got != want:
             print(f"links red: {what}: {got} broken, not {want}", file=sys.stderr)
             return 1
+    lists = [
+        ("a list", "- One. Two.\n- `three`. Four.\n", 0),
+        ("a list run together", "- One. Two. - Three. Four. - `five`. Six.\n", 2),
+        ("an item's dash at a line's end", "- One. -\nTwo.\n", 1),
+        ("an item behind bold, a quote, a colon and a question", "**A.** - B: - \"C.\" - D? - E\n", 4),
+        ("a dash in code, in a sentence and in a sum", "`a. - b` one - two (3 - 4)\n", 0),
+        ("a dash behind a bracket", "It is f(x) - 4. Sizes (GB) - as read.\n", 0),
+    ]
+    for what, text, want in lists:
+        got = len(run_on("a/y.md", text))
+        if got != want:
+            print(f"links red: {what}: {got} found, not {want}", file=sys.stderr)
+            return 1
     print("links red: ok")
     return 0
 
@@ -156,7 +180,7 @@ def main():
         return p in tracked or p.rstrip("/") in dirs or p == "."
 
     names = sorted(p for p in tracked if p.endswith(".md") and not p.startswith(GENERATED))
-    bad = [line for n in names for line in broken(n, read(n), read, exists)]
+    bad = [line for n in names for line in broken(n, read(n), read, exists) + run_on(n, read(n))]
     for line in bad:
         print(line, file=sys.stderr)
     if not bad:

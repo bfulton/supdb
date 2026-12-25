@@ -109,10 +109,10 @@ fn an_unarmed_seams_helper_counts_no_failure() {
     assert_eq!(fault.failed(), 0, "nor did the finish count one");
 }
 
-/// The helper of a run that gives its blocks up is woken by the landing that
-/// owes it something -- a range to wait for, a sync, a buffer of the section
-/// to hash -- and by no other, each cause by itself and with the thread
-/// asleep before it; any other writer's by every landing.
+/// A helper is woken by the landing that owes it something -- a range to wait
+/// for, a sync, a buffer of the section to hash -- and by no other, each cause
+/// by itself and with the thread asleep before it, behind a run that gives its
+/// blocks up and behind any other writer.
 #[test]
 fn a_helper_is_woken_for_each_kind_of_work_and_for_nothing_else() {
     const PIECE: u64 = 64 << 10;
@@ -125,7 +125,8 @@ fn a_helper_is_woken_for_each_kind_of_work_and_for_nothing_else() {
         ("a wait", 1 << 30, MIB / 2, None, MIB / 2, 4 * MIB),
         ("a sync", MIB / 2, 1 << 40, None, MIB / 2, 4 * MIB),
         ("a hash", 8 * MIB, 1 << 40, Some(0), MIB, 15 * MIB),
-        ("a landing", MIB / 2, 0, None, PIECE, 4 * MIB),
+        ("a sync", MIB / 2, 0, None, MIB / 2, 4 * MIB),
+        ("a hash", 8 * MIB, 0, Some(0), MIB, 15 * MIB),
     ] {
         let file = crate::db::vault::create_rw(dir.join("file")).unwrap();
         let maps = SegmentOptions::default().piece_maps();
@@ -151,7 +152,6 @@ fn a_helper_is_woken_for_each_kind_of_work_and_for_nothing_else() {
             let reached = || match cause {
                 "a wait" => s.taken.load(AtomicOrdering::Acquire),
                 "a sync" => s.synced.load(AtomicOrdering::Acquire),
-                "a landing" => landed,
                 _ => s.hashed_to.load(AtomicOrdering::Acquire),
             };
             let began = std::time::Instant::now();
@@ -669,6 +669,31 @@ fn a_failed_commit_of_a_run_gives_up_no_block_of_its_batch() {
     a_failed_commit_gives_up_no_block(Options::default(), false);
 }
 
+/// The file of a run that could not be begun is emptied before its name
+/// goes, so that a name a power cut brings back is no run to the open: read
+/// here through a second name of the file. One that cannot be emptied is
+/// kept for every call after to answer.
+#[test]
+fn a_run_not_begun_empties_its_file_before_its_name_goes() {
+    let dir = fresh("run-not-begun");
+    let mut db = Db::create(&dir, Options::default()).unwrap();
+    let (tmp, second) = (dir.join("direct-77777777.tmp"), dir.join("second"));
+    std::fs::write(&tmp, [7; 5000]).unwrap();
+    std::fs::hard_link(&tmp, &second).unwrap();
+    let e = db.run_not_begun(&tmp, std::io::Error::other("the step's"));
+    assert_eq!(e.to_string(), "the step's");
+    assert!(!tmp.exists());
+    assert_eq!(std::fs::metadata(&second).unwrap().len(), 0);
+    assert!(db.lost.is_none());
+    // A directory in the file's place: no open of it writes.
+    std::fs::create_dir(&tmp).unwrap();
+    std::fs::write(tmp.join("in it"), b"x").unwrap();
+    db.run_not_begun(&tmp, std::io::Error::other("the step's"));
+    assert!(db.lost.is_some(), "kept");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A batch of an ordered run whose marker would take the run past its
 /// section's limit is refused at its commit, the store as it was: the
 /// marker is counted with the records it closes. Acknowledged, it was
@@ -1097,6 +1122,290 @@ fn a_sync_before_the_marker_keeps_its_records_recoverable() {
     assert_eq!(recs.len(), 200, "both batches are behind the one marker");
     assert_eq!(recs[150].0, b"key-00000150".to_vec());
     assert_eq!(recs[150].1, b"value-150".to_vec());
+}
+
+/// The syncs a writer is told to spread (`set_sync_every`) are made in the
+/// layout inline values take as in the one values in blocks do, with no
+/// helper thread to make them, and a writer told of none makes none before
+/// its finish.
+#[test]
+fn a_writers_syncs_are_spread_in_either_layout() {
+    let dir = fresh("spread");
+    let write = |inline: usize, every: usize| {
+        let sopts = SegmentOptions {
+            write_piece: 4096,
+            sync_ahead: 0,
+            ..Default::default()
+        };
+        let path = dir.join(format!("{inline}-{every}.sup"));
+        let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+        w.set_inline_max(inline);
+        w.set_sync_every(every);
+        // The bytes ahead of the sync that covered them, at their most.
+        let (mut synced, mut most) = (0, 0);
+        for i in 0..4000u32 {
+            w.begin(format!("key-{i:08}").as_bytes()).unwrap();
+            w.value(format!("value-{i:0100}").as_bytes());
+            w.end().unwrap();
+            most = most.max(w.out.written - w.out.synced);
+            synced = w.out.synced;
+        }
+        let ahead = w.out.written;
+        assert!(ahead > 256 << 10, "inline {inline}: {ahead} bytes streamed");
+        w.finish(1).unwrap();
+        (synced, most)
+    };
+    for inline in [0, 256] {
+        assert_eq!(
+            write(inline, 0).0,
+            0,
+            "inline {inline}: a sync nobody asked"
+        );
+        let (synced, most) = write(inline, 64 << 10);
+        assert!(synced > 0, "inline {inline}: no sync was spread");
+        assert!(
+            most < (64 << 10) + (64 << 10),
+            "inline {inline}: {most} bytes went unsynced"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A section past its limit is refused at the finish in words that count the
+/// keys the writer took, one that kept no copy of them as well.
+#[test]
+fn a_section_past_its_limit_is_refused_by_its_count_of_keys() {
+    let dir = fresh("recs-limit");
+    let o = SegmentOptions {
+        max_recs: 4096,
+        ..Default::default()
+    };
+    for deferred in [false, true] {
+        let mut w = SegmentWriter::create(dir.join("s.sup"), &o).unwrap();
+        w.set_inline_max(256);
+        if deferred {
+            w.set_deferred_keys().unwrap();
+        }
+        for i in 0..100u32 {
+            let key = format!("key-{i:06}");
+            if deferred {
+                // The record's bytes are its caller's to write.
+                w.put_encoded(key.as_bytes(), 128, 100).unwrap();
+                w.out.write_all(&[7; 128]).unwrap();
+            } else {
+                w.put_one(key.as_bytes(), &[7; 100]).unwrap();
+            }
+        }
+        let e = w.finish(1).expect_err("past the limit");
+        assert!(e.to_string().contains(" 100 keys,"), "{deferred}: {e}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Blocks a writer put on its file beside the segment and the device did not
+/// keep are damage to its finish, and never a segment that reads other bytes:
+/// each finish holds what it copies back to what was written, one whose blocks
+/// went there in two parts as well.
+#[test]
+fn a_finish_over_blocks_its_side_file_lost_is_refused() {
+    let dir = fresh("lost-blocks");
+    let o = SegmentOptions {
+        checksums: false,
+        ..Default::default()
+    };
+    for (lost, n) in [
+        (None, 40),
+        (Some(0), 40),
+        (Some(20 << 20), 40),
+        (Some(0), 17),
+    ] {
+        let path = dir.join("seg.sup");
+        let mut w = SegmentWriter::create(&path, &o).unwrap();
+        w.set_inline_max(256);
+        for i in 0..n {
+            w.put_one(format!("key-{i:08}").as_bytes(), &[i; 1 << 20])
+                .unwrap();
+        }
+        let held = &w.pending_blocks;
+        let parts = held.spilled >> 20;
+        assert_eq!(parts, u64::from(n / 17) * 17, "premise: parts of 17");
+        if let Some(at) = lost {
+            // What a page dropped after a failed writeback reads as.
+            held.file
+                .as_ref()
+                .unwrap()
+                .write_all_at(&[0xff; 4096], at)
+                .unwrap();
+        }
+        match w.finish(1) {
+            Ok(_) => assert!(lost.is_none(), "{lost:?} of {n}: finished"),
+            Err(e) => assert!(
+                lost.is_some() && e.to_string().contains("no longer holds the blocks"),
+                "{lost:?} of {n}: {e}"
+            ),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The blocks a records-first writer holds until its finish are held to a
+/// bound: past it they go to a file with no name, and the segment is byte
+/// for byte what a writer that held them all in memory makes. A store's own
+/// writer (`PieceWriter`) has no such file and holds the smaller of its
+/// blocks and its records.
+#[test]
+fn a_records_first_writers_blocks_are_held_to_a_bound() {
+    let dir = fresh("held-blocks");
+    const VALUE: usize = 1 << 20;
+    let sopts = SegmentOptions {
+        seed: Some(flatindex::Seed::draw()),
+        ..Default::default()
+    };
+    let value = |i: u32| -> Vec<u8> {
+        (0..VALUE as u32)
+            .map(|b| (b.wrapping_mul(2654435761) >> 13) as u8 ^ i as u8)
+            .collect()
+    };
+    let write = |name: &str, bound: bool| {
+        let sub = dir.join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = sub.join("seg.sup");
+        let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+        w.set_inline_max(256);
+        if !bound {
+            w.pending_blocks.holds = Holds::All;
+        }
+        let mut most = 0;
+        for i in 0..40u32 {
+            w.begin(format!("key-{i:08}").as_bytes()).unwrap();
+            w.value(&value(i));
+            w.end().unwrap();
+            assert_eq!(
+                w.pending_blocks.bytes,
+                w.pending_blocks.mem.iter().map(Vec::len).sum::<usize>()
+            );
+            most = most.max(w.pending_blocks.bytes);
+            assert_eq!(
+                std::fs::read_dir(&sub).unwrap().count(),
+                1,
+                "a second name beside the segment"
+            );
+        }
+        let spilled = w.pending_blocks.spilled;
+        assert_eq!(w.turns, 0, "a caller's writer holds its blocks");
+        w.finish(1).unwrap();
+        (path, most, spilled)
+    };
+    let (a, most, spilled) = write("bound", true);
+    assert!(most <= HOLD_BLOCKS, "{most} bytes of blocks in memory");
+    assert!(spilled > 0 && (spilled as usize) < 40 * VALUE, "{spilled}");
+    let (b, all, none) = write("all", false);
+    assert_eq!((all, none), (40 * VALUE, 0));
+    // Past the superblock, which says the second each was made in.
+    let body = |p: &Path| {
+        std::fs::read(p)
+            .unwrap()
+            .split_off(crate::format::SUPER as usize)
+    };
+    assert!(body(&a) == body(&b), "the two segments differ");
+    let blob = crate::blob::Blob::open(crate::bytes::MmapBytes::open_store(&a).unwrap()).unwrap();
+    for i in 0..40u32 {
+        let mut got = Vec::new();
+        blob.read_all(format!("key-{i:08}").as_bytes(), |v| got.push(v.to_vec()))
+            .unwrap();
+        assert!(got == [value(i)], "key {i} reads another value");
+    }
+    // A block that could not be put on the file leaves its key out, and the
+    // finish says so whatever is written after it.
+    let mut w = SegmentWriter::create(dir.join("short.sup"), &sopts).unwrap();
+    w.set_inline_max(256);
+    w.pending_blocks.holds = Holds::All;
+    w.pending_blocks.file = Some(vault::open(&a).unwrap());
+    let failed = (0..40u32)
+        .filter(|&i| {
+            w.begin(format!("key-{i:08}").as_bytes()).unwrap();
+            w.value(&value(i));
+            w.end().is_err()
+        })
+        .count();
+    assert!(failed > 0, "premise: a file open to read took the blocks");
+    assert!(w.finish(1).is_err(), "a finish over a key left out");
+    // Every block on the file and none in memory as the finish is asked, a
+    // name with no room for a suffix (`vault::NAME_FITS`), and a directory
+    // that takes no file: the segment holds every value.
+    let long = format!("{}.sup", "s".repeat(196));
+    for (name, n, on_file) in [("whole.sup", 17, 17), (&long, 34, 34), ("held.sup", 20, 0)] {
+        let path = dir.join(name);
+        let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+        w.set_inline_max(256);
+        if on_file == 0 {
+            w.pending_blocks.holds = Holds::Beside(dir.join("none/seg.sup").into());
+        }
+        for i in 0..n {
+            w.put_one(format!("key-{i:08}").as_bytes(), &value(i))
+                .unwrap();
+        }
+        let held = &w.pending_blocks;
+        assert_eq!(held.spilled as usize, on_file * VALUE, "premise, {n}");
+        assert_eq!(held.mem.is_empty(), on_file > 0, "premise, {n}");
+        w.finish(1).unwrap();
+        let blob =
+            crate::blob::Blob::open(crate::bytes::MmapBytes::open_store(&path).unwrap()).unwrap();
+        for i in 0..n {
+            let mut got = Vec::new();
+            blob.read_all(format!("key-{i:08}").as_bytes(), |v| got.push(v.to_vec()))
+                .unwrap();
+            assert!(got == [value(i)], "{n} values: key {i} reads another");
+        }
+    }
+    let own = PieceWriter::create(&dir.join("own.sup"), &sopts, 0, 256).unwrap();
+    assert!(
+        matches!(own.0.pending_blocks.holds, Holds::Smaller),
+        "a store's writer spills"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file that stands under the name the held blocks' would take is left as
+/// it is: the blocks go to one of another name, and to none where every name
+/// tried is taken.
+#[test]
+fn a_file_of_the_held_blocks_name_is_left_alone() {
+    let dir = fresh("held-name");
+    const VALUE: usize = 1 << 20;
+    // Past what the other tests of this process may number meanwhile.
+    for standing in [2, 256] {
+        let sub = dir.join(standing.to_string());
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = sub.join("s.sup");
+        let from = SPILLS.load(AtomicOrdering::Relaxed);
+        let names: Vec<_> = (from..from + standing)
+            .map(|n| held_name(&path, n))
+            .collect();
+        for n in &names {
+            std::fs::write(n, b"another's").unwrap();
+        }
+        let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+        w.set_inline_max(256);
+        for i in 0..17u32 {
+            w.put_one(format!("key-{i:08}").as_bytes(), &[i as u8; VALUE])
+                .unwrap();
+        }
+        assert_eq!(w.pending_blocks.file.is_some(), standing == 2);
+        w.finish(1).unwrap();
+        for n in &names {
+            assert_eq!(std::fs::read(n).unwrap(), b"another's", "{n:?}");
+        }
+        assert_eq!(
+            std::fs::read_dir(&sub).unwrap().count() as u64,
+            standing + 1
+        );
+        let blob =
+            crate::blob::Blob::open(crate::bytes::MmapBytes::open_store(&path).unwrap()).unwrap();
+        blob.read_all(b"key-00000003", |v| assert!(v == [3u8; VALUE]))
+            .unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A memtable entry is three words: a load first-touches one per key,

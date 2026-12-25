@@ -18,8 +18,8 @@
 # A check defined in one place cannot be running in one of them and not the
 # other.
 #
-# A limit is a check: the unit tests over a minute and a `ci` job over 20
-# (scripts/tier.py) fail, and are made to fit by making something faster,
+# A limit is a check: the unit tests over a minute, a `ci` job over 20 and
+# the timing job over 30, 20 of them measuring (scripts/tier.py), fail, and are made to fit by making something faster,
 # moving it to `main` or deleting it, never by a longer limit. The whole of
 # `ci` on one machine is longer than its limit, which is each CI job's, so
 # there it is timed and not limited.
@@ -126,9 +126,10 @@
 #   cache-suite
 #            the suite's build, which the ci tier's jobs restore from main's
 #            cache: made and not run
-#   bench-lint, bench-test-lib, bench-test-runs
-#            the bench group in three, each a CI job's worth with RocksDB
-#            built from its sources, as where no cache stands
+#   bench-lint, bench-figures, bench-test-lib, bench-test-runs
+#            the bench group in four, each a CI job's worth where no cache
+#            stands: its lint, which compiles no RocksDB, its release build
+#            with the figures, and its tests in two
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
@@ -151,14 +152,16 @@
 #            base carries a signature), and the red input of scripts/prune.sh,
 #            which the prune workflow runs by hand: on a remote made for it,
 #            a branch for each of its rules and refusals, and exactly the
-#            branches its rules name deleted; every note cited under
-#            release/findings/ or scratch/ in the tree of the commit it is
-#            cited at (scripts/cited.py); every link in the tracked Markdown
+#            branches its rules name deleted; every note, path, arm and
+#            script a document cites at a commit in that commit's tree
+#            (scripts/cited.py); every link in the tracked Markdown
 #            resolving to a file of the tree, and to a heading where it
 #            names one (scripts/links.py); and the glossary's and the
-#            design's names held to the source (scripts/named.py); and the
-#            stores of tests/data/v4 read by a second reader written from
-#            docs/layout.md alone (scripts/layout.py). Needs the
+#            design's names held to the source (scripts/named.py), and the
+#            design's cost figures to a row and the source
+#            (scripts/costs.py); and the
+#            checked-in stores in the clear, of every format an open reads,
+#            read by a second reader written from docs/layout.md alone (scripts/layout.py). Needs the
 #            history back to the base (no shallow clone), the pull
 #            requests' refs (git fetch origin
 #            '+refs/pull/*/head:refs/remotes/pull/*') and python3
@@ -278,7 +281,7 @@
 #            tree and once for each red input
 #   machine  the suite's machine capture on an Apple Silicon host: `bench
 #            machine` read its line size and read 128. Not in the default
-#            set: it is that host's alone, and refuses any other. `ci`'s
+#            set: it is that host's alone, and refuses any other. `main.yml`'s
 #            `machine` job runs it on a macOS runner
 #   cipher   every test on the library built with its cipher: the test
 #            group's whole run on the other build, then three of
@@ -327,6 +330,14 @@
 #            and stores are kept under target/fuzz and the group is red. Not
 #            in the default set: it runs for as long as it is given.
 #            .github/workflows/fuzz.yml runs it after a merge and by hand, a job a set
+#   guided   the coverage-guided fuzzers of the readers (scripts/guided.sh,
+#            fuzz/targets), over a build in which every checksum matches:
+#            GUIDED_TARGET, or every one in turn, for GUIDED_MINUTES each,
+#            its red inputs (a copy of the tree with a check gone) first.
+#            Not in the default set: it runs for as long as it is given and
+#            needs the tsan group's nightly and cargo-fuzz (`sh
+#            scripts/deps.sh guided`). .github/workflows/guided.yml runs it
+#            after a merge and by hand, a job a target
 #
 # A check that compares the tree with the commit the change is made on (the
 # lists, the cost) takes that commit from scripts/base.sh alone, which
@@ -343,7 +354,7 @@ ALL="build test stride onefile lint wasm ships bench lists"
 DEV="unit perf=5m"
 UNIT_SECONDS=60
 UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
-CI="unit lint wasm ships lists test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs perf=20m"
+CI="unit lint wasm ships lists test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs perf=20m"
 MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan asan miri msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
@@ -588,6 +599,8 @@ for g in $groups; do
       say "modes"
       cargo test --profile checked --features cipher --no-fail-fast \
         --test cipher --test cipher_fds --test crypt --test dirkey --test refused
+      # docs/encryption.md's examples, which need the feature.
+      cargo test --profile checked --features cipher --doc
       cipher_ran modes ""
       SUPDB_TEST_STRIDE=1 cargo test --profile checked --features cipher --no-fail-fast \
         --test db --test zpages
@@ -685,6 +698,23 @@ for g in $groups; do
       say "lint: supdev/"
       cargo clippy --release --all-targets --manifest-path supdev/Cargo.toml \
         --target-dir target/supdev -- -D warnings
+      # The library as the coverage-guided fuzzers build it (fuzz/, the
+      # guided group): a cfg no other build sets.
+      say "lint: the fuzzers' build"
+      RUSTFLAGS="${RUSTFLAGS:-} --cfg supdb_guided" cargo clippy --release --lib \
+        --features testing,cipher --target-dir target/guided/lint -- -D warnings
+      # A target the engine does not run on is refused by its words, asked
+      # of this host's compiler with the target's own cfg set.
+      say "lint: the targets refused"
+      mkdir -p target
+      for t in 'target_endian="big"' 'target_pointer_width="32"'; do
+        rustc --edition 2021 --crate-type lib --emit metadata -o target/refused.rmeta \
+          -A explicit_builtin_cfgs_in_flags --cfg "$t" src/lib.rs 2>&1 |
+          grep -q "^error: supdb's engine runs on" || {
+          echo "lint: a build for $t is not refused" >&2
+          exit 1
+        }
+      done
       # The macOS side of the tree's cfg guards, type-checked: every target
       # -- the library, its binaries, its unit and integration tests, its
       # examples -- as the macOS leg of CI lints them, which no Linux lint
@@ -753,6 +783,12 @@ for g in $groups; do
       # sizes; the check is that the module still links, and builds clean.
       # Its red input first: a build that leaves no artifact fails it.
       sh web/build-red.sh || exit 1
+      # The module whose checksums all match, for web/forged.test.mjs below,
+      # in a target directory of its own; and then the one that ships, which
+      # takes its place at web/supdb.wasm.
+      CARGO_TARGET_DIR="$PWD/target/guided/web" \
+        RUSTFLAGS="${RUSTFLAGS:-} --cfg supdb_guided" sh web/build.sh || exit 1
+      mv web/supdb.wasm target/guided/web/guided.wasm || exit 1
       sh web/build.sh
       # The envelope's layout is written down in src/crypt.rs and again in
       # web/crypt.mjs; tests/data/crypt-v2.bin is what holds the two to one
@@ -774,6 +810,8 @@ for g in $groups; do
       }
       node web/hostile.test.mjs web/supdb.wasm "$hd" || exit 1
       rm -rf "$hd"
+      # And to files whose bytes were changed and whose checksums match.
+      node web/forged.test.mjs target/guided/web/guided.wasm fuzz/corpus/segment || exit 1
       # The browser reader held to the stores of this release's formats
       # checked in under tests/data/v4: every segment of a store of files
       # read against the list the engine's reader made of it.
@@ -837,12 +875,15 @@ for g in $groups; do
       ;;
     cache-suite)
       say "cache-suite"
-      sh bench/scripts/check.sh build
-      (cd bench && cargo test --profile checked --features testing --lib --no-run)
+      sh bench/scripts/check.sh build test-build
       ;;
     bench-lint)
       say "bench-lint"
-      sh bench/scripts/check.sh build lint figures
+      sh bench/scripts/check.sh lint
+      ;;
+    bench-figures)
+      say "bench-figures"
+      sh bench/scripts/check.sh build figures
       ;;
     bench-test-lib)
       say "bench-test-lib"
@@ -913,9 +954,8 @@ for g in $groups; do
       # (scripts/signed.sh), its red input first.
       sh scripts/signed.sh --red || exit 1
       sh scripts/signed.sh || exit 1
-      # Every note cited under release/findings/ or scratch/ is in the
-      # tree of the commit it is cited at (scripts/cited.py), its red
-      # inputs first. Needs the pull requests' refs, and exits 2 without.
+      # Every note, path, arm and script cited at a commit is in that
+      # commit's tree (scripts/cited.py), its red inputs first. Needs the pull requests' refs, and exits 2 without.
       python3 scripts/cited.py --red || exit $?
       python3 scripts/cited.py || exit $?
       # Every link in the tracked Markdown names a file of the tree, and
@@ -927,13 +967,17 @@ for g in $groups; do
       # source (scripts/named.py).
       python3 scripts/named.py --red || exit 1
       python3 scripts/named.py || exit 1
+      # The design's cost figures are the row's and the source's
+      # (scripts/costs.py).
+      python3 scripts/costs.py --red || exit 1
+      python3 scripts/costs.py || exit 1
       # The second reader, written from docs/layout.md alone, reads every
-      # store of tests/data/v4 to what its expected.txt says, its red inputs
-      # (a segment's key section, or its extension, damaged) first
+      # checked-in store in the clear to what its expected.txt says, its red
+      # inputs (a segment's key section, or its extension, damaged) first
       # (scripts/layout.py).
-      for f in files-clean files-crashed onefile-clean onefile-crashed; do
-        python3 scripts/layout.py --red "tests/data/v4/$f" || exit 1
-        python3 scripts/layout.py "tests/data/v4/$f" || exit 1
+      for f in tests/data/v4/*/ tests/data/v0.1.0/*-clear/; do
+        python3 scripts/layout.py --red "$f" || exit 1
+        python3 scripts/layout.py "$f" || exit 1
       done
       # The script the prune workflow runs (.github/workflows/prune.yml)
       # deletes branches, and no change's check runs it: its red input, a
@@ -948,6 +992,10 @@ for g in $groups; do
     fuzz)
       say "fuzz"
       sh scripts/fuzz.sh || exit 1
+      ;;
+    guided)
+      say "guided"
+      sh scripts/guided.sh || exit 1
       ;;
     cipher)
       say "cipher"
@@ -1093,7 +1141,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz guided msrv cipher" >&2
       exit 2
       ;;
   esac

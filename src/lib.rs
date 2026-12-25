@@ -48,8 +48,8 @@
 //!
 //! ## Platforms and features
 //!
-//! The engine runs on little-endian Unix. Picking a layout at run time and
-//! encrypting a live store need Linux. The reader alone also builds for
+//! The engine runs on 64-bit little-endian Unix. Picking a layout at run time
+//! and encrypting a live store need Linux. The reader alone also builds for
 //! `wasm32-unknown-unknown`. The `cipher` feature adds a live store under a
 //! cipher the caller supplies.
 //!
@@ -77,11 +77,12 @@
 //! - A read (`Reader::read_all`, `count`, `scan`, `scan_range`, `scan_prefix`,
 //!   `scan_page`, `cursor`)
 //!   made from inside a read's callback, or while a [`Cursor`] of the handle
-//!   stands, answers what it would outside one. It reads under the
-//!   isolation, and at the state and the commit, the outermost read began
-//!   under. A scan made from inside a scan's callback merges the store's
-//!   sources and takes nothing from the scans' block cache, so a key costs
-//!   it more than it costs the same scan made outside.
+//!   stands, is part of that read or cursor. It reads under the isolation,
+//!   and at the state and the commit, the outermost one began under, so
+//!   under [`Isolation::Latest`] it does not see a commit made since. A scan
+//!   made from inside a scan's callback merges the store's sources and takes
+//!   nothing from the scans' block cache, so a key costs it more than it
+//!   costs the same scan made outside.
 //! - `Reader::snapshot`, `release` and `set_isolation`, called there, are
 //!   the handle's from the call on: a read begun after the call, inside
 //!   the callback or after it, reads as a read begun at the call. The read
@@ -93,6 +94,9 @@
 //!   it calls.
 //! - The store's writer is `&mut Db`, which a callback of a read through
 //!   `&Db` does not have.
+
+// Every `unsafe` of the library says why it is sound.
+#![cfg_attr(not(test), warn(clippy::undocumented_unsafe_blocks))]
 
 /// Whether the environment names `$name`, read once a site: the traces and
 /// diagnostics a person asks a test or a probe for (`SUPDB_ZPAGES_TRACE`,
@@ -114,6 +118,17 @@ macro_rules! switch {
         read()
     }};
 }
+
+// A segment is written in the machine's order and read as little-endian, and
+// a memtable's addresses are of 64 bits: refused here, not at the first seal
+// or the first `put`.
+#[cfg(all(not(target_family = "wasm"), target_endian = "big"))]
+compile_error!("supdb's engine runs on little-endian machines, and this target is big-endian");
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(target_pointer_width = "16", target_pointer_width = "32")
+))]
+compile_error!("supdb's engine runs on 64-bit machines, and this target is not one");
 
 // The format modules below came from the design artifact rather than being
 // written here; every one holds to -D warnings now, `block` and `flatindex`
@@ -137,19 +152,16 @@ mod litmus;
 /// the checksum row) has no caller, because `db` is not compiled there.
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
 mod block;
+/// The library's error and the kinds a caller matches on.
+mod error;
 /// The extent types the index is built from. Public because a writer needs
 /// to name what it is writing; the format is otherwise reached through
 /// `Blob`.
 pub mod index;
-// On wasm its writer half (`plan`, `encode`, the slack and fence arithmetic)
-// has no caller, because there is no writer there. Allowed on that target
-// only, so the native build keeps telling the truth about dead code.
-/// The library's error and the kinds a caller matches on.
-mod error;
 pub use error::{Error, ErrorKind, Result};
 /// The read path, over any `Bytes` source. Compiles on every target.
 pub mod blob;
-/// Where a reader's bytes come from. The seam the wasm build needed.
+/// Where a reader's bytes come from: a mapping, a buffer or a host's calls.
 pub mod bytes;
 /// An encrypted object read as its plaintext, through the same seam: the
 /// envelope, and the hook a caller's cipher fits.
@@ -160,6 +172,9 @@ pub mod crypt;
 /// that carries over.
 #[cfg(not(target_family = "wasm"))]
 pub mod db;
+// On wasm its writer half (`plan`, `encode`, the slack and fence arithmetic)
+// has no caller, because there is no writer there. Allowed on that target
+// only, so that dead code is still reported in a native build.
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
 /// The flat key index, including the builders a segment writer drives.
 /// Public for the same reason as `index`: a bulk writer for sorted,
@@ -176,7 +191,7 @@ pub mod flatindex;
 pub mod ordindex;
 pub mod reserve;
 /// The C ABI the browser calls. Hand-written rather than generated, because
-/// the size of what ships is budgeted.
+/// every byte of what ships is downloaded.
 #[cfg(target_family = "wasm")]
 pub mod wasmapi;
 
@@ -191,9 +206,7 @@ pub use bytes::MmapBytes;
 pub use bytes::{Bytes, SliceBytes, VecBytes};
 /// The engine's surface, at the crate root: `supdb::Db` rather than
 /// `supdb::db::Db`. `Options` configures the engine and `SegmentOptions` the
-/// segments it writes, which is the way round a caller meets them -- the
-/// names were the other way round while a second engine owned the shorter
-/// one.
+/// segments it writes.
 #[cfg(not(target_family = "wasm"))]
 pub use db::dirkey::{self, DirKey, DirState};
 /// A live store under a cipher the caller supplies (`Encryption::Cipher`): the

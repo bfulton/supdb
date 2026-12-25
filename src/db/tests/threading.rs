@@ -76,6 +76,63 @@ fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A segment writer dropped, or finished, in a child its process forked: the
+/// thread behind it is the parent's, and the child waits for none and reads
+/// none of what it was making. The parent's writer goes on.
+#[test]
+fn a_forked_childs_segment_writer_waits_for_no_helper() {
+    let d = std::env::temp_dir().join(format!("supdb-next-fork-helper-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let o = super::SegmentOptions {
+        sync_ahead: 64 << 10,
+        write_piece: 4096,
+        ..Default::default()
+    };
+    let mut w = super::SegmentWriter::create(d.join("seg.sup"), &o).unwrap();
+    w.set_inline_max(256);
+    let mut n = 0u32;
+    while w.out.helper.is_none() {
+        w.put_one(format!("key-{n:08}").as_bytes(), &[7; 100])
+            .unwrap();
+        n += 1;
+        assert!(n < 100_000, "premise: a helper starts");
+    }
+    // Held at the fork, as the thread holds it while it hashes: a child that
+    // came to the lock would wait for good.
+    let shared = w.out.helper.as_ref().unwrap().shared.clone();
+    for end in ["a drop", "a finish", "a join"] {
+        let row = shared.row.lock().unwrap();
+        // SAFETY: the child ends its copy of the writer and itself, or its
+        // alarm ends it.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            // SAFETY: calls with no memory of this process's in them, and the
+            // one use of the child's copy.
+            unsafe {
+                libc::alarm(10);
+                let mut w = std::ptr::read(&w);
+                let bad = match end {
+                    "a finish" => w.finish(1).is_ok(),
+                    "a join" => w.out.join_helper().is_ok(),
+                    _ => {
+                        drop(w);
+                        false
+                    }
+                };
+                libc::_exit(i32::from(bad));
+            }
+        }
+        drop(row);
+        let mut status = 0;
+        // SAFETY: this test's own child, waited for once.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0, "{end}: 14 is the child's alarm");
+    }
+    w.finish(1).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The store's writer key, and the proof it lends, are one each: the
 /// compiler refuses a copy, a clone or a default of either, which is
 /// what keeps a table's writer-only state to the one thread that holds
@@ -351,4 +408,38 @@ fn no_thread_of_a_store_runs_past_its_close_or_its_drop() {
         assert_eq!(held.strong_count(), 0, "{what}: the state is gone");
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// A snapshot that stands is no thread's pin: its handle may be let go on
+/// another, so a checked build counts none on the one that took it, however
+/// it is taken, and one read under it counts and ends its own.
+#[test]
+#[cfg(debug_assertions)]
+fn a_standing_snapshot_is_no_threads_pin() {
+    use super::{pager, Db, Options, Reader};
+    let d = std::env::temp_dir().join(format!("supdb-next-snap-pin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = Db::create(&d, Options::default()).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    let read = |r: &Reader| {
+        let mut n = 0;
+        r.read_all(b"k", |_| n += 1).unwrap();
+        assert_eq!(n, 1);
+    };
+    let pins = pager::pins_here;
+    assert_eq!(pins(), 0, "premise");
+    r.snapshot();
+    assert_eq!(pins(), 0, "a snapshot taken between reads");
+    read(&r);
+    assert_eq!(pins(), 0, "a read under it");
+    r.release();
+    assert_eq!(pins(), 0, "let go");
+    r.read_all(b"k", |_| r.snapshot()).unwrap();
+    assert_eq!(pins(), 0, "one taken inside a read");
+    drop(r);
+    assert_eq!(pins(), 0, "dropped with its handle");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }

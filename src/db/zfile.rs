@@ -188,12 +188,6 @@ pub(super) fn zpg_name_for(seg: &str) -> Option<String> {
     Some(zpg_name(id, end_seq))
 }
 
-/// Whether `name` is one of the form files or a build's temp name:
-/// what a sweep of a store's directory takes for the form's.
-pub(super) fn is_zpg_file(name: &str) -> bool {
-    name.starts_with("zpg-")
-}
-
 /// Why an attach refused a file.
 #[derive(Debug)]
 pub(super) enum Reject {
@@ -207,11 +201,6 @@ pub(super) enum Reject {
     Identity(String),
 }
 
-/// The stored filter `words`, held to the running engine: the trailer's
-/// signature and parameters are the engine's, the words are the size the
-/// engine builds for `nkeys`, and every key of `fence` tests present. Each
-/// failure is an identity refusal, since the file is whole and of something
-/// this engine does not compute.
 /// A form file's filter, with the hash its words were taken by
 /// (`Blob::key_hash`) settled where the file opens: a read's ask of it
 /// tests the one tag that says the filter is there and how a key reaches
@@ -258,6 +247,11 @@ impl ZFilter {
     }
 }
 
+/// The stored filter `words`, held to the running engine: the trailer's
+/// signature and parameters are the engine's, the words are the size the
+/// engine builds for `nkeys`, and every key of `fence` tests present. Each
+/// failure is an identity refusal, since the file is whole and of something
+/// this engine does not compute.
 fn engine_filter(
     t: &Trailer,
     words: &[u8],
@@ -582,7 +576,12 @@ fn coded_record_to<F: FnMut(&[u8], &[u8])>(
     Ok(true)
 }
 
-/// A position in a covered partition (3.10), for the merge that walks a
+/// The bytes of the next entry's page a cursor asks for at the last group
+/// of a page: the header, the directory and
+/// the start of the first group, sixteen lines.
+const ZGROUP_AHEAD: usize = 1024;
+
+/// A position in a covered partition, for the merge that walks a
 /// partition a key at a time beside the pieces over it
 /// (`Reader::scan_merged`): the entry the rank falls in, its group held in
 /// the cursor's own buffer across the calls that walk it, the record's
@@ -596,11 +595,6 @@ fn coded_record_to<F: FnMut(&[u8], &[u8])>(
 /// The cursor holds the thread's group buffer for its life; a read of a
 /// covered partition made inside the walk makes a buffer of its own, as a
 /// callback's nested read does.
-/// The bytes of the next entry's page a cursor asks for at the last group
-/// of a page: the header, the directory and
-/// the start of the first group, sixteen lines.
-const ZGROUP_AHEAD: usize = 1024;
-
 pub(super) struct ZCursor<'a> {
     memo: &'a ZMemo,
     zfile: &'a ZFile,
@@ -2686,7 +2680,7 @@ struct Memo {
     slots: Vec<Option<MemoEntry>>,
     n: usize,
     cap: usize,
-    bytes: usize,
+    bytes: MemoSize,
     /// Where the next displacement for the cap begins.
     sweep: usize,
     /// The buffers of displaced entries no read still holds, for the next
@@ -2848,12 +2842,60 @@ struct KeyAt {
     tag: u8,
 }
 
+/// Bytes of groups in the low half and of their buffers' room past them in
+/// the high one: an entry's, or a memo's sum of its entries', each half of
+/// which is under four gibibytes. In one word, so that an entry is added and
+/// taken off by one instruction, and a sum with no such room in it, as
+/// nearly every memo's is, is under a cap where the word is.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct MemoSize(u64);
+
+impl MemoSize {
+    /// A group of `len` bytes in `group`. The room counts where it is more
+    /// than a page past the group, less that page: a buffer is made in whole
+    /// pages and is as long as the longest group it has held
+    /// (`Memo::recycle`), so that counted by the groups alone a memo over
+    /// groups of mixed lengths held the longest's room in every slot.
+    ///
+    /// A buffer of a page has none that counts, by one compare in memory:
+    /// what a longer one's is worked out of line.
+    #[inline(always)]
+    fn of(group: &GroupBuf, len: usize) -> MemoSize {
+        #[inline(never)]
+        fn long(group: &GroupBuf, len: usize) -> MemoSize {
+            let past = group.capacity_bytes().saturating_sub(ZPAGE + len);
+            debug_assert!(u32::try_from(past).is_ok(), "{past} bytes in a half");
+            MemoSize(len as u64 | (past as u64) << 32)
+        }
+        debug_assert!(u32::try_from(len).is_ok(), "{len} bytes in a half");
+        if group.past_a_page() {
+            // Hidden here, or the compiler loads what `long` reads of the
+            // buffer before the test, an instruction a group.
+            long(std::hint::black_box(group), len)
+        } else {
+            MemoSize(len as u64)
+        }
+    }
+
+    /// The group's bytes.
+    #[inline(always)]
+    fn len(self) -> usize {
+        self.0 as u32 as usize
+    }
+
+    /// Both halves.
+    fn total(self) -> usize {
+        self.len() + (self.0 >> 32) as usize
+    }
+}
+
 struct MemoEntry {
     zfile: u64,
     page: u32,
     index: u8,
     group: Arc<GroupBuf>,
-    len: usize,
+    /// The group's bytes, and its buffer's room past them that counts.
+    size: MemoSize,
     /// The index in the page of the group's first record, and its record
     /// count, as the directory names them: what a hit answers with so that
     /// it reads nothing of the page (`ZFile::open_group`).
@@ -2867,7 +2909,7 @@ impl Memo {
             slots: Vec::new(),
             n: slots.max(1),
             cap,
-            bytes: 0,
+            bytes: MemoSize::default(),
             sweep: 0,
             free: Vec::new(),
             slab_cell: 0,
@@ -3012,7 +3054,7 @@ impl Memo {
     /// A displaced entry's buffer kept for a later decode, where no read
     /// still holds its group.
     fn recycle(&mut self, old: MemoEntry) {
-        self.bytes -= old.len;
+        self.bytes.0 -= old.size.0;
         if self.free.len() < ZMEMO_FREE {
             if let Ok(buf) = Arc::try_unwrap(old.group) {
                 self.free.push(buf);
@@ -3102,7 +3144,7 @@ impl Memo {
         match &self.slots[i] {
             Some(e) if e.zfile == zfile && e.page == page && e.index == index => {
                 self.hits += 1;
-                Some((Arc::clone(&e.group), e.len, e.first, e.count))
+                Some((Arc::clone(&e.group), e.size.len(), e.first, e.count))
             }
             _ => None,
         }
@@ -3130,6 +3172,7 @@ impl Memo {
         if self.slots.is_empty() {
             self.slots = (0..self.n).map(|_| None).collect();
         }
+        let size = MemoSize::of(&group, len);
         let i = self.slot(zfile, page, index, hashed);
         if let Some(old) = self.slots[i].take() {
             self.recycle(old);
@@ -3139,14 +3182,16 @@ impl Memo {
             page,
             index,
             group,
-            len,
+            size,
             first,
             count,
         });
-        self.bytes += len;
+        self.bytes.0 += size.0;
         let n = self.slots.len();
         let mut turns = 0;
-        while self.bytes > self.cap && turns < n {
+        // The word alone, and the sum of its halves where that passes: with
+        // any room in it, the word passes every cap.
+        while self.bytes.0 > self.cap as u64 && self.bytes.total() > self.cap && turns < n {
             let j = self.sweep;
             self.sweep = (self.sweep + 1) % n;
             turns += 1;
@@ -3473,7 +3518,7 @@ impl ZMemo {
         }
         match &m.slots[m.slot(zfile, page, index, hashed)] {
             Some(e) if e.zfile == zfile && e.page == page && e.index == index => {
-                Some((Arc::clone(&e.group), e.len))
+                Some((Arc::clone(&e.group), e.size.len()))
             }
             _ => None,
         }
@@ -3914,6 +3959,12 @@ impl ZFile {
             Err(e) if e.kind() == ErrorKind::NotFound => return Err(Reject::Missing),
             Err(e) => return Err(Reject::Damage(format!("the file does not open: {e}"))),
         };
+        // No form is made of a segment with a run in a block
+        // (`Decline::BlockBacked`), and the walks here ask no run of a
+        // block whether another key has it.
+        if blob.blocks() > 0 {
+            return Err(Reject::Identity("its segment has blocks".into()));
+        }
         // The advice before the attach's own reads -- the trailer, the
         // resident part, the sampled pages: under the kernel's default each
         // would pull a readahead window in around it, most of a small
@@ -5737,14 +5788,14 @@ impl ZFile {
             + self.stride().map_or(0, StrideBody::heap_bytes)
     }
 
-    /// A group's decode begun: whether it is the one in sixteen this
-    /// thread counts (`ZFile::decodes16`), with its start where this form
-    /// file times the decodes it counts (`ZFile::time_decodes`).
     /// The decoder this file's block-coded groups are decoded by.
     fn dec(&self) -> Dec {
         Dec::of(self.own_decoder, self.flat_decoder).with_slack(self.flat_slack)
     }
 
+    /// A group's decode begun: whether it is the one in sixteen this
+    /// thread counts (`ZFile::decodes16`), with its start where this form
+    /// file times the decodes it counts (`ZFile::time_decodes`).
     fn decode_tick(&self) -> (bool, Option<std::time::Instant>) {
         thread_local! {
             static TICK: Cell<u32> = const { Cell::new(0) };
@@ -6686,7 +6737,7 @@ pub(super) struct ZEvents {
     /// Looks at whether a partition's records stand in for its form file
     /// (`ZCounts::cover_looks`).
     pub cover_looks: AtomicU64,
-    /// Form files synced once named (`ZCounts::build_synced`).
+    /// Form files synced by their build (`ZCounts::build_synced`).
     pub build_synced: AtomicU64,
     /// Drops of a build's own output asked again, and held drops that met
     /// their bound with pages left (`ZCounts::drops_again`,
@@ -7053,8 +7104,7 @@ pub(super) struct Built {
     pub wall_us: u64,
     pub cpu_us: u64,
     pub majflt: u64,
-    /// The file's sync once named, microseconds (`BuildPlan::sync`); zero
-    /// where it was not asked for.
+    /// The file's sync, before its name, microseconds.
     pub sync_us: u64,
     /// The body and coding the file holds.
     pub coding: FileCoding,
@@ -7362,6 +7412,11 @@ trait PieceSink {
     fn put(&mut self, at: u64, piece: &[u8]) -> Result<()>;
 }
 
+/// The file a build's writer makes under the temporary name, kept for the
+/// build's syncs through it (`name_built`); made again where a stride
+/// writer's late decline hands the name to the block body's.
+type WriterFile = std::cell::RefCell<Option<super::vault::File>>;
+
 /// The build's sink: a piece written to the file whole, and handed to the
 /// device with a hint at once, nothing waited for -- or, where the file is
 /// to stay out of the page cache (`BuildPlan::drop_output`), the piece
@@ -7369,11 +7424,6 @@ trait PieceSink {
 /// file are cached at once: a build ahead beside a raw form that fits, whose
 /// dirty pages pushed the raw form's out until the file was dropped whole
 /// at its end, and the raw form's refaults read as the group's pressure.
-/// The file a build's writer makes under the temporary name, kept for the
-/// build's syncs through it (`name_built`); made again where a stride
-/// writer's late decline hands the name to the block body's.
-type WriterFile = std::cell::RefCell<Option<super::vault::File>>;
-
 struct FileSink<'a> {
     file: &'a super::vault::File,
     drop: bool,
@@ -7705,24 +7755,6 @@ pub(super) struct BuildPlan {
     /// controller has not bought, beside a raw form that fits its budget,
     /// whose reads want the cache the file would take.
     pub drop_output: bool,
-    /// The store is kept in one file, whose manifest lists a file only
-    /// once a sync of the data file has covered it: the build's file rides
-    /// that sync (`vault::ride`) and syncs nothing of its own before its
-    /// name, which a store of files makes durable at the directory's next
-    /// sync (`name_built`).
-    pub rides: bool,
-    /// Where the file rides (`rides`), it is synced (`fdatasync`) once it
-    /// has its name all the same, on the build's own thread: its pages
-    /// reach the device by `sync_file_range`, which asks for no flush of
-    /// the device's write-back cache, and the next fsync anyone issues pays
-    /// that flush. The sync asks for that flush alone, and its error is the
-    /// file's: a build that drops its output read every writeback error as
-    /// it dropped each piece (`drop_written_range`), so a flush that fails
-    /// is one a crash may tear the file over, and a file a crash tore is a
-    /// file found on disk, checked page by page as its reads first touch it
-    /// and built again where a page is refused. A file that does not ride
-    /// is synced before its name whatever this says.
-    pub sync: bool,
     /// The store's test seams (`Options::zpages_inject`), of which a build
     /// reads the drops it is not to ask (`ZInject::skip_drops`).
     pub inject: Option<std::sync::Arc<ZInject>>,
@@ -7796,8 +7828,6 @@ impl BuildPlan {
             hold: None,
             life: None,
             drop_output: false,
-            rides: false,
-            sync: false,
             inject: None,
             stride: StrideAsk::No,
             stride_spans: None,
@@ -7862,8 +7892,8 @@ impl BuildPlan {
 /// build and loop the rebuild.
 ///
 /// The file is written to `out` with `.tmp` appended, in pieces, the
-/// resident part and the trailer last, and renamed into place, unsynced: a
-/// derived file the store regenerates. The raw records are dropped from the
+/// resident part and the trailer last, synced and renamed into place
+/// (`name_built`). The raw records are dropped from the
 /// page cache behind the walk, a window at a time, where the plan says so.
 ///
 /// A partition is declined, with no file written, for a record region
@@ -8212,15 +8242,6 @@ fn name_built(
     mut b: Built,
     written: Option<super::vault::File>,
 ) -> Result<Outcome> {
-    // Every sync of the file through the handle its writer wrote it by,
-    // its result the build's: an open made after the writes is a
-    // description the kernel owes no error of theirs to.
-    let sync_written = || {
-        written
-            .as_ref()
-            .ok_or_else(|| super::err("z build: the writer's file is not kept"))
-            .and_then(|f| f.sync_data())
-    };
     // The cancel's last look, before the file gets its name; a build past
     // it renames whatever landed meanwhile, and the collect finds the
     // target gone and the file an orphan.
@@ -8235,17 +8256,21 @@ fn name_built(
     }
     // The bytes before the name, the sync's result checked here: a build
     // whose sync failed is a build that failed, its file removed, and no
-    // name of it is made. A store kept in one file names a file only once
-    // a sync of its data file has covered it, and the file rides that
-    // sync (`vault::ride`), as an ordered index does.
-    let rides = plan.rides;
-    if !rides {
-        let t = std::time::Instant::now();
-        sync_written().inspect_err(|_| {
+    // name of it is made, in a store kept in one file too: a form serves
+    // reads from its attach on, and one left to the store's next sync
+    // served from pages whose writeback could still fail, by a sync that
+    // told nobody who read them. Through the handle its writer wrote it
+    // by: an open made after the writes is a description the kernel owes
+    // no error of theirs to.
+    let t = std::time::Instant::now();
+    written
+        .as_ref()
+        .ok_or_else(|| super::err("z build: the writer's file is not kept"))
+        .and_then(|f| f.sync_data())
+        .inspect_err(|_| {
             let _ = super::vault::remove_file(tmp);
         })?;
-        b.sync_us = (t.elapsed().as_micros() as u64).max(1);
-    }
+    b.sync_us = (t.elapsed().as_micros() as u64).max(1);
     super::vault::rename(tmp, out).inspect_err(|_| {
         let _ = super::vault::remove_file(tmp);
     })?;
@@ -8260,24 +8285,10 @@ fn name_built(
     ) {
         let skip = || plan.drop_skipped();
         let cold: Option<&dyn Fn() -> bool> = plan.drop_output.then_some(&skip);
-        let d = super::vault::persist_form(dir, seg, form, !rides || plan.sync, cold).inspect_err(
-            |_| {
-                let _ = super::vault::remove_file(out);
-            },
-        )?;
-        b.drops.add(d.asks, d.left);
-    }
-    // In a store kept in one file a manifest lists the form file only once
-    // a sync has covered it: the build's own, where the plan asks for one,
-    // and otherwise the store's next (`vault::ride`).
-    if rides && plan.sync {
-        let t = std::time::Instant::now();
-        sync_written().inspect_err(|_| {
+        let d = super::vault::persist_form(dir, seg, form, cold).inspect_err(|_| {
             let _ = super::vault::remove_file(out);
         })?;
-        b.sync_us = (t.elapsed().as_micros() as u64).max(1);
-    } else {
-        super::vault::ride(out);
+        b.drops.add(d.asks, d.left);
     }
     Ok(Outcome::Built(b))
 }
@@ -8333,7 +8344,13 @@ impl Images for PieceImages<'_> {
         let Some(off) = rank.checked_mul(4).and_then(|at| self.dir.u32_at(at)) else {
             return &[];
         };
-        self.recs.image(off as usize).unwrap_or(&[])
+        let image = self.recs.image(off as usize).unwrap_or(&[]);
+        // As `SegImages`: none for a record that runs on into the next.
+        let (last, end) = (rank + 1 >= self.nkeys, off as usize + image.len());
+        if !last && (self.dir.u32_at(rank * 4 + 4)).is_none_or(|next| end > next as usize) {
+            return &[];
+        }
+        image
     }
 }
 
@@ -10745,6 +10762,7 @@ pub(super) fn thread_major_faults() -> Option<u64> {
         // SAFETY: a zeroed rusage is a valid out-buffer for the call's one
         // write.
         let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: the call writes one `rusage`, `ru`.
         if unsafe { libc::getrusage(RUSAGE_THREAD, &mut ru) } == 0 {
             return Some(ru.ru_majflt as u64);
         }
@@ -10806,8 +10824,6 @@ pub(super) const SAMPLE_GROUPS: usize = 32;
 /// leave and the third fits what the second compressed to.
 pub(super) const SAMPLE_CHAIN: usize = 3;
 
-/// `blob`'s sample, see [`Sample`]; `floor` is the record bytes under which
-/// the partition is declined (`Options::zpages_min_bytes`).
 /// The fill's shape a sample and a build take from the options: the
 /// decoded bytes a group is cut at, the coding of the groups that compress,
 /// whether every tail is stored raw, and which encoder writes the block
@@ -10848,6 +10864,8 @@ impl FillShape {
     }
 }
 
+/// `blob`'s sample, see [`Sample`]; `floor` is the record bytes under which
+/// the partition is declined (`Options::zpages_min_bytes`).
 pub(super) fn sample(
     blob: &Blob<MmapBytes>,
     id: u64,
@@ -13656,6 +13674,63 @@ mod tests {
         assert_eq!(m.slab_refusal.refused(), 1, "nothing asked again");
     }
 
+    /// The cap is on the buffers a memo keeps, to a page a slot, and not on
+    /// the groups in them alone: over groups of mixed lengths, where a
+    /// buffer that held a long one goes round to hold short ones, what the
+    /// slots' buffers have room for stays within it.
+    #[test]
+    fn the_memo_holds_its_cap_in_the_buffers_it_keeps() {
+        const SLOTS: usize = 64;
+        let cap = 64 * ZPAGE;
+        let mut m = Memo::new(SLOTS, cap);
+        let mut longest = 0;
+        // Lengths that leave the sum of them under the cap: one group in
+        // eight is of three pages, the rest of half a one.
+        for i in 0..4_000u32 {
+            let len = if i % 8 == 0 { 3 * ZPAGE } else { ZPAGE / 2 };
+            let mut b = m.take_free();
+            b.sized(len);
+            longest = longest.max(b.capacity_bytes());
+            m.put(1, i, 0, true, Arc::new(b), len, 0, 1);
+            let (mut lens, mut room, mut held) = (0, 0, 0);
+            for e in m.slots.iter().flatten() {
+                lens += e.size.len();
+                room += e.group.capacity_bytes();
+                held += 1;
+            }
+            assert!(lens <= cap, "group {i}: {lens} bytes of groups");
+            let sizes: u64 = m.slots.iter().flatten().map(|e| e.size.0).sum();
+            assert_eq!(
+                m.bytes,
+                MemoSize(sizes),
+                "group {i}: what stands and no more"
+            );
+            assert!(
+                room <= cap + held * ZPAGE,
+                "group {i}: {room} bytes of buffers in {held} slots"
+            );
+        }
+        assert_eq!(longest, 3 * ZPAGE, "premise: whole pages, and no more");
+        // And fills it: what is displaced is what the cap asks for.
+        assert!(m.bytes.total() > cap - 3 * ZPAGE, "{:?}", m.bytes);
+        // What counts of a longer buffer's room, to the byte.
+        let mut b = GroupBuf::new();
+        b.sized(3 * ZPAGE);
+        let size = MemoSize::of(&b, 100);
+        assert_eq!((size.len(), size.total()), (100, 2 * ZPAGE));
+        assert_eq!(MemoSize::of(&b, 2 * ZPAGE).total(), 2 * ZPAGE);
+        assert_eq!(MemoSize::of(&b, 2 * ZPAGE - 8).total(), 2 * ZPAGE);
+        // A buffer no longer than its group's pages is charged the group.
+        let mut m = Memo::new(SLOTS, cap);
+        for i in 0..SLOTS as u32 {
+            let mut b = GroupBuf::new();
+            b.sized(ZPAGE / 2);
+            m.put(1, i, 0, false, Arc::new(b), ZPAGE / 2, 0, 1);
+        }
+        let held = m.slots.iter().flatten().count();
+        assert_eq!(m.bytes.total(), held * (ZPAGE / 2));
+    }
+
     /// The memo: a direct-mapped table under a byte cap. An entry put is
     /// found until displaced, another form file's same page is not it, a put
     /// that passes the cap displaces others until the bytes held fit with
@@ -13688,10 +13763,10 @@ mod tests {
         );
         let (b, n) = g(40);
         m.put(1, 0, 1, true, b, n, 0, 1);
-        assert_eq!(m.bytes, 80);
+        assert_eq!(m.bytes.total(), 80);
         let (b, n) = g(40);
         m.put(1, 0, 2, true, b, n, 0, 1);
-        assert!(m.bytes <= 100, "{}", m.bytes);
+        assert!(m.bytes.total() <= 100, "{:?}", m.bytes);
         assert!(m.get(1, 0, 2, true).is_some(), "the entry just put stays");
         assert!(
             m.get(1, 0, 3, true).is_none(),
@@ -13701,12 +13776,12 @@ mod tests {
         // A group over the cap on its own is held alone.
         let (b, n) = g(150);
         m.put(1, 3, 0, true, b, n, 0, 1);
-        assert_eq!(m.bytes, 150);
+        assert_eq!(m.bytes.total(), 150);
         assert!(m.get(1, 3, 0, true).is_some() && m.get(1, 0, 2, true).is_none());
         // The same page put again replaces, and the bytes follow.
         let (b, n) = g(10);
         m.put(1, 3, 0, true, b, n, 0, 1);
-        assert_eq!(m.bytes, 10);
+        assert_eq!(m.bytes.total(), 10);
         // Another page in the same slot, found over the pages: the
         // displaced entry's buffer, which nothing else holds, is kept for a
         // later decode and handed out once; the sweep above filled the free
@@ -17387,6 +17462,47 @@ mod tests {
             "{made:?}"
         );
         assert!(!fx.out.exists() && !tmp_of(&fx.out).exists());
+    }
+
+    /// A record that says its run goes on into the next one is no image, of
+    /// a section borrowed whole or read by the piece, and nor is one whose
+    /// next the directory does not hold: a page of it handed out the next
+    /// record's bytes under the wrong key. The last ends where it says.
+    #[test]
+    fn a_record_that_runs_on_into_the_next_is_no_image() {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-zfile-images-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut recs = Vec::new();
+        for (i, run) in [8usize, 12, 8].into_iter().enumerate() {
+            // One value of eight bytes and a key of four, whatever it says.
+            recs.extend([4, 0, 0, 0x80, b'k', b'k', b'k', b'0' + i as u8]);
+            recs.extend([run as u8, 0, 1, 0x80]);
+            recs.extend([i as u8; 8]);
+        }
+        let words: Vec<u8> = [0u32, 20, 40]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let path = dir.join("images");
+        std::fs::write(&path, [&recs[..], &words].concat()).unwrap();
+        let map = MmapBytes::open_store(&path).unwrap();
+        let of = |nkeys: usize, words_len: usize| {
+            let whole = SegImages::new(&recs, &words[..words_len], nkeys);
+            let pieces = PieceImages {
+                recs: crate::flatindex::Pieces::new(&map, 0, recs.len()),
+                dir: crate::flatindex::Pieces::new(&map, recs.len() as u64, words_len),
+                nkeys,
+            };
+            let lens = |i: &dyn Fn(usize) -> usize| (0..3).map(i).collect::<Vec<_>>();
+            let whole = lens(&|r| whole.image(r).len());
+            assert_eq!(whole, lens(&|r| pieces.image(r).len()));
+            whole
+        };
+        assert_eq!(of(3, 12), [20, 0, 20]);
+        assert_eq!(of(2, 12), [20, 24, 20], "the last of two");
+        assert_eq!(of(3, 8), [20, 0, 0], "a directory cut short");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The full record (`SegmentOptions::compact_records` off) carries its

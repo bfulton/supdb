@@ -140,10 +140,6 @@ pub(super) struct State {
     /// segments there measured 5% of an in-core scan. Refreshed by
     /// `sort_segs`, which every mutation of `segs` already ends with.
     pub(super) mean_key_bytes: usize,
-    /// The partitions' bytes on disk, refreshed with the segment set: what
-    /// a merge rewrites, and what the seal was sized against before
-    /// `data_bytes`.
-    pub(super) store_bytes: u64,
     /// The partitions' key and value bytes (`Seg::data`), refreshed with
     /// the segment set: what the seal is sized against, so the cadence
     /// does not move when the record format changes the file's density.
@@ -414,8 +410,6 @@ impl Drop for State {
     }
 }
 
-/// What every handle on one store shares: the state, the reader table
-/// the writer frees against, and the mappings' advice mode.
 /// The store-level word that says which form a read takes (`zselect`):
 /// `GATE_RAW`, `GATE_CENSUS` or `GATE_Z`, pinned at the raw form by
 /// `ZPages::Off` and at the compact form by `ZPages::Always`, and moved by
@@ -563,6 +557,8 @@ pub(super) fn z_auto_inert(opts: &Options) -> bool {
     opts.zpages == ZPages::Auto && (!opts.publish_in_background || !cfg!(target_os = "linux"))
 }
 
+/// What every handle on one store shares: the state, the reader table
+/// the writer frees against, and the mappings' advice mode.
 pub(super) struct Shared {
     pub(super) state: crate::sync::AtomicPtr<State>,
     /// The cache a store under a cipher reads its files through
@@ -761,9 +757,10 @@ pub(super) struct Shared {
     /// segment work's, woken at each build's end.
     pub(super) z_finish_wakers: Wakers<8>,
     /// Who waits for the front seal's next phase (`Maint::join_seal`,
-    /// `Maint::drain_readable`): the thread holding the segment work,
+    /// `Maint::drain_early`): the thread holding the segment work,
     /// the writer's inline or its own. Woken where the seal's segments
-    /// are named and at its thread's end (`SealReadable`).
+    /// are in place, where they are synced and at its thread's end
+    /// (`SealReadable`).
     pub(super) seal_wakers: Wakers<2>,
     /// Who waits for room in the frozen list or for its handed table's
     /// landing (`Db::land_seal`, `Db::take_fresh_mem`): the writer, woken
@@ -885,9 +882,9 @@ pub(super) struct Shared {
     /// or a rename is durable, with the sequence that manifest carries,
     /// and never with the one a readable landing has only published
     /// (`Maint::note_covered`). The writer drops the frames its log
-    /// holds below it (`Db::log_trim`, `SyncPolicy::Explicit`). Zero
-    /// until this process has made a manifest durable: the one the open
-    /// read may have been in the page cache alone.
+    /// holds below it (`Db::log_trim`, `SyncPolicy::Explicit`). An
+    /// open begins it at what the slot it took covers, which it synced; a
+    /// creation at zero.
     pub(super) log_covered: AtomicU64,
     /// Patches that found the form shared with a published copy and had
     /// to copy it before writing (`Arc::make_mut` on a shared form).
@@ -945,6 +942,11 @@ pub(super) struct Shared {
     pub(super) merge_ahead_bytes: AtomicU64,
     /// The syncs merge writers made behind them (`SegmentOptions::sync_ahead`).
     pub(super) merge_syncs: AtomicU64,
+    /// The most bytes of blocks or records one seal's or merge's writer
+    /// held in memory at once (`SegmentWriter::held_most`), and the times
+    /// they went from holding the one to the other.
+    pub(super) writer_held: AtomicU64,
+    pub(super) writer_turns: AtomicU64,
     /// The outputs a merge ended ahead of a key whose record could take
     /// them past the key section's limit (`Emitter::cut`).
     pub(super) merge_cap_cuts: AtomicU64,
@@ -1109,9 +1111,9 @@ pub(super) struct Shared {
     /// queue, landed in the order they were handed -- a seal's WAL retires
     /// only after its own manifest, and the manifest's covered sequence is
     /// a maximum -- each in two phases: its segments published to readers
-    /// once its thread has them in place (`Maint::land_readable`), and the
-    /// manifest once their fsyncs are paid (`Maint::land_durable`), where
-    /// the seal is counted out. The writer waits for room in the frozen
+    /// once its thread has them in place and synced
+    /// (`Maint::land_readable`), and the manifest once the thread has
+    /// returned (`Maint::land_durable`), where the seal is counted out. The writer waits for room in the frozen
     /// list before its next freeze, not on this: a table a `sync` handed
     /// without a freeze (`Db::hand_tail`) is a seal in flight that holds
     /// no place in the list.
@@ -1126,6 +1128,10 @@ pub(super) struct Shared {
     /// still to be merged, read beside `in_merge`
     /// (`Db::merge_in_flight_bytes`).
     pub(super) in_merge_bytes: AtomicU64,
+    /// The merges put off for want of room, and the last one's code, zero
+    /// once a merge has landed since (`Stats::merges_put_off`).
+    pub(super) merges_put_off: AtomicU64,
+    pub(super) merge_put_off_for: std::sync::atomic::AtomicI32,
     /// Whether the store is short of memory: its partitions' raw bytes
     /// over the budget, as the segment work last looked
     /// (`Options::forms_fit_when_short`).
@@ -1133,17 +1139,19 @@ pub(super) struct Shared {
     /// A test's: bits under which a seal thread waits, so a test can hold
     /// the store at a point of the seal and ask what it sees there.
     /// `SEAL_HOLD_LANDING` holds it before its segments are renamed into
-    /// place, the frozen table still what reads see; `SEAL_HOLD_DURABLE`
-    /// between its two phases, the segments published and their fsyncs
-    /// not yet paid (`Db::hold_seal_landing`, `Db::hold_seal_durable`).
-    pub(super) seal_hold: std::sync::atomic::AtomicU8,
+    /// place, the frozen table still what reads see; `SEAL_HOLD_SYNC` once
+    /// they are in place and before their syncs; `SEAL_HOLD_DURABLE`
+    /// between its two phases, the segments published and no manifest
+    /// naming them (`Db::hold_seal_landing`, `Db::hold_seal_sync`,
+    /// `Db::hold_seal_durable`).
+    pub(super) seal_hold: std::sync::atomic::AtomicU16,
     /// A test's: the instant a hold of `SEAL_HOLD_LANDING` lifts itself,
     /// where one was set with a bound (`Db::hold_seal_landing_until`), and
     /// whether one did (`Db::seal_landing_hold_expired`).
     #[cfg(feature = "testing")]
     pub(super) seal_landing_bound: std::sync::Mutex<(Option<std::time::Instant>, bool)>,
     /// A test's: the seal threads waiting at a hold of `SEAL_HOLD_LANDING`
-    /// (`Reader::seals_at_landing_hold`).
+    /// or `SEAL_HOLD_SYNC` (`Reader::seals_at_landing_hold`).
     #[cfg(feature = "testing")]
     pub(super) seals_at_landing: AtomicUsize,
     /// A test's: the clock of `Maint::failing` stopped while set: a range
@@ -1175,9 +1183,13 @@ pub(super) struct Shared {
     /// builder waits with the forms it has built in hand.
     #[cfg(feature = "testing")]
     pub(super) ahead_hold: std::sync::atomic::AtomicBool,
+    /// A builder ahead has come to `ahead_hold` and stands in it, past every
+    /// place it ends at by itself.
+    #[cfg(test)]
+    pub(super) ahead_stands: std::sync::atomic::AtomicBool,
     /// The segment work's failure is kept (`Shared::wedge`): a seal
     /// failed -- its landing, or the step that makes its segments durable,
-    /// before its readable landing or after it, or the presync of a
+    /// which comes before it, or the presync of a
     /// closing run's records -- or a manifest slot's write or fdatasync, or
     /// any other sync or barrier of the store's files (`vault::SyncFailed`).
     /// No seal lands from here until the store is reopened, and the
@@ -1196,6 +1208,14 @@ pub(super) struct Shared {
     /// replays every WAL the manifest does not cover and sweeps the
     /// segments it does not name.
     pub(super) seal_wedged: crate::sync::AtomicBool,
+    /// A drain was answered with its seal's segments in place and their
+    /// readable landing still to come (`Maint::drain_early`): set by the
+    /// segment work before the answer, and cleared by it at that landing. A
+    /// look at the store's segments waits for the landing or for the
+    /// queue's stop, after which none comes (`await_owed_landing`).
+    pub(super) landing_owed: std::sync::atomic::AtomicBool,
+    /// Who waits for it.
+    pub(super) owed_wakers: Wakers<2>,
     /// Why the queue stopped: the first failure's kind, and what failed and
     /// why in its own words, which the store's answer carries
     /// (`Shared::kept_err`).
@@ -1237,7 +1257,7 @@ pub(super) struct Shared {
     /// over or failing its check (`Db::slot_fell_back`).
     #[cfg(feature = "testing")]
     pub(super) slot_fell_back: bool,
-    /// A test's: the next seal's directory fsync at its readable landing
+    /// A test's: the next seal's directory fsync for its names
     /// fails, as a device error would (`Db::fail_next_seal_dir_sync`).
     pub(super) fail_seal_dir_sync: std::sync::atomic::AtomicBool,
     /// A test's: a seal thread's next step that makes a segment durable --
@@ -1254,8 +1274,8 @@ pub(super) struct Shared {
     /// has retired (`Maint::retire_covered`), each noted before the file
     /// is unlinked or renamed, since a durable manifest covers it: the
     /// writer reads the absence of one it tracks as no name owed
-    /// (`Db::guard_names`), and any other absence as a name lost. Pruned
-    /// by the writer to the names it tracks (`Db::prune_retired`). A lock
+    /// (`Db::guard_names`), and any other absence as a name lost. Taken
+    /// by the writer as it forgets those files (`Db::forget_retired`). A lock
     /// the two take for a push or a look and nothing else, as `spare_run`.
     pub(super) retired_names: std::sync::Mutex<Vec<std::ffi::OsString>>,
     /// A test's: the segment work's next sync of the directory for a run's
@@ -1811,6 +1831,7 @@ pub(super) struct HeadsBuf {
 // SAFETY: plain bytes, written once before the address is published and
 // only read after.
 unsafe impl Send for HeadsBuf {}
+// SAFETY: as `Send`'s.
 unsafe impl Sync for HeadsBuf {}
 
 impl Drop for HeadsBuf {
@@ -1969,6 +1990,12 @@ pub(super) struct RetireList<T> {
     /// and take weakened fail it (`scripts/loom.sh`'s red input
     /// `later-sweep`).
     pub(super) asks: crate::sync::AtomicU64,
+    /// The lowest tag the last sweep kept, zero before any and where another
+    /// sweep was counted beside it: what an
+    /// operation's end asks before it sweeps (`Readers::blocks`). No part of
+    /// the protocol, and so none of the model's atomics: on its word a sweep
+    /// is left out, and nothing is freed.
+    pub(super) kept: std::sync::atomic::AtomicU64,
     /// A test's hold (`Reader::hold_sweep_taken`): a sweep on the upkeep
     /// thread waits with the list taken, past its read of the pins and
     /// before it frees or puts anything back, while `TAKEN_HOLD` is set;
@@ -2004,6 +2031,7 @@ impl<T> RetireList<T> {
             found_taken: crate::sync::AtomicU64::new(0),
             len: crate::sync::AtomicUsize::new(0),
             asks: crate::sync::AtomicU64::new(0),
+            kept: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testing")]
             taken_hold: std::sync::atomic::AtomicU8::new(0),
         }
@@ -2149,15 +2177,21 @@ impl<T> RetireList<T> {
             #[cfg(feature = "testing")]
             self.taken_held();
             let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
-            let mut freed = 0;
+            let (mut freed, mut kept) = (0, u64::MAX);
             while !p.is_null() {
                 // SAFETY: taken off the list by the swap, so this sweep's
                 // alone.
                 let next = unsafe { (*p).next };
+                // SAFETY: as above.
                 if unsafe { (*p).epoch } <= oldest {
+                    // SAFETY: made by `Box::into_raw` at its push, and off the
+                    // list, so freed here once.
                     drop(unsafe { Box::from_raw(p) });
                     freed += 1;
                 } else {
+                    // SAFETY: as above.
+                    kept = kept.min(unsafe { (*p).epoch });
+                    // SAFETY: as above.
                     unsafe { (*p).next = first };
                     if first.is_null() {
                         last = p;
@@ -2170,6 +2204,12 @@ impl<T> RetireList<T> {
             if first.is_null() {
                 return;
             }
+            // The lowest tag of what this sweep took, which is the list's
+            // only where no other sweep has a part of it: else none is said,
+            // and the next operation's end sweeps.
+            let alone = self.asks.load(AtomicOrdering::Relaxed) == said;
+            self.kept
+                .store(if alone { kept } else { 0 }, AtomicOrdering::Relaxed);
             self.splice(first, last);
             // Another sweep counted since this one's count found the list
             // in these hands, or came after the put back and has it now:
@@ -2201,6 +2241,7 @@ impl<T> Drop for RetireList<T> {
 // operations above hand from thread to thread whole; an item is touched
 // only to drop it, by the one sweep that took it.
 unsafe impl<T: Send> Send for RetireList<T> {}
+// SAFETY: as `Send`'s: no `&T` is handed out.
 unsafe impl<T: Send> Sync for RetireList<T> {}
 
 impl Drop for RetiredForm {
@@ -2249,6 +2290,7 @@ pub(super) const REFUSE_AHEAD: u8 = 4;
 /// The segment work's own thread, made as the store is (`Db::go_away`):
 /// asked for ahead of the store by `REFUSE_AT_MAKING`.
 pub(super) const REFUSE_MAINT: u8 = 8;
+pub(super) const REFUSE_MANIFEST: u8 = 16;
 
 #[cfg(test)]
 thread_local! {
@@ -2412,6 +2454,7 @@ impl Shared {
         self.z_finish_wakers.set_floor(floor);
         self.seal_wakers.set_floor(floor);
         self.room_wakers.set_floor(floor);
+        self.owed_wakers.set_floor(floor);
         self.merge_wakers.set_floor(floor);
         self.z_job_wakers.set_floor(floor);
     }
@@ -2451,6 +2494,45 @@ impl Shared {
         // for a seal's names.
         self.room_wakers.wake();
         self.seal_wakers.wake();
+        self.owed_wakers.wake();
+    }
+
+    /// The landing a drain left owed made, or never to come: the store
+    /// crashed (`Db::crash`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn landing_paid(&self) {
+        self.landing_owed.store(false, AtomicOrdering::Release);
+        self.owed_wakers.wake();
+    }
+
+    /// The landing a drain left owed (`landing_owed`) waited for, by what
+    /// reports the store's segments: a program that looks at them after a
+    /// flush finds the flush's, where the flush was answered some
+    /// milliseconds before a reader could be given them. Called before the
+    /// look is pinned, and not at all inside a read (`Reader::await_landing`).
+    #[inline]
+    pub(super) fn await_owed_landing(&self) {
+        if self.landing_owed.load(AtomicOrdering::Acquire) {
+            self.owed_landing_wait();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn owed_landing_wait(&self) {
+        let w = self.owed_wakers.enter();
+        loop {
+            w.arm();
+            // A stopped queue's landing never comes, and what is owed is
+            // left said: the wait reads the stop.
+            if !self.landing_owed.load(AtomicOrdering::Acquire)
+                || self.seal_wedged.load(AtomicOrdering::Acquire)
+            {
+                return;
+            }
+            w.park();
+        }
     }
 
     /// What waits for a reader to leave that a sweep at an operation's end
@@ -2515,6 +2597,14 @@ impl Shared {
         }
         // The writer's wait for room reads an error as its answer.
         self.room_wakers.wake();
+    }
+
+    /// A merge put off for want of room, `code` why (`no_room`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn put_off(&self, code: i32) {
+        self.merges_put_off.fetch_add(1, AtomicOrdering::Relaxed);
+        self.merge_put_off_for.store(code, AtomicOrdering::Relaxed);
     }
 
     /// The segment work's error, if one is waiting.

@@ -1993,7 +1993,8 @@ fn a_builder_ahead_builds_over_a_live_table_a_scan_settled() {
         "idle-leave-ahead",
         Options {
             scan_cache_ahead_min_blocks: 0,
-            ..options()
+            // The builder starts only where the cache has room.
+            ..stated()
         },
     );
 }

@@ -139,6 +139,7 @@ const FORM: &[&str] = &[
     "src/block.rs",
     "src/db.rs",
     "src/db/blocks.rs",
+    "src/db/guided.rs",
     "src/db/loom_models.rs",
     "src/db/zfile.rs",
     "src/db/zlz4.rs",
@@ -189,13 +190,18 @@ const DOOR: &[&str] = &[
     "Linked",
     "takes_no_link",
     "remove_file",
+    "remove_temps",
+    "remove_emptied",
     "remove_dir",
     "names",
     "len",
     "exists",
     "is_file",
+    "is_dir",
     "read",
     "sync_dir",
+    "sync_dir_alone",
+    "mark_dir_lost",
     "copy",
     "dir_exists",
     "open_rw",
@@ -204,9 +210,9 @@ const DOOR: &[&str] = &[
     "sync_file",
     "sync_slot",
     "sync_made",
-    "from_device",
-    "from_device_but",
-    "Taken",
+    "drop_pages",
+    "drop_pages_but",
+    "copy_held",
     "try_exists",
     "hold_one",
     "one_under",
@@ -219,15 +225,20 @@ const DOOR: &[&str] = &[
     "guard",
     "guarded",
     "renew_entry",
+    "made_anew",
+    "unguard",
     "adopt_guard",
     "forget_guards",
     "GUARD_SUFFIX",
+    "guard_path",
+    "DIR_LOST_MARK",
     "note",
     "note_file",
     "trace_io",
     "traced_descriptors",
     "HeldDir",
     "hold_dir",
+    "lock_dir",
     "Watch",
     "watch",
     "mark_failed",
@@ -235,6 +246,7 @@ const DOOR: &[&str] = &[
     "sync_failed",
     "is_sync_failure",
     "context",
+    "said",
     "damaged",
     "reworded",
     "copied",
@@ -2883,9 +2895,11 @@ fn door_cfg(name: &str, value: Option<&str>, testing: bool) -> Option<bool> {
     match (name, value) {
         ("feature", Some("testing" | "cipher")) => Some(testing),
         ("debug_assertions" | "unix", None) => Some(true),
-        ("test" | "windows" | "doc" | "miri" | "loom" | "supdb_emulated" | "supdb_tsan", None) => {
-            Some(false)
-        }
+        (
+            "test" | "windows" | "doc" | "miri" | "loom" | "supdb_emulated" | "supdb_tsan"
+            | "supdb_guided",
+            None,
+        ) => Some(false),
         (k, Some(v)) => {
             let have = match k {
                 "target_os" => "linux",
@@ -4189,6 +4203,7 @@ fn a_cfg_predicate_is_read_as_the_doors_build_reads_it() {
         ("supdb_emulated", Some(false)),
         ("supdb_tsan", Some(false)),
         ("loom", Some(false)),
+        ("supdb_guided", Some(false)),
         ("all(target_arch = \"x86_64\", not(supdb_tsan))", Some(true)),
         ("target_family = \"unix\"", Some(true)),
         ("target_family = \"windows\"", Some(false)),
@@ -5132,6 +5147,7 @@ const CI_HELD: &[&str] = &[
     "main-green.yml",
     "cost.yml",
     "fuzz.yml",
+    "guided.yml",
 ];
 
 /// When ci.yml and main-green.yml run, whole: a branch or a path named under
@@ -5291,6 +5307,18 @@ const CI_LINES: &[(&str, &str, &str, &str)] = &[
         "fuzz",
         "          FUZZ_RUN: ${{ github.run_id }}",
         "a run's number counts from one in each workflow, and its seeds repeat",
+    ),
+    (
+        "guided.yml",
+        "targets",
+        "          targets=$(sh scripts/guided.sh targets | jq -R . | jq -sc .)",
+        "a target the script gains is one the workflow runs",
+    ),
+    (
+        "guided.yml",
+        "guided",
+        "        target: ${{ fromJSON(needs.targets.outputs.targets) }}",
+        "as the line above",
     ),
 ];
 
@@ -5753,16 +5781,18 @@ fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
             }
         }
     }
-    let minutes = main_jobs.get("fuzz").and_then(|b| {
-        b.iter().find_map(|l| {
-            l.strip_prefix("      minutes: '")?
-                .strip_suffix('\'')?
-                .parse()
-                .ok()
-        })
-    });
-    if minutes.is_none_or(|m: u32| m == 0) {
-        errs.push(format!("main.yml: the fuzz is given {minutes:?} minutes"));
+    for job in ["fuzz", "guided"] {
+        let minutes = main_jobs.get(job).and_then(|b| {
+            b.iter().find_map(|l| {
+                l.strip_prefix("      minutes: '")?
+                    .strip_suffix('\'')?
+                    .parse()
+                    .ok()
+            })
+        });
+        if minutes.is_none_or(|m: u32| m == 0) {
+            errs.push(format!("main.yml: {job} is given {minutes:?} minutes"));
+        }
     }
     // The shares of the duets, first to last.
     let shards = main_jobs.get("perf").and_then(|b| {
@@ -5832,6 +5862,49 @@ fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
         errs.push("prune.yml, which deletes branches, is not the text held here".into());
     }
     errs
+}
+
+/// What the coverage-guided fuzzers start from (fuzz/corpus) is small and
+/// there, with a red input, for every target scripts/guided.sh names; and the
+/// build of theirs in which every checksum matches is one nothing but that
+/// script and the lint of it asks for.
+#[test]
+fn the_guided_fuzzers_corpus_is_small_and_their_build_their_own() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sh = std::fs::read_to_string(root.join("scripts/guided.sh")).unwrap();
+    let targets = sh
+        .lines()
+        .find_map(|l| l.strip_prefix("TARGETS=\""))
+        .unwrap();
+    let mut bytes = 0;
+    let mut named = 0;
+    for t in targets.trim_end_matches('"').split(' ') {
+        named += 1;
+        let files: Vec<u64> = std::fs::read_dir(root.join("fuzz/corpus").join(t))
+            .unwrap_or_else(|e| panic!("fuzz/corpus/{t}: {e}"))
+            .map(|f| f.unwrap().metadata().unwrap().len())
+            .collect();
+        assert!(!files.is_empty(), "fuzz/corpus/{t} is empty");
+        bytes += files.iter().sum::<u64>();
+        assert!(root.join("fuzz/red").join(t).is_file(), "fuzz/red/{t}");
+        assert!(root.join(format!("fuzz/targets/{t}.rs")).is_file(), "{t}");
+    }
+    assert!(named >= 3, "{targets}");
+    assert!(bytes < 1_000_000, "fuzz/corpus holds {bytes} bytes");
+    // Every file a build is configured in, whatever the spelling: the two
+    // manifests name the word to the lint of unknown ones, and the module's
+    // red input is told of the build by what it reads.
+    let out = std::process::Command::new("git")
+        .args(["grep", "-l", "supdb_guided", "--"])
+        .args(["*.toml", "*.sh", "*.yml", "*.mjs", "*build.rs", ":!src"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    let asks = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        asks,
+        "Cargo.toml\nfuzz/Cargo.toml\nscripts/check.sh\nscripts/guided.sh\nweb/forged.test.mjs\n"
+    );
 }
 
 #[test]
@@ -9118,7 +9191,7 @@ fn a_plain_copy_at_a_sequence_locks_site_fails() {
 /// made, one each, and a test's proof in test code alone. A key made
 /// anywhere else is a second writer of some store's tables, which the
 /// key's type is there to rule out.
-const WRITER_KEYS_AT: &[&str] = &["Db::create", "Db::open"];
+const WRITER_KEYS_AT: &[&str] = &["Db::create_in", "Db::open_in"];
 
 fn writer_keys_check(db_rs: &str) -> Result<(), String> {
     let mut bad = Vec::new();
@@ -9189,7 +9262,7 @@ fn a_writers_key_made_elsewhere_fails() {
     assert_eq!(text.matches(open).count(), 1, "the open's key");
     let twice = text.replacen(open, &format!("{open}{open}"), 1);
     let e = writer_keys_check(&twice).expect_err("two keys in the open");
-    assert!(e.contains("Db::open makes 2 keys, not one"), "{e}");
+    assert!(e.contains("Db::open_in makes 2 keys, not one"), "{e}");
 }
 
 // ---------------------------------------------- a read's end under a cipher --
@@ -9782,6 +9855,21 @@ const REWORDED_EXEMPT: &[(&str, &str, &str, usize, &str)] = &[
         "Marked(kind, e)",
         1,
         "the library's mark of a kind, which carries the caught error whole",
+    ),
+    (
+        "src/db.rs",
+        "error",
+        "UnreadInput(i, why)",
+        1,
+        "a merge's input by its place, around the damage a walk found in a record, which no sync answered; it carries the error whole, and `named` takes it out",
+    ),
+    (
+        "src/error.rs",
+        "of_file",
+        "OfFile { words, cause }",
+        1,
+        "a file's name before the system's answer, which it carries whole; a failed sync's goes \
+         through `vault::said`, which keeps the mark",
     ),
     (
         "src/db/vault.rs",
@@ -10670,6 +10758,131 @@ fn every_sleep_in_a_test_is_listed_with_its_reason() {
     }
 }
 
+/// The syncs of a directory that leave no `dir-lost` where they fail, by file
+/// and scope, how many there are, and why none is owed. Every other is
+/// `vault::sync_dir` or `vault::HeldDir::sync`, which leave it.
+const UNMARKED_DIR_SYNCS: &[(&str, &str, usize, &str)] = &[
+    (
+        "src/db.rs",
+        "Db::create_in",
+        6,
+        "a creation whose sync fails is put back and is no store",
+    ),
+    (
+        "src/db.rs",
+        "put_back",
+        1,
+        "that creation's, which marks the directory itself where a store may stand after all",
+    ),
+    (
+        "src/db.rs",
+        "manifest_make_slots",
+        1,
+        "a creation's slots; an open's call marks",
+    ),
+    (
+        "src/db.rs",
+        "Db::dir_barrier",
+        1,
+        "each name the barrier was for gets a guard, and the guards' own sync marks",
+    ),
+    (
+        "src/db.rs",
+        "Maint::checkpoint_fill",
+        1,
+        "a checkpoint not yet under its name, removed where this fails",
+    ),
+    (
+        "src/db.rs",
+        "Maint::checkpoint_into",
+        2,
+        "the directory a checkpoint is in, which is the caller's and no store's",
+    ),
+    ("src/db/vault.rs", "HeldDir::sync", 1, "the call that marks"),
+    (
+        "src/db/vault.rs",
+        "HeldDir::sync_unmarked",
+        1,
+        "the words of the failure",
+    ),
+    (
+        "src/db/vault.rs",
+        "dir_sync_failed",
+        1,
+        "the words of the failure",
+    ),
+    ("src/db/vault.rs", "sync_dir", 1, "the call that marks"),
+    (
+        "src/db/vault.rs",
+        "sync_dir_alone",
+        1,
+        "the words of the failure",
+    ),
+    (
+        "src/db/vault.rs",
+        "write_marker",
+        1,
+        "a creation's; one over a marker that stands marks (`replace_marker`)",
+    ),
+];
+
+/// The words that say a directory is synced with no mark for a failure: the
+/// door's two functions, its sync of a filesystem for a directory's name, and
+/// the wording of a directory's failed fsync, which each call of the system's
+/// own is given.
+const UNMARKED: [&str; 5] = [
+    "sync_dir_alone",
+    "sync_unmarked",
+    "sync_made",
+    "dir_sync_failed",
+    "DIR_SYNCS",
+];
+
+/// The syncs of a directory in `src` with no mark for a failure
+/// (`UNMARKED`), by file and scope, outside the tests.
+fn unmarked_dir_syncs(src: &BTreeMap<String, String>) -> BTreeMap<(String, String), usize> {
+    let mut out = BTreeMap::new();
+    for (f, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
+        let lines = regions(text);
+        let (s, line_of) = joined(&lines, true);
+        let ws = words(&s);
+        for (k, (i, w)) in ws.iter().enumerate() {
+            let l = &lines[line_of[*i]];
+            let defined = k > 0 && ["fn", "const"].contains(&ws[k - 1].1.as_str());
+            if UNMARKED.contains(&w.as_str()) && !l.test && !defined {
+                *out.entry((f.clone(), l.scope.clone())).or_insert(0) += 1;
+            }
+        }
+    }
+    out
+}
+
+/// A sync of a store's directory that fails leaves `dir-lost`, whoever asks
+/// for it, or is listed with why it leaves none: without it the next open
+/// takes the names the failure was for as made, and acknowledges commits a
+/// power cut takes with them.
+#[test]
+fn every_sync_of_a_directory_that_leaves_no_mark_is_listed_with_its_reason() {
+    let src = sources(&root());
+    let have = unmarked_dir_syncs(&src);
+    let listed: BTreeMap<_, _> = UNMARKED_DIR_SYNCS
+        .iter()
+        .map(|(f, s, n, _)| ((f.to_string(), s.to_string()), *n))
+        .collect();
+    assert_eq!(have, listed, "left what the source has, right the list");
+    assert!(UNMARKED_DIR_SYNCS.iter().all(|l| !l.3.is_empty()));
+    // The count sees one made anywhere, by either name.
+    for call in [
+        "vault::sync_dir_alone(dir)",
+        "self.dir_held.sync_unmarked()",
+    ] {
+        let mut src = src.clone();
+        let text = src.get_mut("src/db.rs").unwrap();
+        text.push_str(&format!("\nfn another() {{ let _ = {call}; }}\n"));
+        assert_ne!(unmarked_dir_syncs(&src), listed, "{call}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The scratch directory: one helper (`tests/common`'s `scratch`), unique by
 // construction. No other file under `tests/` names the temp directory or
@@ -10820,7 +11033,7 @@ const THREADS: &[(&str, &str)] = &[
     ("src/db/pager.rs", "Pager::make"),
     // The tests' seams, each joined by the test that asks for it.
     ("src/db.rs", "Db::release_seal_landing_once_taken"),
-    ("src/db.rs", "Db::release_seal_durable_after"),
+    ("src/db.rs", "Db::release_seal_after"),
     ("src/db.rs", "Db::look_after_a_landing"),
     ("src/db.rs", "Db::release_trim_after"),
 ];
@@ -11023,4 +11236,17 @@ fn a_panic_on_a_stores_thread_fails_the_run() {
     assert_eq!(ran("supdb-red/a test's panic of this thread"), Some(0));
     assert_eq!(ran("supdb-x/a check of the store's"), Some(0));
     assert_eq!(ran("red/a check of the test's"), Some(0));
+}
+
+/// The texts that say where the engine runs say what the library's own
+/// refusals do (`src/lib.rs`): 64-bit machines alone.
+#[test]
+fn every_text_that_names_the_platform_says_64_bit() {
+    for f in ["README.md", "docs/design.md", "docs/rust.md", "src/lib.rs"] {
+        let text = std::fs::read_to_string(f).unwrap().replace("//!", " ");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let said = text.matches("64-bit little-endian Unix").count();
+        assert_eq!(said, 1, "{f}");
+        assert_eq!(text.matches("little-endian Unix").count(), said, "{f}");
+    }
 }

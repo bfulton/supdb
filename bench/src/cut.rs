@@ -14,7 +14,7 @@
 //! printed as it ends (`passcut`) and named in the row (`row::Cut`), and
 //! the row records the limit.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,10 @@ pub const CHECK_EVERY: u64 = 100;
 /// plan before its passes (`set`).
 static LIMIT_NS: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the limit is the pass's whole length, its count made or not
+/// (`end_at`).
+static WHOLE: AtomicBool = AtomicBool::new(false);
+
 /// The passes cut since the last `take`: the phase, the operations it
 /// made, its count, and its seconds.
 static CUTS: Mutex<Vec<(String, u64, u64, f64)>> = Mutex::new(Vec::new());
@@ -34,6 +38,14 @@ static CUTS: Mutex<Vec<(String, u64, u64, f64)>> = Mutex::new(Vec::new());
 pub fn set(secs: Option<f64>) {
     let ns = secs.map_or(0, |s| (s * 1e9) as u64);
     LIMIT_NS.store(ns, Ordering::Relaxed);
+}
+
+/// Every pass from here on ends at `secs`, its count made or not: a long
+/// pass (`long`), whose length is what it is and whose count only says how
+/// many keys it may insert.
+pub fn end_at(secs: f64) {
+    set(Some(secs));
+    WHOLE.store(true, Ordering::Relaxed);
 }
 
 /// Whether a limit is set.
@@ -48,6 +60,7 @@ pub fn on() -> bool {
 pub struct Deadline {
     at: Option<Instant>,
     count: u64,
+    whole: bool,
 }
 
 impl Deadline {
@@ -56,13 +69,17 @@ impl Deadline {
     pub fn of(start: Instant, count: u64) -> Deadline {
         let ns = LIMIT_NS.load(Ordering::Relaxed);
         let at = (ns != 0).then(|| start + Duration::from_nanos(ns));
-        Deadline { at, count }
+        Deadline {
+            at,
+            count,
+            whole: WHOLE.load(Ordering::Relaxed),
+        }
     }
 
     /// Whether the pass stops at `done` operations: one read of the clock.
     #[inline]
     pub fn cuts(&self, done: u64) -> bool {
-        done < self.count && self.at.is_some_and(|at| Instant::now() >= at)
+        (self.whole || done < self.count) && self.at.is_some_and(|at| Instant::now() >= at)
     }
 }
 
@@ -93,11 +110,20 @@ mod tests {
     #[test]
     fn a_pass_that_made_its_count_is_not_cut() {
         let now = Instant::now();
-        let of = |at| Deadline { at, count: 200 };
+        let whole = |at, whole| Deadline {
+            at,
+            count: 200,
+            whole,
+        };
+        let of = |at| whole(at, false);
         let cut = |d: Deadline| [100, 199, 200, 300].map(|done| d.cuts(done));
         assert_eq!(cut(of(Some(now))), [true, true, false, false]);
         let later = now + Duration::from_secs(3600);
         assert_eq!(cut(of(Some(later))), [false; 4]);
         assert_eq!(cut(of(None)), [false; 4]);
+        // A pass whose length is the limit ends there past its count too,
+        // and not before.
+        assert_eq!(cut(whole(Some(now), true)), [true; 4]);
+        assert_eq!(cut(whole(Some(later), true)), [false; 4]);
     }
 }

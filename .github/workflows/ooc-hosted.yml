@@ -111,10 +111,13 @@ jobs:
           ls runs-ci/ooc/*.json
       - name: The gate, against the committed rows of this class
         working-directory: bench
+        env:
+          ARMS: ${{ inputs.arms }}
         run: |
           set -eu
           st=0
-          ./target/release/bench gate runs-ci/ooc/*.json --runs runs > runs-ci/gate.txt || st=$?
+          CUT=; if [ -n "$ARMS" ] && [ "$ARMS" != all ]; then CUT=--cut; fi
+          ./target/release/bench gate runs-ci/ooc/*.json --runs runs $CUT > runs-ci/gate.txt || st=$?
           cat runs-ci/gate.txt
           cat runs-ci/gate.txt >> "$GITHUB_STEP_SUMMARY"
           # 3 is a row it did not judge, which is a report.

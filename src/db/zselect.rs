@@ -1730,6 +1730,11 @@ impl ZSelect {
         self.suspect_at_reading = on;
     }
 
+    /// The attach flag of the sampler's reading, where one stands.
+    pub fn sampler_attach(&self) -> Option<bool> {
+        self.sampler.map(|s| s.attach)
+    }
+
     /// Whether the attach on the prediction (`set_attach_eager`) counts as
     /// settled at a step whose census saw reads with no segment work in
     /// flight, as well as once the partitions have stood for
@@ -1740,11 +1745,6 @@ impl ZSelect {
     /// the settle after an ordered load's drain came two seconds into the
     /// reads it was for. Work in flight still holds it, as it holds the
     /// settle, and every other clause of the buy stands.
-    /// The attach flag of the sampler's reading, where one stands.
-    pub fn sampler_attach(&self) -> Option<bool> {
-        self.sampler.map(|s| s.attach)
-    }
-
     pub fn set_attach_on_reads(&mut self, on: bool) {
         self.attach_on_reads = on;
     }
@@ -2659,7 +2659,7 @@ pub struct Budget {
     /// What the kernel holds charged to the group beside its anonymous and
     /// file pages -- its usage less the two -- `None` where the platform
     /// does not say: the kernel's own memory, which a bound kills on as it
-    /// does on the process's (`Reader::room_top`).
+    /// does on the process's (`Options::room_top`).
     pub kernel: Option<u64>,
 }
 

@@ -83,8 +83,12 @@
 # a probe's toggle collected nothing, or valgrind read no symbols of a
 # probe's binary (said so by name: it can name none of the binary's
 # functions, so a toggle collects nothing and no hot line matches); 2 where
-# BASE names no commit, a build or a probe failed, or the suite's code a
-# toggle counts differs between the two sides. The verdict line is the last
+# BASE names no commit, a build or a probe failed, the suite's code a
+# toggle counts differs between the two sides, the base's stores could not be
+# given a stated memory, the page cache could not be dropped before a run
+# that asks it, a store's threads were let sleep or no line says that they
+# were not, or a load's count follows the segment writer's helper thread
+# where it must not, or names none where it must. The verdict line is the last
 # line: `cost: green` or `cost: RED`.
 # What is hot and its slack are scripts/cost-diff.py's, the one definition:
 # in a probe with a toggle, every function built from source that the
@@ -177,7 +181,7 @@ if [ -n "${COST_TARGET:-}${COST_BASE_TARGET:-}${COST_HEAD_TARGET:-}" ]; then
     echo "cost: COST_TARGET, COST_BASE_TARGET and COST_HEAD_TARGET are gone: both sides build in $T, at a fixed path, since a target's path is in the binaries; nothing built"
     exit 2
 fi
-PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work merge land land_many seal scan_at shared_read shared_read_mixed shared_update shared_update_mixed shared_rmw shared_rmw_resized shared_rmw_appended}
+PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work merge land land_many seal scan_at shared_read shared_read_mixed shared_update shared_update_mixed shared_rmw shared_rmw_resized shared_rmw_appended shared_read_scanned}
 WHOLE=0
 [ $# -ne 0 ] || WHOLE=1
 GET='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get'
@@ -259,6 +263,9 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     shared_rmw) echo "20000|shared_copy::rmws|shared_copy|20000 fixed random wide 1" ;;
     shared_rmw_resized) echo "20000|shared_copy::rmws_resized|shared_copy|20000 fixed random wide 1" ;;
     shared_rmw_appended) echo "20000|shared_copy::rmws_appended|shared_copy|20000 fixed random wide 1" ;;
+    # A handle's point read once it has scanned and keeps its list of the
+    # unsealed keys, which its reads' ends look at (Reader::lists_stand).
+    shared_read_scanned) echo "20000|shared_copy::reads_scanned|shared_copy|20000 fixed random wide 1" ;;
     *) echo "cost: no probe $1" >&2; return 2 ;;
     esac
 }

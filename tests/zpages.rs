@@ -255,6 +255,8 @@ fn forced(extra: impl FnOnce(&mut Options)) -> Options {
         zpages_min_bytes: 0,
         scan_block_cache: false,
         one_file: common::one_file_switch(),
+        // Room for the forms, whatever the machine has free.
+        memory_budget: Some(common::ROOM),
         ..Options::default()
     });
     extra(&mut o);
@@ -412,6 +414,9 @@ fn oracle_opts(z: bool, inline: bool, raw_tails: bool) -> Options {
             Options::default().inline_bytes
         },
         l0_trigger: 2,
+        // A partition a few keys long stands beside its neighbours, so the
+        // reads end over several whatever a landing met.
+        join_partitions: false,
         ..Options::default()
     };
     // The `z` store asks for the stride form under the stride switch, as
@@ -1395,6 +1400,67 @@ fn a_reopened_store_attaches_the_form_files_it_finds_and_off_leaves_them_alone()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A form file beside a segment that says it has a block is refused at the
+/// attach, though all of the rest binds the two: no build makes one, and a
+/// walk through it would hand a block's run out without asking whose it is.
+#[test]
+fn a_form_file_beside_a_segment_with_a_block_is_refused() {
+    let (dir, model, keys) = one_partition("with-a-block", 4000, 0x2E0);
+    let seg = common::seg_names(&dir).remove(0);
+    for blocks in [0u64, 1] {
+        // A table of its own at the file's end: its head, a row of one empty
+        // block and a chunk row, where the file's own has none.
+        let mut b = std::fs::read(dir.join(&seg)).unwrap();
+        b.resize(b.len().next_multiple_of(8), 0);
+        let (at, len) = (b.len() as u64, 16 + 96 * blocks);
+        b.extend_from_slice(&0x4B4C_4253u32.to_le_bytes());
+        b.extend_from_slice(&32u32.to_le_bytes());
+        b.extend_from_slice(&blocks.to_le_bytes());
+        b.extend(vec![0u8; 96 * blocks as usize]);
+        let end = b.len() as u64;
+        for slot in [0usize, 512] {
+            for (word, to) in [(6, at), (7, len), (8, len), (12, end)] {
+                let w = slot + word * 8;
+                b[w..w + 8].copy_from_slice(&to.to_le_bytes());
+            }
+            let sum = b[slot..slot + 136]
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325u64, |h, &x| {
+                    (h ^ u64::from(x)).wrapping_mul(0x1000_0000_01b3)
+                });
+            b[slot + 136..slot + 144].copy_from_slice(&sum.to_le_bytes());
+        }
+        std::fs::write(dir.join(&seg), &b).unwrap();
+        // The form file's trailer says the length the segment has now.
+        let form = form_files(&dir).remove(0);
+        let mut f = std::fs::read(&form).unwrap();
+        let t_at = f.len() - ZTRAILER;
+        let trailer = match Trailer::decode(&f[t_at..]) {
+            Ok(mut t) => {
+                t.seg_file_len = end;
+                t.encode()
+            }
+            Err(_) => {
+                let mut t = supdb::db::zpages::StrideTrailer::decode(&f[t_at..]).unwrap();
+                t.seg.file_len = end;
+                t.encode().unwrap()
+            }
+        };
+        f[t_at..].copy_from_slice(&trailer);
+        std::fs::write(&form, &f).unwrap();
+        let db = Db::open(&dir, forced(|_| {})).unwrap();
+        let c = db.zpage_counts();
+        assert_eq!(
+            (c.attached, c.rejected_identity, c.rejected_damage),
+            (1 - blocks, blocks, 0),
+            "{c:?}"
+        );
+        check(&db, &model, &keys[..500], "over a table of its own");
+        db.close().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A form file's build in flight at the tests' crash (`Db::crash`) is no
 /// longer in the directory when the crash returns. It was: the dead
 /// store's builder wrote on under its temp name while the store opened
@@ -1426,9 +1492,9 @@ fn a_build_in_flight_at_a_crash_is_through_or_held_when_the_crash_returns() {
         common::wait_for(&format!("{name}: the build reaching its hold"), || {
             db.zpage_build_waiting()
         });
-        // The load's flush is answered at its seal's readable landing
+        // The load's flush is answered once its seal's files are written
         // (`Options::drain_answers_readable`), ahead of the manifest that
-        // names the partition, and the build starts at that landing too. A
+        // names the partition, and the build starts ahead of it too. A
         // crash inside the window leaves the run under its temp name, which
         // the open makes a piece: no partition and no form file, one run in
         // twenty here and every run with the seal held short of durable.
@@ -5016,8 +5082,8 @@ fn a_stale_temp_name_and_a_form_file_no_segment_claims_are_swept_at_open() {
         std::fs::write(copy.join("zpg-00000998-0000000000000998.zpg.tmp"), b"half").unwrap();
         // A whole form file, of no segment that is live.
         std::fs::write(copy.join("zpg-00000999-0000000000000999.zpg"), &good).unwrap();
-        // Any other name in the form's prefix that no live segment claims.
-        std::fs::write(copy.join("zpg-dead-3"), b"retired").unwrap();
+        // A retired form file, awaiting its unlink.
+        std::fs::write(copy.join("zpg-dead-00000003.zpg"), b"retired").unwrap();
         // Not ours.
         std::fs::write(copy.join("notes.txt"), b"a stranger's file").unwrap();
         assert_eq!(
@@ -8180,14 +8246,12 @@ fn compact_store_with(
     (dir, db, model, inject, r, keys, at)
 }
 
-/// In a store kept in one file, whose form files ride the data file's sync,
-/// a build syncs the data file once its file is named wherever the
+/// In a store kept in one file a build syncs the data file before the
 /// partition's raw pages are dropped behind the form
 /// (`Options::zpages_drop_raw`): a page still dirty at a drop stays in the
 /// cache through the drop and through the one a second on, unless a sync
-/// came between. The sync comes before the drop it stands under: a
-/// partition is dropped only after its build, so at every reading of the
-/// counts every partition dropped is one whose build synced.
+/// came between. A partition is dropped only after its build, so at every
+/// reading of the counts every partition dropped is one whose build synced.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_build_in_one_file_syncs_the_data_file_before_its_raw_pages_are_dropped() {
@@ -8210,12 +8274,11 @@ fn a_build_in_one_file_syncs_the_data_file_before_its_raw_pages_are_dropped() {
 
 /// The builds a settle gives in a store kept in one file, on the writer's
 /// thread where the segment work has none of its own (`Db::zpages_settle`),
-/// sync the data file once their files are named where the raw pages are
-/// dropped behind the form, and otherwise ride its next sync and issue none
-/// (`Options::z_build_syncs`): a settle's build keeps its output.
+/// sync the data file before their files serve a read, whether the raw
+/// pages are dropped behind the form (`Options::zpages_drop_raw`) or kept.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_settles_builds_in_one_file_sync_where_the_raw_pages_are_dropped() {
+fn a_settles_builds_in_one_file_sync_before_their_files_serve() {
     for drop_raw in [true, false] {
         let what = format!("raw dropped {drop_raw}");
         let dir = scratch(&format!("settle-one-sync-{drop_raw}"));
@@ -8245,16 +8308,94 @@ fn a_settles_builds_in_one_file_sync_where_the_raw_pages_are_dropped() {
             c.builds >= 3 && c.form_files == c.partitions,
             "{what}: premise: a file beside every partition: {c:?}"
         );
-        assert_eq!(
-            c.build_synced,
-            if drop_raw { c.builds } else { 0 },
-            "{what}: {c:?}"
-        );
+        assert_eq!(c.build_synced, c.builds, "{what}: {c:?}");
         let keys: Vec<Vec<u8>> = model.keys().step_by(53).cloned().collect();
         check(&db, &model, &keys, &what);
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A form file whose sync fails serves no read, in a store kept in one file
+/// as in one of files, the raw pages kept behind the form or dropped: its
+/// build failed, its file is gone, and its partition is read in the raw form.
+/// Under a cipher the sync that fails is the form's envelope's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_form_file_in_one_file_whose_sync_fails_serves_nothing() {
+    let ciphers = 1 + usize::from(cfg!(feature = "cipher"));
+    for (drop_raw, sealed) in [(true, false), (false, false), (true, true), (false, true)]
+        .into_iter()
+        .take(2 * ciphers)
+    {
+        let what = format!("raw dropped {drop_raw}, under a cipher {sealed}");
+        let dir = scratch(&format!("one-form-sync-fails-{drop_raw}-{sealed}"));
+        let mut db = Db::create(
+            &dir,
+            forced(|o| {
+                o.one_file = true;
+                #[cfg(feature = "cipher")]
+                if sealed {
+                    o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+                        common::Gcm::new(&[41; 32]),
+                        common::Gcm::new,
+                    ));
+                }
+                o.partition_bytes = Some(160 << 10);
+                o.zpages_drop_raw = drop_raw;
+                o.upkeep = supdb::Upkeep::Inline;
+                o.publish_in_background = false;
+                o.zpages_eager = false;
+            }),
+        )
+        .unwrap();
+        let model = ordered_load(&mut db, 6000, 0x5E78);
+        db.settle().unwrap();
+        assert_eq!(db.zpage_counts().builds, 0, "{what}: premise");
+        db.fail_next_one_sync(true);
+        let settled = db.zpages_settle();
+        let c = db.zpage_counts();
+        assert!(
+            !db.one_sync_fault_pending(),
+            "{what}: premise: a build's sync took the failure: {settled:?} {c:?}"
+        );
+        assert_eq!(c.build_failed, 1, "{what}: {settled:?} {c:?}");
+        assert!(
+            c.form_files < c.partitions && c.attached == c.form_files,
+            "{what}: a form is served whose file no sync covered: {c:?}"
+        );
+        let keys: Vec<Vec<u8>> = model.keys().step_by(53).cloned().collect();
+        check(&db, &model, &keys, &what);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A form file's build in flight as the store closes, past its last look at
+/// the cancel, syncs its file once the close lets it go, and that sync's
+/// failure is the close's answer: the segment work joins the build as it
+/// stops, with no call after it to hear.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_close_answers_the_failed_sync_of_a_build_it_joins() {
+    let dir = scratch("close-build-sync");
+    let opts = || forced(|o| o.one_file = true);
+    let mut db = Db::create(&dir, opts()).unwrap();
+    db.hold_zpage_rename(true);
+    let model = ordered_load(&mut db, 3000, 0xC4A6);
+    common::wait_for("the build at its rename", || db.zpage_build_waiting());
+    db.settle().unwrap();
+    db.fail_next_one_sync(true);
+    let closed = db.close();
+    assert!(
+        matches!(&closed, Err(e) if e.kind() == supdb::ErrorKind::Kept),
+        "{closed:?}"
+    );
+    let db = Db::open(&dir, opts()).unwrap();
+    let keys: Vec<Vec<u8>> = model.keys().step_by(53).cloned().collect();
+    check(&db, &model, &keys, "reopened");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The store's ordered indexes at `dir` written back through descriptors of
@@ -9513,6 +9654,7 @@ fn a_form_build_under_a_cipher_says_what_its_file_is_to_hold() {
                 Options {
                     encryption: cipher(),
                     partition_bytes: Some(400 << 10),
+                    memory_budget: Some(common::ROOM),
                     ..Options::default()
                 },
             )
@@ -9772,8 +9914,26 @@ fn form_files_an_earlier_open_left_under_a_cipher_are_dormant_and_then_attached(
 #[cfg(target_os = "linux")]
 #[test]
 fn a_lifted_hold_holds_nothing_and_the_builders_jobs_balance_at_rest() {
+    held_and_balanced("auto-held", |_| ());
+}
+
+/// The same under a cipher: each warm is joined holding nothing of the cache,
+/// which a checked build asks.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+#[test]
+fn a_warm_is_joined_holding_nothing_of_the_cache() {
+    held_and_balanced("auto-held-sealed", |o| {
+        o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+            common::Gcm::new(&[0x5e; 32]),
+            common::Gcm::new,
+        ));
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn held_and_balanced(name: &str, set: fn(&mut Options)) {
     let (dir, db, model, inject) = auto_store_with(
-        "auto-held",
+        name,
         1 << 20,
         1_000_000.0,
         FAULT_1MS,
@@ -9783,6 +9943,7 @@ fn a_lifted_hold_holds_nothing_and_the_builders_jobs_balance_at_rest() {
             o.zpages_land_pct = 50;
             o.zpages_cover_resident = false;
             o.zpages_suspect_at_crossing = false;
+            set(o);
         },
         |db| db.hold_zpage_build(true),
     );
@@ -10757,9 +10918,7 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
                 c.finish_builds >= c.partitions && c.finish_live == 0 && c.build_starts == 0,
                 "{what}: every output built at its finish: {c:?}"
             );
-            // Each synced by its build: before its name, or where the files
-            // ride the data file's sync once named, the raw pages dropped
-            // behind the form (`Options::z_build_syncs`).
+            // Each synced by its build, before its name.
             assert_eq!(
                 c.build_synced, c.builds,
                 "{what}: every build's file synced: {c:?}"
@@ -11314,9 +11473,7 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
                 c.build_synced
             ),
             (0, 0, 0, 0, c.builds),
-            "{what}: dormant, none cold, and each file synced, before its name or, where it \
-             rides the data file's sync, once named, the raw pages dropped behind the form: \
-             {c:?}"
+            "{what}: dormant, none cold, and each file synced: {c:?}"
         );
         let page = 4096usize;
         let (mut cached, mut pages) = (0usize, 0usize);
@@ -11634,16 +11791,60 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
     }
 }
 
+/// The settle's wait for the form files the store asked for, under a cipher:
+/// every look of it finds nothing resident, so it naps between them as often
+/// as it may, and holds nothing of the cache at any, which a checked build
+/// asks of each nap (`Db::waits_asked`). The store reads as it did.
+#[cfg(all(target_os = "linux", feature = "cipher", feature = "testing"))]
+#[test]
+fn a_settles_wait_for_the_form_files_holds_nothing_of_the_cache() {
+    let (dir, mut db, model, inject, raw) = land_store_with("auto-join-asks-sealed", 50, |o| {
+        o.zpages_cover_resident = false;
+        o.zpages_suspect_at_crossing = false;
+        o.zpages_attach_eager = false;
+        o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+            common::Gcm::new(&[0x5d; 32]),
+            common::Gcm::new,
+        ));
+    });
+    inject.set_budget(raw * 3 / 2);
+    assert!(
+        tick_until(&db, 200, |c| c.prebuilt >= c.partitions),
+        "built ahead: {:?}",
+        db.zpage_counts()
+    );
+    db.settle().unwrap();
+    inject.set_budget(raw * 2 / 3);
+    assert!(
+        tick_until(&db, 200, |c| c.ahead_swapped >= c.partitions),
+        "swapped: {:?}",
+        db.zpage_counts()
+    );
+    inject.hold_asked(100);
+    db.settle().unwrap();
+    let c = db.zpage_counts();
+    assert_eq!((c.ask_joins, c.ask_join_polls > 9), (1, true), "{c:?}");
+    #[cfg(debug_assertions)]
+    assert!(
+        Db::waits_asked().contains(&"waits for the pages it asked for"),
+        "{:?}",
+        Db::waits_asked()
+    );
+    let some: Vec<Vec<u8>> = model.keys().step_by(97).cloned().collect();
+    check(&db.reader().unwrap(), &model, &some, "waited");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A form file built ahead below the selector's line, written back as it
-/// was built, is synced once it has its name, on its build's thread, so
+/// was built, is synced before it has its name, on its build's thread, so
 /// that the device's flush of it is the build's and not the writer's next
 /// commit's: every such build counts its sync. The files read as built.
 #[cfg(target_os = "linux")]
 #[test]
 fn form_files_are_synced_by_their_build() {
     // As the store is kept, and in one file with the raw pages kept behind
-    // the form: a build ahead drops its output, which syncs its file
-    // whatever the raw pages' drop (`Options::z_build_syncs`).
+    // the form.
     for (name, kept) in [("true", false), ("one-kept", true)] {
         let what = format!("build sync {name}");
         let (dir, db, model, inject, raw) =
@@ -17585,6 +17786,8 @@ fn stride_oracle(name: &str, cache: bool, cipher: Option<u64>) {
         seal_bytes: 8 << 10,
         partition_bytes: Some(4 << 10),
         l0_trigger: 2,
+        // Room for the forms, whatever the machine has free.
+        memory_budget: Some(common::ROOM),
         ..Options::default()
     };
     let (dz, dr) = (
@@ -20642,10 +20845,7 @@ fn the_controller_converts_a_partition_between_the_block_and_the_stride_forms() 
             (1, 0, 0),
             "{what}: {c:?}"
         );
-        // Every file synced by its build, the conversion's among them:
-        // before its name, or where the files ride the data file's sync
-        // once named, the raw pages dropped behind the form
-        // (`Options::zpages_drop_raw`).
+        // Every file synced by its build, the conversion's among them.
         assert_eq!(
             c.build_synced, c.builds,
             "{what}: every build's file synced: {c:?}"
@@ -23409,6 +23609,8 @@ fn a_big_endian_keyed_partition_is_a_stride_file_and_agrees_with_the_raw_form_ev
             scan_block_cache: cache,
             partition_bytes: Some(160 << 10),
             inline_bytes: 1 << 16,
+            // Room for the forms, whatever the machine has free.
+            memory_budget: Some(common::ROOM),
             ..Options::default()
         };
         let mut z = Db::create(&dz, opts(true)).unwrap();
