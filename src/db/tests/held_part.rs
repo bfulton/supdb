@@ -457,11 +457,13 @@ fn a_flush_answered_unsynced_waits_for_no_helper() {
             ("handed", true, false, handed),
         ] {
             let what = format!("{shape}, {way}");
-            let failed = std::sync::Arc::new(AtomicU64::new(0));
-            // Any sync of a helper's fails, and is counted.
+            // Each writer that asks for a helper is refused it and counted,
+            // whatever the threads' timing, and goes on without.
+            let asks = std::sync::Arc::new(HelperFault::default());
+            asks.refuse_thread(true);
             let opts = Options {
                 segment: SegmentOptions {
-                    fail_helper_syncs: Some(failed.clone()),
+                    helper_fault: Some(asks.clone()),
                     ..small()
                 },
                 ..of
@@ -479,13 +481,8 @@ fn a_flush_answered_unsynced_waits_for_no_helper() {
                 false => db.sync(),
             }
             .and_then(|_| db.settle());
-            let failed = failed.load(AtomicOrdering::Acquire);
-            if helper {
-                assert!(done.is_err() && failed > 0, "{what}: no helper ran");
-                continue;
-            }
             done.expect(&what);
-            assert_eq!(failed, 0, "{what}: a helper ran");
+            assert_eq!(asks.refused(), u64::from(helper), "{what}: helpers asked");
             assert_eq!(db.writer_turns(), turns, "{what}: the premise: its shape");
             let r = db.reader().unwrap();
             for (k, vals) in &rows {
