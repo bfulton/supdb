@@ -780,6 +780,7 @@ impl Db {
         // fences below are taken from the same state.
         let first_partition = self.seals_first_partition();
         self.drain_first = self.draining && first_partition;
+        let answered_unsynced = self.drain_first && self.opts.drain_answers_readable;
         // The live partition fences, if any. A seal splits the memtable at
         // them and writes one piece per range, so every piece overlaps only
         // its own range and a later merge touches one partition instead of
@@ -1123,7 +1124,9 @@ impl Db {
                 {
                     let mut w = PieceWriter::create(&tmp, &opts, sync_every, inline_max)
                         .map_err(|e| vault::context(e, "seal create"))?;
-                    w.syncs_after();
+                    if whole && answered_unsynced {
+                        w.helperless();
+                    }
                     if said != 0 {
                         let keys = (at - start) as u64;
                         let share = said / order.len().max(1) as u64 * keys;
