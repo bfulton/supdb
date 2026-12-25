@@ -10212,10 +10212,12 @@ fn the_store_is_short_of_memory_while_its_raw_form_exceeds_the_budget() {
     }
 }
 
-/// The WAL's synced frames leave the page cache a megabyte at a time,
-/// and the page that holds the log's tail stays for the next append.
-/// Writes go through the log (`direct_ingest` off), each commit
-/// synced, and no seal comes near.
+/// The WAL's synced frames leave the page cache a megabyte at a time where
+/// the store is short of memory for them, and the page that holds the log's
+/// tail stays for the next append; where memory is there for the store and
+/// its logs several times over, every page stays, for an open to read if the
+/// process is killed. Writes go through the log (`direct_ingest` off), each
+/// commit synced, and no seal comes near.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_wal_drops_its_synced_frames_from_the_page_cache() {
@@ -10224,12 +10226,15 @@ fn the_wal_drops_its_synced_frames_from_the_page_cache() {
     common::witness_here("wal-drops");
     // The drop's stride (`WAL_DROP_BYTES`).
     let stride = 1usize << 20;
-    {
-        let d = scratch("wal-drop");
+    // Four logs of the seal's size are a gibibyte: all of the one bound, and
+    // a small part of the other.
+    for (short, bound) in [(true, 1u64 << 30), (false, 1 << 40)] {
+        let d = scratch(if short { "wal-drop" } else { "wal-stays" });
         let opts = Options {
             sync: supdb::SyncPolicy::Always,
             direct_ingest: false,
             seal_bytes: 256 << 20,
+            memory_budget: Some(bound),
             ..common::options()
         };
         let mut db = Db::create(&d, opts).unwrap();
@@ -10260,7 +10265,12 @@ fn the_wal_drops_its_synced_frames_from_the_page_cache() {
         let below = len - stride - 4096;
         let cached = cached_pages(&wal, 0, below);
         let tail = cached_pages(&wal, len - 1, 1);
-        assert_eq!(cached, 0, "{cached} synced pages left cached");
+        let every = below.div_ceil(supdb::bytes::os_page_size());
+        let kept = if short { 0 } else { every };
+        assert_eq!(
+            cached, kept,
+            "synced pages cached, short of memory: {short}"
+        );
         assert_eq!(tail, 1, "the tail's page dropped");
         drop(db);
         let _ = std::fs::remove_dir_all(&d);

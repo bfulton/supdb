@@ -476,7 +476,7 @@ impl Db {
         if let Some(t) = &mut self.wal_trace {
             t.push((vault::real(&self.wal.path), Some(self.wal.synced)));
         }
-        self.wal.drop_synced();
+        self.wal.drop_synced(|| self.r.log_crowds());
         self.unsynced = 0;
         Ok(())
     }

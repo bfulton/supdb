@@ -1295,7 +1295,10 @@ orders, at `b1ffdf6`.
 
 The log drops its frames from the page cache a megabyte at a time once a
 sync has covered them, never the page holding its tail (`drop_synced`), so
-a log nothing reads does not hold the bound's room.
+a log nothing reads does not hold the bound's room. It does so where the
+partitions, and four logs of the seal's size, come to more than a quarter of
+the memory the process may use (`Reader::log_crowds`): under that nothing
+wants the room, and an open after the process was killed reads the log.
 
 At ten million keys under 1.25 GiB the log holds 2 MiB of the cache four
 seconds into E against 101-102; the form stays resident whole, E's faults

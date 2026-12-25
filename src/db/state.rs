@@ -1250,6 +1250,11 @@ pub(super) struct Shared {
     /// tables may take before a freeze waits for a landing, more than any
     /// tables hold where nothing bounds them but the count.
     pub(super) frozen_bytes: u64,
+    /// The bytes the store's files and its logs may come to with the logs'
+    /// pages left in the page cache (`Reader::log_crowds`), as the open read
+    /// the memory available: a quarter of it, and none where it cannot be
+    /// read.
+    pub(super) log_room: u64,
     /// The seal's divisor as the open made it (`Reader::seal_threshold`):
     /// `DATA_PER_FILE.0` times `4 * l0_trigger`, which the data's bytes
     /// times `DATA_PER_FILE.1` is divided by for the growth. Made once, so

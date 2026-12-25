@@ -219,9 +219,10 @@ pub(super) struct Wal {
     /// Whether the header is `WAL_LOOSE_RUN`, so a second run closing
     /// loose before the file's first frame rewrites nothing.
     pub(super) after_run: bool,
-    /// How far from the file's start its pages have been dropped from
-    /// the page cache (`WAL_DROP_BYTES`), a page boundary.
-    pub(super) dropped: u64,
+    /// How far into the file its synced pages have been looked at for the
+    /// drop from the page cache (`drop_synced`), a stride's boundary
+    /// (`WAL_DROP_BYTES`).
+    pub(super) looked: u64,
     /// The file's header length: `WAL_MAGIC`'s, or under a cipher that and
     /// the file's wrapped key.
     pub(super) head: u64,
@@ -289,10 +290,12 @@ pub(super) fn wal_ahead(opts: &Options) -> Option<(u64, u64)> {
 }
 
 /// The WAL's frames a sync has covered dropped from the page cache this
-/// many bytes at a time (`Wal::drop_synced`). A frame is read again only
-/// by a replay at the open, and a synced page is clean, so the drop costs
-/// no write; under a bound the log's pages are page cache the store's
-/// reads cannot use. A drop costs about 0.13 ms a megabyte of log.
+/// many bytes at a time (`Wal::drop_synced`), where the store is short of
+/// room for them (`Reader::log_crowds`). A synced page is clean, so the drop
+/// costs no write, and under a bound the log's pages are page cache the
+/// store's reads cannot use. A drop costs about 0.13 ms a megabyte of log,
+/// and an open after the process was killed reads what was dropped back from
+/// the device.
 pub(super) const WAL_DROP_BYTES: u64 = 1 << 20;
 
 /// The most a holding log reserves for its buffer at once, whatever its
@@ -1641,7 +1644,7 @@ impl Wal {
             seed: wal_seed(id),
             loose: kind != WAL_CHAINED,
             after_run: kind == WAL_LOOSE_RUN,
-            dropped: 0,
+            looked: 0,
             head: head.len() as u64,
             enc,
             #[cfg(feature = "cipher")]
@@ -1897,7 +1900,7 @@ impl Wal {
                 seed: wal_seed(id),
                 loose: kind != WAL_CHAINED,
                 after_run: kind == WAL_LOOSE_RUN,
-                dropped: 0,
+                looked: 0,
                 head: head.len() as u64,
                 enc: Some(enc),
                 #[cfg(feature = "cipher")]
@@ -1954,7 +1957,7 @@ impl Wal {
             seed: wal_seed(id),
             loose: kind != WAL_CHAINED,
             after_run: kind == WAL_LOOSE_RUN,
-            dropped: 0,
+            looked: 0,
             extent,
             pads: true,
             ahead: 0,
@@ -2158,7 +2161,7 @@ impl Wal {
             seed: wal_seed(id),
             loose,
             after_run,
-            dropped: 0,
+            looked: 0,
             head,
             enc,
             #[cfg(feature = "cipher")]
@@ -2906,10 +2909,12 @@ impl Wal {
     }
 
     /// The pages of the frames a sync has covered dropped from the page
-    /// cache once `stride` bytes of them have gathered, up to the page that
-    /// holds the tail (`WAL_DROP_BYTES`): that page takes the next
-    /// append, and a partial page the cache no longer holds is read from
-    /// the device before the write lands in it.
+    /// cache, looked at each time a stride of them has gathered
+    /// (`WAL_DROP_BYTES`): where `crowds` then says that they stand in the
+    /// way, everything from the file's start is, with what was left there
+    /// while they did not, up to the stride that holds the tail. The tail's
+    /// page takes the next append, and a partial page the cache no longer
+    /// holds is read from the device before the write lands in it.
     ///
     /// The range a drop takes ends on a stride's boundary, as it begins on
     /// one. Ended at the synced length's page, two synced pages a megabyte
@@ -2919,11 +2924,13 @@ impl Wal {
     /// is that the page cache held a write across them in one folio, which
     /// a drop that ends or begins inside it leaves whole, and a folio is
     /// aligned to its own size; the folios were not counted.
-    pub(super) fn drop_synced(&mut self) {
+    pub(super) fn drop_synced(&mut self, crowds: impl FnOnce() -> bool) {
         let floor = self.synced & !(WAL_DROP_BYTES - 1);
-        if floor >= self.dropped.saturating_add(WAL_DROP_BYTES) {
-            self.file.drop_range(self.dropped, floor - self.dropped);
-            self.dropped = floor;
+        if floor >= self.looked.saturating_add(WAL_DROP_BYTES) {
+            self.looked = floor;
+            if crowds() {
+                self.file.drop_range(0, floor);
+            }
         }
     }
 

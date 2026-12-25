@@ -57,6 +57,21 @@ impl Reader {
         }
     }
 
+    /// Whether the log's synced pages take room in the page cache that the
+    /// store's other files could want (`Wal::drop_synced`): once its partitions,
+    /// and as many logs of the threshold's size as can stand at once, one for
+    /// the live table and one for each frozen one, come to more than a
+    /// quarter of the memory the process may use (`Shared::log_room`). Under
+    /// that there is room for all of it several times over, and the pages are
+    /// what an open reads if the process is killed.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn log_crowds(&self) -> bool {
+        let _e = self.entered();
+        let logs = (self.threshold_for(false) as u64).saturating_mul(FROZEN_CAP as u64 + 1);
+        self.state().store_bytes.saturating_add(logs) > self.shared.log_room
+    }
+
     /// The partitions' file bytes and their key and value bytes: the two
     /// sizes `seal_threshold` can take the store by.
     #[cfg(feature = "testing")]

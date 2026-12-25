@@ -498,6 +498,7 @@ impl Db {
                 layout,
             };
             let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
+            let log_room = platform.budget(&opts).map_or(0, |b| b.limit / 4);
             let shared = std::sync::Arc::new(Shared {
                 state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
                 pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -696,6 +697,7 @@ impl Db {
                 upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
                 keep_bytes: Db::resolve_keep_bytes(&opts, platform),
                 frozen_bytes,
+                log_room,
                 seal_div: Db::seal_div_of(&opts),
                 auto_cache_bytes: Db::resolve_auto_cache(&opts, platform),
                 tables_bytes: Default::default(),
@@ -2561,6 +2563,7 @@ impl Db {
             layout,
         };
         let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
+        let log_room = platform.budget(&opts).map_or(0, |b| b.limit / 4);
         let shared = std::sync::Arc::new(Shared {
             state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -2765,6 +2768,7 @@ impl Db {
             upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
             keep_bytes: Db::resolve_keep_bytes(&opts, platform),
             frozen_bytes,
+            log_room,
             seal_div: Db::seal_div_of(&opts),
             auto_cache_bytes: Db::resolve_auto_cache(&opts, platform),
             tables_bytes: Default::default(),

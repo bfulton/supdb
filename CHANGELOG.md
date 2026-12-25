@@ -37,6 +37,9 @@ the open, and refuses a newer one by its version.
   core, and copies none of it, past a few hundred kilobytes. It returns once
   every record is checked, and the store's thread writes them out as segments
   behind it.
+- Under `SyncPolicy::Always` a store drops its log from the page cache only
+  where its files come to more than a quarter of the memory it may use, so
+  that an `open` after the process was killed finds the log there.
 - What a crash left that nothing names is removed behind an `open`, by the
   store's thread, and so is the sync of the manifest it read. If that sync
   fails, the store's next commit, `sync`, `flush` or `settle` answers it.
