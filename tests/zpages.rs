@@ -1946,6 +1946,20 @@ fn put_out_unmapped(path: &Path) {
     });
 }
 
+/// The envelopes of an open store in `dir` out of this process's page tables
+/// and of the page cache, whether or not a file is mapped.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+fn put_out_envelopes(dir: &Path) {
+    for p in common::store_paths(dir) {
+        if p.file_name().unwrap().to_string_lossy().starts_with("x-") {
+            put_out_by(&p, |past| {
+                unmap_past(&p, past);
+                evict_past(&p, past);
+            });
+        }
+    }
+}
+
 /// The largest run of pages the page cache holds as one (a folio): a huge
 /// page's on x86-64, and as much is asked of elsewhere.
 #[cfg(target_os = "linux")]
@@ -5452,12 +5466,14 @@ fn a_fill_begins_at_the_step_that_finds_the_room_grown() {
         bytes > mib(44) && bytes < mib(64),
         "premise: {bytes} bytes of files"
     );
+    // The read before the files are put out: its fault brings in as much
+    // around its page as the device reads ahead.
+    assert!(db.count(&spaced_key(9)).unwrap() > 0);
     for p in &files {
         common::written_back(p);
         put_out(p);
     }
     assert!(cached_of(&files) < 256, "premise: out of the cache");
-    assert!(db.count(&spaced_key(9)).unwrap() > 0);
     let looked = |steps: u32, slack: u64| {
         inject.set_slack(slack);
         for _ in 0..steps {
@@ -5468,11 +5484,16 @@ fn a_fill_begins_at_the_step_that_finds_the_room_grown() {
         (c.fills, c.fill_looks)
     };
     // The first `n` bytes of the files brought into the cache, and what of
-    // them it holds.
+    // them it holds: those and no more, whatever the device reads ahead.
     let bring = |n: u64| {
         let mut left = n;
         for p in &files {
-            let mut part = std::io::Read::take(std::fs::File::open(p).unwrap(), left);
+            let f = std::fs::File::open(p).unwrap();
+            let fd = std::os::unix::io::AsRawFd::as_raw_fd(&f);
+            // SAFETY: a hint on an open descriptor.
+            let rc = unsafe { libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_RANDOM) };
+            assert_eq!(rc, 0, "fadvise");
+            let mut part = std::io::Read::take(f, left);
             left -= std::io::copy(&mut part, &mut std::io::sink()).unwrap();
         }
         cached_of(&files) as u64 * 4096
@@ -8226,11 +8247,11 @@ fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
     );
     let (closing, closing_cipher, closing_segs) = (c, db.cipher_counts(), db.segments());
     db.close().unwrap();
-    // The envelopes cold, and the store opened again: the warm asks for the
-    // pages the attach did not read, which are most of the file.
+    // The store opened again, and the envelopes put out once the attach has
+    // read its pages, and with them what the device reads ahead, which on
+    // some is the whole file: the warm asks for them.
     let mut closed = Vec::new();
     for p in common::store_paths(&dir) {
-        put_out_unmapped(&p);
         closed.push((
             p.file_name().unwrap().to_string_lossy().into_owned(),
             common::store_len(&p),
@@ -8246,6 +8267,7 @@ fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
         db.cipher_counts(),
         db.segments()
     );
+    put_out_envelopes(&dir);
     let fills = db
         .cipher_counts()
         .expect("a store under a cipher")
@@ -8259,7 +8281,7 @@ fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
         "the envelope's cold pages measured: {c:?}"
     );
     // The ask itself, read off the kernel: the form file's envelope, which
-    // the attach left at most half in the cache (the measure above), is in
+    // was at most half in the cache (the measure above), is in
     // it whole once the reads the warm asked for have landed. The ask does
     // not wait for them, so the cache is polled to a bound.
     let envelopes: Vec<PathBuf> = common::store_paths(&dir)
@@ -11842,7 +11864,9 @@ fn a_store_that_gave_a_purchase_up_builds_nothing_ahead_again() {
     assert!(tick_until_built(&db, |c| c.prebuilt >= 1));
     held_at("start");
     // Past the line the rest are left to the purchase: their records are out
-    // of the cache.
+    // of the cache, and so said to the store, since in one file the build of
+    // one partition brings in of the next as much as the device reads ahead.
+    inject.set_records_resident(0.0);
     for p in common::store_paths(&dir) {
         if p.extension().is_some_and(|e| e == "sup") {
             put_out(&p);
@@ -18421,32 +18445,22 @@ fn a_settles_raw_rewarm_under_a_cipher_asks_for_the_envelopes_and_decrypts_nothi
             "{what}: nothing asked of files just written: {c:?}"
         );
         db.close().unwrap();
-        // Every envelope out of the page cache, with no mapping of this
-        // process over it: the store is closed.
-        for p in common::store_paths(&dir) {
-            if p.file_name().unwrap().to_string_lossy().starts_with("x-") {
-                put_out_unmapped(&p);
-            }
-        }
+        let mut db = Db::open(&dir, opts()).unwrap();
+        // Every envelope out of the page tables and the page cache once the
+        // open has read what it reads, and with it what the device reads
+        // ahead, which on some is the whole of a file.
+        put_out_envelopes(&dir);
         let (size, cold) = resident_under(&dir, "x-");
         assert!(
             size > 0 && cold * 10 < size,
             "{what}: the envelopes out of the cache: {cold} of {size}"
-        );
-        let mut db = Db::open(&dir, opts()).unwrap();
-        let (_, opened) = resident_under(&dir, "x-");
-        assert!(
-            opened * 2 < size,
-            "{what}: the open read a few chunks a file: {opened} of {size}"
         );
         let fills = db
             .cipher_counts()
             .expect("a store under a cipher")
             .cache
             .fills;
-        // What the open's few reads left a read of the records to fault
-        // on. The ordered indexes of this store are a few chunks each and
-        // the open has read them whole, so nothing is said of them before.
+        // What is left of the records for a read not to fault on.
         let (recs0, _) = db.raw_mapped_share().expect("the page tables are readable");
         assert!(
             recs0 < 0.5,
