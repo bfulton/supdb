@@ -11,15 +11,16 @@ use std::time::{Duration, Instant};
 struct Duet {
     page: memmap2::MmapMut,
     side: usize,
+    /// What this side has spun waiting for the other, in microseconds of CPU.
+    spun_us: AtomicU64,
 }
 
-/// What this process's sides spun in `meet`, in microseconds of CPU.
-static SPUN_US: AtomicU64 = AtomicU64::new(0);
-
-/// The CPU this process has spent waiting for the other side, which is no
-/// phase's work.
+/// The CPU this process, as one side, has spent waiting for the other, which
+/// is no phase's work: none where it is no side. The count is the side's
+/// own, so that a test's sides, threads of one process, take nothing from
+/// what another test counts.
 pub fn spun_us() -> u64 {
-    SPUN_US.load(SeqCst)
+    duet().map_or(0, |d| d.spun_us.load(SeqCst))
 }
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -36,7 +37,12 @@ pub(crate) fn thread_is(file: &std::fs::File, side: usize) {
     // SAFETY: a page made for the two sides, which only `word` reads and
     // writes, as atomics.
     let page = unsafe { memmap2::MmapMut::map_mut(file) }.expect("the page");
-    OF_THREAD.set(Some(Box::leak(Box::new(Duet { page, side }))));
+    let spun_us = AtomicU64::new(0);
+    OF_THREAD.set(Some(Box::leak(Box::new(Duet {
+        page,
+        side,
+        spun_us,
+    }))));
 }
 
 fn duet() -> Option<&'static Duet> {
@@ -57,7 +63,11 @@ fn duet() -> Option<&'static Duet> {
         // and writes, as atomics.
         let page = unsafe { memmap2::MmapMut::map_mut(&f) }.expect("BENCH_DUET's page");
         let side = side.parse::<usize>().expect("BENCH_DUET's side") & 1;
-        Some(Duet { page, side })
+        Some(Duet {
+            page,
+            side,
+            spun_us: AtomicU64::new(0),
+        })
     })
     .as_ref()
 }
@@ -85,14 +95,16 @@ impl Duet {
 /// allocate at once in an engine of one store.
 const HEAPS: usize = 8;
 
-/// Moves every block this process allocates from here on, by none to some
-/// four thousand bytes, as the number of the run says (`BENCH_DUET_RUN`),
-/// which both sides are given alike. Where a block lies in its lines and its
-/// page is otherwise what the blocks before it made it, the same in every run
-/// of one build and another in the next build's, whose path is longer or which
-/// keeps a field more: one engine's point reads were seven in a hundred apart
-/// on one CPU model for that alone. The multiples of the golden ratio's
-/// fraction fill a page evenly after any count of runs.
+/// Moves the blocks this process carves from its heaps from here on, by none
+/// to some four thousand bytes, as the number of the run says
+/// (`BENCH_DUET_RUN`), which both sides are given alike. Where such a block
+/// lies in its lines and its page is otherwise what the blocks before it made
+/// it, the same in every run of one build and another in the next build's,
+/// whose path is longer or which keeps a field more. Two kinds stay where they
+/// were: a block that fits in room given back before this, and one so large
+/// that the allocator maps it on its own, which starts sixteen bytes into a
+/// page in any run. The multiples of the golden ratio's fraction fill a page
+/// evenly after any count of runs.
 pub fn scatter() {
     let Ok(run) = std::env::var("BENCH_DUET_RUN") else {
         return;
@@ -178,7 +190,8 @@ pub fn meet() {
     while let Some(left @ 1..) = at.checked_sub(now_ns()) {
         std::thread::sleep(Duration::from_nanos(left));
     }
-    SPUN_US.fetch_add(crate::run::thread_cpu_us() - cpu, SeqCst);
+    d.spun_us
+        .fetch_add(crate::run::thread_cpu_us() - cpu, SeqCst);
 }
 
 /// The clock of what lasts a few turns on the CPU, a load, one of its
@@ -274,7 +287,8 @@ pub fn both(enough: bool) -> bool {
         assert!(t.elapsed() < WAIT, "the duet's other side never answered");
         std::hint::spin_loop();
     };
-    SPUN_US.fetch_add(crate::run::thread_cpu_us() - cpu, SeqCst);
+    d.spun_us
+        .fetch_add(crate::run::thread_cpu_us() - cpu, SeqCst);
     enough && theirs
 }
 
@@ -291,9 +305,54 @@ pub(crate) mod tests {
         options.unwrap()
     }
 
+    /// The threads a store's engine may have at once beside the first, by this
+    /// test's own word and not by `HEAPS`, which it holds.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    const AT_ONCE: usize = 8;
+
+    /// What a side spins, at a pass's start and at an ask, is counted for
+    /// that side, and for no other thread of the process.
+    #[test]
+    fn a_side_counts_its_own_waits() {
+        let path = std::env::temp_dir().join(format!("supdb-bench-spun-{}", std::process::id()));
+        let page = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        page.set_len(4096).unwrap();
+        // The other side comes late, by a wait that takes no CPU.
+        let late = || std::thread::sleep(Duration::from_millis(30));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                thread_is(&page, 0);
+                assert_eq!(spun_us(), 0);
+                meet();
+                let met = spun_us();
+                assert!(met > 0, "the wait at the start is not counted");
+                assert!(both(true));
+                let asked = spun_us();
+                assert!(asked > met, "the wait at the ask is not counted");
+                assert!(asked <= crate::run::thread_cpu_us(), "{asked}");
+            });
+            s.spawn(|| {
+                thread_is(&page, 1);
+                late();
+                meet();
+                late();
+                assert!(both(true));
+            });
+        });
+        assert_eq!(spun_us(), 0, "a thread that is no side was charged");
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Two processes of one run have a block at one place of its page, on the
-    /// thread that asked for it and on every one that comes later, as many at
-    /// once as `HEAPS`; another run's have it elsewhere.
+    /// thread that asked for it and on every one that comes later, `AT_ONCE`
+    /// of them alive together; another run's have it elsewhere. A block the
+    /// allocator maps on its own is at one place in any run.
     #[test]
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     fn a_run_says_where_a_block_lies_on_every_thread() {
@@ -313,9 +372,12 @@ pub(crate) mod tests {
                 block.as_ptr() as usize % 4096
             };
             let here = place();
-            let all = std::sync::Barrier::new(HEAPS);
+            // Past the most glibc carves from a heap, 32 MiB.
+            let large = block(64 << 20);
+            assert_eq!(large.as_ptr() as usize % 4096, 16);
+            let all = std::sync::Barrier::new(AT_ONCE);
             let later = std::thread::scope(|s| {
-                let threads = [(); HEAPS].map(|()| {
+                let threads = [(); AT_ONCE].map(|()| {
                     s.spawn(|| {
                         let place = place();
                         all.wait();
@@ -342,7 +404,7 @@ pub(crate) mod tests {
         };
         // The first run's place, and two others': 48 bytes past it and 2,528.
         let [first, again, near, far] = ["00", "00", "34", "01"].map(of);
-        assert_eq!(first.len(), 1 + HEAPS);
+        assert_eq!(first.len(), 1 + AT_ONCE);
         assert_eq!(first, again);
         for other in [near, far] {
             assert!(
