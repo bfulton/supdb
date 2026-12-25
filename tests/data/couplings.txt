@@ -606,7 +606,7 @@ src/db.rs	Reader::unpinned	unlent/unlend	code	1	S1	a wait under no pin: pin::idl
 src/db.rs	a_copy_is_made_under_a_new_name_alone	vault::copy_synced	test	2	stays	a checkpoint's copy is made under a new name alone: the test calls the door's copy
 src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	cipher	test	3	stays	cipher_looks: what the walk of a table's bounds reads under one hold, by the chunks its thread decrypts
 src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	crypt	test	2	stays	cipher_looks: what the walk of a table's bounds reads under one hold, by the chunks its thread decrypts
-src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	pager	test	9	stays	cipher_looks: what the walk of a table's bounds reads under one hold, by the chunks its thread decrypts, and the rest that gives a fill up beside an evictor a test holds
+src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	pager	test	10	stays	cipher_looks: what the walk of a table's bounds reads under one hold, by the chunks its thread decrypts, and the rest that gives a fill up beside an evictor a test holds
 src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	unlent/unlend	test	1	stays	cipher_looks: the evictor held by a test that gives up what it was lent first
 src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	vault/pager method	test	2	stays	cipher_looks: the cache crowded, by its own word
 src/db.rs	held_anew	pager	test	1	stays	cipher_looks: the chunks a thread has decrypted, read at each hold's beginning on the thread that watches them
