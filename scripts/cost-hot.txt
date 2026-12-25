@@ -841,11 +841,9 @@ scan_at_probe::scans
 +merge: supdb::db::merge_keys::{closure#1} 8.02
 +land: core::ptr::drop_glue (over the engine) 0.004 adds
 +land: supdb::blob::Blob::exts_at 3.63
-+land: supdb::blob::Blob::scan_at_in 3.3
 +land: supdb::blob::Blob::values_at::{closure#0} 13.1
 +land: supdb::db::BuildCtx::materialize_with 1.28 adds
 +land_many: supdb::blob::Blob::exts_at 7.08
-+land_many: supdb::blob::Blob::scan_at_in 6.53
 +land_many: supdb::blob::Blob::values_at::{closure#0} 26.1
 # Once an open: a fence is asked to end before the checksum row, and the
 # blocks of a file whose reads verify none to lie apart.
