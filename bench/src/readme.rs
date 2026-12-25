@@ -522,6 +522,24 @@ fn allocated(rows: &[Row]) -> String {
     }
 }
 
+/// That the bytes written are of the ordered load alone, where the rows count
+/// them of no other workload; nothing where they do, or count none.
+fn written_of(rows: &[Row]) -> String {
+    let of: BTreeSet<&str> = rows
+        .iter()
+        .flat_map(|r| &r.measurements)
+        .filter(|m| m.quantity == "device_bytes_per_byte")
+        .map(|m| m.workload.as_str())
+        .collect();
+    if of != BTreeSet::from(["load"]) {
+        return String::new();
+    }
+    "\n\nThe ordered load is the only one whose bytes written these rows count. For the shuffled \
+     load and random updates, [pairings beside \
+     RocksDB](docs/measurements.md#bytes-the-device-writes-beside-rocksdb) do."
+        .into()
+}
+
 /// The most memory a store of Supdb's that is counted keeps for a held
 /// snapshot, as a factor of the bytes stored, which is no cell; nothing where
 /// it keeps none or a competitor keeps as much.
@@ -2809,6 +2827,15 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
                 .into(),
         );
     }
+    let clocked = |m: &Measurement| m.workload == "read" && m.quantity == "reads_per_s";
+    if rows.iter().any(|r| r.measurements.iter().any(clocked)) {
+        said.push(
+            "The time of a point read on one thread holds two reads of the clock in these rows, \
+             for every engine, which brings their rates closer together than they are. The suite \
+             now times each read in a pass of its own ([how](DESIGN.md#workloads))."
+                .into(),
+        );
+    }
     // Which RocksDB the rows in memory have, where it is the older one.
     if rows.iter().any(flushes_in_memory) {
         said.push(
@@ -3114,7 +3141,7 @@ pub fn said(rows: &[Row], of: &Beside) -> Result<Vec<Said>, String> {
         one("what a cell rests on", brief(rows, &cells)?),
         one(
             "what it loses",
-            loses(&cells)? + &allocated(rows) + &kept_in_memory(rows),
+            loses(&cells)? + &allocated(rows) + &written_of(rows) + &kept_in_memory(rows),
         ),
         one("the caches beside each other", cache_short),
         one("what a choice is worth", selection(rows)?),
@@ -5716,7 +5743,7 @@ mod tests {
         let all: Vec<_> = crate::engines::ARMS_EVERYWHERE
             .into_iter()
             .filter(|a| cells::COMPARATORS.contains(a))
-            .map(|a| (a, Durable, "read", "reads_per_s", 10_000, 1.0))
+            .map(|a| (a, Durable, "read", "reads_per_s_1t", 10_000, 1.0))
             .collect();
         let buffered = |gone: &[&str], buffer: Option<[f64; 2]>| {
             let of: Vec<_> = all
@@ -5785,6 +5812,21 @@ mod tests {
         assert_eq!(says(&[of(Some("the kernel's pages"))]), Ok(true));
         assert_eq!(says(&[of(Some("pages of 2 MiB"))]), Ok(false));
         assert!(says(&[of(None), of(Some("pages of 2 MiB"))]).is_err());
+        // A rate whose window held the clock is said, and of any row.
+        let clocked = |quantity: &str| {
+            let mut r = of(Some("pages of 2 MiB"));
+            for m in r.measurements.iter_mut().filter(|m| m.workload == "read") {
+                m.quantity = quantity.into();
+            }
+            r
+        };
+        let said = |rows: &[Row]| {
+            absent(rows)
+                .unwrap()
+                .is_some_and(|s| s.contains("the clock"))
+        };
+        assert!(!said(&[clocked("reads_per_s_1t")]));
+        assert!(said(&[clocked("reads_per_s_1t"), clocked("reads_per_s")]));
     }
 
     /// The bytes RocksDB allocated ahead are taken off the rows that counted
@@ -5827,6 +5869,19 @@ mod tests {
         new.utc = HELD_BYTES_FROM.into();
         assert_eq!(by_what_it_allocated(std::slice::from_ref(&new)), 0);
         assert_eq!(allocated(&[new]), "");
+    }
+
+    #[test]
+    fn the_bytes_written_are_said_to_be_the_ordered_loads_while_no_other_is_counted() {
+        let of = |workloads: &[&'static str]| {
+            let of = workloads.iter();
+            let of = of.map(|w| ("supdb", Durable, *w, "device_bytes_per_byte", 10_000, 1.0));
+            written_of(&[row(&of.collect::<Vec<_>>())])
+        };
+        assert!(of(&["load"]).contains("the only one"));
+        assert_eq!(of(&["load", "load-shuffled"]), "");
+        assert_eq!(of(&["load-shuffled"]), "");
+        assert_eq!(of(&[]), "");
     }
 
     /// A row under a limit says so of a RocksDB that stands and was opened

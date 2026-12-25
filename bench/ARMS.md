@@ -330,7 +330,7 @@ arm.
 constant of FASTER's class (`fold_over_snapshot`), and no option of the open
 or of the checkpoint chooses its other kind, the snapshot, which writes the
 log to a file of its own and leaves the records updated in place. The suite
-measures engines as released, so `faster` keeps the fold-over, and every
+changes no line of FASTER's source, so `faster` keeps the fold-over, and every
 pass begins with a store whose every record is read-only. Two settings
 beside it say what that costs. `faster-nocheckpoint`, opened by name, is
 `faster` whose `sync` does nothing, and so has put its load on no device.
@@ -399,7 +399,8 @@ reads uniform keys on one thread at 0.93x and 0.87x and loads at 0.84x-0.98x
 2`, at `90c9c0a5c`). Each is the worse somewhere, so both stand in the
 bounded roster. In core no read is of the device, and the two are one.
 
-Both arms are FASTER as released, and neither is F2, the store its authors
+Both arms are FASTER's released source with no line changed, its memory put on
+pages of 2 MiB from outside it, and neither is F2, the store its authors
 made of it for skewed data several times memory
 ([Kanellis et al., 2025](https://arxiv.org/abs/2305.01516)): a log of the
 records being written and a second of the rest, each under an index of its
