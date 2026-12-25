@@ -543,8 +543,8 @@ fn a_thread_gives_its_count_up_after_all_it_held() {
 }
 
 /// No thread of a store runs once its close or its drop has returned: read
-/// by the store's count of its threads, and by who holds its shared state,
-/// which the one thread that is not counted holds, the trim's. The work is
+/// by the store's count of its threads, and by who holds its shared state.
+/// The work is
 /// in flight as the store goes: a seal, the forms' builds, the writer's
 /// builder ahead, held short of its work, or, with no builder to make, the
 /// trim's thread, held short of its end. A handle has no thread of its own.
@@ -644,6 +644,50 @@ fn no_thread_of_a_store_runs_past_its_close_or_its_drop() {
         assert_eq!(held.strong_count(), 0, "{what}: the state is gone");
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// A crash returns once the trim thread has ended, whose frees look at a
+/// data file's room, and nothing starts another after it.
+#[test]
+fn a_crash_waits_for_the_trim_thread() {
+    use super::AtomicOrdering::SeqCst;
+    use std::sync::atomic::AtomicBool;
+    let d = std::env::temp_dir().join(format!("supdb-next-crash-trim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = super::Options {
+        publish_in_background: true,
+        // The trim's thread made with the store.
+        forms_to_fit: true,
+        ..super::Options::default()
+    };
+    let db = super::Db::create(&d, opts.clone()).unwrap();
+    let sh = db.shared.clone();
+    assert!(sh.trim_thread.get().is_some(), "premise: the thread");
+    let (let_go, gone) = (AtomicBool::new(false), AtomicBool::new(false));
+    let waited = std::thread::scope(|s| {
+        // The thread is held short of its end until `shut` goes.
+        let shut = sh.trim_gate.lock().unwrap();
+        let going = s.spawn(|| {
+            db.crash();
+            gone.store(true, SeqCst);
+            let_go.load(SeqCst)
+        });
+        let closed = || sh.trimmer.lock().unwrap().closed;
+        crate::bytes::wait_for("the crash to end it", || closed() || gone.load(SeqCst));
+        // As long as a crash that does not wait takes to return.
+        let t = std::time::Instant::now();
+        while !gone.load(SeqCst) && t.elapsed() < std::time::Duration::from_millis(100) {
+            std::thread::yield_now();
+        }
+        let_go.store(true, SeqCst);
+        drop(shut);
+        going.join().unwrap()
+    });
+    assert!(waited, "the crash returned beside the trim thread");
+    assert_eq!(sh.life.jobs.load(SeqCst), 0);
+    super::start_trimmer(&sh, &opts);
+    assert!(sh.trimmer.lock().unwrap().trimmer.is_none(), "one started");
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A snapshot that stands is no thread's pin: its handle may be let go on

@@ -2930,9 +2930,9 @@ impl Db {
     /// and the others that read the store's files end with it too, since
     /// a test may cut a file back once this returns, and so do the
     /// threads of an encrypted store's registration (`vault::crash`), and
-    /// the handles' writes, each refused from here on (`end_writes`);
-    /// the trim thread, which reads and writes no file, runs on until the
-    /// process ends, and may let go the last mapping of an unlinked one.
+    /// the handles' writes, each refused from here on (`end_writes`), and
+    /// the trim thread, which looks at the room a merged segment leaves in
+    /// a store of one file.
     #[doc(hidden)]
     pub fn crash(self) {
         let me = std::mem::ManuallyDrop::new(self);
@@ -2949,6 +2949,9 @@ impl Db {
             MaintHome::Away(a) => a.thread.as_ref(),
             MaintHome::Here(_) => None,
         };
+        // The trim thread by its own word, and none started from here by a
+        // handle's sweep.
+        me.shared.end_trimmer();
         me.shared.life.end([maint, me.shared.upkeep.thread.get()]);
         // No landing comes from here: a handle that outlives the store and
         // looks at its segments waits for none.
