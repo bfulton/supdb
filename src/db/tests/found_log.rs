@@ -926,6 +926,57 @@ fn a_found_logs_order_of_keys_of_one_length() {
     }
 }
 
+/// A window is right whatever the keys are that a group's words are made by
+/// -- in order, up or down; few, and over and over; alike in more bytes than
+/// the words are taken from -- and where the keys can be told apart by four
+/// bytes it looks at few besides the ones it answers: numbers in digits, by
+/// themselves and behind a name, with keys of another kind among them, and
+/// bytes of any value.
+#[test]
+fn a_found_logs_window_looks_at_few_keys() {
+    let n = FOUND_BLOCK as u64 + 3_000;
+    let mixed = |i: u64| i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    // Each number under `n` once, in no order.
+    let shuffled = |i: u64| i * 7_919 % n;
+    type Keys<'a> = &'a dyn Fn(u64) -> Vec<u8>;
+    let all: [(&str, bool, Keys); 9] = [
+        ("digits", true, &|i| {
+            format!("{:016}", shuffled(i)).into_bytes()
+        }),
+        ("named", true, &|i| {
+            format!("user:{:06}", shuffled(i)).into_bytes()
+        }),
+        ("two kinds", true, &|i| match i % 20 {
+            0 => format!("meta/{i}").into_bytes(),
+            1 => format!("zone/{i}").into_bytes(),
+            _ => format!("page/{:09}", shuffled(i)).into_bytes(),
+        }),
+        ("any bytes", true, &|i| mixed(i).to_be_bytes().to_vec()),
+        ("in order", true, &|i| i.to_be_bytes().to_vec()),
+        ("in order down", true, &|i| (n - i).to_be_bytes().to_vec()),
+        ("alike at first", false, &|i| {
+            [&[7; 16][..], &mixed(i).to_be_bytes()].concat()
+        }),
+        ("few", false, &|i| {
+            vec![(mixed(i) >> 40) as u8 % 90; 1 + i as usize % 2]
+        }),
+        ("low bytes first", false, &|i| i.to_le_bytes().to_vec()),
+    ];
+    for (name, few, key) in all {
+        let batch: Vec<Wrote> = (0..n).map(|i| (key(i), Some(vec![i as u8; 3]))).collect();
+        let t = both("looks", &[vec![batch]]);
+        t.windows_alike(name);
+        // From the start of the keys most of them have, and from others.
+        for from in [n / 2, 2, n - 1].map(key) {
+            let looked = || t.found.found.as_ref().map_or(0, |f| f.looked());
+            let before = looked();
+            t.found.window(t.found.len(), &from, 100);
+            let looks = looked() - before;
+            assert!(!few || looks < n as usize / 8, "{name}: {looks} looks");
+        }
+    }
+}
+
 /// A log that holds no record makes a table of none, which holds no key and
 /// whose order is empty.
 #[test]
@@ -955,11 +1006,18 @@ fn a_found_log_gives_windows_until_its_order_would_have_paid() {
     let n = t.found.len();
     assert!(!t.hashed.window_due(1), "no other table's scan takes one");
     assert!(t.found.window_due(n / WINDOW_SHARE - 1) && !t.found.window_due(n / WINDOW_SHARE));
-    for _ in 0..WINDOWS {
-        assert!(t.found.window_due(100));
+    let mut windows = 0;
+    while t.found.window_due(100) {
         t.found.window(n, b"", 128);
+        windows += 1;
     }
-    assert!(!t.found.window_due(100), "after {WINDOWS} passes over it");
+    // Each a look at every record's word, and at a tenth of the keys or
+    // fewer.
+    let least = 8 * WINDOWS;
+    assert!(
+        (least..=32 * WINDOWS).contains(&windows),
+        "{windows} windows"
+    );
     // Out of the order a window costs its own keys, and what a scan went
     // through beside the table counts as well.
     let t = both("due-ordered", &logs);

@@ -57,11 +57,23 @@ pub(super) const WINDOW_SPARE: usize = 28;
 
 /// How many times over the windows taken may have gone through the records
 /// before a scan takes their order (`FoundLog::window_due`): about what the
-/// order and the snapshot made of it cost. The seal the open handed over
+/// order and the snapshot made of it cost, a look at a record's key counted
+/// as one and at `WORDS_A_LOOK` records' words. The seal the open handed over
 /// is taking that order from the open on, so a scan's window is a search of
 /// it long before the count is reached, unless the seal's thread is kept
 /// from running.
 pub(super) const WINDOWS: usize = 8;
+
+/// The records of a `Group`: few enough that their keys' first bytes wait in
+/// the second-level cache until all of them have come.
+const GROUP: usize = 4096;
+
+/// The words looked at side by side (`within`), which costs no more than a
+/// look at one record's key does.
+const WORDS_A_LOOK: usize = 32;
+
+/// The bytes of a frame that hold its header and the start of its key.
+const KEY_AHEAD: usize = FRAME_HEADER + 9 + 1 + 16;
 
 /// The least pages of a log file a thread is given to walk, a third of a
 /// millisecond of it: over less, what the walk gains the thread's start
@@ -162,12 +174,81 @@ impl Note {
     }
 }
 
+/// `GROUP` records next to one another, and what tells them apart by their
+/// keys: a word each, four bytes of its key, those behind the bytes that
+/// nearly all the keys of the group begin with. The words stand in the keys'
+/// order, and by them a scan that wants a few keys passes over the records of
+/// the others (`within`).
+///
+/// A key that begins otherwise has the least word or the greatest, as it
+/// comes before the rest or behind. So a group whose keys begin with little
+/// alike tells a scan little, and never anything false.
+struct Group {
+    /// The least key and the greatest that begin as nearly all do, as `near`
+    /// has them.
+    alike: (u128, u128),
+    /// The bits `near` has behind the word.
+    behind: u32,
+    /// The least of the group's keys and the greatest, as `near` has them, or
+    /// keys past them that a batch had which was taken back.
+    ends: (u128, u128),
+}
+
+impl Group {
+    /// The group whose keys `near` has so, of which there is one at least.
+    fn of(keys: &[u128]) -> Group {
+        // Sixteen of them from all over the group, a prime number of keys
+        // apart in a whole one, so that keys of several kinds written by turns
+        // are all among them; an eighth let go at either end.
+        let apart = (keys.len() / 17) | 1;
+        let mut some: [u128; 16] = std::array::from_fn(|j| keys[j * apart % keys.len()]);
+        some.sort_unstable();
+        // Whole bytes, and no more than leave a word behind them.
+        let begin = ((some[2] ^ some[13]).leading_zeros() / u8::BITS).min(12) * u8::BITS;
+        let rest = u128::MAX >> begin;
+        Group {
+            alike: (some[2] & !rest, some[2] | rest),
+            behind: u128::BITS - begin - u32::BITS,
+            ends: keys
+                .iter()
+                .fold((u128::MAX, 0), |(lo, hi), &k| (lo.min(k), hi.max(k))),
+        }
+    }
+
+    /// The word of a key that `near` has so.
+    #[inline(always)]
+    fn word(&self, near: u128) -> u32 {
+        (near.max(self.alike.0).min(self.alike.1) >> self.behind) as u32
+    }
+}
+
+/// The words from `lo` to `hi` among `words`, each by its place.
+#[inline]
+fn within(words: &[u32], lo: u32, hi: u32, mut each: impl FnMut(usize)) {
+    let is = |word: u32| word.wrapping_sub(lo) <= hi - lo;
+    let mut some = |words: &[u32], at: usize| {
+        for (_, j) in words.iter().zip(at..).filter(|(&w, _)| is(w)) {
+            each(j);
+        }
+    };
+    let (looks, rest) = words.as_chunks::<WORDS_A_LOOK>();
+    for (look, j) in looks.iter().zip(0..) {
+        if look.iter().fold(false, |any, &w| any | is(w)) {
+            some(look, j * WORDS_A_LOOK);
+        }
+    }
+    some(rest, words.len() - rest.len());
+}
+
 /// `FOUND_BLOCK` records, or the last ones of a walk, in the log's order.
 struct Block {
     /// The newest record of each bucket, its number in the block plus one;
     /// zero for none.
     heads: Vec<u16>,
     notes: Vec<Note>,
+    /// Each record's word, by its group.
+    words: Vec<u32>,
+    groups: Vec<Group>,
 }
 
 impl Block {
@@ -175,15 +256,19 @@ impl Block {
         let mut b = Block {
             heads: Vec::new(),
             notes: Vec::new(),
+            words: Vec::new(),
+            groups: Vec::new(),
         };
         b.heads.try_reserve_exact(FOUND_BLOCK)?;
         b.heads.resize(FOUND_BLOCK, 0);
         b.notes.try_reserve_exact(FOUND_BLOCK)?;
+        b.words.try_reserve_exact(FOUND_BLOCK)?;
+        b.groups.try_reserve_exact(FOUND_BLOCK / GROUP)?;
         Ok(b)
     }
 
     /// The bytes a block takes, its arrays made whole at once.
-    const BYTES: usize = FOUND_BLOCK * (2 + 8);
+    const BYTES: usize = FOUND_BLOCK * (2 + 8 + 4) + FOUND_BLOCK / GROUP * size_of::<Group>();
 }
 
 /// What the walk of a log file, or of a stretch of one, notes of the records
@@ -252,6 +337,9 @@ struct Noting<'a> {
     /// The runs the open took: where each begins, and its first key.
     runs: &'a [(u64, Vec<u8>)],
     notes: Notes,
+    /// The keys of the records behind the last whole group, as `near` has
+    /// them.
+    keys: Vec<u128>,
     /// The sums as the last whole batch left them, and the spill's length.
     whole: (Sums, usize),
     /// The batches the walk applied a record of.
@@ -266,21 +354,28 @@ impl<'a> Noting<'a> {
             seed,
             runs,
             notes: Notes::default(),
+            keys: Vec::new(),
             whole: (Sums::default(), 0),
             commits: 0,
             refused: None,
         }
     }
 
-    /// The first record of a block: answers whether there is room for it.
+    /// The first record of a group, and of a block where `slot` is zero:
+    /// answers whether there is room for it.
     #[cold]
     #[inline(never)]
-    fn begin_block(&mut self) -> bool {
+    fn begin(&mut self, slot: usize) -> bool {
         // What was noted since would leave a hole, were a block given now.
         if self.refused.is_some() {
             return false;
         }
-        let made = self.notes.blocks.try_reserve(1);
+        self.end_group();
+        if slot != 0 {
+            return true;
+        }
+        let made = self.keys.try_reserve_exact(GROUP);
+        let made = made.and_then(|()| self.notes.blocks.try_reserve(1));
         match made
             .map_err(std::io::Error::from)
             .and_then(|()| Block::new())
@@ -296,9 +391,20 @@ impl<'a> Noting<'a> {
         }
     }
 
-    /// The walk done: what the spill's last growth took and nothing came to
-    /// need given back.
+    /// The records noted behind the last whole group made one, by its keys:
+    /// as the next one's first record comes, and at the end of the walk.
+    fn end_group(&mut self) {
+        if let (Some(b), false) = (self.notes.blocks.last_mut(), self.keys.is_empty()) {
+            let g = Group::of(&self.keys);
+            b.words.extend(self.keys.drain(..).map(|k| g.word(k)));
+            b.groups.push(g);
+        }
+    }
+
+    /// The walk done: its last group made one, and what the spill's last
+    /// growth took and nothing came to need given back.
     fn done(mut self) -> Self {
+        self.end_group();
         self.notes.spill.shrink_to_fit();
         self
     }
@@ -365,13 +471,14 @@ impl Keeper for Noting<'_> {
             }
         };
         let slot = self.notes.sums.len % FOUND_BLOCK;
-        if slot == 0 && !self.begin_block() {
+        if slot % GROUP == 0 && !self.begin(slot) {
             return;
         }
         let b = self.notes.blocks.last_mut().expect("the block made above");
         let head = &mut b.heads[bucket(hash)];
         b.notes.push(Note::of(at, del, hash, *head));
         *head = slot as u16 + 1;
+        self.keys.push(near);
         let klen = r.value - r.key;
         let sums = &mut self.notes.sums;
         sums.len += 1;
@@ -400,6 +507,9 @@ impl Keeper for Noting<'_> {
             n.sums.len -= 1;
             let b = n.blocks.last_mut().expect("a block of every record");
             let note = b.notes.pop().expect("a note of every record");
+            if self.keys.pop().is_none() {
+                b.words.pop();
+            }
             let (src, at) = match note.at() & SPILLED {
                 0 => (buf, note.at() as usize),
                 _ => (&n.spill[..], (note.at() & !SPILLED) as usize),
@@ -457,6 +567,13 @@ impl Part {
         key_in(src, at).expect("a frame the walk noted reads as it did")
     }
 
+    /// A hint to fetch the frame of a record, `bytes` of it.
+    #[inline]
+    fn prefetch(&self, n: Note, bytes: usize) {
+        let (src, at) = self.src(n.at());
+        prefetch_lines(src[at..].as_ptr(), bytes.min(src.len() - at));
+    }
+
     /// The note of the part's record `j`.
     #[inline]
     fn note(&self, j: usize) -> Note {
@@ -476,6 +593,56 @@ impl Part {
             i = n.before();
         }
         None
+    }
+
+    /// Offers `least` the records whose keys it may want, by their words, and
+    /// answers how many those were. A group may hold many more of them than
+    /// `least` wants, where it holds few keys yet or the log's come in
+    /// falling order: they are offered some at a time, the least first, until
+    /// the rest are past what it wants by then.
+    fn offer_to<'k>(&'k self, least: &mut Least<'k>) -> usize {
+        let mut offered = 0;
+        // Each a word, and below it the number in the group of the record
+        // whose it is.
+        let mut hits: Vec<u64> = Vec::new();
+        let word = |hit: u64| (hit >> u32::BITS) as u32;
+        let number = |hit: u64| hit as u32 as usize;
+        let groups = self.notes.blocks.iter().flat_map(|b| {
+            let words = b.words.chunks(GROUP);
+            b.groups.iter().zip(words).zip(b.notes.chunks(GROUP))
+        });
+        for (((g, words), notes), first) in groups.zip((self.first..).step_by(GROUP)) {
+            let [from, most] = least.near;
+            if g.ends.1 < from || g.ends.0 > most {
+                continue;
+            }
+            within(words, g.word(from), g.word(most), |j| {
+                hits.push(u64::from(words[j]) << u32::BITS | j as u64);
+            });
+            let mut some = 2 * least.want;
+            while !hits.is_empty() {
+                some = some.min(hits.len());
+                if some < hits.len() {
+                    hits.select_nth_unstable(some);
+                }
+                // Their frames lie anywhere in the log: all asked for before
+                // the first is read.
+                for &hit in &hits[..some] {
+                    self.prefetch(notes[number(hit)], KEY_AHEAD);
+                }
+                for j in hits.drain(..some).map(number) {
+                    least.offer(self.key_of(notes[j]), (first + j) as u32);
+                }
+                offered += some;
+                if !hits.is_empty() {
+                    least.cut();
+                    let most = g.word(least.near[1]);
+                    hits.retain(|&hit| word(hit) <= most);
+                }
+                some *= 2;
+            }
+        }
+        offered
     }
 
     /// The newest record of `key` in the part's first `upto` blocks.
@@ -858,8 +1025,7 @@ impl FoundLog {
     pub(super) fn prefetch(&self, i: usize, bytes: usize) {
         let (p, j) = self.place(i);
         let p = &self.parts[p];
-        let (src, at) = p.src(p.note(j).at());
-        prefetch_lines(src[at..].as_ptr(), bytes.min(src.len() - at));
+        p.prefetch(p.note(j), bytes);
     }
 
     /// Whether two keys whose first sixteen bytes agree, a shorter one's
@@ -942,7 +1108,8 @@ impl FoundLog {
     /// The `want` least keys at or past `from`, each by its newest record, in
     /// key order, and the last of them where the table may hold more past it:
     /// out of the order where somebody has taken it, and otherwise from one
-    /// pass over the records.
+    /// pass over the records' words and a look at the keys whose word says
+    /// that they may be among them.
     pub(super) fn window<'k>(
         &'k self,
         from: &'k [u8],
@@ -959,13 +1126,9 @@ impl FoundLog {
             let got = &l.order[at..end];
             return (got.to_vec(), got.last().filter(|_| more).map(key));
         }
-        self.went_through(self.len);
         let mut least = Least::new(from, want);
-        for p in &self.parts {
-            for (n, i) in p.notes.blocks.iter().flat_map(|b| &b.notes).zip(p.first..) {
-                least.offer(p.key_of(*n), i as u32);
-            }
-        }
+        let offered: usize = self.parts.iter().map(|p| p.offer_to(&mut least)).sum();
+        self.went_through(self.len / WORDS_A_LOOK + offered);
         least.taken()
     }
 
@@ -973,11 +1136,16 @@ impl FoundLog {
     pub(super) fn went_through(&self, n: usize) {
         self.gone_through.fetch_add(n, AtomicOrdering::Relaxed);
     }
+
+    /// What the windows have gone through so far.
+    #[cfg(test)]
+    pub(super) fn looked(&self) -> usize {
+        self.gone_through.load(AtomicOrdering::Relaxed)
+    }
 }
 
-/// The least keys at or past a start among those a pass over a table's
-/// entries offers, in the entries' order, each by the last entry offered of
-/// it.
+/// The least keys at or past a start among those of a table's entries that
+/// it is offered, in any order, each by the last of its entries.
 pub(super) struct Least<'k> {
     from: &'k [u8],
     want: usize,
@@ -987,7 +1155,8 @@ pub(super) struct Least<'k> {
     /// `from` and `most` as `near` has them, which answer for nearly every
     /// key.
     near: [u128; 2],
-    held: Vec<(&'k [u8], u32)>,
+    /// The keys, each behind what `near` has of it, and their entries.
+    held: Vec<(u128, &'k [u8], u32)>,
 }
 
 impl<'k> Least<'k> {
@@ -997,7 +1166,7 @@ impl<'k> Least<'k> {
             want,
             most: None,
             near: [near(from), u128::MAX],
-            held: Vec::with_capacity(4 * want),
+            held: Vec::with_capacity(2 * want),
         }
     }
 
@@ -1005,17 +1174,18 @@ impl<'k> Least<'k> {
     pub(super) fn offer(&mut self, key: &'k [u8], i: u32) {
         let at = near(key);
         if at >= self.near[0] && at <= self.near[1] {
-            self.hold(key, i);
+            self.hold(at, key, i);
         }
     }
 
     #[inline(never)]
-    fn hold(&mut self, key: &'k [u8], i: u32) {
-        if key < self.from || self.most.is_some_and(|m| key > m) {
+    fn hold(&mut self, at: u128, key: &'k [u8], i: u32) {
+        let [from, most] = self.near;
+        if (at == from && key < self.from) || (at == most && self.most.is_some_and(|m| key > m)) {
             return;
         }
-        self.held.push((key, i));
-        if self.held.len() == 4 * self.want {
+        self.held.push((at, key, i));
+        if self.held.len() == 2 * self.want {
             self.cut();
         }
     }
@@ -1023,13 +1193,15 @@ impl<'k> Least<'k> {
     /// The keys held put in order, one entry each, and those past the
     /// `want`-th let go.
     fn cut(&mut self) {
-        self.held
-            .sort_unstable_by(|a, b| a.0.cmp(b.0).then(b.1.cmp(&a.1)));
-        self.held.dedup_by_key(|h| h.0);
+        self.held.sort_unstable_by(|a, b| {
+            let keys = a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1));
+            keys.then(b.2.cmp(&a.2))
+        });
+        self.held.dedup_by(|b, a| (a.0, a.1) == (b.0, b.1));
         if self.held.len() >= self.want {
             self.held.truncate(self.want);
-            self.most = self.held.last().map(|h| h.0);
-            self.near[1] = self.most.map_or(u128::MAX, near);
+            let last = self.held.last().expect("what is wanted is held");
+            (self.near[1], self.most) = (last.0, Some(last.1));
         }
     }
 
@@ -1037,6 +1209,6 @@ impl<'k> Least<'k> {
     /// there may be more past it.
     pub(super) fn taken(mut self) -> (Vec<u32>, Option<&'k [u8]>) {
         self.cut();
-        (self.held.iter().map(|h| h.1).collect(), self.most)
+        (self.held.iter().map(|h| h.2).collect(), self.most)
     }
 }
