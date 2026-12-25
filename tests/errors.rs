@@ -9,7 +9,7 @@
 
 use std::error::Error as _;
 use std::path::PathBuf;
-use supdb::{Db, ErrorKind, Options, SyncPolicy};
+use supdb::{Db, ErrorKind, KeyCheck, Options, SyncPolicy};
 
 mod common;
 use common::{kv, scratch, vf};
@@ -171,12 +171,21 @@ fn a_failed_point_read_names_the_partition_of_its_key() {
 
 /// A failed scan over pieces no merge has taken names the piece whose read
 /// failed, where every piece holds every key: the cursor names it, and not
-/// the scan (`Reader::scan_merged`). Each piece's file is damaged in turn.
+/// the scan (`Reader::scan_merged`). Each piece's file is damaged in turn,
+/// its keys checked at the open and as they are read, where it is read by
+/// the piece as one under a cipher is and is named whole all the same.
 #[test]
 fn a_failed_scan_over_pieces_names_the_piece_that_failed() {
+    for key_check in [KeyCheck::AtOpen, KeyCheck::AtFirstRead] {
+        a_failed_scan_names_its_piece(key_check);
+    }
+}
+
+fn a_failed_scan_names_its_piece(key_check: KeyCheck) {
     let dir = scratch("pieces");
     let opts = || Options {
         compact: false,
+        key_check,
         zpages: supdb::ZPages::Off,
         scan_block_cache: false,
         ..plain()

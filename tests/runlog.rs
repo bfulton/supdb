@@ -4243,53 +4243,68 @@ fn a_bit_of_a_run_a_later_runs_marker_names_is_refused_or_harmless() {
     let _ = std::fs::remove_dir_all(&cut);
 }
 
-/// A segment the slot names is found damaged, in its superblock or its key
-/// section, before a run a crash left is taken into a piece: the refusal
-/// leaves the directory byte for byte as it found it, and the segment put
-/// back, every commit reads.
+/// A segment the slot names is damaged in its superblock or its key
+/// section, and a run a crash left stands beside it. Checked at the open
+/// (`KeyCheck::AtOpen`), the damage is found before the run is taken into a
+/// piece, and the refusal leaves the directory byte for byte as it found
+/// it. Checked as they are read (`KeyCheck::AtFirstRead`), that holds of the
+/// superblock, and a piece of keys is met behind the run's taking: the
+/// refusal names the segment. Under both, the segment put back, every
+/// commit reads.
 #[test]
 fn an_open_refused_for_a_damaged_segment_takes_no_run() {
-    let opts = Options {
-        sync: SyncPolicy::Always,
-        partition_bytes: Some(1 << 30),
-        ..common::files(common::options())
-    };
-    let d = scratch("refused-damaged");
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    ordered_batch(&mut db, 1_000);
-    db.flush().unwrap();
-    db.settle().unwrap();
-    ordered_batch(&mut db, 2_000);
-    assert_eq!(db.runs_unsynced().0, Some(false), "premise: the run");
-    db.crash();
-    assert_eq!(names(&d, "direct-").len(), 1, "premise: the run's file");
-    let segs: Vec<String> = names(&d, "")
-        .into_iter()
-        .filter(|n| n.ends_with(".sup"))
-        .collect();
-    assert_eq!(segs.len(), 1, "premise: a segment the slot names");
-    let file = d.join(&segs[0]);
-    let whole = std::fs::read(&file).unwrap();
-    let k = key(1_000 * BATCH + 7);
-    let in_keys = whole.windows(k.len()).position(|w| w == k).unwrap();
-    // The superblock's page lost, and a byte of a key.
-    for (at, len) in [(0, 4096), (in_keys, 1)] {
-        let mut bad = whole.clone();
-        bad[at..at + len].iter_mut().for_each(|b| *b ^= 1);
-        std::fs::write(&file, &bad).unwrap();
-        let found = files_of(&d);
-        let e = Db::open(&d, opts.clone())
-            .err()
-            .expect("a damaged segment")
-            .to_string();
-        assert!(e.contains("segment"), "{at}: {e}");
-        assert!(files_of(&d) == found, "{at}: the refusal changed files");
+    for key_check in [KeyCheck::AtOpen, KeyCheck::AtFirstRead] {
+        let opts = Options {
+            sync: SyncPolicy::Always,
+            partition_bytes: Some(1 << 30),
+            key_check,
+            ..common::files(common::options())
+        };
+        let d = scratch(&format!("refused-damaged-{key_check:?}"));
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        ordered_batch(&mut db, 1_000);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        ordered_batch(&mut db, 2_000);
+        assert_eq!(db.runs_unsynced().0, Some(false), "premise: the run");
+        db.crash();
+        assert_eq!(names(&d, "direct-").len(), 1, "premise: the run's file");
+        let segs: Vec<String> = names(&d, "")
+            .into_iter()
+            .filter(|n| n.ends_with(".sup"))
+            .collect();
+        assert_eq!(segs.len(), 1, "premise: a segment the slot names");
+        let file = d.join(&segs[0]);
+        let whole = std::fs::read(&file).unwrap();
+        let k = key(1_000 * BATCH + 7);
+        let in_keys = whole.windows(k.len()).position(|w| w == k).unwrap();
+        // The superblock's page lost, and a byte of a key.
+        for (at, len) in [(0, 4096), (in_keys, 1)] {
+            let mut bad = whole.clone();
+            bad[at..at + len].iter_mut().for_each(|b| *b ^= 1);
+            std::fs::write(&file, &bad).unwrap();
+            let found = files_of(&d);
+            let e = Db::open(&d, opts.clone())
+                .err()
+                .expect("a damaged segment")
+                .to_string();
+            assert!(e.contains(&segs[0]), "{key_check:?}, {at}: {e}");
+            if key_check == KeyCheck::AtOpen || at == 0 {
+                assert!(
+                    files_of(&d) == found,
+                    "{key_check:?}, {at}: the refusal changed files"
+                );
+            }
+        }
+        std::fs::write(&file, &whole).unwrap();
+        let db = Db::open(&d, opts).unwrap();
+        assert!(
+            [1_000, 2_000].iter().all(|&b| holds(&db, b)),
+            "{key_check:?}"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
-    std::fs::write(&file, &whole).unwrap();
-    let db = Db::open(&d, opts).unwrap();
-    assert!([1_000, 2_000].iter().all(|&b| holds(&db, b)));
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A sealed segment no slot names yet may be the one whole copy of commits
