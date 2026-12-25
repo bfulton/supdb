@@ -920,7 +920,7 @@ pub(super) struct Shared {
     /// job's end.
     pub(super) z_job_wakers: Wakers<2>,
     /// A settle's wait for what was handed over to be let go of
-    /// (`Shared::let_go`), woken past each turn's frees (`trim_loop`).
+    /// (`Shared::let_go`), woken past the frees (`Shared::free_given`).
     pub(super) given_wakers: Wakers<1>,
     /// A test's: the builder's next build (1) or warm (2) panics as it
     /// starts (`ZJobEnd::panics`).
@@ -2225,7 +2225,6 @@ pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, s
         let refills = taken(&shared.trim_refills);
         let quiet = taken(&shared.trim_for_quiet) || refills;
         shared.free_given();
-        shared.given_wakers.wake();
         if looks {
             shared.trim_begun.fetch_add(1, AtomicOrdering::Release);
             while shared.trim_hold.load(AtomicOrdering::Acquire)
@@ -3691,6 +3690,8 @@ impl Shared {
         self.retired_forms.free_given();
         self.retired_z.free_given();
         self.readers.freer.states.free_given();
+        // Past the counts it lowered, whichever thread this is.
+        self.given_wakers.wake();
     }
 
     /// Everything replaced before the call that no caller's pin holds let go
