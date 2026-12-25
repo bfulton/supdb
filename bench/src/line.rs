@@ -12,15 +12,18 @@
 //! (DESIGN.md, *Long passes*, has its price). The slowest read of a second is
 //! the slowest of those timed.
 //!
-//! An operation belongs to the second it ends in. A second in which nothing
-//! ended is there with none, so a stall is a gap in the line and not a line
-//! with fewer seconds. The counts are read as the first call past a second's
-//! end returns, and once for each second a stall covered.
+//! An operation belongs to the second it ends in, but for a read that is not
+//! timed: that looks at no clock, and is counted in the second of the last call
+//! that was. A second in which nothing ended is there with none, so a stall is a
+//! gap in the line and not a line with fewer seconds. The counts are read as the
+//! first call past a second's end returns, and once for each second a stall
+//! covered.
 
+use crate::bound::{page_size, Bound};
 use crate::engines::{Engine, Features, ReaderOpener, Res, ZState};
 use crate::env::DeviceWrites;
 use crate::hist::Hist;
-use crate::run::free_bytes;
+use crate::run::{free_bytes, PhaseTrace};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -60,6 +63,33 @@ impl Asked {
     }
 }
 
+/// What a pass's group had done and held as a phase began or the pass ended
+/// (`Bound::stat`): the kernel's count of the file pages it read back in after
+/// taking them, of the major faults, and the bytes the pass's process read
+/// from the device; and what was charged to the group, and the least room the
+/// groups above it left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Taken {
+    pub refaults: u64,
+    pub majfaults: u64,
+    pub read_bytes: Option<u64>,
+    pub charge: u64,
+    pub room_above: Option<u64>,
+}
+
+impl Taken {
+    fn now(group: &Bound) -> Option<Taken> {
+        let s = group.stat().ok()?;
+        Some(Taken {
+            refaults: s.workingset_refault_file,
+            majfaults: s.pgmajfault,
+            read_bytes: crate::run::process_read_bytes(),
+            charge: group.usage().ok()?,
+            room_above: group.room_above(),
+        })
+    }
+}
+
 /// Where a phase of a pass began (`Timed::phase`), which is seldom at a
 /// second's start.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -76,6 +106,12 @@ pub struct Phase {
     /// The engine's own counts (`Engine::marks`) by then.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub counts: BTreeMap<String, u64>,
+    /// The bytes of the store's files by then (`Engine::size_bytes`).
+    #[serde(default)]
+    pub files: u64,
+    /// The group's memory by then, under a limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Taken>,
 }
 
 /// A stretch of a pass: a phase, or the whole of a pass of none.
@@ -99,7 +135,7 @@ impl Span<'_> {
     }
 }
 
-/// A pass by the second. The first five lists have an element a second; the
+/// A pass by the second. The first four lists have an element a second; the
 /// device's bytes and the engine's counts are as read, at the pass's start
 /// and then at each second's end, so they have one more.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -130,6 +166,11 @@ pub struct Line {
     /// The engine's own counts as the last phase ended.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub counts: BTreeMap<String, u64>,
+    /// The group's memory at the pass's start and at its end, under a limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_start: Option<Taken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Taken>,
     /// The pass's seconds, and those of them the reading of the counts took.
     pub secs: f64,
     pub sampling_secs: f64,
@@ -160,6 +201,17 @@ impl Line {
             }
         };
         self.phases.iter().zip(ends).map(of).collect()
+    }
+
+    /// The bytes of file pages each phase read back in after the kernel had
+    /// taken them, or none where a phase's group was not read.
+    pub fn refaulted_bytes(&self) -> Option<Vec<u64>> {
+        let ends = self.phases.iter().skip(1).map(|p| p.memory);
+        let ends = ends.chain([self.memory]);
+        let back = |(p, end): (&Phase, Option<Taken>)| {
+            Some((end?.refaults.saturating_sub(p.memory?.refaults)) * page_size())
+        };
+        self.phases.iter().zip(ends).map(back).collect()
     }
 
     /// How far the engine's own count `name` moved over each phase, or none
@@ -202,6 +254,10 @@ pub struct Timed<'a> {
     inserted: Option<f64>,
     /// The records the phase is to write, over how many seconds.
     pace: Option<(u64, f64)>,
+    /// The pass's group, and where each phase's end is left for the process
+    /// that started it.
+    group: Option<Bound>,
+    trace: Option<PhaseTrace>,
     /// Why the pass was stopped, where it was.
     pub stopped: Option<String>,
 }
@@ -242,33 +298,61 @@ impl<'a> Timed<'a> {
             commits: Hist::new(),
             inserted: None,
             pace: None,
+            group: None,
+            trace: None,
             stopped: None,
         };
         t.sample();
         t
     }
 
+    /// Reads `group`'s memory at the start, at each phase and at the end, and
+    /// leaves each phase's name in `trace` as it ends.
+    pub fn watching(mut self, group: Option<&Bound>, trace: PhaseTrace) -> Timed<'a> {
+        self.group = group.cloned();
+        self.trace = Some(trace);
+        self.line.memory_start = self.taken();
+        self
+    }
+
+    fn taken(&self) -> Option<Taken> {
+        self.group.as_ref().and_then(Taken::now)
+    }
+
+    /// Leaves word that the phase at hand has ended, where there is one.
+    fn ended(&self) {
+        if let (Some(trace), Some(p)) = (&self.trace, self.line.phases.last()) {
+            trace.mark(p.name.clone(), self.group.as_ref());
+        }
+    }
+
     fn started(&mut self) -> Instant {
-        *self.start.get_or_insert_with(Instant::now)
+        *self.start.get_or_insert_with(now)
     }
 
     /// The seconds since the line's start, which this is where there has
     /// been no call.
     pub fn elapsed(&mut self) -> f64 {
-        self.started().elapsed().as_secs_f64()
+        let start = self.started();
+        (now() - start).as_secs_f64()
     }
 
     /// A phase begins now, at the second returned.
     pub fn phase(&mut self, name: &str) -> f64 {
         let at = self.elapsed();
         self.pace = None;
+        self.ended();
         let counts = self.counts();
+        let files = self.e.size_bytes();
+        let memory = self.taken();
         self.line.phases.push(Phase {
             name: name.into(),
             at,
             before: self.line.asked,
             ahead: None,
             counts,
+            files,
+            memory,
         });
         at
     }
@@ -289,22 +373,24 @@ impl<'a> Timed<'a> {
         if !self.line.phases.is_empty() {
             self.line.counts = self.counts();
         }
+        self.ended();
+        self.line.memory = self.taken();
         self.line.secs = secs;
         self.line
     }
 
     /// The engine's own counts as they stand.
     fn counts(&mut self) -> BTreeMap<String, u64> {
-        let t = Instant::now();
+        let t = now();
         let named = self.e.marks().into_iter();
         let counts = named.map(|(name, n)| (name.to_string(), n)).collect();
-        self.line.sampling_secs += t.elapsed().as_secs_f64();
+        self.line.sampling_secs += (now() - t).as_secs_f64();
         counts
     }
 
     /// The counts as they stand, one more element of each.
     fn sample(&mut self) {
-        let t = Instant::now();
+        let t = now();
         if let Some(b) = self.device.as_ref().and_then(DeviceWrites::written_bytes) {
             self.line.device_bytes.push(b);
         }
@@ -314,7 +400,7 @@ impl<'a> Timed<'a> {
         for (name, n) in self.e.standing() {
             self.line.standing.entry(name.into()).or_default().push(n);
         }
-        self.line.sampling_secs += t.elapsed().as_secs_f64();
+        self.line.sampling_secs += (now() - t).as_secs_f64();
     }
 
     /// Closes every second before second `upto`: the first with what ended
@@ -390,12 +476,12 @@ impl<'a> Timed<'a> {
             }
             self.untimed = 0;
         }
-        let t0 = Instant::now();
+        let t0 = now();
         if !read {
             self.hold_pace(ops, (t0 - start).as_secs_f64());
         }
         let got = f(self.e)?;
-        let t1 = Instant::now();
+        let t1 = now();
         let ns = (t1 - t0).as_nanos() as u64;
         let at = (t1 - start).as_secs() as usize;
         if at > self.line.ops.len() {
@@ -487,14 +573,50 @@ impl Engine for Timed<'_> {
     }
 }
 
+/// The line's clock, which a test of the line moves itself: which second a
+/// call falls in is not left to when a busy host wakes a sleeper.
+fn now() -> Instant {
+    #[cfg(test)]
+    if let Some(at) = tests::CLOCK.get() {
+        return at;
+    }
+    Instant::now()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::time::Duration;
 
+    thread_local! {
+        /// Where the line's clock stands on this thread while a test holds it.
+        pub(super) static CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    /// Moves the clock on by `ms` thousandths of a second.
+    fn pass(ms: u64) {
+        let at = CLOCK.get().expect("a held clock");
+        CLOCK.set(Some(at + Duration::from_millis(ms)));
+    }
+
     /// An engine whose get takes as long as its key says, in hundredths of a
-    /// second, and whose one count is the calls made.
+    /// second of the clock it holds, and whose commit a thousandth, and whose
+    /// one count is the calls made.
     struct Slow(u64);
+
+    impl Slow {
+        fn new() -> Slow {
+            CLOCK.set(Some(Instant::now()));
+            Slow(0)
+        }
+    }
+
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            CLOCK.set(None);
+        }
+    }
 
     impl Engine for Slow {
         fn name(&self) -> &'static str {
@@ -505,6 +627,7 @@ mod tests {
         }
         fn write_batch(&mut self, _: &[(&[u8], &[u8])]) -> Res<()> {
             self.0 += 1;
+            pass(1);
             Ok(())
         }
         fn delete_batch(&mut self, _: &[&[u8]]) -> Res<()> {
@@ -512,7 +635,7 @@ mod tests {
         }
         fn get(&mut self, key: &[u8]) -> Res<usize> {
             self.0 += 1;
-            std::thread::sleep(Duration::from_millis(10 * u64::from(key[0])));
+            pass(10 * u64::from(key[0]));
             Ok(1)
         }
         fn range(&mut self, _: &[u8], _: usize) -> Res<usize> {
@@ -537,10 +660,10 @@ mod tests {
     /// the counts are as read at each second's end, the start's first.
     #[test]
     fn a_stall_is_seconds_with_nothing_in_them() {
-        let mut slow = Slow(0);
+        let mut slow = Slow::new();
         let mut t = Timed::begin(&mut slow, &std::env::temp_dir(), 0, 1e3, 1);
         // What the loop does before its first call is none of the line's.
-        std::thread::sleep(Duration::from_millis(1_100));
+        pass(1_100);
         // Three calls in the first second, one of a commit of two records,
         // then one that begins in it and ends in the fourth.
         t.get(&[1]).unwrap();
@@ -559,23 +682,21 @@ mod tests {
             commits: 1,
         };
         assert_eq!(line.asked, by_kind);
-        assert!((2.4e6..3.0e6).contains(&line.slowest_us[2]), "{line:?}");
-        assert!((1e4..1e6).contains(&line.slowest_us[0]), "{line:?}");
-        assert_eq!(line.slowest_us[1], 0.0);
+        assert_eq!(line.slowest_us, [1e4, 0.0, 2.5e6]);
         assert!(line.read_p99_us[2] > 2.4e6 && line.read_p99_us[1] == 0.0);
         assert!(line.commit_p99_us[0] > 0.0 && line.commit_p99_us[2] == 0.0);
         // The start, and three ends; the two a stall covered read when it
         // ended.
         assert_eq!(line.marks["calls"], [0, 4, 4, 5]);
         assert!(line.device_bytes.is_empty() || line.device_bytes.len() == 4);
-        assert!(line.secs >= 3.0 && line.sampling_secs < 1.0);
+        assert_eq!((line.secs, line.sampling_secs), (3.111, 0.0));
     }
 
     /// Every operation is counted and one read in so many timed, every
     /// commit among them.
     #[test]
     fn one_read_in_so_many_is_timed_and_all_are_counted() {
-        let mut slow = Slow(0);
+        let mut slow = Slow::new();
         let mut t = Timed::begin(&mut slow, &std::env::temp_dir(), 0, 1e3, 4);
         for n in 1..=8 {
             t.get(&[if n % 4 == 0 { 2 } else { 9 }]).unwrap();
@@ -587,7 +708,20 @@ mod tests {
         let line = t.finish();
         assert_eq!((line.asked.ops(), line.asked.written()), (11, 1));
         // The nines were not timed, and the twos were.
-        assert!((2e4..8e4).contains(&line.slowest_us[0]), "{line:?}");
+        assert_eq!(line.slowest_us, [2e4]);
+    }
+
+    /// A read that is not timed is in no slowest call and is counted in the
+    /// second it begins in; what is after it shows as the seconds it took.
+    #[test]
+    fn a_stall_in_an_untimed_read_is_seconds_after_it() {
+        let mut slow = Slow::new();
+        let mut t = Timed::begin(&mut slow, &std::env::temp_dir(), 0, 1e3, 4);
+        t.get(&[220]).unwrap();
+        t.write_batch(&[(b"a", b"1")]).unwrap();
+        let line = t.finish();
+        assert_eq!(line.ops, [1, 0], "{line:?}");
+        assert_eq!(line.slowest_us, [0.0, 0.0]);
     }
 
     /// The inserts end at the return of the last commit of them, and only
@@ -596,7 +730,7 @@ mod tests {
     fn the_inserts_end_where_updates_follow_them() {
         let batch: [(&[u8], &[u8]); 1] = [(b"a", b"1")];
         let of = |calls: &str| {
-            let mut slow = Slow(0);
+            let mut slow = Slow::new();
             let mut t = Timed::begin(&mut slow, &std::env::temp_dir(), 0, 1e3, 1);
             for call in calls.chars() {
                 match call {
@@ -610,10 +744,9 @@ mod tests {
         for none in ["", "g", "i", "u", "ug", "ui", "iui"] {
             assert_eq!(of(none), None, "{none}");
         }
-        // A get is a tenth of a second.
-        for (calls, after) in [("iggu", 0.0), ("giggu", 0.1), ("giguigu", 0.2)] {
-            let at = of(calls).unwrap_or_else(|| panic!("{calls}"));
-            assert!((after..after + 0.09).contains(&at), "{calls}: {at}");
+        // A get is a tenth of a second and a commit a thousandth.
+        for (calls, at) in [("iggu", 0.001), ("giggu", 0.101), ("giguigu", 0.203)] {
+            assert_eq!(of(calls), Some(at), "{calls}");
         }
     }
 
@@ -622,7 +755,7 @@ mod tests {
     /// writes are held to an even pace as each is handed over.
     #[test]
     fn a_phase_is_its_own_operations_over_its_own_time() {
-        let mut slow = Slow(0);
+        let mut slow = Slow::new();
         let mut t = Timed::begin(&mut slow, &std::env::temp_dir(), 0, 1e3, 1);
         let batch: [(&[u8], &[u8]); 2] = [(b"a", b"1"), (b"b", b"2")];
         t.phase("first");
@@ -630,7 +763,7 @@ mod tests {
         // Of ten records in a hundredth of a second, all are due by now; of
         // ten in a thousand seconds, none is.
         let at = t.phase("second");
-        assert!((0.3..0.6).contains(&at), "{at}");
+        assert_eq!(at, 0.3);
         t.paced(10, 0.01);
         t.get(&[5]).unwrap();
         t.write_batch(&batch).unwrap();
@@ -658,6 +791,8 @@ mod tests {
         assert_eq!(spans[3].to, line.secs);
         assert!((spans[1].rate() * (spans[2].from - at) - 4.0).abs() < 1e-6);
         assert_eq!(spans[0].from, line.phases[0].at);
+        // Every read of the clock is of the one the test holds.
+        assert_eq!(line.sampling_secs, 0.0);
     }
 
     /// A pass whose store is growing past the disk is refused a tenth of
@@ -676,7 +811,7 @@ mod tests {
     #[test]
     fn a_pass_stops_before_the_disk_is_full() {
         assert!(free_bytes(&std::env::temp_dir()).unwrap() > 0);
-        let mut slow = Slow(0);
+        let mut slow = Slow::new();
         let mut t = Timed::begin(&mut slow, &std::env::temp_dir(), u64::MAX, 1e3, 1);
         t.get(&[110]).unwrap();
         let why = t.get(&[0]).unwrap_err();

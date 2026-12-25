@@ -125,6 +125,17 @@ impl Db {
         }
     }
 
+    /// A test's: the thread that gives the plaintext cache's units back
+    /// held between two passes, or let go. Nothing where the store is in
+    /// the clear.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_cipher_evictor(&self, hold: bool) {
+        if let Some(h) = self.vault.as_ref() {
+            h.vault().pager().hold_evictor(hold);
+        }
+    }
+
     /// A test's: whether the kernel holds the pages of every ask the
     /// hot-raw policy's last look left in flight, by the count the look
     /// itself reads (`mincore`, against `HOT_RAW_RESIDENT`): a partition's
@@ -814,7 +825,7 @@ impl Db {
     pub(super) fn answer_kept(&self) -> std::io::Error {
         self.lost
             .as_ref()
-            .map_or_else(|| internal("no failure is kept"), kept_copy)
+            .map_or_else(|| err("no failure is kept"), kept_copy)
     }
 
     /// `answer` kept (`Db::lost`) where nothing is, and the kept answer

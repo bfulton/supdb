@@ -73,11 +73,13 @@ use super::*;
 /// commits no sync covered is synced by the next sync, before the log,
 /// whether or not its seal has landed. The run's file reaches the device
 /// by other ways as well: the thread behind the run's writer fdatasyncs
-/// it once the file is `SegmentOptions::sync_ahead` long and, where the
-/// policy leaves commits unsynced, waits for the writeback of what is written, a megabyte
-/// at a time, before the table gives up the memory that held it, the kernel
-/// writes back its pages, and a run that closes has its records synced by
-/// the flush that closes it and its whole file
+/// it once the file is `SegmentOptions::sync_ahead` long. On Linux, where the
+/// policy leaves commits unsynced, it also waits for the writeback of what is
+/// written, two megabytes at a time or a quarter of `sync_ahead` where that is
+/// less, before the table gives up the memory that held it, and fdatasyncs
+/// the file in place of the first such wait on a filesystem that has none. The
+/// kernel writes back the file's pages, and a run that closes has its records
+/// synced by the flush that closes it and its whole file
 /// by its seal. A crash that keeps such bytes and loses older frames of
 /// the log keeps none of them: a run's records take sequence numbers as
 /// frames do, its file says where it began and whether everything before
@@ -298,8 +300,6 @@ pub(super) fn low_background(low: bool, class: &AtomicU64, level: &AtomicU64) {
 // The door (tests/data/door.txt): not a file: a thread's I/O class.
 #[allow(clippy::disallowed_methods)]
 pub(super) fn io_priority_class() -> (u64, u64) {
-    // SAFETY: a call with two integers, which reads and writes no memory of
-    // ours.
     #[cfg(target_os = "linux")]
     unsafe {
         let v = libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_int, 0 as libc::c_int);

@@ -20,13 +20,15 @@
 //! since a kill is the bound's and no retake undoes it; the rep's own file (`rep-<size>-<rep>.json`, the
 //! floors sampled after it, written last) is what says a rep is whole.
 //! `--resume-passes` keeps a cut rep's passes instead, for a loop where
-//! the interleaving is not the point, and the row says so. The floors
+//! the interleaving is not the point: the row says so and is written under
+//! `passes/`, which the series does not read. The floors
 //! are taken again at every sitting, since the host may have moved
 //! between them, and the row records where each later sitting began
 //! (`row::Resumption`).
 //!
-//! What a resume holds the run to is in `refusal`: the binary's stamp,
-//! and the machine's class, the bound in it. The plan is the ledger's
+//! What a resume holds the run to is in `refusal`: the binary's stamp, the
+//! machine's class, the bound in it, and the stores' device and filesystem.
+//! The plan is the ledger's
 //! own, since a plan that changed is another run.
 
 use crate::row::{ColdRefused, Cut, Kill, MachineInfo, Measurement, Resumption};
@@ -96,6 +98,27 @@ pub fn refusal(
         return Some(format!(
             "the ledger's class is {was} and this machine's is {now}; a row is one class"
         ));
+    }
+    let other = other_disk(&head.machine, machine);
+    other.map(|why| format!("the ledger's {why}"))
+}
+
+/// How the stores of a sitting on `now` would be on another disk than those of
+/// one on `was`, or none: one class holds hosts of several devices, and a rate
+/// waits for one.
+pub fn other_disk(was: &MachineInfo, now: &MachineInfo) -> Option<String> {
+    for (what, was, now) in [
+        ("device", &was.device, &now.device),
+        ("filesystem", &was.filesystem, &now.filesystem),
+    ] {
+        // A ledger from before the field says none.
+        if was.is_some() && was != now {
+            let of = |x: &Option<String>| x.clone().unwrap_or_else(|| "none that is read".into());
+            let (was, now) = (of(was), of(now));
+            return Some(format!(
+                "stores were on {what} {was} and these are on {now}; a row is one {what}"
+            ));
+        }
     }
     None
 }
@@ -535,6 +558,20 @@ mod tests {
         let mut cpus = machine();
         cpus.cpus = 8;
         assert!(refusal(&h, "abc1234def", "rustc 1.0", "rustflags: a", &cpus).is_some());
+        // Another device or filesystem of the same class; a ledger that names
+        // none is held to none.
+        let held =
+            |h: &Head, m: &MachineInfo| refusal(h, "abc1234def", "rustc 1.0", "rustflags: a", m);
+        let mut on = machine();
+        (on.device, on.filesystem) = (Some("sda".into()), Some("ext4 rw".into()));
+        assert_eq!(held(&h, &on), None);
+        let mut h = head();
+        h.machine = on.clone();
+        assert_eq!(held(&h, &on), None);
+        on.device = Some("nvme0n1".into());
+        assert!(held(&h, &on).unwrap().contains("on device sda"));
+        (on.device, on.filesystem) = (Some("sda".into()), None);
+        assert!(held(&h, &on).unwrap().contains("on filesystem ext4 rw"));
     }
 
     /// A rep is whole by its own file and by nothing else, a cut rep names
@@ -564,6 +601,7 @@ mod tests {
             after_phase: Some("load".into()),
             rss_bytes: Some(1),
             cache_bytes: None,
+            shared_bytes: None,
             utc: "now".into(),
             retaken: false,
             memory: false,
@@ -607,6 +645,7 @@ mod tests {
             after_phase: Some("load".into()),
             rss_bytes: Some(1),
             cache_bytes: Some(2),
+            shared_bytes: None,
             utc: utc.into(),
             retaken: false,
             memory: false,
@@ -742,6 +781,8 @@ mod tests {
             utc: "later".into(),
             size: 3_000_000,
             rep: 2,
+            passes_kept: true,
+            machine: None,
         });
         l.write_head(&h).unwrap();
         let (_, back) = Ledger::open(l.dir()).unwrap();

@@ -52,12 +52,13 @@ class Model:
         self.trigger = one(opts, r"^            l0_trigger: (\d+),")[0]
         over = one("src/db/manifest.rs", r"const RECORD_OVERHEAD: usize = (\d+);")[0]
         one("src/db/manifest.rs", r"^    opts\.segment\.max_recs\(\) / (4)$")
+        self.div = one("src/db/flush.rs", r"l0_trigger\.max\(1\)\.saturating_mul\((\d+)\)")[0]
         # A quarter of the index's limit, less each key's overhead.
         self.cap = GIB * SHAPE / (SHAPE + over)
 
     def grown(self):
         """The threshold over the store's bytes, where it grows with them."""
-        return self.file / (4 * self.trigger)
+        return self.file / (self.div * self.trigger)
 
     def threshold(self, d):
         t = max(self.base, self.grown() * d)

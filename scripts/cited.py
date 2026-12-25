@@ -20,11 +20,17 @@ A tracked Markdown file cites more: any path in backticks that `at` and a
 commit follow at once, and a command, which is spans in backticks with the
 commit it ran at after them in the same paragraph. The commit is held to the
 same, the path to its tree, every arm a command names to the suite's roster
-in that tree (`bench/src/engines.rs`), and every script and every example it
+in that tree (`bench/src/engines.rs`), and every side of a pairing that stands
+for one (`A B`, `BASE,HEAD`, `supdb,ARM`) to an arm named in backticks behind its
+own letter or word after the command, before the commit, or to a list the
+command is run "over"; and every script and every example it
 runs to a file of it. Every other commit in backticks, on its own, is held to
 being one that is reached.
 `pair.sh` is let off before the commit that brought it (`PAIR_SINCE`): the
-documents say to run today's over that commit's `bench`.
+documents say to run today's over that commit's `bench`. An `ARM` outside such a
+list is each arm in turn, and a script given without its arguments names no
+side: both are the text's to tell. A command with no commit after it in its
+paragraph cites nothing, and the last line says how many there are.
 
 Exit 0 green; 1 where a citation carries no commit, names a commit nothing
 reaches, or names a path, an arm or a script its commit does not hold; 2
@@ -55,6 +61,11 @@ COMMIT = re.compile(r"[0-9a-f]{7,40}")
 ALONE = re.compile(r"`((?=[a-f]*[0-9])(?=[0-9]*[a-f])(?:[0-9a-f]{7,12}|[0-9a-f]{40}))`")
 ARM = re.compile(r"(?<![\w./-])(?:supdb|lmdb|rocksdb|faster)(?:-[a-z0-9]+)+(?![\w./-])")
 EXAMPLE = re.compile(r"--example[ =]([\w-]+)")
+# The arms with no hyphen, which are words of the prose but in a span alone.
+BARE = ("supdb", "lmdb", "rocksdb", "faster")
+# A side of a pairing that stands for an arm named after the command. An `ARM`
+# alone is each arm in turn, which the text about it tells.
+STANDS = re.compile(r"(?<![\w./-])(?:[AB](?=[ ,])|(?:ARM|BASE|HEAD)(?=,))|(?<=,)(?:[AB]|ARM|BASE|HEAD)\b")
 SCRIPT = re.compile(r"(?<![\w./-])((?:[\w-]+/)*[\w-]+\.(?:sh|py))(?![\w/])")
 PAIR_SINCE = "00c5af0b"
 ROSTER = "bench/src/engines.rs"
@@ -80,22 +91,39 @@ def citations(name, text):
     return out
 
 
+def unnamed(sides, rest):
+    """The `sides` of a command that `rest`, what stands between it and its
+    commit, names no arm for."""
+    arm = r"`(?:%s)(?:-[a-z0-9]+)*`" % "|".join(BARE)
+    over = re.search(rf"\bover ({arm}(?:(?:, and |, | and ){arm})*)", rest)
+    if over and len(re.findall(arm, over.group(1))) >= max(2, len(sides)):
+        return []
+    return [s for s in sides if not re.search(rf"\b{s}\b[^`.;]{{0,30}}{arm}", rest)]
+
+
 def commands(name, text):
     """(file, thing, commit) for what a Markdown file's paragraphs cite at a
     commit: a path as `citations` gives it, an arm as `arm NAME`, a script as
-    `script NAME` and an example as the script `examples/NAME.rs`. What stands after a paragraph's last commit, or in a
-    paragraph with none, is of the tree as it is and cites nothing."""
+    `script NAME` and an example as the script `examples/NAME.rs`; a side of a
+    pairing that no arm is named for as `arm A`, which no suite has. What stands
+    after a paragraph's last commit, or in a paragraph with none, is of the tree
+    as it is and cites nothing: a script or an example there is a thing with the
+    commit "", for the count of them."""
     out = []
     for para in re.split(r"\n\s*\n", re.sub(r"^```[\s\S]*?^```", "", text, flags=re.M)):
         flat = re.sub(r"\s+", " ", para)
         # A note of the two directories is `citations`' to read.
         out += [(name, *m.groups()) for m in PATH_AT.finditer(flat) if not m.group(1).startswith(DIRS)]
-        waiting = []
+        waiting, stands = [], []
         for m in SPAN.finditer(flat):
             span = m.group(1)
             if COMMIT.fullmatch(span) and flat[: m.start()].endswith((" at ", "(at ")):
-                out += [(name, what, span) for what in waiting if what]
-                waiting = []
+                # Each side a command leaves to the text has an arm of its own
+                # after it, or is an arm the suite never had.
+                for sides, end in stands:
+                    waiting += ["arm " + side for side in unnamed(sides, flat[end : m.start()])]
+                out += [(name, w, span) for w in waiting if w]
+                waiting, stands = [], []
                 continue
             # An arm in a span of its own is a command's where a command
             # stands before it ("A each of `...`"), and a mention otherwise.
@@ -104,6 +132,9 @@ def commands(name, text):
                 waiting += [f"script examples/{x}.rs" for x in EXAMPLE.findall(span)]
             if waiting:
                 waiting += ["arm " + a for a in ARM.findall(span)]
+                if " " in span:
+                    stands.append((list(dict.fromkeys(STANDS.findall(span))), m.end()))
+        out += [(name, w, "") for w in waiting if w.startswith("script ")]
     return out
 
 
@@ -178,6 +209,8 @@ def check(cites, refs=("refs/remotes/pull", "refs/remotes/origin/main")):
     bad = 0
     for name, path, commit in cites:
         why = None
+        if commit == "":
+            continue
         if commit is None:
             why = "carries no commit (`PATH` at `COMMIT`, in one sentence)"
         else:
@@ -225,11 +258,24 @@ def red():
         ("an arm of the suite", f"`pair.sh {arm} lmdb 1` at `{head}`", 2, 0, None),
         ("an arm the suite never had", f"`bench ab --arms supdb,supdb-nosuch`, at `{head}`", 1, 1, None),
         ("an arm named after its command", f"`pair.sh A lmdb 1`, A `supdb-nosuch`, at `{head}`", 2, 1, None),
+        ("an arm that is named nowhere", f"`bench ab --arms {arm},ARM --size 1`, at `{head}`", 2, 1, None),
+        ("each arm in turn", f"`point_ops ARM 1` of `pair.sh`, at `{head}`", 0, 0, None),
+        ("two arms that are named nowhere", f"`pair.sh A B 1`, at `{head}`", 3, 1, None),
+        ("one arm of two that is named nowhere", f"`pair.sh A B 1`, B `{arm}`, at `{head}`", 3, 1, None),
+        ("two arms named, one by a word", f"`pair.sh A B 1`, A `{arm}` and B `lmdb`, at `{head}`", 2, 0, None),
+        ("a side named, and an arm that is no side", f"`pair.sh A B 1`, A `{arm}`, against the reads of `lmdb`, at `{head}`", 3, 1, None),
+        ("two commands of a side each, one named", f"`pair.sh A lmdb 1` and `pair.sh B lmdb 2`, A `{arm}`, at `{head}`", 4, 1, None),
+        ("a list of arms, each a side in turn", f"`pair.sh A B 1`, over `{arm}`, `supdb` and `lmdb`, at `{head}`", 2, 0, None),
+        ("a side by another name", f"`bench ab --arms BASE,HEAD --size 1`, at `{head}`", 2, 1, None),
+        ("an arm that stands first", f"`bench ab --arms ARM,supdb --size 1`, at `{head}`", 1, 1, None),
+        ("two commits that are no arms", f"`alternate.py run BASE HEAD OUT`, at `{head}`", 1, 0, None),
+        ("arms named after their command", f"`pair.sh A lmdb 1`, A `{arm}`, at `{head}`", 2, 0, None),
         ("an arm no command stands before", f"`supdb-nosuch` came at `{head}`", 0, 0, None),
         ("a script its commit does not hold", f"`python3 scripts/nosuch.py x` at `{head}`", 1, 1, None),
         ("an example its commit does not hold", f"`cargo run --example nosuch -- 1`, at `{head}`", 1, 1, None),
         ("an example of the tree", f"`cargo run --release --example {example} -- x`, at `{head}`", 1, 0, None),
         ("a command of the paragraph before", f"`bench ab --arms supdb-nosuch`\n\nThen, at `{head}`", 0, 0, None),
+        ("a script with no commit, which is counted", f"`pair.sh {arm} lmdb 1`", 1, 0, None),
         ("a file at a commit no ref reaches", f"`{doc}` at `{orphan}`", 1, 1, None),
         ("two commands, each at its own commit", f"`pair.sh {arm} lmdb 1` at `{head}`, `pair.sh faster lmdb 1` at `{head}`", 3, 0, None),
         ("a commit alone that is no object", "", None, 1, alone("t", f"a trial (`{'0' * 39}a`)")),
@@ -262,8 +308,10 @@ def main():
         return red()
     cites = tree_citations()
     code = check(cites)
+    over = sum(1 for _, _, commit in cites if commit == "")
+    cites = [c for c in cites if c[2] != ""]
     if code == 0:
-        print(f"cited: ok ({len(cites)} citations, {len({(p, c) for _, p, c in cites})} distinct)")
+        print(f"cited: ok ({len(cites)} citations, {len({(p, c) for _, p, c in cites})} distinct; {over} commands name no commit)")
     return code
 
 

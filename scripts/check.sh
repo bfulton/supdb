@@ -18,8 +18,8 @@
 # A check defined in one place cannot be running in one of them and not the
 # other.
 #
-# A limit is a check: the unit tests over a minute and a `ci` job over 20
-# (scripts/tier.py) fail, and are made to fit by making something faster,
+# A limit is a check: the unit tests over a minute, a `ci` job over 20 and
+# the timing job over 30, 20 of them measuring (scripts/tier.py), fail, and are made to fit by making something faster,
 # moving it to `main` or deleting it, never by a longer limit. The whole of
 # `ci` on one machine is longer than its limit, which is each CI job's, so
 # there it is timed and not limited.
@@ -45,11 +45,11 @@
 #            its child's verdict by stand-in children
 #   unit     the library's unit tests but its litmus tests, which wait
 #            for a race to show and take minutes: the `dev` tier
-#   test-sync, test-durable, test-rest, test-fuzz
-#            the test group in parts, each a CI job's worth: the sync and
-#            power-cut enumerations; the crash and store tests; every other
-#            target but the unit tests, one added included; and the fuzz's
-#            ranges
+#   test-sync, test-power, test-durable, test-rest, test-fuzz
+#            the test group in parts, each a CI job's worth: every sync
+#            failed in turn; the power cuts; the crash and store tests;
+#            every other target but the unit tests, one added included; and
+#            the fuzz's ranges
 #   unit-cipher
 #            the unit group's tests on the library built with its cipher,
 #            some of which only that build has
@@ -126,9 +126,10 @@
 #   cache-suite
 #            the suite's build, which the ci tier's jobs restore from main's
 #            cache: made and not run
-#   bench-lint, bench-test-lib, bench-test-runs
-#            the bench group in three, each a CI job's worth with RocksDB
-#            built from its sources, as where no cache stands
+#   bench-lint, bench-figures, bench-test-lib, bench-test-runs
+#            the bench group in four, each a CI job's worth where no cache
+#            stands: its lint, which compiles no RocksDB, its release build
+#            with the figures, and its tests in two
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
@@ -202,7 +203,10 @@
 #            arms a tenth slower (feature `liar`) fails, and the head
 #            against itself passes. What it pairs is PAIR_AB (`bench ab`'s
 #            options: arms, passes, --bound), PAIR_SIZES and PAIR_SETS
-#            (variables given to both builds). Not in the default set: it is
+#            (variables given to both builds). PAIR_DUETS names tests of
+#            `perf` to make in its place, each as its run there makes it
+#            and by itself: whether a loss one machine read is there on
+#            another. Not in the default set: it is
 #            a timing run and needs the machine to itself, and the series'
 #            own gate (`bench gate`) catches drift
 #   fscrypt  a store under a key, on a filesystem that can encrypt: the
@@ -246,15 +250,16 @@
 #            tree, the lean read's copy made plain again and a read of a
 #            freed box) first. The sequence lock's copies
 #            are a race no other check sees: a torn copy is thrown away and
-#            every test passes. Not in the default set: it needs a nightly
-#            toolchain with rust-src, where alone the sanitizer is, and
-#            builds the standard library twice over
+#            every test passes. SAN_LEG names the part of it one machine
+#            runs (scripts/sanbins.py), as CI's legs do (main.yml). Not in the
+#            default set: it needs a nightly toolchain with rust-src, where
+#            alone the sanitizer is, and builds the standard library twice over
 #   asan     the same tests under AddressSanitizer (scripts/asan.sh): every
 #            test binary but the ones it names with their reasons, failing a
 #            report (a read of freed memory, or past an allocation's end), a
 #            failed test and a binary that ran none, its red input (a read
-#            of a freed box) first. Not in the default set: it needs the
-#            tsan group's nightly
+#            of a freed box) first. SAN_LEG is as the tsan group's. Not in the
+#            default set: it needs that group's nightly
 #   miri     the tests of the key index, of the block decoder and of a
 #            segment's reads under Miri (scripts/miri.sh): those of each
 #            module in which one has a case for it, a process a test, failing
@@ -276,7 +281,7 @@
 #            tree and once for each red input
 #   machine  the suite's machine capture on an Apple Silicon host: `bench
 #            machine` read its line size and read 128. Not in the default
-#            set: it is that host's alone, and refuses any other. `ci`'s
+#            set: it is that host's alone, and refuses any other. `main.yml`'s
 #            `machine` job runs it on a macOS runner
 #   cipher   every test on the library built with its cipher: the test
 #            group's whole run on the other build, then three of
@@ -341,7 +346,7 @@ ALL="build test stride onefile lint wasm ships bench lists"
 DEV="unit perf=5m"
 UNIT_SECONDS=60
 UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
-CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs perf=20m"
+CI="unit lint wasm ships lists test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs perf=20m"
 MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan asan miri msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
@@ -555,7 +560,11 @@ for g in $groups; do
       ;;
     test-sync)
       say "test-sync"
-      cargo test --profile checked --no-fail-fast --test everysync --test power
+      cargo test --profile checked --no-fail-fast --test everysync
+      ;;
+    test-power)
+      say "test-power"
+      cargo test --profile checked --no-fail-fast --test power
       ;;
     test-durable)
       say "test-durable"
@@ -833,12 +842,15 @@ for g in $groups; do
       ;;
     cache-suite)
       say "cache-suite"
-      sh bench/scripts/check.sh build
-      (cd bench && cargo test --profile checked --features testing --lib --no-run)
+      sh bench/scripts/check.sh build test-build
       ;;
     bench-lint)
       say "bench-lint"
-      sh bench/scripts/check.sh build lint figures
+      sh bench/scripts/check.sh lint
+      ;;
+    bench-figures)
+      say "bench-figures"
+      sh bench/scripts/check.sh build figures
       ;;
     bench-test-lib)
       say "bench-test-lib"
@@ -882,14 +894,18 @@ for g in $groups; do
       ;;
     pair)
       say "pair"
-      # The red input first, as the cost group's: a gate that has not
-      # failed a tenth made by hand has earned no verdict on the head.
-      # Worse (1) and did-not-run (2) are told apart here too.
-      sh bench/scripts/pair-gate.sh --red || exit $?
       base=$(SUPDB_BASE="${PAIR_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
       echo "pair: the base is $base"
-      # Worse (1) and did-not-run (2) are told apart.
-      sh bench/scripts/pair-gate.sh "$base" || exit $?
+      # Worse (1) and did-not-run (2) are told apart by each of the three.
+      if [ -n "${PAIR_DUETS:-}" ]; then
+        # shellcheck disable=SC2086
+        PERF_BASE=$base sh bench/scripts/duet.sh all $PAIR_DUETS || exit $?
+      else
+        # The red input first, as the cost group's: a gate that has not
+        # failed a tenth made by hand has earned no verdict on the head.
+        sh bench/scripts/pair-gate.sh --red || exit $?
+        sh bench/scripts/pair-gate.sh "$base" || exit $?
+      fi
       ;;
     lists)
       say "lists"
@@ -1088,7 +1104,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac

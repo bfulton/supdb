@@ -477,7 +477,7 @@ fn ckey(i: u32) -> Vec<u8> {
 fn a_cursors_page_is_bounded_by_its_bytes() {
     const PAGE: usize = 1 << 20;
     let big = vec![b'v'; 128 << 10];
-    let mut db = Db::create(scratch("cursorpage"), common::options()).unwrap();
+    let mut db = Db::create(&scratch("cursorpage"), common::options()).unwrap();
     for i in 0..200 {
         db.append(&ckey(i), &big);
     }
@@ -543,7 +543,7 @@ fn a_cursors_page_is_bounded_by_its_bytes() {
 fn a_cursors_page_ends_at_the_key_that_fills_it() {
     const PAGE: usize = 1 << 20;
     let big = vec![b'v'; 128 << 10];
-    let mut db = Db::create(scratch("cursorfull"), common::options()).unwrap();
+    let mut db = Db::create(&scratch("cursorfull"), common::options()).unwrap();
     for i in 0..64u32 {
         db.append(&ckey(i), &big);
     }
@@ -1902,7 +1902,7 @@ fn a_pass_the_writer_wants_its_upkeep_back_from_yields_at_its_next_step() {
 fn a_pass_that_yields_files_a_frozen_tables_writes_before_the_live_ones() {
     for yields in [true, false] {
         let mut db = Db::create(
-            scratch("yield-order"),
+            &scratch("yield-order"),
             Options {
                 upkeep: supdb::Upkeep::Background(1),
                 upkeep_yields: yields,
@@ -1975,7 +1975,7 @@ fn a_pass_that_yields_files_a_frozen_tables_writes_before_the_live_ones() {
 #[test]
 fn a_pass_cut_inside_a_frozen_tables_writes_leaves_the_rest_owed() {
     let mut db = Db::create(
-        scratch("yield-cut"),
+        &scratch("yield-cut"),
         Options {
             upkeep: supdb::Upkeep::Background(1),
             upkeep_yields: true,
@@ -3449,7 +3449,7 @@ fn ord_fixture_with(name: &str, shape: OrdShape, opts: Options) -> OrdFixture {
     // a drain merges every piece into its partition, tombstones with them,
     // where a lone seal leaves its piece beside the partition until
     // `l0_trigger` of them pile up.
-    let mut db = Db::create(scratch(name), opts).unwrap();
+    let mut db = Db::create(&scratch(name), opts).unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
     let mut masked = BTreeSet::new();
     let key = |k: u32| ord_key(shape, k);
@@ -4286,7 +4286,7 @@ fn each_partition_of_a_store_reads_through_its_own_ordered_index() {
     let value = |k: u32| format!("v-{k:090}").into_bytes();
     let build = |name: &str, via_ord: bool| {
         let mut db = Db::create(
-            scratch(name),
+            &scratch(name),
             Options {
                 partition_bytes: Some(64 << 10),
                 l0_trigger: 2,
@@ -4820,9 +4820,9 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let key = |k: u32| format!("key-{k:06}").into_bytes();
     let val = |k: u32| format!("value-{k}-{}", "x".repeat(200)).into_bytes();
-    // Eight committed batches of a thousand: some two megabytes of
-    // stream, so the first blocks are given up while the run is open.
-    for b in 0u32..8 {
+    // Sixteen committed batches of a thousand: some four megabytes of
+    // stream, so the first block is given up while the run is open.
+    for b in 0u32..16 {
         for k in b * 1000..(b + 1) * 1000 {
             db.append(&key(k), &val(k));
         }
@@ -4830,15 +4830,15 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
     }
     assert!(db.stream_recycled() >= 1, "a block was given up");
     assert!(db.run_remaps() >= 1, "the mapping grew with the file");
-    for k in [0u32, 1, 999, 1000, 4000, 7999] {
+    for k in [0u32, 1, 999, 1000, 8000, 15_999] {
         assert_eq!(read_vec(&db, &key(k)), vec![val(k)], "the writer reads {k}");
     }
     let r = db.reader().unwrap();
-    for k in [0u32, 2500, 7999] {
+    for k in [0u32, 5000, 15_999] {
         assert_eq!(read_vec(&r, &key(k)), vec![val(k)], "a handle reads {k}");
     }
     // The handle reads committed keys on its own thread while the writer
-    // commits eight more batches and gives up their blocks: a key answers
+    // commits sixteen more batches and gives up their blocks: a key answers
     // its value or, not yet committed when the handle looked, nothing.
     std::thread::scope(|s| {
         let reader = s.spawn(move || {
@@ -4846,13 +4846,13 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
             loop {
                 rounds += 1;
                 let mut last = false;
-                for k in (0u32..16000).step_by(13).chain(std::iter::once(15999)) {
+                for k in (0u32..32_000).step_by(13).chain(std::iter::once(31_999)) {
                     let got = read_vec(&r, &key(k));
-                    if k < 8000 {
+                    if k < 16_000 {
                         assert_eq!(got, vec![val(k)], "committed key {k} in round {rounds}");
                     } else if !got.is_empty() {
                         assert_eq!(got, vec![val(k)], "key {k} read with another's value");
-                        last |= k == 15999;
+                        last |= k == 31_999;
                     }
                 }
                 if last {
@@ -4861,7 +4861,7 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
                 assert!(rounds < 1_000_000, "the last commit never became visible");
             }
         });
-        for b in 8u32..16 {
+        for b in 16u32..32 {
             for k in b * 1000..(b + 1) * 1000 {
                 db.append(&key(k), &val(k));
             }
@@ -4885,16 +4885,16 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
         }),
     )
     .unwrap();
-    assert_eq!(n, 16000);
+    assert_eq!(n, 32_000);
     // The run closed by a key below its greatest, flushed, reopened.
     db.append(b"aaa", b"below");
     db.commit().unwrap();
-    assert_eq!(read_vec(&db, &key(12345)), vec![val(12345)]);
+    assert_eq!(read_vec(&db, &key(23_456)), vec![val(23_456)]);
     db.flush().unwrap();
     db.settle().unwrap();
     let r = db.reader().unwrap();
     assert_eq!(read_vec(&r, &key(100)), vec![val(100)]);
-    assert_eq!(read_vec(&r, &key(15999)), vec![val(15999)]);
+    assert_eq!(read_vec(&r, &key(31_999)), vec![val(31_999)]);
     db.close().unwrap();
     let db = Db::open(&d, opts).unwrap();
     let mut n = 0u32;
@@ -4908,7 +4908,7 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
         }),
     )
     .unwrap();
-    assert_eq!(n, 16000);
+    assert_eq!(n, 32_000);
     assert_eq!(read_vec(&db, b"aaa"), vec![b"below".to_vec()]);
     db.close().unwrap();
 }
@@ -6562,7 +6562,7 @@ fn an_advising_store_advises_the_ordered_companions_too() {
 #[test]
 fn a_long_range_gives_up_the_random_advice_and_a_short_one_keeps_it() {
     let mut db = Db::create(
-        scratch("range-advice"),
+        &scratch("range-advice"),
         Options {
             seal_bytes: 256 << 10,
             partition_bytes: Some(512 << 10),
@@ -7556,7 +7556,7 @@ fn forge_bare_partition(d: &std::path::Path, keys: &[Vec<u8>]) {
         .into_iter()
         .find(|n| n.starts_with("par-") && n.ends_with(".sup"))
         .expect("the partition's file");
-    let mut w = supdb::SegmentWriter::create(d.join(&seg), &supdb::SegmentOptions::default())
+    let mut w = supdb::SegmentWriter::create(&d.join(&seg), &supdb::SegmentOptions::default())
         .expect("create");
     for k in keys {
         w.begin(k).unwrap();
@@ -9241,7 +9241,7 @@ fn a_handles_grant_of_the_records_place_is_beside_the_others_forms() {
     let inject = std::sync::Arc::new(supdb::ZInject::new());
     inject.set_budget(1 << 30);
     let mut db = Db::create(
-        scratch("grant-handles"),
+        &scratch("grant-handles"),
         Options {
             seal_bytes: 4 << 20,
             partition_bytes: Some(64 << 10),
@@ -9883,7 +9883,7 @@ fn a_raw_partitions_settle_files_a_key_under_the_block_its_samples_name() {
 fn the_caches_own_budget_grows_inside_the_memory_stated() {
     const PAGES: u64 = 16 << 20;
     let mut db = Db::create(
-        scratch("cache-stated"),
+        &scratch("cache-stated"),
         Options {
             memory_budget: Some(80 << 20),
             seal_bytes: 256 << 20,
@@ -9951,7 +9951,7 @@ fn the_caches_own_budget_grows_inside_the_memory_stated() {
 fn the_handles_caches_grow_inside_the_memory_stated_together() {
     const PAGES: usize = 72 << 20;
     let mut db = Db::create(
-        scratch("handles-stated"),
+        &scratch("handles-stated"),
         Options {
             memory_budget: Some(136 << 20),
             seal_bytes: 256 << 20,
@@ -12639,7 +12639,7 @@ fn long_run_store(name: &str, long: &[u32], bytes: usize, each: usize) -> (Db, S
         upkeep: supdb::Upkeep::Inline,
         ..common::options()
     };
-    let mut db = Db::create(scratch(name), opts).unwrap();
+    let mut db = Db::create(&scratch(name), opts).unwrap();
     let mut m = ScanModel::default();
     let val = "v".repeat(each);
     for k in 0..200u32 {
@@ -20088,6 +20088,91 @@ fn scan_path_arms() -> [(&'static str, Options); 5] {
     ]
 }
 
+/// Every scan path over keys in every state each source can hold them in: a
+/// partition, three level-0 pieces, a frozen table and the live one, each
+/// without the key, with a value of it, with its delete, or with its delete
+/// and a value after it, so 4,096 keys, and a few past them that leave each
+/// source ending at a key of its own. A source's record is read once for its
+/// delete and its values both, and which sources hold a scan's next key is
+/// settled in one look at each, so what a key's sources answer is held to the
+/// model for every one of them.
+#[test]
+fn a_scan_reads_a_key_in_every_state_of_every_source() {
+    const SOURCES: u32 = 6;
+    let states = 4u32.pow(SOURCES);
+    let key = |k: u32| format!("key-{k:05}");
+    // Some values lie in a block and the others in line with their record.
+    let val = |k: u32, s: u32| {
+        let len = if (k + s).is_multiple_of(5) { 300 } else { 12 };
+        format!("{k:05}-{s}{}", "x".repeat(len))
+    };
+    for (name, opts) in scan_path_arms() {
+        let d = scratch(&format!("every-state-{name}"));
+        let mut db = Db::create(
+            &d,
+            Options {
+                seal_bytes: 1 << 30,
+                l0_trigger: 1000,
+                direct_ingest: false,
+                ..opts
+            },
+        )
+        .unwrap();
+        let mut m = ScanModel::default();
+        for s in 0..SOURCES {
+            for k in 0..states {
+                let state = k / 4u32.pow(s) % 4;
+                if state >= 2 {
+                    m.delete(&mut db, &key(k));
+                }
+                if state % 2 == 1 {
+                    m.append(&mut db, &key(k), &val(k, s));
+                }
+            }
+            for k in states..states + 2 * (SOURCES - s) {
+                m.append(&mut db, &key(k), &val(k, s));
+            }
+            db.commit().unwrap();
+            match s {
+                0 => {
+                    db.flush().unwrap();
+                    m.flushed();
+                }
+                1..=3 => {
+                    db.seal().unwrap();
+                    db.settle().unwrap();
+                }
+                4 => {
+                    db.hold_seal_landing(true);
+                    db.seal().unwrap();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            db.levels(),
+            (1, 3),
+            "{name}: premise: a partition, three pieces"
+        );
+        assert!(db.in_flight().0, "{name}: premise: a frozen table");
+        let visited = m.visited();
+        let r = db.reader().unwrap();
+        for (who, r) in [("the writer", &*db), ("a handle", &r)] {
+            let state = format!("{name}: {who}");
+            m.compare_scan(r, &visited, b"", usize::MAX, &state);
+            for k in (0..states).step_by(3) {
+                for limit in [1, 2, 9] {
+                    m.compare_scan(r, &visited, key(k).as_bytes(), limit, &state);
+                }
+            }
+        }
+        db.hold_seal_landing(false);
+        drop(r);
+        drop(db);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
 /// The writer's snapshot holds the live table's keys alone over the
 /// frozen table's own as its base, so the landing that seals the frozen
 /// table keeps it with the base dropped: the writer's first scan after
@@ -20936,7 +21021,7 @@ fn a_handles_tables_are_held_to_the_cache_budget_to_the_byte() {
 fn the_handles_hold_the_caches_budget_together() {
     const BUDGET: usize = 1 << 19;
     let mut db = Db::create(
-        scratch("handles-budget"),
+        &scratch("handles-budget"),
         Options {
             scan_cache_bytes: BUDGET,
             scan_cache_ahead: false,
@@ -20999,7 +21084,7 @@ fn the_handles_hold_the_caches_budget_together() {
 /// the tests of what the callers' handles hold of the block cache.
 fn overlaid(name: &str, keys: usize, budget: usize, cache: bool) -> Db {
     let mut db = Db::create(
-        scratch(name),
+        &scratch(name),
         Options {
             scan_cache_bytes: budget,
             scan_block_cache: cache,
@@ -21074,7 +21159,7 @@ fn a_handle_beside_idle_ones_has_an_even_part_of_the_cache() {
 fn a_handle_alone_builds_into_any_budget_and_into_none() {
     for (what, budget) in [("two blocks", 1 << 14), ("none", 0)] {
         let mut db = Db::create(
-            scratch(&format!("pool-alone-{budget}")),
+            &scratch(&format!("pool-alone-{budget}")),
             Options {
                 scan_cache_bytes: budget,
                 scan_cache_auto: false,
@@ -21268,15 +21353,15 @@ fn a_landing_walks_no_bounds_for_a_handle_refused_its_tables() {
     }
 }
 
-/// A store's load under the room's seam (`ZInject::set_room`), the seam
-/// left to the platform where `room` is `None`, and its seals: the seals
+/// A store's load under the room's seam (`ZInject::set_room`), no limit
+/// read where `room` is `None`, and its seals: the seals
 /// joined by the flush and a settle, the flush's own among them, those the
 /// room's top made due under the threshold,
 /// and the tops the live table was made with, read off the census after
 /// every commit, each change once.
 fn room_load(
     name: &str,
-    room: Option<Option<(u64, u64, u64)>>,
+    room: Option<(u64, u64, u64)>,
     seal_bytes: usize,
     keys: u32,
     value: usize,
@@ -21284,9 +21369,8 @@ fn room_load(
     let d = scratch(name);
     let inject = std::sync::Arc::new(supdb::ZInject::new());
     match room {
-        Some(Some((limit, others, kernel))) => inject.set_room(limit, others, kernel),
-        Some(None) => inject.set_room_unread(),
-        None => {}
+        Some((limit, others, kernel)) => inject.set_room(limit, others, kernel),
+        None => inject.set_room_unread(),
     }
     let mut db = Db::create(
         &d,
@@ -21352,7 +21436,7 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
     // (`a_landing_out_of_reach_of_the_room_reads_nothing`).
     let (limit, others, kernel) = (mb(60), mb(18), mb(6));
     let at = |name: &str, l: u64, o: u64, k: u64| {
-        let (seals, _, tops) = room_load(name, Some(Some((l, o, k))), 1 << 20, 20_000, 400);
+        let (seals, _, tops) = room_load(name, Some((l, o, k)), 1 << 20, 20_000, 400);
         assert!(seals >= 3, "{name}: the load seals {seals} tables");
         assert!(!tops.is_empty(), "{name}: no table read a top");
         for &(t, r) in &tops {
@@ -21471,8 +21555,8 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
 /// The trims a store's landings asked for over a load of several seals,
 /// before its flush, whose seal's copy is a reading of its own; the trims
 /// made by the end; and its landings: under the room `room` sets through the
-/// seam, `Some(None)` for no limit read, or under the platform's own
-/// reading where it is `None`.
+/// seam, `Some(None)` for no limit read, or under the memory stated
+/// (`common::ROOM`), of which nothing is taken off, where it is `None`.
 fn room_trim_asks(
     name: &str,
     room: Option<Option<(u64, u64, u64)>>,
@@ -22420,10 +22504,9 @@ fn a_landing_asks_a_trim_only_where_the_room_is_short() {
 }
 
 /// A room that holds the tables asks no trim, whatever its reading does
-/// between two landings: a limit far past anything the tables take, and
-/// the platform's own reading on a machine whose memory holds the load,
-/// where the reserve for a merge's cuts grows at every seal's landing and
-/// lowers the top a little each time.
+/// between two landings: a limit far past anything the tables take, and a
+/// memory stated that holds the load, where the reserve for a merge's cuts
+/// grows at every seal's landing and lowers the top a little each time.
 #[test]
 fn a_landing_asks_no_trim_where_the_room_holds_the_tables() {
     let (roomy, _, landings) = room_trim_asks(
@@ -22434,9 +22517,9 @@ fn a_landing_asks_no_trim_where_the_room_holds_the_tables() {
     );
     assert!(landings >= 4, "the fixture lands {landings} times");
     assert_eq!(roomy, 0, "a room of a terabyte asked {roomy} trims");
-    let (platform, _, landings) = room_trim_asks("room-trim-platform", None, None);
+    let (stated, _, landings) = room_trim_asks("room-trim-stated", None, None);
     assert!(landings >= 4, "the fixture lands {landings} times");
-    assert_eq!(platform, 0, "the platform's room asked {platform} trims");
+    assert_eq!(stated, 0, "a stated memory's room asked {stated} trims");
 }
 
 /// A live table the handles write (`Options::share_on_write`) counts
@@ -22503,7 +22586,7 @@ fn a_small_room_seals_a_table_the_handles_write() {
 #[test]
 fn a_room_with_space_leaves_the_seals_the_threshold_makes() {
     let (unread, unread_room, unread_tops) =
-        room_load("room-space-unread", Some(None), 2 << 20, 40_000, 400);
+        room_load("room-space-unread", None, 2 << 20, 40_000, 400);
     assert!(
         unread_tops.is_empty(),
         "no limit read, no top: {unread_tops:?}"
@@ -22512,7 +22595,7 @@ fn a_room_with_space_leaves_the_seals_the_threshold_makes() {
     assert!(unread >= 4, "the fixture seals {unread} tables");
     let (roomy, roomy_room, tops) = room_load(
         "room-space",
-        Some(Some((1 << 40, 1 << 20, 1 << 20))),
+        Some((1 << 40, 1 << 20, 1 << 20)),
         2 << 20,
         40_000,
         400,
@@ -22534,7 +22617,7 @@ fn a_small_room_seals_a_table_at_its_top_and_no_sooner_than_the_floor() {
     // MiB each table's blocks pass.
     let (seals, room, _) = room_load(
         "room-small",
-        Some(Some((mb(80), mb(4), mb(4)))),
+        Some((mb(80), mb(4), mb(4))),
         256 << 20,
         120_000,
         400,
@@ -22542,14 +22625,13 @@ fn a_small_room_seals_a_table_at_its_top_and_no_sooner_than_the_floor() {
     assert!(room >= 2, "the small room sealed {room} of {seals}");
     // The same load with no limit read seals at the flush alone: the
     // room's seals are every seal but the flush's.
-    let (unread, unread_room, _) =
-        room_load("room-small-unread", Some(None), 256 << 20, 120_000, 400);
+    let (unread, unread_room, _) = room_load("room-small-unread", None, 256 << 20, 120_000, 400);
     assert_eq!((unread, unread_room), (1, 0), "the threshold seals nothing");
     assert_eq!(seals, room + 1, "every seal the room's but the flush's");
     // A top of a few kilobytes, which the table's first blocks pass at its
     // first write: a megabyte's records less a little are never sealed, two
     // megabytes' are, by the floor.
-    let tiny = Some(Some((mb(10), mb(5), mb(5) - (12 << 10))));
+    let tiny = Some((mb(10), mb(5), mb(5) - (12 << 10)));
     let (under, under_room, _) = room_load("room-floor-under", tiny, 256 << 20, 2_000, 400);
     assert_eq!(
         (under, under_room),
@@ -29038,6 +29120,19 @@ fn idle(h: &Reader) -> supdb::db::IdleWakes {
     h.idle_counts()
 }
 
+/// Whether the segment work's loop is asleep now: it has gone to sleep once
+/// more than it has woken, a look again at the floor being counted among its
+/// wakes. That it slept once says less: on a slow machine it went quiet beside
+/// the writes, the flush woke it, and a read that finds it awake wakes nobody.
+fn loop_asleep(c: &supdb::db::IdleWakes) -> bool {
+    c.sleeps + c.clock_sleeps + c.floor_looks > c.wakes
+}
+
+/// `loop_asleep`, and the upkeep thread too.
+fn both_asleep(c: &supdb::db::IdleWakes) -> bool {
+    loop_asleep(c) && c.upkeep_sleeps > c.upkeep_wakes
+}
+
 /// A store at rest, written, flushed and read, with its threads asleep:
 /// the segment work's loop asleep and the upkeep thread too, waited for by
 /// their counts. Returns the handle the test reads through.
@@ -29062,10 +29157,10 @@ fn store_at_rest(name: &str, mut opts: Options) -> (PathBuf, Db, Reader) {
     h.scan(&0u32.to_be_bytes(), 100, kv(&mut |_, _| n += 1))
         .unwrap();
     assert_eq!(n, 100);
-    wait_for("the store's threads asleep", || {
-        let c = idle(&h);
-        c.sleeps + c.clock_sleeps > 0 && c.upkeep_sleeps > 0
-    });
+    wait_for_with(
+        || both_asleep(&idle(&h)),
+        || format!("the store's threads asleep: {:?}", idle(&h)),
+    );
     (d, db, h)
 }
 
@@ -29107,12 +29202,20 @@ fn an_idle_store_sleeps_until_woken() {
         "the upkeep thread turned with nothing lent"
     );
     if auto {
+        // The wake that the stretch allows the loop may be its last act.
+        wait_for_with(
+            || loop_asleep(&idle(&h)),
+            || format!("the loop asleep before the read: {:?}", idle(&h)),
+        );
+        let b = idle(&h);
         let mut got = Vec::new();
         h.read_all(&7u32.to_be_bytes(), vf(&mut |v| got.push(v.to_vec())))
             .unwrap();
         assert_eq!(got, vec![b"value".to_vec()]);
-        wait_for("the read's wake", || idle(&h).read_wakes > b.read_wakes);
-        wait_for("the loop out of its sleep", || idle(&h).wakes > b.wakes);
+        wait_for_with(
+            || idle(&h).read_wakes > b.read_wakes && idle(&h).wakes > b.wakes,
+            || format!("the read's wake: {b:?} then {:?}", idle(&h)),
+        );
     }
     // The segment work answers after its sleeps: a flush is its to land.
     db.flush().unwrap();
@@ -29368,10 +29471,9 @@ fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
             ..common::options()
         };
         let (d, db, h) = a_stopped_store(&format!("stopped-{what}"), opts, false);
-        let asleep = |c: &supdb::db::IdleWakes| c.sleeps + c.clock_sleeps > c.wakes;
         let first = idle(&h);
         for _ in 0..3 {
-            wait_for("the loop asleep before a scan", || asleep(&idle(&h)));
+            wait_for("the loop asleep before a scan", || loop_asleep(&idle(&h)));
             let was = idle(&h);
             let mut n = 0;
             h.scan(b"", 100, kv(&mut |_, _| n += 1)).unwrap();
@@ -29383,7 +29485,7 @@ fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
             );
             wait_for("a sleep past a scan after the stop", || {
                 let c = idle(&h);
-                asleep(&c) && c.wakes - was.wakes >= c.read_wakes - was.read_wakes
+                loop_asleep(&c) && c.wakes - was.wakes >= c.read_wakes - was.read_wakes
             });
         }
         // The controller runs on Linux alone (`z_auto_inert`): elsewhere no
@@ -30675,7 +30777,7 @@ mod empty_slots {
     /// One partition of `BLOCKS` blocks, scanned once by the writer.
     fn loaded(name: &str, scan_cache_bytes: usize) -> Db {
         let mut db = Db::create(
-            scratch(name),
+            &scratch(name),
             Options {
                 upkeep: supdb::Upkeep::Inline,
                 scan_cache_bytes,

@@ -24,6 +24,7 @@ allow	src/db/onefile.rs	<file>	1	the files a store keeps in its data file: opene
 allow	src/db/pager.rs	<file>	1	the cache's memory files, their mappings and their advice
 allow	src/db/vault.rs	<file>	1	the door itself
 # The engine: not a file.
+allow	src/db.rs	RunWalk::doubted	1	maps a run's file through a handle vault::open gave, for its last marker (S1: as_os)
 allow	src/db.rs	low_io_priority	1	syscall(SYS_ioprio_set): a thread's I/O class, not a file
 allow	src/db.rs	io_priority_class	1	syscall(SYS_ioprio_get): a thread's I/O class, not a file
 allow	src/db.rs	register_membarrier	1	syscall(SYS_membarrier): not a file
@@ -43,8 +44,8 @@ allow	src/db.rs	llc_bytes	1	the last-level cache's size from /sys (G3: Memory)
 allow	src/db.rs	mallinfo2	1	dlsym of glibc's allocator count (G3: Memory)
 allow	src/db.rs	resident_beyond_use	1	/proc/self/status for the trim (G3: Memory)
 # The engine: paths that are not the store's files.
-allow	src/db.rs	Db::create_in	1	create_dir_all of the store's real directory, which holds the marker before any vault exists
-allow	src/db.rs	Db::checkpoint_to	1	the caller's destination asked whether it exists; refused under a cipher above it
+allow	src/db.rs	Db::create	1	create_dir_all of the store's real directory, which holds the marker before any vault exists
+allow	src/db.rs	Db::checkpoint	1	the caller's destination asked whether it exists; refused under a cipher above it
 allow	src/db.rs	Maint::checkpoint_into	1	the caller's destination, removed where the checkpoint fails; refused under a cipher in Db::checkpoint
 allow	src/db.rs	checkpoint_claim	1	the caller's destination, made, and what a crash left there removed; refused under a cipher in Db::checkpoint
 # The engine: a form file asked by path, fail closed under a cipher.

@@ -63,8 +63,8 @@ jobs:
     # orderings that ARM's weaker model does not.
     #
     # macOS is here because the tree carries `cfg(target_os = "linux")`
-    # guards -- the I/O priority path in `src/db.rs` -- whose other side
-    # nothing else compiles, and because the mapped read path runs over a
+    # guards -- the I/O priority path in `src/db/modes.rs` -- whose other
+    # side nothing else runs, and because the mapped read path runs over a
     # second kernel's mmap. A path only one arm exercises is a path nothing
     # tests. macos-latest is arm64, and a public repository pays nothing
     # for it.
@@ -201,10 +201,11 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.runner }}
-    # A leg builds the comparators and runs the whole roster eight times
-    # over at four rungs, the reads beside an offered rate two seconds an
-    # arm of it; a job with no limit runs to GitHub's six hours.
-    timeout-minutes: 180
+    # A leg builds the comparators and runs the whole roster six times over
+    # at four rungs, a warmup and five reps, the reads beside an offered rate
+    # two seconds an arm of it, and one hosted machine takes half as long
+    # again as another; a job with no limit runs to GitHub's six hours.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -351,8 +352,21 @@ jobs:
     # thrown away, and the sanitizer does. The group's red inputs run
     # first, in a copy of the tree, and each has to be reported: a plain
     # copy at the lean read, and a read of a freed box.
+    strategy:
+      fail-fast: false
+      matrix:
+        # What each machine builds and runs, in scripts/sanbins.py's words: the
+        # red inputs, a binary, half the tests of the one named before `1/2`,
+        # and `but` for every binary no other leg names, which a new file of
+        # tests is one of. tests/source.rs holds them to every binary once.
+        leg: [red db 1/2 durable, db 2/2 cipher lib, but cipher db durable lib]
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    # In run 51398609215 one machine took 5 minutes over the red inputs, 16 to
+    # build every binary and 56 over the tests, two binaries at a time: db 32
+    # of them, durable 14, cipher 13 and lib 10. So a leg needs at most 39 if
+    # db's halves are alike, 54 if one is all of it, and less by what it does
+    # not build. The machine of run 51430782402 took three fifths of that.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -366,15 +380,26 @@ jobs:
       - name: The sanitizer's nightly
         run: sh scripts/tsan.sh --install
       - name: The tests under the sanitizer
+        env:
+          SAN_LEG: ${{ matrix.leg }}
         run: sh scripts/check.sh tsan
 
   asan:
     # The engine's tests under AddressSanitizer: what a reader may still
     # hold is freed only past every pin, and a read of freed memory passes a
     # test wherever its bytes still stand. The group's red input, a read of
-    # a freed box, runs first and has to be reported.
+    # a freed box, runs first on each machine and has to be reported.
+    strategy:
+      fail-fast: false
+      matrix:
+        # As the tsan job's.
+        leg: [db durable, but db durable]
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    # In run 51398609215 one machine took 22 minutes to build every binary and
+    # 29 over the tests, two binaries at a time: db 21 of them, durable 7. So
+    # a leg needs at most 44, and less by what it does not build. The machine
+    # of run 51430782402 took three fifths of that.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -387,6 +412,8 @@ jobs:
       - name: The sanitizer's nightly
         run: sh scripts/tsan.sh --install
       - name: The tests under the sanitizer
+        env:
+          SAN_LEG: ${{ matrix.leg }}
         run: sh scripts/check.sh asan
 
   miri:
@@ -417,7 +444,12 @@ jobs:
     # (src/sync.rs), each model's red input -- the mutant that breaks what
     # it holds -- required to fail first.
     runs-on: ubuntu-24.04
-    timeout-minutes: 80
+    # In run 51430782402 the tree's models took 7 minutes with their build. Of
+    # the 24 red copies the first builds the library, and each after it what
+    # its mutant touched: 3 minutes and a third of one by the three timed, on
+    # four cores. That is 18 in all, and 30 on a machine as slow as the one of
+    # run 51398609215.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

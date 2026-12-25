@@ -31,43 +31,46 @@ its `sync` writing no log: small buffers over RocksDB's own, at ten
 thousand, a hundred thousand and a million keys, load in order 0.92x-0.98x,
 1.27x-1.30x and 1.20x-1.54x and shuffled 1.17x-1.23x, 1.76x-1.97x and
 1.87x-1.98x, update beside a reader 1.42x-2.22x and read beside that writer
-0.37x-0.80x, run mix E at 4.6x-4.8x, 2.0x-5.2x and 0.67x-0.76x, and scan
+0.37x-0.80x, run mix E with adjacent hot keys at 4.6x-4.8x, 2.0x-5.2x and 0.67x-0.76x, and scan
 level at the first and 0.70x-0.89x above it (`bench/scripts/pair.sh
 rocksdb-tuned-nosync rocksdb-tuned-nosync-smallbuffers SIZE --passes
 load,read,read-threaded,scan,mixes,beside`, `--reps 5`, `5` and `3`, at
 `90c9c0a5c`).
 
-**Level 0 and the level sizes**, of the arms of small buffers. At three
-million keys, ordered and shuffled loads of both arms, six rounds a sitting,
-eight files over four read 1.06x-1.33x on six of the eight cells by most
-rounds and level on the durable ordered load. Level sizes scaled to the
-buffer read the durable shuffled load 0.901 and 0.952 and are RocksDB's
-defaults (`SUPDB_ROCKS_L0=8` and `SUPDB_ROCKS_LEVELS=1` against none, `bench
-run --scale quick --top 3000000 --bottom 3000000 --reps 1 --passes load
---arms rocksdb-tuned,rocksdb-tuned-nosync`, the options rotated within each
-round, at `b5213446`). Two buffers merged at a flush, where RocksDB merges
-one, read the durable shuffled load faster by most rounds of both sittings
-and the buffered one slower by most of both, so the arm merges one
-(`SUPDB_ROCKS_MERGE=2` against none, the same command, at `d73932bc`). Level
-0's slowdown and stop keep RocksDB's distance from the trigger, sixteen and
-thirty-two files past it: at 20 and 36 over a trigger of eight, the buffered
-shuffled load meets the slowdown in two runs of six
-(`shuffled_stalls_l0_delays` 1, the same command, at `26e8d67a`). Level 0 at
-eight files beside RocksDB's own buffers (`l0eight`) reads level or slower on
-the durable loads at three million keys, 0.93x-0.98x, and level on the
-buffered, so the tuned arm keeps four (`bench/scripts/pair.sh rocksdb-tuned
-rocksdb-tuned-l0eight 3000000 --passes load,read,read-threaded,scan,mixes`,
-at `92e93ad8`).
+**Level 0 and the level sizes**, of the arms of small buffers. At three million
+keys, ordered and shuffled loads of both arms, six rounds a sitting, eight files
+over four read 1.06x-1.33x on six of the eight cells by most rounds and level on
+the durable ordered load. Level sizes are RocksDB's defaults, held in the same
+runs against sizes scaled to the buffer (`SUPDB_ROCKS_L0=8` and
+`SUPDB_ROCKS_LEVELS=1` against none, `bench run --scale quick --top 3000000
+--bottom 3000000 --reps 1 --passes load --arms
+rocksdb-tuned,rocksdb-tuned-nosync`, the options rotated within each round, at
+`b5213446`). Two buffers merged at a flush, where RocksDB merges one, read the
+durable shuffled load faster by most rounds of both sittings and the buffered
+one slower by most of both, so the arm merges one (`SUPDB_ROCKS_MERGE=2` against
+none, the same command, at `d73932bc`). Level 0's slowdown and stop keep
+RocksDB's distance from the trigger, sixteen and thirty-two files past it: at 20
+and 36 over a trigger of eight, the buffered shuffled load meets the slowdown in
+two runs of six (`shuffled_stalls_l0_delays` 1, the same command, at
+`26e8d67a`). Level 0 at eight files beside RocksDB's own buffers (`l0eight`)
+reads level or slower on the durable loads at three million keys, 0.93x-0.98x,
+and level on the buffered, so the tuned arm keeps four (`bench/scripts/pair.sh
+rocksdb-tuned rocksdb-tuned-l0eight 3000000 --passes
+load,read,read-threaded,scan,mixes`, at `92e93ad8`).
 
 **The pin of level 0's index and filter blocks.** With it over without: at a
-hundred thousand and a million keys, two sittings each, reads on three
-threads 1.22x-1.45x at the first and 1.18x-1.41x at the second, on two
-1.09x-1.54x and 0.99x-1.23x, and mixes B, C and D 1.06x-1.22x at the first.
-It costs at a million: scans 0.68x and 0.89x, the ordered load 0.88x and
-0.98x and mix A 0.86x and 0.87x (`bench/scripts/pair.sh rocksdb-tuned
-rocksdb-tuned-nopin SIZE --passes load,read,read-threaded,scan,mixes`,
-`--reps 5` and `3`, at `90c9c0a5c`). The arm keeps it for the reads, and
-`rocksdb-tuned-nopin` is the arm without it.
+hundred thousand and a million keys, two sittings each, reads on three threads
+1.22x-1.45x at the first and 1.18x-1.41x at the second, on two 1.09x-1.54x and
+0.99x-1.23x, and mixes B, C and D, with adjacent hot keys, 1.06x-1.22x at the
+first. It costs at a million: scans 0.68x and 0.89x and mix A with adjacent hot
+keys 0.86x and 0.87x (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-nopin
+SIZE --passes load,read,read-threaded,scan,mixes`, `--reps 5` and `3`, at
+`90c9c0a5c`). Both loads are level at a million keys, the ordered 1.00x [0.97,
+1.04] and the shuffled 1.00x [0.98, 1.03], at 95% over the pairs
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-nopin 1000000 --passes load
+--reps 10 --pairs load`, two sittings with the arms swapped in the second, at
+`cf6f8ed23`). The arm keeps it for the reads, and `rocksdb-tuned-nopin` is the
+arm without it.
 
 **Blocks of 16 KiB** over 4 KiB, at a hundred thousand and a million keys:
 reads on two threads 1.03x-1.22x in every sitting, scans 0.95x-1.47x and
@@ -75,13 +78,14 @@ better in seven of eight, the durable shuffled load 0.94x and 0.95x at a
 million and level at a hundred thousand, the other loads level
 (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-block16k SIZE --passes
 load,read,read-threaded,scan,mixes`, at `92e93ad8`). At ten and thirty
-thousand keys, durable, blocks of 4 KiB over 16 scan 0.64x-0.89x and read and
-load neither way (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-block4k
-SIZE --passes load,read,read-threaded,scan --reps 5`, at `d28ae0d1`). Under a
-bound of 1 GiB at ten million keys, blocks of 4 KiB over 16 read points
-1.36x-1.61x on one to three threads and scans 0.61x and 0.62x, the loads
-level or 1.1x (the same with `10000000 --bound 1073741824 --ops-div 10
---reps 2`, at `11082119`).
+thousand keys, durable, blocks of 4 KiB over 16 scan 0.64x-0.89x and read
+and load neither way (`bench/scripts/pair.sh rocksdb-tuned
+rocksdb-tuned-block4k SIZE --passes load,read,read-threaded,scan --reps 5`,
+at `d28ae0d1`). Under a bound of 1 GiB at ten million keys, blocks of 4 KiB
+over 16 read points 1.36x-1.61x on one to three threads and scans 0.61x and
+0.62x, the loads level or 1.1x (the same with `10000000 --bound 1073741824
+--ops-div 10 --reps 2`, at `11082119`, where neither side [kept a retired
+log](#recycled-logs-under-a-memory-limit)).
 
 **`bytes_per_sync`** (`bytespersync`): the durable loads 1.01x-1.10x with it,
 the rest level. **A cache of a third of the memory** over 256 MB
@@ -154,7 +158,64 @@ hundred thousand (`SUPDB_MULTI_FORM=own` against `composite`, six alternated
 rounds a sitting, `bench run --scale quick --reps 1 --passes multi --arms
 lmdb,lmdb-nosync,rocksdb-tuned,rocksdb-tuned-nosync`, at `7501efd7`).
 
-## The store read through before each family of mixes
+**RocksDB's memtable kept.** `rocksdb-tuned-memtable` over `rocksdb-tuned`, and
+the same of the buffered pair, whose `sync` is otherwise RocksDB's flush: the
+two sittings of each cell, over one faster but for the open's time.
+
+| durable | 10K | 100K | 300K | 1M |
+|---|---|---|---|---|
+| Ordered load | 1.70 1.63 | 1.11 1.20 | 1.36 1.25 | 0.88 0.98 |
+| Shuffled load | 1.51 1.49 | 1.29 1.25 | 1.15 1.17 | 1.04 1.17 |
+| Point reads | 1.90 1.85 | 1.27 1.35 | 1.21 1.14 | 0.96 1.03 |
+| on three threads | 2.26 2.20 | 1.31 1.56 | 1.32 1.11 | 1.00 0.98 |
+| Scans | 1.23 1.31 | 1.22 1.26 | 1.16 1.64 | 0.77 0.78 |
+| on three threads | 1.49 1.33 | 1.07 1.24 | 1.36 1.11 | 1.01 0.97 |
+| Mix A | 1.13 0.91 | 1.07 1.04 | 1.02 0.93 | 1.21 1.11 |
+| Mix B | 1.52 1.39 | 1.19 1.22 | 1.16 1.04 | 1.05 1.13 |
+| Mix C | 1.74 1.76 | 1.30 1.35 | 1.19 1.15 | 1.05 1.11 |
+| Mix D | 1.02 0.99 | 1.28 1.38 | 1.44 1.38 | 1.26 1.25 |
+| Mix E | 1.38 1.26 | 1.26 1.40 | 1.39 1.29 | 1.08 1.13 |
+| Mix F | 1.14 1.03 | 1.28 1.16 | 1.27 1.02 | 1.08 1.23 |
+| Open after a crash, shuffled, its time | 1.11 1.00 | 1.25 1.05 | 0.92 0.94 | 0.97 1.02 |
+
+| buffered | 10K | 100K | 300K | 1M |
+|---|---|---|---|---|
+| Ordered load | 1.73 1.87 | 1.59 1.53 | 1.58 1.39 | 0.98 0.93 |
+| Shuffled load | 1.62 1.61 | 1.30 1.28 | 1.22 1.22 | 1.05 1.09 |
+| Point reads | 1.88 1.87 | 1.29 1.29 | 1.19 1.18 | 0.97 0.98 |
+| on three threads | 2.15 2.40 | 1.84 1.65 | 1.26 1.21 | 1.10 0.88 |
+| Scans | 1.09 1.33 | 1.15 1.30 | 0.90 1.20 | 1.10 1.08 |
+| on three threads | 1.03 1.37 | 1.12 1.22 | 1.21 1.17 | 1.06 1.04 |
+| Mix A | 0.82 1.06 | 1.10 1.04 | 0.91 0.89 | 1.03 0.97 |
+| Mix B | 1.20 1.55 | 1.60 1.03 | 1.16 1.12 | 1.04 1.04 |
+| Mix C | 1.31 2.38 | 1.54 1.01 | 1.19 1.08 | 1.00 0.99 |
+| Mix D | 1.05 0.96 | 1.39 1.33 | 1.55 1.50 | 1.22 1.15 |
+| Mix E | 1.49 1.55 | 1.24 1.24 | 1.36 1.39 | 1.08 1.10 |
+| Mix F | 0.84 0.99 | 1.26 1.62 | 1.24 1.23 | 1.06 1.04 |
+| Open after a crash, shuffled, its time | 1.09 0.97 | 1.02 1.14 | 0.98 0.94 | 0.94 0.95 |
+
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-memtable SIZE --passes
+load,read,read-threaded,scan,scan-threaded,mixes-scrambled,recover`, `--reps
+6` and 4 at a million, and the same of `rocksdb-tuned-nosync`, at
+`75fc5592c`).
+
+### Recycled logs under a memory limit
+
+Under 1 GiB one log kept over none, two sittings each at three million keys
+and at ten: `rocksdb-tuned` loads in order at 1.37x and 1.28x and at 1.36x
+and 1.19x, and shuffled at 1.11x and 1.01x and at 1.01x and 1.09x;
+`rocksdb-tuned-lz4` in order at 1.28x and 1.22x and at 1.29x and 1.38x, and
+shuffled at 1.09x and 1.11x and at 1.02x and 1.08x. Mix F gains at each,
+1.03x-1.23x, and no other mix loses in both sittings but C of the
+uncompressed arm at three million keys, 0.97x and 0.95x
+(`bench/scripts/pair.sh rocksdb-tuned-norecyclelog rocksdb-tuned SIZE
+--bound 1073741824 --ops-div 10 --passes load,mixes-scrambled --reps 3`, and
+the same of the two `-lz4` arms, at `6e347b181`). Four kept over none at ten
+million under 1.25 GiB load in order at 1.37x and 1.30x and shuffled at
+1.08x and 1.03x (`rocksdb-tuned rocksdb-tuned-recycle4`, `--reps 2`, at
+`804436a97`), as one does.
+
+## The store read through before the mixes and the bursts
 
 FASTER runs no scans, so its first mix would follow its point reads where
 every other arm's follows threaded scans that have pushed the store's index
@@ -174,8 +235,9 @@ orders (`SUPDB_REWARM=none` against `SUPDB_REWARM=mixes,scrambled,lag`,
 | B and scrambled B | 1.00-1.22x | 0.84-1.19x, as every mix |
 | the lag bursts | level | 1.09-1.69x, faster in every pair |
 
-So the step leaves FASTER's mixes as they were. It would change FASTER's
-bursts, so no arm's store is read through before them. The effect on C
+So the step leaves FASTER's mixes as they were and makes its bursts faster,
+and every arm's store is read through before both, by the rule that a phase
+whose predecessor differs by arm begins from one state. The effect on C
 resolves at thirty reps and not at ten: C is a pass of some 17 ms at this
 size, and reads two speeds of the host by rep. The threaded mixes run on a
 store loaded for them, and are not read through.
@@ -253,8 +315,8 @@ updates leave a large share of the store in the live table. The loss is an
 The hosted macOS runner has three cores, one L2 of 12 MiB for the cluster,
 and names no L3. Churns of one to sixty-four times the L2 held the premise in
 six tries of fourteen, with no trend in the size, and the cold reads read
-0.9-1.5x the control (CI runs 292 and 297 of `ci.yml`, at `8d91e36` and at a
-probe taken out after it, `f47f680`). The control there is as dear as a cold
+0.9-1.5x the control (the macOS test leg of `ci.yml`, at `8d91e36` and at a probe
+taken out after it, `f47f680`). The control there is as dear as a cold
 get, 789-1,728 ns: walking the core's own L2 already goes past the last cache
 the host names.
 
@@ -390,6 +452,23 @@ reps (`python3 bench/scripts/pass_length.py cost
 bench/runs/quick/20261204T190351Z-f22b2fc.json`). A `full` row pays the same up to
 300,000 keys and little above, and an `ooc` row almost nothing.
 
+### The two shapes of scan-mixed
+
+`supdb-nocache` has no block cache, and at ten thousand keys its threaded scans
+after the mixes read at one of two rates. What separates the reps is the sealed
+segments not yet merged into the partitions (`pieces`) when the scans begin, in
+60 reps of `SUPDB_MIX_COUNTERS=1 SUPDB_SCAN_COUNTERS=1 bench run --scale quick
+--arms supdb-nocache --bottom 10000 --top 10000 --reps 60 --passes
+load,mixes,scan-mixed`, at `6065181f`:
+
+| segments beside the partitions | reps | M entries/s, two threads | three threads |
+|---|---|---|---|
+| none | 5 | 132-216 | 259-296 |
+| one to three | 55 | 13-38 | 20-56 |
+
+The table is no part of it: it holds at most 150 keys in every rep of either
+kind.
+
 ### The limit on a mix, counted
 
 A run may cap how long a mix makes its operations (`bench run --pass-limit
@@ -433,9 +512,7 @@ the last three rows in 20, of the last five in 9 and of the last ten in 7
 Nine hosted pairings of changes that put nothing on a scan's path read 191
 engine cells worse. The comparators' lean accounts for 94 of them, and leaves
 cells at 0.938x to 0.996x, scans most of them, that no comparator of their
-slice leaned as far (the `quick` jobs of `ci` runs 50611546921, 50623135966,
-50601595819, 50607758747, 50634741154, 50614905598, 50663268810, 50677604973
-and 50698999131, at `f23802e3`, `6c069e71`, `8e864f77`, `9727c985` twice,
+slice leaned as far (the `quick` job of `ci.yml`, at `f23802e3`, `6c069e71`, `8e864f77`, `9727c985` twice,
 `c7a787d9`, `49354915`, `4e3907cf` and `f5a0cb93`, read with `alternate.py read
 --suites same`). So two builds of one engine source differ by more than the
 sitting's lean.
@@ -445,7 +522,7 @@ sitting's lean.
 With RocksDB's arm redefined, `supdb-settle`'s ordered load at three hundred
 thousand keys read 0.62x in the slice that runs it straight after
 `rocksdb-tuned`, over forty rounds, where the four other arms on that load
-path read 0.98-1.00x (the `quick` job of `ci` run 48640187922, at `8684b536`).
+path read 0.98-1.00x (the `quick` job of `ci.yml`, at `8684b536`).
 Alone it read 1.02x (`alternate.py run BASE HEAD OUT --first base|head
 --rounds 20 -- run --scale quick --reps 1 --top 300000 --bottom 300000 --arms
 supdb-settle`, both orders, at `6f5c131b` against `283d193e`).

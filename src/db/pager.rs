@@ -585,6 +585,10 @@ impl NoPager {
     pub(crate) fn restart_peak(&self) {
         match *self {}
     }
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_evictor(&self, _hold: bool) {
+        match *self {}
+    }
     pub(crate) fn breathe_swamped(&self) {
         match *self {}
     }
@@ -644,6 +648,9 @@ pub(crate) struct Pager {
     hard: AtomicU64,
     /// Where it is `swamped`.
     swamp: AtomicU64,
+    /// A test's hold on the evictor (`hold_evictor`): asked, and taken.
+    #[cfg(feature = "testing")]
+    hold_evictor: [AtomicBool; 2],
     /// The room the budget follows, where it follows one.
     follow: Option<Follow>,
     limit: AtomicU64,
@@ -760,6 +767,8 @@ impl Pager {
         let p = Arc::new(Pager {
             hard: AtomicU64::new(0),
             swamp: AtomicU64::new(0),
+            #[cfg(feature = "testing")]
+            hold_evictor: Default::default(),
             follow,
             told: Flag(AtomicBool::new(false)),
             limit: AtomicU64::new(limit),
@@ -1298,6 +1307,26 @@ impl Pager {
         }
     }
 
+    /// A test's: the evictor held between two passes, or let go. Returns
+    /// once it is held: from there nothing is given back.
+    #[cfg(all(feature = "cipher", feature = "testing"))]
+    pub(crate) fn hold_evictor(&self, hold: bool) {
+        self.hold_evictor[1].store(false, Ordering::SeqCst);
+        self.hold_evictor[0].store(hold, Ordering::SeqCst);
+        while hold && !self.stopped() && !self.hold_evictor[1].load(Ordering::SeqCst) {
+            self.nudge();
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Whether a test holds the evictor, which is told that it is held.
+    #[cfg(all(feature = "cipher", feature = "testing"))]
+    fn evictor_held(&self) -> bool {
+        let held = self.hold_evictor[0].load(Ordering::SeqCst);
+        self.hold_evictor[1].store(held, Ordering::SeqCst);
+        held
+    }
+
     /// Whether the evictor is gone, or going: a store left as a crash
     /// leaves it (`vault::crash`). Nobody waits for it to give back.
     fn stopped(&self) -> bool {
@@ -1326,7 +1355,11 @@ impl Pager {
             // what the look reads, and one after it tells again (`nudge`).
             clear_told::<true, _>(&p.told);
             p.follow_room();
-            let idle = !p.pass();
+            #[cfg(feature = "testing")]
+            let held = p.evictor_held();
+            #[cfg(not(feature = "testing"))]
+            let held = false;
+            let idle = held || !p.pass();
             if idle {
                 // Nothing to give back, or nothing that may be: wait to be
                 // told, and look again before long in case the telling was
@@ -1576,12 +1609,10 @@ impl Back {
         // The door's question of a store's thread (`vault::door`): this
         // open reaches the kernel past the vault's own.
         super::vault::door("opens an envelope");
-        let file = crate::bytes::store_open(std::fs::OpenOptions::new().read(true), path)
-            .map_err(|e| crate::error::said_at(e, "opening", path))?;
+        let file = crate::bytes::store_open(std::fs::OpenOptions::new().read(true), path)?;
         // SAFETY: the contract `MmapBytes::open` takes: an envelope is
         // written once, before the store names it, and not again.
-        let map = super::vault::mapped(unsafe { memmap2::Mmap::map(&file) })
-            .map_err(|e| crate::error::said_at(e, "mapping", path))?;
+        let map = super::vault::mapped(unsafe { memmap2::Mmap::map(&file) })?;
         Back::over(map, path, 0, None, aead, context)
     }
 
@@ -1604,11 +1635,7 @@ impl Back {
         // it. Without the tag, a sparse file of terabytes under a header
         // that agrees with it had the view allocate gigabytes, an abort and
         // not a refusal. The price is a chunk decrypted a file, at its open.
-        // Damage whatever is wrong with it, another version's number
-        // included: a store's envelopes are all of the one its files are
-        // written in.
-        let hdr = crypt::checked_header(&crate::bytes::SliceBytes(&map))
-            .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        let hdr = crypt::checked_header(&crate::bytes::SliceBytes(&map))?;
         if hdr.chunk_shift() != CHUNK_SHIFT {
             return Err(Error::new(
                 ErrorKind::InvalidData,
@@ -1770,7 +1797,6 @@ static VIEWED: Mutex<std::collections::BTreeSet<u64>> =
 // that could hold a borrow (the module's docs).
 #[cfg(feature = "cipher")]
 unsafe impl Send for Paged {}
-// SAFETY: as `Send`'s.
 #[cfg(feature = "cipher")]
 unsafe impl Sync for Paged {}
 
@@ -2085,6 +2111,9 @@ impl Paged {
                 ),
             )
         })?;
+        // SAFETY: the chunk is `BUSY` by this thread's hand, so nobody
+        // else writes it and nobody reads it; its bytes are inside the
+        // mapping.
         if guard_on() {
             let ps = page_size();
             let a = (c * CHUNK) / ps * ps;
@@ -2098,9 +2127,6 @@ impl Paged {
                 )
             };
         }
-        // SAFETY: the chunk's bytes are inside the mapping, writable since
-        // the call above or from the start, and the chunk is `BUSY` by this
-        // thread's hand, so nobody else writes it and nobody reads it.
         let dst = unsafe { std::slice::from_raw_parts_mut(self.base.add(c * CHUNK), n) };
         back.open_chunk(c, stored, dst, &self.label)
     }
@@ -4192,7 +4218,10 @@ mod loom_models {
 
     fn model(f: impl Fn() + Sync + Send + 'static) {
         let mut b = loom::model::Builder::new();
-        b.preemption_bound = Some(2);
+        // A red input's smaller bound first, as in `db::loom_models`.
+        let most = std::env::var("SUPDB_LOOM_PREEMPTIONS").ok();
+        let most = most.map_or(2, |m| m.parse().expect("a count"));
+        b.preemption_bound = Some(most.min(2));
         b.max_branches = 100_000;
         b.check(f);
     }
@@ -4512,6 +4541,7 @@ mod tests {
     }
 
     /// Whether the kernel has `vm_flag` on the mapping that holds `at`.
+    #[cfg(not(supdb_emulated))]
     fn has_flag(at: *const u8, vm_flag: &str) -> bool {
         let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
         let mut inside = false;
@@ -6240,6 +6270,7 @@ mod tests {
     }
 
     /// The flags `smaps` gives the mapping that holds `at`.
+    #[cfg(not(supdb_emulated))]
     fn flags_at(at: usize) -> Vec<String> {
         let text = std::fs::read_to_string("/proc/self/smaps").unwrap();
         let mut inside = false;

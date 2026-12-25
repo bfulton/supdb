@@ -1,7 +1,7 @@
 //! The long passes (`bench long`): a workload of the suite run for minutes
 //! where a row's cells last a tenth of a second, and read by the second
 //! (`line`). They are for what a cell cannot show: the seconds an engine
-//! stalls in, the merges it owes when the clock stops, and the layout
+//! stalls in, the merges it owes when the clock stops, and the controller's
 //! switches of `supdb`, which come a minute apart at the least.
 //!
 //! The four workloads are the suite's own loops, keys and draws:
@@ -24,12 +24,12 @@
 //! more (`Engine::rest`), and what the device wrote for that is the bytes
 //! owed.
 
-use crate::bound::Bound;
+use crate::bound::{self, Bound, BoundStat};
 use crate::engines::{self, Batch, Engine};
 use crate::env::{self, DeviceWrites};
 use crate::line::{Line, Timed};
 use crate::row::{Guarantee, MachineInfo};
-use crate::run::{self, Plan};
+use crate::run::{self, PhaseTrace, Plan};
 use crate::workload::{KeyDist, KeyGen, KeyMap, KeyShape, Payload};
 use crate::{cut, moves, ycsb, Scale};
 use serde::{Deserialize, Serialize};
@@ -46,12 +46,20 @@ pub const WORKLOADS: [&str; 5] = [MIX_A, MIX_E, UPDATES, YCSB_A, moves::MOVES];
 
 /// The arms of a sitting: the engine and its comparators as the suite
 /// groups them, a durable commit and then FASTER's promise, in memory and
-/// under a limit.
-pub const ARMS: [&str; 5] = ["supdb", "lmdb", "rocksdb-tuned", "supdb-held", "faster"];
+/// under a limit. RocksDB's in memory is the one that stands for it there
+/// (`cells::rocksdb_in`), and under a limit the compressed one: what the
+/// device holds is what a read costs there.
+pub const ARMS: [&str; 5] = [
+    "supdb",
+    "lmdb",
+    "rocksdb-tuned-memtable",
+    "supdb-heldnoframes",
+    "faster",
+];
 pub const LIMITED_ARMS: [&str; 5] = [
     "supdb",
     "lmdb-nordahead",
-    "rocksdb-tuned",
+    "rocksdb-tuned-lz4",
     "supdb-heldpart",
     "faster",
 ];
@@ -112,8 +120,11 @@ impl LongRow {
                 format!("one read in {} timed", r.every),
             ]
         };
-        match of(self).iter().zip(&of(other)).find(|(a, b)| a != b) {
-            Some((a, b)) => Err(format!("the row is of {a} and this sitting of {b}")),
+        if let Some((a, b)) = of(self).iter().zip(&of(other)).find(|(a, b)| a != b) {
+            return Err(format!("the row is of {a} and this sitting of {b}"));
+        }
+        match crate::ledger::other_disk(&self.machine, &other.machine) {
+            Some(why) => Err(format!("the row's {why}")),
             None => Ok(()),
         }
     }
@@ -127,7 +138,8 @@ pub struct LongRun {
     /// Which run of the arm and the workload this is, from one.
     pub run: u32,
     pub utc: String,
-    /// The run was killed by its limit, and holds no line.
+    /// The run was killed by its limit. It holds no line, but for one killed
+    /// as its engine settled, whose line is whole and held to nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub killed: bool,
     /// The seconds the killed run's pass had gone on, by the clock of the
@@ -135,12 +147,45 @@ pub struct LongRun {
     /// its load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub killed_after: Option<f64>,
+    /// What the killed run last finished: `LOADED`, `READ_THROUGH`, a phase of
+    /// `moves`, or `PASSED`, whose line it then left behind it. None in its
+    /// load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killed_past: Option<String>,
+    /// What the killed run's group held as it was last seen alive, `LOOK` or
+    /// so before it died; none with no limit, or where it was not seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killed_holding: Option<Held>,
     pub line: Line,
     /// The times the store was read through before the pass, outside the
     /// clock (`run::rewarm`): one before a mix, as the suite's are.
     #[serde(default)]
     pub rewarms: u32,
     pub end: End,
+    /// What the groups above the run's own had left as it began, where one of
+    /// them has a limit (`Bound::room_above`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_above: Option<u64>,
+}
+
+/// The bytes a run's group held: the process's own, the page cache of its
+/// files, and the shared memory, which is where a store under a cipher keeps
+/// the files it is writing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub own: u64,
+    pub cache: u64,
+    pub shared: u64,
+}
+
+impl Held {
+    fn of(s: BoundStat) -> Held {
+        Held {
+            own: s.rss,
+            cache: s.cache,
+            shared: s.shmem,
+        }
+    }
 }
 
 /// The end of a run: the device's count at the pass's start, once the
@@ -220,6 +265,27 @@ pub fn cannot(arm: &str, workload: &str, row: &LongRow, limit: Option<u64>) -> O
     engines::not_built(arm).map(String::from)
 }
 
+/// Why `arm` is not run though it could be: its commits survive what FASTER's
+/// do and FASTER, which it is asked for beside, runs no such pass, so its rate
+/// would stand by those of arms that promise more.
+fn alone(
+    arm: &str,
+    arms: &[String],
+    workload: &str,
+    row: &LongRow,
+    limit: Option<u64>,
+) -> Option<String> {
+    let of_faster = |a: &str| a.starts_with("faster");
+    if of_faster(arm) || engines::guarantee(arm) != Some(Guarantee::Memory) {
+        return None;
+    }
+    let mut beside = arms.iter().filter(|a| of_faster(a)).peekable();
+    beside.peek()?;
+    beside
+        .all(|f| cannot(f, workload, row, limit).is_some())
+        .then(|| "a commit of its survives what FASTER's does, and FASTER does not run here".into())
+}
+
 /// Runs `arms` over `workloads` until `row` has `runs` of each, each a
 /// process of its own, adding each to `row` and writing it at `path` as it
 /// ends, so a sitting that was cut is taken up by the next. The arms take
@@ -232,13 +298,16 @@ pub fn sitting(
     runs: u32,
     bound: Option<&Bound>,
 ) -> Result<(), String> {
-    let root = std::env::temp_dir().join(format!("supdb-bench-long-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("supdb-bench-{}-long", std::process::id()));
     std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     let mut plan = Plan::new(Scale::Full, arms.to_vec(), row.size, row.machine.cpus);
     plan.keys = row.keys;
     plan.value_size = row.value_size;
     plan.compress = row.compress;
     let made = (|| {
+        // An arm this build is without is named in the row (`cannot`).
+        let built = arms.iter().filter(|a| engines::not_built(a).is_none());
+        engines::check_matched(&built.cloned().collect::<Vec<_>>(), &root)?;
         row.idle_bytes.extend(idle_bytes(&root, IDLE_SECS)?);
         let mut n = 0;
         for turn in 0..runs {
@@ -253,7 +322,8 @@ pub fn sitting(
                         continue;
                     }
                     let limit = bound.map(Bound::limit);
-                    if let Some(why) = cannot(arm, workload, row, limit) {
+                    let why = cannot(arm, workload, row, limit);
+                    if let Some(why) = why.or_else(|| alone(arm, arms, workload, row, limit)) {
                         let out = (arm.clone(), workload.clone(), why);
                         if !row.left_out.contains(&out) {
                             eprintln!("bench long: {arm} runs no {workload}: {}", out.2);
@@ -275,6 +345,11 @@ pub fn sitting(
                     };
                     let one = in_child(spec, bound, n)?;
                     eprintln!("bench long: {}", said(&one));
+                    if let Some(note) =
+                        run::room_note(arm, row.size, one.run as usize, one.room_above, limit)
+                    {
+                        eprintln!("bench long: {note}");
+                    }
                     row.runs.push(one);
                     write(row, path)?;
                 }
@@ -343,10 +418,28 @@ fn said(r: &LongRun) -> String {
 
 /// How a killed run ended, in words.
 pub fn death(r: &LongRun) -> String {
-    match r.killed_after {
-        Some(s) => format!("killed under its limit after {s:.0} s"),
-        None => "killed under its limit in its load".into(),
-    }
+    let held = r.killed_holding.map_or(String::new(), |h| {
+        let shared = match h.shared >> 20 {
+            0 => String::new(),
+            mb => format!(" and {mb} of shared memory"),
+        };
+        format!(
+            ", last seen holding {} MiB of its own and {} of page cache{shared}",
+            h.own >> 20,
+            h.cache >> 20
+        )
+    });
+    let when = match (r.killed_past.as_deref(), r.killed_after) {
+        (Some(PASSED), _) => "as its engine settled, its pass done".into(),
+        (Some(LOADED), None) => "after its load".into(),
+        (Some(READ_THROUGH), None) => "after its store was read through".into(),
+        (Some(what), Some(s)) if ![LOADED, READ_THROUGH].contains(&what) => {
+            format!("{s:.0} s in, past {what}")
+        }
+        (_, Some(s)) => format!("after {s:.0} s"),
+        (_, None) => "in its load".into(),
+    };
+    format!("killed under its limit {when}{held}")
 }
 
 /// A line's own summary, derived whenever it is read and never kept.
@@ -393,12 +486,46 @@ impl Whole {
     }
 }
 
+/// What a run's process has finished, as it leaves word of it
+/// (`run::PhaseTrace`), beside the phases of `moves` by their names.
+const LOADED: &str = "load";
+const READ_THROUGH: &str = "read-through";
+const PASSED: &str = "pass";
+
+/// Between two looks at a run's process, each of which reads its group's
+/// memory.
+const LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Waits for `child` to end: its status, and what `group` held at the last
+/// look that found it alive and no kill counted. A reading once it is dead is
+/// of a group its bytes have left.
+fn ended(
+    child: &mut std::process::Child,
+    group: Option<&Bound>,
+    before: Option<u64>,
+) -> std::io::Result<(std::process::ExitStatus, Option<Held>)> {
+    let mut held = None;
+    loop {
+        let now = group.and_then(|g| g.stat().ok()).map(Held::of);
+        let dying = group.and_then(Bound::memory_kills) != before;
+        if let Some(status) = child.try_wait()? {
+            return Ok((status, held));
+        }
+        // A process that has yet to join its group holds nothing in it.
+        if !dying && now.is_some_and(|h| h.own > 0) {
+            held = now;
+        }
+        std::thread::sleep(LOOK);
+    }
+}
+
 fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, String> {
     let group = match bound {
         Some(b) => Some(b.pass(n).map_err(|e| format!("the run's group: {e}"))?),
         None => None,
     };
     spec.plan.bound = group.as_ref().map(|g| g.bound());
+    let room_above = spec.plan.bound.as_ref().and_then(Bound::room_above);
     let file = spec.out.with_extension("spec");
     let text = serde_json::to_vec(&spec).map_err(|e| format!("the run's spec: {e}"))?;
     std::fs::write(&file, text).map_err(|e| format!("the run's spec: {e}"))?;
@@ -410,15 +537,24 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
     if let Some(g) = &group {
         g.join_before_exec(&mut cmd);
     }
-    let status = cmd
-        .status()
-        .map_err(|e| format!("spawning the run's process: {e}"))?;
+    let limited = spec.plan.bound.as_ref();
+    let kills = limited.and_then(Bound::memory_kills);
+    let mut child = (cmd.spawn()).map_err(|e| format!("spawning the run's process: {e}"))?;
+    let (status, held) = ended(&mut child, limited, kills)
+        .map_err(|e| format!("waiting for the run's process: {e}"))?;
     let began = std::fs::metadata(began(&spec.dir)).and_then(|m| m.modified());
     let killed_after = (began.ok()).and_then(|t| Some(t.elapsed().ok()?.as_secs_f64()));
     let _ = std::fs::remove_dir_all(&spec.dir);
+    let mark = PhaseTrace::take(&spec.dir);
     if !status.success() {
         use std::os::unix::process::ExitStatusExt as _;
-        if status.signal() == Some(9) && bound.is_some() {
+        // The seam's kill stands for the limit's, with a limit or none.
+        let seam = std::env::var_os(run::KILL_AFTER).is_some();
+        let limit = limited.is_some_and(|g| bound::for_memory(kills, g.memory_kills()));
+        if status.signal() == Some(9) && (limit || seam) {
+            // The line, where the pass had ended.
+            let line = std::fs::read_to_string(&spec.out).ok();
+            let line = line.and_then(|t| serde_json::from_str::<LongRun>(&t).ok());
             return Ok(LongRun {
                 arm: spec.arm,
                 workload: spec.workload,
@@ -426,9 +562,12 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
                 utc: crate::row::utc_now(),
                 killed: true,
                 killed_after,
-                rewarms: 0,
-                line: Line::default(),
+                killed_past: mark.map(|m| m.phase),
+                killed_holding: held,
+                rewarms: line.as_ref().map_or(0, |r| r.rewarms),
+                line: line.map(|r| r.line).unwrap_or_default(),
                 end: End::default(),
+                room_above,
             });
         }
         return Err(format!(
@@ -437,7 +576,8 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
         ));
     }
     let text = std::fs::read_to_string(&spec.out).map_err(|e| format!("the run's result: {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("the run's result: {e}"))
+    let one = serde_json::from_str(&text).map_err(|e| format!("the run's result: {e}"))?;
+    Ok(LongRun { room_above, ..one })
 }
 
 /// The file a run's process makes as its pass begins, beside its store.
@@ -449,8 +589,12 @@ fn began(store: &Path) -> PathBuf {
 pub fn child(file: &Path) -> Result<(), String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let spec: Spec = serde_json::from_str(&text).map_err(|e| format!("the run's spec: {e}"))?;
-    let one = one(&spec)?;
-    let text = serde_json::to_vec(&one).map_err(|e| format!("the run's result: {e}"))?;
+    leave(&one(&spec)?, &spec)
+}
+
+/// The run as it stands, for the process that started this one.
+fn leave(r: &LongRun, spec: &Spec) -> Result<(), String> {
+    let text = serde_json::to_vec(r).map_err(|e| format!("the run's result: {e}"))?;
     std::fs::write(&spec.out, text).map_err(|e| format!("{}: {e}", spec.out.display()))
 }
 
@@ -476,10 +620,17 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
         utc: crate::row::utc_now(),
         killed: false,
         killed_after: None,
+        killed_past: None,
+        killed_holding: None,
         rewarms: 0,
         line: Line::default(),
         end: End::default(),
+        room_above: None,
     };
+    let seam = std::env::var(run::KILL_AFTER).ok();
+    let trace = || PhaseTrace::new(&spec.dir, arm, spec.run as usize, seam.as_deref());
+    let group = spec.plan.bound.as_ref();
+    let past = |what: &str| trace().mark(what.into(), group);
     let device = DeviceWrites::of(&spec.dir);
     let written = || device.as_ref().and_then(DeviceWrites::written_bytes);
     let begins = || std::fs::write(began(&spec.dir), "").map_err(|e| format!("its mark: {e}"));
@@ -487,10 +638,12 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
     let made = if spec.workload == YCSB_A {
         let mix = &ycsb::STORES[0][0];
         ycsb::Store::load(e, arm, size, spec.plan.batch, &payload)?;
+        past(LOADED);
         env::sync_filesystem(&spec.dir)?;
         done.end.device_start = written();
         begins()?;
-        let mut timed = Timed::begin(e, &spec.dir, DISK_FLOOR, spec.secs, spec.every);
+        let timed = Timed::begin(e, &spec.dir, DISK_FLOOR, spec.secs, spec.every);
+        let mut timed = timed.watching(group, trace());
         let mut s = ycsb::Store::over(&mut timed, arm, size, &payload);
         let ran = s.run(mix, 0, spec.secs, spec.secs)?;
         done.line = lasted(timed, ran.secs, spec.secs);
@@ -498,10 +651,13 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
     } else {
         if spec.workload == moves::MOVES {
             moves::load(e, arm, size, &spec.plan, &payload)?;
+            past(LOADED);
         } else {
             load(e, size, &spec.plan, &payload)?;
             run::zpages_refusal(arm, size, run::ZStage::Loaded, e.zpages_state())?;
+            past(LOADED);
             done.rewarms = run::rewarm(e, arm, size, &km, &spec.plan)?;
+            past(READ_THROUGH);
         }
         env::sync_filesystem(&spec.dir)?;
         done.end.device_start = written();
@@ -510,7 +666,8 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
             _ => spec.secs,
         };
         begins()?;
-        let mut timed = Timed::begin(e, &spec.dir, DISK_FLOOR, whole, spec.every);
+        let timed = Timed::begin(e, &spec.dir, DISK_FLOOR, whole, spec.every);
+        let mut timed = timed.watching(group, trace());
         if spec.workload == moves::MOVES {
             let made = moves::run(&mut timed, size, &km, spec.secs, &payload)?;
             done.line = timed.finish();
@@ -521,6 +678,8 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
             made
         }
     };
+    leave(&done, spec)?;
+    past(PASSED);
     in_service(e)?;
     end(e, &spec.dir, &written, &mut done.end)?;
     did_its_work(&done, made, spec)?;
@@ -722,7 +881,12 @@ fn did_its_work(r: &LongRun, made: u64, spec: &Spec) -> Result<(), String> {
         ));
     }
     let asked = if moving {
-        moves::did(l, spec.size, spec.secs).and_then(|()| moves::served(l, &r.arm))
+        moves::did(l, spec.size, spec.secs)
+            .and_then(|()| moves::served(l, &r.arm))
+            .and_then(|()| match spec.plan.bound {
+                Some(_) => moves::in_state(l),
+                None => Ok(()),
+            })
     } else {
         asked_for(l, &r.workload)
     };
@@ -791,6 +955,8 @@ pub(crate) mod tests {
             utc: "20261223T000000Z".into(),
             killed: false,
             killed_after: None,
+            killed_past: None,
+            killed_holding: None,
             line: Line {
                 ops: ops.to_vec(),
                 slowest_us: vec![1.0; ops.len()],
@@ -804,6 +970,7 @@ pub(crate) mod tests {
             },
             rewarms: 1,
             end: End::default(),
+            room_above: None,
         }
     }
 
@@ -846,6 +1013,62 @@ pub(crate) mod tests {
             idle_bytes: Vec::new(),
             left_out: Vec::new(),
         }
+    }
+
+    /// An arm of FASTER's promise is run beside FASTER or not at all, unless it
+    /// is asked for without it.
+    #[test]
+    fn an_arm_of_fasters_promise_is_not_left_alone() {
+        let row = row_of(Vec::new());
+        let arms = |of: &[&str]| of.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let why = |arm, of: &[&str], w| alone(arm, &arms(of), w, &row, None);
+        let both = ["supdb", "supdb-heldpart", "faster"];
+        assert!(why("supdb-heldpart", &both, MIX_E).is_some());
+        assert_eq!(why("supdb", &both, MIX_E), None);
+        assert_eq!(why("supdb-heldpart", &both[..2], MIX_E), None);
+        #[cfg(faster)]
+        assert_eq!(why("supdb-heldpart", &both, MIX_A), None);
+    }
+
+    /// A kill is said by what the run had finished and what it held.
+    #[test]
+    fn a_kill_is_said_by_what_was_done() {
+        let of = |past: Option<&str>, after| {
+            let mut r = run_of("supdb", MIX_A, 1, &[]);
+            (r.killed, r.killed_after) = (true, after);
+            r.killed_past = past.map(String::from);
+            death(&r)
+        };
+        let said = |what: &str| format!("killed under its limit {what}");
+        assert_eq!(of(None, None), said("in its load"));
+        assert_eq!(of(Some(LOADED), None), said("after its load"));
+        assert_eq!(of(Some(READ_THROUGH), Some(3.2)), said("after 3 s"));
+        assert_eq!(of(Some("grow"), Some(9.0)), said("9 s in, past grow"));
+        let settling = said("as its engine settled, its pass done");
+        assert_eq!(of(Some(PASSED), Some(9.0)), settling);
+        assert_eq!(
+            of(Some(READ_THROUGH), None),
+            said("after its store was read through")
+        );
+        let read = Held::of(BoundStat {
+            rss: 1,
+            cache: 2,
+            shmem: 3,
+            ..Default::default()
+        });
+        assert_eq!((read.own, read.cache, read.shared), (1, 2, 3));
+        // What it held, and the shared memory where there was any.
+        let mut r = run_of("supdb", MIX_A, 1, &[]);
+        let mib = |own: u64, cache: u64, shared: u64| Held {
+            own: own << 20,
+            cache: cache << 20,
+            shared: shared << 20,
+        };
+        r.killed_holding = Some(mib(3, 4, 0));
+        let held = "last seen holding 3 MiB of its own and 4 of page cache";
+        assert_eq!(death(&r), said(&format!("in its load, {held}")));
+        r.killed_holding = Some(mib(3, 4, 5));
+        assert!(death(&r).ends_with(&format!("{held} and 5 of shared memory")));
     }
 
     fn spec_of(r: &LongRun, secs: f64) -> Spec {
@@ -1256,10 +1479,12 @@ pub(crate) mod tests {
     /// thing.
     #[test]
     fn a_row_takes_only_runs_of_its_own_shape() {
-        let row = row_of(Vec::new());
+        let mut row = row_of(Vec::new());
+        row.machine.device = Some("one".into());
+        row.machine.filesystem = Some("one".into());
         assert_eq!(row.takes(&row.clone()), Ok(()));
         type Moves = fn(&mut LongRow);
-        let moves: [Moves; 9] = [
+        let moves: [Moves; 11] = [
             |r| r.sha = "f".into(),
             |r| r.build = "f".into(),
             |r| r.size += 1,
@@ -1269,6 +1494,8 @@ pub(crate) mod tests {
             |r| r.secs += 1.0,
             |r| r.every += 1,
             |r| r.machine.mem_limit_bytes = Some(1 << 28),
+            |r| r.machine.device = Some("another".into()),
+            |r| r.machine.filesystem = Some("another".into()),
         ];
         for (i, m) in moves.iter().enumerate() {
             let mut other = row.clone();

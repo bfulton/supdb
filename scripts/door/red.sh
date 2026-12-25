@@ -69,9 +69,6 @@ std::io::copy	    { let (mut a, mut b) = (std::io::empty(), std::io::sink()); le
 EOF
 
 # The anchor: a function compiled on every target.
-# The lines carry no reason for their `unsafe`, which the library asks of
-# its own.
-sed -i '/undocumented_unsafe_blocks/d' "$copy/src/lib.rs" || fail "sed"
 file="$copy/src/db/zfile.rs"
 anchor='fn drop_written(file: &super::vault::File) -> Result<()> {'
 n=$(grep -cF "$anchor" "$file")

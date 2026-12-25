@@ -53,6 +53,7 @@ pub(crate) fn style(arm: &str) -> (&'static str, &'static str) {
         "rocksdb-tuned" | "rocksdb-tuned-nosync" | "rocksdb-nosync" => (GREEN, "2,3"),
         "rocksdb-tuned-lz4" => (GREEN, "7,3,2,3"),
         "rocksdb-tuned-smallbuffers" | "rocksdb-tuned-nosync-smallbuffers" => (GREEN, "5,2,1,2"),
+        "rocksdb-tuned-memtable" | "rocksdb-tuned-nosync-memtable" => (GREEN, "9,2"),
         "rocksdb-tuned-lz4-block4k" => (GREEN, "1,3"),
         "rocksdb-plain" => (GREEN, "7,3"),
         "faster" => (MAGENTA, "7,3"),
@@ -101,6 +102,8 @@ pub(crate) fn pretty(arm: &str) -> &'static str {
         "rocksdb-tuned" => "RocksDB",
         "rocksdb-tuned-nosync" => "RocksDB (nosync)",
         "rocksdb-tuned-lz4" => "RocksDB (LZ4)",
+        "rocksdb-tuned-memtable" => "RocksDB (memtable kept)",
+        "rocksdb-tuned-nosync-memtable" => "RocksDB (memtable kept, nosync)",
         "rocksdb-tuned-smallbuffers" => "RocksDB (small write buffers)",
         "rocksdb-tuned-nosync-smallbuffers" => "RocksDB (small write buffers, nosync)",
         "rocksdb-tuned-lz4-block4k" => "RocksDB (LZ4, 4 KiB blocks)",
@@ -494,8 +497,10 @@ pub(crate) fn newest_rows(
 /// (`render_overview`).
 pub const OVERVIEW_FIGURE: &str = "overview";
 
-/// The overview's arms, in the order its key names them.
-const OVERVIEW_ARMS: [&str; 3] = ["supdb", "lmdb", "rocksdb-tuned"];
+/// The overview's arms of a row, in the order its key names them.
+fn overview_arms(row: &Row) -> [&'static str; 3] {
+    ["supdb", "lmdb", crate::cells::rocksdb_in(row)[0].0]
+}
 
 /// The overview's panels but its mixes: workload, quantity and words. The
 /// mixes stand before the last.
@@ -547,7 +552,8 @@ fn overview_panels((family, name): (&str, &str)) -> Vec<(String, String, String)
 /// Small multiples of the durable engines over the ladder, from the newest
 /// row of the suite's shape that holds every panel for every arm over the
 /// scale's whole ladder, into `LATEST`, and from the newest such row of ids
-/// into `LATEST_IDS`: one panel a workload, one machine, one sitting.
+/// into `LATEST_IDS`: one panel a workload, one machine, and the sittings said
+/// where there was more than one.
 /// Nothing where no row holds it.
 fn render_overview(runs: &Path, scale: Scale, out: &Path) -> io::Result<Vec<Rendered>> {
     let Ok(rd) = std::fs::read_dir(runs.join(scale.as_str())) else {
@@ -607,6 +613,7 @@ fn overview(row: &Row) -> Option<String> {
 /// The overview with its mixes of one family.
 fn overview_of(row: &Row, family: (&str, &str)) -> Option<String> {
     let of = overview_panels(family);
+    let arms = overview_arms(row);
     let (comparisons, _) = comparisons(row, &[]);
     let mut panels: Vec<Vec<&Curve>> = Vec::new();
     for (workload, quantity, _) in &of {
@@ -615,8 +622,7 @@ fn overview_of(row: &Row, family: (&str, &str)) -> Option<String> {
                 && c.guarantee == Guarantee::Durable
         })?;
         panels.push(
-            OVERVIEW_ARMS
-                .iter()
+            arms.iter()
                 .map(|a| c.curves.iter().find(|k| k.arm == *a))
                 .collect::<Option<_>>()?,
         );
@@ -649,7 +655,7 @@ fn overview_of(row: &Row, family: (&str, &str)) -> Option<String> {
     );
     // The key: a stroke as each curve has it, and the engine's name.
     let mut kx = 12.0;
-    for arm in OVERVIEW_ARMS {
+    for arm in arms {
         let (col, dash) = style(arm);
         let _ = writeln!(
             s,
@@ -658,7 +664,11 @@ fn overview_of(row: &Row, family: (&str, &str)) -> Option<String> {
             kx + 30.0,
             dash_attr(dash),
             kx + 37.0,
-            if arm == "supdb" { "Supdb" } else { pretty(arm) }
+            match arm {
+                "supdb" => "Supdb",
+                "lmdb" => "LMDB",
+                _ => "RocksDB",
+            }
         );
         kx += 118.0;
     }
@@ -678,12 +688,16 @@ fn overview_of(row: &Row, family: (&str, &str)) -> Option<String> {
             }
         )),
         esc(&format!(
-            "{} · {} · {}-{}-{}",
+            "{} · {} · {}-{}-{}{}",
             row.class(),
             &row.sha[..row.sha.len().min(7)],
             &row.utc[..4],
             &row.utc[4..6],
-            &row.utc[6..8]
+            &row.utc[6..8],
+            match row.resumptions.len() {
+                0 => String::new(),
+                n => format!(" · {} sittings, each round of one", n + 1),
+            }
         ))
     );
     let (lx0, lx1) = ((smin as f64).log10(), (smax as f64).log10());
@@ -796,8 +810,8 @@ fn store_to_bound(r: &Row, size: u64) -> f64 {
 /// two rows may be of two machines, into
 /// `out/<class without the bound>/`. The newest suite-shaped set's figure
 /// takes a copy under `LATEST`, and the same machine's rows of values that
-/// do not compress (`/c0`) theirs beside it, suffixed `-c0`, so the README
-/// embeds both by a path that survives a change of host. A row the bound
+/// do not compress (`/c0`) theirs beside it, suffixed `-c0`, so bench/DESIGN.md
+/// embeds the first by a path that survives a change of host. A row the bound
 /// killed an arm in (`runs/killed/`) is read as the others are: its arms
 /// that ran are points, and each kill is drawn at its ratio, marked and
 /// named, so the figure never drops the point that most needs reading.
@@ -970,17 +984,29 @@ fn ratio_figure(
             .and_then(|(_, p)| p.iter().find(|a| (a.ratio - xmax).abs() < 1e-9))
             .map(|a| a.point.reps())
     };
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     if let Some(m) = at("supdb") {
-        for comp in ["lmdb-nordahead", "rocksdb-tuned"] {
+        // Each comparator drawn that stands for its engine, in their order.
+        let drawn = |c: &&&str| curves.iter().any(|(a, _)| a == **c);
+        for comp in (crate::cells::COMPARATORS.iter())
+            .filter(|c| (drawn_rows.iter()).any(|r| crate::cells::stands_for_engine(r, c)))
+            .filter(drawn)
+        {
             // A rate, and the cell's verdict by the one rule.
             let Some(standing) = at(comp).and_then(|c| standing("reads_per_s", m, c)) else {
                 continue;
             };
-            parts.push(match said(&standing, pretty(comp)) {
+            let part = match said(&standing, pretty(comp)) {
                 Some((Verdict::Level, name)) => format!("level with {name}"),
                 Some((_, phrase)) => phrase,
                 None => continue,
+            };
+            // The word once, where one after another is ahead: three of them
+            // with it are wider than the figure.
+            let again = " ahead of ";
+            parts.push(match parts.last() {
+                Some(p) if p.contains(again) || p.contains("× of ") => part.replace(again, " of "),
+                _ => part,
             });
         }
     }
@@ -1041,19 +1067,40 @@ fn ratio_figure(
         s,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" font-family="{FONT}" fill="{INK}">
 <rect width="{W}" height="{H}" fill="white"/>
-<text x="{LEFT}" y="28" font-size="15" font-weight="600">{}</text>
+<text x="{LEFT}" y="28" font-size="{}" font-weight="600">{}</text>
 <text x="{LEFT}" y="47" font-size="12">{}</text>
 <text x="{}" y="64" font-size="11" fill="{MUTED}">{}</text>"#,
+        if title.chars().count() > 90 { 13 } else { 15 },
         esc(&title),
         esc(context),
         LEFT - 62.0,
         esc(&provenance)
     );
+    let mut notes = Vec::new();
     if rows > 1 {
+        notes.push(
+            "A line joins the sizes of one row; two rows may be of two machines of the class."
+                .to_string(),
+        );
+    }
+    let sittings: Vec<usize> = drawn_rows.iter().map(|r| r.resumptions.len() + 1).collect();
+    let most = sittings.iter().max().copied().unwrap_or(1);
+    if most > 1 {
+        notes.push(format!(
+            "A row is of {} sittings, each round of one.",
+            if sittings.iter().all(|n| *n == most) {
+                most.to_string()
+            } else {
+                format!("up to {most}")
+            }
+        ));
+    }
+    if !notes.is_empty() {
         let _ = writeln!(
             s,
-            r#"<text x="{LEFT}" y="{}" font-size="11" fill="{MUTED}">A line joins the sizes of one row; two rows may be of two machines of the class.</text>"#,
-            TOP - 8.0
+            r#"<text x="{LEFT}" y="{}" font-size="11" fill="{MUTED}">{}</text>"#,
+            TOP - 8.0,
+            esc(&notes.join(" "))
         );
     }
     let _ = writeln!(
@@ -1855,6 +1902,7 @@ fn message(
             let what = match (what, point) {
                 ("cache", "mix") => "page cache of its files at its most across",
                 ("cache", _) => "page cache of its files after",
+                ("shmem", _) => "bytes of memory files after",
                 _ => "anonymous bytes at their peak across",
             };
             let phase = match point {
@@ -2251,6 +2299,7 @@ mod tests {
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
+                min_pass_secs: None,
                 resumptions: vec![],
                 keys: Default::default(),
                 value_size: crate::run::VALUE_SIZE,
@@ -2258,8 +2307,10 @@ mod tests {
                 build: String::new(),
                 left_out: Vec::new(),
                 opened: Vec::new(),
+                asked: None,
                 commits: Default::default(),
                 fresh_process: None,
+                rocksdb_keeps: false,
                 measurements: vec![m("supdb", 2.0e6), m("lmdb", 1.0e6)],
             }
         };
@@ -2377,12 +2428,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The figure of a bounded read against the store's ratio to its bound
-    /// is drawn from the rows of one machine and one shape under several
-    /// bounds at the newest row's commit, a point at each rung's records
-    /// over its row's bound, and takes a copy under `LATEST`, and one
-    /// suffixed `-c0` from the same machine's rows of values that do not
-    /// compress; a row of another commit is in neither.
     /// Every file under `dir`, at any depth.
     fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
         let mut out = Vec::new();
@@ -2398,6 +2443,12 @@ mod tests {
         out
     }
 
+    /// The figure of a bounded read against the store's ratio to its bound
+    /// is drawn from the rows of one machine and one shape under several
+    /// bounds at the newest row's commit, a point at each rung's records
+    /// over its row's bound, and takes a copy under `LATEST`, and one
+    /// suffixed `-c0` from the same machine's rows of values that do not
+    /// compress; a row of another commit is in neither.
     #[test]
     fn the_ratio_figure_is_drawn_from_one_commits_rows_under_several_bounds() {
         let root = std::env::temp_dir().join(format!("supdb-next-figratio-{}", std::process::id()));
@@ -2427,6 +2478,7 @@ mod tests {
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
+                min_pass_secs: None,
                 resumptions: vec![],
                 keys: Default::default(),
                 value_size: crate::run::VALUE_SIZE,
@@ -2434,8 +2486,10 @@ mod tests {
                 build: String::new(),
                 left_out: Vec::new(),
                 opened: Vec::new(),
+                asked: None,
                 commits: Default::default(),
                 fresh_process: None,
+                rocksdb_keeps: false,
                 measurements: vec![m("supdb", reads), m("lmdb-nordahead", reads / 2.0)],
             }
         };
@@ -2448,7 +2502,32 @@ mod tests {
             ("20260102T020000Z", "bbbbbbb", 553, 0.0, 2.0e5),
             ("20260102T030000Z", "bbbbbbb", 1106, 0.0, 4.0e5),
         ] {
-            row(utc, sha, mib, c, v).write(&runs).unwrap();
+            let mut r = row(utc, sha, mib, c, v);
+            // One row was taken up again.
+            if (mib, c) == (553, 0.5) && sha == "bbbbbbb" {
+                r.resumptions = vec![crate::row::Resumption {
+                    utc: utc.to_string(),
+                    size: 10_000_000,
+                    rep: 2,
+                    passes_kept: false,
+                    machine: None,
+                }];
+            }
+            // Every comparator, and one that prices a setting, in the figure
+            // of the values that do not compress.
+            for (arm, by) in [
+                ("rocksdb-tuned", 4.0),
+                ("rocksdb-tuned-lz4", 3.0),
+                ("rocksdb-tuned-lz4-block4k", 2.5),
+            ] {
+                if c == 0.0 {
+                    let mut m = r.measurements[0].clone();
+                    m.arm = arm.to_string();
+                    m.samples.iter_mut().for_each(|x| *x /= by);
+                    r.measurements.push(m);
+                }
+            }
+            r.write(&runs).unwrap();
         }
         // The divisors each row's audit records, and a buffered arm the
         // durable figure leaves out.
@@ -2474,6 +2553,7 @@ mod tests {
                 after_phase: None,
                 rss_bytes: None,
                 cache_bytes: None,
+                shared_bytes: None,
                 utc: utc.to_string(),
                 retaken: false,
                 memory: true,
@@ -2491,6 +2571,7 @@ mod tests {
             after_phase: Some("scan_2t".to_string()),
             rss_bytes: None,
             cache_bytes: None,
+            shared_bytes: None,
             utc: "20260102T050000Z".to_string(),
             retaken: false,
             memory: false,
@@ -2528,7 +2609,14 @@ mod tests {
         assert_eq!(text.matches("killed").count(), 2, "{text}");
         assert!(text.contains(">10×<"), "{text}");
         assert!(text.contains(">1×<") && text.contains(">2×<"), "{text}");
-        assert!(std::fs::read_to_string(&c0).unwrap().contains("/c0"));
+        let c0 = std::fs::read_to_string(&c0).unwrap();
+        assert!(c0.contains("/c0"));
+        assert!(text.contains("A row is of up to 2 sittings"), "{text}");
+        assert!(!c0.contains("sittings"), "{c0}");
+        // The title names each comparator that stands for its engine.
+        let title = "supdb reads 2.0× ahead of LMDB (no readahead), 4.0× of RocksDB, \
+                     3.0× of RocksDB (LZ4)<";
+        assert!(c0.contains(title), "{c0}");
         // Another size under a bound that has a row, in a row of its own: both
         // are drawn. The row that holds both sizes is newer than either, and
         // joins them.
@@ -2624,6 +2712,7 @@ mod tests {
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
+                min_pass_secs: None,
                 resumptions: vec![],
                 keys: Default::default(),
                 value_size: crate::run::VALUE_SIZE,
@@ -2631,8 +2720,10 @@ mod tests {
                 build: String::new(),
                 left_out: Vec::new(),
                 opened: Vec::new(),
+                asked: None,
                 commits: Default::default(),
                 fresh_process: None,
+                rocksdb_keeps: false,
                 measurements,
             }
         };
@@ -2683,11 +2774,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The memory guarantee's figures are the pair's: drawn where the held
-    /// arm and FASTER both have the cell, with the engine's arm as "supdb"
-    /// in the headline and FASTER named, and not drawn where one of them
-    /// stands alone -- the held arm's scans, and every cell of a row from
-    /// before the held arm.
     #[test]
     fn a_tail_is_drawn_only_where_its_count_holds_its_quantile() {
         let root = std::env::temp_dir().join(format!("supdb-next-figtail-{}", std::process::id()));
@@ -2738,6 +2824,7 @@ mod tests {
             cold_refused: vec![],
             cut: vec![],
             pass_limit_secs: None,
+            min_pass_secs: None,
             resumptions: vec![],
             keys: Default::default(),
             value_size: crate::run::VALUE_SIZE,
@@ -2745,8 +2832,10 @@ mod tests {
             build: String::new(),
             left_out: Vec::new(),
             opened: Vec::new(),
+            asked: None,
             commits: Default::default(),
             fresh_process: None,
+            rocksdb_keeps: false,
             measurements: ms,
         };
         for q in &row.measurements {
@@ -2801,7 +2890,7 @@ mod tests {
             of.sort();
             of.dedup();
             for (workload, quantity, _) in &of {
-                for (i, arm) in OVERVIEW_ARMS.iter().enumerate() {
+                for (i, arm) in ["supdb", "lmdb", "rocksdb-tuned"].iter().enumerate() {
                     for size in [10_000, 30_000, 100_000] {
                         if leave == Some((workload.as_str(), *arm, size)) {
                             continue;
@@ -2830,6 +2919,7 @@ mod tests {
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
+                min_pass_secs: None,
                 resumptions: vec![],
                 keys: Default::default(),
                 value_size: crate::run::VALUE_SIZE,
@@ -2837,8 +2927,10 @@ mod tests {
                 build: String::new(),
                 left_out: Vec::new(),
                 opened: Vec::new(),
+                asked: None,
                 commits: Default::default(),
                 fresh_process: None,
+                rocksdb_keeps: false,
                 measurements: ms,
             }
         };
@@ -2850,6 +2942,17 @@ mod tests {
         // YCSB's name is its own workloads', and no mix's that commits a
         // hundred writes at a time.
         assert!(!svg.contains("YCSB"));
+        // The RocksDB drawn is the one that stands for it in the row.
+        let mut today = whole(None);
+        today.rocksdb_keeps = true;
+        today.machine.mem_limit_bytes = None;
+        assert!(overview(&today).is_none(), "no arm that keeps its memtable");
+        for m in &mut today.measurements {
+            if m.arm == "rocksdb-tuned" {
+                m.arm = "rocksdb-tuned-memtable".into();
+            }
+        }
+        assert!(overview(&today).unwrap().contains(">RocksDB</text>"));
         // And what a commit holds is said, as the row was run.
         assert!(svg.contains(": 1,000 new keys each in the loads, 100 updates in the mixes."));
         let mut one = whole(None);
@@ -2920,6 +3023,11 @@ mod tests {
         assert_eq!(before, ["supdb", "supdb-ingest", "supdb-heldnoframes"]);
     }
 
+    /// The memory guarantee's figures are the pair's: drawn where the held
+    /// arm and FASTER both have the cell, with the engine's arm as "supdb"
+    /// in the headline and FASTER named, and not drawn where one of them
+    /// stands alone -- the held arm's scans, and every cell of a row from
+    /// before the held arm.
     #[test]
     fn the_memory_groups_figures_are_the_pairs_and_no_arms_alone() {
         let root =
@@ -2950,6 +3058,7 @@ mod tests {
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
+                min_pass_secs: None,
                 resumptions: vec![],
                 keys: Default::default(),
                 value_size: crate::run::VALUE_SIZE,
@@ -2957,8 +3066,10 @@ mod tests {
                 build: String::new(),
                 left_out: Vec::new(),
                 opened: Vec::new(),
+                asked: None,
                 commits: Default::default(),
                 fresh_process: None,
+                rocksdb_keeps: false,
                 measurements,
             }
         };

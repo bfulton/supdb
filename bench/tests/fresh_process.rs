@@ -4,18 +4,26 @@
 //! rep after the warmup. The child is this crate's own binary, `bench
 //! one-pass SPEC`, so the test runs it as `run` does.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
+
+mod common;
+
+/// A cell's workload, arm, size and quantity.
+type Cell = (String, String, Option<u64>, String);
+
+/// A cell's workload, arm and quantity.
+fn parts(k: &Cell) -> (&str, &str, &str) {
+    (&k.0, &k.1, &k.3)
+}
 
 fn bench() -> Command {
     Command::new(env!("CARGO_BIN_EXE_bench"))
 }
 
-/// The row a run wrote under `out`: (workload, arm, size, quantity) to its
-/// sample count.
-fn row_keys(
-    out: &Path,
-) -> std::collections::BTreeMap<(String, String, Option<u64>, String), usize> {
+/// The row a run wrote under `out`, and the samples of each of its cells.
+fn row_keys(out: &Path) -> (serde_json::Value, BTreeMap<Cell, usize>) {
     let dir = out.join("quick");
     let mut rows: Vec<_> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("no rows under {}: {e}", dir.display()))
@@ -24,7 +32,7 @@ fn row_keys(
     assert_eq!(rows.len(), 1, "one row under {}: {rows:?}", dir.display());
     let text = std::fs::read_to_string(rows.remove(0)).unwrap();
     let row: serde_json::Value = serde_json::from_str(&text).unwrap();
-    row["measurements"]
+    let cells = row["measurements"]
         .as_array()
         .unwrap()
         .iter()
@@ -39,7 +47,8 @@ fn row_keys(
                 m["samples"].as_array().unwrap().len(),
             )
         })
-        .collect()
+        .collect();
+    (row, cells)
 }
 
 fn run_quick(out: &Path, mode: &str) {
@@ -63,8 +72,11 @@ fn a_pass_in_its_own_process_answers_the_row_the_pass_in_this_one_does() {
     let one = root.join("one");
     run_quick(&fresh, "--fresh-process");
     run_quick(&one, "--one-process");
-    let a = row_keys(&fresh);
-    let b = row_keys(&one);
+    let (of_a, mut a) = row_keys(&fresh);
+    let (of_b, mut b) = row_keys(&one);
+    // What a rep is without by the machine's doing, the row says.
+    common::count_said(&mut a, &of_a, &b, parts);
+    common::count_said(&mut b, &of_b, &a, parts);
     assert!(
         a.keys()
             .any(|(_, arm, size, _)| arm == "supdb" && *size == Some(10000)),
@@ -102,4 +114,18 @@ fn the_pass_command_without_its_spec_is_refused() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(2));
+}
+
+/// The run's number a duet gives both its sides is read before anything else
+/// is done (`duet::scatter`): one that is no number ends the binary there.
+#[test]
+fn a_duets_run_is_read_before_anything_is_done() {
+    let out = bench()
+        .arg("stamp")
+        .env("BENCH_DUET_RUN", "none")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("BENCH_DUET_RUN is a run's number"), "{said}");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
 }

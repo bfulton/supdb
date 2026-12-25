@@ -2,11 +2,11 @@
 
 [![main](https://github.com/bfulton/supdb/actions/workflows/main.yml/badge.svg?branch=main)](https://github.com/bfulton/supdb/actions/workflows/main.yml)
 
-Supdb is an embedded key-value storage engine for Rust: a log-structured merge-tree read through `mmap`, with one writer, any number of reader threads, snapshots, atomic batches, and a commit that is durable when it returns. A key holds one value or an ordered list of them. The engine picks its data layouts at run time, from what it measures.
+Supdb is an embedded key-value storage engine for Rust: a log-structured merge-tree read through `mmap`, with one writer, any number of reader threads, snapshots, atomic batches, and a commit that is durable when it returns. A key holds one value or an ordered list of them. The engine picks its data layouts at run time, from what it measures. It is for a program in which one thread writes, others read and scan much more, and the store is up to about the size of memory.
 
 <!-- printed: what it is worth -->
 
-In memory it answers point reads at 2.2x LMDB's rate, 8.7x RocksDB's and 1.2x FASTER's, and scans at 1.7x LMDB's and 16x RocksDB's. FASTER, which has no scans, is over 5% ahead of it on average in 3 of the 7 workloads [compared](#results). Once a store of [numbered keys](bench/README.md#what-the-readme-counts) is about as large as its memory limit, the layout it picks reads at 15x the rate of the one it started with, and scans at 17x. It pays in stored bytes, in [bytes written](docs/design.md#amplification) under random writes, in reopen time and in code.
+In memory, on average over 10K to 3M keys and 1 to 3 threads, it answers point reads at 2.2x LMDB's rate, 8.7x RocksDB's and 1.2x FASTER's (1.0x from 1M keys), and scans at 1.7x LMDB's and 16x RocksDB's. FASTER, which has no scans, is over 5% ahead of it on average in 5 of the 10 workloads [compared](#results). Once a store of [numbered keys](bench/README.md#what-the-readme-counts) is about as large as its memory limit, the layout it picks reads at 15x the rate of the one it started with, and scans at 17x. It pays in stored bytes, in [bytes written](docs/design.md#amplification) under random writes, in reopen time and in reads beside a writer.
 
 <!-- /printed -->
 
@@ -52,7 +52,9 @@ Look elsewhere, or read [the design](docs/design.md) first:
 - For many threads or several processes writing: a store has [one writer and one process](docs/design.md#the-data-model-and-the-api).
 - Where a restart must be quick: an open reads [every key section](docs/design.md#the-segment).
 - Where [disk space](docs/design.md#amplification) matters more than reads.
-- Where the tail of reads must hold on a store [several times the size of memory](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound).
+- Where a store is several times the size of memory: point reads there are [level with LMDB's](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound), and their tail is longer.
+- For readers beside a steady writer: FASTER [reads faster](#results) in memory, and LMDB many times faster in a store of about a third of its memory limit.
+- In a container whose memory is a small fraction of the store: at ten times its limit a mixed load [has been killed](ROADMAP.md#evidence).
 - Where a media error must not end the process: files are [read through mappings](docs/design.md#reading-through-a-mapping), and one arrives as `SIGBUS`.
 
 ## Results
@@ -61,34 +63,63 @@ Look elsewhere, or read [the design](docs/design.md) first:
 
 <!-- printed: its rate over each competitor's -->
 
-Supdb's rate over the competitor's, so that under 1x is behind:
+FASTER, which syncs no commit, is not drawn. Supdb's rate over the competitor's, so that under 1x is behind:
 
 | In memory, 10K to 3M keys | LMDB | RocksDB | FASTER |
 |---|---|---|---|
 | Point reads | 2.2x (1.5 to 3.6) | 8.7x (4.8 to 22) | 1.2x (0.92 to 1.6) |
-| Scans | 1.7x (1.3 to 2.1) | 16x (8.8 to 24) | no scans |
+| Scans of 100 entries | 1.7x (1.3 to 2.1) | 16x (8.8 to 24) | no scans |
 | Ordered load | 1.0x (0.82 to 1.3) | 1.3x (1.1 to 1.5) | 2.2x (1.4 to 4.4) |
 | Shuffled load | 6.3x (1.4 to 18) | 1.2x (0.90 to 1.6) | 1.3x (0.75 to 2.5) |
 | Mix A, half updates | 8.4x (4.6 to 18) | 2.9x (2.2 to 4.5) | 0.91x (0.65 to 1.1) |
+| Mix B, 5% updates | 3.6x (2.9 to 5.2) | 6.1x (5.2 to 6.9) | 0.96x (0.77 to 1.1) |
 | Mix C, all reads | 2.0x (1.4 to 2.4) | 9.2x (7.2 to 12) | 1.0x (0.82 to 1.2) |
-| Mix E, scans | 1.6x (1.1 to 1.9) | 14x (8.1 to 24) | no scans |
+| Mix D, reads of the latest | 1.7x (1.4 to 1.8) | 5.2x (4.3 to 5.9) | 0.82x (0.74 to 0.87) |
+| Mix E, scans of 50 | 1.6x (1.1 to 1.9) | 14x (8.1 to 24) | no scans |
+| Mix F, read-modify-write | 7.9x (4.8 to 13) | 3.8x (3.0 to 5.0) | 0.74x (0.59 to 0.86) |
 | Reads beside a writer | 1.5x (0.87 to 2.1) | 10x (6.6 to 14) | 0.53x (0.44 to 0.66) |
 | Updates beside a reader | 4.9x (2.8 to 11) | 0.62x (0.39 to 1.0) | 0.89x (0.54 to 1.2) |
 | Open after a crash | 0.025x (0.003 to 0.20) | 0.47x (0.11 to 2.9) | not run |
 
+| 3M keys, 0.26 and 0.32 of the memory limit | LMDB | RocksDB | RocksDB with LZ4 | FASTER |
+|---|---|---|---|---|
+| Point reads | 2.1x (1.8 to 2.4) | 8.2x (7.7 to 9.3) | 9.0x (8.3 to 10) | 1.0x (0.85 to 1.1) |
+| Scans of 100 entries | 1.6x (1.4 to 1.8) | 11x (10 to 12) | 11x (11 to 12) | no scans |
+| Ordered load | 1.3x (1.3 to 1.4) | 1.5x (1.5 to 1.5) | 1.5x (1.5 to 1.5) | 2.0x (2.0 to 2.0) |
+| Shuffled load | 16x (16 to 16) | 1.5x (1.5 to 1.5) | 1.6x (1.5 to 1.6) | 0.47x (0.45 to 0.50) |
+| Mix A, half updates | 14x (13 to 16) | 3.8x (3.6 to 4.0) | 3.4x (3.2 to 3.6) | 0.70x (0.62 to 0.79) |
+| Mix B, 5% updates | 4.2x (3.9 to 4.5) | 6.6x (6.4 to 6.8) | 6.5x (5.7 to 7.3) | 0.73x (0.71 to 0.76) |
+| Mix C, all reads | 2.1x (2.1 to 2.1) | 9.2x (8.6 to 9.8) | 9.3x (8.6 to 10) | 0.84x (0.79 to 0.89) |
+| Mix D, reads of the latest | 1.2x (0.86 to 1.7) | 4.5x (2.8 to 7.1) | 4.3x (2.7 to 6.7) | 0.81x (0.75 to 0.87) |
+| Mix E, scans of 50 | 1.3x (1.1 to 1.4) | 8.9x (7.6 to 10) | 8.7x (7.1 to 11) | no scans |
+| Mix F, read-modify-write | 12x (12 to 13) | 4.6x (4.3 to 5.0) | 4.3x (4.1 to 4.5) | 0.67x (0.66 to 0.68) |
+| Reads beside a writer | 0.062x (0.017 to 0.23) | 0.97x (0.34 to 2.8) | 0.72x (0.19 to 2.8) | 0.42x (0.23 to 0.78) |
+| Updates beside a reader | 9.5x (9.3 to 9.7) | 0.75x (0.74 to 0.76) | 0.74x (0.69 to 0.79) | 0.74x (0.72 to 0.76) |
+| Open after a crash | not run | not run | not run | not run |
+
 | 10M keys, 0.86 and 1.08 of the memory limit | LMDB | RocksDB | RocksDB with LZ4 | FASTER |
 |---|---|---|---|---|
 | Point reads | 4.5x (1.2 to 17) | 37x (8.7 to 102) | 22x (3.7 to 77) | 26x (6.1 to 71) |
-| Scans | 3.7x (1.2 to 9.9) | 40x (28 to 63) | 32x (23 to 49) | no scans |
+| Scans of 100 entries | 3.7x (1.2 to 9.9) | 40x (28 to 63) | 32x (23 to 49) | no scans |
 | Ordered load | 1.2x (1.1 to 1.2) | 1.3x (1.1 to 1.4) | 1.2x (1.1 to 1.3) | 2.0x (1.9 to 2.1) |
 | Shuffled load | 16x (14 to 18) | 1.3x (1.2 to 1.4) | 1.2x (1.1 to 1.3) | 0.40x (0.39 to 0.41) |
 | Mix A, half updates | 11x (10 to 11) | 10x (10 to 10) | 9.1x (8.7 to 9.5) | 11x (9.3 to 12) |
+| Mix B, 5% updates | 4.7x (4.4 to 5.0) | 25x (16 to 38) | 23x (14 to 36) | 21x (14 to 32) |
 | Mix C, all reads | 3.4x (2.2 to 5.2) | 34x (18 to 63) | 31x (17 to 55) | 29x (18 to 47) |
-| Mix E, scans | 1.7x (0.92 to 3.0) | 19x (14 to 25) | 16x (13 to 21) | no scans |
+| Mix D, reads of the latest | 2.2x (1.6 to 2.9) | 15x (12 to 20) | 13x (10 to 18) | 3.5x (2.3 to 5.3) |
+| Mix E, scans of 50 | 1.7x (0.92 to 3.0) | 19x (14 to 25) | 16x (13 to 21) | no scans |
+| Mix F, read-modify-write | 8.2x (7.7 to 8.7) | 14x (14 to 15) | 12x (12 to 13) | 13x (11 to 16) |
 | Reads beside a writer | 1.6x (1.2 to 2.2) | 2.6x (1.7 to 4.0) | 2.6x (1.7 to 4.0) | 1.2x (0.80 to 1.8) |
 | Updates beside a reader | 41x (35 to 48) | 2.1x (2.0 to 2.2) | 2.2x (2.1 to 2.2) | 0.62x (0.57 to 0.67) |
+| Open after a crash | not run | not run | not run | not run |
 
-Each is the geometric mean over sizes, limits and threads, with the range after it, an open's rate being one over its time. Commits are synced, but beside FASTER, where nothing is durable until a checkpoint of its or a `sync` of Supdb's. Mixes draw their keys as [YCSB](https://github.com/brianfrankcooper/YCSB) does and commit 100 updates at a time, where YCSB commits each. At 3M keys, 0.26 and 0.32 of the memory limit, these fall behind, to less than half of their factor in memory: shuffled load (0.47x of FASTER's) and reads beside a writer (0.062x of LMDB's); and these are behind a competitor that no row in memory holds: reads beside a writer (0.72x of RocksDB with LZ4's) and updates beside a reader (0.74x of RocksDB with LZ4's).
+Each is the geometric mean over sizes, limits and threads, with the range after it, an open's rate being one over its time. Commits are synced, but beside FASTER, where nothing is durable until a checkpoint of its or a `sync` of Supdb's. Mixes draw their keys as [YCSB](https://github.com/brianfrankcooper/YCSB) does and commit 100 updates at a time, where YCSB commits each. In memory RocksDB's loads end with a flush the suite no longer asks it for, and it loads and reads small stores faster without ([how much](bench/EVIDENCE.md#rocksdbs-settings-paired)). Under a limit it loads faster than here as the suite now opens it ([how much](bench/EVIDENCE.md#recycled-logs-under-a-memory-limit)).
+
+<!-- /printed -->
+
+<!-- printed: its rate over random ids -->
+
+Over random ids, in rows of the same commits near the memory limit, its factors in point reads, scans and mixes C and E were 0.51x those over numbered keys on average, 0.35 to 0.69 ([each](bench/README.md#what-the-readme-counts)).
 
 <!-- /printed -->
 
@@ -102,13 +133,15 @@ Each is the geometric mean over sizes, limits and threads, with the range after 
 | [LMDB](https://github.com/LMDB/lmdb) | its process's death | 216 | 26 | 9 | 10 | 53 | 2.2x | 3.5x |
 | [FASTER](https://github.com/microsoft/FASTER) | nothing until a checkpoint | 145 | 55 | 82 | 40 | 124 | 1.9x | 2.0x |
 
-Against FASTER nothing of Supdb's is durable until a `sync`, and 72 of those 446 cells are of threads that write through handles of their own, a mode the crate marks as an experiment.
+Against FASTER nothing of Supdb's is durable until a `sync`. Of those 446 cells 250 are of a store that builds no log frames, by an option its documentation hides; and 72 are of threads that write through handles of their own, a mode the crate marks as an experiment. FASTER's checkpoint, the one its release takes, is part of what was measured: 50 of the cells are loads that wait for it or updates that follow it, each key's first copying its record, and a FASTER that takes none is faster in most of those it was paired in ([by how much](bench/ARMS.md#faster)).
+
+Under a memory limit 304 of RocksDB's cells are against it uncompressed, where Supdb wins 198; of its 304 against RocksDB with LZ4 it wins 182.
 
 <!-- /printed -->
 
 <!-- printed: what a cell rests on -->
 
-A cell is one measure of one workload at one size against one competitor. It is won when Supdb is more than 5% ahead on average and more than 5% behind in no round. The 2,614 cells are 1,164 different measurements, counted again for each durability, configuration of the competitor and memory limit. Each is over 3 to 7 rounds, on virtual machines of 4 CPUs and 16 GB of memory, and rests on those rounds: the cells of one round move together. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible. A pass makes its count of operations and goes on until it has lasted 0.1 s, but for a burst of updates and a cold read, which end at their count, and an open and the first read after it, which are one event. Of the 1,846 rates and latencies with a pass's time recorded, half rest on a pass of Supdb's of 0.12 s or less, and the longest, in the shuffled load of 10M keys, takes 24 s. [How the rows were run and are read](bench/README.md#what-the-readme-counts) is a page of its own.
+A cell is one measure of one workload at one size against one competitor. It is won when Supdb is more than 5% ahead on average and more than 5% behind in no round. The 2,614 cells are 1,164 different measurements, counted again for each durability, configuration of the competitor and memory limit. Each is over 3 to 7 rounds, on virtual machines of 4 CPUs and 16 GB of memory, and rests on those rounds: the cells of one round move together. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible, so that the stores in memory hold 1.2 to 348 MB of records, beside a cache the processor's cores share of 273 and 528 MB. A pass makes its count of operations and goes on until it has lasted 0.1 s, but for a burst of updates and a cold read, which end at their count, and an open and the first read after it, which are one event. Of the 1,846 rates and latencies with a pass's time recorded, half rest on a pass of Supdb's of 0.12 s or less, and the longest, in the shuffled load of 10M keys, takes 24 s. The rows are of 19 December 2026, at commits `31ad7f1` and `4c44eb6`. [How the rows were run and are read](bench/README.md#what-the-readme-counts) is a page of its own.
 
 <!-- /printed -->
 
@@ -120,6 +153,10 @@ These are the kinds of cell it loses more than half of, and the rates and latenc
 - To LMDB, 128 of 932 cells: after a crash, open time (318x) and open time from a cold cache (297x); in the ordered load, stored bytes and bytes written; under a held snapshot, growth of its files; while one thread reads and another updates, p99 read latency (412x), p99.9 read latency (157x) and read rate (59x).
 - To FASTER, 124 of 446 cells: while one thread reads and another updates, p99 commit latency, p99 read latency, p99.9 read latency (37x), read rate, median read latency, p99.9 commit latency (63x) and bytes read; in the shuffled load, p99 commit latency and bytes read; in mix F, rate; in mix F with adjacent hot keys, rate.
 
+RocksDB's stored bytes hold the 4 MiB it allocates for its manifest and gives back when it closes. Without them it would be ahead in 6 more cells.
+
+In no count is the memory a held snapshot makes it keep: up to 2.4 bytes for each byte stored, where a competitor kept at most 0.007.
+
 <!-- /printed -->
 
 <!-- printed: the caches beside each other -->
@@ -128,7 +165,7 @@ Supdb reads through the kernel's page cache, as LMDB does. Its [block cache](doc
 
 <!-- /printed -->
 
-Every engine is [compiled](bench/ARMS.md) for one level of the processor, and Supdb alone is built with link-time optimization, which a program [sets for itself](docs/rust.md#building) and which reaches no C or C++.
+Every engine is [compiled](bench/ARMS.md) for one level of the processor. In the rows here Supdb alone has link-time optimization, which a program [sets for itself](docs/rust.md#building). The suite now gives it to [some competitors](bench/ARMS.md#one-build) as well.
 
 <!-- rows: bench/runs/full/20261219T134122Z-4c44eb6.json bench/runs/full/20261219T180759Z-4c44eb6.json bench/runs/ooc/20261219T114529Z-31ad7f1.json bench/runs/ooc/20261219T163730Z-31ad7f1.json -->
 
@@ -152,7 +189,7 @@ What a choice is worth is Supdb's rate over its own with the choice taken away, 
 | Taken away | Rate | In memory, 10K to 3M keys | 3M keys, 0.26 and 0.32 of the memory limit | 10M keys, 0.86 and 1.08 of the memory limit |
 |---|---|---|---|---|
 | The second layout | Point reads | 0.99x (0.89 to 1.08) | 1.00x (0.95 to 1.10) | 15x (7.75 to 26) |
-|  | Scans | 0.97x (0.83 to 1.15) | 0.97x (0.94 to 1.05) | 17x (10 to 33) |
+|  | Scans of 100 entries | 0.97x (0.83 to 1.15) | 0.97x (0.94 to 1.05) | 17x (10 to 33) |
 |  | Mixes A to F | 1.03x (0.85 to 1.22) | 1.00x (0.60 to 1.30) | 8.12x (3.15 to 15) |
 |  | Reads beside a writer | 0.96x (0.85 to 1.05) | 0.24x (0.13 to 0.45) | 3.59x (2.44 to 5.29) |
 |  | Updates beside a reader | 0.98x (0.88 to 1.09) | 2.10x (1.90 to 2.32) | 2.99x (2.71 to 3.30) |
@@ -164,7 +201,13 @@ What a choice is worth is Supdb's rate over its own with the choice taken away, 
 |  | Reads beside a writer | 1.03x (0.94 to 1.11) | 0.041x (0.012 to 0.14) | 1.01x (0.89 to 1.16) |
 |  | Updates beside a reader | 0.40x (0.20 to 0.90) | 0.39x (0.38 to 0.39) | 0.98x (0.95 to 1.01) |
 
-The mixes are those that draw their keys as YCSB does. In memory no second layout is built, and a store given one there reads slower ([measured](docs/measurements.md#the-hot-partitions-served-raw)). Against the best of the arms that hold a layout or the cache fixed, picked for each of 513 cells on the other rounds than the one compared, the default takes 1.04x the time at the median and 1.43x at the 90th percentile.
+The mixes are those that draw their keys as YCSB does. In memory no second layout is built, and a store given one there reads slower ([measured](docs/measurements.md#the-hot-partitions-served-raw)). The table below is the time the default takes over that of the best of the arms that hold a layout or the cache fixed, picked for each cell on the other rounds than the one compared. No arm holds the second layout from the start ([open](ROADMAP.md#evidence)).
+
+| | Cells | Median | 90th percentile |
+|---|---|---|---|
+| In memory, 10K to 3M keys | 345 | 1.04x | 1.32x |
+| 3M keys, 0.26 and 0.32 of the memory limit | 84 | 1.03x | 6.73x |
+| 10M keys, 0.86 and 1.08 of the memory limit | 84 | 1.04x | 1.35x |
 
 <!-- /printed -->
 
@@ -172,21 +215,21 @@ The mixes are those that draw their keys as YCSB does. In memory no second layou
 
 <!-- printed: the first version's share -->
 
-On today's suite at 10K to 300K keys, [the first version](bench/ARMS.md#the-first-version) can run 492 of the 1,002 cells. Of those 492, it wins 16% and today's engine 70%.
+On the suite of 19 December 2026 at 10K to 300K keys, [the first version](bench/ARMS.md#the-first-version) can run 492 of the 1,002 cells. Of those 492, it wins 16% and the engine of that day 70%.
 
 <!-- /printed -->
 
 <!-- first-version: bench/runs/first-version/quick/20261219T145815Z-f0e2f38.json -->
 
-Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands), which runs the engine against the engine before it. A change has to improve the cells it is for, and a cell it makes slower is declared or the change is refused. The losses chosen so far, and what each buys, are [listed](bench/DESIGN.md#acceptable-losses).
+Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands), which runs the engine against the engine before it. A change has to improve the cells it is for, and one that [the check](bench/DESIGN.md#the-duet) reads slower is refused unless it declares the loss and what it buys. What the check cannot time, readers beside a writer among it, is read from later rows. The losses chosen so far, and what each buys, are [listed](bench/DESIGN.md#acceptable-losses).
 
 ## How it is tested
 
 - **Crashes:** a writer is [killed](tests/kill.rs) mid-commit, and [power is cut](tests/power.rs) at every step of a store's history, with whatever no sync covered lost or torn. Every commit its sync policy had made durable must be there after, and none in part.
 - **Answers:** a [differential fuzz](tests/fuzz.rs) drives random operations over random configurations against a model.
 - **Damage:** a segment [altered with its checksums recomputed](tests/forged.rs) must make no segment reader panic or hang. [Files built to mislead](tests/hostile.rs) must be read right or refused, by each of them.
-- **Concurrency:** the [thread](scripts/tsan.sh) and [address](scripts/asan.sh) sanitizers run over the tests, the [loom](src/db/loom_models.rs) model checker over the pins, the publish, the retire lists, a shared table's stripes and a close, and the whole suite on ARM, whose memory order is weaker.
-- **Unsafe code:** reading through `mmap` and sharing memory between threads without locks take a lot of it. The address sanitizer checks what the tests reach, and [Miri](scripts/miri.sh) the key index, the block decoder and a segment's reads.
+- **Concurrency:** the [thread](scripts/tsan.sh) and [address](scripts/asan.sh) sanitizers run over most of the tests, the [loom](src/db/loom_models.rs) model checker over the pins, the publish, the retire lists, a shared table's stripes and a close, and the whole suite on ARM, whose memory order is weaker.
+- **Unsafe code:** reading through `mmap` and sharing memory between threads without locks take a lot of it. The address sanitizer sees the heap and not what is mapped, and [Miri](scripts/miri.sh) checks the key index, the block decoder and a segment's reads.
 - **Format:** a [second reader](scripts/layout.py) in Python, written from the [layout document](docs/layout.md) alone, reads every checked-in store in the clear, those 0.1.0 wrote among them, and must find in each the keys and values that were written.
 
 ## Prior work

@@ -52,6 +52,28 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   row, the check of an unnamed segment reads what it needs and not the whole
   file, and both opens read level with RocksDB's, growing with what the log
   holds and not with the store.
+- **The wait for the device at the reopening of a store that synced nothing.**
+  An open after a process's death writes what that process left of its log to the
+  device, waits, and reads it back before it answers (`vault::from_device`). A
+  store killed with nothing synced so reopens slower than it must. Sealing the
+  replayed table as the open ends, and resting nothing on the log until that
+  seal's slot lands, would take the wait out. What it has to keep: a commit an
+  earlier life synced is named by the life after it; a log file replayed so is
+  relied on by nothing again, and the log goes on in a new file; every word that
+  says a sync covered something starts from the sequence the slot covers or what
+  the walk found named, whichever is greater; the directory is fsynced before
+  the first slot; and a commit whose sync is due has the seal made before it logs
+  its batch. An open that takes a run, `SyncPolicy::Always` and a log too small
+  to be worth a segment keep today's step. Short of that, the wait can go behind
+  the replay, its verdict asked before anything the replay made is published or
+  removed. Reading the pages again cannot be spared on their being dirty: one
+  append dirties its whole folio, over bytes whose first write failed. The
+  extent map (`FIEMAP`) shows such a block as unwritten, but not one written over
+  in place. Done when `supdb-ingest:recover`, shuffled, reads no slower from ten
+  thousand keys to three hundred thousand than an open that takes the log from
+  the page cache, with a power cut at each step between the open and the slot,
+  and a changed bit in a synced commit's record refused after a life that synced
+  nothing.
 - **The forms stood down through point operations.** On one thread FASTER leads
   mixes A and F with adjacent hot keys and scrambled mix D at every size in
   memory, and the smaller sizes of most others, because the scans' forms are
@@ -148,6 +170,11 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   limit, turns from point reads to scans and back, and shrinks again, with a
   line for each forced layout and a mark at each switch; and the median is 1.00,
   with no cell lost to a fixed layout by more than a tenth in two sittings.
+- **The default on a small store under a limit.** In the first limited run of
+  the store that moves (`bench long --workloads moves --quarter`, just before
+  `616ee66b6`), the default read 3.5 times slower than the stride form held from
+  the start, both before the store grew and after it had shrunk again. Done when
+  the default is within a tenth of the best layout held in both phases.
 - **Rows the defaults were not chosen on.** The rows behind the README's table
   are of consecutive numbers, which Supdb has a layout for, and of one 100-byte
   value a key, which it keeps inside the record. Done when a full row and both
@@ -170,10 +197,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   workload with a row, beside every comparator that can run it.
 - **Passes as long as the store's own work.** A pass ends at its count of
   operations or at a tenth of a second. The loads and the full rewrites hold
-  flushes and merges; the mixes do not, and two switches of layout are at least a
-  minute apart. `bench long` runs mix A, mix E and uniform updates of a loaded
-  store for ten minutes each, with every second, flush, merge, stall and switch
-  and the bytes still owed at the end
+  flushes and merges; the mixes do not, and two of the controller's switches of
+  layout are at least a minute apart. `bench long` runs mix A, mix E and uniform
+  updates of a loaded store for ten minutes each, with every second, flush,
+  merge, stall and switch and the bytes still owed at the end
   ([Long passes](bench/DESIGN.md#long-passes)). Done when its rows are committed
   beside every comparator that can run them, in memory and past the limit.
 - **What each engine holds in memory.** No row says how much memory an engine
@@ -187,8 +214,9 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   (`bench/runs/full/20261219T134122Z-4c44eb6.json`), and nothing accounts for it.
   Done when `docs/measurements.md` gives a point read, a scan of a hundred and a
   scan inside mix E, for Supdb, LMDB and RocksDB, in instructions, simulated
-  misses, sorted runs visited, keys stepped over and bytes copied, and says
-  whether the parts give the measured ratio.
+  misses, sorted runs visited, keys stepped over and bytes copied
+  (`bench/examples/read_cost.rs` runs each alone), and says whether the parts
+  give the measured ratio.
 - **A row from one dedicated machine.** The rows come from virtual machines of
   three CPU models, with no hardware counters and no more than three reader
   threads. Most of their stores in memory are smaller than the host's shared
@@ -204,6 +232,19 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   when the bounded roster is committed at twice the bound at ten million keys
   and at five and ten times it at thirty million, each at the suite's values
   and at values that do not compress.
+- **A row of 30M keys under 1 GiB.** The largest store of the final rows under a
+  limit is of 10M keys (`bench/scripts/final_rows.py`), since one repetition of
+  the bounded roster over 30M takes more than five hours on a 2.10 GHz Xeon. The
+  first five arms, Supdb's, took 2 h 54 min. LMDB's shuffled load had committed
+  21.3M of its 30M pairs when it was stopped at one hour, at about 2,700 a
+  second. RocksDB's four arms, FASTER and `supdb-heldpart` are unmeasured there,
+  and the stores took 17.5 GB at most (`sh bench/scripts/ooc.sh 1073741824
+  --bottom 30000000 --top 30000000 --reps 1`, at `14b280ceb`). The entry above
+  asks for more at this size and waits on this one. To be taken the row is split
+  by engine over machines of one processor model, with `supdb` on each to show
+  that they read alike. Done when a row says that it is one part of several, a
+  cell of one round has no verdict, the pages read the parts as one row, and the
+  parts are committed, of one commit and with every arm of the roster in them.
 - **The comparators beside their own tools.** The check that holds LMDB and
   RocksDB to `lmdb_bench` and `db_bench` (`comparators.yml`) does not pass
   reliably: RocksDB's load and LMDB's one-thread reads have each fallen under
@@ -217,6 +258,11 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **RocksDB under a bound, read directly.** Its block cache and the page cache
   can hold a block twice. Done when an arm with `use_direct_reads` is priced
   against the tuned one.
+- **LMDB's form for several values of one length.** The suite keeps them as
+  sorted duplicates; `MDB_DUPFIXED` read by `MDB_GET_MULTIPLE` is unpriced. Done
+  when an arm with it is paired against `lmdb` and `lmdb-nosync-writemap` over
+  the passes that read several values of a key, and the pairing has said which
+  form stands.
 - **A larger-than-memory B-tree in the roster.** LMDB is the only B-tree here,
   and it reads through a mapping. Done when one with a buffer pool of its own,
   such as WiredTiger, is a bounded comparator, or the owner turns it down.
@@ -837,9 +883,9 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **`Db::crash` gives back the store's memory.** It keeps some mappings of every
   store it ends. Done when they are freed once the threads have ended, or its
   doc says what it keeps.
-- **The store's threads joined at close.** No thread of a store outlives it
-  (`src/db/tests/threading.rs`), and `scripts/tsan.sh` leaves the sanitizer's own
-  report of one off (`report_thread_leaks=0`). Done when it is on.
+- **ThreadSanitizer's report of threads left at an exit.** `scripts/tsan.sh`
+  turns it off (`report_thread_leaks=0`) for threads that a test shows end with
+  their store. Done when `report_thread_leaks=0` is gone.
 - **What a publish ships.** `publish = false` stands until the owner says
   otherwise. `cargo audit` runs in no workflow. Done when `cargo package` leaves
   out the documents and `cargo audit` runs in a workflow.
@@ -936,8 +982,8 @@ Work on what holds the engine, not on the engine itself.
   no crash test takes the builder's. Done when each is held at a crash, and its
   mutant fails.
 - **Two states of the settle no test builds.** A frozen batch cut by a budget,
-  and the cache's bind at the fill's check. Done when
-  a test builds each, or the path is shown unreachable and removed.
+  and the cache's bind at the fill's check. Done when a test builds each, or the
+  path is shown unreachable and removed.
 - **Seams and steps that nothing holds.** A merge's test hold waits outside
   `Life::held_while`, so a crash does not see it. Two comments say other than
   the code does (`RetireList`'s, `close_run`'s). No test fails a promotion's
@@ -949,11 +995,12 @@ Work on what holds the engine, not on the engine itself.
   block table, a block's chunks, the superblock's slots, a form file, and all
   of it through the wasm ABI. Done when each is, with a known-red run, and the
   long ranges run under AddressSanitizer.
-- **Formal checks beyond the loom models.** Done when a loom model holds the
-  upkeep word's hand-over; Kani harnesses hold that no decode panics or reads
-  out of range and no flipped byte is an answer; and a model of the commit,
-  the seal and the manifest runs over the kernel's crash states. Each fails on
-  a planted defect. They stand in the order of their cost.
+- **Formal checks beyond the loom models.** Models for the upkeep's lend and for
+  the cipher cache's unit states, which only forced orders hold today. Done when
+  a loom model holds the upkeep word's hand-over; Kani harnesses hold that no
+  decode panics or reads out of range and no flipped byte is an answer; and a
+  model of the commit, the seal and the manifest runs over the kernel's crash
+  states. Each fails on a planted defect. They stand in the order of their cost.
 - **A cover job every change runs.** The `cover` group runs by hand, since three
   whole runs on one tree do not agree, and `tests/data/unreached.txt` is behind
   the tree. Done when the list is made again from a run of `main`, with every
@@ -966,11 +1013,8 @@ Work on what holds the engine, not on the engine itself.
   with a red input, and a tree that pays nothing reads green.
 - **A count that moves with its source unchanged.** `Reader::patch_block`
   counts one instruction a call more in `land` with its source and its
-  callees' the same. And `memcmp` takes a longer path near the end of a page,
-  so the length of the environment moves a count past its allowance. Done when
-  a bisect of the branch against `283d193e` names the hunk, and placement
-  cannot move a verdict, with one binary under two environments green and an
-  added compare red.
+  callees' the same. Done when a bisect of the branch against `283d193e` names
+  the hunk.
 - **An install ends where a refresh fails on a source it does not use.**
   `scripts/apt.sh` stops when any source refuses `apt-get update`, one its
   packages do not come from included. Done when it goes on where its own
@@ -988,6 +1032,10 @@ Work on what holds the engine, not on the engine itself.
   file it concerns.
 - **A budget for the wasm module's size.** Done when `web/build.sh` fails past a
   declared size.
+- **FASTER's fetched sources are named by their pin alone.** git ignores them, so
+  an edit of them by hand is in a binary whose stamp does not say it. Done when
+  `bench/scripts/faster.sh` records a hash of what it fetched and
+  `bench/build.rs` and `bench/scripts/pair.sh` hold the sources to it.
 
 ### The source
 

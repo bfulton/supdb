@@ -562,7 +562,7 @@ fn the_checksum_recorded_is_the_one_the_reader_checks() {
 #[test]
 fn keys_out_of_order_are_refused() {
     let dir = common::scratch("order");
-    let mut w = SegmentWriter::create(dir.join("bulk.sup"), &opts()).expect("create");
+    let mut w = SegmentWriter::create(&dir.join("bulk.sup"), &opts()).expect("create");
     w.begin(b"b").unwrap();
     w.value(b"1");
     w.end().unwrap();
@@ -601,7 +601,7 @@ fn a_writer_whose_put_failed_part_way_finishes_no_file() {
             block_size: 4096,
             ..opts()
         };
-        let mut w = SegmentWriter::create(dir.join(name), &o).unwrap();
+        let mut w = SegmentWriter::create(&dir.join(name), &o).unwrap();
         w.set_inline_max(inline);
         w
     };
@@ -793,7 +793,7 @@ fn a_finish_answers_ok_over_every_key_or_not_at_all() {
 #[test]
 fn a_spread_sync_that_failed_is_every_later_answer() {
     let dir = common::scratch("spread-sync");
-    let mut w = SegmentWriter::create(dir.join("s.sup"), &opts()).unwrap();
+    let mut w = SegmentWriter::create(&dir.join("s.sup"), &opts()).unwrap();
     w.set_sync_every(4096);
     w.fail_next_sync();
     let mut failed = false;
@@ -868,7 +868,7 @@ fn a_value_outside_a_key_is_refused_and_no_key_takes_it() {
 fn a_setting_changed_after_the_first_key_refuses_the_finish() {
     let dir = common::scratch("late-setting");
     let make = |inline: usize| {
-        let mut w = SegmentWriter::create(dir.join("s.sup"), &opts()).unwrap();
+        let mut w = SegmentWriter::create(&dir.join("s.sup"), &opts()).unwrap();
         w.set_inline_max(inline);
         w.set_head_reserve(4096);
         w.put_one(b"k", b"v").unwrap();
@@ -978,7 +978,7 @@ fn a_run_of_one_width_is_stored_without_prefixes_and_reads_the_same() {
     assert_eq!(out.len(), 4000);
     assert_eq!(&out[..8], &[0, 0, 0, 0, 0, 0, 0, 1]);
     // And the in-place intersection over fixed runs matches the naive one.
-    let mut w2 = SegmentWriter::create(dir.join("seg2.sup"), &o).expect("create");
+    let mut w2 = SegmentWriter::create(&dir.join("seg2.sup"), &o).expect("create");
     w2.set_inline_max(0);
     w2.begin(b"a").unwrap();
     for i in (0u32..3000).step_by(3) {
@@ -991,7 +991,7 @@ fn a_run_of_one_width_is_stored_without_prefixes_and_reads_the_same() {
     }
     w2.end().unwrap();
     w2.finish(1).unwrap();
-    let b2 = Blob::open(unsafe { MmapBytes::open(dir.join("seg2.sup")) }.unwrap()).unwrap();
+    let b2 = Blob::open(unsafe { MmapBytes::open(&dir.join("seg2.sup")) }.unwrap()).unwrap();
     let common = (0u32..3000).filter(|i| i % 15 == 0).count() as u64;
     assert_eq!(b2.intersect_fixed(b"a", b"b", 4).unwrap(), common);
     assert_eq!(b2.intersect_fixed(b"a", b"missing", 4).unwrap(), 0);

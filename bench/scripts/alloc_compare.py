@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""RocksDB on glibc malloc against RocksDB on the prefixed jemalloc the
-crate links: two rows of the `rocksdb-tuned` arm over the quick ladder, one
+"""RocksDB on glibc malloc against RocksDB on the jemalloc the
+crate links, the process's `malloc`: two rows of the `rocksdb-tuned` arm over the quick ladder, one
 from each build (`rocksdb-alloc.yml`), each quantity's median beside the
 other's with the reps' spread, and a mark where one build's median lies
 outside the other's spread. A table for a person to read; no verdict.

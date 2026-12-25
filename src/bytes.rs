@@ -526,7 +526,6 @@ pub(crate) trait MapHeld: Send + Sync {}
 // pager.
 #[cfg(not(target_family = "wasm"))]
 unsafe impl Send for MmapBytes {}
-// SAFETY: as `Send`'s.
 #[cfg(not(target_family = "wasm"))]
 unsafe impl Sync for MmapBytes {}
 
@@ -799,13 +798,10 @@ impl MmapBytes {
     /// holds ends the process with `SIGBUS`, and bytes changed under a
     /// lent slice break what Rust's references promise. A store's own
     /// files keep this contract while the store is open (`docs/rust.md`).
-    pub unsafe fn open(path: impl AsRef<std::path::Path>) -> crate::Result<MmapBytes> {
-        let path = path.as_ref();
-        let map = std::fs::File::open(path)
-            // SAFETY: the caller's contract, above.
-            .and_then(|file| unsafe { memmap2::Mmap::map(&file) })
-            .map_err(|e| crate::error::said_at(e, "mapping", path))?;
-        Ok(MmapBytes::from_map(map))
+    pub unsafe fn open(path: &std::path::Path) -> Result<MmapBytes> {
+        let file = std::fs::File::open(path)?;
+        // SAFETY: the caller's contract, above.
+        Ok(MmapBytes::from_map(unsafe { memmap2::Mmap::map(&file)? }))
     }
 
     /// `open` for a file of a store, which the store's contract keeps
@@ -1243,9 +1239,6 @@ impl Bytes for MmapBytes {
         let base = self.ptr as usize;
         let at = (base + off) & !(page - 1);
         let mut vec = [0u8; 1];
-        // SAFETY: `mincore` reads no memory and writes one byte a page asked
-        // of, into `vec`'s one; the address is the page's `at` is in, inside
-        // the mapping.
         let rc = unsafe { libc::mincore(at as *mut libc::c_void, page, vec.as_mut_ptr()) };
         (rc == 0).then_some(vec[0] & 1 == 1)
     }

@@ -16,7 +16,7 @@ cargo build --release                           # about ten minutes the first ti
 ./target/release/bench run --scale full --top 1000000  # hours, on a quiet machine
 sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB bound; Linux
 ./target/release/bench run --resume runs/inflight/<utc>-<sha7>  # a cut run, taken up at its last whole rep
-./target/release/bench long --size 10000000       # ten-minute passes, a count a second (DESIGN.md, Long passes); hours
+./target/release/bench long --size 10000000       # passes of ten minutes and more, a count a second (DESIGN.md, Long passes); hours
 ./target/release/bench long --row ROW --workloads ycsb1-A  # a cut sitting, taken up where it stopped
 ./target/release/bench long --show ROW --figures DIR  # a long row's tables, and its figures in DIR
 ./target/release/bench gate runs/quick/<row>.json # a row against the series
@@ -45,17 +45,21 @@ row from that, so a run that was cut is resumed rather than repeated;
 a bounded row with a pass the bound killed lands under `runs/killed/`
 instead, with the kill named, and the command exits 137.
 
-The rows the README counts are taken by name, each whole on a machine of its
-own: `python3 scripts/final_rows.py --list` prints them. The call that takes
+The rows counted here were run by the commands in their table; the two under
+a limit were each taken up twice at ten million keys. The next are taken by
+name, each whole on a machine of its own:
+`python3 scripts/final_rows.py --list` prints them. The call that takes
 one checks the machine first, starts it apart from the shell, and is the call
 that says how it stands, takes it up after a restart and reads `bench gate` at
 its end.
 
 Build from `bench/`. Its `.cargo/config.toml` compiles every engine, the
 Rust and the comparators' C and C++, to one machine level and one
-code-generation policy, and cargo reads that file from the directory it runs
-in; a build that did not get it refuses to finish, and `bench` refuses a host
-without the level. On x86-64 the level is x86-64-v3 with PCLMUL.
+code-generation policy, on x86-64 Linux with every engine but LMDB optimised
+across its files at the link, and cargo reads that file from the directory
+it runs in; a build that did not get it refuses to finish, and `bench`
+refuses a host without the level. On x86-64 the level is x86-64-v3 with
+PCLMUL.
 
 `sh ../scripts/deps.sh` readies a host for every arm. Two comparators need more
 than a Rust toolchain: RocksDB's build loads libclang
@@ -85,13 +89,13 @@ snapshots, and crash recovery, with durability matched
 
 <!-- printed: what a cell is -->
 
-A cell is one measure of one workload at one size against one competitor. It is counted once for each durability, each configuration of the competitor and each memory limit it ran under, so the 2,614 cells are 1,164 different ones. Another 5 have no verdict, a round of theirs being missing. Supdb wins a cell when it is more than 5% ahead on average and more than 5% behind in no round, and a mixed win is ahead on average with a round more than 5% behind. Losses mirror these, and the rest are level.
+A cell is one measure of one workload at one size against one competitor. It is counted once for each durability, each configuration of the competitor and each memory limit it ran under, so the 2,614 cells are 1,164 different ones. Another 5 have no verdict, a round of theirs being missing. Another 43 are of tail latencies with too few samples in a round to hold their quantile, and are in no count; Supdb is behind in 24 of them. Supdb wins a cell when it is more than 5% ahead on average and more than 5% behind in no round, and a mixed win is ahead on average with a round more than 5% behind. Losses mirror these, and the rest are level.
 
 <!-- /printed -->
 
 <!-- printed: what chance decides -->
 
-How much of this is chance shows between two arms that do the same work: Supdb, and Supdb with its second layout off, in memory, where none is built. Of 345 rates and latencies between them the rule calls 21 won or lost and another 185 a mixed win or loss. The cells of an arm's round move together: taken a round at a time, all rates at once, the first stands at 0.93x to 1.04x of the second. So a verdict rests on its rounds, and many cells that agree are not as many pieces of evidence.
+How much of this is chance shows between two arms that do the same work: Supdb, and Supdb with its second layout off, in memory, where none is built. Of 345 rates and latencies between them the rule calls 21 won or lost and another 185 a mixed win or loss. The cells of an arm's round move together: taken a round at a time, one repetition at one size with all its rates at once, the first stands at 0.81x to 1.14x of the second. So a verdict rests on its rounds, and many cells that agree are not as many pieces of evidence.
 
 <!-- /printed -->
 
@@ -101,7 +105,7 @@ How much of this is chance shows between two arms that do the same work: Supdb, 
 |---|---|---|
 | `supdb` | 1,539 | nothing: every commit is synced |
 | `supdb-ingest` | 629 | each commit is written to the log and not synced (`SyncPolicy::EveryN`), and merging is left to the background threads (`Options::partition_on_flush` off) |
-| `supdb-heldnoframes` | 250 | against FASTER in memory: nothing is durable until a `sync` (`SyncPolicy::Explicit`), merging is left to the background threads, and no log frames are built (`Options::held_frames` off) |
+| `supdb-heldnoframes` | 250 | against FASTER in memory: nothing is durable until a `sync` (`SyncPolicy::Explicit`), merging is left to the background threads, and no log frames are built (`Options::held_frames` off, an option its documentation hides) |
 | `supdb-heldpart` | 196 | against FASTER under a memory limit: nothing is durable until a `sync` (`SyncPolicy::Explicit`), and the log's frames are held in memory, those over `Options::wal_hold_bytes` written and not synced |
 
 <!-- /printed -->
@@ -122,6 +126,15 @@ Where the store is about as large as its memory limit, the second layout is wort
 | Numbered | 12x (6.11 to 22) | 12x (7.16 to 23) |
 | Random ids | 5.15x (2.88 to 10) | 8.37x (3.57 to 18) |
 
+There Supdb's rate over the competitor's is, over numbered keys and over random ids:
+
+| | LMDB | RocksDB | FASTER |
+|---|---|---|---|
+| Point reads | 6.8x and 2.8x | 29x and 13x | 14x and 8.1x |
+| Scans of 100 entries | 4.3x and 3.0x | 26x and 18x | - |
+| Mix C, all reads | 4.5x and 2.6x | 32x and 17x | 23x and 8.1x |
+| Mix E, scans of 50 | 2.9x and 1.5x | 16x and 6.9x | - |
+
 RocksDB was opened alike for both kinds of row, and not as in the rows above: with four write buffers of 128 MiB, which nothing flushed after a load, so in a small store its reads were of memory and its open after a crash replayed the whole load.
 
 <!-- /printed -->
@@ -134,13 +147,13 @@ With Supdb's block cache held to 256 MB, as RocksDB's is, it wins 238 of its 295
 
 <!-- printed: the comparators no row holds -->
 
-RocksDB in these rows has write buffers of 0.5 to 32 MB, sized to the store, and blocks of 4 KiB. The suite also runs RocksDB's PlainTable, LMDB's writable map where commits are not synced and RocksDB with its own write buffers of 64 MiB, its guide's blocks of 16 KiB and a cache of a third of the memory, which these rows are too old to hold.
+RocksDB in these rows has write buffers of 0.5 to 32 MB, sized to the store, and blocks of 4 KiB. The suite also runs RocksDB's PlainTable, LMDB's writable map where commits are not synced and RocksDB with its own write buffers of 64 MiB, its guide's blocks of 16 KiB and a cache of a third of the memory, which these rows are too old to hold. Nor do they hold the HyperClockCache, the `bytes_per_sync` and the recycled log it now opens RocksDB with. Today's settings read faster on several threads and load in random order slower ([each](ARMS.md#rocksdbs-settings)). RocksDB in the rows in memory here writes its memory tables to files at the end of a load. One that keeps them, as nothing asks it to flush, loads and reads small stores faster, and is what the suite now counts there ([each](EVIDENCE.md#rocksdbs-settings-paired)). RocksDB in the rows under a memory limit here writes each log to a new file. Over a retired one, which the suite now has it keep there too, it loads faster, most in order ([how much](EVIDENCE.md#recycled-logs-under-a-memory-limit)). RocksDB allocates 4 MiB for its manifest and gives them back when it closes, and these rows counted them in its stored bytes: without them 6 more of those cells would be lost. FASTER in these rows had its memory on pages of 4 KiB; on the pages of 2 MiB the suite now gives it, it reads faster ([how much](ARMS.md#supdb-under-fasters-guarantee)). Its bursts of updates came with no read of the store first, which the suite now makes and which speeds FASTER's and not Supdb's ([how much](EVIDENCE.md#the-store-read-through-before-the-mixes-and-the-bursts)), and its keys were hashed in twice the steps, which reads slower ([how much](ARMS.md#faster)).
 
 <!-- /printed -->
 
 <!-- printed: what the rows leave out -->
 
-Several threads that write one store are measured against FASTER alone. A read of FASTER's that has to wait for the device is completed before its thread begins the next, where FASTER can have many under way. The suite has a held-out workload, of random ids with one to sixteen values a key, which no default was chosen on, and no row here holds it.
+Several threads that write one store are measured against FASTER alone. A read of FASTER's that has to wait for the device is completed before its thread begins the next, where FASTER can have many under way. The suite has a held-out workload, of random ids with one to sixteen values a key, which no default was chosen on, and no row here holds it. Beside a writer, these rows let each engine write as fast as it can, so those cells compare engines that made different numbers of updates; the suite now offers every engine the same rates of updates, and no row here holds them. What else no row holds is in the [roadmap](../ROADMAP.md#evidence).
 
 <!-- /printed -->
 
@@ -227,7 +240,7 @@ Every kind of rate or latency lost under a memory limit, the farthest behind fir
 
 <!-- printed: the open after a crash -->
 
-The largest store reopened after a crash holds 3M keys. With a cold cache Supdb opened it in 248 ms on the machine it was measured on, against 9.3 ms for RocksDB and 1.6 ms for LMDB.
+The largest store reopened after a crash holds 3M keys. With a cold cache Supdb opened it, on the machine it was measured on, loaded in order, in 248 ms, against 9.3 ms for RocksDB and 1.6 ms for LMDB; and loaded in random order, in 382 ms, against 9.6 ms for RocksDB and 1.5 ms for LMDB.
 
 <!-- /printed -->
 
@@ -265,6 +278,7 @@ Each line is a passage of the README's that claims a figure, the rows it is coun
 |---|---|---|
 | [What it is worth](../README.md) | A, B, C, D | the order, and a ratio within 1.55x in nine cells of ten; against FASTER not known; under a memory limit not known |
 | [Its rate over each competitor's](../README.md#results) | A, B, C, D | the order, and a ratio within 1.55x in nine cells of ten, an open after a crash within 3.03x; against FASTER not known; under a memory limit not known |
+| [Its rate over random ids](../README.md#results) | E, F, G, H, I, J, K, L | a share under 1x; under a memory limit not known |
 | [The table of cells](../README.md#results) | A, B, C, D | 331 of 4,280 cells with another verdict, and each share within 6 points; against FASTER not known; under a memory limit not known |
 | [What a cell rests on](../README.md#results) | A, B, C, D | said of the rows alone |
 | [What it loses](../README.md#results) | A, B, C, D | 331 of 4,280 cells with another verdict, and each share within 6 points; against FASTER not known; under a memory limit not known |
@@ -272,23 +286,23 @@ Each line is a passage of the README's that claims a figure, the rows it is coun
 | [What a choice is worth](../README.md#how-it-chooses-a-layout) | A, B, C, D | a ratio within 1.55x in nine cells of ten; against the best arm, the median within 1.01x and the 90th percentile within 1.15x; under a memory limit not known |
 | [The first version's share](../README.md#how-a-change-is-accepted) | M | each share within 6 points; against FASTER not known; for the first version not known |
 
-Each row is of the commit its name ends in. E, F, G, H, I, J, K and L are counted on this page alone, for the keys' shape. The time is of its timed passes alone, without what lies between them, nor the first round of a run in memory, which is not recorded. The disk is what the run asks to find free.
+Each row is of the commit its name ends in. The time is of its timed passes alone, without what lies between them, nor the first round of a run in memory, which is not recorded. The disk is what the run asks to find free. A row in memory is taken again with the RocksDB that keeps its memory table beside the one it holds, since that is the one the suite now counts there.
 
 | | Row | Machine | Taken again by | Timed passes | Disk |
 |---|---|---|---|---|---|
-| A | [`20261219T134122Z-4c44eb6.json`](runs/full/20261219T134122Z-4c44eb6.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 1000000 --arms supdb,supdb-nozpages,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256,lmdb,rocksdb-tuned,supdb-ingest,rocksdb-tuned-nosync,supdb-heldnoframes,faster,lmdb-nosync` | 2.3 h | 0.9 GB |
-| B | [`20261219T180759Z-4c44eb6.json`](runs/full/20261219T180759Z-4c44eb6.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --bottom 3000000 --top 3000000 --arms supdb,supdb-nozpages,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256,lmdb,rocksdb-tuned,supdb-ingest,rocksdb-tuned-nosync,supdb-heldnoframes,faster,lmdb-nosync` | 4.9 h | 2.6 GB |
+| A | [`20261219T134122Z-4c44eb6.json`](runs/full/20261219T134122Z-4c44eb6.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 1000000 --arms supdb,supdb-nozpages,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256,lmdb,rocksdb-tuned,rocksdb-tuned-memtable,supdb-ingest,rocksdb-tuned-nosync,rocksdb-tuned-nosync-memtable,supdb-heldnoframes,faster,lmdb-nosync` | 2.3 h | 0.9 GB |
+| B | [`20261219T180759Z-4c44eb6.json`](runs/full/20261219T180759Z-4c44eb6.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --bottom 3000000 --top 3000000 --arms supdb,supdb-nozpages,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256,lmdb,rocksdb-tuned,rocksdb-tuned-memtable,supdb-ingest,rocksdb-tuned-nosync,rocksdb-tuned-nosync-memtable,supdb-heldnoframes,faster,lmdb-nosync` | 4.9 h | 2.6 GB |
 | C | [`20261219T114529Z-31ad7f1.json`](runs/ooc/20261219T114529Z-31ad7f1.json) | Intel Xeon @ 2.80GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1073741824 --bottom 3000000 --top 10000000 --arms supdb,supdb-nocache,supdb-cache256tofit,supdb-noadvice,supdb-nozpages,lmdb-nordahead,rocksdb-tuned,rocksdb-tuned-lz4,supdb-heldpart,faster` | 4.5 h | 3.6 GB |
 | D | [`20261219T163730Z-31ad7f1.json`](runs/ooc/20261219T163730Z-31ad7f1.json) | Intel Xeon @ 2.80GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1342177280 --bottom 3000000 --top 10000000 --arms supdb,supdb-nocache,supdb-cache256tofit,supdb-noadvice,supdb-nozpages,lmdb-nordahead,rocksdb-tuned,rocksdb-tuned-lz4,supdb-heldpart,faster` | 3.8 h | 3.6 GB |
-| E | [`20261202T013032Z-5488cd3.json`](runs/full/20261202T013032Z-5488cd3.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000 --keys ids --arms supdb,lmdb,rocksdb-tuned,supdb-ingest,rocksdb-tuned-nosync,lmdb-nosync` | not recorded | 1.2 GB |
+| E | [`20261202T013032Z-5488cd3.json`](runs/full/20261202T013032Z-5488cd3.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000 --keys ids --arms supdb,lmdb,rocksdb-tuned,rocksdb-tuned-memtable,supdb-ingest,rocksdb-tuned-nosync,rocksdb-tuned-nosync-memtable,lmdb-nosync` | not recorded | 1.2 GB |
 | F | [`20261202T072813Z-5488cd3.json`](runs/ooc/20261202T072813Z-5488cd3.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1342177280 --bottom 3000000 --top 10000000 --keys ids --arms supdb,supdb-nocache,supdb-cache256tofit,supdb-noadvice,supdb-nozpages,lmdb-nordahead,rocksdb-tuned,rocksdb-tuned-lz4,supdb-heldpart,faster` | not recorded | 3.6 GB |
 | G | [`20261202T110956Z-5488cd3.json`](runs/ooc/20261202T110956Z-5488cd3.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1073741824 --bottom 3000000 --top 10000000 --keys ids --arms supdb,supdb-nocache,supdb-cache256tofit,supdb-noadvice,supdb-nozpages,lmdb-nordahead,rocksdb-tuned,rocksdb-tuned-lz4,supdb-heldpart,faster` | not recorded | 3.6 GB |
 | H | [`20261204T032744Z-acf1c2a.json`](runs/full/20261204T032744Z-acf1c2a.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000 --keys ids --arms supdb-heldnoframes,faster` | not recorded | 1.2 GB |
-| I | [`20261201T200633Z-5488cd3.json`](runs/full/20261201T200633Z-5488cd3.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000 --arms supdb,lmdb,rocksdb-tuned,supdb-ingest,rocksdb-tuned-nosync,lmdb-nosync` | not recorded | 1.2 GB |
+| I | [`20261201T200633Z-5488cd3.json`](runs/full/20261201T200633Z-5488cd3.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000 --arms supdb,lmdb,rocksdb-tuned,rocksdb-tuned-memtable,supdb-ingest,rocksdb-tuned-nosync,rocksdb-tuned-nosync-memtable,lmdb-nosync` | not recorded | 1.2 GB |
 | J | [`20261201T124253Z-5488cd3.json`](runs/ooc/20261201T124253Z-5488cd3.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1342177280 --bottom 3000000 --top 10000000 --arms supdb,supdb-nocache,supdb-cache256tofit,supdb-noadvice,supdb-nozpages,lmdb-nordahead,rocksdb-tuned,rocksdb-tuned-lz4,supdb-heldpart,faster` | not recorded | 3.6 GB |
 | K | [`20261201T154958Z-5488cd3.json`](runs/ooc/20261201T154958Z-5488cd3.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1073741824 --bottom 3000000 --top 10000000 --arms supdb,supdb-nocache,supdb-cache256tofit,supdb-noadvice,supdb-nozpages,lmdb-nordahead,rocksdb-tuned,rocksdb-tuned-lz4,supdb-heldpart,faster` | not recorded | 3.6 GB |
 | L | [`20261204T025838Z-acf1c2a.json`](runs/full/20261204T025838Z-acf1c2a.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000 --arms supdb-heldnoframes,faster` | not recorded | 1.2 GB |
-| M | [`20261219T145815Z-f0e2f38.json`](runs/first-version/quick/20261219T145815Z-f0e2f38.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `sh scripts/v0.sh && target/release/bench run --scale quick --top 300000 --pass-limit 5 --arms supdb,supdb-nozpages,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256,lmdb,rocksdb-tuned,supdb-ingest,rocksdb-tuned-nosync,supdb-heldnoframes,faster,lmdb-nosync,supdb-v0,supdb-v0held` | 0.9 h | 0.4 GB |
+| M | [`20261219T145815Z-f0e2f38.json`](runs/first-version/quick/20261219T145815Z-f0e2f38.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `sh scripts/v0.sh && target/release/bench run --scale quick --top 300000 --pass-limit 5 --arms supdb,supdb-nozpages,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256,lmdb,rocksdb-tuned,rocksdb-tuned-memtable,supdb-ingest,rocksdb-tuned-nosync,rocksdb-tuned-nosync-memtable,supdb-heldnoframes,faster,lmdb-nosync,supdb-v0,supdb-v0held` | 0.9 h | 0.4 GB |
 
 <!-- /printed -->
 

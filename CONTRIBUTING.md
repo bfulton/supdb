@@ -79,7 +79,8 @@ moved and why.
 
 `dev` is the edit loop: the unit tests, which fail past a minute. Every push
 to a request runs `ci`, which holds all that `dev` does and gates the merge.
-A job of it past twenty minutes fails. Each merge to `main` runs `main`:
+A job of it past twenty minutes fails, and the timing job past thirty, twenty
+of them measuring. Each merge to `main` runs `main`:
 every platform, every shape a store is kept in, the race checkers, the long
 fuzz and the benchmarks. While its last run is red nothing merges but a
 request labelled `fixes-main`.

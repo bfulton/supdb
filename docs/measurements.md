@@ -461,8 +461,9 @@ lay (`Options::zpages_point_keys`).
   10`, at `18c3a30`.
 - The partial decode reads the read pass 1.39x and 1.24x and C 1.38x and 1.21x
   over a whole decode, and the key table C 1.02-1.19x. `bench ab --arms
-  supdb,ARM --size 10000000 --bound 1342177280 --passes $ROW --ops-div 10 --reps
-  3`, swapped, at `f0093bd`.
+  supdb,supdb-zpointwhole --size 10000000 --bound 1342177280 --passes $ROW
+  --ops-div 10 --reps 3` and the same of `supdb,supdb-znopointkeys`, swapped, at
+  `f0093bd`.
 - A walk's partial decode opens 0.65-0.88 groups a scan in part, at 58-59% of
   their bytes; its rate does not resolve. `bench ab --arms supdb,supdb-zwalkwhole
   --size 10000000 --bound 1342177280 --passes $ROW --ops-div 10 --reps 1`, at
@@ -524,9 +525,10 @@ are near (`Options::zpages_land_scans_far`). Buying the form is then an attach
 - At five million keys under 640 MiB the form is in 2.2 s after the load against
   40-80: the read pass reads 1.31-1.39x, threaded reads 6.3-7.9x and scans
   7.9-8.8x. The ordered load pays 0.85-0.89x, and the shuffled one reads
-  0.99-1.04x. `pair.sh A B 5000000 --reps 3
-  --bound 671088640 --passes load,read,read-threaded,scan,scan-threaded,mixes
-  --ops-div 10`, over the arms that take one option away each, at `5971f16`.
+  0.99-1.04x. `pair.sh
+  supdb-cache64tofitautozpagesdropland50 supdb-cache64tofitautozpagesdrop 5000000
+  --reps 3 --bound 671088640 --passes
+  load,read,read-threaded,scan,scan-threaded,mixes --ops-div 10`, at `5971f16`.
 - Waiting while scans are near reads the pass after ten percent 2.2x and 1.4x at
   ten million keys under 1.25 GiB. `bench ab --arms supdb,supdb-landnearscans
   --size 10000000 --bound 1342177280 --ops-div 30 --reps 1`, at `5648ab5`.
@@ -636,11 +638,19 @@ converts a partition once the saving would repay it
 (`Options::zpages_stride_convert`).
 
 - At ten million keys under 1.25 GiB, against the block form alone, every cell
-  but the ordered load (0.94x and 0.99x) reads ahead in both orders: reads
+  taken but the ordered load read ahead in both orders of the arms: reads
   2.16-3.8x, scans 1.79-2.24x, C 3.77x and 2.42x, D 2.63x and 2.76x, A 1.22x and
   1.15x, E 1.13x, the scrambled mixes 1.23-3.07x. `pair.sh
   supdb-zstridealldropagaincdrop supdb 10000000 --bound 1342177280 --passes $ROW
   --ops-div 10 --reps 4`, at `9e47454`.
+- Neither load is told apart from the block form's there: the ordered 0.97x
+  [0.93, 1.01] and the shuffled 0.97x [0.94, 1.00], at 95% over the pairs, each
+  behind in 12 of 16 pairs. The processor time an operation is 0.64x in order,
+  and 0.99x and 0.92x shuffled. The bytes on disk, read after the ordered load
+  alone, are 1.12-1.13x, the difference all form files. `pair.sh supdb
+  supdb-zloadend 10000000 --bound 1342177280 --passes load --ops-div 10 --reps 8
+  --pairs load`, two sittings with the arms swapped in the second, at
+  `cf6f8ed23`.
 - At three million keys under 1.25 GiB, where every form fits, it reads point
   reads 1.2-1.85x of the raw form, C 1.9-2.2x and D 1.5-1.7x, and A and E
   0.7-0.8x. `pair.sh A B SIZE --bound BYTES --passes $ROW --reps 1 --ops-div 10`,
@@ -702,8 +712,9 @@ after files what the thread had not (`Options::held_bursts_lend`). A buffered
 commit made near reads files its own (`Options::upkeep_inline_bursts`).
 
 - Lent, a burst at three hundred thousand keys takes 100 ms and the pass after it
-  84; filed by the commits, 297 and 9.4. `bench ab --arms A,B --size 300000
-  --passes load,lag --reps 4`, at `3f413cd`.
+  84; filed by the commits, 297 and 9.4. `bench ab --arms
+  supdb-heldnoframes,supdb-heldfiles --size 300000 --passes load,lag --reps 4`, at
+  `3f413cd`.
 - At a hundred and three hundred thousand keys the bursts read 1.9-3.6x and the
   passes after them 0.70-0.92x, 0.31-0.58x and 0.09-0.18x after one, ten and a
   hundred percent; the sweep's weighted time is 0.78-0.92x. `pair.sh
@@ -913,6 +924,47 @@ in flight, and the raw files within the group's room.
 The committed rows hold every cell against each comparator. Here is what they do
 not say: why a cell stands where it does, and a shape they do not hold.
 
+### Beside RocksDB and LMDB in memory
+
+What one read costs each engine at a million keys, over the store its ordered
+load leaves: a point read, a scan of a hundred entries, and a scan of fifty after
+the updates of mixes B, A and F, whose hot keys are adjacent. The instructions,
+the loads and stores and the misses of a 48 KiB first-level cache are
+callgrind's; the time is of one run without it.
+
+| | Supdb | LMDB | RocksDB, memtable kept | RocksDB, flushed |
+|---|---|---|---|---|
+| Point read, instructions | 546 | 2,064 | 10,257 | 10,102 |
+| loads and stores | 225 | 817 | 5,570 | 5,583 |
+| first-level misses | 4 | 20 | 36 | 36 |
+| nanoseconds | 333 | 1,022 | 2,865 | 2,935 |
+| Scan of 100, instructions | 8,190 | 17,260 | 136,371 | 141,963 |
+| loads and stores | 3,297 | 7,206 | 79,213 | 82,312 |
+| first-level misses | 219 | 224 | 279 | 317 |
+| nanoseconds | 2,538 | 3,407 | 13,286 | 14,093 |
+| Scan of 50 after the updates, instructions | 4,152 | 9,774 | 577,738 | 657,547 |
+| loads and stores | 1,821 | 4,073 | 301,954 | 342,823 |
+| first-level misses | 80 | 82 | 1,298 | 1,391 |
+| nanoseconds | 846 | 1,199 | 64,043 | 69,846 |
+
+RocksDB's own counters say what the instructions are spent on, here with the
+memtable kept. A point read compares 20 keys. A scan of a hundred seeks 3 sorted
+sources and compares 215 keys, two an entry. After the updates a scan of fifty
+steps over 313 entries, takes 264 steps in a memtable, seeks a source 83 times
+and compares 1,974 keys.
+
+The instructions give the direction of each factor and not its size. RocksDB
+takes 19, 17 and 139 times Supdb's and 9, 5 and 76 times the time; LMDB 3.8, 2.1
+and 2.4 times and 3.1, 1.3 and 1.4. On the scan of a hundred the three miss the
+first level about as often, so what a miss costs is a like part of each and the
+instructions are the rest.
+
+`valgrind --tool=callgrind --cache-sim=yes --collect-atstart=no
+--toggle-collect='read_cost::measured' target/release/examples/read_cost ARM
+1000000 get 20000`, and `scan 2000` and `mix 2000`, and each without valgrind, at
+`804436a97`. RocksDB's counters are on in its columns, and the example links
+RocksDB without the suite's optimisation across its files.
+
 ### Beside FASTER in memory
 
 On one thread the point mixes trail FASTER for three reasons, each found by
@@ -971,6 +1023,10 @@ one-thread pass, and its faults wait 56 to 64 µs against LMDB's 38 to 48. That
 pass's p99, and its rate beside LMDB at the suite's values, are behind for it
 (`ROADMAP.md`). A read takes fewer major faults than LMDB's at either value,
 0.78 and 0.81 against 0.84.
+
+Both RocksDB arms are here without a retired log kept to write over. The
+arms keep one, and run mix F faster for it ([the
+pairing](../bench/EVIDENCE.md#recycled-logs-under-a-memory-limit)).
 
 `sh bench/scripts/ooc.sh 268435456 --top 10000000 --bottom 10000000 --reps 3
 --arms supdb,lmdb-nordahead,rocksdb-tuned,rocksdb-tuned-lz4 --passes

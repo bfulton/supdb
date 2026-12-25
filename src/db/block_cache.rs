@@ -265,6 +265,42 @@ impl CachedBlock {
             None => self.each_value(&self.ents[i], f),
         }
     }
+    /// The entries from `i` on handed to `f`, a key with each of its values,
+    /// until `most` keys were: how many there were.
+    ///
+    /// Never inlined, so that the loop has the registers to itself: in the
+    /// scan over blocks, whose frame holds all that a turn of it may need,
+    /// the bound and the caller's own pointers were read back from the stack
+    /// at every record.
+    #[inline(never)]
+    pub(super) fn walk<F: FnMut(&[u8], &[u8])>(&self, i: usize, most: usize, f: &mut F) -> usize {
+        let mut seen = 0;
+        if let Some((klen, vlen)) = self.fixed {
+            // One stream of records, key then value: no entry to decode and
+            // no length to read.
+            let (klen, len) = (klen as usize, (klen + vlen) as usize);
+            debug_assert!(len > 0, "a packed copy of records with no byte to them");
+            let left = &self.vals[i * len..];
+            let mut left = &left[..left.len().min(most.saturating_mul(len))];
+            while let Some((r, rest)) = left.split_at_checked(len) {
+                f(&r[..klen], &r[klen..]);
+                seen += 1;
+                left = rest;
+            }
+            return seen;
+        }
+        for e in &self.ents[i..] {
+            if seen >= most {
+                break;
+            }
+            let k = self.key(e);
+            self.each_value(e, |v| f(k, v));
+            // An entry whose values a delete took is kept for the copy's
+            // ranks, and is no key of the scan's.
+            seen += usize::from(e[3] != 0);
+        }
+        seen
+    }
     /// The one stream made the three buffers again, for a write the
     /// stream cannot take in place.
     pub(super) fn unpack(&mut self) {
@@ -583,8 +619,6 @@ pub(crate) fn prefetch_lines(ptr: *const u8, bytes: usize) {
         // every address here is inside the buffer.
         let mut off = 0usize;
         while off + 256 <= bytes {
-            // SAFETY: a prefetch faults on no address, and `off + 256 <= bytes`
-            // keeps each of these inside the buffer, as `add` asks.
             unsafe {
                 _mm_prefetch(ptr.add(off) as *const i8, _MM_HINT_T0);
                 _mm_prefetch(ptr.add(off + 64) as *const i8, _MM_HINT_T0);
@@ -594,7 +628,6 @@ pub(crate) fn prefetch_lines(ptr: *const u8, bytes: usize) {
             off += 256;
         }
         while off < bytes {
-            // SAFETY: as above, `off < bytes`.
             unsafe { _mm_prefetch(ptr.add(off) as *const i8, _MM_HINT_T0) };
             off += 64;
         }

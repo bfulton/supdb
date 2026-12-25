@@ -303,13 +303,13 @@ refused until the store is reopened.
 
 Every call of a store answers with `supdb::Error`, whose `kind()` is what a
 program matches on. Where the system refused a step, `raw_os_error()` has its
-code, and the text says what the store was doing and to which file:
+code, and the text may be the system's words alone, with no file named:
 
 | `ErrorKind` | What happened |
 |---|---|
 | `Io` | the system refused a step: a device error, a limit, a permission |
 | `Damaged` | the store's bytes fail a check |
-| `Exists`, `NoStore` | `create` over anything but an empty directory, or `open` of what holds no store |
+| `Exists`, `NoStore` | `create` over a store or a directory that holds anything, or `open` of what holds no store |
 | `Locked` | the store is open elsewhere |
 | `Refused` | the call was wrong: a key too long, a write out of place |
 | `Unsupported` | a format, an option out of its bounds or a combination of options this release does not take |

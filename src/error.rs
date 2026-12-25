@@ -127,66 +127,6 @@ pub(crate) fn marked(kind: ErrorKind, e: std::io::Error) -> std::io::Error {
     std::io::Error::new(e.kind(), Marked(kind, e))
 }
 
-/// The system's answer to a call on a file: `words` say what was being done
-/// and to which, and `cause` is the answer.
-#[derive(Debug)]
-struct OfFile {
-    words: String,
-    cause: std::io::Error,
-}
-
-impl fmt::Display for OfFile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.words, self.cause)
-    }
-}
-
-impl std::error::Error for OfFile {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.cause)
-    }
-}
-
-/// `cause` with `words` before it, of its kind.
-#[cold]
-pub(crate) fn of_file(cause: std::io::Error, words: String) -> std::io::Error {
-    std::io::Error::new(cause.kind(), OfFile { words, cause })
-}
-
-/// Whether `e` is the system's answer, or a bare kind, and neither it nor an
-/// error under it says the file it was about.
-pub(crate) fn wants_file(e: &std::io::Error) -> bool {
-    if e.get_ref().is_some() && raw_code(e).is_none() {
-        return false;
-    }
-    let mut at: Option<&(dyn std::error::Error + 'static)> = Some(e);
-    while let Some(s) = at {
-        let io = s.downcast_ref::<std::io::Error>();
-        if io
-            .and_then(|e| e.get_ref())
-            .is_some_and(|p| p.is::<OfFile>())
-        {
-            return false;
-        }
-        at = s.source();
-    }
-    true
-}
-
-/// `e`, met `doing` something to the file at `path`, with the two said where
-/// it wants them (`wants_file`). `path` is a place in a directory: a name of
-/// the engine's, which carries keys, goes through `vault::said`, and so does
-/// a failed sync, whose mark it keeps.
-#[cold]
-#[inline(never)]
-#[cfg(not(target_family = "wasm"))]
-pub(crate) fn said_at(e: std::io::Error, doing: &str, path: &std::path::Path) -> std::io::Error {
-    if !wants_file(&e) {
-        return e;
-    }
-    of_file(e, format!("{doing} {}", path.display()))
-}
-
 /// The raw code the system answered with, on `e` or on any error under it.
 pub(crate) fn raw_code(e: &std::io::Error) -> Option<i32> {
     let mut at: &(dyn std::error::Error + 'static) = e;
@@ -230,9 +170,7 @@ fn kind_of(e: &std::io::Error) -> ErrorKind {
         K::InvalidInput => ErrorKind::Refused,
         K::Unsupported => ErrorKind::Unsupported,
         K::PermissionDenied => ErrorKind::WrongKey,
-        K::NotADirectory | K::StorageFull | K::OutOfMemory | K::WriteZero | K::Interrupted => {
-            ErrorKind::Io
-        }
+        K::StorageFull | K::OutOfMemory | K::WriteZero | K::Interrupted => ErrorKind::Io,
         K::Other => ErrorKind::Internal,
         // A kind the library makes no error of: its own, never the
         // system's.
@@ -300,8 +238,7 @@ impl Error {
             #[cfg(target_os = "linux")]
             Some(libc::ENOMEM) => f.write_str(
                 "; a process of many mappings meets this at `vm.max_map_count`, whatever memory \
-                 is free, and `/proc/PID/maps` has a line for each it holds: raise the limit, or \
-                 make fewer and larger segments with `Options::partition_bytes`",
+                 is free, and `/proc/PID/maps` has a line for each it holds",
             )?,
             _ => {}
         }

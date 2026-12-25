@@ -9,8 +9,8 @@
 // is its C++ store, the one an in-process Rust arm can link.
 //
 // What the arm asks of it, and how:
-// - Keys hash with FASTER's own byte hash (`FasterHash::compute` over the
-//   16 bytes), as its own byte-keyed samples do.
+// - Keys hash with FASTER's own hash (`FasterHash::compute`), the 16 bytes as
+//   eight elements of two, as its own tests hash 16-bit elements.
 // - Values carry a generation word ahead of the 100 bytes: an in-place
 //   update (`PutAtomic`) locks it, copies and moves it on, and a read of a
 //   record in the mutable region (`GetAtomic`) retries while it is locked
@@ -92,19 +92,20 @@ typedef FASTER::device::FileSystemDisk<handler_t, 1073741824ull> disk_t;
 static constexpr uint32_t kKey = 16;
 static constexpr uint32_t kValue = 100;
 
+/// Two bytes at a time, since FASTER's hash multiplies once an element.
 class Key {
  public:
   explicit Key(const uint8_t* b) { std::memcpy(k_, b, kKey); }
   Key(const Key& other) { std::memcpy(k_, other.k_, kKey); }
   inline static constexpr uint32_t size() { return static_cast<uint32_t>(sizeof(Key)); }
   inline KeyHash GetHash() const {
-    return KeyHash{ Utility::FasterHash::compute(k_, kKey) };
+    return KeyHash{ Utility::FasterHash::compute(k_, kKey / 2) };
   }
   inline bool operator==(const Key& other) const { return std::memcmp(k_, other.k_, kKey) == 0; }
   inline bool operator!=(const Key& other) const { return !(*this == other); }
 
  private:
-  uint8_t k_[kKey];
+  uint16_t k_[kKey / 2];
 };
 
 class Value {

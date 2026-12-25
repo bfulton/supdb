@@ -4,9 +4,10 @@
 //! and once through `Reader::cursor`, each way inside a function of its own
 //! (`callback`, `cursor`) for a callgrind toggle to collect. Each value is
 //! read at both ends, so its bytes are touched and the taker's own work
-//! stays a few instructions. The two ways are timed apart, alternated.
+//! stays a few instructions. The two ways are timed apart, and which goes
+//! first alternates over `ROUNDS`, which is one unless it is given.
 //!
-//!     cursor_probe [KEYS] [SCANS] [LEN]
+//!     cursor_probe [KEYS] [SCANS] [LEN] [ROUNDS]
 use supdb::{Db, Options, Reader};
 use supdb_bench::workload::{db_key_into, KeyDist, KeyGen, Payload, Rng};
 

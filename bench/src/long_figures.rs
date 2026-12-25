@@ -12,10 +12,12 @@
 //! `moves` is one figure too, a panel for each layout held from the start,
 //! the held layout in grey and the default over it on one logarithmic axis.
 
+use crate::engines;
 use crate::figures::{dash_attr, esc, pretty, si, style, BLUE, FONT, GREY, INK, MUTED, RULE};
 use crate::line::Line;
 use crate::long::{death, LongRow, LongRun, Whole};
 use crate::moves;
+use crate::row::Guarantee;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -31,6 +33,8 @@ const MARK: f64 = 12.0;
 const TICKS: usize = 120;
 /// The height a second with nothing done is under the least rate.
 const NOTHING: f64 = 12.0;
+/// The height of the line that names a guarantee.
+const NAMED: f64 = 18.0;
 const PLOT: f64 = W - LEFT - RIGHT;
 /// A panel's top, in means of the arm's own run: a second past it is drawn
 /// at it, and the panel says how many are.
@@ -38,13 +42,15 @@ const TALL: f64 = 2.0;
 
 /// An engine's counts a mark stands for, with what the figure calls each.
 /// supdb's are `Db::seal_waits`, `Db::upkeep_counts` and `Db::zpage_counts`,
-/// RocksDB's its `cfstats` and `dbstats`; LMDB and FASTER start no work of their own and
-/// have none.
-const MARKS: [(&str, &str); 5] = [
+/// RocksDB's its `cfstats` and `dbstats`. LMDB starts no work of its own, and
+/// FASTER hands its log's pages to the kernel and gives no count of them, so
+/// neither has any.
+const MARKS: [(&str, &str); 6] = [
     ("flushes", "flush"),
     ("merges", "merge"),
     ("stall_us", "stall"),
-    ("to_compact", "to compact"),
+    ("to_second_form", "to a second form"),
+    ("converted", "converted"),
     ("to_raw", "to raw"),
 ];
 
@@ -201,9 +207,20 @@ fn arms_of<'a>(row: &'a LongRow, workload: &str) -> Vec<&'a str> {
             arms.push(&r.arm);
         }
     }
-    // In the order of the figures: the engine first, and by name.
-    arms.sort_by_key(|a| (!a.starts_with("supdb"), *a));
+    // By what a commit survives, and within it in the order of the figures:
+    // the engine first, and by name.
+    arms.sort_by_key(|a| (engines::guarantee(a), !a.starts_with("supdb"), *a));
     arms
+}
+
+/// What a commit of `arm` survives, in a figure's and a table's words.
+fn survives(arm: &str) -> &'static str {
+    match engines::guarantee(arm) {
+        Some(Guarantee::Durable) => "a commit survives a crash of the machine",
+        Some(Guarantee::Buffered) => "a commit survives its process alone",
+        Some(Guarantee::Memory) => "a commit survives nothing until a checkpoint",
+        None => "an arm of another suite",
+    }
 }
 
 fn runs_of<'a>(row: &'a LongRow, workload: &str, arm: &str) -> Vec<&'a LongRun> {
@@ -251,7 +268,10 @@ pub fn steadiness(row: &LongRow, workload: &str) -> Option<String> {
         let runs = runs_of(row, workload, arm);
         runs.iter().map(|r| marked(&r.line)).sum()
     };
-    let panels: f64 = arms.iter().map(|a| PANEL + GAP + under(a)).sum();
+    // Over the first panel of each guarantee, a line that names it.
+    let named = |i: usize| i == 0 || survives(arms[i]) != survives(arms[i - 1]);
+    let names = (0..arms.len()).filter(|i| named(*i)).count() as f64 * NAMED;
+    let panels = names + arms.iter().map(|a| PANEL + GAP + under(a)).sum::<f64>();
     let h = TOP + panels + without.len() as f64 * (PANEL + GAP) + 24.0;
     let all = || {
         row.runs
@@ -272,7 +292,11 @@ pub fn steadiness(row: &LongRow, workload: &str) -> Option<String> {
     text(&mut s, LEFT, TOP - 5.0, "start", MUTED, &store_said(row));
     let mut top = TOP + 10.0;
     let mut foot = top;
-    for arm in &arms {
+    for (i, arm) in arms.iter().enumerate() {
+        if named(i) {
+            text(&mut s, LEFT, top + 8.0, "start", INK, survives(arm));
+            top += NAMED;
+        }
         let base = top + PANEL;
         let y = |v: f64| base - v.min(TALL) / TALL * PANEL;
         rule(&mut s, LEFT, base, LEFT + PLOT, base, RULE);
@@ -592,16 +616,20 @@ pub fn tables(row: &LongRow) -> String {
     );
     let _ = writeln!(
         s,
-        "\n| workload | arm | run | mean a second | median second | worst | under half the mean | \
-         longest idle s | slowest call ms | device GB | owed GB | settled s | flushes | merges | stalled s | layout switches | \
+        "\n| workload | a commit survives | arm | run | mean a second | median second | worst | under half the mean | \
+         longest idle s | slowest timed call ms | device GB | owed GB | settled s | flushes | merges | stalled s | layout switches | partitions moved | \
          inserts done s | counts read s |\n\
-         |---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"
+         |---|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"
     );
-    for r in &row.runs {
+    let mut runs: Vec<&LongRun> = row.runs.iter().collect();
+    let first = |w: &str| row.runs.iter().position(|r| r.workload == w);
+    runs.sort_by_key(|r| (first(&r.workload), engines::guarantee(&r.arm)));
+    for r in runs {
+        let until = survives(&r.arm).trim_start_matches("a commit survives ");
         if r.killed {
             let _ = writeln!(
                 s,
-                "| {} | {} | {} | {} |",
+                "| {} | {until} | {} | {} | {} |",
                 r.workload,
                 r.arm,
                 r.run,
@@ -619,11 +647,14 @@ pub fn tables(row: &LongRow) -> String {
         let end = &r.end;
         let wrote = end.device_stop.zip(end.device_start);
         let slowest = r.line.slowest_us.iter().fold(0.0f64, |a, b| a.max(*b));
-        let switched = grew("to_compact").map(|a| a + grew("to_raw").unwrap_or(0));
+        // The store's own turns, and the partitions that changed form, which
+        // one turn of the store makes many of.
+        let turns = [MARKS[3].0, MARKS[5].0].map(grew);
+        let switched = turns[0].map(|a| a + turns[1].unwrap_or(0));
         let _ = writeln!(
             s,
-            "| {} | {} | {} | {:.0} | {} | {} | {:.1}% | {} | {:.1} | {} | {} | {:.1} | {} | {} | \
-             {} | {} | {} | {:.1} |",
+            "| {} | {until} | {} | {} | {:.0} | {} | {} | {:.1}% | {} | {:.1} | {} | {} | {:.1} | {} | {} | \
+             {} | {} | {} | {} | {:.1} |",
             r.workload,
             r.arm,
             r.run,
@@ -640,6 +671,7 @@ pub fn tables(row: &LongRow) -> String {
             n(grew("merges")),
             grew("stall_us").map_or("-".into(), |u| format!("{:.1}", u as f64 / 1e6)),
             n(switched),
+            n(grew(MARKS[4].0)),
             (r.line.inserts_ended).map_or("-".into(), |at| format!("{at:.0}")),
             r.line.sampling_secs
         );
@@ -681,6 +713,24 @@ pub fn tables(row: &LongRow) -> String {
                 f.map_or("-".into(), |f| format!("{f:.2}x"))
             );
         }
+        let back = |r: &&&LongRun| r.line.refaulted_bytes().is_some();
+        for (i, r) in moving.iter().filter(back).enumerate() {
+            if i == 0 {
+                let _ = writeln!(
+                    s,
+                    "\nWhat each phase read back in after the limit had taken it, in megabytes:\n\n\
+                     | arm | run | {} |\n|---|--:|{}",
+                    names.join(" | "),
+                    "--:|".repeat(names.len())
+                );
+            }
+            let back = r.line.refaulted_bytes().unwrap_or_default();
+            let back: Vec<String> = back
+                .iter()
+                .map(|b| format!("{:.1}", *b as f64 / 1e6))
+                .collect();
+            let _ = writeln!(s, "| {} | {} | {} |", r.arm, r.run, back.join(" | "));
+        }
     }
     s
 }
@@ -695,9 +745,11 @@ pub fn render(row: &LongRow, out: &Path) -> Result<Vec<PathBuf>, String> {
     };
     let mut written = Vec::new();
     let mut names: Vec<&str> = Vec::new();
-    for r in &row.runs {
-        if !names.contains(&r.workload.as_str()) {
-            names.push(&r.workload);
+    // And a workload no arm of the row could run, whose figure says why.
+    let none = row.left_out.iter().map(|l| &l.1);
+    for workload in row.runs.iter().map(|r| &r.workload).chain(none) {
+        if !names.contains(&workload.as_str()) {
+            names.push(workload);
         }
     }
     for name in names {
@@ -717,6 +769,8 @@ pub fn render(row: &LongRow, out: &Path) -> Result<Vec<PathBuf>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bound::page_size;
+    use crate::line::Taken;
     use crate::long::tests::{phased, row_of, run_of};
 
     /// A mark that came in few seconds is a tick each, one that came in more
@@ -753,7 +807,7 @@ mod tests {
         let svg = steadiness(&row_of(vec![with(Some(33.4))]), "mix100s-E").unwrap();
         assert!(svg.contains(">inserts done at 33 s<"), "{svg}");
         // Under the engine's own line of marks.
-        let foot = TOP + 10.0 + PANEL + 4.0 + MARK;
+        let foot = TOP + 10.0 + NAMED + PANEL + 4.0 + MARK;
         let tick = format!("M{:.1},{foot:.1}v7 ", LEFT + 33.5 / 100.0 * PLOT);
         assert_eq!(svg.matches(&tick).count(), 1, "{svg}");
         let without = steadiness(&row_of(vec![with(None)]), "mix100s-E").unwrap();
@@ -818,7 +872,7 @@ mod tests {
             .insert("merges".into(), vec![0, 0, 0, 1, 1, 1, 1]);
         let svg = steadiness(&row_of(vec![one.clone()]), "mix100s-A").unwrap();
         let got = &lines(&svg, style("supdb").0)[0];
-        let foot = TOP + 10.0 + PANEL;
+        let foot = TOP + 10.0 + NAMED + PANEL;
         let want = [0.25, 0.0, 0.0, 0.0, 1.0, 0.25].map(|v| foot - v * PANEL);
         let ys: Vec<f64> = got.iter().map(|p| p.1).collect();
         assert_eq!(ys, want);
@@ -886,9 +940,9 @@ mod tests {
         assert!(svg.contains(">The default ends ahead of every layout held in 1 of 3 runs<"));
         assert!(svg.contains(
             ">The best of them, the compact form, takes 0.50x its time in the median run, 0.50x \
-             at the least and 4.50x at the most<"
+             at the least and 4.47x at the most<"
         ));
-        assert!(svg.contains(">run 2: 4.50x its time<"), "{svg}");
+        assert!(svg.contains(">run 2: 4.47x its time<"), "{svg}");
         let svg = moving(&row(&[zpages(1, &[500, 20]), zpages(2, &[250, 10])])).unwrap();
         assert!(svg.contains(">The default ends ahead of every layout held in all 2 runs<"));
         assert!(svg.contains("takes 3.00x its time in the median run, 2.00x at the least"));
@@ -946,7 +1000,7 @@ mod tests {
         let turned = |run, ops: &[u64], at: usize| {
             let mut r = moves_of("supdb", run, ops, 2.0);
             let count = (0..=ops.len()).map(|t| u64::from(t > at)).collect();
-            r.line.marks.insert("to_compact".into(), count);
+            r.line.marks.insert("converted".into(), count);
             r
         };
         let row = row_of(vec![
@@ -993,14 +1047,62 @@ mod tests {
         let mut late = moves_of("supdb-nozpages", 1, &[500, 40], 1.0);
         late.line.secs = 2.25;
         late.line.phases[1].at = 1.25;
+        // Every kind of switch is in the count of them.
+        for ((kind, _), n) in MARKS[3..].iter().zip([1, 5, 2]) {
+            late.line.marks.insert(kind.to_string(), vec![0, n]);
+        }
         let mut row = row_of(vec![moves_of("supdb", 1, &[1_000, 40], 1.0), late]);
         row.secs = 1.0;
         let said = tables(&row);
+        assert!(!said.contains("read back in"), "with no limit: {said}");
+        // Under a limit, what each phase read back.
+        let mut limited = row.clone();
+        let l = &mut limited.runs[1].line;
+        let read = |pages| {
+            Some(Taken {
+                refaults: pages,
+                ..Taken::default()
+            })
+        };
+        l.phases[0].memory = read(0);
+        l.phases[1].memory = read(5_000_000 / page_size());
+        l.memory = read(45_000_000 / page_size());
+        let table = tables(&limited);
+        assert!(table.contains("read back in"), "{table}");
+        let line = table.lines().last().unwrap();
+        assert!(line.starts_with("| supdb-nozpages | 1 | "), "{line}");
+        assert_eq!(line.matches('|').count(), 5, "{line}");
+        assert!(line.ends_with(" 40.0 |"), "{line}");
+        let of = |l: &&str| l.starts_with("| moves |") && l.contains("| supdb-nozpages |");
+        let switched = said
+            .lines()
+            .find(of)
+            .map(|l| l.split('|').rev().skip(3).take(2).map(str::trim).collect());
+        assert_eq!(switched, Some(vec!["5", "3"]), "{said}");
         assert!(said.contains("| supdb | 1 | 1k | 40 | 0.0 | - |"), "{said}");
         assert!(
-            said.contains("| supdb-nozpages | 1 | 400 | 40 | 0.2 | 1.75x |"),
+            said.contains("| supdb-nozpages | 1 | 400 | 40 | 0.2 | 1.58x |"),
             "{said}"
         );
+    }
+
+    /// Arms of one promise stand together, under a line that names it, in the
+    /// figure and in the table.
+    #[test]
+    fn the_arms_stand_by_what_a_commit_survives() {
+        let of = |arm| run_of(arm, "mix100s-A", 1, &[5, 5]);
+        let arms = ["faster", "supdb-heldnoframes", "lmdb", "supdb"];
+        let row = row_of(arms.map(of).to_vec());
+        let svg = steadiness(&row, "mix100s-A").unwrap();
+        let at = |what: &str| svg.find(what).unwrap_or_else(|| panic!("{what}: {svg}"));
+        let crash = at(">a commit survives a crash of the machine<");
+        let none = at(">a commit survives nothing until a checkpoint<");
+        assert_eq!(svg.matches(">a commit survives ").count(), 2);
+        assert!(crash < at(">LMDB<") && at(">LMDB<") < none && none < at(">FASTER<"));
+        let said = tables(&row);
+        let table = |what: &str| said.find(what).unwrap_or_else(|| panic!("{what}: {said}"));
+        let lmdb = table("| mix100s-A | a crash of the machine | lmdb |");
+        assert!(lmdb < table("| mix100s-A | nothing until a checkpoint | faster |"));
     }
 
     /// Every workload of a row is a file, of the shape its kind has.
@@ -1012,11 +1114,17 @@ mod tests {
             moves_of("supdb", 1, &[1, 1], 1.0),
         ]);
         row.machine.mem_limit_bytes = Some(1 << 28);
+        let none = ("faster", "mix100s-E", "no scan");
+        row.left_out = vec![(none.0.into(), none.1.into(), none.2.into())];
         let made = render(&row, &dir).unwrap();
         let names = made
             .iter()
             .map(|p| p.file_name().unwrap().to_str().unwrap());
-        assert!(names.eq(["long-mix100s-A-limited.svg", "long-moves-limited.svg"]));
+        assert!(names.eq([
+            "long-mix100s-A-limited.svg",
+            "long-moves-limited.svg",
+            "long-mix100s-E-limited.svg"
+        ]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

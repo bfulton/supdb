@@ -23,6 +23,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod common;
+
 fn bench() -> Command {
     Command::new(env!("CARGO_BIN_EXE_bench"))
 }
@@ -104,6 +106,18 @@ fn row_in(dir: &Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(rows.remove(0)).unwrap()).unwrap()
 }
 
+/// The ledger's first sitting put on a machine of another kernel; the one it
+/// was on.
+fn elsewhere(ledger: &Path) -> serde_json::Value {
+    let head = ledger.join("head.json");
+    let mut h: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&head).unwrap()).unwrap();
+    let kernel = h["machine"]["kernel"].take();
+    h["machine"]["kernel"] = "an earlier one".into();
+    std::fs::write(&head, serde_json::to_string_pretty(&h).unwrap()).unwrap();
+    kernel
+}
+
 /// (workload, arm, quantity) to its sample count.
 fn counts(row: &serde_json::Value) -> BTreeMap<(String, String, String), usize> {
     row["measurements"]
@@ -121,6 +135,61 @@ fn counts(row: &serde_json::Value) -> BTreeMap<(String, String, String), usize> 
             )
         })
         .collect()
+}
+
+/// A cell's workload, arm and quantity.
+fn parts(k: &(String, String, String)) -> (&str, &str, &str) {
+    (&k.0, &k.1, &k.2)
+}
+
+/// The reps a row says it is without are counted, of each kind of cell a rep
+/// can lack, and no other.
+#[test]
+fn a_rep_is_missing_unless_the_row_says_it_is_without_it() {
+    let of = |w: &str, q: &str| (w.to_string(), "supdb".to_string(), q.to_string());
+    let rate = "beside-100k reads, tails and bytes read at 10000, rep";
+    let kept = "snapshot-hold kept_disk_bytes_per_byte at 10000, rep";
+    let left = |cell: &str, arm: &str, reps: &[usize]| {
+        let said = reps.iter().map(|r| (arm, format!("{cell} {r}: why")));
+        serde_json::json!({ "left_out": said.collect::<Vec<_>>() })
+    };
+    let cold = |_: &str, arm: &str, reps: &[usize]| {
+        let said = reps
+            .iter()
+            .map(|r| serde_json::json!({"arm": arm, "rep": r}));
+        serde_json::json!({ "cold_refused": said.collect::<Vec<_>>() })
+    };
+    type Says<'a> = &'a dyn Fn(&str, &str, &[usize]) -> serde_json::Value;
+    let kinds: [(_, &str, Says); 3] = [
+        (of("beside-100k", "p99_us"), rate, &left),
+        (of("snapshot-hold", "kept_disk_bytes_per_byte"), kept, &left),
+        (of("read-cold", "reads_per_s"), "", &cold),
+    ];
+    // Beside them, of each workload, a cell no rep is without.
+    let mut whole: BTreeMap<_, _> = kinds.iter().map(|(k, ..)| (k.clone(), 2)).collect();
+    for (w, q) in [
+        ("beside-100k", "updates_per_s"),
+        ("beside-10k", "p99_us"),
+        ("snapshot-hold", "kept_memory_bytes_per_byte"),
+        ("read-cold", "ops"),
+    ] {
+        whole.insert(of(w, q), 2);
+    }
+    for (cell, words, says) in &kinds {
+        let after = |held: usize, row: serde_json::Value| {
+            let mut short = whole.clone();
+            short.insert(cell.clone(), held);
+            short.retain(|_, n| *n > 0);
+            common::count_said(&mut short, &row, &whole, parts);
+            short
+        };
+        assert_eq!(after(1, says(words, "supdb", &[2])), whole, "{cell:?}");
+        assert_eq!(after(0, says(words, "supdb", &[1, 2])), whole, "{cell:?}");
+        for silent in [serde_json::json!({}), says(words, "lmdb", &[2])] {
+            assert_eq!(after(1, silent)[cell], 1, "{cell:?}: lost with no word");
+        }
+        assert_eq!(after(0, says(words, "supdb", &[1]))[cell], 1, "{cell:?}");
+    }
 }
 
 /// The one ledger under `out/inflight`.
@@ -196,6 +265,7 @@ fn a_run_cut_between_reps_is_taken_up_at_the_next_and_composes_the_row() {
     assert_eq!(r.len(), 1);
     assert_eq!(r[0]["size"], 10000);
     assert_eq!(r[0]["rep"], 2);
+    assert!(r[0].get("passes_kept").is_none());
     assert!(row.get("killed").is_none());
 
     // Against the same run in one sitting.
@@ -208,11 +278,9 @@ fn a_run_cut_between_reps_is_taken_up_at_the_next_and_composes_the_row() {
         "a run in one sitting records none"
     );
     let (mut a, mut b) = (counts(&row), counts(&p));
-    // What a snapshot kept is left out of a rep whose controls did not
-    // settle, which is the machine's to say.
-    for of in [&mut a, &mut b] {
-        of.retain(|k, n| k.0 != "snapshot-hold" || *n > 2);
-    }
+    // What a rep is without by the machine's doing, the row says.
+    common::count_said(&mut a, &row, &b, parts);
+    common::count_said(&mut b, &p, &a, parts);
     assert_eq!(
         a.keys().collect::<Vec<_>>(),
         b.keys().collect::<Vec<_>>(),
@@ -278,7 +346,10 @@ fn a_rep_cut_between_arms_is_taken_again_whole_unless_passes_are_kept() {
     assert!(err.contains("rep 1  lmdb"), "lmdb ran: {err}");
     assert!(!err.contains("rep 1  supdb"), "supdb was kept: {err}");
     assert!(!err.contains("taken again whole"), "{err}");
-    let row = row_in(&kept_out.join("quick"));
+    // Its rep is of two sittings, so it is no row of the series.
+    assert!(!kept_out.join("quick").exists());
+    let row = row_in(&kept_out.join("passes").join("quick"));
+    assert_eq!(row["resumptions"][0]["passes_kept"], true);
     let c = counts(&row);
     assert_eq!(
         c[&("read".into(), "supdb".into(), "reads_per_s_1t".into())],
@@ -367,6 +438,16 @@ fn a_resume_refuses_another_binary_and_a_plan_of_its_own() {
     assert_eq!(fewer.status.code(), Some(2), "{}", text(&fewer).1);
     let other_out = resume(&ledger, &tmp, &["--out", "elsewhere"]);
     assert_eq!(other_out.status.code(), Some(2), "{}", text(&other_out).1);
+    for flags in [
+        &["--passes", "load"][..],
+        &["--without", "lag"],
+        &["--print-plan"],
+    ] {
+        let planned = resume(&ledger, &tmp, flags);
+        let (_, err) = text(&planned);
+        assert_eq!(planned.status.code(), Some(2), "{flags:?}: {err}");
+        assert!(err.contains("takes its plan from the ledger"), "{err}");
+    }
     // Another binary: the head's stamp, changed by hand.
     let head = ledger.join("head.json");
     let mut h: serde_json::Value =
@@ -526,11 +607,17 @@ fn a_kill_in_a_rep_cut_and_taken_again_stays_the_rows_and_fails_the_gate() {
         .map(|e| e.unwrap().path())
         .find(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
         .unwrap();
+    // Without a cold read the machine may have refused, on which the gate
+    // fails with a code of its own.
+    let mut row = row;
+    row["cold_refused"] = serde_json::json!([]);
+    std::fs::write(&path, serde_json::to_string(&row).unwrap()).unwrap();
     let series = base.join("series");
     std::fs::create_dir_all(&series).unwrap();
     let g = bench()
         .arg("gate")
         .arg(&path)
+        .arg("--cut")
         .arg("--runs")
         .arg(&series)
         .output()
@@ -550,14 +637,13 @@ fn a_kill_in_a_rep_cut_and_taken_again_stays_the_rows_and_fails_the_gate() {
     );
     // The same row without its kill, over the same empty series: held to
     // nothing, which is no pass, and answered with a code of its own.
-    let mut row: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     row["killed"] = serde_json::json!([]);
     let clean = base.join("clean.json");
     std::fs::write(&clean, serde_json::to_string(&row).unwrap()).unwrap();
     let g = bench()
         .arg("gate")
         .arg(&clean)
+        .arg("--cut")
         .arg("--runs")
         .arg(&series)
         .output()
@@ -659,6 +745,7 @@ fn a_kill_in_the_memory_pass_is_the_memory_passes_alone() {
     let g = bench()
         .arg("gate")
         .arg(path)
+        .arg("--cut")
         .arg("--runs")
         .arg(&series)
         .output()
@@ -735,7 +822,13 @@ fn pairing(passes: &str, kill: &str, tmp: &Path) -> Output {
         "--reps",
         "2",
     ]);
-    c.args(["--fresh-process", "--passes", passes]);
+    c.args([
+        "--fresh-process",
+        "--pairs",
+        "reads_per_s",
+        "--passes",
+        passes,
+    ]);
     c.env("TMPDIR", tmp).env("SUPDB_BENCH_KILL_AFTER", kill);
     c.output().unwrap()
 }
@@ -762,6 +855,12 @@ fn a_pairing_loses_a_killed_reps_pair_and_goes_on() {
     assert!(
         stdout.contains("read reads_per_s_1t"),
         "the table is the pairs that ran: {stdout}"
+    );
+    // The pair printed is named by its rep, the second of the two.
+    let pairs: Vec<&str> = stdout.lines().filter(|l| l.starts_with("  rep ")).collect();
+    assert!(
+        !pairs.is_empty() && pairs.iter().all(|l| l.starts_with("  rep   2 ")),
+        "{stdout}"
     );
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -852,5 +951,103 @@ fn a_refused_cold_cell_is_replayed_into_the_row_a_resume_writes() {
         )),
         "no sample of a refused cell"
     );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A run in one process that is taken up past its warmup makes a round first
+/// that nothing records, since the process it goes on in is a new one.
+#[test]
+fn a_run_taken_up_in_one_process_warms_it_first() {
+    let _alone = alone();
+    let base = scratch("warm");
+    let (out, tmp) = (base.join("out"), base.join("tmp"));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let begin = |stop: &str| {
+        bench()
+            .args("run --scale quick --top 10000 --reps 2 --arms supdb --one-process".split(' '))
+            .args(["--passes", "load,read", "--out"])
+            .arg(&out)
+            .env("TMPDIR", &tmp)
+            .env("SUPDB_BENCH_STOP_AFTER", stop)
+            .output()
+            .unwrap()
+    };
+    // Each round is said with what its load read, by the rung it is at.
+    let rounds = |err: &str| -> Vec<String> {
+        let of = |l: &str| {
+            let (size, rest) = l.split_once("size")?.1.trim().split_once(' ')?;
+            let (rep, rate) = rest
+                .split_once("a round unrecorded before rep ")?
+                .1
+                .split_once(" (")?;
+            let rate = rate.split_once("load ")?.1.trim().split(' ').next()?;
+            (rate.parse::<u64>().ok()? > 0).then(|| format!("{size} before {rep}"))
+        };
+        err.lines().filter_map(of).collect()
+    };
+    let cut = begin("10000-1");
+    assert_eq!(cut.status.code(), Some(1), "{}", text(&cut).1);
+    assert!(!text(&cut).1.contains("a round unrecorded"));
+    // The first sitting was on a machine of another kernel.
+    let ledger = ledger_in(&out.join("passes"));
+    let kernel = elsewhere(&ledger);
+    // A second one, cut too, leaves the head the first one's.
+    let cut = bench()
+        .args(["run", "--resume"])
+        .arg(&ledger)
+        .args(["--reps", "3"])
+        .env("TMPDIR", &tmp)
+        .env("SUPDB_BENCH_STOP_AFTER", "10000-2")
+        .output()
+        .unwrap();
+    let (_, err) = text(&cut);
+    assert_eq!(cut.status.code(), Some(1), "{err}");
+    assert_eq!(rounds(&err), ["10000 before 2"], "{err}");
+    let taken = resume(&ledger, &tmp, &["--reps", "3"]);
+    let (_, err) = text(&taken);
+    assert!(taken.status.success(), "{err}");
+    assert_eq!(rounds(&err), ["10000 before 3"], "{err}");
+    let row = row_in(&out.join("passes/quick"));
+    let read = ("read", "supdb", "reads_per_s_1t");
+    let read = (read.0.to_string(), read.1.to_string(), read.2.to_string());
+    assert_eq!(counts(&row)[&read], 3, "the round is in no cell");
+    assert_eq!(row["asked"]["reps"], 3);
+    assert_eq!(row["machine"]["kernel"], "an earlier one");
+    assert_eq!(row["resumptions"][0]["machine"]["kernel"], kernel);
+    // One cut in its warmup takes it again and needs no other.
+    let cut = begin("10000-0-supdb");
+    assert_eq!(cut.status.code(), Some(1), "{}", text(&cut).1);
+    let taken = resume(&ledger_in(&out.join("passes")), &tmp, &[]);
+    let (_, err) = text(&taken);
+    assert!(taken.status.success(), "{err}");
+    assert!(!err.contains("a round unrecorded"), "{err}");
+    // Raised in its reps, every rung is taken up past its warmup, and each
+    // has its round.
+    let cut = bench()
+        .args("run --scale quick --top 30000 --reps 1 --arms supdb --one-process".split(' '))
+        .args(["--passes", "load", "--out"])
+        .arg(&out)
+        .env("TMPDIR", &tmp)
+        .env("SUPDB_BENCH_STOP_AFTER", "30000-1")
+        .output()
+        .unwrap();
+    assert_eq!(cut.status.code(), Some(1), "{}", text(&cut).1);
+    // The row banked as its first rung ends is of the first sitting's machine.
+    let ledger = ledger_in(&out.join("passes"));
+    elsewhere(&ledger);
+    let _ = std::fs::remove_dir_all(out.join("passes/quick"));
+    let cut = bench()
+        .args(["run", "--resume"])
+        .arg(&ledger)
+        .args(["--reps", "2"])
+        .env("TMPDIR", &tmp)
+        .env("SUPDB_BENCH_STOP_AFTER", "30000-2")
+        .output()
+        .unwrap();
+    let (_, err) = text(&cut);
+    assert_eq!(cut.status.code(), Some(1), "{err}");
+    assert_eq!(rounds(&err), ["10000 before 2", "30000 before 2"], "{err}");
+    let row = row_in(&out.join("passes/quick"));
+    assert_eq!(row["machine"]["kernel"], "an earlier one");
     let _ = std::fs::remove_dir_all(&base);
 }
