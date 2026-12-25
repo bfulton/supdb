@@ -53,13 +53,12 @@
 //!   under `ZFUZZ_CIPHER`, whose envelopes are checked as they are read,
 //!   one whose reopens left any.
 //! - `ZFUZZ_FOUND=1`: the `z` store's opens serve the log they find where
-//!   its records lie, whatever its size (`Options::found_log_bytes`), its
-//!   seal held for some milliseconds past the open so that the reads and
-//!   the writes of the steps after it meet the table, and is paged through
-//!   a few keys at a time at each of them, where `r` has every record laid
-//!   in its live table. A flag and not a draw; a range in which no open
-//!   served a log so, or no scan read a window of one, fails. Under
-//!   `ZFUZZ_CIPHER` no store's log is served so, its files being sealed.
+//!   its records lie, whatever its size (`Options::found_log_bytes`), until
+//!   a step after seals its table, and the store is paged through a few keys
+//!   at a time at each of them, where `r` has every record laid in its live
+//!   table. A flag and not a draw; a range in which no open served a log so,
+//!   or no scan read a window of one, fails. Under `ZFUZZ_CIPHER` no store's
+//!   log is served so, its files being sealed.
 //! - `ZFUZZ_PIN_CFG=n`: every seed runs seed `n`'s configuration (its
 //!   `StrideSteer` with it) and draws its own operations, the ones that
 //!   follow its own configuration's draws, so that a range is that many
