@@ -533,10 +533,14 @@ what it replayed durable before it returns.
 A log past a length is not copied (`Options::found_log_bytes`). The replay
 checks every batch and notes where each record lies in its file, and the
 notes stand as a frozen table over the file's own bytes, which reads answer
-from as from any other. The open hands that table's seal over before it
-returns, and the store's next commit begins a log file of its own behind the
-ones found. A scan that comes before the seal has put the table in key order
-takes the window of keys it needs in one pass over the notes.
+from as from any other. A long file is read in stretches, a thread to each,
+which begins behind the first commit it finds there. A stretch counts only
+where the walk of what comes before it arrives at that commit, and from
+anywhere else it is read again, so the answer is that of one walk from the
+file's start. The open hands the table's seal over before it returns, and the
+store's next commit begins a log file of its own behind the ones found. A
+scan that comes before the seal has put the table in key order takes the
+window of keys it needs in one pass over the notes.
 
 What no caller waits for, the segment work's thread does behind the open,
 before anything else. It syncs both slots as the open read them. Then it

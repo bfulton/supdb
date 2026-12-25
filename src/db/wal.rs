@@ -445,18 +445,23 @@ pub(super) fn wal_page_durable(h: &[u8], id: u64, page: u64) -> Option<u64> {
 /// headers of pages 1 on wherever the file's first sector is, and page 0's
 /// where its header says the file is paged.
 pub(super) fn wal_pages_durable(file: &[u8], id: u64, head: Option<usize>) -> u64 {
+    let first = head
+        .and_then(|h| file.get(h..))
+        .and_then(|b| wal_page_durable(b, id, 0));
+    wal_pages_named(file, id, 1..u64::MAX).max(first.unwrap_or(0))
+}
+
+/// `wal_pages_durable` of the pages `pages`, those of them the file has,
+/// whose headers stand at their first byte: every page but the first.
+pub(super) fn wal_pages_named(file: &[u8], id: u64, pages: std::ops::Range<u64>) -> u64 {
     let mut most = 0;
-    if let Some(h) = head {
-        if let Some(d) = file.get(h..).and_then(|b| wal_page_durable(b, id, 0)) {
-            most = d;
-        }
-    }
-    let mut page = 1;
-    while let Some(b) = file.get((page * WAL_PAGE) as usize..) {
+    for page in pages {
+        let Some(b) = file.get((page * WAL_PAGE) as usize..) else {
+            break;
+        };
         if let Some(d) = wal_page_durable(b, id, page) {
             most = most.max(d);
         }
-        page += 1;
     }
     most
 }
@@ -669,6 +674,32 @@ impl Laid<'_> {
         }
     }
 
+    /// The CRC of the stream from the place `q` to the place `to`: the
+    /// whole pages of a paged file four at a time, each page's own CRC by
+    /// one of four chains that wait on none of the others
+    /// (`block::crc32_x4`), put together after (`block::crc32_combine`),
+    /// and what is left of it a stretch at a time.
+    #[inline]
+    pub(super) fn crc(&self, mut q: usize, to: usize) -> u32 {
+        const PAGE: usize = WAL_PAGE as usize;
+        const ROOM: usize = PAGE - WAL_PAGE_HEAD;
+        let mut have = 0u32;
+        while q < to {
+            if self.paged && q % PAGE == WAL_PAGE_HEAD && to - q >= 4 * PAGE - WAL_PAGE_HEAD {
+                let page = |i: usize| &self.buf[q + i * PAGE..][..ROOM];
+                for c in block::crc32_x4([page(0), page(1), page(2), page(3)]) {
+                    have = block::crc32_combine(have, c, ROOM as u64);
+                }
+                q += 4 * PAGE;
+                continue;
+            }
+            let e = self.stretch(q).min(to);
+            have = block::crc32_resume(have, &self.buf[q..e]);
+            q = if e < to { self.past(e) } else { e };
+        }
+        have
+    }
+
     /// The stream's bytes from the place `q` to the file's end.
     #[cold]
     pub(super) fn left(&self, q: usize) -> usize {
@@ -710,6 +741,460 @@ impl Laid<'_> {
             q = e + WAL_PAGE_HEAD;
         }
     }
+
+    /// Where the stream's `n` bytes from the place `q` end; none where the
+    /// file ends first. By the pages between the two and not page by page:
+    /// a look for a first batch (`LogFrames::behind`) asks it of every
+    /// length a value's bytes happen to name.
+    pub(super) fn skip(&self, q: usize, n: usize) -> Option<usize> {
+        const PAGE: usize = WAL_PAGE as usize;
+        const ROOM: usize = PAGE - WAL_PAGE_HEAD;
+        let here = PAGE - q % PAGE;
+        let end = if !self.paged || n <= here {
+            q.checked_add(n)?
+        } else {
+            let past = n - here - 1;
+            (q / PAGE + 1 + past / ROOM) * PAGE + WAL_PAGE_HEAD + past % ROOM + 1
+        };
+        (q < self.buf.len() && end <= self.buf.len()).then_some(end)
+    }
+
+    /// The stream's bytes from the place `q` that fill `out`; none where the
+    /// file ends first.
+    fn read(&self, mut q: usize, mut out: &mut [u8]) -> Option<()> {
+        while !out.is_empty() {
+            let e = self.stretch(q);
+            if q >= e {
+                return None;
+            }
+            let (now, then) = out.split_at_mut(out.len().min(e - q));
+            now.copy_from_slice(&self.buf[q..q + now.len()]);
+            q = self.past(q + now.len());
+            out = then;
+        }
+        Some(())
+    }
+
+    /// The header of the frame at `p`, which the stretch that ends at `e`
+    /// does not hold with a byte of its body behind it, and where it ends;
+    /// none where the stream ends first.
+    #[cold]
+    fn header(&self, p: usize, e: usize) -> Option<([u8; FRAME_HEADER], usize)> {
+        if p + FRAME_HEADER == e {
+            return Some((self.buf[p..e].try_into().unwrap(), e));
+        }
+        let mut h = Vec::with_capacity(FRAME_HEADER);
+        let e = self.gather(p, FRAME_HEADER, &mut h)?;
+        Some((h[..].try_into().unwrap(), e))
+    }
+
+    /// The frame at `p`, whatever it holds and whatever holds it to
+    /// anything: none where no frame lies whole there.
+    fn frame(&self, p: usize) -> Option<Framed> {
+        let e = self.stretch(p);
+        let (h, e) = if p + FRAME_HEADER < e {
+            (
+                self.buf[p..p + FRAME_HEADER].try_into().unwrap(),
+                p + FRAME_HEADER,
+            )
+        } else {
+            self.header(p, e)?
+        };
+        let len = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
+        let body = self.past(e);
+        if len < 9 || self.left(body) < len {
+            return None;
+        }
+        let mut nine = [0; 9];
+        self.read(body, &mut nine)?;
+        Some(Framed {
+            len,
+            crc: u32::from_le_bytes(h[4..].try_into().unwrap()),
+            seq: u64::from_le_bytes(nine[..8].try_into().unwrap()),
+            kind: nine[8],
+            body,
+            end: self.skip(body, len)?,
+        })
+    }
+
+    /// The numbers of the record frames from the place `q` to the place
+    /// `to`, over which a commit frame verified.
+    #[cold]
+    fn numbers(&self, mut q: usize, to: usize) -> Vec<u64> {
+        let mut all = Vec::new();
+        while let Some(f) = (q < to).then(|| self.frame(q)).flatten() {
+            if matches!(f.kind, WAL_PUT | WAL_DEL) {
+                all.push(f.seq);
+            }
+            q = self.past(f.end);
+        }
+        all
+    }
+}
+
+/// A frame as `Laid::frame` reads one.
+struct Framed {
+    /// The length of its body.
+    len: usize,
+    crc: u32,
+    seq: u64,
+    kind: u8,
+    /// Where its body begins, and where it ends.
+    body: usize,
+    end: usize,
+}
+
+/// The numbers of the frames of a batch that verified: its records' and,
+/// last, its commit frame's.
+enum Numbers {
+    /// Each one past the one before it, from the first to the last, as a
+    /// writer numbers them.
+    Rising(u64, u64),
+    /// As they stand, for a batch numbered any other way.
+    Listed(Vec<u64>, u64),
+}
+
+impl Numbers {
+    /// The first of them at `from` or past it.
+    fn applied(&self, from: u64) -> Option<u64> {
+        match self {
+            &Numbers::Rising(first, last) => (last >= from).then(|| first.max(from)),
+            Numbers::Listed(records, last) => {
+                let mut all = records.iter().chain(std::iter::once(last));
+                all.find(|&&s| s >= from).copied()
+            }
+        }
+    }
+
+    /// The first of a record at `floor` or past it and below `from`.
+    fn between(&self, floor: u64, from: u64) -> Option<u64> {
+        match self {
+            &Numbers::Rising(first, last) => Some(first.max(floor)).filter(|&s| s < last.min(from)),
+            Numbers::Listed(records, _) => {
+                records.iter().find(|&&s| s < from && s >= floor).copied()
+            }
+        }
+    }
+
+    /// The number after the last of them, where those at `from` or past it
+    /// go on from `next` one after another, and `next` where there are none;
+    /// no answer where one is missing, or where they end at the last number
+    /// there is, which no writer comes to and the bytes of a value can name.
+    fn follow(&self, mut next: u64, from: u64) -> Option<u64> {
+        match self {
+            &Numbers::Rising(first, last) => {
+                if last < from {
+                    return Some(next);
+                }
+                last.checked_add(1).filter(|_| first.max(from) == next)
+            }
+            Numbers::Listed(records, last) => {
+                let all = records.iter().chain(std::iter::once(last));
+                for &s in all.filter(|&&s| s >= from) {
+                    if s != next {
+                        return None;
+                    }
+                    next = next.checked_add(1)?;
+                }
+                Some(next)
+            }
+        }
+    }
+}
+
+/// A log file's frames, and what a walk holds them to
+/// (`Wal::replay_frames`): the same for every batch of the file, wherever
+/// in it a walk begins.
+#[derive(Clone, Copy)]
+pub(super) struct LogFrames<'a> {
+    pub(super) laid: Laid<'a>,
+    pub(super) id: u64,
+    /// Whether the header says that what came before the file was left
+    /// unsynced, and may have been lost: the log then ends before it
+    /// (`Wal::replay`).
+    loose: bool,
+    /// Where the first frame begins: behind the file's header, and in a
+    /// paged file behind page 0's.
+    start: usize,
+    /// The sequence the walk applies from, and the one the log it is of
+    /// begins at (`Wal::replay`).
+    pub(super) from: u64,
+    floor: u64,
+}
+
+impl<'a> LogFrames<'a> {
+    /// The frames of the log file of id `id` whose bytes are `buf`, by its
+    /// header; none where a power loss tore that.
+    pub(super) fn of(
+        buf: &'a [u8],
+        paged: bool,
+        id: u64,
+        from: u64,
+        floor: u64,
+        first: bool,
+    ) -> Result<Option<LogFrames<'a>>> {
+        // A file shorter than the header but a prefix of it is a header a
+        // power loss tore before its first barrier -- a WAL with nothing in
+        // it, not a foreign one. The caller truncates it and the header is
+        // rewritten.
+        if buf.len() < WAL_MAGIC.len() {
+            if WAL_HEAD.starts_with(&buf[..buf.len().min(WAL_HEAD.len())]) {
+                return Ok(None);
+            }
+            return Err(err("not a supdb WAL: the header is missing or not a log's"));
+        }
+        let Some(kind) = wal_kind(&buf[..WAL_MAGIC.len()]) else {
+            return Err(wal_kind_unread(id, &buf[..WAL_MAGIC.len()]));
+        };
+        Ok(Some(LogFrames {
+            laid: Laid { buf, paged },
+            id,
+            loose: (kind == WAL_LOOSE && !first) || kind == WAL_LOOSE_RUN,
+            start: WAL_MAGIC.len() + if paged { WAL_PAGE_HEAD } else { 0 },
+            from,
+            floor,
+        }))
+    }
+
+    /// The same frames in `buf`, another mapping of the file.
+    pub(super) fn over<'b>(&self, buf: &'b [u8]) -> LogFrames<'b> {
+        let &LogFrames {
+            laid: Laid { paged, .. },
+            id,
+            loose,
+            start,
+            from,
+            floor,
+        } = self;
+        LogFrames {
+            laid: Laid { buf, paged },
+            id,
+            loose,
+            start,
+            from,
+            floor,
+        }
+    }
+
+    /// Where a walk of the whole file begins.
+    pub(super) fn begin(&self) -> Stand {
+        Stand {
+            end: self.start,
+            next: self.from,
+        }
+    }
+
+    /// The pages the file's frames reach over, as near as a look at a few of
+    /// their headers says: the last whose header is this file's, by halving,
+    /// where the room a writer keeps ahead of its end, or a last life's
+    /// pages, stand past it. None where the file has no pages.
+    pub(super) fn pages(&self) -> usize {
+        let Laid { buf, paged } = self.laid;
+        if !paged {
+            return 0;
+        }
+        let named = |k: usize| {
+            buf.get(k * WAL_PAGE as usize..)
+                .and_then(|h| wal_page_durable(h, self.id, k as u64))
+                .is_some()
+        };
+        let (mut held, mut past) = (0, buf.len().div_ceil(WAL_PAGE as usize));
+        while past - held > 1 {
+            let k = held + (past - held) / 2;
+            if named(k) {
+                held = k;
+            } else {
+                past = k;
+            }
+        }
+        held + 1
+    }
+
+    /// Where a walk stands behind the first commit frame that begins at the
+    /// place `at` or past it, and before `stop`: found with nothing known of
+    /// what comes before, by trying each place for frames that follow one
+    /// another, one number after another, up to a commit frame whose own
+    /// checksum holds. A value can hold bytes that read so, and the frame
+    /// found need not be the first: whoever walks on from here holds it to
+    /// where the walk of what comes before arrives.
+    pub(super) fn behind(&self, at: usize, stop: usize) -> Option<Stand> {
+        let seed = wal_seed(self.id);
+        let end = stop.min(self.laid.buf.len());
+        let mut p = self.laid.past(at);
+        // The places tried before the look is given up, a small share of
+        // the stretch's bytes, so that a look that finds nothing is less
+        // work than the walk it is to share out. The first frame is no
+        // further than the record is long that `at` falls in: a stretch
+        // that begins in a value longer than this is walked by whoever
+        // walks what comes before it.
+        for _ in 0..(end.saturating_sub(at) / 32).max(WAL_PAGE as usize) {
+            if p >= end {
+                break;
+            }
+            let (mut q, mut want, mut links) = (p, None, 0);
+            while let Some(f) = (q < end).then(|| self.laid.frame(q)).flatten() {
+                if want.is_some_and(|w| w != f.seq) {
+                    break;
+                }
+                match f.kind {
+                    WAL_COMMIT if f.len == WAL_COMMIT_BODY => {
+                        let mut body = [0; WAL_COMMIT_BODY];
+                        let whole = self.laid.read(f.body, &mut body).is_some();
+                        let own = whole && crc32(&body) ^ seed == f.crc;
+                        let Some(next) = f.seq.checked_add(1).filter(|_| own) else {
+                            break;
+                        };
+                        // Over batches the walk is not to apply it comes
+                        // by with the number it began with.
+                        let next = next.max(self.from);
+                        return Some(Stand { end: f.end, next });
+                    }
+                    WAL_PUT | WAL_DEL if f.crc == 0 => {}
+                    _ => break,
+                }
+                want = Some(f.seq.wrapping_add(1));
+                links += 1;
+                q = self.laid.past(f.end);
+            }
+            // Frames that followed one another and then did not are not gone
+            // through again from the next byte on.
+            p = if links > 1 { q } else { self.laid.past(p + 1) };
+        }
+        None
+    }
+}
+
+/// Where a walk of a log stands between two batches: where the last whole
+/// one ends in the file, and the sequence that comes next.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Stand {
+    pub(super) end: usize,
+    pub(super) next: u64,
+}
+
+/// What a walk of a log's frames came to (`Wal::replay_frames`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Reached {
+    pub(super) next: u64,
+    pub(super) end: usize,
+    /// Whether the log ended at the file's start (`Wal::replay`).
+    pub(super) ended: bool,
+    /// Where the commit frame lies that the walk was asked to stop behind;
+    /// none where the log ended before one.
+    pub(super) stopped: Option<usize>,
+}
+
+impl Reached {
+    fn to(end: usize, next: u64, stopped: Option<usize>) -> Reached {
+        Reached {
+            next,
+            end,
+            ended: false,
+            stopped,
+        }
+    }
+
+    fn ended(start: usize, next: u64) -> Reached {
+        Reached {
+            next,
+            end: start,
+            ended: true,
+            stopped: None,
+        }
+    }
+}
+
+/// How the frame of a record lies that a walk of a log hands over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lies {
+    /// One run of the file's bytes, from here on.
+    InFile(usize),
+    /// In the file, its header at one page's end and its body whole in the
+    /// next, from here on.
+    Parted(usize),
+    /// Gathered in the spill (`Keeper::spill`), from here on.
+    InSpill(usize),
+}
+
+/// Where a walk of a log has a record: its frame, and where its key and its
+/// value begin and its value ends, in the file's bytes or in the spill.
+#[derive(Clone, Copy)]
+pub(super) struct Place {
+    pub(super) frame: Lies,
+    pub(super) key: usize,
+    pub(super) value: usize,
+    pub(super) end: usize,
+}
+
+impl Place {
+    fn gathered(&self) -> bool {
+        matches!(self.frame, Lies::InSpill(_))
+    }
+}
+
+/// What takes the records a walk of a log comes to (`Wal::replay_frames`).
+///
+/// The walk hands each over as it reads it, when the checksum its batch
+/// stands or falls by is still to come, and says at the batch's commit frame
+/// whether they are the log's. So what they are kept in can be written in
+/// the one pass, or wait for that word, as the keeper likes.
+pub(super) trait Keeper {
+    /// Where the walk gathers the frames that do not lie whole in a page,
+    /// one behind another as a log without pages holds them.
+    fn spill(&mut self) -> &mut Vec<u8>;
+
+    /// The next record of the batch being read, of kind `kind` and sequence
+    /// `seq`, at `at` in the file's bytes, `buf`, or in the spill.
+    fn record(&mut self, kind: u8, seq: u64, at: Place, buf: &[u8]);
+
+    /// The records since the last batch are the log's.
+    fn batch(&mut self, buf: &[u8]);
+
+    /// The walk is over, and the records since the last batch are nobody's.
+    fn lost(&mut self, buf: &[u8]);
+}
+
+/// The records of a replay, each handed on once its batch is whole.
+struct Laying<F> {
+    /// The batch being read: kind, sequence, and where its key and value
+    /// lie, so nothing is copied but a frame that crosses a page's end.
+    batch: Vec<(u8, u64, bool, usize, usize, usize)>,
+    spill: Vec<u8>,
+    apply: F,
+}
+
+impl<F: FnMut(u8, u64, &[u8], &[u8])> Laying<F> {
+    fn new(apply: F) -> Laying<F> {
+        Laying {
+            batch: Vec::new(),
+            spill: Vec::new(),
+            apply,
+        }
+    }
+}
+
+impl<F: FnMut(u8, u64, &[u8], &[u8])> Keeper for Laying<F> {
+    fn spill(&mut self) -> &mut Vec<u8> {
+        &mut self.spill
+    }
+
+    #[inline(always)]
+    fn record(&mut self, kind: u8, seq: u64, at: Place, _: &[u8]) {
+        self.batch
+            .push((kind, seq, at.gathered(), at.key, at.value, at.end));
+    }
+
+    #[inline(always)]
+    fn batch(&mut self, buf: &[u8]) {
+        for &(k, s, g, ks, ke, ve) in &self.batch {
+            let src: &[u8] = if g { &self.spill } else { buf };
+            (self.apply)(k, s, &src[ks..ke], &src[ke..ve]);
+        }
+        self.batch.clear();
+        self.spill.clear();
+    }
+
+    fn lost(&mut self, _: &[u8]) {}
 }
 
 /// The kind byte of a header, the paged bit taken off, or none for bytes
@@ -2658,7 +3143,7 @@ impl Wal {
             // A paged file walked where it lies, around its page headers,
             // and the length answered in the file's own bytes either way.
             let paged = buf.len() >= WAL_MAGIC.len() && wal_paged(buf);
-            return Wal::replay_frames(buf, paged, id, from, floor, first, apply, fill);
+            return Wal::replay_bytes(buf, paged, id, from, floor, first, apply, fill);
         };
         #[cfg(not(feature = "cipher"))]
         match v {}
@@ -2792,7 +3277,7 @@ impl Wal {
                 }
             }
             let (next, valid, ended) =
-                Wal::replay_frames(&frames, false, id, from, floor, first, apply, fill)?;
+                Wal::replay_bytes(&frames, false, id, from, floor, first, apply, fill)?;
             // The file's link held to the history it is walked after, where
             // the walk goes on past it: a file of another history of the store
             // -- put back from a copy taken before a cut, or written after one
@@ -3031,12 +3516,34 @@ impl Wal {
     }
 
     /// `replay` over a log's frames in `buf`: a plain log's stream, or,
-    /// `paged`, a paged file as it stands, walked where it lies around its
-    /// page headers (`Laid`). A frame that lies whole in a page is read
-    /// there; one that crosses a page's end, one in thirty-four of the
-    /// suite's records, is gathered beside the file until its batch is
-    /// applied; and a batch's checksum is taken a stretch at a time
-    /// (`crc32_resume`). The length answered is in `buf`'s own bytes.
+    /// `paged`, a paged file as it stands (`LogFrames`), from the first to the
+    /// last. The length answered is in `buf`'s own bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn replay_bytes(
+        buf: &[u8],
+        paged: bool,
+        id: u64,
+        from: u64,
+        floor: u64,
+        first: bool,
+        apply: impl FnMut(u8, u64, &[u8], &[u8]),
+        fill: impl FnMut(u64, u64) -> Result<u64>,
+    ) -> Result<(u64, u64, bool)> {
+        let Some(f) = LogFrames::of(buf, paged, id, from, floor, first)? else {
+            return Ok((from, 0, false));
+        };
+        let to = Wal::replay_frames(&f, f.begin(), usize::MAX, &mut Laying::new(apply), fill)?;
+        Ok((to.next, to.end as u64, to.ended))
+    }
+
+    /// The batches of the log `f` from where a walk stands, `at`, to the
+    /// log's end, or to the first commit frame that begins at the place
+    /// `stop` or past it: each record handed to `keep` as the walk comes to
+    /// it, and each batch once its commit frame has checked. A frame that
+    /// lies whole in a page is read there; one that crosses a page's end,
+    /// one in thirty-four of the suite's records, is gathered beside the
+    /// file; and a batch's checksum is taken a stretch at a time, four
+    /// whole pages side by side where it holds them (`Laid::crc`).
     ///
     /// A paged file was first walked as a copy of its stream
     /// (`wal_unlay`), a second log the size of the log, and an open paid a
@@ -3048,54 +3555,39 @@ impl Wal {
     /// caller, the sealed log's walk, is gone, and the walk was inlined
     /// into `replay`, where the count by function holds it apart (`cost`,
     /// the `merge` probe).
-    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub(super) fn replay_frames(
-        buf: &[u8],
-        paged: bool,
-        id: u64,
-        from: u64,
-        floor: u64,
-        first: bool,
-        mut apply: impl FnMut(u8, u64, &[u8], &[u8]),
+        f: &LogFrames<'_>,
+        at: Stand,
+        stop: usize,
+        keep: &mut impl Keeper,
         mut fill: impl FnMut(u64, u64) -> Result<u64>,
-    ) -> Result<(u64, u64, bool)> {
+    ) -> Result<Reached> {
+        let &LogFrames {
+            laid,
+            id,
+            loose,
+            start,
+            from,
+            floor,
+        } = f;
+        let buf = laid.buf;
         let seed = wal_seed(id);
-        // A file shorter than the header but a prefix of it is a header a
-        // power loss tore before its first barrier -- a WAL with nothing in
-        // it, not a foreign one. The caller truncates it and the header is
-        // rewritten.
-        if buf.len() < WAL_MAGIC.len() {
-            if WAL_HEAD.starts_with(&buf[..buf.len().min(WAL_HEAD.len())]) {
-                return Ok((from, 0, false));
-            }
-            return Err(err("not a supdb WAL: the header is missing or not a log's"));
-        }
-        let Some(kind) = wal_kind(&buf[..WAL_MAGIC.len()]) else {
-            return Err(wal_kind_unread(id, &buf[..WAL_MAGIC.len()]));
-        };
-        let loose = (kind == WAL_LOOSE && !first) || kind == WAL_LOOSE_RUN;
-        let laid = Laid { buf, paged };
-        // Where the frames begin: behind the file's header, and in a paged
-        // file behind page 0's.
-        let start = WAL_MAGIC.len() + if paged { WAL_PAGE_HEAD } else { 0 };
-        let mut p = start;
+        let mut p = laid.past(at.end);
         // The file to the end of the stretch `p` stands in, taken again
         // only as the walk crosses that end: asked at every frame, the end
         // and the step past a header were twenty instructions a record,
         // and a frame read out of the whole file, by offsets the compiler
         // could not hold to its length, six more in checks of its bounds.
         let mut page: &[u8] = &buf[..laid.stretch(p)];
-        let mut next_seq = from;
-        let mut committed_seq = from;
-        let mut valid_len = start as u64;
-        // The batch being read: kind, sequence, and where its key and value
-        // lie -- in `buf`, or gathered in `spill` -- so nothing is checked
-        // until the commit frame says the whole batch is intact, and
-        // nothing copied but a frame that crosses a page's end.
-        let mut batch: Vec<(u8, u64, bool, usize, usize, usize)> = Vec::new();
-        let mut spill: Vec<u8> = Vec::new();
+        let mut next_seq = at.next;
+        let mut committed_seq = at.next;
+        let mut valid_len = at.end;
         let mut batch_start = p;
+        // The records of the batch being read: how many, the first one's
+        // number, and whether each is numbered one past the one before it,
+        // as a writer numbers them.
+        let (mut records, mut first, mut even) = (0u64, 0u64, true);
         // A frame of the batch this release does not read, by its kind.
         let mut odd: Option<u8> = None;
         loop {
@@ -3110,16 +3602,8 @@ impl Wal {
             } else {
                 // The header ends its stretch or crosses it: the body
                 // begins in the next.
-                let (h, e): ([u8; FRAME_HEADER], usize) = if p + FRAME_HEADER == page.len() {
-                    (page[p..].try_into().unwrap(), page.len())
-                } else {
-                    let at = spill.len();
-                    let Some(e) = laid.gather(p, FRAME_HEADER, &mut spill) else {
-                        break;
-                    };
-                    let h = spill[at..].try_into().unwrap();
-                    spill.truncate(at);
-                    (h, e)
+                let Some((h, e)) = laid.header(p, page.len()) else {
+                    break;
                 };
                 let body_at = laid.past(e);
                 page = &buf[..laid.stretch(body_at)];
@@ -3132,22 +3616,33 @@ impl Wal {
             if len < 9 {
                 break;
             }
-            // The body where it lies whole, or gathered: `at` in `buf` or
-            // in `spill`, and `end` where it ends in `buf`.
-            let (gathered, at, end, body): (bool, usize, usize, &[u8]) =
-                match body_at.checked_add(len) {
-                    Some(e) if e <= page.len() => (false, body_at, e, &page[body_at..e]),
-                    _ => {
-                        if laid.left(body_at) < len {
-                            break;
-                        }
-                        let at = spill.len();
-                        let Some(e) = laid.gather(body_at, len, &mut spill) else {
-                            break;
-                        };
-                        (true, at, e, &spill[at..])
+            // The body where it lies whole, or gathered behind its header:
+            // `body_at` in `buf` or in the spill, and `end` where it ends in
+            // `buf`.
+            let (gathered, body_at, end) = match body_at.checked_add(len) {
+                Some(e) if e <= page.len() => (false, body_at, e),
+                _ => {
+                    if laid.left(body_at) < len {
+                        break;
                     }
-                };
+                    let spill = keep.spill();
+                    // Memory the allocator will not give is an error of the
+                    // open's, as a table's own is.
+                    spill.try_reserve(FRAME_HEADER + len)?;
+                    spill.extend_from_slice(&(len as u32).to_le_bytes());
+                    spill.extend_from_slice(&crc.to_le_bytes());
+                    let at = spill.len();
+                    let Some(e) = laid.gather(body_at, len, spill) else {
+                        break;
+                    };
+                    (true, at, e)
+                }
+            };
+            let body: &[u8] = if gathered {
+                &keep.spill()[body_at..]
+            } else {
+                &page[body_at..end]
+            };
             let seq = u64::from_le_bytes(body[..8].try_into().unwrap());
             let kind = body[8];
             match kind {
@@ -3159,15 +3654,11 @@ impl Wal {
                         break;
                     }
                     let want = u32::from_le_bytes(body[9..13].try_into().unwrap());
-                    // The batch's stream from its first frame to this one,
-                    // a stretch at a time.
-                    let (mut have, mut q) = (0u32, batch_start);
-                    while q < p {
-                        let e = laid.stretch(q).min(p);
-                        have = block::crc32_resume(have, &buf[q..e]);
-                        q = if e < p { laid.past(e) } else { e };
+                    if gathered {
+                        keep.spill().truncate(body_at - FRAME_HEADER);
                     }
-                    if have ^ seed != want {
+                    // The batch's stream from its first frame to this one.
+                    if laid.crc(batch_start, p) ^ seed != want {
                         break;
                     }
                     // A batch that verifies over a frame this release cannot
@@ -3190,85 +3681,88 @@ impl Wal {
                     // first record this file would apply, under a loose
                     // boundary, where it is the tail the file before lost
                     // and the log ends before this file.
-                    let first_applied = batch
-                        .iter()
-                        .map(|&(_, s, _, _, _, _)| s)
-                        .chain(std::iter::once(seq))
-                        .find(|&s| s >= from);
-                    if let Some(f) = first_applied.filter(|&f| f > next_seq) {
+                    let numbers = if records == 0 {
+                        Numbers::Rising(seq, seq)
+                    } else if even && first.checked_add(records) == Some(seq) {
+                        Numbers::Rising(first, seq)
+                    } else {
+                        Numbers::Listed(laid.numbers(batch_start, p), seq)
+                    };
+                    if let Some(f) = numbers.applied(from).filter(|&f| f > next_seq) {
                         // A run's numbers, if anything holds them.
                         next_seq = fill(next_seq, f)?;
                         if f != next_seq && loose && committed_seq == from {
-                            return Ok((next_seq, start as u64, true));
+                            keep.lost(buf);
+                            return Ok(Reached::ended(start, next_seq));
                         }
                     }
                     // A record below `from` at or above `floor`, which the
                     // files before this one already hold (`Wal::overlap`):
-                    // asked once a batch, and only where the two differ --
-                    // under a cipher, where the open names a floor below
-                    // the file's start. In the clear `floor` is `from` and
-                    // the walk of each record asks nothing of it.
+                    // asked only where the two differ -- under a cipher,
+                    // where the open names a floor below the file's start.
+                    // In the clear `floor` is `from`.
                     if floor < from {
-                        if let Some(&(_, s, _, _, _, _)) = batch
-                            .iter()
-                            .find(|&&(_, s, _, _, _, _)| s < from && s >= floor)
-                        {
+                        if let Some(s) = numbers.between(floor, from) {
                             return Err(Wal::overlap(s, from));
                         }
                     }
-                    for &(_, s, _, _, _, _) in &batch {
-                        if s >= from {
-                            if s != next_seq {
-                                return Err(err("wal sequence gap: a durable record is missing"));
-                            }
-                            next_seq = s + 1;
-                        }
-                    }
-                    if seq >= from {
-                        if seq != next_seq {
-                            return Err(err("wal sequence gap: a durable record is missing"));
-                        }
-                        next_seq = seq + 1;
-                    }
-                    for &(k, s, g, ks, ke, ve) in &batch {
-                        if s >= from {
-                            let src: &[u8] = if g { &spill } else { buf };
-                            apply(k, s, &src[ks..ke], &src[ke..ve]);
-                        }
-                    }
-                    batch.clear();
-                    spill.clear();
-                    odd = None;
+                    let Some(next) = numbers.follow(next_seq, from) else {
+                        return Err(err("wal sequence gap: a durable record is missing"));
+                    };
+                    next_seq = next;
+                    keep.batch(buf);
+                    (records, even, odd) = (0, true, None);
                     committed_seq = next_seq;
                     // An end at a page's end is that page's end.
-                    valid_len = end as u64;
+                    valid_len = end;
                     batch_start = laid.past(end);
+                    if p >= stop {
+                        return Ok(Reached::to(valid_len, committed_seq, Some(p)));
+                    }
                 }
                 WAL_PUT | WAL_DEL => {
+                    if records == 0 {
+                        first = seq;
+                    }
+                    even &= seq == first.wrapping_add(records);
+                    records += 1;
                     // A record frame is checked by its batch, so anything
                     // malformed here is judged by the batch's commit frame:
                     // a batch that verifies over it holds a frame this
                     // release cannot read. Its `crc` word is zero by
-                    // construction. Each test is its own early answer:
+                    // construction, and its key no longer than a store holds
+                    // (`MAX_KEY_LEN`). Each test is its own early answer:
                     // written as one chain of options the parse cost seven
                     // instructions a record more.
                     let mut q = 9usize;
-                    let parsed = crc == 0
-                        && match get_uvarint(body, &mut q) {
-                            Some(klen) => match q.checked_add(klen as usize) {
-                                Some(kend)
-                                    if kend <= body.len()
-                                        && (kind == WAL_PUT || kend == body.len()) =>
-                                {
-                                    batch.push((kind, seq, gathered, at + q, at + kend, at + len));
-                                    true
-                                }
-                                _ => false,
-                            },
-                            None => false,
-                        };
-                    if !parsed {
-                        odd = odd.or(Some(kind));
+                    let klen = match get_uvarint(body, &mut q) {
+                        Some(klen) if crc == 0 && klen <= MAX_KEY_LEN as u64 => {
+                            let klen = klen as usize;
+                            let kend = q + klen;
+                            let fits =
+                                kend <= body.len() && (kind == WAL_PUT || kend == body.len());
+                            fits.then_some(klen)
+                        }
+                        _ => None,
+                    };
+                    match klen {
+                        Some(klen) if seq >= from => {
+                            let r = Place {
+                                frame: match gathered {
+                                    true => Lies::InSpill(body_at - FRAME_HEADER),
+                                    false if body_at == p + FRAME_HEADER => Lies::InFile(p),
+                                    false => Lies::Parted(body_at),
+                                },
+                                key: body_at + q,
+                                value: body_at + q + klen,
+                                end: body_at + len,
+                            };
+                            keep.record(kind, seq, r, buf);
+                        }
+                        // Below what this file is to apply, and not kept.
+                        Some(_) if gathered => keep.spill().truncate(body_at - FRAME_HEADER),
+                        Some(_) => {}
+                        None => odd = odd.or(Some(kind)),
                     }
                 }
                 // A frame of a kind this release does not read: walked past
@@ -3283,8 +3777,10 @@ impl Wal {
                 page = &buf[..laid.stretch(p)];
             }
         }
-        // Whatever `batch` still holds never committed: lost whole.
-        Ok((committed_seq, valid_len, false))
+        // The records handed over since the last commit never committed:
+        // lost whole.
+        keep.lost(buf);
+        Ok(Reached::to(valid_len, committed_seq, None))
     }
 }
 

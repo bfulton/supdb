@@ -3,30 +3,71 @@ use super::*;
 /// One write of a log: a key and its value, none for a delete.
 type Wrote = (Vec<u8>, Option<Vec<u8>>);
 
+/// The frames of a log file, laid batch by batch.
+struct Stream {
+    id: u64,
+    /// The header and the frames behind it, as a log without pages.
+    bytes: Vec<u8>,
+    /// The number the next frame takes.
+    seq: u64,
+}
+
+impl Stream {
+    /// A file of id `id` whose header says `kind`, from sequence `seq` on.
+    fn new(kind: u8, id: u64, seq: u64) -> Stream {
+        Stream {
+            id,
+            bytes: wal_header(kind | WAL_PAGED).to_vec(),
+            seq,
+        }
+    }
+
+    /// A batch behind its commit frame, as a store lays one.
+    fn batch(&mut self, writes: &[Wrote]) {
+        self.numbered(writes, |first, i| first + i);
+    }
+
+    /// `batch`, whose `i`th record is numbered `number(first, i)`, the commit
+    /// frame past as many as there are.
+    fn numbered(&mut self, writes: &[Wrote], number: impl Fn(u64, u64) -> u64) {
+        let at = self.bytes.len();
+        for (i, (k, v)) in writes.iter().enumerate() {
+            let kind = if v.is_some() { WAL_PUT } else { WAL_DEL };
+            let seq = number(self.seq, i as u64);
+            wal_record(&mut self.bytes, seq, kind, k, v.as_deref().unwrap_or(&[]));
+        }
+        self.commit(at, writes.len() as u64);
+    }
+
+    /// The commit frame of the batch from `at` on, of `records` frames.
+    fn commit(&mut self, at: usize, records: u64) {
+        let seq = self.seq + records;
+        let seed = wal_seed(self.id);
+        wal_frame(&mut self.bytes, at, seq, seed, WAL_COMMIT, &[], &[]);
+        self.seq = seq + 1;
+    }
+
+    /// The file, its frames laid in pages.
+    fn file(&self) -> Vec<u8> {
+        let (head, frames) = self.bytes.split_at(WAL_MAGIC.len());
+        let mut file = head.to_vec();
+        file.extend_from_slice(&wal_page_header(self.id, 0, 0));
+        let mut laid = Vec::new();
+        wal_lay(&mut laid, file.len() as u64, frames, self.id, self.seq);
+        file.extend_from_slice(&laid);
+        file
+    }
+}
+
 /// A log file laid as a store lays one: `batches`, each behind its commit
 /// frame, from sequence `seq` on. Answers the sequence past them.
-fn lay(path: &Path, id: u64, mut seq: u64, batches: &[Vec<Wrote>]) -> u64 {
-    let head = WAL_MAGIC.len();
-    let mut stream = wal_header(WAL_MAGIC[7] | WAL_PAGED).to_vec();
+fn lay(path: &Path, id: u64, seq: u64, batches: &[Vec<Wrote>]) -> u64 {
+    let mut stream = Stream::new(WAL_CHAINED, id, seq);
     for b in batches {
-        let at = stream.len();
-        for (k, v) in b {
-            match v {
-                Some(v) => wal_record(&mut stream, seq, WAL_PUT, k, v),
-                None => wal_record(&mut stream, seq, WAL_DEL, k, &[]),
-            }
-            seq += 1;
-        }
-        wal_frame(&mut stream, at, seq, wal_seed(id), WAL_COMMIT, &[], &[]);
-        seq += 1;
+        stream.batch(b);
     }
-    let mut file = stream[..head].to_vec();
-    file.extend_from_slice(&wal_page_header(id, 0, 0));
-    let mut laid = Vec::new();
-    wal_lay(&mut laid, file.len() as u64, &stream[head..], id, seq);
-    file.extend_from_slice(&laid);
-    std::fs::write(path, file).unwrap();
-    seq
+    std::fs::write(path, stream.file()).unwrap();
+    stream.seq
 }
 
 /// The proof for a table of this test's, written on its one thread.
@@ -64,14 +105,11 @@ fn both(name: &str, logs: &[Vec<Vec<Wrote>>]) -> Both {
     let hashed = MemTable::new(shape.clone()).unwrap();
     let mut found = FoundLog::new(shape.seed);
     let mut keys = std::collections::BTreeSet::new();
-    let (mut whole, mut copied) = (0, 0);
     let mut seq = 7;
     for (id, batches) in logs.iter().enumerate() {
         let path = Db::wal_path(&dir, id as u64);
         let end = lay(&path, id as u64, seq, batches);
         let log = LogMap::open(&path).unwrap().expect("the file laid above");
-        let mut notes = Notes::new();
-        let within = log.bytes().as_ptr_range();
         let got = Wal::replay(
             Some(&log),
             &path,
@@ -94,20 +132,19 @@ fn both(name: &str, logs: &[Vec<Vec<Wrote>>]) -> Both {
                     hashed.append(w(), hash, k, v, &rd);
                 }
                 keys.insert(k.to_vec());
-                notes.note(log.bytes(), hash, del, k, v).unwrap();
-                if within.contains(&k.as_ptr()) {
-                    whole += 1;
-                } else {
-                    copied += 1;
-                }
             },
             |n, _| Ok(n),
         )
         .unwrap();
         assert_eq!((got.0, got.2), (end, false), "premise: every batch applies");
+        let told = found
+            .read(&path, log, id as u64, seq, id == 0, &[], |n, _| Ok(n))
+            .unwrap();
+        assert_eq!((told.next, told.end, told.ended), got);
         seq = end;
-        found.add(log, notes);
     }
+    let copied = found.made_of().1;
+    let whole = found.len() - copied;
     hashed.commit(w());
     let found = MemTable::of_found(w(), shape, found, 7);
     let _ = std::fs::remove_dir_all(&dir);
@@ -334,6 +371,536 @@ fn a_found_log_reads_as_the_table_of_its_records() {
     t.windows_alike("after one");
 }
 
+/// How an open is to read a log file (`FoundLog::read`), and which of them.
+#[derive(Clone, Copy)]
+struct Asked<'a> {
+    id: u64,
+    from: u64,
+    first: bool,
+    runs: &'a [(u64, Vec<u8>)],
+    /// Up to where a run holds the numbers a gap leaves.
+    filled: u64,
+}
+
+/// What came of a file read both ways.
+#[derive(Default, Clone, Copy, Debug)]
+struct Came {
+    refused: usize,
+    ended: usize,
+    records: usize,
+    /// The stretches walked apart, the mappings they are read by, and those
+    /// walked again.
+    parts: usize,
+    maps: usize,
+    again: usize,
+}
+
+impl std::ops::AddAssign for Came {
+    fn add_assign(&mut self, c: Came) {
+        self.refused += c.refused;
+        self.ended += c.ended;
+        self.records += c.records;
+        self.parts += c.parts;
+        self.maps += c.maps;
+        self.again += c.again;
+    }
+}
+
+/// The bytes `file` read as a log file by the walk that notes its records,
+/// held to the replay that hands them on: the same answer, or the same
+/// refusal in the same words, the same said of the file, and the same
+/// records in order, each behind the one of its key before it.
+fn read_as_replayed(dir: &Path, file: &[u8], ask: Asked<'_>, when: &str) -> Came {
+    let Asked { id, runs, .. } = ask;
+    let path = Db::wal_path(dir, id);
+    std::fs::write(&path, file).unwrap();
+    let fill = |next: u64, upto: u64| Ok(next.max(ask.filled.min(upto)));
+    let mut told = Told {
+        next: 0,
+        end: 0,
+        ended: false,
+        named: 0,
+        commits: 0,
+        stale: 0,
+        most: Vec::new(),
+    };
+    let mut named = 0;
+    let mut last: Option<u64> = None;
+    let mut recs: Vec<Wrote> = Vec::new();
+    let want = Wal::replay(
+        LogMap::open(&path).unwrap().as_ref(),
+        &path,
+        id,
+        ask.from,
+        ask.from,
+        ask.first,
+        Some(&mut named),
+        &mut None,
+        |kind, seq, k, v| {
+            told.commits += u32::from(last.map(|s| s + 1) != Some(seq));
+            last = Some(seq);
+            let del = kind == WAL_DEL;
+            if del && stale_delete(runs, seq, k) {
+                told.stale += 1;
+                return;
+            }
+            if k > told.most.as_slice() {
+                told.most = k.to_vec();
+            }
+            recs.push((k.to_vec(), (!del).then(|| v.to_vec())));
+        },
+        fill,
+    );
+    let mut came = Came::default();
+    let Some(log) = LogMap::open(&path).unwrap() else {
+        assert_eq!(want.unwrap(), (ask.from, 0, false), "{when}: an empty file");
+        return came;
+    };
+    let seed = flatindex::Seed::from_words([id, 5]);
+    let mut found = FoundLog::new(seed);
+    AGAIN.with(|n| n.set(0));
+    let got = found.read(&path, log, id, ask.from, ask.first, runs, fill);
+    came.again = AGAIN.with(|n| n.get());
+    let (want, got) = match (want, got) {
+        (Ok(want), Ok(got)) => (want, got),
+        (Err(want), Err(got)) => {
+            assert_eq!(got.to_string(), want.to_string(), "{when}");
+            assert_eq!(got.kind(), want.kind(), "{when}");
+            came.refused = 1;
+            return came;
+        }
+        (want, got) => panic!(
+            "{when}: {want:?} replayed, and {:?} read",
+            got.map(|t| t.next)
+        ),
+    };
+    assert_eq!((got.next, got.end, got.ended), want, "{when}");
+    assert_eq!(got.named, named, "{when}");
+    assert_eq!(
+        (got.commits, got.stale),
+        (told.commits, told.stale),
+        "{when}"
+    );
+    assert!(got.most == told.most, "{when}: the greatest key");
+    assert_eq!(found.len(), recs.len(), "{when}");
+    let mut newest = std::collections::HashMap::new();
+    for (i, (k, v)) in recs.iter().enumerate() {
+        let r = found.rec(i);
+        let same = r.key == k && r.del == v.is_none() && r.value == v.as_deref().unwrap_or(&[]);
+        assert!(same, "{when}: record {i}");
+        assert_eq!(found.before(i), newest.insert(k, i), "{when}: before {i}");
+    }
+    for (k, i) in newest {
+        assert_eq!(found.find(seed.table_hash(k), k), Some(i), "{when}: {k:?}");
+    }
+    came.ended = usize::from(got.ended);
+    came.records = recs.len();
+    came.parts = found.made_of().0;
+    came.maps = found.mappings();
+    came
+}
+
+/// Bytes for a value of the log `s`, whose batches end at `ends`, that read
+/// as frames of it: some of its own; batches of the numbers it comes to
+/// about there, whole and with right checksums; a commit frame, and behind
+/// it one that says it holds all that follows; commits of the last two
+/// numbers there are; one under another file's seed; and a frame of a kind
+/// this release does not read, in a batch that checks.
+fn crafted(s: &Stream, ends: &[usize], draw: &mut impl FnMut(u64) -> u64) -> Vec<u8> {
+    let mut t = Stream {
+        id: s.id,
+        bytes: vec![0xc3; draw(40) as usize],
+        seq: (s.seq + draw(8)).saturating_sub(4),
+    };
+    let seed = wal_seed(s.id);
+    match draw(8) {
+        0 => {
+            let a = draw(ends.len() as u64) as usize;
+            let b = (a + 1 + draw(4) as usize).min(ends.len() - 1);
+            t.bytes.extend_from_slice(&s.bytes[ends[a.min(b)]..ends[b]]);
+        }
+        1 | 2 => {
+            for _ in 0..1 + draw(5) {
+                let one = (b"crafted".to_vec(), Some(vec![1; draw(20) as usize]));
+                t.batch(&vec![one; draw(4) as usize]);
+            }
+        }
+        3 | 4 => {
+            t.batch(&[]);
+            let len = [draw(90_000), draw(5_000), 13][draw(3) as usize] as u32;
+            t.bytes.extend_from_slice(&len.to_le_bytes());
+            t.bytes.extend_from_slice(&[0; 4]);
+            t.bytes.extend_from_slice(&t.seq.to_le_bytes());
+            t.bytes
+                .push([WAL_PUT, WAL_DEL, WAL_COMMIT, 9][draw(4) as usize]);
+            t.bytes.push(draw(256) as u8);
+        }
+        5 => {
+            for seq in [u64::MAX - 1, u64::MAX] {
+                let at = t.bytes.len();
+                wal_frame(&mut t.bytes, at, seq, seed, WAL_COMMIT, &[], &[]);
+            }
+        }
+        6 => {
+            t.id += 1;
+            t.batch(&[]);
+        }
+        _ => {
+            t.batch(&[]);
+            let at = t.bytes.len();
+            wal_frame(&mut t.bytes, at, t.seq, seed, 7, b"newer", b"");
+            t.commit(at, 1);
+        }
+    }
+    t.bytes
+}
+
+/// A value is a value whatever it holds. Logs with frames in their values
+/// made to be taken for the log's own (`crafted`), under every kind of header
+/// and over gaps that a run fills and that nothing does, read as they replay:
+/// each as it is or damaged. Among them a value of nothing but commits of the
+/// last numbers there are, one behind another, where a thread that began
+/// behind the first of two counted on past the second; and one of zeros and
+/// ones as long as a stretch, every place of which names a frame that ends in
+/// the file.
+#[test]
+fn a_log_with_frames_made_up_in_its_values_is_the_log_replayed() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-found-made-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut all = Came::default();
+    for seed in 0..400u64 {
+        let mut draw = draws(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x0dd);
+        let kind = [WAL_CHAINED, WAL_LOOSE, WAL_LOOSE_RUN][draw(3) as usize];
+        let mut s = Stream::new(kind, draw(5), 1 + draw(50));
+        let begin = s.seq;
+        let mut ends = vec![s.bytes.len()];
+        for _ in 0..4 + draw(60) {
+            if draw(90) == 0 {
+                s.seq += 1 + draw(30);
+            }
+            let n = [0, 60 + draw(200), draw(12)][(draw(9) as usize).min(2)];
+            let mut b: Vec<Wrote> = Vec::new();
+            for _ in 0..n {
+                let k = format!("k{:03}", draw(200)).into_bytes();
+                b.push(match draw(24) {
+                    0..=4 => (k, None),
+                    5..=7 => (k, Some(crafted(&s, &ends, &mut draw))),
+                    8 => (k, Some(vec![7; draw(9_000) as usize])),
+                    _ => (k, Some(vec![draw(256) as u8; draw(100) as usize])),
+                });
+            }
+            s.batch(&b);
+            ends.push(s.bytes.len());
+        }
+        let mut file = s.file();
+        let len = file.len() as u64;
+        match draw(5) {
+            0 => file.truncate(1 + draw(len) as usize),
+            1 => file[draw(len) as usize] ^= 1 << draw(8),
+            2 => file.resize(file.len() + draw(90_000) as usize, 0),
+            _ => {}
+        }
+        let runs = [(begin + draw(400), b"k100".to_vec()), (3, b"k0".to_vec())];
+        let ask = Asked {
+            id: s.id,
+            from: begin + [0, 0, draw(s.seq)][draw(3) as usize],
+            first: draw(2) == 0,
+            runs: &runs[..[0, 0, 2][draw(3) as usize]],
+            filled: [0, 0, draw(s.seq), u64::MAX][draw(4) as usize],
+        };
+        all += read_as_replayed(&dir, &file, ask, &format!("log {seed}"));
+    }
+    assert!(
+        all.refused > 20 && all.records > 20_000 && all.parts > 500 && all.again > 40,
+        "premise: every answer given often: {all:?}"
+    );
+
+    let mut pairs = Vec::new();
+    while pairs.len() < 30 * 4_080 {
+        for seq in [u64::MAX - 1, u64::MAX] {
+            let at = pairs.len();
+            wal_frame(&mut pairs, at, seq, wal_seed(3), WAL_COMMIT, &[], &[]);
+        }
+    }
+    let mut draw = draws(9);
+    let mask = (0..200_000).map(|_| draw(2) as u8).collect();
+    for (name, long) in [("the last numbers", pairs), ("a mask", mask)] {
+        let mut s = Stream::new(WAL_CHAINED, 3, 1);
+        s.batch(&[(b"before".to_vec(), Some(vec![1; 9]))]);
+        s.batch(&[(b"long".to_vec(), Some(long))]);
+        s.batch(&[(b"after".to_vec(), None)]);
+        let ask = Asked {
+            id: 3,
+            from: 1,
+            first: true,
+            runs: &[],
+            filled: 0,
+        };
+        let came = read_as_replayed(&dir, &s.file(), ask, name);
+        assert_eq!((came.records, came.refused), (3, 0), "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The walk that notes a log's records reads every file as the replay does
+/// that lays them, the file cut in stretches and a thread at each: over
+/// batches from one record to more than some stretches hold, values that
+/// hold frames of the log itself, batches numbered past a gap that a run
+/// fills, in part or whole, and one that nothing does, under each kind of
+/// header, a batch numbered as no writer numbers one, a frame this release
+/// does not read, deletes a run makes stale, a walk from inside a batch and
+/// from past the log's end, and room or a last life's pages behind it; each
+/// whole, cut short, and with a bit changed.
+#[test]
+fn a_log_read_in_stretches_is_the_log_replayed() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-found-cut-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = 7;
+    let runs = [(1_400, b"key0150".to_vec()), (90, b"key0020".to_vec())];
+    let plain = Asked {
+        id,
+        from: 5,
+        first: true,
+        runs: &[],
+        filled: 0,
+    };
+    let mut draw = draws(0xcab);
+    // A batch of `n` records, a few keys written again and again among them.
+    let mut some = |n: u64, most: u64| -> Vec<Wrote> {
+        let rec = |_| {
+            let mut k = format!("key{:04}", draw(300)).into_bytes();
+            match draw(20) {
+                0 => k.clear(),
+                1 => k.extend_from_slice(b", and more than sixteen bytes of it"),
+                2 => k.push(draw(3) as u8),
+                _ => {}
+            }
+            let v = (0..draw(most)).map(|j| (j ^ n) as u8).collect();
+            (k, (draw(4) > 0).then_some(v))
+        };
+        (0..n).map(rec).collect()
+    };
+    let mut files: Vec<(&str, Stream, Asked<'_>)> = Vec::new();
+    let mut shapes = draws(0x5a);
+    let mut small = |s: &mut Stream, batches: u64| {
+        for _ in 0..batches {
+            s.batch(&some(1 + shapes(30), 120));
+        }
+    };
+    let start = |kind: u8| Stream::new(kind, id, 5);
+
+    let mut s = start(WAL_CHAINED);
+    small(&mut s, 80);
+    let (all, end) = (s.bytes.clone(), s.seq);
+    let again = |kind: u8| Stream {
+        id,
+        bytes: [&wal_header(kind | WAL_PAGED)[..], &all[WAL_MAGIC.len()..]].concat(),
+        seq: end,
+    };
+    files.push(("small batches", s, plain));
+    for from in [6, 300, end / 2, end - 1, end, end + 40] {
+        files.push((
+            "a walk from inside",
+            again(WAL_LOOSE),
+            Asked { from, ..plain },
+        ));
+    }
+    let stale = Asked {
+        runs: &runs,
+        ..plain
+    };
+    files.push(("stale deletes", again(WAL_CHAINED), stale));
+
+    // A gap at the file's start and one behind some of its stretches.
+    for kind in [WAL_CHAINED, WAL_LOOSE, WAL_LOOSE_RUN] {
+        for (first, filled) in [(true, 0), (false, 0), (false, 20), (false, u64::MAX)] {
+            for before in [0, 30] {
+                let mut s = start(kind);
+                small(&mut s, before);
+                s.seq += 40;
+                small(&mut s, 45);
+                let ask = Asked {
+                    first,
+                    filled,
+                    ..plain
+                };
+                files.push(("a gap", s, ask));
+            }
+        }
+    }
+
+    let mut s = start(WAL_CHAINED);
+    for n in [1, 700, 2, 1_100, 30] {
+        let mut b: Vec<Wrote> = Vec::new();
+        b.resize(n, (b"key0007".to_vec(), Some(vec![9; 60])));
+        s.batch(&b);
+    }
+    files.push(("batches longer than a stretch", s, plain));
+
+    let mut s = start(WAL_CHAINED);
+    let mut ends = vec![s.bytes.len()];
+    for i in 0..60 {
+        // The end of a batch before and its commit frame, whose own checksum
+        // holds wherever it stands, as a value; and frames cut off short.
+        let mut b = vec![(b"in".to_vec(), Some(vec![i; 30]))];
+        if ends.len() > 3 {
+            let at = ends.len() - 3;
+            let end = ends[at + 1] + 7 * usize::from(i % 3 == 0);
+            b.push((b"frames".to_vec(), Some(s.bytes[ends[at]..end].to_vec())));
+        }
+        b.push((b"key0001".to_vec(), None));
+        s.batch(&b);
+        ends.push(s.bytes.len());
+        if i % 8 == 7 {
+            // The frames grow with the frames in them.
+            ends.truncate(1);
+            ends.push(s.bytes.len());
+        }
+    }
+    small(&mut s, 30);
+    files.push(("frames in the values", s, plain));
+
+    let mut s = start(WAL_CHAINED);
+    small(&mut s, 30);
+    let n = s.seq;
+    s.numbered(&vec![(b"key".to_vec(), None); 12], |first, i| {
+        first + 11 - i
+    });
+    let odd = s.seq;
+    small(&mut s, 40);
+    files.push(("numbers that fall", s, plain));
+    for from in [n + 3, odd - 1, odd] {
+        let mut s = again(WAL_CHAINED);
+        s.numbered(&vec![(b"key".to_vec(), None); 12], |_, i| i % 4);
+        let from = from.max(s.seq);
+        s.batch(&[(b"after".to_vec(), None)]);
+        files.push((
+            "numbers that fall below the walk",
+            s,
+            Asked { from, ..plain },
+        ));
+    }
+
+    let mut s = start(WAL_CHAINED);
+    small(&mut s, 45);
+    let at = s.bytes.len();
+    let seed = wal_seed(id);
+    wal_record(&mut s.bytes, s.seq, WAL_PUT, b"key", b"value");
+    wal_frame(&mut s.bytes, at, s.seq + 1, seed, 7, b"newer", b"");
+    s.commit(at, 2);
+    small(&mut s, 40);
+    files.push(("a frame of a kind this release does not read", s, plain));
+
+    // No release writes a key past the longest a store holds, and the table
+    // names a key's length in no more bits than that takes.
+    for (name, len) in [
+        ("the longest key", MAX_KEY_LEN),
+        ("a key past the longest", MAX_KEY_LEN + 1),
+    ] {
+        let mut s = start(WAL_CHAINED);
+        small(&mut s, 45);
+        s.batch(&[(vec![b'k'; len], Some(b"value".to_vec()))]);
+        small(&mut s, 40);
+        files.push((name, s, plain));
+    }
+
+    let (mut all, mut whole) = (Came::default(), Came::default());
+    let mut draw = draws(0xbad);
+    let mut check = |name: &str, file: &[u8], ask: Asked<'_>| {
+        let came = read_as_replayed(&dir, file, ask, &format!("{name}, whole"));
+        let len = file.len() as u64;
+        for i in 0..24 {
+            // Anywhere, and at a page's end or a few bytes around it.
+            let page = draw(len / WAL_PAGE + 1) * WAL_PAGE;
+            let cut = match i % 3 {
+                0 => draw(len),
+                1 => page.min(len),
+                _ => (page + draw(40)).min(len),
+            };
+            let when = format!("{name}, cut at {cut} of {len}");
+            all += read_as_replayed(&dir, &file[..cut as usize], ask, &when);
+            let (at, bit) = (draw(len), draw(8));
+            let mut bad = file.to_vec();
+            bad[at as usize] ^= 1 << bit;
+            let when = format!("{name}, bit {bit} of byte {at} of {len} changed");
+            all += read_as_replayed(&dir, &bad, ask, &when);
+        }
+        came
+    };
+    let mut of = std::collections::BTreeMap::<&str, Came>::new();
+    for (name, s, ask) in &files {
+        let came = check(name, &s.file(), *ask);
+        *of.entry(name).or_default() += came;
+        whole += came;
+    }
+    // What stands behind the log's end: the room a writer keeps, and the
+    // pages of the life of the file before this one.
+    let file = files[0].1.file();
+    let mut other = Stream::new(WAL_CHAINED, id + 1, 1);
+    small(&mut other, 200);
+    let other = other.file();
+    for behind in [
+        vec![0; 90_000],
+        other[file.len().next_multiple_of(4096)..].to_vec(),
+    ] {
+        let mut file = file.clone();
+        file.resize(file.len().next_multiple_of(4096), 0);
+        file.extend_from_slice(&behind);
+        let came = check("something behind the end", &file, plain);
+        assert_eq!((came.records, came.again), (of["small batches"].records, 0));
+        assert!(came.parts > 5, "cut where the log is: {} parts", came.parts);
+    }
+    // No pages, no header to speak of, and headers of nothing known.
+    let mut bare = files[0].1.bytes.clone();
+    bare[7] &= !WAL_PAGED;
+    assert_eq!(check("no pages", &bare, plain).parts, 1);
+    for n in [0, 5, 8, 20, 24] {
+        check("hardly a header", &[&file[..n], &[0; 9]].concat(), plain);
+        read_as_replayed(&dir, &file[..n], plain, "a header cut short");
+    }
+    check("a header lost", &vec![0; 9_000], plain);
+    check(
+        "not a log",
+        &[b"SUPDBWLzzzzzz", &file[13..]].concat(),
+        plain,
+    );
+
+    let premise = |held: bool, what: &str| assert!(held, "{what}: {all:?} of {of:#?}");
+    let of_name = |name| *of.get(name).expect("a log of that name");
+    let small = of_name("small batches");
+    premise(
+        small.parts > 5 && small.again == 0,
+        "each stretch walked once",
+    );
+    premise(
+        small.maps == small.parts,
+        "each thread with a mapping of its own",
+    );
+    premise(
+        of_name("the longest key").refused == 0 && of_name("a key past the longest").refused == 1,
+        "a key longer than a store holds",
+    );
+    let frames = of_name("frames in the values");
+    premise(
+        frames.again > 0,
+        "a frame in a value taken for one of the log's",
+    );
+    let gap = of_name("a gap");
+    premise(
+        gap.again > 0 && gap.refused > 0 && gap.ended > 0,
+        "a gap met by a thread",
+    );
+    let long = of_name("batches longer than a stretch");
+    premise(long.parts < 8, "a stretch no batch ends in");
+    premise(
+        all.refused > 100 && all.ended > 20 && all.records > 100_000 && all.parts > 1_000,
+        "every answer given often",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Where every key has one length and the sort's sixteen bytes hold it, the
 /// order is taken without a compare of two keys, and is the same.
 #[test]
@@ -428,26 +995,10 @@ fn a_found_logs_notes_are_counted_while_it_stands() {
     let mut shape = shape(9);
     shape.tables = Some(count.clone());
     let log = LogMap::open(&path).unwrap().unwrap();
-    let mut notes = Notes::new();
-    Wal::replay(
-        Some(&log),
-        &path,
-        3,
-        0,
-        0,
-        true,
-        None,
-        &mut None,
-        |kind, _, k, v| {
-            notes
-                .note(log.bytes(), shape.seed.table_hash(k), kind == WAL_DEL, k, v)
-                .unwrap()
-        },
-        |n, _| Ok(n),
-    )
-    .unwrap();
     let mut found = FoundLog::new(shape.seed);
-    found.add(log, notes);
+    found
+        .read(&path, log, 3, 0, true, &[], |n, _| Ok(n))
+        .unwrap();
     let bytes = found.note_bytes();
     assert!(bytes >= 500 * 16);
     let t = MemTable::of_found(w(), shape, found, 0);

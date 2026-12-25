@@ -1393,9 +1393,16 @@ pub(super) fn gallop_point(run: &[SnapKey], below: impl Fn(&SnapKey) -> bool) ->
 /// so that comparing the words compares the keys wherever they differ
 /// inside that prefix.
 pub(super) fn key_prefix(k: &[u8]) -> (u64, u64) {
-    let mut b = [0u8; 16];
-    let n = k.len().min(16);
-    b[..n].copy_from_slice(&k[..n]);
+    // A key that holds them all is read where it lies: the copy below is of
+    // as many bytes as the key has, a call of its own.
+    let b = match k.first_chunk::<16>() {
+        Some(b) => *b,
+        None => {
+            let mut b = [0u8; 16];
+            b[..k.len()].copy_from_slice(k);
+            b
+        }
+    };
     (
         u64::from_be_bytes(b[..8].try_into().unwrap()),
         u64::from_be_bytes(b[8..].try_into().unwrap()),

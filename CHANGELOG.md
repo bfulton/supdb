@@ -33,9 +33,10 @@ the open, and refuses a newer one by its version.
 - A `put` of a key above every key in the store is written as an append is,
   once, to the file it stays in.
 - An `open` checks a store's segments on every core.
-- An `open` of a store that was killed reads its log where it lies and copies
-  none of it, past a few hundred kilobytes. It returns once every record is
-  checked, and the store's thread writes them out as segments behind it.
+- An `open` of a store that was killed reads its log where it lies, on every
+  core, and copies none of it, past a few hundred kilobytes. It returns once
+  every record is checked, and the store's thread writes them out as segments
+  behind it.
 - What a crash left that nothing names is removed behind an `open`, by the
   store's thread, and so is the sync of the manifest it read. If that sync
   fails, the store's next commit, `sync`, `flush` or `settle` answers it.

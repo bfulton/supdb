@@ -898,9 +898,11 @@ impl MmapBytes {
         }
     }
 
-    /// The kernel told that a mapped file is about to be walked from its
-    /// first byte to its last, so that it reads further ahead of the walk;
-    /// a paged mapping's pager reads what it is asked for.
+    /// The kernel told that a mapped file is about to be walked in the order
+    /// it lies in, so that it reads further ahead of the walk: by one thread,
+    /// since what it reads ahead is kept with the open file, one of its own
+    /// for every thread that walks (`FoundLog::read`). A paged mapping's
+    /// pager reads what it is asked for.
     pub(crate) fn advise_sequential(&self) {
         #[cfg(unix)]
         if let Some(m) = self.map() {

@@ -205,6 +205,13 @@ mod inputs_bytes_read {
 /// small, and are opened by several threads whatever they hold.
 pub(super) const OPEN_ALONE_BYTES: u64 = 16 << 20;
 
+/// The most threads an open's work is shared among, itself one of them.
+pub(super) fn open_cpus() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8)
+}
+
 /// The threads an open of `live` runs on, itself among them.
 pub(super) fn open_threads(dir: &Path, live: &[String]) -> usize {
     if live.len() < 2 {
@@ -218,10 +225,7 @@ pub(super) fn open_threads(dir: &Path, live: &[String]) -> usize {
     if bytes < OPEN_ALONE_BYTES && !cfg!(feature = "testing") {
         return 1;
     }
-    std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(live.len())
-        .min(8)
+    open_cpus().min(live.len())
 }
 
 /// `f` of every job, answered in the jobs' order, by `threads` threads, this

@@ -18548,7 +18548,16 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
             let _ = std::fs::remove_dir_all(&d);
             copy_files(&killed_at, &d);
             let _ = std::fs::remove_dir_all(&killed_at);
-            db = Db::open(&d, opts.clone()).unwrap();
+            // A seal the open hands over itself, of the log it found, is held
+            // before its first write as one the step's commit begins is.
+            db = Db::open(
+                &d,
+                Options {
+                    seal_hold_landing: true,
+                    ..opts.clone()
+                },
+            )
+            .unwrap();
             db.trace_wal_syncs(true);
             watch_slots(&mut db);
         }

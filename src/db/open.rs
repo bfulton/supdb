@@ -1989,65 +1989,56 @@ impl Db {
             )?;
             let mut commits = 0u32;
             let path = Db::wal_path(dir, id);
-            let log = LogMap::open(&path)?;
-            let bytes = log.as_ref().map(LogMap::bytes);
-            let mut notes = Notes::new();
-            let (next, valid, ended) = Wal::replay(
-                log.as_ref(),
-                &path,
-                id,
-                from,
-                if held.is_some() { sealed } else { from },
-                i == 0,
-                Some(&mut named),
-                &mut link,
-                |kind, seq, k, v| {
-                    if last_seq.and_then(|s| s.checked_add(1)) != Some(seq) {
-                        commits = commits.saturating_add(1);
+            let (next, valid, ended) = match (&mut found, LogMap::open(&path)?) {
+                (Some((_, f)), Some(log)) => {
+                    vault::note("replay", &path);
+                    let told = f.read(&path, log, id, from, i == 0, &run_firsts, &mut run_held)?;
+                    commits = told.commits;
+                    stale_deletes += told.stale;
+                    named = named.max(told.named);
+                    if told.most > replay_max {
+                        replay_max = told.most;
                     }
-                    last_seq = Some(seq);
-                    let del = kind == WAL_DEL;
-                    // A delete older than a run taken at this open, of a key
-                    // at or above the run's first: written by a writer from
-                    // before deletes raised the greatest key, which opened
-                    // the run above every key a put had written, so the
-                    // delete masks nothing older than the run, and replayed
-                    // above the run's piece it would mask the run. Dropped;
-                    // a store written since holds none.
-                    if del
-                        && run_firsts
-                            .iter()
-                            .any(|(start, first)| seq < *start && k >= first.as_slice())
-                    {
-                        stale_deletes += 1;
-                        return;
-                    }
-                    if k > replay_max.as_slice() {
-                        replay_max.clear();
-                        replay_max.extend_from_slice(k);
-                    }
-                    let took = match (&found, bytes) {
-                        (Some((shape, _)), Some(log)) => {
-                            notes.note(log, shape.seed.table_hash(k), del, k, v)
+                    (told.next, told.end, told.ended)
+                }
+                (_, log) => Wal::replay(
+                    log.as_ref(),
+                    &path,
+                    id,
+                    from,
+                    if held.is_some() { sealed } else { from },
+                    i == 0,
+                    Some(&mut named),
+                    &mut link,
+                    |kind, seq, k, v| {
+                        if last_seq.and_then(|s| s.checked_add(1)) != Some(seq) {
+                            commits = commits.saturating_add(1);
                         }
-                        _ => lay(del, k, v),
-                    };
-                    // The first refusal kept: the open answers it once the
-                    // file's walk returns, and the table is dropped with it.
-                    if let Err(e) = took {
-                        refused.get_or_insert(e);
-                        return;
-                    }
-                    replayed_bytes += k.len() + if del { 16 } else { v.len() };
-                },
-                &mut run_held,
-            )?;
+                        last_seq = Some(seq);
+                        let del = kind == WAL_DEL;
+                        if del && stale_delete(&run_firsts, seq, k) {
+                            stale_deletes += 1;
+                            return;
+                        }
+                        if k > replay_max.as_slice() {
+                            replay_max.clear();
+                            replay_max.extend_from_slice(k);
+                        }
+                        // The first refusal kept: the open answers it once
+                        // the file's walk returns, and the table is dropped
+                        // with it.
+                        if let Err(e) = lay(del, k, v) {
+                            refused.get_or_insert(e);
+                            return;
+                        }
+                        replayed_bytes += k.len() + if del { 16 } else { v.len() };
+                    },
+                    &mut run_held,
+                )?,
+            };
             links.push(link);
             if let Some(e) = refused.take() {
                 return Err(crate::Error::from(e));
-            }
-            if let (Some((_, f)), Some(log)) = (&mut found, log) {
-                f.add(log, notes);
             }
             // A file the log ended at answers no frame of its own applied
             // (`replay_frames`), and the sequence the fill reached.
@@ -2113,6 +2104,9 @@ impl Db {
         // in no file they are read from. Laid where they do not, as the walk
         // would have laid them.
         let live_read = applied.get(live_wal).copied().unwrap_or(false);
+        if let Some((_, f)) = &found {
+            replayed_bytes = f.written();
+        }
         let found = match found {
             Some((shape, f))
                 if f.len() > 0

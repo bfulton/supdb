@@ -28,9 +28,9 @@ use super::*;
 
 const BLOCK_SHIFT: u32 = 14;
 
-/// The records a block of the notes covers: a number in a block fits
-/// sixteen bits, and a block's heads and tags the second-level cache while
-/// the walk fills it.
+/// The records a block of the notes covers: a number in a block fits the
+/// bits a note has for it, and a block the second-level cache while the walk
+/// fills it.
 pub(super) const FOUND_BLOCK: usize = 1 << BLOCK_SHIFT;
 
 /// The log's bytes from which on an open lays its records into a table as
@@ -40,7 +40,7 @@ pub(super) const FOUND_BLOCK: usize = 1 << BLOCK_SHIFT;
 /// tables of a gigabyte.
 pub(super) const FOUND_LOG_MAX: u64 = 1 << 31;
 
-/// Set in the place of a record that is a copy in `Notes::spill`.
+/// Set in the place of a record whose frame is in `Notes::spill`.
 const SPILLED: u32 = 1 << 31;
 
 /// `Links::before` of the oldest record of a key.
@@ -62,6 +62,11 @@ pub(super) const WINDOW_SPARE: usize = 28;
 /// it long before the count is reached, unless the seal's thread is kept
 /// from running.
 pub(super) const WINDOWS: usize = 8;
+
+/// The least pages of a log file a thread is given to walk, a third of a
+/// millisecond of it: over less, what the walk gains the thread's start
+/// costs. The tests' logs are small, and are cut every few pages.
+const WALK_ALONE_PAGES: usize = if cfg!(feature = "testing") { 3 } else { 256 };
 
 /// A record as its frame holds it.
 #[derive(Clone, Copy)]
@@ -85,28 +90,25 @@ fn record(src: &[u8], at: usize) -> Option<Rec<'_>> {
     Some(Rec { del, key, value })
 }
 
-/// Where the frame of a record the walk applied begins in `log`, where it
-/// lies whole: read from there it is the record the walk gave, at the
-/// addresses the walk gave it. A frame that crosses a page's end was
-/// gathered elsewhere, and one whose header ends the page before its body
-/// is not one run of bytes; neither reads so.
+/// The key of the record whose frame begins at `at` in `src`, without a
+/// look at how long the frame is where the key's own length is one byte.
 #[inline]
-fn lies_at(log: &[u8], del: bool, key: &[u8], value: &[u8]) -> Option<u32> {
-    let head = FRAME_HEADER + 9 + uvarint_len(key.len() as u64);
-    let at = (key.as_ptr() as usize)
-        .wrapping_sub(log.as_ptr() as usize)
-        .wrapping_sub(head);
-    if at >= log.len().min(SPILLED as usize) {
-        return None;
+fn key_in(src: &[u8], at: usize) -> Option<&[u8]> {
+    const KEY: usize = FRAME_HEADER + 9 + 1;
+    let head: &[u8; KEY] = src.get(at..)?.first_chunk()?;
+    let klen = head[KEY - 1];
+    if klen < 0x80 {
+        return src.get(at + KEY..)?.get(..usize::from(klen));
     }
-    let r = record(log, at)?;
-    (r.del == del && std::ptr::eq(r.key, key) && std::ptr::eq(r.value, value)).then_some(at as u32)
+    record(src, at).map(|r| r.key)
 }
 
-/// The bytes `put_uvarint` writes of `v`.
+/// `key_prefix` as one number, in whose order keys stand wherever their
+/// first sixteen bytes differ.
 #[inline]
-fn uvarint_len(v: u64) -> usize {
-    (u64::BITS - (v | 1).leading_zeros()).div_ceil(7) as usize
+fn near(key: &[u8]) -> u128 {
+    let (a, b) = key_prefix(key);
+    u128::from(a) << 64 | u128::from(b)
 }
 
 /// The chain of a block a key's records are on: its hash's top bits.
@@ -115,55 +117,90 @@ fn bucket(hash: u64) -> usize {
     (hash >> (u64::BITS - BLOCK_SHIFT)) as usize
 }
 
-/// What a record keeps of its key's hash, above the bit that says it is a
-/// delete: bits the bucket is not cut from.
-#[inline]
-fn tag(hash: u64) -> u32 {
-    (hash as u32) << 1
+/// What the table keeps of a record, in one word: where its frame begins, in
+/// the log or, `SPILLED`, in the notes' own copy of it; whether it is a
+/// delete; sixteen bits of its key's hash, none of which the bucket is cut
+/// from; and the record before it in its bucket, as `Block::heads` has it.
+#[derive(Clone, Copy)]
+struct Note(u64);
+
+impl Note {
+    const BEFORE: u64 = (1 << (BLOCK_SHIFT + 1)) - 1;
+    const TAG_AT: u32 = BLOCK_SHIFT + 1;
+    const TAG: u64 = 0xffff << Note::TAG_AT;
+    const DEL: u64 = 1 << 31;
+
+    #[inline(always)]
+    fn of(at: u32, del: bool, hash: u64, before: u16) -> Note {
+        Note(
+            u64::from(at) << 32
+                | if del { Note::DEL } else { 0 }
+                | hash << Note::TAG_AT & Note::TAG
+                | u64::from(before),
+        )
+    }
+
+    #[inline(always)]
+    fn at(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    #[inline(always)]
+    fn del(self) -> bool {
+        self.0 & Note::DEL != 0
+    }
+
+    #[inline(always)]
+    fn before(self) -> usize {
+        (self.0 & Note::BEFORE) as usize
+    }
+
+    /// Whether the record can be of a key of this hash.
+    #[inline(always)]
+    fn may_be(self, hash: u64) -> bool {
+        (self.0 ^ hash << Note::TAG_AT) & Note::TAG == 0
+    }
 }
 
-/// `FOUND_BLOCK` records, or the last ones, in the log's order.
+/// `FOUND_BLOCK` records, or the last ones of a walk, in the log's order.
 struct Block {
     /// The newest record of each bucket, its number in the block plus one;
     /// zero for none.
     heads: Vec<u16>,
-    /// For each record the one before it in its bucket, as `heads` has it.
-    prev: Vec<u16>,
-    /// `tag` of each record's hash, and whether it is a delete.
-    tags: Vec<u32>,
-    /// Where each record's frame begins: in the log, or, `SPILLED`, in
-    /// the notes' own copy of it.
-    at: Vec<u32>,
+    notes: Vec<Note>,
 }
 
 impl Block {
     fn new() -> std::io::Result<Block> {
         let mut b = Block {
             heads: Vec::new(),
-            prev: Vec::new(),
-            tags: Vec::new(),
-            at: Vec::new(),
+            notes: Vec::new(),
         };
         b.heads.try_reserve_exact(FOUND_BLOCK)?;
         b.heads.resize(FOUND_BLOCK, 0);
-        b.prev.try_reserve_exact(FOUND_BLOCK)?;
-        b.tags.try_reserve_exact(FOUND_BLOCK)?;
-        b.at.try_reserve_exact(FOUND_BLOCK)?;
+        b.notes.try_reserve_exact(FOUND_BLOCK)?;
         Ok(b)
     }
 
     /// The bytes a block takes, its arrays made whole at once.
-    const BYTES: usize = FOUND_BLOCK * (2 + 2 + 4 + 4);
+    const BYTES: usize = FOUND_BLOCK * (2 + 8);
 }
 
-/// What the walk of a log file notes of the records it applies, made by the
-/// one thread that walks.
-pub(super) struct Notes {
+/// What the walk of a log file, or of a stretch of one, notes of the records
+/// it applies, made by the one thread that walks it.
+#[derive(Default)]
+struct Notes {
     blocks: Vec<Block>,
-    len: usize,
+    sums: Sums,
     /// The records whose frames do not lie whole in the file, each as a log
     /// without pages holds it.
     spill: Vec<u8>,
+}
+
+/// What the records noted come to.
+#[derive(Clone, Copy)]
+struct Sums {
+    len: usize,
     /// What the seal's copy of the table has to hold (`Snapshot::copy_bytes`):
     /// every record's key, and a chunk's header with every value and every
     /// delete.
@@ -173,79 +210,227 @@ pub(super) struct Notes {
     /// The shortest key and the longest, the shortest past the longest while
     /// there is none.
     klen: (usize, usize),
+    /// The greatest key as `near` has it, and the place of a record of it;
+    /// `NO_RECORD` while there is none.
+    most: (u128, u32),
+    /// The deletes passed over (`stale_delete`).
+    stale: u64,
 }
 
-impl Notes {
-    pub(super) fn new() -> Notes {
-        Notes {
-            blocks: Vec::new(),
+impl Default for Sums {
+    fn default() -> Sums {
+        Sums {
             len: 0,
-            spill: Vec::new(),
             key_bytes: 0,
             value_bytes: 0,
             tombs: 0,
             klen: (usize::MAX, 0),
+            most: (0, NO_RECORD),
+            stale: 0,
         }
-    }
-
-    /// The next record of `log`, as the walk gives it: the key's hash under
-    /// the table's seed, whether it is a delete, and the key and the value
-    /// where the walk has them. The error is memory the allocator will not
-    /// give, with nothing noted.
-    #[inline]
-    pub(super) fn note(
-        &mut self,
-        log: &[u8],
-        hash: u64,
-        del: bool,
-        key: &[u8],
-        value: &[u8],
-    ) -> std::io::Result<()> {
-        let at = match lies_at(log, del, key, value) {
-            Some(at) => at,
-            None => self.copy(del, key, value)?,
-        };
-        let r = self.len % FOUND_BLOCK;
-        if r == 0 {
-            self.blocks.try_reserve(1)?;
-            self.blocks.push(Block::new()?);
-        }
-        let b = self.blocks.last_mut().expect("the block made above");
-        let head = &mut b.heads[bucket(hash)];
-        b.prev.push(*head);
-        *head = r as u16 + 1;
-        b.tags.push(tag(hash) | u32::from(del));
-        b.at.push(at);
-        self.len += 1;
-        self.key_bytes += key.len();
-        self.value_bytes += CHUNK_HDR + value.len();
-        self.tombs += usize::from(del);
-        self.klen = (self.klen.0.min(key.len()), self.klen.1.max(key.len()));
-        Ok(())
-    }
-
-    /// A record's frame laid in `spill`, and its place as a note has it.
-    #[cold]
-    #[inline(never)]
-    fn copy(&mut self, del: bool, key: &[u8], value: &[u8]) -> std::io::Result<u32> {
-        let at = self.spill.len();
-        let len = 9 + uvarint_len(key.len() as u64) + key.len() + value.len();
-        // As long as the frame it is of, so all of them are no longer than
-        // the log (`FOUND_LOG_MAX`).
-        debug_assert!(at + FRAME_HEADER + len < SPILLED as usize);
-        self.spill.try_reserve(FRAME_HEADER + len)?;
-        self.spill.extend_from_slice(&(len as u32).to_le_bytes());
-        // No checksum and no sequence: what they were for is done.
-        self.spill.extend_from_slice(&[0; FRAME_HEADER - 4 + 8]);
-        self.spill.push(if del { WAL_DEL } else { WAL_PUT });
-        put_uvarint(&mut self.spill, key.len() as u64);
-        self.spill.extend_from_slice(key);
-        self.spill.extend_from_slice(value);
-        Ok(at as u32 | SPILLED)
     }
 }
 
-/// One log file's records among the table's.
+impl Notes {
+    /// The bytes the place `at` is in, the log's `log` or the notes' own, and
+    /// the offset it is there.
+    #[inline(always)]
+    fn src<'a>(&'a self, log: &'a [u8], at: u32) -> (&'a [u8], usize) {
+        if at & SPILLED == 0 {
+            (log, at as usize)
+        } else {
+            (&self.spill, (at & !SPILLED) as usize)
+        }
+    }
+}
+
+/// The keeper of an open's walk (`Wal::replay_frames`): it notes each record
+/// as the walk comes to it, and takes back the notes of a batch the log
+/// turns out not to hold.
+struct Noting<'a> {
+    seed: flatindex::Seed,
+    /// The runs the open took: where each begins, and its first key.
+    runs: &'a [(u64, Vec<u8>)],
+    notes: Notes,
+    /// The sums as the last whole batch left them, and the spill's length.
+    whole: (Sums, usize),
+    /// The batches the walk applied a record of.
+    commits: u32,
+    /// The memory the allocator would not give; nothing is noted past it.
+    refused: Option<std::io::Error>,
+}
+
+impl<'a> Noting<'a> {
+    fn new(seed: flatindex::Seed, runs: &'a [(u64, Vec<u8>)]) -> Noting<'a> {
+        Noting {
+            seed,
+            runs,
+            notes: Notes::default(),
+            whole: (Sums::default(), 0),
+            commits: 0,
+            refused: None,
+        }
+    }
+
+    /// The first record of a block: answers whether there is room for it.
+    #[cold]
+    #[inline(never)]
+    fn begin_block(&mut self) -> bool {
+        // What was noted since would leave a hole, were a block given now.
+        if self.refused.is_some() {
+            return false;
+        }
+        let made = self.notes.blocks.try_reserve(1);
+        match made
+            .map_err(std::io::Error::from)
+            .and_then(|()| Block::new())
+        {
+            Ok(b) => {
+                self.notes.blocks.push(b);
+                true
+            }
+            Err(e) => {
+                self.refused = Some(e);
+                false
+            }
+        }
+    }
+
+    /// The walk done: what the spill's last growth took and nothing came to
+    /// need given back.
+    fn done(mut self) -> Self {
+        self.notes.spill.shrink_to_fit();
+        self
+    }
+
+    /// Whether the key of the record at `at` is greater than the greatest,
+    /// whose first sixteen bytes are the same.
+    #[cold]
+    fn past_most(&self, log: &[u8], at: u32) -> bool {
+        let key = |at: u32| {
+            let (src, at) = self.notes.src(log, at);
+            key_in(src, at).expect("a frame the walk has read")
+        };
+        let most = self.notes.sums.most.1;
+        most == NO_RECORD || key(at) > key(most)
+    }
+}
+
+/// Whether a log's delete of `key`, of sequence `seq`, is older than a run
+/// the open took -- `runs` has where each begins and its first key -- and of
+/// a key at or above the run's first: written by a writer from before deletes
+/// raised the greatest key, which opened the run above every key a put had
+/// written, so the delete masks nothing older than the run, and replayed
+/// above the run's piece it would mask the run. Dropped; a store written
+/// since holds none.
+#[cold]
+pub(super) fn stale_delete(runs: &[(u64, Vec<u8>)], seq: u64, key: &[u8]) -> bool {
+    runs.iter()
+        .any(|(start, first)| seq < *start && key >= first.as_slice())
+}
+
+impl Keeper for Noting<'_> {
+    fn spill(&mut self) -> &mut Vec<u8> {
+        &mut self.notes.spill
+    }
+
+    #[inline(always)]
+    fn record(&mut self, kind: u8, seq: u64, r: Place, buf: &[u8]) {
+        let del = kind == WAL_DEL;
+        let src: &[u8] = match r.frame {
+            Lies::InSpill(_) => &self.notes.spill,
+            _ => buf,
+        };
+        let key = &src[r.key..r.value];
+        let (hash, near) = (self.seed.table_hash(key), near(key));
+        if del && !self.runs.is_empty() && stale_delete(self.runs, seq, key) {
+            self.notes.sums.stale += 1;
+            return;
+        }
+        let at = match r.frame {
+            Lies::InFile(at) => at as u32,
+            Lies::InSpill(at) => at as u32 | SPILLED,
+            Lies::Parted(body) => {
+                // The body behind its header: its length, and a checksum's
+                // word of zero.
+                let (spill, body) = (&mut self.notes.spill, &buf[body..r.end]);
+                if let Err(e) = spill.try_reserve(FRAME_HEADER + body.len()) {
+                    self.refused.get_or_insert(e.into());
+                    return;
+                }
+                let at = spill.len();
+                spill.extend_from_slice(&(body.len() as u64).to_le_bytes());
+                spill.extend_from_slice(body);
+                at as u32 | SPILLED
+            }
+        };
+        let slot = self.notes.sums.len % FOUND_BLOCK;
+        if slot == 0 && !self.begin_block() {
+            return;
+        }
+        let b = self.notes.blocks.last_mut().expect("the block made above");
+        let head = &mut b.heads[bucket(hash)];
+        b.notes.push(Note::of(at, del, hash, *head));
+        *head = slot as u16 + 1;
+        let klen = r.value - r.key;
+        let sums = &mut self.notes.sums;
+        sums.len += 1;
+        sums.key_bytes += klen;
+        sums.value_bytes += CHUNK_HDR + (r.end - r.value);
+        sums.tombs += usize::from(del);
+        sums.klen = (sums.klen.0.min(klen), sums.klen.1.max(klen));
+        if near >= sums.most.0 && (near > sums.most.0 || self.past_most(buf, at)) {
+            self.notes.sums.most = (near, at);
+        }
+    }
+
+    #[inline(always)]
+    fn batch(&mut self, _: &[u8]) {
+        let now = &self.notes.sums;
+        self.commits += u32::from((now.len, now.stale) != (self.whole.0.len, self.whole.0.stale));
+        self.whole = (*now, self.notes.spill.len());
+    }
+
+    #[cold]
+    fn lost(&mut self, buf: &[u8]) {
+        let n = &mut self.notes;
+        // The newest first, each the head its bucket has, so that what the
+        // bucket had before it is the head again.
+        while n.sums.len > self.whole.0.len {
+            n.sums.len -= 1;
+            let b = n.blocks.last_mut().expect("a block of every record");
+            let note = b.notes.pop().expect("a note of every record");
+            let (src, at) = match note.at() & SPILLED {
+                0 => (buf, note.at() as usize),
+                _ => (&n.spill[..], (note.at() & !SPILLED) as usize),
+            };
+            let key = key_in(src, at).expect("a frame the walk has read");
+            b.heads[bucket(self.seed.table_hash(key))] = note.before() as u16;
+            if b.notes.is_empty() {
+                n.blocks.pop();
+            }
+        }
+        n.sums = self.whole.0;
+        n.spill.truncate(self.whole.1);
+    }
+}
+
+/// What an open's walk of a log file came to (`FoundLog::read`).
+pub(super) struct Told {
+    /// As `Wal::replay` answers.
+    pub(super) next: u64,
+    pub(super) end: u64,
+    pub(super) ended: bool,
+    /// The greatest sequence a page header of the file names.
+    pub(super) named: u64,
+    /// The commits applied, and the deletes passed over (`stale_delete`).
+    pub(super) commits: u32,
+    pub(super) stale: u64,
+    /// The greatest key of a record applied; empty for none.
+    pub(super) most: Vec<u8>,
+}
+
+/// The records of a log file, or of a stretch of one, among the table's.
 struct Part {
     /// The number of its first.
     first: usize,
@@ -257,42 +442,38 @@ impl Part {
     /// The bytes the place `at` is in, and the offset it is there.
     #[inline]
     fn src(&self, at: u32) -> (&[u8], usize) {
-        if at & SPILLED == 0 {
-            (self.log.bytes(), at as usize)
-        } else {
-            (&self.notes.spill, (at & !SPILLED) as usize)
-        }
+        self.notes.src(self.log.bytes(), at)
     }
 
     #[inline]
-    fn rec_at(&self, at: u32) -> Rec<'_> {
-        let (src, at) = self.src(at);
+    fn rec_of(&self, n: Note) -> Rec<'_> {
+        let (src, at) = self.src(n.at());
         record(src, at).expect("a frame the walk noted reads as it did")
     }
 
-    /// The part's block that holds its record `j`, and the place there.
     #[inline]
-    fn block_of(&self, j: usize) -> (&Block, usize) {
-        (&self.notes.blocks[j >> BLOCK_SHIFT], j & (FOUND_BLOCK - 1))
+    fn key_of(&self, n: Note) -> &[u8] {
+        let (src, at) = self.src(n.at());
+        key_in(src, at).expect("a frame the walk noted reads as it did")
     }
 
+    /// The note of the part's record `j`.
     #[inline]
-    fn rec(&self, j: usize) -> Rec<'_> {
-        let (b, r) = self.block_of(j);
-        self.rec_at(b.at[r])
+    fn note(&self, j: usize) -> Note {
+        self.notes.blocks[j >> BLOCK_SHIFT].notes[j & (FOUND_BLOCK - 1)]
     }
 
     /// The newest record of `key` on block `b`'s chain from `i` on, a number
     /// as `Block::heads` has it.
     #[inline]
-    fn along(&self, b: usize, mut i: u16, hash: u64, key: &[u8]) -> Option<usize> {
+    fn along(&self, b: usize, mut i: usize, hash: u64, key: &[u8]) -> Option<usize> {
         let x = &self.notes.blocks[b];
         while i != 0 {
-            let r = usize::from(i) - 1;
-            if x.tags[r] & !1 == tag(hash) && flatindex::key_eq(self.rec_at(x.at[r]).key, key) {
-                return Some((b << BLOCK_SHIFT) + r);
+            let n = x.notes[i - 1];
+            if n.may_be(hash) && flatindex::key_eq(self.key_of(n), key) {
+                return Some((b << BLOCK_SHIFT) + i - 1);
             }
-            i = x.prev[r];
+            i = n.before();
         }
         None
     }
@@ -300,10 +481,29 @@ impl Part {
     /// The newest record of `key` in the part's first `upto` blocks.
     #[inline]
     fn newest(&self, upto: usize, hash: u64, key: &[u8]) -> Option<usize> {
-        (0..upto)
-            .rev()
-            .find_map(|b| self.along(b, self.notes.blocks[b].heads[bucket(hash)], hash, key))
+        (0..upto).rev().find_map(|b| {
+            let head = self.notes.blocks[b].heads[bucket(hash)];
+            self.along(b, usize::from(head), hash, key)
+        })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The stretches of log files `FoundLog::read` walked a second time on
+    /// this thread, which a test holds to those it made so.
+    pub(super) static AGAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The pages the file `f` is cut at, its first among them: one stretch for
+/// each thread that is to walk it, all of one length.
+fn cuts(f: &LogFrames<'_>) -> Vec<usize> {
+    let pages = f.pages();
+    let mut n = (pages / WALK_ALONE_PAGES).clamp(1, 8);
+    if n > 1 && !cfg!(feature = "testing") {
+        n = n.min(open_cpus());
+    }
+    (0..n).map(|j| pages * j / n).collect()
 }
 
 /// What the first to want a found log's order leaves behind it.
@@ -317,7 +517,7 @@ struct Links {
 
 /// The records of the log files an open found, as a table.
 pub(super) struct FoundLog {
-    /// The files that held one, oldest first.
+    /// The stretches of the files that held one, oldest first.
     parts: Vec<Part>,
     len: usize,
     /// The seed the notes' hashes are under, the table's.
@@ -339,22 +539,157 @@ impl FoundLog {
         }
     }
 
-    /// The records noted of `log`, the file after the last one added, its
-    /// keys hashed under the table's seed.
-    pub(super) fn add(&mut self, log: LogMap, notes: Notes) {
+    /// The log file `log` of id `id`, the one at `path`, which goes on where
+    /// the last one read
+    /// ends, walked from the sequence `from` on as `Wal::replay` walks one in
+    /// the clear, and each record it applies noted in place of being laid
+    /// anywhere: `first` and `fill` are that walk's, and `runs` are the runs
+    /// the open took (`stale_delete`).
+    ///
+    /// A file long enough is cut in stretches, a thread to each, and each
+    /// thread begins behind the first commit frame it finds in its own. That
+    /// a walk from the file's start would have come by there, and with what
+    /// number, no thread can know, so each says where it began, and a
+    /// stretch's notes are taken only where the walk of what comes before
+    /// arrives at that place with that number. From anywhere else the stretch
+    /// is walked again here, as it is where a thread met anything but whole
+    /// batches: what the file holds, and what is wrong with it, is what one
+    /// walk of it from its start says.
+    pub(super) fn read(
+        &mut self,
+        path: &Path,
+        log: LogMap,
+        id: u64,
+        from: u64,
+        first: bool,
+        runs: &[(u64, Vec<u8>)],
+        mut fill: impl FnMut(u64, u64) -> Result<u64>,
+    ) -> Result<Told> {
         debug_assert!(
             self.links.get().is_none(),
             "a found table grown after an order was taken of it"
         );
-        if notes.len > 0 {
-            log.read_by_key();
-            self.parts.push(Part {
-                first: self.len,
-                log: std::sync::Arc::new(log),
-                notes,
+        let log = std::sync::Arc::new(log);
+        let buf = log.bytes();
+        let mut told = Told {
+            next: from,
+            end: 0,
+            ended: false,
+            named: 0,
+            commits: 0,
+            stale: 0,
+            most: Vec::new(),
+        };
+        let paged = buf.len() >= WAL_MAGIC.len() && wal_paged(buf);
+        let f = match wal_head_lost(buf) {
+            true => None,
+            false => LogFrames::of(buf, paged, id, from, from, first)?,
+        };
+        let Some(f) = f else {
+            told.named = Wal::named_in(buf, id);
+            return Ok(told);
+        };
+        let seed = self.seed;
+        let cuts = cuts(&f);
+        let threads = cuts.len();
+        let stop = |j: usize| match cuts.get(j + 1) {
+            Some(page) => page * WAL_PAGE as usize,
+            None => usize::MAX,
+        };
+        // What a thread makes of stretch `j`: where it began, what it came
+        // to and what it noted, where it met nothing but whole batches; and
+        // the greatest sequence a header of its pages names, read behind the
+        // walk, which has been over every page the log's frames reach
+        // (`Wal::replay`). By a mapping of its own, which its notes keep:
+        // what the kernel reads ahead of a walk it keeps with the open file,
+        // and one file's for all would follow no thread's.
+        let walk = |j: usize| {
+            let own = match j {
+                0 => None,
+                _ => LogMap::open(path).ok().flatten(),
+            };
+            let own = own.map_or_else(|| log.clone(), std::sync::Arc::new);
+            let buf = own.bytes();
+            let f = f.over(buf);
+            let began = match j {
+                0 => Some(f.begin()),
+                _ => f.behind(cuts[j] * WAL_PAGE as usize, stop(j)),
+            };
+            let walked = began.and_then(|at| {
+                let mut kept = Noting::new(seed, runs);
+                let to = Wal::replay_frames(&f, at, stop(j), &mut kept, |n, _| Ok(n)).ok()?;
+                (!to.ended).then(|| (at, to, kept.done()))
             });
-            self.len += self.parts.last().map_or(0, |p| p.notes.len);
+            let pages = match j {
+                0 => 1..cuts[1],
+                _ => cuts[j]..cuts.get(j + 1).copied().unwrap_or(usize::MAX),
+            };
+            let named = wal_pages_named(buf, id, pages.start as u64..pages.end as u64);
+            Ok((walked, named, own))
+        };
+        let walks = if threads > 1 {
+            let jobs: Vec<_> = (0..threads).map(std::sync::Mutex::new).collect();
+            in_order(threads, &jobs, walk)
+        } else {
+            vec![Ok((None, 0, log.clone()))]
+        };
+        let mut stand = f.begin();
+        let mut stopped = None;
+        for (j, walked) in walks.into_iter().enumerate() {
+            let (walked, named, own) = walked?;
+            told.named = told.named.max(named);
+            // The log ended in a stretch before, or the batch that ended the
+            // one before reaches over all of this one.
+            if j > 0 && stopped.is_none_or(|at| at >= stop(j)) {
+                continue;
+            }
+            let (to, kept, own) = match walked {
+                Some((at, to, kept)) if at == stand => (to, kept, own),
+                _ => {
+                    #[cfg(test)]
+                    AGAIN.with(|n| n.set(n.get() + usize::from(threads > 1)));
+                    let mut kept = Noting::new(seed, runs);
+                    let to = Wal::replay_frames(&f, stand, stop(j), &mut kept, &mut fill)?;
+                    (to, kept.done(), log.clone())
+                }
+            };
+            if let Some(e) = kept.refused {
+                return Err(e);
+            }
+            stopped = to.stopped;
+            stand = Stand {
+                end: to.end,
+                next: to.next,
+            };
+            told.ended = to.ended;
+            told.commits = told.commits.saturating_add(kept.commits);
+            self.take(own, kept.notes, &mut told);
         }
+        told.next = stand.next;
+        told.end = stand.end as u64;
+        told.named = told.named.max(match threads {
+            1 => Wal::named_in(buf, id),
+            _ => wal_page_durable(&buf[WAL_MAGIC.len()..], id, 0).unwrap_or(0),
+        });
+        Ok(told)
+    }
+
+    /// The notes of the records after the last ones taken, which `log` holds,
+    /// and what they say of the file's in `told`.
+    fn take(&mut self, log: std::sync::Arc<LogMap>, notes: Notes, told: &mut Told) {
+        told.stale += notes.sums.stale;
+        if notes.sums.len == 0 {
+            return;
+        }
+        let (src, at) = notes.src(log.bytes(), notes.sums.most.1);
+        let most = key_in(src, at).expect("a frame the walk noted reads as it did");
+        if most > told.most.as_slice() {
+            told.most = most.to_vec();
+        }
+        let first = self.len;
+        self.len += notes.sums.len;
+        log.read_by_key();
+        self.parts.push(Part { first, log, notes });
     }
 
     pub(super) fn len(&self) -> usize {
@@ -372,17 +707,23 @@ impl FoundLog {
 
     /// The bytes of every record's key.
     pub(super) fn key_bytes(&self) -> usize {
-        self.sum(|n| n.key_bytes)
+        self.sum(|n| n.sums.key_bytes)
     }
 
     /// The bytes of every record's value with a chunk's header, a delete's
     /// the header alone.
     pub(super) fn value_bytes(&self) -> usize {
-        self.sum(|n| n.value_bytes)
+        self.sum(|n| n.sums.value_bytes)
     }
 
     pub(super) fn tombs(&self) -> usize {
-        self.sum(|n| n.tombs)
+        self.sum(|n| n.sums.tombs)
+    }
+
+    /// What the records come to as the live table counts what it is written
+    /// (`Db::mem_bytes`): every key and value, and sixteen bytes a delete.
+    pub(super) fn written(&self) -> usize {
+        self.bytes() - CHUNK_HDR * self.len + 16 * self.tombs()
     }
 
     /// What the records come to, as `Options::found_log_bytes` asks.
@@ -396,15 +737,34 @@ impl FoundLog {
         self.sum(|n| n.blocks.len() * Block::BYTES + n.spill.capacity()) + 8 * self.len
     }
 
+    /// The mappings the table reads the files through.
+    #[cfg(test)]
+    pub(super) fn mappings(&self) -> usize {
+        let mut all: Vec<_> = self
+            .parts
+            .iter()
+            .map(|p| std::sync::Arc::as_ptr(&p.log))
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        all.len()
+    }
+
+    /// The stretches of files the records were noted in, and the records
+    /// whose frames the notes hold a copy of.
+    #[cfg(test)]
+    pub(super) fn made_of(&self) -> (usize, usize) {
+        let blocks = self.parts.iter().flat_map(|p| &p.notes.blocks);
+        let notes = blocks.flat_map(|b| &b.notes);
+        let copied = notes.filter(|n| n.at() & SPILLED != 0).count();
+        (self.parts.len(), copied)
+    }
+
     /// The part that holds record `i`, by its place, and the record's number
     /// in it.
     #[inline]
     fn place(&self, i: usize) -> (usize, usize) {
-        let p = self
-            .parts
-            .iter()
-            .rposition(|p| p.first <= i)
-            .expect("a record the table holds");
+        let p = self.parts.partition_point(|p| p.first <= i) - 1;
         (p, i - self.parts[p].first)
     }
 
@@ -412,7 +772,16 @@ impl FoundLog {
     #[inline]
     pub(super) fn rec(&self, i: usize) -> Rec<'_> {
         let (p, j) = self.place(i);
-        self.parts[p].rec(j)
+        let p = &self.parts[p];
+        p.rec_of(p.note(j))
+    }
+
+    /// The key of record `i`.
+    #[inline]
+    pub(super) fn key(&self, i: usize) -> &[u8] {
+        let (p, j) = self.place(i);
+        let p = &self.parts[p];
+        p.key_of(p.note(j))
     }
 
     /// Record `i` as an entry: its own number for its key's place and for
@@ -422,7 +791,7 @@ impl FoundLog {
         Entry {
             head: i as u64,
             key_off: i as u32 | KEYS_BIAS,
-            klen: self.rec(i).key.len() as u16,
+            klen: self.key(i).len() as u16,
             count: 1,
             _table: std::marker::PhantomData,
         }
@@ -433,11 +802,12 @@ impl FoundLog {
     #[inline]
     pub(super) fn chunk_len(&self, i: usize) -> u32 {
         let (p, j) = self.place(i);
-        let (b, r) = self.parts[p].block_of(j);
-        if b.tags[r] & 1 == 1 {
+        let p = &self.parts[p];
+        let n = p.note(j);
+        if n.del() {
             return TOMB_LEN;
         }
-        self.parts[p].rec_at(b.at[r]).value.len() as u32
+        p.rec_of(n).value.len() as u32
     }
 
     /// The newest record of `key`, whose hash under the table's seed is
@@ -473,11 +843,11 @@ impl FoundLog {
         }
         let (at, j) = self.place(i);
         let p = &self.parts[at];
-        let (x, r) = p.block_of(j);
-        let key = p.rec_at(x.at[r]).key;
+        let n = p.note(j);
+        let key = p.key_of(n);
         let hash = self.seed.table_hash(key);
         let b = j >> BLOCK_SHIFT;
-        p.along(b, x.prev[r], hash, key)
+        p.along(b, n.before(), hash, key)
             .or_else(|| p.newest(b, hash, key))
             .map(|j| p.first + j)
             .or_else(|| self.newest(at, hash, key))
@@ -487,8 +857,8 @@ impl FoundLog {
     /// and nothing of the log.
     pub(super) fn prefetch(&self, i: usize, bytes: usize) {
         let (p, j) = self.place(i);
-        let (b, r) = self.parts[p].block_of(j);
-        let (src, at) = self.parts[p].src(b.at[r]);
+        let p = &self.parts[p];
+        let (src, at) = p.src(p.note(j).at());
         prefetch_lines(src[at..].as_ptr(), bytes.min(src.len() - at));
     }
 
@@ -497,7 +867,8 @@ impl FoundLog {
     /// no more bytes than those.
     fn prefix_is_key(&self) -> bool {
         let (lo, hi) = self.parts.iter().fold((usize::MAX, 0), |(lo, hi), p| {
-            (lo.min(p.notes.klen.0), hi.max(p.notes.klen.1))
+            let klen = p.notes.sums.klen;
+            (lo.min(klen.0), hi.max(klen.1))
         });
         lo == hi && hi <= 16
     }
@@ -520,9 +891,9 @@ impl FoundLog {
         let mut recs: blocks::BigVec<(u64, u64, u32)> =
             blocks::BigVec::with_capacity(self.len, blocks::Site::SortRecs, mapped);
         for p in &self.parts {
-            for j in 0..p.notes.len {
-                let (a, b) = key_prefix(p.rec(j).key);
-                recs.push((a, b, (p.first + j) as u32));
+            for (n, i) in p.notes.blocks.iter().flat_map(|b| &b.notes).zip(p.first..) {
+                let (a, b) = key_prefix(p.key_of(*n));
+                recs.push((a, b, i as u32));
             }
         }
         let mut scratch = blocks::BigVec::new(blocks::Site::SortScratch, mapped);
@@ -530,7 +901,7 @@ impl FoundLog {
         radix_by_prefix(&mut recs, &mut scratch);
         drop(scratch);
         let whole = self.prefix_is_key();
-        let key = |r: &(u64, u64, u32)| self.rec(r.2 as usize).key;
+        let key = |r: &(u64, u64, u32)| self.key(r.2 as usize);
         let mut before = vec![NO_RECORD; self.len];
         let mut order = Vec::with_capacity(self.len);
         let mut i = 0;
@@ -581,7 +952,7 @@ impl FoundLog {
             // A key out of the order is a frame anywhere in the log, where
             // the pass below meets each beside the last.
             self.went_through(WINDOWS * want);
-            let key = |&i: &u32| self.rec(i as usize).key;
+            let key = |&i: &u32| self.key(i as usize);
             let at = l.order.partition_point(|i| key(i) < from);
             let end = l.order.len().min(at + want);
             let more = end < l.order.len();
@@ -591,11 +962,8 @@ impl FoundLog {
         self.went_through(self.len);
         let mut least = Least::new(from, want);
         for p in &self.parts {
-            for (b, x) in p.notes.blocks.iter().enumerate() {
-                let first = p.first + (b << BLOCK_SHIFT);
-                for (r, &at) in x.at.iter().enumerate() {
-                    least.offer(p.rec_at(at).key, (first + r) as u32);
-                }
+            for (n, i) in p.notes.blocks.iter().flat_map(|b| &b.notes).zip(p.first..) {
+                least.offer(p.key_of(*n), i as u32);
             }
         }
         least.taken()
@@ -616,9 +984,9 @@ pub(super) struct Least<'k> {
     /// The greatest key still wanted, once `want` are held; past it the
     /// table may hold more.
     most: Option<&'k [u8]>,
-    /// `from` and `most` as `key_prefix` has them, which answer for nearly
-    /// every key.
-    near: [(u64, u64); 2],
+    /// `from` and `most` as `near` has them, which answer for nearly every
+    /// key.
+    near: [u128; 2],
     held: Vec<(&'k [u8], u32)>,
 }
 
@@ -628,14 +996,14 @@ impl<'k> Least<'k> {
             from,
             want,
             most: None,
-            near: [key_prefix(from), (u64::MAX, u64::MAX)],
+            near: [near(from), u128::MAX],
             held: Vec::with_capacity(4 * want),
         }
     }
 
     #[inline]
     pub(super) fn offer(&mut self, key: &'k [u8], i: u32) {
-        let at = key_prefix(key);
+        let at = near(key);
         if at >= self.near[0] && at <= self.near[1] {
             self.hold(key, i);
         }
@@ -661,7 +1029,7 @@ impl<'k> Least<'k> {
         if self.held.len() >= self.want {
             self.held.truncate(self.want);
             self.most = self.held.last().map(|h| h.0);
-            self.near[1] = self.most.map_or((u64::MAX, u64::MAX), key_prefix);
+            self.near[1] = self.most.map_or(u128::MAX, near);
         }
     }
 

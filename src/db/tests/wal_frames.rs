@@ -75,6 +75,55 @@ fn a_stream_laid_in_pages_reads_back_and_maps_both_ways() {
     }
 }
 
+/// The checksum of a stretch of a paged file's stream, taken where the
+/// stream lies and four of its pages at a time, is the checksum of the
+/// stretch copied out whole, from any place to any other.
+#[test]
+fn a_checksum_across_pages_is_the_streams() {
+    let head = WAL_MAGIC.len();
+    let mut draw = 0x51u64;
+    let mut draw = |n: usize| {
+        draw = draw.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (draw >> 33) as usize % n
+    };
+    let stream: Vec<u8> = (0..50_000).map(|_| draw(256) as u8).collect();
+    let mut file = wal_header(WAL_MAGIC[7] | WAL_PAGED).to_vec();
+    file.extend_from_slice(&wal_page_header(9, 0, 1));
+    let mut out = Vec::new();
+    wal_lay(&mut out, file.len() as u64, &stream, 9, 2);
+    file.extend_from_slice(&out);
+    let laid = Laid {
+        buf: &file,
+        paged: true,
+    };
+    // A place's offset in the stream, from the place of the stream's first
+    // byte; and the places at pages' ends, which stand past the next header.
+    let place = |s: usize| laid.past(wal_file_end((head + s) as u64, head as u64) as usize);
+    assert_eq!(place(0), head + WAL_PAGE_HEAD);
+    let room = WAL_PAGE as usize - WAL_PAGE_HEAD;
+    let ends: Vec<usize> = (0..12)
+        .map(|k| k * room - head * usize::from(k > 0))
+        .collect();
+    let mut whole_pages = 0;
+    for i in 0..4_000 {
+        let (mut a, mut b) = (draw(stream.len()), draw(stream.len()));
+        if i % 3 == 0 {
+            a = ends[draw(ends.len())];
+        }
+        if i % 5 == 0 {
+            b = ends[draw(ends.len())];
+        }
+        let (a, b) = (a.min(b), a.max(b));
+        // Where the stretch ends at a page's end, both names of the place.
+        let to = wal_file_end((head + b) as u64, head as u64) as usize;
+        for to in [to.max(place(a)), place(b)] {
+            assert_eq!(laid.crc(place(a), to), crc32(&stream[a..b]), "{a} to {b}");
+        }
+        whole_pages += usize::from(b - a > 5 * room);
+    }
+    assert!(whole_pages > 500);
+}
+
 /// What a walk of a log applied, record by record, and what it
 /// answered.
 type Frames = (
@@ -84,7 +133,7 @@ type Frames = (
 
 fn frames_of(buf: &[u8], paged: bool, id: u64) -> Frames {
     let mut got = Vec::new();
-    let r = Wal::replay_frames(
+    let r = Wal::replay_bytes(
         buf,
         paged,
         id,
@@ -276,6 +325,64 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
         "premise: {applied} records applied, {cuts} cuts, {damaged} changes that moved \
              the walk ({refused} refused)"
     );
+}
+
+/// Where so many bytes of the stream end (`Laid::skip`), by their number and
+/// not by a walk of the pages between, is where they end counted one by one:
+/// from every kind of place in a page, over none, some and many pages' ends,
+/// to the file's end and past it, wherever in a page that is.
+#[test]
+fn bytes_of_the_stream_end_where_they_are_counted_to() {
+    const PAGE: usize = WAL_PAGE as usize;
+    let mut asked = 0;
+    for paged in [true, false] {
+        for len in [
+            6 * PAGE,
+            5 * PAGE + 1_000,
+            5 * PAGE + WAL_PAGE_HEAD,
+            5 * PAGE + 5,
+        ] {
+            let buf = vec![0; len];
+            let laid = Laid { buf: &buf, paged };
+            let of_the_stream = |q: &usize| !paged || q % PAGE >= WAL_PAGE_HEAD;
+            let places: Vec<usize> = (0..len).filter(of_the_stream).collect();
+            let about_an_end = |q: usize| q % PAGE < 40 || q % PAGE > PAGE - 20;
+            for (i, &q) in places.iter().enumerate() {
+                if !(about_an_end(q) || i % 611 == 0) {
+                    continue;
+                }
+                let left = places.len() - i;
+                let room = PAGE - q % PAGE;
+                for n in [
+                    0,
+                    1,
+                    9,
+                    room,
+                    room + 4_080,
+                    room + 8_160,
+                    left,
+                    4_080,
+                    8_160,
+                ]
+                .into_iter()
+                .flat_map(|n| [n.saturating_sub(1), n, n + 1])
+                {
+                    let end = match n {
+                        0 => Some(q),
+                        _ => places.get(i + n - 1).map(|last| last + 1),
+                    };
+                    assert_eq!(
+                        laid.skip(q, n),
+                        end,
+                        "{n} from {q} of {len}, paged: {paged}"
+                    );
+                    asked += 1;
+                }
+            }
+            assert_eq!(laid.skip(len, 0), None, "from the file's end on");
+        }
+    }
+    assert!(asked > 10_000, "premise: {asked} ends asked for");
 }
 
 /// An open under a cipher cuts the frames it holds back to their last

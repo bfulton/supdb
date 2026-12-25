@@ -2440,7 +2440,7 @@ impl Db {
             if !held.is_empty() {
                 let mut buf = wal_header(WAL_CHAINED).to_vec();
                 buf.extend_from_slice(held);
-                next = Wal::replay_frames(
+                next = Wal::replay_bytes(
                     &buf,
                     false,
                     self.wal_id,
