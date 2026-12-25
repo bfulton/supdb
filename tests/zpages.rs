@@ -2477,6 +2477,9 @@ fn a_point_read_from_the_form_file_touches_no_page_of_the_raw_records() {
         let dir = scratch(name);
         let mut db = Db::create(&dir, opts).unwrap();
         let model = ordered_load(&mut db, 8000, 0xC01D);
+        // The flush's segments with the readers, whose reads its table would
+        // answer until then.
+        db.settle().unwrap();
         db.zpages_settle().unwrap();
         let seg = partition_file(&dir);
         let Regions { rec, dir, hash } = regions_of(&seg);

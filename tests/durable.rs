@@ -21154,6 +21154,9 @@ fn a_rollback_corrects_the_forms_that_took_its_batch() {
         }
         db.commit().unwrap();
         db.flush().unwrap();
+        // The scans below build blocks over the flush's partition, which its
+        // table answers for until it lands.
+        db.settle().unwrap();
         for i in 0..500u32 {
             db.append(format!("p-{:05}", i * 16).as_bytes(), b"live");
         }
