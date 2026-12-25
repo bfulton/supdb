@@ -49,7 +49,7 @@ impl Db {
     ///
     /// A key longer than [`MAX_KEY_LEN`] bytes or a value longer than
     /// [`MAX_VALUE_LEN`] is refused: nothing of it is written, and the next
-    /// `commit` answers `InvalidInput` and commits nothing of the batch
+    /// `commit` answers `ErrorKind::Refused` and commits nothing of the batch
     /// the write was part of (`commit`).
     pub fn append(&mut self, key: &[u8], value: &[u8]) {
         let _op = self.op();
@@ -63,7 +63,7 @@ impl Db {
     /// the pin and its fence a record were three percent of an ordered
     /// load's writer. A batch with a key or a value past the limits
     /// `append` names is refused whole: none of it is written, and the next
-    /// `commit` answers `InvalidInput` and commits nothing, as it does for
+    /// `commit` answers `ErrorKind::Refused` and commits nothing, as it does for
     /// one write refused.
     pub fn append_batch(&mut self, items: &[(&[u8], &[u8])]) {
         let _op = self.op();
@@ -2350,9 +2350,12 @@ impl Db {
 
     /// Start a transaction: appends, puts and deletes staged until `Txn::commit`
     /// applies them as one batch. It borrows the store mutably, so no other
-    /// write can interleave with it and no read can observe it half-applied.
+    /// write can interleave with it. A read under `Isolation::Latest` or
+    /// `Isolation::Snapshot` sees all of it or none. One under
+    /// `Isolation::Dirty`, on another thread, sees what is staged when it
+    /// begins, which may be some of the transaction's writes and not others.
     ///
-    /// Neither holds in a store whose handles write its live table
+    /// None of this holds in a store whose handles write its live table
     /// (`Options::shared_writers`, or a table shared on demand), which
     /// stages nothing (`Db::commit`): the transaction's writes land one by
     /// one, among the handles', and a crash may keep some of them.

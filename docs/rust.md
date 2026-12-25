@@ -5,14 +5,15 @@
 supdb = { git = "https://github.com/bfulton/supdb" }
 ```
 
-It needs Rust 1.95 or later. The engine runs on little-endian 64-bit Unix. Choosing a layout at run time and
-encrypting a live store need Linux, and `wasm32-unknown-unknown` gets the
-reader alone.
+It needs Rust 1.95 or later. The engine runs on 64-bit little-endian Unix; the
+checks run it on Linux on x86-64 and arm64, and on macOS on arm64. Choosing a
+layout at run time and encrypting a live store need Linux, and
+`wasm32-unknown-unknown` gets the reader alone.
 
 ## Building
 
 A program builds the engine under its own release profile, and cargo's default
-one links without whole-program optimization for a baseline machine, which is
+one links without whole-program optimization, which is
 [slower in every workload measured](measurements.md#the-engine-under-a-dependents-profile).
 The benchmark suite measures the engine built as below, so a program that wants
 the engine it measured sets the same, in its own `Cargo.toml`:
@@ -23,95 +24,121 @@ lto = true
 codegen-units = 1
 ```
 
-and, for a machine that has it, `RUSTFLAGS="-Ctarget-cpu=x86-64-v3"`. The engine
+and, for a machine that has them, `RUSTFLAGS="-Ctarget-cpu=x86-64-v3
+-Ctarget-feature=+pclmulqdq"`. The engine
 picks the instructions of its checksum and of its compressed form when it runs,
 whatever the target.
 
 ## A store
 
-`Db::create` makes a store in a directory that is absent or empty and
-refuses any other. `Db::open` opens a store and refuses a directory that
-holds none.
+`Db::create` makes a store in a directory that is absent, empty or left by a
+creation that never finished, and refuses any other. `Db::open` opens a store
+and refuses a directory that holds none.
 
-```rust
+```rust,no_run
 use supdb::{Db, Options};
 
-let mut db = Db::create(std::path::Path::new("./store"), Options::default())?;
+fn write() -> supdb::Result<()> {
+    let mut db = Db::create(std::path::Path::new("./store"), Options::default())?;
 
-db.append(b"user:42", b"logged in");
-db.append(b"user:42", b"opened report");
-db.put(b"config", b"v2");            // replaces every value of the key
-db.commit()?;                        // the durability point: Err is none of the batch
+    db.append(b"user:42", b"logged in");
+    db.append(b"user:42", b"opened report");
+    db.put(b"config", b"v2");            // replaces every value of the key
+    db.commit()?;                        // the durability point
 
-db.append(b"user:42", b"mistyped");
-db.rollback()?;                      // drop what is staged
+    db.append(b"user:42", b"mistyped");
+    db.rollback()?;                      // drop what is staged
 
-let mut tx = db.begin();             // atomic: all of it or none of it
-tx.append(b"user:42", b"logged out");
-tx.put(b"user:43", b"logged in");
-tx.delete(b"config");
-tx.commit()?;                        // or tx.abort()
+    let mut tx = db.begin();             // atomic: all of it or none of it
+    tx.append(b"user:42", b"logged out");
+    tx.put(b"user:43", b"logged in");
+    tx.delete(b"config");
+    tx.commit()?;                        // or tx.abort()
 
-db.put_if(b"config", None, b"v3")?;  // only where the newest value is the one named
-db.close()?;
+    db.put_if(b"config", None, b"v3")?;  // only where the newest value is the one named
+    db.close()?;
+    Ok(())
+}
 ```
 
-A key is up to 65,535 bytes and orders by its bytes. A key's values keep the
-order they were appended in.
+A key is up to 65,535 bytes and orders by its bytes. A value is up to a little
+under 4 GiB (`MAX_VALUE_LEN`), and a batch up to [what one memtable
+holds](design.md#the-data-model-and-the-api). A key's values keep the order they
+were appended in.
+
+A write is staged until the next commit. `sync`, `flush`, `seal`, `close` and
+`checkpoint` each commit what is staged before they do anything else.
+`rollback` drops it, and so do a `commit` that answers `Err`, a transaction
+refused for a size, a `Db` dropped without `close`, and a crash. `settle` leaves
+it staged.
 
 ## Reads
 
-```rust
-db.read_all(b"user:42", |v| println!("{}", String::from_utf8_lossy(v)))?;
-let n = db.count(b"user:42")?;       // a lookup, not a read
+```rust,no_run
+use supdb::Db;
 
-db.scan(b"user:", 100, |key, value| { /* from a key on, in key order */ })?;
-db.scan_range(b"user:1", b"user:5", 100, |key, value| { /* below an end */ })?;
-db.scan_prefix(b"user:", 100, |key, value| { /* one prefix */ })?;
+fn read(db: &Db) -> supdb::Result<()> {
+    db.read_all(b"user:42", |v| println!("{}", String::from_utf8_lossy(v)))?;
+    let n = db.count(b"user:42")?;       // a lookup, not a read
 
-let page = db.scan_page(b"user:", 100, |key, value| { /* one page */ })?;
-// page.next: where the next page starts; None once a page comes back short
+    db.scan(b"user:", 100, |key, value| { /* from a key on, in key order */ })?;
+    db.scan_range(b"user:1", b"user:5", 100, |key, value| { /* below an end */ })?;
+    db.scan_prefix(b"user:", 100, |key, value| { /* one prefix */ })?;
+
+    let page = db.scan_page(b"user:", 100, |key, value| { /* one page */ })?;
+    // page.next: where the next page starts; None once a page comes back short
+
+    let mut at = db.cursor(b"user:", 100);   // `scan` one value at a time, copied
+    while let Some((key, value)) = at.next_value()? { /* lent until the next call */ }
+    Ok(())
+}
 ```
 
 A read lends each value where it lies, for the length of the callback. The
-limit of a scan counts keys, each scan reads one state of the store however
-long it is, and it returns the number of keys it handed over. Under
-`Isolation::Dirty` it sees the staged batch as far as it had come when the
-scan began, and keeps what a rollback drops meanwhile.
+limit of a scan counts keys, and it returns the number of keys it handed over.
+The compiler makes a copy of the scan for each closure a program passes, which a
+program with many call sites pays in build time and size. Passed as a
+`&mut dyn FnMut(&[u8], &[u8])`, they share one copy.
+Under `Isolation::Latest` and `Isolation::Snapshot` a scan or a cursor sees each
+commit whole or not at all, however long it runs. Under `Isolation::Dirty` it
+sees the writer's staged batch as far as it had come when the read began, and
+nothing staged after, and keeps what a rollback drops while it is under way.
 
 ## What a store promises
 
 ### Commits
 
-- A durable commit is one log append and one `fdatasync`: the WAL's, or, for
-  keys that arrive above the store's greatest, by `append` or by `put`, the
-  segment they are written into, while the store is in the clear, the live
-  table is empty and their values are of at most `Options::inline_bytes`
-  (256 by default). Batches are atomic, and `Txn` builds one.
+- A durable commit is one log append and one `fdatasync`: the WAL's, or the
+  segment's that the batch is written into. One that begins a new log file also
+  syncs the directory. A batch goes into a segment where its keys arrive above
+  the store's greatest, by `append` or by `put`, with values of at most
+  `Options::inline_bytes` (256 by default), while the live table is empty and
+  the store is in the clear. Batches are atomic, and `Txn` builds one.
+- Beside scans, a commit may also wait for the store's own thread to file recent
+  writes for them (`Options::upkeep`).
 - A commit that returns `Err` has committed none of its batch and left none
   of it staged, so no later commit carries it: a write refused for its size
   fails the commit that would have carried it. `rollback` drops what is
-  staged. The one exception is a failed sync: the batch is read by nothing
-  from then on, but by a scan of a handle under `Isolation::Dirty` that had
-  scanned it while it was staged on an ordered run (`ROADMAP.md`), and
-  whether a reopened store holds it is not known until it is reopened.
+  staged. A failed sync is the exception: no read returns that batch again
+  until the store is reopened, and only then is it known whether the device
+  holds it.
 - An `Err` of `sync` or `flush` does not say whether the staged batch was
-  committed before it or dropped. A caller that must know calls `commit`
-  before either: an `Err` of that is the batch's, and after its `Ok` an `Err`
-  of the `sync` or the `flush` leaves the batch committed.
-- A failed sync of any of the store's files, a seal that fails, and a
-  write that cannot be put back are kept: from then on the store refuses
-  every commit, `sync`, `flush` and `settle`, in the failure's own words,
-  until it is reopened, a commit before anything of its batch reaches the
-  log. Reads go on, and the reopen replays every log no manifest covers.
-  The first open once a failing device is well may answer the device's
-  error once more, which the system tells late; the open after it goes on.
+  committed before it or dropped. A caller that must know calls `commit` before
+  either: an `Err` of that is the batch's, and after its `Ok` an `Err` of the
+  `sync` or the `flush` leaves the batch committed.
+- A failed sync of any of the store's files, a seal that fails, and a write that
+  cannot be put back are kept: from then on the store refuses every commit,
+  `sync`, `flush`, `settle` and `close`, in the failure's own words, until it is
+  reopened, a commit before anything of its batch reaches the log. Reads go on,
+  and the reopen replays every log no manifest covers. The first open once a
+  failing device is well may answer the device's error once more, which the
+  system tells late; the open after it goes on.
 - `Options::sync` says when a commit is durable. `Always`, the default, has
   synced it when the call returns. `EveryN(n)` syncs once in `n` commits, so
-  a machine's crash takes at most the last `n - 1`. `Explicit` promises nothing
-  until `sync`, `flush` or `close`, and a crash of the process takes what
-  came after the last of those too. Under each, what a crash leaves is a
-  prefix of the commits, every one whole.
+  a machine's crash takes at most the last `n - 1` that returned. `Explicit`
+  promises nothing until `sync`, `flush` or `close`, and a crash of the process
+  takes what came after the last of those too. Under each, what a crash leaves
+  is a prefix of the commits, every one whole.
 - Under a policy that syncs at the commit, no other handle reads a batch
   until its sync has returned. Between the syncs of `EveryN`, and under
   `Explicit`, a handle reads a batch from its commit.
@@ -120,43 +147,50 @@ scan began, and keeps what a rollback drops meanwhile.
   the device may yet refuse: a few megabytes where the device keeps up with
   the writer, and at most what a table holds before it is sealed, for each run
   whose segment has not landed.
+- `sync` makes the commits before it durable, and is all that durability needs.
+  `flush` is for a program about to read a lot: it also waits for a merge that
+  is running and rewrites each partition the new writes fall in, so a few writes
+  scattered over the whole key range rewrite the whole store. With
+  `Options::partition_on_flush` off it writes the new data alone and leaves the
+  rest to a merge in the background.
 
 ### Damage
 
-- The log is laid in 4096-byte pages, each beginning with a header that
-  names the commits a sync had made durable when it was written; the page
-  a commit begins in is given a new one at each commit. Damage to a commit
-  a header names is refused at the `open`, the directory as found, and so
-  is the log cut short of a commit a header it keeps names. Damage to the
-  last commit synced, which no header names yet, reads as the log's end, as
-  a torn write does, and so does a cut that takes the headers naming what
-  it took.
-- Every data block and every piece of the key index is checksummed: a damaged
-  key index fails the open, and a damaged block fails the first read that
-  reaches it, rather than answering wrongly. Each checksum is verified once
-  while the store is open, not each time the system reads a page in again. So
-  where the device later returns other bytes for a page it gave whole before,
-  with no error, a read may answer a wrong value or miss a key. Under a cipher
-  what is read from a segment is checked each time it is decrypted.
+- Damage to a commit that a later write knew was durable is refused at the
+  `open`, with the directory as found, and so is a log cut short of a commit that
+  a page it kept names. Damage among the commits of the last sync reads as the
+  log's end, as a torn write does.
+- Damage that takes a commit together with everything written after it, such as a
+  file cut short or its end zeroed, reads as the end as well: the open answers
+  `Ok` without those commits, acknowledged ones among them, since nothing left on
+  the disk says they were there.
+- Both hold for the log and for the file an ordered load writes.
+- The manifest's second slot is there for a slot torn by a crash, and is no
+  second copy against damage. Where the newer slot is damaged later, the open
+  takes the older one while every segment and log file it needs still stands.
+  Once a merge has folded one of those segments away, or the store has retired
+  one of those log files, the open is refused, with the directory as found.
+- A store's data blocks and key index are checksummed: a damaged key index fails
+  the open, and a damaged block fails the first read that reaches it. Each
+  checksum is verified once while the store is open, not each time the system
+  reads a page in again. So where the device later returns other bytes for a page
+  it gave whole before, with no error, a read may answer a wrong value or miss a
+  key. Under a cipher what is read from a segment is checked each time it is
+  decrypted.
 
-### Keys
-
-- Every hash of a key is keyed: each live table draws a seed when it is made,
-  and each segment carries the seed its index was built under, the sealed
-  table's or one its merge drew. A key's slot is nobody's to compute until
-  its keys are all in, so keys chosen to share one cost what random keys do.
+[The design](design.md#crashes) says how.
 
 ### Format versions
 
-A store records its format version in its manifest: 4 for a
-store of files and 5 for a store kept in one file (`supdb::STORE_FORMAT`).
-[`docs/layout.md`](layout.md) gives every file of both to the byte.
-This release also opens a store of version 2, which v0.1.0 wrote, or 3, a
-v0.1.0 store kept in one file, and rewrites both of its manifest slots in
-this release's version at open, so a release before this one then refuses
-the store. A store of any other version, older or newer, is refused at
-open with an error that names its version and the versions this release
-reads, before anything in its directory is swept, replayed or written.
+A store records its format version in its manifest, 4 in this release
+(`supdb::STORE_FORMAT`). [`docs/layout.md`](layout.md) gives every file, in the
+clear, to the byte. A store kept in one file, which no documented option makes,
+is of version 5. This release also opens a store of version 2 or 3, which v0.1.0
+wrote, and rewrites both of its manifest slots in its own version at the open,
+so v0.1.0 then refuses the store: keep a copy if you may go back. A store of any
+other version, older or newer, is refused at the open with an error that names
+its version and the versions this release reads, before anything in its
+directory is swept, replayed or written.
 Each file also carries a magic that moves whenever an older reader would
 misread it, so a reader refuses the file rather than serving wrong bytes.
 
@@ -164,15 +198,16 @@ misread it, so a reader refuses the file rather than serving wrong bytes.
 
 A store is open in one place at a time. A second open, from another process
 or from the same one, fails at once while the first holds the store's
-`LOCK` and the lock on its directory, and both go with the process that holds
-them. The second keeps a second open out where `LOCK` was removed by hand; a
-program that holds the directory locked exclusive (`flock`) keeps the store
-from opening, and one that holds it shared does not: the store then asks for
-that lock again at each log file or run it closes and at each flush, and has
-`LOCK` alone until it gets it. A filesystem that locks
-no directory, and a store under a cipher, have the first alone. A close gives them
-up at once, whether or not a child the process forked still holds a copy of
-its descriptors.
+`LOCK` and the lock on its directory. The second keeps a second open out where
+`LOCK` was removed by hand. A program that holds the directory locked exclusive
+(`flock`) keeps the store from opening, and one that holds it shared does not:
+the store then asks for that lock again at each log file or run it closes and at
+each flush, and has `LOCK` alone until it gets it. A filesystem that locks no
+directory, and a store under a cipher, have the first alone. A close gives both
+up at once, whether or not a child the process forked still holds a copy of its
+descriptors. A process that dies without a close gives them up as it ends, unless
+a child it forked is still running: they are then held until that child ends or
+calls `exec`.
 
 A store does not cross a `fork`. In the child, every call of an inherited
 `Db` that promises durability (`commit`, `sync`, `flush`, `seal`, `settle`,
@@ -212,16 +247,84 @@ would cost every read: a copy of the bytes in place of the mapping, or a
 handler of the process's signals, which are the host's and not a
 library's to take.
 
+A store grows by adding partitions of `Options::partition_bytes`, 64 MiB by
+default. At rest each takes two of the process's memory mappings, four under a
+cipher, and one more while it has a second layout. A flush whose keys fall in
+every partition holds about eight a partition at its peak, or twelve under a
+cipher. So by arithmetic Linux's default of 65,530 a process
+(`vm.max_map_count`) stops such a flush near 500 GiB, or 340 GiB under a cipher,
+and a store at rest between one and two TiB. Past it a `flush` or a `close`
+answers an error, and nothing committed is lost. Raise the setting, or the
+partitions' size, before that.
+
+The files take more room than the live data: values written over stay until
+their range is merged, and a merge's outputs stand beside its inputs until it
+lands. [Space](design.md#amplification) lists what is kept. A snapshot that is
+held keeps every file retired since it was taken. A delete frees nothing while it
+stands among the unsealed writes, where `settle` leaves it: after the last
+deletes, `flush` gives their space back.
+
+Of the filesystem it is on and of the kernel, a store asks:
+
+- a rename within a directory that is atomic, replaces the file of that name, and
+  is let through while the file is open;
+- `flock` on a file, and under a cipher on the directory, seen by every process
+  that can open the store;
+- files that can be mapped, shared, for reading;
+- `fdatasync` and `fsync` of a file and `fsync` of a directory that return once
+  the device holds what they cover. Every promise under *Commits* rests on these,
+  and a network filesystem's often do not mean it;
+- under a cipher, memory files (`memfd_create`) and the kernel's random bytes
+  (`getrandom`).
+
+`Db::create` makes each of these calls but the rename of an open file before it
+returns. Where one is refused it answers an error that names the call and leaves
+no store. An open of a store carried to such a place answers in the same words.
+
+A store does without hard links, `fallocate`, `sync_file_range` and the
+encryption policy's `ioctl` where they are refused. Without links, a run of
+ordered writes is copied into its segment when it closes, which takes the run's
+bytes on the device twice until the segment has landed; and after a failed sync
+of its directory, which a store with links makes good by itself, every commit is
+refused until the store is reopened.
+
+### What a store takes from the program
+
+- **Memory.** A table of unsealed writes, of `Options::seal_bytes` (32 MiB) at
+  first, smaller once a store of up to 230 MiB has partitions and [growing with
+  the store](design.md#amplification) past that, and up to three more being
+  sealed. A cache of merged scan results, the writer's, and as much again for
+  the handles that scan, or twice that while some sit idle
+  (`Options::scan_cache_bytes`). The tables being sealed and the cache each
+  start from an eighth of the memory, and the cache grows into what the store's
+  files leave free. The memory is the limit of the process's control group, or
+  the machine's where it has none. State `Options::memory_budget` where the
+  process has other uses for its memory or opens several stores. A store in the
+  clear reads its files through mappings, which are the kernel's page cache; one
+  under a cipher keeps [a cache of its own](encryption.md).
+- **Threads.** `supdb-maint` while it is open, `supdb-upkeep` from its first
+  commits on, and a third under a cipher, `supdb-pager`; `supdb-trim` from the
+  first time memory is found short; others while a seal, a merge or a layout is
+  made. Every name starts with `supdb-`, and at rest all sleep.
+- **Signals.** It installs no handler and blocks no signal. Its threads take the
+  signal mask of the thread that makes them: the one that opens the store, and
+  later the one that writes to it. A program that handles signals on one thread
+  keeps them blocked on every thread that uses the store.
+- **The heap.** With glibc 2.33 or later, a store that finds memory short calls
+  `malloc_trim`, which gives back the free pages of the whole process's heap.
+- **The environment.** It reads no variable.
+
 ## Errors
 
-Every call answers with `supdb::Error`, whose `kind()` is what a program
-matches on and whose text names the step that failed:
+Every call of a store answers with `supdb::Error`, whose `kind()` is what a
+program matches on. Where the system refused a step, `raw_os_error()` has its
+code, and the text may be the system's words alone, with no file named:
 
 | `ErrorKind` | What happened |
 |---|---|
 | `Io` | the system refused a step: a device error, a limit, a permission |
 | `Damaged` | the store's bytes fail a check |
-| `Exists`, `NoStore` | `create` over something, or `open` over nothing |
+| `Exists`, `NoStore` | `create` over a store or a directory that holds anything, or `open` of what holds no store |
 | `Locked` | the store is open elsewhere |
 | `Refused` | the call was wrong: a key too long, a write out of place |
 | `Unsupported` | a format, an option out of its bounds or a combination of options this release does not take |
@@ -231,28 +334,67 @@ matches on and whose text names the step that failed:
 
 A mistake in a call is never reported as damage.
 
+### When the disk is full
+
+What a full disk refuses says what to do next. In each case the error a call
+answers is `Io`, with `raw_os_error()` 28 (`ENOSPC`), or `Kept`:
+
+- **A commit's own write.** The commit answers `Io` and none of its batch is in
+  the store. Once there is room, stage the batch again and commit it: the store
+  goes on without being reopened.
+- **A seal's segment, or a manifest slot.** The store keeps the failure. Every
+  commit, `sync`, `flush`, `settle` and `close` after it answers `Kept`, and
+  freeing space changes nothing until the store is dropped and opened again.
+  Reads go on. The open replays the log, so every commit that was durable is
+  there.
+- **A merge's output.** No commit fails, and the merge is made again later.
+
+A commit can also answer a failure that came before it: any other failure of
+the store's own thread, such as a damaged segment met by a merge, is answered
+once by the next commit, which commits nothing. Stage its batch again.
+
 ## Readers on other threads
 
 Readers on other threads, beside the writer, with no lock between them: a
 `Reader` has the read API, reads whatever the writer has committed, and
 holds a snapshot when asked to.
 
-```rust
+Beside the one writer, reads under `Isolation::Latest`, the default, are
+linearizable. A read sees every commit that had returned when it began, and
+never an older state than one a read that had ended by then saw, through
+whichever handle. A read or a scan is of one state, and the next may be of a
+newer one. A snapshot is taken as a read is made, and stays there.
+
+One read is older. A read made inside another read's callback, or through a
+handle while one of its cursors stands, is part of that read or cursor and sees
+the state it began with, unless the callback has changed the handle's isolation
+since or taken a snapshot. A thread that keeps a cursor and wants the latest
+state reads through a second handle (`Db::reader`).
+
+A `Db` has the same read calls, and its own reads always see everything it has
+written, what is staged included. `snapshot`, `set_isolation` and `release` do
+nothing on a `Db`: they are a reader's.
+
+```rust,no_run
 use supdb::{Db, Isolation, Options};
 
-let mut db = Db::create(std::path::Path::new("./store"), Options::default())?;
-let reader = db.reader()?;           // one per thread; `Send`, not `Sync`
-let t = std::thread::spawn(move || {
-    let mut n = 0;
-    reader.read_all(b"user:42", |_v| n += 1).unwrap();   // every commit before it
-    reader.snapshot();               // the store as of now, until `release`
-    reader.scan(b"user:", 100, |_k, _v| {}).unwrap();
-    reader.release();
-    reader.set_isolation(Isolation::Dirty);   // the writer's staged batch too
-    n
-});
-db.append(b"user:42", b"logged in");
-db.commit()?;                        // the reader sees this from here on
+fn beside() -> supdb::Result<()> {
+    let mut db = Db::create(std::path::Path::new("./store"), Options::default())?;
+    let reader = db.reader()?;           // one per thread; `Send`, not `Sync`
+    let t = std::thread::spawn(move || {
+        let mut n = 0;
+        reader.read_all(b"user:42", |_v| n += 1).unwrap();   // every commit before it
+        reader.snapshot();               // the store as of now, until `release`
+        reader.scan(b"user:", 100, |_k, _v| {}).unwrap();
+        reader.release();
+        reader.set_isolation(Isolation::Dirty);   // the writer's staged batch too
+        n
+    });
+    db.append(b"user:42", b"logged in");
+    db.commit()?;                    // the reader sees this from here on
+    t.join().unwrap();
+    Ok(())
+}
 ```
 
 ## Checkpoints
@@ -264,11 +406,17 @@ flush and takes no space until the live store's merges retire what the two
 share; elsewhere they are copied, and so is what a store kept in one file
 holds in that file.
 A checkpoint is of a store in the clear: under either encryption it is
-refused.
+refused, and the store is [copied while it is
+closed](encryption.md#backing-up-an-encrypted-store).
 
-```rust
-db.checkpoint(std::path::Path::new("./store-backup"))?;
-let backup = Db::open(std::path::Path::new("./store-backup"), Options::default())?;
+```rust,no_run
+use supdb::{Db, Options};
+
+fn back_up(db: &mut Db) -> supdb::Result<()> {
+    db.checkpoint(std::path::Path::new("./store-backup"))?;
+    let backup = Db::open(std::path::Path::new("./store-backup"), Options::default())?;
+    Ok(())
+}
 ```
 
 ## A write-once segment
@@ -276,22 +424,25 @@ let backup = Db::open(std::path::Path::new("./store-backup"), Options::default()
 A write-once segment: sorted input in, one immutable file out, read by the
 same reader the store uses.
 
-```rust
+```rust,no_run
 use supdb::{Blob, MmapBytes, SegmentOptions, SegmentWriter};
 
-let path = std::path::Path::new("./day.sup");
-let mut w = SegmentWriter::create(path, &SegmentOptions::default())?;
-w.set_inline_max(256);                // values up to this long lie in the index; 0, none
-for (key, values) in sorted_input {   // keys in byte order
-    w.begin(key)?;
-    for v in values { w.value(v); }
-    w.end()?;
-}
-w.finish(1)?;
+fn publish(sorted_input: &[(&[u8], &[&[u8]])]) -> supdb::Result<()> {
+    let path = std::path::Path::new("./day.sup");
+    let mut w = SegmentWriter::create(path, &SegmentOptions::default())?;
+    w.set_inline_max(256);                // values up to this long lie in the index; 0, none
+    for (key, values) in sorted_input {   // keys in byte order
+        w.begin(key)?;
+        for v in *values { w.value(v); }
+        w.end()?;
+    }
+    w.finish(1)?;
 
-// Safety: nothing cuts the file short or writes it while it is mapped.
-let seg = Blob::open(unsafe { MmapBytes::open(path) }?)?;
-seg.read_all(b"term", |v| { /* zero-copy borrow into the mapping */ })?;
+    // Safety: nothing cuts the file short or writes it while it is mapped.
+    let seg = Blob::open(unsafe { MmapBytes::open(path) }?)?;
+    seg.read_all(b"term", |v| { /* zero-copy borrow into the mapping */ })?;
+    Ok(())
+}
 ```
 
 Nobody uses the file before `finish` has answered `Ok`. A key a call refuses
@@ -303,15 +454,11 @@ from the input.
 `finish` syncs the file's bytes. The directory entry is the caller's to make
 durable, by an fsync of the directory.
 
-A segment's head reserve is what lets a reader's first probe cover the index
-without a second round trip, and it has to be sized before the first key is
-written. `supdb::reserve` computes it rather than guessing, so a small segment
-does not carry a large one's worth of zeroes. With the whole input in hand,
-`SegmentWriter::write_sorted` does it for you. Without: run the lengths through
-`reserve::Planner`, which holds aggregates rather than records, then stream
-through `SegmentWriter::create_with(path, opts, write, reserve)`, which takes
-the per-file settings -- compression, inline runs, sync spreading -- and the
-reserve together, since all of them must be set before the first key.
+A segment read over a network can carry copies of its index's small regions at
+its head, so that it opens in one round trip. That room is sized before the
+first key: `SegmentWriter::write_sorted` does it where the whole input is in
+hand, and `supdb::reserve::Planner` computes it for a stream, for
+`SegmentWriter::create_with`.
 
 The same segment reads in a browser, over ranged HTTP from a Web Worker:
 see [the browser reader](../web/README.md).

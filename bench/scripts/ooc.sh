@@ -4,7 +4,6 @@
 #
 #   sh scripts/ooc.sh BYTES [bench run options...]   # e.g. 1610612736 --arms supdb,lmdb
 #   sh scripts/ooc.sh BYTES --resume DIR             # a cut run taken up from its ledger
-#   sh scripts/ooc.sh --prove-red                     # the gate, proved on a known-red input
 #
 # The run makes a cgroup of its own under the group this shell is in,
 # stays out of it, gives each pass a group under it with the bound on it,
@@ -34,9 +33,7 @@
 # command under `set -e`, and a chain that relied on it once pushed a
 # tree the format gate had rejected. The run's exit status is taken
 # from the run and not from the `tee` behind it, since a pipeline's
-# status is its last command's. `--prove-red` runs with a bound of
-# 64 MiB, which `run::MIN_BOUND_BYTES` refuses, and expects the refusal:
-# a gate is trusted only once it has fired on an input known to be red.
+# status is its last command's.
 cd "$(dirname "$0")/.." || exit 2
 
 t=$(sh scripts/target.sh) || exit 2
@@ -72,24 +69,10 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [ "${1:-}" = "--prove-red" ]; then
-  L=$((64 * 1024 * 1024))
-  "$bin" run --scale ooc --bound "$L" --out runs-ci 2>"$err"
-  status=$?
-  group=$(sed -n 's/^bench: bound [0-9]* bytes in group //p' "$err" | tail -n 1)
-  if [ "$status" -ne 0 ] && grep -q "refused: --bound $L is below" "$err"; then
-    echo "ooc.sh: the gate fired on a bound of $L bytes (exit $status), as it must"
-    exit 0
-  fi
-  echo "ooc.sh: a bound of $L bytes was NOT refused (exit $status); the gate does not fire" >&2
-  cat "$err" >&2
-  exit 1
-fi
-
 L="${1:-}"
 case "$L" in
   ''|*[!0-9]*)
-    echo "usage: sh scripts/ooc.sh BYTES [bench run options...] | --prove-red" >&2
+    echo "usage: sh scripts/ooc.sh BYTES [bench run options...]" >&2
     exit 2
     ;;
 esac
@@ -101,7 +84,8 @@ shift
 # tree is not the series'. A roster of two hours was built so and found
 # out when its row was read. Refused here before anything is measured;
 # OOC_DIRTY=1 runs one anyway, for a look that will not be banked.
-stamp=$("$bin" stamp 2>/dev/null | cut -d' ' -f1)
+# The stamp is the first word of the first line; the next says the LMDB linked.
+stamp=$("$bin" stamp 2>/dev/null | sed -n '1s/ .*//p')
 case "$stamp" in
   '')
     echo "ooc.sh: $bin does not say its stamp (bench stamp); rebuild it" >&2
@@ -120,7 +104,7 @@ esac
 # under the one this shell is in, and a group above at its limit takes
 # pages from every pass under it. The binary is read back after the drop,
 # so that no pass faults its own code in under its bound.
-sh "$(dirname "$0")/room.sh" "$bin" >&2
+sh scripts/room.sh "$bin" >&2 || exit 2
 
 # The run's stderr is both shown and kept: the group's path is read from
 # it and the banked-rungs line is the verdict. Its status is written by

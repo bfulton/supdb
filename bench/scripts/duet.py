@@ -102,7 +102,7 @@ SPREAD = 0.004
 
 # The passes a duet can time, in the order they are run.
 PASSES = (
-    "scan lag scan-threaded scan-mixed read mixes beside mixes-scrambled load load-put recover multi"
+    "scan lag scan-threaded scan-mixed read read-absent mixes beside mixes-scrambled load load-put recover multi"
 ).split()
 # The suite's others (`Passes::NAMES`, src/run.rs), each with why not.
 # `threads-held` is no name of a pass: it is the threaded mixes a row runs for
@@ -111,6 +111,8 @@ UNTIMED = {
     "read-cold": "it holds the machine to be steady",
     "read-threaded": "its threads contend across cores, and a duet has one",
     "mixes-threaded": "its threads contend across cores, and a duet has one",
+    "memory": "it reads bytes held, and no rate",
+    "beside-paced": "its writer keeps to a clock, whatever its engine could take",
     "ycsb": "its workloads that write sync at each one, which is the device's rate",
 }
 RATE = re.compile(r"(entries|reads|ops|updates)_per_s")
@@ -134,6 +136,10 @@ COUNTS = re.compile(
     r"|^recover\S* (\S*read_bytes|replayed_log_bytes|replayed_table_bytes)$"
     r"|^snapshot-hold kept_disk_bytes_per_byte$"
 )
+# What a build leaves out of a rep of its own where the rep's controls did not
+# settle (`run::snapshot_hold`): a run that one side has it in and the other
+# not says nothing of it, and is no failure of either.
+AT_TIMES = re.compile(r"^snapshot-hold ")
 # Times, less being better, each with the loss that is ruled out before it is
 # settled as none: an open lasts a few milliseconds and a load's tail is a few
 # of its commits, so one run of either says less than a rate's does. Not the
@@ -249,9 +255,13 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
         for q in got[0].keys() ^ got[1].keys():
             if CPU.search(q):
                 got[0].pop(q, None), got[1].pop(q, None)
+        # Left as a quantity with no pair, which `perf` counts and names.
+        apart = {q for g in got for q in g if AT_TIMES.search(q) and len(got[0].get(q, ())) != len(got[1].get(q, ()))}
+        for q in apart:
+            got[0].pop(q, None), got[1].pop(q, None)
         if got[0].keys() != got[1].keys() or not got[0]:
             raise DidNotRun(f"{test}: the two builds measured {sorted(got[0])} and {sorted(got[1])}")
-        out = {}
+        out = {q: [] for q in apart}
         for q in sorted(got[0]):
             b, h = got[0][q], got[1][q]
             if len(b) != len(h) or not b:
@@ -347,7 +357,8 @@ def again(sample, slow, over=lambda: False):
         # From the other end of the orders than the first.
         pairs = sample(i + max(LOOKS) // 2)
         for q in left & pairs.keys():
-            got[q].append(statistics.fmean(pairs[q]))
+            if pairs[q]:
+                got[q].append(statistics.fmean(pairs[q]))
         if i + 1 in LOOKS:
             for q in sorted(left):
                 if 2 * len(got[q]) <= i + 1:
@@ -404,8 +415,12 @@ def settle(sample, over, cpu=False, hopeless=lambda made: False):
         if over():
             return said, True
         for q, pairs in sample(i).items():
-            got.setdefault(q, []).append(statistics.fmean(pairs))
+            runs = got.setdefault(q, [])
+            if pairs:
+                runs.append(statistics.fmean(pairs))
         if i + 1 in LOOKS:
+            for q in [q for q, runs in got.items() if not runs]:
+                raise DidNotRun(f"{q}: one build alone measured it, in {i + 1} runs")
             for q, runs in got.items():
                 if CPU.search(q) and not cpu:
                     said[q] = ("read", statistics.fmean(runs), len(runs), None)
@@ -602,7 +617,10 @@ def perf(a, sample=run, pause=time.sleep):
             got = sample([build(a.base, i), build(a.head, i)], test, a.cpu, i)
             lengths.ran(test, time.time() - at)
             for q, xs in got.items():
-                ran.setdefault(q, []).append(statistics.fmean(xs))
+                if xs:
+                    ran.setdefault(q, []).append(statistics.fmean(xs))
+                else:
+                    alone[test, q] += 1
             return {q: [x - allowed(test, q) for x in xs] for q, xs in got.items()}
 
         return pairs
@@ -624,6 +642,7 @@ def perf(a, sample=run, pause=time.sleep):
     done, slower, once, unsettled, cut = [], [], [], [], None
     passed = []
     bare = []
+    alone = collections.Counter()
     owed = []
     # Slower in one sitting, and not measured in the next.
     unheld = []
@@ -687,6 +706,8 @@ def perf(a, sample=run, pause=time.sleep):
     while owed and not (slower and over()):
         sit_again()
     print(f"\nperf: {len(done)} of {len(tests)} tests in {(time.time() - began) / 60:.1f} min, {len(slower)} rates slower")
+    for (test, q), n in alone.items():
+        print(f"perf: {test}: {q}: {n} runs passed over, where one build alone could measure it")
     if bare:
         print(
             f"perf: no cpu_us_per_op beside the rates of {len(bare)} tests, {bare[0]} the first: "
@@ -863,11 +884,18 @@ def self_test():
         rs = f.read()
     names = re.search(r"pub const NAMES: \[&'static str; \d+\] = \[(.*?)\];", rs, re.S).group(1)
     names = [n.strip() for n in names.split(",") if n.strip()]
-    names = [n[1:-1] if n[0] == '"' else re.search(rf'pub const {n}: &str = "(.*?)";', rs).group(1) for n in names]
+
+    def constant(name):
+        # A name of run.rs's own, or of the module it is taken from.
+        module, _, name = name.rpartition("::")
+        with open(beside(f"../src/{module or 'run'}.rs")) as f:
+            return re.search(rf'pub const {name}: &str = "(.*?)";', f.read()).group(1)
+
+    names = [n[1:-1] if n[0] == '"' else constant(n) for n in names]
     assert not set(PASSES) & set(UNTIMED)
     assert sorted(names) == sorted([*PASSES, *UNTIMED]), f"the suite's passes and the duet's: {names}"
     with open(beside("../src/engines.rs")) as f:
-        assert {"supdb", "supdb-ingest", "supdb-heldnoframes"} <= set(roster(f.read()))
+        assert {"supdb", "supdb-nosync", "supdb-ingest", "supdb-heldnoframes"} <= set(roster(f.read()))
     try:
         roster("no roster")
         raise AssertionError("a source with no roster was read as one")
@@ -936,7 +964,7 @@ def self_test():
                     f"m = [dict(arm='supdb', workload='{workload}', quantity='{quantity}', samples=[{rate}, {rate}])]\n"
                     f"if {cpu}: m += [dict(m[0], quantity='cpu_us_per_op', samples=[{cpu}, {cpu}])]\n"
                     f"if {cpu}: m += [dict(m[1], workload='load')]\n"
-                    f"if {more}: m += [dict(m[0], workload='load')]\n"
+                    f"if {more}: m += [dict(m[0], workload='load', quantity='entries_per_s')]\n"
                     "json.dump({'measurements': m}, open(a[a.index('--out') + 1] + '/r.json', 'w'))\n"
                 )
             os.chmod(path, 0o755)
@@ -1001,6 +1029,22 @@ def self_test():
         # A rate one side alone measured is a run that did not compare them.
         code, said = go(a, stand_in("more", 100, more=True), "supdb:scan:10000")
         assert code == 2 and "the two builds measured" in said, said
+        # But for a snapshot's cost, which a rep leaves out where the store
+        # did not hold still: the run says nothing of it, and it is judged on
+        # the others; and a build that never has it does not pass for one.
+        held = "snapshot-hold kept_disk_bytes_per_byte"
+        one, two_ = (stand_in(f"held{v}", v, workload="snapshot-hold", quantity="kept_disk_bytes_per_byte", more=True) for v in (1, 2))
+        code, said = go(one, two_, "supdb:lag:10000")
+        assert code == 1 and f"SLOWER supdb:lag:10000 {held} -50.0%" in said, said
+        less = stand_in("less", 100, workload="load")
+        code, said = go(less, one, "supdb:lag:10000")
+        assert code == 2 and f"{held}: one build alone measured it" in said, said
+        some = lambda *of: {"load entries_per_s": [0.0], held: [] if of[3] % 2 else [0.0]}
+        code, said = go(a, b, "supdb:lag:10000", sample=some)
+        assert code == 0 and re.search(re.escape(held) + r": \d+ runs passed over", said), said
+        grown = lambda *of: {"load entries_per_s": [0.0], held: [] if of[3] % 2 else [-0.5]}
+        code, said = go(a, b, "supdb:lag:10000", sample=grown)
+        assert code == 1 and f"SLOWER supdb:lag:10000 {held}" in said, said
         # Twice the time is a loss, where twice a rate is a gain.
         said = {}
         for q in ("open_ms", "entries_per_s"):

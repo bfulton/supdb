@@ -37,8 +37,8 @@ lead measured natively could be narrower through a binding. Two halves:
   py-lmdb's `buffers=True`). `bench.py` reads the stores the harness
   loaded through it, py-lmdb and rocksdict.
 
-Results are banked by date beside this file, one sitting each, with the
-machine they were taken on.
+The results of 2026-09-29, of the engine before 0.1.0, are in
+`experiments/ffi/results-2026-09-29.md` at `37ea8f2a9`.
 
 ## Running it
 
@@ -53,11 +53,12 @@ without `load`.
 
 ## What is and is not measured
 
-The read pass counts value bytes by their length, as the suite's does, and
-never touches the value: that is the "borrowed" figure, the cost of
-finding a value and being handed a pointer to it. Whether a consumer then
-pays for the bytes depends on where they lie relative to what the lookup
-already fetched, which the touch and copy variants price. The Python loop
+The borrowed variants count a value's length and never touch it: the cost of
+finding a value and being handed a pointer to it. The touch and copy variants
+price what a caller adds, which depends on where the value lies beside what the
+lookup already fetched. The suite's reads copy every value (`consume`,
+`bench/src/engines.rs`), so its figures compare with the copying variants. The
+Python loop
 has its own floor, printed first, and the per-call cost of a binding is
 what it adds over the C figure for the same read.
 

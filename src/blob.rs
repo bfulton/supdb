@@ -1068,6 +1068,7 @@ mod ahead_tests {
     }
 }
 
+/// How a [`Blob`] opens a segment, and what it checks.
 #[derive(Clone, Copy, Debug)]
 pub struct BlobOptions {
     /// Verify block checksums. On by default, matching `ReadOptions`: a
@@ -1164,6 +1165,8 @@ struct SparseIndex {
     head: [u8; flatindex::HEADER_BYTES],
 }
 
+/// One segment, read through any [`Bytes`]: over a mapping it lends what it
+/// reads, and over a source that cannot lend it copies.
 pub struct Blob<B: Bytes> {
     src: B,
     index: Index,

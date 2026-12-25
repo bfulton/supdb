@@ -11243,9 +11243,10 @@ fn a_panic_on_a_stores_thread_fails_the_run() {
 #[test]
 fn every_text_that_names_the_platform_says_64_bit() {
     for f in ["README.md", "docs/design.md", "docs/rust.md", "src/lib.rs"] {
-        let text = std::fs::read_to_string(f).unwrap();
-        let said = text.matches("engine runs on little-endian 64-bit Unix");
-        assert_eq!(said.count(), 1, "{f}");
-        assert!(!text.contains("little-endian Unix"), "{f}");
+        let text = std::fs::read_to_string(f).unwrap().replace("//!", " ");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let said = text.matches("64-bit little-endian Unix").count();
+        assert_eq!(said, 1, "{f}");
+        assert_eq!(text.matches("little-endian Unix").count(), said, "{f}");
     }
 }

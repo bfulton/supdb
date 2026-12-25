@@ -512,6 +512,7 @@ tests/data/door.txt	cfgout src/lib.rs mod not_lent	0	1	the doctests of what does
 tests/data/couplings.txt	src/db.rs vault::counted code	2	3	an open's helper threads say at the door that the open joins them
 tests/data/couplings.txt	src/db.rs vault::plain_name code	0	1	the manifest parse holds each name to the door's plain-name test before it is joined to the store's directory, so a slot cannot name a file outside the store
 tests/data/couplings.txt	src/db/onefile.rs vault::plain_name code	0	1	the one-file store's table of extents holds each name the same way before it is joined to the store's directory
+tests/data/couplings.txt	src/not_lent.rs crypt code	0	1	the path of docs/encryption.md, whose examples are doctests: a file name, and no item of the encryption side
 tests/data/couplings.txt	src/db.rs pager code	41	47	a caller's handle under a cipher counts itself in and out of the cache's users, so that the cache's evictor runs until the last one goes
 tests/data/couplings.txt	src/db.rs pager code	47	49	a test's hold on the thread that gives the cache's units back (Db::hold_cipher_evictor), beside Db::restart_cipher_peak; and a cursor's page in a store under a cipher waits a little for a cache far past its budget, as a scan does between two walks (PageHold::of)
 tests/data/couplings.txt	src/db.rs pager test	33	52	tests of the encryption beside the engine: a handle past its store, a refused evictor, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link
