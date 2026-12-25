@@ -486,11 +486,11 @@ impl StoreCipher {
     /// write again, a chunk the cache holds copied from it, and nothing of
     /// the inputs put into the cache or given back from it. Whatever this
     /// says, a merge does so for the inputs that do not fit a cache whose
-    /// budget is what others leave of a room (`pager::Hold::beside`). As shipped, off elsewhere: priced against
-    /// the shape that reads them through the cache it read the pass after a
-    /// full rewrite better and the passes after the load worse, the cache
-    /// coming out of the load holding the merges' outputs where it had held
-    /// their inputs (`ROADMAP.md`).
+    /// budget is what others leave of a room (`pager::Hold::beside`). As
+    /// shipped, off elsewhere: priced against the shape that reads them
+    /// through the cache it read the pass after a full rewrite better and the
+    /// passes after the load worse, the cache coming out of the load holding
+    /// the merges' outputs where it had held their inputs (`ROADMAP.md`).
     #[doc(hidden)]
     pub fn merges_beside_cache(mut self, on: bool) -> StoreCipher {
         self.beside = on;
