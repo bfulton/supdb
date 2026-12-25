@@ -9327,8 +9327,7 @@ fn mix_family(
 
 /// What a mix of `ops` operations wrote in the `made` it made, drawn again
 /// (`Wrote`), where the mixes before it had inserted `before` keys: the
-/// draws of `mix_in`, one for one, with the commits that say which keys a
-/// draw may name.
+/// draws of `mix_in`, but for the keys its reads draw once it has inserted.
 #[allow(clippy::too_many_arguments)]
 fn mix_writes(
     w: &(char, u32, u32, u32, u32, u32, KeyDist),
@@ -9349,60 +9348,44 @@ fn mix_writes(
     let mut keys = KeyGen::new(dist, keyspace, 0x9C5B ^ letter as u64 ^ seed_salt);
     let mut pick = Rng::new(0x5EED ^ letter as u64);
     let mut vrng = Rng::new(0xE2);
-    let (mut committed, mut inserted, mut again) = (before, before, 0u64);
-    // The batch not yet committed, and whether its last write inserts.
-    let (mut waiting, mut inserts) = (0u64, false);
-    let existing = |keys: &mut KeyGen, committed: u64| loop {
+    let (mut inserted, mut again) = (0u64, 0u64);
+    // The keys there were as the mix began: of one that inserts only reads
+    // are of drawn keys, so its commits move no write.
+    assert!(
+        pins == 0 || pupd + prmw == 0,
+        "{letter} inserts and updates"
+    );
+    let mut existing = || loop {
         let k = keys.next();
-        if k < size + committed {
+        if k < size + before {
             return k;
         }
     };
     for i in 0..made {
-        let past = i >= ops;
-        if past && i == ops && inserts && waiting > 0 {
-            committed += waiting;
-            waiting = 0;
-            if dist == KeyDist::Latest {
-                keys.set_keys(size + committed);
-            }
-        }
         let roll = pick.below(100) as u32;
-        let (k, insert) = if roll < pread {
-            existing(&mut keys, committed);
+        let k = if roll < pread {
+            existing();
             continue;
         } else if roll < pread + pupd {
-            (existing(&mut keys, committed), false)
-        } else if roll < pread + pupd + pins && past {
-            let k = match inserted - before {
-                0 => existing(&mut keys, committed),
-                count => size + before + again % count,
-            };
+            existing()
+        } else if roll < pread + pupd + pins && i >= ops {
             again += 1;
-            (k, false)
+            match inserted {
+                0 => existing(),
+                count => size + before + (again - 1) % count,
+            }
         } else if roll < pread + pupd + pins {
             inserted += 1;
-            (size + inserted - 1, true)
+            size + before + inserted - 1
         } else if roll < pread + pupd + pins + pscan {
-            existing(&mut keys, committed);
+            existing();
             continue;
         } else if prmw > 0 {
-            (existing(&mut keys, committed), false)
+            existing()
         } else {
             continue;
         };
         put((k, draws.next(&mut vrng)));
-        inserts = insert;
-        waiting += 1;
-        if waiting == MIX_BATCH as u64 {
-            if inserts {
-                committed += waiting;
-                if dist == KeyDist::Latest {
-                    keys.set_keys(size + committed);
-                }
-            }
-            waiting = 0;
-        }
     }
 }
 
@@ -13236,6 +13219,32 @@ mod tests {
                     assert_eq!(got.is_ok(), stands || unseen, "{} {of}: {got:?}", w.0);
                 }
             }
+            // Past a count that inserted nothing an insert rewrites a key
+            // drawn, from the space the count's inserts would have widened.
+            let few = 30;
+            let w = *family.iter().find(|w| w.0 == 'E').unwrap();
+            let (mut e, mut inserted) = (loaded(), 0);
+            let (made, _) = one_mix(
+                &mut e,
+                "keeps",
+                "mix",
+                &w,
+                salt,
+                size,
+                &km,
+                few,
+                0.01,
+                &mut inserted,
+                &payload,
+            )
+            .unwrap();
+            assert!(inserted == 0 && made > 1_000, "{inserted} of {made}");
+            let mut wrote = Wrote::new(size, &payload);
+            wrote.owe(move |wrote| {
+                let draws = wrote.draws();
+                mix_writes(&w, salt, size, few, made, 0, draws, |w| wrote.put(w));
+            });
+            assert!(hold(&mut wrote, &mut e).unwrap() > 20);
             crate::cut::AFTER.set(Some(cut));
             let (mut e, mut wrote, mut inserted) = (loaded(), Wrote::new(size, &payload), 0);
             mix_family(
@@ -13288,24 +13297,27 @@ mod tests {
         crate::wrote::HELD.take();
         one_pass("supdb", &root, 2_000, 1, &plan, &payload, None).unwrap();
         let held = crate::wrote::HELD.take();
-        let after: Vec<&str> = held.iter().map(|(a, _)| a.as_str()).collect();
+        let after: Vec<(&str, usize)> = held.iter().map(|(a, n, _)| (a.as_str(), *n)).collect();
         assert_eq!(
             after,
             [
-                "mix100",
-                "the mixes",
-                "a burst",
-                "a burst",
-                "a burst",
-                "the bursts",
-                "the threads' mixes",
-                "ycsb1",
-                "ycsb1"
+                ("mix100", 6),
+                ("the mixes", 6),
+                ("a burst", 1),
+                ("a burst", 1),
+                ("a burst", 1),
+                ("the bursts", 2 + BESIDE_RATES.len()),
+                (
+                    "the threads' mixes",
+                    THREADED.len() * (1 + plan.threads.len())
+                ),
+                ("ycsb1", 5),
+                ("ycsb1", 1)
             ]
         );
         // The bursts before each have written no key, a hundredth of them
         // and a tenth.
-        let of: Vec<usize> = held.iter().map(|(_, n)| *n).collect();
+        let of: Vec<usize> = held.iter().map(|(_, _, n)| *n).collect();
         assert_eq!(of[2..5], [0, 20, 200]);
         assert!(
             of.iter().skip(5).chain(&of[..2]).all(|n| *n > 50),

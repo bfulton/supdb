@@ -107,7 +107,10 @@ impl<'a> Wrote<'a> {
         after: &str,
         key: impl Fn(u64) -> Vec<u8>,
     ) -> Result<usize, String> {
-        for again in std::mem::take(&mut self.owed) {
+        let owed = std::mem::take(&mut self.owed);
+        #[cfg(test)]
+        let passes = owed.len();
+        for again in owed {
             again(self);
         }
         let mut read: BTreeMap<u64, &[usize]> = BTreeMap::new();
@@ -134,15 +137,16 @@ impl<'a> Wrote<'a> {
             }
         }
         #[cfg(test)]
-        HELD.with_borrow_mut(|h| h.push((after.into(), read.len())));
+        HELD.with_borrow_mut(|h| h.push((after.into(), passes, read.len())));
         Ok(read.len())
     }
 }
 
 #[cfg(test)]
 thread_local! {
-    /// What `hold` read on this thread, each by the passes it was after.
-    pub(crate) static HELD: std::cell::RefCell<Vec<(String, usize)>> =
+    /// What `hold` read on this thread: what it was after, how many passes'
+    /// writes were drawn for it, and the keys.
+    pub(crate) static HELD: std::cell::RefCell<Vec<(String, usize, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
