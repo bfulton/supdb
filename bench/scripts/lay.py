@@ -92,6 +92,8 @@ def go(bins, wakes, mode, test, cpu, i, key):
             os.symlink(duet.build(bins[side], i), os.path.join(d, "bench"))
             env = {k: v for k, v in os.environ.items() if not k.startswith(("SUPDB_", "BENCH_"))}
             env.update(TMPDIR=os.path.join(d, "tmp"), BENCH_DUET_RUN=str(i), PROBE_WAKE=wakes[side], BENCH_LAYOUT="tasks")
+            if mode == "jit":
+                env["BENCH_JITTER"] = str(random.Random(f"{i} {side}").randrange(20000))
             if mode != "solo":
                 if traced:
                     env["BENCH_MARK"] = T + "trace_marker"

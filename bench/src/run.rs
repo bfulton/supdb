@@ -9180,6 +9180,9 @@ fn load_w<const N: usize>(
     } else {
         ((0.0, 0.0), 0.0)
     };
+    if let Ok(us) = std::env::var("BENCH_JITTER") {
+        std::thread::sleep(std::time::Duration::from_micros(us.parse().unwrap()));
+    }
     let ts = Clock::start();
     e.sync()?;
     let tsync = ts.elapsed().as_secs_f64();
