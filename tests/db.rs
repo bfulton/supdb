@@ -12064,6 +12064,7 @@ fn a_rotation_reads_one_page_of_the_spare_it_takes() {
     // The spare's head as a store that ran longer leaves it: written back
     // and out of the page cache.
     {
+        common::reads_landed(&spare);
         let f = std::fs::File::open(&spare).unwrap();
         f.sync_all().unwrap();
         // SAFETY: a hint on an open descriptor.
