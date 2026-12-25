@@ -196,8 +196,59 @@ pub type Counted = Box<dyn FnMut(&str, &Path) -> bool + Send>;
 /// A writeback error recorded on a file: the descriptors open when it was
 /// recorded, and whether any description has been told.
 struct WbRecord {
-    open_at: Vec<c_int>,
+    open_at: Vec<Desc>,
     told: bool,
+}
+
+/// A descriptor of this process: its number, and how many of that number
+/// had closed as it was read. The next file opened is given the number of
+/// one closed, so what is kept of a descriptor is kept by both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Desc {
+    fd: c_int,
+    closed: u64,
+}
+
+/// The closes of each number while anything is watched. Held across each
+/// close itself, the layer's own among them, and across a listing of what
+/// is open (`open_on`), so that no number is listed as one descriptor and
+/// counted as another. Taken after `STATE` where both are.
+static CLOSES: Mutex<BTreeMap<c_int, u64>> = Mutex::new(BTreeMap::new());
+
+fn closes() -> MutexGuard<'static, BTreeMap<c_int, u64>> {
+    CLOSES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `fd`, which the caller holds open, as the layer keeps it.
+fn desc(fd: c_int) -> Desc {
+    let closed = closes().get(&fd).copied().unwrap_or(0);
+    Desc { fd, closed }
+}
+
+/// The descriptors `which` takes of those open, as each stands.
+fn open_that(which: impl Fn(c_int) -> bool) -> Vec<Desc> {
+    let closes = closes();
+    std::fs::read_dir("/proc/self/fd")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
+        .filter(|&fd| which(fd))
+        .map(|fd| Desc {
+            fd,
+            closed: closes.get(&fd).copied().unwrap_or(0),
+        })
+        .collect()
+}
+
+/// Their numbers, for the trail.
+fn numbers(of: &[Desc]) -> Vec<c_int> {
+    of.iter().map(|d| d.fd).collect()
+}
+
+/// The descriptors open on the file `id`.
+fn open_on(id: Id) -> Vec<Desc> {
+    open_that(|o| id_of_fd(o) == Some(id))
 }
 
 /// A seam a sync passes once its step is taken and before it takes its
@@ -285,7 +336,13 @@ struct Sess {
     inflight: HashMap<Id, Vec<(u64, Vec<u8>)>>,
     /// The descriptors open on a file when a sync of it failed through
     /// another, each owed the error at its next sync.
-    owed: Vec<(c_int, Id, i32)>,
+    owed: Vec<(Desc, Id, i32)>,
+    /// A seam a failure passes with the descriptors open on its file listed
+    /// and what each is owed not yet written (`Session::listed`).
+    listed: Option<Hook>,
+    /// A seam a close passes once what its descriptor is owed is dropped
+    /// and before the kernel closes it (`Session::closing`).
+    closing: Option<Hook>,
     syncs: u64,
     /// The sync that began last, by ticket, of each file and directory
     /// recorded.
@@ -840,19 +897,14 @@ fn dir_writeback_failed(s: &mut Sess, name: &Path, what: &str) {
         return;
     };
     let Some(id) = id_of(dir) else { return };
-    let open_at: Vec<c_int> = std::fs::read_dir("/proc/self/fd")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
-        .filter(|&o| id_of_fd(o) == Some(id))
-        .collect();
+    let open_at = open_on(id);
     for &o in &open_at {
         s.owed.push((o, id, libc::EIO));
     }
     s.trail.push(format!(
-        "   (the layer fails the writeback of {} at this {what}: told to the descriptors {open_at:?})",
-        dir.display()
+        "   (the layer fails the writeback of {} at this {what}: told to the descriptors {:?})",
+        dir.display(),
+        numbers(&open_at)
     ));
     if s.wb
         .insert(
@@ -968,13 +1020,7 @@ fn writeback_failed(fd: c_int, what: &str) {
 /// first sync through one opened after it (`WbRecord`).
 fn writeback_lost(s: &mut Sess, fd: c_int, id: Id, what: &str, e: i32) {
     let now = own_read_fd(what, fd);
-    let open_at: Vec<c_int> = std::fs::read_dir("/proc/self/fd")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
-        .filter(|&o| id_of_fd(o) == Some(id))
-        .collect();
+    let open_at = open_on(id);
     // What no sync that answers `Ok` had read is lost, as at a failed
     // sync (`covered`).
     let synced = covered(s, id);
@@ -984,7 +1030,8 @@ fn writeback_lost(s: &mut Sess, fd: c_int, id: Id, what: &str, e: i32) {
         s.owed.push((o, id, e));
     }
     s.trail.push(format!(
-        "   (the layer fails the writeback of this {what}: told to the descriptors {open_at:?})"
+        "   (the layer fails the writeback of this {what}: told to the descriptors {:?})",
+        numbers(&open_at)
     ));
     if s.wb
         .insert(
@@ -1013,21 +1060,19 @@ fn lose(sid: usize, fd: c_int, e: i32) {
         } else {
             own_read_fd("a sync's fault", fd)
         };
-        let others: Vec<c_int> = std::fs::read_dir("/proc/self/fd")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
-            // Another description, not a duplicate of this one: the
-            // kernel reports the error once to a description, and this
-            // call is its report to the one `fd` shares with its dups.
-            .filter(|&o| o != fd && id_of_fd(o) == Some(id) && !same_description(o, fd))
-            .collect();
         let mut st = state();
+        // Another description, not a duplicate of this one: the kernel
+        // reports the error once to a description, and this call is its
+        // report to the one `fd` shares with its dups.
+        let mut others = open_on(id);
+        others.retain(|o| o.fd != fd && !same_description(o.fd, fd));
         if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
             let synced = covered(s, id);
             evict(s, fd, &synced, &now);
             s.lossy.insert(id, (synced, now));
+            if let (Some(h), Some(p)) = (&s.listed, fd_path(fd)) {
+                h("a sync's fault", &p);
+            }
             for o in others {
                 s.owed.push((o, id, e));
             }
@@ -1040,16 +1085,20 @@ fn lose(sid: usize, fd: c_int, e: i32) {
 /// or a writeback error no description has been told of where `fd` was
 /// opened after it (`WbRecord`), told once.
 fn owed_error(s: &mut Sess, fd: c_int, id: Id, what: &str) -> Option<i32> {
+    let me = desc(fd);
+    // One closed since it was owed is no descriptor, whatever its number is
+    // now: this one was opened behind the close.
+    s.owed.retain(|&(o, x, _)| x != id || desc(o.fd) == o);
     if let Some(i) = s
         .owed
         .iter()
-        .position(|&(o, x, _)| x == id && (o == fd || same_description(o, fd)))
+        .position(|&(o, x, _)| x == id && (o == me || same_description(o.fd, fd)))
     {
         let (_, _, e) = s.owed.remove(i);
         // Told once to the description: its dups are told by this report
         // too.
         s.owed
-            .retain(|&(o, x, _)| !(x == id && same_description(o, fd)));
+            .retain(|&(o, x, _)| !(x == id && same_description(o.fd, fd)));
         if let Some(r) = s.wb.get_mut(&id) {
             r.told = true;
         }
@@ -1059,7 +1108,7 @@ fn owed_error(s: &mut Sess, fd: c_int, id: Id, what: &str) -> Option<i32> {
         return Some(e);
     }
     let r = s.wb.get_mut(&id)?;
-    if r.told || r.open_at.contains(&fd) {
+    if r.told || r.open_at.contains(&me) {
         return None;
     }
     r.told = true;
@@ -1585,41 +1634,47 @@ fn move_dir(s: &mut Sess, from: &Path, to: &Path) {
 /// is its last description, the record goes with it (`WbFault`, line 4). What
 /// the descriptor was owed goes with it wherever anything is watched, or to
 /// a descriptor left of the same description, a `dup` made since: the
-/// next file opened is given its number, and is owed nothing.
+/// next file opened is given its number, and is owed nothing. A failure that
+/// comes while the close is on its way owes the descriptor and not its
+/// number (`Desc`).
 #[no_mangle]
 pub unsafe extern "C" fn close(fd: c_int) -> c_int {
+    let mut seam = None;
     if ACTIVE.load(Ordering::Acquire) != 0 {
         enter(|| {
             let mut st = state();
+            let me = desc(fd);
             let owed = |s: &Sess| {
-                s.owed.iter().any(|&(o, _, _)| o == fd)
-                    || s.wb.values().any(|r| r.open_at.contains(&fd))
+                s.owed.iter().any(|&(o, _, _)| o == me)
+                    || s.wb.values().any(|r| r.open_at.contains(&me))
             };
             let dup = if st.sessions.iter().flatten().any(owed) {
-                std::fs::read_dir("/proc/self/fd")
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
-                    .find(|&o| o != fd && same_description(o, fd))
+                let mut same = open_that(|o| o != fd && same_description(o, fd));
+                same.pop()
             } else {
                 None
             };
             for s in st.sessions.iter_mut().flatten() {
                 for at in 0..s.owed.len() {
                     if let ((o, id, e), Some(d)) = (s.owed[at], dup) {
-                        if o == fd && !s.owed.iter().any(|&(o, x, _)| o == d && x == id) {
+                        if o == me && !s.owed.iter().any(|&(o, x, _)| o == d && x == id) {
                             s.owed.push((d, id, e));
                         }
                     }
                 }
-                s.owed.retain(|&(o, _, _)| o != fd);
+                s.owed.retain(|&(o, _, _)| o != me);
                 for r in s.wb.values_mut() {
-                    if r.open_at.contains(&fd) {
+                    if r.open_at.contains(&me) {
                         r.open_at.extend(dup);
                     }
-                    r.open_at.retain(|&o| o != fd);
+                    r.open_at.retain(|&o| o != me);
                 }
+            }
+            if st.sessions.iter().flatten().any(|s| s.closing.is_some()) {
+                seam = fd_path(fd).and_then(|p| {
+                    let s = st.sessions.get(session_of(&st, &p)?)?.as_ref()?;
+                    Some((s.closing.clone()?, p))
+                });
             }
         });
     }
@@ -1633,13 +1688,7 @@ pub unsafe extern "C" fn close(fd: c_int) -> c_int {
             if !s.wb.contains_key(&id) {
                 return Some(());
             }
-            let others = std::fs::read_dir("/proc/self/fd")
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
-                .any(|o| o != fd && id_of_fd(o) == Some(id));
-            if !others {
+            if !open_on(id).iter().any(|o| o.fd != fd) {
                 s.wb.remove(&id);
                 s.owed.retain(|&(_, x, _)| x != id);
                 WB_LIVE.fetch_sub(1, Ordering::AcqRel);
@@ -1651,6 +1700,15 @@ pub unsafe extern "C" fn close(fd: c_int) -> c_int {
             Some(())
         });
     }
+    if let Some((h, p)) = seam {
+        h("close", &p);
+    }
+    if ACTIVE.load(Ordering::Acquire) == 0 {
+        // SAFETY: the call's own argument.
+        return ret_int(unsafe { close_for_real(fd) });
+    }
+    let mut closes = closes();
+    *closes.entry(fd).or_insert(0) += 1;
     // SAFETY: the call's own argument.
     ret_int(unsafe { close_for_real(fd) })
 }
@@ -2312,6 +2370,8 @@ pub fn watch(roots: &[&Path]) -> Session {
             no_lock: None,
             inflight: HashMap::new(),
             owed: Vec::new(),
+            listed: None,
+            closing: None,
             syncs: 0,
             tick: 0,
             ticks: HashMap::new(),
@@ -2505,6 +2565,20 @@ impl Session {
     /// (`Hook`).
     pub fn before_ticket(&self, h: Hook) {
         self.with(|s| s.before_ticket = Some(h));
+    }
+
+    /// Calls `h` where a sync of a file has failed and the descriptors open
+    /// on it are listed, before what each is owed is written, under the
+    /// layer's lock: what `h` closes and opens goes by the kernel's calls
+    /// and the layer's count of closes alone, as the layer's own files do.
+    pub fn listed(&self, h: Hook) {
+        self.with(|s| s.listed = Some(h));
+    }
+
+    /// Calls `h` with each close of a file, outside the layer's lock, what
+    /// its descriptor was owed dropped and the kernel not yet asked.
+    pub fn closing(&self, h: Hook) {
+        self.with(|s| s.closing = Some(h));
     }
 
     /// Calls `h` with each sync of a file in flight, outside the layer's
