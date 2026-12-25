@@ -270,6 +270,70 @@ fn a_look_past_a_hole_at_a_v010_logs_first_record_takes_the_record_behind_it() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// A v0.1.0 store whose log's header is not a log's is refused with every
+/// file as found, its manifest slots still v0.1.0's to read: an open of
+/// that release's store writes both slots anew, and it does so only once
+/// it has read the logs. With the header put back the store opens.
+#[test]
+fn a_v010_store_with_a_damaged_log_header_is_refused_with_its_slots_as_found() {
+    let ciphers: &[&str] = if cfg!(all(target_os = "linux", feature = "cipher")) {
+        &["files-clear", "files-cipher"]
+    } else {
+        &["files-clear"]
+    };
+    let policies = [
+        supdb::SyncPolicy::Always,
+        supdb::SyncPolicy::EveryN(1000),
+        supdb::SyncPolicy::Explicit,
+    ];
+    for (&name, sync) in ciphers.iter().flat_map(|n| policies.map(|p| (n, p))) {
+        let e = expected(name);
+        let d = copy_as(name, &format!("bad-header-{name}"));
+        premise(&d, false, e.cipher);
+        let opts = || Options {
+            sync,
+            ..options(false, e.cipher)
+        };
+        let files = || {
+            let mut v: Vec<_> = std::fs::read_dir(&d)
+                .unwrap()
+                .map(|f| f.unwrap())
+                .map(|f| (f.file_name(), std::fs::read(f.path()).unwrap()))
+                .filter(|(n, _)| n != "LOCK")
+                .collect();
+            v.sort();
+            v
+        };
+        let log = d.join("wal-00000002");
+        let whole = std::fs::read(&log).unwrap();
+        // Its first page alone, so that no page header behind it names a
+        // commit past the slot.
+        let mut bad = whole[..whole.len().min(4096)].to_vec();
+        bad[..8].copy_from_slice(b"not log!");
+        std::fs::write(&log, &bad).unwrap();
+        let found = files();
+        Db::open(&d, opts())
+            .err()
+            .expect("a log whose header is not a log's");
+        let changed: Vec<_> = files()
+            .into_iter()
+            .zip(&found)
+            .filter(|(a, b)| a != *b)
+            .map(|(a, _)| a.0)
+            .collect();
+        assert!(
+            files() == found,
+            "{name}: the refused open changed {changed:?}"
+        );
+        std::fs::write(&log, &whole).unwrap();
+        let db = Db::open(&d, opts()).unwrap();
+        let want = opened_holds(&db, &e, name);
+        hold_to(&db, &want, "the header put back");
+        db.close().unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
 /// The store read under each check of its key sections (`KeyCheck`): its
 /// segments' ordered indexes carry no facts, and under `AtFirstRead` its
 /// level-0 pieces are opened verified and their facts written back.

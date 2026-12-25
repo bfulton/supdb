@@ -236,6 +236,9 @@ pub struct ZCounts {
     /// Partitions with no form file whose raw pages the crossing asked for
     /// (`Options::zpages_cross_asks_raw`).
     pub cross_raw_asks: u64,
+    /// The bytes the crossing asked the kernel for, those raw pages and the
+    /// form files on disk: within the budget, or one partition's.
+    pub cross_ask_bytes: u64,
     /// Crossings made at the selector's buy, the land look not having
     /// found the store past its line by then:
     /// one a store at most.
@@ -267,7 +270,7 @@ pub struct ZCounts {
     /// a walk of the partition's records by the kernel's count, or the
     /// test's seam in its place.
     pub cover_looks: u64,
-    /// Form files synced once named, on their build's thread.
+    /// Form files synced before they were named, on their build's thread.
     pub build_synced: u64,
     /// Drops of a build's own output held to the kernel's count and asked
     /// again because the count after found pages left: a cold envelope's
@@ -363,6 +366,9 @@ pub struct ZCounts {
     pub census_read_faults: u64,
     pub census_scans: u64,
     pub census_scan_faults: u64,
+    /// The keys the scans of those windows walked, by which the controller
+    /// prices a scan through the form.
+    pub census_scan_keys: u64,
     /// Over the windows that counted: the operations whose wall and CPU
     /// were stamped, and the busy wall and the CPU of the
     /// windows with no commit inside, nanoseconds, scaled where the draws
@@ -370,6 +376,9 @@ pub struct ZCounts {
     pub census_stamped: u64,
     pub census_busy_ns: u64,
     pub census_cpu_ns: u64,
+    /// What the point reads that faulted waited, their wall less their CPU,
+    /// nanoseconds, in windows with a commit inside and without.
+    pub census_read_wait_ns: u64,
     pub census_t_f_ns: u64,
     pub census_t_hit_ns: u64,
     pub census_t_hit_scan_ns: u64,
@@ -470,8 +479,8 @@ pub struct ZCounts {
     pub rewarm_files: u64,
     /// The rewarms' threads ended: `rewarms` less this is one still asking.
     pub rewarm_ends: u64,
-    /// The looks that found the form files more than the page cache can
-    /// hold together, and asked for none.
+    /// The looks that left a cold form file unasked, the page cache having
+    /// no room for it beside what stands there.
     pub rewarms_unfit: u64,
     /// A settle's waits for the form files the store asked the kernel for, their looks at the files'
     /// residency, the asks they made again for files the kernel had left
@@ -485,6 +494,20 @@ pub struct ZCounts {
     /// trims gave back.
     pub rewarm_trims: u64,
     pub rewarm_trim_bytes: u64,
+    /// The looks at the page cache's unused room, the fills begun -- point
+    /// reads read around while it had room for the store's files -- and
+    /// those ended for want of room.
+    pub fill_looks: u64,
+    pub fills: u64,
+    pub fill_ends: u64,
+    /// Segment mappings given an advice after their open, one a segment
+    /// each time: by a long scan as it enters them, by the point read that
+    /// ends a phase of long scans, by a fill, and by a stretch of commits
+    /// with nobody reading.
+    pub seg_advices: u64,
+    /// Segments left the kernel's advice for a stretch of commits with no
+    /// read between.
+    pub quiets: u64,
     /// The rewarms that asked for the raw form's files, the files asked, the bytes of them
     /// the page cache did not hold, and the files short of the line left
     /// for want of room.
@@ -492,6 +515,11 @@ pub struct ZCounts {
     pub raw_rewarm_files: u64,
     pub raw_rewarm_bytes: u64,
     pub raw_rewarm_short: u64,
+    /// Trims of forms given up after which the raw files were looked at to
+    /// be asked back (`Maint::z_refill_look`), and the pages of those forms
+    /// whose refaults are still to come (`Maint::z_refilling`).
+    pub refills: u64,
+    pub refill_left: u64,
     /// The settles that asked for the raw form's files and waited for them, and the milliseconds they waited.
     pub raw_settles: u64,
     pub raw_settle_ms: u64,
@@ -622,6 +650,22 @@ pub struct Stats {
     pub merges_in_flight: usize,
     /// The bytes of those merges' inputs.
     pub merge_in_flight_bytes: u64,
+    /// Merges and promotions (a piece made a partition by a link) that
+    /// failed for want of room, on the device, in a quota or in memory,
+    /// over the store's life. Nothing is lost by one: a `flush` or a
+    /// `settle` makes it again, and so, once a while has passed, does the
+    /// next plan its range is due in, at a seal's or a merge's landing or a
+    /// scan. It is told to a `flush` or a `settle` that waited for it and
+    /// to no other call; a join of small partitions, which is optional, is
+    /// counted here and told to none. A failed sync is none of these: the
+    /// store keeps it. A program that calls neither learns of a full device
+    /// from this count, or from the next seal or sync the device refuses,
+    /// and not from a commit.
+    pub merges_put_off: u64,
+    /// The system's code for the last of them (`ENOSPC`, `EDQUOT`,
+    /// `ENOMEM`), and `None` once a merge or a promotion has been made
+    /// since.
+    pub merge_put_off_for: Option<i32>,
     /// The bytes the open walked of the log (the WAL's valid frames, and the
     /// runs of ordered ingest it took, each to its last commit), zero for a
     /// store `Db::create` made.
@@ -646,11 +690,18 @@ pub struct Stats {
     /// Asks to give the forms up a settle heard between the writes it
     /// applies.
     pub settle_apply_abandons: u64,
-    /// The times the upkeep thread gave its forms up because the writes
-    /// outran it.
+    /// The times the forms were given up until a scan, since the writes
+    /// outran the upkeep thread or no scan came for what keeping them cost,
+    /// and the times the thread gave them up to a writer waiting to drop
+    /// them.
     pub upkeep_abandons: u64,
     /// Of those, the ones the thread's own pin decided.
     pub upkeep_abandons_pinned: u64,
+    /// The times the writer asked for the forms because point reads came
+    /// and no scan did, and its waits for their filing and the reads' on
+    /// the faults their bytes made came to more than building them again
+    /// takes.
+    pub upkeep_abandons_unscanned: u64,
     /// Writes lent to the upkeep thread and not yet filed, by its last
     /// report.
     pub upkeep_behind_writes: u64,
@@ -672,6 +723,12 @@ pub struct Stats {
     pub upkeep_look_lives: u64,
     /// Replaced tables the published state keeps for that look.
     pub replaced_kept: usize,
+    /// Files the store retired whose unlink failed, over its life.
+    pub unlinks_failed: u64,
+    /// Of those, the ones still there, to be tried again at waits that
+    /// double. A store closed with some leaves them to its next open, which
+    /// removes every file no manifest names.
+    pub unlinks_owed: u64,
     /// What a store kept in one file has done with its data file, or
     /// `None` for a store of files (`Options::one_file`).
     pub one: Option<OneCounts>,
@@ -702,6 +759,10 @@ pub struct ReaderStats {
     /// The times a handle's cache budget grew into the room the partitions
     /// leave.
     pub cache_growths: u64,
+    /// The looks that cut a budget grown past the store's own, the memory
+    /// come short, and the cuts given back whole since.
+    pub cache_cuts: u64,
+    pub cache_cuts_returned: u64,
     /// The times a handle's cache budget was granted the raw records'
     /// place.
     pub cache_copies_grants: u64,

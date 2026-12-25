@@ -10,6 +10,7 @@
 #   sh scripts/deps.sh profile      # the profilers CLAUDE.md's recipes use
 #   sh scripts/deps.sh cover        # what scripts/check.sh cover reads counts with
 #   sh scripts/deps.sh oldest       # the toolchain scripts/check.sh msrv builds with
+#   sh scripts/deps.sh guided       # what scripts/check.sh guided fuzzes with
 #
 # rust      the toolchain rust-toolchain.toml names, with rustfmt, clippy
 #           and the wasm32, macOS and musl targets (every group); the one
@@ -36,6 +37,8 @@
 #           what the msrv group builds with and refuses to run without; the
 #           one definition is scripts/toolchain.sh's `--oldest`, which CI
 #           calls through this; not in the default set
+# guided    the tsan group's nightly and cargo-fuzz for it, at the version
+#           scripts/guided.sh names (guided); not in the default set
 #
 # It ends with one line, `all deps ready: <groups>`, which is the verdict a
 # caller gates on.
@@ -135,9 +138,14 @@ for g in $groups; do
       say oldest
       sh scripts/toolchain.sh --oldest
       ;;
+    guided)
+      say guided
+      sh scripts/tsan.sh --install
+      sh scripts/guided.sh --install
+      ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: rust node libclang faster v0 profile openssl cover oldest" >&2
+      echo "groups: rust node libclang faster v0 profile openssl cover oldest guided" >&2
       exit 2
       ;;
   esac
