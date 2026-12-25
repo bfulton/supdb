@@ -407,6 +407,49 @@ fn a_turn_hears_the_helper_and_starts_another() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A seal's writer that turned waits for no sync before its file is
+/// published: it has no helper, and hashes its section itself. A merge's
+/// has one (`a_turn_hears_the_helper_and_starts_another`).
+#[test]
+fn a_seal_of_blocks_waits_for_no_sync_before_its_publish() {
+    let dir = fresh("held-part-seal");
+    let failed = std::sync::Arc::new(AtomicU64::new(0));
+    // Any sync of a helper's fails, and is counted.
+    let segment = SegmentOptions {
+        fail_helper_syncs: Some(failed.clone()),
+        ..small()
+    };
+    let opts = Options {
+        segment: segment.clone(),
+        ..Options::default()
+    };
+    let rows = rows(1000, |_| vec![200; 8]);
+    let mut db = Db::create(&dir.join("store"), opts).unwrap();
+    for (k, vals) in &rows {
+        for v in vals {
+            db.append(k, v);
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.writer_turns(), 1, "the premise: a seal that turned");
+    let r = db.reader().unwrap();
+    for (k, vals) in &rows {
+        let mut got = Vec::new();
+        r.read_all(k, |v| got.push(v.to_vec())).unwrap();
+        assert_eq!(&got, vals);
+    }
+    drop((r, db));
+    assert_eq!(failed.load(AtomicOrdering::Acquire), 0, "a sync ahead");
+    // The premise: a merge's writer over the same makes one.
+    let mut w = PieceWriter::create(&dir.join("seg.sup"), &segment, 0, 256).unwrap();
+    let _ = write(&mut w, &rows);
+    let _ = w.finish();
+    assert!(failed.load(AtomicOrdering::Acquire) > 0, "no helper ran");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What stands held is bounded in bytes whatever the block's size, and a
 /// run larger than that leaves no copy of itself in the writer.
 #[test]
