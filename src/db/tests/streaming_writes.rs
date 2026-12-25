@@ -109,10 +109,10 @@ fn an_unarmed_seams_helper_counts_no_failure() {
     assert_eq!(fault.failed(), 0, "nor did the finish count one");
 }
 
-/// The helper of a run that gives its blocks up is woken by the landing that
-/// owes it something -- a range to wait for, a sync, a buffer of the section
-/// to hash -- and by no other, each cause by itself and with the thread
-/// asleep before it; any other writer's by every landing.
+/// A helper is woken by the landing that owes it something -- a range to wait
+/// for, a sync, a buffer of the section to hash -- and by no other, each cause
+/// by itself and with the thread asleep before it, behind a run that gives its
+/// blocks up and behind any other writer.
 #[test]
 fn a_helper_is_woken_for_each_kind_of_work_and_for_nothing_else() {
     const PIECE: u64 = 64 << 10;
@@ -125,7 +125,8 @@ fn a_helper_is_woken_for_each_kind_of_work_and_for_nothing_else() {
         ("a wait", 1 << 30, MIB / 2, None, MIB / 2, 4 * MIB),
         ("a sync", MIB / 2, 1 << 40, None, MIB / 2, 4 * MIB),
         ("a hash", 8 * MIB, 1 << 40, Some(0), MIB, 15 * MIB),
-        ("a landing", MIB / 2, 0, None, PIECE, 4 * MIB),
+        ("a sync", MIB / 2, 0, None, MIB / 2, 4 * MIB),
+        ("a hash", 8 * MIB, 0, Some(0), MIB, 15 * MIB),
     ] {
         let file = crate::db::vault::create_rw(dir.join("file")).unwrap();
         let maps = SegmentOptions::default().piece_maps();
@@ -151,7 +152,6 @@ fn a_helper_is_woken_for_each_kind_of_work_and_for_nothing_else() {
             let reached = || match cause {
                 "a wait" => s.taken.load(AtomicOrdering::Acquire),
                 "a sync" => s.synced.load(AtomicOrdering::Acquire),
-                "a landing" => landed,
                 _ => s.hashed_to.load(AtomicOrdering::Acquire),
             };
             let began = std::time::Instant::now();

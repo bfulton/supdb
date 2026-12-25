@@ -701,13 +701,10 @@ impl AlignedWriter {
         }
         let h = self.helper.as_mut().expect("spawned above");
         h.shared.landed.store(self.written, AtomicOrdering::Release);
-        // Behind a run that gives its blocks up, whose commits wait for no
-        // sync, woken for work and at no landing between: a wake gives the
-        // writer's processor away where the two share one, for a turn that
-        // finds nothing to do. Behind any other writer woken at every
-        // landing: the reads after a load whose helper was not were slower
-        // on some processors, and why is not known.
-        if self.back == 0 || h.shared.owes(self.written) {
+        // Woken for work and at no landing between: a wake gives the writer's
+        // processor away where the two share one, for a turn that finds
+        // nothing to do.
+        if h.shared.owes(self.written) {
             #[cfg(test)]
             {
                 h.wakes += 1;
