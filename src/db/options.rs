@@ -3603,16 +3603,17 @@ impl Options {
     /// table of ordered ingest, which is its run's file and no block of
     /// the store's, takes none either.
     ///
-    /// Four things more are left out. The seals' copies of frozen tables
+    /// Three things more are left out. The seals' copies of frozen tables
     /// standing (`CopyCharge`), which are the tables' bytes by their charge
     /// and none of the three, with the next seal's ahead of it. The tables
     /// replaced that a pin still holds, which are the tables' bytes too and
-    /// none of the three (`Standing`). What the block caches were granted
-    /// and have not filled (`StoreBytes::unfilled`). And, in the reserve's
-    /// place where it is the larger, the step: the most the others and the
-    /// kernel have grown between two readings of this store (`Room`),
-    /// such a grant among it; under a memory stated,
-    /// whose owners are counted and not read, the reserve alone.
+    /// none of the three (`Standing`). And, in the reserve's place where it
+    /// is the larger, the step: the most the others and the kernel have
+    /// grown between two readings of this store (`Room`); under a memory
+    /// stated, whose owners are counted and not read, the reserve alone.
+    /// What the block caches were granted and have not filled
+    /// (`StoreBytes::unfilled`) is not: it is out of what another cache may
+    /// be granted, and gives way to the tables (`Reader::hold_grown`).
     #[cold]
     #[inline(never)]
     pub(super) fn room_top(
@@ -3683,10 +3684,10 @@ impl Options {
                 None => return unread(),
             },
         };
-        // What the block caches were granted and have not taken is in no
-        // reading, and theirs to take unasked.
-        let unfilled = pool.3.unfilled() as u64;
-        let others = anon.saturating_sub(tables).saturating_add(unfilled);
+        // Not what the block caches were granted and have not filled: a
+        // grant is no byte held, and is cut as the tables' bytes come
+        // (`Reader::hold_grown`).
+        let others = anon.saturating_sub(tables);
         let held = others.saturating_add(kernel);
         // What the others may take before the next reading: the most they
         // have between two so far, or the merge's cuts where a store with
