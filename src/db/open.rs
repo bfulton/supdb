@@ -1446,6 +1446,9 @@ impl Db {
                     .is_some_and(|f| f.len().is_ok_and(|n| n > 0)));
         let mut heard: Vec<(String, vault::File)> = Vec::new();
         Db::drop_pages(dir, &mut kept, &mut heard)?;
+        // Prototype: the log files synced beside the open's own work, and
+        // joined ahead of the first step that rests on them.
+        let mut beside = Wal::sync_beside(dir, &heard, &kept)?;
         // Both slots made durable as the page cache holds them before
         // anything below unlinks a file the slot read does not name or
         // writes over the other slot: a process kill leaves the page cache
@@ -1803,6 +1806,7 @@ impl Db {
         let mut wal_opened: Vec<(u64, u64)> = Vec::new();
         Wal::sync_replayed(
             dir,
+            &mut beside,
             &replays,
             &heard,
             &mut log_synced,
@@ -2194,6 +2198,7 @@ impl Db {
             // next crash to take from under it.
             Wal::sync_replayed(
                 dir,
+                &mut beside,
                 &chain,
                 &heard,
                 &mut log_synced,
@@ -2559,6 +2564,7 @@ impl Db {
             .collect();
         Wal::sync_replayed(
             dir,
+            &mut beside,
             &replayed,
             &heard,
             &mut log_synced,
