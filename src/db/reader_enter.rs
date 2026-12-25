@@ -1312,6 +1312,12 @@ impl Reader {
     /// until that table is, which is the writer's own few steps to its
     /// publish, none of which can fail or wait for a reader
     /// (`unless_leaving`, `cut_leaving`).
+    ///
+    /// Beside a batch being taken out of its table where it lies the
+    /// position is the last commit's: the batch as it stood is no longer
+    /// there to be read whole (`takes_staged`, `drop_unread`). Forms of the
+    /// handle's that hold some of it name a later position than that one,
+    /// and are dropped at the read's look at the log (`log_behind`).
     #[cold]
     #[inline(never)]
     fn dirty_at(&self) -> (*mut State, (usize, usize, u64)) {
@@ -1320,6 +1326,14 @@ impl Reader {
             // SAFETY: the handle's slot is pinned, from before this load,
             // so the state is not freed under it.
             let mem = &unsafe { &*p }.mem;
+            let rd = &self.shared.readers;
+            let now = rd.epoch.load(AtomicOrdering::SeqCst);
+            // The store's own threads read under this isolation too, a table
+            // that is frozen or what they correct by its log.
+            let handle = self.slot.is_some_and(|s| s >= ENGINE_SLOTS);
+            if handle && !takes_staged(&rd.staged, now, &mem.dropping) {
+                return (p, mem.committed_at());
+            }
             if let Some(at) = unless_leaving(&mem.leaving, || mem.written_at()) {
                 #[cfg(test)]
                 super::dirty::look(super::dirty::At::Positioned);
@@ -1517,11 +1531,17 @@ impl Reader {
     /// moves the handle, which takes the end away (`move_to`). Not where the
     /// handle holds a snapshot, whose end stands, nor for a cursor made
     /// while anything else is in progress: a second cursor reads under the
-    /// first's end, or beside a move under none.
+    /// first's end, or beside a move under none. Nor under
+    /// `Isolation::Dirty`, where a pin with no end is what says that the
+    /// writer's batch may be read (`Readers::reads_staged`).
     pub(super) fn cursor_ends(&self) {
         // Less the marks: under a cipher the cursor's own start has set one
         // (`RESTED`).
-        if self.slot.is_some() && self.depth_plain() == 1 && self.upto.get() == u64::MAX {
+        if self.slot.is_some()
+            && self.depth_plain() == 1
+            && self.upto.get() == u64::MAX
+            && self.isolation_now() != Isolation::Dirty
+        {
             self.snapshot_ends();
             self.cursor_upto.set(true);
         }

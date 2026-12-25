@@ -1164,6 +1164,12 @@ pub(super) struct MemTable {
     /// published (`Db::close_direct_under`): set before the cut, for a read
     /// under `Isolation::Dirty` that begins in between (`Reader::dirty_at`).
     pub(super) leaving: crate::sync::AtomicBool,
+    /// The writer is taking what it has staged out of this table where it
+    /// lies (`MemTable::unlink_staged`): set before it asks whether a read
+    /// holds the batch (`drop_unread`), for a read under `Isolation::Dirty`
+    /// that begins meanwhile, which is of the last commit
+    /// (`Reader::dirty_at`).
+    pub(super) dropping: crate::sync::AtomicBool,
     /// Under `ordered` and `stream`: an
     /// entry is a word of `slim`, and `entries` holds only the fat ones a
     /// word points at with `SLIM_FAT`.
@@ -4192,8 +4198,27 @@ pub(crate) struct Readers {
     /// walks of the table the sweeps made.
     pub(super) block_hits: AtomicU64,
     pub(super) block_walks: AtomicU64,
+    /// The latest epoch at which a handle took a position in the writer's
+    /// staged batch (`Reader::dirty_at`), read once it had the table the
+    /// batch is in, or zero: an operation that has one is pinned no later,
+    /// and the table was published no later (`reads_staged`). Raised by the
+    /// first such read of an epoch and only read by the others.
+    pub(super) staged: StagedAt,
     /// Who frees what a sweep's own thread is not to (`RetireList::see_off`).
     pub(super) freer: Freer,
+}
+
+/// `Readers::staged`: on a line of its own, since every read under
+/// `Isolation::Dirty` loads it and the words beside it are written at every
+/// publish and sweep.
+#[repr(align(128))]
+pub(super) struct StagedAt(crate::sync::AtomicU64);
+
+impl std::ops::Deref for StagedAt {
+    type Target = crate::sync::AtomicU64;
+    fn deref(&self) -> &crate::sync::AtomicU64 {
+        &self.0
+    }
 }
 
 /// The pins a sweep judges what was retired by, as one walk of the slots
@@ -4891,6 +4916,7 @@ impl Readers {
             block_epoch: crate::sync::AtomicU64::new(0),
             block_hits: AtomicU64::new(0),
             block_walks: AtomicU64::new(0),
+            staged: StagedAt(crate::sync::AtomicU64::new(0)),
             freer: Freer::default(),
         }
     }
@@ -4937,6 +4963,26 @@ impl Readers {
     pub(super) fn oldest_reaching(&self, born: u64) -> u64 {
         self.sync_pins();
         self.walk_pins(born)
+    }
+
+    /// Whether an operation of a handle's that may hold a position in the
+    /// batch staged in the live table, published at `born`, stands: a pin
+    /// with no end, no later than the last at which a position was taken,
+    /// where one has been since the table was live. A pin with an end is a
+    /// snapshot's or a cursor's over a commit (`Reader::cursor_ends`). A
+    /// handle in the middle of a read of a commit is taken for one of the
+    /// batch's where another has read the batch since: a table made again
+    /// and no wrong answer.
+    pub(super) fn reads_staged(&self, born: u64) -> bool {
+        let last = self.staged.load(AtomicOrdering::SeqCst);
+        if last == 0 || last < born {
+            return false;
+        }
+        self.sync_pins();
+        self.slots.iter().skip(ENGINE_SLOTS).any(|s| {
+            let at = s.epoch.load(AtomicOrdering::SeqCst);
+            at != 0 && at <= last && s.upto.load(AtomicOrdering::SeqCst) == u64::MAX
+        })
     }
 
     /// The end of what `s`'s pin holds set at the epoch as it stands
@@ -5572,6 +5618,7 @@ impl MemTable {
             keys_in_stream: false,
             log_range: false,
             leaving: crate::sync::AtomicBool::new(false),
+            dropping: crate::sync::AtomicBool::new(false),
             slim_entries: false,
             records: false,
             rewrites: false,
@@ -5840,6 +5887,7 @@ impl MemTable {
             keys_in_stream: true,
             log_range: true,
             leaving: crate::sync::AtomicBool::new(false),
+            dropping: crate::sync::AtomicBool::new(false),
             slim_entries: true,
             slim: Slab::new(src(blocks::FOR_SLAB)),
             vals2: ByteArena::new(src(blocks::FOR_ARENA)),

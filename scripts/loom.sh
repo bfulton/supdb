@@ -126,6 +126,9 @@
 #                     word not yet set;
 #   leaving-read      the word read before the length (`unless_leaving`): the
 #                     cut comes between the two;
+#   dropping          the word that a batch is being dropped, or a read's that
+#                     it holds one, stored short of sequentially consistent
+#                     (`drop_unread`, `takes_staged`): each misses the other;
 #   the telling       the fence before a fill's telling gone
 #                     (`pager::tell`): the fill reads the flag still set
 #                     while the evictor's look reads the count without it;
@@ -241,6 +244,7 @@ db::loom_models::a_stop_beside_an_error_that_waits_is_heard
 db::loom_models::a_commit_that_waits_beside_the_word_of_its_filing_is_woken_or_reads_it
 db::loom_models::a_read_a_failed_piece_refuses_finds_the_damage
 db::loom_models::a_read_beside_a_dropped_batch_never_reads_its_chunk
+db::loom_models::a_batch_a_read_holds_is_not_dropped_under_it
 db::loom_models::a_read_beside_a_runs_cut_is_not_short
 db::loom_models::a_lent_upkeep_is_one_sides_at_a_time
 db::loom_models::a_lent_upkeep_is_brought_to_the_last_commit_past_a_sleep
@@ -773,6 +777,24 @@ red leaving-read src/db.rs db::loom_models::a_read_beside_a_runs_cut_is_not_shor
     let stands = !leaving.load(AtomicOrdering::Acquire);
     let at = read();
     stands.then_some(at)
+EOF
+
+red dropping src/db.rs db::loom_models::a_batch_a_read_holds_is_not_dropped_under_it \
+  "a batch gone under its read" <<'EOF'
+    dropping.store(true, AtomicOrdering::SeqCst);
+=>
+    dropping.store(true, AtomicOrdering::Release);
+EOF
+
+red dropping-read src/db.rs db::loom_models::a_batch_a_read_holds_is_not_dropped_under_it \
+  "a batch gone under its read" <<'EOF'
+        staged.fetch_max(now, AtomicOrdering::SeqCst);
+    }
+    !dropping.load(AtomicOrdering::SeqCst)
+=>
+        staged.fetch_max(now, AtomicOrdering::Release);
+    }
+    !dropping.load(AtomicOrdering::Acquire)
 EOF
 
 red tell src/db/pager.rs db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other \

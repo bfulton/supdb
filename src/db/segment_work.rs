@@ -2040,6 +2040,43 @@ pub(super) fn unless_leaving<T>(
     (!leaving.load(AtomicOrdering::Acquire)).then_some(at)
 }
 
+/// A batch dropped from the table it is staged in where it lies
+/// (`Db::drop_where_it_lies`), unless a read that began before may hold it
+/// (`held`): the word that says so set (`MemTable::dropping`), then the
+/// readers asked, each of which is pinned and says it takes a position in
+/// the batch before it reads the word (`takes_staged`). A store-buffering pair: one of the two
+/// sees the other, so a read whose batch is dropped under it began under the
+/// word and is of the last commit. `None` where one may hold it, and nothing
+/// was dropped
+/// (`loom_models::a_batch_a_read_holds_is_not_dropped_under_it`).
+#[inline]
+pub(super) fn drop_unread<T>(
+    dropping: &crate::sync::AtomicBool,
+    held: impl FnOnce() -> bool,
+    drop: impl FnOnce() -> T,
+) -> Option<T> {
+    dropping.store(true, AtomicOrdering::SeqCst);
+    let dropped = (!held()).then(drop);
+    dropping.store(false, AtomicOrdering::Release);
+    dropped
+}
+
+/// Whether a read that is pinned may take a position in the staged batch at
+/// the epoch `now`: said first (`Readers::staged`), where no read at it or a
+/// later one has said it, then the writer's word read. The other half of
+/// `drop_unread`'s pair.
+#[inline]
+pub(super) fn takes_staged(
+    staged: &crate::sync::AtomicU64,
+    now: u64,
+    dropping: &crate::sync::AtomicBool,
+) -> bool {
+    if staged.load(AtomicOrdering::SeqCst) < now {
+        staged.fetch_max(now, AtomicOrdering::SeqCst);
+    }
+    !dropping.load(AtomicOrdering::SeqCst)
+}
+
 /// The writer's upkeep's look stands at `lives` (`Reader::note_over`): the
 /// position stored, `between` run (the look's own list dropped), then the
 /// state read, whose list the caller trims where it is another's. A

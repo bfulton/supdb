@@ -2917,7 +2917,9 @@ impl Db {
     /// (`MemTable::outweighed`) by more than may stand over the store's
     /// partitions (`hole_stands`) and no reader keeps the table the last
     /// such copy replaced; there the batch is taken out where it lies after
-    /// all where the copy is refused its blocks. An ordered run's table is
+    /// all where the copy is refused its blocks. And for a batch that a read
+    /// in progress under `Isolation::Dirty` may hold, which is taken from
+    /// under none (`drop_where_it_lies`). An ordered run's table is
     /// cut to its last commit and closed, as a write the run cannot take
     /// closes it (`leave_direct`). Nothing where nothing is staged in the
     /// table.
@@ -3044,9 +3046,20 @@ impl Db {
 
     /// The staged batch taken out of `mem`, the live table, where it lies
     /// (`MemTable::unlink_staged`): false, and nothing changed, where the
-    /// table's log cannot be given the room.
+    /// table's log cannot be given the room, or where a read under
+    /// `Isolation::Dirty` that began before may hold the batch, which it
+    /// keeps to its end (`drop_unread`). A run is not dropped so: its
+    /// entries lie as they are behind its cut, and such a read is held to
+    /// those of its position. Nor is a shared table, which has no batch.
     fn drop_where_it_lies(&mut self, mem: &MemTable) -> bool {
-        let Ok(greatest) = mem.unlink_staged(self.wkey.writing()) else {
+        let readers = &self.r.shared.readers;
+        let w = self.wkey.writing();
+        let dropped = drop_unread(
+            &mem.dropping,
+            || readers.reads_staged(mem.born),
+            || mem.unlink_staged(w),
+        );
+        let Some(Ok(greatest)) = dropped else {
             return false;
         };
         if greatest.is_some_and(|k| k == self.max_key.as_slice()) {
