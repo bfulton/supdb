@@ -3527,9 +3527,10 @@ impl<B: Bytes> Blob<B> {
     }
 
     /// `read_exts_inline` of the record at `rank`, each run in a block held to
-    /// lie past the last one (`walked`).
+    /// lie past the last one (`walked`): what `values_at` reads, for a caller
+    /// that has the record from `exts_at_full` already.
     #[inline(always)]
-    fn read_ranked<F: FnMut(&[u8])>(
+    pub(crate) fn read_ranked<F: FnMut(&[u8])>(
         &self,
         rank: usize,
         exts: &[Ext],

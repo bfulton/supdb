@@ -8091,16 +8091,20 @@ fn an_ordered_index_of_another_prefix_is_built_again() {
 /// its checksum row computed again over what it holds then, and its ordered
 /// index and the facts there bound to that row, as a forger does.
 fn forge_segment(d: &std::path::Path, f: impl Fn(&mut [u8], &supdb::flatindex::Header)) {
+    forge_named(d, &common::seg_names(d).remove(0), f);
+}
+
+/// `forge_segment` of the segment named `seg`.
+fn forge_named(d: &std::path::Path, seg: &str, f: impl Fn(&mut [u8], &supdb::flatindex::Header)) {
     use supdb::flatindex;
-    let seg = common::seg_names(d).remove(0);
-    let mut b = std::fs::read(d.join(&seg)).unwrap();
+    let mut b = std::fs::read(d.join(seg)).unwrap();
     let ko = u64::from_le_bytes(b[24..32].try_into().unwrap()) as usize;
     let h = flatindex::Header::parse(&b[ko..]).unwrap();
     let to = ko + h.crc_off;
     f(&mut b[ko..to], &h);
     let row = flatindex::checksum_row(&b[ko..to], flatindex::PIECE_SHIFT, ko as u64);
     b[to..to + row.len()].copy_from_slice(&row);
-    std::fs::write(d.join(&seg), &b).unwrap();
+    std::fs::write(d.join(seg), &b).unwrap();
     let row = common::crc32c_from(0, &row).to_le_bytes();
     let mut of = seg.trim_end_matches(".sup").split('-').skip(1);
     let name = format!("ord-{}-{}.oidx", of.next().unwrap(), of.next().unwrap());
@@ -8231,6 +8235,99 @@ fn a_merge_refuses_a_segment_whose_keys_share_a_blocks_bytes() {
     assert!(before.iter().all(|n| common::seg_names(&d).contains(n)));
     assert_eq!(read_vec(&db, b"key-00007"), vec![vec![7u8; 2_000]]);
     drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The same of a piece whose every record begins with a delete, over a
+/// partition of the same keys: the scan has read such a record for its delete
+/// before it hands out its values, and refuses the second key all the same.
+#[test]
+fn a_scan_hands_no_run_out_for_two_keys_of_a_piece_that_deletes() {
+    // Through the block cache, and by the walk that merges the sources.
+    [true, false].map(piece_that_deletes_shares_a_run);
+}
+
+fn piece_that_deletes_shares_a_run(cache: bool) {
+    let n = 400u32;
+    let d = scratch(&format!("scan-shares-deletes-{cache}"));
+    let o = Options {
+        key_check: supdb::KeyCheck::AtFirstRead,
+        publish_in_background: false,
+        zpages: supdb::ZPages::Off,
+        scan_block_cache: cache,
+        ..common::files(common::options())
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    let key = |k: u32| format!("key-{k:05}");
+    for k in 0..n {
+        db.append(key(k).as_bytes(), b"under");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.close().unwrap();
+    // With no merge from here, which the piece's deletes make due.
+    let o = Options {
+        compact: false,
+        ..o
+    };
+    let mut db = Db::open(&d, o.clone()).unwrap();
+    for k in 0..n {
+        db.put(key(k).as_bytes(), &[k as u8; 2_000]);
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (1, 1), "premise: a partition and a piece");
+    db.close().unwrap();
+    for forged in [false, true] {
+        if forged {
+            let piece = (common::seg_names(&d).into_iter())
+                .find(|s| !s.starts_with("par-"))
+                .expect("premise: a piece");
+            forge_named(&d, &piece, |sec, h| {
+                // Past the lengths and nine bytes of key, to four.
+                let at = |sec: &[u8], rank: usize| {
+                    let word = &sec[h.dir_off + rank * 4..][..4];
+                    let at =
+                        h.recs_off + u32::from_le_bytes(word.try_into().unwrap()) as usize + 16;
+                    assert_eq!(sec[at + 8..at + 12], 2_000u32.to_le_bytes(), "premise");
+                    at
+                };
+                let from = at(sec, 0);
+                for rank in 1..h.nkeys {
+                    let to = at(sec, rank);
+                    sec.copy_within(from..from + 20, to);
+                }
+            });
+        }
+        let db = Db::open(&d, o.clone()).unwrap();
+        assert_eq!(db.levels(), (1, 1), "premise");
+        for pass in 0..2 {
+            let mut runs = 0u32;
+            let got = db.scan(
+                b"",
+                usize::MAX,
+                kv(&mut |_, v| {
+                    assert_eq!(v.len(), 2_000, "a value under a delete");
+                    runs += 1;
+                }),
+            );
+            if forged {
+                let e = got
+                    .err()
+                    .unwrap_or_else(|| panic!("cache {cache}: {runs} runs"));
+                assert!(e.to_string().contains("the same bytes of a block"), "{e}");
+                assert!(runs <= 1, "cache {cache} pass {pass}: {runs} times");
+            } else {
+                assert_eq!(
+                    (got.unwrap(), runs),
+                    (n as usize, n),
+                    "cache {cache} pass {pass}"
+                );
+            }
+        }
+        drop(db);
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -20864,6 +20961,95 @@ fn scan_path_arms() -> [(&'static str, Options); 5] {
             },
         ),
     ]
+}
+
+/// Every scan path over keys in every state each source can hold them in: a
+/// partition, three level-0 pieces, a frozen table and the live one, each
+/// without the key, with a value of it, with its delete, or with its delete and
+/// a value after it, so 4,096 keys, and a few past them that leave each source
+/// ending at a key of its own. The partition holds as many more past those as
+/// keep it from being due a merge by the deletes over it. A source's record is
+/// read once for its delete and its values both, and which sources hold a
+/// scan's next key is settled in one look at each, so what a key's sources
+/// answer is held to the model for every one of them.
+#[test]
+fn a_scan_reads_a_key_in_every_state_of_every_source() {
+    const SOURCES: u32 = 6;
+    let states = 4u32.pow(SOURCES);
+    let key = |k: u32| format!("key-{k:05}");
+    // Some values lie in a block and the others in line with their record.
+    let val = |k: u32, s: u32| {
+        let len = if (k + s).is_multiple_of(5) { 300 } else { 12 };
+        format!("{k:05}-{s}{}", "x".repeat(len))
+    };
+    for (name, opts) in scan_path_arms() {
+        let d = scratch(&format!("every-state-{name}"));
+        let mut db = Db::create(
+            &d,
+            Options {
+                seal_bytes: 1 << 30,
+                l0_trigger: 1000,
+                direct_ingest: false,
+                ..opts
+            },
+        )
+        .unwrap();
+        let mut m = ScanModel::default();
+        for s in 0..SOURCES {
+            for k in 0..states {
+                let state = k / 4u32.pow(s) % 4;
+                if state >= 2 {
+                    m.delete(&mut db, &key(k));
+                }
+                if state % 2 == 1 {
+                    m.append(&mut db, &key(k), &val(k, s));
+                }
+            }
+            // Three pieces of deletes of half the keys are under a quarter of
+            // the partition's.
+            let past = if s == 0 { 6 * states + 100 } else { 0 };
+            for k in states..states + 2 * (SOURCES - s) + past {
+                m.append(&mut db, &key(k), &val(k, s));
+            }
+            db.commit().unwrap();
+            match s {
+                0 => {
+                    db.flush().unwrap();
+                    m.flushed();
+                }
+                1..=3 => {
+                    db.seal().unwrap();
+                    db.settle().unwrap();
+                }
+                4 => {
+                    db.hold_seal_landing(true);
+                    db.seal().unwrap();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            db.levels(),
+            (1, 3),
+            "{name}: premise: a partition, three pieces"
+        );
+        assert!(db.in_flight().0, "{name}: premise: a frozen table");
+        let visited = m.visited();
+        let r = db.reader().unwrap();
+        for (who, r) in [("the writer", &*db), ("a handle", &r)] {
+            let state = format!("{name}: {who}");
+            m.compare_scan(r, &visited, b"", usize::MAX, &state);
+            for k in (0..states).step_by(3) {
+                for limit in [1, 2, 9] {
+                    m.compare_scan(r, &visited, key(k).as_bytes(), limit, &state);
+                }
+            }
+        }
+        db.hold_seal_landing(false);
+        drop(r);
+        drop(db);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }
 
 /// The writer's snapshot holds the live table's keys alone over the
