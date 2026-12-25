@@ -976,11 +976,18 @@ processor's reads so there, and what is the engine's reads so on each.
 - **The CPU** each operation took, over every thread of its process, is printed
   beside the rates of the workloads a test judges. The sides share a CPU, so a
   thread one of them runs beside its pass slows both alike, and the ratio of
-  their rates does not see it. It fails nothing: `duet.py run --judge-cpu`
-  judges it as a rate is, and what one build reads against itself there over
-  every test says where that can stand. A burst's, and that of readers and
-  writers together, is left out. Where a side's suite does not record it the
-  run says of how many tests.
+  their rates does not see it. A load's is judged as a rate is, the ordered,
+  the shuffled and the one of puts (`LOADS_CPU`), and any other's fails
+  nothing: `duet.py run --judge-cpu` judges it, and what one build reads
+  against itself there over every test says where that can stand. A load's
+  counts the thread that loads and every helper alike, for as long as the load
+  is timed, and nothing a helper does after it. So a load that hands work to a
+  helper and ends sooner reads slower here where the two together took more,
+  whatever its rate says. Where that is meant it is a line of
+  `scripts/slower.txt` as any loss is, its rate `load cpu_us_per_op`, its loss
+  as `perf` printed it (4% more CPU is -3.8%), and its reason the time it
+  bought. A burst's, and that of readers and writers together, is left out.
+  Where a side's suite does not record it the run says of how many tests.
 - **Times** are judged by the same rule, less being better and printed as the
   rate they make, so twice the time is -50%: the open of a store a run left
   (`recover open_ms`) and the slowest hundredth of a load's commits
