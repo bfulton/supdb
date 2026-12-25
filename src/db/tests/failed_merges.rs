@@ -1287,6 +1287,11 @@ fn a_merge_an_open_could_not_begin_refuses_no_commit() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// `Db::hold_merge_start`, by the segment work itself.
+fn hold_starts(m: &Maint, on: bool) {
+    Db::set_hold(&m.shared.merge_hold, MERGE_HOLD_START, on);
+}
+
 /// Merges that land in one turn chain merges nobody asked for only where
 /// nobody asked for any of them, whichever was joined last, and no seal has
 /// landed since the open, in that turn or before it.
@@ -1306,12 +1311,16 @@ fn a_merge_chained_from_a_seals_beside_an_opens_is_asked_for() {
                 assert!(m.seal_landed, "a seal's landing is noted");
                 m.seal_landed = sealed;
                 let ranges = m.merge_due(usize::MAX, false).unwrap();
+                // The second start lands a first that has ended, and gives
+                // its plan up: neither runs until both are begun.
+                hold_starts(m, true);
                 for (f, by_open) in ranges.into_iter().zip(unasked) {
                     m.unasked = by_open;
                     m.start_compact(Some(vec![f]), false)?;
                 }
                 m.unasked = false;
                 assert_eq!(m.compacting.len(), 2, "premise: two in flight");
+                hold_starts(m, false);
                 crate::bytes::wait_for("both to finish", || {
                     m.compacting.iter().all(|c| c.handle.is_finished())
                 });
