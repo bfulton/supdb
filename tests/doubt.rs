@@ -84,6 +84,7 @@ fn served(sync: SyncPolicy) -> Options {
 
 /// The same store kept in one file, beside which the log and the slots are files
 /// of the directory's own.
+#[cfg(target_os = "linux")]
 fn in_one(o: Options) -> Options {
     Options {
         one_file: true,
@@ -1685,6 +1686,15 @@ mod cuts {
         Life::open(d, opts).map(Some)
     }
 
+    /// Opened, and the store's own thread done with what the open left it: its cut
+    /// of the last log file's torn tail writes the page the file ends in, and
+    /// between a sync's two tries it would have the device refuse the second too.
+    fn settled(d: &Path, _: &Session, opts: &Options) -> Result<Option<Life>, String> {
+        let mut l = Life::open(d, opts)?;
+        let _ = l.db.settle();
+        Ok(Some(l))
+    }
+
     /// Opened out of the cache, which holds the log and the slots.
     fn in_doubt(d: &Path, _: &Session, opts: &Options) -> Result<Option<Life>, String> {
         let l = Life::open(d, opts)?;
@@ -2248,7 +2258,7 @@ mod cuts {
                 for (on, there) in on.into_iter().flat_map(|on| [(on, false), (on, true)]) {
                     let (d, s, held) = refused(&was, &[], Told::TheFirst);
                     s.fault(taken_no_more(logs(&d).pop().unwrap(), there));
-                    let first: First = if doubt { &in_doubt } else { &opened };
+                    let first: First = if doubt { &in_doubt } else { &settled };
                     let r = kept((&d, &s), &opts, &was, on, first);
                     // A seal that lands first leaves the sync nothing to ask for.
                     let asks = matches!(on, On::TheLog | On::ASync);

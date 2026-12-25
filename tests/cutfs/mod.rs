@@ -2737,6 +2737,19 @@ fn baseline(s: &mut Sess) {
     }
 }
 
+/// The files of `roots` in the order of their names, whatever order the file
+/// system lists them in.
+fn listed(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let of = |r: &PathBuf| std::fs::read_dir(r).unwrap();
+    let mut v: Vec<PathBuf> = roots
+        .iter()
+        .flat_map(of)
+        .map(|e| e.unwrap().path())
+        .collect();
+    v.sort();
+    v
+}
+
 impl Session {
     fn with<R>(&self, f: impl FnOnce(&mut Sess) -> R) -> R {
         let mut st = state();
@@ -2873,8 +2886,7 @@ impl Session {
         let roots = self.with(|s| s.roots.clone());
         let mut lost = 0;
         enter(|| {
-            for p in roots.iter().flat_map(|r| std::fs::read_dir(r).unwrap()) {
-                let p = p.unwrap().path();
+            for p in listed(&roots) {
                 let id = id_of(&p).expect("a listed file stands");
                 let now = std::fs::read(&p).expect("a listed file reads");
                 let name = p.file_name().unwrap().to_string_lossy();
@@ -2900,8 +2912,7 @@ impl Session {
         let roots = self.with(|s| s.roots.clone());
         let mut n = 0;
         enter(|| {
-            for p in roots.iter().flat_map(|r| std::fs::read_dir(r).unwrap()) {
-                let p = p.unwrap().path();
+            for p in listed(&roots) {
                 let name = p.file_name().unwrap().to_string_lossy();
                 let id = id_of(&p).expect("a listed file stands");
                 let len = std::fs::metadata(&p).expect("a listed file stands").len();
@@ -3003,8 +3014,7 @@ impl Session {
     pub fn lost_and_read(&self) -> Vec<(String, u64)> {
         let roots = self.with(|s| s.roots.clone());
         let mut found = Vec::new();
-        for p in roots.iter().flat_map(|r| std::fs::read_dir(r).unwrap()) {
-            let p = p.unwrap().path();
+        for p in listed(&roots) {
             let Some(id) = id_of(&p) else { continue };
             let Some(lost) = self.with(|s| s.lossy.get(&id).cloned()) else {
                 continue;
