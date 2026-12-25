@@ -296,8 +296,8 @@ pub enum MidLife {
     /// Rotated, the seal held where it was at the kill: two files whose
     /// commits no slot covers.
     Rotates,
-    /// Sealed twice and settled, so that the file it goes on in was
-    /// recycled from the one before.
+    /// Sealed and settled until the file it goes on in was recycled from one
+    /// of its own.
     Recycles,
 }
 
@@ -373,12 +373,18 @@ pub fn lives_in_a_log(
                         use std::os::unix::fs::MetadataExt;
                         std::fs::metadata(db.wal_durable().0).unwrap().ino()
                     };
-                    let first = inode(&db);
-                    for _ in 0..2 {
+                    let mut next = |db: &mut Db, at: &mut Vec<_>| {
                         db.seal().unwrap();
                         db.settle().unwrap();
                         at.clear();
-                        commit(&mut db, &mut at);
+                        commit(db, at);
+                    };
+                    // The file the open found is written over by no life
+                    // after its own, so the one recycled is the one after it.
+                    next(&mut db, &mut at);
+                    let first = inode(&db);
+                    for _ in 0..2 {
+                        next(&mut db, &mut at);
                     }
                     assert_eq!(inode(&db), first, "premise: a file recycled");
                 }

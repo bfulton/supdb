@@ -19063,9 +19063,7 @@ fn a_commit_of_a_life_with_no_close_is_named_by_the_life_after() {
     };
     let files = || opts(false, false);
     let one = || opts(false, true);
-    // A file served where it lies is removed once a slot covers it, and none
-    // recycled: laid, for the file whose recycling this is about.
-    let recycled = || common::laid(opts(true, false));
+    let recycled = || opts(true, false);
     common::lives_in_a_log("lives-drop", &files, (30, 1), false, Commits);
     common::lives_in_a_log("lives-kill", &files, (30, 1), true, Commits);
     common::lives_in_a_log("lives-one", &one, (10, 1), true, Commits);
