@@ -3496,6 +3496,8 @@ fn a_sealed_log_of_the_old_form_cut_inside_its_headers_is_begun_again() {
     restore(&dir, &found);
     std::fs::write(dir.join("wal-00000003"), &whole).unwrap();
     let mut db = Db::open(&dir, opts()).unwrap();
+    // What an open leaves to its thread, unlinks among it, is done.
+    db.settle().unwrap();
     let walked = snapshot(&dir);
     db.flush().unwrap();
     db.append(b"after", b"x");

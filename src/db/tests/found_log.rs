@@ -286,7 +286,7 @@ impl Both {
         assert_eq!(fs.ents.len(), hs.ents.len());
         // The copy a scan makes of the table's keys, each once.
         let scan = Snapshot::copy_bytes(&self.found, f.len()).unwrap();
-        assert!(fs.arena.len() as usize <= scan);
+        assert!(fs.arena.len() <= scan);
     }
 }
 

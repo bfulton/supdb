@@ -517,7 +517,7 @@ impl Keeper for Noting<'_> {
             }
         };
         let slot = self.notes.sums.len % FOUND_BLOCK;
-        if slot % GROUP == 0 && !self.begin(slot) {
+        if slot.is_multiple_of(GROUP) && !self.begin(slot) {
             return;
         }
         let b = self.notes.blocks.last_mut().expect("the block made above");
@@ -792,6 +792,7 @@ impl FoundLog {
     /// is walked again here, as it is where a thread met anything but whole
     /// batches: what the file holds, and what is wrong with it, is what one
     /// walk of it from its start says.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn read(
         &mut self,
         path: &Path,
