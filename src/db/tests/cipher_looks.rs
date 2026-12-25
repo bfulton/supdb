@@ -2229,11 +2229,11 @@ fn commits_beside_a_crowded_cache_rest_a_share_of_their_time() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A commit reads nothing through a cache that is full at the least its
-/// room leaves it for a form's sake: the writer's blocks are given up, no
+/// A commit reads nothing through a cache that is full of what others leave
+/// of a room for a form's sake: the writer's blocks are given up, no
 /// wait is made, and what it wrote is read by the store and a handle.
 #[test]
-fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
+fn a_commit_fills_nothing_into_a_rooms_cache_that_is_full() {
     let dir = std::env::temp_dir().join(format!("supdb-next-floor-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
@@ -2241,6 +2241,8 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
         Options {
             encryption: Encryption::Cipher(vault::tests::cipher(15)),
             memory_budget: Some(16 << 20),
+            // No builder of a form file's, whose hold and waits are its own.
+            zpages: ZPages::Off,
             upkeep: Upkeep::Inline,
             ..Options::default()
         },
@@ -2266,19 +2268,27 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
     let hold = |on| pager.hold_evictor(on);
     let counts = || pager.counts();
     db.scan(b"", usize::MAX, |_, _| ()).unwrap();
-    // Full, with the evictor through with what the scan read.
-    let mut from = 0;
-    crate::bytes::wait_for("a cache full at its floor", || {
-        handle.scan(&rest_key(from), 1_000, |_, _| ()).unwrap();
-        from = (from + 1_000) % N;
-        // The evictor held from the look on: a turn of it begun over what
-        // the scan read gives back under the commit, and the cache is full
-        // no longer.
+    // Full, by reads a few keys at a time beside an evictor that is through
+    // with what the scan read and is held: nothing is given back and the
+    // budget stands from there on, so the first look that finds the cache
+    // full finds it short of its first line. Looked at once it is held:
+    // what the scan read past the budget may come off it at a later turn.
+    crate::bytes::wait_for("the evictor through with the scan", || {
+        let read = counts().rooms;
+        crate::bytes::wait_past("a reading of the room", read, || counts().rooms);
         hold(true);
-        let full = pager.pressed() && !pager.crowded();
-        hold(full);
-        full
+        let through = pager.held() <= pager.budget();
+        hold(through);
+        through
     });
+    for from in (0..N).step_by(20) {
+        if pager.pressed() {
+            break;
+        }
+        handle.scan(&rest_key(from), 20, |_, _| ()).unwrap();
+    }
+    let full = pager.pressed() && !pager.crowded();
+    assert!(full, "premise: full, and short of its first line");
     for i in (0..N).step_by(50) {
         db.put(&rest_key(i), &val(i, 1));
     }

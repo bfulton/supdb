@@ -632,10 +632,10 @@ tests/data/couplings.txt	src/db.rs vault (field or module word) test	0	1	an open
 tests/data/couplings.txt	src/db.rs vault/pager method test	4	7	an open's looks at the vault's table, by its count; a cache asked whether it is crowded, for a bounds walk's rest beside an evictor a test holds
 tests/data/couplings.txt	src/db.rs unlent/unlend test	0	1	a test that waits for the evictor to stand gives up what it was lent first
 tests/data/couplings.txt	src/db.rs vault::tests test	52	53	the vault's stand-in cipher given to the same tests' stores; a failed input named by no key under a cipher
-tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	224	232	a form file built cold and its segment, by their names; the envelope whose version word is changed, by its segment's name
+tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	224	242	a form file built cold and its segment, by their names; the envelope whose version word is changed, by its segment's name; a merge's input the cache has no view of is counted at its length: the test names one segment of a store it opens
 tests/data/couplings.txt	src/db/vault.rs kind of form file code	28	29	whether an envelope is a form file's, told to the cache at its view
 tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident code	73	74	a form file built cold gives its view up once it has its envelope
-tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident test	75	89	a form file built cold and its segment, by their names; the envelope whose version word is changed, by its segment's name
+tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident test	75	94	a form file built cold and its segment, by their names; the envelope whose version word is changed, by its segment's name; a merge's input the cache has no view of is counted at its length: the test names one segment of a store it opens
 tests/data/sleeps.txt	tests/cipher_waits.rs beside	0	1	gives the writer time to come to the wait that a hold keeps it at
 tests/data/couplings.txt	src/db.rs vault::place_reads_whole code	0	1	an open past a damaged slot reads each envelope of a data file whole before it changes anything, as it reads the segments of a store in the clear
 tests/data/couplings.txt	src/db.rs vault::door_waits code	0	3	an unlink of the segment work's waits on the device: a checked build asks whether it is made over the cache of plaintext
@@ -785,7 +785,7 @@ tests/data/sleeps.txt	src/db.rs a_paced_commits_wait_has_an_end_until_the_backlo
 tests/data/couplings.txt	src/db.rs unlent/unlend code	29	30	the close joins the thread that frees what replaced states leave with the writer's operation pinned: the join holds no pin, as the segment work's a few lines on
 tests/data/couplings.txt	src/db.rs cipher test	114	118	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
 tests/data/couplings.txt	src/db.rs crypt test	66	70	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
-tests/data/couplings.txt	src/db.rs pager test	79	82	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
+tests/data/couplings.txt	src/db.rs pager test	79	85	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache; cipher_looks: a commit beside a full cache of a room, held to the bytes its thread put there
 tests/data/couplings.txt	src/db.rs vault::tests test	43	45	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
 tests/data/door.txt	thread src/db.rs *	99	100	a freeze under a stated memory waits, a tenth of a second at most, for a landed table to be freed, asleep between its looks (Db::landed_let_go), and its test holds one from a thread of its own
 tests/data/couplings.txt	src/db.rs piecewise/ASK_PIECES code	0	1	a read's error names its segment, and under a cipher by the kind and the id its name begins with (Seg::shown)

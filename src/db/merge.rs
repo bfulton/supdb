@@ -356,9 +356,8 @@ pub(super) trait MergeRest: Copy {
     fn unheld<T>(self, wait: impl FnOnce() -> T) -> T;
 
     /// The input at `path`: a plain store's mapping; under a cipher, read
-    /// beside the store's cache under the hold where the store's cipher
-    /// says so (`StoreCipher::merges_beside_cache`, `pager::Stream`), else
-    /// the cache's view.
+    /// beside the store's cache under the hold where the hold says so
+    /// (`pager::Hold::beside`, `pager::Stream`), else the cache's view.
     fn open_input(self, path: &Path) -> Result<MmapBytes>;
 }
 
@@ -395,11 +394,7 @@ impl MergeRest for &pager::Hold {
     }
 
     fn open_input(self, path: &Path) -> Result<MmapBytes> {
-        if self.beside() {
-            vault::stream(path, self)
-        } else {
-            vault::map(path)
-        }
+        vault::stream(path, self)
     }
 
     fn unheld<T>(self, wait: impl FnOnce() -> T) -> T {

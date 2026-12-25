@@ -484,9 +484,9 @@ impl StoreCipher {
     /// Whether a merge reads its inputs beside the store's cache: each
     /// chunk decrypted into a buffer of the merge's own, which its rests
     /// write again, a chunk the cache holds copied from it, and nothing of
-    /// the inputs put into the cache or given back from it. A merge does so
-    /// whatever this says where the cache has the least its room leaves it
-    /// (`pager::Hold::beside`). As shipped, off elsewhere: priced against
+    /// the inputs put into the cache or given back from it. Whatever this
+    /// says, a merge does so for the inputs that do not fit a cache whose
+    /// budget is what others leave of a room (`pager::Hold::beside`). As shipped, off elsewhere: priced against
     /// the shape that reads them through the cache it read the pass after a
     /// full rewrite better and the passes after the load worse, the cache
     /// coming out of the load holding the merges' outputs where it had held
@@ -3381,8 +3381,9 @@ impl Vault {
     }
 
     /// A view of the file beside the cache, read in order under `hold`
-    /// (`pager::Stream`), where the file has its envelope; `None` where it
-    /// has not, and is read through the cache.
+    /// (`pager::Stream`), where the file has its envelope and the hold is to
+    /// read it so (`pager::Hold::beside`); `None` where it is read through
+    /// the cache.
     fn stream_of(&self, name: &str, hold: &pager::Hold) -> Result<Option<Arc<pager::Stream>>> {
         let (disk, cached) = {
             let files = self.files();
@@ -3396,6 +3397,13 @@ impl Vault {
                 (Some(d), _, page) => (d.clone(), page.clone()),
             }
         };
+        let len = match &cached {
+            Some(p) => p.len_of(),
+            None => self.back_of(&disk)?.plain_len(),
+        };
+        if !hold.beside(len) {
+            return Ok(None);
+        }
         Ok(Some(hold.stream(
             self.back_of(&disk)?,
             cached,
@@ -10941,6 +10949,33 @@ pub(crate) mod tests {
         // for the name that is left.
         remove_file(d.join("par-1.sup")).unwrap();
         assert!(real.join(disk_name(&token, Kind::Seg)).exists());
+    }
+
+    /// A merge's input is counted at its length whether the cache has a view
+    /// of the file yet or has none, as after an open: what does not fit a
+    /// room's cache is read beside it.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_merges_input_with_no_view_yet_is_counted_at_its_length() {
+        let (real, body) = (dir("noview"), vec![7u8; 3 << 20]);
+        let of_two = || cipher(1).cache_room(|_| Some(2 << 20));
+        let id = {
+            let held = Vault::create(&real, &of_two()).unwrap();
+            put(&held.dir().join("seg-1.sup"), &body);
+            held.vault()
+                .persist(&pair("seg-1.sup", None), true)
+                .unwrap()[0]
+        };
+        let held = Vault::open(&real, &of_two()).unwrap();
+        let v = held.vault();
+        v.adopt("seg-1.sup", id.0, id.1, None);
+        let viewed = v.files().get("seg-1.sup").unwrap().page.is_some();
+        assert!(!viewed, "premise: no view");
+        let hold = v.pager().hold();
+        assert!(v.stream_of("seg-1.sup", &hold).unwrap().is_some());
+        drop(hold);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&real);
     }
 
     /// A byte changed anywhere in an envelope, or a wrapped key that is

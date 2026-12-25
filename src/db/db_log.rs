@@ -924,7 +924,10 @@ impl Db {
         mem.charge.asked();
         let due = mem.charge.spent() || mem.doubling_passes_top(|slots| slots / 16);
         // Asked again for a seal that waits, and for a doubling further off:
-        // counted at the next commit, which reads nothing for it.
+        // counted at the next commit, which reads no file for it. Under a
+        // stated memory a table at its top whose seal waits is read the
+        // room again at each, off the store's counts and its segments'
+        // lengths.
         if due || mem.doubling_passes_top(|_| SLAB_BLOCK) {
             mem.charge.ask();
         }
