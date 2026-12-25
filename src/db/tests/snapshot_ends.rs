@@ -3309,6 +3309,9 @@ fn a_close_frees_what_waits_for_the_device_with_nothing_lent() {
         hold_frees(&sh, true);
         round(&mut db, 1);
         assert!(sh.trim_thread.get().is_some(), "premise: the thread");
+        // A pin of the engine's may have kept the state that names it past
+        // the last sweep.
+        swept(&sh, &sh.retired);
         assert_eq!(first.strong_count(), 1, "premise: handed, not freed");
         // As a failed sync of the data file leaves it.
         let one = db.one_table().expect("premise: one file");
