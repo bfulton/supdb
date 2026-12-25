@@ -236,6 +236,10 @@ keys are the row's. They read an engine whose application batches its writes.
   so the hot keys are spread over the store, and its latest distribution for
   D. It runs on the store the first family and `scan-mixed` leave.
 
+In D and E of both, each new key takes the number after the greatest. Over
+numbered keys, the default, it so lands above every other key, the shape an
+append path serves. Under `--keys ids` it falls among the loaded ones.
+
 A mix named alone, as *mix A* or *the scrambled A*, is of the second family.
 *Mix A with adjacent hot keys*, or *the plain A*, is of the first.
 
@@ -863,6 +867,13 @@ comparator wins is an open target in `ROADMAP.md`.
 - **The durable shuffled recovery's two syncs.** An open under
   `SyncPolicy::Always` makes durable what it replayed before it answers. It
   buys readers that never read a commit a power cut can still take.
+- **The open after a kill.** An open after a process's death has the device take
+  what that process left of its log and reads it back from there, before it
+  believes a page of it (`supdb:recover` and `supdb-ingest:recover`, declared in
+  `bench/scripts/slower.txt`). It buys an open that never answers as kept a commit
+  the device refused. It is to be won back, by the [two
+  items](../ROADMAP.md#cells-a-comparator-wins) on the reopening of a store that
+  synced nothing and of one that synced.
 - **The held log's scan after a lent burst.** The scan straight after a burst
   pays for the block forms the burst did not file. It buys the burst at the
   writer's own rate.

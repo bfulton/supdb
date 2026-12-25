@@ -52,7 +52,7 @@ Look elsewhere, or read [the design](docs/design.md) first:
 - For many threads or several processes writing: a store has [one writer and one process](docs/design.md#the-data-model-and-the-api).
 - Where a restart must be quick: an open reads [every key section](docs/design.md#the-segment).
 - Where [disk space](docs/design.md#amplification) matters more than reads.
-- Where a store is several times the size of memory: point reads there are [level with LMDB's](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound), and their tail is longer.
+- Where a store is several times the size of memory: point reads there are [within a tenth of LMDB's](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound), and their tail is longer.
 - For readers beside a steady writer: FASTER [reads faster](#results) in memory, and LMDB many times faster in a store of about a third of its memory limit.
 - In a container whose memory is a small fraction of the store: at ten times its limit a mixed load [has been killed](ROADMAP.md#evidence).
 - Where a media error must not end the process: files are [read through mappings](docs/design.md#reading-through-a-mapping), and one arrives as `SIGBUS`.
@@ -154,6 +154,8 @@ These are the kinds of cell it loses more than half of, and the rates and latenc
 - To FASTER, 124 of 446 cells: while one thread reads and another updates, p99 commit latency, p99 read latency, p99.9 read latency (37x), read rate, median read latency, p99.9 commit latency (63x) and bytes read; in the shuffled load, p99 commit latency and bytes read; in mix F, rate; in mix F with adjacent hot keys, rate.
 
 RocksDB's stored bytes hold the 4 MiB it allocates for its manifest and gives back when it closes. Without them it would be ahead in 6 more cells.
+
+The ordered load is the only one whose bytes written these rows count. For the shuffled load and random updates, [pairings beside RocksDB](docs/measurements.md#bytes-the-device-writes-beside-rocksdb) do.
 
 In no count is the memory a held snapshot makes it keep: up to 2.4 bytes for each byte stored, where a competitor kept at most 0.007.
 
