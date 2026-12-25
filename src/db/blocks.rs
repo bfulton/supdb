@@ -31,7 +31,7 @@
 // The door (scripts/door/clippy.toml, tests/data/door.txt): the engine's anonymous blocks.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// A block of at least this many bytes is mapped where its source maps;
@@ -274,6 +274,91 @@ pub(crate) fn resident_of(p: *mut u8, len: usize) -> usize {
         return 0;
     }
     vec.iter().filter(|&&b| b & 1 != 0).count() * page
+}
+
+/// A word whose zero bytes are a value of it.
+///
+/// # Safety
+/// A `Self` of all zero bytes is one, and holds nothing to drop.
+pub(crate) unsafe trait ZeroWord {}
+// SAFETY: a null pointer, and an atomic drops nothing.
+unsafe impl<T> ZeroWord for AtomicPtr<T> {}
+// SAFETY: a zero, and an atomic drops nothing.
+unsafe impl ZeroWord for AtomicUsize {}
+
+/// The list a structure finds its blocks by: as many words as the most
+/// blocks it can address, every one zero until its block is made. Nearly
+/// every table makes a few of its four thousand, so the list is a mapping,
+/// short of `MAP_FROM` as it is, and the pages nobody writes cost nothing.
+/// Written out in the allocator's heap a table's nine lists are 288 KiB, a
+/// fault for each page, and an open after a crash makes two tables. It is not
+/// counted among the blocks mapped, which are what a store keeps its data in.
+pub(crate) struct Zeros<T: ZeroWord> {
+    words: std::ptr::NonNull<[T]>,
+    /// The allocator's, where the kernel refused the mapping.
+    heap: bool,
+}
+
+// SAFETY: a boxed slice's ownership of its words.
+unsafe impl<T: ZeroWord + Send> Send for Zeros<T> {}
+// SAFETY: shared, it lends its words and nothing else.
+unsafe impl<T: ZeroWord + Sync> Sync for Zeros<T> {}
+
+impl<T: ZeroWord> Zeros<T> {
+    /// A list of `n` words, one at least.
+    pub(crate) fn new(n: usize) -> Zeros<T> {
+        Zeros::over(map(n * std::mem::size_of::<T>()), n)
+    }
+
+    /// The list in `mapped`, a mapping of its length made for it, or in the
+    /// heap where the kernel gave none.
+    fn over(mapped: Option<*mut u8>, n: usize) -> Zeros<T> {
+        const { assert!(std::mem::align_of::<T>() <= ALIGN && std::mem::size_of::<T>() > 0) };
+        assert!(n > 0, "a list of no words");
+        let len = n * std::mem::size_of::<T>();
+        let p = mapped.unwrap_or_else(|| {
+            heap(len, true).unwrap_or_else(|_| {
+                std::alloc::handle_alloc_error(
+                    std::alloc::Layout::from_size_align(len, ALIGN).expect("list layout"),
+                )
+            })
+        });
+        let words = std::ptr::slice_from_raw_parts_mut(p as *mut T, n);
+        Zeros {
+            words: std::ptr::NonNull::new(words)
+                .expect("neither the kernel nor the heap lends null"),
+            heap: mapped.is_none(),
+        }
+    }
+}
+
+impl<T: ZeroWord> std::ops::Deref for Zeros<T> {
+    type Target = [T];
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        // SAFETY: `n` words of zeros or of what was stored since, this
+        // list's alone until its drop (`ZeroWord`).
+        unsafe { self.words.as_ref() }
+    }
+}
+
+impl<T: ZeroWord> Drop for Zeros<T> {
+    fn drop(&mut self) {
+        let len = self.words.len() * std::mem::size_of::<T>();
+        let p = self.words.as_ptr() as *mut u8;
+        // SAFETY: the mapping, or the block of the allocator's, `over` took
+        // or made at this length, which nothing reads past its owner.
+        unsafe {
+            if self.heap {
+                std::alloc::dealloc(
+                    p,
+                    std::alloc::Layout::from_size_align(len, ALIGN).expect("list layout"),
+                );
+            } else {
+                unmap(p, len);
+            }
+        }
+    }
 }
 
 /// Whether a block of `len` bytes is mapped under `mapped`: the one rule
@@ -2069,6 +2154,27 @@ pub(crate) fn vm_flags(p: *const u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list of a structure's blocks is zeros but for what was stored in it,
+    /// in a mapping and, where the kernel gives none, in the heap.
+    #[test]
+    fn a_list_of_zeros_holds_what_is_stored() {
+        const N: usize = 4096;
+        for mapped in [map(N * std::mem::size_of::<AtomicUsize>()), None] {
+            let heap = mapped.is_none();
+            let list: Zeros<AtomicUsize> = Zeros::over(mapped, N);
+            assert_eq!((list.len(), list.heap), (N, heap));
+            let read =
+                || -> Vec<usize> { list.iter().map(|w| w.load(Ordering::Relaxed)).collect() };
+            assert_eq!(read(), vec![0; N]);
+            for at in [0, 700, N - 1] {
+                list[at].store(at + 1, Ordering::Relaxed);
+            }
+            let mut want = vec![0; N];
+            (want[0], want[700], want[N - 1]) = (1, 701, N);
+            assert_eq!(read(), want);
+        }
+    }
 
     /// The pool's held blocks by length (`Held`) answer every ask as the
     /// list they replaced did: the list kept here as the model, given and

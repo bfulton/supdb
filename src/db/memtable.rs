@@ -1809,8 +1809,8 @@ pub(super) struct ByteArena {
     /// every writer claims its strides from (`reserve_shared`), where a
     /// single writer's tail is `tail`.
     pub(super) shared_tail: AtomicUsize,
-    pub(super) blocks: Box<[AtomicPtr<u8>]>,
-    pub(super) caps: Box<[AtomicUsize]>,
+    pub(super) blocks: blocks::Zeros<AtomicPtr<u8>>,
+    pub(super) caps: blocks::Zeros<AtomicUsize>,
     /// Writer-only: the tail, and the blocks recycled (`ArenaTail`).
     pub(super) tail: WriterOnly<ArenaTail>,
     /// Shared: the leading blocks made before any writer reserved
@@ -1853,10 +1853,8 @@ impl ByteArena {
     /// An arena of blocks of `1 << shift` bytes.
     pub(super) fn with_shift(shift: u32, src: blocks::Source) -> ByteArena {
         ByteArena {
-            blocks: (0..ARENA_BLOCKS)
-                .map(|_| AtomicPtr::new(std::ptr::null_mut()))
-                .collect(),
-            caps: (0..ARENA_BLOCKS).map(|_| AtomicUsize::new(0)).collect(),
+            blocks: blocks::Zeros::new(ARENA_BLOCKS),
+            caps: blocks::Zeros::new(ARENA_BLOCKS),
             tail: WriterOnly::new(ArenaTail::default()),
             used: AtomicUsize::new(0),
             shift,
@@ -2878,7 +2876,7 @@ pub(super) const SLAB_BLOCK: usize = 1 << SLAB_SHIFT;
 pub(super) const SLAB_BLOCKS: usize = 1 << 12;
 
 pub(super) struct Slab<T> {
-    pub(super) blocks: Box<[AtomicPtr<T>]>,
+    pub(super) blocks: blocks::Zeros<AtomicPtr<T>>,
     /// Where the blocks come from (`ByteArena::src`).
     pub(super) src: blocks::Source,
     pub(super) len: AtomicUsize,
@@ -2907,9 +2905,7 @@ impl<T> Slab<T> {
 
     pub(super) fn new_with(src: blocks::Source, shared: bool) -> Slab<T> {
         Slab {
-            blocks: (0..SLAB_BLOCKS)
-                .map(|_| AtomicPtr::new(std::ptr::null_mut()))
-                .collect(),
+            blocks: blocks::Zeros::new(SLAB_BLOCKS),
             src,
             len: AtomicUsize::new(0),
             shared,
