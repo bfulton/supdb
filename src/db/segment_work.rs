@@ -1667,7 +1667,7 @@ pub(super) struct Maint {
     /// built ahead under it (`Maint::z_cross`): once a store.
     pub(super) z_crossed: bool,
     /// The form files have been retired at a retention's end, once or more
-    /// (`Maint::z_prebuild_next`).
+    /// (`Maint::z_prebuild_next`, `Maint::z_finish_plan`).
     pub(super) z_retired: bool,
     /// The store has asked the kernel for form files since a settle last
     /// waited for them: the next settle's to wait out, and no work that
