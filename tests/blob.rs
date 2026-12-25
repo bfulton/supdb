@@ -2991,6 +2991,13 @@ fn a_read_at_its_threads_end_answers() {
         let mapped = Blob::open(unsafe { MmapBytes::open(&path) }.expect("map")).expect("open");
         let copying = Blob::open(common::Copying(bytes)).expect("open");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        // Of its chunks alone, so that a read past the first begins its
+        // buffer there.
+        let past = want.iter().any(|(k, _)| {
+            let (exts, _) = mapped.lookup_full(k).expect("the key");
+            exts.iter().any(|e| !e.is_inline() && e.off >= 4096)
+        });
+        assert!(past, "premise: a value past its block's first chunk");
         Box::new(move || {
             want.iter().all(|(k, v)| {
                 let (mut a, mut b) = (Vec::new(), Vec::new());

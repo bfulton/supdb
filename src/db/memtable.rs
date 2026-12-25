@@ -2673,8 +2673,8 @@ impl ByteArena {
     /// table's blocks are at the top its room gave it (`Charge::spent`) with
     /// `SEAL_CAP_FLOOR` in it: the commit that seals it there may be waiting
     /// for the table before it to land, and the other writers are not. A
-    /// stride never runs across a block: one that would is left unused and the next claimed.
-    /// A range of over half a block takes block-aligned blocks of its own.
+    /// stride never runs across a block: one that would is left unused and
+    /// the next claimed. A range of over half a block takes block-aligned blocks of its own.
     /// A block the kernel or the allocator will not give is `None` too,
     /// the error handed to `refused` and the stride's bytes claimed and
     /// left unused, as a stride's tail is: the refusal is in the branch that

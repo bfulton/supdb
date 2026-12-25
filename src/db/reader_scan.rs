@@ -2052,8 +2052,7 @@ impl Reader {
             fn spent(&self) -> bool {
                 self.key.is_none() && self.rank >= self.seg.blob.keys()
             }
-        }
-        impl Cur<'_> {
+
             /// The failed read of the record it stands at, its segment named.
             /// By the cursor, which the walk keeps, and not by the segment,
             /// which a scan would have to keep beside it for a failure alone.

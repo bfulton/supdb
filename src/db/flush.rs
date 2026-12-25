@@ -2684,7 +2684,11 @@ impl Db {
         self.fs().snap_added.borrow_mut().clear();
         self.fs().pending.borrow_mut().clear();
         #[cfg(debug_assertions)]
-        self.check_carried(next);
+        {
+            self.check_carried(next);
+            // As in `carry_switch`.
+            self.abandon_forms();
+        }
     }
 
     /// The state with `mem` as the live memtable.

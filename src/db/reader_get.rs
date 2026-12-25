@@ -4491,6 +4491,7 @@ impl Reader {
             *self.fs().tables.borrow_mut() = Db::tables_for(st.segs.len());
         }
     }
+
     /// PROTOTYPE: the writes since this handle last looked, from the
     /// memtable's log: the keys created since the snapshot, for filing,
     /// and every write's key, for settling into the block it landed in

@@ -121,6 +121,11 @@ fn every_wait_of_a_store_under_a_cipher_holds_nothing_of_its_cache() {
         drop(reader);
         db.close().unwrap();
         let mut db = Db::open(&dir, opts(background, one_file)).unwrap();
+        // Its form files warmed ahead of the load, whose merges end a warm
+        // of what they retire.
+        if background {
+            common::wait_for("a warm taken in", || db.zpage_counts().warm_collected > 0);
+        }
         load(&mut db, 0, 3_000);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -201,7 +206,7 @@ const ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "joins the trimmer",
-        "a_stated_memory_budget_sizes_the_plaintext_cache",
+        "a_stated_memory_budget_holds_the_plaintext_cache",
     ),
     (
         "sleeps until it is woken",
@@ -229,6 +234,7 @@ const UNREACHED: &[&str] = &[
     "joins a rewarm",
     "syncs a filesystem",
     "syncs the data file",
+    "waits for a landed table to go",
     "waits for room for a table",
 ];
 

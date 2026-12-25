@@ -521,7 +521,14 @@ impl Seg {
             KeyCheck::Never => KeyRow::Unread,
             _ => KeyRow::Verify,
         };
-        Seg::map(dir, name, opts.segment.checksums, row)?;
+        let blob = Seg::map(dir, name, opts.segment.checksums, row)?;
+        let last = blob.keys().checked_sub(1);
+        if last.is_some_and(|last| [0, last].iter().any(|&i| blob.key_at(i).is_none())) {
+            // The checksums say where, if they were not asked.
+            Seg::map(dir, name, opts.segment.checksums, KeyRow::Verify)?;
+            let why = "its first or last key does not read";
+            return Err(Seg::refused(dir, name, err(why)));
+        }
         if !Db::holds_keys_of(dir, name, Db::name_fits) {
             return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
         }
@@ -571,12 +578,13 @@ impl Seg {
         let blob = Seg::map(dir, name, verify, row)?;
         let file_len = crate::bytes::Bytes::len(blob.source());
         // A plain segment opened while a fill stands, or by a store that
-        // gives no advice, keeps the kernel's default, which reads around a fault; a
-        // paged mapping's envelope is opened advised for reads far
+        // gives no advice, keeps the kernel's default, which reads around a
+        // fault; a paged mapping's envelope is opened advised for reads far
         // apart (`pager::Back::open`), so it is given the default here
         // (`Bytes::advise_default`, nothing for a mapped file), and kept
         // for the envelope where a seal's segment is opened before it
-        // has one (`pager::Paged::advise`). The open's own walks of the key section -- an ordered
+        // has one (`pager::Paged::advise`). The open's own walks of the key
+        // section -- an ordered
         // index's rebuild, a level-0 piece's walk for its facts -- read it
         // in order, and are read around a fault whatever the advice
         // (`Seg::read_around`).

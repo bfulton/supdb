@@ -1699,6 +1699,9 @@ fn the_default_is_the_controller_and_an_off_store_makes_nothing() {
     let mut db = Db::create(&dir, off()).unwrap();
     let model = ordered_load(&mut db, 3000, 0x0FF);
     db.zpages_settle().unwrap();
+    // Landed, where the flush answered ahead of it: a scan of the table
+    // walks no segment.
+    db.settle().unwrap();
     let keys: Vec<Vec<u8>> = model.keys().step_by(3).cloned().collect();
     check(&db, &model, &keys, "off");
     check_scan(&db, &model, "off");

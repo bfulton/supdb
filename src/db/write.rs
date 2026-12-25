@@ -277,7 +277,12 @@ impl Db {
         self.fs().log_seen.set(0);
         self.note_over(st);
         #[cfg(debug_assertions)]
-        self.check_carried(st);
+        {
+            self.check_carried(st);
+            // The check walks bounds, whose rests may give up the forms of a
+            // store under a cipher (`writer_rest`).
+            self.abandon_forms();
+        }
     }
 
     /// The names of a store held to the numbers one counts to
@@ -2460,7 +2465,12 @@ impl Db {
             // a publish makes nothing due that a scan has not.
             let (readable, sealed) = self.seal_due();
             if readable || sealed {
-                tail!(self.with_maint(|m| m.collect_seal()));
+                tail!(self.with_maint(|m| loop {
+                    match m.collect_seal() {
+                        Ok(true) => {}
+                        r => break r.map(|_| ()),
+                    }
+                }));
             }
             // The merge a flush handed to the background, published at the
             // first commit after it finishes, and before the maintenance for

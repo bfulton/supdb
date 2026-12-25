@@ -133,6 +133,10 @@ pub(super) const SEAL_HOLD_IDLE: u16 = 128;
 /// A seal's thread held with its segments in place under their names and
 /// none of them synced or told of (`Db::hold_seal_sync`).
 pub(super) const SEAL_HOLD_SYNC: u16 = 256;
+/// The segment work held ahead of the slot that names a seal's segments, its
+/// thread returned (`Db::hold_landing_slot`).
+#[cfg(feature = "testing")]
+pub(super) const SEAL_HOLD_SLOT: u16 = 512;
 
 /// A test's holds on the merge (`Shared::merge_hold`): the merge thread
 /// held before it returns its outputs; a planned merge made to wait for the
