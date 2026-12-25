@@ -1929,6 +1929,9 @@ impl Db {
             Ok(next)
         };
         let mut log_ended = false;
+        // The files no walk has read a header of, whose first sector may be
+        // lost (`wal_set_aside`).
+        let mut unread: Vec<u64> = Vec::new();
         // What the page headers of every log file listed say was on the
         // device, the files past where the log may end included: read as
         // each file is replayed, through the replay's own view of it
@@ -2050,9 +2053,13 @@ impl Db {
             from = next;
             valid_len = valid;
             replay_log_bytes += valid;
+            if valid == 0 {
+                unread.push(id);
+            }
             if ended {
                 live_wal = i;
                 wal_later.extend_from_slice(&wal_ids[i + 1..]);
+                unread.extend_from_slice(&wal_later);
                 log_ended = true;
                 // The files past where the log ended, which no replay
                 // reads: their headers by a view of their own.
@@ -2162,8 +2169,8 @@ impl Db {
         }
         // After the replay, whose refusals leave every file as found, and
         // before anything below cuts a file or removes one: every log file
-        // listed, the ones past where the log ended included.
-        let set_aside = wal_set_aside(dir, &wal_ids)?;
+        // no header was read of, the ones past where the log ended included.
+        let set_aside = wal_set_aside(dir, &unread)?;
         wal_ids.truncate(live_wal + 1);
         // The older files whose frames replay applied are loose, as a
         // rotation that left them unsynced would have left them, unless

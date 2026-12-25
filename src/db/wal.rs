@@ -1306,8 +1306,7 @@ pub(super) fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
     for &id in ids {
         let path = Db::wal_path(dir, id);
         // The sector first, and the megabytes behind it only where it is
-        // lost: every open passes here, and read whole at each the logs a
-        // killed store left took a seventh of its open's time.
+        // lost.
         let Ok(mut f) = vault::open(&path) else {
             continue;
         };
