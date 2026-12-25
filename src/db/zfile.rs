@@ -2580,18 +2580,17 @@ fn put_verify_buf(b: GroupBuf) {
 /// The pages one ask of a scan names at most, half a mebibyte, and the pages
 /// still ahead of its walk at which it asks for the next (`ZAsk`), so that
 /// what is asked for is on its way while the walk goes through what was
-/// asked for before it. Where a longer ask reads long scans no faster
-/// (`docs/measurements.md`, "Out of core").
+/// asked for before it (`docs/measurements.md`, "A scan asks for its
+/// pages").
 const ZASK_PAGES: u32 = 128;
 const ZASK_LEAD: u32 = 64;
 /// The pages a handle's scans go between two looks at whether what one is
 /// about to read is in memory (`ZFile::ask_pays`), in the mean
 /// (`ZMemo::ask_rest`), and the looks its asks stand for after one that
-/// found two pages or more out of it. A look is a call into the kernel, of
-/// a thousandth part of a walk of that many pages in memory. An ask that
-/// finds its pages there costs a scan of three pages a twentieth of its time
-/// and a long one a fiftieth, and a second page brought in with the first
-/// saves what sixty-four asks of thirty pages cost.
+/// found two pages or more out of it. An ask that finds its pages there is
+/// a call into the kernel for nothing, some hundredths of a scan's time (the
+/// same section), and a second page brought in with the first saves a wait
+/// for the device, which is many such asks.
 const ZASK_LOOK: u32 = 256;
 const ZASK_PAID: u32 = 64;
 
@@ -3653,12 +3652,11 @@ pub(super) struct ZFile {
     /// The file, mapped. Advised `MADV_RANDOM` at attach whenever the store
     /// advises its mappings at all (`ReadAdvice` other than `Normal`), and
     /// then left alone, as the ordered companion's mapping is, whatever
-    /// mode the store is in at that moment or later: only point reads and
-    /// counts read a form file -- the scans of a covered partition are walked
-    /// raw -- and a point read is random in every phase of the store, so
+    /// mode the store is in at that moment or later: a point read is random
+    /// in every phase of the store, and a scan asks for its own pages where
+    /// they are out of memory (`ZFile::ask_first`, `ZFile::ask_next`), so
     /// `Reader::advise`, which follows the workload over the segments, does
-    /// not walk this. The stage that makes scans read form files is the one
-    /// to decide what their advice is in a scan phase.
+    /// not walk this.
     map: MmapBytes,
     /// The file, open, for the advice a mapping cannot give: the clean
     /// pages of a form file a re-code took out of service dropped from the

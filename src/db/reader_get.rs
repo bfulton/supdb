@@ -311,9 +311,9 @@ impl Reader {
         self.set_advice_random(random);
         // Segments only. A segment's pages are walked in whichever way the
         // workload is walking them, so the advice follows the phase; the
-        // ordered companion is reached only by a binary search and a
-        // form file only by point reads and counts, and both are left on
-        // `MADV_RANDOM` in both.
+        // ordered companion is reached only by a binary search, and a scan
+        // of a form file asks for its own pages (`ZFile::ask_first`), so
+        // both are left on `MADV_RANDOM` in both.
         for s in self.segs() {
             if random {
                 s.blob.advise_random();
@@ -453,9 +453,9 @@ impl Reader {
     /// The form file is the other mapping the advice policy can miss, and the
     /// ordered companion's rule is its own: `advise`'s walk is the segments',
     /// so a form file is advised once, at attach, and not by the mode the store
-    /// is in at that moment -- only point reads and counts reach it, and
-    /// they are random in both phases. Every form file of a store that advises
-    /// its mappings is random, then, and none of one that does not
+    /// is in at that moment -- a point read of it is random in both phases,
+    /// and a scan asks for its own pages. Every form file of a store that
+    /// advises its mappings is random, then, and none of one that does not
     /// (`ReadAdvice::Normal`). A check needs to be able to ask, as
     /// `ords_advised` lets it ask of the companions, and the kernel's own
     /// answer is the mapping's `VmFlags`.

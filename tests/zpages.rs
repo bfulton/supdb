@@ -5108,8 +5108,8 @@ fn advised(dir: &Path, suffix: &str) -> Vec<bool> {
 #[test]
 fn a_form_file_is_advised_random_whatever_mode_the_store_was_in_when_it_was_attached() {
     // Under the default advice the store's mappings are random after a point
-    // read and normal after a scan. A form file is read by point reads and
-    // counts alone -- the scans of a covered partition are walked raw -- so
+    // read and normal after a scan. A form file's point reads are random in
+    // both, and its scans ask for their own pages, so
     // it is advised random at attach and left there, as the ordered
     // companion is; advised as the store found it, a form file made after a
     // scan sat on the kernel's default readahead for as long as it lived,

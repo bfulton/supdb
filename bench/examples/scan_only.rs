@@ -1,15 +1,17 @@
 //! The suite's ordered load and its sync on one arm, then the scan pass
 //! alone -- `size / 100` scans of a hundred entries from uniform starts, the
 //! row's count at the rung -- timed in ten windows, twice with a second
-//! between, as `read_only` times the point reads. For a count of the
+//! between, as `read_only` times the point reads: `scan_only ARM SIZE REPS
+//! MODE [LEN [BOUND]]`, for scans of another length and under a memory
+//! bound in bytes, neither of which a row's scan pass has. For a count of the
 //! compact form's walk against the raw form's: `valgrind --tool=callgrind
 //! --collect-atstart=no --toggle-collect='<supdb_bench::engines::Supdb as
 //! supdb_bench::engines::Engine>::range'` over one arm and then the other.
 use std::time::{Duration, Instant};
+use supdb_bench::bound::Bound;
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::workload::{db_key_into, KeyDist, KeyGen, Payload, Rng};
 
-const SCAN_LEN: usize = 100;
 fn get(c: &[(&'static str, f64)], n: &str) -> f64 {
     c.iter().find(|(m, _)| *m == n).map_or(0.0, |x| x.1)
 }
@@ -56,26 +58,27 @@ fn usage() -> [u64; 6] {
     ]
 }
 
-fn pass(e: &mut dyn engines::Engine, size: u64, kb: &mut [u8; 16]) -> (f64, Vec<f64>, [u64; 6]) {
+fn pass(
+    e: &mut dyn engines::Engine,
+    size: u64,
+    len: usize,
+    kb: &mut [u8; 16],
+) -> (f64, Vec<f64>, [u64; 6]) {
     let u0 = usage();
-    // Starts below the top by a scan's length, so every scan walks a
-    // hundred loaded keys, as the suite's pass has it.
-    let mut g = KeyGen::new(
-        KeyDist::Uniform,
-        size.saturating_sub(SCAN_LEN as u64).max(1),
-        7,
-    );
+    // Starts below the top by a scan's length, so every scan walks as many
+    // loaded keys as it asks for, as the suite's pass has it.
+    let mut g = KeyGen::new(KeyDist::Uniform, size.saturating_sub(len as u64).max(1), 7);
     let windows = 10u64;
-    let per = (size / SCAN_LEN as u64 / windows).max(1);
+    let per = (size / len as u64 / windows).max(1);
     let mut rates = Vec::new();
     let t = Instant::now();
     for _ in 0..windows {
         let tw = Instant::now();
         for _ in 0..per {
             db_key_into(g.next(), kb);
-            e.range(kb, SCAN_LEN).unwrap();
+            e.range(kb, len).unwrap();
         }
-        rates.push(per as f64 / tw.elapsed().as_secs_f64() / 1e3);
+        rates.push(per as f64 / tw.elapsed().as_secs_f64());
     }
     let secs = t.elapsed().as_secs_f64();
     let u1 = usage();
@@ -83,7 +86,7 @@ fn pass(e: &mut dyn engines::Engine, size: u64, kb: &mut [u8; 16]) -> (f64, Vec<
     for i in 0..6 {
         d[i] = u1[i].saturating_sub(u0[i]);
     }
-    ((per * windows) as f64 / secs / 1e3, rates, d)
+    ((per * windows) as f64 / secs, rates, d)
 }
 
 fn fmt_usage(u: &[u64; 6]) -> String {
@@ -103,6 +106,18 @@ fn main() {
     // `spin` a second on this thread, or `none`.
     let mode = args.get(4).cloned().unwrap_or("c-sleep".into());
     let (counters_between, wait) = mode.split_once('-').unwrap_or(("c", "sleep"));
+    let len: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(100);
+    // Under a bound, this again in a process of its own, in a group with the
+    // limit on it, as the suite's passes run.
+    if let Some(bytes) = args.get(6).and_then(|s| s.parse().ok()) {
+        let bound = Bound::enter(bytes).unwrap();
+        let group = bound.pass(1).unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(&args[1..6]);
+        group.join_before_exec(&mut cmd);
+        assert!(cmd.status().unwrap().success());
+        return;
+    }
     let payload = Payload::new(100, 0.5, 0xE1);
     let root = std::env::temp_dir().join(format!("supdb-scanonly-{}", std::process::id()));
     let mut kb = [0u8; 16];
@@ -125,7 +140,7 @@ fn main() {
         e.sync().unwrap();
         let load_ms = tl.elapsed().as_secs_f64() * 1e3;
         let c0 = e.counters();
-        let (r1, w1, u1) = pass(e.as_mut(), size, &mut kb);
+        let (r1, w1, u1) = pass(e.as_mut(), size, len, &mut kb);
         if counters_between == "c" {
             let _ = e.counters();
         }
@@ -143,20 +158,20 @@ fn main() {
             }
             _ => {}
         }
-        let (r2, w2, u2) = pass(e.as_mut(), size, &mut kb);
+        let (r2, w2, u2) = pass(e.as_mut(), size, len, &mut kb);
         let c3 = e.counters();
         let f = |w: &[f64]| {
             w.iter()
-                .map(|x| format!("{x:.2}"))
+                .map(|x| format!("{x:.1}"))
                 .collect::<Vec<_>>()
                 .join(" ")
         };
         println!(
-            "rep {rep} {arm} {size} {mode}: load {load_ms:.0}ms  after sync: {}",
+            "rep {rep} {arm} {size} {mode} {len}: load {load_ms:.0}ms  after sync: {}",
             shape(&c0)
         );
-        println!("  pass 1 {r1:.2}k scans/s [{}]  {}", f(&w1), fmt_usage(&u1));
-        println!("  pass 2 {r2:.2}k scans/s [{}]  {}", f(&w2), fmt_usage(&u2));
+        println!("  pass 1 {r1:.1} scans/s [{}]  {}", f(&w1), fmt_usage(&u1));
+        println!("  pass 2 {r2:.1} scans/s [{}]  {}", f(&w2), fmt_usage(&u2));
         println!("  after: {}", shape(&c3));
         drop(e);
         let _ = std::fs::remove_dir_all(&dir);

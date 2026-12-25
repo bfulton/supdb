@@ -1189,7 +1189,7 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
         settle_quiet: vary && settle_quiet,
         // A generator of its own, as `stride`'s, so that no draw moves.
         flush_partitions: !(vary && Rng::new(rng.0 ^ 0x5791_DE57_0000_0003).chance(25)),
-        scan_asks: (vary || zpages_forced()) && Rng::new(rng.0 ^ 0x5791_DE57_0000_0004).chance(25),
+        scan_asks: (vary || zpages_forced()) && Rng::new(rng.0 ^ 0x5791_DE57_0000_0005).chance(25),
         merge_cut: (vary && cut_low).then(|| [300, 2 << 10, 16 << 10, 40 << 10][cut_pick]),
         stride,
         more,
