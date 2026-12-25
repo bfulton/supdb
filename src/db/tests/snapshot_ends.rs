@@ -140,6 +140,7 @@ fn fill(db: &mut Db, round: u8) {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    db.shared.await_owed_landing();
 }
 
 /// Every key read by a scan with the one round's value.
@@ -580,9 +581,6 @@ fn a_landings_live_table_is_stamped() {
 fn a_snapshots_scans_look_at_what_is_replaced_in_place_and_keep_its_end() {
     let (dir, mut db) = fixture("ends-scan", Options::default());
     fill(&mut db, 1);
-    // A flush may answer before its partition is one a read sees, and a
-    // form is a partition's.
-    db.settle().unwrap();
     sees(&db, 1);
     db.put(&5u32.to_be_bytes(), &[1; 100]);
     db.commit().unwrap();
@@ -2078,6 +2076,7 @@ fn a_form_the_writer_alone_holds_is_no_others_to_keep() {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    db.shared.await_owed_landing();
     sees_all(&db);
     for i in (0..4000u32).step_by(7) {
         db.put(&i.to_be_bytes(), &[2; 100]);

@@ -98,6 +98,7 @@ fn a_forked_child_frees_nothing_its_parent_had_replaced() {
     db.flush().unwrap();
     write(&mut db);
     db.flush().unwrap();
+    db.shared.await_owed_landing();
     assert!(
         db.shared.retired.len.load(super::AtomicOrdering::Relaxed) > 0,
         "premise: a state replaced and held"

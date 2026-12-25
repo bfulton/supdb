@@ -24,6 +24,7 @@ fn land(db: &mut Db, times: usize) {
         db.put(format!("k{:04}", n % 16).as_bytes(), b"v");
         db.commit().unwrap();
         db.flush().unwrap();
+        db.shared.await_owed_landing();
     }
 }
 

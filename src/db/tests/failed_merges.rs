@@ -451,6 +451,7 @@ fn a_form_read_past_its_line_over_a_damaged_block_is_converted_once() {
     let mut model = Model::new();
     write(&mut db, &mut model, 0..2000, 0);
     db.flush().unwrap();
+    db.shared.await_owed_landing();
     let last = live(&db).pop().unwrap();
     drop(db);
     damage(&d, &last);
@@ -520,6 +521,7 @@ fn a_settle_over_a_damaged_block_leaves_the_form_it_would_copy() {
     let mut model = Model::new();
     write(&mut db, &mut model, 0..2000, 0);
     db.flush().unwrap();
+    db.shared.await_owed_landing();
     let last = live(&db).pop().unwrap();
     drop(db);
     damage(&d, &last);
@@ -663,6 +665,7 @@ fn blocks_of_a_partition(d: &Path, model: &mut Model, ahead: bool) -> (Db, u32) 
     let mut db = Db::create(d, blocks_opts(ahead)).unwrap();
     write(&mut db, model, 0..2000, 0);
     db.flush().unwrap();
+    db.shared.await_owed_landing();
     let lo = 2 * CACHE_BLOCK as u32;
     let _op = db.op();
     let keys = db.segs()[0].blob.keys();
@@ -946,6 +949,7 @@ fn what_the_builder_ahead_cannot_build_ends_no_other() {
         }
         write(&mut db, &mut model, 0..2000, 0);
         db.flush().unwrap();
+        db.shared.await_owed_landing();
         let next = lo + CACHE_BLOCK as u32 + 5;
         for k in (lo..lo + 40).chain([next, far]) {
             db.put(&key(k), b"later");

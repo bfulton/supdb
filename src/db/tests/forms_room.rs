@@ -23,6 +23,7 @@ fn store(name: &str) -> (PathBuf, Db) {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    db.shared.await_owed_landing();
     (d, db)
 }
 
