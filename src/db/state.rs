@@ -2141,7 +2141,7 @@ pub(super) fn trim_free_memory(shared: &Shared, stride: usize, of: TrimFor) {
         }
     }
     let read = || {
-        let (mut r, pool) = with_most_of(|| shared.pool_resident(), heap::resident)?;
+        let (mut r, pool) = with_most_of(|| shared.pool_paged(), heap::resident)?;
         r.anon = r.anon.saturating_sub(pool);
         Some((r, shared.heap_forms(), std::time::Instant::now()))
     };
@@ -3553,15 +3553,15 @@ impl Shared {
             + self.retired_forms.bytes.load(AtomicOrdering::Relaxed)
     }
 
-    /// The bytes of the forms' pool that are resident, which are the kernel's
-    /// to give back and no trim's.
-    fn pool_resident(&self) -> usize {
-        self.own().formed().map_or(0, |p| p.resident_bytes())
+    /// The bytes of the forms' pool that may be resident, which no trim gives
+    /// back (`FormPool::paged_bytes`).
+    fn pool_paged(&self) -> usize {
+        self.own().formed().map_or(0, |p| p.paged_bytes())
     }
 
     /// The process's anonymous bytes resident, less the forms' pool's.
     pub(super) fn resident_anon(&self) -> Option<usize> {
-        let (anon, pool) = with_most_of(|| self.pool_resident(), heap::resident_anon)?;
+        let (anon, pool) = with_most_of(|| self.pool_paged(), heap::resident_anon)?;
         Some(anon.saturating_sub(pool))
     }
 

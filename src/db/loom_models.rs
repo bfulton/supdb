@@ -834,10 +834,10 @@ fn a_forms_block_is_one_hands_at_a_time() {
         let class = Arc::new(Class::new());
         let cell = Arc::new(UnsafeCell::new(0u32));
         class.grow(std::iter::once(8), 1);
-        let had = class.take().expect("the one block");
+        let (had, _) = class.take().expect("the one block");
         let (c, w) = (class.clone(), cell.clone());
         let builder = loom::thread::spawn(move || {
-            if let Some(p) = c.take() {
+            if let Some((p, _)) = c.take() {
                 w.with_mut(|v| unsafe { *v += 1 });
                 c.put(p);
             }
@@ -845,14 +845,17 @@ fn a_forms_block_is_one_hands_at_a_time() {
         let (c, w) = (class.clone(), cell.clone());
         let looker = loom::thread::spawn(move || {
             let idle = c.all();
-            c.give(8, idle, |_, _| w.with_mut(|v| unsafe { *v = 0 }));
+            c.give(8, idle, |_, _| {
+                w.with_mut(|v| unsafe { *v = 0 });
+                true
+            });
         });
         // The reader's sweep: the form's last bytes, then its drop.
         cell.with_mut(|v| unsafe { *v += 1 });
         class.put(had);
         builder.join().unwrap();
         looker.join().unwrap();
-        assert_eq!(class.take(), Some(had), "the block lost");
+        assert_eq!(class.take().map(|b| b.0), Some(had), "the block lost");
         assert_eq!(class.take(), None, "the block twice");
     });
 }

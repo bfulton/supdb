@@ -221,6 +221,7 @@ fn what_the_pool_gave_back_is_no_memory_about_to_come() {
     const MB: usize = 1 << 20;
     let pool = Some(FormPool::new());
     let before = blocks::coming_bytes();
+    let resident = blocks::mapped_resident_bytes();
     let held: Vec<_> = (0..256)
         .map(|_| {
             let mut b = FormBuf::<u8>::with_capacity(256 << 10, &pool);
@@ -228,14 +229,73 @@ fn what_the_pool_gave_back_is_no_memory_about_to_come() {
             b
         })
         .collect();
+    assert!(blocks::mapped_resident_bytes() >= resident + 64 * MB);
     drop(held);
     let p = pool.as_deref().unwrap();
     assert_eq!(p.release(), 64 * MB, "premise: given back");
+    assert!(blocks::mapped_resident_bytes() < resident + MB);
     assert!(p.bytes().mapped >= 64 * MB, "premise: mapped still");
     assert!(blocks::coming_bytes() < before + MB, "about to come");
     let own = FormBuf::<u8>::with_capacity(8 * MB, &pool);
     assert!(blocks::coming_bytes() >= before + 7 * MB);
+    assert_eq!(blocks::forms_paged(0), 8 * MB, "counted whole");
     drop(own);
+    drop(FormBuf::<u8>::with_capacity(256 << 10, &pool));
+    assert_eq!(blocks::forms_paged(0), 256 << 10, "premise: idle");
+    drop(pool);
+    assert_eq!(blocks::forms_paged(0), 0, "the pool's went with it");
+}
+
+/// What a store's pool counts holds what the kernel has of it through
+/// commits, scans, looks and a handle's going, under a cipher as in the
+/// clear.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn a_stores_count_of_its_forms_pages_holds_the_kernels() {
+    let clear = [Encryption::default()];
+    #[cfg(feature = "cipher")]
+    let clear = [
+        clear[0].clone(),
+        Encryption::Cipher(vault::tests::cipher(11)),
+    ];
+    for (i, encryption) in clear.into_iter().enumerate() {
+        let d = std::env::temp_dir().join(format!("supdb-next-paged-{i}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let opts = Options {
+            upkeep: Upkeep::Inline,
+            zpages: ZPages::Off,
+            scan_cache_bytes: 64 << 20,
+            encryption,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        write(&mut db, 0);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let mut most = 0;
+        let mut h = Some(db.reader().unwrap());
+        for round in 1..9 {
+            write(&mut db, round);
+            db.scan(b"", KEYS as usize, |_, _| ()).unwrap();
+            if let Some(h) = &h {
+                h.scan(b"", KEYS as usize, |_, _| ()).unwrap();
+            }
+            db.settle().unwrap();
+            let pool = db.shared.own().formed().expect("forms were built");
+            if round == 5 {
+                drop(h.take());
+            }
+            if round % 3 == 0 {
+                pool.release();
+            }
+            let (has, counted) = (pool.resident_bytes(), pool.paged_bytes());
+            assert!(counted >= has, "round {round}: {counted} of {has}");
+            most = most.max(has);
+        }
+        assert!(most > 0, "premise: of the pool's blocks");
+        drop((h, db));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// The readings of the process that a trim and the segment work take leave out

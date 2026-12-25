@@ -161,10 +161,10 @@ pub(crate) fn big_maps() -> Vec<(&'static str, usize)> {
         .collect()
 }
 
-/// The mapped blocks alive, each by its address and length, for the
-/// resident count and the census by length (`by_length`). A block comes
-/// and goes once per megabytes written, or a form longer than its pool's
-/// blocks is made, each a system call or two beside which the lock is short.
+/// The mapped blocks alive but the forms' (`LENT`), each by its address and
+/// length, for the resident count and the census by length (`by_length`). A
+/// block comes and goes once per megabytes written, each a system call or two
+/// beside which the lock is short.
 static LIVE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 pub(crate) fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
@@ -179,7 +179,7 @@ pub(crate) fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
 pub(crate) struct Live {
     _refused: std::sync::MutexGuard<'static, Vec<(usize, usize)>>,
     _live: std::sync::MutexGuard<'static, Vec<(usize, usize)>>,
-    _lent: std::sync::MutexGuard<'static, Vec<usize>>,
+    _lent: std::sync::MutexGuard<'static, Vec<Lent>>,
 }
 
 pub(crate) fn hold_live() -> Live {
@@ -260,7 +260,8 @@ pub(crate) type LengthCount = (usize, usize, usize, usize);
 /// it where the kernel cannot be asked.
 pub(crate) fn by_length() -> Vec<LengthCount> {
     let idle = idle_blocks();
-    let blocks: Vec<(usize, usize)> = live().clone();
+    let mut blocks: Vec<(usize, usize)> = live().clone();
+    blocks.extend(lent().iter().map(|m| (m.at, m.len)));
     let mut by: std::collections::BTreeMap<usize, (usize, usize, usize)> = Default::default();
     for (p, len) in blocks {
         let e = by.entry(len).or_default();
@@ -296,33 +297,60 @@ pub(crate) fn mapped_bytes() -> usize {
 }
 
 /// The bytes of the mapped blocks alive that the kernel has resident, in
-/// whole pages, read from the kernel for each block (`resident_of`): what
-/// the resident count beyond the allocator's use takes out, since these
-/// are anonymous bytes the allocator knows nothing of. A block that goes
-/// between the listing and its read counts nothing.
+/// whole pages: what the resident count beyond the allocator's use takes
+/// out, since these are anonymous bytes the allocator knows nothing of. Read
+/// from the kernel for each block (`resident_of`), but the forms', which are
+/// as many as the caches hold and are counted (`forms_paged`). A block that
+/// goes between the listing and its read counts nothing.
 #[cfg(target_os = "linux")]
 pub(crate) fn mapped_resident_bytes() -> usize {
     let blocks: Vec<(usize, usize)> = live().clone();
-    blocks
-        .iter()
-        .map(|&(p, len)| resident_of(p as *mut u8, len))
-        .sum()
+    let read = |&(p, len): &(usize, usize)| resident_of(p as *mut u8, len);
+    let read: usize = blocks.iter().map(read).sum();
+    read + forms_paged(0)
 }
 
-/// The mappings the forms' pools cut their blocks from (`alloc_lent`), by
-/// address: a pool holds one until it goes, and the pages of what nobody
-/// has of it are the kernel's meanwhile.
-static LENT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// The bytes of the forms' pools that may be resident, process-wide.
+static FORMS_PAGED: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn lent() -> std::sync::MutexGuard<'static, Vec<usize>> {
+/// So many bytes more of a forms' pool with pages, or fewer; answers what
+/// there were.
+pub(crate) fn forms_paged(bytes: isize) -> usize {
+    FORMS_PAGED.fetch_add(bytes as usize, Ordering::Relaxed)
+}
+
+/// A mapping of a forms' pool's, by address and length: a buffer's own where
+/// `buffer`, and one blocks are cut from where not.
+pub(crate) struct Lent {
+    at: usize,
+    len: usize,
+    #[cfg_attr(not(any(feature = "cipher", test)), allow(dead_code))] // `coming_bytes` alone asks
+    buffer: bool,
+}
+
+/// The forms' pools' mappings alive (`alloc_lent`), in place of `LIVE`: as
+/// many as the caches hold, and counted by what may be resident of them
+/// (`FORMS_PAGED`).
+static LENT: Mutex<Vec<Lent>> = Mutex::new(Vec::new());
+
+pub(crate) fn lent() -> std::sync::MutexGuard<'static, Vec<Lent>> {
     LENT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A mapping of `len` bytes for a forms' pool, freed by `free_lent`.
-pub(crate) fn alloc_lent(len: usize) -> std::io::Result<*mut u8> {
+/// A mapping of `len` bytes for a forms' pool, freed by `free_lent`: for one
+/// buffer, or to cut blocks from. A block of the latter's is counted by its
+/// own pages, so no page past it is to come with them.
+pub(crate) fn alloc_lent(len: usize, buffer: bool) -> std::io::Result<*mut u8> {
     debug_assert!(maps(len, true), "a pool's mapping");
-    let p = alloc(len, false, true)?;
-    lent().push(p as usize);
+    let p = mapping(len)?;
+    #[cfg(target_os = "linux")]
+    if !buffer {
+        // SAFETY: advice over the mapping just made. Not checked: a kernel
+        // without it has no larger page to give.
+        unsafe { libc::madvise(p as *mut libc::c_void, len, libc::MADV_NOHUGEPAGE) };
+    }
+    let at = p as usize;
+    lent().push(Lent { at, len, buffer });
     Ok(p)
 }
 
@@ -332,13 +360,13 @@ pub(crate) fn alloc_lent(len: usize) -> std::io::Result<*mut u8> {
 /// As `free`.
 pub(crate) unsafe fn free_lent(p: *mut u8, len: usize) {
     {
-        let mut lent = lent();
-        if let Some(i) = lent.iter().position(|&a| a == p as usize) {
-            lent.swap_remove(i);
+        let mut l = lent();
+        if let Some(i) = l.iter().rposition(|m| m.at == p as usize) {
+            l.swap_remove(i);
         }
     }
     // SAFETY: the caller's.
-    unsafe { free(p, len, true) };
+    unsafe { let_go(p, len) };
 }
 
 /// The bytes the process is about to take: those of the mapped blocks whose
@@ -350,11 +378,11 @@ pub(crate) unsafe fn free_lent(p: *mut u8, len: usize) {
     all(test, target_os = "linux", target_env = "gnu", not(supdb_emulated))
 ))]
 pub(crate) fn coming_bytes() -> usize {
-    let lent: std::collections::BTreeSet<usize> = lent().iter().copied().collect();
-    let blocks: Vec<(usize, usize)> = live().clone();
+    let mut blocks: Vec<(usize, usize)> = live().clone();
+    let of = |m: &Lent| m.buffer.then_some((m.at, m.len));
+    blocks.extend(lent().iter().filter_map(of));
     blocks
         .iter()
-        .filter(|b| !lent.contains(&b.0))
         .map(|&(p, len)| len.saturating_sub(block_resident(p, len)))
         .sum()
 }
@@ -401,15 +429,21 @@ fn maps(len: usize, mapped: bool) -> bool {
 pub(crate) fn alloc(len: usize, zeroed: bool, mapped: bool) -> std::io::Result<*mut u8> {
     assert!(len > 0, "a block of no bytes");
     if maps(len, mapped) {
-        let p = match take_refused(len) {
-            Some(p) => p,
-            None => map(len).ok_or_else(refused)?,
-        };
-        MAPPED.fetch_add(len, Ordering::Relaxed);
+        let p = mapping(len)?;
         live().push((p as usize, len));
         return Ok(p);
     }
     heap(len, zeroed)
+}
+
+/// A mapping of `len` bytes, counted and on no list yet.
+fn mapping(len: usize) -> std::io::Result<*mut u8> {
+    let p = match take_refused(len) {
+        Some(p) => p,
+        None => map(len).ok_or_else(refused)?,
+    };
+    MAPPED.fetch_add(len, Ordering::Relaxed);
+    Ok(p)
 }
 
 /// `len` bytes from the global allocator, aligned to a cache line and
@@ -567,23 +601,32 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
                 l.swap_remove(i);
             }
         }
-        // SAFETY: mapped by `map` with this length.
-        if !unsafe { unmap(p, len) } {
-            // SAFETY: the caller has done with it.
-            if !unsafe { keep_refused(p, len) } {
-                // Resident still, and so counted still.
-                live().push((p as usize, len));
-                return;
-            }
-        } else if !REFUSED_NONE.load(Ordering::Relaxed) {
-            unmap_refused();
-        }
-        MAPPED.fetch_sub(len, Ordering::Relaxed);
+        // SAFETY: the caller's.
+        unsafe { let_go(p, len) };
         return;
     }
     let layout = std::alloc::Layout::from_size_align(len, ALIGN).expect("block layout");
     // SAFETY: allocated by `alloc` with this layout.
     unsafe { std::alloc::dealloc(p, layout) };
+}
+
+/// A mapping taken off its list unmapped, or put by.
+///
+/// # Safety
+/// As `free`, of a mapping of `map`'s.
+unsafe fn let_go(p: *mut u8, len: usize) {
+    // SAFETY: mapped by `map` with this length.
+    if !unsafe { unmap(p, len) } {
+        // SAFETY: the caller has done with it.
+        if !unsafe { keep_refused(p, len) } {
+            // Resident still, and so counted still.
+            live().push((p as usize, len));
+            return;
+        }
+    } else if !REFUSED_NONE.load(Ordering::Relaxed) {
+        unmap_refused();
+    }
+    MAPPED.fetch_sub(len, Ordering::Relaxed);
 }
 
 /// The mappings freed that the kernel would not unmap, by address and
@@ -611,7 +654,7 @@ pub(crate) fn refused_ones() -> std::sync::MutexGuard<'static, Vec<(usize, usize
 unsafe fn keep_refused(p: *mut u8, len: usize) -> bool {
     // Elsewhere the advice may leave the bytes, and a new block is zeroes.
     // SAFETY: the caller's.
-    if cfg!(not(target_os = "linux")) || !unsafe { try_give_pages(p, len) } {
+    if cfg!(not(target_os = "linux")) || !unsafe { give_pages(p, len) } {
         return false;
     }
     let mut kept = refused_ones();
@@ -661,22 +704,13 @@ pub(crate) fn page_size() -> usize {
 }
 
 /// The pages of the `len` bytes at `p` given back to the kernel, and the
-/// range still mapped: fresh pages stand there at the next touch.
+/// range still mapped: fresh pages stand there at the next touch. False where
+/// the kernel left them, as of a process that locks its memory.
 ///
 /// # Safety
 /// `[p, p + len)` is whole pages inside a block mapped by `alloc`, whose
 /// bytes nobody reads or writes until this returns nor reads after it.
-pub(crate) unsafe fn give_pages(p: *mut u8, len: usize) {
-    // SAFETY: the caller's range. A refusal leaves the pages, which are
-    // counted given and cost what they did.
-    unsafe { try_give_pages(p, len) };
-}
-
-/// `give_pages`, and whether the kernel took them.
-///
-/// # Safety
-/// As `give_pages`.
-unsafe fn try_give_pages(p: *mut u8, len: usize) -> bool {
+pub(crate) unsafe fn give_pages(p: *mut u8, len: usize) -> bool {
     #[cfg(target_os = "linux")]
     let how = libc::MADV_DONTNEED;
     #[cfg(all(unix, not(target_os = "linux")))]

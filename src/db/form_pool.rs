@@ -129,12 +129,14 @@ impl Class {
         r
     }
 
-    /// A block nobody has, one with its pages where there is one.
-    pub(super) fn take(&self) -> Option<usize> {
+    /// A block nobody has, one with its pages where there is one, and
+    /// whether it has them.
+    pub(super) fn take(&self) -> Option<(usize, bool)> {
         self.with(|f| {
             let p = f.warm.pop_back();
             f.low = f.low.min(f.warm.len());
-            p.or_else(|| f.cold.pop())
+            p.map(|p| (p, true))
+                .or_else(|| f.cold.pop().map(|p| (p, false)))
         })
     }
 
@@ -194,24 +196,34 @@ impl Class {
 
     /// The pages of `idle`, blocks of `size` bytes `idle` or `all` took off
     /// the stacks, given back by `pages`, neighbours in one call of it, and
-    /// the blocks free again after. Answers their bytes.
+    /// the blocks free again after: with their pages, the first to be given
+    /// at a later look, where it says the kernel left them. Answers the bytes
+    /// it took.
     pub(super) fn give(
         &self,
         size: usize,
         mut idle: Vec<usize>,
-        mut pages: impl FnMut(usize, usize),
+        mut pages: impl FnMut(usize, usize) -> bool,
     ) -> usize {
         if idle.is_empty() {
             return 0;
         }
         idle.sort_unstable();
+        let (mut gone, mut left) = (Vec::with_capacity(idle.len()), Vec::new());
         for run in idle.chunk_by(|a, b| a + size == *b) {
-            pages(run[0], run.len() * size);
+            let to = match pages(run[0], run.len() * size) {
+                true => &mut gone,
+                false => &mut left,
+            };
+            to.extend_from_slice(run);
         }
         // The highest first, so that the lowest is the next taken.
-        idle.reverse();
-        self.with(|f| f.cold.extend_from_slice(&idle));
-        idle.len() * size
+        gone.reverse();
+        self.with(|f| {
+            f.cold.extend_from_slice(&gone);
+            left.iter().for_each(|&p| f.warm.push_front(p));
+        });
+        gone.len() * size
     }
 }
 
@@ -403,15 +415,19 @@ pub(super) struct FormPool {
     forks: u64,
     /// The bytes given back over the pool's life.
     given: AtomicU64,
-    /// The bytes of the buffers that are mappings of their own (`map`).
+    /// The bytes that may have pages: those of the blocks out or `warm`, and
+    /// of the buffers that are mappings of their own (`map`).
+    paged: Line,
+    /// The latter's alone.
     long: AtomicUsize,
-    heap: Heap,
+    /// The bytes the allocator holds of the buffers no part or block here is
+    /// of the length of.
+    heap: Line,
 }
 
-/// The bytes the allocator holds of the buffers no part or block here is of
-/// the length of, on a line of its own: every thread that makes one writes it.
+/// A count several threads write, on a line of its own.
 #[repr(align(128))]
-struct Heap(AtomicUsize);
+struct Line(AtomicUsize);
 
 impl FormPool {
     pub(super) fn new() -> Arc<FormPool> {
@@ -426,13 +442,26 @@ impl FormPool {
             page,
             forks: forked::forks_now(),
             given: AtomicU64::new(0),
+            paged: Line(AtomicUsize::new(0)),
             long: AtomicUsize::new(0),
-            heap: Heap(AtomicUsize::new(0)),
+            heap: Line(AtomicUsize::new(0)),
         })
     }
 
     fn left_to_parent(&self) -> bool {
         self.forks != forked::forks_now()
+    }
+
+    /// `bytes` about to have pages, before anybody writes one.
+    fn pages_come(&self, bytes: usize) {
+        self.paged.0.fetch_add(bytes, AtomicOrdering::Relaxed);
+        blocks::forms_paged(bytes as isize);
+    }
+
+    /// `bytes` whose pages the kernel has taken.
+    fn pages_went(&self, bytes: usize) {
+        self.paged.0.fetch_sub(bytes, AtomicOrdering::Relaxed);
+        blocks::forms_paged(-(bytes as isize));
     }
 
     /// The class of a buffer of `bytes` here: none where a block of it is
@@ -483,10 +512,13 @@ impl FormPool {
         if self.left_to_parent() {
             return None;
         }
-        let p = match self.classes[c].take() {
+        let (p, paged) = match self.classes[c].take() {
             Some(p) => p,
-            None => self.cut(c)?,
+            None => (self.cut(c)?, false),
         };
+        if !paged {
+            self.pages_come(SIZES[c]);
+        }
         NonNull::new(p as *mut u8)
     }
 
@@ -494,7 +526,7 @@ impl FormPool {
     #[cold]
     #[inline(never)]
     fn cut(&self, c: usize) -> Option<usize> {
-        let at = blocks::alloc_lent(CHUNK).ok()? as usize;
+        let at = blocks::alloc_lent(CHUNK, false).ok()? as usize;
         self.chunks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -540,8 +572,9 @@ impl FormPool {
         if self.left_to_parent() {
             return None;
         }
-        let p = NonNull::new(blocks::alloc(bytes, false, true).ok()?);
+        let p = NonNull::new(blocks::alloc_lent(bytes, true).ok()?);
         self.long.fetch_add(bytes, AtomicOrdering::Relaxed);
+        self.pages_come(bytes);
         p
     }
 
@@ -552,8 +585,9 @@ impl FormPool {
         }
         // SAFETY: mapped by `map` with this length, and its buffer has done
         // with it.
-        unsafe { blocks::free(p.as_ptr(), bytes, true) };
+        unsafe { blocks::free_lent(p.as_ptr(), bytes) };
         self.long.fetch_sub(bytes, AtomicOrdering::Relaxed);
+        self.pages_went(bytes);
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -584,6 +618,7 @@ impl FormPool {
             let pages = |p, len| unsafe { blocks::give_pages(p as *mut u8, len) };
             bytes += k.give(size, of(k, size), pages);
         }
+        self.pages_went(bytes);
         self.given.fetch_add(bytes as u64, AtomicOrdering::Relaxed);
         bytes
     }
@@ -601,26 +636,20 @@ impl FormPool {
         self.parts.iter().map(of).sum()
     }
 
-    /// The bytes of the pool the kernel has resident, asked of it for each
-    /// run of mappings that lie together. A block's length does not say it:
-    /// a buffer need not fill its block.
-    #[cfg(target_os = "linux")]
-    pub(super) fn resident_bytes(&self) -> usize {
-        let mut at = {
-            let chunks = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-            chunks.clone()
-        };
-        at.sort_unstable();
-        at.chunk_by(|a, b| a + CHUNK == *b)
-            .map(|run| blocks::resident_of(run[0] as *mut u8, run.len() * CHUNK))
-            .sum()
+    /// The bytes of the pool's buffers and blocks that may be resident: a
+    /// count, and no walk of them. A page nobody has written of a block out
+    /// is in it, and pages about to go or to come are, so it is over what the
+    /// kernel has and never under it.
+    pub(super) fn paged_bytes(&self) -> usize {
+        self.paged.0.load(AtomicOrdering::Relaxed)
     }
 
-    /// Where the kernel cannot be asked, every mapped byte, as
-    /// `blocks::mapped_resident_bytes` answers.
-    #[cfg(not(target_os = "linux"))]
+    /// Those of its blocks that the kernel says are.
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn resident_bytes(&self) -> usize {
-        self.bytes().mapped
+        let chunks = self.chunks.lock().unwrap();
+        let of = |&p: &usize| blocks::resident_of(p as *mut u8, CHUNK);
+        chunks.iter().map(of).sum()
     }
 
     pub(super) fn bytes(&self) -> PoolBytes {
@@ -661,6 +690,7 @@ impl Drop for FormPool {
             // would hold the pool.
             unsafe { blocks::free_lent(at as *mut u8, CHUNK) };
         }
+        blocks::forms_paged(-(self.paged_bytes() as isize));
     }
 }
 
@@ -1039,15 +1069,6 @@ mod tests {
         out
     }
 
-    #[cfg(target_os = "linux")]
-    fn resident(pool: &FormPool) -> usize {
-        let chunks = pool.chunks.lock().unwrap();
-        chunks
-            .iter()
-            .map(|&p| super::blocks::resident_of(p as *mut u8, CHUNK))
-            .sum()
-    }
-
     /// What nobody asks for goes back a part a look, from the third look on,
     /// the blocks in use and those asked for between the looks left alone;
     /// and the kernel has the pages.
@@ -1086,9 +1107,13 @@ mod tests {
         busy();
         assert_eq!(p.look(), 0);
         assert_eq!(p.idle_bytes(), 10 * SIZE);
-        assert_eq!(resident(p), 20 * SIZE);
+        assert_eq!(
+            (p.resident_bytes(), p.paged_bytes()),
+            (20 * SIZE, 20 * SIZE)
+        );
         assert_eq!(p.release(), 10 * SIZE);
-        assert_eq!((p.idle_bytes(), resident(p)), (0, 10 * SIZE));
+        assert_eq!((p.idle_bytes(), p.resident_bytes()), (0, 10 * SIZE));
+        assert_eq!(p.paged_bytes(), 10 * SIZE);
         assert_eq!(p.given(), (n * SIZE) as u64);
         assert!(kept.iter().all(|b| b.iter().all(|&x| x == 1)));
         // They are blocks again, and no mapping is made for as many.
@@ -1100,6 +1125,93 @@ mod tests {
         assert_eq!(p.heap_bytes(), 0, "a part");
         small.reserve_exact(4 << 10);
         assert_eq!((p.heap_bytes(), p.slack_bytes()), (0, 0));
+    }
+
+    /// What the pool counts as having pages is never under what the kernel
+    /// has of it, through buffers of every length made, written or not, and
+    /// dropped in any order, with looks among them; and it is what lies idle
+    /// once they are gone, and nothing once that is given back.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn the_count_of_what_has_pages_is_never_under_the_kernels() {
+        let pool = Some(FormPool::new());
+        let p = pool.as_deref().unwrap();
+        if !SIZES[0].is_multiple_of(p.page) {
+            return;
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
+        let mut all: Vec<FormBuf<u8>> = Vec::new();
+        let (mut gave, mut long) = (0, 0);
+        for i in 0..3000 {
+            let n = next(&mut seed);
+            let size = match n % 8 {
+                0 => (257 << 10) + n / 8 % (512 << 10),
+                1..=3 => 1 + n / 8 % (6 << 10),
+                _ => (6 << 10) + n / 8 % (250 << 10),
+            };
+            let mut b = FormBuf::with_capacity(size, &pool);
+            if n / 64 % 4 > 0 {
+                b.extend_from_slice(&vec![1; size]);
+            }
+            all.push(b);
+            while all.len() > 200 + 150 * (i / 500 % 2) {
+                all.swap_remove(next(&mut seed) % all.len());
+            }
+            match i % 100 {
+                20 | 50 => gave += p.look(),
+                80 => gave += p.release(),
+                99 => {
+                    let own = |b: &&FormBuf<u8>| b.capacity() > SIZES[SIZES.len() - 1];
+                    let of =
+                        |b: &FormBuf<u8>| blocks::resident_of(b.as_ptr() as *mut u8, b.capacity());
+                    let has: usize = all.iter().filter(own).map(of).sum();
+                    long += has;
+                    let has = has + p.resident_bytes();
+                    assert!(p.paged_bytes() >= has, "{} of {has}", p.paged_bytes());
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            gave > 0 && long > 0,
+            "premise: {gave} given, {long} by themselves"
+        );
+        drop(all);
+        assert_eq!(p.paged_bytes(), p.idle_bytes());
+        p.release();
+        assert_eq!((p.paged_bytes(), p.resident_bytes()), (0, 0));
+    }
+
+    /// Pages the kernel will not take back stay the block's, counted and idle,
+    /// until a look at which it does.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn blocks_whose_pages_the_kernel_leaves_are_idle_with_them() {
+        let pool = Some(FormPool::new());
+        let p = pool.as_deref().unwrap();
+        if !SIZES[0].is_multiple_of(p.page) {
+            return;
+        }
+        const SIZE: usize = 64 << 10;
+        drop(blocks(&pool, CHUNK / SIZE, SIZE));
+        let locked = p.chunks.lock().unwrap()[0] as *const libc::c_void;
+        // SAFETY: a mapping of the pool's, all of it written.
+        if unsafe { libc::mlock(locked, CHUNK) } != 0 {
+            eprintln!("skipped: no leave to lock a mapping");
+            return;
+        }
+        for _ in 0..2 {
+            p.release();
+            assert_eq!((p.given(), p.idle_bytes()), (0, CHUNK));
+            assert_eq!((p.paged_bytes(), p.resident_bytes()), (CHUNK, CHUNK));
+        }
+        let again = blocks(&pool, CHUNK / SIZE, SIZE);
+        assert_eq!(p.paged_bytes(), CHUNK, "the ones with pages first");
+        drop(again);
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::munlock(locked, CHUNK) }, 0);
+        assert_eq!(p.release(), CHUNK);
+        assert_eq!((p.paged_bytes(), p.resident_bytes()), (0, 0));
     }
 
     /// Where a slab would be less than a page a small buffer is the
@@ -1202,6 +1314,6 @@ mod tests {
         p.put(c, block.cast());
         p.put_part(0, block.cast());
         drop((holds, small));
-        assert_eq!(p.idle_bytes(), 0);
+        assert_eq!((p.idle_bytes(), p.paged_bytes()), (0, 0));
     }
 }
