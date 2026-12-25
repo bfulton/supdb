@@ -1450,16 +1450,24 @@ macro_rules! walk_fixed {
             let Ok(h) = <&[u8; 4]>::try_from(h) else {
                 break;
             };
-            let klen = u16::from_le_bytes([h[0], h[1]]) as usize;
-            let n = u16::from_le_bytes([h[2], h[3]]);
+            // The key's length and the count out of one load.
+            let h = u32::from_le_bytes(*h);
+            let klen = (h & 0xffff) as usize;
+            let n = (h >> 16) as u16;
             let key_at = $off + 4;
             // The key's length rounded and not the place, as `parse_record`
             // has it: a record at no multiple of four is read alike.
-            let e_at = $off + ((4 + klen + 3) & !3);
+            let padded = klen + (klen.wrapping_neg() & 3);
+            let e_at = key_at + padded;
             // The compact record: a four-byte header where the full
             // record has its extent, and the run straight after it.
-            let (a, elen, records) = if n == flatindex::COMPACT {
-                let Some(cb) = $recs.get(e_at..e_at + 4) else {
+            let (k, a, elen, records) = if n == flatindex::COMPACT {
+                // Everything to the header's end in one bound, which the
+                // key before it then needs none of its own for.
+                let Some(to) = $recs.get(..e_at + 4) else {
+                    break;
+                };
+                let (Some(k), Some(cb)) = (to.get(key_at..key_at + klen), to.get(e_at..)) else {
                     break;
                 };
                 let Ok(cb) = <&[u8; 4]>::try_from(cb) else {
@@ -1467,16 +1475,37 @@ macro_rules! walk_fixed {
                 };
                 // Its two halves out of one load.
                 let cb = u32::from_le_bytes(*cb);
-                if cb & u32::from(flatindex::C_FIXED) << 16 == 0 {
+                let says = (cb >> 16) as u16;
+                let elen = (cb & 0xffff) as usize;
+                // One value of a live record is the common one: it is known
+                // by one compare and handed over here, with none of what the
+                // others are asked.
+                if says == flatindex::C_FIXED | 1 {
+                    let Some(run) = $recs.get(e_at + 4..e_at + 4 + elen) else {
+                        break;
+                    };
+                    if elen == 0 {
+                        break;
+                    }
+                    $past = e_at + 4 + elen;
+                    $f(k, run);
+                    words.next();
+                    continue;
+                }
+                if says & flatindex::C_FIXED == 0 {
                     break;
                 }
                 (
+                    k,
                     e_at + 4,
-                    (cb & 0xffff) as usize,
-                    (cb >> 16 & u32::from(!(flatindex::C_FIXED | flatindex::C_TOMB))) as usize,
+                    elen,
+                    (says & !(flatindex::C_FIXED | flatindex::C_TOMB)) as usize,
                 )
             } else if n == 1 {
-                let Some(eb) = $recs.get(e_at..e_at + 20) else {
+                let Some(to) = $recs.get(..e_at + 20) else {
+                    break;
+                };
+                let (Some(k), Some(eb)) = (to.get(key_at..key_at + klen), to.get(e_at..)) else {
                     break;
                 };
                 let Ok(eb) = <&[u8; 20]>::try_from(eb) else {
@@ -1491,6 +1520,7 @@ macro_rules! walk_fixed {
                     break;
                 }
                 (
+                    k,
                     run_at(e_at + 20, word(4)),
                     word(8) as usize,
                     (count & !(Ext::TOMBSTONE | Ext::FIXED)) as usize,
@@ -1498,9 +1528,6 @@ macro_rules! walk_fixed {
             } else {
                 break;
             };
-            if records == 0 || elen == 0 {
-                return Err(corrupt("fixed run's length is not a multiple of its count"));
-            }
             let Some(run) = $recs.get(a..a + elen) else {
                 // Past the region is damage. Past a window of it is a
                 // record the window was not cut for, which the general
@@ -1510,10 +1537,12 @@ macro_rules! walk_fixed {
                 }
                 break;
             };
-            let Some(k) = $recs.get(key_at..key_at + klen) else {
-                break;
-            };
             $past = a + elen;
+            // Here and not beside the count: one value a record is the
+            // common one, whose count is asked once, below.
+            if elen == 0 {
+                return Err(corrupt("fixed run's length is not a multiple of its count"));
+            }
             // One value is the common record, and it is emitted
             // without a division: the general run below divided
             // twice an entry, once for the stride and once inside
@@ -1523,7 +1552,7 @@ macro_rules! walk_fixed {
             if records == 1 {
                 $f(k, run);
             } else {
-                if !elen.is_multiple_of(records) {
+                if records == 0 || !elen.is_multiple_of(records) {
                     return Err(corrupt("fixed run's length is not a multiple of its count"));
                 }
                 let w = elen / records;
@@ -4025,8 +4054,9 @@ impl<B: Bytes> Blob<B> {
     /// A scan's general walk from `rank`, record by record, over the regions
     /// `walk` or for a reader with no key section held whole through
     /// `exts_at_full`; under `KEYS` a record that holds no value walked and
-    /// not counted (`Blob::scan`). Out of line: what it keeps from record to
-    /// record is no register of the common shape's loop (`scan_at_in`).
+    /// not counted (`Blob::scan`). In line, though a scan of the common shape
+    /// counts fewer instructions with it out of line: it reads slower so
+    /// (`bench/scripts/duet.sh all supdb-nozpages:scan-threaded:100000`).
     #[inline(always)]
     fn scan_records<'a, const KEYS: bool, F: FnMut(&[u8], &[u8])>(
         &'a self,
