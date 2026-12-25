@@ -5,7 +5,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import duet
 
 T = "/sys/kernel/tracing/"
-TRACED = []
+TRACED = {}
 
 def put(f, v):
     with open(T + f, "w") as h:
@@ -18,9 +18,9 @@ def trace_on(cpu):
         put(f"events/sched/{e}/enable", "1")
     put("tracing_on", "1")
 
-def trace_off(pids, show):
+def trace_off(pids, show, key):
     put("tracing_on", "0")
-    names, win, ev = {}, {}, []
+    owner, win, ev = {}, {}, []
     for l in open(T + "trace", errors="replace"):
         m = re.match(r"\s*(.+)-(\d+)\s+\[(\d+)\]\s+(\S+)\s+([\d.]+): (\w+): (.*)", l)
         if not m:
@@ -30,6 +30,8 @@ def trace_off(pids, show):
             w = rest.split()
             if w[0] == "phase":
                 win.setdefault(int(w[2]), []).append((w[1], t))
+                for x in w[3].split(","):
+                    owner[int(x)] = int(w[2])
             continue
         ev.append((t, kind, rest))
     side = {p: s for s, p in enumerate(pids)}
@@ -38,7 +40,11 @@ def trace_off(pids, show):
     lo, hi = max(a for a, _ in at.values()), min(b for _, b in at.values())
     who = {p: ("base", "head")[s] for p, s in side.items()}
     def name(comm, pid):
-        return who.get(pid) or f"{comm}"
+        if pid in who:
+            return who[pid]
+        if owner.get(pid) in who:
+            return f"{comm.replace('supdb-', '')}.{who[owner[pid]]}"
+        return "system"
     out = {"out": {}, "turns": {}, "len": {}, "back": {}}
     on, prev, lines, wokeby = {}, None, [], {}
     last_out = {}
@@ -57,7 +63,7 @@ def trace_off(pids, show):
                 last_out[a] = b
             if b in ("base", "head"):
                 on[tid["b"]] = t
-                k = (b, a, "resumed" if prev == b else "taken over")
+                k = (f"after {prev}:", a, "->", b)
                 out["back"][k] = out["back"].get(k, 0) + 1
             if a in ("base", "head"):
                 prev = a
@@ -65,11 +71,11 @@ def trace_off(pids, show):
         elif kind == "sched_wakeup":
             m = re.match(r"comm=(.*) pid=(\d+)", rest)
             lines.append(f"{t-lo:9.3f}      wakes {name(m[1], int(m[2]))}:{m[2]}")
-    TRACED.append(out)
+    TRACED.setdefault(key, []).append(out)
     if show:
         print("\n".join(lines[:260]))
 
-def go(bins, wakes, mode, test, cpu, i):
+def go(bins, wakes, mode, test, cpu, i, key):
     first, places = i % 2, (0, 1) if i // 2 % 2 else (1, 0)
     arm, passes, size = test.split(":")
     root = tempfile.mkdtemp(prefix="supdb-duet-")
@@ -99,7 +105,7 @@ def go(bins, wakes, mode, test, cpu, i):
             pids = [p.pid for p in procs]
             for p in procs:
                 p.wait()
-            trace_off(pids, mode == "traceshow" and i == 1)
+            trace_off(pids, mode == "traceshow" and i == 1, key)
         got = []
         for side in (0, 1):
             d = os.path.join(root, str(places[side]))
@@ -132,7 +138,7 @@ for i in range(runs):
         name, sides, mode, *test = p.split(":")
         a, b = sides.split(",")
         dirs = {"b": base, "h": head}
-        r = go([dirs[a[0]], dirs[b[0]]], [a[1:] or "0", b[1:] or "0"], mode, ":".join(test) or "supdb-ingest:read:300000", cpu, i)
+        r = go([dirs[a[0]], dirs[b[0]]], [a[1:] or "0", b[1:] or "0"], mode, ":".join(test) or "supdb-ingest:read:300000", cpu, i, p)
         all_[p].append(r)
 for p, rs in all_.items():
     print("pair", p, "runs", len(rs))
@@ -149,7 +155,7 @@ for p, rs in all_.items():
                 print(f"    {what} side {side} {c:16} run_us {st.mean(x[0] for x in v)/1e3:9.0f} wait_us {st.mean(x[1] for x in v)/1e3:9.0f} turns {st.mean(x[2] for x in v):7.1f} u {st.mean(x[3] for x in v):5.1f} s {st.mean(x[4] for x in v):5.1f} flt {st.mean(x[5] for x in v):7.1f}")
     if ":trace" in p:
         n = len(rs)
-        mine, TRACED[:] = TRACED[:], []
+        mine = TRACED[p]
         for what in ("out", "back"):
             ks = sorted({k for o in mine for k in o[what]}, key=str)
             for k in ks:

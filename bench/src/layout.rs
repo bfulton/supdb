@@ -46,7 +46,19 @@ fn beside(pfns: &[u64], n: usize) -> (usize, usize) {
 
 pub fn look(when: &str) {
     if let Some(f) = std::env::var_os("BENCH_MARK") {
-        let _ = std::fs::write(f, format!("phase {when} {}", std::process::id()));
+        let _ = std::fs::write(
+            f,
+            format!(
+                "phase {when} {} {}",
+                std::process::id(),
+                std::fs::read_dir("/proc/self/task").map_or(String::new(), |d| {
+                    d.flatten()
+                        .map(|t| t.file_name().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+            ),
+        );
     }
     match std::env::var("BENCH_LAYOUT").as_deref() {
         Ok("files") => {}
