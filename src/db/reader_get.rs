@@ -1800,6 +1800,30 @@ impl Reader {
         }
     }
 
+    /// The block and the cut a key created since the snapshot is filed under in
+    /// a table of `seg`, the blocks it may stand in added to `unplaced` where no
+    /// record that reads places it. For a caller's handle out of core the block
+    /// the index's samples name, the cut left to the build as its settle leaves
+    /// it (`lazy_block`): a handle's first walk of a partition files every such
+    /// key of it, a record read for each otherwise.
+    pub(super) fn filed_owner(
+        &self,
+        seg: &Seg,
+        key: &[u8],
+        unplaced: &mut Vec<(u32, u32)>,
+    ) -> (usize, u32) {
+        let far = self.slot.is_some() && out_of_core(&self.opts, self.shared.zgate.load());
+        if let Some(b) = far.then(|| seg.ord.floor_stride(key)).flatten() {
+            self.fs().lazy_cuts.add(0, 1);
+            return (b, LAZY_CUT);
+        }
+        let (b, cut) = self.cache_owner_of(seg, key, 0);
+        if cut == LAZY_CUT {
+            blocks_past_lost(seg, key, unplaced);
+        }
+        (b, cut)
+    }
+
     pub(super) fn cache_owner_of(&self, seg: &Seg, key: &[u8], floor: usize) -> (usize, u32) {
         let (rank, same) = self.cache_seek_exact(seg, key, floor);
         owner_at(seg, key, rank, same)

@@ -139,3 +139,72 @@ fn a_handles_settle_reads_no_more_records_than_its_bound() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// A store of `keys` keys in partitions of a few thousand, all in the
+/// partitions, whose gate is the test's to set.
+fn store(name: &str, keys: u32) -> (PathBuf, Db, BTreeMap<Vec<u8>, Vec<u8>>) {
+    let d = std::env::temp_dir().join(format!(
+        "supdb-next-handle-settles-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    let o = Options {
+        partition_bytes: Some(256 << 10),
+        l0_trigger: 100,
+        upkeep: Upkeep::Inline,
+        commit_forms: false,
+        memory_budget: Some(8 << 30),
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, o).unwrap();
+    let mut model = BTreeMap::new();
+    for k in 0..keys {
+        db.put(&key(k), &[b'0'; 100]);
+        model.insert(key(k), vec![b'0'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert!(db.levels().0 >= 4, "premise: partitions apart");
+    (d, db, model)
+}
+
+/// A handle's first walk of a partition files the keys created since its
+/// snapshot by the heads out of core, reading no record for them, and at
+/// their exact places in core. Either way it answers what was written.
+#[test]
+fn a_handles_first_walk_of_a_partition_reads_no_record_for_a_created_key() {
+    const KEYS: u32 = 20_000;
+    for gate in [zselect::GATE_CENSUS, zselect::GATE_RAW] {
+        let (d, mut db, mut model) = store(&format!("walk-{gate}"), KEYS);
+        db.shared.zgate.store(gate);
+        let h = db.reader().unwrap();
+        // The snapshot, and a table of the first partition alone.
+        assert_eq!(h.scan(b"", 10, |_, _| ()).unwrap(), 10);
+        let mut created = 0;
+        for k in (KEYS / 2..KEYS).step_by(37) {
+            let new = [key(k), b"-new".to_vec()].concat();
+            db.put(&new, b"created");
+            model.insert(new, b"created".to_vec());
+            created += 1;
+        }
+        db.commit().unwrap();
+        // Settled at a scan of the first partition, which no table of theirs
+        // takes; then the walk of theirs.
+        assert_eq!(h.scan(b"", 10, |_, _| ()).unwrap(), 10);
+        let before = h.fs().lazy_cuts.get()[0];
+        let mut got = Vec::new();
+        h.scan(b"", usize::MAX, |k, v| got.push((k.to_vec(), v.to_vec())))
+            .unwrap();
+        let filed = h.fs().lazy_cuts.get()[0] - before;
+        assert!(got.iter().map(|(k, v)| (k, v)).eq(&model), "gate {gate}");
+        match gate == zselect::GATE_CENSUS {
+            // But the few whose heads tie a sample's.
+            true => assert!(filed > created * 9 / 10, "{filed} of {created}"),
+            false => assert_eq!(filed, 0, "in core"),
+        }
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

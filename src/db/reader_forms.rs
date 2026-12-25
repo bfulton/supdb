@@ -1,7 +1,6 @@
 //! The forms a reader keeps beside the records -- the overlay's snapshot and
 //! the block cache -- built, brought up to date and given up.
 
-use super::reader_get::blocks_past_lost;
 use super::*;
 
 /// The partition of `parts` table `t`, which stood at place `p`, is over:
@@ -488,10 +487,7 @@ impl Reader {
                         .collect();
                     for slot in filed {
                         let key = st.mem.key_of(st.mem.entry(slot as usize));
-                        let (b, cut) = self.cache_owner_of(seg, key, 0);
-                        if cut == LAZY_CUT {
-                            blocks_past_lost(seg, key, &mut t.unplaced);
-                        }
+                        let (b, cut) = self.filed_owner(seg, key, &mut t.unplaced);
                         if let Some(list) = t.added.get_mut(b) {
                             list.push((slot, cut));
                         }
@@ -6367,10 +6363,7 @@ impl Reader {
             if seg.below_lo(key) || seg.hi.as_ref().is_some_and(|h| key >= h.as_slice()) {
                 continue;
             }
-            let (b, cut) = self.cache_owner_of(seg, key, 0);
-            if cut == LAZY_CUT {
-                blocks_past_lost(seg, key, &mut unplaced);
-            }
+            let (b, cut) = self.filed_owner(seg, key, &mut unplaced);
             added[b].push((slot, cut));
         }
         let filed = added.iter().map(Vec::len).sum();
