@@ -3164,11 +3164,15 @@ impl Db {
     pub(super) fn stop_trimmer(&mut self) {
         self.shared.trim_hold.store(false, AtomicOrdering::Release);
         let thread = self.shared.end_trimmer().and_then(|t| t.handle);
-        if let Some(h) = thread {
-            let _ = self.r.unlent(|| thread_joined("joins the trimmer", h));
-        }
         let sh = &self.shared;
-        sh.readers.freer.close(|| sh.free_given());
+        // Nothing lent over either: the last of a merged segment in a store
+        // of one file may wait for the device (`onefile::One::looked`).
+        self.r.unlent(|| {
+            if let Some(h) = thread {
+                let _ = thread_joined("joins the trimmer", h);
+            }
+            sh.readers.freer.close(|| sh.free_given());
+        });
     }
 
     /// Whether this process's allocator can say what it holds free, which
