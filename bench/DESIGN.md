@@ -1059,28 +1059,36 @@ reads so there, and what is the engine's reads so on each.
   averaged out.
 - **Where memory lies** is another in every run too, and on both sides alike. A
   block lies where the ones before it left off, the same in every run of one
-  build and elsewhere in the next: commits that changed nothing a read runs
-  were level, three and seven in a hundred slower at point reads on one CPU
-  model. So both sides are started by paths of one length, and each gives up a
-  block of every heap before it does anything, as long as the run says
-  (`duet::scatter`). To sample a layout as one samples a rate is Curtsinger and
-  Berger's, *Stabilizer* (2013).
+  build and elsewhere in the next, which can read slower for that alone. So
+  both sides are started by paths of one length, and each gives up a block of
+  every heap before it does anything, as long as the run says
+  (`duet::scatter`). A block the allocator maps on its own is at one place of
+  its page in every run. To sample a layout as one samples a rate is
+  Curtsinger and Berger's, *Stabilizer* (2013).
 - **The verdict** is read after 8, 12, 18, 27 and 40 runs, by Student's t over
   the runs' log ratios. *Slower* is by two in a hundred at least, at a chance
   of one in a hundred thousand, and has to hold by the runs' signs as well,
   which takes 18 runs. *Not slower* rules out a loss of three in a hundred, at
   one in a hundred. A rate that is neither after 40 runs is printed as not
-  settled, with the least loss its runs do rule out, and fails nothing.
+  settled, with the least loss its runs do rule out and, where they are of two
+  shapes or more, how many are of each, and fails nothing.
 - **A second sitting** follows a test that reads slower, a minute or more
   later and of runs of its own, and the test fails only if it reads slower
   there too, at one in a thousand. Something on a host now and then favours
   one side for a quarter of a minute, and nothing counted inside such a
-  stretch can tell it from a loss.
+  stretch can tell it from a loss. The first sitting goes on until every rate
+  of the test is slower, not slower or out of runs, so that one slower by luck
+  hides no other.
+- **A cell that one side has no value for** in a run, by its row's own word, is
+  not measured in that run. One that a build alone lacks run after run ends
+  `perf` as a check that did not run.
 - **Counts** are judged beside the rates: the bytes a load hands to the files
   and those it leaves there, and the bytes an open reads and replays. One that
   grew by a hundredth fails. One that was not the same at every run is held to
-  the signs, and is otherwise clear or not settled. A clear count says nothing
-  of growth within its own spread between runs (`scripts/duet.py chances`).
+  the signs, and is otherwise clear or not settled. The log an open replays
+  follows time, since the writer is killed now before a seal lands and now
+  after. A clear count says nothing of growth within its own spread between
+  runs (`scripts/duet.py chances`).
 - **The CPU** each operation took, over every thread of its process, is printed
   beside the rates. The sides share a CPU, so a thread one of them runs beside
   its pass slows both alike, and the ratio of their rates does not see it. It
