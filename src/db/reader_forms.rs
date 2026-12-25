@@ -4382,6 +4382,18 @@ impl Reader {
         false
     }
 
+    /// Whether the store's own budget follows the room the memory leaves
+    /// (`Options::scan_cache_auto_room`): one the caller gave does not, nor
+    /// an automatic one of so many bytes but under a test's budget.
+    fn auto_budget_grows(&self) -> bool {
+        let own = self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
+        let seam = || self.opts.inject().and_then(|i| i.budget()).is_some();
+        self.opts.scan_cache_auto_room()
+            && self.opts.scan_cache_bytes == 0
+            && own > 0
+            && (self.opts.scan_cache_auto_bytes() == 0 || seam())
+    }
+
     /// Where the cache has passed the store's own budget: the room the
     /// partitions leave of the page cache's budget given to it, so the
     /// budget holds the cache and what it may grow into, and true where it
@@ -4397,15 +4409,7 @@ impl Reader {
     /// would read the group's files at every few builds.
     pub(super) fn grow_auto_budget(&self) -> bool {
         let own = self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
-        if !self.opts.scan_cache_auto_room()
-            || self.opts.scan_cache_bytes > 0
-            || own == 0
-            || self.cache_binds()
-        {
-            return false;
-        }
-        let seam = self.opts.inject().and_then(|i| i.budget());
-        if seam.is_none() && self.opts.scan_cache_auto_bytes() > 0 {
+        if self.cache_binds() || !self.auto_budget_grows() {
             return false;
         }
         let Some(page_cache) = self.grant_page_budget() else {
@@ -4535,13 +4539,12 @@ impl Reader {
     /// where a test has set one, as the growth reads it. Either way a cache
     /// left over its budget is brought to it by the settle that follows the
     /// look, whose patches shed to the budget while it has not bound
-    /// (`patch_block`), and bind it there. And a budget what stood beside
-    /// the cache bound is looked at for whether anything does
-    /// (`unbind_cache`).
+    /// (`patch_block`), and bind it there. And a budget that has bound is
+    /// looked at for whether what bound it still stands (`bound_look`).
     pub(super) fn hold_budget_look(&self) {
         let fs = self.fs();
-        if fs.bound_beside.get() {
-            self.unbind_cache();
+        if fs.cache_bound.get() {
+            self.bound_look();
         }
         if !fs.auto_credit.get() {
             if fs.auto_grown.get() > 0 {
@@ -4641,13 +4644,13 @@ impl Reader {
     }
 
     /// Whether the budget is kept: a budget given from the start, the
-    /// store's own once it has bound.
+    /// store's own while it is bound.
     pub(super) fn cache_binds(&self) -> bool {
         self.opts.scan_cache_bytes > 0 || self.fs().cache_bound.get()
     }
 
     /// Whether forms are built and grown to fit: `forms_to_fit`, or the
-    /// store's own budget once it has bound.
+    /// store's own budget while it is bound.
     pub(super) fn fits(&self) -> bool {
         self.opts.forms_to_fit || self.fs().cache_bound.get() || self.fits_short()
     }
@@ -4660,7 +4663,8 @@ impl Reader {
 
     /// The store's own budget bound, where the cache has passed it: the
     /// tables' claim to completeness dropped, since a shed leaves a block
-    /// with no form, and kept from here on.
+    /// with no form, and kept until the memory leaves room for what the
+    /// cache holds now (`unbind_for_room`).
     ///
     /// The writer's bound within its whole budget, by the forms that stand
     /// beside it, is bound for as long as any do (`unbind_cache`).
@@ -4671,6 +4675,7 @@ impl Reader {
         }
         let within = !self.counted && fs.cache_bytes.get() <= self.whole_budget();
         fs.bound_beside.set(within);
+        fs.bound_at.set(fs.cache_bytes.get());
         self.fs().tables_complete.set(false);
         // The writer's tables hold no form for what they shed from here
         // (`Maint::forms_uncovered`); a handle's cache is
@@ -4685,15 +4690,55 @@ impl Reader {
             .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
-    /// A budget bound by what stood beside the cache (`bind_cache`) free
-    /// again where nothing does: the next fill completes the tables.
+    /// Whether what bound the budget still stands: the forms beside the
+    /// cache, or a memory with no room for what the cache held.
     #[cold]
     #[inline(never)]
+    pub(super) fn bound_look(&self) {
+        if self.fs().bound_beside.get() {
+            self.unbind_cache();
+        } else if self.auto_budget_grows() {
+            self.unbind_for_room();
+        }
+    }
+
+    /// A budget bound by what stood beside the cache (`bind_cache`) free
+    /// again where nothing does: the next fill completes the tables.
     fn unbind_cache(&self) {
         if self.others_bytes() > 0 {
             return;
         }
         self.fs().bound_beside.set(false);
+        self.free_bound();
+    }
+
+    /// A budget the memory bound, free again where the memory leaves room
+    /// for what the cache held as it bound and a quarter: with less, the
+    /// fill that follows would bind it at the same place. Read at most once
+    /// a `SETTLE_ROOM_PERIOD` of its own, whatever the look at a budget
+    /// grown has read (`hold_grown_look`); a test's budget at every look.
+    fn unbind_for_room(&self) {
+        let fs = self.fs();
+        if self.opts.inject().and_then(|i| i.budget()).is_none() {
+            let now = std::time::Instant::now();
+            let looked = fs.bound_looked.get();
+            if looked.is_some_and(|t| now.duration_since(t) < SETTLE_ROOM_PERIOD) {
+                return;
+            }
+            fs.bound_looked.set(self.looked_at(now));
+        }
+        let Some(page_cache) = self.grant_page_budget() else {
+            return;
+        };
+        // What it holds is out of the budget read.
+        let budget = page_cache.saturating_add(fs.cache_bytes.get() as u64);
+        let at = fs.bound_at.get();
+        if self.settle_room_bytes(budget) >= (at + at / 4) as i64 {
+            self.free_bound();
+        }
+    }
+
+    fn free_bound(&self) {
         self.fs().cache_bound.set(false);
         if self.slot.is_none() {
             self.shared

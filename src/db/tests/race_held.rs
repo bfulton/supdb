@@ -1919,7 +1919,10 @@ fn a_cache_bound_by_what_stood_beside_it_is_free_when_that_goes() {
     }
     assert!(!db.r.fs().cache_bound.get() && !any(), "nothing beside it");
     assert!(db.r.fs().tables_complete.get(), "filled again");
-    // Past the budget with nothing beside it is bound for good.
+    // Past a budget of so many bytes with nothing beside it is bound for
+    // good, whatever room the memory has.
+    let bindings = || shared.cache_bindings.load(AtomicOrdering::Relaxed);
+    let before = bindings();
     let budget = db.r.whole_budget();
     db.shared
         .auto_cache_bytes
@@ -1933,7 +1936,135 @@ fn a_cache_bound_by_what_stood_beside_it_is_free_when_that_goes() {
             assert!(!db.r.fs().bound_beside.get(), "commit {i}");
         }
     }
+    assert_eq!(bindings(), before + 1, "bound once");
     drop((r, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A cache bound to the store's own budget by a reading of the memory is
+/// free again where a later one leaves room for what it held and a quarter,
+/// and no sooner: the writer's and a caller's handle's alike.
+#[test]
+fn a_cache_bound_by_the_memory_is_free_when_there_is_room_again() {
+    let d = std::env::temp_dir().join(format!("supdb-next-bound-room-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_refault_rate(0.0);
+    inject.set_budget(1);
+    let opts = Options {
+        zpages_inject: Some(inject.clone()),
+        partition_bytes: Some(64 << 10),
+        l0_trigger: 64,
+        scan_cache_ahead: false,
+        scan_cache_auto_bytes: 256 << 10,
+        zpages: ZPages::Off,
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    };
+    let key = |k: u32| format!("key-{k:06}").into_bytes();
+    const KEYS: u32 = 20_000;
+    let mut db = Db::create(&d, opts).unwrap();
+    for step in [1, 3] {
+        for k in (0..KEYS).step_by(step) {
+            db.put(&key(k), &[7u8; 100]);
+        }
+        db.commit().unwrap();
+        if step == 1 {
+            db.flush().unwrap();
+        } else {
+            db.seal().unwrap();
+        }
+    }
+    db.settle().unwrap();
+    let r = db.reader().unwrap();
+    let mut i = 0;
+    let mut turn = |db: &mut Db| {
+        for _ in 0..3 {
+            let all = KEYS as usize;
+            assert_eq!(db.scan(&key(0), all, |_, _| {}).unwrap(), all);
+            assert_eq!(r.scan(&key(0), all, |_, _| {}).unwrap(), all);
+            db.put(&key(i), b"again");
+            db.commit().unwrap();
+            i += 1;
+        }
+    };
+    let shared = db.shared.clone();
+    let any = || shared.cache_bound_any.load(AtomicOrdering::Acquire);
+    turn(&mut db);
+    for (r, who) in [(&db.r, "the writer's"), (&r, "the handle's")] {
+        let fs = r.fs();
+        assert!(fs.cache_bound.get(), "the premise: {who} bound");
+        assert!(!fs.bound_beside.get(), "the premise: {who} by itself");
+    }
+    assert!(any());
+    // To the byte: what the cache held as it bound and a quarter, less what
+    // it holds now, past what the reads need.
+    const FAR: u64 = 1 << 40;
+    for (r, who) in [(&db.r, "the writer's"), (&r, "the handle's")] {
+        let _op = r.entered();
+        let fs = r.fs();
+        inject.set_budget(FAR);
+        let need = FAR - r.settle_room_bytes(r.grant_page_budget().unwrap()) as u64;
+        let (at, now) = (fs.bound_at.get(), fs.cache_bytes.get());
+        assert!(
+            now > 0 && now < at,
+            "the premise: {who} shed since, {now} of {at}"
+        );
+        let least = need + (at + at / 4 - now) as u64;
+        inject.set_budget(least - 1);
+        r.hold_budget_look();
+        assert!(fs.cache_bound.get(), "{who} a byte short");
+        inject.set_budget(least);
+        r.hold_budget_look();
+        assert!(!fs.cache_bound.get(), "{who} with room again");
+        fs.cache_bound.set(true);
+        inject.set_budget(1);
+    }
+    shared.cache_bound_any.store(true, AtomicOrdering::Release);
+    turn(&mut db);
+    assert!(db.r.fs().cache_bound.get() && any(), "no room");
+    inject.set_budget(1 << 30);
+    turn(&mut db);
+    assert!(!db.r.fs().cache_bound.get() && !any(), "room again");
+    assert!(!r.fs().cache_bound.get(), "room again for the handle's");
+    assert!(db.r.fs().tables_complete.get(), "filled again");
+    drop((r, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The look at a budget that has bound and the look at one that has grown
+/// each keep their own period: a commit that makes the one makes the other.
+#[test]
+fn a_bound_budgets_look_puts_the_grown_ones_off_by_nothing() {
+    let d = std::env::temp_dir().join(format!("supdb-next-bound-looks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let op = db.op();
+    let fs = db.r.fs();
+    db.shared.auto_cache_bytes.store(1, AtomicOrdering::Relaxed);
+    fs.auto_grown.set(2);
+    fs.bound_at.set(1 << 60);
+    fs.cache_bound.set(true);
+    fs.credit_looked.set(None);
+    db.r.bound_look();
+    let looked = fs.bound_looked.get();
+    assert!(looked.is_some() && fs.cache_bound.get(), "the premise");
+    assert!(
+        fs.credit_looked.get().is_none(),
+        "the grown one's is its own"
+    );
+    db.r.hold_budget_look();
+    assert!(fs.credit_looked.get().is_some());
+    assert_eq!(fs.bound_looked.get(), looked, "within its period");
+    drop(op);
+    drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 
