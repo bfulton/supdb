@@ -4778,11 +4778,15 @@ fn a_stated_memory_budget_holds_the_plaintext_cache() {
     db.close().unwrap();
 
     let mut db = Db::open(&dir, opts(Some(STATED))).unwrap();
-    let c = read_all(&db);
-    assert!(
-        c.budget <= STATED * 7 / 8 && c.budget > STATED / 2,
-        "what {STATED} leaves: {c:?}"
-    );
+    let mut c = read_all(&db);
+    assert!(c.budget <= STATED * 7 / 8, "what {STATED} leaves: {c:?}");
+    // Beside other tests the cache runs past its budget for a moment, and
+    // what it held past it comes off the budget for a while (`spared`).
+    common::wait_for("the budget past what the reads held over it", || {
+        c = db.cipher_counts().unwrap().cache;
+        c.budget > STATED / 2
+    });
+    assert!(c.budget <= STATED * 7 / 8, "what {STATED} leaves: {c:?}");
     common::wait_for("the cache within what was stated", || {
         db.cipher_counts().unwrap().cache.held <= STATED
     });
