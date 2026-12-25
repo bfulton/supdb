@@ -2140,7 +2140,7 @@ pub(super) fn trim_free_memory(shared: &Shared, stride: usize, of: TrimFor) {
     let t = std::time::Instant::now();
     if of != TrimFor::Stride {
         if let Some(pool) = shared.own().formed() {
-            pool.release();
+            pool.release_beside(|| shared.free_given());
         }
     }
     let read = || {
@@ -2255,7 +2255,7 @@ pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, s
         shared.free_given();
         if shared.idle_wanted.swap(false, AtomicOrdering::AcqRel) {
             if let Some(pool) = shared.own().formed() {
-                pool.release();
+                pool.release_beside(|| shared.free_given());
             }
         }
         if looks {
@@ -3525,10 +3525,17 @@ impl Shared {
     /// keeps them to the pool's look (`FormPool::look`), a second and more;
     /// in one without, the page cache is evicted for blocks nobody has. The
     /// trim thread gives them and takes no look at the allocator for them;
-    /// one that has not started takes the ask as it does.
+    /// one that has not started takes the ask as it does. Until a reading
+    /// finds room, who takes a page for a form gives one of them back itself
+    /// (`FormPool::make_room`).
     pub(super) fn idle_for_room(&self, room: u64) {
-        let idle = self.own().forms_idle();
-        if idle < IDLE_LEAST || idle <= room / 2 {
+        let Some(pool) = self.own().formed() else {
+            return;
+        };
+        let idle = pool.idle_bytes() as u64;
+        let short = idle >= IDLE_LEAST && idle > room / 2;
+        pool.set_short(short);
+        if !short {
             return;
         }
         if !self.idle_wanted.swap(true, AtomicOrdering::AcqRel) {

@@ -196,6 +196,96 @@ fn an_ask_for_the_idle_blocks_is_answered_without_a_look() {
     }
 }
 
+/// A store that is short takes no page for a form beside idle blocks it has:
+/// what the pool holds of the kernel's does not grow with how late the trim
+/// thread comes, by blocks of another length nor by a buffer longer than any;
+/// and with room again the idle blocks are kept.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn a_short_stores_forms_take_no_page_beside_idle_ones() {
+    const MB: usize = 1 << 20;
+    let (db, d) = fixture("form-blocks-swap", Upkeep::Inline, 0);
+    let sh = db.shared.clone();
+    start_trim_thread(&sh, 0, sh.trimmer.lock().unwrap());
+    crate::bytes::wait_for("the trim thread", || sh.trim_thread.get().is_some());
+    snapshot_ends::hold_frees(&sh, true);
+    let pool = sh.own().form_pool().clone();
+    let p = pool.as_deref().expect("a pool");
+    let before = p.paged_bytes();
+    idle(sh.own(), 64 * MB as u64);
+    let had = p.paged_bytes();
+    assert!(
+        had >= before + 64 * MB && p.idle_bytes() >= 64 * MB,
+        "premise"
+    );
+    let long = || FormBuf::<u8>::with_capacity(MB, &pool);
+    let short = || FormBuf::<u8>::with_capacity(20 << 10, &pool);
+    drop(long());
+    assert_eq!(p.idle_bytes(), 64 * MB, "none asked back with room");
+    sh.idle_for_room(0);
+    // As much given as was taken, and no more than a block ahead.
+    let holds = |taken: usize| {
+        let (paged, left) = (p.paged_bytes(), p.idle_bytes());
+        assert!(paged <= had && paged + MB > had, "{paged} of {had}");
+        assert!(
+            left <= 64 * MB - taken && left + MB > 64 * MB - taken,
+            "{left}"
+        );
+    };
+    let mut out: Vec<_> = (0..16).map(|_| long()).collect();
+    holds(16 * MB);
+    let n = 16 * MB / (20 << 10);
+    out.extend((0..n).map(|_| short()));
+    holds(16 * MB + n * (20 << 10));
+    sh.idle_for_room(u64::MAX);
+    let left = p.idle_bytes();
+    out.push(long());
+    assert_eq!(p.idle_bytes(), left, "room again");
+    snapshot_ends::hold_frees(&sh, false);
+    drop((out, pool, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What one length's idle blocks do not make up the next length's do.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn a_short_store_gives_of_every_length_it_has() {
+    const KB: usize = 1 << 10;
+    let own = StoreBytes::default();
+    let blocks = |n: usize, size: usize| {
+        let of = |_| FormBuf::<u8>::with_capacity(size, own.form_pool());
+        drop((0..n).map(of).collect::<Vec<_>>());
+    };
+    blocks(1, 256 * KB);
+    blocks(64, 32 * KB);
+    let p = own.formed().expect("made");
+    let had = (p.paged_bytes(), p.idle_bytes());
+    assert_eq!(had.1, (256 + 64 * 32) * KB, "premise");
+    p.set_short(true);
+    let _long = FormBuf::<u8>::with_capacity(1024 * KB, own.form_pool());
+    assert_eq!(
+        (p.paged_bytes(), p.idle_bytes()),
+        (had.0, had.1 - 1024 * KB)
+    );
+}
+
+/// A release gives a class's blocks a part at a time: a taker meanwhile finds
+/// one, and the thread that gives them does its other work between.
+#[test]
+fn a_release_leaves_the_blocks_it_has_not_come_to() {
+    let own = StoreBytes::default();
+    idle(&own, 16 << 20);
+    let p = own.formed().expect("made");
+    let (all, mut left) = (p.idle_bytes(), Vec::new());
+    assert_eq!(p.release_beside(|| left.push(p.idle_bytes())), all);
+    let falls = left.windows(2).all(|w| w[0] - w[1] <= 4 << 20);
+    assert!(
+        left.len() >= 4 && all - left[0] <= 4 << 20 && falls,
+        "{left:?}"
+    );
+    assert_eq!(left.last(), Some(&0));
+}
+
 /// The segment work's loop looks again on its clock while the pool holds an
 /// idle block, whether a trim is on or not, and lets the clock go at the
 /// look that finds the store as the one before it did and gives them all.

@@ -84,6 +84,16 @@ const CHUNK: usize = 1 << 20;
 const LOOK_LEAST: usize = 4 << 20;
 const LOOK_PART: usize = 2;
 
+/// The most of a class's idle bytes that are off its stack at once to be
+/// given back: until the kernel has their pages the blocks are nobody's to
+/// take, and who asks for one takes a page that was free.
+const GIVE_MOST: usize = 4 << 20;
+
+/// The least who takes a page in a store that is short gives back of the
+/// idle blocks (`FormPool::make_room`), where there is as much: what is over
+/// what was taken is the next taker's.
+const SWAP_LEAST: usize = 256 << 10;
+
 /// The class of a buffer of `bytes`, none where it is no block.
 #[inline]
 fn class_of(bytes: usize) -> Option<usize> {
@@ -182,11 +192,11 @@ impl Class {
         out
     }
 
-    /// Every warm block, as `idle` answers some.
-    pub(super) fn all(&self) -> Vec<usize> {
-        let mut out = Vec::with_capacity(self.warm.load(AtomicOrdering::Relaxed));
+    /// The warm blocks longest idle, `most` of them, as `idle` answers some.
+    pub(super) fn all(&self, most: usize) -> Vec<usize> {
+        let mut out = Vec::with_capacity(most);
         self.with(|f| {
-            let n = f.warm.len().min(out.capacity());
+            let n = f.warm.len().min(most);
             out.extend(f.warm.drain(..n));
             f.low = f.warm.len();
             f.was = 0;
@@ -423,6 +433,12 @@ pub(super) struct FormPool {
     /// The bytes the allocator holds of the buffers no part or block here is
     /// of the length of.
     heap: Line,
+    /// Whether the last reading of the memory left the store short for the
+    /// idle blocks (`Shared::idle_for_room`): who takes a page of the
+    /// kernel's then gives as much of them back itself (`make_room`).
+    short: std::sync::atomic::AtomicBool,
+    /// The bytes given back so that nobody has taken for yet.
+    ahead: AtomicUsize,
 }
 
 /// A count several threads write, on a line of its own.
@@ -445,6 +461,8 @@ impl FormPool {
             paged: Line(AtomicUsize::new(0)),
             long: AtomicUsize::new(0),
             heap: Line(AtomicUsize::new(0)),
+            short: std::sync::atomic::AtomicBool::new(false),
+            ahead: AtomicUsize::new(0),
         })
     }
 
@@ -517,6 +535,7 @@ impl FormPool {
             None => (self.cut(c)?, false),
         };
         if !paged {
+            self.make_room(SIZES[c]);
             self.pages_come(SIZES[c]);
         }
         NonNull::new(p as *mut u8)
@@ -573,6 +592,7 @@ impl FormPool {
             return None;
         }
         let p = NonNull::new(blocks::alloc_lent(bytes, true).ok()?);
+        self.make_room(bytes);
         self.long.fetch_add(bytes, AtomicOrdering::Relaxed);
         self.pages_come(bytes);
         p
@@ -599,25 +619,96 @@ impl FormPool {
     /// the look before the last, a part of them at one look. Answers the
     /// bytes given.
     pub(super) fn look(&self) -> usize {
-        self.give(|k, size| k.idle(|due| (due / LOOK_PART).max(LOOK_LEAST / size)))
+        if self.left_to_parent() {
+            return 0;
+        }
+        let of = |(k, &size): (&Class, &usize)| {
+            let idle = k.idle(|due| (due / LOOK_PART).max(LOOK_LEAST / size));
+            self.give(k, size, idle)
+        };
+        self.classes.iter().zip(&SIZES).map(of).sum()
     }
 
     /// Every idle block's pages given back.
     pub(super) fn release(&self) -> usize {
-        self.give(|k, _| k.all())
+        self.release_beside(|| ())
     }
 
-    fn give(&self, of: impl Fn(&Class, usize) -> Vec<usize>) -> usize {
+    /// `release`, `GIVE_MOST` at a time, with `beside` called after each: the
+    /// whole of a store's idle blocks takes the kernel a tenth of a second
+    /// and more, and the thread that gives them has other work that waits.
+    pub(super) fn release_beside(&self, mut beside: impl FnMut()) -> usize {
         if self.left_to_parent() {
             return 0;
         }
         let mut bytes = 0;
         for (k, &size) in self.classes.iter().zip(&SIZES) {
-            // SAFETY: whole blocks of a mapping of this pool's, which `of`
-            // took off the stacks: nobody has them.
-            let pages = |p, len| unsafe { blocks::give_pages(p as *mut u8, len) };
-            bytes += k.give(size, of(k, size), pages);
+            // What was idle as the class's turn came: blocks come back
+            // meanwhile, and are the next release's.
+            let mut due = k.warm.load(AtomicOrdering::Relaxed);
+            while due > 0 {
+                let n = due.min(GIVE_MOST / size);
+                let idle = k.all(n);
+                if idle.is_empty() {
+                    break;
+                }
+                due -= n;
+                bytes += self.give(k, size, idle);
+                beside();
+            }
         }
+        bytes
+    }
+
+    /// Whether the store is short for its idle blocks, by a reading.
+    pub(super) fn set_short(&self, short: bool) {
+        if self.short.load(AtomicOrdering::Relaxed) != short {
+            self.short.store(short, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// `bytes` about to be taken of the kernel by a store that is short: as
+    /// many of the idle blocks' given back first, by who takes them, so that
+    /// what the pool has does not grow with how late the trim thread comes.
+    fn make_room(&self, bytes: usize) {
+        if self.short.load(AtomicOrdering::Relaxed) {
+            self.swap_room(bytes);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn swap_room(&self, bytes: usize) {
+        let taken = |a: usize| Some(a.saturating_sub(bytes));
+        let relaxed = AtomicOrdering::Relaxed;
+        let ahead = self.ahead.fetch_update(relaxed, relaxed, taken);
+        let want = bytes.saturating_sub(ahead.unwrap_or(0));
+        if want == 0 {
+            return;
+        }
+        let (most, mut gave) = (want.max(SWAP_LEAST), 0);
+        // The longest first: the fewest calls.
+        for (k, &size) in self.classes.iter().zip(&SIZES).rev() {
+            let n = (most - gave)
+                .div_ceil(size)
+                .min(k.warm.load(AtomicOrdering::Relaxed));
+            if n > 0 {
+                gave += self.give(k, size, k.all(n));
+            }
+            if gave >= most {
+                break;
+            }
+        }
+        self.ahead.fetch_add(gave.saturating_sub(want), relaxed);
+    }
+
+    /// The pages of `idle`, blocks of class `k` that `k` took off its stack,
+    /// given back.
+    fn give(&self, k: &Class, size: usize, idle: Vec<usize>) -> usize {
+        // SAFETY: whole blocks of a mapping of this pool's, off the stacks:
+        // nobody has them.
+        let pages = |p, len| unsafe { blocks::give_pages(p as *mut u8, len) };
+        let bytes = k.give(size, idle, pages);
         self.pages_went(bytes);
         self.given.fetch_add(bytes as u64, AtomicOrdering::Relaxed);
         bytes
