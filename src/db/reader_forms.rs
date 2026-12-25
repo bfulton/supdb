@@ -3549,6 +3549,14 @@ impl Reader {
         list.dedup_by_key(|e| (e.0, e.1));
     }
 
+    /// When a look at the memory was made, for the asks of the period after
+    /// it to go by: never, in a store that is counted (`Options::idle_sleep`
+    /// off), which so looks at each ask, since how many fall within a period
+    /// follows the machine.
+    fn looked_at(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        self.opts.idle_sleep.then_some(now)
+    }
+
     /// Whether the fill may build the blocks its settle filed into
     /// (`SettleRoom`): the group's file refaults read at most every
     /// `SETTLE_ROOM_PERIOD` -- from the platform, or the rate a test has
@@ -3586,7 +3594,7 @@ impl Reader {
                 }
             }
             r.refaults = refaults;
-            r.checked = Some(now);
+            r.checked = self.looked_at(now);
             let budget = self.cache_page_budget();
             r.room = r
                 .faulted
@@ -4279,7 +4287,7 @@ impl Reader {
         if looked.is_some_and(|t| now.duration_since(t) < SETTLE_ROOM_PERIOD) {
             return;
         }
-        self.fs().credit_looked.set(Some(now));
+        self.fs().credit_looked.set(self.looked_at(now));
         if let Some(b) = self.shared.budget(&self.opts) {
             self.hold_grown(&b);
         }
@@ -4557,7 +4565,7 @@ impl Reader {
                 .get()
                 .is_none_or(|t| now.duration_since(t) >= SETTLE_ROOM_PERIOD)
             {
-                fs.credit_looked.set(Some(now));
+                fs.credit_looked.set(self.looked_at(now));
                 if let Some(b) = self.grant_page_budget() {
                     self.hold_copies_place(b);
                 }
