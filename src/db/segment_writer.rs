@@ -671,7 +671,11 @@ impl AlignedWriter {
         // finds nothing to do. Behind any other writer woken at every
         // landing: the reads after a load whose helper was not were slower
         // on some processors, and why is not known.
-        if self.back == 0 || h.shared.owes(self.written) {
+        // PROBE: which of the landings wake it.
+        static HOW: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let how =
+            *HOW.get_or_init(|| std::env::var("PROBE_WAKE").map_or(0, |v| v.as_bytes()[0] - b'0'));
+        if how == 1 || self.back == 0 || h.shared.owes(self.written) {
             #[cfg(test)]
             {
                 h.wakes += 1;

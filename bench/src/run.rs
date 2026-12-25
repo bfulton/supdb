@@ -714,8 +714,6 @@ pub(crate) fn now() -> Instant {
 thread_local! {
     /// How many times this thread has read the clock through `now`.
     pub(crate) static CLOCK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// How many phases this thread has begun to count the CPU of.
-    static CPU_STARTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A timed pass's operations from `start`: `count` of them, and then, while
@@ -966,9 +964,6 @@ pub(crate) fn threaded_workloads() -> Vec<String> {
 /// The seeds the read and scan passes draw their keys with, named once
 /// since `replay_row` draws the same keys for a model of a store.
 const READ_SEED: u64 = 7;
-/// The draws of the reads a duet's side makes ahead of the read pass's clock
-/// (`read_phase_w`).
-const READ_LEAD_SEED: u64 = 0x1EAD;
 /// The draws of the pass that times each read (`read_latency_w`).
 const READ_LATENCY_SEED: u64 = 0x7A11;
 /// The workload a point read's latency is under, apart from the rate's.
@@ -3841,8 +3836,6 @@ impl<'a> Counting<'a> {
     /// Starts the phase's CPU: what `begin` does, for a phase no count is
     /// read around.
     fn start_cpu(&self) {
-        #[cfg(test)]
-        CPU_STARTS.with(|c| c.set(c.get() + 1));
         self.cpu_in.set(None);
         self.cpu_at.set(Some(Self::cpu_now()));
     }
@@ -4208,11 +4201,6 @@ fn answered(arm: &str, size: u64, pass: &str, got: u64, want: u64) -> Result<(),
 /// a forced arm read through its form, asked here and not left to the row:
 /// reads that went to the raw form post its throughput under the form's
 /// name.
-///
-/// In a duet each side makes `reads` more first, in no count and no rate. The
-/// two stores share one cache, and the side whose load ended last has pushed
-/// the other's out of it. The sides do not meet again after them: the one
-/// that came last to that meeting would have been alone with the cache.
 #[allow(clippy::too_many_arguments)]
 fn read_phase_w<const N: usize>(
     e: &mut dyn Engine,
@@ -4227,28 +4215,58 @@ fn read_phase_w<const N: usize>(
     let mut kb = [0u8; N];
     let mut g = KeyGen::new(KeyDist::Uniform, size, READ_SEED);
     let mut bytes = 0u64;
-    phase_mark(arm, "read", "start");
-    if crate::duet::on() {
-        let mut g = KeyGen::new(KeyDist::Uniform, size, READ_LEAD_SEED);
-        let mut bytes = 0u64;
-        for _ in 0..reads {
-            km.key_into(g.next(), &mut kb);
-            bytes += e.get(&kb)? as u64;
-        }
-        answered(arm, size, "read's lead", bytes, reads * value_size as u64)?;
+    if let Ok(us) = std::env::var("BENCH_LATE") {
+        std::thread::sleep(std::time::Duration::from_micros(us.parse().unwrap()));
     }
+    let lead = std::env::var_os("BENCH_LEAD").is_some();
+    if lead || std::env::var_os("BENCH_WARM").is_some() {
+        phase_mark(arm, "read", "start");
+        let mut g = KeyGen::new(KeyDist::Uniform, size, READ_SEED ^ 1);
+        let times: u64 = std::env::var("BENCH_LEAD").map_or(1, |v| v.parse().unwrap());
+        for _ in 0..size * times {
+            km.key_into(g.next(), &mut kb);
+            std::hint::black_box(e.get(&kb)?);
+        }
+    }
+    let parts = std::env::var_os("BENCH_LAYOUT").is_some();
+    let mut part = Vec::with_capacity(64);
+    crate::layout::look("before");
     let c0 = counting.begin();
+    if !lead {
+        phase_mark(arm, "read", "start");
+    }
     let t = now();
     let reads = stretch(t, reads, min, |_, n| {
-        for _ in 0..n {
-            km.key_into(g.next(), &mut kb);
-            bytes += e.get(&kb)? as u64;
+        let mut left = n;
+        while left > 0 {
+            let now = if parts { left.min(size / 20) } else { left };
+            if parts && part.len() < 64 && now == size / 20 {
+                part.push(thread_cpu_us());
+            }
+            for _ in 0..now {
+                km.key_into(g.next(), &mut kb);
+                bytes += e.get(&kb)? as u64;
+            }
+            left -= now;
+        }
+        if parts && part.len() < 64 {
+            part.push(thread_cpu_us());
         }
         Ok(())
     })?;
     let read_s = t.elapsed().as_secs_f64();
     phase_mark(arm, "read", "end");
     counting.end(c0, "read", ONE_THREAD, None, reads, read_s);
+    crate::layout::look("after");
+    if std::env::var_os("BENCH_LAYOUT").is_some() {
+        eprintln!("layout rate {:.0}", reads as f64 / read_s);
+        let each: Vec<String> = part
+            .windows(2)
+            .take(20)
+            .map(|w| (w[1] - w[0]).to_string())
+            .collect();
+        eprintln!("layout parts {}", each.join(","));
+    }
     answered(arm, size, "read", bytes, reads * value_size as u64)?;
     zpages_refusal(arm, size, ZStage::Read, e.zpages_state())?;
     Ok((reads, read_s))
@@ -5102,16 +5120,38 @@ fn scan_phase(
     let c0 = counting.begin();
     phase_mark(arm, "scan", "start");
     let t = Instant::now();
+    let parts = std::env::var_os("BENCH_LAYOUT").is_some();
+    let mut part = vec![];
     let made = stretch(t, scans, plan.min_pass_secs, |_, more| {
-        bytes += by_width!(
-            km.width(),
-            scan_pass::<N>(e, km, g, more, len, per_op, op_us)
-        )?;
+        let mut left = more;
+        while left > 0 {
+            let now = if parts {
+                left.min((scans / 20).max(1))
+            } else {
+                left
+            };
+            if parts && part.len() < 40 {
+                part.push(thread_cpu_us());
+            }
+            bytes += by_width!(
+                km.width(),
+                scan_pass::<N>(e, km, g, now, len, per_op, op_us)
+            )?;
+            left -= now;
+        }
         Ok(())
     })?;
     let secs = t.elapsed().as_secs_f64();
     phase_mark(arm, "scan", "end");
     counting.end(c0, "scan", "", None, made, secs);
+    if parts {
+        let each: Vec<String> = part
+            .windows(2)
+            .take(19)
+            .map(|w| (w[1] - w[0]).to_string())
+            .collect();
+        eprintln!("layout parts {}", each.join(","));
+    }
     answered(arm, size, "scan", bytes, made * scan_bytes(plan, size))?;
     Ok((made, secs))
 }
@@ -9196,6 +9236,9 @@ fn load_w<const N: usize>(
     } else {
         ((0.0, 0.0), 0.0)
     };
+    if let Ok(us) = std::env::var("BENCH_JITTER") {
+        std::thread::sleep(std::time::Duration::from_micros(us.parse().unwrap()));
+    }
     let ts = Clock::start();
     e.sync()?;
     let tsync = ts.elapsed().as_secs_f64();
@@ -11817,119 +11860,6 @@ mod tests {
             ]
         );
         assert_eq!(latency_phase("read"), READ_LATENCY);
-    }
-
-    /// An engine that records, at each read, the key and how many times the
-    /// thread has met the duet's other side, begun to count a phase's CPU and
-    /// read the clock. The first `lies` reads hand back a byte too few.
-    struct Paced {
-        reads: Vec<(Vec<u8>, [u64; 3])>,
-        lies: usize,
-    }
-
-    impl Paced {
-        fn at() -> [u64; 3] {
-            [
-                crate::duet::met(),
-                CPU_STARTS.with(|c| c.get()),
-                CLOCK_READS.with(|c| c.get()),
-            ]
-        }
-    }
-
-    impl Engine for Paced {
-        fn name(&self) -> &'static str {
-            "paced"
-        }
-        fn features(&self) -> engines::Features {
-            rewriting(0, false).features()
-        }
-        fn write_batch(&mut self, _: &[(&[u8], &[u8])]) -> engines::Res<()> {
-            Ok(())
-        }
-        fn get(&mut self, key: &[u8]) -> engines::Res<usize> {
-            self.reads.push((key.to_vec(), Paced::at()));
-            Ok(VALUE_SIZE - usize::from(self.reads.len() <= self.lies))
-        }
-        fn range(&mut self, _: &[u8], _: usize) -> engines::Res<usize> {
-            Ok(0)
-        }
-        fn sync(&mut self) -> engines::Res<()> {
-            Ok(())
-        }
-        fn size_bytes(&self) -> u64 {
-            0
-        }
-        fn thread_reader(&self) -> engines::Res<engines::ReaderOpener> {
-            Err("no reader".into())
-        }
-    }
-
-    /// Each side of a duet reads as many keys as the pass does, of a draw of
-    /// their own, once it has met the other and before it counts its CPU and
-    /// starts its clock, with no meeting between; the pass's own reads, its
-    /// count and its operations are those of a process alone, which makes no
-    /// others. A read ahead of the clock that answers short is refused.
-    #[test]
-    fn a_duets_sides_read_their_stores_ahead_of_the_read_pass() {
-        const READS: usize = 500;
-        let page = crate::duet::tests::page("lead");
-        let pass = |side: Option<usize>, lies: usize| {
-            if let Some(side) = side {
-                crate::duet::thread_is(&page, side);
-            }
-            let from = Paced::at();
-            let mut counting = Counting::new(None, Path::new("."), None).unwrap();
-            let mut e = Paced {
-                reads: Vec::new(),
-                lies,
-            };
-            let got = read_phase(
-                &mut e,
-                "paced",
-                1_000,
-                &KeyMap::numbered(),
-                READS as u64,
-                0.0,
-                VALUE_SIZE,
-                &mut counting,
-            );
-            for (_, at) in &mut e.reads {
-                *at = std::array::from_fn(|i| at[i] - from[i]);
-            }
-            (got.map(|(made, _)| made), e.reads, counting.ops)
-        };
-        let sides = |lies| {
-            std::thread::scope(|s| {
-                let pass = &pass;
-                [0, 1]
-                    .map(|side| s.spawn(move || pass(Some(side), lies)))
-                    .map(|t| t.join().unwrap())
-            })
-        };
-        let (made, alone, _) = pass(None, 0);
-        assert_eq!((made, alone.len()), (Ok(READS as u64), READS));
-        assert!(alone.iter().all(|(_, at)| *at == [0, 1, 1]));
-        for (made, reads, ops) in sides(0) {
-            // The side that is done first reads on until the other is.
-            let made = made.unwrap();
-            assert!(made >= READS as u64);
-            assert_eq!(reads.len() as u64, READS as u64 + made);
-            let (lead, timed) = reads.split_at(READS);
-            assert!(lead.iter().all(|(_, at)| *at == [1, 0, 0]), "{:?}", lead[0]);
-            assert!(timed.iter().all(|(_, at)| *at == [1, 1, 1]), "{timed:?}");
-            let keys = |of: &[(Vec<u8>, [u64; 3])]| -> Vec<Vec<u8>> {
-                of[..READS].iter().map(|(key, _)| key.clone()).collect()
-            };
-            assert_eq!(keys(timed), keys(&alone));
-            assert_ne!(keys(lead), keys(timed));
-            assert_eq!(ops, [("read".to_string(), ONE_THREAD.to_string(), made)]);
-        }
-        for (made, reads, _) in sides(1) {
-            let why = made.unwrap_err();
-            assert!(why.contains("read's lead read back"), "{why}");
-            assert_eq!(reads.len(), READS, "timed over a store that lied");
-        }
     }
 
     /// The passes on one thread -- the reads, the timed reads, the scans and

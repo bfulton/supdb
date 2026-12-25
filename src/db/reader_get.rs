@@ -1958,13 +1958,6 @@ impl Reader {
     /// written. Returns the number of values handed: zero for a key that
     /// holds none, absent or deleted.
     pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> crate::Result<u64> {
-        // The key is found only once the chain is through, so no work after it
-        // runs beside it.
-        let mut x = std::hint::black_box(key.len() as u64);
-        for _ in 0..4 {
-            x = (x ^ (x >> 7)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        }
-        let key = &key[(x & std::hint::black_box(0)) as usize..];
         let _entered = self.entered();
         self.read_all_in::<F, false>(key, f)
             .map_err(crate::Error::from)
