@@ -35,6 +35,15 @@ Two more are held to what they repeat: `CITATION.cff` to the newest release
 `CHANGELOG.md` dates and to the licence and repository of `Cargo.toml`, and
 `THIRD-PARTY.md` to naming every crate a tracked manifest depends on.
 
+`docs/measurements.md` names options the suite's arms set. Those of them that
+are public behind the `testing` feature alone are the ones its bullet "An arm
+may set an option that a program cannot" lists, no more and no fewer.
+
+`README.md` says that the losses chosen are listed in `bench/DESIGN.md`: every
+arm and pass that `bench/scripts/slower.txt` declares a loss of is in a code span
+of *Acceptable losses* there, as `ARM:PASS`; an arm like another's, `ARM-more` or
+`ARM-*`, is the other's.
+
 And the Rust examples of the guides (`GUIDES`), which the tests compile with the
 `testing` feature on, to naming nothing that is public behind it alone.
 
@@ -48,6 +57,9 @@ import sys
 DOCS = ("docs/glossary.md", "docs/design.md")
 DESIGN = "docs/design.md"
 ENCRYPTION = "docs/encryption.md"
+MEASURED = "docs/measurements.md"
+SEAMS = re.compile(r"^- An arm may set an option that a program cannot\..*?alone:(.*?)\. Others", re.M | re.S)
+SLOWER, LOSSES = "bench/scripts/slower.txt", "bench/DESIGN.md"
 GUIDES = ("docs/rust.md", ENCRYPTION, "web/README.md")
 RUST = re.compile(r"^```rust[^\n]*\n(.*?)^```", re.M | re.S)
 WORDS = 6500
@@ -272,6 +284,37 @@ def check_guide(name, text, src):
             for w in words if public.get(w) and all(SEAM.search(a) for a in public[w])]
 
 
+def check_seams(name, text, src):
+    """The options the text names that only the `testing` feature makes public
+    are those its list of them has."""
+    m = SEAMS.search(text)
+    if not m:
+        return [f"named: {name}: no list of the options a program cannot set"]
+    listed = set(SPAN.findall(m[1]))
+    named = {s.removeprefix("Options::") for s in spans(text) if s.startswith("Options::")}
+    seams = {n for n in named if src.public().get(n) and all(SEAM.search(a) for a in src.public()[n])}
+    out = [f"named: {name}: `Options::{n}` is public behind the `testing` feature alone, and is not listed so" for n in sorted(seams - listed)]
+    return out + [f"named: {name}: `{n}` is listed as an option a program cannot set, and is none the text names" for n in sorted(listed - seams)]
+
+
+def check_losses(slower, text):
+    """Every arm and pass a loss is declared of is in *Acceptable losses*."""
+    m = re.search(r"^## Acceptable losses\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    if not m:
+        return [f"named: {LOSSES}: no section \"Acceptable losses\""]
+    listed = set(spans(m[1]))
+    out = []
+    for line in slower.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        arm, _, rest = line.split("\t")[0].partition(":")
+        of = rest.partition(":")[0]
+        parts = arm.split("-")
+        if not any("-".join(parts[:n]) + ":" + of in listed for n in range(len(parts), 0, -1)):
+            out.append(f"named: {LOSSES}: the loss {SLOWER} declares of `{arm}:{of}` is not among the acceptable losses")
+    return list(dict.fromkeys(out))
+
+
 def check_parts(text, manifests):
     """Every crate a manifest depends on from outside this tree is named."""
     names = set()
@@ -393,6 +436,27 @@ def red():
         if got != want:
             print(f"named red: a guide with {what}: {got} lines, not {want}", file=sys.stderr)
             return 1
+    opened = "- An arm may set an option that a program cannot. These stand alone: "
+    for what, text, want in (("its seam listed", opened + "`hidden`. Others\n\n`Options::hidden` `Options::plain`", 0),
+                             ("a seam not listed", opened + "`none`. Others\n\n`Options::hidden`", 2),
+                             ("one listed that ships", opened + "`hidden`, `plain`. Others\n\n`Options::hidden` `Options::plain`", 1),
+                             ("one listed that nothing names", opened + "`hidden`. Others\n", 1),
+                             ("no list", "`Options::plain`", 1)):
+        got = len(check_seams("measured", text, src))
+        if got != want:
+            print(f"named red: measurements with {what}: {got} lines, not {want}", file=sys.stderr)
+            return 1
+    kept = "## Acceptable losses\n\n- `a:p` and `a-b:q`\n\n## Next\n\n`a:r`\n"
+    for line, want in (("a:p:10\trate\t-5%\twhy", 0), ("a-c*:p:*\trate\t-5%\twhy", 0), ("a-b:q:10\tr\t-5%\twhy", 0),
+                       ("a:q:10\tr\t-5%\twhy", 1), ("a:r:10\tr\t-5%\twhy", 1), ("ab:p:10\tr\t-5%\twhy", 1),
+                       ("# a:r:10\n\n", 0), ("a:r:10\tr\t-1%\tw\na:r:30\tr\t-1%\tw", 1)):
+        got = len(check_losses(line, kept))
+        if got != want:
+            print(f"named red: the loss {line!r}: {got} lines, not {want}", file=sys.stderr)
+            return 1
+    if not check_losses("", "## Next\n"):
+        print("named red: a design with no acceptable losses is let through", file=sys.stderr)
+        return 1
     if not check_parts("`one`", ["[package]\n"]):
         print("named red: manifests with no dependency are let through", file=sys.stderr)
         return 1
@@ -420,10 +484,11 @@ def main():
         with open(name, encoding="utf-8") as f:
             bad += check_guide(name, f.read(), src)
     held = {}
-    for p in ("CITATION.cff", "CHANGELOG.md", "Cargo.toml", "THIRD-PARTY.md"):
+    for p in ("CITATION.cff", "CHANGELOG.md", "Cargo.toml", "THIRD-PARTY.md", MEASURED, SLOWER, LOSSES):
         with open(p, encoding="utf-8") as f:
             held[p] = f.read()
     bad += check_citation(held["CITATION.cff"], held["CHANGELOG.md"], held["Cargo.toml"])
+    bad += check_seams(MEASURED, held[MEASURED], src) + check_losses(held[SLOWER], held[LOSSES])
     bad += check_parts(held["THIRD-PARTY.md"], [t for p, t in src.files.items() if p == "Cargo.toml" or p.endswith("/Cargo.toml")])
     if os.path.exists(ENCRYPTION):
         with open(ENCRYPTION, encoding="utf-8") as f:
