@@ -1,0 +1,78 @@
+diff --git a/src/db.rs b/src/db.rs
+index 8f152b150..7bb4e44b5 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -215,6 +215,21 @@ fn write_ord_unsynced(dir: &Path, seg_name: &str, bytes: &[u8]) -> Result<vault:
+     Ok(f)
+ }
+ 
++pub static MK_AT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
++#[doc(hidden)]
++pub fn mark(i: usize) {
++    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
++    // SAFETY: a struct of the call's own to fill.
++    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
++    MK_AT[i].store(t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64, std::sync::atomic::Ordering::Relaxed);
++}
++#[doc(hidden)]
++pub fn marks_say() {
++    if std::env::var_os("MARKS").is_none() { return; }
++    let v: Vec<String> = MK_AT.iter().map(|m| m.load(std::sync::atomic::Ordering::Relaxed).to_string()).collect();
++    eprintln!("marks {}", v.join(" "));
++}
++
+ /// The index written to its temp name: the file, the temp path, and the
+ /// final name for the caller to rename it to.
+ fn write_ord_tmp(
+diff --git a/src/db/flush.rs b/src/db/flush.rs
+index d189fe122..3c0bb6fcf 100644
+--- a/src/db/flush.rs
++++ b/src/db/flush.rs
+@@ -1591,7 +1591,11 @@ impl Db {
+         // Every commit so far is in a segment a slot on the device names:
+         // what a mark may say (`cipher_mark`).
+         self.flushed = self.flushed.max(self.wal.seq);
+-        self.name_covered()
++        mark(12);
++        let named = self.name_covered();
++        mark(13);
++        marks_say();
++        named
+     }
+ 
+     /// `flush`'s drain, whose `Ok` makes every commit before it durable.
+@@ -1655,7 +1659,7 @@ impl Db {
+                 .map_err(crate::Error::from)
+         });
+         self.draining = false;
+-        self.shared.drain_steps.stamp(13);
++        mark(0);
+         self.shared.drain_steps.report();
+         let owed = self.drain_run.take();
+         let presync = self.presync_failed.take();
+diff --git a/src/db/maint.rs b/src/db/maint.rs
+index 177011ca5..3de598e2f 100644
+--- a/src/db/maint.rs
++++ b/src/db/maint.rs
+@@ -783,7 +783,8 @@ impl Maint {
+         self.shared.drain_steps.stamp(8);
+         match self.land_readable(&names, &facts, &table, defer_dir) {
+             Ok(owed) => {
+-                self.shared.drain_steps.stamp(9);
++                mark(10);
++                marks_say();
+                 if let Some(s) = self.sealing.front_mut() {
+                     s.landed = true;
+                     s.dir_owed = owed;
+@@ -1598,7 +1599,10 @@ impl Maint {
+         };
+         if !landed {
+             let facts = readable.facts.get().cloned().unwrap_or_default();
+-            if let Err(e) = self.land_readable(&names, &facts, &table, false) {
++            let put = self.land_readable(&names, &facts, &table, false);
++            mark(10);
++            marks_say();
++            if let Err(e) = put {
+                 self.stop_seals(&e);
+                 self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
+                 return Err(e);

@@ -225,7 +225,7 @@ fn write_ord_ahead(dir: &Path, seg_name: &str, bytes: &[u8]) -> Result<Option<Or
 /// whose flush covers them, so that an index's own finds nothing to write.
 /// One thread and not two: two fsyncs side by side shared no flush, and
 /// where a landing is small each waited out the other's journal commit.
-pub static MK_AT: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+pub static MK_AT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 #[doc(hidden)]
 pub fn mark(i: usize) {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };

@@ -1270,6 +1270,10 @@ impl Db {
             }
             shared.drain_steps.stamp(6);
             seal_placed(&shared, readable, &names, facts);
+            if std::env::var_os("NORULE").is_some() {
+                readable.written.store(true, AtomicOrdering::Release);
+                readable.wake(&shared);
+            }
             if std::env::var_os("PROTO").is_some() {
                 for (_, o) in &files {
                     if let Some(o) = o { o.file.written_back(0, 0)?; }
@@ -1657,7 +1661,11 @@ impl Db {
         // Every commit so far is durable, in such a segment or in the log:
         // what a mark may say (`cipher_mark`).
         self.flushed = self.flushed.max(self.wal.seq);
-        self.name_covered()
+        mark(12);
+        let named = self.name_covered();
+        mark(13);
+        if std::env::var_os("MARKS").is_some() { marks_say(); }
+        named
     }
 
     /// `flush`'s drain, whose `Ok` makes every commit before it durable.

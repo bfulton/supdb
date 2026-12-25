@@ -1762,6 +1762,12 @@ impl Maint {
                     .store(true, AtomicOrdering::Release);
             }
         }
+        if std::env::var_os("FLUSHWAIT").is_some() {
+            while self.sealing.front().is_some_and(|f| !f.landed) {
+                self.collect_seal()?;
+                std::thread::park_timeout(std::time::Duration::from_micros(50));
+            }
+        }
         Ok(true)
     }
 
