@@ -13282,17 +13282,19 @@ mod tests {
             let items: Vec<(&[u8], &[u8])> = keys.iter().map(|k| (&k[..], &val[..])).collect();
             e.write_batch(&items).unwrap();
         };
-        // One table frozen at a time, its seal's landing held for a while.
+        // One table frozen at a time, its seal's landing held for a while
+        // from each commit on, so that no pause of the machine's before the
+        // commit that waits outlasts the hold.
         let mut e = supdb_with(&root.join("frozen"), |o| {
             o.seal_bytes = 1 << 20;
             o.seal_max_pct = 0;
             o.frozen_bytes = 1;
         });
-        let hold = Instant::now() + Duration::from_millis(300);
-        e.db.as_ref().unwrap().hold_seal_landing_until(hold);
         let waits = |e: &Supdb| e.db.as_ref().unwrap().seal_waits();
         for i in 0.. {
             assert!(i < 1_000, "no commit waited on the frozen bytes");
+            let hold = Instant::now() + Duration::from_millis(300);
+            e.db.as_ref().unwrap().hold_seal_landing_until(hold);
             write(&mut e, i * 100, 100);
             if waits(&e).frozen_byte_waits > 0 {
                 break;
