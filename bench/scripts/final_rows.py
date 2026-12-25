@@ -392,8 +392,10 @@ def alive(pid):
 
 
 def processor():
+    """The processor as a row names it (`env.rs`): Linux on ARM says no model."""
     with open("/proc/cpuinfo") as f:
-        return re.search(r"^model name\s*: (.*)$", f.read(), re.M)[1]
+        named = re.search(r"^model name\s*: (.*)$", f.read(), re.M)
+    return named[1] if named else "unknown"
 
 
 def busy():
@@ -887,7 +889,11 @@ def self_test():
         assert ledger_of(t) == f"{t}/inflight/20-a"
         assert found_row(t) == (f"{t}/killed/ooc/x.json", True)
     assert not alive(os.getppid()) and not alive(1 << 30)
-    # Every row, cut once, taken up and told to stand.
+    # Every row, cut once, taken up and told to stand. A run is looked for in
+    # Linux's /proc, and a row is taken there alone.
+    if sys.platform != "linux":
+        print("final_rows.py self-test: ok, but for a row from its start to its verdict, which is Linux's")
+        return 0
     banked = {n: self_test_whole(n) for n in all_}
     assert banked["first-version"] == "bench/runs/first-version/quick/r.json", banked
     assert banked["limit-1gib-3m"] == "bench/runs/ooc/r.json" and banked["held-out"] == "bench/runs/quick/r.json"
