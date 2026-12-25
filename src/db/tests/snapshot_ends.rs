@@ -878,9 +878,10 @@ fn waits(sh: &Shared) -> [usize; 5] {
     sh.quiet_lists().map(|l| l.len_quiet())
 }
 
-/// Nothing is left in any list, and what was is freed. Waited for: a sweep of
-/// the segment work's, going quiet, may have a list in its hands, and frees
-/// what it took on its own thread.
+/// Nothing is left in any list, and what was is freed. Waited for, in a store
+/// whose segment work or upkeep has a thread of its own: a sweep of that
+/// thread's may have a list in its hands. In one without (`inline`) one sweep
+/// of the test's leaves none, and is held to it (`waits`).
 fn all_gone(sh: &Shared) {
     let left = std::cell::Cell::new([0; 5]);
     let gone = || {
@@ -956,7 +957,7 @@ fn a_snapshots_scan_keeps_no_more_than_the_snapshot() {
         kept.push(most);
         sees(&r, 1);
         r.release();
-        all_gone(&sh);
+        assert_eq!(waits(&sh), [0; 5]);
         drop(r);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1116,7 +1117,7 @@ fn a_snapshot_taken_inside_a_read_keeps_what_one_between_reads_does() {
         }
         kept.push(seen);
         r.release();
-        all_gone(&sh);
+        assert_eq!(waits(&sh), [0; 5]);
         drop(r);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1308,7 +1309,7 @@ fn what_a_snapshot_keeps_of_a_segment_serves_it_again() {
     assert!(!z_take_back(&sh, &seg));
     assert_eq!(sh.retired_z.len(), 3);
     r.release();
-    all_gone(&sh);
+    assert_eq!(waits(&sh), [0; 5]);
     drop((seg, other, r));
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1449,7 +1450,11 @@ fn what_is_replaced_beside_a_standing_cursor_goes_whatever_its_files_are() {
         sees(&r, 1);
         drop(c);
         sees(&r, 13);
-        all_gone(&db.shared);
+        assert_eq!(
+            waits(&db.shared),
+            [0; 5],
+            "{name}: and nothing once it goes"
+        );
         drop((r, db));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1521,7 +1526,7 @@ fn a_returned_segment_takes_nothing_an_older_snapshot_walks() {
     r.scan(b"", usize::MAX, &mut f).unwrap();
     assert_eq!(n, 4000);
     r.release();
-    all_gone(&sh);
+    assert_eq!(waits(&sh), [0; 5]);
     drop((old, r));
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1774,7 +1779,7 @@ fn the_forms_a_standing_cursor_holds_are_bounded() {
     }
     assert_eq!(n, 4000);
     drop(c);
-    all_gone(&sh);
+    assert_eq!(waits(&sh), [0; 5]);
     assert_eq!(kept(), 0);
     // A handle's claim publishes what was owed, with no write between.
     let last = db.reader().unwrap();
@@ -1896,7 +1901,7 @@ fn freezes_beside_a_standing_cursor_keep_a_share_of_the_forms() {
     }
     assert_eq!(n, 4000);
     drop(c);
-    all_gone(&sh);
+    assert_eq!(waits(&sh), [0; 5]);
     drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1941,7 +1946,7 @@ fn forms_dropped_whole_beside_a_standing_cursor_are_counted() {
         "{before} bytes of forms a round before the cursor and {most} beside it"
     );
     drop(c);
-    all_gone(&sh);
+    assert_eq!(waits(&sh), [0; 5]);
     drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2538,7 +2543,7 @@ fn copies_a_share(name: &str, budget: usize, opts: Options) {
     let filed = |db: &mut Db, round: u8, alone: bool| {
         fill(db, round);
         if alone {
-            all_gone(&sh);
+            assert_eq!(waits(&sh), [0; 5]);
         }
         sees(db, round);
         db.put(&5u32.to_be_bytes(), &[round; 100]);
@@ -2583,7 +2588,7 @@ fn copies_a_share(name: &str, budget: usize, opts: Options) {
     }
     assert_eq!(n, 4000);
     drop(c);
-    all_gone(&sh);
+    assert_eq!(waits(&sh), [0; 5]);
     // With the pin gone the writes are filed and published as before it.
     filed(&mut db, 9, true);
     let again = filed(&mut db, 10, true);
@@ -2596,10 +2601,13 @@ fn copies_a_share(name: &str, budget: usize, opts: Options) {
         &own.forms_made,
     ]
     .map(|n| n.load(AtomicOrdering::Relaxed));
+    let made = [&sh.forms_not_made, &sh.forms_recut, &sh.forms_cloned];
+    let made = made.map(|n| n.load(AtomicOrdering::Relaxed));
     assert_eq!(
         again,
         stood,
-        "published again: forms waiting, handed over, copied, held and made {counts:?}, {} shed, \
+        "published again: forms waiting, handed over, copied, held and made {counts:?}, \
+         not made, recut and cloned {made:?}, {} shed, \
          a caller's pin {}",
         db.fs().sheds.get(),
         sh.readers.a_caller_stands()
