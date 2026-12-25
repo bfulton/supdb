@@ -1270,7 +1270,7 @@ impl Db {
             }
             shared.drain_steps.stamp(6);
             seal_placed(&shared, readable, &names, facts);
-            if std::env::var_os("NORULE").is_some() {
+            if std::env::var_os("NORULE").is_some() || std::env::var_os("COPY").is_some() {
                 readable.written.store(true, AtomicOrdering::Release);
                 readable.wake(&shared);
             }
@@ -1283,6 +1283,7 @@ impl Db {
                 readable.wake(&shared);
             }
             settle(&names, files)?;
+            crate::bytes::copies_back();
             // Until here, and for good where a sync fails, the table
             // answers.
             seal_readable(&shared, readable);

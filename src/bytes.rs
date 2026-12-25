@@ -503,6 +503,8 @@ pub struct MmapBytes {
     /// none of a paged mapping's.
     lend: u64,
     len: u64,
+    /// A measurement's: ahead of `own`, so the swap knows the mapping has gone.
+    _copy: Option<CopyAt>,
     own: Own,
     /// What a mapping of part of a file holds on for as long as it stands
     /// (`from_map_held`), behind `own` and so dropped once the mapping has
@@ -524,6 +526,42 @@ pub struct MmapBytes {
     /// (`from_memory`): what an advice to drop its pages would leave of it
     /// is zeroes.
     fileless: bool,
+}
+
+// A measurement's, for timing alone.
+thread_local! { pub(crate) static COPY_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(target_os = "linux")]
+static COPIES: std::sync::Mutex<Vec<(usize, usize, std::fs::File)>> = std::sync::Mutex::new(Vec::new());
+#[cfg(target_os = "linux")]
+fn copy_over(map: &memmap2::Mmap, file: std::fs::File) -> CopyAt {
+    use std::os::unix::fs::FileExt;
+    let (p, n) = (map.as_ptr() as usize, map.len());
+    // SAFETY: the map's own range, which nothing has read yet.
+    unsafe {
+        let at = libc::mmap(p as *mut _, n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED, -1, 0);
+        assert_eq!(at as usize, p);
+        libc::madvise(at, n, libc::MADV_HUGEPAGE);
+        file.read_exact_at(std::slice::from_raw_parts_mut(p as *mut u8, n), 0).unwrap();
+        libc::mprotect(at, n, libc::PROT_READ);
+    }
+    COPIES.lock().unwrap().push((p, n, file));
+    CopyAt(p)
+}
+struct CopyAt(usize);
+#[cfg(target_os = "linux")]
+impl Drop for CopyAt {
+    fn drop(&mut self) {
+        COPIES.lock().unwrap().retain(|c| c.0 != self.0);
+    }
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn copies_back() {
+    use std::os::fd::AsRawFd;
+    for (p, n, file) in COPIES.lock().unwrap().drain(..) {
+        // SAFETY: the same bytes at the same place; the suite closes no store before this.
+        let at = unsafe { libc::mmap(p as *mut _, n, libc::PROT_READ, libc::MAP_SHARED | libc::MAP_FIXED, file.as_raw_fd(), 0) };
+        assert_eq!(at as usize, p);
+    }
 }
 
 /// Whether the kernel tells this process which pages of the file at `path`
@@ -866,7 +904,10 @@ impl MmapBytes {
         let file = store_open(std::fs::OpenOptions::new().read(true), path)?;
         // SAFETY: the store's contract, above.
         match unsafe { memmap2::Mmap::map(&file) } {
-            Ok(map) => Ok(MmapBytes::from_map(map)),
+            Ok(map) => {
+                let copy = COPY_NEXT.get().then(|| copy_over(&map, file));
+                Ok(MmapBytes { _copy: copy, ..MmapBytes::from_map(map) })
+            }
             Err(e) => Err(crate::db::vault::unmapped(&file, e)),
         }
     }
@@ -880,6 +921,7 @@ impl MmapBytes {
             ptr: map.as_ptr(),
             lend: map.len() as u64,
             len: map.len() as u64,
+            _copy: None,
             own: Own::Map(map),
             _hold: None,
             authenticated: false,
@@ -904,6 +946,7 @@ impl MmapBytes {
             ptr: map.as_ptr(),
             lend: map.len() as u64,
             len: map.len() as u64,
+            _copy: None,
             own: Own::Map(map),
             _hold: Some(Box::new(held)),
             authenticated: false,
@@ -964,6 +1007,7 @@ impl MmapBytes {
             ptr: pager.base_address(BaseAddressToken(())),
             lend: 0,
             len: pager.size(),
+            _copy: None,
             own: Own::Paged(pager),
             _hold: None,
             authenticated: true,

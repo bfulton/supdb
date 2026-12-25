@@ -298,6 +298,8 @@ pub fn read(
     let mono = || { let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 }; unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) }; t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64 };
     let want_ticks = !clocked && std::env::var_os("MARKS").is_some();
     let mut ticks: Vec<u64> = Vec::with_capacity(1 << 20);
+    let usage = |who: i32| { let mut u: libc::rusage = unsafe { std::mem::zeroed() }; unsafe { libc::getrusage(who, &mut u) }; [u.ru_minflt as u64, (u.ru_utime.tv_sec + u.ru_stime.tv_sec) as u64 * 1_000_000 + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) as u64, u.ru_stime.tv_sec as u64 * 1_000_000 + u.ru_stime.tv_usec as u64] };
+    let (th0, pr0) = (usage(libc::RUSAGE_THREAD), usage(libc::RUSAGE_SELF));
     if want_ticks { ticks.push(mono()); }
     let mut nth = 0u64;
     let reads = crate::run::stretch(t, reads, min, |_, more| {
@@ -319,6 +321,10 @@ pub fn read(
         Ok(())
     })?;
     let read_s = t.elapsed().as_secs_f64();
+    if want_ticks {
+        let (th, pr) = (usage(libc::RUSAGE_THREAD), usage(libc::RUSAGE_SELF));
+        eprintln!("usage {} {} {} {} {}", th[0] - th0[0], th[1] - th0[1], th[2] - th0[2], pr[0] - pr0[0], pr[1] - pr0[1]);
+    }
     if want_ticks { eprintln!("ticks {arm} {size} {}", ticks.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" ")); }
     // What the reads should have handed back, from the same draws again,
     // outside the clock.

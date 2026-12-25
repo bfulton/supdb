@@ -17,6 +17,7 @@ def keep(root, **k):
     real(root, **k)
 duet.shutil.rmtree = keep
 os.environ["MARKS"] = "1"
+pairs = collections.defaultdict(list)
 got = collections.defaultdict(lambda: collections.defaultdict(list))
 for i in range(runs):
     for name, env in variants.items():
@@ -26,6 +27,8 @@ for i in range(runs):
         g = got[name]
         for q, v in out.items():
             if "per_s" in q: g["ratio " + q.replace("multi ", "")].append(100 * (math.exp(st.fmean(v)) - 1))
+        g_reads = [100 * (math.exp(st.fmean(v)) - 1) for q, v in out.items() if "reads_per_s_1t" in q]
+        line = {"ratio": g_reads[0] if g_reads else 0.0}
         for side, e in errs:
             lines = e.splitlines()
             at = next(i for i, l in enumerate(lines) if l.startswith("ticks "))
@@ -37,7 +40,16 @@ for i in range(runs):
                 g[f"{side} {k} ms"].append((v - t0) / 1e6 if v else float("nan"))
             g[f"{side} table reads"].append(128 * max(0, n - 1))
             if n > 8: g[f"{side} table ns"].append((t[n - 1] - t[0]) / (128 * (n - 1)))
+            slices = [0] * 21
+            for x in t[1:]: slices[min(20, int((x - t0) / 10e6))] += 128
+            u = [int(x) for x in [l for l in lines[:at] if l.startswith("usage ")][-1].split()[1:]]
+            line[side] = (land - t0) / 1e6, (m[4] - t0) / 1e6 if m[4] else 0.0, (t[-1] - t0) / 1e6, "flt %d cpu %.0f sys %.1f others %.1f" % (u[0], u[1] / 1e3, u[2] / 1e3, (u[4] - u[1]) / 1e3), " ".join("%.1f" % (k / 10e3) for k in slices[:20])
+            if len(line) == 3: pairs[name].append(line)
             g[f"{side} segment ns"].append((t[-1] - t[len(t) // 2]) / (128 * (len(t) - 1 - len(t) // 2)))
+for name, ls in pairs.items():
+    print(f"-- runs {size} [{name}]: ratio; head published, synced, pass ms, the reading thread's faults, its CPU and system ms, the other threads' CPU ms, M reads/s by 10 ms; base the same")
+    for l in sorted(ls, key=lambda l: l["ratio"]):
+        print("%6.1f | %6.1f %6.1f %5.0f %s [%s]\n       | %6.1f %6.1f %5.0f %s [%s]" % ((l["ratio"],) + l["head"] + l["base"]))
 for name, g in got.items():
     print(f"== {size} [{name}]: median, quartiles, of {runs}")
     for k, v in g.items():

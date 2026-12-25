@@ -893,6 +893,8 @@ impl Maint {
         let facts = readable.facts.get().map_or(&[][..], |f| f);
         mark(7);
         let mut segs = Vec::with_capacity(names.len());
+        let copy = std::env::var_os("COPY").is_some() && !readable.synced();
+        crate::bytes::COPY_NEXT.set(copy);
         for (i, name) in names.iter().enumerate() {
             let open = if readable.synced() {
                 Seg::open_landed
@@ -923,6 +925,7 @@ impl Maint {
             mark(8);
             self.seal_dir_sync()?;
         }
+        crate::bytes::COPY_NEXT.set(false);
         mark(11);
         Ok(segs)
     }

@@ -19,7 +19,6 @@ build "$base" b
 build "$(dirname "$here")" h
 lscpu | grep "Model name"; grep " / " /proc/mounts
 go() { python3 scripts/marks2.py "$tmp/marks-b" "$tmp/marks-h" "$@"; }
-go 100000 "${MARKS_RUNS:-24}" as-is NORULE=1 PROTO=1 FLUSHWAIT=1
-go 30000 "${MARKS_RUNS:-16}" as-is FLUSHWAIT=1
-go 300000 "${MARKS_RUNS:-10}" as-is FLUSHWAIT=1
-go 10000 "${MARKS_RUNS:-16}" as-is FLUSHWAIT=1
+go 100000 "${MARKS_RUNS:-24}" as-is COPY=1 NORULE=1
+go 30000 "${MARKS_RUNS:-16}" as-is COPY=1
+go 10000 "${MARKS_RUNS:-16}" as-is COPY=1
