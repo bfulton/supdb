@@ -31,6 +31,10 @@ pub(super) struct SealReadable {
     /// would otherwise walk the records for: the Bloom and the tombstone
     /// flag (`PieceWriter::landing_facts`). Set before the names.
     pub(super) facts: std::sync::OnceLock<Vec<Option<(BlockedBloom, Tombs)>>>,
+    /// Of the one segment a flush may be answered over, where the store
+    /// keeps no checksums of its blocks, the writer's own of them
+    /// (`PieceWriter::sum_blocks`). Set before the names.
+    pub(super) blocks_sum: std::sync::Arc<std::sync::OnceLock<u32>>,
     /// Every sync of the named segments has returned `Ok`.
     pub(super) synced: std::sync::atomic::AtomicBool,
     pub(super) wake: Option<std::thread::Thread>,
@@ -598,8 +602,13 @@ pub(super) struct SealJob {
     pub(super) readable: std::sync::Arc<SealReadable>,
     /// The segments opened once they were in place (`Maint::open_front`),
     /// their names behind the directory's sync, and given to no reader
-    /// before `landed`. Dropped where a sync of theirs fails.
+    /// before `landed`. Dropped where a sync of theirs fails before that.
     pub(super) opened: Option<Vec<std::sync::Arc<Seg>>>,
+    /// The opened segments lent from copies in memory (`Seg::open_copied`),
+    /// for their files to be put back once every sync has answered `Ok`
+    /// (`Maint::land_front_whole`). Where one fails they are let go as they
+    /// are, and a reader keeps the copy for as long as it keeps the segment.
+    pub(super) copied: Vec<std::sync::Arc<Seg>>,
     pub(super) landed: bool,
     pub(super) table: std::sync::Arc<MemTable>,
     pub(super) wal: Vec<PathBuf>,
@@ -626,6 +635,14 @@ pub(super) struct SealJob {
     /// that never comes leaves them to the seal's whole landing at its
     /// thread's return, as a strict drain's is.
     pub(super) early_hint: bool,
+    /// The seal of a drain that is to be answered ahead of the segments'
+    /// syncs (`Db::answers_unsynced`), said at the hand-over: the drain asks
+    /// for its answer only once it has synced what it owes the log, and on
+    /// a device slow to that the loop has opened the segments before.
+    pub(super) early_due: bool,
+    /// The names of its segments still to be made durable in the directory,
+    /// published from memory ahead of that (`Maint::open_front`).
+    pub(super) dir_owed: bool,
     /// The log held frames not yet synced when the seal was handed over:
     /// a drain of such a seal is answered only behind a durable slot,
     /// since nothing else covers them.

@@ -8484,8 +8484,10 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
     let opts = Options {
         close_readable_inline: !strict,
         drain_answers_readable: !strict,
+        drain_lands_copied: tag == "flushcopied",
         ..base()
     };
+    let copied = opts.drain_lands_copied && cfg!(target_os = "linux") && !opts.one_file;
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     for k in 0..3000u32 {
@@ -8505,6 +8507,9 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
         db.flush()
             .unwrap_or_else(|e| panic!("{tag}: the flush waited for its segment's fsync: {e}"));
         assert_eq!(db.seal_waits().drains_early, 1, "{tag}");
+        if copied {
+            wait_for("the copy's publish", || db.levels() == (1, 0));
+        }
         db.hold_seal_sync(false);
         wait_for("the failed seal's end", || {
             db.seals_wedged() && !db.in_flight().0
@@ -8544,7 +8549,9 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
         db.seal().unwrap();
         wait_for("the failed seal's end", || !db.in_flight().0);
     }
-    assert_eq!(db.levels(), (0, 0), "{tag}: the run's segment published");
+    // From memory alone, ahead of the sync (`Options::drain_lands_copied`).
+    let published = (usize::from(copied), 0);
+    assert_eq!(db.levels(), published, "{tag}: the run's segment published");
     assert!(!db.seal_sync_fault_pending(), "{tag}: the case was reached");
     // The segment work's error, left for the writer where the work met
     // the failure on its own, answered by a commit first; then a write
@@ -8607,6 +8614,7 @@ fn a_runs_close_whose_fsync_failed_is_named_by_no_manifest() {
     ss_run_close_fails("flush", true, true, false);
     ss_run_close_fails("flushheld", true, true, true);
     ss_run_close_fails("flushearly", true, false, false);
+    ss_run_close_fails("flushcopied", true, false, false);
 }
 
 // ---------------------------------------------------------------------

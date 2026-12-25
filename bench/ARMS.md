@@ -146,7 +146,7 @@ pairing resolves: without it they read 0.98x-1.06x at three million keys,
 both guarantees, in order and shuffled (`bench/scripts/pair.sh rocksdb-tuned
 rocksdb-tuned-nowait 3000000 --passes load --reps 5`, and the same of
 `rocksdb-tuned-nosync`, at `90c9c0a5c`). Supdb's returns once its seals'
-segments are published, their fsyncs still to come (*What a `sync` leaves*).
+segments are written, their fsyncs still to come (*What a `sync` leaves*).
 Waiting for those too, `supdb-drainstrict` loads at ten, thirty and a
 hundred thousand keys at 0.91x and 1.00x, 0.95x and 0.93x, and 1.00x twice
 in order, and at 0.90x and 0.99x, 0.94x and 0.98x, and 1.05x twice shuffled
@@ -562,9 +562,11 @@ nothing to scale but its map, sized at three times the records.
 
 **What a `sync` leaves.** Each engine's `sync` makes the store the reads
 after it read. supdb's default drains, sealing its live table, and answers
-once the seal's segments are published (`Options::drain_answers_readable`),
+once the seal's segments are written (`Options::drain_answers_readable`),
 with the seal's fsyncs, the directory's sync of their names and the manifest
-slot still to come in the segment work, durability resting on the log until
+slot still to come in the segment work; until those fsyncs answer, reads take
+a segment from a copy of its file in memory (`Options::drain_lands_copied`),
+or go on over the table where none is taken. Durability rests on the log until
 that slot retires it (`load_seal_in_flight` and `shuffled_seal_in_flight`
 record whether that work was standing; the arm that waits for it,
 `supdb-drainstrict`, is in no roster). RocksDB's flushes its memtables,
