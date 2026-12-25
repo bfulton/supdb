@@ -10826,8 +10826,14 @@ const UNMARKED_DIR_SYNCS: &[(&str, &str, usize, &str)] = &[
     (
         "src/db.rs",
         "Db::create_in",
-        6,
+        4,
         "a creation whose sync fails is put back and is no store",
+    ),
+    (
+        "src/db.rs",
+        "sync_name",
+        2,
+        "a creation's directory, and those above it, before the store has a slot",
     ),
     (
         "src/db.rs",
