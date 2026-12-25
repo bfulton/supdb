@@ -3081,11 +3081,14 @@ impl Db {
     /// waited for a pass in flight, the microseconds it waited, the
     /// commits that held for their pass, the microseconds they held, and
     /// the microseconds the thread spent in its passes, the passes that
-    /// found another table live than their commit's and filed nothing,
-    /// the barriers the sweeps issued for the pins (`Readers`), and the
-    /// microseconds of the passes the thread was on a core for. Atomics only:
-    /// a read of them takes nothing back from the thread.
-    pub fn upkeep_counts(&self) -> [u64; 10] {
+    /// found another table live than their commit's and filed nothing, a
+    /// place that is 0, the microseconds of the passes the thread was on a
+    /// core for, and the barriers the sweeps issued for the pins (`Readers`).
+    /// The ninth place counted the passes cut short for the writer, which
+    /// none is any more: it stands so that a suite of an older engine reads
+    /// each of the others where it was. Atomics only: a read of them takes
+    /// nothing back from the thread.
+    pub fn upkeep_counts(&self) -> [u64; 11] {
         let l = &self.shared.upkeep;
         [
             l.passes.load(AtomicOrdering::Relaxed),
@@ -3096,8 +3099,9 @@ impl Db {
             l.hold_ns.load(AtomicOrdering::Relaxed) / 1000,
             l.busy_ns.load(AtomicOrdering::Relaxed) / 1000,
             l.skipped.load(AtomicOrdering::Relaxed),
-            self.shared.readers.barriers.load(AtomicOrdering::Relaxed),
+            0,
             l.cpu_ns.load(AtomicOrdering::Relaxed) / 1000,
+            self.shared.readers.barriers.load(AtomicOrdering::Relaxed),
         ]
     }
 }

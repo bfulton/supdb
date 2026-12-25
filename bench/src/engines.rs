@@ -6845,7 +6845,7 @@ impl Engine for Supdb {
             ("forms_rebased", st.forms_rebased as f64),
             ("forms_recut", st.forms_recut as f64),
             ("deltas_recut", st.deltas_recut as f64),
-            ("pin_barriers", uk[8] as f64),
+            ("pin_barriers", uk[10] as f64),
             // Point reads of a partition answered through its ordered
             // index, and the ones that left it for the hash: the writer's
             // own handle's (`Db::ord_point_reads`), so the arm that reads

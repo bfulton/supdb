@@ -142,7 +142,6 @@ fn said<B: Bytes>(b: &Blob<B>, probes: &[Vec<u8>]) -> Said {
     let _ = b.prefetch_scan(b"", 50);
     let _ = (
         b.payload_bytes(),
-        b.z_records_len(),
         b.z_source_facts().is_some(),
         b.key_row_crc(),
     );
