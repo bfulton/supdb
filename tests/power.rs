@@ -3071,14 +3071,27 @@ fn a_seal_after_a_failed_form_stands_in_the_room_the_form_was_in() {
                 }
                 db.commit()
             };
-            // A reader's view from before the base keeps the room of what is
-            // merged from being free, and the form is laid in room no file
-            // has had: a page refused there alone keeps its block unwritten.
+            // A snapshot of the base's first segment, taken before anything
+            // is merged, keeps that segment's room from being free, and the
+            // form is laid in room no file has had: a page refused there
+            // alone keeps its block unwritten.
+            db.hold_merge_start(true);
             batch(&mut db, 0).unwrap();
+            db.seal().unwrap();
+            common::wait_for("the base's seal to land", || {
+                !db.in_flight().0 && db.levels() != (0, 0)
+            });
             let r = db.reader().unwrap();
             r.snapshot();
+            db.hold_merge_start(false);
             db.flush().unwrap();
             db.settle().unwrap();
+            let (base, len) = Db::one_names(&d)
+                .iter()
+                .filter_map(|f| Db::one_place(&d, f))
+                .max()
+                .expect("the base has files");
+            let end = base + len;
             if kept {
                 s.keep_pages();
             }
@@ -3130,7 +3143,17 @@ fn a_seal_after_a_failed_form_stands_in_the_room_the_form_was_in() {
                 let failed = trail.iter().position(|t| t.contains("the layer fails"));
                 let failed = failed.expect("premise: the failure is told");
                 // What the builder's thread asked for back from there on.
-                let by = trail[failed - 1].split_whitespace().nth(1);
+                let of_builder = |t: &&String| {
+                    let mut w = t.split_whitespace().skip(1);
+                    let (by, call) = (w.next(), w.next());
+                    let is = call.is_some_and(|c| c.starts_with("pwrite") || c == "fdatasync");
+                    is && by.is_some() && t.ends_with("store.one")
+                };
+                let told = trail[..failed].iter().rfind(of_builder);
+                let by = told
+                    .expect("the call that failed")
+                    .split_whitespace()
+                    .nth(1);
                 let after = &trail[failed..];
                 let room: Vec<_> = after
                     .iter()
@@ -3147,6 +3170,10 @@ fn a_seal_after_a_failed_form_stands_in_the_room_the_form_was_in() {
                     })
                     .collect();
                 assert!(!room.is_empty(), "premise: the room is asked for back");
+                assert!(
+                    room.iter().all(|r| r.start >= end),
+                    "{tag}: premise: the form's room is past the base's files: {room:?}, {end}"
+                );
                 let in_it = Db::one_names(&d).iter().any(|f| {
                     let (base, _) = Db::one_place(&d, f).expect("it has a place");
                     room.iter().any(|r| r.contains(&base))
