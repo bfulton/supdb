@@ -3599,14 +3599,17 @@ impl Reader {
     /// (`FoundLog::window_due`): over the unsealed keys it may come to and no
     /// more, where every other scan has them all in order first. Of a store
     /// just opened that order is of every record in the log and longer in
-    /// the making than the open was, and it is of use only until the seal
-    /// the open handed over has landed.
+    /// the making than the open was.
     ///
-    /// The merge under it knows nothing of a window's end, so the window has
-    /// to be one it does not reach: `limit` of its keys hold a value that no
+    /// The merge under it knows nothing of a window's end, so the window is
+    /// one it does not reach: `limit` of its keys hold a value that no
     /// source below them can take away. None where two windows, the second
     /// the wider, hold too many deletes for that, and the scan goes on as
-    /// any other.
+    /// any other. A handle that writes can still delete one of those keys
+    /// under the walk, which then goes past the window's end, where a key may
+    /// be missing from it and a value below be one that is no more: nothing
+    /// is handed over from there, and what is still wanted is read again from
+    /// the end on.
     #[cold]
     #[inline(never)]
     fn scan_window(
@@ -3620,27 +3623,60 @@ impl Reader {
             return Ok(None);
         }
         for want in [limit + WINDOW_SPARE, 8 * (limit + WINDOW_SPARE)] {
-            if let Some(unsealed) = self.window(from, limit, want)? {
-                if use_cache {
-                    self.note_merged_scan();
-                }
-                SealCounts::add(&self.shared.seal_counts.windowed_scans, 1);
-                return self.scan_over(from, limit, &unsealed, f).map(Some);
+            let Some((unsealed, end)) = self.window(from, limit, want)? else {
+                continue;
+            };
+            if use_cache {
+                self.note_merged_scan();
             }
+            SealCounts::add(&self.shared.seal_counts.windowed_scans, 1);
+            let Some(end) = end else {
+                return self.scan_over(from, limit, &unsealed, f).map(Some);
+            };
+            let (mut over, mut past) = (0, Vec::new());
+            let n = self.scan_over(from, limit, &unsealed, &mut |k, v| {
+                if k <= end.as_slice() {
+                    f(k, v);
+                } else if over == 0 || past != k {
+                    past.clear();
+                    past.extend_from_slice(k);
+                    over += 1;
+                }
+            })?;
+            let seen = n - over;
+            if seen == limit {
+                return Ok(Some(seen));
+            }
+            let next = [&end, &b"\x00"[..]].concat();
+            return Ok(Some(seen + self.scan_nested(&next, limit - seen, f)?));
         }
         Ok(None)
     }
 
     /// The `want` least keys of every unsealed table at or past `from`, where
     /// `limit` of them that hold a value come before any key a table may
-    /// hold past its own.
-    fn window(&self, from: &[u8], limit: usize, want: usize) -> Result<Option<Snapshot>> {
+    /// hold past its own; with the last key before those, where there may be
+    /// any.
+    fn window(
+        &self,
+        from: &[u8],
+        limit: usize,
+        want: usize,
+    ) -> Result<Option<(Snapshot, Option<Vec<u8>>)>> {
         let (mem, len) = (self.mem(), self.mem_len());
         let (slots, mut end) = mem.window(len, from, want);
         let mut snap = Snapshot::of_order(mem, &slots, true)?;
+        // A table that is no found log's is gone through whole every time.
+        let whole = |fr: &&std::sync::Arc<MemTable>| fr.found.is_none();
+        let gone = len
+            + self
+                .frozen()
+                .iter()
+                .filter(whole)
+                .map(|t| t.len())
+                .sum::<usize>();
         for fr in self.frozen() {
-            // The live table's entries are gone through every time.
-            fr.went_through(len);
+            fr.went_through(gone);
             let (slots, last) = fr.window(fr.len(), from, want);
             let of = Snapshot::of_order(fr, &slots, false)?;
             snap.bases.push(std::sync::Arc::new(of));
@@ -3663,7 +3699,7 @@ impl Reader {
                 snap.advance(&mut mc);
             }
         }
-        Ok(Some(snap))
+        Ok(Some((snap, end.map(<[u8]>::to_vec))))
     }
 
     /// Whether the unsealed tables hold a value of the key by themselves,

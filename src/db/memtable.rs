@@ -4749,7 +4749,7 @@ impl MemTable {
             }
             let off = (off & !KEYS_BIAS) as usize;
             if let Some(f) = &self.found {
-                return f.rec(off).key;
+                return f.key_apart(off);
             }
             return self.keys.slice(off, len as usize);
         }
@@ -6000,7 +6000,7 @@ impl MemTable {
             // One value a key, in its record: no chain. A found log's
             // records of one key are one.
             return match &self.found {
-                Some(f) => f.before(off as usize).map_or(NO_CHUNK, |i| i as u64),
+                Some(f) => f.chunk_prev(off),
                 None => NO_CHUNK,
             };
         }
@@ -6277,7 +6277,7 @@ impl MemTable {
         debug_assert_ne!(len, TOMB_LEN, "a tombstone has no value");
         if self.stream {
             if let Some(f) = &self.found {
-                return f.rec(off).value;
+                return f.value_apart(off);
             }
             let off = off as u64;
             let at = ((off & !REF_TAGS & !REF_STREAM) >> REF_LEN_BITS) as usize;
@@ -6307,7 +6307,7 @@ impl MemTable {
     pub(super) fn get_with(&self, hash: u64, key: &[u8], upto: usize) -> Option<Entry<'_>> {
         if self.ordered {
             if let Some(f) = &self.found {
-                return f.find(hash, key).map(|i| f.entry(i));
+                return f.get(hash, key);
             }
             return self.get(key, upto);
         }
@@ -6328,7 +6328,7 @@ impl MemTable {
     pub(super) fn slot_of(&self, key: &[u8], upto: usize) -> Option<usize> {
         if self.ordered {
             if let Some(f) = &self.found {
-                return f.find(self.hash(key), key);
+                return f.slot_of(key);
             }
             let n = self.len().min(upto);
             if n == 0 {

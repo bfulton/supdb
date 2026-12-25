@@ -964,9 +964,26 @@ impl FoundLog {
         p.key_of(p.note(j))
     }
 
+    /// Record `i`'s key, and its value, for `MemTable::key_at` and
+    /// `MemTable::value_at`.
+    #[inline(never)]
+    pub(super) fn key_apart(&self, i: usize) -> &[u8] {
+        self.key(i)
+    }
+
+    #[inline(never)]
+    pub(super) fn value_apart(&self, i: usize) -> &[u8] {
+        self.rec(i).value
+    }
+
     /// Record `i` as an entry: its own number for its key's place and for
     /// its chain's head, and one chunk, itself.
-    #[inline]
+    ///
+    /// This and the others a table's own functions answer by are out of line,
+    /// and answer what those do with nothing left to do after: a table that is
+    /// no found log's then pays a test on a path every read takes, and no
+    /// register kept for the call it does not make.
+    #[inline(never)]
     pub(super) fn entry(&self, i: usize) -> Entry<'_> {
         Entry {
             head: i as u64,
@@ -979,7 +996,7 @@ impl FoundLog {
 
     /// What `MemTable::chunk_len` answers for record `i`: its value's
     /// length, or a tombstone's for a delete, which reads the notes alone.
-    #[inline]
+    #[inline(never)]
     pub(super) fn chunk_len(&self, i: usize) -> u32 {
         let (p, j) = self.place(i);
         let p = &self.parts[p];
@@ -988,6 +1005,25 @@ impl FoundLog {
             return TOMB_LEN;
         }
         p.rec_of(n).value.len() as u32
+    }
+
+    /// What `MemTable::chunk_prev` answers for record `i`: the record of its
+    /// key before it.
+    #[inline(never)]
+    pub(super) fn chunk_prev(&self, i: u64) -> u64 {
+        self.before(i as usize).map_or(NO_CHUNK, |i| i as u64)
+    }
+
+    /// The newest record of `key` as an entry (`MemTable::get_with`), and its
+    /// number (`MemTable::slot_of`).
+    #[inline(never)]
+    pub(super) fn get(&self, hash: u64, key: &[u8]) -> Option<Entry<'_>> {
+        self.find(hash, key).map(|i| self.entry(i))
+    }
+
+    #[inline(never)]
+    pub(super) fn slot_of(&self, key: &[u8]) -> Option<usize> {
+        self.find(self.seed.table_hash(key), key)
     }
 
     /// The newest record of `key`, whose hash under the table's seed is
