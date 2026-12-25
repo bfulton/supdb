@@ -722,6 +722,18 @@ impl Db {
         self.seal_table(table, end)
     }
 
+    /// Whether the drain under way is answered once its own seal, a hashed
+    /// table's, is in place, that seal's sync still owed: what its writes
+    /// owe a sync is nothing, or is paid beside the seal
+    /// (`Options::drain_syncs_beside`). Asked by the drain for that sync,
+    /// and before it by the seal, which then has no helper to wait for
+    /// (`PieceWriter::helperless`).
+    fn answers_unsynced(&self) -> bool {
+        let beside =
+            self.opts.drain_syncs_beside && !matches!(self.opts.sync, SyncPolicy::Explicit);
+        self.drain_first && self.drain_early && (beside || !self.owes_sync())
+    }
+
     /// `table`, a hashed memtable whose every write is committed and
     /// which the writer writes into no more -- frozen, or handed by a
     /// `sync` -- written out on a thread of its own and handed to the
@@ -759,6 +771,7 @@ impl Db {
         // fences below are taken from the same state.
         let first_partition = self.seals_first_partition();
         self.drain_first = self.draining && first_partition;
+        let answered_unsynced = self.answers_unsynced();
         // The live partition fences, if any. A seal splits the memtable at
         // them and writes one piece per range, so every piece overlaps only
         // its own range and a later merge touches one partition instead of
@@ -1082,6 +1095,9 @@ impl Db {
                 {
                     let mut w = PieceWriter::create(&tmp, &opts, sync_every, inline_max)
                         .map_err(|e| vault::context(e, "seal create"))?;
+                    if whole && answered_unsynced {
+                        w.helperless();
+                    }
                     if said != 0 {
                         let keys = (at - start) as u64;
                         let share = said / order.len().max(1) as u64 * keys;
@@ -1680,12 +1696,7 @@ impl Db {
             // partition and nothing will stand beside it to merge. That
             // seal is a hashed table's, so the drain closed no run of its
             // own, which the answer below asks after as well.
-            if self.opts.drain_syncs_beside
-                && self.drain_early
-                && self.drain_first
-                && !matches!(self.opts.sync, SyncPolicy::Explicit)
-                && self.owes_sync()
-            {
+            if self.answers_unsynced() && self.owes_sync() {
                 self.sync_wal()?;
                 SealCounts::add(&self.shared.seal_counts.drains_beside, 1);
                 self.shared.drain_steps.stamp(18);
