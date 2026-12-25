@@ -76,6 +76,7 @@ impl Reader {
             fall_asks: std::cell::Cell::new(0),
             rmw_below: std::cell::Cell::new(0),
             placed_live_probes: std::cell::Cell::new(0),
+            copy_reads: std::cell::Cell::new(0),
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
@@ -142,6 +143,7 @@ impl Reader {
                 fall_asks: std::cell::Cell::new(0),
                 rmw_below: std::cell::Cell::new(0),
                 placed_live_probes: std::cell::Cell::new(0),
+                copy_reads: std::cell::Cell::new(0),
                 layer_reads: std::cell::Cell::new(0),
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
@@ -280,6 +282,7 @@ impl Reader {
             fall_asks: std::cell::Cell::new(0),
             rmw_below: std::cell::Cell::new(0),
             placed_live_probes: std::cell::Cell::new(0),
+            copy_reads: std::cell::Cell::new(0),
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
@@ -1160,6 +1163,7 @@ impl Db {
         let readable = std::sync::Arc::new(SealReadable {
             names: std::sync::OnceLock::new(),
             facts: std::sync::OnceLock::new(),
+            blocks_sum: Default::default(),
             synced: std::sync::atomic::AtomicBool::new(false),
             wake,
             ended: std::sync::atomic::AtomicBool::new(false),
@@ -1183,14 +1187,17 @@ impl Db {
             handle,
             readable,
             opened: None,
+            copied: Vec::new(),
             landed: false,
             table,
             wal,
             tmp,
             draining,
             awaits_writer,
-            early: false,
+            early: None,
             early_hint: std::mem::take(&mut self.hand_early),
+            early_due: draining && self.answers_unsynced(),
+            dir_owed: false,
             wal_unsynced: self.log_unsynced() || !self.loose_wals.is_empty(),
         };
         // Counted before it is sent, so the count never reads zero with a
@@ -1668,7 +1675,8 @@ impl Db {
             .map_or(0, |p| p.refusal.refused())
     }
 
-    /// A test's: a reading of the seals' copies standing, their bytes and
+    /// A test's: a reading of the seals' copies standing, their bytes with
+    /// an early flush's segments' (`LandingCopy`) and
     /// their count (`CopyCharge`), that outlives the store: zero and zero
     /// once every table that held a copy is freed, the store's close
     /// included.
@@ -1684,6 +1692,15 @@ impl Db {
                 )
             })
         })
+    }
+
+    /// A test's: how long a flush's names wait for a read to ask for its
+    /// segments before their sync (`Maint::names_wait`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn set_names_wait(&self, wait: std::time::Duration) {
+        let ns = wait.as_nanos() as u64;
+        self.shared.names_wait_ns.store(ns, AtomicOrdering::Release);
     }
 
     /// A test's: the next seal's directory fsync for its names

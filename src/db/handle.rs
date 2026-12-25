@@ -222,6 +222,9 @@ pub struct Reader {
     /// The live table's probes the placed read made (`Reader::read_placed`),
     /// which a read the lean probe found absent from it makes none of.
     pub(super) placed_live_probes: std::cell::Cell<u64>,
+    /// The reads this handle has made over the table of a flush whose
+    /// segments may be asked for (`Reader::ask_copy`).
+    pub(super) copy_reads: std::cell::Cell<u32>,
     pub(super) layer_reads: std::cell::Cell<u64>,
     /// Of `layer_reads`, the ones `read_placed` answered.
     pub(super) placed_reads: std::cell::Cell<u64>,

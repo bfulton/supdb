@@ -2789,18 +2789,18 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let differed = {
+        let gone = {
             let mut st = state();
-            let differed = st.sessions[self.sid]
-                .take()
-                .map(|s| {
-                    WB_LIVE.fetch_sub(s.wb.len(), Ordering::AcqRel);
-                    s.differed
-                })
-                .unwrap_or_default();
+            let gone = st.sessions[self.sid].take();
+            if let Some(s) = &gone {
+                WB_LIVE.fetch_sub(s.wb.len(), Ordering::AcqRel);
+            }
             ACTIVE.fetch_sub(1, Ordering::AcqRel);
-            differed
+            gone
         };
+        // Its hooks let go outside the layer's lock: one may hold a
+        // store's last reader, whose files close through the layer.
+        let differed = gone.map(|s| s.differed).unwrap_or_default();
         // What no restore raised since: raised here, once the session is
         // gone, unless the test is failing already.
         if !std::thread::panicking() {

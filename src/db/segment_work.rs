@@ -31,6 +31,10 @@ pub(super) struct SealReadable {
     /// would otherwise walk the records for: the Bloom and the tombstone
     /// flag (`PieceWriter::landing_facts`). Set before the names.
     pub(super) facts: std::sync::OnceLock<Vec<Option<(BlockedBloom, Tombs)>>>,
+    /// Of the one segment a flush may be answered over, where the store
+    /// keeps no checksums of its blocks, the writer's own of them
+    /// (`PieceWriter::sum_blocks`). Set before the names.
+    pub(super) blocks_sum: std::sync::Arc<std::sync::OnceLock<u32>>,
     /// Every sync of the named segments has returned `Ok`.
     pub(super) synced: std::sync::atomic::AtomicBool,
     pub(super) wake: Option<std::thread::Thread>,
@@ -598,8 +602,13 @@ pub(super) struct SealJob {
     pub(super) readable: std::sync::Arc<SealReadable>,
     /// The segments opened once they were in place (`Maint::open_front`),
     /// their names behind the directory's sync, and given to no reader
-    /// before `landed`. Dropped where a sync of theirs fails.
+    /// before `landed`. Dropped where a sync of theirs fails before that.
     pub(super) opened: Option<Vec<std::sync::Arc<Seg>>>,
+    /// The opened segments lent from copies in memory (`Seg::open_copied`),
+    /// for their files to be put back once every sync has answered `Ok`
+    /// (`Maint::land_front_whole`). Where one fails they are let go as they
+    /// are, and a reader keeps the copy for as long as it keeps the segment.
+    pub(super) copied: Vec<std::sync::Arc<Seg>>,
     pub(super) landed: bool,
     pub(super) table: std::sync::Arc<MemTable>,
     pub(super) wal: Vec<PathBuf>,
@@ -615,8 +624,9 @@ pub(super) struct SealJob {
     /// A drain answered once this seal's segments were in place
     /// (`Options::drain_answers_readable`), its landings left to
     /// the loop: landed whole at the stop where the loop has not come to
-    /// it (`Maint::stop`), as a strict drain's is before its answer.
-    pub(super) early: bool,
+    /// it (`Maint::stop`), as a strict drain's is before its answer. When
+    /// it was answered.
+    pub(super) early: Option<std::time::Instant>,
     /// A drain's seal whose segments the writer puts in place before the
     /// drain's request is sent (`Options::close_readable_inline`), with
     /// the request to ask its answer there: the loop leaves the seal's
@@ -626,6 +636,15 @@ pub(super) struct SealJob {
     /// that never comes leaves them to the seal's whole landing at its
     /// thread's return, as a strict drain's is.
     pub(super) early_hint: bool,
+    /// The seal of a drain that is to be answered ahead of the segments'
+    /// syncs (`Db::answers_unsynced`), said at the hand-over: the drain asks
+    /// for its answer only once it has synced what it owes the log, and on
+    /// a device slow to that the loop has opened the segments before, and
+    /// leaves the names' sync until behind the answer (`dir_owed`).
+    pub(super) early_due: bool,
+    /// The names of its segments still to be made durable in the directory:
+    /// left for a read's ask to go ahead of (`Maint::names_wait`).
+    pub(super) dir_owed: bool,
     /// The log held frames not yet synced when the seal was handed over:
     /// a drain of such a seal is answered only behind a durable slot,
     /// since nothing else covers them.
@@ -657,6 +676,13 @@ pub(super) enum MaintAsk {
 /// timeouts are the floor under a missed wake. A store at rest sleeps with
 /// no timeout (`Maint::second_look`).
 pub(super) const MAINT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// How long after a flush's answer its segments' names wait for a read to
+/// ask for the segments before their sync (`Maint::names_wait`): the reads
+/// of a caller that flushes and then reads begin well inside it, and the
+/// sync it holds back still ends beside the segments' own on a device slow
+/// enough for a read to notice.
+pub(super) const NAMES_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// The segment work's sleep with no deadline (`Maint::fall_asleep`), as a
 /// timeout: one call for both of its sleeps.

@@ -623,6 +623,13 @@ pub(super) struct Shared {
     /// work last looked (`Options::adaptive_shape`): set by the read that
     /// finds it clear, which wakes the thread, cleared by the look.
     pub(super) unshaped_wake: std::sync::atomic::AtomicBool,
+    /// Whether the reads may ask for the segments of a flush answered ahead
+    /// of their syncs from memory (`Options::drain_lands_copied`): `COPY_OPEN`
+    /// from the answer, `COPY_ASKED` by the read that asks, which wakes the
+    /// segment work, and `COPY_SHUT` once it has looked or they are given.
+    pub(super) copy_ask: std::sync::atomic::AtomicU8,
+    /// `NAMES_WAIT` in nanoseconds, or a test's (`Db::set_names_wait`).
+    pub(super) names_wait_ns: AtomicU64,
     /// The segment work's thread, for a read to wake.
     pub(super) maint_thread: std::sync::OnceLock<std::thread::Thread>,
     /// Whether the segment work sleeps with no deadline (`Maint::fall_asleep`):

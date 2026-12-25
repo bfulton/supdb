@@ -1450,10 +1450,40 @@ impl Reader {
     /// handle's own line, as its other statistics are, and nothing at all
     /// without the option.
     pub(super) fn count_unshaped(&self) {
+        // The seal of a flush that is answered ahead of its syncs makes the
+        // store's first partition, so every read it is asked for by is here.
+        if self.shared.copy_ask.load(AtomicOrdering::Relaxed) == COPY_OPEN {
+            self.ask_copy();
+        }
         if self.merge_asks == 0 {
             return;
         }
         self.merge_asked();
+    }
+
+    /// A read over the table of a flush answered ahead of its segments' syncs:
+    /// the handle's `COPY_ASKS`th has the segment work give the readers the
+    /// segments from a copy in memory (`Maint::open_front`), where the rest
+    /// would go on over the table for as long as the device takes. A load
+    /// nobody reads after asks for none and pays for none.
+    #[cold]
+    #[inline(never)]
+    fn ask_copy(&self) {
+        let n = self.copy_reads.get() + 1;
+        self.copy_reads.set(n % COPY_ASKS);
+        if n < COPY_ASKS {
+            return;
+        }
+        let ask = &self.shared.copy_ask;
+        let asked = ask.compare_exchange(
+            COPY_OPEN,
+            COPY_ASKED,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Relaxed,
+        );
+        if let (Ok(_), Some(t)) = (asked, self.shared.maint_thread.get()) {
+            t.unpark();
+        }
     }
 
     /// What `count_unshaped` asks of a scan the block cache did not serve,
