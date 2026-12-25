@@ -8689,6 +8689,80 @@ fn runs_on(sec: &mut [u8], h: &supdb::flatindex::Header) {
     }
 }
 
+/// A segment of keys written over, whose records run on into each other under
+/// a row that matches: a scan of it beside an older one refuses the first
+/// with none of the values it replaced handed over, and hands out each key's
+/// last value alone while the records are sound. So does a point read of a
+/// record that does not read. Beside a segment, and beside
+/// a partition whose blocks the block cache walks in their sources.
+#[test]
+fn a_record_that_does_not_read_hands_out_no_value_it_replaced() {
+    for cached in [false, true] {
+        let d = scratch("runs-on-beside");
+        let mut o = Options {
+            key_check: supdb::KeyCheck::AtFirstRead,
+            compact: cached,
+            publish_in_background: false,
+            zpages: supdb::ZPages::Off,
+            scan_block_cache: cached,
+            scan_cache_auto: false,
+            scan_cache_bytes: 64 << 20,
+            ..common::files(common::options())
+        };
+        drop(Db::create(&d, o.clone()).unwrap());
+        for (value, every) in [(b"first", 8), (b"other", 1)] {
+            let mut db = Db::open(&d, o.clone()).unwrap();
+            for k in (0..4_000u32).step_by(every) {
+                db.put(format!("key-{k:05}").as_bytes(), value);
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            if o.compact {
+                db.settle().unwrap();
+            }
+            db.close().unwrap();
+            o.compact = false;
+        }
+        let segs = common::seg_names(&d);
+        assert_eq!(segs.len(), 2, "premise: {segs:?}");
+        let parts = segs.iter().filter(|s| s.starts_with("par-")).count();
+        assert_eq!(parts, usize::from(cached), "premise: {segs:?}");
+        let newer = segs.iter().rfind(|s| !s.starts_with("par-")).unwrap();
+        for forged in [false, true] {
+            if forged {
+                forge_named(&d, newer, runs_on);
+            }
+            let db = Db::open(&d, o.clone()).unwrap();
+            let mut got = Vec::new();
+            let r = db.scan(b"", usize::MAX, kv(&mut |_, v| got.push(v.to_vec())));
+            let (.., wide) = db.block_cache_kinds();
+            assert_eq!(wide > 0, cached, "premise: {wide} blocks walked in place");
+            if forged {
+                let e = r.unwrap_err().to_string();
+                assert!(e.contains("a key's record does not read"), "{e}");
+                assert_eq!(got.len(), 0, "cached {cached}");
+            } else {
+                assert_eq!(r.unwrap(), 4_000);
+                assert_eq!(got, vec![b"other".to_vec(); 4_000]);
+            }
+        }
+        // A point read's: the compact form's bit beside a count of extents,
+        // which is no record's.
+        forge_named(&d, newer, |sec, h| {
+            let word: [u8; 4] = sec[h.dir_off + 2_008 * 4..][..4].try_into().unwrap();
+            let at = h.recs_off + u32::from_le_bytes(word) as usize;
+            sec[at + 2..at + 4].copy_from_slice(&0x8001u16.to_le_bytes());
+        });
+        let db = Db::open(&d, o.clone()).unwrap();
+        let mut got = Vec::new();
+        let r = db.read_all(b"key-02008", |v| got.push(v.to_vec()));
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("a key's record does not read"), "{e}");
+        assert_eq!(got.len(), 0, "a point read, cached {cached}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A store whose segment's records run on into each other, under a row that
 /// matches: its scans are refused and hand out no more than the file holds,
 /// verified at its open or at first read. Of a partition so no form file is

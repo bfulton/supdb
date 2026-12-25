@@ -2182,8 +2182,9 @@ impl Reader {
             if !seg.tombs {
                 continue;
             }
-            // A piece whose record for the key does not read is held: the
-            // value pass or the count asks it, and answers the damage.
+            // A piece whose record for the key does not read cuts, and is
+            // held: the value pass or the count begins at it, and answers the
+            // damage.
             let tomb = match words.held(l0.len() - 1 - i, seg, key) {
                 None => None,
                 Some(w) => seg.raw().tomb_hashed(key, seg.bits(w)),

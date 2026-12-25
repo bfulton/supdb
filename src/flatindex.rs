@@ -3701,6 +3701,35 @@ impl FlatIndex {
         Some((key, exts, tail))
     }
 
+    /// The value at `rank` where its record is a compact one of one fixed
+    /// value, the common one, and whether a delete stands before it: known by
+    /// one compare, with none of what the others are asked. `None` is any
+    /// other record, and one that does not read, which `at_full_in` tells
+    /// apart.
+    #[cfg(not(target_family = "wasm"))]
+    #[inline(always)]
+    pub(crate) fn one_value_at<'a>(&self, sec: &'a [u8], rank: usize) -> Option<(&'a [u8], bool)> {
+        if rank >= self.nkeys {
+            return None;
+        }
+        let recs = sec.part(self.recs.0, self.recs.1)?;
+        let dir = sec.part(self.dir.0, self.dir.1)?;
+        let off = dir.u32_at(rank * 4)? as usize;
+        // Each pair of halves out of one load.
+        let head = recs.u32_at(off)?;
+        if (head >> 16) as u16 != COMPACT {
+            return None;
+        }
+        let e_at = off + align_up(4 + (head & 0xffff) as usize, REC_ALIGN);
+        let of = recs.u32_at(e_at)?;
+        let (len, says) = ((of & 0xffff) as usize, (of >> 16) as u16);
+        if says & !C_TOMB != C_FIXED | 1 || len == 0 {
+            return None;
+        }
+        self.ends_before_the_next(dir, rank, e_at + align_up(4 + len, REC_ALIGN))?;
+        Some((recs.get(e_at + 4..e_at + 4 + len)?, says & C_TOMB != 0))
+    }
+
     /// Whether the record at `rank` ends, at `end`, where the next one begins
     /// or before: a walk that goes from each to the next is handed no bytes
     /// twice, however many ranks name them.
@@ -4294,6 +4323,7 @@ mod cap_tests {
 mod compact_tests {
     use super::*;
     use crate::index::encode_run;
+    use crate::index::Extents;
 
     /// The extent a segment writer makes for one key's values, as
     /// `SegmentWriter::end_with` makes it.
@@ -4313,6 +4343,74 @@ mod compact_tests {
             count,
         };
         (e, run)
+    }
+
+    /// The common record read by one compare is the one `at_full_in` reads, a
+    /// delete before its value or none: of every shape a writer makes, that
+    /// shape alone, and of the same section with any byte of its records or
+    /// its directory changed, nothing that `at_full_in` does not answer.
+    #[test]
+    fn the_one_value_of_a_record_is_what_the_whole_read_says() {
+        let shapes: Vec<(Vec<u32>, bool)> = vec![
+            (vec![5], false),
+            (vec![4], false),
+            (vec![6], true),
+            (vec![4, 4], false),
+            (vec![3, 9], true),
+            (vec![0], false),
+            (vec![0], true),
+            (vec![], true),
+            (vec![COMPACT_RUN as u32], false),
+            (vec![7], true),
+        ];
+        let made: Vec<_> = shapes.iter().map(|(lens, t)| ext_for(lens, *t)).collect();
+        let keys: Vec<_> = (0..shapes.len()).map(|i| format!("key{i}")).collect();
+        let exts: Vec<_> = made.iter().map(|(e, _)| Extents::One(*e)).collect();
+        let all: Vec<_> = keys.iter().map(|k| k.as_bytes()).zip(&exts).collect();
+        let tails: Vec<_> = made.iter().map(|(_, run)| &run[..]).collect();
+        let seed = Seed::from_words([1, 2]);
+        let (sec, _) = encode_inline(&all, &tails, 1, None, seed, 8, false, false).unwrap();
+        let wrote = sec.len();
+        let sec = as_in_file(&sec);
+        let ix = FlatIndex::parse(&sec).unwrap();
+        for (rank, (lens, tomb)) in shapes.iter().enumerate() {
+            let common = lens.len() == 1 && (1..COMPACT_RUN as u32).contains(&lens[0]);
+            let want = common.then_some((tails[rank], *tomb));
+            assert_eq!(ix.one_value_at(&sec, rank), want, "{lens:?} {tomb}");
+        }
+        assert_eq!(ix.one_value_at(&sec, shapes.len()), None);
+
+        let (mut answered, mut refused) = (0, 0);
+        let regions = [ix.dir, ix.recs].map(|(at, len)| at..at + len);
+        for at in regions.into_iter().flatten().filter(|&at| at < wrote) {
+            for flip in [1u8, 2, 4, 0x40, 0x80, 0xff] {
+                let mut sec = sec.to_vec();
+                sec[at] ^= flip;
+                let sec = as_in_file(&sec);
+                let Some(ix) = FlatIndex::parse(&sec) else {
+                    continue;
+                };
+                let (recs, dir) = ix.regions(&sec[..]).unwrap();
+                for rank in 0..shapes.len() {
+                    let whole = ix.at_full_in(recs, dir, rank);
+                    let Some((v, cuts)) = ix.one_value_at(&sec, rank) else {
+                        refused += u32::from(whole.is_none());
+                        continue;
+                    };
+                    let what = format!("byte {at} by {flip:#x}, rank {rank}");
+                    let (_, exts, tail) = whole.unwrap_or_else(|| panic!("{what}"));
+                    assert_eq!(exts.len(), 1, "{what}");
+                    assert_eq!(exts[0].is_tombstone(), cuts, "{what}");
+                    let mut said = Vec::new();
+                    let n = crate::index::each_value(tail, &exts[0], &mut |v| {
+                        said.push(v.to_vec());
+                    });
+                    assert_eq!((n, &said[..]), (Ok(1), &[v.to_vec()][..]), "{what}");
+                    answered += 1;
+                }
+            }
+        }
+        assert!(answered > 1_000 && refused > 100, "{answered} {refused}");
     }
 
     /// Every run shape a writer makes comes back from a compact record as

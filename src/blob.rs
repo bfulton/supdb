@@ -2767,6 +2767,15 @@ impl<B: Bytes> Blob<B> {
         Ok(())
     }
 
+    /// `FlatIndex::one_value_at`, of a reader that holds its key section
+    /// whole: `None` sends the caller to `exts_at_full`.
+    #[cfg(not(target_family = "wasm"))]
+    #[inline(always)]
+    pub(crate) fn one_value_at(&self, rank: usize) -> Option<(&[u8], bool)> {
+        let (sec, idx) = self.flat()?;
+        idx.one_value_at(sec, rank)
+    }
+
     /// `no_record` for a read, in its own error.
     #[cold]
     #[inline(never)]
@@ -3481,16 +3490,17 @@ impl<B: Bytes> Blob<B> {
     }
 
     /// Whether a key whose index hash the caller has taken is deleted here:
-    /// `None` for a key this segment does not hold, and `Some(false)` where a
-    /// record or a slot that may be the key's does not read, which the read of
-    /// its values answers as damage.
+    /// `None` for a key this segment does not hold, and `Some(true)` where a
+    /// record or a slot that may be the key's does not read: the read of its
+    /// values answers that as damage, before an older value it may have deleted
+    /// is handed over.
     #[cfg(not(target_family = "wasm"))]
     #[inline]
     pub(crate) fn tomb_hashed(&self, key: &[u8], h: flatindex::IndexHash) -> Option<bool> {
         let tomb = |exts: &[Ext], _: &[u8]| exts.iter().any(|e| e.is_tombstone());
         indexed!(
             self,
-            |sec, idx| idx.with_lookup_or(sec, key, h, tomb, || Some(false)),
+            |sec, idx| idx.with_lookup_or(sec, key, h, tomb, || Some(true)),
             None
         )
     }
