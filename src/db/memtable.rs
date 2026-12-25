@@ -405,6 +405,7 @@ impl StoreBytes {
     }
 
     /// The bytes of the forms' pool's idle blocks.
+    #[cfg(test)]
     pub(super) fn forms_idle(&self) -> u64 {
         self.formed().map_or(0, |p| p.idle_bytes()) as u64
     }

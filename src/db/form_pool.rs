@@ -681,7 +681,7 @@ impl FormPool {
     fn swap_room(&self, bytes: usize) {
         let taken = |a: usize| Some(a.saturating_sub(bytes));
         let relaxed = AtomicOrdering::Relaxed;
-        let ahead = self.ahead.fetch_update(relaxed, relaxed, taken);
+        let ahead = self.ahead.try_update(relaxed, relaxed, taken);
         let want = bytes.saturating_sub(ahead.unwrap_or(0));
         if want == 0 {
             return;
