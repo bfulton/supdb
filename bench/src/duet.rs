@@ -307,6 +307,7 @@ pub(crate) mod tests {
 
     /// The threads a store's engine may have at once beside the first, by this
     /// test's own word and not by `HEAPS`, which it holds.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     const AT_ONCE: usize = 8;
 
     /// What a side spins, at a pass's start and at an ask, is counted for
