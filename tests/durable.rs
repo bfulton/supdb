@@ -13165,6 +13165,59 @@ fn a_run_taken_by_an_open_is_taken_again_where_the_slot_taken_names_none_of_it()
     }
 }
 
+/// And under a cipher, where a run's file is in memory and no open finds one
+/// to take or a range to note: what the run held is in the log as well. The
+/// slot that names the run's segment damaged, killed at once or after an
+/// open, the slot before it names none, and the store opens whole from the
+/// log, by that open and the ones after it.
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg(feature = "cipher")]
+fn a_run_under_a_cipher_is_read_from_the_log_where_the_slot_taken_names_none_of_it() {
+    for one_file in [false, true] {
+        for sync in [SyncPolicy::Always, SyncPolicy::EveryN(1000)] {
+            for opened in [false, true] {
+                let tag = &format!("sealed-{one_file}-{}-{opened}", sync == SyncPolicy::Always);
+                let d = scratch(&format!("oo-range-{tag}"));
+                let opts = Options {
+                    sync,
+                    direct_puts: true,
+                    one_file,
+                    ..under_cipher()
+                };
+                let mut db = Db::create(&d, opts.clone()).unwrap();
+                let mut model = SsModel::new();
+                for i in 0..17 {
+                    db.put(key(i).as_bytes(), b"kept");
+                    model.insert(key(i).into_bytes(), vec![b"kept".to_vec()]);
+                }
+                db.commit().unwrap();
+                assert_eq!(db.direct_runs().0, 1, "{tag}: premise: a run");
+                db.flush().unwrap();
+                db.settle().unwrap();
+                db.crash();
+                if opened {
+                    Db::open(&d, opts.clone()).unwrap().crash();
+                }
+                let runs = |n: &&String| n.starts_with("direct-") || n.starts_with("cov-");
+                let files = files_of(&d);
+                assert_eq!(files.keys().find(runs), None, "{tag}: premise");
+                let [newest, older] = oo_by_age(&d);
+                let len = |p: &Path| std::fs::metadata(p).unwrap().len();
+                assert!(len(&newest) > len(&older), "{tag}: premise: it names more");
+                oo_damage(&newest);
+                for _ in 0..3 {
+                    let db = Db::open(&d, opts.clone()).expect(tag);
+                    assert_eq!(db.levels(), (0, 0), "{tag}: premise: no segment");
+                    oo_holds(&db, &model, tag);
+                    db.crash();
+                }
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+    }
+}
+
 /// A slot written before any log file had retired needs the store's first
 /// one: with the slot that retired it damaged, the slot before is refused
 /// and not answered without the commits a `sync` had covered in that file.

@@ -9299,6 +9299,66 @@ fn a_store_in_a_directory_the_creation_made_stands_after_a_cut() {
     }
 }
 
+/// A creation that makes the directories above the store's too, ended at any
+/// of its calls, leaves the next one no name it cannot see is undurable: a
+/// store made after it, under the same path or under one that leaves it at
+/// either directory above, stands through a power cut with the commit it
+/// acknowledged. What ends the creation refuses each of its calls from there
+/// on, so nothing is put back, as nothing is by a process killed.
+#[test]
+fn a_store_made_over_a_creation_killed_on_its_way_down_stands_after_a_cut() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    use std::sync::Arc;
+    let opts = no_runs(base());
+    let mut left = std::collections::BTreeSet::new();
+    for next in ["above/below/store", "above/below/other", "above/other"] {
+        for at in 0.. {
+            let root = scratch("cut-way-down");
+            std::fs::create_dir_all(&root).unwrap();
+            sync_dir(&root);
+            let s = cutfs::watch(&[&root]);
+            let calls = Arc::new(AtomicU32::new(0));
+            let n = calls.clone();
+            s.fault(Box::new(move |_: &str, _: &Path| {
+                (n.fetch_add(1, SeqCst) >= at).then_some(libc::EIO)
+            }));
+            let first = Db::create(root.join("above/below/store"), opts.clone());
+            let ended = calls.load(SeqCst) > at;
+            s.fault(Box::new(|_: &str, _: &Path| None));
+            assert_eq!(first.is_err(), ended, "{next}, call {at}");
+            if !ended {
+                break;
+            }
+            let stands = |p: &&str| root.join(p).exists();
+            let there = ["above", "above/below", "above/below/store"];
+            left.insert(there.iter().filter(|p| stands(p)).count());
+            let d = root.join(next);
+            // Ended past its first slot it left a store, which none is made
+            // over.
+            let mut db = match Db::create(&d, opts.clone()) {
+                Err(e) if d.join("manifest").exists() => {
+                    assert!(e.to_string().contains("holds a store"), "{e}");
+                    break;
+                }
+                r => r.unwrap_or_else(|e| panic!("{next}, call {at}: made after it: {e}")),
+            };
+            db.put(b"k", b"v");
+            db.commit().unwrap();
+            s.cut_now();
+            db.crash();
+            s.restore(Mode::Drop);
+            let db = Db::open(&d, opts.clone())
+                .unwrap_or_else(|e| panic!("{next}, call {at}: after the cut: {e}"));
+            assert_eq!(read_vec(&db, b"k"), [b"v".to_vec()], "{next}, call {at}");
+            drop(db);
+            drop(s);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+    let all: Vec<usize> = left.into_iter().collect();
+    assert_eq!(all, [0, 1, 2, 3], "premise: ended with each made last");
+}
+
 /// This thread without root's rights over files that their modes refuse
 /// it, which a test run by root has and an owner does not.
 fn without_override() {

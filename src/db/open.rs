@@ -259,18 +259,6 @@ impl Db {
         // Whether something is at `p`; where the system does not say, that,
         // and never that nothing is there.
         let there = |p: &Path| vault::try_exists(p).map_err(|e| vault::wanted(e, ATTRIBUTES));
-        // The directories whose names the creation makes durable below:
-        // the store's, whoever made it, since a creation killed before its
-        // barrier leaves one the next finds standing, and each missing one
-        // above it, which this makes: at most the path's own, however the
-        // system answers of them.
-        let mut fresh: Vec<&Path> = vec![dir];
-        for p in dir.ancestors().skip(1) {
-            if there(p)? {
-                break;
-            }
-            fresh.push(p);
-        }
         // Whether the creation makes the directory itself, which a refusal
         // then takes back (`put_back`).
         let made_dir = std::cell::Cell::new(false);
@@ -286,10 +274,32 @@ impl Db {
                     ),
                 ));
             }
-            // The door (tests/data/door.txt): the store's real directory, which holds the marker
-            // before any vault exists.
-            #[allow(clippy::disallowed_methods)]
-            std::fs::create_dir_all(dir).map_err(|e| vault::said(e, "making the directory", dir))
+            // Each missing directory from the top down, the name of the one
+            // it is made in behind a barrier first, the lowest found
+            // standing included: a creation killed at any step leaves one
+            // directory whose name is not durable, the lowest it made,
+            // which is what the next to come through it finds standing.
+            let mut missing: Vec<&Path> = Vec::new();
+            for p in dir.ancestors() {
+                if there(p)? {
+                    break;
+                }
+                missing.push(p);
+            }
+            for (i, p) in missing.iter().rev().enumerate() {
+                if let Some(over) = p.parent().filter(|o| o.parent().is_some()) {
+                    sync_name(over, i > 0)?;
+                }
+                // The door (tests/data/door.txt): the store's real directory, which holds the
+                // marker before any vault exists, and those above it.
+                #[allow(clippy::disallowed_methods)]
+                match std::fs::create_dir(p) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && vault::is_dir(p) => {
+                    }
+                    r => r.map_err(|e| vault::said(e, "making the directory", p))?,
+                }
+            }
+            Ok(())
         };
         make_dir()?;
         // A step up to the store's lock, taken again from the directory's
@@ -391,40 +401,11 @@ impl Db {
                     )?);
                 }
             }
-            // The directory's own name behind a barrier, and each made for
-            // it, before a slot can land in it: a store that opens stands
-            // under a name a power cut keeps, whatever killed its creation.
-            // A directory found standing is its caller's to have made
-            // durable, where the one it is in is not this process's to read
-            // or is of a filesystem that syncs no directory. One made here
-            // in a directory this process may not read is synced through
-            // itself (`vault::sync_made`).
-            for p in fresh.iter().rev() {
-                let over = parent_of(p);
-                match vault::sync_dir_alone(over) {
-                    Err(e)
-                        if !made_dir.get()
-                            && matches!(
-                                e.kind(),
-                                std::io::ErrorKind::PermissionDenied
-                                    | std::io::ErrorKind::InvalidInput
-                            ) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                        vault::sync_made(p, e).map_err(|e| {
-                            let what = format!(
-                                "the name {} is in a directory that cannot be read, \
-                                 and was not synced: {e}",
-                                p.display()
-                            );
-                            vault::reworded(&e, what)
-                        })?
-                    }
-                    r => r.map_err(|e| {
-                        let what = format!("{} could not be synced: {e}", over.display());
-                        vault::reworded(&e, format!("the name {} in {what}", p.display()))
-                    })?,
-                }
-            }
+            // The directory's own name behind a barrier, those above it
+            // being so already (`make_dir`), before a slot can land in it:
+            // a store that opens stands under a name a power cut keeps,
+            // whatever killed its creation.
+            sync_name(dir, made_dir.get())?;
             // The creation's temp name, behind a barrier before anything
             // else of the store is made: every state a crash leaves before
             // the first slot lands holds it, and is read as no store
