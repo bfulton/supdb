@@ -1552,7 +1552,7 @@ fn a_reads_rest_waits_for_a_cache_another_reader_holds() {
 /// is lent what the outer read is, whose callback reads the key and
 /// value it was handed after the inner read returns, and a rest there
 /// would let the cache give their page back. A rest is the slot's
-/// `page` moved to the epoch as it stands (`Readers::page_pin`), which
+/// `page` moved to the epoch as it stands, which
 /// is what the cache's evictor reads; the epoch is moved between the
 /// pin and each look so that a rest shows. A bounds walk's rest is held
 /// to the same. A handle that holds a snapshot and one beside whose read a

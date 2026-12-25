@@ -699,7 +699,7 @@ impl<const N: usize> Counts<N> {
 pub(super) type NestedOf = (u64, usize, usize);
 
 pub(super) struct FormsState {
-    /// PROTOTYPE: the block cache's table for each segment, by position
+    /// The block cache's table for each segment, by position
     /// in `segs`, made on first use and dropped whenever the segments
     /// change. One load finds a block; nothing is hashed. This handle's
     /// own: a reader handle has tables of its own over the same segments.
@@ -724,10 +724,10 @@ pub(super) struct FormsState {
     /// with `scan_keys` left empty for it: what the read that finds the
     /// cache empty answers.
     pub(super) snap_refused: std::cell::Cell<Option<std::io::Error>>,
-    /// PROTOTYPE: whether any partition holds a cached block, so a write
+    /// Whether any partition holds a cached block, so a write
     /// with nothing cached skips the lookup that would drop one.
     pub(super) cache_used: std::cell::Cell<bool>,
-    /// PROTOTYPE: bytes the built blocks hold, kept exact at every build,
+    /// Bytes the built blocks hold, kept exact at every build,
     /// eviction and drop, for the budget.
     pub(super) cache_bytes: std::cell::Cell<usize>,
     /// The bytes this cache was last granted to hold, zero for none past the
@@ -739,12 +739,12 @@ pub(super) struct FormsState {
     /// thread was last asked to look at the allocator
     /// (`Options::forms_trim_bytes`).
     pub(super) freed: std::cell::Cell<usize>,
-    /// PROTOTYPE: counts scans on the block path; a block records the
+    /// Counts scans on the block path; a block records the
     /// count when walked, and the budget sheds the block with the oldest.
     pub(super) scan_tick: std::cell::Cell<u32>,
-    /// PROTOTYPE: the state of the sampler that picks blocks to shed.
+    /// The state of the sampler that picks blocks to shed.
     pub(super) shed_seed: std::cell::Cell<u64>,
-    /// PROTOTYPE: keys written since the last scan on the block path, as
+    /// Keys written since the last scan on the block path, as
     /// (key offset, key length, created) in the live memtable's arena,
     /// with a run of writes to one key recorded once. A write used to seek
     /// the key in its partition to drop the block it lands in; the suite's
@@ -989,22 +989,22 @@ pub(super) struct FormsState {
     pub(super) settle_room: std::cell::Cell<SettleRoom>,
     pub(super) settle_built_at: std::cell::RefCell<Vec<(u32, u32, u32)>>,
     pub(super) settle_shed: std::cell::Cell<u64>,
-    /// PROTOTYPE: every built block holding bytes, as (partition index,
+    /// Every built block holding bytes, as (partition index,
     /// block), so the sampler draws from blocks and never from empty
     /// slots. Sampling slots was tried: with a tenth of them built, a
     /// round of eight misses ended the shedding and one large block left
     /// the cache twice its budget.
     pub(super) built: std::cell::RefCell<Vec<(u32, u32)>>,
-    /// PROTOTYPE: the live memtable rehashed since the snapshot was built,
+    /// The live memtable rehashed since the snapshot was built,
     /// so its slot indices are stale and the next scan rebuilds.
-    /// PROTOTYPE: counts the snapshot's rebuilds, so a table can tell
+    /// Counts the snapshot's rebuilds, so a table can tell
     /// whether its bounds were walked over the snapshot that stands.
     pub(super) snap_gen: std::cell::Cell<u64>,
-    /// PROTOTYPE: slots of the keys the live memtable gained since the
+    /// Slots of the keys the live memtable gained since the
     /// scan snapshot was built, sorted by key, so a commit does not force
     /// a rebuild: materialization merges these with the snapshot's keys.
     pub(super) snap_added: std::cell::RefCell<Vec<u32>>,
-    /// PROTOTYPE: live slots written since the scan snapshot's runs were
+    /// Live slots written since the scan snapshot's runs were
     /// copied, by the write log from the snapshot's `log_at`: a key here
     /// is read from its chain, not its run. See `Snapshot::vals`.
     pub(super) snap_stale: std::cell::RefCell<SlotSet>,
@@ -1017,7 +1017,7 @@ pub(super) struct FormsState {
     /// a key the log says was created at a number below it is in the
     /// snapshot already, not a key to file.
     pub(super) snap_entries: std::cell::Cell<usize>,
-    /// PROTOTYPE: the builder ahead of the reader, while one is running
+    /// The builder ahead of the reader, while one is running
     /// or has forms still to install. The writer's handle alone has one.
     pub(super) ahead: std::cell::RefCell<Option<Ahead>>,
     /// The memtables of the state this handle's log position and
@@ -1198,6 +1198,14 @@ pub(super) struct LooseWal {
 
 /// A store, open for writing: the one writer, which also reads
 /// (`Db::reader` makes a handle for another thread).
+/// A store open for reading and writing, by one owner.
+///
+/// `Db::create` makes one and `Db::open` opens one. A write is staged until
+/// `commit`, and `Options::sync` says when a commit is durable. A `Db`
+/// dereferences to a `Reader` for its own reads, which see everything it has
+/// written, what is staged included; `Db::reader` gives a handle for another
+/// thread. One `Db` has a store open at a time. `close` makes every commit
+/// durable; a `Db` dropped without it drops what was staged.
 pub struct Db {
     pub(super) r: Reader,
     /// The store's writer as a value, lent to every write of its tables'

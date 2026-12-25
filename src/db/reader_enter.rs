@@ -1764,7 +1764,7 @@ impl Reader {
         }
     }
 
-    /// PROTOTYPE: hold a state under the mark `gen` (`State::forms_gen`) at
+    /// Hold a state under the mark `gen` (`State::forms_gen`) at
     /// the commit `at` names -- its watermark, log length and entry count -- named by the
     /// writer for its builder ahead, as `snapshot` holds the latest; false,
     /// and nothing held, when the state has moved on already.

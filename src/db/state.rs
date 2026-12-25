@@ -1061,7 +1061,7 @@ pub(super) struct Shared {
     /// measurement cannot make that mistake.
     pub(super) form_takes: AtomicU64,
     /// Partitions whose forms were carried across a merge that rewrote
-    /// them over the same keys; see `carry_forms`.
+    /// them over the same keys.
     pub(super) forms_rebased: AtomicU64,
     /// Sparse forms kept across such a rewrite with their deltas' cuts
     /// resolved again, and the deltas resolved
@@ -1180,7 +1180,7 @@ pub(super) struct Shared {
     /// claimed it.
     pub(super) writer_pin: AtomicUsize,
     /// The closes scans began over a shared live table no handle wrote,
-    /// and those settled (`Reader::leave_idle`): `Db::share_idle_counts`.
+    /// and those settled (`Reader::leave_idle`): `Stats::share_closed` and `Stats::share_settled`.
     pub(super) share_idle: [AtomicU64; 2],
     /// Whether the store shares its live table on demand
     /// (`Options::shares`), resolved at the open.

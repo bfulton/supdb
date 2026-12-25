@@ -1,24 +1,14 @@
 //! A read-only view of a sealed supdb file, over any `Bytes` source.
 //!
-//! `store::Reader` is the reader for a file this process can map. This is the
-//! reader for a file it cannot: an immutable object fetched out of S3 into a
-//! browser, addressed through a synchronous byte source. It is the same
-//! format, the same `flatindex`, the same `block` decoder -- what changes is
-//! only where the bytes come from, which is the whole of the seam the wasm
-//! build needed.
+//! `Blob` reads one segment, from a mapping of its file or from any other
+//! source of its bytes: an object a browser fetched, addressed through a
+//! synchronous byte source. A store reads its own segments through it, so the
+//! code a browser runs is the code the store runs. Over a mapping it lends
+//! what it reads; over a source that cannot lend, it copies.
 //!
-//! It compiles on every target, and on native it runs over a mapping and
-//! borrows exactly what `store::Reader` borrows. That is deliberate: the arm
-//! the browser runs is the arm the native test suite exercises, so the two
-//! cannot drift into disagreement without `tests/blob.rs` saying so. That test
-//! walks a real store with both readers and requires every key, every value
-//! and every count to match.
-//!
-//! ## What it does that `store::Reader` does not
-//!
-//! `count(key)` -- the number of values under a key, without materialising
-//! any of them. See the note on `count` for what that does and does not cost:
-//! it is O(values), not O(extents), and the format is the reason.
+//! `SparseBlob` reads the same file and fetches of its key section only what
+//! a read needs. `tests/blob.rs` holds the readers to each other: `Blob`
+//! lending, `Blob` copying and `SparseBlob`.
 //!
 //! ## What it deliberately does not do
 //!
@@ -906,15 +896,6 @@ fn open_head<B: Bytes>(src: &B) -> Result<(Super, Option<SuperExt>)> {
     Ok((sb, ext))
 }
 
-/// How much to check on the way out.
-/// The span a walk asks next, ahead of itself: the asks' frontier
-/// `asked_to` over a region ending at `end`, the walk at offset `off`, a
-/// window of `window` bytes. `None` while the walk is more than half a
-/// window short of the frontier, or the frontier is at the region's end;
-/// else the window from the frontier, or from the walk where the walk has
-/// passed it, cut at the end. Shared by the open's verification walk
-/// (`BlobOptions::read_ahead`) and the merge's second pass
-/// (`Options::merge_read_ahead_cipher`).
 /// A window of a section asked for ahead of a walk over it, where the
 /// window's first page is not resident: the bytes the source says it asked
 /// for. Out of line: written into the open's walk of the key section's
@@ -931,6 +912,14 @@ fn ask_window<S: Bytes>(src: &S, from: u64, to: u64) -> usize {
     src.advise_willneed(from, (to - from) as usize)
 }
 
+/// The span a walk asks next, ahead of itself: the asks' frontier
+/// `asked_to` over a region ending at `end`, the walk at offset `off`, a
+/// window of `window` bytes. `None` while the walk is more than half a
+/// window short of the frontier, or the frontier is at the region's end;
+/// else the window from the frontier, or from the walk where the walk has
+/// passed it, cut at the end. Shared by the open's verification walk
+/// (`BlobOptions::read_ahead`) and the merge's second pass
+/// (`Options::merge_read_ahead_cipher`).
 pub fn ahead_span(asked_to: u64, end: u64, off: u64, window: u64) -> Option<(u64, u64)> {
     if asked_to >= end || off.saturating_add(window / 2) < asked_to {
         return None;
@@ -1070,11 +1059,10 @@ mod ahead_tests {
 }
 
 /// How a [`Blob`] opens a segment, and what it checks.
+/// What a `Blob` checks as it opens and reads (`Blob::open_with`).
 #[derive(Clone, Copy, Debug)]
 pub struct BlobOptions {
-    /// Verify block checksums. On by default, matching `ReadOptions`: a
-    /// browser reading an object off a CDN has more reason to check than a
-    /// process reading its own disk, not less. A file whose writer stored
+    /// Verify block checksums as blocks are read. On by default. A file whose writer stored
     /// no block checksums says so in its superblock, and its blocks are
     /// read unverified whatever this says (`Blob::block_checksums`).
     pub verify_checksums: bool,
@@ -1168,6 +1156,9 @@ struct SparseIndex {
 
 /// One segment, read through any [`Bytes`]: over a mapping it lends what it
 /// reads, and over a source that cannot lend it copies.
+/// A segment open for reading, over any source of its bytes (`Bytes`): a
+/// mapping (`MmapBytes`), a slice, or a host's. Its key section is held or
+/// lent whole; `SparseBlob` holds the part a read asked for.
 pub struct Blob<B: Bytes> {
     src: B,
     index: Index,
@@ -1772,10 +1763,12 @@ impl<B: Bytes> Blob<B> {
         self.block_sums
     }
 
+    /// Open the segment `src` holds, under the default `BlobOptions`.
     pub fn open(src: B) -> crate::Result<Blob<B>> {
         Blob::open_with(src, BlobOptions::default())
     }
 
+    /// Open the segment `src` holds, checking what `opts` says.
     pub fn open_with(src: B, opts: BlobOptions) -> crate::Result<Blob<B>> {
         let (sb, ext) = open_head(&src)?;
         let opts = opts.for_file(&sb);
@@ -2269,7 +2262,7 @@ impl<B: Bytes> Blob<B> {
         self.flat().is_none_or(|(sec, idx)| idx.ascends(sec))
     }
 
-    /// PROTOTYPE: a hint to fetch the lines of the records from `rank`
+    /// A hint to fetch the lines of the records from `rank`
     /// for `n` ranks, ahead of a walk over them; nothing is waited for.
     /// The directory says where the first and the last lie, and the span
     /// between them, capped at `cap` bytes, is what the walk streams; past
@@ -2291,7 +2284,7 @@ impl<B: Bytes> Blob<B> {
         }
     }
 
-    /// PROTOTYPE: the records from `rank` for `n` ranks asked of the kernel
+    /// The records from `rank` for `n` ranks asked of the kernel
     /// ahead of a walk over them (`Bytes::advise_willneed`), by the span
     /// the directory says they lie in: the pages a block's build reads of
     /// this segment come in together, where read one fault at a time each
@@ -2532,7 +2525,7 @@ impl<B: Bytes> Blob<B> {
         Some(self.index_offset() + recs_at as u64 + a as u64)
     }
 
-    /// PROTOTYPE: a hint to fetch the directory's lines for the ranks
+    /// A hint to fetch the directory's lines for the ranks
     /// `rank` to `n` on, ahead of a seek that will read one of them;
     /// nothing is waited for and nothing is read. A scan's start was three
     /// fills in a row -- the stride's heads, then the directory word the
@@ -3131,8 +3124,7 @@ impl<B: Bytes> Blob<B> {
     /// version test-and-set before comparing, so one failed verification
     /// poisoned the bitmap and the very next read of the same block served
     /// the corrupt bytes as already-verified -- an error that reported once
-    /// and then stopped. `store::Reader::verify_range` always had the right
-    /// order; `tests/blob.rs` now pins this one.
+    /// and then stopped. `tests/blob.rs` holds the order.
     fn is_verified(&self, i: u32, j: usize) -> bool {
         let slot = i as usize * block::MAX_CHUNK_CRCS + j;
         let (w, bit) = (slot / 64, 1u64 << (slot % 64));
@@ -3503,11 +3495,7 @@ impl<B: Bytes> Blob<B> {
 
     /// Visit every value of a key, in append order. Returns how many.
     ///
-    /// Note the return: the number of *values*. `store::Reader::read_all`
-    /// returns the number of value *bytes*, which is a different quantity and
-    /// has been read as a count more than once -- the requirements document
-    /// this work was written against says "read_all returns a count", and it
-    /// does not.
+    /// The answer is the number of values, and not of their bytes.
     pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> crate::Result<u64> {
         indexed!(
             self,
@@ -3589,8 +3577,8 @@ impl<B: Bytes> Blob<B> {
             .map_err(std::io::Error::from)
     }
 
-    /// How the key index hashes a key (`flatindex::KeyHash`): what gives the
-    /// `_hashed` reads their word, under this file's seed. `None` for a file
+    /// How the key index hashes a key (`flatindex::KeyHash`): what gives
+    /// `read_all_hashed` and `count_hashed` their word, under this file's seed. `None` for a file
     /// with no key index.
     ///
     /// ```no_run
@@ -5532,10 +5520,12 @@ pub struct SparseBlob<B: Bytes> {
 }
 
 impl<B: Bytes> SparseBlob<B> {
+    /// Open the segment `src` holds, under the default `BlobOptions`.
     pub fn open(src: B) -> crate::Result<SparseBlob<B>> {
         SparseBlob::open_with(src, BlobOptions::default())
     }
 
+    /// Open the segment `src` holds, checking what `opts` says.
     pub fn open_with(src: B, opts: BlobOptions) -> crate::Result<SparseBlob<B>> {
         let (sb, ext) = open_head(&src)?;
         let opts = opts.for_file(&sb);

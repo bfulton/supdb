@@ -559,7 +559,7 @@ impl Reader {
             >= blocks
     }
 
-    /// PROTOTYPE: the builder started over the state as of the last
+    /// The builder started over the state as of the last
     /// commit, by the writer's own handle at its first scan on the block
     /// path over a state: a reader handle of its own, pinned to this
     /// generation under the commit's watermark, the write log's length at
@@ -761,7 +761,7 @@ impl Reader {
         });
     }
 
-    /// PROTOTYPE: the builder told to stop and joined, its forms dropped.
+    /// The builder told to stop and joined, its forms dropped.
     pub(super) fn stop_ahead(&self) {
         let ahead = self.fs().ahead.borrow_mut().take();
         if let Some(a) = ahead {
@@ -788,7 +788,7 @@ impl Reader {
         self.builder_joined(h).err()
     }
 
-    /// PROTOTYPE: the builder waited for, its forms kept for the next
+    /// The builder waited for, its forms kept for the next
     /// scan to install. What `settle` does, for a test or an experiment
     /// that wants the cache as the builder leaves it.
     pub(super) fn join_ahead(&self) {
