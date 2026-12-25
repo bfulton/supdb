@@ -2258,6 +2258,11 @@ impl<'a> PartReader<'a> {
     /// `Reader::cache_scan`: the `n` records from `rank` to `f`, through the
     /// cursor where it serves. A run that stops short of `n` is the raw
     /// form's own damage, named as the dispatch names it.
+    ///
+    /// A walk beside deltas comes here once for each run between two of them,
+    /// so a partition with no form file in service goes to its records from
+    /// here, and the cursor's walk is out of line.
+    #[inline]
     pub(super) fn scan<F: FnMut(&[u8], &[u8])>(
         &mut self,
         rank: usize,
@@ -2267,6 +2272,20 @@ impl<'a> PartReader<'a> {
         if n == 0 {
             return Ok(0);
         }
+        if !self.on {
+            return self.rd.cache_scan(self.seg, rank, n, f);
+        }
+        self.scan_held(rank, n, f)
+    }
+
+    /// `scan` through the cursor.
+    #[inline(never)]
+    fn scan_held<F: FnMut(&[u8], &[u8])>(
+        &mut self,
+        rank: usize,
+        n: usize,
+        f: &mut F,
+    ) -> Result<usize> {
         let want = self.want_for(n);
         let Some(c) = self.cursor_at(rank, want) else {
             return self.rd.cache_scan(self.seg, rank, n, f);
