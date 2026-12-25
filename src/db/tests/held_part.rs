@@ -508,7 +508,7 @@ fn a_flush_answered_unsynced_waits_for_no_helper() {
                 },
                 ..of
             };
-            let mut db = Db::create(&dir.join(&what), opts).unwrap();
+            let mut db = Db::create(dir.join(&what), opts).unwrap();
             // Out of key order, so that a hashed table takes them and no run.
             for (k, vals) in rows.iter().rev() {
                 for v in vals {
