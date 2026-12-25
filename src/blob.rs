@@ -4037,9 +4037,10 @@ impl<B: Bytes> Blob<B> {
     /// A scan's general walk from `rank`, record by record, over the regions
     /// `walk` or for a reader with no key section held whole through
     /// `exts_at_full`; under `KEYS` a record that holds no value walked and
-    /// not counted (`Blob::scan`). Out of line: what it keeps from record to
-    /// record is no register of the common shape's loop (`scan_at_in`).
-    #[inline(never)]
+    /// not counted (`Blob::scan`). In line, though a scan of the common shape
+    /// counts fewer instructions with it out of line: it reads slower so
+    /// (`bench/scripts/duet.sh all supdb-nozpages:scan-threaded:100000`).
+    #[inline(always)]
     fn scan_records<'a, const KEYS: bool, F: FnMut(&[u8], &[u8])>(
         &'a self,
         walk: Option<(&'a FlatIndex, &'a [u8], &'a [u8])>,
