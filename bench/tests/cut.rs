@@ -55,7 +55,7 @@ fn ops_of(row: &supdb_bench::row::Row, arm: &str, workload: &str, quantity: &str
 /// version's threaded mixes, whose every read after a write takes a
 /// checkpoint of the store, are cut, each named in the row with the
 /// operations it made of its count, which are the operations its cell is
-/// over, and the row records the limit and fails the gate. With no limit
+/// over, and the row records the limit and the minimum and fails the gate. With no limit
 /// nothing is cut and every mix makes its count.
 #[test]
 fn a_mix_past_the_limit_is_cut_and_named_in_the_row() {
@@ -63,6 +63,8 @@ fn a_mix_past_the_limit_is_cut_and_named_in_the_row() {
     let limit = 0.05;
     let row = row_under(Some(limit), "on");
     assert_eq!(row.pass_limit_secs, Some(limit));
+    assert_eq!(row.min_pass_secs, Some(0.001));
+    assert!(row.rocksdb_keeps, "this build's RocksDB keeps its memtable");
     assert!(
         row.cut
             .iter()
@@ -89,6 +91,7 @@ fn a_mix_past_the_limit_is_cut_and_named_in_the_row() {
 
     let row = row_under(None, "off");
     assert_eq!(row.pass_limit_secs, None);
+    assert_eq!(row.min_pass_secs, Some(0.001));
     assert!(row.cut.is_empty(), "{:?}", row.cut);
     let count = ops_of(&row, "supdb-v0held", "threads-A", "ops_3t");
     assert!(count >= 3.0 * 10_000.0, "{count}");
