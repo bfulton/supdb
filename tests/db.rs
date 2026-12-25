@@ -13317,7 +13317,7 @@ fn a_copy_refused_for_its_bytes_is_not_asked_for_again_until_the_block_changes()
         scan_block_cache: true,
         // A light form converts only while the gate is at the raw form.
         zpages: supdb::ZPages::Auto,
-        ..common::options()
+        ..common::room_to_build(common::options())
     };
     let mut db = Db::create(&d, opts).unwrap();
     let key = |k: u32| format!("key-{k:05}");
@@ -13423,7 +13423,7 @@ fn a_light_form_converts_on_the_upkeep_thread_and_not_over_a_burst() {
             // only while the gate is at the raw form, and the forced
             // form's is not.
             zpages: supdb::ZPages::Auto,
-            ..common::options()
+            ..common::room_to_build(common::options())
         };
         let mut db = Db::create(&d, opts).unwrap();
         let mut m = ScanModel::default();
@@ -13495,7 +13495,7 @@ fn a_light_form_over_more_than_a_form_holds_stays_deltas() {
         scan_block_cache: true,
         // A light form converts only while the gate is at the raw form.
         zpages: supdb::ZPages::Auto,
-        ..common::options()
+        ..common::room_to_build(common::options())
     };
     let mut db = Db::create(&d, opts).unwrap();
     let mut m = ScanModel::default();
@@ -13553,7 +13553,7 @@ fn a_settles_conversion_leaves_the_fill_its_walk() {
             // In memory, the controller's FITS: a light form converts
             // only while the gate is at the raw form.
             zpages: supdb::ZPages::Auto,
-            ..common::options()
+            ..common::room_to_build(common::options())
         };
         let mut db = Db::create(&d, opts).unwrap();
         let mut m = ScanModel::default();
@@ -14523,7 +14523,7 @@ fn long_run_store(name: &str, long: &[u32], bytes: usize, each: usize) -> (Db, S
         scan_cache_ahead: false,
         forms_settle_backlog_pct: 0,
         upkeep: supdb::Upkeep::Inline,
-        ..common::options()
+        ..common::room_to_build(common::options())
     };
     let mut db = Db::create(scratch(name), opts).unwrap();
     let mut m = ScanModel::default();
@@ -26446,7 +26446,7 @@ fn the_next_look_carries_the_forms_across_a_freeze_with(
         freeze_settles: false,
         snapshot_carry,
         upkeep,
-        ..common::options()
+        ..common::room_to_build(common::options())
     };
     let mut db = Db::create(&d, opts).unwrap();
     let mut m = ScanModel::default();
@@ -32922,7 +32922,7 @@ mod empty_slots {
                 // The keys past the store's last are a run of their own, and
                 // the block they make wide is first met frozen.
                 direct_puts: true,
-                ..common::options()
+                ..common::room_to_build(common::options())
             },
         )
         .unwrap();
