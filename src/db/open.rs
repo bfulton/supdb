@@ -498,7 +498,7 @@ impl Db {
                 layout,
             };
             let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
-            let log_room = platform.budget(&opts).map_or(0, |b| b.limit / 4);
+            let log_room = Db::resolve_log_room(&opts, platform);
             let shared = std::sync::Arc::new(Shared {
                 state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
                 pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -840,6 +840,7 @@ impl Db {
                 wal,
                 wal_id: 0,
                 closed_wals: Vec::new(),
+                torn: None,
                 loose_wals: Vec::new(),
                 loose_wal_files: Vec::new(),
                 loose_runs: Vec::new(),
@@ -1036,7 +1037,8 @@ impl Db {
     /// Where the log's last file ends in a batch that never committed, or in
     /// room a writer kept ahead of its commits, what this life commits goes
     /// to a new file behind it, and the same thread cuts the old one to its
-    /// last commit.
+    /// last commit. Where the new file cannot be made, for want of a block,
+    /// the open cuts the old one itself, and this life goes on in it.
     ///
     /// The open removes and writes nothing until the slot it takes is held
     /// to the directory, and refuses, with every file left as it found it,
@@ -2605,7 +2607,7 @@ impl Db {
             layout,
         };
         let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
-        let log_room = platform.budget(&opts).map_or(0, |b| b.limit / 4);
+        let log_room = Db::resolve_log_room(&opts, platform);
         let shared = std::sync::Arc::new(Shared {
             state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -2943,9 +2945,8 @@ impl Db {
         )?;
         maint.spares = behind;
         maint.slots_read = slots_read;
-        maint.tail = torn
-            .filter(|_| begins)
-            .map(|id| (Db::wal_path(dir, id), valid_len));
+        let torn = torn.filter(|_| begins).map(|id| (id, valid_len));
+        maint.tail = torn.map(|(id, len)| (Db::wal_path(dir, id), len));
         maint.found_live = found
             .as_ref()
             .filter(|_| !begins)
@@ -2969,6 +2970,7 @@ impl Db {
             wal,
             wal_id,
             closed_wals: Vec::new(),
+            torn,
             loose_wals,
             loose_wal_files: Vec::new(),
             loose_runs: Vec::new(),

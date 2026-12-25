@@ -1592,7 +1592,7 @@ fn message(
             "first read after a cold open, checked at first read".to_string()
         }
         "replayed_log_bytes" => "log bytes replayed".to_string(),
-        "replayed_table_bytes" => "live table bytes replayed".to_string(),
+        "replayed_table_bytes" => "record bytes replayed".to_string(),
         "seal_threshold_bytes" => "seal threshold".to_string(),
         "first_read_us" => "first read".to_string(),
         "early_read_us" => "a read of the first hundred".to_string(),

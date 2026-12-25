@@ -2443,14 +2443,24 @@ impl Db {
             };
             for &id in &ids {
                 let path = Db::wal_path(&self.dir, id);
-                next = Wal::replay(
-                    LogMap::open(&path)?.as_ref(),
+                let Some(log) = LogMap::open(&path)? else {
+                    continue;
+                };
+                // Not into a torn tail the segment work's thread is about to
+                // cut: a page of a mapping past its file's end is a fault.
+                let buf = match self.torn {
+                    Some((torn, len)) if torn == id => {
+                        &log.bytes()[..log.bytes().len().min(len as usize)]
+                    }
+                    _ => log.bytes(),
+                };
+                next = Wal::replay_view(
                     &path,
+                    buf,
                     id,
                     next,
                     from,
                     true,
-                    None,
                     &mut None,
                     &mut apply,
                     |n, _| Ok(n),

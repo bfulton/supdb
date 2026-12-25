@@ -618,15 +618,15 @@ pub trait Engine {
     }
     /// What the open that made this engine replayed, its seal threshold
     /// beside it (`Replayed`), or `None` for an engine that does not say:
-    /// the recovery workloads' price of a log and a live table that follow
-    /// the store's size (`run::recover_store`).
+    /// the recovery workloads' price of a log that follows the store's size
+    /// (`run::recover_store`).
     fn replayed(&self) -> Option<Replayed> {
         None
     }
 }
 
 /// What a supdb open replayed (`supdb::Stats::open_replayed_log_bytes`): the log's bytes
-/// it walked, the live table's bytes it rebuilt, and the seal threshold the
+/// it walked, the bytes of the records it took, and the seal threshold the
 /// reopened store holds its live table to (`supdb::Reader::seal_threshold`).
 #[derive(Clone, Copy, Debug)]
 pub struct Replayed {

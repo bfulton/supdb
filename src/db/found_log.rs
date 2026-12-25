@@ -1,15 +1,14 @@
-//! The log a killed store left, read where it lies.
+//! The log of a store that was not closed, read where it lies.
 //!
 //! The writes no segment holds yet are in the log, and an open after a
 //! crash answers no read before it has them. Laid into a table again each
 //! costs a probe of an index and a copy of its key and its value. The walk
-//! that checks the log stands at
-//! every record anyway, so it notes where each one lies (`Notes`), and the
-//! notes are a table of their own (`FoundLog`): a frozen table's place in the
-//! store, an ordered table's shape in the code (`MemTable::found`), and for
-//! its bytes the log's, mapped. The writer seals it when it would have sealed
-//! the live table those records lay in (`Db::found`), and it goes as that
-//! seal lands.
+//! that checks the log stands at every record anyway, so it notes where
+//! each one lies (`Notes`), and the notes are a table of their own
+//! (`FoundLog`): a frozen table's place in the store, an ordered table's
+//! shape in the code (`MemTable::found`), and for its bytes the log's,
+//! mapped. The writer seals it when it would have sealed the live table
+//! those records lay in (`Db::found`), and it goes as that seal lands.
 //!
 //! Its entries are the log's records, in the order they were written, so a
 //! key written twice is two entries, and a put of a key the store may hold
@@ -34,11 +33,12 @@ const BLOCK_SHIFT: u32 = 14;
 /// fills it.
 pub(super) const FOUND_BLOCK: usize = 1 << BLOCK_SHIFT;
 
-/// The log's bytes from which on an open lays its records into a table as
-/// it always did: a place in a file, and a record's number, leave the top
-/// bit of their word to say something else. A log is a few tables' writes,
-/// and a table grows with the store (`Options::seal_max_pct`), so one that
-/// long is of a store of several gigabytes.
+/// The log's bytes from which on an open lays its records into the live
+/// table, as it does a short log's: a place in a file, and a record's
+/// number, leave the top bit of their word to say something else. A log is
+/// a few tables' writes, and a table grows with the store
+/// (`Options::seal_max_pct`), so one that long is of a store of several
+/// gigabytes.
 pub(super) const FOUND_LOG_MAX: u64 = 1 << 31;
 
 /// Set in the place of a record whose frame is in `Notes::spill`.

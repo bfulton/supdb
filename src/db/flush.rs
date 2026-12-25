@@ -1390,6 +1390,10 @@ impl Db {
         }
         drop(waiting);
         self.mem_handed = None;
+        // Nothing was written since the hand-over: what comes next is the
+        // first record the fresh table holds. A landing that put the table in
+        // place does not know the log's sequence.
+        self.mem().from.store(self.wal.seq, AtomicOrdering::Relaxed);
         if waited {
             let c = &self.shared.seal_counts;
             let ns = t.elapsed().as_nanos() as u64;
@@ -2088,6 +2092,12 @@ impl Db {
             return opts.upkeep_keep_bytes() as u64;
         }
         platform.budget(opts).map_or(u64::MAX, |b| b.limit / 8)
+    }
+
+    /// `Shared::log_room` for the memory available: a quarter of it, or none
+    /// where that cannot be read.
+    pub(super) fn resolve_log_room(opts: &Options, platform: Platform<'_>) -> u64 {
+        platform.budget(opts).map_or(0, |b| b.limit / 4)
     }
 
     /// `Options::frozen_bytes` resolved against the memory available.

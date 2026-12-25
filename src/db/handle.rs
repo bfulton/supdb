@@ -1075,6 +1075,10 @@ pub struct Db {
     /// synced (`rotate_wal`): synced by the first sync by policy after
     /// them, ahead of the live file, unless a landing retires them first.
     pub(super) loose_wals: Vec<PathBuf>,
+    /// The log file whose torn tail the segment work's thread cuts behind the
+    /// open (`Maint::tail`), by its id, and the length it cuts it to: nothing
+    /// maps the file past it from the open on (`remake_live`).
+    pub(super) torn: Option<(u64, u64)>,
     /// The description each loose file of this process's was written
     /// through, kept to its sync (`sync_wal`): a writeback error recorded
     /// on the file is told once to the descriptions open then, and one

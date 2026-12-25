@@ -625,8 +625,8 @@ pub struct Stats {
     /// The bytes the open walked of the log (the WAL's valid frames and the
     /// runs of ordered ingest it took), zero for a store `Db::create` made.
     pub open_replayed_log_bytes: u64,
-    /// The bytes of the live table the open's replay rebuilt, as the seal
-    /// threshold counts them.
+    /// The bytes of the log's records the open took, as the seal threshold
+    /// counts them, laid in the live table or read where they lie.
     pub open_replayed_table_bytes: u64,
     /// Partitions whose forms were carried across a merge that rewrote
     /// them over the same keys.

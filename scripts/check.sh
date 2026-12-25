@@ -459,7 +459,7 @@ fuzz_ranges() {
   ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
     cargo test --profile checked --test fuzz fuzz_range -- --exact
   # The differential fuzz with the `z` store's opens serving the log
-  # they find where its records lie, its seal beside the steps after,
+  # they find where its records lie, until a step after seals it,
   # against `r` with every record laid in its live table, under every
   # sync policy, with the block cache on and the options varied. A
   # range in which no open served a log, or no scan read a window of

@@ -10278,9 +10278,9 @@ fn the_wal_drops_its_synced_frames_from_the_page_cache() {
 }
 
 /// A rotation that takes the spare reads the spare's first eight bytes, to
-/// learn whether the file is laid in pages, and the file's head is out of
-/// the page cache by then, dropped behind its syncs. The read takes from
-/// the device the one page that holds them, which the header's write then
+/// learn whether the file is laid in pages, and the file's head may be out of
+/// the page cache by then (`Wal::drop_synced`). The read takes from the
+/// device the one page that holds them, which the header's write then
 /// lands in, and none ahead of it: by the kernel's default it read four,
 /// sixteen kilobytes on the writer's thread at every rotation where the
 /// write alone had read four.

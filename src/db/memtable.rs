@@ -719,8 +719,8 @@ pub(super) struct MemTable {
     /// `entry` is answered by neither slab as it stands: a shared table's
     /// records (`records`), or a found log's (`found`).
     pub(super) apart: bool,
-    /// The log a killed store left, for the table an open makes of it
-    /// (`MemTable::of_found`): an ordered table's flags over the log's own
+    /// The log of a store that was not closed, for the table an open makes
+    /// of it (`MemTable::of_found`): an ordered table's flags over the log's own
     /// bytes, so that what asks them reads the records where they lie, with
     /// nothing in the arenas and the slabs and nothing ever written.
     pub(super) found: Option<Box<FoundLog>>,

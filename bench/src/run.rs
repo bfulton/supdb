@@ -3106,7 +3106,8 @@ pub struct Recovered {
     open_ms: f64,
     /// The bytes the opening process read from the device meanwhile: what
     /// the dead one had kept out of the page cache, as supdb does the log
-    /// it has synced. Absent from a ledger written before it.
+    /// it has synced where that crowds the store. Absent from a ledger
+    /// written before it.
     #[serde(default)]
     open_read_bytes: Option<u64>,
     /// Microseconds of the first point read through the opened store, of

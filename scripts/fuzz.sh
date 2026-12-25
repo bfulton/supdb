@@ -27,9 +27,10 @@
 #   FUZZ_OUT      where the run is banked (default target/fuzz).
 #
 # A set is the switches of one line of scripts/check.sh's test, stride and
-# onefile groups, and the two the gate runs under no range of its own: the
-# store under a cipher and the store in one file, each plain and with
-# batches dropped under every sync policy. The cargo line is the gate's for
+# onefile groups (found's with batches dropped as well), and the two the
+# gate runs under no range of its own: the store under a cipher and the
+# store in one file, each plain and with batches dropped under every sync
+# policy. The cargo line is the gate's for
 # the set's switches (`build_of`), with the harness's `--nocapture`, so that
 # a range's counts are in its log:
 # a switch's green is the fuzz's own count that the switch's mechanism

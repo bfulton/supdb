@@ -20442,7 +20442,7 @@ fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() 
             upkeep: supdb::Upkeep::Inline,
             wal_hold_bytes: 2 << 10,
             seal_bytes: 16 << 10,
-            ..common::laid(logged())
+            ..logged()
         };
         let opts = ciphered_if(cipher, o);
         let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -20517,7 +20517,11 @@ fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() 
         let mut db = Db::open(&d, opts).unwrap();
         assert_eq!(whole(&db), after, "{tag}: the reopened store");
         // And dropped where the live table is the open's, made by its
-        // replay from where the manifest left off.
+        // replay from where the manifest left off, or empty over the log it
+        // serves where it lies (`Options::found_log_bytes`): the key put
+        // once first, which has its record in either.
+        db.put(b"k003", b"vZZZZZZZ");
+        db.commit().unwrap();
         let at = db.puts_in_place();
         db.put(b"k003", b"vWWWWWWW");
         assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
@@ -20568,10 +20572,113 @@ fn a_drop_whose_log_does_not_reach_the_last_commit_is_kept_as_a_failure() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The same past the landing of a table a sync handed to its seal
+/// (`Options::adaptive_shape`): the landing puts a new live table in that
+/// one's place, which begins where the log ends then, and a batch dropped out
+/// of it makes no landed record again.
+#[test]
+fn a_batch_that_overwrote_in_place_past_a_handed_tables_landing_is_dropped() {
+    let d = scratch("dur-in-place-handed");
+    let opts = Options {
+        sync: SyncPolicy::Explicit,
+        put_in_place: true,
+        scan_block_cache: false,
+        upkeep: supdb::Upkeep::Inline,
+        adaptive_shape: true,
+        ..logged()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for i in 0..50u32 {
+        db.append(b"counter", format!("n{i}").as_bytes());
+        db.put(format!("k{i:03}").as_bytes(), b"first");
+        db.commit().unwrap();
+    }
+    db.sync().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.unsealed_keys(), 0, "premise: the handed table landed");
+    db.put(b"k007", b"again");
+    db.commit().unwrap();
+    let before = whole(&db);
+    let at = db.puts_in_place();
+    db.put(b"k007", b"never");
+    assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
+    db.rollback().unwrap();
+    assert_eq!(whole(&db), before, "the rollback");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// And beside the cut of a torn tail, which the store's thread makes behind
+/// the open: a batch the kill cut short stands past the log's end, its frames
+/// whole and no commit behind them, until that thread has cut it. The table
+/// made again reads the file as far as the open found it whole, and nothing
+/// the cut takes: a byte read there is no error to answer but the end of the
+/// process.
+#[test]
+fn a_batch_that_overwrote_in_place_is_dropped_beside_the_cut_of_a_torn_tail() {
+    let made = scratch("dur-in-place-torn");
+    let opts = Options {
+        sync: SyncPolicy::Explicit,
+        put_in_place: true,
+        scan_block_cache: false,
+        upkeep: supdb::Upkeep::Inline,
+        seal_bytes: 1 << 30,
+        ..common::files(logged())
+    };
+    let mut db = Db::create(&made, opts.clone()).unwrap();
+    for i in 0..20u32 {
+        db.put(format!("k{i:03}").as_bytes(), b"first");
+        db.commit().unwrap();
+    }
+    let held = whole(&db);
+    for i in 0..4_000u32 {
+        db.put(format!("t{i:05}").as_bytes(), &[b't'; 4_000]);
+    }
+    db.commit().unwrap();
+    db.sync().unwrap();
+    let log = db.wal_durable().0;
+    db.crash();
+    let name = log.file_name().unwrap().to_owned();
+    // Its commit frame cut short.
+    let whole_len = std::fs::metadata(&log).unwrap().len();
+    let f = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
+    f.set_len(whole_len - 5).unwrap();
+    drop(f);
+    // As many drops as it takes to have three begin before the cut is made.
+    let (mut rounds, mut beside) = (0, 0);
+    while beside < 3 {
+        assert!(rounds < 60, "premise: a drop before the cut: {beside}");
+        let d = scratch("dur-in-place-torn-copy");
+        for e in std::fs::read_dir(&made).unwrap() {
+            let e = e.unwrap();
+            std::fs::copy(e.path(), d.join(e.file_name())).unwrap();
+        }
+        let opts = Options {
+            found_log_bytes: [0, usize::MAX][rounds % 2],
+            ..opts.clone()
+        };
+        rounds += 1;
+        let mut db = Db::open(&d, opts).unwrap();
+        db.put(b"k007", b"first");
+        db.commit().unwrap();
+        let at = db.puts_in_place();
+        db.put(b"k007", b"never");
+        assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
+        let len = std::fs::metadata(d.join(&name)).unwrap().len();
+        beside += usize::from(len == whole_len - 5);
+        db.rollback().unwrap();
+        assert_eq!(whole(&db), held, "the rollback");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    let _ = std::fs::remove_dir_all(&made);
+}
+
 /// The same where the live table is the open's and the log file it
 /// replayed from also holds frames a seal took before it: the table made
-/// again begins where the manifest left off, and nothing the segments
-/// hold is made again in it.
+/// again begins where the manifest left off, or where the log ended that
+/// the open serves where it lies, and nothing the segments or that log's
+/// table hold is made again in it.
 #[test]
 fn a_batch_that_overwrote_in_place_after_an_open_is_dropped_from_where_the_open_began() {
     for (tag, cipher) in [
@@ -20586,7 +20693,7 @@ fn a_batch_that_overwrote_in_place_after_an_open_is_dropped_from_where_the_open_
             upkeep: supdb::Upkeep::Inline,
             wal_hold_bytes: 2 << 10,
             seal_bytes: 16 << 10,
-            ..common::laid(logged())
+            ..logged()
         };
         let opts = ciphered_if(cipher, o);
         let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -20610,6 +20717,9 @@ fn a_batch_that_overwrote_in_place_after_an_open_is_dropped_from_where_the_open_
             names.iter().any(|n| n.starts_with("wal-")),
             "premise: a log file the open replayed: {names:?}"
         );
+        // Its record in the live table whichever way the open took the log.
+        db.put(b"k001", b"v0000001");
+        db.commit().unwrap();
         let before = whole(&db);
         let at = db.puts_in_place();
         db.put(b"k001", b"vXXXXXXX");

@@ -1579,7 +1579,8 @@ impl LogMap {
         // once, into the memtable, or not at all; read whole into a buffer
         // first, a log of forty megabytes was forty megabytes of fresh
         // pages, the kernel's copy into them and their unmapping, a quarter
-        // of the open of a killed store of three hundred thousand keys.
+        // of the open of a store of three hundred thousand keys that was
+        // not closed.
         let map = file.map()?;
         map.advise_sequential();
         Ok(Some(LogMap(map)))
@@ -1847,10 +1848,10 @@ impl Wal {
             // writing alone, where a read fails, and every spare read so
             // was taken for unpaged and cut, so that no recycled file was
             // pre-written any more. And with no read ahead: the spare's
-            // head is out of the page cache by now, dropped behind its
-            // syncs, and for these eight bytes the kernel's default read
-            // four pages from the device at every rotation, where the
-            // header's write below, alone, had read the one it lands in.
+            // head may be out of the page cache by now (`drop_synced`), and
+            // for these eight bytes the kernel's default read four pages
+            // from the device, where the header's write below, alone, had
+            // read the one it lands in.
             let mut h = [0u8; 8];
             let paged = vault::open(spare)
                 .and_then(|mut f| {
@@ -3557,10 +3558,8 @@ impl Wal {
     /// ms of an open that replays 40 MB, a third of what that open took
     /// before the pages.
     ///
-    /// Out of line: in a build without the `cipher` feature its one other
-    /// caller, the sealed log's walk, is gone, and the walk was inlined
-    /// into `replay`, where the count by function holds it apart (`cost`,
-    /// the `merge` probe).
+    /// Out of line, so that the count by function holds it apart from what
+    /// asks for it (`cost`, the `merge` probe).
     #[inline(never)]
     pub(super) fn replay_frames(
         f: &LogFrames<'_>,
