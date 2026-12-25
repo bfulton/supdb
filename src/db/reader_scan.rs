@@ -1662,18 +1662,24 @@ impl Reader {
             if self.z_on() && seg.z.get().is_some() {
                 let ask = self.ask_seek(seg, cursor, limit - seen);
                 if let PWalk::Z(c) = self.pwalk_seek(seg, cursor) {
+                    // Copies are lent and not the walk's own: a value whose
+                    // address is lent stays in memory, and the loops below
+                    // would read and write theirs there at every key, in
+                    // walks that meet no covered partition too.
+                    let mut lent = (mc, tombs, std::mem::take(&mut scratch));
                     seen = self.scan_partition_cursor(
                         seg,
                         c,
                         ask,
                         limit,
                         seen,
-                        &mut mc,
+                        &mut lent.0,
                         unsealed,
-                        &mut tombs,
-                        &mut scratch,
+                        &mut lent.1,
+                        &mut lent.2,
                         &mut f,
                     )?;
+                    (mc, tombs, scratch) = lent;
                     match &seg.hi {
                         Some(h) => cursor = h.as_slice(),
                         None => break,
