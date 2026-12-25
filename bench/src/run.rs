@@ -4218,7 +4218,8 @@ fn read_phase_w<const N: usize>(
     if let Ok(us) = std::env::var("BENCH_LATE") {
         std::thread::sleep(std::time::Duration::from_micros(us.parse().unwrap()));
     }
-    if std::env::var_os("BENCH_WARM").is_some() {
+    let lead = std::env::var_os("BENCH_LEAD").is_some();
+    if lead || std::env::var_os("BENCH_WARM").is_some() {
         phase_mark(arm, "read", "start");
         let mut g = KeyGen::new(KeyDist::Uniform, size, READ_SEED ^ 1);
         for _ in 0..size {
@@ -4230,7 +4231,9 @@ fn read_phase_w<const N: usize>(
     let mut part = Vec::with_capacity(64);
     crate::layout::look("before");
     let c0 = counting.begin();
-    phase_mark(arm, "read", "start");
+    if !lead {
+        phase_mark(arm, "read", "start");
+    }
     let t = now();
     let reads = stretch(t, reads, min, |_, n| {
         let mut left = n;
@@ -5116,16 +5119,38 @@ fn scan_phase(
     let c0 = counting.begin();
     phase_mark(arm, "scan", "start");
     let t = Instant::now();
+    let parts = std::env::var_os("BENCH_LAYOUT").is_some();
+    let mut part = vec![];
     let made = stretch(t, scans, plan.min_pass_secs, |_, more| {
-        bytes += by_width!(
-            km.width(),
-            scan_pass::<N>(e, km, g, more, len, per_op, op_us)
-        )?;
+        let mut left = more;
+        while left > 0 {
+            let now = if parts {
+                left.min((scans / 20).max(1))
+            } else {
+                left
+            };
+            if parts && part.len() < 40 {
+                part.push(thread_cpu_us());
+            }
+            bytes += by_width!(
+                km.width(),
+                scan_pass::<N>(e, km, g, now, len, per_op, op_us)
+            )?;
+            left -= now;
+        }
         Ok(())
     })?;
     let secs = t.elapsed().as_secs_f64();
     phase_mark(arm, "scan", "end");
     counting.end(c0, "scan", "", None, made, secs);
+    if parts {
+        let each: Vec<String> = part
+            .windows(2)
+            .take(19)
+            .map(|w| (w[1] - w[0]).to_string())
+            .collect();
+        eprintln!("layout parts {}", each.join(","));
+    }
     answered(arm, size, "scan", bytes, made * scan_bytes(plan, size))?;
     Ok((made, secs))
 }
