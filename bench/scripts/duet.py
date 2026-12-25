@@ -201,16 +201,16 @@ def quantity(m):
 
 
 # What a row says of a cell one arm's pass has no value for (`Row::left_out`).
-LEFT_OUT = re.compile(r"(\S+ \S+) at \d+, rep \d+: ")
+LEFT_OUT = re.compile(r"(\S+ \S+) at \d+, rep \d+: (.*)")
 
 
 class LeftOut(list):
     """No ratio of a run: `side` alone (0 the base) said it has no value for
-    the quantity."""
+    the quantity, and `why`."""
 
-    def __init__(self, side):
+    def __init__(self, side, why):
         super().__init__()
-        self.side = side
+        self.side, self.why = side, why
 
 
 def judged(q):
@@ -266,7 +266,7 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
             rows = [json.load(open(r)) for r in rows]
             ms = [m for r in rows for m in r["measurements"]]
             said = [LEFT_OUT.match(why) for r in rows for who, why in r.get("left_out", ()) if who == arm]
-            left.append({m[1] for m in said if m})
+            left.append({m[1]: m[2] for m in said if m})
             of = {quantity(m): m["samples"] for m in ms if m["arm"] == arm and judged(quantity(m))}
             # The CPU of a load that only makes the test's store is another test's.
             timed = {q.split()[0] for q in of if RATE.search(q)}
@@ -277,7 +277,7 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
         for q in got[0].keys() ^ got[1].keys():
             lacks = int(q in got[0])
             if q in left[lacks]:
-                out[q] = LeftOut(lacks)
+                out[q] = LeftOut(lacks, left[lacks][q])
             if CPU.search(q) or q in left[lacks]:
                 got[0].pop(q, None), got[1].pop(q, None)
         if got[0].keys() != got[1].keys() or not got[0]:
@@ -650,7 +650,8 @@ def perf(a, sample=run, pause=time.sleep):
     def allowed(test, q):
         return sum(d.log for d in meant(a.declared, test, q))
 
-    # The runs in which one side alone had no value for a cell: which side.
+    # The runs in which one side alone had no value for a cell: which side,
+    # and what it said.
     alone = {}
 
     def runs_of(test, ran):
@@ -662,7 +663,7 @@ def perf(a, sample=run, pause=time.sleep):
             lengths.ran(test, time.time() - at)
             for q, xs in got.items():
                 if isinstance(xs, LeftOut):
-                    alone.setdefault((test, q), []).append(xs.side)
+                    alone.setdefault((test, q), []).append((xs.side, xs.why))
                 else:
                     ran.setdefault(q, []).append(statistics.fmean(xs))
             return {q: [x - allowed(test, q) for x in xs] for q, xs in got.items()}
@@ -783,10 +784,13 @@ def perf(a, sample=run, pause=time.sleep):
         if of:
             said = ", ".join(f"{k} runs about {percent(x)}" for k, x in of)
             print(f"{'':11} {q} is of {len(of)} shapes: {said}")
-        sides = alone.get((test, q), [])
+        said = alone.get((test, q), [])
+        sides = [side for side, _ in said]
         if sides:
             n_of = [sides.count(side) for side in (0, 1)]
             print(f"{'':11} {q} had no value on one side alone: the base's in {n_of[0]} runs, the head's in {n_of[1]}")
+            for side, why in sorted(set(said)):
+                print(f"{'':11} {q}: {('the base', 'the head')[side]} in {said.count((side, why))} runs, {why}")
             # Which side it is, is a coin's to say where the two are alike.
             if min(flipped([sign * (2 * side - 1) for side in sides]) for sign in (1, -1)) < CHANCE:
                 lost.append((test, q, ("base", "head")[n_of[1] > n_of[0]]))
@@ -967,7 +971,10 @@ def self_test():
     assert not set(PASSES) & set(UNTIMED)
     # How a row says it has no value for a cell, as `LEFT_OUT` reads it.
     assert '"{SNAPSHOT_HOLD} {q}"' in rs and '"{cell} at {size}, rep {rep}: {why}"' in rs
-    assert LEFT_OUT.match(f"{kept} at 10000, rep 1: the snapshot kept less than nothing")[1] == kept
+    assert LEFT_OUT.match(f"{kept} at 10000, rep 1: the snapshot kept less than nothing").groups() == (
+        kept,
+        "the snapshot kept less than nothing",
+    )
     assert sorted(names) == sorted([*PASSES, *UNTIMED]), f"the suite's passes and the duet's: {names}"
     with open(beside("../src/engines.rs")) as f:
         assert {"supdb", "supdb-nosync", "supdb-ingest", "supdb-heldnoframes"} <= set(roster(f.read()))
@@ -1113,7 +1120,8 @@ def self_test():
         kept_one, left = stand_in("kept", 100, held=1.0), stand_in("left", 100, held="supdb")
         for side, bins in enumerate(((left, kept_one), (kept_one, left))):
             got = run(bins, "supdb:lag:10000", 0, 0)
-            assert got == {"scan entries_per_s": [0.0, 0.0], kept: []} and got[kept].side == side, got
+            assert got == {"scan entries_per_s": [0.0, 0.0], kept: []}, got
+            assert (got[kept].side, got[kept].why) == (side, "why"), vars(got[kept])
         assert run((left, left), "supdb:lag:10000", 0, 0) == {"scan entries_per_s": [0.0, 0.0]}
         for silent in (a, stand_in("others", 100, held="lmdb")):
             code, said = go(silent, kept_one, "supdb:lag:10000")
@@ -1122,7 +1130,7 @@ def self_test():
         # Lacking now on one side and now on the other it is judged by the runs
         # that have it, and is no verdict where those are half or fewer.
         def lacking(some, side, shift=0.0):
-            has = lambda i: {kept: LeftOut(side(i)) if i % 40 in some else [shift]}
+            has = lambda i: {kept: LeftOut(side(i), f"of {side(i)}") if i % 40 in some else [shift]}
             return lambda bins, test, cpu, i: {"scan entries_per_s": [0.0]} | has(i)
 
         turns = lambda i: i // 2 % 2
@@ -1132,6 +1140,7 @@ def self_test():
         code, said = go(a, b, "supdb:lag:10000", sample=lacking(range(40), turns), declared=losses(f"supdb:lag:*\t{kept}\t-5.0%\twhy"))
         assert code == 0 and "0 settled, 1 ended unsettled" in said and f"{kept} not measured" in said, said
         assert "on one side alone: the base's in 20 runs, the head's in 20" in said and "nan" not in said, said
+        assert f"{kept}: the base in 20 runs, of 0\n" in said and f"{kept}: the head in 20 runs, of 1\n" in said, said
         # Where it is one build that lacks it every time, the two are not compared.
         for side, name in enumerate(("base", "head")):
             code, said = go(a, b, "supdb:lag:10000", sample=lacking(range(40), lambda i: side))
@@ -1140,7 +1149,7 @@ def self_test():
         # other lacks them too, on either side by turns.
         for sample, bins in (
             (run, [stand_in(f"held{v}", 100, held=v) for v in (1.0, 2.0)]),
-            (lambda *of: {"scan entries_per_s": [0.0], kept: LeftOut(of[3] // 2 % 2) if of[3] % 2 else [-0.5]}, (a, b)),
+            (lambda *of: {"scan entries_per_s": [0.0], kept: LeftOut(of[3] // 2 % 2, "why") if of[3] % 2 else [-0.5]}, (a, b)),
         ):
             code, said = go(*bins, "supdb:lag:10000", sample=sample)
             assert code == 1 and f"SLOWER supdb:lag:10000 {kept}" in said, said
