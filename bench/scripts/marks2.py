@@ -31,7 +31,7 @@ for i in range(runs):
         line = {"ratio": g_reads[0] if g_reads else 0.0}
         for side, e in errs:
             lines = e.splitlines()
-            at = next(i for i, l in enumerate(lines) if l.startswith("ticks "))
+            at = [i for i, l in enumerate(lines) if l.startswith("ticks ")][-1]  # the timed pass, not the warm-up
             t = [int(x) for x in lines[at].split()[3:]]
             m = [int(x) for x in [l for l in lines[:at] if l.startswith("marks ")][-1].split()[1:]]
             t0, land = t[0], m[10]
