@@ -9,6 +9,7 @@ impl Reader {
     /// capped by `seal_max_pct` of the store's size. The store's size is
     /// its partitions' key and value bytes in file bytes at the calibrated
     /// ratio (`DATA_PER_FILE`).
+    #[doc(hidden)]
     pub fn seal_threshold(&self) -> usize {
         let _e = self.entered();
         self.threshold_for(false)
@@ -273,7 +274,7 @@ impl Reader {
     /// earlier measurement was over a single mapping.
     #[inline]
     pub(super) fn advise(&self, random: bool) {
-        if self.opts.read_advice != ReadAdvice::Adaptive || self.advice_random() == random {
+        if self.opts.read_advice != ReadAdvice::Adaptive || self.shared.advised_far() == random {
             return;
         }
         self.advise_switch(random);
@@ -318,8 +319,10 @@ impl Reader {
     /// The store's own record of what it last asked for, which is what a
     /// check needs to compare against the mappings themselves -- the
     /// interesting failure is the two disagreeing.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn advice_random(&self) -> bool {
-        self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FAR != 0
+        self.shared.advised_far()
     }
 
     /// Whether a segment opened now is advised `MADV_RANDOM`: as the store's
@@ -332,6 +335,7 @@ impl Reader {
 
     /// Whether every piece is cut at a partition's fences, for a test to
     /// know which store it reads: `false` whenever a piece spans ranges.
+    #[doc(hidden)]
     pub fn pieces_aligned(&self) -> bool {
         let _entered = self.entered();
         self.state().l0_aligned
@@ -378,6 +382,7 @@ impl Reader {
 
     /// The merges' inputs over the store's life by where the first pass
     /// read their keys: off the ordered index's heads, and off the records.
+    #[doc(hidden)]
     pub fn merge_key_sources(&self) -> (u64, u64) {
         (
             self.shared.merge_head_inputs.load(AtomicOrdering::Relaxed),
@@ -390,6 +395,7 @@ impl Reader {
     /// The windows the merges' second passes asked the kernel for ahead of
     /// their walks over the store's life, and their bytes
     /// (`Options::merge_read_ahead_cipher`).
+    #[doc(hidden)]
     pub fn merge_ahead(&self) -> (u64, u64) {
         (
             self.shared.merge_ahead_asks.load(AtomicOrdering::Relaxed),
@@ -448,6 +454,8 @@ impl Reader {
     /// kernel's default readahead however the store was configured, and
     /// nothing anywhere said so -- the only symptom was a scan that lost 12%
     /// out of core. A check needs to be able to ask.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn ords_advised(&self) -> (usize, usize) {
         self.await_landing();
         let _entered = self.entered();
@@ -531,6 +539,7 @@ impl Reader {
     /// block-coded one at the suite's shape, and the decodes are counted in
     /// sixteens (`ZFile::decodes16`). The suite's per-mix heat line
     /// (`SUPDB_MIX_HEAT`) says by it where the decodes land.
+    #[doc(hidden)]
     pub fn zpage_heat(&self) -> Vec<ZHeat> {
         self.await_landing();
         let _entered = self.entered();
@@ -597,6 +606,7 @@ impl Reader {
     /// alone: the reads' counts are on the slots' lines, which a handle's
     /// release leaves where they are, so a threaded pass's handles dropped
     /// before the counters are read are in the sum.
+    #[doc(hidden)]
     pub fn zpage_counts(&self) -> ZCounts {
         self.await_landing();
         let _entered = self.entered();
@@ -867,6 +877,7 @@ impl Reader {
     /// (`Options::point_via_ord`); both zero without the option. A
     /// handle's own count: the `Db` answers for the reads it made, a
     /// `Reader` for its own.
+    #[doc(hidden)]
     pub fn ord_point_reads(&self) -> (u64, u64) {
         (self.ord_served.get(), self.ord_declined.get())
     }
@@ -919,6 +930,7 @@ impl Reader {
     /// the live table alone, and by the layered read of every source in
     /// its common shape; a read counted in neither took the general read. A
     /// handle's own count, as `ord_point_reads` is.
+    #[doc(hidden)]
     pub fn point_lean_reads(&self) -> (u64, u64) {
         (self.lone_reads.get(), self.layer_reads.get())
     }
@@ -936,6 +948,7 @@ impl Reader {
     /// that places its sources first answered
     /// (`Reader::read_placed`); the rest
     /// were `read_layers`'. A handle's own count.
+    #[doc(hidden)]
     pub fn point_placed_reads(&self) -> u64 {
         self.placed_reads.get()
     }
@@ -944,6 +957,7 @@ impl Reader {
     /// live table's chain ended, so that nothing below the live table was
     /// read: what share of a workload's gets a path that asked the live
     /// table first would answer there. A handle's own count.
+    #[doc(hidden)]
     pub fn point_live_ended_reads(&self) -> u64 {
         self.live_ended.get()
     }
@@ -4211,7 +4225,7 @@ impl Reader {
             None => false,
         };
         debug_assert!(limit > 0, "a walk of no key in a scan of {span}");
-        if self.opts.read_advice == ReadAdvice::Adaptive && (long | !self.advice_random()) {
+        if self.opts.read_advice == ReadAdvice::Adaptive && (long | !self.shared.advised_far()) {
             self.advise_scan(long, from);
         }
         let gen = self.state().gen;

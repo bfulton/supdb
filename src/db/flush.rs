@@ -2770,6 +2770,7 @@ impl Db {
 
     /// Frozen tables a reader sorted over this store's life, because the
     /// seal, the freeze or another reader had not sorted them first.
+    #[doc(hidden)]
     pub fn frozen_sorts(&self) -> u64 {
         self.shared.frozen_sorts.load(AtomicOrdering::Relaxed)
     }
@@ -2785,6 +2786,7 @@ impl Db {
 
     /// The puts this store's writer has made over the value a
     /// put left where it lay, since the open (`Options::put_in_place`).
+    #[doc(hidden)]
     pub fn puts_in_place(&self) -> u64 {
         self.puts_in_place
     }
@@ -2812,12 +2814,14 @@ impl Db {
     /// Scan snapshots built over this store's life. Sharing
     /// one is meant to hold this at one per state however many handles
     /// read it, which is what a test asks.
+    #[doc(hidden)]
     pub fn snapshot_builds(&self) -> u64 {
         self.shared.snap_builds.load(AtomicOrdering::Relaxed)
     }
 
     /// Scan snapshots kept across a publish that left their memtables, by
     /// a look with no tables to carry (`Reader::snapshot_stands`).
+    #[doc(hidden)]
     pub fn snapshots_stood(&self) -> u64 {
         self.shared.snap_stood.load(AtomicOrdering::Relaxed)
     }
@@ -2825,6 +2829,8 @@ impl Db {
     /// The landings' questions whether a rewritten partition cuts the same
     /// blocks, by how each was answered: from the ordered indexes and from
     /// the records, for keys a head cannot hold whole (`Db::same_blocks`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn same_blocks_asked(&self) -> [u64; 2] {
         let a = &self.shared.same_blocks_asked;
         [
@@ -2835,18 +2841,22 @@ impl Db {
 
     /// Snapshots carried forward by a merge rather than a
     /// sort of everything; see `Snapshot::extend`.
+    #[doc(hidden)]
     pub fn snapshot_extends(&self) -> u64 {
         self.shared.snap_extends.load(AtomicOrdering::Relaxed)
     }
 
     /// Snapshot builds that took the lean path, every build that copies
     /// no runs, of `snapshot_builds`.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn snapshot_lean_builds(&self) -> u64 {
         self.shared.snap_lean_builds.load(AtomicOrdering::Relaxed)
     }
 
     /// Snapshots republished with their stale runs copied
     /// again; see `Snapshot::refreshed`.
+    #[doc(hidden)]
     pub fn snapshot_refreshes(&self) -> u64 {
         self.shared.snap_refreshes.load(AtomicOrdering::Relaxed)
     }
@@ -2854,6 +2864,7 @@ impl Db {
     /// Reads that took a canonical form over this store's
     /// life, as against `canonical_forms`'s third field, which is the
     /// current state's alone and zero again after every publish.
+    #[doc(hidden)]
     pub fn form_takes(&self) -> u64 {
         self.shared.form_takes.load(AtomicOrdering::Relaxed)
             + self.shared.readers.stat(|s| &s.takes)
@@ -2862,6 +2873,7 @@ impl Db {
     /// Scans through a caller's handle that reached the test
     /// for walking the forms, and the ones where the forms were current
     /// to the log position the handle holds.
+    #[doc(hidden)]
     pub fn canonical_tries(&self) -> (u64, u64) {
         (
             self.shared.canon_tried.load(AtomicOrdering::Relaxed)
@@ -2873,6 +2885,7 @@ impl Db {
 
     /// Blocks materialised by a caller's handle and by the
     /// engine's own; see `Shared::blk_reader`.
+    #[doc(hidden)]
     pub fn blocks_built(&self) -> (u64, u64) {
         (
             self.shared.blk_reader.load(AtomicOrdering::Relaxed)
@@ -2889,6 +2902,7 @@ impl Db {
     /// the fill's dense conversions and fresh builds, the builder's skips
     /// and builds, the installs dropped and skipped, and the dense
     /// conversions made from the form itself.
+    #[doc(hidden)]
     pub fn forms_events(&self) -> [u64; 14] {
         let mut out = [0u64; 14];
         out[0] = self.shared.blk_upkeep.load(AtomicOrdering::Relaxed);
@@ -2900,6 +2914,7 @@ impl Db {
 
     /// The forms the writer's own block walks met, over the store's life:
     /// copies, sparse forms, and anything else.
+    #[doc(hidden)]
     pub fn forms_walks(&self) -> [u64; 3] {
         let _home = self.r.entered_home();
         self.r.fs().walk_kinds.get()
@@ -2908,6 +2923,7 @@ impl Db {
     /// The writer's block builds by the form's kind -- copy, sparse, wide,
     /// clean -- then the covered blocks copied on their second touch, and
     /// the blocks the budget shed.
+    #[doc(hidden)]
     pub fn build_kinds(&self) -> ([u64; 4], u64, u64) {
         let _home = self.r.entered_home();
         let fs = self.r.fs();
@@ -2915,6 +2931,7 @@ impl Db {
     }
 
     /// The writer's wide walks (`Options::forms_copy_hot_wide`).
+    #[doc(hidden)]
     pub fn wide_walks(&self) -> u64 {
         let _home = self.r.entered_home();
         self.r.fs().wide_walks.get()
@@ -2922,6 +2939,7 @@ impl Db {
 
     /// The writer's own copy walks by how they started: at the seek's
     /// rank, and by searching the copy.
+    #[doc(hidden)]
     pub fn copy_starts(&self) -> [u64; 2] {
         let _home = self.r.entered_home();
         self.r.fs().copy_starts.get()
@@ -2931,6 +2949,7 @@ impl Db {
     /// entry: at the key's rank, where the copy's entries are its
     /// partition's records, and by a search of the copy
     /// (`Options::identity_by_keys`).
+    #[doc(hidden)]
     pub fn copy_patches(&self) -> [u64; 2] {
         let _home = self.r.entered_home();
         self.r.fs().copy_patches.get()
@@ -2939,6 +2958,7 @@ impl Db {
     /// The writer's own copies packed into one stream of fixed-size
     /// records at their build, and the packed copies a patch made the
     /// three buffers again (`Options::copy_packed`).
+    #[doc(hidden)]
     pub fn copy_packs(&self) -> [u64; 2] {
         let _home = self.r.entered_home();
         self.r.fs().copy_packs.get()
@@ -2946,6 +2966,7 @@ impl Db {
 
     /// The sweeps at an operation's end answered from the remembered pin
     /// without a walk of the reader table (`Readers::pins_for`).
+    #[doc(hidden)]
     pub fn sweep_shortcuts(&self) -> u64 {
         self.r
             .shared
@@ -2955,6 +2976,8 @@ impl Db {
     }
 
     /// The sweeps' walks of the reader table.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn sweep_walks(&self) -> u64 {
         self.r
             .shared
@@ -2966,6 +2989,7 @@ impl Db {
     /// The writer's settles over the store's life: settles run, keys
     /// settled, and blocks those keys grouped into. It takes the writer's
     /// upkeep home first, since the counts are the upkeep's.
+    #[doc(hidden)]
     pub fn settle_density(&self) -> [u64; 3] {
         let _home = self.r.entered_home();
         self.r.fs().settle_density.get()
@@ -2976,6 +3000,7 @@ impl Db {
     /// (`Options::scan_forms_off_unreused`), the store far from its scans,
     /// every commit's filing wanted with no room to build what it files
     /// into (`Options::forms_settle_builds`), and nothing due.
+    #[doc(hidden)]
     pub fn settle_refusals(&self) -> [u64; 4] {
         let _home = self.r.entered_home();
         self.r.fs().settle_refused.get()
@@ -2984,6 +3009,7 @@ impl Db {
     /// Forms the commits' fills built for blocks their settles filed into
     /// that held none (`Options::forms_settle_builds`), over the store's
     /// life.
+    #[doc(hidden)]
     pub fn settle_built(&self) -> u64 {
         let _home = self.r.entered_home();
         self.r.fs().settle_built.get()
@@ -3000,6 +3026,7 @@ impl Db {
 
     /// Those forms shed unwalked when the fills' room went
     /// (`Options::forms_settle_builds`).
+    #[doc(hidden)]
     pub fn settle_shed(&self) -> u64 {
         let _home = self.r.entered_home();
         self.r.fs().settle_shed.get()
@@ -3008,6 +3035,7 @@ impl Db {
     /// The writer's own writes a settle filed with their cut unresolved,
     /// and the filed cuts its builds resolved by a seek; a build over a covered partition resolves them where its walk stops
     /// and counts none here.
+    #[doc(hidden)]
     pub fn lazy_cuts(&self) -> [u64; 2] {
         let _home = self.r.entered_home();
         self.r.fs().lazy_cuts.get()
@@ -3025,6 +3053,7 @@ impl Db {
 
     /// The writer's own settles' resolves whose stride of heads was
     /// planned ahead of the seek (`Options::settle_seek_ahead`).
+    #[doc(hidden)]
     pub fn seeks_planned(&self) -> u64 {
         let _home = self.r.entered_home();
         self.r.fs().seeks_planned.get()
@@ -3033,6 +3062,7 @@ impl Db {
     /// The writer's own settles' patches into a copy by its rank whose
     /// run was asked for by the key's cut ahead of the patch
     /// (`Options::settle_patch_at_cut`).
+    #[doc(hidden)]
     pub fn patch_asks(&self) -> u64 {
         let _home = self.r.entered_home();
         self.r.fs().patch_asks.get()
@@ -3041,6 +3071,7 @@ impl Db {
     /// The writer's own settles' keys whose block form's header was asked
     /// for ahead of its patch (`Options::settle_form_ahead`), and those
     /// whose lines of the block table were (`Options::settle_table_ahead`).
+    #[doc(hidden)]
     pub fn settle_ahead_asks(&self) -> [u64; 2] {
         let _home = self.r.entered_home();
         self.r.fs().settle_ahead.get()
@@ -3049,6 +3080,7 @@ impl Db {
     /// The writer's own seeks that hinted their stride window's
     /// directory, over the store's life (`Reader::scan_seek`);
     /// a handle's are `Reader::dir_prefetches`.
+    #[doc(hidden)]
     pub fn dir_prefetches(&self) -> u64 {
         let _home = self.r.entered_home();
         self.r.fs().dir_prefetches.get()
@@ -3056,12 +3088,14 @@ impl Db {
 
     /// Nanoseconds the writer's scans spent in each phase before their
     /// walk; see `Reader::scan_ns`.
+    #[doc(hidden)]
     pub fn scan_phases(&self) -> [u64; 6] {
         self.r.scan_ns.get()
     }
 
     /// The scans handles have made, and those of them the block path
     /// answered.
+    #[doc(hidden)]
     pub fn reader_scans(&self) -> (u64, u64) {
         (
             self.shared.rd_scans.load(AtomicOrdering::Relaxed)
@@ -3075,6 +3109,8 @@ impl Db {
     /// or `usize::MAX` before the first maintenance: a commit that
     /// maintained them moves it to the commit's own position, one that
     /// did not leaves it where it was.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn forms_position(&self) -> usize {
         let _op = self.look();
         match self.state().forms_at.load(AtomicOrdering::Acquire) {
@@ -3094,6 +3130,7 @@ impl Db {
 
     /// How many states a publish replaced are still held for a
     /// reader, for a test to hold the reader table to its word.
+    #[doc(hidden)]
     pub fn retired_states(&self) -> usize {
         self.shared.retired.len()
     }
