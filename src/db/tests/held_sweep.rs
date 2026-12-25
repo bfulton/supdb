@@ -98,8 +98,9 @@ fn a_write_after_the_read_that_held_them_frees_what_waited() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// And so the form files that wait for a pin: the sweep of theirs is left out
-/// while the pin stands, and made once it has gone.
+/// And so the form files that wait for a snapshot's pin: a sweep of theirs is
+/// answered by that pin, with no walk of the reader table, while it stands,
+/// and frees them once it has gone.
 #[test]
 fn a_form_file_a_snapshot_holds_is_swept_once_the_snapshot_goes() {
     let d = std::env::temp_dir().join(format!("supdb-next-held-form-{}", std::process::id()));
@@ -132,11 +133,12 @@ fn a_form_file_a_snapshot_holds_is_swept_once_the_snapshot_goes() {
     let list = &shared.retired_z;
     assert_eq!(list.len(), 1, "premise: the snapshot holds it");
     db.sweep_retired_z();
-    let asks = list.asks.load(AtomicOrdering::SeqCst);
+    let walks = db.sweep_walks();
     for _ in 0..100 {
         db.sweep_retired_z();
     }
-    assert_eq!(list.asks.load(AtomicOrdering::SeqCst), asks, "swept");
+    assert_eq!(db.sweep_walks(), walks, "the reader table walked");
+    assert_eq!(list.len(), 1);
     drop(r);
     db.sweep_retired_z();
     assert_eq!(list.len(), 0);

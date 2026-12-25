@@ -2656,17 +2656,17 @@ impl Db {
             bare_walked += u64::from(bare.is_some());
             bare_found += u64::from(bare == Some(true));
         }
+        // The greatest key of each, which the store counts from: one that
+        // does not read refuses the open, whatever checks it was opened on.
+        for s in segs.iter_mut() {
+            s.learn_last()?;
+        }
         // The log is replayed and every segment open, so nothing of what the
         // store holds is refused from here: the free room of its data file
         // whose pages the last life left is zeroed. What the open itself
         // wrote before this went to other room.
         if let Some(one) = vault::one_of(dir) {
             one.zero_held();
-        }
-        // The greatest key of each, which the store counts from: one that
-        // does not read refuses the open, whatever checks it was opened on.
-        for s in segs.iter_mut() {
-            s.learn_last()?;
         }
         // A walk that found every partition clean is said in a slot, once,
         // at the first open after a slot that said nothing of them, so that
