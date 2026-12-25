@@ -1103,6 +1103,9 @@ pub(super) struct Shared {
     /// A test's cut point short of the limit (`Db::set_merge_cut_bytes`),
     /// zero for none: read by each merge as it starts.
     pub(super) merge_cut_bytes: AtomicUsize,
+    /// The partitions a store keeps in place of `JOIN_PARTS`, where not 0.
+    #[cfg(test)]
+    pub(super) join_parts: AtomicU64,
     /// A test's: armed (1), the next merge output's id is kept (2), and
     /// the output after it is named by it (`Shared::twin_id`): the files
     /// an older release's reserved ids left two outputs in, one id and one

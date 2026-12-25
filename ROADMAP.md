@@ -962,10 +962,17 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   mappings a partition at its peak, twelve under a cipher, against two and four
   at rest. Done when merges land in groups, and a flush holds what rests and a
   constant, with a test that counts them.
-- **A store thinned evenly by deletes keeps its partitions.** A landing joins
-  small neighbours (`Maint::join_ranges`), and those left between 128 KiB and an
-  eighth of a partition stay, each a file and a mapping. Done when their number
-  follows the bytes held, with the writes the joins cost counted.
+- **A store under 4,096 partitions keeps the small ones.** A landing joins small
+  neighbours (`Maint::join_ranges`), and those left between 128 KiB and an eighth
+  of a partition, or of a table where that is less, stay until the store holds
+  4,096 past its full ones: what deletes thinned evenly, and what an ascending
+  load flushed in batches. Each is a file and a mapping. Done when their number
+  follows the bytes held from the first, with the writes the joins cost counted.
+- **A writer that never pauses holds the joins back.** No join and no fold of
+  emptied partitions is begun while a seal is in flight (`Maint::joins_now`), and
+  a writer that outruns its seals keeps one in flight, so a queue written so keeps
+  a file for each range it emptied until a gap comes. Done when their number has a
+  bound under such a writer, with the load's rate as it was.
 - **The commit that syncs under `SyncPolicy::EveryN` syncs every log file since
   the last sync, one after another.** `Db::sync_wal` pays for the directory, each
   file a rotation closed unsynced (`Db::loose_wals`) and the live one inside one

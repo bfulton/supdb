@@ -735,6 +735,8 @@ impl Db {
                 merge_cap_cuts: AtomicU64::new(0),
                 merge_cut_bytes: AtomicUsize::new(0),
                 #[cfg(test)]
+                join_parts: AtomicU64::new(0),
+                #[cfg(test)]
                 twin_next_merge: std::sync::atomic::AtomicU8::new(0),
                 #[cfg(test)]
                 last_merge_first: AtomicU64::new(0),
@@ -3053,6 +3055,8 @@ impl Db {
             writer_turns: AtomicU64::new(0),
             merge_cap_cuts: AtomicU64::new(0),
             merge_cut_bytes: AtomicUsize::new(0),
+            #[cfg(test)]
+            join_parts: AtomicU64::new(0),
             #[cfg(test)]
             twin_next_merge: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
