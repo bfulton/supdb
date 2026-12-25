@@ -2185,6 +2185,11 @@ pub(super) struct SealCounts {
     /// its manifest left to the segment work's loop
     /// (`Options::drain_answers_readable`).
     pub(super) drains_early: AtomicU64,
+    /// Seals published from copies of their segments in memory, their syncs
+    /// owed (`Options::drain_lands_copied`), and those whose files took the
+    /// copies' places.
+    pub(super) landings_copied: AtomicU64,
+    pub(super) copies_back: AtomicU64,
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     pub(super) drains_beside: AtomicU64,
@@ -2264,6 +2269,8 @@ impl SealCounts {
             room_seals: get(&self.room_seals),
             batches_dropped: get(&self.batches_dropped),
             drains_early: get(&self.drains_early),
+            landings_copied: get(&self.landings_copied),
+            copies_back: get(&self.copies_back),
             drains_beside: get(&self.drains_beside),
             drains_owed: get(&self.drains_owed),
             flush_owed_paid: get(&self.flush_owed_paid),
@@ -2485,6 +2492,11 @@ pub struct SealWaits {
     /// Drains answered once their seal was readable
     /// (`Options::drain_answers_readable`).
     pub drains_early: u64,
+    /// Seals published from copies of their segments in memory ahead of
+    /// their syncs (`Options::drain_lands_copied`), and those whose files
+    /// took the copies' places once synced.
+    pub landings_copied: u64,
+    pub copies_back: u64,
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     pub drains_beside: u64,

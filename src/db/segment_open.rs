@@ -419,6 +419,63 @@ impl Seg {
         )
     }
 
+    /// `open_landing`, the segment and its ordered index each lent from a
+    /// copy in memory until their syncs have answered (`Seg::file_back`),
+    /// where a copy can be had and is what was written; from its file, as
+    /// `open_landing` has it, where not (`Seg::copied`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn open_copied(
+        dir: &Path,
+        name: &str,
+        random: bool,
+        advise_ord: bool,
+        verify: bool,
+        facts: Option<(BlockedBloom, Tombs)>,
+    ) -> Result<Seg> {
+        let row = KeyRow::Copied;
+        Seg::open_full(dir, name, random, advise_ord, verify, row, facts)
+    }
+
+    /// Whether the segment and its ordered index are both lent from memory
+    /// still: nothing a reader is handed of it then rests on a sync.
+    pub(super) fn copied(&self) -> bool {
+        self.blob.source().copied() && self.ord.source().copied()
+    }
+
+    /// `charge`, of both copies, kept for as long as the segment's stands:
+    /// the index's goes ahead of it (`file_back`).
+    pub(super) fn charge_copies(&self, charge: &std::sync::Arc<dyn crate::bytes::MapHeld>) {
+        self.blob.source().charge_copy(charge);
+    }
+
+    /// The files put in their copies' places: once their syncs have both
+    /// answered `Ok` (`MmapBytes::file_back`).
+    pub(super) fn file_back(&self) {
+        self.ord.source().file_back();
+        self.blob.source().file_back();
+    }
+
+    /// Segment `name` lent from a copy of its file in memory, every byte of
+    /// it a read is handed held to the file's checksums. `None` where no
+    /// copy was made or one does not hold: the file's pages may be gone
+    /// already, dropped at a write of the kernel's own that failed, and what
+    /// was read back is then the device's.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn map_copied(dir: &Path, name: &str, verify: bool) -> Option<Blob<MmapBytes>> {
+        let src = vault::map_copied(&dir.join(name)).ok()?;
+        if !src.copied() {
+            return None;
+        }
+        let opts = crate::blob::BlobOptions {
+            verify_checksums: verify,
+            verify_index: true,
+            ..Default::default()
+        };
+        Blob::open_with(src, opts).ok().filter(|b| b.blocks_hold())
+    }
+
     /// What an open of segment `name` that failed with `e` answers. Under
     /// a cipher a chunk that failed its tag reads as bytes that are not
     /// there, and the reader's complaint about what it then found is not
@@ -498,7 +555,14 @@ impl Seg {
         row: KeyRow,
         facts: Option<(BlockedBloom, Tombs)>,
     ) -> Result<Seg> {
-        let blob = Seg::map(dir, name, verify, row)?;
+        let copy = match row {
+            KeyRow::Copied => Seg::map_copied(dir, name, verify),
+            _ => None,
+        };
+        let blob = match copy {
+            Some(blob) => blob,
+            None => Seg::map(dir, name, verify, row)?,
+        };
         let file_len = crate::bytes::Bytes::len(blob.source());
         // A plain segment opened outside a phase of point reads keeps
         // the kernel's default advice, which reads around a fault; a
@@ -808,14 +872,18 @@ impl Seg {
         let path = dir.join(oname);
         let row = key_row_crc(blob)?;
         let at = |p: &Path| {
-            crate::ordindex::OrdIndex::open_bound(p, blob.keys(), row).and_then(|ord| match known {
+            let open = match known {
+                KeyRow::Copied => crate::ordindex::OrdIndex::open_copied,
+                _ => crate::ordindex::OrdIndex::open_bound,
+            };
+            open(p, blob.keys(), row).and_then(|ord| match known {
                 KeyRow::Reopened => Ok(ord),
                 _ => ord.of_ends(first_key, last_key),
             })
         };
         // The temp name first: the seal's thread takes the one away as it
         // gives the other.
-        let found = if known == KeyRow::Landing {
+        let found = if matches!(known, KeyRow::Landing | KeyRow::Copied) {
             at(&dir.join(format!("{oname}.tmp"))).or_else(|_| at(&path))
         } else {
             at(&path)

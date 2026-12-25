@@ -68,8 +68,17 @@ fn a_segment(p: &Path) -> bool {
 /// reader that reads every key in a loop. `early`: the flush, whose
 /// writes were durable before it, is answered ahead of that fsync, and the
 /// next commit and flush answer its failure. A table with a replacing
-/// write in it makes a piece the flush has to merge, which waits.
-fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64, early: bool) {
+/// write in it makes a piece the flush has to merge, which waits. `copied`:
+/// the early flush's segment is published from memory ahead of the fsync
+/// (`Options::drain_lands_copied`), and its readers keep that memory.
+fn a_failed_seal(
+    name: &str,
+    ordered: bool,
+    sync: SyncPolicy,
+    closes_inline: u64,
+    early: bool,
+    copied: bool,
+) {
     let synced = matches!(sync, SyncPolicy::Always);
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
@@ -79,6 +88,7 @@ fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64
     }));
     let opts = Options {
         sync,
+        drain_lands_copied: copied,
         ..common::files(Options::default())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -129,11 +139,17 @@ fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64
                 common::wait_for("the segment's fsync", || failed.load(SeqCst));
             }
             if w == "fsync" && a_segment(p) {
+                if early && copied {
+                    // The flush may not have been answered yet, and a look
+                    // waits for a landing an answered one left owed.
+                    let h = h.lock().unwrap();
+                    common::wait_for("the segment published", || h.levels() == (1, 0));
+                }
                 let from = passes.load(SeqCst);
                 common::wait_for("the reader's passes", || {
                     passes.load(SeqCst) >= from.saturating_add(PASSES)
                 });
-                if early {
+                if early && !copied {
                     let h = h.lock().unwrap();
                     common::wait_for("the look waiting", || h.wake_counts().owed.0 > 0);
                 }
@@ -170,7 +186,14 @@ fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64
     assert_eq!(db.seal_waits().drains_early, u64::from(early));
     common::wait_for("the failure kept", || db.seals_wedged());
     let at = looked.recv_timeout(std::time::Duration::from_secs(60));
-    assert_eq!(at, Ok((0, 0)), "the look over a failed sync");
+    let memory = early && copied;
+    let found = Ok((usize::from(memory), 0));
+    assert_eq!(at, found, "the look over a failed sync");
+    let waits = db.seal_waits();
+    assert_eq!(
+        (waits.landings_copied, waits.copies_back),
+        (memory.into(), 0)
+    );
     db.put(b"after", b"the failure");
     assert!(db.commit().is_err(), "a commit after the failure");
     assert!(db.sync().is_err(), "a sync after the failure");
@@ -192,25 +215,34 @@ fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64
 
 #[test]
 fn a_table_whose_seal_fails_its_sync_is_read_right() {
-    a_failed_seal("lost-seal", false, SyncPolicy::Always, 0, true);
+    a_failed_seal("lost-seal", false, SyncPolicy::Always, 0, true, false);
+    a_failed_seal("lost-seal-copy", false, SyncPolicy::Always, 0, true, true);
 }
 
 /// A table whose flush waits for its seal.
 #[test]
 fn a_table_whose_piece_fails_its_sync_is_read_right() {
-    a_failed_seal("lost-piece", false, SyncPolicy::Always, 0, false);
+    a_failed_seal("lost-piece", false, SyncPolicy::Always, 0, false, true);
 }
 
 /// The run's close on the writer, whose commits were synced.
 #[test]
 fn an_ordered_run_whose_sync_fails_is_read_right() {
-    a_failed_seal("lost-run", true, SyncPolicy::Always, 1, true);
+    a_failed_seal("lost-run", true, SyncPolicy::Always, 1, true, false);
+    a_failed_seal("lost-run-copy", true, SyncPolicy::Always, 1, true, true);
 }
 
 /// The run's close on the seal's thread, which a run owed a sync takes.
 #[test]
 fn an_ordered_run_closed_on_the_seal_thread_whose_sync_fails_is_read_right() {
-    a_failed_seal("lost-run-seal", true, SyncPolicy::EveryN(1000), 0, false);
+    a_failed_seal(
+        "lost-run-seal",
+        true,
+        SyncPolicy::EveryN(1000),
+        0,
+        false,
+        true,
+    );
 }
 
 /// The directory's fsync for a seal's names is made beside the segment's
@@ -285,7 +317,8 @@ fn a_seals_directory_is_synced_beside_its_segment() {
 /// landing an answered flush left owed, and a writer in `settle` or in its
 /// next `flush` at the same time: the segment work's own thread makes the
 /// landing, so neither waits for the other. The segment's fsync is held
-/// until both wait.
+/// until both wait. Of a segment published behind its syncs: one published
+/// from memory leaves no look waiting for them.
 #[test]
 fn a_look_and_a_writer_both_waiting_for_a_landing_get_it() {
     for (name, again) in [("look-settle", false), ("look-flush", true)] {
@@ -294,6 +327,7 @@ fn a_look_and_a_writer_both_waiting_for_a_landing_get_it() {
         // Room for what the held landing keeps, whatever the machine has free.
         let opts = Options {
             memory_budget: Some(common::ROOM),
+            drain_lands_copied: false,
             ..common::files(Options::default())
         };
         let mut db = Db::create(&d, opts).unwrap();
@@ -354,6 +388,322 @@ fn a_look_and_a_writer_both_waiting_for_a_landing_get_it() {
         assert!(both.load(SeqCst), "{name}: both waited");
         drop(db);
         drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A store of `KEYS` keys whose flush is answered with its segment's fsync
+/// held. The session, the store and what lifts the hold. `ahead` runs once
+/// the writes are committed, ahead of the flush.
+fn a_held_flush(
+    d: &Path,
+    opts: Options,
+    fails: bool,
+    ahead: impl FnOnce(),
+) -> (cutfs::Session, Db, Arc<AtomicBool>) {
+    let s = cutfs::watch(&[d]);
+    if fails {
+        s.evict_lost();
+        s.fault(Box::new(|w: &str, p: &Path| {
+            (w == "fsync" && a_segment(p)).then_some(libc::EIO)
+        }));
+    }
+    let mut db = Db::create(d, opts).unwrap();
+    for n in 0..KEYS {
+        db.append(&key((n * 171) % KEYS), &val((n * 171) % KEYS));
+    }
+    db.commit().unwrap();
+    let go = Arc::new(AtomicBool::new(false));
+    s.before_sync({
+        let go = go.clone();
+        Arc::new(move |w: &str, p: &Path| {
+            if w == "fsync" && a_segment(p) {
+                common::wait_for("the hold lifted", || go.load(SeqCst));
+            }
+        })
+    });
+    assert!(!db.in_flight().0, "premise: nothing sealed yet");
+    ahead();
+    db.flush().unwrap();
+    assert_eq!(db.seal_waits().drains_early, 1, "premise");
+    (s, db, go)
+}
+
+/// The mappings of the process that lend a segment's or an ordered index's
+/// bytes from its file.
+#[cfg(not(supdb_emulated))]
+fn mapped(d: &Path) -> usize {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    maps.lines()
+        .filter(|l| l.contains(d.to_str().unwrap()))
+        .count()
+}
+
+/// The store, a reader and the state a segment was published in, let go in
+/// each order around the end of the segment's sync, whether it answers or
+/// fails: the copy in memory and the file that waits to take its place go
+/// with the segment, and whoever is left reads every key right.
+#[test]
+fn a_copy_and_its_file_go_with_the_segment_that_holds_them() {
+    for (n, fails) in [
+        (0, false),
+        (1, false),
+        (2, false),
+        (0, true),
+        (1, true),
+        (2, true),
+    ] {
+        let name = format!("copy-order-{n}-{fails}");
+        let d = scratch(&name);
+        let opts = common::files(Options::default());
+        let (s, db, go) = a_held_flush(&d, opts, fails, || ());
+        let r = db.reader().unwrap();
+        assert_eq!(r.levels(), (1, 0), "{name}: published");
+        assert_eq!(db.seal_waits().landings_copied, 1, "{name}: from memory");
+        assert!(wrong(&r, KEYS).is_empty(), "{name}: from memory");
+        // Charged for as long as it stands, and no longer.
+        let copies = db.copies_watch();
+        let files = std::fs::read_dir(&d).unwrap().flatten();
+        let len = |e: std::fs::DirEntry| match e.path().extension() {
+            Some(x) if x == "sup" || e.file_name().to_string_lossy().contains(".oidx") => {
+                e.metadata().unwrap().len()
+            }
+            _ => 0,
+        };
+        assert_eq!(copies(), (files.map(len).sum(), 0), "{name}: charged");
+        let ended = |db: &Db| {
+            common::wait_for("the seal's end", || match fails {
+                true => db.seals_wedged(),
+                false => db.seal_waits().copies_back == 1 && !db.in_flight().0,
+            });
+        };
+        match n {
+            // The reader first, then the sync, then the store.
+            0 => {
+                drop(r);
+                go.store(true, SeqCst);
+                ended(&db);
+                assert!(wrong(&db.reader().unwrap(), KEYS).is_empty(), "{name}");
+                drop(db);
+            }
+            // The store's drop beside the held sync, which it waits out: the
+            // reader outlives it.
+            1 => {
+                let t = std::thread::spawn(move || drop(db));
+                for _ in 0..20 {
+                    assert!(wrong(&r, KEYS).is_empty(), "{name}: beside the drop");
+                }
+                go.store(true, SeqCst);
+                t.join().unwrap();
+                assert!(wrong(&r, KEYS).is_empty(), "{name}: past the store");
+                drop(r);
+            }
+            // The state replaced, by a table the next flush would seal, and
+            // the reader with it, before the store.
+            _ => {
+                go.store(true, SeqCst);
+                ended(&db);
+                let mut db = db;
+                db.append(b"zz", b"past it");
+                assert_eq!(db.commit().is_err(), fails, "{name}");
+                assert_eq!(db.flush().is_err(), fails, "{name}");
+                if !fails {
+                    db.settle().unwrap();
+                    let mut got = 0;
+                    let one = r.read_all(&key(7), vf(&mut |v: &[u8]| got += v.len()));
+                    assert!(one.is_ok() && got == val(7).len(), "{name}");
+                } else {
+                    assert!(wrong(&r, KEYS).is_empty(), "{name}");
+                }
+                drop(r);
+                drop(db);
+            }
+        }
+        #[cfg(not(supdb_emulated))]
+        assert_eq!(mapped(&d), 0, "{name}: nothing of the store left mapped");
+        assert_eq!(copies(), (0, 0), "{name}: nothing charged");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// One key read in a loop, and every key in another, through the moment the
+/// files take their copies' places: no byte of it changes and no read fails.
+#[test]
+fn a_reader_reads_on_as_the_files_take_their_copies_places() {
+    let d = scratch("copy-swap");
+    let (s, db, go) = a_held_flush(&d, common::files(Options::default()), false, || ());
+    assert_eq!(db.reader().unwrap().levels(), (1, 0));
+    assert_eq!(db.seal_waits().landings_copied, 1, "premise");
+    let stop = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicU64::new(0));
+    let one = {
+        let (r, stop, reads) = (db.reader().unwrap(), stop.clone(), reads.clone());
+        std::thread::spawn(move || {
+            let mut bad = 0u64;
+            while !stop.load(SeqCst) {
+                let mut same = 0;
+                let n = r.read_all(&key(9), vf(&mut |v: &[u8]| same += u64::from(v == val(9))));
+                bad += u64::from(n.is_err() || same != 1);
+                reads.fetch_add(1, SeqCst);
+            }
+            bad
+        })
+    };
+    let all = {
+        let (r, stop) = (db.reader().unwrap(), stop.clone());
+        std::thread::spawn(move || {
+            let mut bad = Vec::new();
+            while !stop.load(SeqCst) && bad.is_empty() {
+                bad = wrong(&r, KEYS);
+            }
+            bad
+        })
+    };
+    common::wait_for("reads from memory", || reads.load(SeqCst) > 1000);
+    go.store(true, SeqCst);
+    common::wait_for("the files back", || db.seal_waits().copies_back == 1);
+    // The reader stands and the memory is given back: it reads the files.
+    assert_eq!(db.copies_watch()(), (0, 0), "charged past the swap");
+    #[cfg(not(supdb_emulated))]
+    assert!(
+        mapped(&d) >= 2,
+        "the segment and its index, from their files"
+    );
+    let from = reads.load(SeqCst);
+    common::wait_for("reads from the file", || reads.load(SeqCst) > from + 1000);
+    stop.store(true, SeqCst);
+    assert_eq!(one.join().unwrap(), 0, "reads of the one key gone wrong");
+    let bad = all.join().unwrap();
+    assert!(bad.is_empty(), "{bad:?}");
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A form file is built from its segment's file, and so not of a segment
+/// published from memory before that file's sync has answered.
+#[test]
+fn no_form_is_built_of_a_segment_whose_sync_is_owed() {
+    let d = scratch("copy-form");
+    let opts = Options {
+        zpages: supdb::ZPages::Always,
+        zpages_min_bytes: 0,
+        ..common::files(Options::default())
+    };
+    let (s, db, go) = a_held_flush(&d, opts, false, || ());
+    let r = db.reader().unwrap();
+    assert_eq!(r.levels(), (1, 0));
+    // Built in the turn that published it, where it is.
+    for _ in 0..PASSES {
+        assert!(wrong(&r, KEYS).is_empty());
+    }
+    let counts = || db.zpage_counts();
+    assert_eq!((counts().builds, counts().form_files), (0, 0), "held");
+    go.store(true, SeqCst);
+    common::wait_for("the form", || counts().form_files == 1);
+    assert!(wrong(&r, KEYS).is_empty());
+    drop(r);
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What an early flush's segment is not published from memory for: files
+/// past one `seal_bytes`, a room that does not hold them beside the live
+/// table, a store in one file, one under a cipher, and the option off. Each
+/// is published behind its sync, and lands.
+#[test]
+fn a_segment_no_copy_is_taken_of_waits_for_its_sync() {
+    let files = || common::files(Options::default());
+    let shapes = [
+        ("taken", files(), 5392 << 20, 1),
+        ("no-room", files(), 64 << 10, 0),
+        (
+            "off",
+            Options {
+                drain_lands_copied: false,
+                ..files()
+            },
+            5392 << 20,
+            0,
+        ),
+        // The segment and its index come to more than the table's values.
+        (
+            "past-a-seal",
+            Options {
+                seal_bytes: 48 << 10,
+                ..files()
+            },
+            5392 << 20,
+            0,
+        ),
+    ];
+    for (name, opts, left, copied) in shapes {
+        // What the others hold leaves the tables room and every reading in
+        // reach of the next (`Room::read`).
+        let inject = Arc::new(supdb::ZInject::new());
+        inject.set_room(8 << 30, 2800 << 20, 0);
+        let opts = Options {
+            zpages_inject: Some(inject.clone()),
+            ..opts
+        };
+        let d = scratch(&format!("copy-not-{name}"));
+        let (s, db, go) = a_held_flush(&d, opts, false, || {
+            inject.set_room(8 << 30, (8 << 30) - left, 0)
+        });
+        if copied == 1 {
+            assert_eq!(db.reader().unwrap().levels(), (1, 0), "{name}");
+        }
+        let r = db.reader().unwrap();
+        assert!(wrong(&r, KEYS).is_empty(), "{name}: behind the hold");
+        go.store(true, SeqCst);
+        common::wait_for("the landing", || !db.in_flight().0);
+        let w = db.seal_waits();
+        assert_eq!(
+            (w.landings_copied, w.copies_back),
+            (copied, copied),
+            "{name}"
+        );
+        assert_eq!(r.levels(), (1, 0), "{name}");
+        assert!(wrong(&r, KEYS).is_empty(), "{name}");
+        drop(r);
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    let shapes = [
+        (
+            "one-file",
+            Options {
+                one_file: true,
+                ..Options::default()
+            },
+        ),
+        #[cfg(feature = "cipher")]
+        (
+            "cipher",
+            Options {
+                encryption: supdb::Encryption::Cipher(supdb::StoreCipher::new(
+                    common::Gcm::new(&[7; 32]),
+                    common::Gcm::new,
+                )),
+                ..files()
+            },
+        ),
+    ];
+    for (name, opts) in shapes {
+        let d = scratch(&format!("copy-not-{name}"));
+        let mut db = Db::create(&d, opts).unwrap();
+        for n in 0..KEYS {
+            db.append(&key((n * 171) % KEYS), &val((n * 171) % KEYS));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        common::wait_for("the landing", || !db.in_flight().0);
+        assert_eq!(db.seal_waits().landings_copied, 0, "{name}");
+        assert!(wrong(&db.reader().unwrap(), KEYS).is_empty(), "{name}");
+        drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

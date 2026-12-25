@@ -1034,6 +1034,10 @@ pub struct Supdb {
     /// the engine's default, which answers so: `supdb-drainstrict` waits
     /// for the seal's fsync.
     drainreadable: Option<bool>,
+    /// A flush answered early published behind its segments' syncs and not
+    /// from copies of them in memory (`Options::drain_lands_copied` off):
+    /// `supdb-drainsynced`.
+    drainsynced: bool,
     /// A flush over writes no sync has covered pays the sync it owes
     /// beside its seal and is answered once the seal's files are written
     /// (`Options::drain_syncs_beside`), `None` for the engine's default:
@@ -1615,6 +1619,10 @@ struct Policy {
     /// the engine's default, which answers so: `supdb-drainstrict` waits
     /// for the seal's fsync.
     drainreadable: Option<bool>,
+    /// A flush answered early published behind its segments' syncs and not
+    /// from copies of them in memory (`Options::drain_lands_copied` off):
+    /// `supdb-drainsynced`.
+    drainsynced: bool,
     /// A flush over writes no sync has covered pays the sync it owes
     /// beside its seal and is answered once the seal's files are written
     /// (`Options::drain_syncs_beside`), `None` for the engine's default:
@@ -1959,6 +1967,7 @@ impl Default for Policy {
             rewarmtrim: false,
             zrewarmturn: None,
             drainreadable: None,
+            drainsynced: false,
             syncbeside: None,
             runspare: None,
             formsoffbuilt: None,
@@ -3814,6 +3823,20 @@ impl Supdb {
         )
     }
 
+    /// `supdb` whose early flushes are published behind their segments'
+    /// syncs (`Options::drain_lands_copied` off): the reads right after a
+    /// load are the table's for as long as the device takes.
+    /// `supdb-drainsynced`.
+    pub fn create_drainsynced(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                drainsynced: true,
+                ..Policy::default()
+            },
+        )
+    }
+
     /// `supdb` with the rewarm's look taken at every turn of the segment
     /// work's loop (`Options::zpages_rewarm_every_turn` on): the scans
     /// that end a quiet stretch have their cold form files asked for at
@@ -4499,6 +4522,7 @@ impl Supdb {
             rewarmtrim,
             zrewarmturn,
             drainreadable,
+            drainsynced,
             syncbeside,
             runspare,
             formsoffbuilt,
@@ -4705,6 +4729,7 @@ impl Supdb {
                 .unwrap_or(supdb::Options::default().zpages_rewarm_every_turn),
             drain_answers_readable: drainreadable
                 .unwrap_or(supdb::Options::default().drain_answers_readable),
+            drain_lands_copied: !drainsynced,
             drain_syncs_beside: syncbeside.unwrap_or(supdb::Options::default().drain_syncs_beside),
             run_spare: runspare.unwrap_or(supdb::Options::default().run_spare),
             scan_forms_off_counts_built: formsoffbuilt
@@ -5024,6 +5049,7 @@ impl Supdb {
             rewarmtrim,
             zrewarmturn,
             drainreadable,
+            drainsynced,
             syncbeside,
             runspare,
             formsoffbuilt,
@@ -6337,6 +6363,9 @@ impl Engine for Supdb {
         }
         if self.drainreadable == Some(false) {
             return "supdb-drainstrict";
+        }
+        if self.drainsynced {
+            return "supdb-drainsynced";
         }
         if self.syncbeside == Some(true) {
             return "supdb-ingestsyncbeside";
@@ -10795,6 +10824,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-onefile"
         | "supdb-ingestonefile"
         | "supdb-drainstrict"
+        | "supdb-drainsynced"
         | "supdb-runcreate"
         | "supdb-zdriveend"
         | "supdb-zcrossraw"
@@ -11728,6 +11758,7 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-onefile" => supdb_arm(Supdb::create_onefile, dir)?,
         "supdb-ingestonefile" => supdb_arm(Supdb::create_ingest_onefile, dir)?,
         "supdb-drainstrict" => supdb_arm(Supdb::create_drainstrict, dir)?,
+        "supdb-drainsynced" => supdb_arm(Supdb::create_drainsynced, dir)?,
         "supdb-ingestsyncbeside" => supdb_arm(Supdb::create_ingest_syncbeside, dir)?,
         "supdb-runcreate" => supdb_arm(Supdb::create_runcreate, dir)?,
         "supdb-ingestruncreate" => supdb_arm(Supdb::create_ingest_runcreate, dir)?,
@@ -16090,6 +16121,21 @@ mod tests {
                     assert!(!o.drain_answers_readable && b.drain_answers_readable);
                     let drain = |o: &supdb::Options| o.drain_names_partition;
                     assert_eq!(drain(o), drain(b));
+                    let arm = z.name();
+                    assert_eq!(
+                        open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
+                        arm
+                    );
+                    assert_eq!(guarantee(arm), guarantee("supdb"), "{arm}");
+                }
+                // The early flush published behind its syncs, by that alone.
+                {
+                    let z = Supdb::create_drainsynced(&dir("drainsynced")).unwrap();
+                    assert_eq!(z.name(), "supdb-drainsynced");
+                    assert_eq!(z.features(), base.features());
+                    let o = z.db.as_ref().unwrap().options();
+                    assert!(!o.drain_lands_copied && b.drain_lands_copied);
+                    assert_eq!(o.drain_answers_readable, b.drain_answers_readable);
                     let arm = z.name();
                     assert_eq!(
                         open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),

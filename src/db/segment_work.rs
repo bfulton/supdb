@@ -598,8 +598,13 @@ pub(super) struct SealJob {
     pub(super) readable: std::sync::Arc<SealReadable>,
     /// The segments opened once they were in place (`Maint::open_front`),
     /// their names behind the directory's sync, and given to no reader
-    /// before `landed`. Dropped where a sync of theirs fails.
+    /// before `landed`. Dropped where a sync of theirs fails before that.
     pub(super) opened: Option<Vec<std::sync::Arc<Seg>>>,
+    /// The opened segments lent from copies in memory (`Seg::open_copied`),
+    /// for their files to be put back once every sync has answered `Ok`
+    /// (`Maint::land_front_whole`). Where one fails they are let go as they
+    /// are, and a reader keeps the copy for as long as it keeps the segment.
+    pub(super) copied: Vec<std::sync::Arc<Seg>>,
     pub(super) landed: bool,
     pub(super) table: std::sync::Arc<MemTable>,
     pub(super) wal: Vec<PathBuf>,

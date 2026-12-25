@@ -760,3 +760,4 @@ tests/data/door.txt	allow src/db.rs Db::checkpoint_to	0	1	the body of Db::checkp
 tests/data/couplings.txt	src/db.rs cipher test	116	119	cipher_looks: a read refused under a cipher names its segment by its id and by no key
 tests/data/couplings.txt	src/db.rs crypt test	65	67	cipher_looks: a read refused under a cipher names its segment by its id and by no key
 tests/data/couplings.txt	src/db.rs vault::tests test	42	44	cipher_looks: a read refused under a cipher names its segment by its id and by no key
+tests/data/hidden.txt	Options::drain_lands_copied	0	1	the comparison arm of an early flush published from memory ahead of its segments' syncs (supdb-drainsynced)
