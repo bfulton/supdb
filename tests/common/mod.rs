@@ -176,9 +176,9 @@ pub fn one_file_switch() -> bool {
 /// records lie (`Options::found_log_bytes`): every size under
 /// `SUPDB_TEST_FOUND=1`, read once, and the engine's own otherwise, which
 /// few tests write a log of. A run under the switch is the one run that has
-/// every reopen of theirs read a log's records in place, seal them and
-/// retire the log beside what the test does next. A test of what a store
-/// holds of a log it replayed -- in the live table, with nothing sealed --
+/// every reopen of theirs read a log's records in place, beside what the
+/// test does next, until its next seal takes them. A test of what a store
+/// holds of a log it replayed -- in the live table, with none frozen --
 /// names that open (`laid`).
 pub fn found_log_bytes() -> usize {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -186,6 +186,31 @@ pub fn found_log_bytes() -> usize {
         return 0;
     }
     supdb::Options::default().found_log_bytes
+}
+
+/// The switch's count over the stores one helper of a test file builds,
+/// `o`'s: such a store, killed, serves the log it finds exactly where the
+/// switch says. Each helper that reads the switch has its test of this name
+/// (`scripts/check.sh`, `found_ran`).
+#[allow(dead_code)]
+pub fn serves_the_log_it_finds_under_the_switch(name: &str, o: &supdb::Options) {
+    let d = scratch(name);
+    let mut db = supdb::Db::create(&d, o.clone()).unwrap();
+    // Falling keys, which no run of ordered ingest takes.
+    for i in (0..500).rev() {
+        db.append(format!("k{i:04}").as_bytes(), b"v");
+    }
+    db.commit().unwrap();
+    db.sync().unwrap();
+    db.crash();
+    let db = supdb::Db::open(&d, o.clone()).unwrap();
+    assert_eq!(
+        db.seal_waits().found_logs,
+        u64::from(found_log_bytes() == 0),
+        "a store built on the tests' options serves its log only under the switch"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// `o` with every record an open replays laid in the live table, whatever

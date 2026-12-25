@@ -804,6 +804,7 @@ impl Db {
     /// seal in flight that holds no place in it, and a freeze need not
     /// wait for it.
     pub(super) fn land_seal(&mut self) -> Result<()> {
+        debug_assert!(self.found.is_none(), "a wait for a table nobody has handed");
         let draining = self.draining;
         if matches!(self.maint, MaintHome::Here(_)) {
             return self.with_maint(|m| m.join_seal(draining));
@@ -828,7 +829,9 @@ impl Db {
             // A frozen table is a seal in flight, whose landing retires it,
             // or a stopped queue's: a seal that fails stops the queue
             // before it is counted out (`Maint::stop_seals`). So a full list
-            // with the queue going on is waited for, and nothing else.
+            // with the queue going on is waited for, and nothing else. The
+            // one an open left standing is a seal of nobody's, and whoever
+            // comes here has handed it before (`Db::seal_found`).
             self.rehold();
             let (ahead, room) = self.frozen_room();
             if room {

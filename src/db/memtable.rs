@@ -4187,13 +4187,13 @@ impl MemTable {
     /// arenas have reserved and the bytes of their blocks, the same of its
     /// slabs, and its index's slots -- apart from the snapshots it keeps.
     ///
-    /// A found log's: the records' bytes as the arenas', which are the
-    /// kernel's pages of the log and not the table's, and the notes as the
-    /// slabs'.
+    /// A found log's: the records' bytes as the arenas', with no block for
+    /// them, since they lie in the kernel's pages of the log, and the notes
+    /// as the slabs'.
     pub(super) fn census(&self) -> [u64; 5] {
         if let Some(f) = &self.found {
-            let (a, n) = (self.arena_used() as u64, f.note_bytes() as u64);
-            return [a, a, n, n, 0];
+            let n = f.note_bytes() as u64;
+            return [self.arena_used() as u64, 0, n, n, 0];
         }
         let (mut au, mut ac) = (0, 0);
         for a in [&self.keys, &self.vals, &self.vals2] {
@@ -4218,10 +4218,12 @@ impl MemTable {
 
     /// What keeping the table for a look costs, by
     /// `Options::upkeep_keep_bytes`: its capacity twice, the table and the
-    /// snapshot copy a seal near reads makes of it.
+    /// snapshot copy a seal near reads makes of it. A found log's records
+    /// are the kernel's until they are copied, and cost once.
     pub(super) fn kept_bytes(&self) -> u64 {
-        let c = self.census();
-        2 * (c[1] + c[3] + c[4])
+        let [laid, arenas, _, slabs, index] = self.census();
+        let copied = if self.found.is_some() { laid } else { arenas };
+        arenas + copied + 2 * (slabs + index)
     }
 
     pub(super) fn new(shape: BlockShape) -> std::io::Result<MemTable> {

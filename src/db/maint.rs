@@ -1663,21 +1663,10 @@ impl Maint {
         // the landing here, as a failed rank does, with nothing published.
         // SAFETY: this handle is pinned for its operation, as the publish
         // below reads the state.
-        let cur = unsafe { &*self.shared.state.load(AtomicOrdering::Acquire) };
-        let live = std::sync::Arc::ptr_eq(&cur.mem, table);
-        // A table that is neither the live one nor the oldest frozen one is
-        // not this publish's to retire: published, its segments would stand
-        // beside it, and a key of both would be answered twice.
-        if !live
-            && !cur
-                .frozen
-                .first()
-                .is_some_and(|f| std::sync::Arc::ptr_eq(f, table))
-        {
-            return Err(err(
-                "a seal landed a table that is neither the live one nor the oldest frozen one",
-            ));
-        }
+        let live = std::sync::Arc::ptr_eq(
+            &unsafe { &*self.shared.state.load(AtomicOrdering::Acquire) }.mem,
+            table,
+        );
         let fresh = if live {
             SealCounts::add(&self.shared.seal_counts.landing_tables, 1);
             // Bound by its records as every table the writer makes is

@@ -11,7 +11,8 @@
 //! what `SUPDB_HOSTILE_DUMP` asks the dump test here to write.
 //!
 //! The binary is its own, because it counts a process-wide effect: the
-//! largest single allocation any reader asks for.
+//! largest single allocation any reader asks for. Its allocator can refuse
+//! one too, which a test asks of a process it starts of itself.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
@@ -29,20 +30,46 @@ use common::{kv, vf};
 struct Peak;
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
+/// No block of `REFUSE_FROM` to `REFUSE_TO` bytes is given but the first
+/// `GIVEN` of them.
+static REFUSE_FROM: AtomicUsize = AtomicUsize::new(usize::MAX);
+static REFUSE_TO: AtomicUsize = AtomicUsize::new(usize::MAX);
+static GIVEN: AtomicUsize = AtomicUsize::new(0);
+static REFUSED: AtomicUsize = AtomicUsize::new(0);
+
+fn asked(bytes: usize) -> bool {
+    PEAK.fetch_max(bytes, Ordering::Relaxed);
+    let given = bytes < REFUSE_FROM.load(Ordering::Relaxed)
+        || bytes > REFUSE_TO.load(Ordering::Relaxed)
+        || GIVEN
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok();
+    if !given {
+        REFUSED.fetch_add(1, Ordering::Relaxed);
+    }
+    given
+}
+
 unsafe impl GlobalAlloc for Peak {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        PEAK.fetch_max(l.size(), Ordering::Relaxed);
+        if !asked(l.size()) {
+            return std::ptr::null_mut();
+        }
         unsafe { System.alloc(l) }
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        PEAK.fetch_max(l.size(), Ordering::Relaxed);
+        if !asked(l.size()) {
+            return std::ptr::null_mut();
+        }
         unsafe { System.alloc_zeroed(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        PEAK.fetch_max(n, Ordering::Relaxed);
+        if !asked(n) {
+            return std::ptr::null_mut();
+        }
         unsafe { System.realloc(p, l, n) }
     }
 }
@@ -971,4 +998,102 @@ fn a_run_past_an_extent_is_cut_into_several_and_read_as_one_key() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const SHORT: &str = "SUPDB_HOSTILE_SHORT";
+const SHORT_TEST: &str = "a_log_walked_short_of_memory_is_the_opens_error";
+
+fn logged(found_log_bytes: usize) -> supdb::Options {
+    supdb::Options {
+        sync: supdb::SyncPolicy::EveryN(u32::MAX),
+        seal_bytes: 1 << 30,
+        direct_ingest: false,
+        found_log_bytes,
+        ..common::options()
+    }
+}
+
+/// The child: a store opened with an allocator that refuses, and what the
+/// open answered, on a line of its own.
+fn short_open(asked: &str) -> ! {
+    let mut words = asked.splitn(5, ' ');
+    let mut number = || words.next().unwrap().parse::<usize>().unwrap();
+    let (from, to, given, found_log_bytes) = (number(), number(), number(), number());
+    let dir = PathBuf::from(words.next().unwrap());
+    GIVEN.store(given, Ordering::Relaxed);
+    REFUSE_TO.store(to, Ordering::Relaxed);
+    REFUSE_FROM.store(from, Ordering::Relaxed);
+    let r = supdb::Db::open(&dir, logged(found_log_bytes));
+    REFUSE_FROM.store(usize::MAX, Ordering::Relaxed);
+    let refused = REFUSED.load(Ordering::Relaxed);
+    match r {
+        Ok(_) => println!("\nopened, {refused} refused"),
+        Err(e) => println!("\nanswered, {refused} refused: {e}"),
+    }
+    std::process::exit(0)
+}
+
+/// A block the allocator does not give the walk of the log an open found is
+/// the open's error, as a table's own block is (tests/maps.rs), never the end
+/// of the process: each array of a block of the notes, of two, eight and four
+/// bytes a record for 16,384 records, the first block's and a later one's; the
+/// copy of the records that cross a page's end; and the copy of those whose
+/// header alone does, which the walk hands on where they lie. The store is as
+/// it was, and an open with the memory reads all of it.
+#[test]
+fn a_log_walked_short_of_memory_is_the_opens_error() {
+    if let Ok(asked) = std::env::var(SHORT) {
+        short_open(&asked);
+    }
+    // One record a batch, of sixteen bytes and of `long`, `n` of them: a page
+    // holds 4,080 bytes of the stream, the file's first 4,072, and a batch is
+    // 47 bytes more than its value.
+    let made = |name: &str, n: usize, long: &dyn Fn(usize) -> usize| {
+        let dir = common::scratch(&format!("short-{name}"));
+        let mut db = supdb::Db::create(&dir, logged(0)).unwrap();
+        for i in 0..n {
+            db.append(format!("k{i:07}").as_bytes(), &vec![i as u8; long(i)]);
+            db.commit().unwrap();
+        }
+        db.crash();
+        dir
+    };
+    let few = made("few", 40_000, &|_| 16);
+    let cross = made("cross", 1, &|_| 5 << 20);
+    let behind = made("behind", 1_000, &|i| if i == 0 { 4_021 } else { 4_033 });
+    let (one, all) = (|bytes: usize| (bytes, bytes), usize::MAX);
+    let cases = [
+        (&few, one(2 << 14), 0, 0),
+        (&few, one(2 << 14), 2, 0),
+        (&few, one(8 << 14), 0, 0),
+        (&few, one(8 << 14), 2, 0),
+        (&few, one(4 << 14), 0, 0),
+        (&few, one(4 << 14), 2, 0),
+        (&cross, (3 << 20, all), 0, 0),
+        (&cross, (3 << 20, all), 0, all),
+        (&behind, (9 << 14, all), 0, 0),
+    ];
+    for (dir, (from, to), given, found_log_bytes) in cases {
+        let what = format!("{from} {to} {given} {found_log_bytes} {}", dir.display());
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", SHORT_TEST, "--nocapture", "--test-threads=1"])
+            .env(SHORT, &what)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let line = said.lines().find(|l| l.contains(" refused"));
+        assert!(
+            line.is_some_and(|l| l.starts_with("answered, ") && !l.contains(", 0 refused")),
+            "{what}: {:?}, {line:?}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    for (dir, n) in [(&few, 40_000), (&cross, 1), (&behind, 1_000)] {
+        let db = supdb::Db::open(dir, logged(0)).unwrap();
+        assert_eq!(db.seal_waits().found_logs, 1, "premise: served");
+        assert_eq!(scanned(&db).len(), n);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

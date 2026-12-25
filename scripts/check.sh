@@ -469,23 +469,27 @@ fuzz_ranges() {
     cargo test --profile checked --test fuzz fuzz_range -- --exact
 }
 
-# The count that the tests' stores served the logs they found under
-# SUPDB_TEST_FOUND (tests/common, `found_log_bytes`), asked for by name: the
-# tests' own options read the switch, and a helper gone back to the default
-# fails here and not by holding nothing.
+# The counts that the tests' stores served the logs they found under
+# SUPDB_TEST_FOUND (tests/common, `found_log_bytes`), asked for by name: each
+# helper the tests build their options on reads the switch, one in a file of
+# its own (tests/durable.rs, `base`; tests/zpages.rs, `forced`), and a helper
+# gone back to the default fails here and not by holding nothing.
 FOUND_NAMED=the_stores_here_serve_the_log_they_find_under_the_switch
+FOUND_IN="found_log durable zpages"
 found_ran() { # group [cargo's options...]
   group=$1
   shift
-  out=$(SUPDB_TEST_FOUND=1 cargo test --profile checked "$@" --test found_log \
-    "$FOUND_NAMED" -- --exact 2>&1) || {
-    printf '%s\n' "$out"
-    exit 1
-  }
-  printf '%s\n' "$out" | grep -q "^test $FOUND_NAMED \.\.\. ok" || {
-    echo "$group: the count of the logs the tests' stores served did not run" >&2
-    exit 1
-  }
+  for t in $FOUND_IN; do
+    out=$(SUPDB_TEST_FOUND=1 cargo test --profile checked "$@" --test "$t" \
+      "$FOUND_NAMED" -- --exact 2>&1) || {
+      printf '%s\n' "$out"
+      exit 1
+    }
+    printf '%s\n' "$out" | grep -q "^test $FOUND_NAMED \.\.\. ok" || {
+      echo "$group: the count of the logs tests/$t.rs's stores served did not run" >&2
+      exit 1
+    }
+  done
 }
 supdev_tests() {
   # The developer command's tests (supdev/): its verbs against
@@ -629,9 +633,10 @@ for g in $groups; do
     found)
       say "found"
       # The library as it ships, as the test group runs it: a store under a
-      # cipher serves no log so.
+      # cipher serves no log so. Not its unit tests, which build their
+      # options for themselves and read no switch.
       # shellcheck disable=SC2046
-      SUPDB_TEST_FOUND=1 cargo test --profile checked --no-fail-fast --lib $(targets_but)
+      SUPDB_TEST_FOUND=1 cargo test --profile checked --no-fail-fast $(targets_but)
       found_ran found
       ;;
     lint)

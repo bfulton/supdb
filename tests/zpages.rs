@@ -265,6 +265,14 @@ fn forced(extra: impl FnOnce(&mut Options)) -> Options {
     o
 }
 
+/// The switch's count, as tests/found_log.rs has it: a store built by
+/// `forced` serves the log it finds exactly where the switch says. The
+/// `found` group asks for this test by name (`scripts/check.sh found`).
+#[test]
+fn the_stores_here_serve_the_log_they_find_under_the_switch() {
+    common::serves_the_log_it_finds_under_the_switch("zp-forced-found", &forced(|_| {}));
+}
+
 fn read_vec(r: &Reader, key: &[u8]) -> Vec<Vec<u8>> {
     let mut v = Vec::new();
     let n = r.read_all(key, vf(&mut |x| v.push(x.to_vec()))).unwrap();

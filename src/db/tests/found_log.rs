@@ -1081,7 +1081,9 @@ fn a_found_logs_notes_are_counted_while_it_stands() {
     assert!(bytes >= 500 * 16);
     let t = MemTable::of_found(w(), shape, found, 0);
     assert_eq!(count.load(AtomicOrdering::Relaxed), bytes);
-    assert_eq!(t.census()[3], bytes as u64);
+    let (records, notes) = (t.arena_used() as u64, bytes as u64);
+    assert_eq!(t.census(), [records, 0, notes, notes, 0]);
+    assert_eq!(t.kept_bytes(), records + 2 * notes);
     assert_eq!(t.committed_at(), (500, 500, u64::MAX));
     // The links an order leaves were counted from the start.
     assert_eq!(t.slots_in_key_order(true.into()).len(), 500);
