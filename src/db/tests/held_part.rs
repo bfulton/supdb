@@ -408,18 +408,53 @@ fn a_turn_hears_the_helper_and_starts_another() {
 }
 
 /// The seal a flush is answered over before its sync has no helper, whose
-/// sync the finish would wait for, whichever part of it streams. The same
-/// seal has one where the flush waits for its sync, and where a `sync` hands
-/// it over and waits for nothing.
+/// sync the finish would wait for, whichever part of it streams and whether
+/// the log owed a sync the flush paid beside it. The same seal has one where
+/// the flush waits for its sync, and where a `sync` hands it over and waits
+/// for nothing.
 #[test]
 fn a_flush_answered_unsynced_waits_for_no_helper() {
     let dir = fresh("held-part-flush");
     for (shape, turns, len, vals) in [("blocks", 1, 200, 8), ("records", 0, 100, 1)] {
         let rows = rows(2000, |_| vec![len; vals]);
-        for (way, early, flushes) in [
-            ("answered", true, true),
-            ("strict", false, true),
-            ("handed", true, false),
+        let ours = Options::default;
+        let owed = || Options {
+            sync: SyncPolicy::EveryN(1 << 20),
+            ..ours()
+        };
+        let strict = Options {
+            drain_answers_readable: false,
+            ..ours()
+        };
+        let explicit = Options {
+            sync: SyncPolicy::Explicit,
+            ..ours()
+        };
+        let unpaid = Options {
+            drain_syncs_beside: false,
+            ..owed()
+        };
+        let unowed = Options {
+            drain_syncs_beside: false,
+            ..ours()
+        };
+        let inline = Options {
+            publish_in_background: false,
+            ..ours()
+        };
+        let handed = Options {
+            adaptive_shape: true,
+            ..ours()
+        };
+        for (way, helper, flushes, of) in [
+            ("synced", false, true, ours()),
+            ("paid beside", false, true, owed()),
+            ("unowed", false, true, unowed),
+            ("strict", true, true, strict),
+            ("explicit", true, true, explicit),
+            ("unpaid", true, true, unpaid),
+            ("inline", true, true, inline),
+            ("handed", true, false, handed),
         ] {
             let what = format!("{shape}, {way}");
             let failed = std::sync::Arc::new(AtomicU64::new(0));
@@ -429,11 +464,9 @@ fn a_flush_answered_unsynced_waits_for_no_helper() {
                     fail_helper_syncs: Some(failed.clone()),
                     ..small()
                 },
-                drain_answers_readable: early,
-                adaptive_shape: !flushes,
-                ..Options::default()
+                ..of
             };
-            let mut db = Db::create(&dir.join(format!("{shape}-{way}")), opts).unwrap();
+            let mut db = Db::create(&dir.join(&what), opts).unwrap();
             // Out of key order, so that a hashed table takes them and no run.
             for (k, vals) in rows.iter().rev() {
                 for v in vals {
@@ -447,7 +480,7 @@ fn a_flush_answered_unsynced_waits_for_no_helper() {
             }
             .and_then(|_| db.settle());
             let failed = failed.load(AtomicOrdering::Acquire);
-            if !(early && flushes) {
+            if helper {
                 assert!(done.is_err() && failed > 0, "{what}: no helper ran");
                 continue;
             }
