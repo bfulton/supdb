@@ -1095,11 +1095,12 @@ reads so there, and what is the engine's reads so on each.
   load's is judged as a rate is, the ordered, the shuffled and the one of puts
   (`LOADS_CPU`). Any other's fails nothing, but under `duet.py run
   --judge-cpu`. A load's counts the thread that loads and every helper alike,
-  for as long as the load is timed, and nothing a helper does after it. So a
-  load that hands work to a helper and ends sooner reads slower here where the
-  two together took more, whatever its rate says. Where that is meant it is
-  declared as any loss is, its rate `load cpu_us_per_op`, its loss as `perf`
-  printed it (4% more CPU is -3.8%), and its reason the time it bought.
+  for as long as the load is timed. Work a load leaves running when its clock
+  stops is in no load's CPU. A load that hands work to a helper and ends sooner
+  reads slower here where the two together took more, whatever its rate says.
+  Where that is meant it is declared as any loss is, its rate
+  `load cpu_us_per_op`, its loss as `perf` printed it (4% more CPU is -3.8%),
+  and its reason the time it bought.
 - **Times** are judged by the same rule, less being better, and printed as the
   rate they make, so twice the time is -50%: the open of a store a run left
   (`recover open_ms`) and a load's `commit_p99_us`. One run says less of either
