@@ -33,10 +33,6 @@ class Bad(Exception):
     """A difference or damage: exit 1."""
 
 
-class Another(Bad):
-    """Another release's segment, which a pending name does not pass over."""
-
-
 class CannotRun(Exception):
     """Missing files or bad arguments: exit 2."""
 
@@ -823,7 +819,7 @@ class Segment:
             elif magic >> 16 == 0x535550444200 and fnv_super(d[at:at + 136]) == ck:
                 other = magic & 0xffff
         if not good and other is not None:
-            raise Another("%s: a segment of format %d" % (name, other))
+            raise Bad("%s: a segment of format %d" % (name, other))
         need(good, "%s: no valid superblock slot" % name)
         f, magic, at = max(good, key=lambda g: (g[0][0], -g[2]))  # greater generation, A on a tie
         if len(good) == 2:
@@ -837,7 +833,7 @@ class Segment:
         need(blk_unc == self.blk_stored, "%s: field 8 != field 7" % name)
         self.chunk = file_chunk(flags)
         if not self.chunk:
-            raise Another("%s: superblock flags 0x%x" % (name, flags))
+            raise Bad("%s: superblock flags 0x%x" % (name, flags))
         self.no_block_sums = bool(flags & 1)
         need(len(d) >= self.high_water, "%s: file shorter than high_water" % name)
         need(self.key_off + self.key_stored <= self.high_water, "%s: key section past high_water" % name)
@@ -1543,23 +1539,12 @@ class Store:
         if not valid:
             raise Bad("no valid slot: %s" % ("; ".join(torn) or "no slot at all"))
         valid.sort(key=lambda s: (-s["seq"], s["idx"]))
-        for s in valid:
-            if any(p for _, p in s["names"]) and not self.pending_whole(s):
-                self.notes.append("%s passed over: pending names do not read back" % s["file"])
-                continue
-            return s
-        raise Bad("no slot whose pending names read back")
-
-    def pending_whole(self, s):
-        try:
-            for nm, p in s["names"]:
-                if p:
-                    Segment(self.file_of(s, nm), nm)
-            return True
-        except Another:
-            raise
-        except (Bad, OSError, KeyError):
-            return False
+        if any(p for _, p in valid[0]["names"]):
+            self.notes.append("%s passed over: it has a pending name" % valid[0]["file"])
+            valid.pop(0)
+        if not valid or any(p for _, p in valid[0]["names"]):
+            raise Bad("no slot without a pending name")
+        return valid[0]
 
     def file_of(self, s, name):
         """A file named by the slot: a directory file in format 4, an extent of
@@ -1991,12 +1976,6 @@ def red_store(top):
 
     def another(word, to):
         def change(c):
-            # The slot's first name, marked pending: its kind byte (3.3).
-            d = bytearray(c.slot["raw"])
-            d[25 + 12] |= 0x80
-            struct.pack_into("<I", d, 21, crc32c(bytes(d[9:17]) + bytes(d[25:c.slot["table_at"]])))
-            with open(os.path.join(c.dir, c.slot["file"]), "wb") as f:
-                f.write(d)
             with open(os.path.join(c.dir, fitted_name(c.slot["names"][0][0])), "r+b") as f:
                 b = bytearray(f.read(4096))
                 for at in (0, 512):
@@ -2005,6 +1984,15 @@ def red_store(top):
                 f.seek(0)
                 f.write(b)
         return change
+
+    def marked(c):
+        # The slot's first name, marked pending: its kind byte (3.3).
+        d = bytearray(c.slot["raw"])
+        d[25 + 12] |= 0x80
+        struct.pack_into("<I", d, 21, crc32c(bytes(d[9:17]) + bytes(d[25:c.slot["table_at"]])))
+        for n in ("manifest", "manifest.alt"):
+            with open(os.path.join(c.dir, n), "wb") as f:
+                f.write(d)
 
     cases = [("files of names no store writes", strangers, None)]
     if any(st.read(n) for n in logs[-1:]):
@@ -2015,8 +2003,9 @@ def red_store(top):
         cases.append(("a slot that needs the first log, and a later one", first_log_gone, "wal-00000000 is missing"))
     if st.format == 4:
         cases += [
-            ("a pending segment of flags no release here knows", another(9, 0x80), "superblock flags 0x80"),
-            ("a pending segment of another format", another(16, 0x5355504442000009), "a segment of format 9"),
+            ("slots that each have a pending name", marked, "no slot without a pending name"),
+            ("a segment of flags no release here knows", another(9, 0x80), "superblock flags 0x80"),
+            ("a segment of another format", another(16, 0x5355504442000009), "a segment of format 9"),
         ]
     if runs:
         def said(start):

@@ -266,29 +266,6 @@ impl Db {
         self.note_over(st);
     }
 
-    /// The open's fsync of each pending segment it took, each recorded in
-    /// `synced` once it returned. Not of its ordered index, which was synced
-    /// before it had its name.
-    pub(super) fn sync_pending(
-        dir: &Path,
-        opts: &Options,
-        pending: &[String],
-        heard: &[(String, vault::File)],
-        synced: &mut Vec<String>,
-    ) -> Result<()> {
-        for name in pending {
-            if opts.fail_open_pending_sync() {
-                return Err(err(&format!(
-                    "a test failed the open's fsync of the pending {name}"
-                )));
-            }
-            let held = heard.iter().find(|(n, _)| n == name).map(|(_, f)| f);
-            vault::sync_file(dir.join(name), held)?;
-            synced.push(name.clone());
-        }
-        Ok(())
-    }
-
     /// The names of a store held to the numbers one counts to
     /// (`NUMBER_END`), those the slot taken gives (`names`) and those of the
     /// log files and runs in the directory (`listed`): the next of each
@@ -735,10 +712,9 @@ impl Db {
     /// whose file is not there by the name it gives back.
     ///
     /// A segment a slot names is none of them: it was named once its fsync
-    /// had returned, and one named before (`Options::manifest_pending`) is
-    /// asked where it is read back (`Db::pending_whole`). Nor is an ordered
-    /// index or a form file, synced before it has its name, or any file of a
-    /// store in one data file, which a slot lists once a sync has covered it.
+    /// had returned. Nor is an ordered index or a form file, synced before it
+    /// has its name, or any file of a store in one data file, which a slot
+    /// lists once a sync has covered it.
     ///
     /// The slots go apart from the rest (`Db::drop_slots`).
     ///
@@ -846,70 +822,6 @@ impl Db {
         Ok(copied)
     }
 
-    /// Whether every segment in `names` reads back whole: its superblock
-    /// and key section's checksum row at the open, and every block's
-    /// checksum over a walk of every record (`Options::manifest_pending`).
-    /// A name that is not there, or a segment that is not whole, is a seal
-    /// whose fsync a crash cut short. A segment of flags this release does
-    /// not know, or of a format version it does not read, is another
-    /// release's, and refuses the store (`ErrorKind::Unsupported`); an
-    /// unnamed one is swept as any unnamed segment is (`unnamed_refusals`),
-    /// its records in the log or in the segments a slot names.
-    ///
-    /// Those whose pages the kernel keeps are added to `kept`
-    /// (`Db::drop_pages`).
-    pub(super) fn pending_whole(
-        dir: &Path,
-        opts: &Options,
-        in_clear: bool,
-        names: &[String],
-        kept: &mut Vec<String>,
-        heard: &mut Vec<(String, vault::File)>,
-    ) -> Result<bool> {
-        let mut whole = true;
-        // Opened before their pages go, for the open's sync of each
-        // (`sync_pending`), as the log's files are (`drop_pages`). Under a
-        // cipher an envelope is synced before a slot names it, and the open
-        // syncs none.
-        heard.clear();
-        for name in names.iter().filter(|_| in_clear) {
-            match vault::open(dir.join(name)) {
-                Ok(f) => heard.push((name.clone(), f)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(not_taken(name, &e)),
-            }
-        }
-        // Not their ordered indexes, which an open makes again from the
-        // segments' keys where they do not check out.
-        for name in names {
-            if vault::drop_pages(dir.join(name)).map_err(|e| not_taken(name, &e))? {
-                kept.push(name.clone());
-            }
-        }
-        for name in names {
-            let read = Db::reads_whole(dir, name).map_err(|e| {
-                // A segment another release made, of flags or of a format
-                // version this reader does not know: not a torn seal, and
-                // not this release's to sweep. The store is refused before
-                // anything is removed.
-                vault::reworded(
-                    &e,
-                    format!(
-                        "refused: the newest manifest slot names {name} pending, a segment \
-                         another release wrote: {e}; nothing was removed"
-                    ),
-                )
-            })?;
-            // Without block checksums a torn block reads as its bytes:
-            // nothing here can tell it from a whole one, so nothing pending
-            // is trusted and the WAL, kept for this, replays; nor a segment
-            // that says its blocks carry none, which a store opened with
-            // checksums on finds where it was written off.
-            whole &= opts.segment.checksums && matches!(read, Some(Ok(())));
-        }
-        Ok(whole)
-    }
-
     /// Whether the segment `name` reads whole, everything its own checksums
     /// cover: opened with its key section's checksum row read, every key
     /// walked, the first and last held to the range its name gives, and every
@@ -945,9 +857,7 @@ impl Db {
         }
         // The limit is a bound the walk never reaches, well under the
         // sum a rank is added to. By the piece under a cipher, whose
-        // segments the whole walk refuses: refused, every pending slot
-        // read as torn and the slot before it, whose log the pending
-        // slot's landing had retired, taken for the store.
+        // segments the whole walk refuses.
         let walk = blob.scan_either(0, u32::MAX as usize, &mut |_, _| {});
         Ok(Some(walk.map(|_| ())))
     }

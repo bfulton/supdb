@@ -1751,46 +1751,6 @@ fn frames_a_durable_seal_covers_are_never_written() {
     assert!(logged(&db, 0) && logged(&db, 1));
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
-
-    // Where a seal's slot names its segments pending at its readable
-    // landing (`Options::manifest_pending`), that slot covers the seal's
-    // records only if the segments read back whole, and the slot before
-    // otherwise: what is covered whichever an open takes is the seal
-    // before. So the first table's frames go at the second seal's
-    // landing and the second's stay, durable as its segments are.
-    let d = scratch("covered-pending");
-    let opts = || Options {
-        manifest_pending: true,
-        // A store in one file keeps no pending name.
-        ..common::files(explicit())
-    };
-    let mut db = Db::create(&d, opts()).unwrap();
-    logged_batch(&mut db, 0);
-    let a = db.wal_held().held;
-    db.seal().unwrap();
-    db.settle().unwrap();
-    db.commit().unwrap();
-    assert_eq!(
-        db.wal_held().dropped,
-        0,
-        "dropped behind a slot that says pending"
-    );
-    logged_batch(&mut db, 1);
-    let ab = db.wal_held().held;
-    db.seal().unwrap();
-    db.settle().unwrap();
-    db.commit().unwrap();
-    let h = db.wal_held();
-    assert_eq!(
-        (h.dropped, h.held),
-        (a, ab - a),
-        "the seal before the pending one, and no more: {h:?}"
-    );
-    db.crash();
-    let db = Db::open(&d, opts()).unwrap();
-    assert!(logged(&db, 0) && logged(&db, 1));
-    db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A seal's readable landing covers nothing a crash keeps: its segments
@@ -1802,22 +1762,9 @@ fn frames_a_durable_seal_covers_are_never_written() {
 /// open's manifest does not cover, which it refuses as a record lost.
 #[test]
 fn held_frames_wait_for_the_manifest_that_covers_them() {
-    // And where the landing writes a slot that names the segments pending
-    // (`Options::manifest_pending`), which a crash keeps: it covers the
-    // seal's records only if the segments read back whole, and here they
-    // do not -- the crash is given the segment's second half -- so the
-    // open takes the slot before, and the log.
-    for pending in [false, true] {
-        held_frames_wait(pending);
-    }
-}
-
-fn held_frames_wait(pending: bool) {
-    let d = scratch(&format!("readable-{pending}"));
+    let d = scratch("readable");
     let opts = || Options {
-        manifest_pending: pending,
-        // A pending name, and a segment torn in the directory by its
-        // name: a store of files.
+        // A segment torn in the directory by its name: a store of files.
         ..common::files(torn(inline(explicit())))
     };
     let mut db = Db::create(&d, opts()).unwrap();
@@ -1862,15 +1809,10 @@ fn held_frames_wait(pending: bool) {
     assert!(torn > 0, "the seal left no segment to tear");
 
     let db = Db::open(&d, opts()).unwrap_or_else(|e| {
-        panic!(
-            "pending {pending}: the store a crash left between a seal's phases does not open: {e}"
-        );
+        panic!("the store a crash left between a seal's phases does not open: {e}");
     });
     for b in 0..3 {
-        assert!(
-            logged(&db, b),
-            "pending {pending}: batch {b}, synced, is gone"
-        );
+        assert!(logged(&db, b), "batch {b}, synced, is gone");
     }
     db.crash();
     let _ = std::fs::remove_dir_all(&d);

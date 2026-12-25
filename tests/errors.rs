@@ -556,7 +556,7 @@ fn a_misuse_is_not_damage() {
     // A number out of its bounds is one of them, whichever it is.
     let mut piece = plain();
     piece.segment.write_piece = 1 << 60;
-    let bad: [(&str, Options); 7] = [
+    let bad: [(&str, Options); 6] = [
         ("segment.write_piece is 1152921504606846976", piece),
         (
             "EveryN(0)",
@@ -583,14 +583,6 @@ fn a_misuse_is_not_damage() {
             "put_in_place",
             Options {
                 put_in_place: true,
-                ..plain()
-            },
-        ),
-        (
-            "one_file",
-            Options {
-                one_file: true,
-                manifest_pending: true,
                 ..plain()
             },
         ),

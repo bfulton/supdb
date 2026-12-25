@@ -19,10 +19,7 @@ pub(super) fn hold_spare(spare: &Path, seal: u64) -> Result<()> {
 impl Maint {
     /// What a dead process holds no longer, given up at a crash
     /// (`Db::crash`) with no owner's drop run: this work's description of
-    /// the store's directory closed, and its manifest thread ended, its
-    /// sender dropped and the thread joined, which is parked between
-    /// syncs (a sync in flight is counted, and a crash waits it out
-    /// first) and closes its own description as it ends.
+    /// the store's directory closed.
     ///
     /// # Safety
     ///
@@ -32,7 +29,6 @@ impl Maint {
         // SAFETY: the caller's.
         unsafe {
             drop(std::ptr::read(&self.dir_held));
-            drop(std::ptr::read(&self.sync_helper));
         }
     }
 
@@ -256,14 +252,10 @@ impl Maint {
                 self.sync_owed_slot(true)
             }
             MaintAsk::Checkpoint(dest) => {
-                // Every seal landed and durable, the names a pending slot
-                // left in doubt published, and the slot a drain left owed
-                // synced: what the state holds is on the device, and
+                // Every seal landed and durable, and the slot a drain left
+                // owed synced: what the state holds is on the device, and
                 // nothing lands while this thread links it.
                 self.join_seal(false)?;
-                if self.pending_on() && !self.pending.is_empty() {
-                    self.publish()?;
-                }
                 self.sync_owed_slot(true)?;
                 // The checkpoint's own syncs are of the caller's directory:
                 // a failed one lost nothing of the store's and is the
@@ -917,10 +909,8 @@ impl Maint {
         // run's link -- made durable here, so that the publish at phase D
         // writes its slot alone. A failure leaves the segments unnamed, the
         // state a crash before the publish leaves: the WAL holds the
-        // writes. The pending slot's sync helper makes them durable itself.
-        if !self.pending_on() {
-            self.seal_dir_sync()?;
-        }
+        // writes.
+        self.seal_dir_sync()?;
         Ok(segs)
     }
 
@@ -1167,27 +1157,8 @@ impl Maint {
             self.post(e);
         }
         self.join_finishes();
-        if self.pending_on()
-            && !self.pending.is_empty()
-            && !self.shared.seal_wedged.load(AtomicOrdering::Acquire)
-        {
-            // The seals joined above are durable, where none failed: a slot
-            // with every name so, and the open after a clean close verifies
-            // nothing. A seal that failed -- joined here, landed before, or
-            // stopped by the writer's presync -- stopped the queue, and the
-            // close publishes nothing; that, or any error, leaves the
-            // pending slot, which the open verifies. The state is read
-            // inside an operation, as every read of it is.
-            let op = self.op();
-            // A slot that fails is kept where it fails (`slot_failed`),
-            // here and below, which is the close's answer
-            // (`Db::close_ended`).
-            let _ = self.publish();
-            drop(op);
-        }
         let _ = self.sync_owed_slot(true);
         self.one_look(true);
-        self.sync_helper = None;
     }
 
     /// The threads of the form files' work joined, for the close.
@@ -1347,11 +1318,6 @@ impl Maint {
         (needs_log, has_log): (u64, bool),
     ) -> Result<Maint> {
         let dir_held = vault::hold_dir(dir)?;
-        let helper_dir = if r.opts.manifest_pending {
-            Some(vault::hold_dir(dir)?)
-        } else {
-            None
-        };
         r.shared
             .manifest_seq
             .store(manifest_seq, AtomicOrdering::Release);
@@ -1375,7 +1341,6 @@ impl Maint {
             r,
             dir: dir.to_path_buf(),
             dir_held,
-            helper_dir,
             dir_unheard: None,
             one,
             one_seen: (0, 0),
@@ -1383,8 +1348,6 @@ impl Maint {
             covered_seq,
             manifest_seq,
             slot,
-            pending: Vec::new(),
-            sync_helper: None,
             slot_sync_due: None,
             slot_unsynced: false,
             slot_covers: covered_seq,
@@ -1835,7 +1798,7 @@ impl Maint {
                 return Err(e);
             }
         }
-        let defer = draining && !self.pending_on() && !wal_unsynced;
+        let defer = draining && !wal_unsynced;
         let out = self.land_durable(t, wal, tmp, defer);
         self.shared.drain_steps.stamp(11);
         // Counted out once the manifest names the segments, or the landing
@@ -1894,61 +1857,6 @@ impl Maint {
                 "a seal landed out of its order: a table frozen before its own has no seal",
             ));
         }
-        // The pending publish first, before anything else this landing
-        // does: the slot naming the seal's segments as pending, written
-        // now and made durable with the directory's entries by the sync
-        // helper, so that its fsyncs run while this thread
-        // publishes the segments. The open takes a pending name only once
-        // the segment reads back whole, and the slot before otherwise, so
-        // a slot that names a torn segment is the crash window's and not
-        // the store's; the WAL retires only behind a durable slot that
-        // names the segments durable (`retire_covered`).
-        let tp = std::time::Instant::now();
-        let pending_sync = if self.pending_on() && !names.is_empty() {
-            SealCounts::add(&self.shared.seal_counts.publishes, 1);
-            self.manifest_seq += 1;
-            let mut live = self.live_names();
-            live.extend(names.iter().cloned());
-            let covered = names.iter().fold(self.covered_seq, |c, n| {
-                c.max(Db::name_end_seq(n).unwrap_or(0))
-            });
-            let to = self.slot.next();
-            self.watch_slot_covering(to, self.manifest_seq, covered, true);
-            // No slot is owed its fdatasync here: under this shape a drain
-            // leaves one owed only where its landing found no pending name
-            // (`land_durable`), and a seal that lands a segment makes one,
-            // here. Were one owed, the answer below, which says what
-            // waited behind it may retire, would be dropped.
-            debug_assert!(
-                self.slot_sync_due.is_none(),
-                "a pending landing over a slot owed its fdatasync"
-            );
-            // The envelopes of what it names are written and synced first, a
-            // wait on the device as `publish_unsynced`'s is; and where the
-            // system refused the helper its thread, the slot's own syncs are
-            // made here (`SyncHelper::start`).
-            let _io = self.r.unlend();
-            let (slot, _) = self.write_slot(to, covered, &live, names)?;
-            if self.sync_helper.is_none() {
-                let dir = self
-                    .helper_dir
-                    .take()
-                    .ok_or_else(|| internal("the manifest's sync thread has no directory"))?;
-                self.sync_helper = Some(SyncHelper::spawn(dir, &self.shared));
-            }
-            let helper = self.sync_helper.as_ref().expect("spawned above");
-            let fail = self.shared.fail_slot_sync.load(AtomicOrdering::Relaxed)
-                && self
-                    .shared
-                    .fail_slot_sync
-                    .swap(false, AtomicOrdering::AcqRel);
-            // A helper that cannot take the job has written nothing: the
-            // seal's step fails, which its caller keeps (`stop_seals`).
-            helper.start(slot, fail, self.shared.life.job())?;
-            Some(to)
-        } else {
-            None
-        };
         let mut segs = self.segs().to_vec();
         for seg in opened {
             // Counted through the `Arc` it is published in: counted before
@@ -1994,38 +1902,8 @@ impl Maint {
         if self.shared.landing_owed.load(AtomicOrdering::Relaxed) {
             self.shared.landing_paid();
         }
-        // What the manifests on the device cover as this landing begins:
-        // the seal before this one's end, durable before this one landed.
-        let covered_before = self.covered_seq;
         for name in names {
             self.covered_seq = self.covered_seq.max(Db::name_end_seq(name).unwrap_or(0));
-        }
-        if let Some(to) = pending_sync {
-            // The pending slot and the directory's entries durable: the
-            // durable landing writes nothing. The slot names the seal before
-            // this one durable too, so what that seal's landing deferred
-            // retires.
-            let helper = self.sync_helper.as_ref().expect("started above");
-            if let Err(e) = self.r.unlent(|| helper.wait()) {
-                return Err(self.slot_failed(e));
-            }
-            self.slot.landed(to);
-            self.slot_unsynced = false;
-            self.slot_synced(to, self.manifest_seq);
-            self.pending = names.to_vec();
-            self.shared
-                .manifest_seq
-                .store(self.manifest_seq, AtomicOrdering::Release);
-            // The pending slot covers this seal's records only once its
-            // segments read back whole, and the slot before otherwise:
-            // what is covered whichever the open takes is what stood
-            // before this landing.
-            self.note_covered(covered_before);
-            self.retire_covered(covered_before);
-            SealCounts::add(
-                &self.shared.seal_counts.publish_ns,
-                tp.elapsed().as_nanos() as u64,
-            );
         }
         Ok(())
     }
@@ -2042,8 +1920,7 @@ impl Maint {
 
     /// The store's directory fsynced through the segment work's own
     /// description (`dir_held`): every fsync of the directory it makes --
-    /// a seal's names, a promotion's, the spare run file's -- but the sync
-    /// helper's, which takes the description itself.
+    /// a seal's names, a promotion's, the spare run file's.
     pub(super) fn dir_sync(&mut self) -> Result<()> {
         let _io = self.r.unlend();
         let r = self.dir_held.sync();
@@ -2091,11 +1968,6 @@ impl Maint {
             return Err(err("a test failed this seal's directory fsync"));
         }
         self.sync_dir_and_spare()
-    }
-
-    /// Whether a seal's readable landing writes its manifest (`Options::manifest_pending`).
-    pub(super) fn pending_on(&self) -> bool {
-        self.opts.manifest_pending
     }
 
     /// The pieces' bounds against the partitions they meet
@@ -2188,11 +2060,7 @@ impl Maint {
         // The log files this landing retires counted before the slot that
         // licenses their retirement is written.
         self.slot_needs_log(&wal, self.covered_seq);
-        if self.pending_on() && !self.pending.is_empty() {
-            // The slot named this seal's segments at its readable landing
-            // (`land_readable`); they are durable now, and the next publish
-            // or the close flags them so.
-        } else if defer_sync {
+        if defer_sync {
             // A drain's: the slot written now, its fdatasync once the
             // writer has its answer (`sync_owed_slot`), the retirement
             // behind that.
@@ -2213,10 +2081,7 @@ impl Maint {
         // This seal's WAL and temp name, retired now that the manifest
         // names the segments that cover them -- durably, the seal's thread
         // having returned; the ones the open left are covered by the first
-        // landing after it. Under the pending shape they wait for the next
-        // publish, whose slot names the segments durable (`retire_covered`):
-        // a slot that still says pending with the WAL gone would leave the
-        // open's fallback nothing to replay.
+        // landing after it.
         self.retiring_wals
             .extend(wal.into_iter().map(|path| RetiringWal {
                 path,
@@ -2224,7 +2089,7 @@ impl Maint {
                 found: false,
             }));
         self.retiring_tmps.extend(tmp);
-        if (!self.pending_on() || self.pending.is_empty()) && self.slot_sync_due.is_none() {
+        if self.slot_sync_due.is_none() {
             self.retire_covered(self.slot_covers);
         }
         SealCounts::add(
@@ -4024,7 +3889,7 @@ impl Maint {
         let to = self.slot.next();
         self.watch_slot(to, self.manifest_seq, true);
         let live = self.live_names();
-        let (f, _) = self.write_slot(to, self.covered_seq, &live, &[])?;
+        let (f, _) = self.write_slot(to, self.covered_seq, &live)?;
         if self.shared.seal_hold.load(AtomicOrdering::Relaxed) & SEAL_HOLD_OWED_SLOT != 0 {
             self.shared
                 .owed_slots_held
@@ -4059,8 +3924,7 @@ impl Maint {
 
     /// Every segment a merge about to start may take named durable by a
     /// slot on the device, which the open trusts: the slot a drain left
-    /// owed its fdatasync synced, and the names a pending slot left in
-    /// doubt published durable. A merge's output covers the sequence the
+    /// owed its fdatasync synced. A merge's output covers the sequence the
     /// live set does, and its records are its inputs'; over a segment only
     /// an unsynced slot names, the output stood past what the slot on the
     /// device covers, and the merge's landing then wrote over the owed slot
@@ -4079,7 +3943,7 @@ impl Maint {
         if self.slot_sync_due.is_some() {
             self.sync_owed_slot(false)?;
         }
-        if self.slot_unsynced || (self.pending_on() && !self.pending.is_empty()) {
+        if self.slot_unsynced {
             self.publish()?;
         }
         Ok(())
@@ -4133,7 +3997,6 @@ impl Maint {
         to: usize,
         covered: u64,
         names: &[String],
-        pending: &[String],
     ) -> Result<(vault::File, bool)> {
         // No slot is written once a failure is kept, whoever raised the
         // stop: the segment work, the writer at its run's failed presync,
@@ -4181,7 +4044,6 @@ impl Maint {
             needs_log,
             says,
             names,
-            pending,
             tear,
         )
         .map_err(|e| self.slot_failed(e))?;
@@ -4242,15 +4104,6 @@ impl Maint {
             return;
         }
         self.slot_watch_told(slot, seq, self.covered_seq, deferred);
-    }
-
-    /// `watch_slot` for a slot covering `covered`, not yet `covered_seq`:
-    /// the pending slot a seal's readable landing writes.
-    pub(super) fn watch_slot_covering(&self, slot: usize, seq: u64, covered: u64, deferred: bool) {
-        if self.shared.slot_watching.load(AtomicOrdering::Relaxed) & SLOT_TOLD_TEST == 0 {
-            return;
-        }
-        self.slot_watch_told(slot, seq, covered, deferred);
     }
 
     #[cold]
@@ -4372,7 +4225,6 @@ impl Maint {
             0,
             self.parts_say(),
             &names,
-            &[],
             false,
         )?;
         vault::sync_dir_alone(tmp)
@@ -4396,9 +4248,8 @@ impl Maint {
         // (`shape_if_read`) and the idle plan; the writer's asks (a drain,
         // a settle) end at `join_seal`, which answers the stopped queue
         // before anything and again past each wait; a seal's own landings
-        // -- this, `publish_unsynced` and the pending slot `land_readable`
-        // writes -- are not reached, since no seal lands from then
-        // (`seal_phases_due`, `join_seal`); and the close asks the queue
+        // -- this and `publish_unsynced` -- are not reached, since no seal
+        // lands from then (`seal_phases_due`, `join_seal`); and the close asks the queue
         // itself (`stop`). Those looks are of a stop this work has seen. A
         // stop another thread raised -- the writer at its run's failed
         // presync, a build at a merge's finish -- after a caller's look is
@@ -4421,7 +4272,7 @@ impl Maint {
         let live = self.live_names();
         // A slot owed its sync is superseded by this one, and what
         // waited behind it retires once this one is durable.
-        let (f, owed) = self.write_slot(to, self.covered_seq, &live, &[])?;
+        let (f, owed) = self.write_slot(to, self.covered_seq, &live)?;
         self.sync_slot(&f)?;
         self.slot.landed(to);
         self.slot_unsynced = false;
@@ -4430,10 +4281,8 @@ impl Maint {
             .manifest_seq
             .store(self.manifest_seq, AtomicOrdering::Release);
         self.note_covered(self.covered_seq);
-        if !self.pending.is_empty() || owed {
-            // Every name durable now, on the device: what waited for
-            // it retires.
-            self.pending.clear();
+        if owed {
+            // On the device now: what waited for the owed slot retires.
             self.retire_covered(self.slot_covers);
         }
         Ok(())

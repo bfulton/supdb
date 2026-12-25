@@ -214,7 +214,7 @@ A slot is torn when it is shorter than 25 bytes, its magic is wrong, its body ru
 
 ### 3.3 Names
 
-Each name starts with a byte `k`. Bit 7 (`0x80`) marks the name *pending*: named at its seal's landing and possibly not yet durable. `k & 0x7F` is the kind:
+Each name starts with a byte `k`. Bit 7 (`0x80`) marks the name *pending*: named before it was durable, as an option of release 0.1.0, off there, had it. No later writer sets it. `k & 0x7F` is the kind:
 
 | Kind | Name |
 |---|---|
@@ -293,7 +293,7 @@ A file that ends in its own CRC-32C, as an ordered index does, has `head_crc` eq
 1. Each slot is read whole. A missing or empty file is skipped. A newer release's slot refuses the store. A torn slot is set aside, and so is one whose `seq` or `covered` is 2⁶² or more, or that names anything but one plain file of the directory (an empty name, `.`, `..`, a name with a separator).
 2. The valid slots are ordered by `seq`, the greater first. On equal `seq`, `manifest` comes before `manifest.alt`.
 3. `format` must be 2, 3, 4 or 5 in every valid slot. Formats 3 and 5 are a store in one file and need a table.
-4. If the first slot has pending names and they do not all read back whole, it is passed over for the next. A pending segment reads back whole when all of these hold: it is in the directory, it opens (section 6.1) with its key section's checksum row verified (section 6.10), its superblock flag bit 0 is clear, and every block's CRC verifies over a walk of every record. A pending segment of another release refuses the store: one of superblock flags this release does not know, or whose superblock slot holds under another version of the magic (section 6.1).
+4. If the first slot has a pending name, it is passed over for the next. The log that next slot needs is still there: the log of a segment marked pending was kept until a later slot named it without the mark. Where the next slot has a pending name too, or there is none, the open is refused.
 5. With no valid slot, the open fails with the torn slot's error. A store with no slot at all is refused.
 6. If `needs_log` is not 0 and `wal-{needs_log:08}` is missing, the open refuses. Where it is 0 in a slot of format 4 or 5, `wal-00000000` is needed once any later `wal-` file is in the directory. A checkpoint's slot is written before that file is made. The open refuses too where bit 1 of `checks` is set and the directory holds no `wal-` file.
 7. In a store of files, each named segment must be in the directory. In a store in one file, each segment row's `head_crc` must match the bytes at its place. Each named segment's keys must lie in the range its name gives (section 2). A piece may hold keys below its low fence, and where its high fence is empty all of them may be. Otherwise the open refuses. The slot holds a segment to its name's range and no closer: two segments whose keys fit each other's names, exchanged whole, are not told apart. It refuses too where a number in a named segment's name, or in the name of a `wal-`, `direct-` or `cov-` file of the directory, is 2⁶² or more.

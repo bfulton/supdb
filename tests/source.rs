@@ -11020,8 +11020,6 @@ fn an_unlisted_sleep_fails_and_a_listed_one_passes() {
 /// waits for it instead.
 const THREADS: &[(&str, &str)] = &[
     ("src/db.rs", "Life::thread"),
-    // Counted by the job (`LifeJob::run`), and joined by its owner's drop.
-    ("src/db.rs", "SyncHelper::spawn"),
     // Joined by its writer's finish, on a counted thread.
     ("src/db.rs", "WriterHelper::spawn"),
     // Touches no file, and joined by the close (`Db::stop_trimmer`).
@@ -11050,7 +11048,7 @@ fn threads_made(src: &BTreeMap<String, String>) -> Vec<(String, String, usize)> 
         for (k, (i, w)) in ws.iter().enumerate() {
             let l = &lines[line_of[*i]];
             let made = (w == "spawn" || w == "spawn_scoped") && (k == 0 || ws[k - 1].1 != "fn");
-            // `SyncHelper::spawn(..)` and its like are calls of the scopes
+            // `WriterHelper::spawn(..)` and its like are calls of the scopes
             // the list names.
             let called = k > 0 && ws[k - 1].1.ends_with("Helper");
             if made && !called && !l.test {

@@ -125,18 +125,6 @@ fn every_wait_of_a_store_under_a_cipher_holds_nothing_of_its_cache() {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
-    // A slot that names a seal's segments before their sync, whose envelopes
-    // and whose own syncs the landing waits for.
-    let dir = common::scratch_name("waits-pending");
-    let pending = Options {
-        manifest_pending: true,
-        // A store of files: the pending shape, which one_file refuses.
-        ..common::files(opts(true, false))
-    };
-    let mut db = Db::create(&dir, pending).unwrap();
-    load(&mut db, 0, 10_000);
-    db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
     // Rotations with no spare left to take, whose logs are laid out in zeroes
     // whole: more of them than the logs a landing has retired.
     let dir = common::scratch_name("waits-prefill");

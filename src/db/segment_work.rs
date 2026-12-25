@@ -1105,138 +1105,6 @@ pub(super) fn stands_in(have: u64, of: u64) -> bool {
     have.saturating_mul(2) >= of
 }
 
-/// The thread that makes a pending publish durable beside the seal's fsync
-/// (`Maint::land_readable`, `Options::manifest_pending`): one per segment
-/// work, parked between landings and woken by each. A thread spawned for
-/// each landing took a millisecond here to reach its first syscall, past
-/// the seal's fsync it was to overlap, where a wake takes tens of
-/// microseconds.
-pub(super) struct SyncHelper {
-    pub(super) jobs: Option<std::sync::mpsc::Sender<SyncJob>>,
-    pub(super) done: std::sync::mpsc::Receiver<std::io::Result<()>>,
-    pub(super) thread: Option<HelperThread>,
-    /// Where the system refused the thread: the directory it would have
-    /// synced and the end its outcomes are sent by, each sync made by the
-    /// caller as it hands it over, behind the seal's fsync instead of
-    /// beside it.
-    pub(super) refused: Option<SyncHere>,
-}
-
-/// The helper's thread, whose answers go by its channel.
-type HelperThread = std::thread::JoinHandle<()>;
-
-/// What `SyncHelper::refused` holds.
-type SyncHere = (
-    std::cell::RefCell<vault::HeldDir>,
-    std::sync::mpsc::Sender<std::io::Result<()>>,
-);
-
-/// A slot's sync handed to the manifest's thread: the slot, a test's
-/// failure, and the count a crash waits on while the sync runs (`Life`),
-/// taken by whoever hands it over; the directory is the thread's own.
-pub(super) type SyncJob = (vault::File, bool, LifeJob);
-
-impl SyncHelper {
-    /// The thread, with `dir`, its own description of the store's
-    /// directory, taken when the segment work was made (`Maint::new`) and
-    /// before anything its fsyncs cover: a thread that syncs a directory
-    /// another syncs too holds an open of its own, since the kernel tells a
-    /// writeback error once to a description.
-    ///
-    /// A refused thread is no failure of the store's, which has every
-    /// write it had before it: the syncs are then the caller's own.
-    pub(super) fn spawn(dir: vault::HeldDir, shared: &Shared) -> SyncHelper {
-        let builder = shared.store_thread("supdb-manifest", REFUSE_MANIFEST);
-        SyncHelper::spawn_by(dir, |body| builder.spawn(body))
-    }
-
-    /// `spawn`, the thread asked for by `ask`, which a test refuses.
-    pub(super) fn spawn_by(
-        dir: vault::HeldDir,
-        ask: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<HelperThread>,
-    ) -> SyncHelper {
-        let (jobs, rx) = std::sync::mpsc::channel::<SyncJob>();
-        let (tx, done) = std::sync::mpsc::channel();
-        // Left where a refused thread's directory is found again.
-        let lent = std::sync::Arc::new(std::sync::Mutex::new(Some(dir)));
-        let (theirs, sent) = (lent.clone(), tx.clone());
-        let taken = move || lent.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let asked = ask(Box::new(move || {
-            let dir = theirs.lock().unwrap_or_else(|e| e.into_inner()).take();
-            let Some(mut dir) = dir else { return };
-            // Counted for as long as it holds a slot's sync, by the
-            // count its job brings: a sync handed over was still
-            // running here when a crash returned. Parked between
-            // jobs it holds nothing of the store's, and is counted by
-            // nothing: a crash does not drop the sender it parks on.
-            while let Ok((slot, fail, live)) = rx.recv() {
-                let r = live.run(|| SyncHelper::sync(slot, fail, &mut dir));
-                if tx.send(r).is_err() {
-                    break;
-                }
-            }
-        }));
-        let (thread, refused) = match asked {
-            Ok(t) => (Some(t), None),
-            Err(_) => (None, taken().map(|d| (std::cell::RefCell::new(d), sent))),
-        };
-        SyncHelper {
-            jobs: Some(jobs),
-            done,
-            thread,
-            refused,
-        }
-    }
-
-    /// One slot's fdatasync and the directory's fsync behind it.
-    fn sync(slot: vault::File, fail: bool, dir: &mut vault::HeldDir) -> std::io::Result<()> {
-        if fail {
-            return Err(err("a test failed this manifest slot's fdatasync"));
-        }
-        slot.sync_data().and_then(|()| dir.sync())
-    }
-
-    /// `slot` fdatasynced and the thread's directory fsynced, in that
-    /// order, on the thread; with `fail`, a test's
-    /// (`Db::fail_next_slot_sync`), neither, and the outcome is the failure
-    /// a device would answer. `live` counts the job for a crash's wait.
-    pub(super) fn start(
-        &self,
-        slot: vault::File,
-        fail: bool,
-        live: LifeJob,
-    ) -> std::io::Result<()> {
-        if let Some((dir, sent)) = &self.refused {
-            let r = SyncHelper::sync(slot, fail, &mut dir.borrow_mut());
-            drop(live);
-            return sent
-                .send(r)
-                .map_err(|_| std::io::Error::other("the manifest's syncs have no reader"));
-        }
-        self.jobs
-            .as_ref()
-            .and_then(|j| j.send((slot, fail, live)).ok())
-            .ok_or_else(|| std::io::Error::other("the manifest's sync thread is gone"))
-    }
-
-    /// The outcome of the last `start`.
-    pub(super) fn wait(&self) -> std::io::Result<()> {
-        pager::holds_nothing("waits for the manifest's syncs");
-        self.done
-            .recv()
-            .map_err(|_| std::io::Error::other("the manifest's sync thread is gone"))?
-    }
-}
-
-impl Drop for SyncHelper {
-    fn drop(&mut self) {
-        self.jobs.take();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
 /// A log file waiting to retire (`Maint::retiring_wals`).
 pub(super) struct RetiringWal {
     pub(super) path: PathBuf,
@@ -1361,16 +1229,11 @@ pub(super) struct Maint {
     /// The segment work's own description of the store's directory, held
     /// from its making for every fsync of the directory it makes: the
     /// landings' and a promotion's, and the spare run file's
-    /// (`vault::HeldDir`); its sync helper holds one of its own
-    /// (`helper_dir`). A failure
+    /// (`vault::HeldDir`). A failure
     /// another party's fsync reported first -- the writer's barrier, a
     /// merge's -- is reported here at the next, and the seal that meets
     /// it fails, since its segments' names may be what that fsync lost.
     pub(super) dir_held: vault::HeldDir,
-    /// The manifest's sync thread's own description of the directory,
-    /// taken here where the pending shape is on (`Options::manifest_pending`)
-    /// and handed to the thread at its spawn (`SyncHelper::spawn`).
-    pub(super) helper_dir: Option<vault::HeldDir>,
     /// A failure this description reported to a fsync that was no seal's
     /// own -- a promotion's, the spare run file's -- while a seal was in
     /// flight: kept for that seal's sync of the directory, which answers
@@ -1441,14 +1304,6 @@ pub(super) struct Maint {
     /// it; the open reads it from the manifest it took and hands it here
     /// with the manifests it wrote itself counted.
     pub(super) manifest_seq: u64,
-    /// The names the newest slot flags pending (`Options::manifest_pending`):
-    /// a seal's, written at its readable landing; durable once its thread
-    /// returns, and flagged so in the file by the next publish, or by the
-    /// close.
-    pub(super) pending: Vec<String>,
-    /// The thread that makes a pending slot durable beside the seal's
-    /// fsync, spawned at the first pending publish.
-    pub(super) sync_helper: Option<SyncHelper>,
     /// The store's table of the files it keeps in its data file, where it
     /// is kept in one (`Options::one_file`): told each manifest the device
     /// holds (`slot_durable`), which is what frees the room no manifest
@@ -1463,8 +1318,8 @@ pub(super) struct Maint {
     pub(super) one_wait: Option<std::time::Instant>,
     /// Which slot a publish writes: never the one holding the newest
     /// manifest known durable (`SlotChoice`), which moves only once a
-    /// publish's fdatasync has returned -- its own, the sync helper's for a
-    /// pending slot, or the owed one a drain left (`sync_owed_slot`).
+    /// publish's fdatasync has returned -- its own, or that
+    /// of the one a drain left owed (`sync_owed_slot`).
     pub(super) slot: SlotChoice,
     /// A drain's manifest slot written and not yet durable: synced once the drain is
     /// answered, and the WAL and temp names it covers retired behind it.

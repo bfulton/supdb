@@ -929,3 +929,12 @@ scan_at_probe::scans
 +seal: supdb::db::SegmentWriter::create_at 0.0141
 # Unexplained: the probe's own loop, whose source did not move.
 +merge: merge_walk::main 0.51
+# A slot names only what is durable. The body of `Receiver::recv` lies in the
+# writer's ask, its one caller, where it was a function of its own: 648 more
+# over the load there, 823 fewer in it. A merge's start and the open of what
+# it wrote run 0.26% and 0.84% more over a source that is as it was, beside
+# 2.73 an operation fewer in the slot's encoder; the landings over many
+# partitions count 3.56 fewer an operation in all.
++load_buffered: supdb::db::Db::maint_request 0.0109
++land_many: supdb::db::Maint::start_compact 0.0911
++land_many: supdb::db::Maint::open_placed 0.0728 adds

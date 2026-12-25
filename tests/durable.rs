@@ -8319,30 +8319,18 @@ fn ss_val(k: u32) -> Vec<u8> {
 /// `both` holds the segment work's poll from the seal's readable phase
 /// (`Db::hold_readable_landing`) until the seal thread has returned, so
 /// one poll meets both phases due: a landing that took the job whole
-/// there would name it durable without the writer's word. `pending`
-/// writes the slot that names the seal's segments pending at its
-/// readable landing (`Options::manifest_pending`), and the close must not
-/// name them durable; the power cut is not taken there, the open's rule
-/// for a pending name being another unit's, and the store is reopened as
-/// the close left it.
-fn ss_failed_presync(tag: &str, both: bool, pending: bool) {
+/// there would name it durable without the writer's word.
+fn ss_failed_presync(tag: &str, both: bool) {
     let d = scratch(&format!("dur-ss-presync-{tag}"));
     let opts = Options {
         sync: SyncPolicy::EveryN(1_000_000),
-        manifest_pending: pending,
         segment: SegmentOptions {
             // The run's records go to the file at each commit, a page at a
             // time, so the presync has something on the file to cover.
             write_piece: 4096,
             ..Default::default()
         },
-        // The pending shape is a store of files' (`Options::one_file`
-        // refuses it).
-        ..if pending {
-            common::files(base())
-        } else {
-            base()
-        }
+        ..base()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     for k in 0..3000u32 {
@@ -8431,7 +8419,7 @@ fn ss_failed_presync(tag: &str, both: bool, pending: bool) {
     drop(db);
     let names = ss_newest(&d).expect("a manifest").2;
     assert!(
-        names.iter().all(|(_, p)| pending && *p),
+        names.is_empty(),
         "{tag}: a slot names the run's segment durable, whose records' sync failed: {names:?}"
     );
     ss_wedged(
@@ -8439,28 +8427,6 @@ fn ss_failed_presync(tag: &str, both: bool, pending: bool) {
         "the records' sync failed (injected)",
         &format!("{tag}: a settle after the failure"),
     );
-    if pending {
-        let db = Db::open(&d, opts)
-            .unwrap_or_else(|e| panic!("{tag}: the store refused to open after its close: {e}"));
-        for k in [0u32, 1499, 2999] {
-            assert_eq!(
-                read_vec(&db, &ss_key(k)),
-                vec![ss_val(k)],
-                "{tag}: reopened"
-            );
-        }
-        drop(db);
-        sy_lost(sync_ans, &format!("{tag}: a sync after the failure"));
-        for (what, r) in answers {
-            ss_wedged(
-                r,
-                "the records' sync failed (injected)",
-                &format!("{tag}: {what}"),
-            );
-        }
-        let _ = std::fs::remove_dir_all(&d);
-        return;
-    }
     let cut = d.with_extension("powercut");
     // The run's records start after the head the finish patches
     // (superblock and section header, 0..8192 under `write_piece` 4096);
@@ -8485,15 +8451,14 @@ fn ss_failed_presync(tag: &str, both: bool, pending: bool) {
 
 #[test]
 fn a_flush_after_a_failed_presync_is_not_ok_over_the_lost_records() {
-    ss_failed_presync("writer", false, false);
+    ss_failed_presync("writer", false);
 }
 
 /// The same, with the seal thread's two phases met by one poll of the
-/// segment work, and with the slot that names the seal's segments pending.
+/// segment work.
 #[test]
-fn a_flush_after_a_failed_presync_is_not_ok_whichever_way_its_seal_lands() {
-    ss_failed_presync("both", true, false);
-    ss_failed_presync("pending", false, true);
+fn a_flush_after_a_failed_presync_is_not_ok_where_one_poll_lands_its_seal() {
+    ss_failed_presync("both", true);
 }
 
 /// A direct run closed -- by `Db::seal`, or by a flush -- whose seal fails
@@ -9315,33 +9280,13 @@ fn a_sync_after_an_answered_seals_directory_fsync_failed_answers_it() {
 /// its segment, and the log that holds its commits stays.
 #[test]
 fn a_seal_whose_landing_follows_a_failed_barrier_of_the_writers_is_named_by_no_manifest() {
-    sy_barrier_then_seal(false);
-}
-
-/// The same under `Options::manifest_pending`, where the seal's names are
-/// made durable by the segment work's sync helper beside the seal's fsync,
-/// through the segment work's description.
-#[test]
-fn a_seal_whose_pending_landing_follows_a_failed_barrier_of_the_writers_is_named_by_no_manifest() {
-    sy_barrier_then_seal(true);
-}
-
-fn sy_barrier_then_seal(pending: bool) {
-    let d = scratch(&format!("dur-sy-barrier-then-seal-{pending}"));
+    let d = scratch("dur-sy-barrier-then-seal");
     let opts = Options {
-        manifest_pending: pending,
         direct_ingest: false,
         sync: SyncPolicy::EveryN(1_000_000),
         seal_bytes: 1 << 20,
         l0_trigger: 1000,
-        // The pending shape is a store of files' (`Options::one_file`
-        // refuses it: a data file's manifest names a segment only after
-        // its sync).
-        ..if pending {
-            common::files(base())
-        } else {
-            base()
-        }
+        ..base()
     };
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -9384,38 +9329,25 @@ fn sy_barrier_then_seal(pending: bool) {
     let flushed = db.flush();
     ss_check(&db, &model, "after the failure");
     drop(db);
-    // Named durable by no slot: under the pending shape the slot written at
-    // the readable landing names the segment pending, which an open takes
-    // only where the segment reads back whole, and the log stays.
+    // Named by no slot, and the log stays.
     let (_, covered, names) = ss_newest(&d).expect("a manifest");
     for n in seg_names(&d) {
         if !before.contains(&n) {
             assert!(
-                !names.iter().any(|(m, p)| *m == n && !(pending && *p)),
-                "a slot names {n} durable, a segment landed after the failed barrier: {names:?}"
+                !names.iter().any(|(m, _)| *m == n),
+                "a slot names {n}, a segment landed after the failed barrier: {names:?}"
             );
-            // A pending slot's sequence covers the segment's writes only
-            // where the segment reads back whole, and the open takes the
-            // slot before otherwise: the reopen below is the check.
             assert!(
-                pending || covered < ss_end_seq(&n),
+                covered < ss_end_seq(&n),
                 "a slot covers sequence {covered}, past {n}'s writes"
             );
             let _ = std::fs::remove_file(d.join(&n));
         }
     }
-    // A seal's step either way: its directory fsync, or under the pending
-    // shape the sync of the slot that names its segments pending, whose
-    // directory the sync helper fsyncs, which a slot's words say.
     kept_for(
         flushed,
-        if pending {
-            "a manifest slot failed to be written and synced: a sync of this directory \
-             failed through another description"
-        } else {
-            "a seal failed to make its segments durable: a sync of this directory failed \
-             through another description"
-        },
+        "a seal failed to make its segments durable: a sync of this directory failed \
+         through another description",
         "the flush",
     );
     let db = Db::open(&d, opts).expect("the store opens after the power cut");
@@ -9424,23 +9356,19 @@ fn sy_barrier_then_seal(pending: bool) {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Under `Options::manifest_pending` the slot naming a seal's segments
-/// pending is written at its readable landing, and the close writes a
-/// slot naming them durable. A seal whose fsync failed has no readable
-/// landing and so no pending slot, and the close (the drop, which
-/// `Db::close` also ends in) writes no slot naming it, since that slot's
-/// covered sequence skips the log frames that are the commits' only
-/// durable copy. With the segment work
-/// on its own thread the failure may be landed before the close or joined
-/// by it; `inline` runs the segment work on the writer's thread, where
-/// nothing lands it but the close's own join (`Maint::stop`).
-fn ss_pending_close(tag: &str, inline: bool) {
-    let d = scratch(&format!("dur-ss-pending-close-{tag}"));
+/// A seal whose fsync failed lands in no slot, and the close (the drop,
+/// which `Db::close` also ends in) writes none naming its segment, since
+/// that slot's covered sequence would skip the log frames that are the
+/// commits' only durable copy. With the segment work on its own thread the
+/// failure may be landed before the close or joined by it; `inline` runs
+/// the segment work on the writer's thread, where nothing lands it but the
+/// close's own join (`Maint::stop`).
+fn ss_unsynced_close(tag: &str, inline: bool) {
+    let d = scratch(&format!("dur-ss-unsynced-close-{tag}"));
     let opts = Options {
         seal_bytes: 1 << 20,
-        manifest_pending: true,
         publish_in_background: !inline,
-        // A store of files: the pending shape, which one_file refuses.
+        // A store of files: the test harms the segment's own.
         ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -9494,90 +9422,8 @@ fn ss_pending_close(tag: &str, inline: bool) {
 
 #[test]
 fn a_seal_whose_fsync_failed_is_not_named_durable_by_the_close() {
-    ss_pending_close("thread", false);
-    ss_pending_close("inline", true);
-}
-
-/// Under `Options::manifest_pending` the log files an open found stand until
-/// a slot that names their records' segment durable is on the device: the
-/// pending slot is passed over by an open that finds the segment torn, and
-/// the slot before it needs them.
-#[test]
-fn a_pending_slot_retires_no_log_file_its_own_seal_is_the_first_to_cover() {
-    let d = scratch("dur-ss-pending-found");
-    let cut = scratch("dur-ss-pending-found-cut");
-    let opts = Options {
-        seal_bytes: 1 << 20,
-        manifest_pending: true,
-        direct_ingest: false,
-        ..common::files(base())
-    };
-    let logs = |d: &Path| -> Vec<PathBuf> {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(d)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with("wal-"))
-            .collect();
-        v.sort();
-        v
-    };
-    let mut model = SsModel::new();
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    db.hold_seal_landing(true);
-    let long = "v".repeat(400);
-    let mut k = 90_000u32;
-    while logs(&d).len() < 2 {
-        for _ in 0..200 {
-            k -= 1;
-            ss_put(&mut db, &mut model, &ss_key(k), &long);
-        }
-        db.commit().unwrap();
-        assert!(k > 80_000, "the premise, a log that rotates at a seal");
-    }
-    db.crash();
-    let found = logs(&d);
-    assert_eq!(found.len(), 2, "the premise, a file behind the live one");
-
-    let mut db = Db::open(&d, opts.clone()).unwrap();
-    db.hold_seal_durable(true);
-    ss_put(&mut db, &mut model, &ss_key(5), "v");
-    db.commit().unwrap();
-    // Counted once the pending slot's landing has retired what it may.
-    let before = db.seal_waits().publish_ns;
-    db.seal().unwrap();
-    wait_for("the pending slot's landing", || {
-        ss_newest(&d).is_some_and(|(_, _, n)| n.iter().any(|(_, p)| *p))
-            && db.seal_waits().publish_ns > before
-    });
-    assert!(found[0].exists(), "retired by a slot that is pending");
-    copy_held(&d, &cut);
-    let torn = ss_newest(&cut)
-        .unwrap()
-        .2
-        .into_iter()
-        .find(|(_, p)| *p)
-        .unwrap()
-        .0;
-    {
-        use std::os::unix::fs::FileExt;
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .open(cut.join(&torn))
-            .unwrap();
-        f.write_all_at(&[0u8; 4096], 8192).unwrap();
-    }
-    let c = Db::open(&cut, opts).unwrap_or_else(|e| panic!("the cut store refused: {e}"));
-    ss_check(&c, &model, "a cut with the pending segment torn");
-    drop(c);
-
-    db.hold_seal_durable(false);
-    db.flush().unwrap();
-    db.settle().unwrap();
-    assert!(!found[0].exists(), "and gone once a slot covers it");
-    drop(db);
-    for p in [&d, &cut] {
-        let _ = std::fs::remove_dir_all(p);
-    }
+    ss_unsynced_close("thread", false);
+    ss_unsynced_close("inline", true);
 }
 
 /// A run's commit whose sync fails and is kept (`Db::lost`) -- the run's
@@ -10681,7 +10527,7 @@ fn a_merge_finished_beside_a_failing_seal_is_held_in_the_same_look() {
 // slot-choice: the manifest's two slots are written in place, and a
 // publish never writes over the slot that holds the newest manifest known
 // durable while no other slot is: not while a drain's slot is owed its
-// fdatasync, not while a pending slot's sync is in flight, and not at the
+// fdatasync, and not at the
 // first publish after an open whose slot a process kill left in the page
 // cache alone. Each test watches every slot write the segment work makes
 // (`Db::watch_slot_writes`) and, at each, builds what a power cut during
@@ -10822,16 +10668,6 @@ impl OsTracker {
                 && b.seq == a.seq + 1
                 && b.deferred == deferred
                 && b.synced[a.slot] != a.seq
-        })
-    }
-
-    /// Whether, while armed, a write followed a pending slot (deferred,
-    /// its sync on the helper) whose sync had returned: the slot the
-    /// helper made durable is the one that write must keep off.
-    fn reached_pending(&self) -> bool {
-        self.writes.windows(2).any(|w| {
-            let (a, b) = (w[0], w[1]);
-            a.armed && b.armed && a.deferred && b.seq == a.seq + 1 && b.synced[a.slot] == a.seq
         })
     }
 
@@ -11165,43 +11001,14 @@ fn a_publish_after_a_drains_owed_slot_never_overwrites_the_last_durable_slot_und
     a_publish_after_an_owed_slot("cipher", under_cipher());
 }
 
-/// The arms that write the slots another way: a seal's slot written
-/// pending at its readable landing, its segments synced, and synced by the
-/// helper (`manifest_pending`), plain and under a cipher, after which the
-/// slot the helper made durable is the one the next publish keeps off;
-/// and the seal's publish made inline (`publish_in_background` off).
+/// The arm that writes the slots another way: the seal's publish made inline
+/// (`publish_in_background` off).
 #[test]
-fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
-    a_publish_after_a_slot(
-        "pending",
-        Options {
-            manifest_pending: true,
-            // A store of files: the pending shape's arms, which one_file refuses.
-            ..common::files(base())
-        },
-        OS_KEYS,
-        os_round,
-        OsTracker::reached_pending,
-    );
-    #[cfg(feature = "cipher")]
-    if cfg!(target_os = "linux") {
-        a_publish_after_a_slot(
-            "pending-cipher",
-            Options {
-                manifest_pending: true,
-                // A store of files: the pending shape's arms, which one_file refuses.
-                ..common::files(under_cipher())
-            },
-            OS_KEYS,
-            os_round,
-            OsTracker::reached_pending,
-        );
-    }
+fn a_publish_made_inline_keeps_the_last_durable_slot() {
     a_publish_after_a_slot(
         "inline",
         Options {
             publish_in_background: false,
-            // A store of files: the pending shape's arms, which one_file refuses.
             ..common::files(base())
         },
         OS_KEYS / 4,
@@ -11368,6 +11175,7 @@ fn an_open_that_takes_an_unsynced_slot_never_overwrites_the_durable_one_under_a_
 /// nothing of what an fsync made durable. There the instruments answer
 /// `None`, as where the kernel does not say, and the tests that read them
 /// hold the open's calls alone, saying so.
+#[cfg(target_os = "linux")]
 fn os_pages_track_the_device() -> bool {
     static TRACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TRACK.get_or_init(|| {
@@ -11385,10 +11193,7 @@ fn os_pages_track_the_device() -> bool {
         f.sync_all().unwrap();
         drop(f);
         let flags = os_page_flags_unwritten(&p);
-        #[cfg(target_os = "linux")]
         let cache = os_page_cache_kept_unwritten(&p);
-        #[cfg(not(target_os = "linux"))]
-        let cache: Option<bool> = None;
         let _ = std::fs::remove_dir_all(&at);
         let track = flags != Some(true) && cache != Some(true);
         if !track {
@@ -11442,6 +11247,7 @@ fn the_page_probe_reads_a_device_where_the_filesystem_has_one() {
 /// which it does only to a privileged reader -- and, with
 /// `SUPDB_TEST_UNPRIVILEGED` set, to nobody, so that a privileged run can
 /// show what the tests hold where the gate runs without the privilege.
+#[cfg(target_os = "linux")]
 fn os_page_unwritten(path: &Path) -> Option<bool> {
     if !os_pages_track_the_device() {
         return None;
@@ -11450,6 +11256,7 @@ fn os_page_unwritten(path: &Path) -> Option<bool> {
 }
 
 /// `os_page_unwritten`'s reading, whatever the filesystem.
+#[cfg(target_os = "linux")]
 fn os_page_flags_unwritten(path: &Path) -> Option<bool> {
     use std::io::{Read, Seek, SeekFrom};
     if std::env::var_os("SUPDB_TEST_UNPRIVILEGED").is_some() {
@@ -12398,108 +12205,6 @@ fn a_second_seals_slot_torn_over_an_owed_slot_is_not_named_durable_by_the_owed_s
     a_torn_second_seal_slot("cipher", under_cipher());
 }
 
-/// Under `Options::manifest_pending` a seal's readable landing writes its
-/// slot naming the seal's segments pending and hands the slot's fdatasync
-/// to the sync helper. That sync failing is a seal that failed after its
-/// segments were published: the flush answers it, the seal queue stops,
-/// and no slot is written until the store is reopened, so the slot whose
-/// sync failed is never one a publish keeps off. A power cut then leaves
-/// the pending slot as written or torn, and either opens to every
-/// acknowledged commit, the log behind it unretired.
-fn a_failed_pending_slot_sync(tag: &str, base: Options) {
-    // A store of files: the pending shape, which one_file refuses.
-    let base = common::files(base);
-    let opts = os_opts(&Options {
-        manifest_pending: true,
-        ..base
-    });
-    let d = scratch(&format!("os-pendfail-{tag}"));
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    let mut model = BTreeMap::new();
-    os_round(&mut db, &mut model, "r0", 0, OS_KEYS);
-    db.flush().unwrap();
-    db.settle().unwrap();
-    // Each slot write, with the bytes its file held before it.
-    type Seen = std::sync::Arc<std::sync::Mutex<Vec<(u64, usize, bool, Vec<u8>)>>>;
-    let seen: Seen = Default::default();
-    let watch: supdb::db::SlotWatch = {
-        let (seen, d) = (seen.clone(), d.clone());
-        std::sync::Arc::new(move |w: &supdb::db::SlotWrite| {
-            let held = std::fs::read(d.join(OS_SLOTS[w.slot])).unwrap_or_default();
-            seen.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((w.seq, w.slot, w.deferred, held));
-        })
-    };
-    db.watch_slot_writes(Some(watch));
-    os_round(&mut db, &mut model, "r1", OS_KEYS, OS_KEYS / 4);
-    db.fail_next_slot_sync();
-    let refused = db
-        .flush()
-        .expect_err("the flush answered Ok over a failed fdatasync of its pending slot")
-        .to_string();
-    assert!(
-        refused.contains("a test failed this manifest slot's fdatasync"),
-        "{tag}: the flush failed for another reason: {refused}"
-    );
-    let (seq, slot, deferred, held) = seen
-        .lock()
-        .unwrap()
-        .last()
-        .cloned()
-        .expect("the drain wrote a slot; the case was not reached");
-    assert!(
-        deferred,
-        "{tag}: the slot whose sync failed was the pending one, synced by the helper"
-    );
-    let written = seen.lock().unwrap().len();
-    let again = db
-        .flush()
-        .expect_err("a flush after the failure answered Ok");
-    assert!(
-        again
-            .to_string()
-            .contains("a test failed this manifest slot's fdatasync"),
-        "{tag}: the next flush answers the failure: {again}"
-    );
-    assert_eq!(
-        seen.lock().unwrap().len(),
-        written,
-        "{tag}: a slot was written after a slot's failed fdatasync, before a reopen"
-    );
-    let as_written = scratch(&format!("os-pendfail-{tag}-written"));
-    let torn = scratch(&format!("os-pendfail-{tag}-torn"));
-    copy_live(&db, &d, &as_written);
-    copy_live(&db, &d, &torn);
-    std::fs::write(torn.join(OS_SLOTS[slot]), os_torn(&held, seq)).unwrap();
-    db.watch_slot_writes(None);
-    drop(db);
-    let failures = os_check_all(
-        &[
-            (as_written.clone(), "the pending slot as written".into()),
-            (torn.clone(), "the pending slot torn".into()),
-        ],
-        &model,
-        &opts,
-    );
-    assert!(failures.is_empty(), "{tag}: {failures:?}");
-    for p in [&d, &as_written, &torn] {
-        let _ = std::fs::remove_dir_all(p);
-    }
-}
-
-#[test]
-fn a_pending_slot_whose_fdatasync_failed_stops_the_slots_until_a_reopen() {
-    a_failed_pending_slot_sync("plain", base());
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[cfg(feature = "cipher")]
-fn a_pending_slot_whose_fdatasync_failed_stops_the_slots_until_a_reopen_under_a_cipher() {
-    a_failed_pending_slot_sync("cipher", under_cipher());
-}
-
 /// A store of format 2 (v0.1.0's) opens with both slots rewritten in this
 /// version, the newest first, so the slot the store was read from
 /// stands until the other is durable and a write the device tears leaves
@@ -12702,9 +12407,7 @@ fn an_open_that_recovers_a_run_keeps_the_slot_that_names_it() {
 // fall back past a slot that failed its check onto one beside a segment
 // whose records neither it nor the log holds. Every state a crash leaves
 // still opens -- a torn publish's slot is the one the open passes over,
-// and what it named is swept as it always was -- and a slot whose pending
-// names the open takes is written durable only once the open has made
-// their files and the directory durable (`Options::manifest_pending`).
+// and what it named is swept as it always was.
 // ---------------------------------------------------------------------
 
 /// The words of each refusal, which a refusal further in -- a segment the
@@ -13865,73 +13568,6 @@ fn an_open_finds_no_merge_in_the_crash_window_past_its_slot() {
     let _ = std::fs::remove_dir_all(&c);
 }
 
-/// The same window under the arm whose seal's slot names its segments
-/// pending (`Options::manifest_pending`), in a store without block
-/// checksums, whose open trusts no pending name and takes the slot before.
-/// A seal's piece lands pending and the merge of the unpartitioned store
-/// starts over it: the names in doubt are published durable first, so the
-/// slot the open takes names the piece and covers the merge's output, and
-/// the open takes the store whole. Over the pending slot the output stood
-/// past the slot before, its last key the piece's alone, and the open
-/// would refuse a store a crash left.
-#[test]
-fn an_open_finds_no_merge_past_its_slot_beside_a_pending_name() {
-    let d = scratch("oo-merge-pending");
-    let c = scratch("oo-merge-pending-kill");
-    let opts = Options {
-        seal_bytes: 1 << 20,
-        manifest_pending: true,
-        promote: false,
-        l0_trigger: 1,
-        segment: SegmentOptions {
-            checksums: false,
-            ..Default::default()
-        },
-        // A store of files: `manifest_pending`, which a store in one file
-        // refuses, and the slot files read by their names.
-        ..common::files(base())
-    };
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    let mut model = BTreeMap::new();
-    // Written high to low, so the seal is the memtable's and the log holds
-    // the writes.
-    for k in (0..3000u32).rev() {
-        db.put(key(k).as_bytes(), b"v");
-        model.insert(key(k).into_bytes(), vec![b"v".to_vec()]);
-    }
-    db.commit().unwrap();
-    db.hold_merge_landing(true);
-    db.seal().unwrap();
-    wait_for("the merge's outputs written, its landing held", || {
-        db.merge_waits_at_landing()
-    });
-    copy_live(&db, &d, &c);
-    db.hold_merge_landing(false);
-    db.close().unwrap();
-    let ends = oo_merge_ends(&c);
-    assert!(
-        !ends.is_empty(),
-        "premise: the copy holds the merge's outputs"
-    );
-    let [newest, older] = oo_by_age(&c);
-    let (_, names) = oo_names(&std::fs::read(&newest).unwrap());
-    let taken = if names.iter().any(|(_, p)| *p) {
-        older
-    } else {
-        newest
-    };
-    let (covered, _) = oo_names(&std::fs::read(&taken).unwrap());
-    assert!(
-        ends.iter().all(|(_, e)| *e <= covered),
-        "no merge's output stands past the slot the open takes, covering {covered}: {ends:?}"
-    );
-    let db = Db::open(&c, opts).expect("the merge's crash window beside a pending name opens");
-    oo_holds(&db, &model, "merge beside a pending name");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-    let _ = std::fs::remove_dir_all(&c);
-}
-
 /// The open holds a merge's output past the slot it takes to the output's
 /// last key, as it holds a run's piece, where a seal's is swept: no crash
 /// leaves one there, so the slot fell back past the one that named it.
@@ -14355,61 +13991,6 @@ fn an_open_whose_newest_slot_names_a_file_gone_refuses_and_leaves_every_file() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Under a cipher and `Options::manifest_pending`, a store killed with a
-/// seal held between its pending slot and its durable landing: the copy
-/// opens, takes the pending name (its envelope was written and synced
-/// before the slot that names it), writes the slot naming it durable, and
-/// opens again with every acknowledged write.
-#[cfg(target_os = "linux")]
-#[test]
-#[cfg(feature = "cipher")]
-fn an_open_under_a_cipher_adopts_a_pending_segment_and_opens_again() {
-    let d = scratch("oo-pend-cipher");
-    let c = scratch("oo-pend-cipher-kill");
-    let opts = Options {
-        manifest_pending: true,
-        direct_ingest: false,
-        seal_bytes: 1 << 20,
-        l0_trigger: 1000,
-        // A store of files: the pending shape, which one_file refuses.
-        ..common::files(under_cipher())
-    };
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
-    for k in (0..3000u32).rev() {
-        db.put(key(k).as_bytes(), b"v");
-        model.insert(key(k).into_bytes(), vec![b"v".to_vec()]);
-    }
-    db.commit().unwrap();
-    let seq = |d: &Path| {
-        OO_SLOTS
-            .iter()
-            .filter_map(|s| std::fs::read(d.join(s)).ok().and_then(|b| oo_seq(&b)))
-            .max()
-            .unwrap_or(0)
-    };
-    let at = seq(&d);
-    db.hold_seal_durable(true);
-    db.seal().unwrap();
-    common::wait_past("the seal's pending slot", at, || seq(&d));
-    copy_live(&db, &d, &c);
-    db.hold_seal_durable(false);
-    drop(db);
-    let copied = seq(&c);
-    let db = Db::open(&c, opts.clone()).expect("the crash copy opens");
-    oo_holds(&db, &model, "cipher pending: after the kill");
-    assert!(
-        seq(&c) > copied,
-        "premise: the open wrote a slot over the pending one it took"
-    );
-    drop(db);
-    let db = Db::open(&c, opts).expect("the store the open wrote opens again");
-    oo_holds(&db, &model, "cipher pending: reopened");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-    let _ = std::fs::remove_dir_all(&c);
-}
-
 /// The windows a fall back has to open through, each staged as a crash
 /// leaves it -- the store's files copied with a job held at its landing --
 /// and then the publish after it torn: a seal's segments renamed into
@@ -14794,403 +14375,6 @@ fn an_open_with_no_readable_slot_beside_envelopes_refuses_under_a_cipher() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// How a power cut leaves a file whose writes nothing fsynced.
-#[derive(Clone, Copy, Debug)]
-enum OoTear {
-    /// A run of its pages never written back: 4 KiB of zeroes at 8 KiB.
-    Run,
-    /// None of it written back.
-    Empty,
-}
-
-fn oo_tear(path: &Path, how: OoTear) {
-    use std::os::unix::fs::FileExt;
-    let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-    match how {
-        OoTear::Run => {
-            if f.metadata().unwrap().len() > 8192 {
-                f.write_all_at(&[0u8; 4096], 8192).unwrap();
-            } else {
-                f.set_len(0).unwrap();
-            }
-        }
-        OoTear::Empty => f.set_len(0).unwrap(),
-    }
-}
-
-/// The first page of `path` written again as it is, so that it waits for
-/// writeback as a write a kill came after would.
-fn oo_dirty(path: &Path) {
-    use std::os::unix::fs::FileExt;
-    let b = std::fs::read(path).unwrap();
-    let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-    f.write_all_at(&b[..b.len().min(4096)], 0).unwrap();
-}
-
-/// A process killed between a seal's pending slot and its durable landing
-/// leaves the seal's segments whole in the page cache, and the open after it
-/// knows of no sync of theirs: what it reads back it takes as synced by
-/// nobody, the names no more durable than the bytes, the kill taken, as it
-/// may be, before the sync helper's directory fsync. The open after
-/// it reads them whole and writes a slot naming them durable, which covers
-/// the log frames that are the commits' only durable copy. A power cut
-/// after that open loses whatever of the segments and of every file's name
-/// no fsync covered since, and every commit acknowledged
-/// before the kill has to read back. What the open fsynced is its own
-/// record (`Db::open_synced_files`), held to the calls that made the
-/// fsyncs (`Db::trace_dir_io`), and where the kernel says to the page
-/// cache's word on each file's first page. The segments' ordered indexes
-/// were synced before they had their names, and the open owes them nothing.
-fn a_pending_segment_adopted_by_an_open(how: OoTear, pieces: bool) {
-    let tag = format!("{how:?}-pieces{pieces}");
-    let d = scratch(&format!("oo-pend-{tag}"));
-    let opts = Options {
-        manifest_pending: true,
-        direct_ingest: false,
-        seal_bytes: 1 << 20,
-        partition_bytes: Some(64 << 10),
-        l0_trigger: 1000,
-        // A store of files: the pending shape, which one_file refuses.
-        ..common::files(base())
-    };
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
-    let n = if pieces { 20_000 } else { 3000 };
-    if pieces {
-        // Partitions first, so the seal below cuts its table into a piece
-        // over each of several.
-        for k in (0..n).rev() {
-            db.put(key(k).as_bytes(), b"v0");
-            model.insert(key(k).into_bytes(), vec![b"v0".to_vec()]);
-        }
-        db.commit().unwrap();
-        db.flush().unwrap();
-        db.settle().unwrap();
-    }
-    for k in (0..n).rev().step_by(if pieces { 5 } else { 1 }) {
-        db.put(key(k).as_bytes(), b"v");
-        model.insert(key(k).into_bytes(), vec![b"v".to_vec()]);
-    }
-    db.commit().unwrap();
-    db.hold_seal_durable(true);
-    db.seal().unwrap();
-    let pending = || -> Vec<String> {
-        let b = std::fs::read(&oo_by_age(&d)[0]).unwrap();
-        oo_names(&b)
-            .1
-            .into_iter()
-            .filter(|(_, p)| *p)
-            .map(|(n, _)| n)
-            .collect()
-    };
-    wait_for("the seal's pending slot", || !pending().is_empty());
-    let pend = pending();
-    assert!(
-        !pieces || pend.len() >= 2,
-        "{tag}: premise: the seal is several pieces: {pend:?}"
-    );
-    // The kill: the seal thread parked between its phases for good; a drop
-    // would join it and let it land.
-    db.crash();
-    let ords: Vec<String> = pend
-        .iter()
-        .map(|n| {
-            let f: Vec<&str> = n.split('-').collect();
-            format!("ord-{}-{}.oidx", f[1], f[2].trim_end_matches(".sup"))
-        })
-        .collect();
-    let files: Vec<&String> = pend.iter().chain(&ords).collect();
-    for f in &files {
-        assert!(d.join(f).is_file(), "{tag}: premise: {f} in place");
-    }
-    for f in &pend {
-        oo_dirty(&d.join(f));
-    }
-    let kernel = os_page_unwritten(&d.join(&pend[0])).is_some();
-    // The calls themselves, recorded for this directory alone and let go
-    // once read.
-    let from = Db::trace_dir_io(&d, true).len();
-    let db = Db::open(&d, opts.clone()).unwrap();
-    let calls: Vec<(&str, PathBuf)> = Db::trace_dir_io(&d, false)
-        .split_off(from)
-        .into_iter()
-        .filter(|(what, p)| match *what {
-            "sync_dir" => p == &d,
-            _ => p.parent() == Some(d.as_path()),
-        })
-        .collect();
-    oo_holds(&db, &model, &format!("{tag}: after the kill"));
-    let synced = db.open_synced_files();
-    let [newest, _] = oo_by_age(&d);
-    let durable = oo_names(&std::fs::read(&newest).unwrap())
-        .1
-        .iter()
-        .any(|(n, p)| pend.contains(n) && !p);
-    // The order: the slot that names the segments durable covers the log
-    // frames that were their writes' only durable copy, so every pending
-    // segment and the directory's entries were durable
-    // before it -- a power cut between that slot's fdatasync and any of
-    // theirs leaves a durable slot naming what may be gone.
-    assert!(durable, "{tag}: premise: the open adopted {pend:?}");
-    {
-        let slot = newest.file_name().unwrap().to_str().unwrap().to_string();
-        let at = synced
-            .iter()
-            .position(|s| *s == slot)
-            .unwrap_or_else(|| panic!("{tag}: the open records its slot {slot}: {synced:?}"));
-        let owed = pend.iter().cloned().chain(std::iter::once(".".to_string()));
-        for f in owed {
-            assert!(
-                synced[..at].contains(&f),
-                "{tag}: {f} fsynced before the slot {slot} named it durable: {synced:?}"
-            );
-        }
-        // The same order read off the calls, which a record the open keeps
-        // of its own fsyncs cannot vouch for: a directory fsync that
-        // returned before the slot was opened for the write.
-        let write = calls
-            .iter()
-            .position(|(what, p)| *what == "open_slot" && *p == newest)
-            .unwrap_or_else(|| panic!("{tag}: the open wrote {slot}: {calls:?}"));
-        assert!(
-            calls[..write].iter().any(|(what, _)| *what == "sync_dir"),
-            "{tag}: the directory fsynced before the slot {slot} was written: {calls:?}"
-        );
-        // Both slots made durable as the open found them before it wrote
-        // either: the one it took and the one it is about to write over.
-        for s in OS_SLOTS {
-            assert!(
-                calls[..write]
-                    .iter()
-                    .any(|(what, p)| *what == "sync_slot" && *p == d.join(s)),
-                "{tag}: {s} fdatasynced before the slot {slot} was written: {calls:?}"
-            );
-        }
-        // And each file's fsync, returned before the slot was opened, read
-        // off the call that made it: the record above is the open's word,
-        // and the kernel's word below is read only by root.
-        for f in &pend {
-            assert!(
-                calls[..write]
-                    .iter()
-                    .any(|(what, p)| *what == "sync_file" && *p == d.join(f)),
-                "{tag}: {f} fsynced before the slot {slot} was written: {calls:?}"
-            );
-        }
-    }
-    if kernel {
-        // The control: a page written and synced by nobody is told apart.
-        let beside = d.with_extension("unsynced");
-        std::fs::write(&beside, [7; 4096]).unwrap();
-        let unwritten = os_page_unwritten(&beside);
-        std::fs::remove_file(&beside).unwrap();
-        assert_eq!(unwritten, Some(true), "{tag}: the control");
-        for f in &files {
-            let unwritten = os_page_unwritten(&d.join(f));
-            if synced.contains(f) {
-                assert_eq!(
-                    unwritten,
-                    Some(false),
-                    "{tag}: {f}, which the open says it fsynced, is on the device"
-                );
-            } else if f.starts_with("ord-") {
-                assert_eq!(
-                    unwritten,
-                    Some(false),
-                    "{tag}: {f}, which had its name once it was synced, is on the device"
-                );
-            }
-        }
-    } else {
-        eprintln!("{tag}: the kernel does not say which pages are dirty to this process");
-    }
-    // The power cut: nothing of this store runs on, a file no fsync covered
-    // comes back torn, and a name no directory fsync covered is gone.
-    db.crash();
-    for f in &pend {
-        if !synced.contains(f) {
-            oo_tear(&d.join(f), how);
-        }
-    }
-    if !synced.iter().any(|s| s == ".") {
-        for f in &files {
-            std::fs::remove_file(d.join(f)).unwrap();
-        }
-    }
-    let state = format!(
-        "{tag}: a power cut after the open (named {pend:?} durable: {durable}; \
-         it fsynced {synced:?})"
-    );
-    let db = Db::open(&d, opts)
-        .unwrap_or_else(|e| panic!("{state}: the store refused its acknowledged commits: {e}"));
-    oo_holds(&db, &model, &state);
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// The open's fsync of the pending segment it adopts fails
-/// (`Options::fail_open_pending_sync`): the open answers the failure, and
-/// no slot it wrote names the segment durable, since the slot that does
-/// is written only once the fsyncs have returned. Both slots are as the
-/// kill left them, and the store opens with every write after.
-#[test]
-fn an_open_whose_pending_fsync_fails_names_nothing_durable() {
-    let d = scratch("oo-pend-fail");
-    let opts = Options {
-        manifest_pending: true,
-        direct_ingest: false,
-        seal_bytes: 1 << 20,
-        l0_trigger: 1000,
-        // A store of files: the pending shape, which one_file refuses.
-        ..common::files(base())
-    };
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
-    for k in (0..3000u32).rev() {
-        db.put(key(k).as_bytes(), b"v");
-        model.insert(key(k).into_bytes(), vec![b"v".to_vec()]);
-    }
-    db.commit().unwrap();
-    db.hold_seal_durable(true);
-    db.seal().unwrap();
-    let pending = || -> Vec<String> {
-        let b = std::fs::read(&oo_by_age(&d)[0]).unwrap();
-        oo_names(&b)
-            .1
-            .into_iter()
-            .filter(|(_, p)| *p)
-            .map(|(n, _)| n)
-            .collect()
-    };
-    wait_for("the seal's pending slot", || !pending().is_empty());
-    let pend = pending();
-    db.crash();
-    let slots = |d: &Path| -> Vec<Option<Vec<u8>>> {
-        OO_SLOTS
-            .iter()
-            .map(|s| std::fs::read(d.join(s)).ok())
-            .collect()
-    };
-    let before = slots(&d);
-    match Db::open(
-        &d,
-        Options {
-            fail_open_pending_sync: true,
-            ..opts.clone()
-        },
-    ) {
-        Ok(_) => panic!("the open answered Ok over a failed fsync of {pend:?}"),
-        Err(e) => assert!(
-            e.to_string().contains("fsync of the pending"),
-            "the open answers the failed fsync: {e}"
-        ),
-    }
-    for b in slots(&d).into_iter().flatten() {
-        assert!(
-            !oo_names(&b).1.iter().any(|(n, p)| pend.contains(n) && !p),
-            "no slot names {pend:?} durable after its fsync failed"
-        );
-    }
-    assert!(
-        slots(&d) == before,
-        "the slots are as the kill left them after the failed open"
-    );
-    let db = Db::open(&d, opts).expect("the store opens once the device answers");
-    oo_holds(&db, &model, "after the failed open");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// A power cut between a seal's pending slot and the sync of its names: the
-/// slot's fdatasync returned, the segment is there and its ordered index's
-/// name is not. The open's read of the segment back whole composes the index
-/// again: it answers with every acknowledged write, and the index is back.
-#[test]
-fn an_open_adopts_a_pending_segment_whose_ordered_index_a_power_cut_took() {
-    let d = scratch("oo-pend-noord");
-    let opts = Options {
-        manifest_pending: true,
-        direct_ingest: false,
-        seal_bytes: 1 << 20,
-        l0_trigger: 1000,
-        // A store of files: the pending shape, which one_file refuses.
-        ..common::files(base())
-    };
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
-    for k in (0..3000u32).rev() {
-        db.put(key(k).as_bytes(), b"v");
-        model.insert(key(k).into_bytes(), vec![b"v".to_vec()]);
-    }
-    db.commit().unwrap();
-    db.hold_seal_durable(true);
-    db.seal().unwrap();
-    let pending = || -> Vec<String> {
-        let b = std::fs::read(&oo_by_age(&d)[0]).unwrap();
-        oo_names(&b)
-            .1
-            .into_iter()
-            .filter(|(_, p)| *p)
-            .map(|(n, _)| n)
-            .collect()
-    };
-    wait_for("the seal's pending slot", || !pending().is_empty());
-    let pend = pending();
-    // The kill, and the store copied as it stands: the process's threads
-    // go on in the original -- the landing opens the segment it published
-    // and composes an index it finds missing -- where a killed process's
-    // would not.
-    let c = scratch("oo-pend-noord-kill");
-    copy_live(&db, &d, &c);
-    db.crash();
-    let first = d;
-    let d = c;
-    let ords: Vec<String> = pend
-        .iter()
-        .map(|n| {
-            let f: Vec<&str> = n.split('-').collect();
-            format!("ord-{}-{}.oidx", f[1], f[2].trim_end_matches(".sup"))
-        })
-        .collect();
-    for o in &ords {
-        std::fs::remove_file(d.join(o))
-            .unwrap_or_else(|e| panic!("premise: the seal wrote {o}: {e}"));
-    }
-    let db = Db::open(&d, opts.clone())
-        .unwrap_or_else(|e| panic!("the store refused its acknowledged commits: {e}"));
-    oo_holds(&db, &model, "a pending segment whose index was lost");
-    let [newest, older] = oo_by_age(&d);
-    let read = |p: &Path| oo_names(&std::fs::read(p).unwrap());
-    assert!(
-        read(&newest).1.iter().any(|(n, p)| pend.contains(n) && !p),
-        "premise: the open adopted {pend:?}: newest {:?}, older {:?}, files {:?}",
-        read(&newest),
-        read(&older),
-        files_of(&d).keys().collect::<Vec<_>>()
-    );
-    drop(db);
-    for o in &ords {
-        assert!(d.join(o).is_file(), "the open composed {o} again");
-    }
-    let db = Db::open(&d, opts).expect("the store opens again");
-    oo_holds(&db, &model, "reopened");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-    let _ = std::fs::remove_dir_all(&first);
-}
-
-#[test]
-fn acknowledged_commits_survive_a_power_cut_after_an_open_that_adopted_a_pending_segment() {
-    for how in [OoTear::Run, OoTear::Empty] {
-        a_pending_segment_adopted_by_an_open(how, false);
-    }
-}
-
-#[test]
-fn an_open_that_adopts_several_pending_pieces_makes_each_durable() {
-    a_pending_segment_adopted_by_an_open(OoTear::Run, true);
-}
-
 // ---------------------------------------------------------------------
 // other-slot: an open makes the manifest slot it does not take durable
 // as the page cache holds it, beside the one it takes, before it removes
@@ -15285,7 +14469,7 @@ fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
     // A copy for the second sync's failure, below.
     let k2 = scratch(&format!("osl-torn-{tag}-fail"));
     copy_closed(&k, &k2);
-    // And one for the newest slot passed over for pending segments, below:
+    // And one for the newest slot passed over for its pending names, below:
     // plain only, since a sealed slot is not forged here.
     let skipped_case = whole.starts_with(b"SUPDBMAN");
     let k3 = scratch(&format!("osl-torn-{tag}-skipped"));
@@ -15466,12 +14650,11 @@ fn osl_pending_of(whole: &[u8], seq: u64, pending: &[String]) -> Vec<u8> {
     common::plain_slot_bytes(&m)
 }
 
-/// The other slot passed over because it is the newest and its pending
-/// segments do not read whole: the open writes over that slot itself, but
+/// The other slot passed over because it is the newest and marks names
+/// pending, as an option of 0.1.0's had them: the open writes over that slot itself, but
 /// only after its sweep. `k` is a kill state whose cache holds, in slot
 /// `b`, a publish after the owed one -- forged here, the owed publish's new
-/// segments flagged pending under the next sequence, and one of them lost
-/// -- and whose device may hold the owed publish whole there. The open's
+/// segments marked pending under the next sequence -- and whose device may hold the owed publish whole there. The open's
 /// own slot write torn (`Options::tear_open_slot_write`) stops it before
 /// anything rewrites `b`, and before the sweep of what the slot it takes
 /// does not name; a power cut then hands the next open what the
@@ -15498,23 +14681,11 @@ fn osl_skipped(
         OS_SLOTS[a]
     );
     std::fs::write(k.join(OS_SLOTS[b]), osl_pending_of(whole, owed + 1, &new)).unwrap();
-    // Premises, each on a copy: with its segments whole the open takes the
-    // forged slot, and with one lost it passes the slot over for the other.
+    // The premise, on a copy: the open passes the slot over for the other.
     let w = scratch(&format!("osl-skip-{tag}-whole"));
     copy_closed(k, &w);
     let seq = Db::open(&w, opts.clone())
-        .expect("the forged slot's store opens")
-        .manifest_seq();
-    assert!(
-        seq > owed + 1,
-        "{tag}: premise: the open took the forged slot {} at {}: {seq}",
-        OS_SLOTS[b],
-        owed + 1
-    );
-    oo_tear(&k.join(&new[0]), OoTear::Empty);
-    copy_closed(k, &w);
-    let seq = Db::open(&w, opts.clone())
-        .expect("the store with a pending segment lost opens")
+        .expect("the store with a slot of pending names opens")
         .manifest_seq();
     assert!(
         seq > a_seq && seq <= owed,
@@ -15558,7 +14729,7 @@ fn osl_skipped(
         &[(
             cut.clone(),
             format!(
-                "a power cut after an open that passed over {} for pending segments, it \
+                "a power cut after an open that passed over {} for its pending names, it \
                  holding {}",
                 OS_SLOTS[b],
                 if b_synced {
