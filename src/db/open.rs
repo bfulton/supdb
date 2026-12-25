@@ -1947,6 +1947,9 @@ impl Db {
         // stay so here, left to their first read under `KeyCheck::AtFirstRead`
         // and to none under `Never`, and a refusal that an ordered index's
         // making comes to stands behind the run's taking under both.
+        //
+        // An empty run file asks for none of it: no run began in it, and it
+        // goes once the open has taken the store (`empty_tmps`, below).
         let mut run_files = Vec::new();
         for name in &listed {
             let Some(id) = Db::run_id(name) else {
@@ -2003,7 +2006,8 @@ impl Db {
                 h.rest();
             }
         };
-        if removes || !run_files.is_empty() {
+        let runs_stand = run_files.iter().any(|&(_, _, len, _)| len > 0);
+        if removes || runs_stand {
             for name in &live {
                 let whole = going.iter().any(|n| Db::may_hold(name, n))
                     || runs_going.iter().any(|&id| Db::name_id(name) >= Some(id));
