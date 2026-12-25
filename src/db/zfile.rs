@@ -17068,41 +17068,37 @@ mod tests {
 
     #[test]
     fn a_record_the_segment_does_not_read_either_is_its_error_and_the_form_stays() {
-        // The page's record and the segment's own damaged alike: the segment
-        // answers no better, so its error is the read's, as with no form at
-        // all, and the form is not blamed for it.
-        for (name, coding, raw) in [
-            ("both-block", ZCODING_BLOCK, false),
-            ("both-raw", ZCODING_RECORD, true),
-        ] {
-            let mut c = Changed::new(Fixture::with_shape(name, odd_keys(1200), 256, coding, raw));
-            let rank = c.first + 1;
-            // The record count of the one value's run in the segment.
-            let (key, value) = (c.fx.recs[rank].0.clone(), c.fx.recs[rank].1[0].clone());
+        // The page's record and the segment's own damaged alike, by what the
+        // parse of neither meets, a last length past the run's end: the
+        // segment answers no better, so its error is the read's, as with no
+        // form at all, and the form is not blamed for it.
+        for (name, coding, raw) in NOISE_SHAPES {
+            let mut c = noise_page(&format!("both-{name}"), coding, raw);
             let seg = std::fs::read(&c.fx.seg).unwrap();
-            let at = seg.windows(value.len()).position(|w| w == value).unwrap() - 2;
-            assert_eq!(seg[at], 1, "one value");
             let f = OpenOptions::new().write(true).open(&c.fx.seg).unwrap();
-            f.write_all_at(&[0], at as u64).unwrap();
-            assert!(c.fx.blob.read_all(&key, |_: &[u8]| ()).is_err());
-            // The page's own count: the byte whose change alone the reads
-            // refuse.
-            let mut met = [0; 5];
-            for at in c.group(0).0..ZPAGE {
-                if c.good(at) != 1 {
+            let mut met = 0;
+            for rank in refusable(&c) {
+                let (key, vals) = (c.fx.recs[rank].0.clone(), c.fx.recs[rank].1.clone());
+                let (_, was, to) = refusal(&c, rank);
+                if to == 0 {
                     continue;
                 }
-                for (read, met) in met.iter_mut().enumerate() {
+                let last = vals.last().unwrap();
+                let at = seg.windows(last.len()).position(|w| w == last).unwrap() - 1;
+                assert_eq!(seg[at], was, "{name}: the last value's length");
+                f.write_all_at(&[to], at as u64).unwrap();
+                assert!(c.fx.blob.read_all(&key, |_: &[u8]| ()).is_err());
+                for read in 0..5 {
                     c.fresh();
-                    c.set(at, 0);
-                    // Another byte's change is met before the values are, as
-                    // the page's damage.
-                    if every_read(&c, rank, read).is_err() && !c.zfile.damaged() {
-                        *met += 1;
-                    }
+                    refuse(&c, rank);
+                    let e = every_read(&c, rank, read);
+                    assert!(e.is_err(), "{name}: rank {rank}, read {read}: {e:?}");
+                    assert!(!c.zfile.damaged(), "{name}: rank {rank}, read {read}");
                 }
+                f.write_all_at(&[was], at as u64).unwrap();
+                met += 1;
             }
-            assert!(met.iter().all(|&n| n > 0), "{name}: {met:?}");
+            assert!(met > 0, "{name}: premise: a run of several lengths");
         }
     }
 

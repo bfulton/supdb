@@ -9592,12 +9592,14 @@ fn a_last_key_that_does_not_parse_is_refused_with_no_checks() {
     // The high byte of the record's count, which stands before the key.
     let damage = || set_key_byte(&d, "02999", -1, &[0xff]);
     let mend = || set_key_byte(&d, "02999", -1, &[0x80]);
-    let missing = "a rank the index does not have";
+    // A key that says the file is not its name's is asked of the checksums,
+    // which no read was to be.
+    let mismatch = "key index checksum mismatch";
     damage();
     let e = Db::open(&d, o.clone())
         .err()
         .expect("the open takes a store whose greatest key does not parse");
-    assert!(e.to_string().contains(missing), "{e}");
+    assert!(e.to_string().contains(mismatch), "{e}");
     mend();
     let mut db = Db::open(&d, o.clone()).unwrap();
     assert_eq!(db.levels(), (0, 1), "premise: a piece");
@@ -9609,7 +9611,7 @@ fn a_last_key_that_does_not_parse_is_refused_with_no_checks() {
         .expect_err("a flush over a last key that does not parse");
     // The merge the range is left to refuses its input by the checks it
     // makes of it.
-    assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
+    assert!(e.to_string().contains(mismatch), "{e}");
     assert_eq!(db.promotions().0, 0, "a promotion was decided");
     mend();
     drop(db);

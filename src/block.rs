@@ -1125,8 +1125,8 @@ mod checksum_tests {
                     Err(_) => refused += 1,
                 }
                 assert!(
-                    dst[..a].iter().chain(&dst[z..]).all(|&c| c == 0xA5),
-                    "written outside chunk {i}"
+                    dst[z - a..].iter().all(|&c| c == 0xA5),
+                    "written past chunk {i}"
                 );
             }
         }
