@@ -11348,3 +11348,227 @@ fn every_text_that_names_the_platform_says_64_bit() {
         assert_eq!(text.matches("little-endian Unix").count(), said, "{f}");
     }
 }
+
+// ---- the names a doc comment gives ----------------------------------------
+
+/// Names that doc comments of src/ give and no code of the repository has:
+/// other systems' own, and a formula's.
+const NAMED_ELSEWHERE: &[&str] = &[
+    // Linux: signals, limits, calls, sysctls and what `stat` files say.
+    "SIGBUS",
+    "RLIMIT_AS",
+    "RLIMIT_MEMLOCK",
+    "FS_IOC_ADD_ENCRYPTION_KEY",
+    "FS_IOC_GET_ENCRYPTION_KEY_STATUS",
+    "FS_IOC_GET_ENCRYPTION_POLICY_EX",
+    "FS_IOC_REMOVE_ENCRYPTION_KEY",
+    "FS_IOC_SET_ENCRYPTION_POLICY",
+    "MEMBARRIER_CMD_PRIVATE_EXPEDITED",
+    "MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED",
+    "brk",
+    "dirty_expire_centisecs",
+    "dirty_writeback_centisecs",
+    "force_page_cache_ra",
+    "rss_huge",
+    "wbt_lat_usec",
+    // Instructions, tools, libraries and the browser's.
+    "AtomicCell",
+    "FileSystemSyncAccessHandle",
+    "assert_not_impl_any",
+    "ldapr",
+    "ldar",
+    "ldr",
+    "multiprocessing",
+    "static_assertions",
+    "stlr",
+    "strace",
+    "xchg",
+    // The terms of a formula its comment writes out.
+    "C_build",
+    "W_z",
+    "crc_i",
+    "n_i",
+    "r_i",
+    "start_i",
+    "start_n",
+];
+
+/// How the line this part of the file begins at names it.
+const OWN: &str = "the names a doc comment gives";
+
+/// The words of every file of code under the repository but this part of this
+/// one, whose list and fixtures would define what they name: a Rust file's outside its
+/// comments, another's outside the lines that are one.
+fn code_words(root: &Path) -> BTreeSet<String> {
+    fn walk(dir: &Path, out: &mut BTreeSet<String>) {
+        for e in std::fs::read_dir(dir).expect("a directory of the repository lists") {
+            let p = e.expect("an entry").path();
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if p.is_dir() {
+                // What a build or a run left, and what no code is in.
+                if !name.starts_with("target")
+                    && !["node_modules", "runs", "data"].contains(&&*name)
+                {
+                    walk(&p, out);
+                }
+                continue;
+            }
+            // A file's own name is one too, as a module's or a binary's.
+            let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
+            let mark = match ext {
+                "rs" => "//",
+                "c" | "cc" | "h" | "js" | "mjs" => "//",
+                "sh" | "toml" | "yml" | "py" => "#",
+                _ => continue,
+            };
+            out.insert(stem.to_string());
+            let mut text = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned();
+            if p.ends_with("tests/source.rs") {
+                let own = text
+                    .find(&format!("// ---- {OWN} "))
+                    .expect("this part begins");
+                text.truncate(own);
+            }
+            for l in text.lines() {
+                let l = l.trim_start();
+                let code = if ext == "rs" {
+                    l.split(" // ").next().unwrap_or("")
+                } else {
+                    l
+                };
+                if !l.starts_with(mark) && !l.starts_with("* ") {
+                    let code: Vec<char> = code.chars().collect();
+                    out.extend(words(&code).into_iter().map(|(_, w)| w));
+                }
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for d in [
+        "src", "tests", "bench", "examples", "fuzz", "scripts", "ships", "supdev", "web",
+    ] {
+        walk(&root.join(d), &mut out);
+    }
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let manifest: Vec<char> = manifest.chars().collect();
+    out.extend(words(&manifest).into_iter().map(|(_, w)| w));
+    out
+}
+
+/// The names between backticks in the doc comments of `text`, each with the
+/// line its comment begins at: an identifier or a path of them, with a call's
+/// parentheses or a macro's mark or neither. An example's code is no name.
+fn doc_names(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let (mut doc, mut from, mut fenced) = (String::new(), 0, false);
+    for (n, l) in text.lines().chain([""]).enumerate() {
+        let l = l.trim_start();
+        let Some(t) = l.strip_prefix("///").or_else(|| l.strip_prefix("//!")) else {
+            for q in doc.split('`').skip(1).step_by(2) {
+                let q = q.split_whitespace().collect::<Vec<_>>().join(" ");
+                let bare = q.strip_suffix("()").or(q.strip_suffix('!')).unwrap_or(&q);
+                let named = bare.split("::").all(|p| {
+                    p.chars().all(is_word) && p.chars().next().is_some_and(|c| !c.is_numeric())
+                });
+                // A commit's id is a name of no code.
+                let id = bare.len() > 6
+                    && bare.chars().all(|c| c.is_ascii_hexdigit())
+                    && bare.chars().any(|c| c.is_ascii_digit());
+                if named && !id {
+                    out.push((from, bare.to_string()));
+                }
+            }
+            doc.clear();
+            continue;
+        };
+        if doc.is_empty() {
+            (from, fenced) = (n + 1, false);
+        }
+        if t.trim_start().starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced {
+            doc.push_str(t);
+        }
+        doc.push('\n');
+    }
+    out
+}
+
+/// Every name the doc comments of `src` give is in `code` or in `elsewhere`,
+/// each part of a path; and `elsewhere` holds none that needs no place there.
+fn check_doc_names(
+    src: &BTreeMap<String, String>,
+    code: &BTreeSet<String>,
+    elsewhere: &[&str],
+) -> Result<(), String> {
+    let (mut bad, mut used, mut read) = (Vec::new(), BTreeSet::new(), 0);
+    for (file, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
+        for (line, name) in doc_names(text) {
+            read += 1;
+            for part in name.split("::").filter(|p| !code.contains(*p)) {
+                match elsewhere.iter().find(|e| **e == part) {
+                    Some(e) => drop(used.insert(*e)),
+                    None => bad.push(format!(
+                        "{file}: the doc comment at line {line} names `{name}`, and no code has \
+                         `{part}`: name what the code has, or list another system's name in \
+                         NAMED_ELSEWHERE"
+                    )),
+                }
+            }
+        }
+    }
+    for e in elsewhere.iter().filter(|e| !used.contains(*e)) {
+        bad.push(format!(
+            "NAMED_ELSEWHERE lists `{e}`, which no doc comment gives or the code has"
+        ));
+    }
+    if read < 1_000 {
+        bad.push(format!("{read} names read: the doc comments were not"));
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad.join("\n"))
+    }
+}
+
+#[test]
+fn a_doc_comment_names_what_the_code_has() {
+    let root = root();
+    let (src, code) = (source_files(&root), code_words(&root));
+    if let Err(e) = check_doc_names(&src, &code, NAMED_ELSEWHERE) {
+        panic!("the names doc comments give:\n{e}");
+    }
+    // Red where a comment names what nothing has, a path's last part or its
+    // first, across a line's end or not; where the list holds what it need
+    // not; and not for a commit's id or an example's code.
+    let with = |doc: &str| {
+        let mut src = src.clone();
+        src.get_mut("src/index.rs").unwrap().push_str(doc);
+        check_doc_names(&src, &code, NAMED_ELSEWHERE)
+    };
+    for (doc, part) in [
+        ("\n/// See `nothing_has_this()`.\n", "nothing_has_this"),
+        ("\n/// See `Db::nothing_has_this`.\n", "nothing_has_this"),
+        ("\n/// See `NothingHasThis::commit`.\n", "NothingHasThis"),
+        (
+            "\n/// See `Blob` and\n/// `nothing_has_that!`.\n",
+            "nothing_has_that",
+        ),
+    ] {
+        let e = with(doc).expect_err(doc);
+        assert!(e.contains(&format!("no code has `{part}`")), "{e}");
+        assert_eq!(e.lines().count(), 1, "{e}");
+    }
+    for doc in [
+        "\n/// At `0f1e2d3c`, and `a + nothing_adds_this`.\n",
+        "\n/// ```\n/// let s = `nothing_has_this`;\n/// ```\n",
+        "\n// See `nothing_has_this`.\n",
+    ] {
+        assert_eq!(with(doc), Ok(()), "{doc}");
+    }
+    let mut more = NAMED_ELSEWHERE.to_vec();
+    more.push("commit");
+    let e = check_doc_names(&src, &code, &more).unwrap_err();
+    assert!(e.contains("NAMED_ELSEWHERE lists `commit`"), "{e}");
+}
