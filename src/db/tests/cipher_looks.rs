@@ -1382,49 +1382,41 @@ fn a_look_rests_in_a_handles_outermost_read_and_in_no_read_inside_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The chunks decrypted between one hold's beginning and the next's on a
-/// thread that watches them (`held_anew`).
+/// The chunks a thread decrypts between one hold's beginning and the
+/// next's, where it watches them (`held_anew`): its own (`filled_here`),
+/// since the segment work may be reading beside it for a form it builds.
+#[derive(Clone, Copy)]
 struct Watched {
-    shared: std::sync::Arc<Shared>,
     since: u64,
     most: u64,
     holds: u64,
 }
 
-impl Watched {
-    fn fills(&self) -> u64 {
-        self.shared.pager.as_ref().unwrap().counts().fills
-    }
-}
-
 std::thread_local! {
-    static WATCHED: std::cell::RefCell<Option<Watched>> = const { std::cell::RefCell::new(None) };
+    static WATCHED: std::cell::Cell<Option<Watched>> = const { std::cell::Cell::new(None) };
 }
 
 /// This thread's slot holds what it is lent from here and nothing from
 /// before (`Readers::page_pin_at`).
 pub(super) fn held_anew() {
-    WATCHED.with_borrow_mut(|w| {
-        if let Some(w) = w {
-            let now = w.fills();
-            w.most = w.most.max(now - w.since);
-            w.since = now;
-            w.holds += 1;
-        }
-    });
+    if let Some(w) = WATCHED.get() {
+        let now = pager::filled_here();
+        WATCHED.set(Some(Watched {
+            since: now,
+            most: w.most.max(now - w.since),
+            holds: w.holds + 1,
+        }));
+    }
 }
 
-/// The most chunks `walk` had decrypted under one hold, those after its last
-/// included, and the holds it began. No other thread reads the store.
-fn most_under_a_hold(db: &Db, walk: impl FnOnce()) -> (u64, u64) {
-    let mut w = Watched {
-        shared: db.shared.clone(),
-        since: 0,
+/// The most chunks `walk` decrypted under one hold, those after its last
+/// included, and the holds it began.
+fn most_under_a_hold(walk: impl FnOnce()) -> (u64, u64) {
+    WATCHED.set(Some(Watched {
+        since: pager::filled_here(),
         most: 0,
         holds: 0,
-    };
-    w.since = w.fills();
-    WATCHED.set(Some(w));
+    }));
     walk();
     held_anew();
     let w = WATCHED.take().unwrap();
@@ -1436,7 +1428,7 @@ fn most_under_a_hold(db: &Db, walk: impl FnOnce()) -> (u64, u64) {
 /// landing makes it: the keys of the partition at its blocks' starts, the
 /// keys of a piece that tie with one, and of the heads between two starts a
 /// stride. What it answers is where each block's first key falls in the piece.
-/// Read by what is decrypted under one hold: what the cache holds beside it
+/// Read by what the walk decrypts under one hold: what the cache holds beside it
 /// is the evictor's to give back, whom a writer that has rested its share
 /// waits for no longer (`Reader::bounds_rest`).
 #[test]
@@ -1469,6 +1461,9 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
             seal_bytes: 256 << 20,
             partition_bytes: Some(256 << 20),
             l0_trigger: 100,
+            // No second form: a pass that builds one reads the store beside
+            // the walk, and the form stays in the cache that is to be empty.
+            zpages: ZPages::Off,
             ..Options::default()
         };
         let mut db = Db::create(&dir, o.clone()).unwrap();
@@ -1516,7 +1511,7 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
         };
         let before = pager.counts().fills;
         let last = key(2 * KEYS - 4);
-        let step = most_under_a_hold(&db, || {
+        let step = most_under_a_hold(|| {
             let at = advance_piece(p, 0, &last, &db.r);
             assert_eq!(at, p.blob.keys() - 2, "{what}");
         });
@@ -1527,7 +1522,7 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
         }
         held("a step", step);
         let walks = AtomicU64::new(0);
-        let walk = most_under_a_hold(&db, || {
+        let walk = most_under_a_hold(|| {
             bound_pieces_of(&segs, None, db.r.bounds_by_heads(), &walks, &db.r).unwrap();
         });
         assert_eq!(walks.load(AtomicOrdering::Relaxed), 1, "{what}");
@@ -1536,9 +1531,34 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
             assert_eq!(i as usize, b * CACHE_BLOCK, "{what}: block {b}");
         }
         held("the walk", walk);
+        // Of a crowded cache whose evictor does not come, the rest that gives
+        // the fill up is a rest too: the key after it is under a hold of its
+        // own.
+        db.r.unlent(|| pager.hold_evictor(true));
+        for r in 0..KEYS as usize {
+            if pager.crowded() {
+                break;
+            }
+            seg.raw().key_at(r).unwrap();
+        }
+        assert!(pager.crowded(), "{what}: premise: crowded");
+        SAID_RESTS.set(Some(SaidRests {
+            work: [std::time::Duration::ZERO; 2],
+            rest: std::time::Duration::from_secs(1),
+            made: 0,
+        }));
+        for rest in 0..3 {
+            if !db.r.abandon_pending() {
+                let (_, holds) = most_under_a_hold(|| db.r.bounds_rest());
+                assert!(holds > 0, "{what}: rest {rest} began no hold");
+            }
+        }
+        SAID_RESTS.set(None);
+        pager.hold_evictor(false);
+        assert!(db.r.abandon_pending(), "{what}: premise: given up");
         db.r.fs().abandoned.set(db.shared.scans_all());
         assert!(db.r.abandon_pending(), "premise: a fill given up");
-        let again = most_under_a_hold(&db, || {
+        let again = most_under_a_hold(|| {
             let key_at = |r, out: &mut Vec<u8>| raw_key_into(seg, r, out);
             let again = piece_bounds_rested(seg, p, db.r.bounds_by_heads(), &db.r, &key_at);
             assert_eq!(again.unwrap(), *at, "{what}");

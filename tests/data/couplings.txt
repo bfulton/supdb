@@ -600,11 +600,14 @@ src/db.rs	Maint::merge_failed	unlent/unlend	code	1	S1	file work under no pin: pi
 src/db.rs	Reader::snap_ahead	pager	code	1	stays	a scan puts its cursor down before the bounds a build walks where the store has a cache
 src/db.rs	Reader::unpinned	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	a_copy_is_made_under_a_new_name_alone	vault::copy_synced	test	2	stays	a checkpoint's copy is made under a new name alone: the test calls the door's copy
-src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	cipher	test	3	stays	cipher_looks: what the walk of a table's bounds reads under one hold, by the chunks the cache decrypts
-src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	crypt	test	2	stays	cipher_looks: what the walk of a table's bounds reads under one hold, by the chunks the cache decrypts
-src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	pager	test	5	stays	cipher_looks: what the walk of a table's bounds reads under one hold, by the chunks the cache decrypts
-src/db.rs	Watched::fills	pager	test	1	stays	cipher_looks: the chunks the cache has decrypted, read at each hold's beginning on the thread that watches them
-src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	vault::tests	test	1	stays	cipher_looks: what the walk of a table's bounds reads under one hold, by the chunks the cache decrypts
+src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	cipher	test	3	stays	cipher_looks: what the walk of a table's bounds reads under one hold, by the chunks its thread decrypts
+src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	crypt	test	2	stays	cipher_looks: what the walk of a table's bounds reads under one hold, by the chunks its thread decrypts
+src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	pager	test	9	stays	cipher_looks: what the walk of a table's bounds reads under one hold, by the chunks its thread decrypts, and the rest that gives a fill up beside an evictor a test holds
+src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	unlent/unlend	test	1	stays	cipher_looks: the evictor held by a test that gives up what it was lent first
+src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	vault/pager method	test	2	stays	cipher_looks: the cache crowded, by its own word
+src/db.rs	held_anew	pager	test	1	stays	cipher_looks: the chunks a thread has decrypted, read at each hold's beginning on the thread that watches them
+src/db.rs	most_under_a_hold	pager	test	1	stays	cipher_looks: the chunks a thread has decrypted, read where a test begins to watch
+src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	vault::tests	test	1	stays	cipher_looks: what the walk of a table's bounds reads under one hold, by the chunks its thread decrypts
 src/db.rs	Reader::enter_writer	cipher	test	1	stays	the start of an operation of the writer's counts for a test how many of them are nested
 src/db.rs	Readers::page_pin_at	cipher	test	1	stays	cipher_looks: a hold's beginning told to the test that counts what is decrypted under one
 src/db.rs	a_read_that_outlives_the_cursor_it_began_beside_settles_the_handles_move	cipher	test	1	stays	cipher_looks: the same calls are read in the clear and under a cipher

@@ -729,10 +729,8 @@ impl Reader {
         } else if self.depth_plain() >= WRITER_OP {
             // Given up already, the walk goes on to its end, holding
             // nothing between two keys and waiting at none.
-            if self.abandon_pending() {
+            if self.abandon_pending() || self.writer_rest() {
                 let _ = self.build_rest_unless(|| true);
-            } else {
-                let _ = self.writer_rest();
             }
         } else if self.outermost() && self.slot.or(self.pin_slot).is_some() {
             self.read_rest();
