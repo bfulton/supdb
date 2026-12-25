@@ -23,6 +23,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use supdb_bench::run as suite;
+
 fn bench() -> Command {
     Command::new(env!("CARGO_BIN_EXE_bench"))
 }
@@ -135,6 +137,92 @@ fn counts(row: &serde_json::Value) -> BTreeMap<(String, String, String), usize> 
         .collect()
 }
 
+/// What a row holds of updates offered at a rate, and of an arm that did not
+/// hold the rate too.
+const AT_ANY_RATE: [&str; 4] = ["ops", "rewrites", "secs", "updates_per_s"];
+/// And what it holds of an arm that held it alone.
+const AT_A_RATE_HELD: [&str; 9] = [
+    "commit_p999_us",
+    "commit_p99_us",
+    "commits",
+    "device_bytes_per_byte",
+    "p50_us",
+    "p999_us",
+    "p99_us",
+    "reads",
+    "reads_per_s",
+];
+
+/// Counts into `mine`, the counts of `row`, the reps the row says it is
+/// without at a rate its arm did not hold (`Row::left_out`), which is the
+/// machine's to say, for every cell of `mine` or of `other`. A rep missing
+/// with no word stays missing.
+fn count_unheld(
+    mine: &mut BTreeMap<(String, String, String), usize>,
+    row: &serde_json::Value,
+    other: &BTreeMap<(String, String, String), usize>,
+) {
+    // A row that is without nothing has no such list.
+    let said = row["left_out"].as_array().map_or(&[][..], Vec::as_slice);
+    let cells: std::collections::BTreeSet<_> = mine.keys().chain(other.keys()).cloned().collect();
+    for cell in cells {
+        let (workload, arm, quantity) = &cell;
+        if suite::offered_rate(workload).is_none() || AT_ANY_RATE.contains(&quantity.as_str()) {
+            continue;
+        }
+        assert!(
+            AT_A_RATE_HELD.contains(&quantity.as_str()),
+            "{cell:?}: held at any rate, or at a rate held alone?"
+        );
+        let start = format!("{workload} reads, tails and bytes read at ");
+        let unheld = said.iter().filter(|l| {
+            l[0].as_str() == Some(arm) && l[1].as_str().unwrap().starts_with(start.as_str())
+        });
+        let n = unheld.count();
+        if n > 0 {
+            *mine.entry(cell).or_default() += n;
+        }
+    }
+}
+
+/// `count_unheld` over a rep the row accounts for, and over one it does not.
+#[test]
+fn a_rep_missing_at_a_rate_is_counted_by_the_rows_word_alone() {
+    let of = |w: &str, q: &str| (w.to_string(), "supdb".to_string(), q.to_string());
+    let (tail, made) = (
+        of("beside-100k", "p99_us"),
+        of("beside-100k", "updates_per_s"),
+    );
+    let whole = BTreeMap::from([
+        (tail.clone(), 2),
+        (made.clone(), 2),
+        (of("beside-10k", "p99_us"), 2),
+    ]);
+    let word = |rep| {
+        let cell = format!("beside-100k reads, tails and bytes read at 10000, rep {rep}: it took");
+        serde_json::json!(["supdb", cell])
+    };
+    let after = |tails: usize, said: Vec<serde_json::Value>| {
+        let mut short = whole.clone();
+        short.insert(tail.clone(), tails);
+        short.retain(|_, n| *n > 0);
+        count_unheld(&mut short, &serde_json::json!({ "left_out": said }), &whole);
+        short
+    };
+    assert_eq!(after(1, vec![word(2)]), whole);
+    assert_eq!(after(0, vec![word(1), word(2)]), whole);
+    assert_eq!(
+        after(1, vec![])[&tail],
+        1,
+        "no word, and the rep is missing"
+    );
+    assert_eq!(after(0, vec![word(1)])[&tail], 1);
+    let mut none = whole.clone();
+    none.insert(tail.clone(), 1);
+    count_unheld(&mut none, &serde_json::json!({}), &whole);
+    assert_eq!(none[&tail], 1, "a row with no list says nothing");
+}
+
 /// The one ledger under `out/inflight`.
 fn ledger_in(out: &Path) -> PathBuf {
     let dir = out.join("inflight");
@@ -226,6 +314,8 @@ fn a_run_cut_between_reps_is_taken_up_at_the_next_and_composes_the_row() {
     for of in [&mut a, &mut b] {
         of.retain(|k, n| k.0 != "snapshot-hold" || *n > 2);
     }
+    count_unheld(&mut a, &row, &b);
+    count_unheld(&mut b, &p, &a);
     assert_eq!(
         a.keys().collect::<Vec<_>>(),
         b.keys().collect::<Vec<_>>(),
