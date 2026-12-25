@@ -3801,8 +3801,9 @@ impl Db {
     /// noted loose (`LooseRun`) for the next sync by policy, and the
     /// frames that follow it start a file whose header says a run was
     /// left so (`wal_after_loose_run`): the open then ends the history at
-    /// the run's lost end. Not at a drain, which answers only once the
-    /// run's segment is durable and writes nothing meanwhile.
+    /// the run's lost end. Not at a drain, which answers only once the run
+    /// is durable, by its segment or by its own file, and writes nothing
+    /// meanwhile.
     pub(super) fn close_run(&mut self, d: Direct, table: std::sync::Arc<MemTable>) -> Result<()> {
         debug_assert_eq!(table.len(), d.committed, "a run closes between batches");
         // The landings' notes of the runs before this one: a store fed by
@@ -3815,8 +3816,9 @@ impl Db {
         // barrier that failed: either way a machine's crash may take the
         // run, and the next sync by policy owes it (`sync_wal`). A drain
         // owes it nothing while it succeeds, since it answers behind the
-        // run's durable landing; the run is kept aside for the one that
-        // fails (`drain_run`).
+        // run's durable landing, or once its own sync and barrier have made
+        // the run durable (`drain_run_covered`); the run is kept aside for
+        // the one that fails (`drain_run`).
         // A logged run is never loose: its commits are frames of the log,
         // which the next sync by policy covers, and its file is a memory
         // file until its envelope (`log_run`).
@@ -3908,6 +3910,15 @@ impl Db {
         // is a memory file, with no watch and nothing a sync makes
         // durable: it has no presync.
         let presync = (self.draining && !inline_readable && !logged).then(|| w.file_written());
+        // Whether that sync, with the barrier the run's name may owe, is all
+        // that keeps the drain from its early answer: the seal's phases are
+        // then the ask's to take (`SealJob::early_hint`). What the log may
+        // owe beside them is asked where the drain is answered
+        // (`Db::flush_drain`). A drain that finds a seal in flight or a
+        // segment in the store waits for its landings: it owes a merge or
+        // a promotion past them, which an early answer would leave undone.
+        let answers =
+            presync.is_some() && self.drain_early && first_partition && self.pays_beside();
         let limit = self.partition_limit();
         // A seal the close can name the store's first partition before
         // its finish, by an upper bound on the finished file's length,
@@ -4105,6 +4116,7 @@ impl Db {
                 let done = finish(w, &keys);
                 after(readable, done)
             };
+            self.hand_early = answers;
             self.hand_seal(job, table, wals, Some(retiring), presync.is_some())
         };
         if handed.is_ok() {
@@ -4136,6 +4148,10 @@ impl Db {
                     f.sync_data()
                 };
                 self.shared.drain_steps.stamp(14);
+                let r = r.and_then(|()| match answers {
+                    true => self.drain_run_covered(),
+                    false => Ok(()),
+                });
                 if let Err(e) = r {
                     self.shared.wedge(KEPT_SEAL, &e);
                     self.presync_failed = Some(e);
@@ -4150,6 +4166,37 @@ impl Db {
             return noted;
         }
         handed.map(|_| ())
+    }
+
+    /// The drain's own run, whose records' sync has just returned `Ok`: its
+    /// temp name put behind a directory barrier where none stands, and the
+    /// run no longer kept aside (`drain_run`), since every commit of it is
+    /// then as durable as a synced policy's run is at its close, and a seal
+    /// that fails after the drain's answer leaves it for the open to
+    /// recover. A failure the run's writer's helper stored is not asked for
+    /// here: the finish on the seal's thread joins the helper before the
+    /// segment is in place, which the early answer waits for. The run's head
+    /// does not say that its sync returned, as a loose run's that a sync by
+    /// policy covered does not: damage to its end before a slot names the
+    /// segment reads as an unsynced tail.
+    fn drain_run_covered(&mut self) -> Result<()> {
+        let Some(run) = self.drain_run.take() else {
+            return Ok(());
+        };
+        if run.named {
+            return Ok(());
+        }
+        // Listed for the barrier alone, which guards the names of the list
+        // where the directory's sync fails (`guard_names`).
+        self.loose_runs.push(run);
+        let barrier = self.dir_barrier();
+        let run = self.loose_runs.pop();
+        if barrier.is_err() {
+            self.drain_run = run;
+        } else {
+            SealCounts::add(&self.shared.seal_counts.run_names, 1);
+        }
+        barrier
     }
 
     /// A run that closed with a commit no sync had covered, or with its

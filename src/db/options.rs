@@ -2189,12 +2189,12 @@ pub struct Options {
     /// durable, and at ten thousand keys the shuffled load's drain read
     /// 6.5 ms, its seal 3.8 of it, where RocksDB's sync is an fdatasync of
     /// its log alone; the writer waits for the drain anyway, so the sync
-    /// it pays runs beside the seal's work. Not where the drain closed a
-    /// run of ordered ingest the policy left unsynced: the close presyncs
-    /// the run's records already, and its temp name
-    /// wants a barrier of the directory, which waits on the journal commit
-    /// the seal thread's own fsync forces and ended with the strict drain
-    /// it was to cut short. Nor where the drain's seal is not the store's
+    /// it pays runs beside the seal's work. A
+    /// drain that closed a run of ordered ingest the policy left unsynced
+    /// is answered so too, on the sync of the run's records its close makes
+    /// on that thread and, where the run's temp name stands behind none, a
+    /// barrier of the directory (`Db::drain_run_covered`): what a crash
+    /// leaves then is what it leaves of a synced policy's run. Not where the drain's seal is not the store's
     /// first partition: the pieces and merges beside it keep the drain
     /// strict whatever is synced, and at three hundred thousand keys,
     /// where the shuffled load seals before its drain, the sync paid beside

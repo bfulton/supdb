@@ -609,8 +609,8 @@ pub(super) struct SealJob {
     /// thread after the hand-over (off the inline upkeep): the job's fsync of the same description reports nothing
     /// of a failure the writer's sync met, so the segment work lands it
     /// readable as it comes and durable only from the writer's own ask
-    /// (`join_seal`), which follows the presync, whose failure stops the
-    /// queue first.
+    /// (`join_seal`, or `drain_early`, which leaves it to the loop), which
+    /// follows the presync, whose failure stops the queue first.
     pub(super) awaits_writer: bool,
     /// A drain answered once this seal's segments were in place
     /// (`Options::drain_answers_readable`), its landings left to
@@ -618,7 +618,8 @@ pub(super) struct SealJob {
     /// it (`Maint::stop`), as a strict drain's is before its answer.
     pub(super) early: bool,
     /// A drain's seal whose segments the writer puts in place before the
-    /// drain's request is sent (`Options::close_readable_inline`), with
+    /// drain's request is sent (`Options::close_readable_inline`), or whose
+    /// records' sync the writer makes before it (`awaits_writer`), with
     /// the request to ask its answer there: the loop leaves the seal's
     /// phases to the request (`Maint::drain_early`), where opened by the
     /// loop first they cost the drain the directory's fsync, 0.3 ms of a

@@ -857,9 +857,8 @@ fn a_runs_name_is_behind_a_barrier_before_its_commits_are_acknowledged() {
     db.crash();
     let _ = std::fs::remove_dir_all(&d);
 
-    // A store whose commits never sync owes the name to nothing: its
-    // flush is answered behind the landing, whose own directory barrier
-    // carries every name in it.
+    // A store whose commits never sync owes the name to its flush, which is
+    // answered on the run's own sync and that barrier, before the landing.
     let d = scratch("name-never");
     let mut db = Db::create(
         &d,
@@ -873,7 +872,8 @@ fn a_runs_name_is_behind_a_barrier_before_its_commits_are_acknowledged() {
         ordered_batch(&mut db, b);
     }
     db.flush().unwrap();
-    assert_eq!(db.seal_waits().run_names, 0);
+    let w = db.seal_waits();
+    assert_eq!((w.run_names, w.drains_early), (1, 1));
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -2167,9 +2167,14 @@ fn a_run_begun_over_something_unsynced_does_not_say_otherwise() {
     );
     let _ = std::fs::remove_dir_all(&d);
 
-    // A drain that fails at its landing, its run unsynced.
+    // A drain that fails at its landing, its run unsynced: one the run's
+    // own sync does not answer.
     let d = scratch("unchained-drain");
-    let mut db = Db::create(&d, buffered()).unwrap();
+    let opts = Options {
+        drain_syncs_beside: false,
+        ..buffered()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
     ordered_batch(&mut db, 0);
     ordered_batch(&mut db, 1);
     db.fail_next_landing();
@@ -2199,6 +2204,36 @@ fn a_run_begun_over_something_unsynced_does_not_say_otherwise() {
     let db = Db::open(&d, inline(buffered())).unwrap();
     assert!(holds(&db, 0), "the batch before the cut");
     assert!(!holds(&db, 1), "the cut took the second batch's end");
+    assert!(values(&db, &key(2 * BATCH)).is_empty(), "a refused commit");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A landing that fails after its flush was answered on the run's own sync:
+/// a settle, which waits for the landing, answers the failure, every call
+/// after it does, and the run, whose every commit the flush covered, is
+/// there after a crash.
+#[test]
+fn a_landing_that_fails_after_its_flush_was_answered_is_kept_and_loses_nothing() {
+    let d = scratch("answered-landing");
+    let mut db = Db::create(&d, buffered()).unwrap();
+    ordered_batch(&mut db, 0);
+    ordered_batch(&mut db, 1);
+    db.fail_next_landing();
+    db.flush().unwrap();
+    assert_eq!(db.seal_waits().drains_early, 1, "premise: answered early");
+    assert_eq!(db.runs_unsynced(), (None, 0), "the answer covered the run");
+    assert!(holds(&db, 0) && holds(&db, 1), "read beside the failure");
+    db.settle()
+        .expect_err("the landing failed and the settle answered Ok");
+    db.flush()
+        .expect_err("a flush after the failed landing answered Ok");
+    db.append(&key(2 * BATCH), &VALUE);
+    db.commit()
+        .expect_err("a commit after the failed landing answered Ok");
+    db.crash();
+    let db = Db::open(&d, inline(buffered())).unwrap();
+    assert!(holds(&db, 0) && holds(&db, 1), "the flush was answered Ok");
     assert!(values(&db, &key(2 * BATCH)).is_empty(), "a refused commit");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
