@@ -2681,20 +2681,36 @@ pub(super) struct RetireList<T> {
     /// `later-sweep`).
     pub(super) asks: crate::sync::AtomicU64,
     /// A pin that held every item the last sweep put back, by its slot and
-    /// its epoch, one that had no end (`Slot::upto`); `usize::MAX` as the
-    /// slot before any has. What is retired after is retired past it too,
-    /// so while it stands with no end there is nothing in the list to free,
-    /// but for an item it does not hold that came late to the list: that one
-    /// waits for the pin to go, whose holder sweeps. A sweep counted beside
-    /// another says none, since it has a part of the list. A sweep that
-    /// finds the pin standing (`PinTable::stands`) leaves the list as it is:
-    /// read whole at every operation's end, a list a long read holds cost
-    /// each operation what every publish since the read began had left in
-    /// it. Two words, which
-    /// two sweeps may write one of each: whatever they name stands with no
-    /// end when it is believed.
+    /// its epoch; `usize::MAX` as the slot where there was no one such pin.
+    /// A sweep that finds it standing (`RetireList::kept_stands`)
+    /// leaves the list as it is: read whole at every operation's end, a list
+    /// a long read holds cost each operation what every publish since the
+    /// read began had left in it. A sweep counted beside another says none,
+    /// since it has a part of the list.
+    ///
+    /// `kept_born` is the end the pin has to have to be believed. For one
+    /// with no end (`Slot::upto`) that is `REACHED_OPEN`: what is retired
+    /// after is retired past it too, so while it stands so there is nothing
+    /// in the list to free, but for an item it does not hold that came late
+    /// to the list: that one waits for the pin to go, whose holder sweeps.
+    /// For one with an end it is the latest epoch an item kept was published
+    /// at, and says nothing of an item that has come since: `kept_len` is
+    /// how many the sweep put back, and the list is left while it is as
+    /// long. As many are the same ones: an item goes by a sweep, past the
+    /// pin that held it, or by `take_back`, which unsays the length.
+    ///
+    /// Words apart, which two sweeps may write some of each. Whatever pin
+    /// they name is asked for as it stands when it is believed; and two
+    /// sweeps that each have a part of the list each name a length short of
+    /// it, until the one counted first has read the list again.
+    ///
+    /// Where more pins than one keep it, `kept_len` alone is said, and a
+    /// sweep that finds as many, each held as it was, puts them back as it
+    /// took them (`RetireList::kept_apart`).
     pub(super) kept_by: crate::sync::AtomicUsize,
     pub(super) kept_past: crate::sync::AtomicU64,
+    pub(super) kept_born: crate::sync::AtomicU64,
+    pub(super) kept_len: crate::sync::AtomicUsize,
     /// Told of an item a sweep finds no pin holds but snapshots' with an
     /// end (`Pins::ended`): what a snapshot does not read of it is given up
     /// there (`RetireList::of_states`).
@@ -2882,6 +2898,8 @@ impl<T> RetireList<T> {
             asks: crate::sync::AtomicU64::new(0),
             kept_by: crate::sync::AtomicUsize::new(usize::MAX),
             kept_past: crate::sync::AtomicU64::new(0),
+            kept_born: crate::sync::AtomicU64::new(REACHED_OPEN),
+            kept_len: crate::sync::AtomicUsize::new(usize::MAX),
             #[cfg(feature = "testing")]
             taken_hold: std::sync::atomic::AtomicU8::new(0),
         }
@@ -2976,6 +2994,9 @@ impl<T> RetireList<T> {
             return None;
         }
         let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::SeqCst);
+        // With one gone and one come the list is as long and another list
+        // (`kept_len`).
+        self.kept_len.store(usize::MAX, AtomicOrdering::Relaxed);
         let mut found = None;
         while !p.is_null() {
             // SAFETY: taken off the list by the swap, so this call's alone.
@@ -3153,29 +3174,38 @@ impl<T> RetireList<T> {
     /// tag of the items no such pin holds, so it can answer without one
     /// when a pin with no end is below that tag (`Readers::pins_for`).
     ///
-    /// A list whose every item one pin with no end holds is not taken while
-    /// that pin stands (`kept_by`). Asked after this sweep is counted, as
+    /// A list whose every item one pin holds is not taken while that pin
+    /// stands (`kept_by`). Asked after this sweep is counted, as
     /// the pins are read after it: of two leaves that each read the other's
     /// pin standing, the one counted later reads the other's unpin.
     pub(super) fn sweep(&self, pins: &impl PinTable) {
         self.sweep_taking(pins, |_| false, false);
     }
 
-    /// Whether the pin the last sweep kept everything by stands still, with
-    /// no end (`kept_by`).
+    /// Whether the pin the last sweep kept everything by stands still, and
+    /// holds the list as it is now (`kept_by`).
     #[inline]
     pub(super) fn kept_stands(&self, pins: &impl PinTable) -> bool {
         let by = self.kept_by.load(AtomicOrdering::Relaxed);
-        by != usize::MAX
-            && pins.stands(
-                by,
-                self.kept_past.load(AtomicOrdering::Relaxed),
-                REACHED_OPEN,
-            )
+        if by == usize::MAX {
+            return false;
+        }
+        let born = self.kept_born.load(AtomicOrdering::Relaxed);
+        pins.stands(by, self.kept_past.load(AtomicOrdering::Relaxed), born)
+            && (born == REACHED_OPEN || self.kept_len.load(AtomicOrdering::Relaxed) == self.len())
     }
 
-    /// Whether the pin the last sweep kept everything by stands still, with
-    /// no end: nothing in the list is to be freed (`kept_by`), and what it
+    /// Whether `took` items, each held as the last sweep left it, are what
+    /// that sweep put back and weigh nothing: read again they say what it
+    /// said, and go back as they came. Asked where no one pin answers for
+    /// them (`kept_by`), so of what several keep between them.
+    #[inline]
+    fn kept_apart(&self, took: usize) -> bool {
+        self.kept_len.load(AtomicOrdering::Relaxed) == took && self.waiting() == 0
+    }
+
+    /// Whether the pin the last sweep kept everything by stands still:
+    /// nothing in the list is to be freed (`kept_by`), and what it
     /// weighs is said as a sweep that read it would. A sweep a
     /// test is to hold with the list taken takes it.
     fn all_held(&self, pins: &impl PinTable) -> bool {
@@ -3260,7 +3290,7 @@ impl<T> RetireList<T> {
                 return true;
             }
             let mut lowest = u64::MAX;
-            let mut q = p;
+            let (mut q, mut end, mut took) = (p, p, 0);
             while !q.is_null() {
                 #[cfg(test)]
                 SWEPT_READ.with(|n| n.set(n.get() + 1));
@@ -3271,6 +3301,7 @@ impl<T> RetireList<T> {
                 if !n.stood {
                     lowest = lowest.min(n.epoch);
                 }
+                (end, took) = (q, took + 1);
                 q = n.next;
             }
             let found = (lowest != u64::MAX).then(|| pins.pins_for(lowest));
@@ -3279,6 +3310,15 @@ impl<T> RetireList<T> {
             }
             #[cfg(feature = "testing")]
             self.taken_held();
+            if found.is_none() && !asked && self.kept_apart(took) {
+                self.splice(p, end);
+                let now = self.asks.load(AtomicOrdering::SeqCst);
+                if now == said {
+                    return false;
+                }
+                said = now;
+                continue;
+            }
             let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
             let (mut gone, mut freed) = (std::ptr::null_mut(), 0);
             let (mut kept, mut held) = (0, false);
@@ -3295,6 +3335,9 @@ impl<T> RetireList<T> {
             // epoch that has no end, with the pin asked of last.
             let (mut low, mut open) = (u64::MAX, (usize::MAX, u64::MAX));
             let mut asked_of = open;
+            // And how often the pin was another than the item's before, and
+            // the latest birth.
+            let (mut pins_met, mut top) = (0, 0);
             while !p.is_null() {
                 // SAFETY: taken off the list by the swap, so this sweep's
                 // alone.
@@ -3325,8 +3368,10 @@ impl<T> RetireList<T> {
                             others += (self.weight)(&n._item);
                         }
                         low = low.min(n.epoch);
+                        top = top.max(n.born);
                         if by != asked_of {
                             asked_of = by;
+                            pins_met += 1;
                             if by.1 < open.1 && pins.stands(by.0, by.1, REACHED_OPEN) {
                                 open = by;
                             }
@@ -3359,15 +3404,20 @@ impl<T> RetireList<T> {
             if first.is_null() {
                 return held;
             }
-            if open.1 < low {
-                // Of what this sweep took, which is the list only where no
-                // other sweep has a part of it: else none is said, and the
-                // next one asked for reads the list.
-                let alone = self.asks.load(AtomicOrdering::Relaxed) == said;
-                let by = if alone { open.0 } else { usize::MAX };
-                self.kept_by.store(by, AtomicOrdering::Relaxed);
-                self.kept_past.store(open.1, AtomicOrdering::Relaxed);
-            }
+            // Of what this sweep took, which is the list only where no other
+            // sweep has a part of it: else none is said, and the next one
+            // asked for reads the list.
+            let alone = self.asks.load(AtomicOrdering::Relaxed) == said;
+            let (by, born) = match () {
+                () if alone && open.1 < low => (open, REACHED_OPEN),
+                () if alone && pins_met == 1 => (asked_of, top),
+                () => ((usize::MAX, 0), 0),
+            };
+            let kept = if alone { kept } else { usize::MAX };
+            self.kept_by.store(by.0, AtomicOrdering::Relaxed);
+            self.kept_past.store(by.1, AtomicOrdering::Relaxed);
+            self.kept_born.store(born, AtomicOrdering::Relaxed);
+            self.kept_len.store(kept, AtomicOrdering::Relaxed);
             self.splice(first, last);
             // Another sweep counted since this one's count found the list
             // in these hands, or came after the put back and has it now:
