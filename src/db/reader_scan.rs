@@ -637,7 +637,9 @@ impl Reader {
                             // Of an index that is its segment's: one forged
                             // under a good checksum may begin a scan anywhere.
                             debug_assert!(
-                                i == blk.lower_bound(cursor) || seg.raw().seek(cursor) != rank,
+                                cfg!(supdb_guided)
+                                    || i == blk.lower_bound(cursor)
+                                    || seg.raw().seek(cursor) != rank,
                                 "a copy's identity start disagrees with its search"
                             );
                             i
@@ -726,6 +728,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn holders_of(&self, key: &[u8]) -> [bool; 3] {
+        self.await_landing();
         let _e = self.entered();
         let unsealed = self.mem().slot_of(key, usize::MAX).is_some()
             || self
@@ -749,9 +752,15 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn debug_key(&self, key: &[u8]) -> String {
+        self.await_landing();
         use std::fmt::Write as _;
-        let _e = self.entered();
+        let entered = self.entered_home();
+        // A read of the store's files as any: under a cipher a handle with a
+        // snapshot holds the cache for one from here.
+        self.zcensus_begin(false);
         let mut out = String::new();
+        let held = self.slot.is_some() && !self.shared.readers.page_is_idle_at(self.own());
+        let _ = write!(out, "cache held {held}; ");
         let mem = self.mem();
         let live = mem.slot_of(key, usize::MAX);
         let live_bound = mem.slot_of(key, self.len_bound.get());
@@ -904,6 +913,8 @@ impl Reader {
                 self.forms_bound()
             );
         }
+        // The sources are asked for of a store that failed, too.
+        let _ = entered.finish(Ok(()));
         out
     }
 
@@ -1052,6 +1063,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn raw_mapped_share(&self) -> Option<(f64, f64)> {
+        self.await_landing();
         let _e = self.entered();
         let (mut recs_at, mut recs_of) = (0f64, 0f64);
         let (mut ord_at, mut ord_of) = (0f64, 0f64);
@@ -1106,7 +1118,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn build_kinds(&self) -> ([u64; 4], u64, u64) {
-        let _e = self.entered();
+        let _e = self.entered_home();
         let fs = self.fs();
         (fs.built_kinds.get(), fs.recopies.get(), fs.sheds.get())
     }
@@ -1124,14 +1136,14 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forms_tables_complete(&self) -> bool {
-        let _e = self.entered();
+        let _e = self.entered_home();
         self.fs().tables_complete.get()
     }
 
     /// The bytes this handle's block cache holds in the blocks it has built,
     /// which its budget (`Options::scan_cache_bytes`) is of.
     pub fn block_cache_bytes(&self) -> usize {
-        let _e = self.entered();
+        let _e = self.entered_home();
         self.fs().cache_bytes.get()
     }
 
@@ -1209,7 +1221,8 @@ impl Reader {
     /// as the census does, so it is read where a pass is not timed, or
     /// where the pass it precedes is a probe's.
     pub fn forms_by_partition(&self) -> Vec<String> {
-        let _e = self.entered();
+        self.await_landing();
+        let _e = self.entered_home();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
         let fs = self.fs();
@@ -1261,7 +1274,7 @@ impl Reader {
         &self,
         handed: &[std::sync::Arc<MemTable>],
     ) -> Vec<(String, u64)> {
-        let _e = self.entered();
+        let _e = self.entered_home();
         let st = self.state();
         let fs = self.fs();
         let mut seen = CensusSeen::default();
@@ -1464,6 +1477,11 @@ impl Reader {
         // and the ones the tables keep, each counted once.
         let mut snaps = [[0u64; 6]; 4];
         if let Some((_, s)) = fs.scan_keys.borrow().as_ref() {
+            if seen.snaps.insert(std::sync::Arc::as_ptr(s) as usize) {
+                s.census(&mut seen, &mut snaps[0]);
+            }
+        }
+        if let Some((_, s)) = fs.nested_keys.borrow().as_ref() {
             if seen.snaps.insert(std::sync::Arc::as_ptr(s) as usize) {
                 s.census(&mut seen, &mut snaps[0]);
             }
@@ -1774,9 +1792,7 @@ impl Reader {
                         // not resolve. The seek above would have widened
                         // past it; the walk cannot, and saying nothing
                         // would drop every key after it.
-                        return Err(err(
-                            "segment scan: a partition's walk stopped short of its key count",
-                        ));
+                        return Err(seg.stopped_short());
                     }
                     seen += got;
                     rank += got;
@@ -2037,6 +2053,16 @@ impl Reader {
                 self.key.is_none() && self.rank >= self.seg.blob.keys()
             }
         }
+        impl Cur<'_> {
+            /// The failed read of the record it stands at, its segment named.
+            /// By the cursor, which the walk keeps, and not by the segment,
+            /// which a scan would have to keep beside it for a failure alone.
+            #[cold]
+            #[inline(never)]
+            fn failed(&self, e: crate::Error) -> std::io::Error {
+                self.seg.said("segment scan read", e)
+            }
+        }
         // The level-0 cursors. With every piece aligned to a partition
         // they are the pieces over the range the walk is in, seeked to
         // its start there and re-seeked when it crosses into the next
@@ -2246,15 +2272,15 @@ impl Reader {
                         over += 1;
                     }
                     if j + 1 >= start {
-                        match &read {
+                        let handed = match &read {
                             Some((at, exts, tail)) if *at == j => {
-                                c.seg.raw().read_exts(exts, tail, &mut emit)
+                                c.seg.raw().read_ranked(c.rank, exts, tail, &mut emit)
                             }
                             _ => c.seg.raw().values_at(c.rank, &mut emit),
+                        };
+                        if let Err(e) = handed {
+                            return Err(c.failed(e));
                         }
-                        .map_err(|e| {
-                            vault::context(std::io::Error::from(e), "segment scan read")
-                        })?;
                     }
                     c.rank += 1;
                     c.key = c.seg.raw().key_at(c.rank);
@@ -2313,7 +2339,7 @@ impl Reader {
         self.zcensus_begin(false);
         let st = self.state();
         let (segs, mem) = (&st.segs, &*st.mem);
-        let mem_empty = mem.is_empty();
+        let mem_empty = mem.holds_none();
         // One hash for every source and their first lines asked for
         // together, as the read takes them.
         let kw = Reader::table_word(st, mem_empty, key);
@@ -2419,8 +2445,10 @@ impl Reader {
 
     /// Keys held by the unsealed sources: the live memtable and, while a
     /// seal is in flight, the frozen one. A key in both counts twice, and a
-    /// key only a dropped batch wrote not at all.
+    /// key only a dropped batch wrote not at all. Waits for the segment of a
+    /// flush already answered (`Db::flush`).
     pub fn unsealed_keys(&self) -> usize {
+        self.await_landing();
         let _entered = self.entered();
         self.mem().entries_held()
             + self
@@ -2430,7 +2458,10 @@ impl Reader {
                 .sum::<usize>()
     }
 
+    /// The partitions and the level-0 pieces, once the segment of a flush
+    /// already answered is among them (`Db::flush`).
     pub fn levels(&self) -> (usize, usize) {
+        self.await_landing();
         let _entered = self.entered();
         (self.segs().len() - self.l0_len(), self.l0_len())
     }
@@ -2488,6 +2519,15 @@ impl Reader {
     #[doc(hidden)]
     pub fn seal_queue_stopped(&self) -> bool {
         self.shared.seal_wedged.load(AtomicOrdering::Acquire)
+    }
+
+    /// A test's: whether a fault set by `Db::fail_next_seal_sync` or
+    /// `Db::fail_next_seal_dir_sync` is still waiting for the sync it fails.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn seal_sync_fault_pending(&self) -> bool {
+        self.shared.fail_seal_sync.load(AtomicOrdering::Acquire)
+            || self.shared.fail_seal_dir_sync.load(AtomicOrdering::Acquire)
     }
 
     /// A test's: whether the presync's hold is armed (`hold_presync`),
@@ -2557,7 +2597,8 @@ impl Reader {
     }
 
     /// A test's: the seals waiting now at a hold of `Db::hold_seal_landing`,
-    /// each having written nothing. A handle's, and so the writer's: a test
+    /// each having written nothing, or of `Db::hold_seal_sync`, each with its
+    /// segments in place and unsynced. A handle's, and so the writer's: a test
     /// whose writer closes a run at the hold reads it from a thread beside
     /// it.
     #[cfg(feature = "testing")]
@@ -2626,6 +2667,7 @@ impl Reader {
             seal: sh.seal_wakers.counts(),
             room: sh.room_wakers.counts(),
             merge: sh.merge_wakers.counts(),
+            owed: sh.owed_wakers.counts(),
             z_finish: sh.z_finish_wakers.counts(),
             z_job: sh.z_job_wakers.counts(),
         }

@@ -321,7 +321,7 @@ src/db.rs	impl Db::fn z_retire	2	untested
 src/db.rs	impl Maint::fn answer	2	untested
 src/db.rs	impl Maint::fn idle_now	2	untested
 src/db.rs	impl Maint::fn key_check_step	2	untested
-src/db.rs	impl Maint::fn land_front	2	untested
+src/db.rs	impl Maint::fn land_front_whole	2	untested
 src/db.rs	impl Maint::fn plan_mark	2	untested
 src/db.rs	impl Maint::fn promotion_names	2	untested
 src/db.rs	impl Maint::fn run	2	untested
@@ -367,7 +367,6 @@ src/db.rs	impl SegmentWriter::fn say_synced	2	untested
 src/db.rs	impl SegmentWriter::fn set_run_start	2	untested
 src/db.rs	impl Shared::fn offer_spare	2	untested
 src/db.rs	impl State::fn carry_published	2	untested
-src/db.rs	impl SyncHelper::fn start	2	untested
 src/db.rs	impl Txn<'_>::fn is_empty	2	untested
 src/db.rs	impl Wal::fn durable_named	2	untested
 src/db.rs	impl Wal::fn open_append	2	untested
@@ -569,7 +568,7 @@ src/db.rs	impl SegmentWriter::fn resume_run	1	untested
 src/db.rs	impl SegmentWriter::fn retire_helper	1	race	0 by scripts/check.sh cover at b260e6fd0, 1 at 8dd4d4fbf, the function the same in both and no test taken away between: held at the larger until a test holds the state
 src/db.rs	impl SegmentWriter::fn set_deferred_keys	1	untested
 src/db.rs	impl SegmentWriter::fn set_merge_output	1	untested
-src/db.rs	impl SegmentWriter::fn walk_run	1	untested
+src/db.rs	impl SegmentWriter::fn walk_run_in	1	untested
 src/db.rs	impl SeqTo::fn load	1	untested
 src/db.rs	impl Shared::fn covered_retired	1	untested
 src/db.rs	impl Shared::fn note_retired	1	untested
@@ -579,7 +578,6 @@ src/db.rs	impl Slab<MemEntry>::fn peek_shared_head	1	untested
 src/db.rs	impl SnapArena::fn block	1	untested
 src/db.rs	impl Snapshot::fn advance	1	untested
 src/db.rs	impl Snapshot::fn run_visible	1	untested
-src/db.rs	impl SyncHelper::fn wait	1	untested
 src/db.rs	impl Undo::fn begin	1	untested
 src/db.rs	impl Wal::fn fail_injected	1	untested
 src/db.rs	impl Wal::fn place_here	1	untested

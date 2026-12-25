@@ -35,6 +35,13 @@ fn rows(n: usize, of: impl Fn(usize) -> Vec<usize>) -> Rows {
         .collect()
 }
 
+/// The segment finished and its file synced.
+fn finish(w: PieceWriter) -> Result<crate::ordindex::IndexBytes> {
+    let (file, ord) = w.finish_unsynced()?;
+    file.sync_all()?;
+    Ok(ord)
+}
+
 /// A segment's settings under which a small file does what a large one
 /// does at the defaults: pieces that reach the file, and the helper thread
 /// behind them.
@@ -59,11 +66,37 @@ fn write(w: &mut PieceWriter, rows: &Rows) -> Result<()> {
     Ok(())
 }
 
+/// Records a spread sync covered (`SegmentWriter::set_sync_every`) and a
+/// turn took back count as synced no more: what is written over them has yet
+/// to be.
+#[test]
+fn a_turn_counts_no_sync_of_what_it_took_back() {
+    let dir = fresh("held-part-synced");
+    let o = SegmentOptions {
+        sync_ahead: 0,
+        ..small()
+    };
+    let mut w = PieceWriter::create(&dir.join("s.sup"), &o, 8 << 10, 256).unwrap();
+    let rows = rows(1200, |i| vec![if i < 1000 { 100 } else { 2000 }]);
+    write(&mut w, &rows[..1000].to_vec()).unwrap();
+    let at = w.0.section_at;
+    assert!(w.0.out.synced > at, "premise: the records were synced");
+    // No sync of its own from here, to cover what the turn writes.
+    w.0.set_sync_every(0);
+    write(&mut w, &rows[1000..].to_vec()).unwrap();
+    assert_eq!(w.0.turns, 1, "premise");
+    assert!(w.0.out.synced <= at, "{} of {at}", w.0.out.synced);
+    finish(w).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What a writer of `rows` held at the most, how many times it went from
 /// one side to the other, and its file.
 fn written(path: &Path, o: &SegmentOptions, rows: &Rows, bounded: bool, lz4: bool) -> (usize, u64) {
     let mut w = PieceWriter::create(path, o, 0, 256).unwrap();
-    w.0.bounded = bounded;
+    if !bounded {
+        w.0.pending_blocks.holds = Holds::All;
+    }
     w.0.compress = lz4;
     let mut turns = 0u64;
     let mut was = None;
@@ -75,7 +108,7 @@ fn written(path: &Path, o: &SegmentOptions, rows: &Rows, bounded: bool, lz4: boo
         was = w.0.mode;
     }
     let held = w.0.held_most;
-    w.finish().unwrap();
+    finish(w).unwrap();
     (held, turns)
 }
 
@@ -295,11 +328,17 @@ fn a_writer_that_turns_writes_what_it_was_given_whatever_the_order() {
                 w.value(v);
             }
             w.end_with(i % 97 == 5).unwrap();
+            // A turn takes the file back: a spread sync covers none of what
+            // is written there after it.
+            assert!(
+                w.0.out.synced <= w.0.out.written,
+                "round {round}, key {i}: more is synced than was written"
+            );
             turned += u64::from(was.is_some() && was != w.0.mode);
             was = w.0.mode;
         }
         let (held, turns, twice) = (w.0.held_most, w.0.turns, w.0.rewritten);
-        w.finish().unwrap();
+        finish(w).unwrap();
         let (blocks, recs) = parts(&path);
         // A turn to the records doubles the blocks before it, and is paid
         // by those since.
@@ -346,7 +385,7 @@ fn a_turn_whose_write_fails_leaves_no_file_to_finish() {
         w.0.fail_next_write();
         let e = write(&mut w, &rows[at..at + 1].to_vec()).unwrap_err();
         assert!(!e.to_string().is_empty());
-        assert!(w.finish().is_err(), "a file with a hole in it finished");
+        assert!(finish(w).is_err(), "a file with a hole in it finished");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -391,7 +430,7 @@ fn a_turn_hears_the_helper_and_starts_another() {
             assert!(turned.is_err(), "{what}: the turn lost the failure");
             // No later sync says so again: the failure was told once.
             w.0.out.fail_helper = None;
-            assert!(w.finish().is_err(), "{what}: the file finished");
+            assert!(finish(w).is_err(), "{what}: the file finished");
             continue;
         }
         turned.unwrap();
@@ -401,7 +440,7 @@ fn a_turn_hears_the_helper_and_starts_another() {
         );
         let n = w.0.rec_offs.len();
         write(&mut w, &rows[n..].to_vec()).unwrap();
-        w.finish().unwrap();
+        finish(w).unwrap();
         read_by_all(&path, &rows, &what);
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -410,8 +449,8 @@ fn a_turn_hears_the_helper_and_starts_another() {
 /// The seal a flush is answered over before its sync has no helper, whose
 /// sync the finish would wait for, whichever part of it streams and whether
 /// the log owed a sync the flush paid beside it. The same seal has one where
-/// the flush waits for its sync, and where a `sync` hands it over and waits
-/// for nothing.
+/// the flush waits for its sync, or a checkpoint does, and where a `sync`
+/// hands it over and waits for nothing.
 #[test]
 fn a_flush_answered_unsynced_waits_for_no_helper() {
     let dir = fresh("held-part-flush");
@@ -446,15 +485,16 @@ fn a_flush_answered_unsynced_waits_for_no_helper() {
             adaptive_shape: true,
             ..ours()
         };
-        for (way, helper, flushes, of) in [
-            ("synced", false, true, ours()),
-            ("paid beside", false, true, owed()),
-            ("unowed", false, true, unowed),
-            ("strict", true, true, strict),
-            ("explicit", true, true, explicit),
-            ("unpaid", true, true, unpaid),
-            ("inline", true, true, inline),
-            ("handed", true, false, handed),
+        for (way, helper, of) in [
+            ("synced", false, ours()),
+            ("paid beside", false, owed()),
+            ("unowed", false, unowed),
+            ("strict", true, strict),
+            ("explicit", true, explicit),
+            ("unpaid", true, unpaid),
+            ("inline", true, inline),
+            ("checkpoint", true, ours()),
+            ("handed", true, handed),
         ] {
             let what = format!("{shape}, {way}");
             // Each writer that asks for a helper is refused it and counted,
@@ -468,7 +508,7 @@ fn a_flush_answered_unsynced_waits_for_no_helper() {
                 },
                 ..of
             };
-            let mut db = Db::create(&dir.join(&what), opts).unwrap();
+            let mut db = Db::create(dir.join(&what), opts).unwrap();
             // Out of key order, so that a hashed table takes them and no run.
             for (k, vals) in rows.iter().rev() {
                 for v in vals {
@@ -476,9 +516,10 @@ fn a_flush_answered_unsynced_waits_for_no_helper() {
                 }
             }
             db.commit().expect(&what);
-            let done = match flushes {
-                true => db.flush(),
-                false => db.sync(),
+            let done = match way {
+                "handed" => db.sync(),
+                "checkpoint" => db.checkpoint(dir.join(format!("{shape}-copy"))),
+                _ => db.flush(),
             }
             .and_then(|_| db.settle());
             done.expect(&what);
@@ -510,14 +551,14 @@ fn a_large_block_or_run_does_not_stand_to_the_output_end() {
     write(&mut w, &large).unwrap();
     assert_eq!(w.0.turns, 1, "to the records, once");
     assert!(w.0.held_most < 8 << 20, "held {}", w.0.held_most);
-    w.finish().unwrap();
+    finish(w).unwrap();
     read_by_all(&path, &large, "blocks of 4 MiB");
     let one = rows(3, |i| vec![if i == 1 { 8 << 20 } else { 100 }]);
     let mut w = PieceWriter::create(&path, &small(), 0, 256).unwrap();
     write(&mut w, &one).unwrap();
     let kept = w.0.raw.capacity() + w.0.run.capacity();
     assert!(kept < 1 << 20, "{kept} bytes of a run written");
-    w.finish().unwrap();
+    finish(w).unwrap();
     read_by_all(&path, &one, "a run of 8 MiB");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -547,7 +588,7 @@ fn a_section_started_with_no_helper_is_hashed_by_the_writer() {
     let whole = (w.0.out.own_at - w.0.out.own_from) >> flatindex::PIECE_SHIFT;
     assert!(whole >= 8, "pieces of the section: {whole}");
     assert_eq!(w.0.out.own_row.len() as u64, whole, "the writer's own row");
-    w.finish().unwrap();
+    finish(w).unwrap();
     read_by_all(&path, &rows, "a helper refused");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -601,7 +642,7 @@ fn a_turn_refuses_records_the_file_no_longer_holds() {
         assert_eq!(w.0.turns, 1, "{what}: premise: the writer turned");
         assert_eq!(turned.is_err(), lost, "{what}: {turned:?}");
         if lost {
-            assert!(w.finish().is_err(), "{what}: the file finished");
+            assert!(finish(w).is_err(), "{what}: the file finished");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -625,7 +666,7 @@ fn a_finish_refuses_a_piece_the_file_no_longer_holds() {
         let mut w = PieceWriter::create(&path, &o, 0, 256).unwrap();
         write(&mut w, &rows).unwrap();
         lose_a_page(&w, &path, lost, &what);
-        let ended = w.finish();
+        let ended = finish(w);
         assert_eq!(ended.is_err(), lost, "{what}: {:?}", ended.err());
         if let Err(e) = ended {
             assert!(e.to_string().contains("no longer holds"), "{what}: {e}");

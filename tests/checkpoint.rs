@@ -161,6 +161,41 @@ fn a_checkpoint_reads_what_the_store_read_at_the_call_and_is_a_store_of_its_own(
     }
 }
 
+/// A checkpoint opened beside its live store, which has every file of both
+/// mapped, copies none: each ordered index is the live store's file before
+/// the open and after it, and none is made again.
+#[test]
+fn a_checkpoint_opened_beside_its_store_shares_every_ordered_index_still() {
+    let (d, c) = dirs("shares-indexes");
+    let opts = common::files(small(true));
+    let mut db = a_store_with_everything(&d, opts.clone());
+    db.checkpoint(&c).unwrap();
+    let ords = |at: &Path| {
+        let mut v = Vec::new();
+        for e in std::fs::read_dir(at).unwrap() {
+            let e = e.unwrap();
+            let n = e.file_name().into_string().unwrap();
+            if n.starts_with("ord-") {
+                v.push((n, e.metadata().unwrap().ino()));
+            }
+        }
+        v.sort();
+        v
+    };
+    let linked = ords(&c);
+    let live = ords(&d);
+    assert!(linked.len() >= 2, "premise: {linked:?}");
+    assert!(linked.iter().all(|o| live.contains(o)), "{linked:?}");
+    let ck = Db::open(&c, opts).unwrap();
+    assert_eq!(dump(&ck), dump(&db));
+    assert_eq!(ck.ord_rebuilt(), 0);
+    assert_eq!(ords(&c), linked, "opened");
+    drop(ck);
+    assert_eq!(ords(&c), linked, "and closed");
+    drop(db);
+    let _ = std::fs::remove_dir_all(root_of(&d));
+}
+
 #[test]
 fn a_checkpoint_shares_its_segments_and_outlives_the_merges_that_retire_them() {
     let (d, c) = dirs("outlives");
@@ -667,4 +702,181 @@ fn a_checkpoint_is_durable_once_it_returns() {
     assert_eq!(dump(&ck), at_call);
     drop(ck);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A store of a thousand keys, appended and committed durably: in key
+/// order, which a run of ordered ingest takes, or out of it, which the
+/// table does.
+fn appended(d: &Path, opts: Options, step: u32) -> Db {
+    let mut db = Db::create(d, opts).unwrap();
+    for n in 0..1000 {
+        let i = n * step % 1000;
+        db.append(&key(i), format!("v{i}").as_bytes());
+    }
+    db.commit().unwrap();
+    db
+}
+
+/// A checkpoint's drain is whole where a flush's would be answered with its
+/// table still frozen and its segment's sync owed: made in the flush's
+/// place, and made after a flush answered so.
+#[test]
+fn a_checkpoint_of_a_store_whose_flush_is_answered_early_has_every_key() {
+    use supdb::SyncPolicy::{Always, EveryN};
+    for sync in [Always, EveryN(100)] {
+        for one_file in [false, true] {
+            for step in [1, 171] {
+                let tag = format!("early-{sync:?}-{one_file}-{step}");
+                let opts = || Options {
+                    sync,
+                    one_file,
+                    ..common::options()
+                };
+                let (beside, _) = dirs(&format!("{tag}-flush"));
+                let mut db = appended(&beside, opts(), step);
+                // A run with a commit no sync covered yet is owed one, and
+                // its drain is whole in any case. Held before its sync
+                // where the drain is answered early: a seal that ended
+                // before the drain asked leaves nothing to answer early.
+                let early = matches!(sync, Always) || step != 1;
+                db.hold_seal_sync(early);
+                let _release = db.release_seal_after(std::time::Duration::from_secs(30));
+                db.flush().unwrap();
+                let answered = db.seal_waits().drains_early;
+                assert_eq!(answered, u64::from(early), "{tag}: premise");
+                db.hold_seal_sync(false);
+                let dest = root_of(&beside).join("checkpoint");
+                let after = db.checkpoint(&dest);
+                assert!(after.is_ok(), "{tag}: after a flush: {after:?}");
+                let c = Db::open(&dest, opts()).unwrap();
+                assert_eq!(dump(&c), dump(&db), "{tag}: after a flush");
+                drop((c, db));
+
+                let (store, dest) = dirs(&tag);
+                let mut db = appended(&store, opts(), step);
+                let made = db.checkpoint(&dest);
+                assert!(made.is_ok(), "{tag}: {made:?}");
+                assert_eq!(db.seal_waits().drains_early, 0, "{tag}");
+                let c = Db::open(&dest, opts()).unwrap();
+                assert_eq!(dump(&c).len(), 1000, "{tag}");
+                assert_eq!(dump(&c), dump(&db), "{tag}");
+                drop((c, db));
+                std::fs::remove_dir_all(root_of(&store)).unwrap();
+                std::fs::remove_dir_all(root_of(&beside)).unwrap();
+            }
+        }
+    }
+}
+
+/// A checkpoint whose segment's sync fails answers that failure, as every
+/// call after it does, and makes nothing: where its own drain meets it, and
+/// where a flush before it was answered first.
+#[test]
+fn a_checkpoint_whose_seal_fails_its_sync_answers_the_failure() {
+    for flushed in [false, true] {
+        let (store, dest) = dirs(&format!("early-failed-{flushed}"));
+        let mut db = appended(&store, common::options(), 171);
+        if flushed {
+            db.hold_seal_sync(true);
+            let _release = db.release_seal_after(std::time::Duration::from_secs(30));
+            db.fail_next_seal_sync();
+            db.flush().unwrap();
+            assert_eq!(db.seal_waits().drains_early, 1, "premise");
+            db.hold_seal_sync(false);
+        } else {
+            db.fail_next_seal_sync();
+        }
+        let made = db.checkpoint(&dest).unwrap_err().to_string();
+        assert!(made.contains("a test failed this seal's fsync"), "{made}");
+        let again = db.commit().unwrap_err().to_string();
+        assert_eq!(made, again, "the kept failure");
+        assert!(!dest.exists(), "nothing at the checkpoint's path");
+        assert_eq!(std::fs::read_dir(root_of(&store)).unwrap().count(), 1);
+        assert_eq!(dump(&db).len(), 1000, "the table answers");
+        drop(db);
+        std::fs::remove_dir_all(root_of(&store)).unwrap();
+    }
+}
+
+/// A checkpoint's files are the checkpoint's own to the end: a run's temp
+/// name whose unlink never landed is a second name of the segment the run
+/// became, which a checkpoint shares by a link, and an open whose newest slot
+/// is damaged takes the slot before it, finds the run under that name and cuts
+/// it back to its last marker to finish it again. What it cuts is a copy where
+/// the file has another name.
+#[test]
+fn a_run_finished_again_by_an_open_leaves_a_checkpoints_segment_as_it_was() {
+    let (d, c) = dirs("run-again");
+    let opts = common::files(Options {
+        partition_on_flush: false,
+        flush_schedules: false,
+        drain_names_partition: false,
+        ..small(false)
+    });
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for i in 0..500u32 {
+        db.append(&key(i), b"run");
+    }
+    db.commit().unwrap();
+    let run = names_of(&d, "direct-")
+        .into_iter()
+        .max_by_key(|n| std::fs::metadata(d.join(n)).unwrap().len())
+        .expect("a run is open");
+    db.checkpoint(&c).unwrap();
+    let want = dump(&db);
+    db.close().unwrap();
+    let seg = seg_names(&d);
+    assert_eq!(seg.len(), 1, "premise: the run is one segment: {seg:?}");
+    assert!(!d.join(&run).exists(), "premise: its temp name went");
+    std::fs::hard_link(d.join(&seg[0]), d.join(&run)).unwrap();
+    let files = || -> Vec<(String, Vec<u8>)> {
+        names_of(&c, "")
+            .into_iter()
+            .map(|n| (n.clone(), std::fs::read(c.join(&n)).unwrap()))
+            .collect()
+    };
+    let shared = std::fs::metadata(c.join(&seg_names(&c)[0])).unwrap().ino();
+    assert_eq!(
+        shared,
+        std::fs::metadata(d.join(&run)).unwrap().ino(),
+        "premise: the checkpoint shares the run's file"
+    );
+    let before = files();
+    // The newest slot damaged, so that the open takes the birth slot.
+    let slot = names_of(&d, "manifest")
+        .into_iter()
+        .max_by_key(|n| {
+            let b = std::fs::read(d.join(n)).unwrap();
+            u64::from_le_bytes(b[9..17].try_into().unwrap())
+        })
+        .unwrap();
+    let mut b = std::fs::read(d.join(&slot)).unwrap();
+    b[25] ^= 0x5a;
+    std::fs::write(d.join(&slot), &b).unwrap();
+    let written = std::fs::metadata(c.join(&seg_names(&c)[0])).unwrap();
+    let written = (written.mtime(), written.mtime_nsec());
+
+    let db = Db::open(&d, opts.clone()).unwrap();
+    assert_eq!(dump(&db), want);
+    drop(db);
+    let now = std::fs::metadata(c.join(&seg_names(&c)[0])).unwrap();
+    assert_eq!(
+        (now.mtime(), now.mtime_nsec()),
+        written,
+        "the checkpoint's segment was written"
+    );
+    assert!(files() == before, "the checkpoint's files changed");
+    assert_eq!(dump(&Db::open(&c, opts).unwrap()), want);
+    let _ = std::fs::remove_dir_all(root_of(&d));
+}
+
+/// The names in `d` that begin with `with`.
+fn names_of(d: &Path, with: &str) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(d)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with(with))
+        .collect();
+    v.sort();
+    v
 }

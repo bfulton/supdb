@@ -1,7 +1,8 @@
 //! The atomics the engine's lock-free protocols are written against: the
 //! reader table's pins and epoch (`db::Readers`), the retire lists
-//! (`db::RetireList`), the state pointer's publish, and a shared table's
-//! stripes (`db::shared_lock`, `db::seq_begin`, `db::seq_kept`). Outside `cfg(loom)` these
+//! (`db::RetireList`), the state pointer's publish, a shared table's
+//! stripes (`db::shared_lock`, `db::seq_begin`, `db::seq_kept`), and the word
+//! the writer's upkeep is lent by (`db::Lend`). Outside `cfg(loom)` these
 //! are the standard library's types, re-exported, and nothing changes in
 //! what is compiled. Under `cfg(loom)` they are `loom`'s, so that the
 //! models in `db::loom_models` run the protocols' own code under the model
@@ -27,7 +28,9 @@
 #[cfg(not(all(loom, test)))]
 pub(crate) use std::hint::spin_loop;
 #[cfg(not(all(loom, test)))]
-pub(crate) use std::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU64, AtomicUsize};
+pub(crate) use std::sync::atomic::{
+    fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
+};
 
 #[cfg(all(loom, test))]
 pub(crate) use self::model::{
@@ -164,6 +167,16 @@ mod model {
                 }
                 pub(crate) fn fetch_sub(&self, v: $t, order: Ordering) -> $t {
                     let r = self.0.fetch_sub(v, order);
+                    after(order);
+                    r
+                }
+                pub(crate) fn fetch_or(&self, v: $t, order: Ordering) -> $t {
+                    let r = self.0.fetch_or(v, order);
+                    after(order);
+                    r
+                }
+                pub(crate) fn fetch_and(&self, v: $t, order: Ordering) -> $t {
+                    let r = self.0.fetch_and(v, order);
                     after(order);
                     r
                 }

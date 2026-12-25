@@ -270,7 +270,7 @@ pub struct ZCounts {
     /// a walk of the partition's records by the kernel's count, or the
     /// test's seam in its place.
     pub cover_looks: u64,
-    /// Form files synced once named, on their build's thread.
+    /// Form files synced before they were named, on their build's thread.
     pub build_synced: u64,
     /// Drops of a build's own output held to the kernel's count and asked
     /// again because the count after found pages left: a cold envelope's
@@ -650,6 +650,22 @@ pub struct Stats {
     pub merges_in_flight: usize,
     /// The bytes of those merges' inputs.
     pub merge_in_flight_bytes: u64,
+    /// Merges and promotions (a piece made a partition by a link) that
+    /// failed for want of room, on the device, in a quota or in memory,
+    /// over the store's life. Nothing is lost by one: a `flush` or a
+    /// `settle` makes it again, and so, once a while has passed, does the
+    /// next plan its range is due in, at a seal's or a merge's landing or a
+    /// scan. It is told to a `flush` or a `settle` that waited for it and
+    /// to no other call; a join of small partitions, which is optional, is
+    /// counted here and told to none. A failed sync is none of these: the
+    /// store keeps it. A program that calls neither learns of a full device
+    /// from this count, or from the next seal or sync the device refuses,
+    /// and not from a commit.
+    pub merges_put_off: u64,
+    /// The system's code for the last of them (`ENOSPC`, `EDQUOT`,
+    /// `ENOMEM`), and `None` once a merge or a promotion has been made
+    /// since.
+    pub merge_put_off_for: Option<i32>,
     /// The bytes the open walked of the log (the WAL's valid frames, and the
     /// runs of ordered ingest it took, each to its last commit), zero for a
     /// store `Db::create` made.
@@ -707,6 +723,12 @@ pub struct Stats {
     pub upkeep_look_lives: u64,
     /// Replaced tables the published state keeps for that look.
     pub replaced_kept: usize,
+    /// Files the store retired whose unlink failed, over its life.
+    pub unlinks_failed: u64,
+    /// Of those, the ones still there, to be tried again at waits that
+    /// double. A store closed with some leaves them to its next open, which
+    /// removes every file no manifest names.
+    pub unlinks_owed: u64,
     /// What a store kept in one file has done with its data file, or
     /// `None` for a store of files (`Options::one_file`).
     pub one: Option<OneCounts>,

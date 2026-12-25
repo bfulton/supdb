@@ -102,9 +102,7 @@ program with many call sites pays in build time and size. Passed as a
 Under `Isolation::Latest` and `Isolation::Snapshot` a scan or a cursor sees each
 commit whole or not at all, however long it runs. Under `Isolation::Dirty` it
 sees the writer's staged batch as far as it had come when the read began, and
-nothing staged after. It may miss some of that batch, and never a committed key,
-where the writer, on another thread, leaves an ordered load or takes the batch
-back while the read is under way.
+nothing staged after, and keeps what a rollback drops while it is under way.
 
 ## What a store promises
 
@@ -125,11 +123,17 @@ back while the read is under way.
   staged. A failed sync is the exception: no read returns that batch again
   until the store is reopened, and only then is it known whether the device
   holds it.
+- An `Err` of `sync` or `flush` does not say whether the staged batch was
+  committed before it or dropped. A caller that must know calls `commit` before
+  either: an `Err` of that is the batch's, and after its `Ok` an `Err` of the
+  `sync` or the `flush` leaves the batch committed.
 - A failed sync of any of the store's files, a seal that fails, and a write that
   cannot be put back are kept: from then on the store refuses every commit,
   `sync`, `flush`, `settle` and `close`, in the failure's own words, until it is
   reopened, a commit before anything of its batch reaches the log. Reads go on,
-  and the reopen replays every log no manifest covers.
+  and the reopen replays every log no manifest covers. The first open once a
+  failing device is well may answer the device's error once more, which the
+  system tells late; the open after it goes on.
 - `Options::sync` says when a commit is durable. `Always`, the default, has
   synced it when the call returns. `EveryN(n)` syncs once in `n` commits, so
   a machine's crash takes at most the last `n - 1` that returned. `Explicit`
@@ -168,7 +172,12 @@ back while the read is under way.
   Once a merge has folded one of those segments away, or the store has retired
   one of those log files, the open is refused, with the directory as found.
 - A store's data blocks and key index are checksummed: a damaged key index fails
-  the open, and a damaged block fails the read that reaches it.
+  the open, and a damaged block fails the first read that reaches it. Each
+  checksum is verified once while the store is open, not each time the system
+  reads a page in again. So where the device later returns other bytes for a page
+  it gave whole before, with no error, a read may answer a wrong value or miss a
+  key. Under a cipher what is read from a segment is checked each time it is
+  decrypted.
 
 [The design](design.md#crashes) says how.
 
@@ -190,10 +199,16 @@ misread it, so a reader refuses the file rather than serving wrong bytes.
 
 A store is open in one place at a time. A second open, from another process
 or from the same one, fails at once while the first holds the store's
-`LOCK`. A close gives the lock up at once, whether or not a child the process
-forked still holds a copy of its descriptors. A process that dies without a
-close gives it up as it ends, unless a child it forked is still running: the
-lock is then held until that child ends or calls `exec`.
+`LOCK` and the lock on its directory. The second keeps a second open out where
+`LOCK` was removed by hand. A program that holds the directory locked exclusive
+(`flock`) keeps the store from opening, and one that holds it shared does not:
+the store then asks for that lock again at each log file or run it closes and at
+each flush, and has `LOCK` alone until it gets it. A filesystem that locks no
+directory, and a store under a cipher, have the first alone. A close gives both
+up at once, whether or not a child the process forked still holds a copy of its
+descriptors. A process that dies without a close gives them up as it ends, unless
+a child it forked is still running: they are then held until that child ends or
+calls `exec`.
 
 A store does not cross a `fork`. In the child, every call of an inherited
 `Db` that promises durability (`commit`, `sync`, `flush`, `seal`, `settle`,
@@ -254,14 +269,15 @@ Of the filesystem it is on and of the kernel, a store asks:
 
 - a rename within a directory that is atomic, replaces the file of that name, and
   is let through while the file is open;
-- `flock` on a file, and under a cipher on the directory, seen by every process
-  that can open the store;
+- `flock` on a file, and under a cipher on the directory, where the writers of
+  its marker take turns by it, seen by every process that can open the store;
 - files that can be mapped, shared, for reading;
 - `fdatasync` and `fsync` of a file and `fsync` of a directory that return once
   the device holds what they cover. Every promise under *Commits* rests on these,
   and a network filesystem's often do not mean it;
-- under a cipher, memory files (`memfd_create`) and the kernel's random bytes
-  (`getrandom`).
+- under a cipher, memory files (`memfd_create`), their pages [taken
+  back](encryption.md#under-a-cipher-you-supply) (`madvise` with `MADV_REMOVE`), and the
+  kernel's random bytes (`getrandom`).
 
 `Db::create` makes each of these calls but the rename of an open file before it
 returns. Where one is refused it answers an error that names the call and leaves
@@ -304,7 +320,7 @@ refused until the store is reopened.
 
 Every call of a store answers with `supdb::Error`, whose `kind()` is what a
 program matches on. Where the system refused a step, `raw_os_error()` has its
-code, and the text may be the system's words alone, with no file named:
+code, and the text says what the store was doing and to which file:
 
 | `ErrorKind` | What happened |
 |---|---|
@@ -387,9 +403,10 @@ fn beside() -> supdb::Result<()> {
 
 A checkpoint: the store as of the call, made a store of its own at a path
 that does not exist yet. The segments are hard-linked where the path is on
-the store's filesystem and that filesystem has hard links, so it costs a flush
-and takes no space until the live store's merges retire what the two share;
-elsewhere, and from a store kept in one file, they are copied.
+the store's filesystem and that filesystem has hard links, so it costs a
+flush and takes no space until the live store's merges retire what the two
+share; elsewhere they are copied, and so is what a store kept in one file
+holds in that file.
 A checkpoint is of a store in the clear: under either encryption it is
 refused, and the store is [copied while it is
 closed](encryption.md#backing-up-an-encrypted-store).

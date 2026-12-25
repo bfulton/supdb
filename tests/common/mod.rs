@@ -225,6 +225,13 @@ pub fn machine_options() -> supdb::Options {
     }
 }
 
+/// Whether an open can tell the pages of a file the kernel would not give
+/// back, which it can on Linux alone. Anywhere else it takes every file as
+/// held: it writes each again and syncs it before it trusts one, and walks
+/// its log ahead of the replay, as it does wherever it is to write.
+#[allow(dead_code)]
+pub const PAGES_COUNTED: bool = cfg!(target_os = "linux");
+
 /// Whether the tests' stores are kept in one file (`Options::one_file`):
 /// `SUPDB_TEST_ONEFILE=1`, read once. The option is off in the engine, so
 /// a run of the tests under the switch is the one run that takes every
@@ -265,12 +272,10 @@ pub fn defaults() -> supdb::Options {
     }
 }
 
-/// `o` as a store of files, whatever the switch says: for a test of the
-/// directory's own files.
-#[allow(dead_code)]
 /// Whether `o` is a store under a cipher (`Encryption::Cipher`): never,
 /// in a build of the library without the `cipher` feature, which has no
 /// such variant.
+#[allow(dead_code)]
 pub fn is_cipher(o: &supdb::Options) -> bool {
     #[cfg(feature = "cipher")]
     return matches!(o.encryption, supdb::Encryption::Cipher(_));
@@ -281,6 +286,9 @@ pub fn is_cipher(o: &supdb::Options) -> bool {
     }
 }
 
+/// `o` as a store of files, whatever the switch says: for a test of the
+/// directory's own files.
+#[allow(dead_code)]
 pub fn files(o: supdb::Options) -> supdb::Options {
     supdb::Options {
         one_file: false,
@@ -300,8 +308,9 @@ pub enum MidLife {
     Recycles,
 }
 
-/// `lives` lives of a store under `SyncPolicy::Always`, each opened,
-/// committed to `each` times and left without a close: dropped, or killed
+/// `lives` lives of a store, each opened, committed to `each` times, every
+/// commit synced by its policy or by a `sync` after it, and left without a
+/// close: dropped, or killed
 /// (`kill`), its directory put back as it stood at the last commit. Then
 /// one bit is flipped in the middle of each commit's record in turn, the
 /// last commit's aside: each open is refused, since a page header names
@@ -314,7 +323,6 @@ pub fn lives_in_a_log(
     mid: MidLife,
 ) {
     use supdb::Db;
-    assert!(matches!(opts().sync, supdb::SyncPolicy::Always));
     assert!(kill || mid != MidLife::Rotates, "a drop lands the seal");
     let d = scratch(name);
     let copy = |d: &std::path::Path| -> Vec<(std::path::PathBuf, Vec<u8>)> {
@@ -346,8 +354,11 @@ pub fn lives_in_a_log(
             let (_, _, from) = db.wal_durable();
             db.put(format!("k{n:04}").as_bytes(), b"value");
             db.commit().unwrap();
+            if !matches!(opts().sync, supdb::SyncPolicy::Always) {
+                db.sync().unwrap();
+            }
             let (path, synced, to) = db.wal_durable();
-            assert_eq!(synced, to, "premise: synced at its commit");
+            assert_eq!(synced, to, "premise: every commit synced");
             at.push((path, (from + to) / 2));
             n += 1;
         };
@@ -930,6 +941,8 @@ pub enum Calls {
     All(libc::c_long),
     /// `mmap` of a file, shared: a store's own memory is mapped still.
     SharedMaps,
+    /// `madvise` with this advice.
+    Advice(libc::c_int),
 }
 
 /// From here on `calls` made by this thread, and by the threads it starts,
@@ -954,6 +967,14 @@ pub fn refuse(calls: Calls, code: i32) {
             op(EQ, u32::MAX, 3, 0),
             op(LOAD, 16 + 8 * 3, 0, 0),
             op(ANY_BIT, libc::MAP_SHARED as u32, 0, 1),
+            refused,
+            served,
+        ],
+        Calls::Advice(advice) => vec![
+            op(LOAD, 0, 0, 0),
+            op(EQ, libc::SYS_madvise as u32, 0, 3),
+            op(LOAD, 16 + 8 * 2, 0, 0),
+            op(EQ, advice as u32, 0, 1),
             refused,
             served,
         ],

@@ -5751,8 +5751,8 @@ fn one_pass(
     }
     // What the loaded store occupies, read after the read pass and outside
     // every clock: reads write nothing, so it is the load's store, and the
-    // work the load's `sync` left standing -- supdb's seal answered at its
-    // readable landing, its fsyncs and manifest slot to come -- has had the
+    // work the load's `sync` left standing -- supdb's flush answered with its
+    // seal's files written, their fsyncs and manifest slot to come -- has had the
     // pass to land, where read straight after the `sync` it was read before
     // the slot and with the log the slot retires. Whether any stood still
     // is recorded beside it (`read_seal_in_flight` and the rest).
@@ -12284,6 +12284,10 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut e = engines::open(arm, &dir, 1).unwrap();
             load(e.as_mut(), size, &plan, &payload, Batch::flush, |i| i).unwrap();
+            // Asked before the reads, as the runner's pass asks it: supdb
+            // answers once the load's segment has landed, and a read before
+            // that is of the table, which no form or index serves.
+            e.memtable_entries();
             // The threads' own counters are Linux's `/proc` files, read by
             // the runner only for a bounded pass, whose bound is a
             // cgroup's; elsewhere the pass counts nothing, as the runner's
@@ -13622,6 +13626,8 @@ mod tests {
         /// When each batch came.
         at: Vec<Instant>,
         freshened: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        /// The batch that waits until the reader has asked, where one does.
+        awaits: Option<u64>,
     }
 
     /// What a read and a batch of a `Rewriting` read of the device, far
@@ -13681,8 +13687,16 @@ mod tests {
                 (0, _) => 2,
                 (slow, _) => slow,
             };
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-            Ok(())
+            // The batch a test names waits for the reader to have taken a
+            // commit, however late its thread runs, and a minute at most.
+            let t = Instant::now();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                let taken = self.freshened.load(std::sync::atomic::Ordering::Relaxed) > 0;
+                if taken || self.awaits != Some(self.batches) || t.elapsed().as_secs() >= 60 {
+                    return Ok(());
+                }
+            }
         }
         fn get(&mut self, _: &[u8]) -> engines::Res<usize> {
             if self.calls.last() != Some(&"read") {
@@ -13725,6 +13739,7 @@ mod tests {
             calls: Vec::new(),
             at: Vec::new(),
             freshened: Default::default(),
+            awaits: None,
         }
     }
 
@@ -13739,6 +13754,7 @@ mod tests {
         plan.min_pass_secs = 0.0;
         let payload = Payload::new(100, 0.5, 0xE1);
         let mut e = rewriting(100, false);
+        e.awaits = Some(6);
         let mut counting = Counting::new(None, Path::new("."), None).unwrap();
         let b = beside_rewrite(&mut e, "rewriting", 5_500, &plan, &payload, &mut counting).unwrap();
         assert_eq!(
