@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use supdb_bench::run as suite;
+mod common;
 
 fn bench() -> Command {
     Command::new(env!("CARGO_BIN_EXE_bench"))
@@ -137,90 +137,59 @@ fn counts(row: &serde_json::Value) -> BTreeMap<(String, String, String), usize> 
         .collect()
 }
 
-/// What a row holds of updates offered at a rate, and of an arm that did not
-/// hold the rate too.
-const AT_ANY_RATE: [&str; 4] = ["ops", "rewrites", "secs", "updates_per_s"];
-/// And what it holds of an arm that held it alone.
-const AT_A_RATE_HELD: [&str; 9] = [
-    "commit_p999_us",
-    "commit_p99_us",
-    "commits",
-    "device_bytes_per_byte",
-    "p50_us",
-    "p999_us",
-    "p99_us",
-    "reads",
-    "reads_per_s",
-];
-
-/// Counts into `mine`, the counts of `row`, the reps the row says it is
-/// without at a rate its arm did not hold (`Row::left_out`), which is the
-/// machine's to say, for every cell of `mine` or of `other`. A rep missing
-/// with no word stays missing.
-fn count_unheld(
-    mine: &mut BTreeMap<(String, String, String), usize>,
-    row: &serde_json::Value,
-    other: &BTreeMap<(String, String, String), usize>,
-) {
-    // A row that is without nothing has no such list.
-    let said = row["left_out"].as_array().map_or(&[][..], Vec::as_slice);
-    let cells: std::collections::BTreeSet<_> = mine.keys().chain(other.keys()).cloned().collect();
-    for cell in cells {
-        let (workload, arm, quantity) = &cell;
-        if suite::offered_rate(workload).is_none() || AT_ANY_RATE.contains(&quantity.as_str()) {
-            continue;
-        }
-        assert!(
-            AT_A_RATE_HELD.contains(&quantity.as_str()),
-            "{cell:?}: held at any rate, or at a rate held alone?"
-        );
-        let start = format!("{workload} reads, tails and bytes read at ");
-        let unheld = said.iter().filter(|l| {
-            l[0].as_str() == Some(arm) && l[1].as_str().unwrap().starts_with(start.as_str())
-        });
-        let n = unheld.count();
-        if n > 0 {
-            *mine.entry(cell).or_default() += n;
-        }
-    }
+/// A cell's workload, arm and quantity.
+fn parts(k: &(String, String, String)) -> (&str, &str, &str) {
+    (&k.0, &k.1, &k.2)
 }
 
-/// `count_unheld` over a rep the row accounts for, and over one it does not.
+/// The reps a row says it is without are counted, of each kind of cell a rep
+/// can lack, and no other.
 #[test]
-fn a_rep_missing_at_a_rate_is_counted_by_the_rows_word_alone() {
+fn a_rep_is_missing_unless_the_row_says_it_is_without_it() {
     let of = |w: &str, q: &str| (w.to_string(), "supdb".to_string(), q.to_string());
-    let (tail, made) = (
-        of("beside-100k", "p99_us"),
-        of("beside-100k", "updates_per_s"),
-    );
-    let whole = BTreeMap::from([
-        (tail.clone(), 2),
-        (made.clone(), 2),
-        (of("beside-10k", "p99_us"), 2),
-    ]);
-    let word = |rep| {
-        let cell = format!("beside-100k reads, tails and bytes read at 10000, rep {rep}: it took");
-        serde_json::json!(["supdb", cell])
+    let rate = "beside-100k reads, tails and bytes read at 10000, rep";
+    let kept = "snapshot-hold kept_disk_bytes_per_byte at 10000, rep";
+    let left = |cell: &str, arm: &str, reps: &[usize]| {
+        let said = reps.iter().map(|r| (arm, format!("{cell} {r}: why")));
+        serde_json::json!({ "left_out": said.collect::<Vec<_>>() })
     };
-    let after = |tails: usize, said: Vec<serde_json::Value>| {
-        let mut short = whole.clone();
-        short.insert(tail.clone(), tails);
-        short.retain(|_, n| *n > 0);
-        count_unheld(&mut short, &serde_json::json!({ "left_out": said }), &whole);
-        short
+    let cold = |_: &str, arm: &str, reps: &[usize]| {
+        let said = reps
+            .iter()
+            .map(|r| serde_json::json!({"arm": arm, "rep": r}));
+        serde_json::json!({ "cold_refused": said.collect::<Vec<_>>() })
     };
-    assert_eq!(after(1, vec![word(2)]), whole);
-    assert_eq!(after(0, vec![word(1), word(2)]), whole);
-    assert_eq!(
-        after(1, vec![])[&tail],
-        1,
-        "no word, and the rep is missing"
-    );
-    assert_eq!(after(0, vec![word(1)])[&tail], 1);
-    let mut none = whole.clone();
-    none.insert(tail.clone(), 1);
-    count_unheld(&mut none, &serde_json::json!({}), &whole);
-    assert_eq!(none[&tail], 1, "a row with no list says nothing");
+    type Says<'a> = &'a dyn Fn(&str, &str, &[usize]) -> serde_json::Value;
+    let kinds: [(_, &str, Says); 3] = [
+        (of("beside-100k", "p99_us"), rate, &left),
+        (of("snapshot-hold", "kept_disk_bytes_per_byte"), kept, &left),
+        (of("read-cold", "reads_per_s"), "", &cold),
+    ];
+    // Beside them, of each workload, a cell no rep is without.
+    let mut whole: BTreeMap<_, _> = kinds.iter().map(|(k, ..)| (k.clone(), 2)).collect();
+    for (w, q) in [
+        ("beside-100k", "updates_per_s"),
+        ("beside-10k", "p99_us"),
+        ("snapshot-hold", "kept_memory_bytes_per_byte"),
+        ("read-cold", "ops"),
+    ] {
+        whole.insert(of(w, q), 2);
+    }
+    for (cell, words, says) in &kinds {
+        let after = |held: usize, row: serde_json::Value| {
+            let mut short = whole.clone();
+            short.insert(cell.clone(), held);
+            short.retain(|_, n| *n > 0);
+            common::count_said(&mut short, &row, &whole, parts);
+            short
+        };
+        assert_eq!(after(1, says(words, "supdb", &[2])), whole, "{cell:?}");
+        assert_eq!(after(0, says(words, "supdb", &[1, 2])), whole, "{cell:?}");
+        for silent in [serde_json::json!({}), says(words, "lmdb", &[2])] {
+            assert_eq!(after(1, silent)[cell], 1, "{cell:?}: lost with no word");
+        }
+        assert_eq!(after(0, says(words, "supdb", &[1]))[cell], 1, "{cell:?}");
+    }
 }
 
 /// The one ledger under `out/inflight`.
@@ -309,13 +278,9 @@ fn a_run_cut_between_reps_is_taken_up_at_the_next_and_composes_the_row() {
         "a run in one sitting records none"
     );
     let (mut a, mut b) = (counts(&row), counts(&p));
-    // What a snapshot kept is left out of a rep whose controls did not
-    // settle, which is the machine's to say.
-    for of in [&mut a, &mut b] {
-        of.retain(|k, n| k.0 != "snapshot-hold" || *n > 2);
-    }
-    count_unheld(&mut a, &row, &b);
-    count_unheld(&mut b, &p, &a);
+    // What a rep is without by the machine's doing, the row says.
+    common::count_said(&mut a, &row, &b, parts);
+    common::count_said(&mut b, &p, &a, parts);
     assert_eq!(
         a.keys().collect::<Vec<_>>(),
         b.keys().collect::<Vec<_>>(),
@@ -642,6 +607,11 @@ fn a_kill_in_a_rep_cut_and_taken_again_stays_the_rows_and_fails_the_gate() {
         .map(|e| e.unwrap().path())
         .find(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
         .unwrap();
+    // Without a cold read the machine may have refused, on which the gate
+    // fails with a code of its own.
+    let mut row = row;
+    row["cold_refused"] = serde_json::json!([]);
+    std::fs::write(&path, serde_json::to_string(&row).unwrap()).unwrap();
     let series = base.join("series");
     std::fs::create_dir_all(&series).unwrap();
     let g = bench()
@@ -667,8 +637,6 @@ fn a_kill_in_a_rep_cut_and_taken_again_stays_the_rows_and_fails_the_gate() {
     );
     // The same row without its kill, over the same empty series: held to
     // nothing, which is no pass, and answered with a code of its own.
-    let mut row: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     row["killed"] = serde_json::json!([]);
     let clean = base.join("clean.json");
     std::fs::write(&clean, serde_json::to_string(&row).unwrap()).unwrap();
