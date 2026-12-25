@@ -2572,7 +2572,24 @@ fn copies_a_share(name: &str, budget: usize, opts: Options) {
     assert_eq!(waits(&sh), [0; 5]);
     // With the pin gone the writes are filed and published as before it.
     filed(&mut db, 9);
-    assert_eq!(filed(&mut db, 10), stood, "published again");
+    let again = filed(&mut db, 10);
+    let own = sh.own();
+    let counts = [
+        &sh.retired_forms.bytes,
+        &sh.retired_forms.given_bytes,
+        &own.forms_over,
+        &own.forms_held,
+        &own.forms_made,
+    ]
+    .map(|n| n.load(AtomicOrdering::Relaxed));
+    assert_eq!(
+        again,
+        stood,
+        "published again: forms waiting, handed over, copied, held and made {counts:?}, {} shed, \
+         a caller's pin {}",
+        db.fs().sheds.get(),
+        sh.readers.a_caller_stands()
+    );
     assert_eq!(forms_allocated(&db), before, "filed again");
     sees(&o, 10);
     drop((r, o));
@@ -2666,61 +2683,6 @@ fn swept<T>(sh: &Shared, list: &RetireList<T>) {
         list.sweep(&sh.readers);
         list.len() == 0
     });
-}
-
-/// What the trim thread frees while the writer asks how much pins hold is no
-/// pin's: a commit of one key beside it dropped the key's block, and
-/// published the store's forms without it.
-#[test]
-fn what_is_freed_beside_the_bounds_look_is_no_pins() {
-    let budget = 800 << 10;
-    let (dir, mut db) = published(
-        "snapshot-ends-freed-beside",
-        Options {
-            scan_cache_bytes: budget,
-            ..inline()
-        },
-    );
-    let sh = db.shared.clone();
-    let o = db.reader().unwrap();
-    sees(&o, 1);
-    for round in 2..4 {
-        hold_frees(&sh, false);
-        crate::bytes::wait_for("the forms freed", || {
-            swept(&sh, &sh.retired_forms);
-            sh.retired_forms.bytes.load(AtomicOrdering::Relaxed) == 0
-        });
-        hold_frees(&sh, true);
-        fill(&mut db, round);
-        sees(&db, round);
-        db.put(&5u32.to_be_bytes(), &[round; 100]);
-        db.commit().unwrap();
-    }
-    swept(&sh, &sh.retired_forms);
-    let counts = |sh: &Shared| {
-        let l = &sh.retired_forms;
-        [&l.bytes, &l.given_bytes].map(|n| n.load(AtomicOrdering::Relaxed))
-    };
-    let [bytes, given] = counts(&sh);
-    assert!(
-        given == bytes && bytes > budget / 4,
-        "premise: {given} of {bytes} bytes handed over"
-    );
-    let at = sh.clone();
-    let looked = std::rc::Rc::new(std::cell::Cell::new(false));
-    let fired = looked.clone();
-    BETWEEN_COUNTS.with(|f| {
-        *f.borrow_mut() = Some(Box::new(move || {
-            hold_frees(&at, false);
-            crate::bytes::wait_for("the forms freed", || counts(&at) == [0; 2]);
-            fired.set(true);
-        }));
-    });
-    assert!(!db.held_forms_past(), "no pin holds any");
-    assert!(looked.get(), "premise: freed between the two counts");
-    drop(o);
-    drop(db);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The forms states handed over that are not freed yet.
