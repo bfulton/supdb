@@ -307,8 +307,8 @@ pub struct ZCounts {
     pub warm_bytes: u64,
     pub warm_skipped: u64,
     /// The warms that read nothing because the form files are more than the
-    /// page cache can hold together, their file's bytes counted in
-    /// `warm_skipped`.
+    /// page cache can hold together beside what else of the store stays in
+    /// it, their file's bytes counted in `warm_skipped`.
     pub warms_unfit: u64,
     pub warm_us: u64,
     /// Partitions declined, by reason, and the record bytes of the ones

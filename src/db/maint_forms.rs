@@ -4558,13 +4558,14 @@ impl Maint {
         if !self.opts.zpages_build_at_finish() || !self.z_auto || self.opts.zpages_land_pct == 0 {
             return None;
         }
-        // Before the first install, where the raw size says a build is due
-        // (`z_land_look`, which looks no further than that install). From
-        // then on, while the form serves or is being built or tried: once
-        // it is left, nothing would read an output's file, and its build
-        // would drop the records that are read.
-        let installed = self.zsel.counts().installs > 0;
-        let due = if installed {
+        // Before the first install and the first retire, where the raw size
+        // says a build is due (`z_land_look`), as the builds ahead
+        // (`z_prebuild_next`). From then on, while the form serves or is
+        // being built or tried: once it is left, or a purchase given up and
+        // its files retired, nothing would read an output's file, and its
+        // build would drop the records that are read.
+        let decided = self.zsel.counts().installs > 0 || self.z_retired;
+        let due = if decided {
             matches!(
                 self.zsel.phase(),
                 zselect::Phase::Building | zselect::Phase::Compact | zselect::Phase::Trial
@@ -4576,7 +4577,7 @@ impl Maint {
         if !due || self.outputs_room() < 2 {
             return None;
         }
-        let past = installed || self.z_land_past;
+        let past = decided || self.z_land_past;
         let mut plan = zfile::BuildPlan::new(
             self.opts.zpages_min_bytes(),
             self.opts.zpages_drop_behind && past,
@@ -6256,17 +6257,46 @@ impl Maint {
     }
 
     /// Whether a warm reads what is cold of a form file: the live files all
-    /// together within the page cache (`z_cache_holds`), counted where not.
+    /// together within the page cache (`z_cache_holds`) beside what stands
+    /// in it and stays, counted where not. That is what is resident of the
+    /// ordered indexes, of level 0 and of the partitions left raw
+    /// (`Seg::z_declined`), as a rewarm counts it (`z_rewarm_look`); not of
+    /// a partition whose form is still to come, whose records go as it
+    /// does. The kernel is asked only where the answer turns on it.
     pub(super) fn z_warm_fits(&self) -> bool {
-        let all = {
+        let fits = {
             let _op = self.op();
-            self.segs()
-                .iter()
-                .filter(|s| s.level > 0)
-                .filter_map(|s| Some(s.z.get()?.file_bytes()))
-                .fold(0u64, u64::saturating_add)
+            let sum = |of: &dyn Fn(&Seg) -> u64| {
+                self.segs()
+                    .iter()
+                    .fold(0u64, |n, s| n.saturating_add(of(s)))
+            };
+            let raw = |s: &Seg| {
+                let stays = s.level == 0
+                    || (s.z.get().is_none() && s.z_declined.load(AtomicOrdering::Relaxed) != 0);
+                let (hash, records) = s.foot();
+                if stays {
+                    hash.saturating_add(records)
+                } else {
+                    0
+                }
+            };
+            let forms = sum(&|s| match s.z.get() {
+                Some(z) if s.level > 0 => z.file_bytes(),
+                _ => 0,
+            });
+            let holds = |beside: u64| self.z_cache_holds(forms.saturating_add(beside));
+            holds(0)
+                && (holds(sum(&|s| s.ord.file_bytes().saturating_add(raw(s))))
+                    || holds(sum(&|s| {
+                        let ord = s.ord.resident_share() * s.ord.file_bytes() as f64;
+                        let raw = match raw(s) {
+                            0 => 0.0,
+                            bytes => s.records_resident() * bytes as f64,
+                        };
+                        (ord + raw) as u64
+                    })))
         };
-        let fits = self.z_cache_holds(all);
         if !fits {
             zfile::ZEvents::add(&self.shared.z.warms_unfit, 1);
         }
@@ -6278,7 +6308,7 @@ impl Maint {
     /// once per process: the segment is marked before the thread starts,
     /// so the next turn does not pick it again, and a merge that retires
     /// the partition cancels the job as it cancels a build. Where the form
-    /// files cannot all stand in the page cache at once (`z_cache_holds`)
+    /// files cannot all stand in the page cache at once (`z_warm_fits`)
     /// none is read: each would push out one read before it, and the reads
     /// running beside the warm would wait behind the whole of it.
     pub(super) fn z_warm(&mut self, seg: std::sync::Arc<Seg>, id: u64, end: u64) {
