@@ -22,8 +22,32 @@ impl Reader {
     /// thread reads through it at a time, and a thread that wants its
     /// own asks for its own. The table grows past its first 256 slots as
     /// handles come (`Grown`), and the first 256 pin as cheaply as ever.
+    ///
+    /// From the writer (`Db`), under `Options::put_in_place`, refused while
+    /// the live table holds a write no commit has covered, since a put may
+    /// have overwritten a committed value there, and a handle under `Latest`
+    /// or `Snapshot` would read the overwrite as committed. A put overwrites
+    /// nothing while a handle is live (`Db::put_pinned`), so what a handle
+    /// claimed after a commit reads was committed, and stays as it read it,
+    /// and a handle claimed from a handle is refused nothing.
+    ///
+    /// A handle may outlive the store, and reads on what it held. The last
+    /// one of a store under a cipher ends the thread that gives the store's
+    /// cache back, which until then keeps those reads within
+    /// `StoreCipher::cache_bytes`.
     pub fn reader(&self) -> crate::Result<Reader> {
         let _e = self.entered();
+        let mem = self.mem();
+        if self.opts.put_in_place
+            && self.slot.is_none()
+            && !mem.ordered
+            && mem.log_len() > mem.committed_at().0
+        {
+            return Err(crate::Error::from(misuse(
+                "put_in_place: a handle is claimed with nothing staged, since a \
+                 staged put may have overwritten a committed value; commit first",
+            )));
+        }
         self.new_reader(true).map_err(crate::Error::from)
     }
 
@@ -70,7 +94,6 @@ impl Reader {
             snap_owed: std::cell::Cell::new(false),
             moved: std::cell::Cell::new(None),
             moved_under: std::cell::RefCell::new(Vec::new()),
-            rests_broken: std::cell::RefCell::new(Vec::new()),
             cursors: std::cell::Cell::new(0),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
@@ -136,7 +159,6 @@ impl Reader {
                 snap_owed: std::cell::Cell::new(false),
                 moved: std::cell::Cell::new(None),
                 moved_under: std::cell::RefCell::new(Vec::new()),
-                rests_broken: std::cell::RefCell::new(Vec::new()),
                 cursors: std::cell::Cell::new(0),
                 held: AtomicPtr::new(std::ptr::null_mut()),
                 wm: std::cell::Cell::new(SEE_ALL),
@@ -208,6 +230,9 @@ impl Reader {
         self.shared.write_counts.reach(slot);
         if counted {
             self.shared
+                .slots_claimed
+                .fetch_max(slot + 1, AtomicOrdering::Relaxed);
+            self.shared
                 .live_handles
                 .fetch_add(1, AtomicOrdering::Relaxed);
             self.publish_for_handle();
@@ -226,6 +251,9 @@ impl Reader {
         // a half instructions a key of the writer's round, in a function
         // no line of it runs (the same count's `work` at `e002b04`).
         let rests = self.shared.pager.is_some();
+        if let (true, Some(p)) = (counted, self.shared.pager.as_ref()) {
+            p.enter();
+        }
         let tables_off = counted && self.tables_refused();
         if counted && !tables_off {
             self.shared
@@ -272,7 +300,6 @@ impl Reader {
             snap_owed: std::cell::Cell::new(false),
             moved: std::cell::Cell::new(None),
             moved_under: std::cell::RefCell::new(Vec::new()),
-            rests_broken: std::cell::RefCell::new(Vec::new()),
             cursors: std::cell::Cell::new(0),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
@@ -318,13 +345,10 @@ impl Db {
         let parts = &cur.segs[..np_cur];
         segs.iter()
             .take_while(|s| s.level > 0)
-            .map(|seg| {
-                let was = parts.iter().position(|q| q.lo == seg.lo && q.hi == seg.hi);
-                match was {
-                    Some(q) if std::sync::Arc::ptr_eq(&parts[q], seg) => cur.layout[q],
-                    Some(q) if Db::same_blocks(&parts[q], seg, asked, rd) => cur.layout[q],
-                    _ => seg.blob.id(),
-                }
+            .map(|seg| match part_at(parts, &seg.lo, &seg.hi) {
+                Some(q) if std::sync::Arc::ptr_eq(&parts[q], seg) => cur.layout[q],
+                Some(q) if Db::same_blocks(&parts[q], seg, asked, rd) => cur.layout[q],
+                _ => seg.blob.id(),
             })
             .collect()
     }
@@ -366,10 +390,7 @@ impl Db {
     pub(super) fn l0_aligned_of(segs: &[std::sync::Arc<Seg>]) -> bool {
         let np = segs.partition_point(|s| s.level > 0);
         let (parts, l0) = segs.split_at(np);
-        !parts.is_empty()
-            && l0
-                .iter()
-                .all(|s| parts.iter().any(|p| p.lo == s.lo && p.hi == s.hi))
+        !parts.is_empty() && l0.iter().all(|s| part_at(parts, &s.lo, &s.hi).is_some())
     }
 
     /// The partitions' bytes on disk. A free function over the segments,
@@ -445,14 +466,16 @@ impl Db {
         segs.iter().filter(|s| s.level > 0).map(|s| s.data).sum()
     }
 
-    /// What a key costs on disk, averaged over the live segments.
+    /// What a key costs a scan on disk, averaged over the live segments.
     ///
     /// Every mutation of `segs` ends in `sort_segs`, so refreshing here is
-    /// what keeps this from going stale. It is the whole index section per
-    /// key -- records, directory and hash -- where a scan walks only the
-    /// records, so it reads high by about a quarter on the shape it was
-    /// measured against. That is inside the tolerance: what it feeds is a
-    /// comparison against a crossing that is flat for a factor of three
+    /// what keeps this from going stale. It is the greater of two bytes a
+    /// key, segment by segment: the whole index section -- records with the
+    /// values in them, directory and hash -- which reads high by about a
+    /// quarter where every value is in its record, and the keys and values
+    /// written (`Seg::data`), which counts the values a segment keeps in
+    /// blocks beside its index. That is inside the tolerance: what it feeds
+    /// is a comparison against a crossing that is flat for a factor of three
     /// either side.
     /// Free function over the segments, because `open` needs the number
     /// before there is a `Db` to ask. It sorts its segments itself rather
@@ -461,7 +484,8 @@ impl Db {
     /// path's test could not see.
     pub(super) fn mean_key_bytes_of(segs: &[std::sync::Arc<Seg>]) -> usize {
         let (bytes, keys) = segs.iter().fold((0usize, 0usize), |(b, k), s| {
-            (b + s.blob.index_bytes(), k + s.blob.keys())
+            let index = s.blob.index_bytes();
+            (b + index.max(s.data as usize), k + s.blob.keys())
         });
         bytes.checked_div(keys).unwrap_or(0)
     }
@@ -554,17 +578,7 @@ impl Reader {
             && self.mem().is_empty()
             && self.frozen().is_empty()
         {
-            let (_tx, rx) = std::sync::mpsc::channel();
-            *self.fs().ahead.borrow_mut() = Some(Ahead {
-                gen,
-                handle: None,
-                rx,
-                stop: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(AHEAD_STOP)),
-                from: self.commit_at().0,
-                since: std::cell::RefCell::new(Since::default()),
-                done: std::cell::Cell::new(true),
-                posted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            });
+            self.spend_ahead();
             return;
         }
         let Ok(r) = self.new_reader(false) else {
@@ -595,8 +609,7 @@ impl Reader {
         if self.fs().log_gen.get() == gen {
             for i in from..self.fs().log_seen.get() {
                 let (id, _) = mem.log_at(i);
-                let e = mem.entry(id);
-                since.file(mem, e.key_off, e.key_len());
+                since.file(mem, id as u32);
             }
         }
         // Per block: whether the writer holds a form, which the builder
@@ -626,24 +639,31 @@ impl Reader {
         let (tx, rx) = std::sync::mpsc::channel();
         let flag = stop.clone();
         let post = posted.clone();
-        let live = self.shared.life.job();
         // Named, so that the door knows the thread for the store's
         // (`vault::counted`).
-        let handle = std::thread::Builder::new()
-            .name("supdb-ahead".into())
-            .spawn(move || {
-                let _live = live.on_thread();
-                let at = AtCommit {
-                    gen,
-                    wm,
-                    log: from,
-                    len: live_len,
-                };
-                let _ = r.build_ahead_job(at, &flag, &tx, &post, &held);
-                drop(tx);
-                post.store(true, std::sync::atomic::Ordering::Release);
-            })
-            .expect("a thread of the store's");
+        let builder = self.shared.store_thread("supdb-ahead", REFUSE_AHEAD);
+        let spawned = self.shared.life.thread(builder, move || {
+            #[cfg(test)]
+            r.shared.panics_here(PANIC_AHEAD);
+            #[cfg(test)]
+            drop(r.shared.ahead_gate.lock());
+            let at = AtCommit {
+                gen,
+                wm,
+                log: from,
+                len: live_len,
+            };
+            let _ = r.build_ahead_job(at, &flag, &tx, &post, &held);
+            drop(tx);
+            post.store(true, std::sync::atomic::Ordering::Release);
+        });
+        // A thread the system refuses is this state's builder spent: the
+        // scans build what they meet, as over a store too small for one,
+        // and do not ask for a thread again at each.
+        let Ok(handle) = spawned else {
+            self.spend_ahead();
+            return;
+        };
         self.shared.forms_events[1].fetch_add(1, AtomicOrdering::Relaxed);
         *self.fs().ahead.borrow_mut() = Some(Ahead {
             gen,
@@ -654,6 +674,23 @@ impl Reader {
             since: std::cell::RefCell::new(since),
             done: std::cell::Cell::new(false),
             posted,
+        });
+    }
+
+    /// The state's one builder marked as had, with none run.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn spend_ahead(&self) {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        *self.fs().ahead.borrow_mut() = Some(Ahead {
+            gen: self.state().gen,
+            handle: None,
+            rx,
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(AHEAD_STOP)),
+            from: self.commit_at().0,
+            since: std::cell::RefCell::new(Since::default()),
+            done: std::cell::Cell::new(true),
+            posted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
     }
 
@@ -670,18 +707,36 @@ impl Reader {
                 .build_rest_unless(|| stop.load(std::sync::atomic::Ordering::Relaxed) == AHEAD_STOP)
     }
 
+    /// The builder's wait under a test's hold (`Db::hold_ahead`).
+    #[cfg(feature = "testing")]
+    pub(super) fn ahead_held(&self, stop: &std::sync::atomic::AtomicU8) {
+        hold_wait(|| {
+            self.shared.ahead_hold.load(AtomicOrdering::Acquire)
+                && stop.load(AtomicOrdering::Relaxed) != AHEAD_STOP
+                && !self.shared.life.dead()
+        });
+    }
+
     /// PROTOTYPE: the builder told to stop and joined, its forms dropped.
     pub(super) fn stop_ahead(&self) {
-        if let Some(mut a) = self.fs().ahead.borrow_mut().take() {
-            a.stop
-                .store(AHEAD_STOP, std::sync::atomic::Ordering::Relaxed);
-            if let Some(h) = a.handle.take() {
-                if !h.is_finished() {
-                    self.shared.forms_events[2].fetch_add(1, AtomicOrdering::Relaxed);
-                }
-                join_builder(h);
+        let ahead = self.fs().ahead.borrow_mut().take();
+        if let Some(a) = ahead {
+            if let Some(p) = self.end_builder(a) {
+                raise_builders(p);
             }
         }
+    }
+
+    /// The builder `a` told to stop and joined, its forms dropped, and its
+    /// panic answered.
+    pub(super) fn end_builder(&self, mut a: Ahead) -> Option<ThreadPanic> {
+        a.stop
+            .store(AHEAD_STOP, std::sync::atomic::Ordering::Relaxed);
+        let h = a.handle.take()?;
+        if !h.is_finished() {
+            self.shared.forms_events[2].fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        h.join().err()
     }
 
     /// PROTOTYPE: the builder waited for, its forms kept for the next
@@ -704,9 +759,16 @@ impl Reader {
 /// second panic aborts.
 pub(super) fn join_builder(h: std::thread::JoinHandle<()>) {
     if let Err(p) = h.join() {
-        if !std::thread::panicking() {
-            std::panic::resume_unwind(p);
-        }
+        raise_builders(p);
+    }
+}
+
+/// A builder's panic raised on the thread that joined it (`join_builder`).
+#[cold]
+#[inline(never)]
+fn raise_builders(p: ThreadPanic) {
+    if !std::thread::panicking() {
+        std::panic::resume_unwind(p);
     }
 }
 
@@ -715,11 +777,28 @@ impl Db {
     /// `WriterOp` for what this one says besides. Out of line, as it was
     /// while a pin indexed the table: inlined once the pin reached its
     /// slot by address, it moved its instructions into every caller's
-    /// count (`scripts/cost.sh`, the land probe).
-    #[inline(never)]
+    /// count (`scripts/cost.sh`, the land probe). The start is what is out
+    /// of line (`op_begin`) and the guard is made here, of the handle the
+    /// caller has, as `Reader::entered` makes a read's and for its reason.
+    #[inline(always)]
     pub(super) fn op(&self) -> WriterOp {
-        std::mem::forget(self.r.enter_writer());
+        std::mem::forget(self.op_begin());
         WriterOp(&self.r)
+    }
+
+    /// `op`'s start, whose last step may be a jump (`Reader::enter_marked`).
+    #[inline(never)]
+    fn op_begin(&self) -> Entered<'_> {
+        self.r.enter_writer()
+    }
+
+    /// The guard of a look at the store through `&self`, begun and ended as
+    /// a read of the writer's handle is: a cursor of the store may stand
+    /// beside it, whose slot says again at the look's end that it holds
+    /// nothing, which the end of an operation that holds the store by
+    /// `&mut` (`op`) has no cursor to say for.
+    pub(super) fn look(&self) -> Entered<'_> {
+        self.r.entered()
     }
 
     /// The segment work moved to a thread of its own where the options
@@ -736,37 +815,48 @@ impl Db {
                 handle: None,
             }),
         );
-        let MaintHome::Here(m) = home else {
+        let MaintHome::Here(mut m) = home else {
             unreachable!("checked above")
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let shared = self.shared.clone();
-        let live = self.shared.life.job();
-        let handle = std::thread::Builder::new()
-            .name("supdb-maint".into())
-            .spawn(move || {
-                let _live = live.on_thread();
-                // A panic here leaves nothing to land a seal or write a
-                // manifest for the rest of the open, which is the seal
-                // queue stopped: the writer's waits for room and for a
-                // landing answer that (`Shared::kept_err`), where they
-                // would otherwise wait for a landing nobody makes.
-                if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run(rx)))
-                {
-                    let why = p
-                        .downcast_ref::<&str>()
-                        .map(|s| s.to_string())
-                        .or_else(|| p.downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "a panic".to_string());
-                    shared.wedge(
-                        KEPT_GONE,
-                        &std::io::Error::other(format!(
-                            "the segment work's thread panicked: {why}"
-                        )),
-                    );
-                    std::panic::resume_unwind(p);
-                }
-            })?;
+        let builder = shared.store_thread("supdb-maint", REFUSE_MAINT);
+        let handle = self.shared.life.thread(builder, move || {
+            // A panic here leaves nothing to land a seal or write a
+            // manifest for the rest of the open, which is the seal
+            // queue stopped: the writer's waits for room and for a
+            // landing answer that (`Shared::kept_err`), where they
+            // would otherwise wait for a landing nobody makes.
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run(&rx)));
+            if let Err(p) = &ran {
+                let why = p
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "a panic".to_string());
+                shared.wedge(
+                    KEPT_GONE,
+                    &std::io::Error::other(format!("the segment work's thread panicked: {why}")),
+                );
+            }
+            // And the threads it had in flight are joined here, with
+            // the work kept past its unwind for them: dropped with it,
+            // a seal's and a merge's went on writing the directory
+            // past the store's close and its lock.
+            let crashed = match &ran {
+                Ok(crashed) => *crashed,
+                Err(_) => m.end_unwound(&rx),
+            };
+            if crashed {
+                // SAFETY: the work is forgotten and never dropped, and
+                // nothing of it runs.
+                unsafe { m.give_up_dead() };
+                std::mem::forget(m);
+            }
+            if let Err(p) = ran {
+                std::panic::resume_unwind(p);
+            }
+        })?;
         self.maint = MaintHome::Away(MaintAway {
             tx: Some(tx),
             thread: Some(handle.thread().clone()),
@@ -976,8 +1066,8 @@ impl Db {
     }
 
     /// A seal's thread, named, so that the door knows the thread for the
-    /// store's (`vault::counted`); a thread the system will not make is the
-    /// panic `thread::spawn` made of it.
+    /// store's (`vault::counted`). A thread the system refuses is the
+    /// error, the job dropped with it.
     ///
     /// Never inlined: the name is made and handed to the thread once a
     /// spawn, and inlined through `hand_seal` into `seal_table` the named
@@ -987,11 +1077,12 @@ impl Db {
     /// where it is built: taken by value, a spawn out of line copied its
     /// captures at every seal.
     #[inline(never)]
-    pub(super) fn spawn_seal(job: SealThread) -> SealHandle {
-        std::thread::Builder::new()
-            .name("supdb-seal".into())
-            .spawn(job)
-            .expect("a seal's thread")
+    pub(super) fn spawn_seal(shared: &Shared, job: SealThread) -> Result<SealHandle> {
+        let builder = shared.store_thread("supdb-seal", REFUSE_SEAL);
+        shared
+            .life
+            .thread(builder, job)
+            .map_err(|e| vault::context(e, "a seal's thread"))
     }
 
     /// A merge's thread, named as a seal's is (`Db::spawn_seal`), and out
@@ -999,11 +1090,12 @@ impl Db {
     /// the named spawn took that function's registers around the job's
     /// captures. The job comes boxed, where it is built.
     #[inline(never)]
-    pub(super) fn spawn_merge(job: MergeThread) -> MergeHandle {
-        std::thread::Builder::new()
-            .name("supdb-merge".into())
-            .spawn(job)
-            .expect("a merge's thread")
+    pub(super) fn spawn_merge(shared: &Shared, job: MergeThread) -> Result<MergeHandle> {
+        let builder = shared.store_thread("supdb-merge", REFUSE_MERGE);
+        shared
+            .life
+            .thread(builder, job)
+            .map_err(|e| vault::context(e, "a merge's thread"))
     }
 
     /// A seal's work started on a thread of its own and handed to the
@@ -1014,6 +1106,13 @@ impl Db {
     /// them then; the job's return is its fsyncs done, and the manifest
     /// waits for that. The seal joins the queue behind whatever is in
     /// flight, and is landed in its turn.
+    ///
+    /// A seal whose thread the system refuses is a step of the seal that
+    /// failed: nothing is handed or counted, the seal queue stops, and the
+    /// failure is kept (`seal_unstarted`). The table stays where the
+    /// caller left it, frozen or live, for the reads, and the log or the
+    /// run's file holds its writes for the reopen: a seal after it would
+    /// land out of its order and a manifest cover writes no segment holds.
     pub(super) fn hand_seal(
         &mut self,
         job: impl FnOnce(&SealReadable) -> Result<Vec<String>> + Send + 'static,
@@ -1021,7 +1120,11 @@ impl Db {
         wal: Vec<PathBuf>,
         tmp: Option<PathBuf>,
         awaits_writer: bool,
-    ) -> std::sync::Arc<SealReadable> {
+    ) -> Result<std::sync::Arc<SealReadable>> {
+        debug_assert!(
+            self.found.is_none(),
+            "a seal handed ahead of the found log's, which is older"
+        );
         let draining = self.draining;
         // The writer's ask that lands such a job durable is a drain's
         // (`MaintAsk::Drain`), which only a draining writer sends after it.
@@ -1041,17 +1144,19 @@ impl Db {
         });
         let signal = readable.clone();
         let theirs = readable.clone();
-        let live = self.shared.life.job();
         let end = SealEnd {
             readable: readable.clone(),
             shared: self.shared.clone(),
         };
-        let handle = Db::spawn_seal(Box::new(move || {
-            let _live = live.on_thread();
+        let thread: SealThread = Box::new(move || {
             // Dropped after the job's return or through its unwind.
             let _end = end;
             job(&signal)
-        }));
+        });
+        let handle = match Db::spawn_seal(&self.shared, thread) {
+            Ok(h) => h,
+            Err(e) => return Err(self.seal_unstarted(&e)),
+        };
         let job = SealJob {
             handle,
             readable,
@@ -1080,7 +1185,16 @@ impl Db {
                 }
             }
         }
-        theirs
+        Ok(theirs)
+    }
+
+    /// The seal queue stopped at a seal that could not be started
+    /// (`hand_seal`), and the kept failure answered.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn seal_unstarted(&mut self, e: &std::io::Error) -> std::io::Error {
+        self.shared.wedge(KEPT_SEAL, e);
+        self.keep_wedged()
     }
 
     /// `ask` answered by the segment work, inline or on its thread, and
@@ -1173,12 +1287,14 @@ impl Db {
         self.mem_handed.is_some()
     }
 
-    /// The frozen tables the store holds, each a seal in flight; for a
-    /// test that asserts how many the writer froze into room.
+    /// The frozen tables the store holds, each a seal in flight, or the
+    /// table over the log the open found, of which none is asked yet
+    /// (`Db::found`); for a test that asserts how many the writer froze into
+    /// room.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn frozen_tables(&self) -> usize {
-        let _op = self.op();
+        let _op = self.look();
         self.state().frozen.len()
     }
 
@@ -1199,7 +1315,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn frozen_bytes_held(&self) -> (u64, u64) {
-        let _op = self.op();
+        let _op = self.look();
         (Db::frozen_held(self.state()), self.shared.frozen_bytes)
     }
 
@@ -1273,7 +1389,7 @@ impl Db {
     #[doc(hidden)]
     pub fn zpage_left_seals(&self) -> usize {
         let names: std::collections::HashSet<String> = {
-            let _op = self.op();
+            let _op = self.look();
             self.segs()
                 .iter()
                 .filter(|s| s.level > 0)
@@ -1329,7 +1445,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_nos(&self) -> Vec<u8> {
-        let _op = self.op();
+        let _op = self.look();
         self.segs()
             .iter()
             .filter(|s| s.level > 0)
@@ -1343,7 +1459,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_foot(&self) -> u64 {
-        let _op = self.op();
+        let _op = self.look();
         self.segs()
             .iter()
             .filter(|s| s.level > 0 && s.z.get().is_some_and(|z| z.is_stride()))
@@ -1360,7 +1476,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn partition_ranges(&self) -> Vec<PartitionRange> {
-        let _op = self.op();
+        let _op = self.look();
         self.segs()
             .iter()
             .filter(|s| s.level > 0)
@@ -1374,7 +1490,7 @@ impl Db {
     }
 
     pub fn segments(&self) -> usize {
-        let _op = self.op();
+        let _op = self.look();
         // The segments and the seals in flight from one state: the frozen
         // table stands for the segment its seal has not yet published, and
         // so does a table a `sync` handed without a freeze (`hand_tail`)
@@ -1771,6 +1887,15 @@ impl Db {
         self.fail_log_sync |= FAIL_SYNC_LOOSE;
     }
 
+    /// A test's: the next loose rotation is refused the handle it keeps of
+    /// the file it closes (`Db::rotate_wal`), as at the process's limit of
+    /// open files.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn fail_next_loose_wal_handle(&mut self) {
+        self.fail_log_sync |= FAIL_KEEP_LOOSE;
+    }
+
     /// A test's: under a cipher, the record at `record` (from 0) among the
     /// records of the live log's next sealed write fails to be written,
     /// those before it on the file, as a write refused part way through a
@@ -2091,6 +2216,16 @@ impl Db {
             .store(on, AtomicOrdering::Release);
     }
 
+    /// A test's: while `on`, a builder ahead waits with the first forms it
+    /// has built in hand and none sent, so that the scan that started it
+    /// returns with none of them installed, whichever thread runs first. A
+    /// builder that is stopped or whose store is crashed waits no longer.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_ahead(&self, on: bool) {
+        self.shared.ahead_hold.store(on, AtomicOrdering::Release);
+    }
+
     /// A test's: the store's segment work stopped where it stands until
     /// the answer is dropped. On a thread of its own
     /// (`Options::publish_in_background`), the thread takes this as its
@@ -2132,6 +2267,26 @@ impl Db {
         self.unraised_deletes = on;
     }
 
+    /// A test's: the writer's block forms dropped as a look whose rebase
+    /// is refused drops them (`drop_blocks`), in an operation of its own.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn drop_forms(&mut self) {
+        self.r.drop_forms();
+    }
+
+    /// A test's: the writer's block forms dropped with the forms the
+    /// state publishes of them left standing, as a drop leaves them that
+    /// is made in an operation holding a state older than the one they
+    /// were published into -- the upkeep thread's pass publishing into a
+    /// landing's state the writer's operation had not reached -- and the
+    /// cache still in use, as the commit's fill after it marks it.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn forget_forms_unretracted(&mut self) {
+        self.r.forget_forms_unretracted();
+    }
+
     /// A test's: the segment work's thread panics at its next look at its
     /// jobs, as a bug on it would. False where the segment work runs
     /// inline, or its thread is gone already.
@@ -2153,7 +2308,8 @@ impl Db {
         true
     }
 
-    /// A test's: every handle's shared write waits `micros` between taking
+    /// A test's: every handle's shared write waits `micros`, or until the
+    /// hold is lifted (0, or `Reader::release_shared_writes`), between taking
     /// the state and writing the live table it holds
     /// (`Options::shared_writers`), so that a freeze lands inside the write.
     #[cfg(feature = "testing")]
@@ -2197,7 +2353,7 @@ impl Db {
     /// read as one opened with `Options::shared_writers` is, its block
     /// cache standing down.
     pub fn sharing(&self) -> bool {
-        let _op = self.op();
+        let _op = self.look();
         self.r.sharing()
     }
 
@@ -2206,7 +2362,7 @@ impl Db {
     /// state may hold shared tables still on their way to the segments
     /// (`sharing`), and a handle's write asks again.
     pub fn live_shared(&self) -> bool {
-        let _op = self.op();
+        let _op = self.look();
         self.mem().shared.is_some()
     }
 
@@ -2429,17 +2585,9 @@ impl Db {
         )
     }
 
-    /// What the log holds in the process and what its holding has come to
-    /// (`SyncPolicy::Explicit`): the bytes of committed batches held now,
-    /// the bytes dropped unwritten behind a manifest on the device, the
-    /// bytes written out by a spill, and the spills. Zeros under a policy
-    /// that writes every commit. The held bytes are as the last commit,
-    /// sync or rotation left them: a landing since has dropped nothing
-    /// until the writer next looks.
-    /// The store's pool of blocks its tables gave back:
-    /// the bytes it holds, and the blocks
-    /// its tables took from it and gave to it over its life. Zeros where
-    /// it keeps none.
+    /// The store's pool of blocks its tables gave back or its runs' helpers
+    /// made: the bytes it holds, and the blocks its tables took from it and
+    /// gave back to it over its life. Zeros where it keeps none.
     pub fn block_pool_counts(&self) -> (usize, usize, usize) {
         self.shared
             .block_pool
@@ -2474,6 +2622,13 @@ impl Db {
         self.shared.block_pool.as_ref().is_some_and(|p| p.is_on())
     }
 
+    /// What the log holds in the process and what its holding has come to
+    /// (`SyncPolicy::Explicit`): the bytes of committed batches held now,
+    /// the bytes dropped unwritten behind a manifest on the device, the
+    /// bytes written out by a spill, and the spills. Zeros under a policy
+    /// that writes every commit. The held bytes are as the last commit,
+    /// sync or rotation left them: a landing since has dropped nothing
+    /// until the writer next looks.
     pub fn wal_held(&self) -> WalHeld {
         WalHeld {
             held: (self.wal.batch_at - self.wal.held_from) as u64,
@@ -2572,12 +2727,17 @@ impl Db {
     /// lock, and the reopen is refused as a second open. The upkeep thread
     /// and the others that read the store's files end with it too, since
     /// a test may cut a file back once this returns, and so do the
-    /// threads of an encrypted store's registration (`vault::crash`);
+    /// threads of an encrypted store's registration (`vault::crash`), and
+    /// the handles' writes, each refused from here on (`end_writes`);
     /// the trim thread, which touches no file, runs on until the process
     /// ends.
     #[doc(hidden)]
     pub fn crash(self) {
         let me = std::mem::ManuallyDrop::new(self);
+        {
+            let _op = me.op();
+            me.end_writes();
+        }
         // A dead process's record of the guards it made goes with it: the
         // open after finds them on disk.
         vault::forget_guards(&me.dir);
@@ -2617,12 +2777,20 @@ impl Db {
             // Its thread gave up its own (`Maint::run`) and has ended; the
             // jobs it never took, a closed run's writer among them, go
             // with the channel's last sender: dropped, they write nothing.
+            // And its handle, as the upkeep's below: a thread that has ended
+            // keeps its stack until somebody lets go of the handle, and a
+            // test that crashes thousands of stores runs its process out of
+            // mappings.
             // SAFETY: as above.
-            MaintHome::Away(a) => drop(unsafe { std::ptr::read(&a.tx) }),
+            MaintHome::Away(a) => unsafe {
+                drop(std::ptr::read(&a.tx));
+                drop(std::ptr::read(&a.handle));
+            },
         }
         // SAFETY: `me` is never dropped, and nothing of the store runs:
         // each field is read here once and closed once.
         unsafe {
+            drop(std::ptr::read(&me.upkeeper));
             drop(std::ptr::read(&me.dir_held));
             drop(std::ptr::read(&me.wal.file));
             drop(std::ptr::read(&me.loose_wal_files));
@@ -2636,6 +2804,16 @@ impl Db {
             }
             drop(std::ptr::read(&me.loose_runs));
             drop(std::ptr::read(&me.drain_run));
+            // The log the open found, which a table of it maps: an open that
+            // finds a file's pages held copies it (`vault::from_device`),
+            // where a dead process's are nobody's. Left to a handle that
+            // lives on, which may read it yet.
+            if me.shared.live_handles.load(AtomicOrdering::Acquire) == 0 {
+                let _op = me.op();
+                for log in me.frozen().iter().filter_map(|t| t.found.as_ref()) {
+                    drop(std::ptr::read(log));
+                }
+            }
         }
         me.lock.release();
         // The lock's own description last, as the kernel closes a dead
@@ -2651,11 +2829,28 @@ impl Db {
     /// their headers: what the log held is in segments. A store dropped
     /// without its close is not closed: under `SyncPolicy::Explicit` what
     /// its log held goes to the file as it drops, unsynced.
+    ///
+    /// Every thread the store made is joined before close returns, and
+    /// before a drop does.
+    ///
+    /// A handle's read goes on past the close, over the store as it ended.
+    /// Its write (`Reader::put`) is refused once the store has closed or
+    /// dropped, and from inside the close.
     pub fn close(mut self) -> crate::Result<()> {
         self.close_inner().map_err(crate::Error::from)
     }
 
     pub(super) fn close_inner(&mut self) -> Result<()> {
+        {
+            // What is staged first: the tables made past it take no write,
+            // the writer's own included.
+            let _op = self.op();
+            self.commit_staged()?;
+            // The live table closed, the flush freezes it whatever it holds
+            // (`seal_live`), and the freeze waits out the handles' writes in
+            // flight: what one answered is in what the flush seals.
+            self.end_writes();
+        }
         self.flush()?;
         // A flush is answered before the slot's fdatasync and the WAL's
         // retirement, which follow on the segment work's thread and are
@@ -2703,18 +2898,6 @@ pub(super) struct ZAttachLines {
 /// round gives theirs, and a store that keeps merging stops being waited
 /// for.
 pub(super) const ZSETTLE_ROUNDS: usize = 4;
-
-/// Where in a round of `Db::zpages_settle_with` its seam is called.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ZRound {
-    /// The partitions the round will give form files are listed and none is
-    /// built: what lands now retires a partition before its build opens it.
-    Listed,
-    /// They are built and attached, and the segment work has not been joined
-    /// again: what lands now retires a partition whose form file is made.
-    Built,
-}
 
 /// The second form's building and attaching (`Options::zpages`), on the
 /// calling thread: there is no builder thread, no controller and nothing
@@ -2988,7 +3171,9 @@ impl Db {
     /// gives theirs. A form file built for a partition a merge retired before
     /// this finished is counted and removed; at the end the directory holds
     /// the live segments' form files and no other, whatever a crash or a
-    /// store that ran without the option left. Nothing under `Off`.
+    /// store that ran without the option left. Under any other option
+    /// nothing is built or waited for. A failure the store keeps
+    /// (`Db::lost`) is the answer under every option, as it is `settle`'s.
     ///
     /// A test's request for a conversion (`zpages_convert_ask`) is taken
     /// inside this where the segment work is inline, once the rounds are
@@ -3002,26 +3187,18 @@ impl Db {
     /// arm would measure the raw form.
     #[doc(hidden)]
     pub fn zpages_settle(&mut self) -> crate::Result<()> {
-        self.zpages_settle_with(&mut |_, _| {})
-    }
-
-    /// `zpages_settle`, with `between` called on the store at two points of
-    /// every round that has a partition to give a form file (`ZRound`): a
-    /// test's seam for what lands between the steps of a round, which no
-    /// schedule of the segment work makes happen on purpose. It is not
-    /// called by a round that has nothing to give.
-    #[doc(hidden)]
-    pub fn zpages_settle_with(
-        &mut self,
-        between: &mut dyn FnMut(&mut Db, ZRound),
-    ) -> crate::Result<()> {
         if self.opts.zpages != ZPages::Always {
+            // Nothing is forced, and a failure the store keeps, one the
+            // writer has not heard yet too, is this call's answer as it is
+            // `settle`'s.
+            if self.lost.is_some() || self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+                return self.settle();
+            }
             return Ok(());
         }
         // Where the segment work has a thread of its own, the builds are
         // its (`Maint::z_step`): this waits for every partition to have
-        // its form file or its reason, and the seams below are the inline
-        // home's alone.
+        // its form file or its reason.
         if matches!(self.maint, MaintHome::Away(_)) {
             self.settle()?;
             self.maint_request(MaintAsk::ZSettle)?;
@@ -3067,7 +3244,6 @@ impl Db {
                 }
                 break;
             }
-            between(self, ZRound::Listed);
             for seg in &todo {
                 let ev = &self.shared.z;
                 if seg.z.get().is_some_and(|z| z.damaged()) {
@@ -3102,7 +3278,6 @@ impl Db {
                     self.z_give(seg);
                 }
             }
-            between(self, ZRound::Built);
             self.settle()?;
             let live: Vec<String> = {
                 let _op = self.op();
@@ -3299,7 +3474,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_form_files(&self) -> Vec<(String, u64, usize, bool)> {
-        let _op = self.op();
+        let _op = self.look();
         self.segs()
             .iter()
             .filter_map(|s| {

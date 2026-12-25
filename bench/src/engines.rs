@@ -366,6 +366,13 @@ pub trait Engine {
     }
     /// Bytes returned for the key; 0 for a miss.
     fn get(&mut self, key: &[u8]) -> Res<usize>;
+    /// Whether the store holds `value` under `key`, byte for byte: a `get`,
+    /// and the copy it left in the thread's buffer (`consume`). For the
+    /// checks made outside the clock. An engine that copies its values
+    /// somewhere else answers for itself.
+    fn holds(&mut self, key: &[u8], value: &[u8]) -> Res<bool> {
+        Ok(self.get(key)? == value.len() && sink_holds(value))
+    }
     /// Bytes visited scanning `n` entries from `from`.
     fn range(&mut self, from: &[u8], n: usize) -> Res<usize>;
     /// Make everything written durable and readable.
@@ -398,6 +405,12 @@ pub trait Engine {
     /// engine that applies its writes in place.
     fn compact(&mut self) -> Res<()> {
         Ok(())
+    }
+    /// The bytes of the store's files that its next commit may write again,
+    /// which `size_bytes` counts: LMDB's free pages that no reader holds.
+    /// None, for an engine that gives a file back whole.
+    fn reusable_bytes(&self) -> Res<u64> {
+        Ok(0)
     }
     /// A snapshot of the store as it stands, held on a thread of its own
     /// until the hold is dropped: supdb's `Reader::snapshot`, LMDB's read
@@ -4963,10 +4976,11 @@ impl Supdb {
         // for it.
         let mut opts = opts;
         // The count's pins (scripts/cost.sh), from the environment it runs
-        // the probes under: every seed the store draws, and its threads kept
-        // from sleeping with no deadline.
+        // the probes under: every seed the store draws, its threads kept
+        // from sleeping with no deadline, and the memory it is sized by.
         opts.hash_seed = hash_seed_env();
         opts.idle_sleep = idle_sleep_env();
+        opts.memory_budget = memory_budget_env().or(opts.memory_budget);
         // The shapes a store under a cipher is priced against itself in:
         // an ordered load through the log with no run, the shape before,
         // and the compact form's controller on, the shape not shipped.
@@ -5248,9 +5262,14 @@ fn consume_any(v: &[u8]) {
     }
 }
 
-/// A test's: whether this thread's buffer holds `v`, as the `consume` of
-/// it leaves it.
+/// `consume` for an engine a test of another module makes.
 #[cfg(test)]
+pub(crate) fn consumed(v: &[u8]) -> usize {
+    consume(v)
+}
+
+/// Whether this thread's buffer holds `v`, as the `consume` of it leaves
+/// it.
 fn sink_holds(v: &[u8]) -> bool {
     if v.len() <= SINK_FIXED {
         // SAFETY: read on the thread that owns the buffer, with no call
@@ -5357,6 +5376,9 @@ impl Engine for SupdbCursor {
     }
     fn hold_snapshot(&mut self) -> Res<Option<SnapshotHold>> {
         self.inner.hold_snapshot()
+    }
+    fn reusable_bytes(&self) -> Res<u64> {
+        self.inner.reusable_bytes()
     }
     fn thread_writers(&mut self, n: usize) -> Res<Vec<WriterOpener<'_>>> {
         self.inner.thread_writers(n)
@@ -5695,7 +5717,7 @@ impl ThreadWriter for SupdbWriter<'_> {
                     .push(key, read.then_some(self.newest.as_slice()), value, seen);
                 n
             };
-            if self.pending.len() >= crate::run::YCSB_BATCH {
+            if self.pending.len() >= crate::run::MIX_BATCH {
                 self.make_pending()?;
             }
             Ok(n)
@@ -7706,6 +7728,9 @@ thread_local! {
     static ROCKS_TEST_RATE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
 }
 
+/// RocksDB's block cache in core, in bytes.
+pub const ROCKS_CACHE_IN_CORE: u64 = 256 << 20;
+
 /// RocksDB's block cache under a bound of `bound` bytes: a third of it,
 /// what RocksDB's "Setup Options and Basic Tuning" recommends a block
 /// cache be of the memory budget, where supdb sizes its own from the group
@@ -7714,7 +7739,7 @@ thread_local! {
 #[cfg(feature = "rocksdb")]
 fn rocks_block_cache(bound: u64) -> u64 {
     if bound == 0 {
-        256 << 20
+        ROCKS_CACHE_IN_CORE
     } else {
         bound / 3
     }
@@ -8415,6 +8440,9 @@ pub struct Lmdb {
     /// answer to each: the count that says the verb fired, read where the
     /// load ends (`Engine::appended`).
     appended: u64,
+    /// The last snapshot held (`Engine::hold_snapshot`): the transaction it
+    /// is of, and whether its hold still stands.
+    held: Option<(u64, std::sync::Weak<()>)>,
 }
 
 #[cfg(feature = "lmdb")]
@@ -8478,6 +8506,7 @@ impl Lmdb {
             writemap: flags.contains(heed::EnvFlags::WRITE_MAP),
             ordered: false,
             appended: 0,
+            held: None,
         })
     }
 
@@ -8745,13 +8774,25 @@ impl Engine for Lmdb {
         // Begun on the hold's thread, as a thread reader's is, since the
         // arm's own thread may hold a read transaction of its own.
         let env = self.env.clone();
+        let standing = std::sync::Arc::new(());
+        self.held = Some((
+            env.info().last_txn_id as u64,
+            std::sync::Arc::downgrade(&standing),
+        ));
         SnapshotHold::on_thread(move |holding| {
             let txn = env.static_read_txn().map_err(|e| e.to_string())?;
             holding.until_dropped();
             drop(txn);
+            drop(standing);
             Ok(())
         })
         .map(Some)
+    }
+    fn reusable_bytes(&self) -> Res<u64> {
+        let list = crate::lmdb_free::FreeList::read(&self.path).map_err(|e| e.to_string())?;
+        let held = self.held.as_ref();
+        let oldest = held.and_then(|(txn, standing)| standing.upgrade().map(|_| *txn));
+        Ok(list.reusable(oldest.unwrap_or(list.last_txn)))
     }
     fn thread_writers(&mut self, n: usize) -> Res<Vec<WriterOpener<'_>>> {
         // The arm's own held read transaction goes first: it would pin the
@@ -8905,14 +8946,15 @@ fn shared_index_slots() -> usize {
 /// values: at twice the records it is twice the bytes of FASTER's index for
 /// the same store (32 MiB against 16 at three hundred thousand keys), and
 /// at four times it would be four. A store whose size the pass did not say
-/// takes the default of a million keys, as FASTER's arm does.
+/// takes the default of a million keys, as FASTER's arm does, and one whose
+/// records come to more takes the most the option may be.
 fn shared_table_bytes() -> usize {
     let keys = match sizing().keys {
         0 => 1 << 20,
         n => n,
     };
     let record = (8 + 16 + 8 + FASTER_VALUE as u64).div_ceil(8) * 8;
-    (keys * record * 2) as usize
+    (keys * record * 2).min(u32::MAX as u64 - 1) as usize
 }
 
 pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
@@ -9942,6 +9984,14 @@ pub fn hash_seed_env() -> Option<[u64; 2]> {
 /// `SUPDB_IDLE_SLEEP=off` (`Options::idle_sleep`, scripts/cost.sh).
 pub fn idle_sleep_env() -> bool {
     std::env::var_os("SUPDB_IDLE_SLEEP").is_none_or(|v| v != "off")
+}
+
+/// The memory every store of the process is sized by, stated in bytes, from
+/// `SUPDB_MEMORY_BUDGET` (`Options::memory_budget`, scripts/cost.sh). `None`
+/// where unset, and each store reads the platform's.
+pub fn memory_budget_env() -> Option<u64> {
+    let v = std::env::var("SUPDB_MEMORY_BUDGET").ok()?;
+    Some(v.parse().expect("SUPDB_MEMORY_BUDGET is a count of bytes"))
 }
 
 /// The reads a light form takes before its conversion for

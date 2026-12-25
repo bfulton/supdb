@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// The partitions a merge from every key is cut into, of the `asked` its
+/// bytes come to at the size a partition is asked to be: no more than one
+/// for each thousand of its `keys`, the fewest a later merge leaves a
+/// partition, or 4,096 where that is more. A partition is two mappings,
+/// and a process has a limit of them.
+fn first_parts(asked: usize, keys: usize) -> usize {
+    asked.min((keys / 1000).max(4096))
+}
+
 impl Maint {
     /// The next run's file made, where the writer has reserved its id and
     /// it is not made yet (`Options::run_spare`): the empty file under
@@ -226,11 +235,7 @@ impl Maint {
                     // Everything the output fences will cover: the
                     // partitions being rewritten, and any level-0 segment
                     // whose own range overlaps one of them.
-                    fs.iter().any(|(lo, hi)| {
-                        let below = hi.as_ref().is_some_and(|h| &s.lo >= h);
-                        let above = s.hi.as_ref().is_some_and(|h| h <= lo);
-                        !below && !above
-                    })
+                    !fences_met(fs, &s.lo, &s.hi).is_empty()
                 })
                 .map(|s| s.name.clone())
                 .collect(),
@@ -244,6 +249,12 @@ impl Maint {
         // in every store with no damage.
         if !self.refused.is_empty() {
             self.refused_answer(&inputs)?;
+        }
+        if !self.failing.is_empty() {
+            let failing = self.failing_inputs();
+            if inputs.iter().any(|n| failing.contains(n)) {
+                return Ok(());
+            }
         }
         // A merge over inputs whose merge refused its output meets the
         // same refusal: it is not planned again until they change.
@@ -289,11 +300,7 @@ impl Maint {
                 fences.as_ref().map_or(0, |f| f.len())
             );
         }
-        let pb = self
-            .opts
-            .partition_bytes
-            .unwrap_or(self.opts.seal_bytes)
-            .max(1);
+        let pb = self.opts.partition_limit();
         // The inputs' files together, read once for the count of parts and
         // the records cut, and a length that cannot be read answered here:
         // counted as no bytes, it left the cut off and the merge met the
@@ -319,10 +326,11 @@ impl Maint {
             );
         }
         let began = self.merge_trace.then(std::time::Instant::now);
+        let among = Among::of(&inputs);
         let live_keys: usize = self
             .segs()
             .iter()
-            .filter(|s| inputs.contains(&s.name))
+            .filter(|s| among.has(&s.name))
             .map(|s| s.blob.keys())
             .sum();
         let per_key = (bytes as f64 / live_keys.max(1) as f64).max(1.0);
@@ -349,7 +357,7 @@ impl Maint {
             let (most_keys, part_keys, recs_bytes) = self
                 .segs()
                 .iter()
-                .filter(|s| inputs.contains(&s.name))
+                .filter(|s| among.has(&s.name))
                 .fold((0usize, 0usize, 0usize), |(k, p, r), s| {
                     let part = if s.level > 0 { s.blob.keys() } else { 0 };
                     (
@@ -375,19 +383,18 @@ impl Maint {
         // pieces since: cut by its bytes alone, that one wrote every key
         // of them as one partition past the limit.
         let parts = match (&fences, recs_keys) {
-            (None, cut) if cut != usize::MAX => parts.max(live_keys.div_ceil(cut.max(1))),
+            (None, usize::MAX) => first_parts(parts, live_keys),
+            (None, cut) => first_parts(parts, live_keys).max(live_keys.div_ceil(cut.max(1))),
             _ => parts,
         };
         let end_seq = self.covered_seq;
         // Each output takes its id as it is made (`Emitter::take_id`): the
         // slices of a fence cut by its keys, and the outputs a cut at the
         // key section's limit adds, are not known here.
-        // The ids a refusal's removal needs (`remove_merge_leavings`), kept
-        // only where a merge can meet the writer's refusal: with the cut off
-        // (`Options::merge_past_recs`); the open holds every record under
-        // the limit, and the cut every output.
+        // The ids are kept for the removal of what a merge that lands
+        // nothing wrote under them (`merge_failed`).
         let cut_on = !self.opts.merge_past_recs();
-        let taken = (!cut_on).then(|| std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let taken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let job_taken = taken.clone();
         let cut_at = match self.shared.merge_cut_bytes.load(AtomicOrdering::Relaxed) {
             0 => None,
@@ -411,11 +418,7 @@ impl Maint {
             shared: self.shared.clone(),
         };
         let held = self.shared.clone();
-        let live = self.shared.life.job();
-        // Named, so that the door knows the thread for the store's
-        // (`vault::counted`).
-        let handle = Db::spawn_merge(Box::new(move || {
-            let _live = live.on_thread();
+        let thread: MergeThread = Box::new(move || {
             // Dropped after the job's return or through its unwind.
             let _end = end;
             // A test's hold before the merge reads anything
@@ -427,7 +430,6 @@ impl Maint {
                 });
                 std::thread::park_timeout(MAINT_LAND_POLL);
             }
-            let leavings = dir.clone();
             let out = compact_job(MergePlan {
                 dir,
                 inputs: job_inputs,
@@ -449,15 +451,6 @@ impl Maint {
                 ahead_shares,
                 zfinish,
             });
-            // A merge the key section's limit refused lands nothing, and
-            // what it wrote under its ids is nobody's: its temp name and the
-            // outputs it finished. One that failed otherwise -- a close's
-            // cancel among them -- leaves them to the open's sweep.
-            if out.as_ref().is_err_and(is_recs_refusal) {
-                if let Some(taken) = taken.as_ref().and_then(|t| t.lock().ok()) {
-                    remove_merge_leavings(&leavings, &taken);
-                }
-            }
             // A test's hold before the landing (`Db::hold_merge_landing`),
             // the merge's outputs written and their directory fsynced.
             if held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
@@ -473,7 +466,14 @@ impl Maint {
                     .fetch_and(!MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
             }
             out
-        }));
+        });
+        let handle = match Db::spawn_merge(&self.shared, thread) {
+            Ok(h) => h,
+            Err(e) => {
+                self.merge_unstarted = Some(e);
+                return Ok(());
+            }
+        };
         if !self.compacting.is_empty() {
             SealCounts::add(&self.shared.seal_counts.merges_beside, 1);
         }
@@ -487,6 +487,7 @@ impl Maint {
             handle,
             why: self.merge_why,
             began,
+            taken,
             ended,
         });
         self.publish_in_merge();
@@ -543,6 +544,213 @@ impl Maint {
         }
     }
 
+    /// A merge that lands nothing, whatever of it failed before the set
+    /// it made was published: what it wrote under the ids it took is
+    /// nobody's and is removed, its temp name and the outputs it finished
+    /// (`remove_merge_leavings`) -- a form file a build started at an
+    /// output's finish writes yet goes as the build is taken in
+    /// (`z_take_finish_codings`) -- and its inputs are not planned again
+    /// as they stand: never where its output was refused
+    /// (`merges_refused`) or an input is damaged (`refused`), and after a
+    /// while where the failure may pass (`failing`). A failed sync is
+    /// kept, and stops the store's merges with the rest. The answer is the
+    /// failure.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn merge_failed(
+        &mut self,
+        mut inputs: Vec<String>,
+        taken: &std::sync::Mutex<Vec<u64>>,
+        e: std::io::Error,
+    ) -> std::io::Error {
+        {
+            let _io = self.r.unlend();
+            // Of a merge that panicked as well, which may have held it.
+            let taken = taken.lock().unwrap_or_else(|e| e.into_inner());
+            remove_merge_leavings(&self.dir, &taken);
+        }
+        if is_recs_refusal(&e) {
+            inputs.sort_unstable();
+            self.merges_refused.push(inputs);
+        } else if InputDamage::of(&e).is_none() && !vault::is_sync_failure(&e) {
+            self.not_yet_again(inputs);
+        }
+        self.keep_refused(e)
+    }
+
+    /// `inputs`, whose merge or promotion failed for what may pass, kept
+    /// out of the plans for a while (`failing`).
+    pub(super) fn not_yet_again(&mut self, inputs: Vec<String>) {
+        let mut span = MERGE_RETRY_FIRST;
+        self.failing.retain(|f| {
+            let met = f.inputs.iter().any(|n| inputs.contains(n));
+            if met {
+                span = span.max((f.span * 2).min(MERGE_RETRY_MOST));
+            }
+            !met
+        });
+        self.failing.push(FailedMerge {
+            inputs,
+            until: std::time::Instant::now() + span,
+            span,
+        });
+    }
+
+    /// A promotion of `inputs` that failed before its publish, put back:
+    /// they are kept out of the plans as a failed merge's are, a damaged
+    /// one for good (`refused`), whose refusal the plans answer, and the
+    /// rest for a while (`failing`), the failure answered once
+    /// (`promotion_due`): an error here ends the plan that meets it, with
+    /// the ranges beside not merged. A failed sync is one.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn promotion_failed(
+        &mut self,
+        inputs: Vec<String>,
+        e: std::io::Error,
+    ) -> Result<()> {
+        if vault::is_sync_failure(&e) {
+            return Err(e);
+        }
+        if InputDamage::of(&e).is_some() {
+            self.keep_refused(e);
+            return Ok(());
+        }
+        self.not_yet_again(inputs);
+        self.promotion_due.get_or_insert(e);
+        Ok(())
+    }
+
+    /// The segments no merge and no promotion may take now: the damaged
+    /// (`refused`) and those of a failure a while ago (`failing`).
+    #[inline]
+    pub(super) fn names_kept_out(&mut self) -> std::collections::HashSet<String> {
+        if self.refused.is_empty() && self.failing.is_empty() {
+            return Default::default();
+        }
+        let mut out = self.failing_inputs();
+        out.extend(self.refused.iter().map(|(n, _)| n.clone()));
+        out
+    }
+
+    /// Whether a merge of the whole store, as every merge is before the
+    /// first partitioning, is refused for a damaged input: told as a
+    /// range's is, at a seal's landing and not at the plans the reads make
+    /// (`refused_due`).
+    #[inline]
+    pub(super) fn whole_refused(&mut self) -> bool {
+        if self.refused.is_empty() {
+            return false;
+        }
+        let refused = self.refused_answer(&self.live_names()).err();
+        let some = refused.is_some();
+        if some {
+            self.refused_due = refused;
+        }
+        some
+    }
+
+    /// The inputs of the merges that failed and are not planned again yet
+    /// (`failing`). A failed merge an input of which is gone is another
+    /// merge now, and is dropped.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn failing_inputs(&mut self) -> std::collections::HashSet<String> {
+        let live: std::collections::HashSet<String> = self.live_names().into_iter().collect();
+        self.failing
+            .retain(|f| f.inputs.iter().all(|n| live.contains(n)));
+        let now = std::time::Instant::now();
+        #[cfg(test)]
+        let now = match self.shared.failing_stays.load(AtomicOrdering::Acquire) {
+            true => self.failing.iter().map(|f| f.until).min().unwrap_or(now) - MERGE_RETRY_FIRST,
+            false => now,
+        };
+        self.failing
+            .iter()
+            .filter(|f| f.until > now)
+            .flat_map(|f| f.inputs.iter().cloned())
+            .collect()
+    }
+
+    /// The merges and the promotions that failed for what may pass due
+    /// again at once: a flush is asked for them, and answers what it meets
+    /// itself.
+    pub(super) fn retry_failing(&mut self) {
+        self.promotion_due = None;
+        let now = std::time::Instant::now();
+        for f in &mut self.failing {
+            f.until = now;
+        }
+    }
+
+    /// What a plan may merge of `due`, the ranges due at `threshold`
+    /// (`merge_due`): `due` itself in a store no merge of which failed.
+    #[inline]
+    pub(super) fn past_kept_out(
+        &mut self,
+        due: Vec<Fence>,
+        threshold: usize,
+        every: bool,
+    ) -> (Vec<Fence>, Option<std::io::Error>) {
+        if self.refused.is_empty() && self.failing.is_empty() {
+            return (due, None);
+        }
+        self.beside_kept_out(due, threshold, every)
+    }
+
+    /// `past_kept_out` where a merge failed: the ranges due beside those
+    /// that hold a segment no merge may take now, a damaged input
+    /// (`refused`) or one of a merge that failed a while ago (`failing`),
+    /// and the kept refusal where one of `due` holds a damaged input. A
+    /// range kept out keeps out every range a piece over it is over, as a
+    /// merge takes them (`cover_inputs`), and the ranges beside are asked
+    /// again and not only left in `due`, which names the ranges of one
+    /// wide piece where there is any. Left in the plan, a range that holds
+    /// a damaged input is the one with the most pieces, since it is never
+    /// merged, and every plan took it and started nothing.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn beside_kept_out(
+        &mut self,
+        due: Vec<Fence>,
+        threshold: usize,
+        every: bool,
+    ) -> (Vec<Fence>, Option<std::io::Error>) {
+        let failing = self.failing_inputs();
+        let mut out: Vec<Fence> = Vec::new();
+        let mut why = None;
+        for i in 0..self.segs().len() {
+            let name = self.segs()[i].name.clone();
+            let f = (self.segs()[i].lo.clone(), self.segs()[i].hi.clone());
+            if let Some((_, w)) = self.refused.iter().find(|(n, _)| *n == name) {
+                if why.is_none() && due.iter().any(|d| fences_overlap(&d.0, &d.1, &f.0, &f.1)) {
+                    why = Some(err(w));
+                }
+                out.push(f);
+            } else if failing.contains(&name) {
+                out.push(f);
+            }
+        }
+        if out.is_empty() {
+            return (due, None);
+        }
+        out = self.cover_inputs(out);
+        // Nor a range a merge in flight holds, as the plan leaves it out.
+        out.extend(
+            self.compacting
+                .iter()
+                .flat_map(|m| m.fences.iter().flatten().cloned()),
+        );
+        let parts: Vec<std::sync::Arc<Seg>> = self
+            .segs()
+            .iter()
+            .filter(|s| s.level > 0)
+            .filter(|p| !out.iter().any(|o| fences_overlap(&o.0, &o.1, &p.lo, &p.hi)))
+            .cloned()
+            .collect();
+        (self.merge_due_in(&parts, threshold, every), why)
+    }
+
     /// The merges in flight that have finished collected, oldest first,
     /// and the rest left running.
     pub(super) fn join_finished(&mut self) -> Result<()> {
@@ -587,6 +795,7 @@ impl Maint {
             handle,
             began,
             why,
+            taken,
             ..
         } = self.compacting.remove(i);
         self.z_cancel_inputs(&inputs);
@@ -604,6 +813,35 @@ impl Maint {
             self.flush_merge = false;
         }
         let t = std::time::Instant::now();
+        let merged = match self.merged_set(handle, &inputs, began, why) {
+            Ok(merged) => merged,
+            Err(e) => return Err(self.merge_failed(inputs, &taken, e)),
+        };
+        self.publish_segs(merged);
+        self.publish()?;
+        // The outputs' files built at their finish
+        // (`Options::zpages_build_at_finish`) may cover the keys the attach
+        // needs: the reading that refused it is dropped where they do.
+        self.z_prebuilt_landed();
+        self.retire_segs(&inputs);
+        SealCounts::add(&self.shared.seal_counts.merges, 1);
+        self.shared
+            .seal_counts
+            .merge_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+        Ok(())
+    }
+
+    /// The live set with the outputs of the merge `handle` ran in its
+    /// inputs' place, each opened, up to its publish.
+    #[inline(always)]
+    pub(super) fn merged_set(
+        &mut self,
+        handle: MergeHandle,
+        inputs: &[String],
+        began: Option<std::time::Instant>,
+        why: (usize, bool),
+    ) -> Result<Vec<std::sync::Arc<Seg>>> {
         let joined = self
             .r
             .unlent(|| handle.join())
@@ -611,19 +849,7 @@ impl Maint {
         let MergeOut {
             names: outputs,
             kept_keys,
-        } = match joined {
-            Ok(out) => out,
-            Err(e) => {
-                // Answered once, here, and not planned again over the same
-                // inputs (`merges_refused`).
-                if is_recs_refusal(&e) {
-                    let mut refused = inputs;
-                    refused.sort_unstable();
-                    self.merges_refused.push(refused);
-                }
-                return Err(self.keep_refused(e));
-            }
-        };
+        } = joined?;
         if self.merge_trace {
             let bytes: u64 = outputs
                 .iter()
@@ -640,10 +866,11 @@ impl Maint {
                 why.1
             );
         }
+        let among = Among::of(inputs);
         let kept: Vec<std::sync::Arc<Seg>> = self
             .segs()
             .iter()
-            .filter(|seg| !inputs.contains(&seg.name))
+            .filter(|seg| !among.has(&seg.name))
             .cloned()
             .collect();
         let mut merged = Vec::with_capacity(outputs.len() + kept.len());
@@ -676,13 +903,10 @@ impl Maint {
             // fences is the one it rewrote, the partitions tiling the keys;
             // a piece cut at the same fences is not a partition.
             if self.opts.identity_by_keys && kept_keys.contains(name) {
-                let rewrote = self.segs().iter().find(|a| {
-                    a.level > 0
-                        && a.lo == out.lo
-                        && a.hi == out.hi
-                        && a.blob.keys() == out.blob.keys()
-                });
-                if let Some(a) = rewrote {
+                let segs = self.segs();
+                let parts = &segs[..segs.partition_point(|s| s.level > 0)];
+                let rewrote = part_at(parts, &out.lo, &out.hi).map(|i| &parts[i]);
+                if let Some(a) = rewrote.filter(|a| a.blob.keys() == out.blob.keys()) {
                     out.keyseq = a.keyseq;
                     kept_seqs += 1;
                 }
@@ -696,21 +920,7 @@ impl Maint {
         // while the merge ran, oldest to newest.
         merged.extend(kept);
         self.rank_before_publish(&merged)?;
-        self.publish_segs(merged);
-        self.publish()?;
-        // The outputs' files built at their finish
-        // (`Options::zpages_build_at_finish`) may cover the keys the attach
-        // needs: the reading that refused it is dropped where they do.
-        self.z_prebuilt_landed();
-        for name in &inputs {
-            self.retire_seg(name);
-        }
-        SealCounts::add(&self.shared.seal_counts.merges, 1);
-        self.shared
-            .seal_counts
-            .merge_ns
-            .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
-        Ok(())
+        Ok(merged)
     }
 }
 
@@ -719,12 +929,19 @@ impl Maint {
 /// `SyncPolicy::Explicit` what the log holds goes to its file, unsynced.
 /// The store's threads, the seal's and the segment work's among them, are
 /// joined before the drop returns, so nothing of the store writes the
-/// directory under whoever opens it next. A store left as a crash leaves
+/// directory under whoever opens it next. The one that gives a cipher's
+/// cache back writes nothing, and runs on where a handle outlives the
+/// store, until the last goes (`Pager::leave`). A store left as a crash leaves
 /// it is `Db::crash`'s.
 impl Drop for Db {
     fn drop(&mut self) {
+        if self.shared.forked.here() {
+            return self.drop_in_child();
+        }
         let _op = self.op();
-        // A test's holds on the seal thread, on the form's builder, on the
+        self.end_writes();
+        // A test's holds on the seal thread, on the form's builder and its
+        // sampler's and rewarm's threads, on the
         // upkeep thread, on a landing's swap or a look, and on the merges
         // are lifted: the close joins the threads they hold, and a test
         // that failed under a hold hung here in the builder's join before
@@ -733,14 +950,19 @@ impl Drop for Db {
         self.shared.seal_hold.store(0, AtomicOrdering::Release);
         self.shared.merge_hold.store(0, AtomicOrdering::Release);
         self.shared.zbuild_hold.store(0, AtomicOrdering::Release);
+        self.shared.zthread_hold.store(0, AtomicOrdering::Release);
         self.shared.upkeep_hold_at.store(0, AtomicOrdering::Release);
         self.shared.kept_hold.store(0, AtomicOrdering::Release);
         self.shared
             .spare_named_hold
             .store(false, AtomicOrdering::Release);
-        self.stop_upkeep();
+        // A panic either thread unwound with is raised once everything
+        // below is joined and closed: raised here, it left the segment
+        // work writing the directory of a store whose lock was given up.
+        let upkeeps = self.stop_upkeep();
         self.stop_trimmer();
-        self.stop_ahead();
+        let ahead = self.fs().ahead.borrow_mut().take();
+        let builders = ahead.and_then(|a| self.end_builder(a));
         // The segment work's stop joins every seal and merge in flight,
         // which run to their end, and this operation is pinned across it:
         // a wait, with nothing of the store's files lent to this thread
@@ -789,5 +1011,25 @@ impl Drop for Db {
         // The guards of this store's names are its files' now: the next
         // open finds them beside their files and keeps them again.
         vault::forget_guards(&self.dir);
+        if let Some(p) = upkeeps.or(builders) {
+            // Not from a drop made by another panic, where a second aborts.
+            if !std::thread::panicking() {
+                std::panic::resume_unwind(p);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_parts;
+
+    #[test]
+    fn the_first_partitions_are_as_many_as_asked_up_to_one_a_thousand_keys() {
+        assert_eq!(first_parts(1, 0), 1);
+        assert_eq!(first_parts(4096, 10), 4096);
+        assert_eq!(first_parts(4097, 4_096_999), 4096);
+        assert_eq!(first_parts(9000, 5_000_000), 5000);
+        assert_eq!(first_parts(4999, 5_000_000), 4999);
     }
 }

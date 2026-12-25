@@ -24,7 +24,8 @@ pub enum Encryption {
     /// `Db::create` encrypts the directory before it writes anything, and
     /// refuses where the directory cannot be encrypted; `Db::open` holds
     /// the directory to the key, and refuses a directory that is not
-    /// encrypted under it.
+    /// encrypted under it. The kernel holds the key from then until
+    /// `dirkey::lock` gives it up, past the store's close.
     Kernel(dirkey::DirKey),
     /// Everything the store writes to its directory sealed under a cipher
     /// of the caller's (`vault`): the segments, the log, the manifest, and
@@ -95,8 +96,8 @@ pub enum KeyCheck {
     AtOpen,
     /// Each piece at the first read that touches it, through the segment's
     /// reader (`blob::Blob::check_as_read`), and the pieces the open
-    /// itself reads at the open: a segment's header and its first key. A
-    /// read that meets a piece that fails its word is answered with the
+    /// itself reads at the open: a segment's header, its first key and its
+    /// last. A read that meets a piece that fails its word is answered with the
     /// damage, and so is every read of the store after it until the store
     /// is opened again, since a piece that failed stays failed; the read
     /// does not answer from the damaged bytes, nor take them for an absent
@@ -184,16 +185,23 @@ pub struct Options {
     /// the kernel's encryption of its directory, or under a cipher the
     /// caller supplies (`Encryption`). One of the three, and the choice is
     /// the store's for its life: `Db::open` refuses a store that is not
-    /// kept the way it is asked to open it.
+    /// kept the way it is asked to open it. The one exception is a store
+    /// under the kernel's encryption opened with `Encryption::None`, which
+    /// opens for as long as the kernel holds its key (`dirkey`).
     pub encryption: Encryption,
-    /// Memtable bytes that seal it at the next commit, 32 MiB by default.
-    /// It is the floor: the seal grows with the store, to the store's size over
-    /// `4 * l0_trigger`, so a merge takes in at least a quarter of what it
-    /// rewrites and level 0 stays a few pieces a range. Under a bound the
-    /// seal, this floor among it, yields to the bound: a table is sealed
-    /// once its blocks reach the top its room gives it
+    /// Memtable bytes that seal it at the next commit, 32 MiB by default,
+    /// until the store has a partition. From then on the seal grows with the
+    /// store: a commit seals at the larger of this and the store's size over
+    /// `4 * l0_trigger`, one gigabyte at most, so that a merge takes in at
+    /// least a quarter of what it rewrites and level 0 stays a few pieces a
+    /// range. Where a tenth of the store's estimated size (1 MiB at the
+    /// least) is less than that, it seals there: a store of less than about
+    /// seven times this many bytes of keys and values seals sooner, and
+    /// raising this changes nothing there. Under a bound on memory a table
+    /// is sealed once its blocks reach the top its room gives it
     /// (`Options::room_top`), with `SEAL_CAP_FLOOR` of records in it or
-    /// more.
+    /// more. Whatever is asked, a table is full with a gibibyte of records, a
+    /// quarter of what one segment's may take.
     pub seal_bytes: usize,
     /// The share of the store's bytes the memtable may reach
     /// before a commit seals, as a cap on `seal_threshold` rather than a
@@ -248,11 +256,11 @@ pub struct Options {
     /// records come to this many bytes: the open's walk notes where each one
     /// is, and the notes stand as a frozen table (`FoundLog`), sealed when the
     /// live table that would hold the records would be (`Db::found`). Under it
-    /// every record is laid into the live table, as it is under a cipher,
-    /// whose log is read through a buffer, and in a log of two gibibytes or
-    /// more (`FOUND_LOG_MAX`). `usize::MAX` is the path before it, every record
-    /// laid at every open, kept as the comparison arm: `supdb-replay` and
-    /// `supdb-ingestreplay`.
+    /// every record is laid into a table, or into as many as hold them, as it
+    /// is under a cipher, whose log is read through a buffer, and in a log of
+    /// two gibibytes or more (`FOUND_LOG_MAX`). `usize::MAX` is the path
+    /// before it, every record laid at every open, kept as the comparison
+    /// arm: `supdb-replay` and `supdb-ingestreplay`.
     #[doc(hidden)]
     pub found_log_bytes: usize,
     /// How the store writes its segments (`SegmentOptions`): the block size,
@@ -294,10 +302,19 @@ pub struct Options {
     /// refaults where it counts them, at the open and again as the store
     /// runs. Stated, the store reads none of it: every quantity it sizes by
     /// the memory (the scan cache's share, the table pool, the frozen
-    /// tables' bound, the compact form's budget) is sized by this, with no
-    /// anonymous memory charged against it and no refaults counted. For a
+    /// tables' bound, the compact form's budget, the plaintext a store
+    /// under a cipher holds where `StoreCipher::cache_bytes` is unset) is
+    /// sized by this, with no
+    /// refaults counted and no anonymous memory charged against it but, as
+    /// the scan cache grows, the store's own memtables and block cache, what
+    /// idle handles hold of it (`scan_cache_bytes`) among it. For a
     /// caller that knows its memory better than the platform says, and for
-    /// a measurement that has to read the same in two runs.
+    /// a measurement that has to read the same in two runs. At least 16 MiB,
+    /// and an open refuses less: what a table may hold before it is sealed
+    /// comes out of it, and each merge rewrites a partition for the share of
+    /// one such table that falls in it, so under a small budget the cost of
+    /// writing a store grows faster than the store. It sizes what the store
+    /// keeps and is no ceiling on what the process takes.
     pub memory_budget: Option<u64>,
     /// How many overlapping level-0 segments a range takes before a
     /// partitioning merge, 4 by default.
@@ -370,8 +387,11 @@ pub struct Options {
     /// the records alone: `supdb-cipherautoaheadflat`.
     #[doc(hidden)]
     pub merge_ahead_shares: bool,
-    /// The I/O class of the seal and merge threads: `Normal`, the default, or
-    /// `Idle`, the kernel's idle class (Linux only).
+    /// The I/O priority of the seal and merge threads: `Normal`, the default,
+    /// leaves them the process's, and `Low` asks for the lowest level of the
+    /// best-effort class, which a scheduler that weighs levels serves after
+    /// the store's other threads' requests and never starves. Linux only,
+    /// and nothing under a scheduler that weighs none.
     pub background_io: BackgroundIo,
     /// The bytes a segment's writer streams between fdatasyncs, so its dirty
     /// pages leave in slices rather than in one flush at the end. Zero, the
@@ -1162,11 +1182,19 @@ pub struct Options {
     /// Runs of values up to this many bytes, 256 by default, are stored
     /// inline in the index record rather than in a block, so a point read of
     /// such a key touches the hash slot and the record and nothing else. Zero
-    /// stores every value in a block.
+    /// stores every value in a block. No more than 1,073,741,823, a quarter
+    /// of what a segment's records may take, since a merge ends a partition
+    /// where one more run of this size could take it past that; an open
+    /// refuses a larger one.
     pub inline_bytes: usize,
     /// Target bytes per partition: how many partitions the first partitioning
     /// cuts, and how many keys one holds before a merge splits it. 64 MiB by
-    /// default; `None` takes `seal_bytes`.
+    /// default; `None` takes `seal_bytes`, or 1 KiB where that is less, and an
+    /// open refuses less than 1 KiB. A partition is a file, an index and a
+    /// mapping, and a seal whose keys touch every partition writes a piece for
+    /// each, so partitions much smaller than the default are for small stores:
+    /// the first partitioning cuts no more than one for each thousand keys, or
+    /// 4,096 where that is more.
     pub partition_bytes: Option<usize>,
     /// How reads advise the kernel about the segment mappings (`ReadAdvice`);
     /// `Adaptive` by default.
@@ -1174,10 +1202,11 @@ pub struct Options {
     /// Under `ReadAdvice::Adaptive`, the bytes a scan must expect to walk
     /// before the kernel's readahead is asked for it, 256 KiB by default. The
     /// span is the scan's limit times the mean bytes a key takes in the live
-    /// segments; a scan below it reads under `MADV_RANDOM`, where a short
-    /// scan's seeks pay for no readahead they never read, and one at or above
-    /// it under the kernel's default, where the readahead is what the scan goes
-    /// on to use. It is not the device's readahead window.
+    /// segments, and for a scan with an end (`Reader::scan_range`,
+    /// `Reader::scan_prefix`) the keys it has walked times that; a scan below
+    /// it reads under `MADV_RANDOM`, where a short scan's seeks pay for no
+    /// readahead they never read, and one at or above it under the kernel's
+    /// default, where the readahead is what the scan goes on to use. It is not the device's readahead window.
     pub scan_readahead_bytes: usize,
     /// Recycle retired WAL files instead of removing them, and pre-write a
     /// file not yet written through ahead of the commits that gain by it
@@ -1214,10 +1243,22 @@ pub struct Options {
     /// scans read over unsealed keys, so a scan over them walks one sorted copy
     /// instead of merging the partition with the writes above it; on by
     /// default. A block is built at a scan's first read of it and kept current
-    /// with the writes to the keys it owns. What the cache costs is memory,
-    /// bounded by `scan_cache_bytes`. Off, every scan merges.
+    /// with the writes to the keys it owns. A block with a key whose values
+    /// pass 256 KiB, or whose values together pass a few megabytes, is merged
+    /// at each scan and not copied. What the cache costs is memory, bounded by
+    /// `scan_cache_bytes`. Off, every scan merges.
     pub scan_block_cache: bool,
-    /// The most bytes the block cache holds in built blocks. Zero, the
+    /// The most bytes the block cache holds in built blocks: the writer's,
+    /// which every handle's scans read while they are whole, and beside
+    /// them the same again for the blocks the caller's handles build for
+    /// themselves, together. A handle has of that what the others leave, or
+    /// an even part of it where they leave less: a handle that filled the
+    /// cache before the others came keeps what it built until it next
+    /// builds or drops, and while such handles sit idle the handles hold up
+    /// to twice the budget between them. A handle that holds its part builds
+    /// one block in eight of those its scans come to past it, in place of
+    /// one it held, and merges the rest as with the cache off; one left
+    /// room for fewer than four blocks merges them all. Zero, the
     /// default, takes a budget from the memory the store may use: an eighth of
     /// the cgroup's bound or of the machine's memory, none where neither can
     /// be read, which the cache keeps to once it first passes it. Past its budget a build sheds the least
@@ -1859,11 +1900,12 @@ pub struct Options {
     pub settle_apply_looks: bool,
     /// Whether a pass on the upkeep thread gives the writer its upkeep
     /// back at the pass's next step once the writer wants it: the log is
-    /// read and settled `UPKEEP_YIELD_ENTRIES` entries at a time and the
-    /// frozen tables' carried tails `UPKEEP_YIELD_WRITES` writes at a
-    /// time, the fill stops at its next sixty-four blocks, the pass is
-    /// marked short -- nothing of it published, the commit re-posted --
-    /// and the rest is the writer's own to file at its look. The writer takes
+    /// read and settled `UPKEEP_YIELD_ENTRIES` entries at a time, after
+    /// what tables frozen since left unsettled, `UPKEEP_YIELD_WRITES`
+    /// writes at a time, the fill stops at its next sixty-four blocks, the
+    /// pass is marked short -- nothing of it published, the commit
+    /// re-posted -- and the rest is the writer's own to file at its look,
+    /// the frozen tables' first. The writer takes
     /// its upkeep back at every scan and at most of its publishes, waiting
     /// for the pass in flight, and with the thread filing a burst's
     /// batches that pass covers whatever was lent
@@ -1913,7 +1955,8 @@ pub struct Options {
     /// FASTER updates a record in its mutable region. The write is still
     /// logged, so whatever keeps a copy of the key's values reads its chain
     /// again, and it is charged to the seal's count as the log's entry, the
-    /// one thing it grows. The writer's own reads are the only ones that
+    /// one thing it grows: once a few of the log's files have closed behind
+    /// the table it is sealed, whatever it counts. The writer's own reads are the only ones that
     /// may see the bytes while it writes them. So a put overwrites only
     /// while no handle the caller made is live (`Db::put_pinned`), and
     /// appends beside one; a handle is claimed only with nothing staged
@@ -1948,14 +1991,19 @@ pub struct Options {
     /// `put_in_place` and `adaptive_shape` off. A shared table stages
     /// nothing, the writer's own writes included: each is in the table as
     /// it lands, there is no batch for a commit to fail or a
-    /// `Db::rollback` to drop, and a commit's `Err` is of a write the
-    /// store did not take. Off: the one writer's table, and a handle that
-    /// writes is refused.
+    /// `Db::rollback` to drop, and a commit's `Err` drops no write the
+    /// table took (`Db::commit`). Off: the one writer's table, and a
+    /// handle that writes is refused.
     #[doc(hidden)]
     pub shared_writers: bool,
     /// Under `shared_writers`: the bytes of values a fresh
     /// shared live table takes before a write finds it full; zero takes
-    /// the seal's threshold, a share of the store (`seal_max_pct`).
+    /// the seal's threshold, a share of the store (`seal_max_pct`). The
+    /// table's index is made whole for it, its pages touched
+    /// (`index_populated`): a quarter of the cap in bytes, up to half of it
+    /// for the power of two (`shared_index_slots`), taken before the first
+    /// key. No more than 4,294,967,294, since the table's records are named
+    /// by thirty-two-bit offsets.
     #[doc(hidden)]
     pub shared_table_bytes: usize,
     /// Under `shared_writers`: the slots a shared table's index
@@ -4108,6 +4156,15 @@ impl Options {
         None
     }
 
+    /// The room a stated memory (`memory_budget`) leaves what a store holds
+    /// of it: the memory less the margin, and sixty-four mebibytes at least
+    /// where that much was stated.
+    #[cfg(feature = "cipher")]
+    pub(super) fn stated_room(&self) -> Option<u64> {
+        self.memory_budget
+            .map(|b| zselect::Budget::of(b, 0, None).budget.max(b.min(64 << 20)))
+    }
+
     /// The platform's memory as the store reads it: the caller's statement
     /// (`memory_budget`) where there is one, read from nothing, and the
     /// platform's reading otherwise.
@@ -4164,6 +4221,15 @@ impl Options {
 }
 
 impl Options {
+    /// The most bytes a partition's file is to hold: what the caller says
+    /// (`partition_bytes`), and where it says nothing the seal's, no less
+    /// than the least a caller may say.
+    pub(super) fn partition_limit(&self) -> usize {
+        self.partition_bytes
+            .unwrap_or(self.seal_bytes)
+            .max(bounds::PARTITION_LEAST as usize)
+    }
+
     /// The store's kept mappings for its pieces' own buffers, where it
     /// keeps a room (`Shared::job_buffers`): at the tables' pool's cap
     /// (`Options::block_pool`), a sixty-fourth of the limit the store
@@ -4514,6 +4580,15 @@ pub(super) const RUN_NOTE_BYTES: usize = 32;
 /// note was on the device (`Db::run_refusals`), and its start read by the
 /// copy's.
 pub(super) const RUN_NOTE_COPY: usize = 3072;
+/// Where a run's file says a sync of it returned, in a sector of the
+/// superblock page of its own between the note's two: a magic, the run's
+/// start and the CRC of the two, written behind the first sync that covered
+/// a commit of the run (`SegmentWriter::say_synced`). A marker names the
+/// syncs before its own batch, so a run of one commit has none that names
+/// its sync, and this is what says its note was on the device
+/// (`RunWalk::names_a_sync`). It reaches the device with the next sync.
+pub(super) const RUN_SYNCED_OFF: usize = 2560;
+pub(super) const RUN_SYNCED_MAGIC: u64 = 0x5355_5044_5255_5359;
 
 /// Where a merge's output says it is one: in the run note's place, under
 /// a magic of its own, with the sequence the output covers, which its

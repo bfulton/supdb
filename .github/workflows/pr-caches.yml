@@ -1,23 +1,14 @@
 name: pr-caches
 
-# A pull request's caches are its own. Its checks run on its branch (`ci`,
-# started there before the request is opened), and rust-cache saves them
-# under the branch's ref, where no other branch can restore them, so once
-# the request closes nothing reads them again; they go on counting against
-# the repository's ten gigabytes until a week has passed with no read. One
-# set was about six and a half when it was the three `test` legs and the
-# suite's binary on two platforms, and `quick` builds that binary on three
-# now, so a closed pull request's set beside an open one's is over the
-# limit, and GitHub then evicts by last read, oldest first, whoever's it
-# is: an open pull request's cache it has not read since saving goes before
-# a closed one's saved an hour later. This deletes a pull request's caches
-# when it closes, merged or not: its branch's, and those under its merge
-# ref, where a workflow that ran on the request itself saved.
-#
-# Not `save-if` on main alone, which bounds the storage by never saving
-# from a branch: a branch's later runs restore what its first saved, and
-# that is the cache's whole use where the work is a stack of pull requests
-# between branches and main moves at the end.
+# Deletes what a pull request's branch cached when it closes, merged or not.
+# A request's own checks save nothing: ci.yml restores the caches main.yml
+# saves on main. A workflow run by hand on a branch does save
+# (`shared-key: bench`, bench/scripts/workflows.sh), under the branch's ref,
+# where no other branch can restore it, and it counts against the
+# repository's ten gigabytes until a week has passed with no read. GitHub
+# evicts by last read, whoever's it is, the caches requests restore among
+# them. So the branch's caches go with its request, and those under the
+# request's merge ref.
 #
 # A pull request from a fork runs with a token that cannot delete, so the
 # job is this repository's own pull requests'. Main's caches are every

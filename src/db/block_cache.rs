@@ -86,12 +86,24 @@ pub(super) struct CopyBuild {
     /// What the three buffers' keys and entries are sized for where the
     /// build falls back to them.
     pub(super) caps: (usize, usize),
+    /// The most bytes of keys and values the copy may hold (`form_room`)
+    /// and of one key's values (`FORM_RUN_MAX`), neither bounded under
+    /// `usize::MAX`, and the runs and values past them the build was
+    /// handed: any, and it answers no copy.
+    pub(super) max: usize,
+    pub(super) run_max: usize,
+    pub(super) refused: u64,
 }
 
 impl CopyBuild {
     /// A build of a copy of the key sequence `identity_of`, its buffers
     /// sized `caps` -- keys, values, entries -- and packed where `packed`.
-    pub(super) fn new(identity_of: KeySeq, caps: (usize, usize, usize), packed: bool) -> CopyBuild {
+    pub(super) fn new(
+        identity_of: KeySeq,
+        caps: (usize, usize, usize),
+        packed: bool,
+        max: usize,
+    ) -> CopyBuild {
         let (keys, vals, ents) = caps;
         CopyBuild {
             blk: CachedBlock {
@@ -118,6 +130,13 @@ impl CopyBuild {
             n: 0,
             open: 0,
             caps: (keys, ents),
+            max,
+            run_max: if max == usize::MAX {
+                usize::MAX
+            } else {
+                FORM_RUN_MAX
+            },
+            refused: 0,
         }
     }
     pub(super) fn begin(&mut self, key: &[u8]) {
@@ -138,6 +157,11 @@ impl CopyBuild {
         self.blk.begin(key);
     }
     pub(super) fn push(&mut self, v: &[u8]) {
+        // The keys beside them are held to the bound once, at the end.
+        if self.blk.vals.len() + v.len() > self.max {
+            self.refused += 1;
+            return;
+        }
         if self.packing {
             // The first entry's value sets the length; a later entry's one
             // value is of that length, and a second value is no record.
@@ -157,6 +181,8 @@ impl CopyBuild {
     pub(super) fn end(&mut self) {
         if !self.packing {
             self.blk.end();
+            let long = |e: &[u32; 4]| e[3] as usize > self.run_max;
+            self.refused += u64::from(self.blk.ents.last().is_some_and(long));
         }
     }
     /// The entries so far moved into the three buffers, the last left as
@@ -186,9 +212,16 @@ impl CopyBuild {
         }
     }
     /// The copy: one stream where every entry was a record of the first's
-    /// shape and a record has a byte to it, the three buffers otherwise.
-    pub(super) fn finish(mut self) -> CachedBlock {
+    /// shape and a record has a byte to it, the three buffers otherwise;
+    /// none where it came to more than it may hold.
+    pub(super) fn finish(mut self) -> Option<CachedBlock> {
+        if self.refused > 0 || self.blk.keys.len() + self.blk.vals.len() > self.max {
+            return None;
+        }
         if self.packing {
+            if self.vlen as usize + 4 > self.run_max {
+                return None;
+            }
             // The last entry holds its one value -- and so there is an
             // entry -- and a record has a byte to it.
             if self.open == 1 && self.klen + self.vlen > 0 {
@@ -197,7 +230,7 @@ impl CopyBuild {
                 self.unpack();
             }
         }
-        self.blk
+        Some(self.blk)
     }
 }
 
@@ -231,6 +264,42 @@ impl CachedBlock {
             }
             None => self.each_value(&self.ents[i], f),
         }
+    }
+    /// The entries from `i` on handed to `f`, a key with each of its values,
+    /// until `most` keys were: how many there were.
+    ///
+    /// Never inlined, so that the loop has the registers to itself: in the
+    /// scan over blocks, whose frame holds all that a turn of it may need,
+    /// the bound and the caller's own pointers were read back from the stack
+    /// at every record.
+    #[inline(never)]
+    pub(super) fn walk<F: FnMut(&[u8], &[u8])>(&self, i: usize, most: usize, f: &mut F) -> usize {
+        let mut seen = 0;
+        if let Some((klen, vlen)) = self.fixed {
+            // One stream of records, key then value: no entry to decode and
+            // no length to read.
+            let (klen, len) = (klen as usize, (klen + vlen) as usize);
+            debug_assert!(len > 0, "a packed copy of records with no byte to them");
+            let left = &self.vals[i * len..];
+            let mut left = &left[..left.len().min(most.saturating_mul(len))];
+            while let Some((r, rest)) = left.split_at_checked(len) {
+                f(&r[..klen], &r[klen..]);
+                seen += 1;
+                left = rest;
+            }
+            return seen;
+        }
+        for e in &self.ents[i..] {
+            if seen >= most {
+                break;
+            }
+            let k = self.key(e);
+            self.each_value(e, |v| f(k, v));
+            // An entry whose values a delete took is kept for the copy's
+            // ranks, and is no key of the scan's.
+            seen += usize::from(e[3] != 0);
+        }
+        seen
     }
     /// The one stream made the three buffers again, for a write the
     /// stream cannot take in place.
@@ -834,7 +903,8 @@ pub(super) enum Cached {
     Block(CachedBlock),
     /// PROTOTYPE: too many keys above the partition to hold as either --
     /// the last block of the last partition, whose range is open above
-    /// and collects every key inserted past the end. Its sources are
+    /// and collects every key inserted past the end -- or more bytes of
+    /// values than a form copies (`form_room`, `FORM_RUN_MAX`). Its sources are
     /// sorted already, so a scan seeks each of them to its start and
     /// merges only the entries it walks; the block keeps just the filed
     /// keys in key order, and a write never drops it, since it holds no
@@ -858,11 +928,25 @@ pub(super) struct WideBlock {
     /// The keys the walks so far merged: the rent a copy is weighed
     /// against (`Reader::wide_copy_pays`).
     pub(super) rent_keys: u64,
+    /// Wide because a form of the block would copy more bytes than one may
+    /// (`FORM_RUN_MAX`, `form_room`), so no count of walks buys a copy.
+    pub(super) heavy: bool,
+    /// Wide, and `heavy`, because the handle had no room for a form
+    /// (`Reader::no_room`): built once it has (`Reader::room_now`).
+    pub(super) short: bool,
 }
 
 /// PROTOTYPE: keys above the partition, as `overlay_count` counts them,
 /// past which a block is walked as a merge instead of built.
 pub(super) const WIDE: usize = 4 * CACHE_BLOCK;
+
+/// The blocks a caller's handle has to have room for before it builds any
+/// (`Reader::no_room`).
+pub(super) const SHARE_BLOCKS: usize = 4;
+
+/// Of the blocks a caller's handle that holds its part of the cache's
+/// budget comes to, the one in this many it builds a form of.
+pub(super) const SHARE_TURNS: u32 = 8;
 
 /// PROTOTYPE: a sparse block's keys above the partition, resolved once:
 /// each key's bytes, where it cuts the walk, and its values as (source,
@@ -963,7 +1047,7 @@ impl SparseBlock {
         SparseBlock {
             keys: Vec::with_capacity(n * key_len.max(16)),
             ents: Vec::with_capacity(n),
-            vals: Vec::with_capacity(n * (run_len + 8)),
+            vals: Vec::with_capacity((n * (run_len + 8)).min(FORM_HEADROOM).max(run_len)),
         }
     }
     /// Room for one more delta of a key and a run like these: a buffer
@@ -980,7 +1064,11 @@ impl SparseBlock {
         }
         grow(&mut self.ents, 1, CACHE_DENSE);
         grow(&mut self.keys, key_len, CACHE_DENSE * key_len.max(16));
-        grow(&mut self.vals, run_len, CACHE_DENSE * (run_len + 8));
+        grow(
+            &mut self.vals,
+            run_len,
+            (CACHE_DENSE * (run_len + 8)).min(FORM_HEADROOM),
+        );
     }
     /// The three buffers shrunk to what they hold, where a build asked
     /// for more than it filled (`Options::forms_to_fit`).
@@ -1016,6 +1104,16 @@ impl SparseBlock {
 }
 
 impl Cached {
+    /// The entries a form that copies values holds, and the bytes of the
+    /// keys and values it holds them in, dead ones included.
+    pub(super) fn copied(&self) -> (usize, usize) {
+        match self {
+            Cached::Clean | Cached::Wide(_) => (0, 0),
+            Cached::Sparse(b) => (b.ents.len(), b.keys.len() + b.vals.len()),
+            Cached::Block(b) => (b.len(), b.keys.len() + b.vals.len()),
+        }
+    }
+
     /// What the block's buffers have allocated, by capacity, where `bytes`
     /// counts what they hold: the memory the form costs, which is what a
     /// bound on the process is spent in.
@@ -1097,6 +1195,32 @@ impl FormTally {
         }
     }
 }
+
+/// The most bytes of one key's values, each behind its length, a form
+/// copies. An append to a key writes the key's whole run into its block's
+/// form again, so a run past this is walked in its sources instead: the
+/// block is held wide (`WideBlock::heavy`).
+pub(super) const FORM_RUN_MAX: usize = 256 << 10;
+
+/// The most bytes of keys and values a form of `entries` keys is built to
+/// hold: two mebibytes, or a kibibyte an entry where a block collected more
+/// keys than its records, and never more than its 32-bit offsets reach.
+/// Patches may take it to twice that (`Reader::splice_run`), so a form
+/// built near the bound is not built again at each write.
+pub(super) fn form_room(entries: usize) -> usize {
+    entries
+        .saturating_mul(1 << 10)
+        .clamp(FORM_BYTES_MIN, FORM_BYTES_MAX)
+}
+const FORM_BYTES_MIN: usize = 2 << 20;
+const FORM_BYTES_MAX: usize = 1 << 30;
+// Twice the bound, and the length word a value gains where a packed copy is
+// unpacked beside at least a byte of its record, stay under 4 GiB.
+const _: () = assert!(FORM_BYTES_MAX as u64 * 2 + FORM_RUN_MAX as u64 <= u32::MAX as u64);
+
+/// The headroom, in bytes, a sparse form's values are given for runs still
+/// to come: sixteen of a long run is room no form will fill.
+const FORM_HEADROOM: usize = 64 << 10;
 
 /// PROTOTYPE: overlay keys in a block from which a merged copy pays;
 /// below it the block is resolved deltas over the partition's own walk.
@@ -1263,15 +1387,12 @@ pub(super) struct BlockTable {
     /// walk of the run against every boundary was the whole of its
     /// first scan's setup -- 16 us at ten thousand keys, 47 at thirty,
     /// a tenth of the threaded scan pass after the mixes at both.
-    pub(super) snap_at: std::cell::OnceCell<std::sync::Arc<SnapBounds>>,
+    pub(super) snap_at: std::cell::OnceCell<TableBounds>,
     /// The snapshot's positions at the partition's two fences, which is
     /// what `clean_throughout` asks of the bounds: two searches.
     pub(super) snap_span: (u32, u32),
-    /// The same two over each of the snapshot's bases, the frozen tables'
-    /// own runs, oldest first: taken from the base, which keeps them for
-    /// every snapshot over it, and dropped with the live ones or when a
-    /// landing drops bases. Empty past the bases there are.
-    pub(super) fsnap_at: [std::cell::OnceCell<std::sync::Arc<SnapBounds>>; MAX_FROZEN],
+    /// The same over each of the snapshot's bases, the frozen tables' own
+    /// runs, oldest first, empty past the bases there are.
     pub(super) fsnap_span: [(u32, u32); MAX_FROZEN],
     pub(super) snap_gen: u64,
     /// Live slots created since that snapshot, under the block their key
@@ -1280,6 +1401,18 @@ pub(super) struct BlockTable {
     pub(super) added: Vec<Vec<(u32, u32)>>,
     /// Blocks built or patched since the last publish.
     pub(super) dirty: Vec<bool>,
+    /// The blocks the writer has dropped a form of and marked in the state
+    /// as a reader's to build (`Reader::retract_block`), for as long as it
+    /// holds no form of them again. The slot may be empty all the same: a
+    /// landing that had copied it before the mark went in has replaced the
+    /// state since. An empty slot of tables called complete is a clean
+    /// block, so the next look at the log marks the new state too
+    /// (`Reader::rebase_tables`).
+    pub(super) marked: Vec<bool>,
+    /// The blocks whose bytes a fill found damaged: no fill builds them
+    /// again while this table stands (`Reader::block_not_made`), and a
+    /// scan that walks one reads it and answers the damage.
+    pub(super) unbuildable: Vec<u32>,
     /// The layout (`State::layout`) and the blob this table was built
     /// over: carried to a later state's partition of the same layout, and
     /// rebased where the blob is another -- a merge's rewrite over the
@@ -1299,12 +1432,12 @@ pub(super) struct BlockTable {
 
 /// The bytes a block table spends a block in the vectors that stand
 /// beside every block (`BlockTable`): its form, its merged copy, its
-/// reads, its scan mark, its place in the built list, its dirty flag and
+/// reads, its scan mark, its place in the built list, its two flags and
 /// the list of keys filed into it -- what the census's `tab_aux` counts.
 pub(super) const TABLE_BYTES_A_BLOCK: u64 = (2
     * std::mem::size_of::<Option<std::sync::Arc<Cached>>>()
     + 3 * std::mem::size_of::<u32>()
-    + std::mem::size_of::<bool>()
+    + 2 * std::mem::size_of::<bool>()
     + std::mem::size_of::<Vec<(u32, u32)>>()) as u64;
 
 /// A block table's bytes counted in `Shared::tables_bytes` from its making
@@ -1332,6 +1465,13 @@ impl Drop for TableCharge {
 }
 
 impl BlockTable {
+    /// Whether a fill found block `b` damaged. One test of an empty list
+    /// in every store with no damage.
+    #[inline]
+    pub(super) fn is_unbuildable(&self, b: usize) -> bool {
+        !self.unbuildable.is_empty() && self.unbuildable.contains(&(b as u32))
+    }
+
     /// PROTOTYPE: nothing above the partition anywhere in its range: no
     /// piece meets it, the snapshot's run over it is empty, and nothing
     /// was filed since. A scan then walks the partition's records as the
@@ -1343,45 +1483,20 @@ impl BlockTable {
             && self.fsnap_span.iter().all(|s| s.0 == s.1)
     }
 
-    /// The snapshot's bounds, walked now if this table has not yet, and
-    /// the bases' beside them: `overlay_count` reads them all, and a
-    /// block over a base's keys alone counted none and was taken for
-    /// clean.
+    /// The bounds of the snapshot's live run and of each of its bases,
+    /// walked now if this table has not yet.
     pub(super) fn snap_at(
         &self,
         rd: &Reader,
         seg: &Seg,
         unsealed: &Snapshot,
-    ) -> Result<&SnapBounds> {
+    ) -> Result<&TableBounds> {
         if let Some(at) = self.snap_at.get() {
             return Ok(at);
         }
-        for i in 0..unsealed.bases.len() {
-            self.fsnap_at(rd, i, seg, unsealed)?;
-        }
-        let at = BuildCtx::snap_bounds(rd, seg, self.slots.len(), unsealed)?;
+        let at = TableBounds::of(rd, seg, self.slots.len(), unsealed)?;
         let _ = self.snap_at.set(at);
         Ok(self.snap_at.get().expect("just set"))
-    }
-
-    /// Base `i`'s bounds, from the base's own cache or walked now, or
-    /// none past the snapshot's bases.
-    pub(super) fn fsnap_at(
-        &self,
-        rd: &Reader,
-        i: usize,
-        seg: &Seg,
-        unsealed: &Snapshot,
-    ) -> Result<Option<&SnapBounds>> {
-        let Some(base) = unsealed.bases.get(i) else {
-            return Ok(None);
-        };
-        if let Some(at) = self.fsnap_at[i].get() {
-            return Ok(Some(at));
-        }
-        let at = BuildCtx::snap_bounds(rd, seg, self.slots.len(), base)?;
-        let _ = self.fsnap_at[i].set(at);
-        Ok(self.fsnap_at[i].get().map(|a| &**a))
     }
 
     /// The bases' spans over `seg`, oldest first, empty past them.
@@ -1404,12 +1519,64 @@ impl BlockTable {
         self.snap_gen = gen;
     }
 
-    /// The bases' bounds dropped and their spans taken again over
-    /// `unsealed`'s bases: at a replacement of the snapshot, and at a
-    /// landing that keeps the live runs and drops the bases it retired.
+    /// The bases a landing retired dropped from the bounds, the rest moved
+    /// to the front, and the spans taken again over `unsealed`'s bases, the
+    /// ones it kept. Bounds of fewer bases than it kept are of a snapshot
+    /// this one replaced, and are dropped whole.
     pub(super) fn unbase(&mut self, seg: &Seg, unsealed: &Snapshot) {
-        self.fsnap_at = Default::default();
         self.fsnap_span = BlockTable::base_spans(seg, unsealed);
+        if let Some(mut at) = self.snap_at.take() {
+            if at.keep_last(unsealed.bases.len()) {
+                let _ = self.snap_at.set(at);
+            }
+        }
+    }
+
+    /// Whether block `b` has a key above the partition, asked of a table
+    /// that has its bounds: without them the unsealed keys of the snapshot
+    /// count for nothing, and a block they lie over is taken for clean.
+    pub(super) fn overlaid(&self, b: usize) -> bool {
+        debug_assert!(self.snap_at.get().is_some(), "a count without the bounds");
+        BuildCtx::overlay_count(self, b) > 0
+    }
+}
+
+/// Where a snapshot's keys fall against a partition's block boundaries:
+/// its live run's and each of its bases', oldest first. One value, set and
+/// emptied whole, so that the bounds of one run are never read as saying
+/// that another's were walked.
+pub(super) struct TableBounds {
+    pub(super) live: std::sync::Arc<SnapBounds>,
+    /// None past the bases there are.
+    pub(super) bases: [Option<std::sync::Arc<SnapBounds>>; MAX_FROZEN],
+}
+
+impl TableBounds {
+    /// Each run's bounds from the run's own cache, or walked now.
+    pub(super) fn of(
+        rd: &Reader,
+        seg: &Seg,
+        nblocks: usize,
+        unsealed: &Snapshot,
+    ) -> Result<TableBounds> {
+        let mut bases: [Option<std::sync::Arc<SnapBounds>>; MAX_FROZEN] = Default::default();
+        for (at, base) in bases.iter_mut().zip(&unsealed.bases) {
+            *at = Some(BuildCtx::snap_bounds(rd, seg, nblocks, base)?);
+        }
+        let live = BuildCtx::snap_bounds(rd, seg, nblocks, unsealed)?;
+        Ok(TableBounds { live, bases })
+    }
+
+    /// The last `n` bases' bounds kept and moved to the front; false where
+    /// there are fewer.
+    pub(super) fn keep_last(&mut self, n: usize) -> bool {
+        let had = self.bases.iter().flatten().count();
+        let Some(retired) = had.checked_sub(n) else {
+            return false;
+        };
+        self.bases[..had].rotate_left(retired);
+        self.bases[n..].fill(None);
+        true
     }
 }
 
@@ -1516,9 +1683,10 @@ pub(super) fn block_bounds_of(
     Ok(at)
 }
 
-/// The frozen tables a state holds at most, each a seal in flight: the
-/// writer freezes into room and waits for the oldest to land only when
-/// the list is full.
+/// The frozen tables a state holds at most, each a seal in flight, or the
+/// table over the log an open found, whose seal is handed ahead of any
+/// other (`Db::found`): the writer freezes into room and waits for the
+/// oldest to land only when the list is full.
 pub(super) const FROZEN_CAP: usize = 3;
 
 /// A settle's asks for the heads ahead of its resolves
@@ -1547,3 +1715,71 @@ pub(super) const SETTLE_PLANS: usize = 16;
 /// limit can be every rank of a partition, and a block's records are a
 /// few pages.
 pub(super) const WILLNEED_CAP: usize = 64 << 10;
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    /// A sparse form's room for the runs to come is sixteen of a short
+    /// run, and for a long one no more than the long run again.
+    #[test]
+    fn a_long_run_is_given_no_room_for_sixteen_more_of_it() {
+        let run = 64 << 20;
+        let sb = SparseBlock::with_room(16, run, false);
+        assert!(sb.vals.capacity() >= run && sb.vals.capacity() < run + run / 4);
+        let mut sb = SparseBlock::default();
+        sb.room(16, run);
+        assert!(sb.vals.capacity() >= run && sb.vals.capacity() < run + run / 4);
+        let mut sb = SparseBlock::default();
+        sb.room(16, 100);
+        assert_eq!(sb.vals.capacity(), CACHE_DENSE * 108, "a short run's room");
+        assert_eq!(
+            SparseBlock::with_room(16, 100, false).vals.capacity(),
+            ROOM_AT_BIRTH * 108
+        );
+    }
+
+    /// The bytes a form is built to hold: two mebibytes, a kibibyte an
+    /// entry past that, and at the most what twice of it leaves inside an
+    /// offset of 32 bits.
+    #[test]
+    fn a_forms_room_stays_inside_its_offsets() {
+        assert_eq!(form_room(0), 2 << 20);
+        assert_eq!(form_room(64), 2 << 20);
+        assert_eq!(form_room(4096), 4 << 20);
+        assert_eq!(form_room(usize::MAX), 1 << 30);
+    }
+
+    /// A copy's build refuses what passes its bounds -- one key's run, and
+    /// the keys and values together, as three buffers and as one stream --
+    /// and holds what comes up to them.
+    #[test]
+    fn a_copys_build_stops_at_its_bounds() {
+        let build = |keys: usize, vals: &[usize], packed: bool| {
+            let mut b = CopyBuild::new(KeySeq(1), (0, 0, 0), packed, form_room(0));
+            for k in 0..keys {
+                b.begin(&[k as u8; 8]);
+                for &n in vals {
+                    b.push(&vec![7u8; n]);
+                }
+                b.end();
+            }
+            b.finish()
+        };
+        for packed in [false, true] {
+            assert!(build(1, &[FORM_RUN_MAX - 4], packed).is_some());
+            assert!(build(1, &[FORM_RUN_MAX - 3], packed).is_none());
+            assert!(build(1, &[FORM_RUN_MAX / 2 - 4; 2], packed).is_some());
+            assert!(build(1, &[FORM_RUN_MAX / 2 - 3; 2], packed).is_none());
+            assert!(build(15, &[128 << 10], packed).is_some());
+            assert!(build(16, &[128 << 10], packed).is_none());
+            // Values up to the bound, and the keys past it.
+            assert!(build(8, &[FORM_RUN_MAX - 4], packed).is_none());
+            // What is past the bound is not held on the way to the refusal.
+            let mut b = CopyBuild::new(KeySeq(1), (0, 0, 0), packed, form_room(0));
+            b.begin(b"k");
+            (0..40).for_each(|_| b.push(&[7u8; 128 << 10]));
+            assert!(b.blk.vals.len() <= form_room(0) && b.refused > 0);
+        }
+    }
+}

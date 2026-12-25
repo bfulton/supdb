@@ -86,7 +86,17 @@ pub(super) fn draw_run_seed(start: u64) -> u64 {
 /// a file too short to hold one, without one, or whose note's CRC does not
 /// hold.
 pub(super) fn head_note_of(head: &[u8]) -> Option<(u64, u64)> {
-    let n = head.get(RUN_NOTE_OFF..RUN_NOTE_OFF + 24)?;
+    head_note_at(head, RUN_NOTE_OFF)
+}
+
+/// Whether a run's file says a sync of it returned (`RUN_SYNCED_OFF`).
+pub(super) fn run_said_synced(head: &[u8]) -> bool {
+    head_note_at(head, RUN_SYNCED_OFF).is_some_and(|(magic, _)| magic == RUN_SYNCED_MAGIC)
+}
+
+/// `head_note_of`, of the note at `at`.
+pub(super) fn head_note_at(head: &[u8], at: usize) -> Option<(u64, u64)> {
+    let n = head.get(at..at + 24)?;
     let w = |i: usize| u64::from_le_bytes(n[i * 8..i * 8 + 8].try_into().expect("eight"));
     (w(2) == crc32(&n[..16]) as u64).then(|| (w(0), w(1)))
 }
@@ -136,7 +146,8 @@ pub(super) struct Wal {
     /// file before this one is synced too, to what the file was handed
     /// (`handed`); and set by the open to what it knows durable.
     pub(super) durable: u64,
-    /// The sequence after the last commit handed to the file.
+    /// The sequence after the last commit handed to the file, or replayed
+    /// from it or from one before it.
     pub(super) handed: u64,
     /// The bytes of a write laid around its page headers.
     #[cfg(feature = "cipher")]
@@ -144,7 +155,8 @@ pub(super) struct Wal {
     /// The page headers this file has laid, a count.
     pub(super) pages: u64,
     /// The page the file's end is in and what its header names on the
-    /// file (`Wal::ride`).
+    /// file (`Wal::ride`); no page's number where that is not known, beside
+    /// the most a header may name.
     pub(super) named: (u64, u64),
     /// The bytes of that page on the file, from its header to the file's
     /// end -- a page's, or page 0's after the file's own header -- for a
@@ -182,6 +194,11 @@ pub(super) struct Wal {
     /// manifest on the device covers is dropped unwritten
     /// (`drop_covered`).
     pub(super) marks: std::collections::VecDeque<(u64, usize)>,
+    /// Under a cipher, the sequences a table was frozen at with batches
+    /// below them held: a spill ends a record at each, and says the log's
+    /// place there exactly (`Wal::note_place`).
+    #[cfg(feature = "cipher")]
+    pub(super) cuts: Vec<u64>,
     /// The bytes of committed batches the log holds before it writes
     /// them out (`Options::wal_hold_bytes`); none under a policy that
     /// writes every commit.
@@ -209,7 +226,7 @@ pub(super) struct Wal {
     /// frame left in a recycled file by its previous life -- written under
     /// another id -- fails its check and replay stops at the true tail.
     pub(super) seed: u32,
-    /// Whether the header says the file before this one was left with
+    /// Whether the header says a file before this one was left with
     /// frames no sync had covered when this one began (`WAL_LOOSE`), or a
     /// run of ordered ingest before its first frame with records none had
     /// (`WAL_LOOSE_RUN`), so a gap at that boundary reads as the log's
@@ -219,6 +236,15 @@ pub(super) struct Wal {
     /// Whether the header is `WAL_LOOSE_RUN`, so a second run closing
     /// loose before the file's first frame rewrites nothing.
     pub(super) after_run: bool,
+    /// Where such a run this process closed ends, before this file or
+    /// before one rotated since with no sync between: what `chain` names in
+    /// the file's first page. Zero for a file behind none.
+    pub(super) run_end: u64,
+    /// Whether a sync of this file this process issued returned, which
+    /// `synced` does not say of a file an open took on: what a place in it
+    /// says (`vault::Place::synced`).
+    #[cfg(feature = "cipher")]
+    head_synced: bool,
     /// How far into the file its synced pages have been looked at for the
     /// drop from the page cache (`drop_synced`), a stride's boundary
     /// (`WAL_DROP_BYTES`).
@@ -339,7 +365,7 @@ pub(super) const WAL_AHEAD_COMMIT: u64 = 32 << 10;
 /// gap in the sequence at the file's start means. `WAL_CHAINED`: every
 /// frame of the file before it was behind a barrier when this one began,
 /// or there was no file before it, so a gap there is a record lost and the
-/// open refuses. `WAL_LOOSE`: the file before it still held frames no sync
+/// open refuses. `WAL_LOOSE`: a file before it still held frames no sync
 /// had covered when this one began, frames a power loss can take while
 /// keeping this file's, so a gap there is where the log ends. A rotation
 /// writes the kind the policy left it, and the first sync by policy after
@@ -401,9 +427,50 @@ pub(super) fn wal_header(kind: u8) -> [u8; 8] {
     h
 }
 
+/// What a walk of the log holds the next file to, under a cipher: the link
+/// its header must hold (`vault::Link`), and whether it must hold one, which
+/// a file of v0.1.0's form after others of that form does not.
+#[derive(Clone, Copy)]
+pub(super) struct After {
+    pub(super) link: vault::Link,
+    #[cfg(feature = "cipher")]
+    pub(super) linked: bool,
+    /// Whether the walk stands at a place that is not exact, with nothing
+    /// applied since (`vault::Place::exact`): a record it covers may have
+    /// been written behind it and lost, and the next file, begun after
+    /// that record, names it where no commit is missing.
+    #[cfg(feature = "cipher")]
+    pub(super) short: bool,
+    /// The file the slot's place is in, where it is gone: the next file is
+    /// then the first walked, and must have been begun at the place.
+    #[cfg(feature = "cipher")]
+    pub(super) gone: Option<u64>,
+}
+
+/// What an open's walk of the log makes of a file (`Wal::walk_of`).
+#[derive(Clone, Copy)]
+pub(super) enum LogWalk {
+    /// Before the slot's place: every record of it is covered, and none is
+    /// read.
+    Covered,
+    /// The file the slot's place is in, read from there.
+    From(vault::Place),
+    /// Read whole.
+    Whole,
+}
+
+impl LogWalk {
+    pub(super) fn place(self) -> Option<vault::Place> {
+        match self {
+            LogWalk::From(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
 /// The kind byte's bit for a file laid in pages (`WAL_PAGE`): every page
 /// begins with a header that says how far the log was durable when the
-/// page was begun (`wal_page_header`), and the frames, or under a cipher
+/// page was last written (`wal_page_header`), and the frames, or under a cipher
 /// the sealed records, are laid around the headers as one stream.
 pub(super) const WAL_PAGED: u8 = 0x10;
 /// A log file's page, and the header at its first byte -- in page 0, past
@@ -1122,14 +1189,14 @@ pub(super) enum Lies {
 /// Where a walk of a log has a record: its frame, and where its key and its
 /// value begin and its value ends, in the file's bytes or in the spill.
 #[derive(Clone, Copy)]
-pub(super) struct Place {
+pub(super) struct RecordAt {
     pub(super) frame: Lies,
     pub(super) key: usize,
     pub(super) value: usize,
     pub(super) end: usize,
 }
 
-impl Place {
+impl RecordAt {
     fn gathered(&self) -> bool {
         matches!(self.frame, Lies::InSpill(_))
     }
@@ -1142,53 +1209,63 @@ impl Place {
 /// whether they are the log's. So what they are kept in can be written in
 /// the one pass, or wait for that word, as the keeper likes.
 pub(super) trait Keeper {
-    /// Where the walk gathers the frames that do not lie whole in a page,
-    /// one behind another as a log without pages holds them.
+    /// Where the walk gathers the next frame that does not lie whole in a
+    /// page, behind the ones before it as a log without pages holds them.
     fn spill(&mut self) -> &mut Vec<u8>;
+
+    /// Where it gathered the last one.
+    fn gathered(&mut self) -> &mut Vec<u8> {
+        self.spill()
+    }
 
     /// The next record of the batch being read, of kind `kind` and sequence
     /// `seq`, at `at` in the file's bytes, `buf`, or in the spill.
-    fn record(&mut self, kind: u8, seq: u64, at: Place, buf: &[u8]);
+    fn record(&mut self, kind: u8, seq: u64, at: RecordAt, buf: &[u8]);
 
-    /// The records since the last batch are the log's.
-    fn batch(&mut self, buf: &[u8]);
+    /// The records since the last batch are the log's, and their frames took
+    /// `bytes` of the file.
+    fn batch(&mut self, buf: &[u8], bytes: usize);
 
     /// The walk is over, and the records since the last batch are nobody's.
     fn lost(&mut self, buf: &[u8]);
 }
 
 /// The records of a replay, each handed on once its batch is whole.
-struct Laying<F> {
+struct Laying<'a, F> {
     /// The batch being read: kind, sequence, and where its key and value
     /// lie, so nothing is copied but a frame that crosses a page's end.
     batch: Vec<(u8, u64, bool, usize, usize, usize)>,
     spill: Vec<u8>,
+    /// What the batch being handed on takes of the file (`Wal::replay`).
+    bytes: &'a std::cell::Cell<usize>,
     apply: F,
 }
 
-impl<F: FnMut(u8, u64, &[u8], &[u8])> Laying<F> {
-    fn new(apply: F) -> Laying<F> {
+impl<F: FnMut(u8, u64, &[u8], &[u8])> Laying<'_, F> {
+    fn new(bytes: &std::cell::Cell<usize>, apply: F) -> Laying<'_, F> {
         Laying {
             batch: Vec::new(),
             spill: Vec::new(),
+            bytes,
             apply,
         }
     }
 }
 
-impl<F: FnMut(u8, u64, &[u8], &[u8])> Keeper for Laying<F> {
+impl<F: FnMut(u8, u64, &[u8], &[u8])> Keeper for Laying<'_, F> {
     fn spill(&mut self) -> &mut Vec<u8> {
         &mut self.spill
     }
 
     #[inline(always)]
-    fn record(&mut self, kind: u8, seq: u64, at: Place, _: &[u8]) {
+    fn record(&mut self, kind: u8, seq: u64, at: RecordAt, _: &[u8]) {
         self.batch
             .push((kind, seq, at.gathered(), at.key, at.value, at.end));
     }
 
     #[inline(always)]
-    fn batch(&mut self, buf: &[u8]) {
+    fn batch(&mut self, buf: &[u8], bytes: usize) {
+        self.bytes.set(bytes);
         for &(k, s, g, ks, ke, ve) in &self.batch {
             let src: &[u8] = if g { &self.spill } else { buf };
             (self.apply)(k, s, &src[ks..ke], &src[ke..ve]);
@@ -1204,6 +1281,19 @@ impl<F: FnMut(u8, u64, &[u8], &[u8])> Keeper for Laying<F> {
 /// that are not a WAL's header.
 pub(super) fn wal_kind(header: &[u8]) -> Option<u8> {
     wal_kind_named(WAL_HEAD, header).map(|k| k & !WAL_PAGED)
+}
+
+/// Whether the plain log file of id `id`, whose bytes are `buf`, is laid in
+/// pages, as every log file a release wrote is. A header whose kind lacks
+/// the bit is a changed byte: read as a plain stream, its first page header
+/// fails as a frame, and the file would be cut as one that holds nothing.
+pub(super) fn wal_in_pages(id: u64, buf: &[u8]) -> Result<bool> {
+    let whole = buf.len() >= WAL_MAGIC.len();
+    let paged = whole && wal_paged(buf);
+    if whole && !paged && wal_kind(buf).is_some() {
+        return Err(wal_kind_unread(id, buf));
+    }
+    Ok(paged)
 }
 
 /// The refusal of a log file whose header this release does not read: one
@@ -1253,40 +1343,38 @@ pub(super) fn wal_kind_named(head: &[u8; 7], header: &[u8]) -> Option<u8> {
 /// on every block device; a filesystem's block is a whole number of them.
 pub(super) const WAL_LOST_SECTOR: usize = 512;
 
-/// Whether a log file's bytes begin with a sector of zeroes, or are zeroes
-/// all through where shorter: the first page of a file no fdatasync ever
-/// covered, lost by a power cut that kept the file's size -- a store just
-/// created, a file a rotation began, a log under a direct run whose own
-/// file was synced at every commit -- which is a log with nothing in it.
-/// No write puts zeroes there, plain or sealed, and an fdatasync covers
-/// the header with the frames, so no frame behind such a sector was ever
-/// acknowledged. A zero header over a first sector that holds anything
-/// else is not a lost page, and stays refused as a header that is not a
-/// log's. A file `Options::recycle_wal` writes through to its length
-/// before its first use was synced with its header, so a crash leaves it
-/// whole there, and so does a recycled file's header, rewritten in place
-/// over one an earlier life synced; a file the open itself begins is not
-/// written through, and reads by this rule as any fresh file does.
 /// Whether a log file of id `id` whose first sector is zeroes holds a commit
 /// frame that verifies anywhere behind it (`wal_head_lost`): a power cut
 /// that kept a page of frames no sync covered leaves one, and so does
 /// damage to a synced first sector over frames that were acknowledged, and
 /// the file cannot say which, since the policy that wrote it was the last
 /// life's. Every offset is tried, the sector having taken the first
-/// frame's length with it; a commit frame's CRC is seeded by the file's id
-/// (`wal_seed`), so another file's frames do not verify here.
+/// frame's length with it, and, as the sector took the word that says
+/// whether the file is paged too, a frame that crosses a page's end is read
+/// both as the bytes stand and around the page's header; a commit frame's
+/// CRC is seeded by the file's id (`wal_seed`), so another file's frames
+/// do not verify here.
 pub(super) fn wal_commit_behind(buf: &[u8], id: u64) -> bool {
+    const LEN: usize = FRAME_HEADER + WAL_COMMIT_BODY;
     let seed = wal_seed(id);
-    let from = WAL_MAGIC.len();
-    if buf.len() < from + FRAME_HEADER + 13 {
-        return false;
-    }
-    (from..=buf.len() - FRAME_HEADER - 13).any(|p| {
-        u32::from_le_bytes(buf[p..p + 4].try_into().unwrap()) == 13 && {
-            let body = &buf[p + FRAME_HEADER..p + FRAME_HEADER + 13];
+    let commit = |f: &[u8]| {
+        u32::from_le_bytes(f[..4].try_into().unwrap()) as usize == WAL_COMMIT_BODY && {
+            let body = &f[FRAME_HEADER..];
             body[8] == WAL_COMMIT
-                && crc32(body) ^ seed == u32::from_le_bytes(buf[p + 4..p + 8].try_into().unwrap())
+                && crc32(body) ^ seed == u32::from_le_bytes(f[4..8].try_into().unwrap())
         }
+    };
+    let laid = Laid { buf, paged: true };
+    let mut crossed = Vec::with_capacity(LEN);
+    (WAL_MAGIC.len()..buf.len()).any(|p| {
+        if buf.get(p..p + LEN).is_some_and(commit) {
+            return true;
+        }
+        if laid.stretch(p) - p >= LEN {
+            return false;
+        }
+        crossed.clear();
+        laid.gather(p, LEN, &mut crossed).is_some() && commit(&crossed)
     })
 }
 
@@ -1304,22 +1392,17 @@ pub(super) fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
     }
     let mut n = 0;
     for &id in ids {
-        let path = Db::wal_path(dir, id);
-        // The sector first, and the megabytes behind it only where it is
-        // lost.
-        let Ok(mut f) = vault::open(&path) else {
+        // Only the first sector is read: a file whose first sector is not
+        // lost is passed over.
+        let mut bytes = Vec::new();
+        let Ok(mut f) = vault::open(Db::wal_path(dir, id)) else {
             continue;
         };
-        let mut bytes = Vec::with_capacity(WAL_LOST_SECTOR);
-        let sector = (&mut f)
-            .take(WAL_LOST_SECTOR as u64)
-            .read_to_end(&mut bytes);
-        if sector.is_err()
-            || bytes.is_empty()
-            || !wal_head_lost(&bytes)
-            || f.read_to_end(&mut bytes).is_err()
-            || !wal_commit_behind(&bytes, id)
-        {
+        let mut head = (&mut f).take(WAL_LOST_SECTOR as u64);
+        if head.read_to_end(&mut bytes).is_err() || bytes.is_empty() || !wal_head_lost(&bytes) {
+            continue;
+        }
+        if f.read_to_end(&mut bytes).is_err() || !wal_commit_behind(&bytes, id) {
             continue;
         }
         let aside = dir.join(format!("wal-{id:08}.aside"));
@@ -1334,6 +1417,31 @@ pub(super) fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
     Ok(n)
 }
 
+/// The file header of a plain log of `written` bytes, zeroes standing for
+/// what a file cut inside it lacks. A read that fails is the caller's error
+/// and never a file cut short: that one is begun again, and what it holds
+/// goes with it.
+pub(super) fn wal_plain_head(r: &mut impl Read, written: u64) -> Result<[u8; WAL_MAGIC.len()]> {
+    let mut head = [0u8; WAL_MAGIC.len()];
+    let n = head.len().min(written as usize);
+    r.read_exact(&mut head[..n])?;
+    Ok(head)
+}
+
+/// Whether a log file's bytes begin with a sector of zeroes, or are zeroes
+/// all through where shorter: the first page of a file no fdatasync ever
+/// covered, lost by a power cut that kept the file's size -- a store just
+/// created, a file a rotation began, a log under a direct run whose own
+/// file was synced at every commit -- which is a log with nothing in it.
+/// No write puts zeroes there, plain or sealed, and an fdatasync covers
+/// the header with the frames, so no frame behind such a sector was ever
+/// acknowledged. A zero header over a first sector that holds anything
+/// else is not a lost page, and stays refused as a header that is not a
+/// log's. A file `Options::recycle_wal` writes through to its length
+/// before its first use was synced with its header, so a crash leaves it
+/// whole there, and so does a recycled file's header, rewritten in place
+/// over one an earlier life synced; a file the open itself begins is not
+/// written through, and reads by this rule as any fresh file does.
 pub(super) fn wal_head_lost(buf: &[u8]) -> bool {
     buf[..buf.len().min(WAL_LOST_SECTOR)]
         .iter()
@@ -1392,6 +1500,8 @@ pub(super) const FAIL_SYNC_LIVE: u8 = 1;
 pub(super) const FAIL_SYNC_LOOSE: u8 = 2;
 pub(super) const FAIL_SYNC_DIR: u8 = 4;
 pub(super) const WATCH_SYNC_LIVE: u8 = 8;
+/// The handle a loose rotation keeps of the file it closes is refused.
+pub(super) const FAIL_KEEP_LOOSE: u8 = 16;
 
 /// The most plaintext one sealed log record holds: its length's word.
 #[cfg(feature = "cipher")]
@@ -1634,6 +1744,8 @@ impl Wal {
             held_from: 0,
             touched: 0,
             marks: std::collections::VecDeque::new(),
+            #[cfg(feature = "cipher")]
+            cuts: Vec::new(),
             hold: None,
             frameless: false,
             unframed_staged: 0,
@@ -1645,6 +1757,9 @@ impl Wal {
             seed: wal_seed(id),
             loose: kind != WAL_CHAINED,
             after_run: kind == WAL_LOOSE_RUN,
+            run_end: 0,
+            #[cfg(feature = "cipher")]
+            head_synced: false,
             looked: 0,
             head: head.len() as u64,
             enc,
@@ -1692,6 +1807,16 @@ impl Wal {
         }
         #[cfg(feature = "cipher")]
         return {
+            #[cfg(all(test, target_os = "linux"))]
+            if vault::OLD_FORM.with(|o| o.get()) {
+                let (enc, wrapped) = v.log_begin_v2(id, kind | WAL_PAGED)?;
+                let mut head = WAL_HEAD_SEALED_V2.to_vec();
+                head.push(kind | WAL_PAGED);
+                head.extend_from_slice(&id.to_le_bytes());
+                head.extend_from_slice(wrapped.bytes());
+                head.extend_from_slice(&page);
+                return Ok((Some(enc), head));
+            }
             let (enc, wrapped) =
                 v.log_begin(id, kind | WAL_PAGED, WAL_CHAINED | WAL_PAGED, link)?;
             let mut head = Vec::with_capacity(WAL_SEALED_LEN + WAL_PAGE_HEAD);
@@ -1755,7 +1880,11 @@ impl Wal {
         // by this release cannot be: every file begun since is of this
         // layout (`vault::Vault::log_bound`), and one of the old form there
         // is a file of another history, which holds no link to be checked.
-        if old && of >= v.log_bound() {
+        #[cfg(all(test, target_os = "linux"))]
+        let bound = !vault::OLD_FORM.with(|o| o.get());
+        #[cfg(not(all(test, target_os = "linux")))]
+        let bound = true;
+        if old && bound && of >= v.log_bound() {
             return Err(err(&format!(
                 "refused: wal-{id:08} is a log file of v0.1.0's form, and this store has \
                  written only this release's form from wal-{:08} on: a file of another \
@@ -1813,8 +1942,10 @@ impl Wal {
         Ok(())
     }
 
-    /// Take a retired file as the new WAL: rename it into place and write a
-    /// fresh header over its old one. Everything after the header is the
+    /// Take a retired file as the new WAL: write a fresh header over its
+    /// old one and rename it into place, in that order, so that a process
+    /// that dies between the two leaves no log file under a header of
+    /// another kind than its own. Everything after the header is the
     /// previous life's frames, written under another id, and is overwritten
     /// as this life appends; replay stops at the first frame whose CRC does
     /// not verify under this id. Another id, since a spare is a file this
@@ -1830,7 +1961,9 @@ impl Wal {
     /// is the journal's and the header's bytes are the page cache's, so a
     /// crash can leave the log's name on the last life's header, whole: a
     /// key wrapped for another file, which an open reads as a log with
-    /// nothing in it (`replay`), as a plain log's old header reads.
+    /// nothing in it (`replay`). A plain log's old header names no file, so
+    /// its kind may be another than this rotation's: an open that finds
+    /// nothing behind it begins the file again (`open_append`).
     ///
     /// A spare of an unpaged kind is cut to nothing first: in its bytes a
     /// caller's value can stand where a page header does, and hold one
@@ -1865,69 +1998,15 @@ impl Wal {
                 vault::open_write(spare)?.set_len(0)?;
             }
         }
-        if let (Some(enc), head) = Wal::begin(path, id, kind, durable, link)? {
-            let mut file = vault::open_write(spare)?;
-            file.seek(SeekFrom::Start(0))?;
-            file.write_all(&head)?;
-            vault::rename(spare, path)?;
-            return Ok(Wal {
-                #[cfg(feature = "cipher")]
-                record_max: RECORD_MAX,
-                file,
-                path: path.to_path_buf(),
-                id,
-                paged: true,
-                durable,
-                handed: durable,
-                #[cfg(feature = "cipher")]
-                laid: Vec::new(),
-                pages: 0,
-                named: (0, durable),
-                tail: head[head.len() - WAL_PAGE_HEAD..].to_vec(),
-                seq: 0,
-                pending: Vec::new(),
-                batch_at: 0,
-                held_from: 0,
-                touched: 0,
-                marks: std::collections::VecDeque::new(),
-                hold: None,
-                frameless: false,
-                unframed_staged: 0,
-                held_dropped: 0,
-                held_spilled: 0,
-                spills: 0,
-                written: head.len() as u64,
-                synced: 0,
-                seed: wal_seed(id),
-                loose: kind != WAL_CHAINED,
-                after_run: kind == WAL_LOOSE_RUN,
-                looked: 0,
-                head: head.len() as u64,
-                enc: Some(enc),
-                #[cfg(feature = "cipher")]
-                sealed: Vec::new(),
-                fail_next: None,
-                fail_cut: false,
-                #[cfg(feature = "cipher")]
-                fail_record: None,
-                heads: Vec::new(),
-                stray: false,
-                extent: 0,
-                pads: false,
-                ahead: 0,
-                ahead_run: 0,
-                cap: 0,
-                ahead_writes: 0,
-                ahead_wait_ns: 0,
-            });
-        }
-        vault::rename(spare, path)?;
-        let mut file = vault::open_write(path)?;
-        let (_, head) = Wal::begin(path, id, kind, durable, link)?;
-        let extent = file.len()?;
+        let (enc, head) = Wal::begin(path, id, kind, durable, link)?;
+        let mut file = vault::open_write(spare)?;
+        // A plain log's writes are padded into what the last life wrote; a
+        // sealed one's are records, which nothing pads.
+        let extent = if enc.is_some() { 0 } else { file.len()? };
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&head)?;
-        let wal = Wal {
+        vault::rename(spare, path)?;
+        Ok(Wal {
             #[cfg(feature = "cipher")]
             record_max: RECORD_MAX,
             file,
@@ -1947,6 +2026,8 @@ impl Wal {
             held_from: 0,
             touched: 0,
             marks: std::collections::VecDeque::new(),
+            #[cfg(feature = "cipher")]
+            cuts: Vec::new(),
             hold: None,
             frameless: false,
             unframed_staged: 0,
@@ -1958,16 +2039,19 @@ impl Wal {
             seed: wal_seed(id),
             loose: kind != WAL_CHAINED,
             after_run: kind == WAL_LOOSE_RUN,
+            run_end: 0,
+            #[cfg(feature = "cipher")]
+            head_synced: false,
             looked: 0,
             extent,
-            pads: true,
+            pads: enc.is_none(),
             ahead: 0,
             ahead_run: 0,
             cap: 0,
             ahead_writes: 0,
             ahead_wait_ns: 0,
             head: head.len() as u64,
-            enc: None,
+            enc,
             #[cfg(feature = "cipher")]
             sealed: Vec::new(),
             fail_next: None,
@@ -1976,8 +2060,7 @@ impl Wal {
             fail_record: None,
             heads: Vec::new(),
             stray: false,
-        };
-        Ok(wal)
+        })
     }
 
     /// Pre-write the file `ahead` past a write's end, up to `cap`
@@ -2011,9 +2094,11 @@ impl Wal {
     }
 
     /// Reopen a WAL for appending at `seq`, after replay has truncated it to
-    /// its last commit frame. A file that does not exist yet, or that
-    /// replay read as a lost header and cut to nothing, gets a header of
-    /// `kind` so the next replay finds one.
+    /// its last commit frame. A file that does not exist yet, one that
+    /// replay read as a lost header and cut to nothing, one cut inside its
+    /// header or page 0's, and a plain one that holds nothing under a
+    /// header of another kind, get a header of `kind` so the next replay
+    /// finds one.
     ///
     /// `settled` says that what the file holds needs no sync: replay
     /// applied none of its frames, every one of them covered by the
@@ -2023,6 +2108,12 @@ impl Wal {
     /// replay read: after a process kill an open reads them out of the
     /// page cache, where a power cut can still take them, and the first
     /// sync by policy is what makes them durable.
+    ///
+    /// `end` is where the walk ended. Under a cipher that is past the file's
+    /// own end where the slot's place is, the covered records before it lost
+    /// with an unsynced tail: the file, its headers whole, goes on at the
+    /// place, behind zeroes no walk reads.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_append(
         path: &Path,
         id: u64,
@@ -2030,7 +2121,8 @@ impl Wal {
         kind: u8,
         settled: bool,
         durable: u64,
-        after: Option<vault::Link>,
+        after: Option<After>,
+        end: u64,
     ) -> Result<Wal> {
         // Positioned and not opened to append, so that a pad's seek back
         // to the tail and a pre-write past it land where they are put
@@ -2046,9 +2138,15 @@ impl Wal {
         // at -- its header over nothing, after a power loss took the
         // unsynced tail of the file before it -- is begun again after that
         // history, so that what this open writes in it is held to the
-        // history it follows (`Wal::replay_view`).
+        // history it follows (`Wal::replay_view`). So is one of the old
+        // form, which holds no link, where the history says that one is
+        // due: gone on in, what this open synced in it was refused at the
+        // next as another history's.
         #[cfg(not(feature = "cipher"))]
-        let sealed = None;
+        let sealed = {
+            let _ = end;
+            None
+        };
         #[cfg(feature = "cipher")]
         let mut sealed = None;
         #[cfg(feature = "cipher")]
@@ -2064,13 +2162,39 @@ impl Wal {
             };
             let paged = kind & WAL_PAGED != 0;
             let head = wal_sealed_len(&e) as u64 + if paged { WAL_PAGE_HEAD as u64 } else { 0 };
+            if (head..end).contains(&written) {
+                file.set_len(end)?;
+                written = end;
+            }
             let bare = written <= head;
-            if bare && matches!((after, e.link()), (Some(w), Some(l)) if l != w) {
+            let other = after.is_some_and(|w| match e.link() {
+                Some(l) => l != w.link,
+                None => w.linked,
+            });
+            // Or one cut inside page 0's header, which is begun again too.
+            if written < head || bare && other {
                 file.set_len(0)?;
                 file.seek(SeekFrom::Start(0))?;
                 written = 0;
             } else {
                 sealed = Some((e, kind, head));
+            }
+        }
+        // A plain file's header, read ahead of its use below. A file cut
+        // inside it, page 0's among it, is begun again; and so is one that
+        // holds nothing behind a header of another kind than this open
+        // worked out: the last life's, left under this file's name by a
+        // crash at the rotation that recycled it (`recycle`).
+        let mut plain = [0u8; WAL_MAGIC.len()];
+        if written > 0 && sealed.is_none() {
+            file.seek(SeekFrom::Start(0))?;
+            plain = wal_plain_head(&mut file, written)?;
+            let page = if wal_paged(&plain) { WAL_PAGE_HEAD } else { 0 };
+            let len = (WAL_MAGIC.len() + page) as u64;
+            if written < len || (written == len && wal_kind(&plain) != Some(kind)) {
+                file.set_len(0)?;
+                file.seek(SeekFrom::Start(0))?;
+                written = 0;
             }
         }
         let loose;
@@ -2079,7 +2203,10 @@ impl Wal {
         let mut enc = None;
         let paged;
         if written == 0 {
-            let (e, h) = Wal::begin(path, id, kind, durable, after.unwrap_or_default())?;
+            let (e, h) = {
+                let link = after.map(|a| a.link).unwrap_or_default();
+                Wal::begin(path, id, kind, durable, link)?
+            };
             file.write_all(&h)?;
             written = h.len() as u64;
             head = written;
@@ -2100,17 +2227,14 @@ impl Wal {
             // what its own link says, which is that history where it was
             // not begun again above.
             if let (Some(t), Some(e)) = (after, enc.as_mut()) {
-                e.resume_after(t);
+                e.resume_after(t.link);
             }
         } else {
             // The kind replay accepted, kept so a sync by policy knows
             // whether the header is to be rewritten chained.
-            let mut h = [0u8; 8];
-            file.seek(SeekFrom::Start(0))?;
-            file.read_exact(&mut h)?;
-            loose = matches!(wal_kind(&h), Some(WAL_LOOSE | WAL_LOOSE_RUN));
-            after_run = wal_kind(&h) == Some(WAL_LOOSE_RUN);
-            paged = wal_paged(&h);
+            loose = matches!(wal_kind(&plain), Some(WAL_LOOSE | WAL_LOOSE_RUN));
+            after_run = wal_kind(&plain) == Some(WAL_LOOSE_RUN);
+            paged = wal_paged(&plain);
             if paged {
                 head += WAL_PAGE_HEAD as u64;
             }
@@ -2139,11 +2263,15 @@ impl Wal {
             id,
             paged,
             durable,
-            handed: durable,
+            // What the walk ended at: this process has synced none of it, and
+            // its first sync of the log covers all of it, this file's
+            // commits and those of a file before it.
+            handed: seq.max(durable),
             #[cfg(feature = "cipher")]
             laid: Vec::new(),
             pages: 0,
-            named: (u64::MAX, 0),
+            // What the walk found named, whichever page names it.
+            named: (u64::MAX, durable),
             tail,
             seq,
             pending: Vec::new(),
@@ -2151,6 +2279,8 @@ impl Wal {
             held_from: 0,
             touched: 0,
             marks: std::collections::VecDeque::new(),
+            #[cfg(feature = "cipher")]
+            cuts: Vec::new(),
             hold: None,
             frameless: false,
             unframed_staged: 0,
@@ -2162,6 +2292,9 @@ impl Wal {
             seed: wal_seed(id),
             loose,
             after_run,
+            run_end: 0,
+            #[cfg(feature = "cipher")]
+            head_synced: false,
             looked: 0,
             head,
             enc,
@@ -2457,7 +2590,7 @@ impl Wal {
             while left > 0 {
                 if f.is_multiple_of(WAL_PAGE) {
                     self.heads
-                        .push(wal_page_header(self.id, f / WAL_PAGE, self.durable));
+                        .push(self.page_header(f / WAL_PAGE, self.durable));
                     f += WAL_PAGE_HEAD as u64;
                 }
                 let n = left.min(WAL_PAGE - f % WAL_PAGE);
@@ -2702,6 +2835,27 @@ impl Wal {
         let mut at = from;
         let mut written = self.written;
         let mut pages = 0;
+        // Where in what is pending each table frozen over held batches
+        // ends, and the log's place there, said once the write is through:
+        // a write put back leaves no record for one to stand behind.
+        let cuts: Vec<(u64, usize)> = self
+            .cuts
+            .iter()
+            .map(|&s| {
+                let held = self.marks.partition_point(|&(end_seq, _)| end_seq <= s);
+                (
+                    s,
+                    held.checked_sub(1)
+                        .map_or(from, |i| self.marks[i].1.max(from)),
+                )
+            })
+            .collect();
+        let mut places = Vec::with_capacity(cuts.len());
+        let mut cut = 0;
+        while cut < cuts.len() && cuts[cut].1 == at {
+            places.push((cuts[cut].0, self.place_here(written)));
+            cut += 1;
+        }
         let mut r = Ok(());
         let mut kept = false;
         let mut record = 0usize;
@@ -2711,7 +2865,8 @@ impl Wal {
             let n = if big_left > 0 {
                 big_left.min(self.record_max)
             } else {
-                match wal_whole_batches(&self.pending, at, self.record_max) {
+                let to = cuts.get(cut).map_or(self.pending.len(), |c| c.1);
+                match wal_whole_batches(&self.pending[..to], at, self.record_max) {
                     (fit, _) if fit > at => fit - at,
                     (_, first) => {
                         big_left = first - at;
@@ -2802,6 +2957,10 @@ impl Wal {
             }
             written = end;
             at += n;
+            while cut < cuts.len() && cuts[cut].1 == at {
+                places.push((cuts[cut].0, self.place_here(written)));
+                cut += 1;
+            }
         }
         if let Err(e) = r {
             let e = self.put_back(e);
@@ -2833,7 +2992,153 @@ impl Wal {
         self.pages += pages;
         self.handed = self.handed_end();
         self.pending.clear();
+        if !places.is_empty() {
+            self.cuts.clear();
+            if let Some(v) = self.path.parent().and_then(vault::under) {
+                for (s, p) in places {
+                    v.note_place(s, p);
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// The log's place at the file's offset `written`, behind the last
+    /// record sealed into it.
+    #[cfg(feature = "cipher")]
+    fn place_here(&self, written: u64) -> vault::Place {
+        let (own, tag) = self
+            .enc
+            .as_ref()
+            .map_or((None, vault::NO_LINK), |e| (e.link(), e.next_link()));
+        vault::Place {
+            id: self.id,
+            own,
+            at: if self.paged {
+                wal_stream_at(written)
+            } else {
+                written
+            },
+            tag,
+            exact: true,
+            synced: self.head_synced,
+        }
+    }
+
+    /// Whether the log file at `path` has lost its header
+    /// (`wal_head_lost`), its first sector alone read.
+    pub(super) fn head_lost_at(path: &Path) -> Result<bool> {
+        let mut head = Vec::new();
+        vault::open(path)?
+            .take(WAL_LOST_SECTOR as u64)
+            .read_to_end(&mut head)?;
+        Ok(wal_head_lost(&head))
+    }
+
+    /// Under a cipher, the log's place where a table ends: every record
+    /// written so far holds sequences below the log's next, `seq`, which is
+    /// where the segment made of the table ends. The slot that covers it
+    /// says the place (`vault::Vault::seal_manifest`), and is told it here,
+    /// before the seal is handed. Batches held now are written behind it,
+    /// so it is said again, exactly, by the spill that writes them
+    /// (`write_sealed`).
+    #[inline]
+    pub(super) fn note_place(&mut self) {
+        #[cfg(feature = "cipher")]
+        if self.enc.is_some() {
+            self.note_place_sealed();
+        }
+    }
+
+    #[cfg(feature = "cipher")]
+    #[cold]
+    #[inline(never)]
+    fn note_place_sealed(&mut self) {
+        #[cfg(test)]
+        if vault::OLD_FORM.with(|o| o.get()) {
+            return;
+        }
+        let held = self.batch_at > self.held_from;
+        if held {
+            self.cuts.push(self.seq);
+        }
+        if let Some(v) = self.path.parent().and_then(vault::under) {
+            let place = vault::Place {
+                exact: !held,
+                ..self.place_here(self.written)
+            };
+            v.note_place(self.seq, place);
+        }
+    }
+
+    /// Under a cipher, the heads of the log files `ids`, as their headers say
+    /// them and each on the device where the open has `synced` it, noted for
+    /// the slots that come to need one of them (`vault::Vault::note_head`).
+    /// A file with nothing in it, its header lost or torn or another file's,
+    /// has no head: a slot that needs it says the next one's.
+    ///
+    /// With `seq`, a record of the one file given, its head is also the log's
+    /// place where a table an open's replay filled ends, at `seq`: every
+    /// record ahead of it holds a sequence below. The slot that covers the
+    /// table and no more says it, and leaves the file standing, whose records
+    /// end past it; the place the open began from may be in a file the slot
+    /// retires. None for a file of v0.1.0's form, which is read whole and past
+    /// a hole only under a slot that says no place (`Wal::replay_view`).
+    #[cfg(feature = "cipher")]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_heads(
+        dir: &Path,
+        ids: &[u64],
+        synced: &[u64],
+        seq: Option<u64>,
+    ) -> Result<()> {
+        let Some(v) = vault::under(dir) else {
+            return Ok(());
+        };
+        for &id in ids {
+            let mut head = Vec::new();
+            vault::open(Db::wal_path(dir, id))?
+                .take(WAL_LOST_SECTOR.max(WAL_SEALED_LEN) as u64)
+                .read_to_end(&mut head)?;
+            // Nothing in it, as the replay read it (`Wal::replay_view`).
+            if wal_head_lost(&head) {
+                continue;
+            }
+            let Sealed::Open(enc, _) = Wal::sealed(&v, id, &head)? else {
+                continue;
+            };
+            let at = wal_sealed_len(&enc) as u64;
+            if let Some(head) = enc.head(at, synced.contains(&id)) {
+                if let Some(seq) = seq {
+                    v.note_place(seq, head);
+                }
+                v.note_head(head);
+            }
+        }
+        Ok(())
+    }
+
+    /// Under a cipher, this file's own head noted, where the store begins it
+    /// or an open goes on in it, and again once a sync has covered it.
+    #[inline]
+    pub(super) fn note_begun(&self) {
+        #[cfg(feature = "cipher")]
+        if self.enc.is_some() {
+            self.note_begun_sealed();
+        }
+    }
+
+    #[cfg(feature = "cipher")]
+    #[cold]
+    #[inline(never)]
+    fn note_begun_sealed(&self) {
+        let Some(enc) = self.enc.as_ref() else { return };
+        let head = enc.head(wal_sealed_len(enc) as u64, self.head_synced);
+        let v = self.path.parent().and_then(vault::under);
+        if let (Some(v), Some(head)) = (v, head) {
+            v.note_head(head);
+        }
     }
 
     /// The file synced, its held batches written first by the caller
@@ -2847,6 +3152,12 @@ impl Wal {
         );
         self.file.plain().sync_data_at(&self.path, self.written)?;
         self.synced = self.written;
+        // Said again to the slots that may come to say this file's head: a
+        // header lost past here is no power cut's (`Db::log_refusal`).
+        #[cfg(feature = "cipher")]
+        if !std::mem::replace(&mut self.head_synced, true) {
+            self.note_begun();
+        }
         // What a page begun from here names: every commit handed to this
         // file is on the device, and its only caller syncs every file
         // before this one first (`Db::sync_wal`).
@@ -2878,7 +3189,62 @@ impl Wal {
             at - from,
             "the page kept is the file's"
         );
-        Some((from, wal_page_header(self.id, at / WAL_PAGE, self.durable)))
+        Some((from, self.page_header(at / WAL_PAGE, self.durable)))
+    }
+
+    /// The header of page `page` of this file, naming `names`. Every header
+    /// laid in a file after its first is made here, and none names less
+    /// than one before it did: page 0's is written again while the file
+    /// ends in it, and one that named less would take back the only word
+    /// that what was named had been on the device.
+    #[inline]
+    fn page_header(&self, page: u64, names: u64) -> [u8; WAL_PAGE_HEAD] {
+        debug_assert!(
+            names >= self.named.1,
+            "a header never names less than it did"
+        );
+        wal_page_header(self.id, page, names)
+    }
+
+    /// The header of the file's last page written again to name `covered`,
+    /// the sequence a slot on the device covers (`Shared::log_covered`), or
+    /// what it names already where that is past it: the commits below it whose frames this log dropped or never took are in segments that
+    /// slot names, and an open that passes the slot over, damaged, finds
+    /// here that they were on the device (`Wal::durable_named`). The header
+    /// alone, over itself, as a write that rides lays it (`Wal::ride`), and
+    /// behind no sync of its own: it is written once the slot is durable,
+    /// and a power cut that takes it back leaves one that names less. What the
+    /// log's own syncs covered past it is the next write's to name
+    /// (`Wal::ride`).
+    ///
+    /// A write that fails changes nothing the log holds but the header,
+    /// which it may leave part written and so naming nothing: the error is
+    /// the call's alone and not kept, the next call lays the header again,
+    /// and so does the next write into the page.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn name_covered(&mut self, covered: u64) -> Result<()> {
+        let covered = covered.max(self.named.1);
+        let page = (self.written - 1) / WAL_PAGE;
+        if self.paged {
+            let h = self.page_header(page, covered);
+            let from = wal_page_from(page * WAL_PAGE, self.head);
+            let r = if self.fail_next.is_some() {
+                Err(self.fail_injected(from, &h, 0))
+            } else {
+                self.file.write_all_at(&h, from)
+            };
+            if let Err(e) = r {
+                self.named.0 = u64::MAX;
+                return Err(e);
+            }
+            if !self.written.is_multiple_of(WAL_PAGE) {
+                self.tail[..WAL_PAGE_HEAD].copy_from_slice(&h);
+            }
+        }
+        self.named = (page, covered);
+        self.durable = self.durable.max(covered);
+        Ok(())
     }
 
     /// The page of the file's end read from the file, after a failed write
@@ -2889,7 +3255,7 @@ impl Wal {
     #[inline(never)]
     pub(super) fn load_tail(&mut self) -> Result<()> {
         self.tail.clear();
-        self.named = (u64::MAX, 0);
+        self.named.0 = u64::MAX;
         if self.paged && !self.written.is_multiple_of(WAL_PAGE) {
             let from = wal_page_from(self.written, self.head);
             self.tail.resize((self.written - from) as usize, 0);
@@ -2980,7 +3346,19 @@ impl Wal {
         }
         let mut head = [0u8; WAL_SEALED_LEN - WAL_HEAD.len()];
         head[0] = WAL_CHAINED | if self.paged { WAL_PAGED } else { 0 };
+        // What this process knows durable, once the write below names a run's
+        // end: the run is, and so is everything before it.
+        let known = self.durable.max(self.run_end);
         let n = match &self.enc {
+            // Every file and run before this one is on the device as this is
+            // called, so a file begun behind a run says so by number in its
+            // first page's header, beside the kind and in its sector: the
+            // run holds no frame for a page of the log to name, and lost
+            // with nothing after it would read as one no sync covered.
+            None if self.run_end > 0 && self.paged => {
+                head[1..1 + WAL_PAGE_HEAD].copy_from_slice(&self.page_header(0, known));
+                1 + WAL_PAGE_HEAD
+            }
             None => 1,
             Some(enc) => {
                 head[1..9].copy_from_slice(&enc.id().to_le_bytes());
@@ -2997,8 +3375,18 @@ impl Wal {
         let mut f = vault::open_write(&self.path)?;
         f.seek(SeekFrom::Start(WAL_HEAD.len() as u64))?;
         f.write_all(&head[..n])?;
+        // The next write into page 0 names no less (`ride`).
+        if self.enc.is_none() && self.run_end > 0 && self.paged {
+            self.durable = known;
+            self.named.1 = known;
+            if self.written < WAL_PAGE {
+                self.named.0 = 0;
+                self.tail[..WAL_PAGE_HEAD].copy_from_slice(&head[1..1 + WAL_PAGE_HEAD]);
+            }
+        }
         self.loose = false;
         self.after_run = false;
+        self.run_end = 0;
         if let Some(t) = trace {
             t.push((vault::real(&self.path), None));
         }
@@ -3028,6 +3416,7 @@ impl Wal {
     pub(super) fn mark_loose_run(&mut self) -> Result<()> {
         debug_assert!(self.holds_no_frame(), "a header marked ahead of its frames");
         debug_assert!(self.enc.is_none(), "a sealed log marked for a run");
+        self.run_end = self.seq;
         if self.after_run {
             return Ok(());
         }
@@ -3049,6 +3438,11 @@ impl Wal {
     /// that length before appending, because a partial batch left in place
     /// would sit in front of the next batch's commit frame and be adopted by
     /// it on the following replay.
+    ///
+    /// `batch_bytes` holds, as a batch's records are handed over, the bytes
+    /// its frames take in the file, which are more than its keys and values:
+    /// what the open asks of its table before the batch's first record goes
+    /// in (`MemTable::takes`).
     ///
     /// `first` says whether this file heads the chain the open replays.
     /// The third answer is whether the log ended at this file's start: a
@@ -3102,8 +3496,10 @@ impl Wal {
         from: u64,
         floor: u64,
         first: bool,
+        place: Option<vault::Place>,
         named: Option<&mut u64>,
-        link: &mut Option<vault::Link>,
+        link: &mut Option<After>,
+        batch_bytes: &std::cell::Cell<usize>,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
@@ -3112,7 +3508,19 @@ impl Wal {
             return Ok((from, 0, false));
         };
         let buf = log.bytes();
-        let walked = Wal::replay_view(path, buf, id, from, floor, first, link, apply, fill)?;
+        let walked = Wal::replay_view(
+            path,
+            buf,
+            id,
+            from,
+            floor,
+            first,
+            place,
+            link,
+            batch_bytes,
+            apply,
+            fill,
+        )?;
         // What the file's page headers name, for the caller that holds
         // them to where the history ends: read through this view and
         // behind the walk, which has been over every page the log's
@@ -3134,7 +3542,9 @@ impl Wal {
         from: u64,
         floor: u64,
         first: bool,
-        link: &mut Option<vault::Link>,
+        place: Option<vault::Place>,
+        link: &mut Option<After>,
+        batch_bytes: &std::cell::Cell<usize>,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
@@ -3150,11 +3560,14 @@ impl Wal {
         let Some(v) = path.parent().and_then(vault::under) else {
             // A paged file walked where it lies, around its page headers,
             // and the length answered in the file's own bytes either way.
-            let paged = buf.len() >= WAL_MAGIC.len() && wal_paged(buf);
-            return Wal::replay_bytes(buf, paged, id, from, floor, first, apply, fill);
+            let paged = wal_in_pages(id, buf)?;
+            return Wal::replay_bytes(buf, paged, id, from, floor, first, batch_bytes, apply, fill);
         };
         #[cfg(not(feature = "cipher"))]
-        match v {}
+        {
+            let _ = place;
+            match v {}
+        }
         #[cfg(feature = "cipher")]
         return {
             // Under a cipher: the records unsealed, one after another to the
@@ -3170,6 +3583,9 @@ impl Wal {
                 }
             };
             let head = wal_sealed_len(&enc);
+            // Cut inside page 0's header: begun again by the open that goes
+            // on in it (`Wal::open_append`).
+            let cut = kind & WAL_PAGED != 0 && buf.len() < head + WAL_PAGE_HEAD;
             // A paged file's records read where they lie, around its page
             // headers (`vault::LogStream`), into the frames they open to.
             let paged = kind & WAL_PAGED != 0;
@@ -3190,15 +3606,61 @@ impl Wal {
             // (`pager::PlainBuf`); room for all of it from the start, since no
             // record opens to more than it is sealed as.
             let mut frames = pager::PlainBuf::with(&wal_header(kind), WAL_MAGIC.len() + buf.len());
-            let mut opened = enc.open_records(&buf, head, &mut frames);
-            // A record that fails its tag where the first record of this
-            // file's behind it that begins a batch begins it at `from` or
-            // below: what failed held only sequences below that one's, which
-            // this file does not apply -- the slot covers them, or they are an
-            // overlap, which the walk refuses wherever it meets one it can
-            // read (`Wal::overlap`) -- so nothing is lost by it and the walk
-            // goes on from that record, as if the ones between were not
-            // there. A record that begins no batch is the rest of a write
+            // Where the walk begins, and what its first record follows: the
+            // slot's place, in the file the slot was written over; and the
+            // file's own first record in any other, one begun again at the
+            // place among them (`Wal::open_append`), whose link is the
+            // place's tag.
+            let placed = place.filter(|p| enc.link() == p.own);
+            let (start, tag) = match placed {
+                Some(p) => (p.at as usize, p.tag),
+                None => (head, enc.link().unwrap_or(vault::NO_LINK)),
+            };
+            let mismatched = placed.is_none()
+                && match (follows, enc.link()) {
+                    (Some(w), Some(h)) => w.link != h,
+                    (Some(w), None) => w.linked,
+                    (None, _) => false,
+                };
+            if let Some(p) = placed {
+                if start > head
+                    && (buf.len() < start || buf.tag_before(start) != p.tag)
+                    && enc.reaches(&buf, head, start)
+                {
+                    return Err(Wal::another_history(id));
+                }
+            }
+            if let Some(gone) = follows.and_then(|w| w.gone).filter(|_| mismatched) {
+                return Err(Wal::missing(gone, id));
+            }
+            // A file begun after a record the place covers, which a power
+            // cut took from behind the place (`After::short`): where no sync
+            // covered the file before it none covered this one, whose header
+            // the first would have chained, so the log ends here, as at any
+            // tail a cut took.
+            if mismatched
+                && !first
+                && kind & !WAL_PAGED != WAL_CHAINED
+                && follows.is_some_and(|w| w.short)
+            {
+                *link = follows;
+                return Ok((from, file_end(head as u64), true));
+            }
+            let mut opened = enc.open_records(&buf, start, tag, &mut frames);
+            // From a place on, every record follows the one before it, and
+            // the walk ends at the first that does not open: a covered hole
+            // is before the place, and what stands behind one past it
+            // follows nothing the walk holds. In a file of v0.1.0's form,
+            // whose records do not say what they follow, under a slot that
+            // says no place, the walk looks past a hole in what the slot
+            // covers: past a record that fails its tag where the first record
+            // of this file's behind it that begins a batch begins it at
+            // `from` or below. What failed held only sequences below that
+            // one's, which this file does not apply -- the slot covers them,
+            // or they are an overlap, which the walk refuses wherever it
+            // meets one it can read (`Wal::overlap`) -- so nothing is lost by
+            // it and the walk goes on from that record, as if the ones
+            // between were not there. A record that begins no batch is the rest of a write
             // sealed as several (`Wal::write_sealed`), whose first bytes are
             // no frame's, and is passed over: what it held is below too. A
             // record that opens is this file's, at its place, under its key,
@@ -3206,8 +3668,7 @@ impl Wal {
             // to what a log's own tail asks, and stops there.
             let seed = wal_seed(id);
             let mut budget = WalBudget::of(buf.len());
-            let mut after = None;
-            loop {
+            while enc.link().is_none() && place.is_none() {
                 // A log that ends where its records do holds nothing past them
                 // to take, and nothing is cut for it: the cut reads every frame
                 // the walk holds, a pass of checksums over the whole log that an
@@ -3227,28 +3688,6 @@ impl Wal {
                 let (whole, held) = wal_whole_end(&frames, seed);
                 frames.truncate(whole);
                 opened.ends.retain(|&(plain_end, _)| plain_end <= whole);
-                // The next file's writer began it after the record it names
-                // (`link`): where that is the record right before the failed
-                // one -- or, before any record, this file's own link, which
-                // a file of no record hands on -- the writer went on from
-                // here, and what stands past the failed record is of no
-                // history the log goes on in: a dead life's records, a power
-                // cut having dropped the write before them and kept theirs,
-                // which a later open whose floor has come up to them would
-                // take. The look takes nothing, and the file's walk ends
-                // where it stands. A record the history did write past a
-                // hole -- a torn rewrite of what was synced -- stands before
-                // the next file's begin, which names it or one after it. A
-                // next file that is not there, whose header is torn or is
-                // another file's, names nothing, and the look goes on.
-                let here = opened.link_here(&buf, enc.link());
-                if here.is_some()
-                    && *after.get_or_insert_with(|| Wal::link_after(&v, path, id)) == here
-                {
-                    #[cfg(test)]
-                    LINK_ENDED.with(|n| n.set(n.get() + 1));
-                    break;
-                }
                 // The record taken past the failed one begins a batch above
                 // every sequence the records before it hold: a sealed file's
                 // records rise with their place, each life appending from
@@ -3284,8 +3723,17 @@ impl Wal {
                     Err(e) => return Err(e),
                 }
             }
-            let (next, valid, ended) =
-                Wal::replay_bytes(&frames, false, id, from, floor, first, apply, fill)?;
+            let (next, valid, ended) = Wal::replay_bytes(
+                &frames,
+                false,
+                id,
+                from,
+                floor,
+                first,
+                batch_bytes,
+                apply,
+                fill,
+            )?;
             // The file's link held to the history it is walked after, where
             // the walk goes on past it: a file of another history of the store
             // -- put back from a copy taken before a cut, or written after one
@@ -3300,62 +3748,106 @@ impl Wal {
             // frames left. Such a file says nothing of the state, and an open
             // that goes on in it begins it again after the history it follows
             // (`Wal::open_append`).
-            let mismatched = matches!((follows, enc.link()), (Some(w), Some(h)) if w != h);
+            //
+            // A file with no link, of v0.1.0's form, is held to the same where
+            // the file it stands for has one: the slot names a link for the
+            // file it hands on to only where that file's header holds it, and
+            // every file begun after such a one is of this layout.
             if mismatched && next != from && !ended {
-                return Err(err(&format!(
-                    "refused: wal-{id:08} was not written after the history the log holds \
-                     before it: a log file of another history of the store; nothing was removed"
-                )));
+                return Err(Wal::another_history(id));
             }
             // What follows the file is the last record the walk kept, which
             // the open cuts the file back to and the writer appends after: the
             // tag the writer sealed last, in a file a later one was begun
-            // after.
+            // after. A file the open begins again leaves what came before
+            // it, as its own link says or, of v0.1.0's form, cannot. Whole,
+            // one of that form with no record leaves nothing: the file
+            // after it is held to none, and may say zeroes.
             let kept = opened
                 .ends
                 .iter()
                 .rev()
                 .find(|&&(plain_end, _)| plain_end as u64 <= valid)
                 .map(|&(_, end)| end);
-            *link = kept
-                .map(|end| buf.tag_before(end as usize))
-                .or(if mismatched { follows } else { enc.link() });
-            let valid = kept.unwrap_or(head as u64);
+            let on = |link| After {
+                link,
+                linked: enc.link().is_some(),
+                short: next == from && follows.is_some_and(|w| w.short),
+                gone: None,
+            };
+            *link = match kept {
+                Some(end) => Some(on(buf.tag_before(end as usize))),
+                None if mismatched => follows,
+                None if placed.is_some() => Some(on(tag)),
+                None => enc.link().map(on).or(follows.filter(|_| cut)),
+            };
+            let valid = kept.unwrap_or(start as u64);
             Ok((next, file_end(valid), ended))
         };
     }
 
-    /// What log file `id` must follow, by the slot the open took, as a
-    /// walk of the log comes to it after `prev`, the file walked before
-    /// it. The file the slot hands on to follows what the slot says; any
-    /// other follows the file before it, which `link` holds already. A file
-    /// the slot covers is held to nothing by this: its records are all
-    /// below what the slot covers, it applies none, and a file that applies
-    /// none is not held to its link (`replay_view`). Past the file the slot
-    /// hands on to, a gap in the ids is a file of the history gone, and the
-    /// open is refused, naming it.
-    pub(super) fn link_from_slot<L>(
-        slot: Option<(u64, L)>,
+    /// What a walk of the log makes of log file `id` by the slot's `place`,
+    /// coming to it after `prev`, the file listed before it: a file before
+    /// the place's is covered whole, the place's is read from the place and
+    /// any after it whole, each held by `link` to the history before it.
+    /// From the place's file on the ids run without a gap: one is a file of
+    /// the history gone, and the open is refused, naming it. The place's
+    /// own file may be gone where a later slot covered what followed it
+    /// there: the next was then begun at the place (`After::gone`).
+    pub(super) fn walk_of(
+        place: Option<vault::Place>,
         prev: Option<u64>,
         id: u64,
-        link: &mut Option<L>,
-    ) -> std::io::Result<()> {
-        let Some((l, p)) = slot else {
-            return Ok(());
+        link: &mut Option<After>,
+    ) -> std::io::Result<LogWalk> {
+        let Some(p) = place else {
+            return Ok(LogWalk::Whole);
         };
-        if id == l {
-            *link = Some(p);
-        } else if id > l {
-            let after = prev.filter(|&b| b >= l).map_or(l, |b| b + 1);
-            if after != id {
-                return Err(err(&format!(
-                    "refused: wal-{after:08} is missing from the log, which goes on at \
-                     wal-{id:08} past the file the manifest slot hands on to, wal-{l:08}: \
-                     a file of the history is gone; nothing was removed"
-                )));
-            }
+        if id < p.id {
+            return Ok(LogWalk::Covered);
         }
-        Ok(())
+        let due = prev.filter(|&b| b >= p.id).map_or(p.id, |b| b + 1);
+        if id != due && (due != p.id || id != p.id + 1) {
+            return Err(Wal::missing(due, id));
+        }
+        if due == p.id {
+            *link = Some(After {
+                link: p.tag,
+                #[cfg(feature = "cipher")]
+                linked: p.own.is_some(),
+                #[cfg(feature = "cipher")]
+                short: !p.exact,
+                #[cfg(feature = "cipher")]
+                gone: (id != due).then_some(due),
+            });
+        }
+        Ok(if id == p.id {
+            LogWalk::From(p)
+        } else {
+            LogWalk::Whole
+        })
+    }
+
+    /// The open's refusal where the log goes on at file `id` and the file
+    /// `gone`, which the history runs through, is not there.
+    #[cold]
+    pub(super) fn missing(gone: u64, id: u64) -> std::io::Error {
+        err(&format!(
+            "refused: wal-{gone:08} is missing from the log, which goes on at wal-{id:08} past \
+             the place the manifest slot hands on to: a file of the history is gone; nothing \
+             was removed"
+        ))
+    }
+
+    /// The open's refusal where log file `id` holds records that open under
+    /// its key and do not follow the history the walk holds.
+    #[cfg(feature = "cipher")]
+    #[cold]
+    pub(super) fn another_history(id: u64) -> std::io::Error {
+        err(&format!(
+            "refused: wal-{id:08} was not written after the history the log holds before it: a \
+             log file of another history of the store; nothing was removed"
+        ))
     }
 
     /// A store whose history ends at `at`, behind the mark the caller
@@ -3385,13 +3877,10 @@ impl Wal {
     /// record of its syncs (`Db::open_synced_files`), and `traced` the
     /// same by each file's id with its length, for a test's trace
     /// (`Db::trace_wal_syncs`). A sync that fails fails the open, in
-    /// words that name the file. The directory's left out where not
-    /// `named`: the open's own to make, once it has begun the file its
-    /// frames go to and one sync covers both names.
+    /// words that name the file.
     pub(super) fn sync_replayed(
         dir: &Path,
         ids: &[u64],
-        named: bool,
         done: &mut Vec<u64>,
         synced: &mut Vec<String>,
         traced: &mut Vec<(u64, u64)>,
@@ -3418,25 +3907,18 @@ impl Wal {
             traced.push((id, vault::len(&path)?));
             any = true;
         }
-        if any && named {
-            Wal::name_replayed(dir, synced)?;
+        if any {
+            vault::sync_dir(dir).map_err(|e| {
+                vault::reworded(
+                    &e,
+                    format!(
+                        "the open could not make durable the directory that names the log \
+                         it read back: {e}"
+                    ),
+                )
+            })?;
+            synced.push(".".into());
         }
-        Ok(())
-    }
-
-    /// The directory synced for the names of the log files an open read
-    /// back (`sync_replayed`).
-    pub(super) fn name_replayed(dir: &Path, synced: &mut Vec<String>) -> Result<()> {
-        vault::sync_dir(dir).map_err(|e| {
-            vault::reworded(
-                &e,
-                format!(
-                    "the open could not make durable the directory that names the log it \
-                     read back: {e}"
-                ),
-            )
-        })?;
-        synced.push(".".into());
         Ok(())
     }
 
@@ -3480,6 +3962,18 @@ impl Wal {
         ))
     }
 
+    /// The open's refusal where the header of the log's last file is gone
+    /// and the manifest slot `slot` says a sync had covered it.
+    #[cold]
+    pub(super) fn header_gone(slot: &str, id: u64) -> std::io::Error {
+        err(&format!(
+            "refused: the first sector of the log file wal-{id:08} is zeroes, and the manifest \
+             slot {slot} says that file was synced: the commits the file holds past what the \
+             slot covers, if there are any, cannot be read without its header; the file is \
+             to be restored from a copy; nothing was removed"
+        ))
+    }
+
     /// The open's refusal where the record a walk of a sealed log took
     /// past a failed one begins a batch at sequence `s`, at or below `held`,
     /// the greatest the records before the failed one hold: the file's
@@ -3492,23 +3986,6 @@ impl Wal {
              sequence {s}, at or below sequence {held}, which the records before it hold: \
              the log holds two histories of the store; nothing was removed"
         ))
-    }
-
-    /// The link of the log file after `id` in `path`'s directory, the
-    /// record of `id` its writer began it after (`Wal::open_append`): none
-    /// where the file is not there, or its header is torn, of the old
-    /// layout, or another file's. Read only where a walk of `id` looks past
-    /// a record that failed its check.
-    #[cfg(feature = "cipher")]
-    #[cold]
-    pub(super) fn link_after(v: &vault::Vault, path: &Path, id: u64) -> Option<vault::Link> {
-        let file = vault::open(Db::wal_path(path.parent()?, id + 1)).ok()?;
-        let mut head = vec![0; WAL_SEALED_LEN];
-        file.read_exact_at(&mut head, 0).ok()?;
-        match Wal::sealed(v, id + 1, &head) {
-            Ok(Sealed::Open(enc, _)) => enc.link(),
-            _ => None,
-        }
     }
 
     /// What a replay meets in a record it skips as below `from` and at or
@@ -3534,13 +4011,15 @@ impl Wal {
         from: u64,
         floor: u64,
         first: bool,
+        batch_bytes: &std::cell::Cell<usize>,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
         let Some(f) = LogFrames::of(buf, paged, id, from, floor, first)? else {
             return Ok((from, 0, false));
         };
-        let to = Wal::replay_frames(&f, f.begin(), usize::MAX, &mut Laying::new(apply), fill)?;
+        let mut laying = Laying::new(batch_bytes, apply);
+        let to = Wal::replay_frames(&f, f.begin(), usize::MAX, &mut laying, fill)?;
         Ok((to.next, to.end as u64, to.ended))
     }
 
@@ -3645,7 +4124,7 @@ impl Wal {
                 }
             };
             let body: &[u8] = if gathered {
-                &keep.spill()[body_at..]
+                &keep.gathered()[body_at..]
             } else {
                 &page[body_at..end]
             };
@@ -3661,7 +4140,7 @@ impl Wal {
                     }
                     let want = u32::from_le_bytes(body[9..13].try_into().unwrap());
                     if gathered {
-                        keep.spill().truncate(body_at - FRAME_HEADER);
+                        keep.gathered().truncate(body_at - FRAME_HEADER);
                     }
                     // The batch's stream from its first frame to this one.
                     if laid.crc(batch_start, p) ^ seed != want {
@@ -3716,7 +4195,7 @@ impl Wal {
                         return Err(err("wal sequence gap: a durable record is missing"));
                     };
                     next_seq = next;
-                    keep.batch(buf);
+                    keep.batch(buf, p - batch_start);
                     (records, even, odd) = (0, true, None);
                     committed_seq = next_seq;
                     // An end at a page's end is that page's end.
@@ -3753,7 +4232,7 @@ impl Wal {
                     };
                     match klen {
                         Some(klen) if seq >= from => {
-                            let r = Place {
+                            let r = RecordAt {
                                 frame: match gathered {
                                     true => Lies::InSpill(body_at - FRAME_HEADER),
                                     false if body_at == p + FRAME_HEADER => Lies::InFile(p),
@@ -3766,7 +4245,7 @@ impl Wal {
                             keep.record(kind, seq, r, buf);
                         }
                         // Below what this file is to apply, and not kept.
-                        Some(_) if gathered => keep.spill().truncate(body_at - FRAME_HEADER),
+                        Some(_) if gathered => keep.gathered().truncate(body_at - FRAME_HEADER),
                         Some(_) => {}
                         None => odd = odd.or(Some(kind)),
                     }
@@ -3824,14 +4303,6 @@ thread_local! {
     /// its walk ended and append behind it -- 1 under the check that it
     /// does not, 2 with that check passed over.
     pub(super) static KEEP_TAIL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The looks past a failed record on this thread that the next log
-    /// file's link ended (`Wal::link_after`): what a test of a dead record
-    /// behind a hole counts.
-    pub(super) static LINK_ENDED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -4163,6 +4634,28 @@ pub(super) struct LooseRun {
     /// presync, made through the same open -- which the sync that covers
     /// the run answers, since that open is told nothing more.
     pub(super) failed: Option<std::io::Error>,
+    /// The word of the run's writer's helper, which syncs the file too: a
+    /// failure only its own sync was told, as Linux tells a failed flush of
+    /// the device, is the answer of the sync that covers the run, where it
+    /// is stored as that sync returns. Read here, the writer gone to the
+    /// seal's thread and the helper at a sync still, which is not waited
+    /// for (`AlignedWriter::synced_all`).
+    pub(super) helper: Option<std::sync::Arc<HelperShared>>,
+}
+
+impl LooseRun {
+    /// The run's file synced, and neither this open nor the helper told of
+    /// a failure.
+    pub(super) fn sync(&mut self) -> Result<()> {
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
+        self.file.sync_data()?;
+        match self.helper.as_ref().and_then(|h| h.failure()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
 }
 
 /// One partition as `Db::partition_ranges` gives it.

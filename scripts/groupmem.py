@@ -234,7 +234,7 @@ def table(out_path, err_path, phases):
     for t, arm, phase, edge in marks:
         if phases and phase not in phases:
             continue
-        if edge == "end" and phase not in ("load", "ycsbs-E", last):
+        if edge == "end" and phase not in ("load", "mix100s-E", last):
             continue
         _, d = min(mem, key=lambda s: abs(s[0] - t))
         print(

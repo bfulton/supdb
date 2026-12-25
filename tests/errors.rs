@@ -9,7 +9,7 @@
 
 use std::error::Error as _;
 use std::path::PathBuf;
-use supdb::{Db, ErrorKind, Options};
+use supdb::{Db, ErrorKind, Options, SyncPolicy};
 
 mod common;
 use common::{kv, scratch, vf};
@@ -249,12 +249,99 @@ fn each_kind_is_answered_where_its_failure_is_made() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A transaction refused for a size leaves nothing staged, as any commit
+/// that fails: what the writer staged before `begin` is dropped with it,
+/// out of a run of ordered ingest as out of the hashed table, and neither
+/// the next commit nor a reopen finds it.
+#[test]
+fn a_transaction_refused_for_a_size_drops_what_was_staged_before_it() {
+    for direct_ingest in [true, false] {
+        let dir = scratch(&format!("txn-size-{direct_ingest}"));
+        let opts = Options {
+            direct_ingest,
+            ..plain()
+        };
+        let mut db = Db::create(&dir, opts.clone()).unwrap();
+        db.append(b"a", b"0");
+        db.commit().unwrap();
+        for staged in [false, true] {
+            if staged {
+                db.append(b"k", b"1");
+                assert_eq!(db.runs_unsynced().0.is_some(), direct_ingest);
+            }
+            let mut tx = db.begin();
+            tx.append(b"small", b"v");
+            tx.append(&vec![7u8; supdb::MAX_KEY_LEN + 1], b"v");
+            let e = tx.commit().expect_err("a key past the longest");
+            assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+            db.commit().unwrap();
+            assert_eq!(db.count(b"k").unwrap(), 0, "{direct_ingest}, {staged}");
+            assert_eq!(db.count(b"small").unwrap(), 0);
+        }
+        db.append(b"k", b"2");
+        db.commit().unwrap();
+        assert_eq!(value(&db), b"2", "staged again, once");
+        drop(db);
+        let db = Db::open(&dir, opts).unwrap();
+        assert_eq!(value(&db), b"2");
+        assert_eq!(db.count(b"a").unwrap(), 1);
+        assert_eq!(db.count(b"small").unwrap(), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// What `k` holds.
 fn value(db: &Db) -> Vec<u8> {
     let mut v = Vec::new();
     db.read_all(b"k", vf(&mut |b| v.extend_from_slice(b)))
         .unwrap();
     v
+}
+
+/// A mistake in a call to a `SegmentWriter` is `Refused`, by each of its
+/// calls: no byte of a file is wrong for it.
+#[test]
+fn a_misuse_of_a_segment_writer_is_not_damage() {
+    let dir = scratch("segment-misuse");
+    let _ = std::fs::create_dir_all(&dir);
+    let make = |inline: usize| {
+        let mut w =
+            supdb::SegmentWriter::create(&dir.join("s.sup"), &supdb::SegmentOptions::default())
+                .unwrap();
+        w.set_inline_max(inline);
+        w
+    };
+    let refused = |r: supdb::Result<()>, words: &str| {
+        let e = r.expect_err(words);
+        assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+        assert!(e.to_string().contains(words), "{words}: {e}");
+    };
+    let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
+    let mut w = make(256);
+    refused(w.mark(), "a writer not set to mark");
+    refused(w.end(), "end without begin");
+    refused(w.begin(&long), "longer than 65,535");
+    refused(w.put_one(&long, b"v"), "longer than 65,535");
+    w.begin(b"b").unwrap();
+    refused(w.begin(b"c"), "begin while a key is open");
+    refused(w.put_one(b"c", b"v"), "begin while a key is open");
+    refused(w.mark(), "mark while a key is open");
+    w.end().unwrap();
+    refused(w.begin(b"a"), "strictly increasing");
+    refused(w.put_one(b"b", b"v"), "strictly increasing");
+    w.begin(b"c").unwrap();
+    refused(w.finish(1), "a key still open");
+    refused(make(0).mark(), "records-first");
+    let sorted = supdb::SegmentWriter::write_sorted(
+        &dir.join("t.sup"),
+        &supdb::SegmentOptions::default(),
+        &supdb::SegmentWrite::default(),
+        1,
+        &[(&long, &[b"v"])],
+    );
+    refused(sorted.map(drop), "cannot be a segment");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A call the store does not take is `Refused` and a combination of options
@@ -277,7 +364,18 @@ fn a_misuse_is_not_damage() {
     drop(db);
 
     // Each refusal of `check_options`, by the options its words name.
-    let bad: [(&str, Options); 5] = [
+    // A number out of its bounds is one of them, whichever it is.
+    let mut piece = plain();
+    piece.segment.write_piece = 1 << 60;
+    let bad: [(&str, Options); 7] = [
+        ("segment.write_piece is 1152921504606846976", piece),
+        (
+            "EveryN(0)",
+            Options {
+                sync: SyncPolicy::EveryN(0),
+                ..plain()
+            },
+        ),
         (
             "inline_bytes",
             Options {
@@ -328,6 +426,48 @@ fn a_misuse_is_not_damage() {
     let db = Db::open(&dir, plain()).unwrap();
     assert_eq!(value(&db), b"v", "the store as it was");
     drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The segment writer's refusals of a call it was made wrong: none is
+/// damage, which no file here has.
+#[test]
+fn a_segment_writers_misuse_is_not_damage() {
+    use supdb::{SegmentOptions, SegmentWriter};
+    let dir = scratch("writer-misuse");
+    std::fs::create_dir_all(&dir).unwrap();
+    let writer = |n: &str| SegmentWriter::create(&dir.join(n), &SegmentOptions::default()).unwrap();
+    type Wrong = fn(&mut SegmentWriter) -> supdb::Result<()>;
+    let wrong: [(&str, Wrong); 7] = [
+        ("increasing order", |w| {
+            w.put_one(b"k", b"v")?;
+            w.put_one(b"k", b"v")
+        }),
+        ("increasing order", |w| {
+            w.put_one(b"k", b"v")?;
+            w.begin(b"a")
+        }),
+        ("begin while", |w| {
+            w.begin(b"k")?;
+            w.begin(b"l")
+        }),
+        ("begin while", |w| {
+            w.begin(b"k")?;
+            w.put_one(b"l", b"v")
+        }),
+        ("end without begin", |w| w.end()),
+        ("65,535", |w| w.begin(&vec![b'k'; 1 << 16])),
+        ("65,535", |w| w.put_one(&vec![b'k'; 1 << 16], b"v")),
+    ];
+    for (i, (words, f)) in wrong.into_iter().enumerate() {
+        let e = f(&mut writer(&i.to_string())).expect_err(words);
+        assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+        assert!(e.to_string().contains(words), "{words}: {e}");
+    }
+    let mut w = writer("open");
+    w.begin(b"k").unwrap();
+    let e = w.finish(1).expect_err("a key still open");
+    assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -401,4 +541,69 @@ fn the_error_is_an_io_error_both_ways() {
     assert_eq!(back.kind(), ErrorKind::NoStore, "the kind kept: {back}");
     assert_eq!(back.to_string(), words);
     assert_eq!(back.raw_os_error(), Some(libc::ENOENT));
+}
+
+/// The two limits a store of many partitions meets are named behind the
+/// system's words, which name neither; and no other code's error says a
+/// word more than the system's.
+#[test]
+fn an_error_at_a_limit_of_the_process_names_the_limit() {
+    let words = |code: i32| {
+        let e = supdb::Error::from(std::io::Error::from_raw_os_error(code));
+        (e.to_string(), e.as_io().to_string())
+    };
+    let names = |code: i32, limit: &str| {
+        let (said, system) = words(code);
+        assert!(!system.contains(limit), "premise: {system}");
+        assert!(said.starts_with(&system) && said.contains(limit), "{said}");
+    };
+    names(libc::EMFILE, "ulimit -n");
+    #[cfg(target_os = "linux")]
+    names(libc::ENOMEM, "vm.max_map_count");
+    let (said, system) = words(libc::EIO);
+    assert_eq!(said, system);
+}
+
+/// A copy of a running store's directory, and the places of its files,
+/// leave out a temporary name that went after it was listed, as its writer
+/// renames it, and fail on any other name that did.
+#[test]
+fn a_copy_passes_over_a_temporary_name_that_went_and_no_other() {
+    let from = common::scratch_name("copy-from");
+    let to = common::scratch_name("copy-to");
+    std::fs::create_dir_all(&from).unwrap();
+    let copied = |gone: &str| {
+        for n in ["a.sup", "b.z.tmp", "c.sup"] {
+            std::fs::write(from.join(n), n).unwrap();
+        }
+        let mut listed = common::store_paths(&from);
+        assert_eq!(listed.len(), 3);
+        common::copy_dir_with(&from, &to, |_| {
+            let _ = std::fs::remove_file(from.join(gone));
+            true
+        });
+        let places = common::store_places(&listed);
+        listed.retain(|p| !p.ends_with(gone));
+        assert_eq!(places.len(), 2, "the premise: one went");
+        assert!(places.iter().map(|(p, _)| p).eq(&listed));
+        common::store_names(&to)
+    };
+    assert_eq!(copied("b.z.tmp"), ["a.sup", "c.sup"]);
+    for (what, r) in [
+        (
+            "the copy",
+            std::panic::catch_unwind(|| copied("c.sup")).err(),
+        ),
+        (
+            "the places",
+            std::panic::catch_unwind(|| common::store_places(&[from.join("d.sup")])).err(),
+        ),
+    ] {
+        assert!(
+            r.is_some(),
+            "{what} passed over a file with a name of its own"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&from);
+    let _ = std::fs::remove_dir_all(&to);
 }

@@ -105,6 +105,41 @@ fn listing(d: &Path) -> Vec<String> {
     v
 }
 
+/// A table sealed into many small pieces, over partitions of a few pages
+/// each and never merged, is laid in the room there is: the data file is
+/// not made longer for a piece while a hole that holds it is free, and its
+/// free room stays under half of it. Each piece asked for its bytes and
+/// sixteen pages more, at an aligned place, and gave back what it did not
+/// use, and the next found no aligned place in it.
+#[test]
+fn many_small_pieces_are_laid_in_the_room_there_is() {
+    let d = scratch("small-pieces");
+    let opts = Options {
+        partition_bytes: Some(2 << 10),
+        l0_trigger: 1000,
+        ..small(true)
+    };
+    let mut model = BTreeMap::new();
+    let mut db = Db::create(&d, opts).unwrap();
+    for round in 0..6 {
+        load(&mut db, &mut model, 1500, &format!("{round:0100}"));
+        if round == 0 {
+            // The partitions the seals after it are cut by.
+            db.flush().unwrap();
+        } else {
+            db.seal().unwrap();
+        }
+    }
+    db.sync().unwrap();
+    wait_for("the seals' landings", || !db.in_flight().0);
+    let c = db.stats().one.unwrap();
+    let (parts, pieces) = db.levels();
+    let many = parts > 10 && pieces > 200;
+    assert!(many, "the premise: {parts} {pieces}");
+    assert!(c.free < c.end / 2, "{c:?}");
+    assert_eq!(dump(&db), model);
+}
+
 #[test]
 fn a_store_in_one_file_reads_as_itself_and_keeps_no_segment_under_a_name() {
     for background in [true, false] {
@@ -247,6 +282,158 @@ fn a_reader_holding_a_retired_segment_reads_it_whatever_was_written_since_in(
         "the snapshot's room never came back"
     );
     assert_eq!(dump(&db), model);
+}
+
+#[test]
+fn a_handle_past_its_store_reads_what_it_held_whatever_a_later_open_writes() {
+    a_handle_past_its_store_reads_what_it_held_in(small, "");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg(feature = "cipher")]
+fn a_handle_past_its_store_reads_what_it_held_whatever_a_later_open_writes_under_a_cipher() {
+    a_handle_past_its_store_reads_what_it_held_in(sealed_small, "sealed-");
+}
+
+/// A handle that outlives its store reads on, as it does over a store of
+/// files, whose unlinked files stand while they are mapped: a later open of
+/// the store writes over nothing it may read, neither the segments retired
+/// before the close, which its snapshot alone holds, nor those the later
+/// open retires. The handle dropped, the room is used again.
+fn a_handle_past_its_store_reads_what_it_held_in(small: fn(bool) -> Options, tag: &str) {
+    let d = scratch(&format!("{tag}outlived"));
+    let mut model = BTreeMap::new();
+    let mut db = Db::create(&d, small(true)).unwrap();
+    load(&mut db, &mut model, 3000, "old");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let old = model.clone();
+    // One whose segments the store retires before it closes, and one whose
+    // segments the store closes with.
+    let held = db.reader().unwrap();
+    held.snapshot();
+    load(&mut db, &mut model, 3000, "mid");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let mid = model.clone();
+    let last = db.reader().unwrap();
+    last.snapshot();
+    drop(db);
+
+    let mut db = Db::open(&d, small(true)).unwrap();
+    // The room kept for the handles, all of it, since nothing is retired yet.
+    let kept = db.stats().one.unwrap().waiting;
+    assert!(kept > 0);
+    for round in 0..6 {
+        load(&mut db, &mut model, 3000, &format!("new{round}"));
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    assert!(
+        db.stats().one.unwrap().reused > 0,
+        "the premise: the later open writes over room of its own"
+    );
+    for (r, want) in [(held, old), (last, mid)] {
+        let mut seen = BTreeMap::new();
+        r.scan(
+            b"",
+            usize::MAX,
+            kv(&mut |k, v| {
+                seen.insert(k.to_vec(), v.to_vec());
+            }),
+        )
+        .unwrap();
+        assert_eq!(seen, want, "a handle read room written over");
+    }
+    assert_eq!(dump(&db), model);
+    // Taken back where a file next wants room that is free nowhere else.
+    for round in 0.. {
+        let c = db.stats().one.unwrap();
+        if c.waiting < kept {
+            break;
+        }
+        assert!(
+            round < 40,
+            "the handles' room never came back: {kept} of {c:?}"
+        );
+        // More than is free elsewhere in a few rounds, none of it retired.
+        for i in 0..10 {
+            let (k, v) = (format!("wide{round:02}{i}"), vec![round as u8; 100 << 10]);
+            db.put(k.as_bytes(), &v);
+            model.insert(k.into_bytes(), v);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    assert_eq!(dump(&db), model);
+    db.close().unwrap();
+    assert_eq!(dump(&Db::open(&d, small(true)).unwrap()), model);
+}
+
+/// A store opened again and again beside one handle of its first open keeps
+/// for that handle what it can read and no more: what the opens between made
+/// the file longer by is used again, on Linux: elsewhere no lock says which
+/// bytes the handle may read, the whole file is kept for it, and what each
+/// open writes goes past the end. Not from the first open on: the room an
+/// open gives back is split among the files of the next, and the file grows
+/// by a step now and then until the pieces fit, which a form with more files
+/// takes more opens for. So the last hundred opens are held to no growth, of
+/// the file and of what is kept for the handle.
+#[test]
+fn a_store_reopened_beside_a_handle_does_not_grow_at_each_open() {
+    let d = scratch("beside");
+    let mut model = BTreeMap::new();
+    let mut db = Db::create(&d, small(true)).unwrap();
+    load(&mut db, &mut model, 20_000, "old");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let held = db.reader().unwrap();
+    held.snapshot();
+    let old = model.clone();
+    let first = db.stats().one.unwrap().end;
+    drop(db);
+    let (mut ends, mut kept) = (Vec::new(), Vec::new());
+    for round in 0..200 {
+        let mut db = Db::open(&d, small(true)).unwrap();
+        let (key, v) = (b"one".to_vec(), format!("{round}").into_bytes());
+        db.put(&key, &v);
+        model.insert(key, v);
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let c = db.stats().one.unwrap();
+        assert!(
+            c.waiting > 0,
+            "the premise: room kept for the handle: {c:?}"
+        );
+        ends.push(c.end);
+        kept.push(c.waiting);
+    }
+    // Beside it a step is reserved ahead, and no share of the file.
+    assert!(
+        ends[0] - first < first / 8,
+        "a share of the file reserved ahead: {first} to {ends:?}"
+    );
+    // The first open beside it writes past what the handle may read, once,
+    // and the opens after it into that.
+    #[cfg(target_os = "linux")]
+    assert!(
+        ends[199] <= ends[99] && kept[199] <= kept[99],
+        "the file goes on growing from {first}: {ends:?}, or what is kept: {kept:?}"
+    );
+    let mut seen = BTreeMap::new();
+    held.scan(
+        b"",
+        usize::MAX,
+        kv(&mut |k, v| {
+            seen.insert(k.to_vec(), v.to_vec());
+        }),
+    )
+    .unwrap();
+    assert_eq!(seen, old, "a handle read room written over");
+    assert_eq!(dump(&Db::open(&d, small(true)).unwrap()), model);
 }
 
 #[test]
@@ -1221,7 +1408,10 @@ fn a_place_holding_another_files_first_page_is_refused_by_its_row_in(
 /// commit, sync, flush and settle answers it until the store is reopened,
 /// reads go on, and the store a kill
 /// then leaves reopens with every commit, from its log; so does one whose
-/// failed seal's room a power cut took back, its bytes zeroes.
+/// failed seal's room a power cut took back, its bytes zeroes. Under a
+/// cipher the failed seal's file is the envelope whose sync failed, which is
+/// removed with the failure and leaves no room to cut: what may be left is
+/// an envelope that landed before it and that no manifest came to name.
 #[test]
 fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest() {
     a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(small, "");
@@ -1311,10 +1501,10 @@ fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(
         .filter(|(n, _, _)| !kept.contains(n))
         .collect();
     assert!(
-        !unnamed.is_empty(),
+        !unnamed.is_empty() || !tag.is_empty(),
         "{tag}: the failed seal's room: {places:?}"
     );
-    // The power cut: the failed seal's room never reached the device.
+    // The power cut: the room no manifest names never reached the device.
     {
         use std::os::unix::fs::FileExt;
         let f = std::fs::OpenOptions::new()
@@ -1746,12 +1936,21 @@ fn a_data_file_with_no_room_to_grow_is_answered_in(
     let e = match who {
         Refused::Seal => {
             // Writes until a seal finds no room: the room free in the data
-            // file is taken first.
+            // file is taken first, and by seals alone, no merge started to
+            // ask for any ahead of them.
+            db.hold_merge_start(true);
             let mut failed = None;
             for r in 0..40 {
                 let tag = format!("b{r}");
-                if let Err(e) = try_load(&mut db, &mut model, 2000, &tag).and_then(|()| db.flush())
-                {
+                let mut sealed = || {
+                    try_load(&mut db, &mut model, 2000, &tag)?;
+                    db.seal()?;
+                    wait_for("the seals' landings, or one's refusal", || {
+                        !db.in_flight().0 || db.seals_wedged()
+                    });
+                    db.sync()
+                };
+                if let Err(e) = sealed() {
                     failed = Some(e);
                     break;
                 }

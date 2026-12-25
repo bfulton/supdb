@@ -123,6 +123,12 @@ pub(super) struct SnapBounds {
 }
 
 impl SnapBounds {
+    /// The run's keys over block `b`.
+    #[inline]
+    pub(super) fn over(&self, b: usize) -> usize {
+        (self.at[b + 1] - self.at[b]) as usize
+    }
+
     /// The cuts, with block `b`'s written: the cut of each of `snap`'s
     /// entries over the block, `at[b]..at[b + 1]`, where each cuts the
     /// partition's walk, from one forward walk along the index heads
@@ -224,9 +230,8 @@ pub(super) struct Since {
     /// (offset, length) into `keys`, in key order once settled.
     pub(super) sorted: Vec<(u32, u32)>,
     pub(super) fresh: Vec<(u32, u32)>,
-    /// The memtable offset last filed, so a run of writes to one key
-    /// files it once.
-    pub(super) last_off: u32,
+    /// The entry last filed, so a run of writes to one key files it once.
+    pub(super) last_id: u32,
 }
 
 impl Default for Since {
@@ -235,19 +240,23 @@ impl Default for Since {
             keys: Vec::new(),
             sorted: Vec::new(),
             fresh: Vec::new(),
-            last_off: u32::MAX,
+            last_id: u32::MAX,
         }
     }
 }
 
 impl Since {
-    pub(super) fn file(&mut self, mem: &MemTable, off: u32, len: u32) {
-        if off == self.last_off {
+    /// The key of entry `id` filed. Consecutive writes of one entry fold,
+    /// by its slot and not by its key's arena offset: the empty key takes
+    /// no bytes, so the key created after it has its offset.
+    pub(super) fn file(&mut self, mem: &MemTable, id: u32) {
+        if id == self.last_id {
             return;
         }
-        self.last_off = off;
-        let at = self.keys.len() as u32;
-        self.keys.extend_from_slice(mem.key_at(off, len));
+        self.last_id = id;
+        let e = mem.entry(id as usize);
+        let (at, len) = (self.keys.len() as u32, e.key_len());
+        self.keys.extend_from_slice(mem.key_at(e.key_off, len));
         self.fresh.push((at, len));
     }
     pub(super) fn key(&self, e: (u32, u32)) -> &[u8] {
@@ -438,12 +447,13 @@ impl Reader {
                 piece_ranks,
                 snap_at: std::cell::OnceCell::new(),
                 snap_span: BuildCtx::snap_span(seg, &unsealed),
-                fsnap_at: Default::default(),
                 fsnap_span: BlockTable::base_spans(seg, &unsealed),
                 snap_gen: 0,
                 added: (0..nblocks).map(|_| Vec::new()).collect(),
                 filed: 0,
                 dirty: vec![false; nblocks],
+                marked: vec![false; nblocks],
+                unbuildable: Vec::new(),
                 layout: 0,
                 blob: seg.blob.id(),
                 keyseq: seg.keyseq,
@@ -458,6 +468,8 @@ impl Reader {
             for b in 0..=nblocks {
                 let full = forms.len() == AHEAD_BATCH || (b == nblocks && !forms.is_empty());
                 if full {
+                    #[cfg(feature = "testing")]
+                    self.ahead_held(stop);
                     let built = Built {
                         gen: at.gen,
                         name: seg.name.clone(),

@@ -1,36 +1,38 @@
 #!/bin/sh
 # The differential fuzz (tests/fuzz.rs) past the gate's ranges, under one set
 # of its switches, for a length of time: scripts/check.sh's `fuzz` group, and
-# what .github/workflows/fuzz.yml runs on a schedule, a job a set.
+# what .github/workflows/fuzz.yml runs after a merge and by hand, a job a set.
 #
 #   FUZZ_SET=cipher FUZZ_FROM=1000 FUZZ_MINUTES=10 sh scripts/check.sh fuzz
 #   sh scripts/fuzz.sh sets                  # the sets, one a line
 #
-# The gate's groups run seeds 0..24 of each set, a range that passed when it
-# was written; a seed past it runs only where somebody starts it. This runs
-# range after range of FUZZ_CHUNK seeds, each a process of its own in a
-# TMPDIR of its own under a timeout, until FUZZ_MINUTES have gone, and says
-# which seeds it covered.
+# The gate's groups run the seeds under 24 of the sets, and of some none (the
+# plain store takes 0..4, the store under a cipher the same, the readers on
+# threads 0..3 or 0..4). This runs range after range of FUZZ_CHUNK seeds, each
+# a process of its own in a TMPDIR of its own under a timeout, until
+# FUZZ_MINUTES have gone, and says which seeds it covered.
 #
 #   FUZZ_SET      the set (below). Unset, every set in turn.
 #   FUZZ_FROM     the first seed. Or FUZZ_RUN=n, which starts at n million:
-#                 the workflow passes its run's number, so successive runs
-#                 cover new seeds and a run's seeds are named by its number.
+#                 the workflow passes its run's id, so successive runs cover
+#                 new seeds and a run's seeds are named by its id.
 #                 A start under 24 is refused: those seeds are the gate's.
 #   FUZZ_MINUTES  no range starts after this long (default 10). A range in
 #                 flight runs to its end, or to FUZZ_RANGE_MINUTES (default
 #                 60), where it is a hang and a failure.
 #   FUZZ_CHUNK    seeds a range (default 100, the length from which the
-#                 fuzz holds a range to every count it keeps). The readers
+#                 fuzz holds a range to all but one of the counts it keeps). The readers
 #                 on threads (`concurrent_range`), in the sets that run
 #                 them, take a sixth as many seeds, as the gate's do.
 #   FUZZ_OUT      where the run is banked (default target/fuzz).
 #
 # A set is the switches of one line of scripts/check.sh's test, stride and
-# onefile groups (found's with batches dropped as well), and the two the
-# gate runs under no range of its own: the store under a cipher and the
-# store in one file, each plain and with batches dropped under every sync
-# policy. The cargo line is the gate's for
+# onefile groups (found's with batches dropped as well), or the store under a
+# cipher and the store in one file, each plain and with batches dropped under
+# every sync policy; and `modes` is every other switch and combination the
+# fuzz has (`mode_of`), one a range, by the range's first seed: a run takes as
+# many of them as it has ranges, and the runs after it, which begin at other
+# seeds, the rest. The cargo line is the gate's for
 # the set's switches (`build_of`), with the harness's `--nocapture`, so that
 # a range's counts are in its log:
 # a switch's green is the fuzz's own count that the switch's mechanism
@@ -48,7 +50,8 @@ set -eu
 cd "$(dirname "$0")/.."
 
 VARY="ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1"
-SETS="plain share rollback found stride convert onefile onefile-vary onefile-zpages onefile-rollback cipher cipher-rollback"
+SETS="plain share rollback found stride convert onefile onefile-vary onefile-zpages onefile-rollback cipher cipher-rollback modes"
+MODES="stride-vary zpages-vary cipher-zpages cipher-small cipher-share share-vary cipher-onefile keycheck onefile-keycheck sparse headsflip census scanevery nopower"
 
 # A set's switches, then its tests after a colon.
 set_of() {
@@ -65,6 +68,28 @@ set_of() {
     onefile-rollback) echo "ZFUZZ_ONEFILE=1 $VARY: fuzz_range" ;;
     cipher)           echo "ZFUZZ_CIPHER=1: fuzz_range" ;;
     cipher-rollback)  echo "ZFUZZ_CIPHER=1 $VARY: fuzz_range" ;;
+    modes)            echo "a mode a range, of $MODES: fuzz_range" ;;
+    *) return 1 ;;
+  esac
+}
+
+# The switches and tests of the set `modes`' ranges, one of its modes each.
+mode_of() {
+  case "$1" in
+    stride-vary)      echo "ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range" ;;
+    zpages-vary)      echo "ZFUZZ_ZPAGES=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range" ;;
+    cipher-zpages)    echo "ZFUZZ_CIPHER=1 ZFUZZ_ZPAGES=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range concurrent_range" ;;
+    cipher-small)     echo "ZFUZZ_CIPHER=1 ZFUZZ_CIPHERCACHE=16384 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range" ;;
+    cipher-share)     echo "ZFUZZ_CIPHER=1 ZFUZZ_SHARE=all ZFUZZ_CACHE=all: fuzz_range" ;;
+    share-vary)       echo "ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1: fuzz_range" ;;
+    cipher-onefile)   echo "ZFUZZ_CIPHER=1 ZFUZZ_ONEFILE=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range concurrent_range" ;;
+    keycheck)         echo "ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range" ;;
+    onefile-keycheck) echo "ZFUZZ_ONEFILE=1 ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range" ;;
+    sparse)           echo "ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_SPARSE=1: fuzz_range" ;;
+    headsflip)        echo "ZFUZZ_ZPAGES=1 ZFUZZ_HEADSFLIP=1: fuzz_range concurrent_range" ;;
+    census)           echo "ZFUZZ_CENSUS=1 ZFUZZ_CACHE=1: fuzz_range" ;;
+    scanevery)        echo "ZFUZZ_SCANEVERY=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range" ;;
+    nopower)          echo "ZFUZZ_POWER=0 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1: fuzz_range" ;;
     *) return 1 ;;
   esac
 }
@@ -143,9 +168,13 @@ done
 
 red=0
 for s in $sets; do
+  mode=
   spec=$(set_of "$s")
   switches=${spec%%:*}
   tests=${spec#*:}
+  # shellcheck disable=SC2086
+  set -- $MODES
+  modes=$#
   build=$(build_of "$s")
   bank="$out/$s"
   rm -rf "$bank"
@@ -158,6 +187,14 @@ for s in $sets; do
   ranges=0
   failed=0
   while [ "$(date +%s)" -lt "$end" ] && [ "$failed" -lt 3 ]; do
+    if [ "$s" = modes ]; then
+      # shellcheck disable=SC2086
+      mode=$(echo $MODES | cut -d' ' -f$((at / chunk % modes + 1)))
+      spec=$(mode_of "$mode")
+      switches=${spec%%:*}
+      tests=${spec#*:}
+      echo "fuzz modes: $mode"
+    fi
     for t in $tests; do
       n=$chunk
       [ "$t" = concurrent_range ] && n=$((chunk / 6))
@@ -201,7 +238,7 @@ for s in $sets; do
         echo "fuzz $s: banked in $keep"
       fi
       rm -rf "$tmp"
-      echo "$t $at..$to $verdict" >>"$bank/covered.txt"
+      echo "$t $at..$to $verdict${mode:+ ($mode)}" >>"$bank/covered.txt"
       echo "fuzz $s: $t seeds $at..$to: $verdict"
       ranges=$((ranges + 1))
     done

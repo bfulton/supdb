@@ -73,9 +73,15 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         // but the minimum a pass lasts (`short_passes`).
         q if crate::run::is_ops(q) || crate::run::is_tail_count(q) => true,
         q if crate::run::is_secs(q) => true,
+        // A phase's CPU an operation: judged by the duet, whose two sides
+        // share a CPU, and by nothing here (`judged_by_nothing`).
+        q if crate::run::is_cpu(q) => false,
         "entries_per_s_lag0pct" | "entries_per_s_lag1pct" => true,
         "entries_per_s_lag10pct" | "entries_per_s_lag100pct" => true,
         "updates_per_s_lag1pct" | "updates_per_s_lag10pct" | "updates_per_s_lag100pct" => true,
+        "entries_per_s_upd0pct" | "entries_per_s_upd1pct" => true,
+        "entries_per_s_upd10pct" | "entries_per_s_upd100pct" => true,
+        "updates_per_s_upd1pct" | "updates_per_s_upd10pct" | "updates_per_s_upd100pct" => true,
         "p50_us" | "p99_us" | "device_bytes_per_byte" | "bytes_on_disk_per_byte" => false,
         // The tails beside the segment work and of the loads' commits, and
         // the rewrite's own rate.
@@ -83,6 +89,7 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         "updates_per_s" => true,
         "handed_bytes_per_byte" | "fs_bytes_per_byte" => false,
         // What a snapshot held across a rewrite kept (`run::snapshot_hold`).
+        "kept_disk_bytes_per_byte" | "kept_memory_bytes_per_byte" => false,
         "held_disk_bytes_per_byte" | "held_memory_bytes_per_byte" => false,
         // The recovery workloads': the open of a crashed store, and the
         // first read through it.
@@ -163,7 +170,15 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
 pub fn is_floor(workload: &str) -> bool {
     matches!(
         workload,
-        "wal-floor" | "scan-floor" | "mem-floor" | "page-floor" | "seek-floor" | "seek-floor-again"
+        "wal-floor"
+            | crate::run::WAL_FLOOR_RUNG
+            | "scan-floor"
+            | "chase-floor"
+            | "page-floor"
+            | "seek-floor"
+            | "seek-floor-again"
+            // A banked row's, a walk round part of the buffer.
+            | "mem-floor"
     )
 }
 
@@ -253,6 +268,7 @@ pub fn judged_by_nothing(quantity: &str) -> bool {
             | "bytes_on_disk_per_byte"
     ) || crate::run::is_ops(quantity)
         || crate::run::is_secs(quantity)
+        || crate::run::is_cpu(quantity)
         || crate::run::is_tail_count(quantity)
 }
 
@@ -270,6 +286,7 @@ pub fn machine_dependent(quantity: &str) -> bool {
             | "fs_bytes_per_byte"
             | "bytes_on_disk_per_byte"
             | "held_disk_bytes_per_byte"
+            | "kept_disk_bytes_per_byte"
     )
 }
 
@@ -334,6 +351,10 @@ pub struct Report {
     /// each fails the row, since a pass shorter than the minimum is one a
     /// stall of the host can be most of.
     pub short: Vec<String>,
+    /// The engine's cells every row of a full window holds and this one
+    /// does not (`gone`): each fails the row, since a cell that is not
+    /// there is worse than no window and would be named by nothing else.
+    pub gone: Vec<String>,
     /// The limit the row's mixes ran under, where it had one
     /// (`Row::pass_limit_secs`), with the passes it cut: a row whose
     /// mixes stopped at a limit is no row of the series, and fails.
@@ -382,6 +403,7 @@ impl Report {
             || !self.cold_refused_every_rep.is_empty()
             || !self.empty.is_empty()
             || !self.short.is_empty()
+            || !self.gone.is_empty()
             || self.limited.is_some()
     }
 
@@ -640,6 +662,15 @@ impl Report {
                 self.short.join("; ")
             ));
         }
+        if !self.gone.is_empty() {
+            out.push_str(&format!(
+                "GONE: {} engine cell{} every row of the window holds and this one does not ({}); \
+                 a cell taken away is named in gate::TAKEN_AWAY\n",
+                self.gone.len(),
+                if self.gone.len() == 1 { "" } else { "s" },
+                self.gone.join("; ")
+            ));
+        }
         if let Some((limit, cut)) = self.limited {
             out.push_str(&format!(
                 "LIMITED: the mixes ran under a limit of {limit} s, which cut {cut} of them; \
@@ -683,6 +714,7 @@ pub fn every_rep_refused(row: &Row) -> Vec<(String, u64)> {
                 && m.size == Some(r.size)
                 && !crate::run::is_ops(&m.quantity)
                 && !crate::run::is_secs(&m.quantity)
+                && !crate::run::is_cpu(&m.quantity)
                 && !m.samples.is_empty()
         });
         if !sampled && !out.iter().any(|(a, z)| *a == r.arm && *z == r.size) {
@@ -693,10 +725,13 @@ pub fn every_rep_refused(row: &Row) -> Vec<(String, u64)> {
 }
 
 /// A floor finding that says the machine is out of band: below the
-/// window for every floor, and above it as well for the seek floors,
-/// whose faster side is the host's cache rather than the device.
+/// window for every floor but the rungs' own log floors, which are a
+/// figure's reference at each rung and would be as many controls again as
+/// there are rungs, and above it as well for the seek floors, whose faster
+/// side is the host's cache rather than the device.
 fn floor_out_of_band(f: &Finding) -> bool {
     is_floor(&f.workload)
+        && f.workload != crate::run::WAL_FLOOR_RUNG
         && (f.verdict == Verdict::Regressed
             || (is_seek_floor(&f.workload) && f.verdict == Verdict::Flagged))
 }
@@ -707,6 +742,88 @@ fn fmt(v: f64) -> String {
     } else {
         format!("{v:.2}")
     }
+}
+
+/// The workloads, arms and quantities the suite no longer measures, by
+/// name: a cell of one is not looked for in a row (`gone`), though the
+/// window's rows hold it. A change that takes one away names it here, and
+/// one no window holds any more is taken out.
+/// `supdb-forms` is in no roster, its one setting being every arm's; and a
+/// pass of as many threads as the machine has cores is not made
+/// (`run::thread_counts`), which on four cores was these two.
+pub const TAKEN_AWAY: [&str; 3] = ["supdb-forms", "reads_per_s_4t", "entries_per_s_4t"];
+
+/// The cell that asks today what `quantity` of `workload` asked in a banked
+/// row, where the cell was renamed when what it holds changed: a series of
+/// its own, and the one a row is to hold in the other's place (`gone`).
+fn renamed(workload: &str, quantity: &str) -> Option<(String, String)> {
+    let was = |w: &str, q: String| Some((w.to_string(), q));
+    match (workload, quantity) {
+        ("beside", q) => was(crate::run::BESIDE_WORKLOAD, q.into()),
+        ("read" | "multi" | "heldout", "p99_us") => {
+            was(&format!("{workload}-latency"), quantity.into())
+        }
+        // A pass on one thread says so.
+        ("read" | "multi" | "heldout", q) if q == crate::cells::base(q) => {
+            was(workload, format!("{q}_1t"))
+        }
+        ("snapshot-hold", q) => was(workload, q.replacen("held_", "kept_", 1)),
+        ("scan-lag" | crate::run::LAG_BURST, q) => was(workload, q.replacen("_lag", "_upd", 1)),
+        _ => None,
+    }
+    .filter(|(w, q)| (w.as_str(), q.as_str()) != (workload, quantity))
+}
+
+/// The one count of a phase that is over the device's reads and not the
+/// phase's operations (`run::COUNTS`).
+const PER_READ: &str = "read_us_per_io";
+
+/// The engine's cells that every one of a full window's rows holds and
+/// `row` does not, by the name they had or have (`renamed`), of the keys and
+/// prior counts in `held`: less a phase's records, which are no cell, and
+/// what `taken` names. What a held snapshot kept is left out of a rep whose
+/// control did not settle, so it is gone where the row holds it of no arm of
+/// the engine's at any rung. A wait a device read has none in a phase no
+/// read reached the device in: it is not looked for where the row holds the
+/// phase's other counts.
+fn gone(row: &Row, held: &HashMap<CellKey, usize>, taken: &[&str]) -> Vec<String> {
+    let have: std::collections::HashSet<(&str, &str, Option<u64>, &str)> = row
+        .measurements
+        .iter()
+        .filter(|m| !m.samples.is_empty())
+        .map(|m| (&*m.workload, &*m.arm, m.size, &*m.quantity))
+        .collect();
+    let kept: std::collections::HashSet<&str> = have
+        .iter()
+        .filter(|(_, a, _, q)| q.starts_with("kept_") && !is_comparator(a))
+        .map(|(_, _, _, q)| *q)
+        .collect();
+    let holds = |w: &str, a: &str, z: Option<u64>, q: &str| {
+        have.contains(&(w, a, z, q)) || kept.contains(q)
+    };
+    let mut out: Vec<String> = held
+        .iter()
+        .filter(|((w, a, z, q), n)| {
+            **n >= MIN_HISTORY
+                && !is_floor(w)
+                && !is_comparator(a)
+                && !crate::run::is_ops(q)
+                && !crate::run::is_secs(q)
+                && !crate::run::is_cpu(q)
+                && !crate::run::is_tail_count(q)
+                && ![w, a, q].iter().any(|s| taken.contains(&s.as_str()))
+                && !(q.starts_with(PER_READ)
+                    && holds(w, a, *z, &q.replacen(PER_READ, "read_bytes_per_op", 1)))
+                && !holds(w, a, *z, q)
+                && !renamed(w, q).is_some_and(|(w, q)| holds(&w, a, *z, &q))
+        })
+        .map(|((w, a, z, q), _)| {
+            let at = z.map_or("no rung".to_string(), |s| s.to_string());
+            format!("{w} {q} of {a} at {at}")
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// Every row under `runs/<scale>/` in the same class as `row`, except `row`
@@ -899,6 +1016,11 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         cold_refused_every_rep: every_rep_refused(row),
         empty: empty_phases(row),
         short: short_passes(row),
+        gone: gone(
+            row,
+            &prior.iter().map(|(k, v)| (k.clone(), v.len())).collect(),
+            &TAKEN_AWAY,
+        ),
         limited: row.pass_limit_secs.map(|l| (l, row.cut.len())),
         share,
     })
@@ -942,7 +1064,12 @@ pub fn short_passes(row: &Row) -> Vec<String> {
         return out;
     }
     for m in &row.measurements {
-        if m.size.is_none() || is_audit(&m.workload) || m.samples.is_empty() {
+        // A floor is a count of its own and no pass.
+        if m.size.is_none()
+            || is_audit(&m.workload)
+            || is_floor(&m.workload)
+            || m.samples.is_empty()
+        {
             continue;
         }
         let Some((w, q)) = crate::run::secs_cell(&m.workload, &m.quantity) else {
@@ -1028,6 +1155,7 @@ mod tests {
             rotational: None,
             write_cache: None,
             device: None,
+            filesystem: None,
         }
     }
 
@@ -1057,7 +1185,109 @@ mod tests {
             compress: crate::run::COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
+            commits: Default::default(),
+            fresh_process: None,
             measurements: vec![m("reads_per_s", "reads/s", reads), m("p99_us", "µs", p99)],
+        }
+    }
+
+    /// A cell of the engine's that every row of a full window holds and the
+    /// new row does not fails it, by name. One short of a window, one the
+    /// window lacks in a row, a comparator's, a record and one that was
+    /// taken away do not.
+    #[test]
+    fn a_cell_every_row_of_the_window_holds_and_the_new_one_lacks_fails_it() {
+        let (dir, rows) = fixture(MIN_HISTORY);
+        let mut new = rows[0].clone();
+        new.utc = "20270101T000000Z".into();
+        assert!(gate(&new, &dir).unwrap().gone.is_empty());
+        new.measurements.retain(|m| m.quantity != "p99_us");
+        let r = gate(&new, &dir).unwrap();
+        assert_eq!(r.gone, ["read p99_us of supdb at 10000"]);
+        assert!(r.failed() && !r.regressed());
+        assert_eq!(r.exit_code(), 1);
+        assert!(
+            r.render()
+                .contains("GONE: 1 engine cell every row of the window holds and this one does not (read p99_us of supdb at 10000)"),
+            "{}",
+            r.render()
+        );
+        // A cell with no sample in it is not there either.
+        new.measurements[0].samples.clear();
+        let held = |w: &str, a: &str, q: &str, n: usize| {
+            HashMap::from([(
+                (w.to_string(), a.to_string(), Some(10_000), q.to_string()),
+                n,
+            )])
+        };
+        let gone = |h: &HashMap<CellKey, usize>, t: &[&str]| super::gone(&new, h, t).len();
+        let full = MIN_HISTORY;
+        assert_eq!(gone(&held("read", "supdb", "reads_per_s", full), &[]), 1);
+        assert_eq!(gone(&held("read", "supdb", "p99_us", full), &[]), 1);
+        assert_eq!(gone(&held("read", "supdb", "p99_us", full - 1), &[]), 0);
+        assert_eq!(gone(&held("read", "lmdb", "p99_us", full), &[]), 0);
+        assert_eq!(gone(&held("wal-floor", "floor", "ops_per_s", full), &[]), 0);
+        for record in ["ops", "secs", "cpu_us_per_op", "commits"] {
+            assert_eq!(
+                gone(&held("read", "supdb", record, full), &[]),
+                0,
+                "{record}"
+            );
+        }
+        for taken in ["read", "supdb", "p99_us"] {
+            assert_eq!(gone(&held("read", "supdb", "p99_us", full), &[taken]), 0);
+        }
+        // A cell renamed is not gone while the row holds it by its new name,
+        // of that arm and rung.
+        for (was, now) in [
+            (("read", "reads_per_s"), ("read", "reads_per_s_1t")),
+            (("multi", "p99_us"), ("multi-latency", "p99_us")),
+            (("beside", "p99_us"), ("beside-rewrite", "p99_us")),
+            (
+                ("scan-lag", "entries_per_s_lag10pct"),
+                ("scan-lag", "entries_per_s_upd10pct"),
+            ),
+        ] {
+            let mut row = new.clone();
+            let h = held(was.0, "supdb", was.1, full);
+            let m = &mut row.measurements[0];
+            (m.workload, m.quantity) = (now.0.into(), now.1.into());
+            (m.arm, m.size, m.samples) = ("supdb".into(), Some(10_000), vec![1.0]);
+            assert_eq!(super::gone(&row, &h, &[]).len(), 0, "{was:?}");
+            row.measurements[0].size = Some(30_000);
+            assert_eq!(super::gone(&row, &h, &[]).len(), 1, "{was:?}");
+        }
+        assert_eq!(renamed("read", "reads_per_s_3t"), None);
+        assert_eq!(renamed("scan", "entries_per_s"), None);
+        assert_eq!(gone(&held("scan", "supdb", "entries_per_s", full), &[]), 1);
+        // A wait a read is gone with the phase's counts, and not where no
+        // read was made.
+        let h = held("scan-lag", "supdb", "read_us_per_io_lag10pct", full);
+        assert_eq!(super::gone(&new, &h, &[]).len(), 1);
+        for (q, left) in [("read_bytes_per_op", 1), ("read_bytes_per_op_lag10pct", 0)] {
+            let mut row = new.clone();
+            let m = &mut row.measurements[0];
+            (m.workload, m.quantity) = ("scan-lag".into(), q.into());
+            (m.arm, m.size, m.samples) = ("supdb".into(), Some(10_000), vec![0.0]);
+            assert_eq!(super::gone(&row, &h, &[]).len(), left, "{q}");
+        }
+        // A snapshot's bytes are left out of a rep, and are gone with the last.
+        let h = held("snapshot-hold", "supdb", "held_disk_bytes_per_byte", full);
+        let mut row = new.clone();
+        assert_eq!(super::gone(&row, &h, &[]).len(), 1);
+        for (arm, left) in [("lmdb", 1), ("supdb-ingest", 0)] {
+            let m = &mut row.measurements[0];
+            (m.workload, m.quantity) = ("snapshot-hold".into(), "kept_disk_bytes_per_byte".into());
+            (m.arm, m.size, m.samples) = (arm.into(), Some(30_000), vec![1.0]);
+            assert_eq!(super::gone(&row, &h, &[]).len(), left, "{arm}");
+        }
+        let (short, rows) = fixture(MIN_HISTORY - 1);
+        let mut new = rows[0].clone();
+        new.utc = "20270101T000000Z".into();
+        new.measurements.pop();
+        assert!(gate(&new, &short).unwrap().gone.is_empty());
+        for d in [dir, short] {
+            let _ = std::fs::remove_dir_all(d);
         }
     }
 
@@ -1187,6 +1417,8 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements: vec![
                     q("scan", "supdb", "entries_per_s", "entries/s", scan_supdb),
                     q("scan", "lmdb", "entries_per_s", "entries/s", scan_lmdb),
@@ -1229,6 +1461,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The log floor at the sitting's start is the gate's word on the host's
+    /// device; the rungs' own is a figure's reference, which below its window
+    /// is shown and withholds no arm's verdict.
+    #[test]
+    fn a_rungs_log_floor_is_no_control_over_the_host() {
+        for (name, control) in [("wal-floor", true), ("wal-floor-rung", false)] {
+            let (dir, _) = fixture(WINDOW);
+            let log = |v: f64| floor(name, "ops_per_s", "ops/s", v);
+            for (i, path) in std::fs::read_dir(dir.join("quick")).unwrap().enumerate() {
+                let path = path.unwrap().path();
+                let mut r = Row::read(&path).unwrap();
+                r.measurements.push(log(1e6 + i as f64));
+                std::fs::write(&path, serde_json::to_string(&r).unwrap()).unwrap();
+            }
+            let mut new = row("20260201T000000Z", 4, [50.0; 5], [5.0; 5]);
+            new.measurements.push(log(1e5));
+            let rep = gate(&new, &dir).unwrap();
+            let text = rep.render();
+            assert_eq!(rep.regressed(), !control, "{name}\n{text}");
+            assert_eq!(text.contains("OUT OF BAND"), control, "{name}\n{text}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// A comparator below its window never fails the gate by itself: the
     /// run did not choose its machine.
     #[test]
@@ -1266,6 +1522,8 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements: vec![q("supdb", 100.0), q("lmdb", lmdb)],
             }
         };
@@ -2165,6 +2423,7 @@ mod tests {
                 base.to_string(),
                 format!("{base}_3t"),
                 format!("{base}_lag100pct"),
+                format!("{base}_upd100pct"),
             ] {
                 assert_eq!(higher_is_better(&q), Some(false), "{q}");
                 assert!(machine_dependent(&q), "{q}");
@@ -2175,6 +2434,7 @@ mod tests {
         assert_eq!(crate::run::count_of("read_bytes_per_opx"), None);
         assert_eq!(higher_is_better("p50_us"), Some(false));
         assert!(is_floor("seek-floor") && is_floor("seek-floor-again"));
+        assert!(is_floor("mem-floor") && is_floor("chase-floor") && is_floor("wal-floor-rung"));
         assert!(is_seek_floor("seek-floor-again") && !is_seek_floor("page-floor"));
     }
 
@@ -2206,24 +2466,27 @@ mod tests {
             samples: s,
         };
         let whole = vec![
-            cell("read", "reads_per_s", vec![1.0; 5]),
-            cell("read", "secs", vec![min; 5]),
+            cell("read", "reads_per_s_1t", vec![1.0; 5]),
+            cell("read", "secs_1t", vec![min; 5]),
             cell("read", "reads_per_s_3t", vec![1.0; 5]),
             cell("read", "secs_3t", vec![2.0 * min; 5]),
-            cell("scan-lag", "entries_per_s_lag1pct", vec![1.0; 5]),
-            cell("scan-lag", "secs_lag1pct", vec![min; 5]),
-            cell("scan-lag", "updates_per_s_lag1pct", vec![1.0; 5]),
-            cell("lag-burst", "secs_lag1pct", vec![min / 100.0; 5]),
+            cell("scan-lag", "entries_per_s_upd1pct", vec![1.0; 5]),
+            cell("scan-lag", "secs_upd1pct", vec![min; 5]),
+            cell("scan-lag", "updates_per_s_upd1pct", vec![1.0; 5]),
+            cell("lag-burst", "secs_upd1pct", vec![min / 100.0; 5]),
             cell("multi", "ops_per_s", vec![1.0; 5]),
             cell("multi-append", "secs", vec![min; 5]),
-            cell("multi", "reads_per_s", vec![1.0; 5]),
-            cell("multi", "secs", vec![min; 5]),
-            cell("beside", "reads_per_s", vec![1.0; 5]),
-            cell("beside", "updates_per_s", vec![1.0; 5]),
-            cell("beside", "secs", vec![min; 5]),
+            cell("multi", "reads_per_s_1t", vec![1.0; 5]),
+            cell("multi", "secs_1t", vec![min; 5]),
+            cell("beside-rewrite", "reads_per_s", vec![1.0; 5]),
+            cell("beside-rewrite", "updates_per_s", vec![1.0; 5]),
+            cell("beside-rewrite", "secs", vec![min; 5]),
             cell("read-cold", "reads_per_s", vec![1.0; 5]),
             cell("read-cold", "secs", vec![min / 50.0; 5]),
-            cell("read", "p99_us", vec![1.0; 5]),
+            cell("read-latency", "p99_us", vec![1.0; 5]),
+            cell("read-latency", "secs", vec![min; 5]),
+            // A floor is a count of its own and records no seconds.
+            cell("wal-floor-rung", "ops_per_s", vec![1.0; 5]),
         ];
         let mut new = row("20260201T000000Z", 4, [1.0; 5], [1.0; 5]);
         new.measurements = whole.clone();
@@ -2274,6 +2537,10 @@ mod tests {
         let cell = |w: &str, q: &str| crate::run::secs_cell(w, q).map(|(w, q)| format!("{w} {q}"));
         assert_eq!(cell("read", "reads_per_s").as_deref(), Some("read secs"));
         assert_eq!(
+            cell("read", "reads_per_s_1t").as_deref(),
+            Some("read secs_1t")
+        );
+        assert_eq!(
             cell("read", "reads_per_s_3t").as_deref(),
             Some("read secs_3t")
         );
@@ -2282,12 +2549,12 @@ mod tests {
             Some("scan-mixed secs_2t")
         );
         assert_eq!(
-            cell("scan-lag", "entries_per_s_lag10pct").as_deref(),
-            Some("scan-lag secs_lag10pct")
+            cell("scan-lag", "entries_per_s_upd10pct").as_deref(),
+            Some("scan-lag secs_upd10pct")
         );
         assert_eq!(
-            cell("scan-lag", "updates_per_s_lag10pct").as_deref(),
-            Some("lag-burst secs_lag10pct")
+            cell("scan-lag", "updates_per_s_upd10pct").as_deref(),
+            Some("lag-burst secs_upd10pct")
         );
         assert_eq!(
             cell("threads-RMW", "ops_per_s_3t").as_deref(),
@@ -2302,20 +2569,20 @@ mod tests {
             Some("heldout-append secs")
         );
         assert_eq!(
-            cell("heldout", "reads_per_s").as_deref(),
-            Some("heldout secs")
+            cell("heldout", "reads_per_s_1t").as_deref(),
+            Some("heldout secs_1t")
         );
         assert_eq!(
-            cell("beside", "updates_per_s").as_deref(),
-            Some("beside secs")
+            cell("beside-rewrite", "updates_per_s").as_deref(),
+            Some("beside-rewrite secs")
         );
         assert_eq!(
-            cell("ycsbs-E", "ops_per_s").as_deref(),
-            Some("ycsbs-E secs")
+            cell("mix100s-E", "ops_per_s").as_deref(),
+            Some("mix100s-E secs")
         );
-        assert_eq!(cell("read", "p99_us"), None);
+        assert_eq!(cell("read-latency", "p99_us"), None);
         assert_eq!(cell("audit", "ops_div"), None);
-        for q in ["secs", "secs_3t", "secs_lag100pct"] {
+        for q in ["secs", "secs_3t", "secs_lag100pct", "secs_upd100pct"] {
             assert!(crate::run::is_secs(q), "{q}");
             assert_eq!(higher_is_better(q), Some(true), "{q}");
             assert!(judged_by_nothing(q), "{q}");

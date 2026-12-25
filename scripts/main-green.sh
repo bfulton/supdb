@@ -9,7 +9,8 @@
 #
 # Main is as green as the last `main` run on it that ended with a verdict: a
 # run under way is not waited for, and one cancelled for a newer merge gave
-# none. A request labelled `fixes-main` (a fix, a revert, a noisy check
+# none, as one a person started against a base of their choosing gave none:
+# against the head itself a regression reads level. A request labelled `fixes-main` (a fix, a revert, a noisy check
 # fixed or deleted) merges over a red main, or main could never turn green.
 #
 # `base` is the commit of the last green run, never the merge before: against
@@ -20,6 +21,8 @@
 set -eu
 
 LABEL=fixes-main
+# main.yml names a run after the base a person gave it (`run-name`).
+OWN='.event != "pull_request" and (.event != "workflow_dispatch" or ((.display_title // "") | startswith("against ") | not))'
 # The runs, in a variable: a pipe would take a refused ask for no runs, and
 # no runs is green. A repository without the workflow yet has none.
 runs() {
@@ -36,11 +39,11 @@ asked() {
 }
 # The last verdict, `success` or `failure`; empty where no run gave one.
 verdict() {
-  jq -r '[.workflow_runs[] | select(.event != "pull_request" and .conclusion != "cancelled" and .conclusion != "skipped")]
+  jq -r '[.workflow_runs[] | select('"$OWN"' and .conclusion != "cancelled" and .conclusion != "skipped")]
     | sort_by(.created_at) | last | if . == null then "" elif .conclusion == "success" then "success" else "failure" end'
 }
 green_sha() {
-  jq -r '[.workflow_runs[] | select(.event != "pull_request" and .conclusion == "success")]
+  jq -r '[.workflow_runs[] | select('"$OWN"' and .conclusion == "success")]
     | sort_by(.created_at) | last | .head_sha // ""'
 }
 # A request's status, from main's verdict and whether it has the label.
@@ -93,6 +96,10 @@ case "${1:-}" in
     is "$(r "$cut,$red,$old" | green_sha)" a "the base stays at the last green"
     is "$(r "$(run timed_out d 2026-01-04),$old" | verdict)" failure "a run out of time is red"
     is "$(r "$old,$red,$(run success e 2026-01-05)" | verdict)" success "the newest verdict"
+    look='{"event":"workflow_dispatch","display_title":"against f","conclusion":"success","head_sha":"f","created_at":"2026-01-06"}'
+    is "$(r "$look,$red,$old" | verdict)" failure "a run against a base of a person's is no verdict"
+    is "$(r "$look,$red,$old" | green_sha)" a "nor the next base"
+    is "$(r "$(printf '%s' "$look" | sed 's/against f/main/'),$red" | verdict)" success "a plain run by hand is one"
     is "$(state failure false | cut -d' ' -f1)" failure "red blocks"
     is "$(state failure true | cut -d' ' -f1)" success "the label passes"
     is "$(state "" false | cut -d' ' -f1)" success "the first merge passes"

@@ -72,9 +72,13 @@ use super::*;
 /// commits no sync covered is synced by the next sync, before the log,
 /// whether or not its seal has landed. The run's file reaches the device
 /// by other ways as well: the thread behind the run's writer fdatasyncs
-/// it once the file is `SegmentOptions::sync_ahead` long, the kernel
-/// writes back its pages, and a run that closes has its records synced by
-/// the flush that closes it and its whole file
+/// it once the file is `SegmentOptions::sync_ahead` long. On Linux, where the
+/// policy leaves commits unsynced, it also waits for the writeback of what is
+/// written, two megabytes at a time or a quarter of `sync_ahead` where that is
+/// less, before the table gives up the memory that held it, and fdatasyncs
+/// the file in place of the first such wait on a filesystem that has none. The
+/// kernel writes back the file's pages, and a run that closes has its records
+/// synced by the flush that closes it and its whole file
 /// by its seal. A crash that keeps such bytes and loses older frames of
 /// the log keeps none of them: a run's records take sequence numbers as
 /// frames do, its file says where it began and whether everything before
@@ -94,7 +98,8 @@ use super::*;
 /// is held for a later commit or sync; a step of the cut that fails is
 /// kept as a failed sync is.
 /// A failed fdatasync of the run's file, the commit's own or the one a
-/// thread makes behind the writer, is kept as the log's is, and the run is
+/// thread makes behind the writer, or a writeback that thread waited for
+/// and the device refused, is kept as the log's is, and the run is
 /// never closed into a segment over it. The batch of the commit that
 /// answers it is cut out of the run's table at the table's mark
 /// (`Db::cut_run_at_mark`), which stands until the store is reopened: no
@@ -131,7 +136,10 @@ use super::*;
 /// the segment work on a thread of its own), which freezes the handed
 /// table. A failed write that is put back -- the log's, a run's, a merge's
 /// whose output is dropped with its inputs standing -- is answered once,
-/// by the call that met it or by the next commit.
+/// by the call that met it or by the next commit. So is a rotation of the
+/// log that is refused, and the step that says in the log that a run of
+/// ordered ingest closed with commits no sync covered: the call that
+/// answers it makes the step again, before anything is logged past the run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncPolicy {
     /// One fdatasync per commit. Durable per batch, LMDB's boundary. An
@@ -144,7 +152,8 @@ pub enum SyncPolicy {
     /// the open counts the commits it replayed from files of the log it
     /// did not sync, so the loss stays bounded at `n` batches whichever
     /// life wrote them, and the first sync after such an open can come
-    /// sooner than `n` commits.
+    /// sooner than `n` commits. An `n` of zero is refused at the create and
+    /// the open (`ErrorKind::Unsupported`).
     EveryN(u32),
     /// Nothing at a commit: the commit's frames stay in the process, and
     /// nothing is promised of it until a `sync`, a `flush` or the close,
@@ -336,6 +345,9 @@ pub enum Upkeep {
     /// - 3: everything, at every commit, whoever reads; and while reads
     ///   are around a commit holds for every batch, however small, where
     ///   level 2 files a small one itself.
+    ///
+    /// A level past 3 is 3, and 0 lends a commit's batch as 1 does without
+    /// the cases in which a commit of 1 files or waits for a burst's.
     ///
     /// Whatever the level, the thread takes the latest commit at each
     /// pass rather than one pass per commit, is woken only for a batch

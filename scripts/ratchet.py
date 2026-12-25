@@ -11,10 +11,27 @@ a key whose number is higher in the tree than at the base -- a key new since
 the base counting from zero -- is growth. Growth fails unless the change
 declares it in scripts/raises.txt, exactly: list, key, from, to, reason.
 
+Several changes can lie between the base and the tree: main's base is the
+last commit its checks passed at. So a key's raise may stand on several
+lines, the first from the base's number, each from where the last ended and
+the last to the tree's. And a line HEAD's first parent has was held exactly by
+the change that made it, against the commit before it; since then the count
+may have been lowered, which no line says. So where a key has such a line, its
+lines hold if each starts at or under what the ones before it reach from the
+base's number, and the tree's is at or under what they all reach.
+
+And a request into a branch that is itself a request into main has two bases,
+and one raises.txt for both. Where it lowers a count the branch has raised
+and declared, main's base asks for the branch's line to end where the tree
+does, and the branch's has nothing raised for it to match. So a line that
+takes the place of one of the base's, from the same number, holds where the
+tree's number is what it says.
+
 What fails, exit 1, the last line `ratchet: RED`:
   - growth no declaration names;
   - a declaration not at the base that names no growth observed, or names
-    one with other numbers (a declaration is matched whole, never in part);
+    one with other numbers (a declaration is matched whole, never in part,
+    and a run of them whole);
   - a registered list the base had and the tree lacks, or one neither has;
   - a path the base's registry holds (its scripts/ratchet.py, read by the
     keys of its REGISTRY block) that the tree's REGISTRY does not, whether
@@ -328,6 +345,18 @@ def registered(text, where):
     return set(re.findall(r'^    "([^"]+)": \($', m.group(1), re.M))
 
 
+def leads(lines, start, end, lowered):
+    """Whether a key's raises, sorted, lead from `start` to `end`: each from
+    where the last ended, or, with `lowered`, from anywhere at or under what
+    they have reached, the end under it too."""
+    at = start
+    for d in lines:
+        if d[2] > at if lowered else d[2] != at:
+            return False
+        at = max(at, d[3])
+    return at >= end if lowered else at == end
+
+
 def main(root, base):
     r = git(root, "merge-base", "HEAD", base)
     if r.returncode != 0:
@@ -350,6 +379,7 @@ def main(root, base):
         if in_tree(root, f) is None:
             red.append(f"{f}: NOT_HELD names a file the tree does not have")
     growth = {}
+    now = {}
     new = set()
     for path, (read, _why) in sorted(REGISTRY.items()):
         t, b = in_tree(root, path), at_base(root, mb, path)
@@ -367,6 +397,7 @@ def main(root, base):
         bv = read(b, path)
         up = 0
         for k, n in sorted(tv.items()):
+            now[(path, k)] = n
             if n > bv.get(k, 0):
                 growth[(path, k, bv.get(k, 0), n)] = None
                 up += 1
@@ -374,9 +405,27 @@ def main(root, base):
     tree_d = Counter(declarations(in_tree(root, RAISES)))
     base_d = Counter(declarations(at_base(root, mb, RAISES)))
     fresh = tree_d - base_d
+    gone = base_d - tree_d
     for d in sorted((tree_d & base_d).elements()):
         print(f"  spent (at the base): {d[0]} {d[1]} {d[2]} -> {d[3]}")
     let = []
+    before = set(declarations(at_base(root, "HEAD^1", RAISES)))
+    for key in sorted({d[:2] for d in fresh if d[0] not in new}):
+        lines = sorted((d for d in fresh.elements() if d[:2] == key), key=lambda d: d[2:4])
+        seen = [g for g in growth if g[:2] == key]
+        start, end = seen[0][2:] if seen else (None, None)
+        run = len(lines) > 1 and seen and leads(lines, start, end, False)
+        if not run and any(d in before for d in lines):
+            if not seen:
+                tv, bv = (REGISTRY[key[0]][0](t, key[0]).get(key[1], 0)
+                          for t in (in_tree(root, key[0]), at_base(root, mb, key[0])))
+                start, end = bv, tv
+            run = leads(lines, start, end, True)
+        if run:
+            for g in seen:
+                growth[g] = "; ".join(d[4] for d in lines)
+            let += lines
+            fresh -= Counter(lines)
     for d in sorted(fresh.elements()):
         g = (d[0], d[1], d[2], d[3])
         if d[0] in new:
@@ -387,6 +436,9 @@ def main(root, base):
             let.append(d)
             continue
         seen = [x for x in growth if x[0] == d[0] and x[1] == d[1]]
+        if not seen and d[3] == now.get(d[:2]) and any(b[:3] == d[:3] for b in gone):
+            print(f"  said again (in place of a line of the base's): {d[0]} {d[1]} {d[2]} -> {d[3]}")
+            continue
         what = f"; observed {seen[0][2]} -> {seen[0][3]}" if seen else "; nothing observed"
         red.append(f"{RAISES}: declares {d[0]} {d[1]} {d[2]} -> {d[3]}, which matches no raise{what}")
     for g, why in sorted(growth.items(), key=lambda x: x[0]):

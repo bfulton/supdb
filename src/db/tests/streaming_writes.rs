@@ -109,6 +109,417 @@ fn an_unarmed_seams_helper_counts_no_failure() {
     assert_eq!(fault.failed(), 0, "nor did the finish count one");
 }
 
+/// The helper of a run that gives its blocks up is woken by the landing that
+/// owes it something -- a range to wait for, a sync, a buffer of the section
+/// to hash -- and by no other, each cause by itself and with the thread
+/// asleep before it; any other writer's by every landing.
+#[test]
+fn a_helper_is_woken_for_each_kind_of_work_and_for_nothing_else() {
+    const PIECE: u64 = 64 << 10;
+    const MIB: u64 = 1 << 20;
+    let dir = fresh("helper-wakes");
+    // `step` is what the cause is owed for. The thread starts at an `ahead`
+    // of the file, so the hash is asked for past its first sync. A `back` no
+    // file reaches is owed no wait.
+    for (cause, ahead, back, section, step, end) in [
+        ("a wait", 1 << 30, MIB / 2, None, MIB / 2, 4 * MIB),
+        ("a sync", MIB / 2, 1 << 40, None, MIB / 2, 4 * MIB),
+        ("a hash", 8 * MIB, 1 << 40, Some(0), MIB, 15 * MIB),
+        ("a landing", MIB / 2, 0, None, PIECE, 4 * MIB),
+    ] {
+        let file = crate::db::vault::create_rw(dir.join("file")).unwrap();
+        let maps = SegmentOptions::default().piece_maps();
+        let mut out = AlignedWriter::new(file, PIECE as usize, ahead, maps).unwrap();
+        out.back = back;
+        out.section = section;
+        // Every filesystem answers its waits, by a sync where by no range.
+        let fault = std::sync::Arc::new(HelperFault::default());
+        fault.answer_ranges(true);
+        out.helper_fault = Some(fault);
+        let (mut done, mut woken) = (0, 0);
+        while out.written < end {
+            // A whole piece, which is written at once: one landing.
+            out.write_all(&[7; PIECE as usize]).unwrap();
+            let landed = out.written;
+            let Some(h) = &out.helper else { continue };
+            if landed - done >= step {
+                woken += 1;
+                done = landed / step * step;
+            }
+            assert_eq!(h.wakes, woken, "{cause}: at {landed} bytes");
+            let s = &h.shared;
+            let reached = || match cause {
+                "a wait" => s.taken.load(AtomicOrdering::Acquire),
+                "a sync" => s.synced.load(AtomicOrdering::Acquire),
+                "a landing" => landed,
+                _ => s.hashed_to.load(AtomicOrdering::Acquire),
+            };
+            let began = std::time::Instant::now();
+            // And nothing else is owed, so that the thread sleeps before the
+            // next landing: a sync falls due beside the hash at its start.
+            while reached() < done || s.owes(landed) {
+                assert!(
+                    began.elapsed() < std::time::Duration::from_secs(30),
+                    "{cause}: {} done of {done} owed at {landed} bytes",
+                    reached()
+                );
+                std::thread::yield_now();
+            }
+        }
+        assert!(woken >= 7, "{cause}: the premise, {woken} wakes");
+    }
+}
+
+/// A range the helper waits for ends at bytes on the file, whatever the
+/// writer's own sync covered since the helper found the wait owed: past
+/// them it would be told of a writeback of nothing, and the blocks of the
+/// bytes written there next be given up unwritten.
+#[test]
+fn a_helpers_wait_ends_at_what_is_written() {
+    const PIECE: usize = 64 << 10;
+    const MIB: u64 = 1 << 20;
+    let dir = fresh("helper-wait-end");
+    let file = crate::db::vault::create_rw(dir.join("file")).unwrap();
+    let maps = SegmentOptions::default().piece_maps();
+    let mut out = AlignedWriter::new(file, PIECE, 1 << 30, maps).unwrap();
+    out.back = MIB / 2;
+    let fault = std::sync::Arc::new(HelperFault::default());
+    fault.answer_ranges(true);
+    fault.hold_wait(true);
+    out.helper_fault = Some(fault.clone());
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let began = std::time::Instant::now();
+        while !done() {
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(20),
+                "{what}"
+            );
+            std::thread::yield_now();
+        }
+    };
+    let write_to = |out: &mut AlignedWriter, end: u64| {
+        while out.written < end {
+            out.write_all(&[7; PIECE]).unwrap();
+        }
+    };
+    write_to(&mut out, MIB);
+    until("the helper never came to its wait", &|| fault.at_wait());
+    // The file grows and the writer syncs it, with the wait found owed.
+    write_to(&mut out, 2 * MIB);
+    out.file.sync_data().unwrap();
+    out.synced_all().unwrap();
+    assert_eq!(out.file_taken(), 2 * MIB, "the premise: the sync covers it");
+    fault.hold_wait(false);
+    out.helper.as_mut().expect("a helper runs").stop();
+    assert_eq!(out.file_taken(), out.written, "taken past what is written");
+}
+
+/// The helper of a run whose table takes its blocks from a pool starts where
+/// the run has filled two, and keeps two more ready, made before it waits for
+/// the device. The finish begun, it makes no more.
+#[test]
+fn a_runs_helper_makes_the_tables_next_blocks_before_it_waits() {
+    const PIECE: usize = 64 << 10;
+    const BLOCK: usize = 1 << STREAM_SHIFT;
+    const AHEAD: u64 = 8 << 20;
+    let dir = fresh("helper-stocks");
+    let file = crate::db::vault::create_rw(dir.join("file")).unwrap();
+    let maps = SegmentOptions::default().piece_maps();
+    let mut out = AlignedWriter::new(file, PIECE, AHEAD, maps).unwrap();
+    let pool = std::sync::Arc::new(blocks::BlockPool::new(64 << 20, true));
+    let src = blocks::Source::new(true, Some(pool.clone()));
+    let fault = std::sync::Arc::new(HelperFault::default());
+    fault.answer_ranges(true);
+    fault.hold_wait(true);
+    out.back = RUN_BACK;
+    out.stock = Some(pool.clone());
+    out.helper_fault = Some(fault.clone());
+    let ready = || pool.counts().0 / BLOCK;
+    let write_to = |out: &mut AlignedWriter, end: u64| {
+        while out.written < end {
+            out.write_all(&[7; PIECE]).unwrap();
+        }
+    };
+    write_to(&mut out, 2 * BLOCK as u64 - PIECE as u64);
+    assert!(out.helper.is_none(), "a thread for a run of two blocks");
+    write_to(&mut out, 2 * BLOCK as u64);
+    crate::bytes::wait_for("the helper at its wait", || fault.at_wait());
+    assert_eq!(ready(), 2, "before the wait");
+    let shared = out.helper.as_ref().expect("a helper runs").shared.clone();
+    // The writer comes to the first of them.
+    let (p, fresh) = src.alloc_told(BLOCK, true).unwrap();
+    assert!(!fresh, "the block made for it");
+    out.end_waits();
+    fault.hold_wait(false);
+    // A sync falls due, so the thread has a turn past the wait.
+    write_to(&mut out, AHEAD + BLOCK as u64);
+    crate::bytes::wait_for("the sync past the wait", || {
+        shared.synced.load(AtomicOrdering::Acquire) >= AHEAD
+    });
+    out.helper.as_mut().expect("a helper runs").stop();
+    assert_eq!(ready(), 1, "made for a finish");
+    // SAFETY: from this source with this length, read no more here.
+    unsafe { src.free(p, BLOCK) };
+}
+
+/// A helper that starts sooner, for the work a short `ahead` asks for, makes
+/// no block before the run has filled two.
+#[test]
+fn a_helper_started_for_its_waits_makes_no_block_for_a_run_of_a_few_records() {
+    const PIECE: usize = 4 << 10;
+    const BLOCK: u64 = 1 << STREAM_SHIFT;
+    const AHEAD: u64 = 64 << 10;
+    let dir = fresh("helper-stocks-short");
+    let file = crate::db::vault::create_rw(dir.join("file")).unwrap();
+    let maps = SegmentOptions::default().piece_maps();
+    let mut out = AlignedWriter::new(file, PIECE, AHEAD, maps).unwrap();
+    let pool = std::sync::Arc::new(blocks::BlockPool::new(64 << 20, true));
+    let fault = std::sync::Arc::new(HelperFault::default());
+    fault.answer_ranges(true);
+    fault.hold_wait(true);
+    out.back = AHEAD / 4;
+    out.stock = Some(pool.clone());
+    out.helper_fault = Some(fault.clone());
+    let write_to = |out: &mut AlignedWriter, end: u64| {
+        while out.written < end {
+            out.write_all(&[7; PIECE]).unwrap();
+        }
+    };
+    write_to(&mut out, AHEAD / 2 - PIECE as u64);
+    assert!(out.helper.is_none(), "a thread before its first wait");
+    write_to(&mut out, AHEAD / 2);
+    assert!(out.helper.is_some(), "no thread at its first wait");
+    crate::bytes::wait_for("the helper at its wait", || fault.at_wait());
+    assert_eq!(pool.counts().0, 0, "a block for a run of a few records");
+    fault.hold_wait(false);
+    write_to(&mut out, 2 * BLOCK - PIECE as u64);
+    let h = out.helper.as_ref().expect("a helper runs");
+    h.shared.stock(out.written);
+    assert_eq!(pool.counts().0, 0, "a block for a run of two");
+    write_to(&mut out, 2 * BLOCK);
+    // A turn past the last landing, which its waits and syncs may have left
+    // it none for.
+    out.helper.as_ref().expect("a helper runs").unpark();
+    crate::bytes::wait_for("the run's next blocks", || pool.counts().0 > 0);
+    let shared = out.helper.as_ref().expect("a helper runs").shared.clone();
+    out.helper.as_mut().expect("a helper runs").stop();
+    // Off and on again, the pool holds none, and a thread told to stop makes
+    // none for it.
+    pool.set_on(false);
+    pool.set_on(true);
+    let made = pool.made();
+    shared.stock(out.written);
+    assert_eq!(pool.made(), made, "a block for a run that ended");
+}
+
+/// A store's run maps its table's second block fresh, and starts no thread
+/// for it. One whose commits are not synced finds the fourth made: its helper,
+/// which starts where two are full, puts the next in the pool the table takes
+/// its blocks from, while the device has given none back. One whose commits
+/// are synced has none made for it. Elsewhere than on Linux the helper starts
+/// with its first sync, which gives the blocks back.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_of_unsynced_commits_finds_its_next_block_made() {
+    const BLOCK: u64 = 1 << STREAM_SHIFT;
+    for (name, sync, made) in [
+        ("run-blocks", SyncPolicy::EveryN(u32::MAX), true),
+        ("run-blocks-synced", SyncPolicy::Always, false),
+    ] {
+        let dir = fresh(name);
+        let fault = std::sync::Arc::new(HelperFault::default());
+        fault.hold_wait(true);
+        let mut opts = Options {
+            sync,
+            ..Options::default()
+        };
+        opts.segment.helper_fault = Some(fault.clone());
+        let mut db = Db::create(&dir, opts).unwrap();
+        // The writer's blocks a step at a time, whatever this processor is.
+        let pool = db.shared.block_pool.clone().expect("the store's pool");
+        pool.set_large(false);
+        let mut key = 0u64;
+        let mut grow = |db: &mut Db, to: u64| {
+            while db.run_written_and_held().is_none_or(|(w, _)| w < to) {
+                for _ in 0..500 {
+                    db.put(&key.to_be_bytes(), &[7; 100]);
+                    key += 1;
+                }
+                db.commit().unwrap();
+            }
+        };
+        // The block the table's tail is in, and whether all of its pages are
+        // there: one mapped fresh is given them a step at a time.
+        let tail = |db: &Db| {
+            let _op = db.op();
+            // SAFETY: this thread is the store's writer, inside no write.
+            let writing = unsafe { Writing::for_test() };
+            let tail = &db.r.mem().vals.tail;
+            tail.with(writing, |t| {
+                (t.block_start as u64 / BLOCK, t.ready == t.block_end)
+            })
+        };
+        grow(&mut db, BLOCK + STREAM_STEP as u64);
+        assert_eq!(tail(&db), (1, false), "{name}: the second block");
+        let out = &db.direct.as_ref().expect("a run is open").w.0.out;
+        assert!(out.written < 2 * BLOCK, "{name}: the premise");
+        assert!(out.helper.is_none(), "{name}: a thread for the second");
+        grow(&mut db, 2 * BLOCK);
+        if made {
+            // Past the making, and held there: a block made while the writer
+            // takes the first of the two would be a third.
+            crate::bytes::wait_for("the helper at its wait", || fault.at_wait());
+            assert_eq!(pool.made(), 2, "{name}: the next two");
+        }
+        grow(&mut db, 3 * BLOCK + STREAM_STEP as u64);
+        assert_eq!(tail(&db), (3, true), "{name}: the fourth block");
+        assert_eq!(pool.made(), if made { 2 } else { 0 }, "{name}: made");
+        assert_eq!(pool.counts().1 > 0, made, "{name}: taken");
+        fault.hold_wait(false);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A commit that waits for no sync starts the device on nothing once the run
+/// has a helper, since it may be made to wait: the helper starts it, and a
+/// sync. Ahead of the helper it does, and one that is synced starts each whole
+/// piece as it lands. And what the finish of a run writes is started, no
+/// commit behind it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_commit_that_waits_for_no_sync_starts_the_device_ahead_of_the_helper_alone() {
+    const PIECE: u64 = 1 << 20;
+    for (name, sync, starts) in [
+        ("run-starts", SyncPolicy::EveryN(u32::MAX), false),
+        ("run-starts-synced", SyncPolicy::Always, true),
+    ] {
+        let dir = fresh(name);
+        let opts = Options {
+            sync,
+            ..Options::default()
+        };
+        assert_eq!(opts.segment.write_piece as u64, PIECE, "premise");
+        let mut db = Db::create(&dir, opts).unwrap();
+        let mut key = 0u64;
+        for to in [3 * PIECE + PIECE / 2, 6 * PIECE + PIECE / 2] {
+            while db.run_written_and_held().is_none_or(|(w, _)| w < to) {
+                for _ in 0..500 {
+                    db.put(&key.to_be_bytes(), &[7; 100]);
+                    key += 1;
+                }
+                db.commit().unwrap();
+            }
+            let out = &db.direct.as_ref().expect("a run is open").w.0.out;
+            let whole = out.written / PIECE * PIECE;
+            let ahead = whole.min(3 * PIECE);
+            let want = if starts { whole } else { ahead };
+            assert_eq!(out.begun.get(), want, "{name}: at {}", out.written);
+            assert_eq!(out.helper.is_some(), !starts && ahead < whole, "{name}");
+        }
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let dir = fresh("run-starts-finish");
+    let file = crate::db::vault::create_rw(dir.join("file")).unwrap();
+    let maps = SegmentOptions::default().piece_maps();
+    let mut out = AlignedWriter::new(file, PIECE as usize, 1 << 30, maps).unwrap();
+    (out.back, out.helper_done) = (PIECE / 2, true);
+    let piece = vec![7; PIECE as usize];
+    out.write_all(&piece).unwrap();
+    assert_eq!(out.begun.get(), 0, "ahead of the finish");
+    out.end_waits();
+    out.write_all(&piece).unwrap();
+    assert_eq!(out.begun.get(), PIECE, "by the finish");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A helper started early for a run's waits is handed the hashing where
+/// any helper starts, an `ahead` into the file, and waits for nothing once
+/// the finish begins, nor is one started there; the section's row is right
+/// wherever the finish falls.
+#[test]
+fn a_runs_early_helper_hashes_from_ahead_and_waits_for_nothing_at_the_finish() {
+    const AHEAD: u64 = 256 << 10;
+    let dir = fresh("early-helper");
+    // By the keys: a file under two waits, one between those and `ahead`,
+    // and one past it.
+    for (keys, helped, hashes) in [(300, false, false), (1500, true, false), (6000, true, true)] {
+        for early in [false, true] {
+            let fault = std::sync::Arc::new(HelperFault::default());
+            fault.answer_ranges(true);
+            // The writer alone asks for a helper that is refused it.
+            fault.refuse_reopen(!early);
+            let sopts = SegmentOptions {
+                write_piece: 4096,
+                sync_ahead: AHEAD,
+                helper_fault: Some(fault),
+                ..Default::default()
+            };
+            let path = dir.join(format!("{keys}-{early}.sup"));
+            let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+            w.set_inline_max(256);
+            w.out.back = if early { AHEAD / 4 } else { 0 };
+            let (_, hashed) = w.helper_counts();
+            for i in 0..keys {
+                w.begin(format!("key-{i:08}").as_bytes()).unwrap();
+                w.value(format!("value-{i:0100}").as_bytes());
+                w.end_with(false).unwrap();
+            }
+            if early {
+                let at = w.out.written;
+                assert_eq!(at >= AHEAD / 2, helped, "{keys}: the premise, {at}");
+                assert_eq!(at >= AHEAD, hashes, "{keys}: the premise, {at}");
+                assert_eq!(w.out.helper.is_some(), helped, "{keys}: at {at}");
+                assert_eq!(!w.out.own_on, hashes, "{keys}: who hashes at {at}");
+            }
+            let shared = w.out.helper.as_ref().map(|h| h.shared.clone());
+            w.finish(1).unwrap();
+            if let Some(s) = &shared {
+                let back = s.back.load(AtomicOrdering::Relaxed);
+                assert_eq!(back, 0, "{keys}: the finish waits still");
+            }
+            let n = hashed.load(AtomicOrdering::Relaxed);
+            assert_eq!(n > 0, early && hashes, "{keys}: {n} pieces hashed behind");
+            // Every piece of the section held to its row, whoever hashed it.
+            let blob = crate::blob::Blob::open(crate::bytes::MmapBytes::open_store(&path).unwrap())
+                .unwrap();
+            let checks = blob.key_piece_checks().expect("the section has a row");
+            blob.verify_through(&checks).unwrap();
+            let last = format!("key-{:08}", keys - 1);
+            assert_eq!(blob.count(last.as_bytes()).unwrap(), 1);
+        }
+    }
+    // And a finish whose own writes take the file past two waits starts no
+    // helper for them.
+    let fault = std::sync::Arc::new(HelperFault::default());
+    fault.refuse_reopen(true);
+    let sopts = SegmentOptions {
+        write_piece: 4096,
+        sync_ahead: AHEAD,
+        helper_fault: Some(fault.clone()),
+        ..Default::default()
+    };
+    let path = dir.join("crossed.sup");
+    let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+    w.set_inline_max(256);
+    w.out.back = AHEAD / 4;
+    let mut i = 0;
+    while w.out.written + 8192 < AHEAD / 2 {
+        w.begin(format!("key-{i:08}").as_bytes()).unwrap();
+        w.value(format!("value-{i:0100}").as_bytes());
+        w.end_with(false).unwrap();
+        i += 1;
+    }
+    w.finish(1).unwrap();
+    let len = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        (AHEAD / 2..AHEAD).contains(&len),
+        "the premise: the finish crosses two waits and no `ahead`, {len}"
+    );
+    assert_eq!(fault.refused(), 0, "a helper asked for at the finish");
+}
+
 /// A writer whose helper cannot open the file goes on hashing its own
 /// row, so the finish has nothing of the section to read back.
 #[test]
@@ -143,6 +554,254 @@ fn a_writer_with_no_helper_keeps_its_own_row() {
     let blob =
         crate::blob::Blob::open(crate::bytes::MmapBytes::open_store(&path).unwrap()).unwrap();
     assert_eq!(blob.count(b"key-00002999").unwrap(), 1);
+}
+
+/// Nor does a thread the system refuses fail the write that asked for it:
+/// the writer goes on alone, its row and every key in the file.
+#[test]
+fn a_helpers_thread_refused_is_no_failure_of_the_write() {
+    let dir = fresh("no-helper-thread");
+    let fault = std::sync::Arc::new(HelperFault::default());
+    fault.refuse_thread(true);
+    let sopts = SegmentOptions {
+        write_piece: 4096,
+        sync_ahead: 16384,
+        helper_fault: Some(fault.clone()),
+        ..Default::default()
+    };
+    let path = dir.join("seg.sup");
+    let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+    w.set_inline_max(256);
+    let key = |i: u32| format!("key-{i:08}");
+    for i in 0..3000u32 {
+        w.put_one(key(i).as_bytes(), format!("value-{i:0100}").as_bytes())
+            .unwrap();
+    }
+    assert_eq!(fault.refused(), 1, "asked for once");
+    assert!(w.out.helper.is_none(), "no helper runs");
+    let whole = (w.out.own_at - w.out.own_from) >> crate::flatindex::PIECE_SHIFT;
+    assert!(whole >= 8, "premise: pieces of the section: {whole}");
+    assert_eq!(w.out.own_row.len() as u64, whole, "the writer's own row");
+    w.finish(1).unwrap();
+    reads_verified(&path, 3000, key);
+}
+
+/// A commit of an ordered batch that fails past the batch's whole pieces --
+/// at the tail's write, or under a cipher at the log's -- cuts the run's
+/// file back to the commit before, and gives up no block of the batch: a
+/// cursor of a handle that reads the batch staged goes on in the table's
+/// memory, where through the run's mapping it would read past the file's
+/// end and be killed. So the length the table is read through the mapping
+/// below is held to the last commit's before the cursor goes on. The batch
+/// made again gives its blocks up.
+#[cfg(feature = "testing")]
+pub(super) fn a_failed_commit_gives_up_no_block(arm: Options, sealed: bool) {
+    const N: u32 = 16_500;
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    for before in [false, true] {
+        let what = format!("sealed {sealed}, a commit before {before}");
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-run-blocks-{sealed}-{before}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            seal_bytes: 64 << 20,
+            sync: SyncPolicy::Always,
+            direct_ingest: true,
+            ..arm.clone()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        let put = |db: &mut Db, from: u32| {
+            for i in from..from + N {
+                db.append(&key(i), &[b'v'; 200]);
+            }
+        };
+        let mut from = 0;
+        if before {
+            put(&mut db, 0);
+            db.commit().unwrap();
+            from = N;
+        }
+        let r = db.reader().unwrap();
+        r.set_isolation(Isolation::Dirty);
+        put(&mut db, from);
+        let mem = {
+            let _op = db.op();
+            db.r.mem().clone()
+        };
+        let flushed = || mem.run_flushed.load(AtomicOrdering::Acquire);
+        let was = flushed();
+        assert_eq!(was > 0, before, "{what}: premise");
+        let mut c = r.cursor(b"", usize::MAX);
+        assert!(c.next_value().unwrap().is_some(), "{what}");
+        if sealed {
+            db.fail_next_wal_write(0);
+        } else if before {
+            db.run_fault(RUN_FAULT_TAIL);
+        } else {
+            db.run_fault_open = RUN_FAULT_TAIL;
+        }
+        db.commit().expect_err(&what);
+        assert!(db.lost.is_none(), "{what}: premise: the batch taken back");
+        assert_eq!(flushed(), was, "{what}: read through the file");
+        let mut read = 1;
+        while let Some((k, v)) = c.next_value().unwrap() {
+            assert_eq!((k, v), (&key(read)[..], &[b'v'; 200][..]), "{what}");
+            read += 1;
+        }
+        // Its batch is in the table until the cut takes the entries out.
+        assert!((from.max(1)..=from + N).contains(&read), "{what}: {read}");
+        drop(c);
+        let gone = db.stream_recycled();
+        put(&mut db, from);
+        db.commit().unwrap();
+        assert!(db.stream_recycled() > gone, "{what}: premise: blocks go");
+        assert_eq!(db.count(&key(from)).unwrap(), 1, "{what}");
+        drop((r, mem, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn a_failed_commit_of_a_run_gives_up_no_block_of_its_batch() {
+    a_failed_commit_gives_up_no_block(Options::default(), false);
+}
+
+/// A batch of an ordered run whose marker would take the run past its
+/// section's limit is refused at its commit, the store as it was: the
+/// marker is counted with the records it closes. Acknowledged, it was
+/// refused at the run's finish and at every open after.
+#[test]
+fn a_batch_whose_marker_passes_the_sections_limit_is_refused() {
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    let batch = |db: &mut Db| {
+        for i in 0..2_000 {
+            db.put(&key(i), &[7; 100]);
+        }
+        db.commit()
+    };
+    let made = |max_recs: Option<usize>| {
+        let dir = fresh("marker-limit");
+        let mut opts = Options {
+            direct_ingest: true,
+            ..Default::default()
+        };
+        if let Some(n) = max_recs {
+            opts.segment.max_recs = n;
+        }
+        (dir.clone(), Db::create(&dir, opts.clone()).unwrap(), opts)
+    };
+    let (dir, mut db, _) = made(None);
+    batch(&mut db).unwrap();
+    let whole = db.direct.as_ref().expect("premise: a run").stream_from;
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+    for (short, takes) in [(0, true), (1, false), (DIRECT_MARK_LEN, false)] {
+        let (dir, mut db, opts) = made(Some(whole - short));
+        let got = batch(&mut db);
+        assert_eq!(got.is_ok(), takes, "{short} short: {got:?}");
+        if let Err(e) = got {
+            assert!(e.to_string().contains("key section exceeds"), "{e}");
+        }
+        db.put(&key(9_000), b"after");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        drop(db);
+        let db = Db::open(&dir, opts).unwrap();
+        for (k, n) in [(0, takes), (1_999, takes), (9_000, true)] {
+            assert_eq!(db.count(&key(k)).unwrap(), n as u64, "{short}: key {k}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Every key of a finished segment read back under checks at its open.
+fn reads_verified(path: &Path, keys: u32, key: impl Fn(u32) -> String) {
+    let blob = crate::blob::Blob::open_with(
+        crate::bytes::MmapBytes::open_store(path).unwrap(),
+        crate::blob::BlobOptions {
+            verify_index: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for i in 0..keys {
+        assert_eq!(blob.count(key(i).as_bytes()).unwrap(), 1, "{i}");
+    }
+}
+
+/// A key refused at its `end` for a value past what a length names takes its
+/// values with it: the next key is written with its own alone.
+#[test]
+fn a_key_refused_for_a_values_length_leaves_nothing_for_the_next() {
+    let dir = fresh("refused-length");
+    let path = dir.join("seg.sup");
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+    w.set_max_extent(8);
+    w.begin(b"k").unwrap();
+    w.value(&[b'x'; 16]);
+    // As a value 4 GiB longer leaves it.
+    w.lens[0] = 3;
+    let e = w.end().unwrap_err();
+    assert_eq!(e.kind(), crate::ErrorKind::Refused, "{e}");
+    w.begin(b"l").unwrap();
+    w.value(b"own");
+    w.end().unwrap();
+    w.finish(1).unwrap();
+    let blob =
+        crate::blob::Blob::open(crate::bytes::MmapBytes::open_store(&path).unwrap()).unwrap();
+    assert_eq!(blob.keys(), 1);
+    assert_eq!(blob.count(b"l").unwrap(), 1);
+}
+
+/// A helper is handed the row the writer hashed before it is told of a byte
+/// to hash, whatever the writer had synced by then: held to the hand-over
+/// made wide (`HelperFault::hold_row`), it begins no pass ahead of it, and
+/// the finished section's checksums are its pieces'.
+#[test]
+fn a_helper_hashes_nothing_before_it_is_handed_the_row() {
+    let dir = fresh("helper-handed");
+    let fault = std::sync::Arc::new(HelperFault::default());
+    let ahead = 65_536;
+    let sopts = SegmentOptions {
+        write_piece: 4096,
+        sync_ahead: ahead,
+        helper_fault: Some(fault.clone()),
+        ..Default::default()
+    };
+    let path = dir.join("seg.sup");
+    let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+    w.set_inline_max(256);
+    let key = |i: u32| format!("key-{i:08}");
+    let mut n = 0;
+    let mut put_to = |w: &mut SegmentWriter, upto: u64| {
+        while w.file_written() < upto {
+            w.put_one(key(n).as_bytes(), format!("value-{n:0100}").as_bytes())
+                .unwrap();
+            n += 1;
+        }
+        n
+    };
+    put_to(&mut w, 48 << 10);
+    w.sync().unwrap();
+    assert!(
+        w.out.helper.is_none() && (48 << 10..ahead).contains(&w.out.synced),
+        "premise: synced {} with no helper yet",
+        w.out.synced
+    );
+    fault.hold_row(true);
+    let keys = put_to(&mut w, 1 << 20);
+    assert!(w.out.helper.is_some(), "premise: a helper started");
+    let (_, hashed) = w.helper_counts();
+    w.finish(1).unwrap();
+    assert!(
+        hashed.load(AtomicOrdering::Relaxed) > 0,
+        "premise: the helper hashed"
+    );
+    reads_verified(&path, keys, key);
 }
 
 /// The row the helper hashes as the pieces land is the row a re-read
@@ -257,6 +916,154 @@ fn a_marker_names_the_markers_a_sync_covered_and_no_record_past_them() {
     assert!(walk.whole(&path).is_ok());
     drop(walk);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run says where what no sync covered begins by its last marker, found
+/// from the file's end past room made ahead: a value that reads as a marker
+/// and names the whole file is not taken for one, however many a value
+/// holds, and a run with no seed, which cannot tell the two apart, or with
+/// nothing committed in reach of its end, says nothing.
+#[test]
+fn a_run_says_where_what_no_sync_covered_begins_and_no_value_says_it() {
+    let dir = fresh("run-doubt");
+    let path = dir.join("direct-00000001.tmp");
+    // Of a batch before it, whose CRC is not right; or, for a run of no
+    // seed, of a batch of nothing, whose CRC is right wherever it stands.
+    let forged = |n: usize, right: bool| -> Vec<u8> {
+        let mut m = [0u8; DIRECT_MARK_LEN];
+        m[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
+        m[20..24].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        if right {
+            let crc = crate::block::crc32_resume(crc32(&[]), &m[12..24]) ^ seed_crc(0);
+            m[8..12].copy_from_slice(&crc.to_le_bytes());
+        } else {
+            m[12..16].copy_from_slice(&4096u32.to_le_bytes());
+        }
+        m.repeat(n)
+    };
+    for (seed, tail, last) in [
+        (true, 1, 20),
+        (true, 1, 10_000),
+        (true, 5000, 20),
+        // What reads as a marker costs a hash each, and no more is hashed
+        // than the file holds: the last commit's own is past that.
+        (true, 5000, 10_000),
+        (true, 50_000, 20),
+        (false, 1, 20),
+    ] {
+        let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+        w.set_inline_max(1 << 14);
+        w.set_marks(true);
+        let put = |w: &mut SegmentWriter, i: u32, v: &[u8]| {
+            w.begin(format!("key-{i:08}").as_bytes()).unwrap();
+            w.value(v);
+            w.end_with(false).unwrap();
+        };
+        (0..100).for_each(|i| put(&mut w, i, &[7; 100]));
+        w.mark().unwrap();
+        w.sync().unwrap();
+        let synced = RunWalk::BASE + w.recs_len;
+        put(&mut w, 100, &vec![b'l'; last]);
+        w.mark().unwrap();
+        // Records of a commit that has no marker yet.
+        for (i, _) in (0..tail).step_by(500).enumerate() {
+            put(&mut w, 101 + i as u32, &forged(tail.min(500), !seed));
+        }
+        w.write_out().unwrap();
+        drop(w);
+        let mut file = std::fs::read(&path).unwrap();
+        let note = run_note(0, false, seed.then_some(9));
+        file[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES].copy_from_slice(&note);
+        // The markers as a run of that seed writes them.
+        let mut head = [0u8; 8];
+        head[4..].copy_from_slice(&DIRECT_MARK_NAMED);
+        for q in (0..file.len() - 7)
+            .filter(|&q| file[q..q + 8] == head)
+            .take(2)
+            .collect::<Vec<_>>()
+        {
+            let crc = u32::from_le_bytes(file[q + 8..q + 12].try_into().unwrap());
+            file[q + 8..q + 12].copy_from_slice(&(crc ^ seed_crc(9)).to_le_bytes());
+        }
+        file.extend_from_slice(&[0; 300_000]);
+        std::fs::write(&path, &file).unwrap();
+        // The last holds more of the values than the look reaches past.
+        let said = seed && tail < 50_000 && (tail, last) != (5000, 10_000);
+        let want = if said { synced as u64 } else { 0 };
+        assert_eq!(
+            RunWalk::doubted(&path).unwrap(),
+            want,
+            "{seed} {tail} {last}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The search past a walk's end hashes a bounded stretch for each place
+/// that looks like a marker, however far back the batch it names: a value
+/// packed with such places over megabytes of records costs the file's
+/// length and two strides a place, and a marker behind them, of a batch
+/// that long, is still found by its CRC. And a span's CRC taken from the
+/// prefixes is the span's.
+#[test]
+fn a_look_past_a_torn_run_hashes_a_bounded_stretch_a_place() {
+    let base = RunWalk::BASE;
+    let mut x = 7u64;
+    let mut buf: Vec<u8> = (0..base + (2 << 20))
+        .map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (x >> 56) as u8
+        })
+        .collect();
+    let end = buf.len();
+    // The places: a head, a tag, and a length that reaches to the start.
+    let mut places = 0u64;
+    let marker = |buf: &mut Vec<u8>, good: bool| {
+        let at = buf.len();
+        let len = at - base;
+        let mut m = [0u8; DIRECT_MARK_LEN];
+        m[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
+        m[12..16].copy_from_slice(&(len as u32).to_le_bytes());
+        m[20..24].copy_from_slice(&4321u32.to_le_bytes());
+        if good {
+            let crc = crate::block::crc32_resume(crc32(&buf[base..]), &m[12..24]);
+            m[8..12].copy_from_slice(&crc.to_le_bytes());
+        }
+        buf.extend_from_slice(&m);
+    };
+    while buf.len() < end + (64 << 10) {
+        marker(&mut buf, false);
+        places += 1;
+    }
+    let look = |buf: &[u8]| {
+        SPANS_HASHED.with(|n| n.set(0));
+        let named = RunWalk::named_from(buf, end, None);
+        (named, SPANS_HASHED.with(|n| n.get()))
+    };
+    let (named, hashed) = look(&buf);
+    assert_eq!(named, 0, "none of them holds");
+    let bound = buf.len() as u64 + places * 2 * PrefixSums::STRIDE as u64;
+    assert!(
+        places > 2_000 && hashed > 0 && hashed <= bound,
+        "{hashed} bytes hashed over {places} places in {}",
+        buf.len()
+    );
+    marker(&mut buf, true);
+    assert_eq!(look(&buf).0, base as u64 + 4321, "the good one behind them");
+
+    let mut sums = PrefixSums::new(&buf[..40_000]);
+    for (from, to) in [
+        (0, 0),
+        (0, 40_000),
+        (1, 8_193),
+        (1, 8_194),
+        (4_096, 12_289),
+        (4_095, 20_480),
+        (0, 8_193),
+        (12_288, 40_000),
+    ] {
+        assert_eq!(sums.span(from, to), crc32(&buf[from..to]), "{from}..{to}");
+    }
 }
 
 /// Records a sync wrote ahead of their marker are in that marker's

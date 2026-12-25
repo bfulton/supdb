@@ -15,6 +15,7 @@
 //! one too, which a test asks of a process it starts of itself.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,9 +27,17 @@ use supdb::{Blob, SegmentOptions, SegmentWriter, SparseBlob};
 mod common;
 use common::{kv, vf};
 
-/// The largest single allocation since the last `take_peak`.
+/// The largest single allocation this thread made since it last set the
+/// cell to zero: every reader measured runs on the thread that measures it,
+/// and the tests beside it on threads of their own.
 struct Peak;
-static PEAK: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static PEAK: Cell<usize> = const { Cell::new(0) };
+}
+
+fn peak_of(n: usize) {
+    let _ = PEAK.try_with(|p| p.set(p.get().max(n)));
+}
 
 /// No block of `REFUSE_FROM` to `REFUSE_TO` bytes is given but the first
 /// `GIVEN` of them.
@@ -38,7 +47,7 @@ static GIVEN: AtomicUsize = AtomicUsize::new(0);
 static REFUSED: AtomicUsize = AtomicUsize::new(0);
 
 fn asked(bytes: usize) -> bool {
-    PEAK.fetch_max(bytes, Ordering::Relaxed);
+    peak_of(bytes);
     let given = bytes < REFUSE_FROM.load(Ordering::Relaxed)
         || bytes > REFUSE_TO.load(Ordering::Relaxed)
         || GIVEN
@@ -282,9 +291,9 @@ fn every_reader(b: &[u8], m: &Model) -> Vec<(&'static str, Verdict, usize)> {
     let _ = std::fs::remove_file(&path);
     let mut out = Vec::new();
     let mut run = |name: &'static str, f: &mut dyn FnMut() -> Verdict| {
-        PEAK.store(0, Ordering::Relaxed);
+        PEAK.set(0);
         let v = f();
-        out.push((name, v, PEAK.load(Ordering::Relaxed)));
+        out.push((name, v, PEAK.get()));
     };
     run("Blob(lent)", &mut || {
         blob_verdict(Blob::open(SliceBytes(b)), m)
@@ -321,6 +330,23 @@ fn hold(name: &str, shape: usize, b: &[u8], m: &Model, refuse: bool) {
         }
     }
     dump(name, shape, b, refuse);
+}
+
+/// A thread's peak is its own: an allocation on another raises none of it,
+/// and one of its own is read whatever another thread sets.
+#[test]
+fn a_threads_peak_is_its_own() {
+    PEAK.set(0);
+    let mine = vec![0u8; 3 << 20];
+    std::thread::spawn(|| {
+        PEAK.set(0);
+        std::hint::black_box(vec![0u8; 9 << 20]);
+        assert!(PEAK.get() >= 9 << 20);
+    })
+    .join()
+    .unwrap();
+    std::hint::black_box(&mine);
+    assert!((3 << 20..9 << 20).contains(&PEAK.get()), "{}", PEAK.get());
 }
 
 /// The fixture's premise: every pristine shape opens in every reader and
@@ -416,8 +442,9 @@ fn set_super(b: &mut [u8], i: usize, v: u64) {
 
 /// HI-2. Lengths in the file that sized an allocation before anything
 /// held them to the object: a block table entry's stored length
-/// (`bytes::take`'s scratch) and its uncompressed length (`Blob`'s decode
-/// buffer), which no checksum covers, and the superblock's section lengths
+/// (`bytes::take`'s scratch), which is read before the entry's checksum is
+/// asked, and its uncompressed length (`Blob`'s decode buffer), which an
+/// entry written with no checksum has nothing to hold, and the superblock's section lengths
 /// under a forged FNV (`Sec::read`), which panicked on a capacity overflow
 /// past `isize::MAX` and asked for the forged size below it. No reader asks
 /// for more than the bound; a section past the high water is refused.
@@ -850,11 +877,25 @@ fn a_value_past_4_gib_is_refused_at_every_write() {
 /// reservation took, at an offset whose slot was never published: a
 /// panic, in either build. Each value reads back whole, live, after a
 /// flush and after a reopen, beside the short ones either side of it.
+/// The reopened store reads its key sections whole or by the piece, as its
+/// check of them says (`KeyCheck`): a record past any window is no absent
+/// key.
 #[test]
 fn a_value_past_what_a_run_names_is_taken_whole() {
+    for check in [
+        supdb::KeyCheck::AtOpen,
+        supdb::KeyCheck::AtFirstRead,
+        supdb::KeyCheck::Never,
+    ] {
+        long_values_read_whole(check);
+    }
+}
+
+fn long_values_read_whole(key_check: supdb::KeyCheck) {
     let dir = common::scratch("direct-long");
     let opts = supdb::Options {
         inline_bytes: 32 << 20,
+        key_check,
         ..common::options()
     };
     let long: Vec<u8> = (0..(17u32 << 20)).map(|i| (i % 251) as u8).collect();
@@ -1074,7 +1115,10 @@ fn a_log_walked_short_of_memory_is_the_opens_error() {
         (&few, one(4 << 14), 2, 0),
         (&cross, (3 << 20, all), 0, 0),
         (&cross, (3 << 20, all), 0, all),
-        (&behind, (9 << 14, all), 0, 0),
+        // The copy of one of `behind`'s, a frame of 26 bytes more than its
+        // value: the first of a piece of them, and a later piece's.
+        (&behind, one(4_059), 0, 0),
+        (&behind, one(4_059), 300, 0),
     ];
     for (dir, (from, to), given, found_log_bytes) in cases {
         let what = format!("{from} {to} {given} {found_log_bytes} {}", dir.display());

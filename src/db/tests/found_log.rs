@@ -118,7 +118,9 @@ fn both(name: &str, logs: &[Vec<Vec<Wrote>>]) -> Both {
             seq,
             id == 0,
             None,
+            None,
             &mut None,
+            &Default::default(),
             |kind, _, k, v| {
                 let hash = hashed.hash(k);
                 let del = kind == WAL_DEL;
@@ -267,6 +269,9 @@ impl Both {
         let want: Vec<Vec<u8>> = self.keys.iter().cloned().collect();
         assert_eq!(keys(&self.hashed, &h), want);
         assert_eq!(keys(&self.found, &f), want);
+        // What says whether the seal cuts its pieces at a segment's limit: a
+        // record's room for each write, and no less than the laid table's.
+        assert!(self.found.records_most(100) >= self.hashed.records_most(100));
         let fs = Snapshot::from_frozen(&self.found, &f, None).unwrap();
         let hs = Snapshot::from_frozen(&self.hashed, &h, None).unwrap();
         for (a, b) in fs.ents.iter().zip(&hs.ents) {
@@ -434,8 +439,10 @@ fn read_as_replayed(dir: &Path, file: &[u8], ask: Asked<'_>, when: &str) -> Came
         ask.from,
         ask.from,
         ask.first,
+        None,
         Some(&mut named),
         &mut None,
+        &Default::default(),
         |kind, seq, k, v| {
             told.commits += u32::from(last.map(|s| s + 1) != Some(seq));
             last = Some(seq);
@@ -871,7 +878,7 @@ fn a_log_read_in_stretches_is_the_log_replayed() {
     // No pages, no header to speak of, and headers of nothing known.
     let mut bare = files[0].1.bytes.clone();
     bare[7] &= !WAL_PAGED;
-    assert_eq!(check("no pages", &bare, plain).parts, 1);
+    assert_eq!(check("no pages", &bare, plain).refused, 1);
     for n in [0, 5, 8, 20, 24] {
         check("hardly a header", &[&file[..n], &[0; 9]].concat(), plain);
         read_as_replayed(&dir, &file[..n], plain, "a header cut short");

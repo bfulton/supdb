@@ -1018,6 +1018,114 @@ fn the_file_a_found_log_lies_in_is_never_written_over() {
     let _ = std::fs::remove_dir_all(&made);
 }
 
+/// The files a rotation by size closes hold commits of the live table, which
+/// the seal of the found log's table neither holds nor covers: handed over
+/// alone, where a commit finds a seal due that the found log is most of, it
+/// retires none of them, and a crash past its landing loses no commit. The
+/// found file goes with the seal where this life's commits begin in the next,
+/// behind an end the crash tore, and stays where they go on in it.
+#[test]
+fn the_found_logs_seal_alone_retires_no_file_of_this_lifes() {
+    for torn in [false, true] {
+        let d = scratch(&format!("found-alone-{torn}"));
+        let o = common::files(Options {
+            direct_ingest: false,
+            ..base()
+        });
+        let mut m = Model::default();
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        for i in mixed(4_000) {
+            m.append(&mut db, &key(i), &[b's'; 100]);
+        }
+        db.flush().unwrap();
+        for i in mixed(500) {
+            m.append(&mut db, &key(i), &[b'f'; 100]);
+        }
+        db.commit().unwrap();
+        db.crash();
+        if torn {
+            let entries = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path());
+            let is_log = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().starts_with("wal-");
+            let last = entries.filter(is_log).max().unwrap();
+            let mut f = std::fs::OpenOptions::new().append(true).open(last).unwrap();
+            std::io::Write::write_all(&mut f, &[0x5a; 100]).unwrap();
+        }
+        // A quarter of what is sealed stands unsealed before a seal is due,
+        // and a file of the log is closed at a small part of that.
+        let small = Options {
+            seal_bytes: 8 << 10,
+            seal_max_pct: 0,
+            l0_trigger: 1,
+            ..served(&o)
+        };
+        let mut db = Db::open(&d, small).unwrap();
+        assert_eq!(db.seal_waits().found_logs, 1, "premise: served");
+        db.hold_seal_landing(true);
+        let mut n = 0;
+        while !db.in_flight().0 {
+            m.append(&mut db, &key(10_000 + n), &[b'l'; 100]);
+            db.commit().unwrap();
+            n += 1;
+            assert!(n < 2_000, "no seal due");
+        }
+        let stood = logs(&d);
+        assert!(stood > 4, "premise: files closed by size, {stood} in all");
+        db.hold_seal_landing(false);
+        db.settle().unwrap();
+        assert_eq!(db.frozen_tables(), 0, "premise: landed");
+        assert!(
+            db.unsealed_keys() >= n as usize,
+            "premise: this life's own table goes on, {} keys of {n}",
+            db.unsealed_keys()
+        );
+        m.check_both(&db, "past the found log's landing");
+        db.crash();
+        for (how, o) in [("served", served(&o)), ("laid", laid(o.clone()))] {
+            let c = copied(&d, &format!("found-alone-{torn}-{how}"));
+            let db = Db::open(&c, o).unwrap();
+            m.check_both(&db, &format!("after the crash, {how}, torn {torn}"));
+            drop(db);
+            let _ = std::fs::remove_dir_all(&c);
+        }
+        let left = logs(&d);
+        assert_eq!(left, stood - usize::from(torn), "of {stood}, torn {torn}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Keys of many records each, in no order, among them deletes with values
+/// after: a cursor and a walk in pages come to each key once, whatever of
+/// its records a window or a page ends at (`Model::check`).
+#[test]
+fn a_found_log_of_many_records_a_key_is_walked_a_key_at_a_time() {
+    let d = scratch("found-many");
+    let mut m = Model::default();
+    let mut db = Db::create(&d, base()).unwrap();
+    for i in mixed(12_000) {
+        let k = key(i % 60);
+        if i % 97 == 0 {
+            m.delete(&mut db, &k);
+        }
+        m.append(&mut db, &k, format!("the {i}th").as_bytes());
+        if i % 50 == 0 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.crash();
+    let mut db = Db::open(&d, served(&base())).unwrap();
+    assert_eq!(db.seal_waits().found_logs, 1, "premise: served");
+    m.check_both(&db, "as found");
+    for i in (0..60).step_by(7) {
+        m.delete(&mut db, &key(i));
+        m.append(&mut db, &key(i + 1), b"of this life");
+    }
+    db.commit().unwrap();
+    m.check_both(&db, "under this life's writes");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A store whose segment work is its writer's own
 /// (`Options::publish_in_background`) serves the log it finds as well: its
 /// open hands no seal over, and the next one, made and landed in the writer's
@@ -1184,11 +1292,12 @@ fn windows_over_a_second_frozen_table_are_as_few_as_its_entries_make_them() {
 }
 
 /// A window is taken from the tables as they stand, and read through a view
-/// that may move under the scan: a `Dirty` handle's, and every view of a
-/// table that handles write. Here most of the first keys hold nothing, and
-/// the callback deletes the last five the window was to answer from; the scan
-/// goes on past the window's end for the keys it is short of, and hands over
-/// none whose delete in the found log the window had no room to say.
+/// that may move under the scan, as every view of a table that handles write
+/// does. Here most of the first keys hold nothing, and the callback deletes
+/// the last five the window was to answer from; the scan goes on past the
+/// window's end for the keys it is short of, and hands over none whose delete
+/// in the found log the window had no room to say. A `Dirty` handle's scan is
+/// of the moment it began in: the deletes come after, and it answers the five.
 #[test]
 fn a_scan_whose_keys_are_deleted_under_it_goes_on_past_its_window() {
     let made = scratch("found-window-end");
@@ -1258,7 +1367,15 @@ fn a_scan_whose_keys_are_deleted_under_it_goes_on_past_its_window() {
                 _ => r.scan(b"", 10, kv(&mut |k, _| each(Some(&mut db), k))),
             };
             assert_eq!(n.unwrap(), 10, "{what} scan, {how}");
-            let want: Vec<Vec<u8>> = (14..19).chain(46..51).map(key).collect();
+            let want: Vec<Vec<u8>> = match o.shared_writers {
+                true => (14..19).chain(46..51).map(key).collect(),
+                // Each of the five once for the log's value and once for this
+                // life's.
+                false => (14..19)
+                    .chain((33..38).flat_map(|i| [i, i]))
+                    .map(key)
+                    .collect(),
+            };
             assert_eq!(got, want, "{what} scan, {how}");
             assert_eq!(
                 db.seal_waits().windowed_scans,

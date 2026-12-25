@@ -94,8 +94,10 @@ impl Db {
     /// sequence below which every commit was durable when the last call
     /// that promises durability returned -- a `sync`, a `flush`, a commit
     /// the policy synced -- and nothing past that, so a crash takes nothing
-    /// it names. Read after such a call returned; nothing for a store not
-    /// under a cipher.
+    /// it names. Read after such a call returned: straight after an open it
+    /// is what the store's files say, or the mark the open was held to
+    /// where that is later, and a `sync` brings it to every commit the open
+    /// found. Nothing for a store not under a cipher.
     pub fn cipher_mark(&self) -> Option<vault::CipherMark> {
         let v = self.vault.as_ref()?;
         Some(vault::CipherMark::new(
@@ -120,6 +122,17 @@ impl Db {
     pub fn restart_cipher_peak(&self) {
         if let Some(h) = self.vault.as_ref() {
             h.vault().pager().restart_peak();
+        }
+    }
+
+    /// A test's: the thread that gives the plaintext cache's units back
+    /// held between two passes, or let go. Nothing where the store is in
+    /// the clear.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_cipher_evictor(&self, hold: bool) {
+        if let Some(h) = self.vault.as_ref() {
+            h.vault().pager().hold_evictor(hold);
         }
     }
 
@@ -189,7 +202,41 @@ impl Db {
     /// The id a log file's name carries (`wal_path`), or none for a path
     /// that is not a log file's.
     pub(super) fn wal_id_of(p: &Path) -> Option<u64> {
-        p.file_name()?.to_str()?.strip_prefix("wal-")?.parse().ok()
+        Db::log_id(p.file_name()?.to_str()?)
+    }
+
+    /// The id in `name` where it is the name the store gives a file of that
+    /// id: `prefix`, the id in eight digits or as many as it takes, and
+    /// `suffix`. Any other spelling of an id, and any other end, is no file
+    /// of the store's: it is passed over as a stranger's file is, since
+    /// what is done to the id is done to the store's own file.
+    fn id_named(name: &str, prefix: &str, suffix: &str) -> Option<u64> {
+        let digits = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
+        let id: u64 = digits.parse().ok()?;
+        (format!("{id:08}") == digits).then_some(id)
+    }
+
+    /// The id of the log file `name` is (`wal_path`).
+    pub(super) fn log_id(name: &str) -> Option<u64> {
+        Db::id_named(name, "wal-", "")
+    }
+
+    /// The ids of the log files among `listed`, in order.
+    pub(super) fn log_ids(listed: &[String]) -> Vec<u64> {
+        let mut ids: Vec<u64> = listed.iter().filter_map(|n| Db::log_id(n)).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The id of the spare log file `name` is (`spare_path`).
+    pub(super) fn spare_id(name: &str) -> Option<u64> {
+        Db::id_named(name, "spare-", "")
+    }
+
+    /// The id of the run of ordered ingest whose temp name `name` is
+    /// (`direct_tmp`).
+    pub(super) fn run_id(name: &str) -> Option<u64> {
+        Db::id_named(name, "direct-", ".tmp")
     }
 
     pub(super) fn wal_path(dir: &Path, id: u64) -> PathBuf {
@@ -214,6 +261,10 @@ impl Db {
             }
             return Ok(());
         }
+        debug_assert!(
+            !self.run_unsaid || !self.wal.staged(),
+            "a frame past a run the log does not say closed unsynced"
+        );
         self.wal.mark_commit();
         self.log_trim();
         if let Err(e) = self.wal.write() {
@@ -255,7 +306,18 @@ impl Db {
         if let Err(e) = self.rotate_wal() {
             self.pending_err.get_or_insert(e);
         }
+        // A put that overwrites where the value lay adds nothing to the
+        // table, whose bytes ask for a seal, while the log keeps every one:
+        // the log's files ask here, by the flag a full table is sealed by.
+        if self.opts.put_in_place && self.closed_wals.len() >= Db::IN_PLACE_LOGS {
+            self.mem().full.store(true, AtomicOrdering::Relaxed);
+        }
     }
+
+    /// The log files a table written over in place may close behind it
+    /// (`Options::put_in_place`) before it is sealed: what a dropped batch
+    /// replays (`Db::rollback`), as an open does.
+    const IN_PLACE_LOGS: usize = 4;
 
     /// The live WAL swapped for the next file. Every piece of the writer's
     /// state moves before anything that can fail after the swap: the id,
@@ -276,7 +338,7 @@ impl Db {
     /// sweep's one-percent burst at a million keys, in every rep, since
     /// the shuffled load leaves the live file within a few commits of the
     /// boundary at that rung and at three million. A sync is the
-    /// policy's to issue. The new file's header says the one before it
+    /// policy's to issue. The new file's header says a file before it
     /// was left loose, and the first sync by policy after it syncs that
     /// file and chains the header (`sync_wal`).
     pub(super) fn rotate_wal(&mut self) -> Result<()> {
@@ -289,6 +351,13 @@ impl Db {
     /// header says so (`WAL_LOOSE_RUN`), so that a replay which finds the
     /// run short ends the log at that file's start and nowhere inside one.
     pub(super) fn rotate_wal_as(&mut self, after_run: bool) -> Result<()> {
+        // The store's first log file is named durably before there is a
+        // second: a slot that names none needed reads the second with the
+        // first gone as the first retired (`Db::log_refusal`). A creation
+        // has named it, and an open leaves a name it found or made owed.
+        if self.wal_id == 0 {
+            self.wal_dir_barrier()?;
+        }
         // What the log holds goes to the file it committed under, less
         // what a durable segment has covered: the next file's seed would
         // refuse a batch of this one's, and its header is to say what
@@ -298,16 +367,47 @@ impl Db {
             return Err(self.wal_write_failed(e));
         }
         let unsynced = self.log_unsynced();
-        let loose = unsynced || after_run;
+        // Pruned of the files the landings have retired, so a store
+        // whose policy never syncs keeps a name per closed file still
+        // standing and not one per rotation of its life.
+        self.loose_wals.retain(|p| vault::exists(p));
+        self.loose_wal_files.retain(|(p, _)| vault::exists(p));
+        // An older file still loose is before the new one too, whatever
+        // the one closed here holds.
+        let loose = unsynced || after_run || !self.loose_wals.is_empty();
+        // The description the frames were written through, kept to the
+        // file's sync: a dup of it, the same description, outliving the
+        // `Wal` it belongs to. Asked for before anything moves, so that one
+        // the system refuses refuses the rotation: the file opened again
+        // for its sync can answer `Ok` over a writeback error reported to
+        // nobody.
+        let kept = if unsynced {
+            if self.fail_log_sync & FAIL_KEEP_LOOSE != 0 {
+                self.fail_log_sync &= !FAIL_KEEP_LOOSE;
+                return Err(err(
+                    "injected: a loose log file's handle was not duplicated",
+                ));
+            }
+            Some(self.wal.file.try_clone()?)
+        } else {
+            None
+        };
         let kind = if after_run {
             WAL_LOOSE_RUN
-        } else if unsynced {
+        } else if loose {
             WAL_LOOSE
         } else {
             WAL_CHAINED
         };
         let mut new_wal = self.next_wal(self.wal_id + 1, kind)?;
         new_wal.seq = self.wal.seq;
+        // A run the old file was still to name is the new one's to: the
+        // first sync chains the live file alone.
+        new_wal.run_end = if after_run {
+            self.wal.seq
+        } else {
+            self.wal.run_end
+        };
         // What the old file was handed is the first sync's to make durable,
         // which syncs the old file before this one (`sync_wal`).
         new_wal.handed = self.wal.handed;
@@ -318,6 +418,7 @@ impl Db {
         // write had failed, at a commit that wrote nothing and rotated.
         new_wal.fail_next = self.wal.fail_next;
         let old_wal = std::mem::replace(&mut self.wal, new_wal);
+        self.wal.note_begun();
         self.wal_id += 1;
         self.wal_ahead_done.0 += old_wal.ahead_writes;
         self.wal_ahead_done.1 += old_wal.ahead_wait_ns;
@@ -332,19 +433,9 @@ impl Db {
         SealCounts::add(&self.shared.seal_counts.wal_rotations, 1);
         self.closed_wals.push(old_wal.path.clone());
         self.prune_retired();
-        if unsynced {
-            // Pruned of the files the landings have retired, so a store
-            // whose policy never syncs keeps a name per closed file still
-            // standing and not one per rotation of its life.
-            self.loose_wals.retain(|p| vault::exists(p));
+        if let Some(f) = kept {
             self.loose_wals.push(old_wal.path.clone());
-            // The description the frames were written through, kept to the
-            // file's sync: a dup of it, the same description, outliving the
-            // `Wal` it belonged to.
-            self.loose_wal_files.retain(|(p, _)| vault::exists(p));
-            if let Ok(f) = old_wal.file.try_clone() {
-                self.loose_wal_files.push((old_wal.path.clone(), f));
-            }
+            self.loose_wal_files.push((old_wal.path.clone(), f));
         }
         // The directory barrier the new name needs before anything is
         // acknowledged into it: now, where the policy has acknowledged
@@ -387,10 +478,7 @@ impl Db {
         // is kept as the log's is where it fails (`Db::lost`): a sync of a
         // file whose writeback failed returns success the second time.
         for i in 0..self.loose_runs.len() {
-            if let Some(e) = self.loose_runs[i].failed.take() {
-                return Err(self.keep_lost(e));
-            }
-            if let Err(e) = self.loose_runs[i].file.sync_data() {
+            if let Err(e) = self.loose_runs[i].sync() {
                 return Err(self.keep_lost(e));
             }
         }
@@ -477,7 +565,15 @@ impl Db {
             t.push((vault::real(&self.wal.path), Some(self.wal.synced)));
         }
         self.wal.drop_synced(|| self.r.log_crowds());
-        self.unsynced = 0;
+        // Every commit is covered but those of an open run whose file is
+        // their log, and watched, which its own sync counts (`sync_run`).
+        let run = self
+            .direct
+            .as_ref()
+            .is_some_and(|d| d.unsynced && d.watch.is_some());
+        if !run {
+            self.unsynced = 0;
+        }
         Ok(())
     }
 
@@ -656,7 +752,14 @@ impl Db {
                     {
                         continue;
                     }
-                    r => r?,
+                    // With no links the names stand as the failure left
+                    // them until the next open, which makes each a new
+                    // entry with nothing beside it (`vault::renew_entry`).
+                    r => {
+                        if let vault::Linked::NoLinks(e) = r? {
+                            return Err(e);
+                        }
+                    }
                 }
                 made += 1;
             }

@@ -12,12 +12,18 @@
 //! a schedule has two chances in a seed; the checks name the store.
 //!
 //! The answers are held to the model through the writer, through fresh and
-//! claimed handles, by count, and by a raw scan of the whole store, whose
+//! claimed handles, at their latest and at their snapshots, by count, and
+//! by a raw scan of the whole store, whose
 //! keys must come in order with each key's values together; and the whole
 //! store a page at a time (`Reader::scan_page`), every page but the last
 //! handing over its limit of keys that hold a value, wherever the deletes
 //! stand -- a range whose pages never met a deleted key's record unsealed,
-//! in a piece, and in a partition under its delete fails. A failure
+//! in a piece, and in a partition under its delete fails. Beside them, by a
+//! generator of its own (`Beside`), a seed holds a cursor open across the
+//! steps after it, whose every value is of the state it was made at, and a
+//! handle that reads the staged batch (`Isolation::Dirty`); applies and
+//! aborts transactions whose own reads are held to the model with their
+//! writes over it; and opens checkpoints of `z` and scans them. A failure
 //! names its seed, the step it was found at and the configuration, and one
 //! seed is rerun alone:
 //!
@@ -47,6 +53,10 @@
 //! - `ZFUZZ_FROM`, `ZFUZZ_TO`: the seeds, half open. The default is a few
 //!   seeds that run in seconds.
 //! - `ZFUZZ_SEEDS`: a comma separated list of seeds in place of the range.
+//!   What a range has to have reached, below, is asked of one as long as
+//!   the gate's (`GATE_SEEDS`) and of no shorter one, so a failing seed runs
+//!   again alone; three counts that any few seeds reach are asked from the
+//!   default's length on.
 //! - `ZFUZZ_KEYCHECK=1`: the `z` store checks its key sections as they are
 //!   read (`KeyCheck::AtFirstRead`), where `r` checks them at its open; a
 //!   range whose reopens left no segment's checks to its reads fails, and
@@ -73,8 +83,9 @@
 //!   reruns as the same configuration and the same operations with the
 //!   cache off. Unset, no seed has the cache and the draw is not made, so a
 //!   seed's other choices are not those it makes under the three.
-//! - `ZFUZZ_OPTVARY`: set, a seed turns compaction, promotion or the
-//!   compact form's block cursor off, each with a chance of 15%; and holds its log in
+//! - `ZFUZZ_OPTVARY=1`: a seed turns compaction, promotion or the
+//!   compact form's block cursor off, each with a chance of 15%; draws the
+//!   options no other knob varies (`More`); and holds its log in
 //!   the process in a quarter of the seeds (`SyncPolicy::Explicit`,
 //!   `Cfg::hold_small`), dropped at half its reopens and closed at the
 //!   rest; and in half of those builds no frames (`Cfg::held_frames`),
@@ -110,9 +121,9 @@
 //!   answer after it; and by a commit of a batch with a write the store
 //!   refuses for its size. The model takes none of a dropped batch, and
 //!   the stores are read against it there through the writers and the
-//!   handles. Not in a seed whose handles write, whose shared table
-//!   stages nothing, nor in one whose `z` overwrites puts in place, whose
-//!   batch cannot be dropped. Under `ZFUZZ_CIPHER` as under any other
+//!   handles, a batch that overwrote a committed value in place among
+//!   them. Not in a seed whose handles write, whose shared table
+//!   stages nothing. Under `ZFUZZ_CIPHER` as under any other
 //!   mode. A range in which no batch was dropped out of a table, or one
 //!   of the three ways never came, fails. And at some steps, by a
 //!   generator of its own, a step of the segment work fails on both
@@ -154,9 +165,6 @@
 //!   `ZFUZZ_CIPHER` the files there are the store's envelopes, a crash a
 //!   store whose memory files are gone and whose data file holds what a
 //!   manifest listed and what its dead threads were writing.
-//! - `ZFUZZ_RECYCLE=1`: both stores write their log's files again in
-//!   place (`Options::recycle_wal`), so a log behind which its last life's
-//!   records lie is replayed after every crash; a flag and not a draw.
 //! - `ZFUZZ_CIPHERCACHE=n`, with `ZFUZZ_CIPHER`: the `z` store's cache of
 //!   plaintext is `n` bytes (`StoreCipher::cache_bytes`), which for a small
 //!   `n` is a store that does not fit it.
@@ -243,10 +251,7 @@
 //!   batch. The summary counts the cuts, those laid torn and those that
 //!   lost a commit, and a range of the gate's length with none of one of
 //!   them fails. No draw of the seed's own moves.
-//! - `ZFUZZ_NOPUT`, `ZFUZZ_NOBURST`: set, no puts, or no ordered bursts.
-//! - `ZFUZZ_SEEDKEY=1`: the store's first write is a key of its own, and
-//!   one goes ahead of every write of the empty key, so that no write of
-//!   the empty key is the first of its memtable.
+//! - `ZFUZZ_NOPUT=1`, `ZFUZZ_NOBURST=1`: no puts, or no ordered bursts.
 //! - `ZFUZZ_VERBOSE=1`: print each seed's configuration, and at its end a
 //!   hash of its record's writes and events, which the draws alone decide,
 //!   so that two builds' streams are compared seed by seed.
@@ -257,8 +262,7 @@
 //!   caught at the step it does and not at the next full check; a
 //!   mismatch names the first key that differs and the writer's every
 //!   source for it (`Reader::debug_key`).
-//! - `ZFUZZ_OPS` (4000), `ZFUZZ_SNAPS=1`: the writer's steps in
-//!   `concurrent_range`, and whether its readers claim snapshots.
+//! - `ZFUZZ_OPS` (4000): the writer's steps in `concurrent_range`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -273,12 +277,206 @@ mod cutfs;
 /// The seeds a run with no range takes: few, because the test lives in the gate.
 const DEFAULT_SEEDS: u64 = 4;
 
+/// The seeds of each of the gate's ranges under a switch, from which a
+/// range is held to having reached what it is a test of: a failing seed run
+/// again alone is held to its own checks.
+const GATE_SEEDS: usize = 24;
+
+/// What a switch takes.
+enum Takes {
+    /// `1`, or `0` or nothing for off.
+    Flag,
+    Number,
+    /// Numbers up to this one, a comma between two, one at least.
+    Numbers(u64),
+    Word(&'static [&'static str]),
+    /// A key in hex, the empty one included.
+    Hex,
+}
+
+/// Every switch of this file.
+const SWITCHES: &[(&str, Takes)] = &[
+    ("ZFUZZ_AUTOCACHE", Takes::Flag),
+    ("ZFUZZ_CACHE", Takes::Word(&["1", "all", "off"])),
+    ("ZFUZZ_CENSUS", Takes::Flag),
+    ("ZFUZZ_CIPHER", Takes::Flag),
+    ("ZFUZZ_CIPHERCACHE", Takes::Number),
+    ("ZFUZZ_CONVERT", Takes::Flag),
+    ("ZFUZZ_FORMSOFF", Takes::Flag),
+    ("ZFUZZ_FOUND", Takes::Flag),
+    ("ZFUZZ_FROM", Takes::Number),
+    ("ZFUZZ_HEADSFLIP", Takes::Flag),
+    ("ZFUZZ_HISTORY", Takes::Hex),
+    ("ZFUZZ_KEEPONE", Takes::Flag),
+    ("ZFUZZ_KEYCHECK", Takes::Flag),
+    ("ZFUZZ_MERGEPAR", Takes::Number),
+    ("ZFUZZ_NOBURST", Takes::Flag),
+    ("ZFUZZ_NOPUT", Takes::Flag),
+    ("ZFUZZ_ONEFILE", Takes::Flag),
+    ("ZFUZZ_OPS", Takes::Number),
+    ("ZFUZZ_OPTVARY", Takes::Flag),
+    ("ZFUZZ_PIN_CFG", Takes::Number),
+    ("ZFUZZ_POWER", Takes::Word(&["0", "1"])),
+    ("ZFUZZ_ROLLBACK", Takes::Flag),
+    ("ZFUZZ_SCANEVERY", Takes::Flag),
+    ("ZFUZZ_SEEDS", Takes::Numbers(u64::MAX)),
+    ("ZFUZZ_SETTLEBUILDS", Takes::Flag),
+    ("ZFUZZ_SETTLELATE", Takes::Flag),
+    ("ZFUZZ_SHAPES", Takes::Numbers(KEY_SHAPES as u64 - 1)),
+    ("ZFUZZ_SHARE", Takes::Word(&["1", "all"])),
+    ("ZFUZZ_SPARSE", Takes::Flag),
+    ("ZFUZZ_STRIDE", Takes::Flag),
+    ("ZFUZZ_SYNCVARY", Takes::Flag),
+    ("ZFUZZ_TO", Takes::Number),
+    ("ZFUZZ_TRACE", Takes::Flag),
+    ("ZFUZZ_VERBOSE", Takes::Flag),
+    ("ZFUZZ_ZPAGES", Takes::Flag),
+];
+
+/// The numbers of a list, or none where a part of it is not one.
+fn numbers(v: &str) -> Option<Vec<u64>> {
+    v.split(',').map(|x| x.trim().parse().ok()).collect()
+}
+
+/// Why a switch set so is refused: a range that ran without what it was
+/// asked for would be green and say nothing.
+fn refused(name: &str, v: &str) -> Option<String> {
+    let Some((_, takes)) = SWITCHES.iter().find(|(n, _)| *n == name) else {
+        return Some(format!("{name}: no switch of the fuzz"));
+    };
+    let (ok, want) = match takes {
+        Takes::Flag => (matches!(v, "" | "0" | "1"), "1 or 0".into()),
+        Takes::Number => (v.parse::<u64>().is_ok(), "a number".into()),
+        Takes::Numbers(most) => (
+            numbers(v).is_some_and(|l| l.iter().all(|n| n <= most)),
+            format!("numbers up to {most}, a comma between two"),
+        ),
+        Takes::Word(of) => (of.contains(&v), of.join(" or ")),
+        Takes::Hex => (unhex(v).is_some(), "a key in hex".into()),
+    };
+    (!ok).then(|| format!("{name}={v}: it takes {want}"))
+}
+
+/// A switch's value where it is set, one its row takes: every range asks
+/// `known_switches` first.
+fn switch(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 fn env_u64(name: &str) -> Option<u64> {
-    std::env::var(name).ok().and_then(|v| v.parse().ok())
+    switch(name).map(|v| v.parse().expect("a number"))
 }
 
 fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| v == "1")
+    switch(name).as_deref() == Some("1")
+}
+
+/// Refuses a range whose environment names a switch this file has not, or
+/// gives one a value it does not take.
+fn known_switches() {
+    let why: Vec<String> = std::env::vars_os()
+        .filter_map(|(n, v)| Some((n.into_string().ok()?, v)))
+        .filter(|(n, _)| n.starts_with("ZFUZZ_"))
+        .filter_map(|(n, v)| refused(&n, &v.to_string_lossy()))
+        .collect();
+    assert!(why.is_empty(), "{}", why.join("\n"));
+}
+
+#[test]
+fn a_switch_takes_what_its_row_says_and_nothing_else() {
+    let takes = [
+        ("CIPHER", "1"),
+        ("CIPHER", "0"),
+        ("OPTVARY", ""),
+        ("FROM", "7"),
+        ("SEEDS", "3, 4"),
+        ("SHAPES", "0,9"),
+        ("CACHE", "off"),
+        ("SHARE", "all"),
+        ("POWER", "0"),
+        ("HISTORY", ""),
+        ("HISTORY", "00ff"),
+    ];
+    for (n, v) in takes {
+        assert_eq!(refused(&format!("ZFUZZ_{n}"), v), None);
+    }
+    let not = [
+        ("CIPHERS", "1"),
+        ("CIPHER", "true"),
+        ("OPTVARY", "2"),
+        ("FROM", "x"),
+        ("FROM", ""),
+        ("SEEDS", "abc"),
+        ("SEEDS", ""),
+        ("SEEDS", "3,x"),
+        ("SHAPES", "10"),
+        ("CACHE", "al"),
+        ("SHARE", "al"),
+        ("POWER", "off"),
+        ("HISTORY", "0g"),
+    ];
+    for (n, v) in not {
+        let why = refused(&format!("ZFUZZ_{n}"), v).unwrap_or_else(|| panic!("{n}={v} is taken"));
+        assert!(why.contains(n), "{why}");
+    }
+}
+
+/// A row nobody reads would be a switch taken and not followed, and a read
+/// past `switch` one no row holds.
+#[test]
+fn every_switch_is_read_and_read_through_its_row() {
+    let text = include_str!("fuzz.rs");
+    for (n, takes) in SWITCHES {
+        let by = |f: &str| text.contains(&format!("{f}(\"{n}\")"));
+        let read = match takes {
+            Takes::Flag => by("env_flag"),
+            Takes::Number => by("env_u64"),
+            _ => by("switch") && !by("env_flag") && !by("env_u64"),
+        };
+        assert!(read, "{n} is not read as its row has it");
+    }
+    assert_eq!(text.matches(concat!("env::", "var(\"")).count(), 0);
+}
+
+/// A generator of a seed's own is made from the seed and a number no other
+/// is made from: two of one number draw the same, and some pairs of what
+/// the two choose never come up.
+#[test]
+fn no_two_of_a_seeds_generators_are_one() {
+    let text = include_str!("fuzz.rs");
+    let mut of: Vec<&str> = text
+        .split(" ^ 0x")
+        .skip(1)
+        .filter_map(|t| t.split([')', ',', ';']).next())
+        .filter(|t| t.contains('_'))
+        .collect();
+    let all = of.len();
+    assert!(all >= 12, "premise: the generators' numbers: {of:?}");
+    of.sort_unstable();
+    of.dedup();
+    assert_eq!(of.len(), all, "a number twice, of {of:?}");
+}
+
+/// The ranges themselves refuse, each as a run of its own.
+#[test]
+fn a_range_with_a_switch_it_does_not_take_is_red() {
+    for range in ["fuzz_range", "concurrent_range"] {
+        for (n, v, why) in [
+            ("ZFUZZ_CIPHERS", "1", "no switch of the fuzz"),
+            ("ZFUZZ_CACHE", "al", "it takes 1 or all or off"),
+            ("ZFUZZ_TO", "0", "no seed"),
+        ] {
+            let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+            for (set, _) in SWITCHES {
+                run.env_remove(set);
+            }
+            let out = run.args([range, "--exact"]).env(n, v).output().unwrap();
+            let said = [out.stdout, out.stderr].concat();
+            let said = String::from_utf8_lossy(&said);
+            assert!(!out.status.success(), "{range} with {n}={v} is green");
+            assert!(said.contains(why), "{range}, {n}={v}: {said}");
+        }
+    }
 }
 
 /// Whether the `z` store is kept in one file (`ZFUZZ_ONEFILE`).
@@ -302,9 +500,9 @@ fn found_on() -> bool {
 /// `ZFUZZ_SHARE`: 0 unset, 1 where the seed's own draws hold its log with
 /// no frames, 2 with every seed made to.
 fn share_mode() -> u8 {
-    match std::env::var("ZFUZZ_SHARE").as_deref() {
-        Ok("1") => 1,
-        Ok("all") => 2,
+    match switch("ZFUZZ_SHARE").as_deref() {
+        Some("1") => 1,
+        Some("all") => 2,
         _ => 0,
     }
 }
@@ -510,6 +708,72 @@ struct Cfg {
     merge_cut: Option<usize>,
     /// Under `ZFUZZ_STRIDE`, the stride form's steer; `None` without it.
     stride: Option<StrideSteer>,
+    /// The options no other knob varies.
+    more: More,
+}
+
+/// Options drawn under `ZFUZZ_OPTVARY` by a generator of their own, each at
+/// the engine's default in most seeds and in every seed without the knob.
+/// The ones a knob of its own sets for every seed (`ZFUZZ_KEEPONE`,
+/// `ZFUZZ_AUTOCACHE`, `ZFUZZ_MERGEPAR`, `ZFUZZ_FORMSOFF`,
+/// `ZFUZZ_SETTLEBUILDS`, `ZFUZZ_SETTLELATE`) are as the knob says there.
+#[derive(Clone, Debug, Default)]
+struct More {
+    keep_one: bool,
+    auto_cache: bool,
+    merge_par: Option<usize>,
+    /// The log's retired files removed, where the engine writes them again
+    /// (`Options::recycle_wal`).
+    no_recycle: bool,
+    forms_off: bool,
+    /// The commits' forms under a small cache, or left to the scans.
+    settle_builds: bool,
+    settle_late: bool,
+    /// `Options::memory_budget`.
+    budget: Option<u64>,
+    /// `Options::background_io` at `Low`.
+    low_io: bool,
+    /// `Options::seal_sync_every`.
+    sync_every: usize,
+    /// `Options::read_advice` other than the adaptive one.
+    advice: Option<supdb::ReadAdvice>,
+    /// `Options::scan_readahead_bytes`.
+    readahead: Option<usize>,
+    /// `SegmentOptions::parallel_index` off, `compact_records` off, and
+    /// the block's target size.
+    serial_index: bool,
+    full_records: bool,
+    block: Option<usize>,
+    /// `KeyCheck::Never`, on both stores.
+    unchecked: bool,
+}
+
+impl More {
+    fn pick(r: &mut Rng) -> More {
+        More {
+            keep_one: r.chance(15),
+            auto_cache: r.chance(15),
+            merge_par: r.chance(25).then(|| 1 + r.below(4)),
+            no_recycle: r.chance(25),
+            forms_off: r.chance(15),
+            settle_builds: r.chance(15),
+            settle_late: r.chance(15),
+            // From the least a store takes up (`Options::memory_budget`).
+            budget: r
+                .chance(25)
+                .then(|| [16 << 20, 64 << 20, 1 << 30][r.below(3)]),
+            low_io: r.chance(15),
+            sync_every: if r.chance(15) { 4 << 10 } else { 0 },
+            advice: r
+                .chance(25)
+                .then(|| [supdb::ReadAdvice::Normal, supdb::ReadAdvice::Random][r.below(2)]),
+            readahead: r.chance(15).then(|| [0, 4 << 10][r.below(2)]),
+            serial_index: r.chance(25),
+            full_records: r.chance(15),
+            block: r.chance(25).then(|| [512, 4 << 10][r.below(2)]),
+            unchecked: r.chance(15),
+        }
+    }
 }
 
 /// Whether the stride form is forced on the `z` store and the seed steered
@@ -738,8 +1002,7 @@ impl StrideSteer {
     }
 
     /// A step's writes to `k`: a put of one value, or at the seed's rates a
-    /// delete, a run of values, or one value appended. Under `ZFUZZ_NOPUT`
-    /// the put is an append.
+    /// delete, a run of values, or one value appended.
     fn ops(&self, rng: &mut Rng, k: &[u8]) -> Vec<Op> {
         let r = rng.below(1000);
         let k = k.to_vec();
@@ -749,8 +1012,7 @@ impl StrideSteer {
             (0..2 + rng.below(3))
                 .map(|_| Op::Append(k.clone(), self.value(rng)))
                 .collect()
-        } else if r < self.delete + self.multi + self.append || std::env::var("ZFUZZ_NOPUT").is_ok()
-        {
+        } else if r < self.delete + self.multi + self.append || env_flag("ZFUZZ_NOPUT") {
             vec![Op::Append(k, self.value(rng))]
         } else {
             vec![Op::Put(k, self.value(rng))]
@@ -770,6 +1032,7 @@ fn make(op: &Op, d: &mut Db) {
 /// One write, staged for the model, made to both stores and noted in the
 /// seed's record.
 fn write(op: Op, staged: &mut Vec<Op>, z: &mut Db, r: &mut Db) {
+    power_beside_shared(z, r);
     make(&op, z);
     make(&op, r);
     note(Rec::Write {
@@ -787,15 +1050,15 @@ fn cache_asked(rng: &mut Rng, want_cache: bool) -> bool {
         return false;
     }
     let drawn = rng.chance(20);
-    match std::env::var("ZFUZZ_CACHE").as_deref() {
-        Ok("all") => true,
-        Ok("off") => false,
+    match switch("ZFUZZ_CACHE").as_deref() {
+        Some("all") => true,
+        Some("off") => false,
         _ => drawn,
     }
 }
 
 fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
-    let vary = std::env::var("ZFUZZ_OPTVARY").is_ok();
+    let vary = env_flag("ZFUZZ_OPTVARY");
     let mut side = Rng::new(rng.0 ^ 0x9017_7A27_0000_0001);
     // The third is the draw `zpages_scan_admit` took, kept so that the
     // draws after it stand.
@@ -843,8 +1106,13 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
     let _ = side.chance(25);
     let settle_quiet = side.chance(25);
     let (cut_low, cut_pick) = (side.chance(50), side.below(4));
-    // A generator of its own, as `side` is, so that the switch moves none
-    // of the draws below.
+    // Generators of their own, as `side` is, so that neither switch moves
+    // any of the draws below.
+    let more = if vary {
+        More::pick(&mut Rng::new(rng.0 ^ 0x5791_DE57_0000_0004))
+    } else {
+        More::default()
+    };
     let stride =
         stride_on().then(|| StrideSteer::pick(&mut Rng::new(rng.0 ^ 0x5791_DE57_0000_0002)));
     Cfg {
@@ -887,29 +1155,29 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
         ops: 600 + rng.below(1800),
         keys: 40 + rng.below(500),
         big: rng.chance(25),
-        compact: !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15)),
-        promote: !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15)),
+        compact: !(env_flag("ZFUZZ_OPTVARY") && rng.chance(15)),
+        promote: !(env_flag("ZFUZZ_OPTVARY") && rng.chance(15)),
         raw_tails: {
             // The draws the checked views, the memo asked first and the
             // block's one cursor took (`Options::zpages_trusted_views`,
             // `Options::zpages_memo_first`, `Options::zpages_block_cursor`,
             // gone), kept so that no seed's draws after them move.
-            let _ = !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15));
-            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15);
-            let _ = !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15));
+            let _ = !(env_flag("ZFUZZ_OPTVARY") && rng.chance(15));
+            let _ = env_flag("ZFUZZ_OPTVARY") && rng.chance(15);
+            let _ = !(env_flag("ZFUZZ_OPTVARY") && rng.chance(15));
             // The draws the compressed record coding, the fence's tree and
             // the memo's victim hint took (`Options::zpages_record_coding`,
             // `Options::zpages_fence_tree`, `Options::zpages_memo_ahead`,
             // gone), kept so that no seed's draws after them move.
-            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
-            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
-            let _ = !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15));
+            let _ = env_flag("ZFUZZ_OPTVARY") && rng.chance(25);
+            let _ = env_flag("ZFUZZ_OPTVARY") && rng.chance(25);
+            let _ = !(env_flag("ZFUZZ_OPTVARY") && rng.chance(15));
             // The draws the start cache and the stored-whole form took
             // (`Options::scan_start_cache`, `Options::zpages_store_all`,
             // gone), kept so that no seed's draws after them move.
-            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
-            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
-            std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25)
+            let _ = env_flag("ZFUZZ_OPTVARY") && rng.chance(25);
+            let _ = env_flag("ZFUZZ_OPTVARY") && rng.chance(25);
+            env_flag("ZFUZZ_OPTVARY") && rng.chance(25)
         },
         point_part: !(vary && part_off),
         point_keys: !(vary && keys_off),
@@ -931,6 +1199,7 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
         flush_partitions: !(vary && Rng::new(rng.0 ^ 0x5791_DE57_0000_0003).chance(25)),
         merge_cut: (vary && cut_low).then(|| [300, 2 << 10, 16 << 10, 40 << 10][cut_pick]),
         stride,
+        more,
     }
 }
 
@@ -977,17 +1246,38 @@ fn opts(c: &Cfg) -> Options {
     if env_flag("ZFUZZ_CENSUS") {
         o.zpages = supdb::ZPages::Off;
     }
-    if env_flag("ZFUZZ_KEEPONE") {
+    let m = &c.more;
+    if env_flag("ZFUZZ_KEEPONE") || m.keep_one {
         o.upkeep_keep_bytes = 1;
     }
-    if env_flag("ZFUZZ_AUTOCACHE") {
+    if env_flag("ZFUZZ_AUTOCACHE") || m.auto_cache {
         o.scan_cache_auto_bytes = 64 << 10;
     }
-    if let Some(n) = env_u64("ZFUZZ_MERGEPAR") {
-        o.merge_parallel = n as usize;
+    if let Some(n) = env_u64("ZFUZZ_MERGEPAR")
+        .map(|n| n as usize)
+        .or(m.merge_par)
+    {
+        o.merge_parallel = n;
     }
-    if env_flag("ZFUZZ_RECYCLE") {
-        o.recycle_wal = true;
+    o.recycle_wal = !m.no_recycle;
+    o.memory_budget = m.budget;
+    if m.low_io {
+        o.background_io = supdb::BackgroundIo::Low;
+    }
+    o.seal_sync_every = m.sync_every;
+    if let Some(a) = m.advice {
+        o.read_advice = a;
+    }
+    if let Some(n) = m.readahead {
+        o.scan_readahead_bytes = n;
+    }
+    o.segment.parallel_index = !m.serial_index;
+    o.segment.compact_records = !m.full_records;
+    if let Some(n) = m.block {
+        o.segment.block_size = n;
+    }
+    if m.unchecked {
+        o.key_check = supdb::KeyCheck::Never;
     }
     if found_on() {
         o.found_log_bytes = usize::MAX;
@@ -1027,8 +1317,8 @@ fn opts_z(c: &Cfg) -> Options {
     // backlog bound and the scans, the shape before a commit near reads
     // filed its own and built the blocks it filed into
     // (`Options::forms_settle_every`, `forms_settle_builds`), so the arm
-    // that keeps it is read against the raw store too. Set, not drawn.
-    if env_flag("ZFUZZ_SETTLELATE") {
+    // that keeps it is read against the raw store too.
+    if env_flag("ZFUZZ_SETTLELATE") || c.more.settle_late {
         o.forms_settle_every = false;
         o.forms_settle_builds = false;
     }
@@ -1036,9 +1326,8 @@ fn opts_z(c: &Cfg) -> Options {
     // and builds the blocks it filed into that held no form
     // (`Options::forms_settle_every`, `forms_settle_builds`), under a
     // budget small enough to shed, so the forms the commits build, the
-    // patches on them and the sheds are read against the raw store. Set,
-    // not drawn: every seed's stream stays as it was.
-    if env_flag("ZFUZZ_SETTLEBUILDS") {
+    // patches on them and the sheds are read against the raw store.
+    if env_flag("ZFUZZ_SETTLEBUILDS") || c.more.settle_builds {
         o.forms_settle_every = true;
         o.forms_settle_builds = true;
         if c.cache {
@@ -1054,8 +1343,8 @@ fn opts_z(c: &Cfg) -> Options {
     // is read against the raw store; and a writer whose forms are off
     // takes them back at the commit that makes three writes in a row with
     // no scan between (`Options::scan_forms_off_stale_writes`), the exit a
-    // commit makes. A flag and not a draw.
-    if env_flag("ZFUZZ_FORMSOFF") {
+    // commit makes.
+    if env_flag("ZFUZZ_FORMSOFF") || (c.more.forms_off && zpages_forced()) {
         o.scan_forms_off_unreused = true;
         o.scan_forms_off_window = 3;
         o.scan_forms_off_flip = true;
@@ -1145,13 +1434,16 @@ fn count_tailed(st: &mut Stats, db: &Db, dir: &std::path::Path) {
         .unwrap_or(0);
 }
 
+/// The shapes a key of a pool is drawn in.
+const KEY_SHAPES: usize = 10;
+
 fn key_pool(rng: &mut Rng, n: usize) -> Vec<Vec<u8>> {
     let mut set: BTreeSet<Vec<u8>> = BTreeSet::new();
     let shapes = 1 + rng.below(3);
-    let allowed: Vec<usize> = std::env::var("ZFUZZ_SHAPES")
-        .ok()
-        .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
-        .unwrap_or_else(|| (0..10).collect());
+    let allowed: Vec<usize> = switch("ZFUZZ_SHAPES")
+        .and_then(|v| numbers(&v))
+        .map(|l| l.into_iter().map(|n| n as usize).collect())
+        .unwrap_or_else(|| (0..KEY_SHAPES).collect());
     let chosen: Vec<usize> = (0..shapes)
         .map(|_| allowed[rng.below(allowed.len())])
         .collect();
@@ -1356,7 +1648,7 @@ fn counts_of(d: &Db) -> [u64; 10] {
 /// Whether a seed's crashes are power cuts through the tests' file layer
 /// (`tests/cutfs`): on Linux, unless `ZFUZZ_POWER=0`.
 fn power_on() -> bool {
-    cfg!(target_os = "linux") && std::env::var("ZFUZZ_POWER").as_deref() != Ok("0")
+    cfg!(target_os = "linux") && switch("ZFUZZ_POWER").as_deref() != Some("0")
 }
 
 /// The steps of the file layer past an arming at which a cut may come,
@@ -1391,6 +1683,9 @@ struct Power {
     /// And whose log has frames, which a drop keeps: the first reopen is a
     /// drop over commits held.
     owes_drop: bool,
+    /// Whether a write of the staged batch was made while a store's live
+    /// table was shared (`power_beside_shared`).
+    beside_shared: bool,
     rng: Rng,
 }
 
@@ -1417,6 +1712,7 @@ fn power_begin(roots: &[&std::path::Path], cfg: &Cfg, seed: u64) {
         drop_drawn: false,
         held: sync == SyncPolicy::Explicit,
         owes_drop: held_with_frames(cfg),
+        beside_shared: false,
         rng: Rng::new(seed ^ 0x5AA2_E0D3_0000_0005),
     };
     POWER.with_borrow_mut(|x| *x = Some(p));
@@ -1497,6 +1793,47 @@ fn power_mark(model: &Model) {
     let _ = model;
 }
 
+/// The staged batch, committed, taken into the model. Where a write of it
+/// may have gone into a shared live table (`power_beside_shared`), the model
+/// after each of its writes is a state a cut may leave: the write landed as
+/// it was made, and a table frozen in the middle of the batch is sealed with
+/// the part of it that it holds.
+fn land(model: &mut Model, staged: &mut Vec<Op>) {
+    #[cfg(target_os = "linux")]
+    let split = POWER.with_borrow_mut(|x| {
+        x.as_mut()
+            .is_some_and(|p| std::mem::take(&mut p.beside_shared))
+    });
+    for op in staged.drain(..) {
+        apply(model, &op);
+        #[cfg(target_os = "linux")]
+        if split {
+            POWER.with_borrow_mut(|x| {
+                let hist = &mut x.as_mut().expect("asked above").hist;
+                if hist.last() != Some(model) {
+                    hist.push(model.clone());
+                }
+            });
+        }
+    }
+}
+
+/// Writes of the batch are about to be made on both stores: noted where
+/// either's live table is shared, whose writes land as they are made
+/// (`land`).
+fn power_beside_shared(z: &Db, r: &Db) {
+    #[cfg(target_os = "linux")]
+    if z.live_shared() || r.live_shared() {
+        POWER.with_borrow_mut(|x| {
+            if let Some(p) = x.as_mut() {
+                p.beside_shared = true;
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (z, r);
+}
+
 /// A commit both stores made by the plain path, which the policy counts
 /// alike in each (`Power::every`): as `power_mark`, and under `EveryN(n)`
 /// the floor moved to the commit n - 1 before it, once n stand in a run.
@@ -1541,6 +1878,25 @@ fn power_promise(model: &Model) {
             if !p.s.taken() {
                 p.floor = p.hist.len() - 1;
             }
+        }
+    });
+    #[cfg(not(target_os = "linux"))]
+    let _ = model;
+}
+
+/// Both stores taken back to `model`, a state they held before, by a
+/// failure answered and a reopen that no cut came before: the states after
+/// it are none a cut from here on may leave.
+fn power_back(model: &Model) {
+    #[cfg(target_os = "linux")]
+    POWER.with_borrow_mut(|x| {
+        if let Some(p) = x.as_mut() {
+            if !p.s.taken() {
+                let at = p.hist.iter().rposition(|m| m == model);
+                p.hist.truncate(at.expect("a state the stores held") + 1);
+                p.floor = p.floor.min(p.hist.len() - 1);
+            }
+            p.recent.clear();
         }
     });
     #[cfg(not(target_os = "linux"))]
@@ -1801,6 +2157,7 @@ fn cond_write(
         return Ok(());
     }
     // The writer's and a transaction's see the staged batch.
+    power_beside_shared(z, r);
     let mut dirty = model.clone();
     for op in staged.iter() {
         apply(&mut dirty, op);
@@ -1862,9 +2219,7 @@ fn cond_write(
         });
         staged.push(op);
     }
-    for op in staged.drain(..) {
-        apply(model, &op);
-    }
+    land(model, staged);
     power_mark(model);
     note_commit("transaction", z, r);
     Ok(())
@@ -1998,7 +2353,9 @@ fn handle_rmw(d: &mut Db, h: &Reader, k: &[u8], v: &[u8]) -> supdb::Result<Vec<V
 /// ways, and counted in `rolled` (`Stats::rolled`). The model takes
 /// nothing, except where a commit made to fail answered `Ok` on a store
 /// whose batch went past the log: then the store that failed stages the
-/// batch again and commits it, and the model takes it.
+/// batch again and commits it, and the model takes it. Whether the batch
+/// dropped was of a run of ordered ingest made for it, and not the staged
+/// one.
 fn drop_batch(
     rng: &mut Rng,
     (z, r): (&mut Db, &mut Db),
@@ -2006,10 +2363,11 @@ fn drop_batch(
     staged: &mut Vec<Op>,
     rolled: &mut [u64; 5],
     always: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let dropped = |z: &Db, r: &Db| z.seal_waits().batches_dropped + r.seal_waits().batches_dropped;
     let was = dropped(z, r);
-    match rng.below(if always { 4 } else { 3 }) {
+    let way = rng.below(if always { 4 } else { 3 });
+    match way {
         0 => {
             z.rollback().map_err(|e| format!("rollback z: {e}"))?;
             r.rollback().map_err(|e| format!("rollback r: {e}"))?;
@@ -2085,9 +2443,7 @@ fn drop_batch(
                 }
             }
             if ok[0] || ok[1] {
-                for op in staged.drain(..) {
-                    apply(model, &op);
-                }
+                land(model, staged);
                 power_mark(model);
                 note_commit("commit", z, r);
             } else {
@@ -2169,14 +2525,25 @@ fn drop_batch(
         }
         _ => {
             let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
-            let which = rng.below(3);
+            let which = rng.below(4);
             for d in [&mut *z, &mut *r] {
-                match which {
-                    0 => d.append(&long, b"x"),
-                    1 => d.put(&long, b"x"),
-                    _ => d.delete(&long),
-                }
-                match d.commit() {
+                let answer = match which {
+                    3 => {
+                        let mut tx = d.begin();
+                        tx.append(b"", b"x");
+                        tx.put(&long, b"x");
+                        tx.commit()
+                    }
+                    _ => {
+                        match which {
+                            0 => d.append(&long, b"x"),
+                            1 => d.put(&long, b"x"),
+                            _ => d.delete(&long),
+                        }
+                        d.commit()
+                    }
+                };
+                match answer {
                     Err(e) if e.kind() == supdb::ErrorKind::Refused => {}
                     other => {
                         return Err(format!(
@@ -2194,7 +2561,7 @@ fn drop_batch(
         }
     }
     rolled[3] += dropped(z, r) - was;
-    Ok(())
+    Ok(way == 3)
 }
 
 /// Both stores' commits, and the staged writes taken into the model.
@@ -2305,9 +2672,9 @@ struct SealStep {
     batch: [Op; 2],
 }
 
-/// One step of the segment work failed on `z` and on `r`, of a kind drawn,
-/// over a batch of its own committed after a flush, and answered as
-/// `SEAL_STEPS` says that kind is. Then a sync, so that what a policy left
+/// One step of the segment work failed on `z` and on `r`, of a kind drawn
+/// (of a seal's alone, where `of_seal`), over a batch of its own committed
+/// after a flush, and answered as `SEAL_STEPS` says that kind is. Then a sync, so that what a policy left
 /// unsynced is the log's before the stores are dropped. Where the held log
 /// builds no frames (`frames` false) a sync is a flush and a drop keeps
 /// what a drain covered alone: a store whose seal's step failed holds what
@@ -2330,8 +2697,14 @@ fn seal_step(
     staged: &mut Vec<Op>,
     pool: &[Vec<u8>],
     frames: bool,
+    of_seal: bool,
 ) -> Result<SealStep, String> {
-    let kind = rng.below(SEAL_STEPS.len());
+    let kind = loop {
+        let kind = rng.below(SEAL_STEPS.len());
+        if !of_seal || SEAL_STEPS[kind].by_seal {
+            break kind;
+        }
+    };
     let row = &SEAL_STEPS[kind];
     let words = format!("a test failed this {}", row.step);
     // What is staged committed, and a flush: the point every store holds
@@ -2341,6 +2714,7 @@ fn seal_step(
         .map_err(|e| format!("flush z ahead of a seal step: {e}"))?;
     r.flush()
         .map_err(|e| format!("flush r ahead of a seal step: {e}"))?;
+    power_promise(model);
     let durable = model.clone();
     // Nothing older than the batch is in flight when the failure is armed:
     // the flush ahead can return with its own seal still landing, under a
@@ -2562,6 +2936,7 @@ fn seal_step(
             ));
         }
         *model = durable.clone();
+        power_back(model);
     }
     // With no frames, a store whose slot's fdatasync failed holds the
     // batch only where the slot that failed covers it.
@@ -2606,9 +2981,7 @@ fn commit_both(
     z.commit().map_err(|e| format!("commit z: {e}"))?;
     r.commit().map_err(|e| format!("commit r: {e}"))?;
     let empty = staged.is_empty();
-    for op in staged.drain(..) {
-        apply(model, &op);
-    }
+    land(model, staged);
     power_commit(model, empty);
     note_commit("commit", z, r);
     Ok(())
@@ -3164,8 +3537,193 @@ fn page_all(r: &Reader, page: usize) -> (Model, Vec<String>) {
     (m, faults)
 }
 
-/// The paged walk of `paged_check` beside the model, for `src` named
-/// `name`: the pages' answers against the model's live keys, and where the
+/// The keys some scans of a source begin and end at, drawn from `keys`, the
+/// absent ones among them, and the pages' size.
+struct Ends<'a> {
+    page: usize,
+    keys: &'a [Vec<u8>],
+    rng: &'a mut Rng,
+}
+
+/// `src`, named `name`, walked a page at a time and by scans with a start,
+/// an end, a prefix and a limit, each drawn (`Ends`), and whole with other calls
+/// made inside it, against `want`, the live keys it is to answer.
+fn paged_against(name: &str, src: &Reader, want: &Model, ends: &mut Ends, fails: &mut Vec<String>) {
+    let page = ends.page;
+    let (got, faults) = page_all(src, page);
+    for x in faults {
+        fail(fails, format!("{name} paged by {page}: {x}"));
+    }
+    if got != *want {
+        explain_scan(&format!("{name} pages of {page}"), src, &got, want);
+        fail(
+            fails,
+            format!(
+                "{name} paged by {page} differs from the model: {}",
+                model_diff(&got, want)
+            ),
+        );
+    }
+    for _ in 0..2 {
+        let mut key = || ends.keys[ends.rng.below(ends.keys.len())].clone();
+        let (from, to, mut prefix) = (key(), key(), key());
+        prefix.truncate(ends.rng.below(prefix.len() + 1));
+        let limit = [usize::MAX, 1 + ends.rng.below(20)][ends.rng.below(2)];
+        for what in ["a start", "a range", "a prefix"] {
+            let within = |k: &[u8]| match what {
+                "a start" => k >= &from[..],
+                "a range" => k >= &from[..] && k < &to[..],
+                _ => k.starts_with(&prefix),
+            };
+            let mut got = Model::new();
+            let f = &mut |k: &[u8], v: &[u8]| {
+                got.entry(k.to_vec()).or_default().push(v.to_vec());
+            };
+            let n = match what {
+                "a start" => src.scan(&from, limit, common::kv(f)),
+                "a range" => src.scan_range(&from, &to, limit, common::kv(f)),
+                _ => src.scan_prefix(&prefix, limit, common::kv(f)),
+            }
+            .unwrap();
+            let want: Model = want
+                .iter()
+                .filter(|(k, _)| within(k))
+                .take(limit)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if got != want || n != want.len() {
+                fail(
+                    fails,
+                    format!(
+                        "{name}: a scan by {what}, from {} to {} under {} for {limit} keys, counted {n}: {}",
+                        show(&from),
+                        show(&to),
+                        show(&prefix),
+                        model_diff(&got, &want)
+                    ),
+                );
+            }
+        }
+    }
+    // And walked with other calls of the same handle made inside its
+    // callback, each drawn (`nested`), and the walk's own answer unmoved.
+    let every = 5 + ends.rng.below(60);
+    let (mut at, mut wrong) = (0, None);
+    let mut walked: Model = BTreeMap::new();
+    let (keys, rng) = (ends.keys, &mut ends.rng);
+    let mut walk = |k: &[u8], v: &[u8]| {
+        walked.entry(k.to_vec()).or_default().push(v.to_vec());
+        at += 1;
+        if at % every == 0 && wrong.is_none() && !keys.is_empty() {
+            wrong = nested(src, want, &keys[rng.below(keys.len())], rng);
+        }
+    };
+    src.scan(b"", usize::MAX, common::kv(&mut walk)).unwrap();
+    if let Some(w) = wrong {
+        fail(
+            fails,
+            format!("{name}: {w}, made inside a scan's callback, differs from the model"),
+        );
+    }
+    if walked != *want {
+        fail(
+            fails,
+            format!(
+                "{name}: a scan with reads made in its callback differs from the model: {}",
+                model_diff(&walked, want)
+            ),
+        );
+    }
+}
+
+/// One call of a handle, drawn, made while a scan of it hands over a value:
+/// a point read, a count, a short scan, a page, a cursor or a scan of the
+/// whole store, from `key`, each of the state the scan is of, `want`; or a
+/// snapshot taken, or let go, about a point read. What differed.
+fn nested(src: &Reader, want: &Model, key: &[u8], rng: &mut Rng) -> Option<String> {
+    let read = || {
+        let mut got = Vec::new();
+        src.read_all(key, common::vf(&mut |v| got.push(v.to_vec())))
+            .unwrap();
+        got == want.get(key).cloned().unwrap_or_default()
+    };
+    let scanned = |from: &[u8], limit: usize, paged: bool| {
+        let mut got: Model = BTreeMap::new();
+        let f = &mut |k: &[u8], v: &[u8]| {
+            got.entry(k.to_vec()).or_default().push(v.to_vec());
+        };
+        if paged {
+            src.scan_page(from, limit, common::kv(f)).unwrap();
+        } else {
+            src.scan(from, limit, common::kv(f)).unwrap();
+        }
+        got.iter().eq(want.range(from.to_vec()..).take(limit))
+    };
+    let (what, same) = match rng.below(16) {
+        0..=5 => ("a point read of", read()),
+        6 => {
+            let n = want.get(key).map_or(0, |v| v.len() as u64);
+            ("a count of", src.count(key).unwrap() == n)
+        }
+        7..=10 => ("a scan of three from", scanned(key, 3, false)),
+        11 => ("a page of two from", scanned(key, 2, true)),
+        12 | 13 => {
+            let mut c = src.cursor(key, 3);
+            let mut got: Model = BTreeMap::new();
+            while let Some((k, v)) = c.next_value().unwrap() {
+                got.entry(k.to_vec()).or_default().push(v.to_vec());
+            }
+            let from = want.range(key.to_vec()..).take(3);
+            ("a cursor over three from", got.iter().eq(from))
+        }
+        14 => (
+            "a scan of the whole store beside",
+            scanned(b"", usize::MAX, false),
+        ),
+        _ => {
+            // The writer's own handle takes none, and one that holds a
+            // snapshot has it held: `want` is what it holds.
+            let held = src.isolation() == supdb::Isolation::Snapshot;
+            src.snapshot();
+            let under = read();
+            if !held {
+                src.release();
+            }
+            ("a snapshot about a read of", under && read())
+        }
+    };
+    (!same).then(|| format!("{what} {}", show(key)))
+}
+
+/// A claimed handle, a snapshot or a checkpoint, named `name`, scanned
+/// whole, a page at a time and by drawn ends against `want`.
+fn scanned_against(
+    name: &str,
+    src: &Reader,
+    want: &Model,
+    ends: &mut Ends,
+    fails: &mut Vec<String>,
+) {
+    let want = live(want);
+    let (got, faults) = scan_all(src);
+    for x in faults {
+        fail(fails, format!("{name}: {x}"));
+    }
+    if got != want {
+        explain_scan(&format!("{name} scan"), src, &got, &want);
+        fail(
+            fails,
+            format!(
+                "{name}: a scan differs from the model: {}",
+                model_diff(&got, &want)
+            ),
+        );
+    }
+    paged_against(name, src, &want, ends, fails);
+}
+
+/// The paged walk of `paged_against` beside the model, for `src` named
+/// `name`, and where the
 /// model's deleted keys still stand -- `seen` counted for each place -- a
 /// partition holding one with nothing above it a fault, since no partition
 /// holds a record with no value and a delete above one is the only thing
@@ -3174,56 +3732,11 @@ fn paged_check(
     name: &str,
     src: &Reader,
     model: &Model,
-    page: usize,
+    ends: &mut Ends,
     seen: &mut [u64; 4],
     fails: &mut Vec<String>,
 ) {
-    let want = live(model);
-    let (got, faults) = page_all(src, page);
-    for x in faults {
-        fail(fails, format!("{name} paged by {page}: {x}"));
-    }
-    if got != want {
-        explain_scan(&format!("{name} pages of {page}"), src, &got, &want);
-        fail(
-            fails,
-            format!(
-                "{name} paged by {page} differs from the model: {}",
-                model_diff(&got, &want)
-            ),
-        );
-    }
-    // The same model through scans with an end: from a key of it to another,
-    // and under a prefix of one, `page` picking which.
-    if let Some(k) = want.keys().nth(page % want.len().max(1)) {
-        let to = want.keys().nth(page * 7 % want.len()).expect("a key");
-        let prefix = &k[..k.len().min(page % 4)];
-        let mut ends: [Model; 2] = Default::default();
-        let [range, under] = &mut ends;
-        let add = |m: &mut Model, k: &[u8], v: &[u8]| {
-            m.entry(k.to_vec()).or_default().push(v.to_vec());
-        };
-        let n = [
-            src.scan_range(k, to, usize::MAX, common::kv(&mut |k, v| add(range, k, v)))
-                .unwrap(),
-            src.scan_prefix(prefix, usize::MAX, common::kv(&mut |k, v| add(under, k, v)))
-                .unwrap(),
-        ];
-        let cut = |within: &dyn Fn(&[u8]) -> bool| -> Model {
-            let kept = want.iter().filter(|(k, _)| within(k));
-            kept.map(|(k, v)| (k.clone(), v.clone())).collect()
-        };
-        let wants = [
-            cut(&|x| x >= &k[..] && x < &to[..]),
-            cut(&|x| x.starts_with(prefix)),
-        ];
-        for (what, i) in [("a range", 0), ("a prefix", 1)] {
-            if ends[i] != wants[i] || n[i] != wants[i].len() {
-                let diff = model_diff(&ends[i], &wants[i]);
-                fail(fails, format!("{name}: {what} of {} keys: {diff}", n[i]));
-            }
-        }
-    }
+    paged_against(name, src, &live(model), ends, fails);
     let mut met = [false; 3];
     for (k, _) in model.iter().filter(|(_, v)| v.is_empty()) {
         let [unsealed, piece, part] = src.holders_of(k);
@@ -3360,6 +3873,176 @@ struct Handle {
     snap: Option<Model>,
 }
 
+/// A cursor held open across steps, with the handle it reads through and
+/// what is left of the state it was made at.
+struct Held {
+    /// Borrows `*r`: gone before it is (`Drop`).
+    c: Option<supdb::Cursor<'static>>,
+    r: *mut Reader,
+    rest: std::collections::VecDeque<(Vec<u8>, Vec<u8>)>,
+    made: u64,
+    /// The commits made while it stands.
+    crossed: u64,
+}
+
+impl Held {
+    fn new(h: Reader, from: &[u8], limit: usize, model: &Model) -> Held {
+        let r = Box::into_raw(Box::new(h));
+        // SAFETY: `r` is a live box, freed in `drop` alone, once the cursor
+        // that borrows it is gone.
+        let c = unsafe { &*r }.cursor(from, limit);
+        let rest = model
+            .iter()
+            .filter(|(k, v)| k.as_slice() >= from && !v.is_empty())
+            .take(limit)
+            .flat_map(|(k, v)| v.iter().map(|v| (k.clone(), v.clone())))
+            .collect();
+        Held {
+            c: Some(c),
+            r,
+            rest,
+            made: STEP.get() as u64,
+            crossed: 0,
+        }
+    }
+
+    /// The next `n` values held to the state; whether any is left.
+    fn read(&mut self, n: usize, fails: &mut Vec<String>) -> Result<bool, String> {
+        let c = self.c.as_mut().expect("a cursor until the drop");
+        for _ in 0..n {
+            let got = c.next_value().map_err(|e| format!("a cursor held: {e}"))?;
+            let want = self.rest.pop_front();
+            if got != want.as_ref().map(|(k, v)| (&k[..], &v[..])) {
+                let said = |x: Option<(&[u8], &[u8])>| {
+                    x.map_or("its end".into(), |(k, v)| {
+                        format!("{}: {}", show(k), hexv(v))
+                    })
+                };
+                let line = format!(
+                    "a cursor made at step {} answered {}, where the state it was made at has {}",
+                    self.made,
+                    said(got),
+                    said(want.as_ref().map(|(k, v)| (&k[..], &v[..])))
+                );
+                fail(fails, line);
+                return Ok(false);
+            }
+            if want.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        drop(self.c.take());
+        // SAFETY: made by `Box::into_raw` in `new` and freed here alone; the
+        // cursor that borrowed it is dropped above.
+        drop(unsafe { Box::from_raw(self.r) });
+    }
+}
+
+/// What a seed holds and does beside its steps, by a generator of its own:
+/// a cursor on `z` held open across them, and a handle on `z` that reads
+/// the staged batch. A transaction and a checkpoint take their draws here
+/// too.
+struct Beside {
+    rng: Rng,
+    cursor: Option<Held>,
+    dirty: Option<Reader>,
+}
+
+/// A transaction of appends, deletes, puts and reads on both stores, each
+/// read through it held to the model with what is staged and its own
+/// writes over it; committed with the staged batch, or aborted, which
+/// leaves the batch staged as it was. Whether it was committed.
+fn txn_body(
+    rng: &mut Rng,
+    pool: &[Vec<u8>],
+    (z, r): (&mut Db, &mut Db),
+    model: &mut Model,
+    staged: &mut Vec<Op>,
+    fails: &mut Vec<String>,
+) -> Result<bool, String> {
+    let mut view = model.clone();
+    for op in staged.iter() {
+        apply(&mut view, op);
+    }
+    let few: Vec<Vec<u8>> = (0..3)
+        .map(|_| pool[rng.below(pool.len())].clone())
+        .collect();
+    power_beside_shared(z, r);
+    let (mut tz, mut tr) = (z.begin(), r.begin());
+    let mut own = Vec::new();
+    for i in 0..1 + rng.below(10) {
+        let k = few[rng.below(few.len())].clone();
+        let v = format!("t{}-{i}", STEP.get()).into_bytes();
+        let ops = match rng.below(6) {
+            0..=2 => vec![Op::Append(k, v)],
+            3 => vec![Op::Delete(k)],
+            4 => vec![Op::Delete(k.clone()), Op::Append(k, v)],
+            _ => Vec::new(),
+        };
+        for op in ops {
+            for t in [&mut tz, &mut tr] {
+                match &op {
+                    Op::Append(k, v) => t.append(k, v),
+                    Op::Delete(k) => t.delete(k),
+                    Op::Put(..) => unreachable!("a transaction appends and deletes"),
+                }
+            }
+            apply(&mut view, &op);
+            own.push(op);
+        }
+        if rng.chance(40) {
+            let k = &few[rng.below(few.len())];
+            let want = view.get(k).cloned().unwrap_or_default();
+            for (name, t) in [("z", &tz), ("r", &tr)] {
+                let mut got = Vec::new();
+                let n = t
+                    .read_all(k, common::vf(&mut |v: &[u8]| got.push(v.to_vec())))
+                    .map_err(|e| format!("a read in {name}'s transaction: {e}"))?;
+                let c = t
+                    .count(k)
+                    .map_err(|e| format!("a count in {name}'s transaction: {e}"))?;
+                if got != want || n != want.len() as u64 || c != n {
+                    fail(
+                        fails,
+                        format!(
+                            "{name}'s transaction reads key {}: {}: {n} values, {c} counted, the model {}",
+                            show(k),
+                            shape(&got, &want),
+                            want.len()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    if rng.chance(30) {
+        tz.abort();
+        tr.abort();
+        return Ok(false);
+    }
+    tz.commit()
+        .map_err(|e| format!("commit z's transaction: {e}"))?;
+    tr.commit()
+        .map_err(|e| format!("commit r's transaction: {e}"))?;
+    for op in own {
+        note(Rec::Write {
+            step: STEP.get(),
+            op: op.clone(),
+        });
+        staged.push(op);
+    }
+    land(model, staged);
+    power_mark(model);
+    note_commit("transaction", z, r);
+    Ok(true)
+}
+
 struct Stats {
     reopens: u64,
     /// The times either store's upkeep thread gave its forms up,
@@ -3385,10 +4068,6 @@ struct Stats {
     /// opens. What says a run under a small cache read through one.
     evicted: u64,
     fills: u64,
-    /// Under a cipher: the records the `z` store's opens took past one of
-    /// its log that failed its check (`CipherCounts::looked_past`), summed
-    /// over its opens. What says a run met a hole in a sealed log.
-    looked: u64,
     /// The files the `z` store kept in its data file and the times it
     /// wrote over room a file had given back, summed over its opens: what
     /// says a run under `ZFUZZ_ONEFILE` was of a store in one file.
@@ -3405,6 +4084,8 @@ struct Stats {
     /// And of those, the segments returned to the plain mapping once their
     /// pieces were verified (`Db::key_check_counts`), at the opens' ends.
     returned: u64,
+    /// Whether a reopen left a piece to the reads.
+    routed: u64,
     /// The logs the `z` store's opens served where they lay and the scans
     /// that read a window of one (`SealWaits::found_logs`,
     /// `windowed_scans`), summed over its opens: what says a run under
@@ -3504,6 +4185,16 @@ struct Stats {
     /// log builds no frames, by how many of the two stores the slot that
     /// failed was not the step's batch's (`SealStep::back`).
     seal_slots_back: [u64; 3],
+    /// The cursors held across a commit and read after it, the
+    /// transactions committed and aborted, the checkpoints opened and
+    /// scanned, and the checks through a handle that reads the staged batch
+    /// with one staged (`Beside`).
+    aside: [u64; 5],
+    /// Under `ZFUZZ_ROLLBACK`, the dropped batches that had overwritten a
+    /// put's value where it lay (`Cfg::in_place`): where the held log builds
+    /// frames, from which the table is made again, and where it builds none,
+    /// and the bytes kept of each value are put back.
+    placed_drops: [u64; 2],
     /// Whether it came to the reopen that is a drop over commits held, in a
     /// seed that owes one (`Power::owes_drop`).
     held_due: u64,
@@ -3687,6 +4378,60 @@ fn count_heads(st: &mut Stats, db: &Db) {
     st.reads[2] += db.point_placed_reads();
 }
 
+/// The two stores' counts of this open added to the seed's, ahead of the
+/// drop or the close that ends it.
+fn bank(st: &mut Stats, (z, dz): (&Db, &std::path::Path), (r, dr): (&Db, &std::path::Path)) {
+    count_share(st, z, r);
+    for (d, dir) in [(z, dz), (r, dr)] {
+        st.abandons += d.stats().upkeep_abandons;
+        st.cuts += d.merge_cap_cuts();
+        st.bindings += d.stats().reader.cache_bindings;
+        st.beside += d.seal_waits().merges_beside;
+        st.owed += d.seal_waits().drains_owed;
+        st.recuts += d.stats().forms_recut;
+        count_tailed(st, d, dir);
+        count_point(st, d);
+        count_heads(st, d);
+    }
+    if let Some(c) = z.cipher_counts() {
+        st.evicted += c.cache.evicted_units;
+        st.fills += c.cache.fills;
+    }
+    if let Some(c) = z.stats().one {
+        st.one += c.files + c.reused;
+    }
+    count_found(st, z);
+    st.zreads += z.zpage_counts().reads + z.zpage_counts().scans;
+    st.switches += z.forms_off_counts()[..2].iter().sum::<u64>();
+    st.in_place += z.puts_in_place();
+    st.stride.add(&z.zpage_counts());
+    st.returned += z.key_check_counts()[0];
+}
+
+/// Both stores opened at a seed's directories after `why`, set as the
+/// seed's stores are, and counted.
+fn open_both(
+    cfg: &Cfg,
+    (dz, dr): (&std::path::Path, &std::path::Path),
+    why: &str,
+    st: &mut Stats,
+) -> Result<(Db, Db), String> {
+    let z = Db::open(dz, opts_z(cfg)).map_err(|e| format!("open z after {why}: {e}"))?;
+    let r = Db::open(dr, opts(cfg)).map_err(|e| format!("open r after {why}: {e}"))?;
+    set_both(cfg, &z, &r);
+    st.reopens += 1;
+    st.lazy += z.segments_checked_as_read();
+    Ok((z, r))
+}
+
+/// What a test sets on a store of the seed's once it stands.
+fn set_both(cfg: &Cfg, z: &Db, r: &Db) {
+    z.set_merge_cut_bytes(cfg.merge_cut);
+    r.set_merge_cut_bytes(cfg.merge_cut);
+    census_gate(z, zpages_forced());
+    census_gate(r, false);
+}
+
 fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
     p.downcast_ref::<String>()
         .cloned()
@@ -3726,6 +4471,13 @@ fn seed_draws(seed: u64, want_cache: bool) -> (Cfg, Rng) {
         cfg.held_frames = false;
         cfg.in_place = false;
     }
+    // Under `ZFUZZ_ROLLBACK`, most seeds whose held log builds no frames put
+    // in place: a batch dropped there gives each value overwritten back from
+    // the bytes kept of it, where a log with frames makes the table again.
+    if env_flag("ZFUZZ_ROLLBACK") && !cfg.held_frames && share_mode() == 0 {
+        let of = pinned().unwrap_or(seed);
+        cfg.in_place |= Rng::new(of ^ 0x5AA2_E0D3_0000_0008).chance(75);
+    }
     (cfg, rng)
 }
 
@@ -3737,6 +4489,7 @@ fn run_seed(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, String>
     let (cfg0, _) = seed_draws(seed, want_cache);
     STEP.set(-1);
     LOG.with_borrow_mut(|l| *l = Log::default());
+    let heard = common::panics::seen();
     let run = std::panic::catch_unwind(|| run_seed_inner(seed, want_cache, verbose));
     power_end();
     let at = format!(
@@ -3750,13 +4503,13 @@ fn run_seed(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, String>
         let (n, h) = log_hash();
         eprintln!("seed {seed}: record {n} entries, draws hash {h:016x}");
     }
-    if let Ok(hex) = std::env::var("ZFUZZ_HISTORY") {
-        match unhex(&hex) {
-            Some(k) => eprintln!("HISTORY seed {seed} {}", history(&k)),
-            None => eprintln!("ZFUZZ_HISTORY={hex} is not a key in hex"),
-        }
+    if let Some(k) = switch("ZFUZZ_HISTORY").and_then(|h| unhex(&h)) {
+        eprintln!("HISTORY seed {seed} {}", history(&k));
     }
     match run {
+        Ok(Ok(_)) if common::panics::seen() != heard => Err(format!(
+            "a thread of the store's panicked, and no step answered it {at}"
+        )),
         Ok(Ok(st)) => Ok(st),
         Ok(Err(e)) => Err(format!("{e} {at}")),
         Err(p) => Err(format!("PANIC {} {at}", panic_text(p.as_ref()))),
@@ -3809,29 +4562,14 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     }
     let mut z = Db::create(&dz, opts_z(&cfg)).map_err(|e| format!("create z: {e}"))?;
     let mut r = Db::create(&dr, opts(&cfg)).map_err(|e| format!("create r: {e}"))?;
-    z.set_merge_cut_bytes(cfg.merge_cut);
-    r.set_merge_cut_bytes(cfg.merge_cut);
+    set_both(&cfg, &z, &r);
     power_arm();
-    census_gate(&z, env_flag("ZFUZZ_ZPAGES"));
-    census_gate(&r, false);
-    let seedkey_first = env_flag("ZFUZZ_SEEDKEY");
     let mut model: Model = BTreeMap::new();
     let mut staged: Vec<Op> = Vec::new();
     let mut pool = match &cfg.stride {
         Some(s) => s.pool(&mut rng, cfg.keys),
         None => key_pool(&mut rng, cfg.keys),
     };
-    if seedkey_first {
-        let seedkey = b"\x01seed".to_vec();
-        write(
-            Op::Append(seedkey.clone(), b"s".to_vec()),
-            &mut staged,
-            &mut z,
-            &mut r,
-        );
-        commit_both(&mut z, &mut r, &mut model, &mut staged)?;
-        pool.push(seedkey);
-    }
     // Under `ZFUZZ_STRIDE`, every key of the pool written once before the
     // steps in most seeds, in key order -- a direct run past the store's
     // greatest -- or shuffled, and made partitions in most of those.
@@ -3867,6 +4605,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         tailed: [0; 2],
         lazy: 0,
         returned: 0,
+        routed: 0,
         found: [0; 2],
         abandons: 0,
         cuts: 0,
@@ -3875,7 +4614,6 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         owed: 0,
         evicted: 0,
         fills: 0,
-        looked: 0,
         one: 0,
         zreads: 0,
         switches: 0,
@@ -3894,6 +4632,8 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         seal_steps_unreached: [0; 4],
         seal_steps_frameless: 0,
         seal_slots_back: [0; 3],
+        aside: [0; 5],
+        placed_drops: [0; 2],
         held_due: 0,
         power: [0; 5],
     };
@@ -3924,15 +4664,22 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     let mut idle = false;
     let mut idle_from = 0u64;
     // `ZFUZZ_ROLLBACK`: the generator of the batches dropped, apart from
-    // the others. Not beside a shared table, which stages nothing, nor a
-    // `z` that overwrites in place, whose batch cannot be dropped.
-    let rolling = env_flag("ZFUZZ_ROLLBACK") && !sharing && !cfg.in_place;
+    // the others. Not beside a shared table, which stages nothing.
+    let rolling = env_flag("ZFUZZ_ROLLBACK") && !sharing;
     let mut roll_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0004);
     // And the steps of the segment work failed, apart from them all.
-    let mut seal_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0005);
+    let mut seal_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0006);
+    // What the seed holds and does beside its steps.
+    let mut beside = Beside {
+        rng: Rng::new(seed ^ 0x5AA2_E0D3_0000_0007),
+        cursor: None,
+        dirty: None,
+    };
     // `ZFUZZ_FOUND`: how many keys a page of a reopened store has, apart
     // from them all too.
-    let mut found_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0006);
+    let mut found_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0009);
+    // The puts `z` had overwritten in place when nothing was last staged.
+    let mut placed = 0;
     for step in 0..cfg.ops as u64 {
         STEP.set(step as i64);
         // By the step and not by a draw: every seed's stream stays as it
@@ -3943,16 +4690,10 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         if convert && step.is_multiple_of(29) {
             z.zpages_convert_ask((step / 29) as usize);
         }
-        let k = pool[rng.below(pool.len())].clone();
-        if seedkey_first && k.is_empty() {
-            let seedkey = b"\x01seed".to_vec();
-            write(
-                Op::Append(seedkey, b"e".to_vec()),
-                &mut staged,
-                &mut z,
-                &mut r,
-            );
+        if staged.is_empty() {
+            placed = z.puts_in_place();
         }
+        let k = pool[rng.below(pool.len())].clone();
         if let Some(s) = &cfg.stride {
             for op in s.ops(&mut rng, &k) {
                 write(op, &mut staged, &mut z, &mut r);
@@ -3982,7 +4723,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     }
                 }
                 53..=60 => write(Op::Delete(k.clone()), &mut staged, &mut z, &mut r),
-                61..=65 if std::env::var("ZFUZZ_NOPUT").is_err() => {
+                61..=65 if !env_flag("ZFUZZ_NOPUT") => {
                     let v = value(&mut rng, step, cfg.big);
                     write(Op::Put(k.clone(), v), &mut staged, &mut z, &mut r);
                 }
@@ -4003,9 +4744,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                                 z.writer().map_err(|e| format!("writer: {e}"))?,
                                 r.writer().map_err(|e| format!("writer: {e}"))?,
                             );
-                            for op in staged.drain(..) {
-                                apply(&mut model, &op);
-                            }
+                            land(&mut model, &mut staged);
                             power_mark(&model);
                             note_commit("writer claim", &z, &r);
                             w
@@ -4097,7 +4836,19 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
             }
         }
         if rolling && roll_rng.chance(5) {
-            drop_batch(
+            // In a seed that puts in place, one such put more in half of
+            // the batches: over a put of its length, committed first.
+            if cfg.in_place && roll_rng.chance(50) {
+                let k = pool[roll_rng.below(pool.len())].clone();
+                for _ in 0..2 {
+                    commit_both(&mut z, &mut r, &mut model, &mut staged)?;
+                    placed = z.puts_in_place();
+                    let v = format!("{:08}", roll_rng.below(100_000_000)).into_bytes();
+                    write(Op::Put(k.clone(), v), &mut staged, &mut z, &mut r);
+                }
+            }
+            let (over, was) = (z.puts_in_place() > placed, z.seal_waits().batches_dropped);
+            let ran = drop_batch(
                 &mut roll_rng,
                 (&mut z, &mut r),
                 &mut model,
@@ -4105,6 +4856,9 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                 &mut st.rolled,
                 true,
             )?;
+            if over && !ran && z.seal_waits().batches_dropped > was {
+                st.placed_drops[usize::from(!cfg.held_frames)] += 1;
+            }
             // Nothing of the dropped batch is read, through the writers
             // or through a handle at its latest.
             let sample: Vec<Vec<u8>> = (0..8)
@@ -4126,8 +4880,14 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         }
         // A step of the segment work failed on both stores, answered as
         // its kind is (`seal_step`), and the stores reopened: every
-        // commit the model holds is there, a power cut aside.
-        if rolling && seal_rng.below(1000) < 2 {
+        // commit the model holds is there, a power cut aside. A seed whose
+        // held log builds no frames owes one of a seal's steps, and makes it
+        // half way where none was drawn before.
+        let owed = rolling
+            && !cfg.held_frames
+            && st.seal_steps_frameless == 0
+            && step >= cfg.ops as u64 / 2;
+        if rolling && (seal_rng.below(1000) < 2 || owed) {
             let SealStep {
                 kind,
                 reached,
@@ -4141,6 +4901,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                 &mut staged,
                 &pool,
                 cfg.held_frames,
+                owed,
             )?;
             if !cfg.held_frames && SEAL_STEPS[kind].by_seal && reached == [true, true] {
                 st.seal_steps_frameless += 1;
@@ -4154,12 +4915,13 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
             }
             handles.clear();
             writers = None;
+            beside.cursor = None;
+            beside.dirty = None;
+            bank(&mut st, (&z, &dz), (&r, &dr));
             drop(z);
             drop(r);
             let what = format!("a failed {}", SEAL_STEPS[kind].step);
-            z = Db::open(&dz, opts_z(&cfg)).map_err(|e| format!("open z after {what}: {e}"))?;
-            r = Db::open(&dr, opts(&cfg)).map_err(|e| format!("open r after {what}: {e}"))?;
-            st.reopens += 1;
+            (z, r) = open_both(&cfg, (&dz, &dr), &what, &mut st)?;
             note_event(format!("reopen after {what}"), &z, &r);
             let probe = all_probe(&pool, &absent);
             let held = |b: bool| if b { &durable } else { &model };
@@ -4185,6 +4947,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
             // to the point every store holds.
             if back == [true, true] {
                 model = durable;
+                power_back(&model);
             } else {
                 for (b, d, name) in [(back[0], &mut z, "z"), (back[1], &mut r, "r")] {
                     if b {
@@ -4210,6 +4973,44 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                 .collect();
             check_keys("z writer, staged", &z, &dirty, &sample, &mut fails);
             check_keys("r writer, staged", &r, &dirty, &sample, &mut fails);
+            // And a handle that asks for it, and no other: not in a seed
+            // whose stores share, where a write into a shared table is
+            // committed as it is made.
+            if let Some(h) = &beside.dirty {
+                check_keys("z dirty handle, staged", h, &dirty, &sample, &mut fails);
+                let (got, faults) = scan_all(h);
+                let want = live(&dirty);
+                if got != want || !faults.is_empty() {
+                    explain_scan("z dirty handle scan", h, &got, &want);
+                    fail(
+                        &mut fails,
+                        format!(
+                            "z dirty handle scan: {} {}",
+                            model_diff(&got, &want),
+                            faults.join("; ")
+                        ),
+                    );
+                }
+                st.aside[4] += u64::from(!staged.is_empty());
+            }
+            for (i, h) in handles.iter().enumerate() {
+                if h.snap.is_none() && !sharing {
+                    let name = format!("handle {i} latest, beside a staged batch");
+                    check_keys(&name, &h.r, &model, &sample, &mut fails);
+                }
+            }
+        }
+        // A transaction's body, over what is staged.
+        if beside.rng.below(1000) < 15 {
+            let done = txn_body(
+                &mut beside.rng,
+                &pool,
+                (&mut z, &mut r),
+                &mut model,
+                &mut staged,
+                &mut fails,
+            )?;
+            st.aside[if done { 1 } else { 2 }] += 1;
         }
         let commit_now = rng.chance(9);
         if commit_now {
@@ -4273,7 +5074,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         note_event("zpages settle z", &z, &r);
                     }
                 }
-                95..=104 if std::env::var("ZFUZZ_NOBURST").is_err() => {
+                95..=104 if !env_flag("ZFUZZ_NOBURST") => {
                     // An ordered burst: keys above the store's greatest, a
                     // direct run with markers in its record region.
                     let n = 5 + rng.below(80);
@@ -4343,34 +5144,9 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     // A crash or a clean close, then the reopen.
                     handles.clear();
                     writers = None;
-                    count_share(&mut st, &z, &r);
-                    st.abandons += z.stats().upkeep_abandons + r.stats().upkeep_abandons;
-                    st.cuts += z.merge_cap_cuts() + r.merge_cap_cuts();
-                    st.bindings +=
-                        z.stats().reader.cache_bindings + r.stats().reader.cache_bindings;
-                    st.beside += z.seal_waits().merges_beside + r.seal_waits().merges_beside;
-                    st.owed += z.seal_waits().drains_owed + r.seal_waits().drains_owed;
-                    count_found(&mut st, &z);
-                    if let Some(c) = z.cipher_counts() {
-                        st.evicted += c.cache.evicted_units;
-                        st.fills += c.cache.fills;
-                        st.looked += c.looked_past;
-                    }
-                    if let Some(c) = z.stats().one {
-                        st.one += c.files + c.reused;
-                    }
-                    count_tailed(&mut st, &z, &dz);
-                    count_tailed(&mut st, &r, &dr);
-                    st.zreads += z.zpage_counts().reads + z.zpage_counts().scans;
-                    st.switches += z.forms_off_counts()[..2].iter().sum::<u64>();
-                    st.in_place += z.puts_in_place();
-                    st.recuts += z.stats().forms_recut + r.stats().forms_recut;
-                    count_point(&mut st, &z);
-                    count_point(&mut st, &r);
-                    count_heads(&mut st, &z);
-                    count_heads(&mut st, &r);
-                    st.stride.add(&z.zpage_counts());
-                    st.returned += z.key_check_counts()[0];
+                    beside.cursor = None;
+                    beside.dirty = None;
+                    bank(&mut st, (&z, &dz), (&r, &dr));
                     let every = matches!(cfg.sync, SyncPolicy::EveryN(_));
                     let synced = every && env_flag("ZFUZZ_SYNCVARY") && rng.chance(50);
                     if synced {
@@ -4379,9 +5155,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         z.sync().map_err(|e| format!("sync z: {e}"))?;
                         r.sync().map_err(|e| format!("sync r: {e}"))?;
                         // A sync commits what is staged first.
-                        for op in staged.drain(..) {
-                            apply(&mut model, &op);
-                        }
+                        land(&mut model, &mut staged);
                         power_promise(&model);
                     }
                     // A store that holds its log is dropped too: what it
@@ -4444,25 +5218,16 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     );
                     if power && !clean && !dropped {
                         note(Rec::Lost { step: STEP.get() });
-                        staged.clear();
+                        // What was staged is lost, or, where it went into a
+                        // shared table, kept as far as that was sealed.
+                        land(&mut model.clone(), &mut staged);
                         note_event("power cut", &z, &r);
                         let (how, trail) = power_lay(z, r);
                         st.power[0] += 1;
                         st.power[1] += u64::from(how.starts_with("Tear"));
-                        z = Db::open(&dz, opts_z(&cfg)).map_err(|e| {
-                            format!(
-                                "open z after a power cut, {how}: {e}\n  {}",
-                                trail.join("\n  ")
-                            )
-                        })?;
-                        r = Db::open(&dr, opts(&cfg)).map_err(|e| {
-                            format!(
-                                "open r after a power cut, {how}: {e}\n  {}",
-                                trail.join("\n  ")
-                            )
-                        })?;
-                        z.set_merge_cut_bytes(cfg.merge_cut);
-                        r.set_merge_cut_bytes(cfg.merge_cut);
+                        let why = format!("a power cut, {how}");
+                        (z, r) = open_both(&cfg, (&dz, &dr), &why, &mut st)
+                            .map_err(|e| format!("{e}\n  {}", trail.join("\n  ")))?;
                         let mut held = Vec::new();
                         for (name, d) in [("z", &z), ("r", &r)] {
                             let (got, faults) = scan_all(d);
@@ -4506,18 +5271,12 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         model = power_settle(k);
                         power_arm();
                     } else if clean {
-                        for op in staged.drain(..) {
-                            // close commits the staged batch.
-                            apply(&mut model, &op);
-                        }
+                        land(&mut model, &mut staged);
                         note_commit("close", &z, &r);
                         z.close().map_err(|e| format!("close z: {e}"))?;
                         r.close().map_err(|e| format!("close r: {e}"))?;
                         power_promise(&model);
-                        z = Db::open(&dz, opts_z(&cfg)).map_err(|e| format!("open z: {e}"))?;
-                        r = Db::open(&dr, opts(&cfg)).map_err(|e| format!("open r: {e}"))?;
-                        z.set_merge_cut_bytes(cfg.merge_cut);
-                        r.set_merge_cut_bytes(cfg.merge_cut);
+                        (z, r) = open_both(&cfg, (&dz, &dr), "a close", &mut st)?;
                     } else {
                         note(Rec::Lost { step: STEP.get() });
                         note_event("crash", &z, &r);
@@ -4529,31 +5288,82 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         }
                         drop(z);
                         drop(r);
-                        z = Db::open(&dz, opts_z(&cfg)).map_err(|e| format!("open z: {e}"))?;
-                        r = Db::open(&dr, opts(&cfg)).map_err(|e| format!("open r: {e}"))?;
-                        z.set_merge_cut_bytes(cfg.merge_cut);
-                        r.set_merge_cut_bytes(cfg.merge_cut);
+                        (z, r) = open_both(&cfg, (&dz, &dr), "a drop", &mut st)?;
                         if dropped {
                             power_arm();
                         }
                     }
-                    census_gate(&z, env_flag("ZFUZZ_ZPAGES"));
-                    census_gate(&r, false);
-                    st.reopens += 1;
-                    st.lazy += z.segments_checked_as_read();
                     let probe = all_probe(&pool, &absent);
                     let how = if clean { "a close" } else { "a crash" };
                     note_event(format!("reopen after {how}"), &z, &r);
                     if found_on() {
-                        let page = 1 + found_rng.below(6);
+                        let ends = &mut Ends {
+                            page: 1 + found_rng.below(6),
+                            keys: &probe,
+                            rng: &mut found_rng,
+                        };
                         let name = format!("z, after {how}");
-                        paged_check(&name, &z, &model, page, &mut st.paged, &mut fails);
+                        paged_check(&name, &z, &model, ends, &mut st.paged, &mut fails);
                     }
                     check_keys(&format!("z, after {how}"), &z, &model, &probe, &mut fails);
                     check_keys(&format!("r, after {how}"), &r, &model, &probe, &mut fails);
+                    // Under `ZFUZZ_KEYCHECK`, at a seed's first reopen that
+                    // left a piece to the reads, the segment work's turns
+                    // waited for, which verify every piece and return its
+                    // segments to the plain mapping; the other reopens are
+                    // left as the seed's own reads and turns leave them. A
+                    // segment whose every piece the open itself read is
+                    // left to nothing, and is not returned.
+                    if keycheck_on() && st.routed == 0 && z.key_checks_routed() {
+                        st.routed = 1;
+                        if !cfg.bg {
+                            // No thread takes a turn: a settle does it all.
+                            z.settle().unwrap();
+                        }
+                        common::wait_for("the segments checked as they are read returned", || {
+                            !z.key_checks_routed()
+                        });
+                    }
                 }
                 _ => {}
             }
+        }
+        // The cursor read on, dropped part way or at its end; or one made.
+        // Not over a shared live table, which isolates no read from a write
+        // made after it, nor in a seed whose stores share with a batch
+        // staged, which a table shared when it was written holds as
+        // committed.
+        if let Some(c) = &mut beside.cursor {
+            c.crossed += u64::from(commit_now);
+            if beside.rng.chance(25) {
+                let n = 1 + beside.rng.below(60);
+                st.aside[0] += u64::from(c.crossed > 0);
+                c.crossed = 0;
+                if !c.read(n, &mut fails)? || beside.rng.chance(5) {
+                    beside.cursor = None;
+                }
+            }
+        } else if beside.rng.chance(4) && !z.live_shared() && (staged.is_empty() || !sharing) {
+            if let Some(h) = claim(&z, &cfg)? {
+                let from = match beside.rng.below(3) {
+                    0 => Vec::new(),
+                    1 => pool[beside.rng.below(pool.len())].clone(),
+                    _ => absent[beside.rng.below(absent.len())].clone(),
+                };
+                let limit = [usize::MAX, 1 + beside.rng.below(200)][beside.rng.below(2)];
+                beside.cursor = Some(Held::new(h, &from, limit, &model));
+            }
+        }
+        // The handle that reads the staged batch, claimed and dropped.
+        // Not in a seed whose `z` overwrites its puts, which a handle
+        // stops.
+        if !cfg.in_place && beside.rng.chance(2) {
+            beside.dirty = match beside.dirty.take() {
+                Some(_) => None,
+                None => claim(&z, &cfg)?.inspect(|h| {
+                    h.set_isolation(supdb::Isolation::Dirty);
+                }),
+            };
         }
         if !fails.is_empty() {
             break;
@@ -4651,18 +5461,54 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
             // check's turn and drawn from nothing, so that no seed's draws
             // move: a scan's limit counts the keys that hold a value,
             // wherever the deletes stand.
-            let page = 1 + (step as usize / 200) % 7;
-            paged_check("z writer", &z, &model, page, &mut st.paged, &mut fails);
-            paged_check("r writer", &r, &model, page, &mut st.paged, &mut fails);
+            let turn = step as usize / 200;
+            let ends = &mut Ends {
+                page: 1 + turn % 7,
+                keys: &probe,
+                rng: &mut beside.rng,
+            };
+            paged_check("z writer", &z, &model, ends, &mut st.paged, &mut fails);
+            paged_check("r writer", &r, &model, ends, &mut st.paged, &mut fails);
+            // One of the claimed handles, by the check's turn, at its
+            // latest or at its snapshot.
+            if let Some(h) = handles.get(turn % handles.len().max(1)) {
+                let at = h.snap.as_ref().unwrap_or(&model);
+                let name = match h.snap {
+                    Some(_) => "a claimed handle's snapshot",
+                    None => "a claimed handle",
+                };
+                scanned_against(name, &h.r, at, ends, &mut fails);
+            }
             if let Some(hz) = claim(&z, &cfg)? {
                 paged_check(
                     "z fresh handle",
                     &hz,
                     &model,
-                    page,
+                    ends,
                     &mut st.paged,
                     &mut fails,
                 );
+            }
+            // A checkpoint of `z` opened beside it, which a store under a
+            // cipher does not make.
+            if !under_cipher() && beside.rng.chance(15) {
+                let root = common::scratch(&format!("{tag}-ck"));
+                let ck = root.join("ck");
+                z.checkpoint(&ck)
+                    .map_err(|e| format!("a checkpoint of z: {e}"))?;
+                note_event("checkpoint z", &z, &r);
+                let c = Db::open(&ck, opts_z(&cfg))
+                    .map_err(|e| format!("open a checkpoint of z: {e}"))?;
+                check_keys("z's checkpoint", &c, &model, &probe, &mut fails);
+                let ends = &mut Ends {
+                    page: 1 + turn % 7,
+                    keys: &probe,
+                    rng: &mut beside.rng,
+                };
+                scanned_against("z's checkpoint", &c, &model, ends, &mut fails);
+                drop(c);
+                let _ = std::fs::remove_dir_all(&root);
+                st.aside[3] += 1;
             }
         }
         if !fails.is_empty() {
@@ -4704,13 +5550,28 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         if let Some(sn) = claim(&z, &cfg)? {
             sn.snapshot();
             check_keys("final z snapshot", &sn, &model, &probe, &mut fails);
+            let ends = &mut Ends {
+                page: 2,
+                keys: &probe,
+                rng: &mut beside.rng,
+            };
+            scanned_against("final z snapshot", &sn, &model, ends, &mut fails);
+            for (i, h) in handles.iter().enumerate() {
+                let at = h.snap.as_ref().unwrap_or(&model);
+                scanned_against(&format!("final handle {i}"), &h.r, at, ends, &mut fails);
+            }
         }
         for page in [1, 3] {
+            let ends = &mut Ends {
+                page,
+                keys: &probe,
+                rng: &mut beside.rng,
+            };
             paged_check(
                 "final z writer",
                 &z,
                 &model,
-                page,
+                ends,
                 &mut st.paged,
                 &mut fails,
             );
@@ -4718,7 +5579,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                 "final r writer",
                 &r,
                 &model,
-                page,
+                ends,
                 &mut st.paged,
                 &mut fails,
             );
@@ -4727,37 +5588,12 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     let mut ok = fails.is_empty();
     drop(handles);
     drop(writers);
-    count_share(&mut st, &z, &r);
-    st.abandons += z.stats().upkeep_abandons + r.stats().upkeep_abandons;
-    st.cuts += z.merge_cap_cuts() + r.merge_cap_cuts();
-    st.bindings += z.stats().reader.cache_bindings + r.stats().reader.cache_bindings;
-    st.beside += z.seal_waits().merges_beside + r.seal_waits().merges_beside;
-    st.owed += z.seal_waits().drains_owed + r.seal_waits().drains_owed;
-    count_found(&mut st, &z);
-    if let Some(c) = z.cipher_counts() {
-        st.evicted += c.cache.evicted_units;
-        st.fills += c.cache.fills;
-        st.looked += c.looked_past;
-    }
-    if let Some(c) = z.stats().one {
-        st.one += c.files + c.reused;
-    }
-    count_tailed(&mut st, &z, &dz);
-    count_tailed(&mut st, &r, &dr);
-    st.zreads += z.zpage_counts().reads + z.zpage_counts().scans;
-    st.switches += z.forms_off_counts()[..2].iter().sum::<u64>();
-    st.in_place += z.puts_in_place();
-    st.recuts += z.stats().forms_recut + r.stats().forms_recut;
-    count_point(&mut st, &z);
-    count_point(&mut st, &r);
-    count_heads(&mut st, &z);
-    count_heads(&mut st, &r);
-    st.stride.add(&z.zpage_counts());
+    drop(beside);
+    bank(&mut st, (&z, &dz), (&r, &dr));
     // A form file the store refused, took out of service or failed to
     // build answers nothing wrong -- the raw form answers in its place --
-    // so the model cannot see it; under the stride form each is a defect
-    // of the form the seed was steered to reach.
-    if cfg.stride.is_some() && st.stride.failures > 0 && ok {
+    // so the model cannot see it, and each is a defect of the form.
+    if zpages_forced() && st.stride.failures > 0 && ok {
         fail(
             &mut fails,
             format!(
@@ -4826,15 +5662,14 @@ fn fuzz_range_under_a_cipher_with_the_compact_form() {
 }
 
 fn run_range() {
+    known_switches();
     let from = env_u64("ZFUZZ_FROM").unwrap_or(0);
     let to = env_u64("ZFUZZ_TO").unwrap_or(from + DEFAULT_SEEDS);
-    let want_cache =
-        std::env::var("ZFUZZ_CACHE").is_ok_and(|v| matches!(v.as_str(), "1" | "all" | "off"));
+    let want_cache = switch("ZFUZZ_CACHE").is_some();
     let verbose = env_flag("ZFUZZ_VERBOSE");
-    let list: Option<Vec<u64>> = std::env::var("ZFUZZ_SEEDS")
-        .ok()
-        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
+    let list = switch("ZFUZZ_SEEDS").and_then(|v| numbers(&v));
     let seeds: Vec<u64> = list.unwrap_or_else(|| (from..to).collect());
+    assert!(!seeds.is_empty(), "no seed from {from} to {to}");
     if env_flag("ZFUZZ_STRIDE") {
         assert!(
             env_flag("ZFUZZ_ZPAGES"),
@@ -4866,12 +5701,14 @@ fn run_range() {
     let (mut seal_steps, mut seal_unreached, mut frameless_steps) = ([0u64; 4], [0u64; 4], 0u64);
     let mut slots_back = [0u64; 3];
     let mut power = [0u64; 5];
+    let mut aside = [0u64; 5];
+    let mut placed_drops = [0u64; 2];
+    let mut placed_due = [0u64; 2];
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
-    let mut looked = 0u64;
     let mut one = 0u64;
     let mut lazy = 0u64;
-    let mut returned = 0u64;
+    let (mut returned, mut routed) = (0u64, 0u64);
     let mut found = [0u64; 2];
     let mut tailed = [0u64; 2];
     for seed in seeds {
@@ -4885,6 +5722,7 @@ fn run_range() {
         }
         if drawn.in_place {
             in_place[0] += 1;
+            placed_due[usize::from(!drawn.held_frames)] += 1;
         }
         if shares(&drawn) {
             sharing_seeds += 1;
@@ -4904,10 +5742,10 @@ fn run_range() {
                 owed += s.owed;
                 evicted += s.evicted;
                 fills += s.fills;
-                looked += s.looked;
                 one += s.one;
                 lazy += s.lazy;
                 returned += s.returned;
+                routed += s.routed;
                 found[0] += s.found[0];
                 found[1] += s.found[1];
                 tailed[0] += s.tailed[0];
@@ -4948,7 +5786,13 @@ fn run_range() {
                 for (a, b) in slots_back.iter_mut().zip(s.seal_slots_back) {
                     *a += b;
                 }
+                for (a, b) in placed_drops.iter_mut().zip(s.placed_drops) {
+                    *a += b;
+                }
                 held_due += s.held_due;
+                for (a, b) in aside.iter_mut().zip(s.aside) {
+                    *a += b;
+                }
                 for (a, b) in power.iter_mut().zip(s.power) {
                     *a += b;
                 }
@@ -4992,23 +5836,58 @@ fn run_range() {
     eprintln!(
         "seeds {from}..{to}: flushes that do not partition {unpartitioned} seeds, drains that left a merge in flight owed {owed}"
     );
+    eprintln!(
+        "seeds {from}..{to}: cursors read past a commit {}, transactions committed {} aborted {}, checkpoints scanned {}, checks through a handle of the staged batch {}",
+        aside[0], aside[1], aside[2], aside[3], aside[4]
+    );
+    // Each reached in a range of the gate's length: a store under a cipher
+    // makes no checkpoint, and one whose handles all write shares its table,
+    // over which no cursor is made.
+    let skipped = [share_mode() == 2, false, false, under_cipher(), false];
+    if bad.is_empty() && ran >= GATE_SEEDS && aside.iter().zip(skipped).any(|(n, s)| *n == 0 && !s)
+    {
+        bad.push(format!(
+            "no cursor, transaction, checkpoint or dirty handle of one kind in {ran} seeds: {aside:?}"
+        ));
+    }
+    // With the block cache on and the options varied, a copy's block forms
+    // beside the form files (`point_parts`), the point read's keys kept in
+    // them and the cursor's steps through a file each stand and are read.
+    // The steps are the stride form's, and only a range that forces it is
+    // held to them.
+    let forms = [point[0], point[2], point[8] + u64::from(!stride_on())];
+    if bad.is_empty()
+        && ran >= GATE_SEEDS
+        && zpages_forced()
+        && want_cache
+        && env_flag("ZFUZZ_OPTVARY")
+        && forms.contains(&0)
+    {
+        bad.push(format!(
+            "no point part, key hit or cursor step of a form file in {ran} seeds: {forms:?}"
+        ));
+    }
     // A range that drew flushes that do not partition and never had one
     // find a merge in flight tested nothing of the owed drain.
-    if bad.is_empty() && unpartitioned > 0 && owed == 0 {
+    if bad.is_empty() && ran >= GATE_SEEDS && unpartitioned > 0 && owed == 0 {
         bad.push(format!(
             "{unpartitioned} seeds flushed without partitioning and no drain found a merge in flight"
+        ));
+    }
+    // Asked to turn its heads copies on and off as it runs, a range that
+    // made none, or gave none back, tested nothing of either.
+    if bad.is_empty() && ran >= GATE_SEEDS && env_flag("ZFUZZ_HEADSFLIP") && heads.contains(&0) {
+        bad.push(format!(
+            "ZFUZZ_HEADSFLIP made no heads copy or gave none back in {ran} seeds: {heads:?}"
         ));
     }
     // The pages are held to the model wherever the deletes stand: a range
     // whose walks never met a deleted key's record in one of the places a
     // store keeps it tested nothing of that place.
-    if bad.is_empty() && paged[0] > 0 && paged[1..].contains(&0) {
+    if bad.is_empty() && ran >= GATE_SEEDS && paged[0] > 0 && paged[1..].contains(&0) {
         bad.push(format!(
             "the paged walks met no deleted key in one of the places a store holds one: {paged:?}"
         ));
-    }
-    if under_cipher() {
-        eprintln!("seeds {from}..{to}: records the z store's opens took past a failed one of its log {looked}");
     }
     if power_on() {
         eprintln!(
@@ -5028,7 +5907,7 @@ fn run_range() {
         // seed: no drop can come there, and none is asked for.
         let drops = share_mode() == 2 || power[3] > 0;
         if bad.is_empty()
-            && ran >= 24
+            && ran >= GATE_SEEDS
             && (power[1] == 0 || power[0] == power[1] || power[2] == 0 || !drops || !held_drops)
         {
             bad.push(format!(
@@ -5038,17 +5917,19 @@ fn run_range() {
     }
     if env_flag("ZFUZZ_ROLLBACK") {
         eprintln!(
-            "seeds {from}..{to}: batches dropped by a rollback {}, by a failed commit {}, by a refused write {}, out of a live table {}, by a run's failed write {}",
+            "seeds {from}..{to}: batches dropped by a rollback {}, by a failed commit {}, by a refused write {}, out of a live table {}, by a run's failed write {}, with a write made in place {placed_drops:?}, in seeds whose log builds frames and none, of {placed_due:?} that write so",
             rolled[0], rolled[1], rolled[2], rolled[3], rolled[4]
         );
         // Asked to drop batches, a range that never dropped one out of a
         // table, or never came one of the ways, tested nothing of it: under
         // a cipher too, whose log and runs are sealed. Nor a run's write,
-        // in a range of the gate's length.
-        let ways = !rolled[..3].contains(&0) && (ran < 24 || rolled[4] > 0);
-        if bad.is_empty() && ran > 0 && !(ways && rolled[3] > 0) {
+        // nor one that dropped no write made in place, where seeds write so,
+        // under a log that builds frames or under one that builds none; asked
+        // of two such seeds, since one may drop none.
+        let placed = (0..2).all(|i| placed_due[i] < 2 || placed_drops[i] > 0);
+        if bad.is_empty() && ran >= GATE_SEEDS && !(placed && !rolled.contains(&0)) {
             bad.push(format!(
-                "ZFUZZ_ROLLBACK dropped no batch one of its ways, or none out of a table, in {ran} seeds: {rolled:?}"
+                "ZFUZZ_ROLLBACK dropped no batch one of its ways, or none out of a table, or none written in place, in {ran} seeds: {rolled:?} {placed_drops:?} of {placed_due:?}"
             ));
         }
         let steps: Vec<String> = SEAL_STEPS
@@ -5061,12 +5942,11 @@ fn run_range() {
             steps.join(", ")
         );
         // Each kind failed and answered, in a range of the gate's length.
-        // And a seal's, in a seed whose held log builds no frames, where
-        // the options vary to draw one.
-        let frameless_due = env_flag("ZFUZZ_OPTVARY") && frameless_steps == 0;
-        if bad.is_empty() && ran >= 24 && (seal_steps.contains(&0) || frameless_due) {
+        // And a seal's, in every seed whose held log builds no frames.
+        let frameless_due = frameless_steps < frameless;
+        if bad.is_empty() && ran >= GATE_SEEDS && (seal_steps.contains(&0) || frameless_due) {
             bad.push(format!(
-                "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds, or none of a seal in a seed with no frames ({frameless_steps}): {}",
+                "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds, or none of a seal in one of {frameless} seeds with no frames ({frameless_steps}): {}",
                 steps.join(", ")
             ));
         }
@@ -5083,7 +5963,7 @@ fn run_range() {
     // and none long enough for such a name.
     if bad.is_empty()
         && ran >= 100
-        && std::env::var("ZFUZZ_SHAPES").is_err()
+        && switch("ZFUZZ_SHAPES").is_none()
         && (tailed[0] == 0 || (tailed[1] == 0 && !stride_on()))
     {
         bad.push(format!(
@@ -5099,7 +5979,8 @@ fn run_range() {
         // table and back tested nothing of it, nor one whose seeds with
         // the block cache never had a table closed by their scans, or none
         // closed beside handles alive and idle.
-        if sharing_seeds > 0
+        if ran >= GATE_SEEDS
+            && sharing_seeds > 0
             && (share[0] == 0
                 || share[1] + share[2] == 0
                 || share[3] == 0
@@ -5116,7 +5997,7 @@ fn run_range() {
         // And a range whose conditional writes never took one of their
         // paths, or never met a condition that applies or one that refuses
         // on it, tested nothing of that.
-        if sharing_seeds > 0 && cond.contains(&0) {
+        if ran >= GATE_SEEDS && sharing_seeds > 0 && cond.contains(&0) {
             bad.push(format!(
                 "ZFUZZ_SHARE made no conditional write on one of its paths in {sharing_seeds} sharing seeds: {cond:?}"
             ));
@@ -5128,21 +6009,21 @@ fn run_range() {
         // A steer that reaches no partition passes every check over the
         // block form alone, so a range in which no stride file answered a
         // read is a run that did not test what it was asked to.
-        if stride.reads == 0 && ran > 0 {
+        if stride.reads == 0 && ran >= GATE_SEEDS {
             bad.push(format!(
                 "the stride form served no read in {ran} seeds: the steer reached no partition ({stride})"
             ));
         }
         // Asked for the sparse form, a range that built none read no key
         // by a search of its numbers.
-        if sparse_on() && stride.sparse == 0 && ran > 0 {
+        if sparse_on() && stride.sparse == 0 && ran >= GATE_SEEDS {
             bad.push(format!(
                 "no sparse stride file was built in {ran} seeds: the steer made no run with gaps ({stride})"
             ));
         }
         // And asked to move its partitions between the forms, a range in
         // which none left the stride form moved nothing.
-        if convert_on() && stride.converts_back == 0 && ran > 0 {
+        if convert_on() && stride.converts_back == 0 && ran >= GATE_SEEDS {
             bad.push(format!(
                 "no partition left the stride form in {ran} seeds: the asks reached none ({stride})"
             ));
@@ -5155,7 +6036,8 @@ fn run_range() {
     // A run under a cache too small for its stores is a run of nothing
     // unless the cache turned over: every chunk read was decrypted for the
     // read and given back behind it, many times over.
-    if under_cipher() && cipher_cache().is_some_and(|b| b < 1 << 20) {
+    let some = ran >= DEFAULT_SEEDS as usize;
+    if some && under_cipher() && cipher_cache().is_some_and(|b| b < 1 << 20) {
         assert!(
             evicted > 0 && fills > 0,
             "a small cache gave nothing back: {evicted} units, {fills} chunks"
@@ -5163,18 +6045,18 @@ fn run_range() {
     }
     // And a run with the compact form forced is a run of the raw form
     // unless reads were answered through form files.
-    if zpages_forced() {
+    if some && zpages_forced() {
         assert!(zreads > 0, "no read or scan went through a form file");
     }
     // And a run under `ZFUZZ_ONEFILE` is a run of two stores of files
     // unless `z` kept files in its data file: its segments, or under
     // `ZFUZZ_CIPHER` their envelopes.
-    if one_file_on() && ran > 0 {
+    if some && one_file_on() {
         assert!(one > 0, "no store kept a file in its data file");
     }
     // And one under `ZFUZZ_FOUND` read through no found log unless an open
-    // served one where it lay and a scan read a window of it. No store
-    // under a cipher does.
+    // served one where it lay and, of a range of the gate's length, a scan
+    // read a window of it. No store under a cipher does.
     if found_on() && ran > 0 {
         eprintln!(
             "seeds {from}..{to}: logs served where they lay at the reopens {}, scans of a window of one {}",
@@ -5186,8 +6068,15 @@ fn run_range() {
                 "a log under a cipher was served where it lay"
             );
         } else {
-            assert!(found[0] > 0, "no reopen served its log where it lay");
-            assert!(found[1] > 0, "no scan read a window of a found log");
+            let some = ran >= GATE_SEEDS;
+            assert!(
+                !some || found[0] > 0,
+                "no reopen served its log where it lay"
+            );
+            assert!(
+                !some || found[1] > 0,
+                "no scan read a window of a found log"
+            );
         }
     }
     // And one under `ZFUZZ_KEYCHECK` read through no segment whose checks
@@ -5196,7 +6085,7 @@ fn run_range() {
     // leaves no section's checks to its reads (`Bytes::authenticated`).
     if keycheck_on() && ran > 0 {
         eprintln!(
-            "seeds {from}..{to}: segments checked as they are read at the reopens {lazy}, returned to the plain mapping {returned}"
+            "seeds {from}..{to}: segments checked as they are read at the reopens {lazy}, returned to the plain mapping {returned}, seeds with a piece left {routed}"
         );
         if under_cipher() {
             assert_eq!(
@@ -5204,8 +6093,20 @@ fn run_range() {
                 "a store under a cipher left a section's checks to its reads"
             );
         } else {
-            assert!(lazy > 0, "no reopen left a segment's checks to its reads");
-            assert!(returned > 0, "no segment returned to the plain mapping");
+            assert!(
+                ran < GATE_SEEDS || lazy > 0,
+                "no reopen left a segment's checks to its reads"
+            );
+            assert!(
+                returned >= routed,
+                "{routed} seeds waited for a return to the plain mapping and {returned} came"
+            );
+            // A section has pieces past the ones its open reads only where it
+            // is longer than they are, which few of a seed's segments are.
+            assert!(
+                ran < 200 || routed > 0,
+                "no reopen left a piece of a segment to its reads"
+            );
         }
     }
 }
@@ -5235,7 +6136,7 @@ fn parse_c(v: &[u8]) -> (u32, u32) {
 
 /// A concurrent seed's store, run with its readers on threads: `Ok` with the
 /// point reads its stride files answered.
-fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u64), String> {
+fn run_concurrent(seed: u64, secs_ops: usize) -> Result<(u64, u64), String> {
     let mut rng = Rng::new(seed ^ 0xC0FFEE);
     let cfg = pick_cfg(&mut rng, false);
     let dir = common::scratch(&format!("c{seed}"));
@@ -5274,12 +6175,13 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
             .into_iter()
             .collect(),
     );
-    // Per key: the (epoch, n) the writer has committed, and has appended;
-    // under the stride form n is how many times the key was put.
+    // Per key: the (epoch, n) the writer has committed, and has begun to
+    // commit, written ahead of the call that commits it: a handle at its
+    // latest sees nothing the writer has only staged. Under the stride form
+    // n is how many times the key was put.
     let committed: Arc<Vec<AtomicU64>> =
         Arc::new((0..keys.len()).map(|_| AtomicU64::new(0)).collect());
-    let appended: Arc<Vec<AtomicU64>> =
-        Arc::new((0..keys.len()).map(|_| AtomicU64::new(0)).collect());
+    let begun: Arc<Vec<AtomicU64>> = Arc::new((0..keys.len()).map(|_| AtomicU64::new(0)).collect());
     let mut epoch = vec![0u32; keys.len()];
     let mut n = vec![0u32; keys.len()];
     if stride {
@@ -5293,27 +6195,29 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
             .map_err(|e| format!("zpages settle: {e}"))?;
         for i in 0..keys.len() {
             committed[i].store(pack(0, 1), Ordering::SeqCst);
-            appended[i].store(pack(0, 1), Ordering::SeqCst);
+            begun[i].store(pack(0, 1), Ordering::SeqCst);
         }
     }
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let errs: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let reads_done = Arc::new(AtomicU64::new(0));
+    let beside = Arc::new(common::beside::Beside::new(3));
     let mut threads = Vec::new();
     for t in 0..3u64 {
         let h = db.reader().map_err(|e| format!("reader: {e}"))?;
-        let (keys, committed, appended, stop, errs, reads_done) = (
+        let (keys, committed, begun, stop, errs, reads_done) = (
             keys.clone(),
             committed.clone(),
-            appended.clone(),
+            begun.clone(),
             stop.clone(),
             errs.clone(),
             reads_done.clone(),
         );
+        let beside = beside.clone();
         threads.push(std::thread::spawn(move || {
+            let _reading = beside.reader(t as usize, &stop);
             let mut rng = Rng::new(seed * 31 + t);
             let mut last = vec![0u64; keys.len()];
-            let mut snap_state: Option<Vec<u64>> = None;
             let mut turn = 0u64;
             while !stop.load(Ordering::Relaxed) {
                 // Under `ZFUZZ_HEADSFLIP` a short scan every few reads: a
@@ -5350,7 +6254,7 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
                 let mut vals = Vec::new();
                 let res = h.read_all(&keys[i], |v| vals.push(v.to_vec()));
                 let cnt = h.count(&keys[i]);
-                let hi = appended[i].load(Ordering::SeqCst);
+                let hi = begun[i].load(Ordering::SeqCst);
                 // The count and the read are two operations and the key may
                 // move between them, so the count is not held to the read.
                 let n_read = match (res, cnt) {
@@ -5397,10 +6301,10 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
                     Some(_) => Some(pack(epoch.unwrap(), vals.len() as u32)),
                 };
                 // Monotone and bounded: what was committed before the read
-                // started is a floor, what was appended by its end a ceiling.
+                // started is a floor, what a commit had begun on by its end a ceiling.
                 match got {
                     Some(g) => {
-                        if g < lo && snap_state.is_none() {
+                        if g < lo {
                             errs.lock().unwrap().push(format!(
                                 "thread {t}: key {}: read {:?} below the committed floor {:?}",
                                 show(&keys[i]),
@@ -5411,14 +6315,14 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
                         }
                         if g > hi {
                             errs.lock().unwrap().push(format!(
-                                "thread {t}: key {}: read {:?} above the appended ceiling {:?}",
+                                "thread {t}: key {}: read {:?} above the ceiling {:?} of the commits begun",
                                 show(&keys[i]),
                                 (g >> 32, g & 0xffff_ffff),
                                 (hi >> 32, hi & 0xffff_ffff)
                             ));
                             return;
                         }
-                        if g < last[i] && snap_state.is_none() {
+                        if g < last[i] {
                             errs.lock().unwrap().push(format!(
                                 "thread {t}: key {}: went backwards {:?} -> {:?}",
                                 show(&keys[i]),
@@ -5427,15 +6331,13 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
                             ));
                             return;
                         }
-                        if snap_state.is_none() {
-                            last[i] = g;
-                        }
+                        last[i] = g;
                     }
                     None => {
                         // Nothing read: nothing was committed, or the key
                         // was reset since. A floor with n > 0 at the same
                         // epoch is a lost key.
-                        if (lo & 0xffff_ffff) > 0 && snap_state.is_none() && (hi >> 32) == (lo >> 32) {
+                        if (lo & 0xffff_ffff) > 0 && (hi >> 32) == (lo >> 32) {
                             // The key may have been deleted at a later epoch
                             // (committed floor is (epoch, n) of the latest
                             // commit, which after a delete is (epoch, 0)).
@@ -5449,24 +6351,18 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
                     }
                 }
                 reads_done.fetch_add(1, Ordering::Relaxed);
-                if snapshots && rng.chance(1) {
-                    if snap_state.is_none() {
-                        h.snapshot();
-                        snap_state = Some(Vec::new());
-                    } else {
-                        h.release();
-                        snap_state = None;
-                        last = vec![0u64; keys.len()];
-                    }
-                }
-            }
-            if snap_state.is_some() {
-                h.release();
+                beside.read(t as usize, turn);
             }
         }));
     }
     // The writer.
     let mut staged: Vec<usize> = Vec::new();
+    // Ahead of every call that commits what is staged.
+    let begin = |staged: &[usize], epoch: &[u32], n: &[u32]| {
+        for &j in staged {
+            begun[j].store(pack(epoch[j], n[j]), Ordering::SeqCst);
+        }
+    };
     for step in 0..secs_ops {
         if heads_flip && step.is_multiple_of(61) {
             db.zgate_set(if (step / 61) % 2 == 0 { 1 } else { 2 });
@@ -5487,9 +6383,9 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
             db.append(&keys[i], &cvalue(epoch[i], n[i], pad));
             n[i] += 1;
         }
-        appended[i].store(pack(epoch[i], n[i]), Ordering::SeqCst);
         staged.push(i);
         if rng.chance(8) {
+            begin(&staged, &epoch, &n);
             db.commit().map_err(|e| format!("commit: {e}"))?;
             for &j in &staged {
                 committed[j].store(pack(epoch[j], n[j]), Ordering::SeqCst);
@@ -5498,6 +6394,7 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
         }
         match rng.below(400) {
             0..=3 => {
+                begin(&staged, &epoch, &n);
                 db.commit().map_err(|e| format!("commit: {e}"))?;
                 for &j in &staged {
                     committed[j].store(pack(epoch[j], n[j]), Ordering::SeqCst);
@@ -5506,6 +6403,7 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
                 db.seal().map_err(|e| format!("seal: {e}"))?;
             }
             4..=5 => {
+                begin(&staged, &epoch, &n);
                 db.commit().map_err(|e| format!("commit: {e}"))?;
                 for &j in &staged {
                     committed[j].store(pack(epoch[j], n[j]), Ordering::SeqCst);
@@ -5534,10 +6432,16 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
             }
             _ => {}
         }
-        if step % 64 == 0 && !errs.lock().unwrap().is_empty() {
-            break;
+        if step % 64 == 0 {
+            // Every stretch of the writes with reads of every reader's
+            // after it, whatever the machine gives their threads.
+            beside.through();
+            if !errs.lock().unwrap().is_empty() {
+                break;
+            }
         }
     }
+    begin(&staged, &epoch, &n);
     db.commit().map_err(|e| format!("commit: {e}"))?;
     for &j in &staged {
         committed[j].store(pack(epoch[j], n[j]), Ordering::SeqCst);
@@ -5607,6 +6511,9 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
             db.stats().one
         ));
     }
+    if reads_done.load(Ordering::Relaxed) == 0 {
+        return Err(format!("seed {seed} ({cfg:?}): the readers read nothing"));
+    }
     let (owned, given, _) = db.heads_owned_counts();
     let c = db.zpage_counts();
     if stride && (c.fallbacks, c.damaged, c.build_failed) != (0, 0, 0) {
@@ -5633,10 +6540,11 @@ const STRIDE_PAD: usize = 8;
 
 #[test]
 fn concurrent_range() {
+    known_switches();
     let from = env_u64("ZFUZZ_FROM").unwrap_or(0);
     let to = env_u64("ZFUZZ_TO").unwrap_or(from + 3);
+    assert!(from < to, "no seed from {from} to {to}");
     let ops = env_u64("ZFUZZ_OPS").unwrap_or(4000) as usize;
-    let snaps = env_flag("ZFUZZ_SNAPS");
     if env_flag("ZFUZZ_STRIDE") {
         assert!(
             env_flag("ZFUZZ_ZPAGES"),
@@ -5646,7 +6554,11 @@ fn concurrent_range() {
     let mut bad = Vec::new();
     let (mut stride_reads, mut moved_out) = (0u64, 0u64);
     for seed in from..to {
-        match std::panic::catch_unwind(|| run_concurrent(seed, ops, snaps)) {
+        let heard = common::panics::seen();
+        match std::panic::catch_unwind(|| run_concurrent(seed, ops)) {
+            Ok(Ok(_)) if common::panics::seen() != heard => {
+                bad.push(format!("seed {seed}: a thread of the store's panicked"))
+            }
             Ok(Ok((reads, out))) => {
                 stride_reads += reads;
                 moved_out += out;

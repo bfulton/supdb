@@ -41,8 +41,16 @@ pub(super) const FOUND_BLOCK: usize = 1 << BLOCK_SHIFT;
 /// gigabytes whose seals are behind.
 pub(super) const FOUND_LOG_MAX: u64 = 1 << 31;
 
-/// Set in the place of a record whose frame is in `Notes::spill`.
+/// Set in the place of a record whose frame is in `Notes::spill`; below it
+/// the piece, and the offset there.
 const SPILLED: u32 = 1 << 31;
+
+/// The bits of an offset in a piece of the spill. The tests' logs are small,
+/// and spill many pieces.
+const SPILL_SHIFT: u32 = if cfg!(feature = "testing") { 12 } else { 20 };
+
+/// The bytes a piece of the spill holds before the next is begun.
+const SPILL_PIECE: usize = 1 << SPILL_SHIFT;
 
 /// `Links::before` of the oldest record of a key.
 const NO_RECORD: u32 = u32::MAX;
@@ -277,8 +285,13 @@ struct Notes {
     blocks: Vec<Block>,
     sums: Sums,
     /// The records whose frames do not lie whole in the file, each as a log
-    /// without pages holds it.
-    spill: Vec<u8>,
+    /// without pages holds it: in pieces, where a record begins inside a
+    /// piece's first `SPILL_PIECE` bytes and ends where it ends. A log of long
+    /// records is copied whole here, and no piece of the copy is, nor any
+    /// allocation of the log's length made. A place has bits for all of them,
+    /// since a piece with one behind it is no shorter than that, and all
+    /// together no longer than the log (`FOUND_LOG_MAX`).
+    spill: Vec<Vec<u8>>,
 }
 
 /// What the records noted come to.
@@ -323,9 +336,33 @@ impl Notes {
         if at & SPILLED == 0 {
             (log, at as usize)
         } else {
-            (&self.spill, (at & !SPILLED) as usize)
+            in_spill(&self.spill, at)
         }
     }
+
+    /// The piece of the spill the next record goes to.
+    fn piece(&mut self) -> &mut Vec<u8> {
+        if self.spill.last().is_none_or(|s| s.len() >= SPILL_PIECE) {
+            if let Some(full) = self.spill.last_mut() {
+                full.shrink_to_fit();
+            }
+            self.spill.push(Vec::new());
+        }
+        self.spill.last_mut().expect("begun above")
+    }
+
+    /// The place of the record at `at` in the spill's last piece.
+    fn spilled(&self, at: usize) -> u32 {
+        debug_assert!(at < SPILL_PIECE && self.spill.len() <= 1 << (31 - SPILL_SHIFT));
+        ((self.spill.len() - 1) << SPILL_SHIFT | at) as u32 | SPILLED
+    }
+}
+
+/// The piece of the spill the place `at` is in, and the offset it is there.
+#[inline(always)]
+fn in_spill(spill: &[Vec<u8>], at: u32) -> (&[u8], usize) {
+    let at = (at & !SPILLED) as usize;
+    (&spill[at >> SPILL_SHIFT], at & (SPILL_PIECE - 1))
 }
 
 /// The keeper of an open's walk (`Wal::replay_frames`): it notes each record
@@ -339,8 +376,9 @@ struct Noting<'a> {
     /// The keys of the records behind the last whole group, as `near` has
     /// them.
     keys: Vec<u128>,
-    /// The sums as the last whole batch left them, and the spill's length.
-    whole: (Sums, usize),
+    /// The sums as the last whole batch left them, the spill's pieces, and
+    /// the length of the last.
+    whole: (Sums, usize, usize),
     /// The batches the walk applied a record of.
     commits: u32,
     /// The memory the allocator would not give; nothing is noted past it.
@@ -354,7 +392,7 @@ impl<'a> Noting<'a> {
             runs,
             notes: Notes::default(),
             keys: Vec::new(),
-            whole: (Sums::default(), 0),
+            whole: (Sums::default(), 0, 0),
             commits: 0,
             refused: None,
         }
@@ -404,7 +442,9 @@ impl<'a> Noting<'a> {
     /// growth took and nothing came to need given back.
     fn done(mut self) -> Self {
         self.end_group();
-        self.notes.spill.shrink_to_fit();
+        if let Some(last) = self.notes.spill.last_mut() {
+            last.shrink_to_fit();
+        }
         self
     }
 
@@ -436,14 +476,21 @@ pub(super) fn stale_delete(runs: &[(u64, Vec<u8>)], seq: u64, key: &[u8]) -> boo
 
 impl Keeper for Noting<'_> {
     fn spill(&mut self) -> &mut Vec<u8> {
-        &mut self.notes.spill
+        self.notes.piece()
+    }
+
+    fn gathered(&mut self) -> &mut Vec<u8> {
+        self.notes
+            .spill
+            .last_mut()
+            .expect("the piece last asked for")
     }
 
     #[inline(always)]
-    fn record(&mut self, kind: u8, seq: u64, r: Place, buf: &[u8]) {
+    fn record(&mut self, kind: u8, seq: u64, r: RecordAt, buf: &[u8]) {
         let del = kind == WAL_DEL;
         let src: &[u8] = match r.frame {
-            Lies::InSpill(_) => &self.notes.spill,
+            Lies::InSpill(_) => self.notes.spill.last().expect("the piece it is in"),
             _ => buf,
         };
         let key = &src[r.key..r.value];
@@ -454,11 +501,11 @@ impl Keeper for Noting<'_> {
         }
         let at = match r.frame {
             Lies::InFile(at) => at as u32,
-            Lies::InSpill(at) => at as u32 | SPILLED,
+            Lies::InSpill(at) => self.notes.spilled(at),
             Lies::Parted(body) => {
                 // The body behind its header: its length, and a checksum's
                 // word of zero.
-                let (spill, body) = (&mut self.notes.spill, &buf[body..r.end]);
+                let (spill, body) = (self.notes.piece(), &buf[body..r.end]);
                 if let Err(e) = spill.try_reserve(FRAME_HEADER + body.len()) {
                     self.refused.get_or_insert(e.into());
                     return;
@@ -466,7 +513,7 @@ impl Keeper for Noting<'_> {
                 let at = spill.len();
                 spill.extend_from_slice(&(body.len() as u64).to_le_bytes());
                 spill.extend_from_slice(body);
-                at as u32 | SPILLED
+                self.notes.spilled(at)
             }
         };
         let slot = self.notes.sums.len % FOUND_BLOCK;
@@ -491,10 +538,11 @@ impl Keeper for Noting<'_> {
     }
 
     #[inline(always)]
-    fn batch(&mut self, _: &[u8]) {
+    fn batch(&mut self, _: &[u8], _: usize) {
         let now = &self.notes.sums;
         self.commits += u32::from((now.len, now.stale) != (self.whole.0.len, self.whole.0.stale));
-        self.whole = (*now, self.notes.spill.len());
+        let spill = &self.notes.spill;
+        self.whole = (*now, spill.len(), spill.last().map_or(0, Vec::len));
     }
 
     #[cold]
@@ -511,7 +559,7 @@ impl Keeper for Noting<'_> {
             }
             let (src, at) = match note.at() & SPILLED {
                 0 => (buf, note.at() as usize),
-                _ => (&n.spill[..], (note.at() & !SPILLED) as usize),
+                _ => in_spill(&n.spill, note.at()),
             };
             let key = key_in(src, at).expect("a frame the walk has read");
             b.heads[bucket(self.seed.table_hash(key))] = note.before() as u16;
@@ -519,8 +567,12 @@ impl Keeper for Noting<'_> {
                 n.blocks.pop();
             }
         }
-        n.sums = self.whole.0;
-        n.spill.truncate(self.whole.1);
+        let (sums, pieces, len) = self.whole;
+        n.sums = sums;
+        n.spill.truncate(pieces);
+        if let Some(last) = n.spill.last_mut() {
+            last.truncate(len);
+        }
     }
 }
 
@@ -756,10 +808,13 @@ impl FoundLog {
         );
         let log = std::sync::Arc::new(log);
         let buf = log.bytes();
+        // The open read every page of the file from the device before this
+        // (`Db::from_device`): what the process before it lost and heard
+        // nothing of is not in what is read here.
+        let mut watch = vault::watch(path)?;
+        watch.let_go_of_old();
         let watches = self.watches.get_mut();
-        watches
-            .unwrap_or_else(|e| e.into_inner())
-            .push(vault::watch(path)?);
+        watches.unwrap_or_else(|e| e.into_inner()).push(watch);
         let mut told = Told {
             next: from,
             end: 0,
@@ -769,10 +824,9 @@ impl FoundLog {
             stale: 0,
             most: Vec::new(),
         };
-        let paged = buf.len() >= WAL_MAGIC.len() && wal_paged(buf);
         let f = match wal_head_lost(buf) {
             true => None,
-            false => LogFrames::of(buf, paged, id, from, from, first)?,
+            false => LogFrames::of(buf, wal_in_pages(id, buf)?, id, from, from, first)?,
         };
         let Some(f) = f else {
             told.named = Wal::named_in(buf, id);
@@ -937,7 +991,8 @@ impl FoundLog {
     /// The bytes the notes take beside the log, what the first order leaves
     /// (`Links`) counted from the start.
     pub(super) fn note_bytes(&self) -> usize {
-        self.sum(|n| n.blocks.len() * Block::BYTES + n.spill.capacity()) + 8 * self.len
+        let spilled = |n: &Notes| n.spill.iter().map(Vec::capacity).sum::<usize>();
+        self.sum(|n| n.blocks.len() * Block::BYTES + spilled(n)) + 8 * self.len
     }
 
     /// The mappings the table reads the files through.

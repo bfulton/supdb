@@ -8,7 +8,8 @@
 fails; at the limit what is running is killed and the tier fails, and either
 way the slowest groups and test binaries are listed. The clock starts at
 SUPDB_TIER_START (seconds since the epoch) where a CI job's first step set it,
-so set-up counts, and here otherwise. Exit 1 for a failed group, 3 for a tier
+so set-up counts, and here otherwise. SUPDB_TIER_LEFT names what the caller
+left out, which the verdict says did not run. Exit 1 for a failed group, 3 for a tier
 past its limit.
 """
 
@@ -94,11 +95,14 @@ def run(name, minutes, groups, command, out=sys.stdout):
             "move it to the main tier or delete it; the limit does not move.",
             file=out,
         )
+    if left_out := os.environ.get("SUPDB_TIER_LEFT"):
+        print(f"tier {name}: did not run: {left_out}", file=out)
     return 1 if failed else 3 if late else 0
 
 
 def self_test():
     os.environ.pop("SUPDB_TIER_START", None)
+    os.environ.pop("SUPDB_TIER_LEFT", None)
     script = (
         'case "$1" in ok) echo "     Running tests/a.rs (x)"; '
         'echo "test result: ok. 1 passed; finished in 7.50s";; bad) exit 5;; '
@@ -123,6 +127,12 @@ def self_test():
     os.environ["SUPDB_TIER_START"] = str(time.time() - 61)
     assert go(1, "ok")[0] == 3
     assert go(0, "ok")[0] == 0
+    # What was left out is said of a green tier and of a red one.
+    assert "did not run" not in go(0, "ok")[1]
+    os.environ["SUPDB_TIER_LEFT"] = "that"
+    for group, end in (("ok", 0), ("bad", 1)):
+        code, said = go(0, group)
+        assert code == end and said.endswith("tier t: did not run: that\n"), (code, said)
     print("tier: self-test passed")
 
 
