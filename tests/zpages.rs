@@ -1976,7 +1976,12 @@ fn unmap_past(path: &Path, past: u64) -> usize {
         // process's page-table entries for it and nothing else, and the next
         // touch faults the page back in from the cache.
         let r = unsafe { libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_DONTNEED) };
-        assert_eq!(r, 0, "madvise: {}", std::io::Error::last_os_error());
+        if r != 0 {
+            // Unmapped by a thread of the store's since it was listed.
+            let e = std::io::Error::last_os_error();
+            assert_eq!(e.raw_os_error(), Some(libc::ENOMEM), "madvise: {e}");
+            continue;
+        }
         zapped += 1;
     }
     zapped
