@@ -1508,6 +1508,92 @@ fn a_descriptors_owed_error_is_not_its_numbers_next_owners() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A failure that comes while another descriptor of the file is closing owes
+/// that descriptor and not its number: closed between the failure's listing
+/// of what is open and what it writes of each, or between the close's own
+/// drop of what is owed and the kernel's close. The next description opened
+/// under the number answers `Ok`, and is told a writeback's error only where
+/// one opened after it is, while no description has been.
+#[test]
+fn an_error_of_a_file_whose_descriptor_is_closing_is_not_its_numbers_next_owners() {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::sync::Mutex;
+    let d = std::fs::canonicalize(scratch("everysync-closing")).unwrap();
+    let path = d.join("f");
+    std::fs::write(&path, b"bytes").unwrap();
+    // Numbers no other test's open is given.
+    let at = |path: &Path, least: i32| {
+        let f = std::fs::File::open(path).unwrap();
+        // SAFETY: a duplicate of a descriptor `f` keeps open, owned here.
+        unsafe {
+            let n = libc::fcntl(f.as_raw_fd(), libc::F_DUPFD_CLOEXEC, least);
+            assert_eq!(n, least, "premise: the number is free");
+            std::fs::File::from_raw_fd(n)
+        }
+    };
+    let errno = |r: std::io::Result<()>| r.err().and_then(|e| e.raw_os_error());
+    const EIO: Option<i32> = Some(libc::EIO);
+    for case in ["listed", "closing", "writeback told", "writeback untold"] {
+        let s = cutfs::watch(&[&d]);
+        let (one, other, third) = (at(&path, 710), at(&path, 720), at(&path, 730));
+        let fails = if case.starts_with("writeback") {
+            "writeback"
+        } else {
+            "fsync"
+        };
+        s.fault(Box::new(move |w, _| (w == fails).then_some(libc::EIO)));
+        let ran = Arc::new(AtomicBool::new(false));
+        let r = ran.clone();
+        let next = if case == "listed" {
+            let next = Arc::new(Mutex::new(None));
+            let (n, p, was) = (next.clone(), path.clone(), Mutex::new(Some(other)));
+            s.listed(Arc::new(move |_, _| {
+                if let Some(other) = was.lock().unwrap().take() {
+                    drop(other);
+                    *n.lock().unwrap() = Some(at(&p, 720));
+                    r.store(true, Ordering::SeqCst);
+                }
+            }));
+            assert_eq!(errno(one.sync_all()), EIO, "{case}: premise");
+            let next = next.lock().unwrap().take();
+            next.expect("premise: opened as the other closed")
+        } else {
+            let fd = one.as_raw_fd();
+            s.closing(Arc::new(move |_, _| {
+                if r.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                // SAFETY: calls on a descriptor `one` keeps open.
+                let got = unsafe {
+                    match fails {
+                        "fsync" => libc::fsync(fd),
+                        _ => libc::sync_file_range(fd, 0, 0, libc::SYNC_FILE_RANGE_WRITE),
+                    }
+                };
+                assert_eq!(got, if fails == "fsync" { -1 } else { 0 });
+            }));
+            drop(other);
+            at(&path, 720)
+        };
+        assert!(ran.load(Ordering::SeqCst), "{case}: premise: it closed");
+        assert_eq!(s.faults(), 1, "{case}: premise: one failure");
+        s.fault(Box::new(|_, _| None));
+        if case == "writeback told" {
+            assert_eq!(errno(one.sync_all()), EIO, "{case}: premise: told");
+        }
+        let due = if case == "writeback untold" {
+            EIO
+        } else {
+            None
+        };
+        assert_eq!(errno(next.sync_all()), due, "{case}: the number's next");
+        assert_eq!(errno(next.sync_all()), None, "{case}: and once");
+        assert_eq!(errno(third.sync_all()), EIO, "{case}: one open all along");
+        drop((one, next, third, s));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A rewrap whose last step fails, the sync of the directory that names the
 /// new marker, says that the marker was written: the store is under the new
 /// key, as the marker's own word says, and asked again from the new key to
