@@ -133,21 +133,18 @@ supdb::db::zlz4::
 # segment work's thread has not given one back yet: 6,429 to 6,652 over the
 # run.
 ~merge: supdb::db::blocks::Source::alloc 0.0035
-# The seal's wait in `land` and `land_many` lasts as long as the seal's thread
-# takes, so its turns, and the park and the clock of each, follow the box and
-# are held to nothing: a listing has a function's instructions and not its
-# calls, so what a turn costs is not held either. What stands around the wait
-# is.
-@land,land_many: std::thread::functions::park_timeout
-@land,land_many: std::sys::pal::unix::time::Timespec::now
-@land,land_many: supdb::db::Maint::seal_phase_wait
-# A landing's readable step as a call or not: which of the run's landings
-# reaches `land_front_readable_as` as a step of its own is the seal's thread
-# against the segment work's loop. 159 instructions a landing, and 46 in
-# `land_front` where a landing takes the step without the call: the bounds are
-# the run's eight landings of each.
-~land: supdb::db::Maint::land_front_readable_as 0.013
-~land: supdb::db::Maint::land_front 0.0037
+# The writer's end of an operation, which is `Reader::leave`'s where the compiler
+# leaves it out of line: it asks what has retired, and a merge beside it decides
+# at how many of the operations something has. One build's runs of `merge` were
+# up to 50,000 instructions apart. The other probes hold it.
+@merge: supdb::db::WriterOp::drop
+# The probe's wait for a seal's thread to have exited, whose looks follow the
+# box. The landing after it waits for nothing.
+@land,land_many: land_probe::alone
+# And the reader's look at its room for forms, one every `SETTLE_ROOM_PERIOD` of
+# a scan's time, with the bytes it asks for.
+@land_many: supdb::db::Reader::settle_room
+@land_many: supdb::db::Reader::settle_room_bytes
 # A library function a `~` line names, under a toggle, is held to its bound
 # in place of the library tests (scripts/cost-diff.py): here glibc's, whose
 # counts follow the heap the run has left and the addresses that gives its
@@ -158,14 +155,9 @@ supdb::db::zlz4::
 ~scan_long_z: unlink_chunk.isra.0 44
 ~scan_long_z: _int_malloc 281
 # And 42 listings of one tree: scan_z's `_int_malloc` at 454,286 to 495,402
-# over the run, 41 an op, and its unlink at 3,354 to 9,819, 6.5 an op; land's
-# `_int_malloc` at 2,029,236 to 2,475,419, 4.5 an op, and its copy at
-# 16,001,670 to 16,971,571, 9.7 an op, as many bytes as the run's seals and
-# merges move.
+# over the run, 41 an op, and its unlink at 3,354 to 9,819, 6.5 an op.
 ~scan_z: _int_malloc 124
 ~scan_z: unlink_chunk.isra.0 20
-~land: _int_malloc 14
-~land: __memcpy_avx_unaligned_erms 30
 # The shared table (shared_read, shared_read_mixed, shared_update,
 # shared_update_mixed): a handle's point read, whose lean path copies the
 # value out under the record's sequence lock, and its put over a value of
@@ -253,7 +245,8 @@ scan_at_probe::scans
 # Declared gains (`+probe,probe: path GAIN`), instructions an operation: what
 # a change adds to a function in the probes named, for something worth more.
 # The function is held as if its base had counted that much more, so it still
-# fails where it gains past it. Two lines on one function add up. A line the
+# fails where it gains past it. Two lines on one function of one probe add up,
+# and the later says so (` adds`). A line the
 # base's list has as well is spent and allows nothing more: the gain is in the
 # base's count by then. One on a function that takes the place of another of its
 # type is its growth past that one, not its whole count. Any later change may remove it. A line is written once
@@ -358,7 +351,7 @@ scan_at_probe::scans
 # batch is committed: a commit with no sync of its own asks how far the helper
 # thread synced and whether it failed, and a batch is held to the section's limit
 # with its marker. 16 instructions a commit of 1,000 keys synced, 41 not.
-+load_durable,commit_durable: supdb::db::Db::commit_direct 0.0160
++load_durable,commit_durable: supdb::db::Db::commit_direct 0.0160 adds
 +load_buffered,commit_buffered: supdb::db::Db::commit_direct 0.0407
 # A write that failed part way is told to the run's writer, which then refuses
 # every later sync, mark and finish: 7 a sync.
@@ -387,7 +380,7 @@ scan_at_probe::scans
 # line (`Fetched::give_back`), which takes them out of every compressed read:
 # the compiler places the scan's loop anew. Reads, counts and scans together
 # cost less.
-+work: supdb::db::Reader::scan 0.8425
++work: supdb::db::Reader::scan 0.8425 adds
 # A store's file is opened without following a link in its place, and so by an
 # open that takes flags: 26 instructions a file, in a function of its own.
 +merge: supdb::bytes::MmapBytes::open_store 0.02
@@ -424,7 +417,7 @@ scan_at_probe::scans
 # A mapped file is counted, so that the plain reader that follows one read
 # through its checks is over the same mapping (`MmapBytes::plain`): the count
 # made once a file opened, and given up with the mapping once a file closed.
-+land: supdb::bytes::MmapBytes::open_store 0.0035
++land: supdb::bytes::MmapBytes::open_store 0.0035 adds
 +land: alloc::sync::Arc::drop_slow (over the engine) 0.0035
 # A promotion takes both ends of each piece once and orders the pieces by the
 # first, in itself, where calls took them at every compare. The two promotions
@@ -443,7 +436,7 @@ scan_at_probe::scans
 # from the stack that stood in registers. Of five changes to the function each
 # taken back or moved alone, the calls for advice among them, none gave the
 # registers back.
-+work: supdb::db::Reader::scan 0.243
++work: supdb::db::Reader::scan 0.243 adds
 # The start of an operation of the writer's stands in a function of its own
 # (`Db::op_begin`), and its guard is made in the caller: 21 instructions where
 # `Db::op`, which is gone, was 24.
@@ -489,12 +482,11 @@ scan_at_probe::scans
 +shared_rmw: supdb::db::Reader::rmw 5
 +shared_rmw_resized: supdb::db::Reader::rmw 34
 # An open takes what it trusts from the device and not from the page cache: it
-# lists the directory, reads each name's fields, counts the pages the cache
-# holds of each file and makes anew one it cannot drop. Once an open.
-+merge: supdb::db::vault::File::cached_pages 0.221
+# lists the directory, reads each name's fields, drops each file's pages and
+# counts what the cache holds of it after. Once an open.
++merge: supdb::db::vault::File::cached_pages 0.112
 +merge: supdb::db::Db::from_device 0.0112
-+merge: supdb::db::vault::copied_anew 0.0168
-+merge: supdb::db::vault::taken 0.0131
++merge: supdb::db::vault::taken 0.0235
 +merge: supdb::db::vault::names 0.0119
 +merge: supdb::db::Db::id_named 0.0384
 +merge: supdb::db::Db::name_field 0.0325
@@ -519,7 +511,7 @@ scan_at_probe::scans
 # `BuildCtx::materialize_with` loses more than these.
 +land: supdb::db::BuildCtx::copy_block 70.7
 +land_many: supdb::db::BuildCtx::copy_block 142
-+land: supdb::db::BuildCtx::materialize 2.85
++land: supdb::db::BuildCtx::materialize 2.85 adds
 +land_many: supdb::db::BuildCtx::materialize 7.03
 # A settle passes by a block whose records do not read, and leaves its form.
 +land: supdb::db::Reader::settle_each 2.75
@@ -543,7 +535,7 @@ scan_at_probe::scans
 # list: a write filed into a block tests its mark where it only set it, and the
 # publish asks no block of the store that is not marked.
 +land: supdb::db::Reader::mark_dirty 0.299
-+land: supdb::db::Reader::rebase_tables 0.415
++land: supdb::db::Reader::rebase_tables 0.415 adds
 +land_many: supdb::db::Reader::mark_dirty 0.697
 +land_many: supdb::db::Reader::rebase_tables 6.05
 # A retire list's sweep, a function of its own where each list's was inlined,
@@ -573,8 +565,8 @@ scan_at_probe::scans
 +land: supdb::db::Maint::publish_segs_with 0.0085
 +land: supdb::db::Maint::rank_before_publish 0.0035
 +land: supdb::db::Reader::make_table 0.207
-+land: supdb::db::fences_met 0.0125
-+land: supdb::db::part_at 0.0015
++land: supdb::db::fences_met 0.0125 adds
++land: supdb::db::part_at 0.0015 adds
 +land: supdb::db::pieces_met 0.0355
 +land_many: alloc::raw_vec::RawVec::grow_one 0.0315
 +land_many: alloc::raw_vec::RawVecInner::finish_grow 0.0565
@@ -582,11 +574,11 @@ scan_at_probe::scans
 +land_many: alloc::vec::Vec::extend_trusted 3.23
 +land_many: core::cell::RefCell::replace (over the engine) 1.1
 +land_many: core::iter::adapters::zip::Zip::next (over the engine) 1.32
-+land_many: core::slice::sort::unstable::ipnsort 0.93
++land_many: core::slice::sort::unstable::ipnsort 0.93 adds
 +land_many: supdb::db::Maint::publish_segs_with 1.75
 +land_many: supdb::db::Reader::merge_due_in 0.111
-+land_many: supdb::db::fences_met 147
-+land_many: supdb::db::part_at 11.2
++land_many: supdb::db::fences_met 147 adds
++land_many: supdb::db::part_at 11.2 adds
 +land_many: supdb::db::pieces_met 17.2
 +land: supdb::db::BlockTable::snap_at 0.0015
 # What a build of forms has to say of the store it reads (`Reader::build_ctx`)
@@ -616,7 +608,7 @@ scan_at_probe::scans
 # function of its own (`BuildCtx::give_offs`). Once a block looked at.
 +land: supdb::db::Reader::complete_forms 0.333
 +land: supdb::db::BuildCtx::give_offs 0.214
-+land_many: supdb::db::Reader::complete_forms 0.422
++land_many: supdb::db::Reader::complete_forms 0.422 adds
 +land_many: supdb::db::BuildCtx::give_offs 0.498
 # The build of a block over many partitions, as over few (land, above): the
 # copy of a block is inside `BuildCtx::materialize_with`, 147.7 instructions an
@@ -630,7 +622,7 @@ scan_at_probe::scans
 +land_many: supdb::db::CopyBuild::new 0.184
 +land_many: supdb::db::BuildCtx::built 1.16
 +land_many: supdb::db::BuildCtx::copy_from_deltas 0.00748
-+land_many: supdb::db::BuildCtx::copy_from_deltas::{closure#2}::{closure#0} 0.243
++land_many: supdb::db::BuildCtx::copy_from_deltas::{closure#2}::{closure#0} 0.243 adds
 +land_many: supdb::blob::Blob::values_at_pieces::{closure#0} 0.504
 +land_many: supdb::db::BlockTable::snap_at 0.997
 +land_many: supdb::db::Reader::build_settled 0.00784
@@ -657,7 +649,7 @@ scan_at_probe::scans
 # is due stands in a function of its own (`Reader::merge_due_in`), asked four
 # times. The body of a manifest was not read.
 +land_many: supdb::db::Maint::cover_inputs 5.46
-+land_many: supdb::db::Reader::merge_due_in 4.66
++land_many: supdb::db::Reader::merge_due_in 4.66 adds
 +land_many: supdb::db::manifest_encode_body 1.94
 # The handles hold the block cache's budget together, in the landing over many
 # partitions as in the one over few.
@@ -666,47 +658,35 @@ scan_at_probe::scans
 +land_many: supdb::db::Reader::list_built_bytes 0.0557
 +land_many: supdb::db::Reader::held_bytes 0.00566
 +land_many: supdb::db::Reader::drop_blocks 0.0032
-# The allocator's own work, by what the frees and the aligned blocks of this
-# probe lie beside: functions of the C library, no more calls of the first
-# (81,044 where they were 81,129) and 54 more of the second.
-+land_many: _int_free_merge_chunk 5.48
-+land_many: _int_memalign 2.31
 # The copy a read-modify-write makes of the old value before it is written over
 # (`Replaced::keep`): what the lines of `Reader::rmw` above say of the copy, in
 # the C library's own row.
 +shared_rmw: __memcpy_avx_unaligned_erms 22.22
 +shared_rmw_appended: __memcpy_avx_unaligned_erms 8.18
-# An open gives back what it does not trust by ranges, and asks after each how
-# many of its pages the cache still holds (`vault::taken`,
-# `vault::File::cached_pages`). Once an open and a file.
-+merge: supdb::db::vault::File::cached_pages 0.336
-+merge: supdb::db::vault::File::in_memory 0.0243
-+merge: supdb::db::vault::File::written_back 0.038
-+merge: supdb::db::vault::taken 0.0765
 # The fixed work of a run (opens, seals, commits of a batch, files: the checks
 # of an open's options and manifest, the fields asked of a file, the arms that
 # keep a failure) counts more in each of these, from under a hundred
 # instructions to some thousands over the whole of a probe. They are sums, and
 # no cause of any one was read.
 +commit_buffered: std::sys::fs::unix::try_statx 0.0337
-+commit_buffered: supdb::bytes::store_open 0.0103
++commit_buffered: supdb::bytes::store_open 0.0103 adds
 +commit_buffered: supdb::db::AlignedWriter::landed 0.00728
-+commit_buffered: supdb::db::Db::commit_direct 0.00798
++commit_buffered: supdb::db::Db::commit_direct 0.00798 adds
 +commit_durable: std::sys::fs::unix::try_statx 0.00337
 +commit_durable: supdb::db::AlignedWriter::landed 0.00765
 +commit_durable: supdb::db::AlignedWriter::stream_hash 0.00629
-+commit_durable: supdb::db::Db::commit_direct 0.0107
-+commit_durable: supdb::db::SegmentWriter::sync 0.00234
++commit_durable: supdb::db::Db::commit_direct 0.0107 adds
++commit_durable: supdb::db::SegmentWriter::sync 0.00234 adds
 +land: std::sys::fs::symlink_metadata 0.0345
 +land: std::sys::fs::unix::try_statx 0.0337
 +land: supdb::db::ByteArena::grow_tail 0.0013
 +land: supdb::db::Maint::cover_inputs 0.00839
 +land: supdb::db::Maint::dir_sync 0.00235
-+land: supdb::db::Maint::promote_ranges 0.000728
++land: supdb::db::Maint::promote_ranges 0.000728 adds
 +land: supdb::db::MemTable::new_with 0.00194
 +land: supdb::db::Reader::drop_blocks 0.000798
-+land: supdb::db::Reader::held_bytes 0.000657
-+land: supdb::db::Reader::merge_due_in 0.0149
++land: supdb::db::Reader::held_bytes 0.000657 adds
++land: supdb::db::Reader::merge_due_in 0.0149 adds
 +land: supdb::db::Reader::settle_room 0.000728
 +land: supdb::db::Reader::start_ahead 0.00092
 +land: supdb::db::manifest_encode_body 0.000909
@@ -719,16 +699,56 @@ scan_at_probe::scans
 +land_many: supdb::flatindex::MappedBlocks::parse 0.092
 +load_buffered: supdb::bytes::store_open 0.0561
 +load_buffered: supdb::db::Db::create 0.016
-+load_buffered: supdb::db::Db::create::{closure#6} 0.147
++load_buffered: supdb::db::Db::create::{closure#6} 0.147 adds
 +load_buffered: supdb::db::Reader::merge_due_in 0.0119
 +load_buffered: supdb::db::check_options 0.0565
 +load_buffered: supdb::db::fenced_fields 0.0387
-+load_durable: supdb::db::Db::commit_direct 0.0119
++load_durable: supdb::db::Db::commit_direct 0.0119 adds
 +load_durable: supdb::db::Db::create::{closure#6} 0.0149
 +merge: supdb::db::manifest_parse_with 0.0139
 +read: supdb::blob::Blob::read_all_fixed_hashed 0.00564
 +seal: std::sys::fs::unix::try_statx 0.00449
 +seal: supdb::db::SegmentWriter::create 0.00152
+# A seal's landing, 15 instructions each: its source that ships is as it was,
+# and they lie over the lines of what is inlined into it, four at most at one.
++land: supdb::db::Maint::land_front 0.0012
+# An ordered run's fresh block is given its pages 64 KiB at a time and no longer
+# whole. The step's end is tested where the block's room was, 16 instructions
+# fewer a put in `ByteArena::reserve_contig`, and what a step or a new block does
+# stands in functions of its own.
++load_durable,commit_durable: supdb::db::ByteArena::contig_past 0.027
++load_buffered,commit_buffered: supdb::db::ByteArena::contig_past 0.12
++merge: supdb::db::ByteArena::contig_past 0.06
+# What a step does asks whether the block is one page and where the next is made
+# ahead of its end, and the touch of the pages is one function for both.
++load_durable,commit_durable: supdb::db::ByteArena::pages_to 0.0504
++load_buffered,commit_buffered: supdb::db::ByteArena::pages_to 0.1406
++merge: supdb::db::ByteArena::pages_to 0.0721
++load_durable,commit_durable: supdb::db::ByteArena::make 0.0241
++load_buffered,commit_buffered: supdb::db::ByteArena::make 0.0684
++merge: supdb::db::ByteArena::make 0.0363
++commit_durable: supdb::db::ByteArena::contig_blocks 0.0031
++commit_buffered: supdb::db::ByteArena::contig_blocks 0.0072
++land: supdb::db::ByteArena::with_shift 0.0008
+# A walk over a block's copy is a function of its own (`CachedBlock::walk`), so
+# that its loop has the registers to itself, where `Reader::scan_blocks` had
+# none left for it: the call and what it hands back.
++scan,scan_long: supdb::db::Reader::scan_blocks 7.4
++land: supdb::db::CachedBlock::walk 0.0491
++land_many: supdb::db::CachedBlock::walk 0.0824
+# A block is asked of the pool, put among what the pool keeps, and a huge one
+# mapped, from two places each and no longer from one, so that each is a
+# function of its own where it was compiled into its caller.
++load_buffered,commit_buffered: supdb::db::blocks::BlockPool::take 0.0123
++commit_durable: supdb::db::blocks::BlockPool::take 0.0043
++merge: supdb::db::blocks::BlockPool::take 0.0131
++land: supdb::db::blocks::BlockPool::take 0.03
++land_many: supdb::db::blocks::BlockPool::take 0.0503
++load_buffered: supdb::db::blocks::Held::give 0.0125
++merge: supdb::db::blocks::Held::give 0.0112
++land: supdb::db::blocks::Held::give 0.0173
++land_many: supdb::db::blocks::Held::give 0.0294
++shared_rmw_resized: supdb::db::blocks::alloc_huge 0.0038
 # A handle's memo of decoded groups under a stated memory, which is how every
 # store is counted here: it asks for its part of the statement and keeps groups
 # in cells of its own, a question a group put. And a tie on a form file's fence
@@ -793,6 +813,10 @@ scan_at_probe::scans
 +land_many: supdb::db::Readers::walk_pins_at 1.67
 +load_durable: supdb::db::RetireList::sweep_taking 0.0115
 +load_buffered: supdb::db::RetireList::sweep_taking 0.0835
+# A seal under a stated memory asks, before it freezes, whether the memory holds
+# the next table beside one that landed and is not yet freed.
++land: supdb::db::Db::landed_let_go 0.0075
++land_many: supdb::db::Db::landed_let_go 0.015
 # The split of a file's name is called where it was inlined into the reading of
 # a field, read in `land`, whose calls and source are as they were; over many
 # partitions it was not read apart.
@@ -820,18 +844,17 @@ scan_at_probe::scans
 +land: supdb::db::Options::table_of 0.0095
 +land_many: supdb::db::Options::table_of 0.0175
 +load_buffered: supdb::db::Options::table_of 0.0215
-+land,land_many: supdb::db::Reader::cache_over_binds 1.87
++land,land_many: supdb::db::Reader::cache_over_binds 1.87 adds
 +land: supdb::db::Reader::cache_page_budget 0.0045
 +land_many: supdb::db::Reader::cache_page_budget 0.0065
-+land_many: supdb::db::Reader::granted 1.93
-+land: supdb::db::Reader::granted 2.2
++land: supdb::db::Reader::granted 0.0015
 +land: supdb::db::Reader::hold_budget_look 0.0025
 +land_many: supdb::db::Reader::hold_budget_look 0.0035
 +work: supdb::db::Reader::hold_budget_look 0.0105
-+land: supdb::db::Reader::set_cache_bytes 0.0875
-+land_many: supdb::db::Reader::set_cache_bytes 0.205
++land: supdb::db::Reader::set_cache_bytes 0.0875 adds
++land_many: supdb::db::Reader::set_cache_bytes 0.205 adds
 +land_many: supdb::db::Reader::shed 0.0055
-+land: supdb::db::Reader::shed 0.268
++land: supdb::db::Reader::shed 0.268 adds
 +land: supdb::db::Reader::threshold_for 0.0045
 +land_many: supdb::db::Reader::threshold_for 0.0085
 +land: supdb::db::Shared::budget_of 0.0135
@@ -861,20 +884,18 @@ scan_at_probe::scans
 +land: [supdb::db::reader_forms::Stood]::binary_search_by_key (over the engine) 0.0015
 +land_many: [supdb::db::reader_forms::Stood]::binary_search_by_key (over the engine) 6.19
 +land_many: _int_free_maybe_consolidate 2.21
-+land_many: _int_free_merge_chunk 7.98
-+land_many: _int_memalign 0.739
 +land_many: alloc::sync::Arc::drop_slow (over the engine) 2.74
 +land: core::iter::adapters::chain::Chain::nth (over the engine) 0.0025
 +land_many: core::iter::adapters::chain::Chain::nth (over the engine) 0.0045
 +land_many: core::slice::sort::shared::smallsort::insertion_sort_shift_left (over the engine) 1.03
 +land_many: malloc_consolidate 15.4
-+land: supdb::blob::Blob::key_at 0.0055
-+land_many: supdb::blob::Blob::key_at 2.57
++land: supdb::blob::Blob::key_at 0.0055 adds
++land_many: supdb::blob::Blob::key_at 2.57 adds
 +merge: supdb::blob::Blob::values_at_pieces::{closure#0} 10.1
 +land_many: supdb::bytes::MmapBytes::open_store 2.55
-+commit_buffered: supdb::db::AlignedWriter::landed 0.0075
++commit_buffered: supdb::db::AlignedWriter::landed 0.0075 adds
 +commit_durable: supdb::db::Db::commit 0.0015
-+load_buffered: supdb::db::Db::create::{closure#6} 0.0195
++load_buffered: supdb::db::Db::create::{closure#6} 0.0195 adds
 +land: supdb::db::Maint::join_z_finishes 0.0025
 +land_many: supdb::db::Maint::join_z_finishes 0.0045
 +land_many: supdb::db::Maint::land_readable 0.949
@@ -884,21 +905,21 @@ scan_at_probe::scans
 +land_many: supdb::db::Maint::z_raw_settle 0.0045
 +land_many: supdb::db::Maint::z_take_finish_codings 0.0235
 +shared_rmw_appended: supdb::db::MemTable::chunks_shared 0.0125
-+scan,scan_long,scan_long_s,scan_long_z,scan_s,scan_z: supdb::db::Reader::drop_blocks 0.0145
++scan,scan_long,scan_long_s,scan_long_z,scan_s,scan_z: supdb::db::Reader::drop_blocks 0.0145 adds
 +scan,scan_long: supdb::db::Reader::settle_moved 0.0115
-+land: supdb::db::Seg::open_full 0.0035
-+land_many: supdb::db::Seg::open_full 2.88
-+land_many: supdb::db::Seg::open_full::{closure#6} 0.729
-+seal: supdb::db::SegmentWriter::create 0.0015
-+seal: supdb::db::SegmentWriter::finish 0.0015
++land: supdb::db::Seg::open_full 0.0035 adds
++land_many: supdb::db::Seg::open_full 2.88 adds
++land_many: supdb::db::Seg::open_full::{closure#6} 0.729 adds
++seal: supdb::db::SegmentWriter::create 0.0015 adds
++seal: supdb::db::SegmentWriter::finish 0.0015 adds
 +scan_long_z,scan_z: supdb::db::blocks::Refusal::ask 0.0305
 +scan_long_z,scan_z: supdb::db::blocks::Slab::new 0.0535
 +scan_long_z,scan_z: supdb::db::blocks::alloc 0.0615
 +scan_long,scan_long_s,scan_long_z: supdb::db::list_seg 0.0435
-+merge: supdb::db::vault::File::cached_pages 0.335
++merge: supdb::db::vault::File::cached_pages 0.335 adds
 +merge: supdb::db::vault::File::in_memory 0.0145
 +merge: supdb::db::vault::File::written_back 0.0315
-+merge: supdb::db::vault::taken 0.0765
++merge: supdb::db::vault::taken 0.0765 adds
 +land_many: supdb::ordindex::OrdIndex::advise_random 0.0915
 +land_many: supdb::ordindex::OrdIndex::over 0.274
 +land_many: unlink_chunk.isra.0 7.37
@@ -907,7 +928,7 @@ scan_at_probe::scans
 # prefix is held to the group's first head in the search of a group, a group's
 # place to the walk's where a cursor opens it, once a group, and a refused run
 # is asked of the segment, which its arm in the walk's loop stands for.
-+read_z: supdb::db::Reader::part_read_z 2.25
++read_z: supdb::db::Reader::part_read_z 2.25 adds
 +scan_z: supdb::db::zfile::ZCursor::next_group 38
 +scan_z: supdb::db::zfile::ZCursor::walk_impl 16.4
 +scan_z: supdb::db::zfile::ZCursor::load_in 9.04
@@ -918,28 +939,18 @@ scan_at_probe::scans
 # Registers, by instruction: no callee went in or out of either. The cold arm
 # of the forms' reads, in the scan beside them, has one value an entry kept on
 # the stack in `emit_unsealed` and one call's arguments pushed in `scan`.
-+work: supdb::db::Reader::emit_unsealed 1.69
-+work: supdb::db::Reader::scan 0.669
++work: supdb::db::Reader::emit_unsealed 1.69 adds
++work: supdb::db::Reader::scan 0.669 adds
 # A sweep asks what freeing what it found would take, and hands what is much to
 # the trim thread, which a commit does not wait for (`Freer`).
 +load_buffered: supdb::db::RetireList::free 0.0107
 +land: supdb::db::RetireList::free 0.0103
 +land_many: supdb::db::RetireList::free 0.0196
-+land: supdb::db::RetireList::sweep_taking 0.0025
-+land_many: supdb::db::RetireList::sweep_taking 0.0044
++land: supdb::db::RetireList::sweep_taking 0.0025 adds
++land_many: supdb::db::RetireList::sweep_taking 0.0044 adds
 +land: <<supdb::db::RetireList>::new::{closure#2} as core::ops::function::FnOnce>::call_once (over the engine) 0.0011
 +land: core::ptr::drop_glue (over the engine) 0.1435
 +land: supdb::db::Reader::abandon_forms 0.0009
-# What a pin holds beside the writer's cache is asked for where a stated
-# memory's grant is, and a sweep notes what it leaves twice; a merge's start
-# asks whether a build is to stop.
-+land: supdb::db::Maint::z_give_way 0.0015
-+land_many: supdb::db::Reader::cache_budget 0.0565
-+land: supdb::db::Reader::cache_budget 0.0645
-+land_many: supdb::db::Reader::granted 0.335
-+land: supdb::db::Reader::granted 0.385
-+land: supdb::db::RetireList::sweep_taking 0.0055
-+land_many: supdb::db::RetireList::sweep_taking 0.0085
 # What the store holds is summed with its forms' pool, whose blocks nobody has
 # are asked of each class: at a reading of the memory's budget, and at no key.
 +land: supdb::db::Shared::budget_of 0.145
@@ -1007,41 +1018,81 @@ scan_at_probe::scans
 # caller answers the damage: a test a cut of a copied block. The start of a scan
 # through the block cache is laid otherwise for it, 8 fewer an operation in
 # `scan_blocks`, and the scan costs one less in all.
-+land: supdb::db::BuildCtx::copy_block 0.625
-+land_many: supdb::db::BuildCtx::copy_block 1.24
-+land: supdb::db::BuildCtx::materialize 0.032
-+land_many: supdb::db::BuildCtx::materialize 0.074
-+land: supdb::db::SnapBounds::cuts_of 0.04
-+land_many: supdb::db::SnapBounds::cuts_of 0.0915
-+scan,scan_long: supdb::db::Reader::scan 7.01
-+work: supdb::db::Reader::scan 0.295
++land: supdb::db::BuildCtx::copy_block 0.625 adds
++land_many: supdb::db::BuildCtx::copy_block 1.24 adds
++land: supdb::db::BuildCtx::materialize 0.032 adds
++land_many: supdb::db::BuildCtx::materialize 0.074 adds
++land: supdb::db::SnapBounds::cuts_of 0.04 adds
++land_many: supdb::db::SnapBounds::cuts_of 0.0915 adds
++scan,scan_long: supdb::db::Reader::scan 7.01 adds
++work: supdb::db::Reader::scan 0.295 adds
 # A write filed in a block's form, and a piece laid against a partition's
 # blocks, ask whether the record they stop at reads: two instructions a write a
 # settle files, and a look at the walk's word a piece.
-+land: supdb::db::Reader::settle_each 1.76
-+land_many: supdb::db::Reader::settle_each 1.51
-+land: supdb::db::Maint::rank_before_publish 0.166
++land: supdb::db::Reader::settle_each 1.76 adds
++land_many: supdb::db::Reader::settle_each 1.51 adds
++land: supdb::db::Maint::rank_before_publish 0.166 adds
 +land_many: supdb::db::Maint::rank_before_publish 0.893
-+land: supdb::db::bound_pieces_of 0.055
++land: supdb::db::bound_pieces_of 0.055 adds
 +land_many: supdb::db::bound_pieces_of 0.11
-+land: supdb::db::BuildCtx::table_bounds 0.00785
++land: supdb::db::BuildCtx::table_bounds 0.00785 adds
 +land_many: supdb::db::BuildCtx::table_bounds 0.0365
-+land: supdb::db::Reader::make_table 0.00785
-+land_many: supdb::db::Reader::make_table 0.11
++land: supdb::db::Reader::make_table 0.00785 adds
++land_many: supdb::db::Reader::make_table 0.11 adds
 # A scan whose search stops at a record that does not read is placed by those
 # that do: a test of the seek's answer, and one at each block's end, nine a
 # scan. A settle asks of each write it files whether a record placed it, less
 # than one instruction an operation, and a build whether its block is one a
 # lost record keeps from being made.
-+scan,scan_long: supdb::db::Reader::scan_blocks 9.01
++scan,scan_long: supdb::db::Reader::scan_blocks 9.01 adds
 +scan,scan_long: supdb::db::Reader::scan_seek 1.01
 +land: supdb::db::Reader::scan_blocks 0.001
-+land,land_many: supdb::db::Reader::settle_each 0.88
-+land: supdb::db::BuildCtx::materialize 0.08
-+land_many: supdb::db::BuildCtx::materialize 0.2
-+land_many: supdb::db::Reader::make_table 0.311
++land,land_many: supdb::db::Reader::settle_each 0.88 adds
++land: supdb::db::BuildCtx::materialize 0.08 adds
++land_many: supdb::db::BuildCtx::materialize 0.2 adds
++land_many: supdb::db::Reader::make_table 0.311 adds
 # A table whose snapshot is rebuilt lets go what was kept about the keys filed
 # since the last one, the blocks a lost record keeps from being made with them.
-+land: supdb::db::Reader::rebase_tables 0.0705
-+land_many: supdb::db::Reader::rebase_tables 0.128
++land: supdb::db::Reader::rebase_tables 0.0705 adds
++land_many: supdb::db::Reader::rebase_tables 0.128 adds
 +land_many: supdb::db::Reader::refresh_snapshot_to 0.0914
+# A store's open reads the order of the heads of each ordered index it reads
+# back: a pass of eight and a half instructions a key, on that open alone and on
+# no landing. Out of order, a scan would begin at another key than it was asked.
++merge: supdb::ordindex::OrdIndex::in_order 8.6
+# A page of a compact form that changed after its check gives its records no
+# rank but their own: the bytes a group's records end at are held to its
+# length where a cursor leaves it, once a group, and the first group's place
+# and first rank where a page's view is taken, once a page.
++scan_z: supdb::db::zfile::ZCursor::next_group 94 adds
++scan_z: supdb::db::zpages::view_with 15.9
++scan_long_z: supdb::db::zfile::ZCursor::next_group 1549 adds
+# Registers: the scan's own code did not change, and the walk it calls is
+# shorter by more in the forms' scans.
++scan,scan_long: supdb::db::Reader::scan 1.01 adds
++work: supdb::db::Reader::scan 0.174 adds
+# The forms beside the writer's cache are asked for where a stated memory's
+# grant is and where what it lacks is summed, and a sweep asks whether the
+# operation that retired last goes on; a merge's start asks whether a build is
+# to stop.
++land: supdb::db::Maint::z_give_way 0.0015
++load_buffered: supdb::db::RetireList::sweep_taking 0.0115 adds
++land: supdb::db::RetireList::sweep_taking 0.0095 adds
++land_many: supdb::db::RetireList::sweep_taking 0.017 adds
++load_buffered: supdb::db::StoreBytes::grant 0.0115
++land: supdb::db::StoreBytes::promised 0.002 adds
++land_many: supdb::db::StoreBytes::promised 0.003 adds
+# A cache under a stated memory is held to its grant where the budget is first
+# asked of, inlined into both askers, which spares a landing the whole budget
+# at every block it fills.
++land: supdb::db::Reader::cache_budget 0.0025
++land,land_many: supdb::db::Reader::cache_over_binds 0.165 adds
++land: supdb::db::Reader::shed 0.063 adds
+# The form the fill makes a copy of is taken from its slot by a call of its
+# own (`Reader::unlist_to_copy`), which holds a register of the walk over the
+# blocks, and a settle's conversion stands out of line
+# (`Reader::convert_settled`), where the settle's loop is shorter without it.
++land: supdb::db::Reader::complete_forms 0.0547 adds
++land_many: supdb::db::Reader::complete_forms 0.1094 adds
++land: supdb::db::Reader::convert_settled 0.0026
++land_many: supdb::db::Reader::convert_settled 0.0411

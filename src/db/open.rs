@@ -1188,12 +1188,12 @@ impl Db {
     /// passes over a newer slot can. Only that one key of such a segment
     /// is read, and only in the segments whose fences take it in. In the
     /// clear the directory's one listing says which names are there; under
-    /// a cipher each envelope a slot names is looked for. Under a cipher such a segment's envelope has its key in no
-    /// slot the open can read: it is swept, and an open that passes over a
-    /// damaged slot and is not refused answers without the writes only
-    /// that slot named. A
-    /// store with no slot and only `seg-` files is one from before
-    /// manifests and opens from their names. Under
+    /// a cipher each envelope a slot names is looked for. Under a cipher such
+    /// a segment's envelope has its key in no slot the open can read: it is
+    /// swept, and its writes are replayed from the log. An open that passes
+    /// over a damaged slot is refused where the log the slot before it needs
+    /// has gone. A store with no slot and only `seg-` files is one from
+    /// before manifests and opens from their names. Under
     /// `Options::manifest_pending` a pending segment the open reads back
     /// whole is fsynced, with its ordered index under `Options::ord_durable`
     /// and the directory, before the open writes the slot naming it durable.
@@ -1833,16 +1833,15 @@ impl Db {
         // the file the segment work makes for it is not one of them.
         let mut empty_tmps: Vec<(u64, PathBuf)> = Vec::new();
         let mut noteless: Vec<PathBuf> = Vec::new();
-        // The log's bytes this open walks, the runs' files and the WAL's
-        // valid frames (`Stats::open_replayed_log_bytes`).
-        let mut replay_log_bytes = 0u64;
+        // The log's bytes this open walks (`Stats::open_replayed_log_bytes`):
+        // the WAL's valid frames, and each run's to its last good marker,
+        // behind which a finish the crash cut short may have written.
+        let mut replay_log_bytes: u64 = run_walks.values().map(|run| run.end).sum();
         for (id, tmp) in direct_tmps {
-            let tmp_len = vault::len(&tmp);
-            if tmp_len.as_ref().is_ok_and(|n| *n == 0) {
+            if vault::len(&tmp).is_ok_and(|n| n == 0) {
                 empty_tmps.push((id, tmp));
                 continue;
             }
-            replay_log_bytes += tmp_len.unwrap_or(0);
             let named = live.iter().any(|n| Db::name_id(n) == Some(id));
             // A run whose note does not read is placed by the piece name its
             // close linked to it where one stands and its walk, held to its
@@ -2435,17 +2434,17 @@ impl Db {
         let open_one = |(name, made): (&str, Option<(BlockedBloom, Tombs)>)| -> Result<_> {
             let checks = opts.segment.checksums;
             let mut again = 0u64;
-            let mut seg = match made {
+            let mut read = |made: Option<_>| match made {
                 // A piece this open made of a run, a moment ago.
                 Some(fact) => {
-                    Seg::open_landed(dir, name, starts_random, advise_ord, checks, Some(fact))?
+                    Seg::open_landed(dir, name, starts_random, advise_ord, checks, Some(fact))
                 }
                 // A pending segment the open read back whole a moment ago,
                 // its key section verified by that read: opened as one this
                 // process has read, under every check (`Seg::open`'s
                 // `verify_index`), so that nothing checks it again.
                 None if pending_read.iter().any(|n| n == name) => {
-                    Seg::open_full(dir, name, starts_random, advise_ord, checks, false, None)?
+                    Seg::open_full(dir, name, starts_random, advise_ord, checks, false, None)
                 }
                 None => {
                     again += u64::from(pending_read.iter().any(|n| n == name));
@@ -2457,9 +2456,20 @@ impl Db {
                         checks,
                         opts.key_check,
                         &store_checks,
-                    )?
+                    )
                 }
             };
+            let read_back = made.is_none();
+            let mut seg = read(made)?;
+            // An index out of order, which only a file whose checksum was
+            // written for it holds, begins a scan at another key than it is
+            // asked for: taken away, and the segment opened as one without.
+            if read_back && !seg.ord.in_order() {
+                drop(seg);
+                let ord = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
+                vault::remove_file(dir.join(ord))?;
+                seg = read(None)?;
+            }
             // A partition the slot says nothing of may be one an older
             // release promoted from a piece holding a delete with no value
             // after it (`MANIFEST_CLEAN`): its records walked once, here.

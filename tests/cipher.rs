@@ -7896,14 +7896,24 @@ fn a_newer_mark_refuses_the_copies_that_end_before_it_and_no_other() {
 
 /// A data cipher whose `encrypt` panics while its flag stands, as a binding
 /// over a library's or a device's error may.
-struct Panicky(Gcm, std::sync::Arc<std::sync::atomic::AtomicBool>);
+struct Panicky(Gcm, std::sync::Arc<std::sync::atomic::AtomicBool>, Away);
+
+/// How long a `Panicky` is away: for one encryption, whose panic takes its
+/// flag down, or until its test takes it down.
+#[derive(Clone, Copy, PartialEq)]
+enum Away {
+    Once,
+    UntilTold,
+}
 
 impl supdb::crypt::Aead for Panicky {
     fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
-        assert!(
-            !self.1.load(std::sync::atomic::Ordering::SeqCst),
-            "a test's panic of a cipher: the device is away"
-        );
+        use std::sync::atomic::Ordering::SeqCst;
+        let away = match self.2 {
+            Away::Once => self.1.swap(false, SeqCst),
+            Away::UntilTold => self.1.load(SeqCst),
+        };
+        assert!(!away, "a test's panic of a cipher: the device is away");
         self.0.encrypt(nonce, aad, buf)
     }
     fn decrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], tag: &[u8; 16]) -> bool {
@@ -7937,7 +7947,7 @@ fn a_cipher_that_panics_in_a_commit_fails_it_and_loses_no_other() {
             let opts = || {
                 let flag = away.clone();
                 let c = StoreCipher::new(Gcm::new(&[61; 32]), move |key: &[u8; 32]| {
-                    Panicky(Gcm::new(key), flag.clone())
+                    Panicky(Gcm::new(key), flag.clone(), Away::Once)
                 });
                 Options {
                     sync: policy,
@@ -7955,6 +7965,9 @@ fn a_cipher_that_panics_in_a_commit_fails_it_and_loses_no_other() {
             db.sync().unwrap();
             assert_eq!(db.live_ordered(), ordered, "{name}: the premise");
             db.put(b"b2", b"2");
+            // For the commit's encryption alone: a run whose batch fails is
+            // closed, and its seal, which begins before the call answers,
+            // would meet the panic too and have it kept to every later call.
             away.store(true, Ordering::SeqCst);
             let held = matches!(policy, SyncPolicy::Explicit);
             // Caught here, as a server's request handler would: what the
@@ -8013,7 +8026,7 @@ fn a_cipher_that_panics_as_a_log_is_closed_fails_the_next_commit() {
     let opts = |seal_bytes| {
         let flag = away.clone();
         let c = StoreCipher::new(Gcm::new(&[62; 32]), move |key: &[u8; 32]| {
-            Panicky(Gcm::new(key), flag.clone())
+            Panicky(Gcm::new(key), flag.clone(), Away::UntilTold)
         });
         Options {
             seal_bytes,
@@ -8065,7 +8078,7 @@ fn a_cipher_that_panics_as_a_segment_is_written_fails_the_flush() {
         let opts = || {
             let flag = away.clone();
             let c = StoreCipher::new(Gcm::new(&[63; 32]), move |key: &[u8; 32]| {
-                Panicky(Gcm::new(key), flag.clone())
+                Panicky(Gcm::new(key), flag.clone(), Away::UntilTold)
             });
             Options {
                 upkeep,

@@ -943,6 +943,25 @@ impl OrdIndex {
         }
     }
 
+    /// Whether the heads are in the order every search takes them to be in:
+    /// none below the one before it, and none its equal where each is a whole
+    /// key. What the open of a store asks of an index it reads back, and no
+    /// landing of one it has just written: a pass over every head, with no
+    /// branch a head. Said of a mapping read by the piece without a look, whose
+    /// source has checked what it lends. Out of line, so that an open's walk is
+    /// counted by its own name.
+    #[inline(never)]
+    pub(crate) fn in_order(&self) -> bool {
+        let (mut last, mut falls, mut ties) = (0, false, false);
+        for (i, h) in self.heads_held().iter().enumerate() {
+            let h = u64::from_be_bytes(*h);
+            falls |= h < last;
+            ties |= h == last && i > 0;
+            last = h;
+        }
+        !falls && !(self.uniform() && ties)
+    }
+
     /// Every key of one length no more than the prefix plus eight bytes,
     /// so a seek reads no record.
     pub fn uniform(&self) -> bool {

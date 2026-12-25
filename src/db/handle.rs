@@ -886,6 +886,13 @@ pub(super) struct FormsState {
     /// build resolved by a seek; a build over a covered partition resolves
     /// them where its walk stops and counts none.
     pub(super) lazy_cuts: Counts<2>,
+    /// The writes over forms a settle may still resolve to their cuts, for a
+    /// caller's handle out of core: past them the form is dropped
+    /// (`Reader::lazy_block`, `HANDLE_EXACT_MOST`), counted from the settle's
+    /// start (`Reader::settle_moved`). `u32::MAX` is no bound.
+    pub(super) exact_left: std::cell::Cell<u32>,
+    /// Forms dropped for a write whose cut was left unresolved.
+    pub(super) uncut_dropped: std::cell::Cell<u64>,
     /// Patches that took a key's run from its own chain as the one source
     /// that can hold it, and patches that appended a key past a copy's
     /// last entry on one compare.
@@ -1101,6 +1108,8 @@ impl FormsState {
             copy_patches: Counts::new(),
             copy_packs: Counts::new(),
             lazy_cuts: Counts::new(),
+            exact_left: std::cell::Cell::new(u32::MAX),
+            uncut_dropped: std::cell::Cell::new(0),
             settle_short: Counts::new(),
             seeks_planned: std::cell::Cell::new(0),
             patch_asks: std::cell::Cell::new(0),

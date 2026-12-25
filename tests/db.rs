@@ -4749,24 +4749,20 @@ fn an_ordered_index_naming_the_wrong_keys_never_returns_another_keys_values() {
     assert_eq!(declined, u64::from(n), "every key the index names wrongly");
     db.close().unwrap();
 
-    // The segment's own keys in an order no segment has: a file as valid
-    // and as uniform as the last, whose heads are not sorted, so that the
-    // search lands where it lands. What it answers is right or empty, and
-    // it panics nowhere.
+    // The segment's own keys in an order no segment has: a file bound as the
+    // last, whose heads are not sorted. The open builds it again, and every
+    // key is read.
     let mut b = supdb::ordindex::Builder::new();
     for k in (0..n).rev() {
         b.push(&key(k));
     }
     std::fs::write(d.join(&ords[0]), b.finish_bound(row)).unwrap();
     let db = Db::open(&d, opts()).unwrap();
-    assert_eq!(db.ord_rebuilt(), 0, "the open took this one too");
+    assert_eq!(db.ord_rebuilt(), 1, "out of order");
     for k in 0..=n + 1 {
         let want = if k < n { vec![value(k)] } else { Vec::new() };
         let got = read_vec(&db, &key(k));
-        assert!(
-            got.is_empty() || got == want,
-            "key {k} read {got:?} through unsorted heads, which is not its own"
-        );
+        assert_eq!(got, want, "key {k}");
     }
     let (served, declined) = db.ord_point_reads();
     assert_eq!(served + declined, u64::from(n) + 2, "every read asked it");
@@ -5091,9 +5087,9 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let key = |k: u32| format!("key-{k:06}").into_bytes();
     let val = |k: u32| format!("value-{k}-{}", "x".repeat(200)).into_bytes();
-    // Eight committed batches of a thousand: some two megabytes of
-    // stream, so the first blocks are given up while the run is open.
-    for b in 0u32..8 {
+    // Sixteen committed batches of a thousand: some four megabytes of
+    // stream, so the first block is given up while the run is open.
+    for b in 0u32..16 {
         for k in b * 1000..(b + 1) * 1000 {
             db.append(&key(k), &val(k));
         }
@@ -5101,15 +5097,15 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
     }
     assert!(db.stream_recycled() >= 1, "a block was given up");
     assert!(db.run_remaps() >= 1, "the mapping grew with the file");
-    for k in [0u32, 1, 999, 1000, 4000, 7999] {
+    for k in [0u32, 1, 999, 1000, 8000, 15_999] {
         assert_eq!(read_vec(&db, &key(k)), vec![val(k)], "the writer reads {k}");
     }
     let r = db.reader().unwrap();
-    for k in [0u32, 2500, 7999] {
+    for k in [0u32, 5000, 15_999] {
         assert_eq!(read_vec(&r, &key(k)), vec![val(k)], "a handle reads {k}");
     }
     // The handle reads committed keys on its own thread while the writer
-    // commits eight more batches and gives up their blocks: a key answers
+    // commits sixteen more batches and gives up their blocks: a key answers
     // its value or, not yet committed when the handle looked, nothing.
     std::thread::scope(|s| {
         let reader = s.spawn(move || {
@@ -5117,13 +5113,13 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
             loop {
                 rounds += 1;
                 let mut last = false;
-                for k in (0u32..16000).step_by(13).chain(std::iter::once(15999)) {
+                for k in (0u32..32_000).step_by(13).chain(std::iter::once(31_999)) {
                     let got = read_vec(&r, &key(k));
-                    if k < 8000 {
+                    if k < 16_000 {
                         assert_eq!(got, vec![val(k)], "committed key {k} in round {rounds}");
                     } else if !got.is_empty() {
                         assert_eq!(got, vec![val(k)], "key {k} read with another's value");
-                        last |= k == 15999;
+                        last |= k == 31_999;
                     }
                 }
                 if last {
@@ -5132,7 +5128,7 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
                 assert!(rounds < 1_000_000, "the last commit never became visible");
             }
         });
-        for b in 8u32..16 {
+        for b in 16u32..32 {
             for k in b * 1000..(b + 1) * 1000 {
                 db.append(&key(k), &val(k));
             }
@@ -5156,16 +5152,16 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
         }),
     )
     .unwrap();
-    assert_eq!(n, 16000);
+    assert_eq!(n, 32_000);
     // The run closed by a key below its greatest, flushed, reopened.
     db.append(b"aaa", b"below");
     db.commit().unwrap();
-    assert_eq!(read_vec(&db, &key(12345)), vec![val(12345)]);
+    assert_eq!(read_vec(&db, &key(23_456)), vec![val(23_456)]);
     db.flush().unwrap();
     db.settle().unwrap();
     let r = db.reader().unwrap();
     assert_eq!(read_vec(&r, &key(100)), vec![val(100)]);
-    assert_eq!(read_vec(&r, &key(15999)), vec![val(15999)]);
+    assert_eq!(read_vec(&r, &key(31_999)), vec![val(31_999)]);
     db.close().unwrap();
     let db = Db::open(&d, opts).unwrap();
     let mut n = 0u32;
@@ -5179,7 +5175,7 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
         }),
     )
     .unwrap();
-    assert_eq!(n, 16000);
+    assert_eq!(n, 32_000);
     assert_eq!(read_vec(&db, b"aaa"), vec![b"below".to_vec()]);
     db.close().unwrap();
 }
@@ -30229,6 +30225,19 @@ fn idle(h: &Reader) -> supdb::db::IdleWakes {
     h.idle_counts()
 }
 
+/// Whether the segment work's loop is asleep now: it has gone to sleep once
+/// more than it has woken, a look again at the floor being counted among its
+/// wakes. That it slept once says less: on a slow machine it went quiet beside
+/// the writes, the flush woke it, and a read that finds it awake wakes nobody.
+fn loop_asleep(c: &supdb::db::IdleWakes) -> bool {
+    c.sleeps + c.clock_sleeps + c.floor_looks > c.wakes
+}
+
+/// `loop_asleep`, and the upkeep thread too.
+fn both_asleep(c: &supdb::db::IdleWakes) -> bool {
+    loop_asleep(c) && c.upkeep_sleeps > c.upkeep_wakes
+}
+
 /// A store at rest, written, flushed and read, with its threads asleep:
 /// the segment work's loop asleep and the upkeep thread too, waited for by
 /// their counts. Returns the handle the test reads through.
@@ -30253,10 +30262,10 @@ fn store_at_rest(name: &str, mut opts: Options) -> (PathBuf, Db, Reader) {
     h.scan(&0u32.to_be_bytes(), 100, kv(&mut |_, _| n += 1))
         .unwrap();
     assert_eq!(n, 100);
-    wait_for("the store's threads asleep", || {
-        let c = idle(&h);
-        c.sleeps + c.clock_sleeps > 0 && c.upkeep_sleeps > 0
-    });
+    wait_for_with(
+        || both_asleep(&idle(&h)),
+        || format!("the store's threads asleep: {:?}", idle(&h)),
+    );
     (d, db, h)
 }
 
@@ -30298,12 +30307,20 @@ fn an_idle_store_sleeps_until_woken() {
         "the upkeep thread turned with nothing lent"
     );
     if auto {
+        // The wake that the stretch allows the loop may be its last act.
+        wait_for_with(
+            || loop_asleep(&idle(&h)),
+            || format!("the loop asleep before the read: {:?}", idle(&h)),
+        );
+        let b = idle(&h);
         let mut got = Vec::new();
         h.read_all(&7u32.to_be_bytes(), vf(&mut |v| got.push(v.to_vec())))
             .unwrap();
         assert_eq!(got, vec![b"value".to_vec()]);
-        wait_for("the read's wake", || idle(&h).read_wakes > b.read_wakes);
-        wait_for("the loop out of its sleep", || idle(&h).wakes > b.wakes);
+        wait_for_with(
+            || idle(&h).read_wakes > b.read_wakes && idle(&h).wakes > b.wakes,
+            || format!("the read's wake: {b:?} then {:?}", idle(&h)),
+        );
         // A read made while a cursor of the handle stands wakes it as well:
         // the cursor's start was the last read it heard of.
         let mut cursor = h.cursor(b"", usize::MAX);
@@ -30576,10 +30593,9 @@ fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
             ..common::options()
         };
         let (d, db, h) = a_stopped_store(&format!("stopped-{what}"), opts, false);
-        let asleep = |c: &supdb::db::IdleWakes| c.sleeps + c.clock_sleeps > c.wakes;
         let first = idle(&h);
         for _ in 0..3 {
-            wait_for("the loop asleep before a scan", || asleep(&idle(&h)));
+            wait_for("the loop asleep before a scan", || loop_asleep(&idle(&h)));
             let was = idle(&h);
             let mut n = 0;
             h.scan(b"", 100, kv(&mut |_, _| n += 1)).unwrap();
@@ -30591,7 +30607,7 @@ fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
             );
             wait_for("a sleep past a scan after the stop", || {
                 let c = idle(&h);
-                asleep(&c) && c.wakes - was.wakes >= c.read_wakes - was.read_wakes
+                loop_asleep(&c) && c.wakes - was.wakes >= c.read_wakes - was.read_wakes
             });
         }
         // The controller runs on Linux alone (`z_auto_inert`): elsewhere no

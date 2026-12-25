@@ -2749,8 +2749,9 @@ fn a_held_log_is_copied_with_no_step_that_loses_a_commit() {
 }
 
 /// What a killed process left written and not synced is in the page cache
-/// dirty: the open has it written back and takes it from there, with no copy
-/// of the file and no sync the policy did not ask for.
+/// dirty, where the open's first ask leaves it: the open has it written back
+/// and takes it from there, with no copy of the file and no sync the policy did
+/// not ask for.
 #[test]
 fn a_log_a_killed_process_left_dirty_is_written_back_and_not_copied() {
     for (form, o) in forms() {
@@ -2767,6 +2768,7 @@ fn a_log_a_killed_process_left_dirty_is_written_back_and_not_copied() {
         db.commit().unwrap();
         db.crash();
         let from = s.trail().len();
+        s.keep_pages_once("wal-");
         let db = Db::open(&d, opts).unwrap();
         for i in 0..10 {
             assert_eq!(read_vec(&db, format!("k{i}").as_bytes()), [[7; 100]]);
@@ -4676,14 +4678,32 @@ fn every_step_of_a_reopen(
     n: usize,
     laid: &mut dyn FnMut(&Path) -> Result<(), String>,
 ) -> Vec<String> {
+    let cuts = every_named_step_of_a_reopen(name, opts, found, from, n, laid, |_, _| true);
+    assert!(cuts.len() > 10, "{name}: the reopen took {cuts:?}");
+    cuts
+}
+
+/// As `every_step_of_a_reopen`, of the calls `named` takes alone, whatever
+/// calls of the store's other threads fall between them in one run and not in
+/// the next: each of them is cut.
+#[cfg(feature = "cipher")]
+fn every_named_step_of_a_reopen(
+    name: &str,
+    opts: &Options,
+    found: &[(String, Vec<u8>)],
+    from: usize,
+    n: usize,
+    laid: &mut dyn FnMut(&Path) -> Result<(), String>,
+    named: fn(&str, &Path) -> bool,
+) -> Vec<String> {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
+    s.count_only(Box::new(named));
     lay(&d, found);
     s.restore(Mode::Drop);
     let before = s.steps();
     reopened_history(&d, opts, &s, from, n);
     let total = s.steps() - before;
-    assert!(total > 10, "{name}: the reopen took {total} steps");
     let mut cuts = Vec::new();
     let mut fails = Vec::new();
     for at in 1..=total + 1 {
@@ -5070,8 +5090,11 @@ fn a_second_reopen_past_a_hole_holds_what_the_life_behind_it_synced_at_every_cut
 /// any step of it -- the manifest slot's write, cut and torn, and its
 /// fdatasync among them -- leaves a store that opens with what it held
 /// and every commit promised since: the slot the open after takes is the
-/// newest that checks, and its place is behind the hole. Held to a count:
-/// cuts were taken before the slot's writes and its fdatasync.
+/// newest that checks, and its place is behind the hole. The slot is written
+/// by another thread, beside the commits, so its own calls are cut once more
+/// by name. Held to a count: cuts were taken before the slot's writes and the
+/// fdatasync behind them, and not only before those the open makes of the
+/// slots it finds.
 #[cfg(feature = "cipher")]
 #[test]
 fn a_publish_after_a_reopen_past_a_hole_holds_the_store_at_every_cut() {
@@ -5080,16 +5103,25 @@ fn a_publish_after_a_reopen_past_a_hole_holds_the_store_at_every_cut() {
     let (made, _, _) = holed_store(NAME, &opts, &[12], 14);
     let found = a_life_after(NAME, &opts, &made, 14, 6);
     SEAL_IN_REOPEN.with(|v| v.set(true));
-    let cuts = every_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut |_| Ok(()));
+    let mut laid = |_: &Path| Ok(());
+    let cuts = every_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut laid);
+    let slot = |call: &str, p: &Path| named(p, "manifest") && !call.starts_with("dropped");
+    let slots = every_named_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut laid, slot);
     SEAL_IN_REOPEN.with(|v| v.set(false));
-    let counts = cut_counts(&cuts);
+    let written = |w: &String| w.starts_with("write") || w.starts_with("pwrite");
+    let publish = &slots[slots.iter().position(written).unwrap_or(slots.len())..];
+    let ([log, synced, ..], [.., wrote, named]) = (cut_counts(&cuts), cut_counts(publish));
+    let counts = [log, synced, wrote, named];
     println!(
-        "{NAME}: {} cuts, before the live log's writes and fdatasyncs and the slot's {counts:?}",
-        cuts.len()
+        "{NAME}: {} cuts and {} of the slot's alone, before the live log's writes and \
+         fdatasyncs and the slot's {counts:?}",
+        cuts.len(),
+        slots.len()
     );
     assert!(
         counts.iter().all(|&c| c > 0),
-        "cuts before the live log's writes and fdatasyncs and the slot's: {counts:?} of {cuts:#?}"
+        "cuts before the live log's writes and fdatasyncs and the slot's: {counts:?} of \
+         {cuts:#?} and {slots:#?}"
     );
 }
 
@@ -7040,17 +7072,17 @@ fn long_commit(db: &mut Db, n: &mut usize, keys: usize) -> supdb::Result<()> {
     Ok(())
 }
 
-/// The megabytes of its file a run's helper waits for at a time
-/// (`RUN_BACK`), a block of the run's table each.
+/// The bytes of a block of a run's table, and of its file a run's helper
+/// waits for at a time (`RUN_BACK`).
 #[cfg(target_os = "linux")]
-const RUN_WAIT: u64 = 2;
+const RUN_BLOCK: u64 = 2 << 20;
 
 /// The blocks of a run's table that lie whole below `waits` waits: the
 /// first block begins behind the file's head, so the last of them ends past
 /// what was waited for.
 #[cfg(target_os = "linux")]
 fn blocks_below(waits: u64) -> u64 {
-    (waits * RUN_WAIT).saturating_sub(1)
+    waits.saturating_sub(1)
 }
 
 /// A run's blocks are given up behind a writeback its helper waited for,
@@ -7063,24 +7095,39 @@ fn blocks_below(waits: u64) -> u64 {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_run_gives_up_no_block_behind_a_refused_writeback() {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
     for (nth, code) in [(1, libc::EIO), (3, libc::ENOSPC)] {
         let d = scratch(&format!("run-back-{nth}"));
         let s = cutfs::watch(&[&d]);
         let (opts, mut db) = long_runs(&d);
-        let waits = AtomicU64::new(0);
+        let waits: Arc<AtomicU64> = Arc::default();
+        let made = waits.clone();
         s.fault(Box::new(move |w, p| {
             (w == "sync_file_range"
                 && named(p, "direct-")
-                && waits.fetch_add(1, Ordering::SeqCst) + 1 == nth)
+                && made.fetch_add(1, Ordering::SeqCst) + 1 == nth)
                 .then_some(code)
         }));
         let mut n = 0;
         let mut told = None;
         common::wait_for("a commit answering the refused writeback", || {
             told = long_commit(&mut db, &mut n, 1000).err();
+            // No further ahead of the helper than the wait it has due: past
+            // `sync_ahead` it syncs in a wait's place, and gives up every
+            // block that covers. It starts once two blocks are full
+            // (`AlignedWriter::landed`).
+            let due = db.run_written_and_held().map_or(0, |(w, _)| w / RUN_BLOCK);
+            let due = if due < 2 { 0 } else { due.min(nth) };
+            common::wait_for("the helper's wait", || waits.load(Ordering::SeqCst) >= due);
             told.is_some()
         });
+        assert!(
+            db.run_device_synced().is_none_or(|(b, _)| b == 0),
+            "{nth}: premise: the waits alone gave blocks up"
+        );
         assert_eq!(s.faults(), 1, "{nth}: premise: the device refused once");
         let e = told.unwrap();
         assert_eq!(e.raw_os_error(), Some(code), "{nth}: {e}");
@@ -7136,7 +7183,7 @@ fn a_runs_blocks_go_behind_a_sync_where_no_wait_for_a_range_is_believed() {
         });
         while db.run_written_and_held().unwrap().0 < 20 << 20 {
             long_commit(&mut db, &mut n, 1000).unwrap();
-            let gone = db.stream_recycled() << 20;
+            let gone = db.stream_recycled() * RUN_BLOCK;
             let (synced, _) = db.run_device_synced().unwrap();
             assert!(gone <= synced, "{tag}: {gone} given up, {synced} synced");
         }
@@ -7160,7 +7207,7 @@ fn a_runs_blocks_go_behind_a_sync_where_no_wait_for_a_range_is_believed() {
 /// a range: on a device no faster than the writer a wait is due at every
 /// turn, and the sync would be left to the run's close. The third wait is
 /// held until the writer is past `sync_ahead`, and the call after it is the
-/// sync. Each wait covers the bytes it was made of (`RUN_WAIT`) and gives up
+/// sync. Each wait covers the bytes it was made of (`RUN_BLOCK`) and gives up
 /// no block past them, whatever has landed.
 #[test]
 #[cfg(target_os = "linux")]

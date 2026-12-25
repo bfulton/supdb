@@ -16703,7 +16703,9 @@ fn resident_under(dir: &Path, prefix: &str) -> (u64, u64) {
     // (`common::store_place`).
     for path in common::store_paths(dir) {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if !name.starts_with(prefix) {
+        // Not one still being written, which its writer may rename before it
+        // is asked for.
+        if !name.starts_with(prefix) || name.ends_with(".tmp") {
             continue;
         }
         let len = common::store_len(&path);
@@ -27860,5 +27862,65 @@ fn a_form_built_ahead_beside_a_lost_record_takes_no_other_blocks_keys() {
         drop(handle);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// An ordered index whose heads are out of order, under a checksum that matches
+/// and bound to its segment, is written again from the segment at the open:
+/// every scan begins where it is asked to, through the block cache and without
+/// it, over heads that are whole keys and heads that are not.
+#[test]
+fn an_ordered_index_out_of_order_is_built_again() {
+    // The index's header, and its eight bytes a key (`docs/layout.md`).
+    const HEADS: usize = 64;
+    for (whole, cache) in [(true, false), (true, true), (false, false), (false, true)] {
+        let keys = if whole {
+            (0..4000)
+                .map(|i| format!("a/{i:012}").into_bytes())
+                .collect()
+        } else {
+            keys_round("a/", 4000, 10)
+        };
+        // One head zeroed, one all ones, two that changed places, and one the
+        // next one's, which is out of order where heads are whole keys alone.
+        for forged in ["zero", "ones", "changed", "tied"] {
+            let what = format!("whole {whole} cache {cache} {forged}");
+            let (dir, mut db) = cached_store("ord-order", &keys, ZPages::Off, false);
+            for k in &keys {
+                db.put(k, b"new");
+            }
+            db.commit().unwrap();
+            db.close().unwrap();
+            let ords = common::ord_names(&dir);
+            assert_eq!(ords.len(), 1, "premise, {what}");
+            let ord = dir.join(&ords[0]);
+            let mut b = std::fs::read(&ord).unwrap();
+            let at = |r: usize| HEADS + 8 * r;
+            match forged {
+                "zero" => b[at(2000)..at(2001)].fill(0),
+                "ones" => b[at(2000)..at(2001)].fill(0xff),
+                "tied" => b.copy_within(at(2001)..at(2002), at(2000)),
+                _ => (0..8).for_each(|i| b.swap(at(2000) + i, at(2600) + i)),
+            }
+            let body = b.len() - 4;
+            let crc = common::crc32c_from(0, &b[..body]).to_le_bytes();
+            b[body..].copy_from_slice(&crc);
+            std::fs::write(&ord, &b).unwrap();
+            let opts = forced_files(|o| {
+                o.zpages = ZPages::Off;
+                o.scan_block_cache = cache;
+            });
+            let db = Db::open(&dir, opts).unwrap();
+            for from in (0..4000).step_by(9) {
+                let got = scan_or_damage(&db, &keys[from], 3).unwrap();
+                let got: Vec<Vec<u8>> = got.into_iter().map(|(k, _)| k).collect();
+                let want = &keys[from..(from + 3).min(4000)];
+                assert!(got == want, "{what}: from {from}, Ok with others");
+            }
+            let falls = whole || forged != "tied";
+            assert_eq!(db.ord_rebuilt(), u64::from(falls), "{what}");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

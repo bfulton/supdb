@@ -330,8 +330,8 @@ pub struct Options {
     /// write every key: at ten million that is up to 240 MB, several times a
     /// memory of 64 MiB, until the merge ends. The least a store runs with, for as long as a
     /// smaller memory is stated: three fresh memtables, and one more for
-    /// each that lands for as long as a sync of its segments, a pass of the
-    /// upkeep thread or a read holds it; an eighth for
+    /// each that lands for as long as a read holds it, or a thread of the
+    /// store's past a tenth of a second, which the next freeze waits; an eighth for
     /// the writer's block cache and one for the handles' together, and
     /// under a cipher an eighth for the plaintext. The block forms that only
     /// a snapshot's state still has, once the writer has replaced them: for
@@ -608,12 +608,12 @@ pub struct Options {
     /// `memo_misses`). `supdb-nocachezpagesnomemo` is the arm with it off.
     #[doc(hidden)]
     pub zpages_memo: bool,
-    /// A partition served raw files a written
-    /// key the same way, under the block the ordered index's top level
-    /// names (`OrdIndex::floor_stride`, a sample every block's first rank)
-    /// with its cut left for the build, where the key's head lies strictly
-    /// between two samples and the block holds no form a patch would need
-    /// the cut for; a head that ties a sample takes the exact resolve. The
+    /// On, the writer's settle files a write into a partition served raw under
+    /// the block the ordered index's samples name, without looking for its
+    /// place in the block, as a caller's handle's does out of core. The
+    /// build that walks the block finds the place. A key whose head ties a
+    /// sample's (`OrdIndex::floor_stride`), and one over a form that a patch
+    /// needs the place for, are looked up at once. The
     /// exact resolve was a seek of the heads a written key: the scrambled
     /// E mix's first scans at three million keys in core settled the
     /// 40,827 writes the scrambled write mixes before it left, scattered

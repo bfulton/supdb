@@ -620,12 +620,17 @@ fn view_checked(page: &[u8]) -> Result<PageView<'_>, ZError> {
 /// a first decode holds a directory those checks accepted, and every slice
 /// a view hands out is bounds-checked where it is taken, so what the checks
 /// buy a verified page is a repeat of what was checked once, at every group
-/// open: a fifth of a scan's lookup work beside the decode, measured. A
-/// directory a flipped byte changed after the verification is caught where
-/// the checked view would catch it only by chance too -- at the decode, whose
-/// length the payload no longer fits, or at the record parse -- and the page
-/// leaves service there as it would. Every view the store takes of a
-/// verified page is this one (`ZFile::view`).
+/// open: a fifth of a scan's lookup work beside the decode, measured.
+///
+/// A page read again from the device may have changed since. Two values are
+/// held here, for a compare each: the first group begins at the page's first
+/// record and no second one there, and the keys end where the first payload
+/// begins. The rest of a changed directory is caught at the decode, whose
+/// length the payload no longer fits, at a record's parse, or where a group's
+/// records do not end with its bytes, and the page leaves service there. A
+/// group of whole images whose first rank alone changed is not caught by a
+/// read that begins inside it and ends short of its end. Every view the store
+/// takes of a verified page is this one (`ZFile::view`).
 pub fn view_trusted(page: &[u8]) -> Result<PageView<'_>, ZError> {
     view_with(page, false)
 }
@@ -673,6 +678,16 @@ fn view_with(page: &[u8], checked: bool) -> Result<PageView<'_>, ZError> {
             return bad("the groups' keys do not ascend");
         }
         at += 2 + klen;
+    }
+    // A group's records take their ranks from its first, and nothing stands
+    // before the first group's to hold it to; nor does a second begin there.
+    if v.entry_raw(0).0 != 0 || (groups > 1 && v.entry_raw(1).0 == 0) {
+        return bad("the first group is not the one that begins at the page's first record");
+    }
+    // The keys end where the first payload begins, to a word: a directory of
+    // another number of groups, or a key of another length, ends elsewhere.
+    if usize::from(v.entry_raw(0).1) != at.next_multiple_of(4) {
+        return bad("the first payload is not where the groups' keys end");
     }
     if !checked {
         return Ok(v);
@@ -1515,6 +1530,11 @@ pub fn group_seek(group: &[u8], count: usize, key: &[u8]) -> Result<GroupPos, ZE
             }
         }
     }
+    // Past its last record, and past its last byte: a group its page now says
+    // is shorter would answer that its last key is not there.
+    if off != group.len() {
+        return Err(ZError::Walk("a group's records end short of its bytes"));
+    }
     Ok(GroupPos {
         index: count,
         off,
@@ -1703,10 +1723,11 @@ pub fn coded_rec(payload: &[u8], count: usize, i: usize) -> Result<CodedRec<'_>,
     if i >= count || count > ZMAX_COUNT || payload.len() < 2 * count {
         return Err(REC_CUT);
     }
-    let mut at = usize::from(u16::from_le_bytes([payload[2 * i], payload[2 * i + 1]]));
-    if at < 2 * count {
+    let begins = usize::from(u16::from_le_bytes([payload[2 * i], payload[2 * i + 1]]));
+    if begins < 2 * count {
         return Err(REC_CUT);
     }
+    let mut at = begins;
     let plen = get_var(payload, &mut at).ok_or(REC_CUT)?;
     let slen = get_var(payload, &mut at).ok_or(REC_CUT)?;
     let suffix = payload.get(at..at + slen).ok_or(REC_CUT)?;
@@ -1735,6 +1756,11 @@ pub fn coded_rec(payload: &[u8], count: usize, i: usize) -> Result<CodedRec<'_>,
         return Err(ZError::Walk(
             "a coded group's first record is not stored whole",
         ));
+    }
+    // It lies straight after the table of offsets, an entry a record, which
+    // is the one place the group itself says how many it holds.
+    if i == 0 && begins != 2 * count {
+        return Err(ZError::Walk("a coded group is not of the page's count"));
     }
     Ok(r)
 }

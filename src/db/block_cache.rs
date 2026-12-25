@@ -259,6 +259,42 @@ impl CachedBlock {
             None => self.each_value(&self.ents[i], f),
         }
     }
+    /// The entries from `i` on handed to `f`, a key with each of its values,
+    /// until `most` keys were: how many there were.
+    ///
+    /// Never inlined, so that the loop has the registers to itself: in the
+    /// scan over blocks, whose frame holds all that a turn of it may need,
+    /// the bound and the caller's own pointers were read back from the stack
+    /// at every record.
+    #[inline(never)]
+    pub(super) fn walk<F: FnMut(&[u8], &[u8])>(&self, i: usize, most: usize, f: &mut F) -> usize {
+        let mut seen = 0;
+        if let Some((klen, vlen)) = self.fixed {
+            // One stream of records, key then value: no entry to decode and
+            // no length to read.
+            let (klen, len) = (klen as usize, (klen + vlen) as usize);
+            debug_assert!(len > 0, "a packed copy of records with no byte to them");
+            let left = &self.vals[i * len..];
+            let mut left = &left[..left.len().min(most.saturating_mul(len))];
+            while let Some((r, rest)) = left.split_at_checked(len) {
+                f(&r[..klen], &r[klen..]);
+                seen += 1;
+                left = rest;
+            }
+            return seen;
+        }
+        for e in &self.ents[i..] {
+            if seen >= most {
+                break;
+            }
+            let k = self.key(e);
+            self.each_value(e, |v| f(k, v));
+            // An entry whose values a delete took is kept for the copy's
+            // ranks, and is no key of the scan's.
+            seen += usize::from(e[3] != 0);
+        }
+        seen
+    }
     /// The one stream made the three buffers again, for a write the
     /// stream cannot take in place.
     pub(super) fn unpack(&mut self) {
@@ -1757,6 +1793,11 @@ pub(super) enum Short {
     Bytes,
 }
 
+/// The longest a freeze waits for a landed table to go
+/// (`Db::landed_let_go`), and how often it looks.
+pub(super) const LET_GO_MOST: std::time::Duration = std::time::Duration::from_millis(100);
+pub(super) const LET_GO_LOOK: std::time::Duration = std::time::Duration::from_micros(100);
+
 /// A settle's asks for the heads ahead of its resolves
 /// (`OrdIndex::willneed_heads`). Where a batch is dense in a partition --
 /// each key's page the one before's or the next -- the asks are runs of
@@ -1774,6 +1815,11 @@ pub(super) enum Short {
 pub(super) const SETTLE_RUN: usize = 8192;
 pub(super) const SETTLE_LEAD: usize = 65536;
 pub(super) const SETTLE_AHEAD: usize = 64;
+/// The writes over forms a settle for a caller's handle resolves to their cuts
+/// out of core, each a record's page where it is not in memory: some twenty
+/// milliseconds of the device. Past them the form is dropped, and the next walk
+/// of its block builds it.
+pub(super) const HANDLE_EXACT_MOST: u32 = 256;
 /// The settle's planned seeks kept at once (`Options::settle_seek_ahead`,
 /// which is held under it): a ring over the batch's positions.
 pub(super) const SETTLE_PLANS: usize = 16;

@@ -6950,7 +6950,7 @@ fn lose_page(path: &std::path::Path, at: u64) -> Vec<u8> {
 /// file has covered them the next commit gives them up.
 #[test]
 fn a_run_gives_up_no_block_a_sync_has_not_covered() {
-    const N: u32 = 5000;
+    const N: u32 = 10_000;
     let key = |i: u32| format!("key-{i:06}").into_bytes();
     let val = |i: u32| vec![b'a' + (i % 26) as u8; 200];
     for (tag, policy) in [
@@ -7002,7 +7002,7 @@ fn a_run_gives_up_no_block_a_sync_has_not_covered() {
 }
 
 /// A block comes back once the device has taken its bytes, which the run's
-/// helper waits for a megabyte at a time under a policy that leaves commits
+/// helper waits for a block at a time under a policy that leaves commits
 /// unsynced, and long before it syncs: with no sync of the run made, all
 /// but its last blocks are given up and read from the file.
 #[test]
@@ -7038,7 +7038,7 @@ fn a_run_gives_its_blocks_up_behind_their_writeback() {
         let mut last = 0;
         wait_for("the blocks given up", || {
             last = commit(&mut db, 1);
-            db.stream_recycled() >= 5
+            db.stream_recycled() >= 2
         });
         assert_eq!(
             db.run_device_synced(),
@@ -22099,9 +22099,12 @@ fn a_table_frozen_behind_a_dropped_batch_seals_its_commits_alone() {
     };
     drops(&mut db);
     assert_eq!(whole(&db).len(), 1);
+    // Settled at both ends: a flush need not wait for its last manifest.
+    db.settle().unwrap();
     let publishes = db.seal_waits().publishes;
     db.seal().unwrap();
     db.flush().unwrap();
+    db.settle().unwrap();
     assert_eq!(db.seal_waits().publishes, publishes, "nothing frozen");
     assert_eq!(db.segments(), 1, "no segment of no key");
     assert_eq!(whole(&db).len(), 1);

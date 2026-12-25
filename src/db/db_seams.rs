@@ -1007,6 +1007,48 @@ impl Db {
         Ok(())
     }
 
+    /// Before a freeze under a `memory` stated that does not hold a seal's
+    /// copy and a fresh table, each taken at what the live one shows: a table
+    /// a landing has replaced, waited for until it is gone. It is in no
+    /// reading of the room (`Shared::standing`), and a freeze before then
+    /// stands a third table beside it, past the statement. It goes once the
+    /// store's own threads are past it, which nothing here holds up; for
+    /// `LET_GO_MOST` and no longer, so that no commit hangs on one of them.
+    /// Not one a caller may hold: it is in the reading, and stands as long as
+    /// the caller likes.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn landed_let_go(&mut self, memory: u64) {
+        let t = std::time::Instant::now();
+        let c = self.shared.clone();
+        let c = &c.seal_counts;
+        let mut waited = false;
+        loop {
+            self.rehold();
+            let (own, st) = (self.shared.own(), self.state());
+            let next = (st.mem.charge.bytes() + 2 * self.mem_bytes) as u64;
+            if own.total().saturating_add(next) <= memory
+                || own.tables.load(AtomicOrdering::Relaxed) <= Shared::named(st).0
+                || self.shared.readers.a_caller_holds()
+                || t.elapsed() >= LET_GO_MOST
+            {
+                break;
+            }
+            if !waited {
+                waited = true;
+                SealCounts::add(&c.blocked_joins, 1);
+                SealCounts::add(&c.frozen_byte_waits, 1);
+            }
+            // No publish says that a table has gone: looked for again.
+            self.r.unpinned(|| std::thread::park_timeout(LET_GO_LOOK));
+        }
+        if waited {
+            let ns = t.elapsed().as_nanos() as u64;
+            SealCounts::add(&c.join_wait_ns, ns);
+            SealCounts::add(&c.frozen_byte_wait_ns, ns);
+        }
+    }
+
     /// The tables frozen in the state the writer holds, and what the list is
     /// short of for the live one, none where it has room: fewer than
     /// `FROZEN_CAP` frozen, no more pieces than may stand (`pieces_over`),
@@ -2652,17 +2694,9 @@ impl Db {
         )
     }
 
-    /// What the log holds in the process and what its holding has come to
-    /// (`SyncPolicy::Explicit`): the bytes of committed batches held now,
-    /// the bytes dropped unwritten behind a manifest on the device, the
-    /// bytes written out by a spill, and the spills. Zeros under a policy
-    /// that writes every commit. The held bytes are as the last commit,
-    /// sync or rotation left them: a landing since has dropped nothing
-    /// until the writer next looks.
-    /// The store's pool of blocks its tables gave back:
-    /// the bytes it holds, and the blocks
-    /// its tables took from it and gave to it over its life. Zeros where
-    /// it keeps none.
+    /// The store's pool of blocks its tables gave back or its runs' helpers
+    /// made: the bytes it holds, and the blocks its tables took from it and
+    /// gave back to it over its life. Zeros where it keeps none.
     pub fn block_pool_counts(&self) -> (usize, usize, usize) {
         self.shared
             .block_pool
@@ -2697,6 +2731,13 @@ impl Db {
         self.shared.block_pool.as_ref().is_some_and(|p| p.is_on())
     }
 
+    /// What the log holds in the process and what its holding has come to
+    /// (`SyncPolicy::Explicit`): the bytes of committed batches held now,
+    /// the bytes dropped unwritten behind a manifest on the device, the
+    /// bytes written out by a spill, and the spills. Zeros under a policy
+    /// that writes every commit. The held bytes are as the last commit,
+    /// sync or rotation left them: a landing since has dropped nothing
+    /// until the writer next looks.
     pub fn wal_held(&self) -> WalHeld {
         WalHeld {
             held: (self.wal.batch_at - self.wal.held_from) as u64,
@@ -2845,12 +2886,20 @@ impl Db {
             // Its thread gave up its own (`Maint::run`) and has ended; the
             // jobs it never took, a closed run's writer among them, go
             // with the channel's last sender: dropped, they write nothing.
+            // And its handle, as the upkeep's below: a thread that has ended
+            // keeps its stack until somebody lets go of the handle, and a
+            // test that crashes thousands of stores runs its process out of
+            // mappings.
             // SAFETY: as above.
-            MaintHome::Away(a) => drop(unsafe { std::ptr::read(&a.tx) }),
+            MaintHome::Away(a) => unsafe {
+                drop(std::ptr::read(&a.tx));
+                drop(std::ptr::read(&a.handle));
+            },
         }
         // SAFETY: `me` is never dropped, and nothing of the store runs:
         // each field is read here once and closed once.
         unsafe {
+            drop(std::ptr::read(&me.upkeeper));
             drop(std::ptr::read(&me.dir_held));
             drop(std::ptr::read(&me.wal.file));
             drop(std::ptr::read(&me.loose_wal_files));

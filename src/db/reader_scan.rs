@@ -634,9 +634,10 @@ impl Reader {
                             0
                         } else if at_rank {
                             let i = (start - lo).min(blk.len());
-                            debug_assert_eq!(
-                                i,
-                                blk.lower_bound(cursor),
+                            // Of an index that is its segment's: one forged
+                            // under a good checksum may begin a scan anywhere.
+                            debug_assert!(
+                                i == blk.lower_bound(cursor) || seg.raw().seek(cursor) != rank,
                                 "a copy's identity start disagrees with its search"
                             );
                             i
@@ -646,31 +647,7 @@ impl Reader {
                         if first {
                             self.fs().copy_starts.add(usize::from(!at_rank), 1);
                         }
-                        if let Some((kl, vl)) = blk.fixed {
-                            // One stream of records, key then value: no
-                            // entry to decode and no length to read.
-                            let (kl, stride) = (kl as usize, (kl + vl) as usize);
-                            let recs = blk.vals[i * stride..].chunks_exact(stride);
-                            for r in recs {
-                                if seen >= limit {
-                                    break;
-                                }
-                                f(&r[..kl], &r[kl..]);
-                                seen += 1;
-                            }
-                        } else {
-                            for e in &blk.ents[i..] {
-                                if seen >= limit {
-                                    break;
-                                }
-                                let k = blk.key(e);
-                                blk.each_value(e, |v| f(k, v));
-                                // An entry whose values a delete took is
-                                // kept for the copy's ranks, and is no key
-                                // of the scan's.
-                                seen += usize::from(e[3] != 0);
-                            }
-                        }
+                        seen += blk.walk(i, limit - seen, &mut *f);
                     }
                     Cached::Wide(w) => {
                         // A hot wide block's walk pays the keys it merged

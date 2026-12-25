@@ -13,8 +13,9 @@
 # on both sides, and a plain copy at any of them is a data race that every
 # test passes, since a torn copy is thrown away: only the sanitizer sees it.
 # The verdict is every report the sanitizer makes but a thread leak, which
-# is off (`report_thread_leaks=0`): the store's threads outlive a test,
-# which is not memory unsafety. A data race and a use after free have titles
+# is off (`report_thread_leaks=0`): no thread of a store runs past its close
+# or its drop, which the library's own tests hold, and what the sanitizer's
+# word on leaks would add is open (ROADMAP.md). A data race and a use after free have titles
 # of their own, the tests print `ok` past either, and either fails. It fails
 # too where a binary's tests fail, and where one ran no test or printed no
 # result ("did not run" is a failure, not a pass).
@@ -195,6 +196,7 @@ set -- \
   "lib::db::pager::tests::a_process_that_locks_its_memory_gets_the_caches_back=$locked" \
   "lib::db::room_order::*=$litmus" \
   "resident=it measures what the allocator's trim returns, and the sanitizer has its own allocator" \
+  "handle_memos=its bound is on the process's anonymous bytes, which hold the sanitizer's own memory" \
   "trims=$trim" \
   "db::a_cache_kept_to_fit_gives_the_allocator_back*=$trim" \
   "db::the_segment_work_goes_on_while_a_trim_is_in_progress=$trim" \
