@@ -58,13 +58,11 @@ Options::idle_sleep	suite	set by the suite from SUPDB_IDLE_SLEEP=off: the count'
 Options::index_populated	arm	supdb-heldindexzeropage, supdb-indexzeropage
 Options::land_bounds_read	arm	supdb-boundsold, supdb-landboundsalways
 Options::malloc_mmap_threshold	arm	supdb-ingestmmapthr, supdb-mmapthr
-Options::manifest_pending	arm	supdb-ingestmanifestpending, supdb-manifestpending
 Options::merge_ahead_shares	arm	supdb-cipherautoaheadflat
 Options::merge_parallel_quiet	arm	supdb-quiet0
 Options::merge_plan_idle	arm	supdb-ingestnoidleplan, supdb-noidleplan
 Options::merge_read_ahead_cipher	arm	supdb-cipherautomergeapart
 Options::one_file	arm	supdb-cipheronefile, supdb-ingestcipherautoonefile
-Options::ord_durable	arm	supdb-ingestoidxsync, supdb-oidxsync
 Options::out_of_core_installed	arm	supdb-oocz
 Options::point_via_ord	arm	supdb-nocacheordread
 Options::publish_in_background	arm	supdb-ingestinline, supdb-inlinemaint

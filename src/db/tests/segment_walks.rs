@@ -258,7 +258,7 @@ fn an_idle_plan_that_found_nothing_is_not_made_again() {
     // A failed merge's inputs, kept out for a while and then due.
     db.with_maint(|m| {
         let inputs = vec![m.segs()[0].name.clone()];
-        m.not_yet_again(inputs);
+        m.not_yet_again(inputs, false);
         m.failing[0].until = std::time::Instant::now() + std::time::Duration::from_secs(3600);
         Ok(())
     })

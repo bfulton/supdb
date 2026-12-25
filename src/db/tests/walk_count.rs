@@ -361,7 +361,7 @@ fn a_rested_scan_ends_at_a_page_that_hands_nothing() {
     for f in std::fs::read_dir(&dir).unwrap().flatten() {
         let name = f.file_name().to_string_lossy().into_owned();
         if name.starts_with("par-") && name.ends_with(".sup") {
-            let mut w = SegmentWriter::create(&f.path(), &SegmentOptions::default()).unwrap();
+            let mut w = SegmentWriter::create(f.path(), &SegmentOptions::default()).unwrap();
             for k in 0..keys {
                 w.begin(&key(k)).unwrap();
                 w.end().unwrap();

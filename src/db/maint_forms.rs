@@ -166,7 +166,7 @@ impl Maint {
                 }
                 // The mapping's pages are no seek's now: out of this
                 // process's tables, and out of the cache where it lets
-                // them go.
+                // them go. An index in memory with no file keeps its own.
                 seg.ord.advise_dontneed();
                 if let Some(name) = Db::ord_name_for(&seg.name) {
                     if let Ok(f) = vault::open(self.dir.join(&name)) {
@@ -302,7 +302,9 @@ impl Maint {
             let Some(si) = segs.iter().position(|s| std::sync::Arc::ptr_eq(s, r)) else {
                 continue;
             };
-            match again(r) {
+            // One whose directory does not ascend keeps its checks, by which
+            // a walk refuses it a window at a time (`Blob::scan_pieces`).
+            match again(r).filter(|seg| seg.blob.0.directory_ascends()) {
                 Some(seg) => {
                     // Published here, so no snapshot taken before holds
                     // what is replaced in its own words (`Seg::born`).
@@ -434,11 +436,25 @@ impl Maint {
         }
     }
 
+    /// `Reader::advise_fill`, and the same asked of the segments opened for
+    /// a seal's landing and published by none yet (`SealJob::opened`), which
+    /// the state's walk does not reach.
+    fn fill_asked(&mut self, on: bool) {
+        self.advise_fill(on);
+        let opened = self.sealing.iter().filter_map(|s| s.opened.as_deref());
+        for s in opened.flatten() {
+            match on {
+                true => s.blob.advise_normal(),
+                false => s.blob.advise_random(),
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn fill_over(&mut self) {
         let _op = self.op();
-        self.advise_fill(false);
+        self.fill_asked(false);
         zfile::ZEvents::add(&self.shared.z.fill_ends, 1);
     }
 
@@ -557,7 +573,7 @@ impl Maint {
             }
             let held = self.fill_held(total, raw_gate);
             if zselect::fill_begins(total, held, room) {
-                self.advise_fill(true);
+                self.fill_asked(true);
                 zfile::ZEvents::add(&self.shared.z.fills, 1);
             } else {
                 self.fill_wait = FILL_WAIT;
@@ -2336,7 +2352,7 @@ impl Maint {
         // attached -- a settle that came while the loop built the partition
         // a drain had just landed asked every page of the records back, in
         // a test of the drop three runs in forty once a durable flush was
-        // answered at its seal's readable landing, and none before.
+        // answered ahead of its seal's durable landing, and none before.
         let building: Vec<&str> = [self.zbuild.as_ref(), self.zahead.as_ref()]
             .into_iter()
             .flatten()
@@ -2417,7 +2433,8 @@ impl Maint {
         };
         let ((mut best, mut back), mut stalls) = (look(&maps), 0u32);
         while !back && t.elapsed() < ASK_JOIN_CAP && stalls < ASK_JOIN_STALLS {
-            std::thread::sleep(ASK_JOIN_POLL);
+            self.r
+                .unlent(|| slept("waits for a raw form's pages", ASK_JOIN_POLL));
             let (now, all) = look(&maps);
             stalls = if now > best { 0 } else { stalls + 1 };
             (best, back) = (best.max(now), all);
@@ -2615,7 +2632,8 @@ impl Maint {
                     break;
                 }
             }
-            std::thread::sleep(ASK_JOIN_POLL);
+            self.r
+                .unlent(|| slept("waits for the pages it asked for", ASK_JOIN_POLL));
             now = resident();
             polls += 1;
         }
@@ -3062,7 +3080,7 @@ impl Maint {
                     let ids = Db::name_id(&s.name).zip(Db::name_end_seq(&s.name));
                     let take = |shape: zfile::FillShape| match ids {
                         Some((id, end)) => zfile::sample(s.blob.for_zfile(), id, end, floor, shape),
-                        None => Err(err("z sample: a partition without an id")),
+                        None => Err(internal("z sample: a partition without an id")),
                     };
                     let r = take(zfile::FillShape {
                         group_bytes,
@@ -4563,9 +4581,7 @@ impl Maint {
             self.opts.zpages_min_bytes(),
             self.opts.zpages_drop_behind && past,
         );
-        plan.rides = self.opts.one_file;
         plan.drop_output = !past;
-        plan.sync = self.opts.z_build_syncs(plan.drop_output);
         (plan.stride_sparse, plan.stride_sparse_later) = self.z_sparse_now();
         plan.ahead = ZBUILD_AHEAD;
         plan.group_bytes = zpages::ZGROUP_BYTES;
@@ -5276,19 +5292,18 @@ impl Maint {
     }
 
     /// The limit's look of a store whose form is not the controller's to
-    /// choose, and which has no tick: at a landing, once a second at most, a reading being half a dozen small files.
+    /// choose, and which has no tick: at a landing, once a second at most
+    /// and none in the second after the open's own reading, a reading being
+    /// half a dozen small files.
     pub(super) fn limit_look(&mut self) {
         if self.z_auto || self.opts.memory_budget.is_some() {
             return;
         }
         let now = std::time::Instant::now();
-        if self
-            .limit_looked
-            .is_some_and(|t| now.duration_since(t) < zselect::S1_PERIOD)
-        {
+        if now.duration_since(self.limit_looked) < zselect::S1_PERIOD {
             return;
         }
-        self.limit_looked = Some(now);
+        self.limit_looked = now;
         let platform = self.shared.budget_of(&self.opts, zfile::Usage::Read);
         self.limit_note(platform.as_ref());
     }
@@ -5609,7 +5624,10 @@ impl Maint {
             if let (Some(want), Some(&built)) = (want, self.z_ahead_coding.get(&name)) {
                 // A build ahead cancelled or failed left no file to give.
                 if built != want && Db::z_on_disk(&self.dir, &seg.name) {
-                    self.spares.extend(z_dead_rename(&shared, &self.dir, seg));
+                    match z_dead_rename(&shared, &self.dir, seg) {
+                        Some(dead) => self.spares.push(dead),
+                        None => self.unlink_retired(self.dir.join(&name)),
+                    }
                     zfile::ZEvents::add(&ev.ahead_recoded, 1);
                 }
                 self.z_ahead_coding.remove(&name);
@@ -5712,6 +5730,14 @@ impl Maint {
                 return;
             }
         };
+        // One builder of a form file at a time: its temporary name, and under
+        // a cipher its envelope's, are made of the file's name alone.
+        debug_assert!(
+            !(self.z_builder_holds(&seg.name)
+                || self.z_ahead_holds(&seg.name)
+                || self.z_finishing(&seg.name)),
+            "a second build of a form file"
+        );
         let out = self.dir.join(zfile::zpg_name(id, end));
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         // A build ahead leaves the raw form's cache as it found it while
@@ -5733,7 +5759,6 @@ impl Maint {
             self.opts.zpages_min_bytes(),
             self.opts.zpages_drop_behind && (!dormant || past),
         );
-        plan.rides = self.opts.one_file;
         plan.verify = seg.build_verify(&self.shared.store_checks);
         // A conversion's file goes the same way where the option says
         // (`Options::zpages_convert_drops_output`), and is asked back
@@ -5749,13 +5774,6 @@ impl Maint {
         } else {
             self.z_sparse_now()
         };
-        // Where the file rides (`BuildPlan::rides`), only a file written
-        // back as it was built: its pages are on the device and its sync
-        // asks for the flush alone; one kept dirty for the install wrote
-        // its pages in its sync, 50-160 ms each at five million keys on the
-        // thread racing the eviction front. And every build where the raw
-        // pages are dropped behind the form (`Options::z_build_syncs`).
-        plan.sync = self.opts.z_build_syncs(plan.drop_output);
         plan.ahead = ZBUILD_AHEAD;
         plan.group_bytes = zpages::ZGROUP_BYTES;
         // The coding: the selector's pick where it chooses one, taken
@@ -5786,14 +5804,6 @@ impl Maint {
         plan.own_decode = true;
         // A partition's own build -- its first, a retry, a rebuild, a build
         // ahead -- asks what the options ask of the stride form.
-        // A conversion's file is kept, serves at once and was written whole
-        // into the page cache beside the mixes it is bought under: where it
-        // rides, synced here, on the builder's thread, or its pages reach
-        // the device at the kernel's choosing and their flush is the next
-        // commit's to pay.
-        if convert {
-            plan.sync = true;
-        }
         // A conversion asks for the form its partition is not served in:
         // the stride form alone of a block file's, so that a partition the
         // form declines serves on as it was, and nothing of a stride file's.
@@ -5852,13 +5862,15 @@ impl Maint {
                 .build_cpu_idle
                 .store(u64::from(cpu_class_idle()), AtomicOrdering::Relaxed);
             let go = Some(&*cancelled);
-            if zbuild_hold_wait_unless(&hold, ZHOLD_START, Some(&io_ev.life), go) {
+            let r = if zbuild_hold_wait_unless(&hold, ZHOLD_START, Some(&io_ev.life), go) {
                 Ok(zfile::Outcome::Cancelled)
             } else if fail {
                 Err(err("the form file's build was made to fail"))
             } else {
                 zfile::build_file(file, &seg_path, &out, id, end, &plan)
-            }
+            };
+            zbuild_hold_wait(&hold, ZHOLD_END, Some(&io_ev.life));
+            r
         });
         match spawned {
             Ok(handle) => {
@@ -5902,7 +5914,7 @@ impl Maint {
             ZJob::Warm(h) => {
                 // A warm that could not open its file -- retired meanwhile
                 // -- warmed nothing, and is nobody's failure.
-                if let Ok(Ok(w)) = h.join() {
+                if let Ok(Ok(w)) = self.r.unlent(|| thread_joined("joins a warm", h)) {
                     ev.warmed(&w);
                 }
                 zfile::ZEvents::add(&ev.warm_collected, 1);
@@ -5928,8 +5940,8 @@ impl Maint {
         // evictor of a store under a cipher for as long.
         let outcome = self
             .r
-            .unlent(|| handle.join())
-            .unwrap_or_else(|_| Err(err("the form file's build panicked")));
+            .unlent(|| thread_joined("joins a form's build", handle))
+            .unwrap_or_else(|_| Err(internal("the form file's build panicked")));
         // A build's own wall, CPU and major faults beside the time from its
         // spawn to this collect, and the time since the last collect: what
         // a controller's build from the buy to the install is made of.
@@ -6200,7 +6212,7 @@ impl Maint {
                     if vault::rename(&out, &dead).is_ok() {
                         self.spares.push(dead);
                     } else {
-                        let _ = vault::remove_file(&out);
+                        self.unlink_retired(out);
                     }
                     zfile::ZEvents::add(&ev.build_orphaned, 1);
                 }

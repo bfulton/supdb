@@ -716,6 +716,78 @@ fn a_writer_that_never_pauses_is_held_for_a_part_of_the_time() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A small batch with a scan before it is lent where the thread has an earlier
+/// one still to file (`Db::hand_over_upkeep`): settled at the commit, it would
+/// wait for the pass in flight and settle all that the thread was lent.
+#[test]
+fn a_small_batch_waits_for_no_pass_in_flight() {
+    const KEYS: u32 = 20_000;
+    let (d, db, h) = paced("small-lent", KEYS, 1, false);
+    drop(h);
+    drop(db);
+    let opts = Options {
+        upkeep: Upkeep::Background(1),
+        sync: SyncPolicy::Explicit,
+        seal_max_pct: 0,
+        ..Options::default()
+    };
+    let mut db = Db::open(&d, opts).unwrap();
+    let h = db.reader().unwrap();
+    let shared = db.shared.clone();
+    let count = |c: &std::sync::atomic::AtomicU64| c.load(AtomicOrdering::Relaxed);
+    // With the thread caught up it is settled here, once the scans have the
+    // store's forms made.
+    let small = |db: &mut Db, v| {
+        const { assert!(100 < UPKEEP_WAKE_WRITES, "the premise: a small batch") };
+        let at = count(&shared.settle_gathered);
+        paced_batch(db, KEYS, 100, 0, v);
+        db.commit().unwrap();
+        count(&shared.settle_gathered) - at
+    };
+    let mut here = 0;
+    for _ in 0..8 {
+        whole_count(&h, b'c');
+        db.settle().unwrap();
+        here = small(&mut db, b'c');
+    }
+    assert_eq!(here, 100, "a small batch is settled here");
+    // Behind: a burst's batch in the thread's hands, its pass held.
+    db.hold_upkeep_pass(true);
+    let began = count(&shared.upkeep.begun);
+    paced_batch(&mut db, KEYS, 2_000, 0, b'd');
+    db.commit().unwrap();
+    shared.upkeep.wake();
+    crate::bytes::wait_for("the pass is in flight", || {
+        count(&shared.upkeep.begun) > began
+    });
+    // A wait with no end is given one, past which the test fails.
+    let over = shared.clone();
+    let (ends, ended) = std::sync::mpsc::channel::<()>();
+    let end = std::thread::spawn(move || {
+        let _ = ended.recv_timeout(std::time::Duration::from_secs(20));
+        Db::set_hold_bit(&over.upkeep_hold_at, 1, false);
+    });
+    assert_eq!(whole_count(&h, b'd'), (KEYS, 2_000));
+    let takes = count(&shared.upkeep.takes);
+    assert_eq!(
+        small(&mut db, b'e'),
+        0,
+        "a commit settled the thread's batch"
+    );
+    assert_eq!(
+        count(&shared.upkeep.takes),
+        takes,
+        "it took the upkeep back"
+    );
+    drop(ends);
+    end.join().unwrap();
+    db.settle().unwrap();
+    assert_eq!(whole_count(&h, b'e'), (KEYS, 100));
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The bounds a landing leaves (`TableBounds::keep_last`): the last bases',
 /// at the front and none past them, and nothing to keep where the snapshot
 /// has more bases than were walked.
@@ -1986,7 +2058,10 @@ fn a_cache_bound_by_what_stood_beside_it_is_free_when_that_goes() {
     }
     assert!(!db.r.fs().cache_bound.get() && !any(), "nothing beside it");
     assert!(db.r.fs().tables_complete.get(), "filled again");
-    // Past the budget with nothing beside it is bound for good.
+    // Past a budget of so many bytes with nothing beside it is bound for
+    // good, whatever room the memory has.
+    let bindings = || shared.cache_bindings.load(AtomicOrdering::Relaxed);
+    let before = bindings();
     let budget = db.r.whole_budget();
     db.shared
         .auto_cache_bytes
@@ -2000,7 +2075,173 @@ fn a_cache_bound_by_what_stood_beside_it_is_free_when_that_goes() {
             assert!(!db.r.fs().bound_beside.get(), "commit {i}");
         }
     }
+    assert_eq!(bindings(), before + 1, "bound once");
     drop((r, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A cache bound to the store's own budget by a reading of the memory is
+/// free again where a later one leaves room for what it held and a quarter,
+/// and no sooner: the writer's and a caller's handle's alike.
+#[test]
+fn a_cache_bound_by_the_memory_is_free_when_there_is_room_again() {
+    let d = std::env::temp_dir().join(format!("supdb-next-bound-room-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_refault_rate(0.0);
+    inject.set_budget(1);
+    let opts = Options {
+        zpages_inject: Some(inject.clone()),
+        partition_bytes: Some(64 << 10),
+        l0_trigger: 64,
+        scan_cache_ahead: false,
+        scan_cache_auto_bytes: 256 << 10,
+        zpages: ZPages::Off,
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    };
+    let key = |k: u32| format!("key-{k:06}").into_bytes();
+    const KEYS: u32 = 20_000;
+    let mut db = Db::create(&d, opts).unwrap();
+    for step in [1, 3] {
+        for k in (0..KEYS).step_by(step) {
+            db.put(&key(k), &[7u8; 100]);
+        }
+        db.commit().unwrap();
+        if step == 1 {
+            db.flush().unwrap();
+        } else {
+            db.seal().unwrap();
+        }
+    }
+    db.settle().unwrap();
+    let r = db.reader().unwrap();
+    let mut i = 0;
+    let mut turn = |db: &mut Db| {
+        for _ in 0..3 {
+            let all = KEYS as usize;
+            assert_eq!(db.scan(&key(0), all, |_, _| {}).unwrap(), all);
+            assert_eq!(r.scan(&key(0), all, |_, _| {}).unwrap(), all);
+            db.put(&key(i), b"again");
+            db.commit().unwrap();
+            i += 1;
+        }
+    };
+    let shared = db.shared.clone();
+    let any = || shared.cache_bound_any.load(AtomicOrdering::Acquire);
+    turn(&mut db);
+    for (r, who) in [(&db.r, "the writer's"), (&r, "the handle's")] {
+        let fs = r.fs();
+        assert!(fs.cache_bound.get(), "the premise: {who} bound");
+        assert!(!fs.bound_beside.get(), "the premise: {who} by itself");
+    }
+    assert!(any());
+    // To the byte: what the cache held as it bound and a quarter, less what
+    // it holds now, past what the reads need.
+    const FAR: u64 = 1 << 40;
+    for (r, who) in [(&db.r, "the writer's"), (&r, "the handle's")] {
+        let _op = r.entered();
+        let fs = r.fs();
+        inject.set_budget(FAR);
+        let need = FAR - r.settle_room_bytes(r.grant_page_budget().unwrap()) as u64;
+        let (at, now) = (fs.bound_at.get(), fs.cache_bytes.get());
+        assert!(
+            now > 0 && now < at,
+            "the premise: {who} shed since, {now} of {at}"
+        );
+        let least = need + (at + at / 4 - now) as u64;
+        inject.set_budget(least - 1);
+        r.hold_budget_look();
+        assert!(fs.cache_bound.get(), "{who} a byte short");
+        inject.set_budget(least);
+        r.hold_budget_look();
+        assert!(!fs.cache_bound.get(), "{who} with room again");
+        fs.cache_bound.set(true);
+        inject.set_budget(1);
+    }
+    shared.cache_bound_any.store(true, AtomicOrdering::Release);
+    turn(&mut db);
+    assert!(db.r.fs().cache_bound.get() && any(), "no room");
+    inject.set_budget(1 << 30);
+    turn(&mut db);
+    assert!(!db.r.fs().cache_bound.get() && !any(), "room again");
+    assert!(!r.fs().cache_bound.get(), "room again for the handle's");
+    assert!(db.r.fs().tables_complete.get(), "filled again");
+    drop((r, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A handle bound by its part of a budget others hold, with nothing in its
+/// own cache, is not free for a room of nothing: the part it could not pass
+/// is what there must be room for.
+#[test]
+fn a_cache_bound_empty_waits_for_room_for_its_part() {
+    let d = std::env::temp_dir().join(format!("supdb-next-bound-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let inject = std::sync::Arc::new(ZInject::new());
+    let opts = Options {
+        zpages_inject: Some(inject.clone()),
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        scan_cache_auto_bytes: 8 << 20,
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    let _in = r.entered();
+    let fs = r.fs();
+    let part = r.cache_budget();
+    assert!(part > 0 && fs.cache_bytes.get() == 0, "the premise");
+    r.bind_cache();
+    let of = |room: usize| {
+        inject.set_budget(room as u64);
+        r.hold_budget_look();
+        !fs.cache_bound.get()
+    };
+    assert_eq!(db.shared.own().unfilled(), fs.unfilled.get(), "premise");
+    assert!(!of(1) && !of(part + part / 4 - 1), "short of its part");
+    assert!(of(part + part / 4));
+    drop(_in);
+    drop((r, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The look at a budget that has bound and the look at one that has grown
+/// each keep their own period: a commit that makes the one makes the other.
+#[test]
+fn a_bound_budgets_look_puts_the_grown_ones_off_by_nothing() {
+    let d = std::env::temp_dir().join(format!("supdb-next-bound-looks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let op = db.op();
+    let fs = db.r.fs();
+    db.shared.auto_cache_bytes.store(1, AtomicOrdering::Relaxed);
+    fs.auto_grown.set(2);
+    fs.bound_at.set(1 << 60);
+    fs.cache_bound.set(true);
+    fs.credit_looked.set(None);
+    db.r.bound_look();
+    let looked = fs.bound_looked.get();
+    assert!(looked.is_some() && fs.cache_bound.get(), "the premise");
+    assert!(
+        fs.credit_looked.get().is_none(),
+        "the grown one's is its own"
+    );
+    db.r.hold_budget_look();
+    assert!(fs.credit_looked.get().is_some());
+    assert_eq!(fs.bound_looked.get(), looked, "within its period");
+    drop(op);
+    drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -2667,7 +2908,9 @@ fn a_copy_from_deltas_where_forms_fit_holds_no_room() {
         db.append(&key(k), format!("p{k}").as_bytes());
     }
     db.commit().unwrap();
+    // The keys in their partitions, whose blocks are what a scan builds.
     db.flush().unwrap();
+    db.settle().unwrap();
     DELTA_COPIES.with(|c| c.borrow_mut().clear());
     let before = db.forms_events()[13];
     for off in [0u32, 3, 6, 9, 12] {
@@ -3101,7 +3344,30 @@ fn a_shared_rmw_of_a_key_the_table_lacks_spreads_and_a_full_tables_refuses() {
 /// which the reads after say.
 #[test]
 fn an_install_that_finds_the_builder_ended_joins_it() {
-    let d = std::env::temp_dir().join(format!("supdb-next-race-held-ahead-{}", std::process::id()));
+    builder_joined("ahead", false, Options::default());
+}
+
+/// The same under a cipher, where a checked build asks of each join of the
+/// builder, the install's and the stop's, whether it holds anything of the
+/// cache the builder may be resting for.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+#[test]
+fn a_join_of_the_builder_holds_nothing_of_the_cache() {
+    for (name, stops) in [("ahead-sealed", false), ("ahead-stopped", true)] {
+        let encryption = crate::db::Encryption::Cipher(vault::tests::cipher(9));
+        let base = Options {
+            encryption,
+            ..Options::default()
+        };
+        builder_joined(name, stops, base);
+    }
+}
+
+fn builder_joined(name: &str, stops: bool, base: Options) {
+    let d = std::env::temp_dir().join(format!(
+        "supdb-next-race-held-{name}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         seal_bytes: 1 << 20,
@@ -3116,7 +3382,7 @@ fn an_install_that_finds_the_builder_ended_joins_it() {
         // first, and the window is the test's alone.
         upkeep: Upkeep::Inline,
         zpages: ZPages::Auto,
-        ..Options::default()
+        ..base
     };
     let mut db = Db::create(&d, opts).unwrap();
     let key = |k: u32| format!("key-{k:05}").into_bytes();
@@ -3154,6 +3420,25 @@ fn an_install_that_finds_the_builder_ended_joins_it() {
         installed0,
         "premise: the scan that started the builder installed nothing"
     );
+    if stops {
+        // The builder stands in the hold with its first forms: one that has
+        // not pinned its state yet ends by itself once the state moves on.
+        crate::bytes::wait_for("the builder in its hold", || {
+            db.shared.ahead_stands.load(AtomicOrdering::Acquire)
+        });
+        // The scan of a state after its own, which finds it running, stops
+        // it for one of that state's.
+        let stopped = db.forms_events()[3];
+        db.append(&key(1), b"last");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.scan(&key(0), 3, |_, _| ()).unwrap();
+        assert!(db.forms_events()[3] > stopped, "stopped while it ran");
+        db.hold_ahead(false);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    }
     db.hold_ahead(false);
     let ended =
         || {

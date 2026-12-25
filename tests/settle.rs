@@ -268,6 +268,9 @@ fn a_key_written_into_an_empty_partitions_range_is_in_a_scan_through_the_cache()
             scan_block_cache: true,
             l0_trigger: 2,
             promote: true,
+            // Else a settle may give the emptied range to a neighbour, by
+            // which of its merges landed last.
+            join_partitions: false,
             ..common::options()
         },
     )

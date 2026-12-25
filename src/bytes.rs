@@ -186,6 +186,9 @@ pub trait Bytes {
     /// they lie, and a record lent anywhere else does not read. A source
     /// that lends whole is held to that by the open, which copies a section
     /// lent otherwise.
+    ///
+    /// A range of the key section such a source declines is read as damage:
+    /// nothing copies it by `read_at` in its place.
     fn piecewise(&self) -> bool {
         false
     }
@@ -239,7 +242,7 @@ pub trait Bytes {
     /// that a drop of the file's page cache after it can take them: a cache
     /// drop skips a page a mapping holds. The bytes do not change; a later
     /// touch faults the page back from the cache or the file. A no-op where
-    /// there is no mapping.
+    /// there is no mapping, or no file behind it.
     fn advise_dontneed(&self) {}
 
     /// Fetch `len` bytes at `off` in the background, now.
@@ -275,8 +278,10 @@ pub trait Bytes {
 
     /// Whether the page holding `off` is in the page cache now (`mincore`),
     /// `None` where the source cannot say: a mapping with no page cache
-    /// behind it, or no mapping at all. The one question a reader asks
-    /// before `advise_willneed`: an ask over pages already resident walks
+    /// behind it, no mapping at all, or a file whose pages the kernel tells
+    /// only its owner and its writers of (`MmapBytes::open`). The one
+    /// question a reader asks before `advise_willneed`: an ask over pages
+    /// already resident walks
     /// them in the kernel for nothing, ten to twenty microseconds a scan
     /// whose pages a settle had just pulled in, where a scan that hits is
     /// five.
@@ -306,7 +311,8 @@ pub trait Bytes {
     /// streams its inputs once and never again, and the pages it has read
     /// would otherwise stand in the cache as the newest, pushing out what
     /// the readers beside it are using. The bytes do not change; a later
-    /// touch faults the page back. A no-op where there is no mapping.
+    /// touch faults the page back. A no-op where there is no mapping, or no
+    /// file behind it.
     fn advise_dontneed_range(&self, _off: u64, _len: usize) {}
 
     /// The whole pages inside `len` bytes at `off` mapped into this
@@ -341,6 +347,9 @@ pub trait Bytes {
 /// The one helper every caller wants: it takes the zero-copy path when there
 /// is one and falls back to filling `scratch` when there is not, without the
 /// caller branching on which.
+///
+/// A range past the source's end is the caller's mistake
+/// (`crate::ErrorKind::Refused`), and no word on the source's bytes.
 pub fn take<'a, B: Bytes + ?Sized>(
     src: &'a B,
     off: u64,
@@ -352,8 +361,18 @@ pub fn take<'a, B: Bytes + ?Sized>(
         // checker cannot see that the `Some` arm does not also need `scratch`.
         return Ok(src.slice_at(off, len).unwrap());
     }
+    if past(src, off, len) {
+        let e = short(off, len, src.len());
+        return Err(Error::new(ErrorKind::InvalidInput, e).into());
+    }
     copy_out(src, off, len, scratch)?;
     Ok(&scratch[..])
+}
+
+/// Whether `len` bytes at `off` run past the end of `src`.
+fn past<B: Bytes + ?Sized>(src: &B, off: u64, len: usize) -> bool {
+    off.checked_add(len as u64)
+        .is_none_or(|end| end > src.len())
 }
 
 /// Read `len` bytes at `off` into `scratch`, which holds them and nothing
@@ -367,10 +386,7 @@ pub(crate) fn copy_out<B: Bytes + ?Sized>(
     // Checked before the scratch is sized: `len` is a length out of the
     // file, and a source that would refuse the read must not be asked to
     // back it first. Off the borrowing path, which `slice_at` has checked.
-    if off
-        .checked_add(len as u64)
-        .is_none_or(|end| end > src.len())
-    {
+    if past(src, off, len) {
         return Err(short(off, len, src.len()));
     }
     scratch.clear();
@@ -495,13 +511,40 @@ pub struct MmapBytes {
     /// Whether it lends by the piece is `Bytes::piecewise`, another
     /// question.
     authenticated: bool,
+    /// Whether the kernel's word on the file's resident pages is one
+    /// (`residency_told`).
+    told: bool,
+    /// Whether the mapping is memory with no file behind it
+    /// (`from_memory`): what an advice to drop its pages would leave of it
+    /// is zeroes.
+    fileless: bool,
 }
 
-// Two kinds and no third: `MmapBytes::map` answers `None` for every kind
-// but `Map`, and `Bytes::authenticated` reads that `None` as "a paged
-// mapping, which lends only what its pager has checked". A third kind that
-// answered `None` there would be read as authenticated whether or not it
-// checks anything, so a third kind is given its own answer in both.
+/// Whether the kernel tells this process which pages of the file at `path`
+/// are in memory. Linux tells the file's owner and whoever may write it, and
+/// answers anyone else that every page is, which `mincore` hands on as if it
+/// were so.
+#[cfg(target_os = "linux")]
+fn residency_told(file: &std::fs::File, path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: a query with no side effect.
+    let me = unsafe { libc::geteuid() };
+    if file.metadata().is_ok_and(|m| m.uid() == me) {
+        return true;
+    }
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: a query of a path that is a string for the call, by the ids
+    // the process acts under, as the kernel's own is.
+    unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0 }
+}
+
+// Whether what a mapping lends has passed a check is not read off its kind:
+// `MmapBytes::authenticated` is a field each constructor sets, true in
+// `paged` for a pager that checks every chunk, and false in `checked` for a
+// mapping lent through one section's checks, which is `Paged` too.
 //
 // The tag is a word of its own. Folded into the values an `Arc` never has,
 // it leaves the source no more spare values than a segment's other fields
@@ -541,6 +584,7 @@ pub(crate) trait MapHeld: Send + Sync {}
 // pager.
 #[cfg(not(target_family = "wasm"))]
 unsafe impl Send for MmapBytes {}
+// SAFETY: as `Send`'s.
 #[cfg(not(target_family = "wasm"))]
 unsafe impl Sync for MmapBytes {}
 
@@ -830,10 +874,18 @@ impl MmapBytes {
     /// holds ends the process with `SIGBUS`, and bytes changed under a
     /// lent slice break what Rust's references promise. A store's own
     /// files keep this contract while the store is open (`docs/rust.md`).
-    pub unsafe fn open(path: &std::path::Path) -> Result<MmapBytes> {
-        let file = std::fs::File::open(path)?;
+    pub unsafe fn open(path: impl AsRef<std::path::Path>) -> crate::Result<MmapBytes> {
+        let path = path.as_ref();
+        let said = |e| crate::error::said_at(e, "mapping", path);
+        let file = std::fs::File::open(path).map_err(said)?;
         // SAFETY: the caller's contract, above.
-        Ok(MmapBytes::from_map(unsafe { memmap2::Mmap::map(&file)? }))
+        let map = MmapBytes::from_map(unsafe { memmap2::Mmap::map(&file).map_err(said)? });
+        #[cfg(target_os = "linux")]
+        let map = MmapBytes {
+            told: residency_told(&file, path),
+            ..map
+        };
+        Ok(map)
     }
 
     /// `open` for a file of a store, which the store's contract keeps
@@ -845,10 +897,16 @@ impl MmapBytes {
     pub(crate) fn open_store(path: &std::path::Path) -> Result<MmapBytes> {
         let file = store_open(std::fs::OpenOptions::new().read(true), path)?;
         // SAFETY: the store's contract, above.
-        Ok(MmapBytes::from_map(unsafe { memmap2::Mmap::map(&file)? }))
+        match unsafe { memmap2::Mmap::map(&file) } {
+            Ok(map) => Ok(MmapBytes::from_map(map)),
+            Err(e) => Err(crate::db::vault::unmapped(&file, e)),
+        }
     }
 
-    /// A mapping already made, under the contract `open` takes.
+    /// A mapping already made, under the contract `open` takes, and of a
+    /// file this process owns or may write: of any other, Linux says that
+    /// every page is in memory, and the asks a reader makes ahead of its
+    /// reads are not made. `open` tells the two apart.
     pub fn from_map(map: memmap2::Mmap) -> MmapBytes {
         MmapBytes::over(std::sync::Arc::new(Mapped { map, _hold: None }))
     }
@@ -861,6 +919,17 @@ impl MmapBytes {
             len: mapped.map.len() as u64,
             own: Own::Map(mapped),
             authenticated: false,
+            told: true,
+            fileless: false,
+        }
+    }
+
+    /// Memory no file is behind, read as a mapped file is, and never told
+    /// to drop its pages: they are the only copy there is.
+    pub(crate) fn from_memory(map: memmap2::Mmap) -> MmapBytes {
+        MmapBytes {
+            fileless: true,
+            ..MmapBytes::from_map(map)
         }
     }
 
@@ -871,7 +940,11 @@ impl MmapBytes {
     /// taken of the one stands for the other.
     pub(crate) fn plain(&self) -> Option<MmapBytes> {
         match &self.own {
-            Own::Map(m) => Some(MmapBytes::over(m.clone())),
+            Own::Map(m) => Some(MmapBytes {
+                told: self.told,
+                fileless: self.fileless,
+                ..MmapBytes::over(m.clone())
+            }),
             _ => self.behind()?.checks_mapped()?.plain(),
         }
     }
@@ -955,6 +1028,8 @@ impl MmapBytes {
             len: pager.size(),
             own: Own::Paged(pager),
             authenticated: true,
+            told: true,
+            fileless: false,
         }
     }
 
@@ -1044,8 +1119,7 @@ impl MmapBytes {
     }
 
     /// The mapped file, where this is one. `None` for every other kind,
-    /// which `authenticated` reads as a paged mapping's: a kind added to
-    /// `Own` answers here and there on its own terms.
+    /// which says nothing of what it checks (`authenticated`).
     fn map(&self) -> Option<&memmap2::Mmap> {
         match &self.own {
             Own::Map(m) => Some(&m.map),
@@ -1079,6 +1153,9 @@ impl MmapBytes {
     /// a range that is empty or past the mapping, and `None` where the
     /// kernel will not say. `Bytes::resident_share` for a mapped file.
     fn mapped_resident(&self, off: usize, len: usize) -> Option<(usize, usize)> {
+        if !self.told {
+            return None;
+        }
         let page = os_page_size();
         let end = off.saturating_add(len).min(self.lend as usize);
         if end <= off {
@@ -1266,6 +1343,9 @@ impl Bytes for MmapBytes {
             p.forget(off, len);
             return;
         }
+        if self.fileless {
+            return;
+        }
         let Ok(off) = usize::try_from(off) else {
             return;
         };
@@ -1275,8 +1355,9 @@ impl Bytes for MmapBytes {
         if at.is_empty() {
             return;
         }
-        // SAFETY: whole pages inside this read-only shared mapping, and the
-        // advice drops the page-table entries for them and nothing else.
+        // SAFETY: whole pages inside this read-only shared mapping of a
+        // file, and the advice drops the page-table entries for them and
+        // nothing else.
         unsafe {
             libc::madvise(at.start as *mut libc::c_void, at.len(), libc::MADV_DONTNEED);
         }
@@ -1287,7 +1368,7 @@ impl Bytes for MmapBytes {
             return (off < self.len).then(|| p.resident(off, 1) > 0.0);
         }
         let off = usize::try_from(off).ok()?;
-        if off >= self.lend as usize {
+        if off >= self.lend as usize || !self.told {
             return None;
         }
         // SAFETY: the page size is a constant of the process, and the
@@ -1298,6 +1379,9 @@ impl Bytes for MmapBytes {
         let base = self.ptr as usize;
         let at = (base + off) & !(page - 1);
         let mut vec = [0u8; 1];
+        // SAFETY: `mincore` reads no memory and writes one byte a page asked
+        // of, into `vec`'s one; the address is the page's `at` is in, inside
+        // the mapping.
         let rc = unsafe { libc::mincore(at as *mut libc::c_void, page, vec.as_mut_ptr()) };
         (rc == 0).then_some(vec[0] & 1 == 1)
     }
@@ -1359,6 +1443,9 @@ impl Bytes for MmapBytes {
         Some(pages.iter().filter(|&&p| p).count() as f64 / pages.len() as f64)
     }
     fn advise_dontneed(&self) {
+        if self.fileless {
+            return;
+        }
         #[cfg(target_os = "linux")]
         if self.lend > 0 {
             let base = self.ptr as usize;
@@ -1370,7 +1457,7 @@ impl Bytes for MmapBytes {
             // mapping reads the same bytes after it as before. From the
             // start of the page the bytes begin in, which the mapping holds
             // (`pages_inside`). A paged mapping lends nothing here and is
-            // not advised.
+            // not advised, and neither is memory with no file.
             unsafe {
                 libc::madvise(at.start as *mut libc::c_void, at.len(), libc::MADV_DONTNEED);
             }
@@ -1747,6 +1834,73 @@ mod tests {
     fn a_copying_source_still_refuses_a_short_read() {
         let c = Copying(vec![0u8; 16]);
         let mut scratch = Vec::new();
-        assert!(take(&c, 12, 8, &mut scratch).is_err());
+        let e = take(&c, 12, 8, &mut scratch).unwrap_err();
+        assert_eq!(e.kind(), crate::ErrorKind::Refused, "{e}");
+        assert!(e.to_string().contains("wanted 8 bytes at 12"), "{e}");
+        // The library's own reads, by a length out of the file.
+        let e = crate::Error::from(copy_out(&c, 12, 8, &mut scratch).unwrap_err());
+        assert_eq!(e.kind(), crate::ErrorKind::Damaged, "{e}");
+    }
+
+    /// The kernel answers a process that neither owns a file nor may write
+    /// it that every page of it is resident, so such a mapping does not say.
+    /// Run as root, the three files are asked about under another user's ids
+    /// too: a run that is not root holds the owner's case and the stranger's.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn residency_is_not_told_of_anothers_file() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: a query with no side effect.
+        let root = unsafe { libc::geteuid() } == 0;
+        // The files are opened by path under another user's ids, so where a
+        // run's temporary directory is its own alone they are made beside it.
+        let mut base = std::env::temp_dir();
+        let searched = |d: &std::path::Path| {
+            let mode = |d: &std::path::Path| std::fs::metadata(d).unwrap().permissions().mode();
+            d.ancestors().all(|d| mode(d) & 0o001 != 0)
+        };
+        if root && !searched(&base.canonicalize().unwrap()) {
+            base = "/tmp".into();
+            assert!(searched(&base), "premise: a directory any user searches");
+        }
+        let at = base.join(format!("supdb-told-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let make = |name: &str, mode: u32| {
+            let p = at.join(name);
+            std::fs::write(&p, [7u8; 10_000]).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        let (open, shut) = (make("open", 0o666), make("shut", 0o444));
+        let of = |p: &std::path::Path| {
+            // SAFETY: nothing writes or cuts these files.
+            let m = unsafe { MmapBytes::open(p) }.unwrap();
+            assert!(m.read_at(0, &mut [0; 1]).is_ok());
+            (m.resident_at(0), m.resident_share(0, 1).map(|s| s > 0.0))
+        };
+        let own = make("own", 0o444);
+        if root {
+            std::os::unix::fs::chown(&own, Some(65534), Some(65534)).unwrap();
+        }
+        // The owner's, though it may not write the second.
+        assert_eq!(of(&open), (Some(true), Some(true)));
+        assert_eq!(of(&shut), (Some(true), Some(true)));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                if root {
+                    // The ids of this thread alone, which the system call
+                    // changes and the C library's wrapper would of all.
+                    // SAFETY: a system call that touches no memory.
+                    let r = unsafe { libc::syscall(libc::SYS_setresuid, 65534, 65534, 65534) };
+                    assert_eq!(r, 0);
+                    assert_eq!(of(&open), (Some(true), Some(true)), "a writer's");
+                    assert_eq!(of(&shut), (None, None), "neither's");
+                    assert_eq!(of(&own), (Some(true), Some(true)), "its own");
+                }
+                assert_eq!(of("/etc/passwd".as_ref()), (None, None));
+            });
+        });
+        std::fs::remove_dir_all(&at).unwrap();
     }
 }

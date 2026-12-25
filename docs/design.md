@@ -172,8 +172,9 @@ records or `Options::inline_bytes` is 0:
   holding the key and either its values or where they lie; every n-th key
   copied out, to start a search; a directory of the records' offsets; the hash
   table; and a row of checksums;
-- the **blocks**, which hold the values too large for a record. A block packs
-  the runs of many keys and is checksummed by the chunk;
+- the **blocks**, which hold the values too large for a record, and come before
+  the key section where they outweigh it. A block packs the runs of many keys
+  and is checksummed by the chunk;
 - the **block table**, which says where each block lies.
 
 The hash table has 8-byte slots, each a tag and the offset of the key's
@@ -202,7 +203,7 @@ A commit appends its batch to the log as frames, ends it with a commit
 frame, and, where the policy syncs, makes one `fdatasync`. Each record takes
 the next sequence number in one count for the store's whole history, so a
 manifest says what it covers with one number. The same writes go to the
-**live table**, the active memtable, which is a hash table.
+**live table**, the active memtable, a hash table.
 
 The log is laid in 4,096-byte pages. Each page begins with a header that
 names the sequence that was durable when the header was last written. That
@@ -214,11 +215,12 @@ When the live table reaches the **seal threshold**, the commit freezes it,
 starts a new one, and hands the **frozen table**, an immutable memtable, to
 a thread that flushes it. This is a **seal**. Its output is cut at the
 partitions' boundaries into one level-0 file for each partition its keys
-touch, called a **piece**. The new files are then installed in the published
+touch, called a **piece**. They are installed in the published
 version, a **landing**, in the order the seals were handed out and in two
-steps: readable, when readers see them and the frozen table is let go, and
-durable, when their syncs have returned and a manifest names them. Commits
-go on while seals run. At most three frozen tables stand at once
+steps: readable, once synced, when readers see them and the frozen table is
+let go, and durable, when a manifest names them. A flush that makes the first
+partition, of writes durable in the log, is answered once the files are
+written. Commits go on while seals run. At most three frozen tables stand
 (`FROZEN_CAP`). The writer waits when that list is full, when the tables' bytes
 pass `Options::frozen_bytes`, or, near the memory's limit, when merges have
 fallen too far behind.
@@ -230,13 +232,11 @@ as a later one.
 A **run of ordered ingest** is the path for keys that arrive above the store's
 greatest key with an inline value, while the live table is empty and nothing
 else is staged. After a write of another kind the log takes them, until the
-table is sealed. They are already in their final order, so a commit appends
-them to a segment open for append and syncs that file, and the log is not
-written. The keys wait in an ordered table in memory for reads and scans. When
-the run closes, its file joins level 0 as it is. Other engines call this direct
-or bulk ingestion. Under a cipher the file being written is in memory, so the
-batch goes through the log as any commit's does, and the run saves the sort and
-the merge.
+table is sealed. They are already in their final order, so a commit appends them
+to a segment and syncs that file, not the log. The keys wait in an ordered table
+in memory for reads and scans. When the run closes, its file joins level 0 as it
+is. Under a cipher the file being written is in memory, so the batch goes
+through the log, and the run saves the sort and the merge.
 
 Under `SyncPolicy::Explicit` a commit's frames are held in the process until
 a `sync`, a rotation or a size cap writes them. A held batch that a durable
@@ -244,17 +244,17 @@ manifest comes to cover is never written to the log.
 
 ## Compaction and routing
 
-Compaction, called a **merge** here, is what routes a read. It rewrites
-level-0 pieces, and the partitions under them, into new partitions cut to a
-target size (`Options::partition_bytes`, 64 MiB). A partition's boundary is
-a **fence**, a short prefix of the first key above it. The published version
-holds the fences in one array, so finding the one partition a key can be in
-is a search of memory.
+Compaction, called a **merge** here, routes a read. It rewrites level-0 pieces,
+and the partitions under them, into new partitions cut to a target size
+(`Options::partition_bytes`, 64 MiB). A partition's boundary is a **fence**, a
+short prefix of the first key above it. The published version holds the fences
+in one array, so a key's partition is found in memory.
 
 A partition's range is due for a merge when `Options::l0_trigger` (4) pieces
-lie over it. A merge takes ranges that are due, up to 64 MiB of partitions
-at a time, and leaves the rest of the store alone. `flush` merges every
-range that has a piece.
+lie over it, or deletes of a quarter of its keys. A merge takes due
+ranges, up to 64 MiB of partitions at a time. A seal's landing starts one,
+a merge's the next while the store is scanned, or a range holds eight pieces
+or is due by its deletes. `flush` merges every range with a piece.
 
 Pieces may overlap, so a read considers each piece over its key, newest first.
 Each has a [blocked Bloom filter](https://doi.org/10.1007/978-3-540-72845-0_9)
@@ -268,11 +268,13 @@ partitions by rename. This is **promotion**. A piece holding a key whose
 last write is a delete is not promoted, since every record of a partition
 holds a value.
 
+Emptied and small partitions are joined to their neighbours
+(`Maint::join_ranges`).
+
 A delete writes a tombstone, and so does a `put` of a key that may have older
 values, whose value lies above it. A read starts at the newest source with a
 tombstone for its key. A merge writes level 1, which has nothing below it, so
-no tombstone outlives a merge: the values under it are dropped, and a key with
-nothing left is left out.
+no tombstone outlives a merge, nor do the values under it.
 
 ## Reading
 
@@ -376,14 +378,14 @@ The growing table costs memory and a longer replay after a crash.
 
 **Space.** A partition takes 1.3 to 1.4 times its key and value bytes in the
 suite's shape (the engine reckons by 1.4, `DATA_PER_FILE`), most of the rest
-being the index. Add the values newer pieces supersede, until their range is
-merged; the outputs of a merge beside its inputs, until it
+being the index. Add the values newer pieces supersede or delete, until their
+range is merged; the outputs of a merge beside its inputs, until it
 lands; the log and one retired file of it; and a compact form where one is
 built.
 
 **A held snapshot** keeps the files, tables and versions it reads until its
-release: rewriting the store keeps the old one beside the new, and rewriting it
-again keeps no more. The writer never waits for it.
+release: a store rewritten under it, once or again, keeps the old one beside the
+new. The writer never waits for it.
 
 ## Forms
 
@@ -507,10 +509,10 @@ open understands.
 - **A commit** is a log append and one sync, or in a run of ordered ingest in
   the clear an append and a sync of the run's file. The batch is durable whole,
   or its frames fail their check and replay stops before it.
-- **A seal** writes its segment under a temporary name, renames it, publishes
-  it to readers, syncs it, and only then is a manifest written that names it. A
-  crash before the manifest leaves a file no manifest names beside a log that
-  still holds its writes: the open removes the one and replays the other.
+- **A seal** writes its segment under a temporary name, renames it, syncs it and
+  its index, gives them to readers, and only then names it in a manifest: a
+  failed sync leaves the table answering. A crash before the manifest leaves a
+  file none names, and the open replays the log.
 - **A manifest** is written into whichever slot does not hold the newest
   manifest known durable, and synced. A crash tears at most that slot, and the
   open takes the other.
@@ -519,20 +521,20 @@ open understands.
 
 An open takes the lock, gives a guarded file its name back, takes the newest
 valid slot, and checks the format version and then the slot against the
-directory before it removes or writes anything else. Where the slot cannot be
-the store, it refuses. Then it removes what the manifest does not name, and
-replays the log and the runs of ordered ingest as one history past the
-manifest's sequence, under a cipher from the place the slot names. It reads them
-from the device, since the page cache keeps what a failed writeback lost, and
-under `SyncPolicy::Always` syncs what it replayed before it returns.
+directory before it removes or writes anything else. It refuses a slot that
+cannot be the store. Its segments checked, it removes what the manifest does not
+name, and replays the log and the runs of ordered ingest as one history past the
+manifest's sequence, under a cipher from the place the slot names. It reads its
+log and a run's unsynced end from the device, since the page cache keeps what a
+failed writeback lost, and syncs what it replayed before it returns.
 
-A commit that returns `Err` has committed none of its batch, unless what failed
-is a sync, after which it is not known what the device holds. A failure of that
-kind is kept, never retried. Linux reports a writeback error once, so a second
-sync would answer `Ok` over bytes the device never took. A failed sync, a seal
-that fails, and a write that cannot be put back are all kept (`Db::lost`): no
-manifest is written after them, and every later commit, `sync`, `flush` and
-`settle` answers the first failure until the store is reopened. Reads go on.
+A commit that returns `Err` has committed none of its batch, unless a sync
+failed: then what the device holds is not known. Linux reports a writeback error
+once, so a second sync would answer `Ok` over bytes the device never took. A
+failed sync, a seal that fails, and a write that cannot be put back are kept
+(`Db::lost`), never retried: no manifest is written after them, and every later
+commit, `sync`, `flush` and `settle` answers the first failure until the store
+is reopened. Reads go on.
 
 Two things are still synced after a failure, and neither relies on the sync that
 failed: the directory, once a file whose name that sync may have lost has a
@@ -568,8 +570,8 @@ free.
 answers:
 
 - **Transactional safety.** The kernel may write a dirty mapped page back
-  before its transaction commits. Here mappings are read-only, a named file never
-  changes, and every write is a write call and an explicit sync.
+  before its transaction commits. Here file mappings are read-only, a named file
+  never changes, and every write is a write call.
 - **I/O stalls.** A read of a page that is not in memory is a page fault, and
   it blocks the calling thread. Several in flight take several threads. Mappings are advised as random for point reads and short
   scans, and as the kernel's default where a long scan walks, the page cache has
@@ -587,8 +589,8 @@ answers:
   to clear their TLBs. The store pays all three when larger than memory, and
   lowers the rate: the compact form shrinks the pages in use, a raw file's
   pages are dropped in one call once a form serves
-  (`Options::zpages_drop_raw`), and large blocks are pooled, not unmapped
-  (`src/db/blocks.rs`). The suite does not measure this cost on many cores.
+  (`Options::zpages_drop_raw`), and large blocks are pooled (`src/db/blocks.rs`).
+  The suite does not measure this on many cores.
 
 What the mapping buys is a hit with no buffer-pool lookup, no pin of its page
 and no copy. A store under its own cipher decrypts from a mapping of the
@@ -600,8 +602,7 @@ encrypted file into a cache it evicts itself (`src/db/pager.rs`): a stall and a
 [The encryption guide](encryption.md) gives the three ways to keep data under
 a key: a finished segment in an envelope the same readers read
 (`supdb::crypt`), a directory the kernel encrypts (`Encryption::Kernel`), and
-a store that encrypts its own files and decrypts each chunk into a cache of
-its own (`Encryption::Cipher`).
+a store that encrypts its own files (`Encryption::Cipher`).
 
 A store in the clear runs no instruction for any of this on a read, which the
 `cost` check counts by function. Two rules keep the third apart, but for the
@@ -637,8 +638,8 @@ Nearest to choosing one at run time:
   et al., SIGMOD 2022) choose compact or fast encodings within one index, from
   sampled accesses. A form is chosen from faults, and leaves the original.
 - [Hazy](https://arxiv.org/abs/1103.3107) (Koc and Ré, PVLDB 2011) reorganizes
-  a classification view once the waste since the last time has paid for it. The
-  rule here is the same, over page faults.
+  a classification view once the waste since the last time has paid for it, as
+  here over page faults.
 
 [PebblesDB](https://doi.org/10.1145/3132747.3132765) (Raju et al., SOSP 2017)
 divides keys by guards, within which files may overlap, as pieces do between
@@ -689,3 +690,4 @@ block cache keeps merged copies of what scans read.
 | `src/db/onefile.rs` | a store's segments in one file |
 | `src/db/blocks.rs` | where the engine's large memory blocks come from |
 | `src/db/loom_models.rs` | the models of the lock-free protocols |
+| `src/db/guided.rs` | the parsers the fuzzers under `fuzz/` call alone |

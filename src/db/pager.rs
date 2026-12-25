@@ -3,12 +3,13 @@
 //! given back where it has not been read for a while.
 //!
 //! A store reads by lending from mappings, and under a cipher the caller
-//! supplies (`Encryption::Cipher`, `db::vault`) the plaintext is the
-//! process's to hold: the kernel cannot decrypt a page into its cache.
-//! Here a file is address space its plaintext's length, of which a chunk
-//! is present once something has asked for it, and the chunks nobody has
-//! asked for lately are given back when the cache passes its budget. A store of any size opens by reading its files' headers, reads
-//! at the rate of its misses, and holds the plaintext it was told it may.
+//! supplies (`Encryption::Cipher`, `db::vault`) the plaintext is the process's
+//! to hold: the kernel cannot decrypt a page into its cache. Here a file is
+//! address space its plaintext's length, of which a chunk is present once
+//! something has asked for it, and the chunks nobody has asked for lately are
+//! given back when the cache passes its budget. A store of any size opens by
+//! reading its files' headers, reads at the rate of its misses, and holds the
+//! plaintext it was told it may.
 //!
 //! ## The pieces
 //!
@@ -31,6 +32,10 @@
 //! 256 of them, a megabyte. A unit with a chunk read since the evictor
 //! last looked is passed over and its chunks marked unread, so a unit
 //! goes when a whole pass has found nothing of it wanted.
+//!
+//! What the cache holds is counted by the page (`Paged::pages`): a chunk
+//! read far from any other is the two pages it lies in, and counted by its
+//! own bytes a cache of such chunks holds more memory than it was told.
 //!
 //! A reader holds what it was lent for the length of its operation, and
 //! nothing says where in the mapping that is. So a unit is given back in
@@ -58,15 +63,20 @@
 //!
 //! ## Who waits
 //!
-//! The evictor waits for readers, so a cache can run past its budget for
-//! as long as some reader holds what it was lent, and two lines past the
-//! budget say who waits for it in turn. Past the first (`crowded`, a
-//! sixteenth of the budget over it) the store's own work does: a merge and
-//! a builder of the block cache at their rests, each for a breath at most,
-//! and a builder stops if the cache is crowded still. Past the second
+//! The evictor waits for readers, so a cache can run past its budget for as
+//! long as some reader holds what it was lent, and two lines past the budget
+//! say who waits for it in turn. Past the first (`crowded`, a sixteenth of the
+//! budget over it) the store's own work does: a merge and a builder at their
+//! rests, each for a breath at most and only for what it has put into the
+//! cache itself (`Hold::rest`). A builder of the block cache stops if the
+//! cache is crowded still, and one that is a commit's own fill rests a share
+//! of its time over all the commits, and none where the cache is full at the
+//! least its room leaves it (`db::Reader::writer_rest`). Past the second
 //! (`swamped`, half the budget over it) a caller's read does, before it
-//! begins. Both are drawn against what the cache could give back: a file
-//! being written is in memory whole until it has its envelope, counted in
+//! begins. While a commit waits for the store's pieces the two lines change
+//! places, and the merges and the builders go ahead of the reads
+//! (`Pager::hurry`). Both are drawn against what the cache could give back: a
+//! file being written is in memory whole until it has its envelope, counted in
 //! what the cache holds, and no wait is for it.
 //!
 //! A reader that waits for another thread, or for the device, says for the
@@ -167,12 +177,46 @@ thread_local! {
     /// the check in `Paged::ensure` that nothing is lent to a thread with
     /// neither.
     static PINS: Cell<u32> = const { Cell::new(0) };
+
+    /// Those of them that are the store's own, a merge's or a builder's
+    /// hold or a slot of the writer's or its threads', under debug
+    /// assertions: what a wait of the store's asks (`holds_nothing`).
+    static LENT: Cell<u32> = const { Cell::new(0) };
+}
+
+#[cfg(feature = "cipher")]
+thread_local! {
+    /// The bytes this thread has put into the caches of the process: the
+    /// chunks it decrypted into one and the files it wrote. What a hold's
+    /// rest asks whether it has anything to wait for (`Hold::rest`).
+    static PUT: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "cipher"))]
+thread_local! {
+    /// The chunks this thread has decrypted into the caches of the process:
+    /// its own part of `Counts::fills`.
+    static FILLED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The chunks this thread has decrypted (`FILLED`), for a test of what one
+/// walk reads while the segment work reads beside it.
+#[cfg(all(test, target_os = "linux", feature = "cipher"))]
+pub(crate) fn filled_here() -> u64 {
+    FILLED.get()
+}
+
+/// What this thread has put into the caches (`PUT`), for a test of whose
+/// the chunks read are.
+#[cfg(all(test, target_os = "linux", feature = "cipher"))]
+pub(crate) fn put_here() -> u64 {
+    PUT.get()
 }
 
 #[cfg(feature = "cipher")]
 thread_local! {
     /// When this thread's last wait for a crowded cache ended with the cache
-    /// as crowded (`Pager::breathe_unless`).
+    /// as crowded (`Pager::working`).
     static BREATHED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
@@ -184,6 +228,9 @@ pub(crate) enum Hold {}
 
 #[cfg(not(feature = "cipher"))]
 impl Hold {
+    pub(crate) fn alone(self) -> Hold {
+        match self {}
+    }
     pub(crate) fn beside(&self) -> bool {
         match *self {}
     }
@@ -221,12 +268,39 @@ pub(crate) struct Hold {
     /// The bytes the hold's streams have been given buffers for since it
     /// last rested (`Ring::take`).
     streamed: Arc<AtomicU64>,
+    /// `PUT` as it stood at the last rest that waited, or at the taking.
+    put: Cell<u64>,
+    /// Whether the hold is one its thread's waits are asked about
+    /// (`LENT`); all but an open's are (`alone`).
+    #[cfg(debug_assertions)]
+    asked: Cell<bool>,
     /// The thread's own: the debug count of pins is the thread's.
     _thread: std::marker::PhantomData<*const ()>,
 }
 
 #[cfg(feature = "cipher")]
 impl Hold {
+    /// This thread's counts of what it holds, for the checked build.
+    #[inline(always)]
+    fn counted(&self, _taken: bool) {
+        debug_pinned(_taken);
+        #[cfg(debug_assertions)]
+        if self.asked.get() {
+            debug_lent(_taken);
+        }
+    }
+
+    /// The hold of a thread no other fills the cache beside, an open's: its
+    /// waits keep nothing from anybody, and a checked build asks nothing of
+    /// them (`holds_nothing`).
+    pub(crate) fn alone(self) -> Hold {
+        #[cfg(debug_assertions)]
+        if self.asked.replace(false) {
+            debug_lent(false);
+        }
+        self
+    }
+
     /// The hold at the era as it stands: a store, and the era read again,
     /// so an era the evictor moved between the two is not the one left
     /// standing. Sequentially consistent, as the evictor's move and its
@@ -247,10 +321,16 @@ impl Hold {
     /// back (`Pager::breathe`), holding nothing: a merge reads its inputs
     /// in order at the cipher's rate, hundreds of megabytes a second, and
     /// whenever the evictor waited fifty milliseconds for some reader the
-    /// merges beside it had read the store into the cache.
+    /// merges beside it had read the store into the cache. Only a holder
+    /// that has put something into the cache since it last waited waits
+    /// (`PUT`): a merge that reads its inputs beside the cache takes nothing
+    /// of it, and asleep for what the scans beside it read it gave them the
+    /// room and the store its pieces. Nor behind the readers where a commit
+    /// waits for it (`Pager::hurry`).
     pub(crate) fn rest(&self) {
         self.rested();
-        if self.pager.crowded() {
+        if self.put.get() != PUT.get() && self.pager.holders_wait() {
+            self.put.set(PUT.get());
             self.at.store(0, Ordering::SeqCst);
             self.pager.breathe();
         }
@@ -271,10 +351,10 @@ impl Hold {
     pub(crate) fn idle<T>(&self, wait: impl FnOnce() -> T) -> T {
         self.rested();
         self.at.store(0, Ordering::SeqCst);
-        debug_pinned(false);
+        self.counted(false);
         let r = wait();
         self.pin();
-        debug_pinned(true);
+        self.counted(true);
         self.idled.set(true);
         r
     }
@@ -301,10 +381,15 @@ impl Hold {
         self.idled.replace(false)
     }
 
-    /// Whether the holder, a merge, reads its inputs beside the cache
-    /// (`StoreCipher::merges_beside_cache`).
+    /// Whether the holder, a merge, reads its inputs beside the cache: where
+    /// it is told to (`StoreCipher::merges_beside_cache`), and wherever the
+    /// cache has the least its room leaves it. A merge's inputs read through
+    /// a cache of that size put out what the readers beside it are reading
+    /// and are put out by them, and the merge goes at the evictor's rate
+    /// while the store's pieces, and the commits that wait for them, pile up
+    /// behind it.
     pub(crate) fn beside(&self) -> bool {
-        self.pager.beside.load(Ordering::Relaxed)
+        self.pager.beside.load(Ordering::Relaxed) || self.pager.floored.load(Ordering::Relaxed)
     }
 
     /// A view of the file whose envelope is `back`, read in order under
@@ -331,7 +416,7 @@ impl Hold {
 #[cfg(feature = "cipher")]
 impl Drop for Hold {
     fn drop(&mut self) {
-        debug_pinned(false);
+        self.counted(false);
         self.at.store(0, Ordering::SeqCst);
         lock(&self.pager.holds).retain(|a| !Arc::ptr_eq(a, &self.at));
     }
@@ -360,20 +445,94 @@ fn idle_class_holds_nothing() {
 
 /// Count a pin of the other kind taken or given up, under debug assertions:
 /// `db::Readers::pin` and `unpin`.
-#[inline]
-pub(crate) fn debug_pinned(taken: bool) {
+#[inline(always)]
+pub(crate) fn debug_pinned(_taken: bool) {
     #[cfg(debug_assertions)]
-    {
-        let _ = PINS.try_with(|p| {
-            p.set(if taken {
-                p.get() + 1
-            } else {
-                p.get().saturating_sub(1)
-            })
-        });
+    let _ = PINS.try_with(|p| counted_pin(p, _taken));
+}
+
+/// A test's: the pins this thread counts as standing.
+#[cfg(all(test, debug_assertions))]
+pub(crate) fn pins_here() -> u32 {
+    PINS.with(|p| p.get())
+}
+
+/// `debug_pinned` of a pin that is the store's own (`LENT`).
+#[cfg(debug_assertions)]
+#[inline(always)]
+pub(crate) fn debug_lent(taken: bool) {
+    let _ = LENT.try_with(|p| counted_pin(p, taken));
+}
+
+/// One given up that was never counted would leave the count above what the
+/// thread holds at the next one taken, and the checks that read it blind.
+/// Inline, and the refusal out of the way: a pin's place against the accesses
+/// around it is what the litmus tests move by single turns.
+#[cfg(debug_assertions)]
+#[inline(always)]
+fn counted_pin(p: &Cell<u32>, taken: bool) {
+    #[cold]
+    #[inline(never)]
+    fn never_counted() {
+        if !unwinding() {
+            panic!("a pin given up that this thread never counted");
+        }
     }
+    match (taken, p.get()) {
+        (true, n) => p.set(n + 1),
+        (false, 0) => never_counted(),
+        (false, n) => p.set(n - 1),
+    }
+}
+
+/// Whether this thread is unwinding: a check of its counts then would abort
+/// the process over the panic it is in.
+#[cfg(debug_assertions)]
+fn unwinding() -> bool {
+    std::thread::panicking()
+}
+
+/// Under debug assertions, that a thread of the store about to wait, for
+/// another thread or for the device, holds nothing of a cache of plaintext:
+/// the evictor waits for whoever does, so the cache gives nothing back for
+/// as long, and grows by whatever is read beside the wait. Asked at every
+/// sync (`vault::door`) and at the joins and the parks the store's work
+/// waits by, so that a wait under a pin that does not say it holds nothing
+/// (`db::Reader::unlent`, `Hold::idle`) fails the test that reaches it.
+#[inline]
+pub(crate) fn holds_nothing(_what: &'static str) {
+    #[cfg(all(debug_assertions, any(test, feature = "testing")))]
+    {
+        #[cfg(feature = "testing")]
+        WAITS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(_what);
+        if LENT.try_with(|p| p.get()).is_ok_and(|n| n > 0) && !unwinding() {
+            panic!("the store's own thread {_what} while it holds the cache of its plaintext");
+        }
+    }
+}
+
+/// The waits `holds_nothing` has asked of, in this process
+/// (`db::waits_asked`).
+#[cfg(all(debug_assertions, feature = "testing"))]
+static WAITS: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A test's: the kinds of wait of the stores of this process that a checked
+/// build has asked whether the thread that waits holds nothing of a cache.
+#[cfg(feature = "testing")]
+pub(crate) fn waits_asked() -> Vec<&'static str> {
+    #[cfg(debug_assertions)]
+    return WAITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .collect();
     #[cfg(not(debug_assertions))]
-    let _ = taken;
+    Vec::new()
 }
 
 /// The store's reader table, as the evictor needs it: a new epoch, and the
@@ -405,6 +564,8 @@ struct Counts {
     waited_us: AtomicU64,
     longest_wait_us: AtomicU64,
     breaths: AtomicU64,
+    given_up: AtomicU64,
+    behind: AtomicU64,
     adopted_bytes: AtomicU64,
     together: AtomicU64,
     rooms: AtomicU64,
@@ -413,26 +574,54 @@ struct Counts {
     streamed: AtomicU64,
     dropped_units: AtomicU64,
     dropped_bytes: AtomicU64,
+    /// Units whose pages the kernel would not take back (`Paged::free`).
+    kept: AtomicU64,
+}
+
+/// How far under its budget a cache counts as full (`Pager::pressed`): what
+/// a pass of the evictor leaves free.
+#[cfg(feature = "cipher")]
+const FULL: u64 = 1 << 20;
+
+/// A commit waiting for the store's pieces (`Pager::hurry`).
+#[cfg(not(feature = "cipher"))]
+pub(crate) enum Hurry {}
+#[cfg(feature = "cipher")]
+pub(crate) struct Hurry(Arc<Pager>);
+
+#[cfg(feature = "cipher")]
+impl Drop for Hurry {
+    fn drop(&mut self) {
+        self.0.hurry_by(-1);
+    }
 }
 
 /// The longest a reader waits for a crowded cache (`Pager::breathe`).
 #[cfg(feature = "cipher")]
 const BREATH: Duration = Duration::from_millis(20);
 
+/// Between two looks of a wait for the cache.
+#[cfg(feature = "cipher")]
+fn look_again() {
+    std::thread::sleep(Duration::from_micros(200));
+}
+
 /// A pager's counts, read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PagerCounts {
-    /// The plaintext the cache may hold, bytes, and what it holds now.
+    /// The plaintext the cache may hold in memory, bytes, and what it holds
+    /// now: whole pages of the platform's, so that a chunk read by itself is
+    /// the pages it lies in.
     pub budget: u64,
     pub held: u64,
     /// The most it has held.
     pub peak: u64,
     /// Chunks decrypted.
     pub fills: u64,
-    /// Plaintext taken whole from files just written, bytes: what the
+    /// Plaintext taken whole from files just written, their bytes: what the
     /// cache held without decrypting it.
     pub adopted_bytes: u64,
-    /// Units given back, and the plaintext in them.
+    /// Units given back, and the memory they held.
     pub evicted_units: u64,
     pub evicted_bytes: u64,
     /// Units marked and taken back by a reader before their pages went.
@@ -440,9 +629,17 @@ pub struct PagerCounts {
     /// Reads that waited for a unit's pages to be gone.
     pub waits: u64,
     /// Passes of the evictor, and those that found nothing to give back
-    /// with the cache over its budget.
+    /// with the cache over its budget or whose pages the kernel kept.
     pub passes: u64,
     pub stalls: u64,
+    /// Units whose pages the kernel would not take back when asked to
+    /// (`madvise` with `MADV_REMOVE`), each time it was asked: they stay
+    /// present and held, and the evictor asks again. The open refuses a
+    /// store whose kernel takes none back, so this is one that stopped
+    /// since: while it grows with the cache past its budget, what is read
+    /// is right, no read waits for these units, and the cache holds more
+    /// than it was told.
+    pub kept: u64,
     /// What the evictor's passes waited for the readers before them, in
     /// microseconds: all of it, and the longest one wait. A read holds
     /// what it was lent until it ends or rests, so a long wait is one
@@ -452,8 +649,14 @@ pub struct PagerCounts {
     /// Waits of a reader for the cache to come back from well past its
     /// budget, each twenty milliseconds at most (`StoreCipher::cache_bytes`).
     pub breaths: u64,
+    /// Fills of the writer's own that gave the block cache's forms up,
+    /// having rested as long as one commit may.
+    pub given_up: u64,
+    /// Waits of a merge or a builder for the cache to come back, of
+    /// `breaths`, begun while a commit waited for the store's pieces.
+    pub behind: u64,
     /// Asks of several chunks, two or more of them not here, whose
-    /// ciphertext was asked of the kernel in one piece before the first
+    /// ciphertext was asked of the kernel as one span before the first
     /// was decrypted.
     pub together: u64,
     /// Readings of the room by a cache whose budget follows it, and the
@@ -602,6 +805,15 @@ impl NoPager {
     pub(crate) fn breathe_unless(&self, _leave: impl Fn() -> bool) {
         match *self {}
     }
+    pub(crate) fn gave_up(&self) {
+        match *self {}
+    }
+    pub(crate) fn pressed(&self) -> bool {
+        match *self {}
+    }
+    pub(crate) fn hurry(&self) -> Hurry {
+        match *self {}
+    }
     pub(crate) fn budget(&self) -> u64 {
         match *self {}
     }
@@ -658,6 +870,14 @@ pub(crate) struct Pager {
     hard: AtomicU64,
     /// Where it is `swamped`.
     swamp: AtomicU64,
+    /// Where a merge or a builder waits: `hard`, and further past the
+    /// budget while a commit waits for them (`hurry`).
+    holders: AtomicU64,
+    /// The commits waiting for the store's pieces, under the lock the lines
+    /// are drawn under.
+    hurried: Mutex<u32>,
+    /// Whether the budget is the least the room leaves a cache.
+    floored: AtomicBool,
     /// A test's hold on the evictor (`hold_evictor`): asked, and taken.
     #[cfg(feature = "testing")]
     hold_evictor: [AtomicBool; 2],
@@ -669,6 +889,13 @@ pub(crate) struct Pager {
     /// written, taken whole, of which nothing can be given back until
     /// there is somewhere to read it again from.
     unbacked: AtomicU64,
+    /// Of `held`, what is in units the kernel would not take the pages of
+    /// when last asked (`Paged::keep`).
+    unwilling: AtomicU64,
+    /// A test's: what the kernel answers a unit's give-back, whichever
+    /// thread asks (`KEPT` is one thread's), where not 0.
+    #[cfg(test)]
+    keeps: std::sync::atomic::AtomicI32,
     peak: AtomicU64,
     /// Whether an ask of several chunks leaves each chunk's ciphertext to
     /// its own fault: a test's control (`keep_apart`).
@@ -735,15 +962,12 @@ impl Pager {
     }
 
     /// What the store's files hold of the memory now, bytes: the cache's
-    /// pages that can be given back, which a file has none of until it has
-    /// its envelope (`unbacked`); what the files its writers have in hand
-    /// are to hold, and the part
-    /// of that still to come.
+    /// pages that can be given back (`could_give`); what the files its
+    /// writers have in hand are to hold, and the part of that still to come.
     #[cfg(feature = "cipher")]
     pub(crate) fn mem_files(&self) -> [u64; 3] {
         let (announced, coming) = self.coming.get().map_or((0, 0), |c| c.sums());
-        let held = self.held().saturating_sub(self.unbacked());
-        [held, announced, coming]
+        [self.could_give(), announced, coming]
     }
 
     /// A cache that may hold `limit` bytes of plaintext, with its evictor
@@ -798,6 +1022,9 @@ impl Pager {
         let p = Arc::new(Pager {
             hard: AtomicU64::new(0),
             swamp: AtomicU64::new(0),
+            holders: AtomicU64::new(0),
+            hurried: Mutex::new(0),
+            floored: AtomicBool::new(false),
             #[cfg(feature = "testing")]
             hold_evictor: Default::default(),
             follow,
@@ -805,6 +1032,9 @@ impl Pager {
             limit: AtomicU64::new(limit),
             held: AtomicU64::new(0),
             unbacked: AtomicU64::new(0),
+            unwilling: AtomicU64::new(0),
+            #[cfg(test)]
+            keeps: Default::default(),
             peak: AtomicU64::new(0),
             apart: AtomicBool::new(false),
             beside: AtomicBool::new(false),
@@ -848,9 +1078,11 @@ impl Pager {
 
     /// The error the system refused the evictor's thread with, if it did: a
     /// cache that gives nothing back is the store held in memory, which no
-    /// store is opened over.
+    /// store is opened over. Nor is one opened over a cache whose memory the
+    /// kernel does not take back (`gives_back`).
     pub(crate) fn started(&self) -> Result<()> {
-        lock(&self.refused).take().map_or(Ok(()), Err)
+        lock(&self.refused).take().map_or(Ok(()), Err)?;
+        gives_back()
     }
 
     /// The budget and the two lines past it. A fixed budget's lines are
@@ -860,6 +1092,16 @@ impl Pager {
     /// that is the room is past the limit the room was read from.
     #[cfg(feature = "cipher")]
     fn set_budget(&self, limit: u64) {
+        self.lines(limit, *lock(&self.hurried));
+    }
+
+    /// The lines drawn for a budget of `limit` with `hurried` commits
+    /// waiting for a merge: the merge's line and the readers' change places
+    /// while one does, so that what a commit waits for goes ahead of the
+    /// scans, by no more than the readers may otherwise overshoot, and the
+    /// scans stop for it where it stopped for them.
+    #[cfg(feature = "cipher")]
+    fn lines(&self, limit: u64, hurried: u32) {
         let unit = (unit_chunks() * CHUNK) as u64;
         let (hard, swamp) = ((limit / 16).max(4 * unit), (limit / 2).max(6 * unit));
         let (hard, swamp) = match self.follow {
@@ -872,8 +1114,64 @@ impl Pager {
         self.limit.store(limit, Ordering::Relaxed);
         self.hard
             .store(limit.saturating_add(hard), Ordering::Relaxed);
+        let (readers, holders) = if hurried > 0 {
+            (hard, swamp)
+        } else {
+            (swamp, hard)
+        };
         self.swamp
-            .store(limit.saturating_add(swamp), Ordering::Relaxed);
+            .store(limit.saturating_add(readers), Ordering::Relaxed);
+        self.holders
+            .store(limit.saturating_add(holders), Ordering::Relaxed);
+    }
+
+    /// A commit's wait for the store's pieces, until what this returns is
+    /// dropped: the merges and the builders it waits for go ahead of the
+    /// readers (`lines`).
+    #[cfg(feature = "cipher")]
+    pub(crate) fn hurry(self: &Arc<Pager>) -> Hurry {
+        self.hurry_by(1);
+        Hurry(self.clone())
+    }
+
+    #[cfg(feature = "cipher")]
+    fn hurry_by(&self, by: i32) {
+        let mut n = lock(&self.hurried);
+        *n = n.saturating_add_signed(by);
+        self.lines(self.budget(), *n);
+    }
+
+    /// The commits waiting for the store's pieces.
+    #[cfg(all(test, target_os = "linux", feature = "cipher"))]
+    pub(crate) fn hurried(&self) -> u32 {
+        *lock(&self.hurried)
+    }
+
+    /// Whether a merge or a builder is to wait for the cache.
+    #[cfg(feature = "cipher")]
+    fn holders_wait(&self) -> bool {
+        self.could_give() > self.holders.load(Ordering::Relaxed)
+    }
+
+    /// Whether the cache is full at the least its room leaves it: what is
+    /// read into it from here puts out what the readers beside are reading.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn pressed(&self) -> bool {
+        self.floored.load(Ordering::Relaxed)
+            && self.could_give().saturating_add(FULL) >= self.budget()
+    }
+
+    /// A test's: the units a drop asked for and the evictor has not taken.
+    #[cfg(all(test, feature = "cipher", target_os = "linux"))]
+    pub(crate) fn asked_back(&self) -> usize {
+        self.dropped.load(Ordering::Acquire)
+    }
+
+    /// A test's: the cache full at its floor from here on.
+    #[cfg(all(test, target_os = "linux", feature = "cipher", feature = "testing"))]
+    pub(crate) fn press(&self) {
+        self.floored.store(true, Ordering::Relaxed);
+        self.set_budget(0);
     }
 
     /// The budget brought to the room, for a cache that follows one: read
@@ -941,6 +1239,7 @@ impl Pager {
                     at.debt += was.saturating_sub(now);
                 }
                 self.set_budget(now);
+                self.floored.store(now <= floor, Ordering::Relaxed);
                 return;
             }
             // The platform said nothing: the budget stands, less what has
@@ -953,6 +1252,7 @@ impl Pager {
             let (was, now) = (self.budget(), self.budget().saturating_sub(more).max(floor));
             at.debt += was.saturating_sub(now);
             self.set_budget(now);
+            self.floored.store(now <= floor, Ordering::Relaxed);
         }
     }
 
@@ -983,10 +1283,13 @@ impl Pager {
             idled: Cell::new(false),
             rests: Arc::new(AtomicU64::new(0)),
             streamed: Arc::new(AtomicU64::new(0)),
+            put: Cell::new(PUT.get()),
+            #[cfg(debug_assertions)]
+            asked: Cell::new(true),
             _thread: std::marker::PhantomData,
         };
         h.pin();
-        debug_pinned(true);
+        h.counted(true);
         h
     }
 
@@ -1014,6 +1317,18 @@ impl Pager {
     #[cfg(feature = "cipher")]
     pub(crate) fn held(&self) -> u64 {
         self.held.load(Ordering::Relaxed)
+    }
+
+    /// The files `held` is of and what each holds, bytes, for the words of a
+    /// test's failed wait.
+    #[cfg(all(test, target_os = "linux", feature = "cipher"))]
+    pub(crate) fn held_by(&self) -> Vec<(String, u64)> {
+        let files: Vec<Arc<Paged>> = lock(&self.files).iter().filter_map(Weak::upgrade).collect();
+        files
+            .iter()
+            .map(|f| (f.label.clone(), f.held_bytes()))
+            .filter(|&(_, bytes)| bytes > 0)
+            .collect()
     }
 
     /// Of `held`, the bytes of files with no envelope yet, which nothing
@@ -1082,9 +1397,12 @@ impl Pager {
             waits: r(&c.waits),
             passes: r(&c.passes),
             stalls: r(&c.stalls),
+            kept: r(&c.kept),
             waited_us: r(&c.waited_us),
             longest_wait_us: r(&c.longest_wait_us),
             breaths: r(&c.breaths),
+            given_up: r(&c.given_up),
+            behind: r(&c.behind),
             together: r(&c.together),
             rooms: r(&c.rooms),
             gave_way: r(&c.gave_way),
@@ -1208,8 +1526,8 @@ impl Pager {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "refused: this store is under a cipher and was opened by the process this one \
-                 was forked from: a child reads it by an open of its own, once its parent has \
-                 closed it",
+                 was forked from: a child that is to open a store is forked once its parent has \
+                 closed every one",
             ));
         }
         let what = lock(&self.poison).clone().unwrap_or_default();
@@ -1271,7 +1589,8 @@ impl Pager {
     }
 
     /// What the cache holds that it could give back: all of it but the
-    /// files with no envelope yet. The lines a reader waits at are drawn
+    /// files with no envelope yet and the units the kernel would not take
+    /// the pages of when last asked. The lines a reader waits at are drawn
     /// against this, since a wait is for the evictor and the evictor can
     /// do nothing about a file being written: counted whole, a seal's
     /// output in flight read as a cache past every line for as long as the
@@ -1282,6 +1601,7 @@ impl Pager {
     fn could_give(&self) -> u64 {
         self.held()
             .saturating_sub(self.unbacked.load(Ordering::Relaxed))
+            .saturating_sub(self.unwilling.load(Ordering::Relaxed))
     }
 
     /// Whether the cache holds far more than it may: past its budget by
@@ -1309,7 +1629,7 @@ impl Pager {
         let began = std::time::Instant::now();
         while self.swamped() && began.elapsed() < BREATH {
             self.nudge();
-            std::thread::sleep(Duration::from_micros(200));
+            look_again();
         }
     }
 
@@ -1324,38 +1644,69 @@ impl Pager {
     /// reader reads between two waits, a breath apart, and not by what the
     /// cipher can decrypt.
     #[cfg(feature = "cipher")]
-    pub(crate) fn breathe(&self) {
-        self.breathe_unless(|| false);
+    fn breathe(&self) {
+        if self.stopped() || self.working() {
+            return;
+        }
+        Counts::bump(&self.counts.breaths);
+        if *lock(&self.hurried) > 0 {
+            Counts::bump(&self.counts.behind);
+        }
+        self.breath(|| self.holders_wait(), || false);
+    }
+
+    /// The wait of `breathe` and `breathe_unless`, for the cache to be past
+    /// the waiter's line no longer.
+    #[cfg(feature = "cipher")]
+    fn breath(&self, past: impl Fn() -> bool, leave: impl Fn() -> bool) {
+        let began = std::time::Instant::now();
+        while past() && began.elapsed() < BREATH && !leave() {
+            self.nudge();
+            look_again();
+        }
+        BREATHED.set(past().then(std::time::Instant::now));
+    }
+
+    /// Whether this thread is at the work its last wait earned it. A breath
+    /// that ends with the cache as crowded gave nothing back: others read it
+    /// full as fast. The thread then works for as long as it may wait before
+    /// it waits again, short of `swamped`, where the readers wait too. With
+    /// a wait at every rest two handles that scanned held the merges and the
+    /// builds to a step a breath, and a commit behind a merge waited
+    /// minutes.
+    ///
+    /// Two waiters have a stricter rule before they come here. The writer's
+    /// own fill waits a share of what it has worked, over all its commits,
+    /// and not at all beside a cache at its floor (`Reader::writer_rest`).
+    /// And a holder a commit waits for waits only past the second line,
+    /// which the readers then do not reach (`Pager::hurry`): there it waits
+    /// at every rest, for what it put there itself.
+    #[cfg(feature = "cipher")]
+    fn working(&self) -> bool {
+        BREATHED.get().is_some_and(|t| t.elapsed() < BREATH) && !self.swamped()
     }
 
     /// `breathe` for a waiter someone may be waiting for in turn: the
     /// wait ends as well where `leave` says so, looked at between naps.
-    ///
-    /// A breath that ends with the cache as crowded gave nothing back: others
-    /// read it full as fast. The thread then works for as long as it waited
-    /// before it waits again, short of `swamped`, where they wait too. With a
-    /// wait at every rest two handles that scanned held the writer's fill,
-    /// the merges and the builds to a step a breath, and a commit behind a
-    /// merge waited minutes.
     #[cfg(feature = "cipher")]
     pub(crate) fn breathe_unless(&self, leave: impl Fn() -> bool) {
-        if !self.crowded() || self.stopped() {
-            return;
-        }
-        if BREATHED.get().is_some_and(|t| t.elapsed() < BREATH) && !self.swamped() {
+        if !self.crowded() || self.stopped() || leave() || self.working() {
             return;
         }
         Counts::bump(&self.counts.breaths);
-        let began = std::time::Instant::now();
-        while self.crowded() && began.elapsed() < BREATH && !leave() {
-            self.nudge();
-            std::thread::sleep(Duration::from_micros(200));
-        }
-        BREATHED.set(self.crowded().then(std::time::Instant::now));
+        self.breath(|| self.crowded(), leave);
+    }
+
+    /// Counts a fill of the writer's own given up (`given_up`).
+    #[cfg(feature = "cipher")]
+    pub(crate) fn gave_up(&self) {
+        Counts::bump(&self.counts.given_up);
     }
 
     /// A test's: the evictor held between two passes, or let go. Returns
-    /// once it is held: from there nothing is given back.
+    /// once it is held: from there nothing is given back. Asked for by a
+    /// thread that holds nothing it was lent (`Reader::unlent`), which the
+    /// pass it waits out may be waiting for.
     #[cfg(all(feature = "cipher", feature = "testing"))]
     pub(crate) fn hold_evictor(&self, hold: bool) {
         self.hold_evictor[1].store(false, Ordering::SeqCst);
@@ -1406,8 +1757,19 @@ impl Pager {
             let held = p.evictor_held();
             #[cfg(not(feature = "testing"))]
             let held = false;
+            let kept = p.counts.kept.load(Ordering::Relaxed);
             let idle = held || !p.pass();
-            if idle {
+            if p.counts.kept.load(Ordering::Relaxed) != kept {
+                // The kernel would not take a unit's pages, and asked again
+                // at once it would not again: the wait stands whatever the
+                // fills tell meanwhile.
+                let mut owed = p
+                    .woken
+                    .wait_timeout_while(lock(&p.wake), p.idle_wait(), |_| !p.stopped())
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                *owed = false;
+            } else if idle {
                 // Nothing to give back, or nothing that may be: wait to be
                 // told, and look again before long in case the telling was
                 // missed or a file has its envelope now.
@@ -1429,7 +1791,8 @@ impl Pager {
     /// where the cache is over its budget, units from the hand until what
     /// the marked hold covers what it is over by and a little more; the
     /// readers waited out once for all of them, and whichever were not
-    /// taken back meanwhile given back. False when nothing was marked.
+    /// taken back meanwhile given back. False when nothing was marked, or
+    /// the kernel kept what was.
     #[cfg(feature = "cipher")]
     fn pass(&self) -> bool {
         let (mut marked, dropped) = self.mark_dropped();
@@ -1453,7 +1816,14 @@ impl Pager {
         } else if marked.is_empty() {
             return false;
         }
+        let kept = self.counts.kept.load(Ordering::Relaxed);
         self.give(&marked);
+        if self.counts.kept.load(Ordering::Relaxed) != kept {
+            // The kernel would not take a unit's pages, and the evictor
+            // rests before it asks again (`run`).
+            Counts::bump(&self.counts.stalls);
+            return false;
+        }
         true
     }
 
@@ -1539,13 +1909,16 @@ impl Pager {
             .fetch_max(waited, Ordering::Relaxed);
         for (f, u) in marked {
             let freed = f.free(*u);
+            // This pass's word, whether or not the unit went: one a reader
+            // took back is the budget's where a later pass takes it.
+            let dropped = f.dropping[*u].swap(false, Ordering::Relaxed);
             if freed > 0 {
                 self.freed_era.fetch_max(era, Ordering::Relaxed);
                 Counts::bump(&self.counts.evicted_units);
                 self.counts
                     .evicted_bytes
                     .fetch_add(freed, Ordering::Relaxed);
-                if f.dropping[*u].swap(false, Ordering::Relaxed) {
+                if dropped {
                     Counts::bump(&self.counts.dropped_units);
                     self.counts
                         .dropped_bytes
@@ -1591,6 +1964,9 @@ impl Pager {
             if f.back.get().is_some() {
                 let got = f.mark(ui);
                 if got > 0 {
+                    // The budget's from here, where a reader took it back
+                    // from a drop in this pass.
+                    f.dropping[ui].store(false, Ordering::Relaxed);
                     bytes += got;
                     out.push((f.clone(), ui));
                 }
@@ -1633,6 +2009,15 @@ pub(crate) struct Back {
     /// What the envelope is called in a failure's message, where the
     /// store named it (`named`).
     named: Option<String>,
+    /// The envelope of a file the store can make again, a form file
+    /// (`remade`): a chunk of it that fails its tag is that file's failure
+    /// and not the store's, the read answered as a range the file cannot
+    /// lend, and the form's reader takes the file out of service and reads
+    /// the partition raw (`ZFile::page_bytes`). Every other file's failure
+    /// poisons the store. Said by whoever opens the envelope, from its kind:
+    /// the view over it is made where the file is first read, which is
+    /// under whatever name its writer gave it.
+    remade: bool,
     _room: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
@@ -1656,10 +2041,12 @@ impl Back {
         // The door's question of a store's thread (`vault::door`): this
         // open reaches the kernel past the vault's own.
         super::vault::door("opens an envelope");
-        let file = crate::bytes::store_open(std::fs::OpenOptions::new().read(true), path)?;
+        let file = crate::bytes::store_open(std::fs::OpenOptions::new().read(true), path)
+            .map_err(|e| crate::error::said_at(e, "opening", path))?;
         // SAFETY: the contract `MmapBytes::open` takes: an envelope is
         // written once, before the store names it, and not again.
-        let map = super::vault::mapped(unsafe { memmap2::Mmap::map(&file) })?;
+        let map = super::vault::mapped(unsafe { memmap2::Mmap::map(&file) })
+            .map_err(|e| crate::error::said_at(e, "mapping", path))?;
         Back::over(map, path, 0, None, aead, context)
     }
 
@@ -1682,7 +2069,7 @@ impl Back {
         // it. Without the tag, a sparse file of terabytes under a header
         // that agrees with it had the view allocate gigabytes, an abort and
         // not a refusal. The price is a chunk decrypted a file, at its open.
-        let hdr = crypt::checked_header(&crate::bytes::SliceBytes(&map))?;
+        let hdr = crypt::of_a_store(crypt::checked_header(&crate::bytes::SliceBytes(&map)))?;
         if hdr.chunk_shift() != CHUNK_SHIFT {
             return Err(Error::new(
                 ErrorKind::InvalidData,
@@ -1700,6 +2087,7 @@ impl Back {
             path: path.to_path_buf(),
             at,
             named: None,
+            remade: false,
             _room: room,
         })
         .and_then(|b| {
@@ -1719,12 +2107,35 @@ impl Back {
         self.hdr.plain_len()
     }
 
+    /// Every chunk held to its tag, beside the cache: decrypted one after
+    /// another into one buffer, which nobody reads.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn whole(&self) -> Result<()> {
+        let _ = self.map.advise(memmap2::Advice::Sequential);
+        let mut buf = crypt::Wiped(vec![0u8; self.hdr.chunk_len()]);
+        let mut left = self.hdr.plain_len();
+        let mut c = 0;
+        while left > 0 {
+            let n = left.min(buf.0.len() as u64) as usize;
+            self.open_chunk(c, self.stored(c, n, "")?, &mut buf.0[..n], "")?;
+            (c, left) = (c + 1, left - n as u64);
+        }
+        Ok(())
+    }
+
     /// The envelope named in what its failures say, in place of the label
     /// of the view it backs: a view made before its file had an envelope
     /// has a label that names none.
     #[cfg(feature = "cipher")]
     pub(crate) fn named(mut self, name: String) -> Back {
         self.named = Some(name);
+        self
+    }
+
+    /// Whether the store can make the file again (`Back::remade`).
+    #[cfg(feature = "cipher")]
+    pub(crate) fn remade(mut self, yes: bool) -> Back {
+        self.remade = yes;
         self
     }
 
@@ -1785,9 +2196,18 @@ pub(crate) struct Paged {
     /// The units a drop of the file's pages has asked the evictor to give
     /// back (`Paged::forget`, `Pager::mark_dropped`).
     drop_asked: Box<[AtomicBool]>,
-    /// The units marked for a drop and not yet given back, for the count
+    /// The units the pass under way marked for a drop, for the count
     /// of what drops gave back (`PagerCounts::dropped_units`).
     dropping: Box<[AtomicBool]>,
+    /// By unit, the bytes of it counted in `Pager::unwilling`.
+    unwilling: Box<[AtomicU64]>,
+    /// The pages of memory the file holds, a bit each, `page_words` words a
+    /// unit: what is counted in `Pager::held`, since a chunk present alone
+    /// holds the two pages it lies in. A bit is set by the first fill that
+    /// touches the page (`page_in`) and all of a unit's are cleared as its
+    /// pages go (`free`).
+    pages: Box<[AtomicU64]>,
+    page_words: usize,
     back: OnceLock<Back>,
     /// The view advised for reads in order (`Paging::advise` with `random`
     /// false), which its envelope is given where it has one and when it
@@ -1797,13 +2217,6 @@ pub(crate) struct Paged {
     around: Flag,
     /// What the file is called, for an error.
     label: String,
-    /// A file the store can make again, a form file (`zpg-<..>.zpg`, kept as
-    /// `x-<token>.z`, by either name): a chunk
-    /// of it that fails its tag is that file's failure and not the store's,
-    /// the read answered as a range the file cannot lend, and the form's
-    /// reader takes the file out of service and reads the partition raw
-    /// (`ZFile::page_bytes`). Every other file's failure poisons the store.
-    regenerable: bool,
     /// Chunks present, for the drop's count; kept by the fills and the
     /// frees.
     present: AtomicUsize,
@@ -1844,6 +2257,7 @@ static VIEWED: Mutex<std::collections::BTreeSet<u64>> =
 // that could hold a borrow (the module's docs).
 #[cfg(feature = "cipher")]
 unsafe impl Send for Paged {}
+// SAFETY: as `Send`'s.
 #[cfg(feature = "cipher")]
 unsafe impl Sync for Paged {}
 
@@ -1966,6 +2380,17 @@ impl Paged {
         };
         let chunks = size.div_ceil(CHUNK);
         let unit_chunks = unit_chunks();
+        let unit_pages = unit_chunks * CHUNK / page;
+        let page_words = unit_pages.div_ceil(64);
+        // A file adopted holds every page of it.
+        let whole = |w: usize| {
+            let (u, at) = (w / page_words, w % page_words * 64);
+            let n = (mapped / page - u * unit_pages).min(unit_pages);
+            match n.saturating_sub(at) {
+                n if n < 64 => (1 << n) - 1,
+                _ => u64::MAX,
+            }
+        };
         let p = Arc::new(Paged {
             pager: pager.clone(),
             base,
@@ -1982,10 +2407,16 @@ impl Paged {
             dropping: (0..chunks.div_ceil(unit_chunks))
                 .map(|_| AtomicBool::new(false))
                 .collect(),
+            unwilling: (0..chunks.div_ceil(unit_chunks))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            pages: (0..chunks.div_ceil(unit_chunks) * page_words)
+                .map(|w| AtomicU64::new(if first == EMPTY { 0 } else { whole(w) }))
+                .collect(),
+            page_words,
             back: OnceLock::new(),
             around: Flag(AtomicBool::new(false)),
             label: label.to_string(),
-            regenerable: label.ends_with(".zpg") || label.ends_with(".z"),
             present: AtomicUsize::new(if first == EMPTY { 0 } else { chunks }),
             given: AtomicU64::new(0),
             #[cfg(test)]
@@ -1999,8 +2430,10 @@ impl Paged {
         });
         if first != EMPTY {
             pager.counts.adopted_bytes.fetch_add(len, Ordering::Relaxed);
-            pager.unbacked.fetch_add(len, Ordering::Relaxed);
-            pager.add(len);
+            let held = mapped as u64;
+            pager.unbacked.fetch_add(held, Ordering::Relaxed);
+            PUT.set(PUT.get() + held);
+            pager.add(held);
         }
         pager.list(&p);
         Ok(p)
@@ -2069,8 +2502,9 @@ impl Paged {
         if p.mapped != 0 {
             // Nothing is in it yet: pages the mapping came with, a locked
             // one's, go now, since no chunk's going would take them.
+            // Kept, they are pages of zeroes the fills write over.
             // SAFETY: the whole of the mapping just made, lent to nobody.
-            unsafe { give_back(p.base, p.mapped) };
+            let _ = unsafe { give_back(p.base, p.mapped) };
         }
         trace_back(label, &back);
         let _ = p.back.set(back);
@@ -2099,7 +2533,9 @@ impl Paged {
         let (set, around) =
             back_then_around::<true, _>(|| self.back.set(back).is_ok(), &self.around);
         if set {
-            self.pager.unbacked.fetch_sub(self.len, Ordering::Relaxed);
+            self.pager
+                .unbacked
+                .fetch_sub(self.mapped as u64, Ordering::Relaxed);
         }
         if around {
             self.advise_back(false);
@@ -2133,6 +2569,33 @@ impl Paged {
         (self.len - (c * CHUNK) as u64).min(CHUNK as u64) as usize
     }
 
+    /// The pages of chunk `c`, just filled, said to be held: the bytes of
+    /// those no chunk had brought in. Two fills of chunks that share a page
+    /// count it once between them, and the evictor clears a unit's pages
+    /// with no fill of it under way (`free`).
+    fn page_in(&self, c: usize) -> u64 {
+        let page = page_size();
+        let (u, at) = (c / self.unit_chunks, c % self.unit_chunks * CHUNK);
+        let mut new = 0;
+        for p in at / page..=(at + self.chunk_len(c) - 1) / page {
+            let bit = 1 << (p % 64);
+            let was = self.pages[u * self.page_words + p / 64].fetch_or(bit, Ordering::Relaxed);
+            new += u64::from(was & bit == 0);
+        }
+        new * page as u64
+    }
+
+    /// The words of unit `u`'s pages.
+    fn pages_of_unit(&self, u: usize) -> &[AtomicU64] {
+        &self.pages[u * self.page_words..][..self.page_words]
+    }
+
+    /// What `pages` hold, bytes, as `read` takes a word of them.
+    fn pages_held(pages: &[AtomicU64], read: impl Fn(&AtomicU64) -> u64) -> u64 {
+        let n: u64 = pages.iter().map(|w| u64::from(read(w).count_ones())).sum();
+        n * page_size() as u64
+    }
+
     /// Chunk `c` decrypted into its place. The caller moved it to `BUSY`.
     fn fill(&self, c: usize) -> Result<()> {
         let back = self.back.get().ok_or_else(|| {
@@ -2158,9 +2621,6 @@ impl Paged {
                 ),
             )
         })?;
-        // SAFETY: the chunk is `BUSY` by this thread's hand, so nobody
-        // else writes it and nobody reads it; its bytes are inside the
-        // mapping.
         if guard_on() {
             let ps = page_size();
             let a = (c * CHUNK) / ps * ps;
@@ -2174,18 +2634,22 @@ impl Paged {
                 )
             };
         }
+        // SAFETY: the chunk's bytes are inside the mapping, writable since
+        // the call above or from the start, and the chunk is `BUSY` by this
+        // thread's hand, so nobody else writes it and nobody reads it.
         let dst = unsafe { std::slice::from_raw_parts_mut(self.base.add(c * CHUNK), n) };
         back.open_chunk(c, stored, dst, &self.label)
     }
 
-    /// The ciphertext of chunks `c..=b` asked of the kernel in one piece,
+    /// The ciphertext of chunks `c..=b` asked of the kernel as one span,
     /// where two or more of them are not here: `c` is the first chunk of
     /// an ask of several that is not lent as it stands. The envelope is
     /// mapped for reads far apart, so each chunk's fill faults its own
     /// page of ciphertext and waits for the device by itself, and an ask
     /// that lies across two chunks, which is every page of a form file
     /// and one record in thirty, waited twice for two pages that lie side
-    /// by side on the device. Asked for first, they come in one read.
+    /// by side on the device. Asked for first, they come in one read, and a
+    /// longer span in as many as the kernel reads whole (`will_need`).
     /// Nothing for an ask with one chunk gone, whose fault is the whole of
     /// its read, and nothing where a test keeps the chunks apart
     /// (`Pager::keep_apart`). A hint, read with no claim on the
@@ -2203,22 +2667,11 @@ impl Paged {
         let Some(back) = self.back.get() else {
             return;
         };
-        let ps = page_size();
-        let from = back.hdr.stored_off(first as u64) as usize / ps * ps;
-        let to = (back.hdr.stored_off(last as u64) as usize + self.chunk_len(last) + TAG)
-            .min(back.map.len());
-        if to <= from {
-            return;
+        let at = pages_of(back.stored_at(first, last, self.chunk_len(last)));
+        // SAFETY: pages of the envelope's mapping.
+        if unsafe { will_need(at) } {
+            self.pager.counts.together.fetch_add(1, Ordering::Relaxed);
         }
-        // SAFETY: an advice over pages of the envelope's mapping.
-        unsafe {
-            libc::madvise(
-                back.map.as_ptr().add(from).cast_mut().cast(),
-                to - from,
-                libc::MADV_WILLNEED,
-            );
-        }
-        self.pager.counts.together.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The first and the last of chunks `c..=b` that are not here, where
@@ -2317,14 +2770,18 @@ impl Paged {
                     match self.fill(c) {
                         Ok(()) => {
                             self.present.fetch_add(1, Ordering::Relaxed);
+                            let held = self.page_in(c);
                             claim.filled();
                             Counts::bump(&self.pager.counts.fills);
-                            self.pager.add(self.chunk_len(c) as u64);
+                            #[cfg(test)]
+                            FILLED.set(FILLED.get() + 1);
+                            PUT.set(PUT.get() + held);
+                            self.pager.add(held);
                             return true;
                         }
                         Err(e) => {
                             drop(claim);
-                            if !self.regenerable {
+                            if !self.back.get().is_some_and(|b| b.remade) {
                                 self.pager.poison(&e.to_string());
                             }
                             return false;
@@ -2391,13 +2848,20 @@ impl Paged {
         if !evicting::<true>(&self.unit[u]) {
             return 0;
         }
-        let mut bytes = 0u64;
-        for (i, s) in self.state[lo..hi].iter().enumerate() {
-            if dying::<true>(s) {
-                bytes += self.chunk_len(lo + i) as u64;
-            }
+        let mut any = false;
+        for s in &self.state[lo..hi] {
+            any |= dying::<true>(s);
         }
-        bytes
+        if any {
+            self.unit_held(u)
+        } else {
+            0
+        }
+    }
+
+    /// The memory unit `u` holds, bytes.
+    fn unit_held(&self, u: usize) -> u64 {
+        Paged::pages_held(self.pages_of_unit(u), |w| w.load(Ordering::Relaxed))
     }
 
     /// A mark lifted with nothing given back.
@@ -2406,8 +2870,27 @@ impl Paged {
         let _ = self.unit[u].compare_exchange(EVICTING, LIVE, Ordering::SeqCst, Ordering::SeqCst);
     }
 
+    /// Unit `u` counted as `bytes` the kernel would not take
+    /// (`Pager::unwilling`), whatever it was counted as before: by the
+    /// evictor as each ask of the kernel is answered, and none once the
+    /// file goes.
+    #[cfg(feature = "cipher")]
+    fn keep(&self, u: usize, bytes: u64) {
+        let was = self.unwilling[u].swap(bytes, Ordering::Relaxed);
+        if was != bytes {
+            // Added to before it is taken from, so that it never wraps.
+            self.pager.unwilling.fetch_add(bytes, Ordering::Relaxed);
+            self.pager.unwilling.fetch_sub(was, Ordering::Relaxed);
+        }
+    }
+
     /// Unit `u`'s pages given back, unless a reader took the unit back
-    /// since it was marked. The bytes given back.
+    /// since it was marked. The bytes given back: none too where the kernel
+    /// keeps the pages, whose chunks then stay as the mark left them,
+    /// present and counted, for a read or a later pass. A refusal is of the
+    /// whole unit, which lies in one mapping: nothing of it went. One a drop
+    /// asked for is asked for again, at the evictor's next look, and a read
+    /// before then keeps it as it would have.
     #[cfg(feature = "cipher")]
     fn free(&self, u: usize) -> u64 {
         if self.unit[u]
@@ -2436,7 +2919,25 @@ impl Paged {
             // has been waited out, and none is lent from them until the
             // unit is `LIVE` again. The pages and the file's store behind
             // them go, and read as zeroes until filled again.
-            unsafe { give_back(self.base.add(a), b - a) };
+            let ask = || unsafe { give_back(self.base.add(a), b - a) };
+            #[cfg(not(test))]
+            let went = ask();
+            #[cfg(test)]
+            let went = match self.pager.keeps.load(Ordering::SeqCst) {
+                0 => ask(),
+                code => Err(Error::from_raw_os_error(code)),
+            };
+            if went.is_err() {
+                Counts::bump(&self.pager.counts.kept);
+                self.keep(u, self.unit_held(u));
+                self.unit[u].store(LIVE, Ordering::SeqCst);
+                if self.dropping[u].load(Ordering::Relaxed)
+                    && !self.drop_asked[u].swap(true, Ordering::AcqRel)
+                {
+                    self.pager.dropped.fetch_add(1, Ordering::AcqRel);
+                }
+                return 0;
+            }
             if guard_on() {
                 // SAFETY: the pages just given back, of this mapping.
                 unsafe { libc::mprotect(self.base.add(a).cast(), b - a, libc::PROT_NONE) };
@@ -2444,7 +2945,6 @@ impl Paged {
         }
         #[cfg(test)]
         stand_there(&self.pause_sweep);
-        let mut bytes = 0u64;
         let mut chunks = 0usize;
         for (i, s) in self.state[lo..hi].iter().enumerate() {
             let was = taken_back(s);
@@ -2457,12 +2957,13 @@ impl Paged {
                 lo + i
             );
             if matches!(was, DYING | COLD | HOT) {
-                bytes += self.chunk_len(lo + i) as u64;
                 chunks += 1;
             }
         }
         self.present.fetch_sub(chunks, Ordering::Relaxed);
+        let bytes = Paged::pages_held(self.pages_of_unit(u), |w| w.swap(0, Ordering::Relaxed));
         self.pager.sub(bytes);
+        self.keep(u, 0);
         self.unit[u].store(LIVE, Ordering::SeqCst);
         bytes
     }
@@ -2507,7 +3008,9 @@ impl Paged {
                         unread(s);
                         present = true;
                     }
-                    COLD => present = true,
+                    // Dying where the kernel kept the unit's pages: as
+                    // `mark` has it.
+                    COLD | DYING => present = true,
                     _ => {}
                 }
             }
@@ -2527,16 +3030,10 @@ impl Paged {
         self.given.load(Ordering::Relaxed)
     }
 
-    /// The plaintext this file holds present, bytes: its chunks' count,
-    /// the last being short.
-    pub(crate) fn present_bytes(&self) -> u64 {
-        let mut bytes = 0u64;
-        for (c, s) in self.state.iter().enumerate() {
-            if matches!(s.load(Ordering::Relaxed), COLD | HOT | DYING) {
-                bytes += self.chunk_len(c) as u64;
-            }
-        }
-        bytes
+    /// The memory this file holds, bytes: its pages with a chunk present in
+    /// them, whole.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        Paged::pages_held(&self.pages, |w| w.load(Ordering::Relaxed))
     }
 }
 
@@ -2569,7 +3066,10 @@ impl Drop for Paged {
         if let Some(ino) = self.viewed {
             lock(&VIEWED).remove(&ino);
         }
-        self.pager.sub(self.present_bytes());
+        self.pager.sub(self.held_bytes());
+        for u in 0..self.unwilling.len() {
+            self.keep(u, 0);
+        }
         let given = self.given_bytes();
         if given > 0 {
             let field = self.label.split('-').next().unwrap_or(&self.label);
@@ -2581,7 +3081,9 @@ impl Drop for Paged {
         }
         if !self.backed() {
             // Taken whole and gone before it had an envelope.
-            self.pager.unbacked.fetch_sub(self.len, Ordering::Relaxed);
+            self.pager
+                .unbacked
+                .fetch_sub(self.mapped as u64, Ordering::Relaxed);
         }
         if self.mapped > 0 {
             // SAFETY: the mapping made in `make`, and nothing borrows from
@@ -2781,16 +3283,10 @@ impl Paging for Paged {
         if (a..=b).all(|c| matches!(self.state[c].load(Ordering::Relaxed), HOT | COLD)) {
             return 0;
         }
-        let mut at = pages.start;
-        while at < pages.end {
-            let n = (pages.end - at).min(crate::bytes::WILLNEED_PIECE);
-            // SAFETY: an advice over pages of the envelope's mapping.
-            unsafe {
-                libc::madvise(at as *mut libc::c_void, n, libc::MADV_WILLNEED);
-            }
-            at += n;
-        }
-        pages.len()
+        let n = pages.len();
+        // SAFETY: pages of the envelope's mapping.
+        let _ = unsafe { will_need(pages) };
+        n
     }
 
     /// The envelope's pages for the chunks of the range that are not
@@ -3347,16 +3843,10 @@ impl Paging for Stream {
         let Some(pages) = self.stored_span(off, len) else {
             return 0;
         };
-        let mut at = pages.start;
-        while at < pages.end {
-            let n = (pages.end - at).min(crate::bytes::WILLNEED_PIECE);
-            // SAFETY: an advice over pages of the envelope's mapping.
-            unsafe {
-                libc::madvise(at as *mut libc::c_void, n, libc::MADV_WILLNEED);
-            }
-            at += n;
-        }
-        pages.len()
+        let n = pages.len();
+        // SAFETY: pages of the envelope's mapping.
+        let _ = unsafe { will_need(pages) };
+        n
     }
 
     fn populate(&self, _: u64, _: usize) -> bool {
@@ -3490,25 +3980,108 @@ const fn pager_traced() -> bool {
 /// The pages at `at` and their store given back. Locked pages the kernel
 /// refuses to take (`EINVAL`), as every page of a process under
 /// `mlockall(MCL_FUTURE)` is: they are unlocked for it and locked again as
-/// each comes back, so that the caller's lock holds for what is there and
-/// the budget holds too.
+/// each comes back, or as they stand where the kernel keeps them all the
+/// same, so that the caller's lock holds for what is there and the budget
+/// holds too. Whether a lock is what it refuses for is asked first
+/// (`MADV_COLD`, which only ages pages about to go and answers `EINVAL`
+/// over locked ones, as a kernel older than it does over any): pages nobody
+/// locked are not locked here. The refusal, where the kernel keeps them.
 ///
 /// # Safety
 /// `at..at + len` is whole pages of a shared, writable mapping of a memory
 /// file, and nothing reads them until they are filled again.
 #[cfg(feature = "cipher")]
-unsafe fn give_back(at: *mut u8, len: usize) {
+unsafe fn give_back(at: *mut u8, len: usize) -> Result<()> {
     #[cfg(target_os = "linux")]
     // SAFETY: the caller's.
     unsafe {
-        if libc::madvise(at.cast(), len, libc::MADV_REMOVE) != 0 {
-            libc::munlock(at.cast(), len);
-            libc::madvise(at.cast(), len, libc::MADV_REMOVE);
-            libc::mlock2(at.cast(), len, libc::MLOCK_ONFAULT as _);
+        let remove = || {
+            #[cfg(test)]
+            match KEPT.get() {
+                Some(0) => return Ok(()),
+                Some(code) => return Err(Error::from_raw_os_error(code)),
+                None => {}
+            }
+            match libc::madvise(at.cast(), len, libc::MADV_REMOVE) {
+                0 => Ok(()),
+                _ => Err(Error::last_os_error()),
+            }
+        };
+        let locked = || {
+            libc::madvise(at.cast(), len, libc::MADV_COLD) != 0
+                && Error::last_os_error().raw_os_error() == Some(libc::EINVAL)
+        };
+        match remove() {
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) && locked() => {
+                libc::munlock(at.cast(), len);
+                let went = remove();
+                libc::mlock2(at.cast(), len, libc::MLOCK_ONFAULT as _);
+                went
+            }
+            went => went,
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (at, len);
+    {
+        let _ = (at, len);
+        Ok(())
+    }
+}
+
+/// The pages at `at` asked of the kernel ahead of their reads, in the
+/// pieces it reads whole (`bytes::WILLNEED_PIECE`): of a longer ask it
+/// reads the start and answers as if it had taken the rest. True where it
+/// took every piece. Its count of the pages says nothing of the ask yet
+/// (`mincore`): a page being read counts as absent until it is there, so
+/// what a look at once would ask for again is the whole of the ask.
+///
+/// # Safety
+/// `at` is whole pages of a mapping of a file.
+#[cfg(feature = "cipher")]
+unsafe fn will_need(at: std::ops::Range<usize>) -> bool {
+    let mut took = true;
+    for from in at.clone().step_by(crate::bytes::WILLNEED_PIECE) {
+        let n = (at.end - from).min(crate::bytes::WILLNEED_PIECE);
+        // What a device of smaller requests reads of the ask.
+        #[cfg(test)]
+        let n = n.min(TAKES.get());
+        // SAFETY: the caller's.
+        took &= unsafe { libc::madvise(from as *mut libc::c_void, n, libc::MADV_WILLNEED) } == 0;
+    }
+    took
+}
+
+/// Whether the kernel takes back the memory of a memory file, asked of a
+/// page of one: a cache whose pages it keeps is the store held in memory,
+/// whatever its budget, and no store is opened over one.
+#[cfg(feature = "cipher")]
+fn gives_back() -> Result<()> {
+    let len = page_size();
+    let mem = memfile()?;
+    mem.set_len(len as u64)?;
+    let at = super::vault::mapped(map_shared(&mem, len))?;
+    // SAFETY: the mapping just made, whole, written and given up here alone.
+    let went = unsafe {
+        at.write_volatile(1);
+        // The page and not the answer alone: one that went reads as zeroes.
+        // Under qemu-user none goes, whatever it answers.
+        let went = give_back(at, len).and_then(|()| match at.read_volatile() {
+            0 => Ok(()),
+            _ if cfg!(supdb_emulated) => Ok(()),
+            _ => Err(Error::new(
+                ErrorKind::Unsupported,
+                "the page is still there",
+            )),
+        });
+        libc::munmap(at.cast(), len);
+        went
+    };
+    went.map_err(|e| {
+        super::vault::wanted(
+            e,
+            "the memory of a memory file given back (madvise with MADV_REMOVE) for its cache",
+        )
+    })
 }
 
 // ---------------------------------------------------------------- secrets --
@@ -4242,6 +4815,12 @@ thread_local! {
     /// A test's: the next cache this thread makes asks for an evictor whose
     /// stack no system has the room for.
     pub(crate) static REFUSE_EVICTOR: Cell<bool> = const { Cell::new(false) };
+    /// A test's: the kernel keeps the pages this thread gives back, with
+    /// this answer (`give_back`), 0 for one that says they went.
+    static KEPT: Cell<Option<i32>> = const { Cell::new(None) };
+    /// A test's: the most of one ask ahead the kernel reads, as a device of
+    /// small requests has it (`will_need`).
+    static TAKES: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 /// A test's: the thread that comes here while `seam` is asked for (1)
@@ -4592,6 +5171,194 @@ mod tests {
         assert_eq!(pager.counts().passes, 0, "the premise");
     }
 
+    /// Pages the kernel will not take back stay what they are: their chunks
+    /// present and counted, read as before, and locked by nobody; the
+    /// evictor does not ask again at once, and gives them back once the
+    /// kernel takes them.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn pages_the_kernel_keeps_stay_present_and_counted() {
+        let dir = scratch("kept");
+        let bytes = plain(2 * unit_chunks() * CHUNK, 4);
+        envelope(&dir.join("e"), &bytes, 9);
+        for code in [libc::EOPNOTSUPP, libc::EINVAL] {
+            let pager = Pager::new(u64::MAX);
+            pager.stop();
+            let p = sparse(&pager, &dir.join("e"), 9);
+            let whole = || {
+                let _h = pager.hold();
+                assert_eq!(read(&p, 0, bytes.len()).as_deref(), Some(&bytes[..]));
+            };
+            whole();
+            pager.set_budget(0);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    KEPT.set(Some(code));
+                    assert!(gives_back().is_err(), "the premise");
+                    assert!(!pager.pass(), "a pass that gave nothing back");
+                });
+            });
+            assert_eq!(pager.held(), bytes.len() as u64, "counted still");
+            assert_eq!(p.held_bytes(), bytes.len() as u64);
+            assert_eq!(resident(&p), p.mapped, "the premise: the pages are there");
+            assert!(!has_flag(p.base, "lo"), "locked by the cache");
+            let c = pager.counts();
+            assert_eq!((c.evicted_units, c.stalls), (0, 1), "{c:?}");
+            assert_eq!(c.kept, 2, "each unit counted: {c:?}");
+            whole();
+            assert_eq!(pager.counts().fills, c.fills, "nothing decrypted again");
+            // Where the kernel takes them: marked unread, then given back.
+            while pager.held() > 0 {
+                assert!(pager.pass());
+            }
+            assert_eq!(resident(&p), 0);
+            whole();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The open's look is at the page and not at the kernel's answer: one
+    /// that says the page went and keeps it is refused as one that says no.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn a_kernel_that_says_it_took_a_page_and_kept_it_is_refused() {
+        gives_back().unwrap();
+        KEPT.set(Some(0));
+        let e = gives_back().expect_err("the page is there still");
+        KEPT.set(None);
+        assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
+        assert!(e.to_string().contains("MADV_REMOVE"), "{e}");
+    }
+
+    /// A drop the kernel refuses is asked again at the evictor's next look,
+    /// with the cache inside its budget and nobody dropping again, until the
+    /// pages go; a unit read meanwhile stays, as after any drop.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn a_drop_the_kernel_refuses_is_asked_again() {
+        let dir = scratch("dropkept");
+        let unit = unit_chunks() * CHUNK;
+        let bytes = plain(2 * unit, 4);
+        envelope(&dir.join("e"), &bytes, 9);
+        let pager = Pager::new(u64::MAX);
+        pager.stop();
+        let p = sparse(&pager, &dir.join("e"), 9);
+        {
+            let _h = pager.hold();
+            assert_eq!(read(&p, 0, bytes.len()).as_deref(), Some(&bytes[..]));
+        }
+        p.forget(0, bytes.len());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                KEPT.set(Some(libc::EOPNOTSUPP));
+                for n in 1..=2 {
+                    assert!(!pager.pass(), "the evictor waits before it asks again");
+                    assert_eq!(pager.counts().kept, 2 * n, "both units asked for");
+                }
+            });
+        });
+        assert_eq!(pager.held(), bytes.len() as u64, "the premise");
+        {
+            let _h = pager.hold();
+            assert!(read(&p, unit as u64, 10).is_some());
+        }
+        assert!(pager.pass());
+        let c = pager.counts();
+        assert_eq!((c.evicted_units, c.dropped_units), (1, 1), "{c:?}");
+        assert_eq!(pager.held(), unit as u64, "the unit read stays");
+        assert!(!pager.pass(), "and nothing is asked for any more");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// So is one asked for after the kernel refused the unit to the budget,
+    /// which left its chunks as the evictor's mark has them.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn a_unit_the_kernel_kept_can_be_dropped() {
+        let dir = scratch("keptdrop");
+        let bytes = plain(2 * unit_chunks() * CHUNK, 4);
+        envelope(&dir.join("e"), &bytes, 9);
+        let pager = Pager::new(u64::MAX);
+        pager.stop();
+        let p = sparse(&pager, &dir.join("e"), 9);
+        {
+            let _h = pager.hold();
+            assert_eq!(read(&p, 0, bytes.len()).as_deref(), Some(&bytes[..]));
+        }
+        pager.set_budget(0);
+        KEPT.set(Some(libc::EOPNOTSUPP));
+        assert!(!pager.pass(), "the premise");
+        KEPT.set(None);
+        pager.set_budget(u64::MAX);
+        assert_eq!(pager.held(), bytes.len() as u64, "the premise");
+        p.forget(0, bytes.len());
+        pager.pass();
+        assert_eq!(pager.counts().dropped_units, 2, "{:?}", pager.counts());
+        assert_eq!(pager.held(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where the kernel stops taking pages back under an open store, the
+    /// cache holds what it is made to and nobody waits for it: neither a
+    /// read nor a merge, and the evictor asks again at its rest's pace
+    /// however often it is told. Once the kernel takes them again the
+    /// cache is brought to its budget.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn nobody_waits_for_pages_the_kernel_keeps() {
+        let dir = scratch("keptwait");
+        let bytes = plain(10 * unit_chunks() * CHUNK, 4);
+        envelope(&dir.join("e"), &bytes, 9);
+        let pager = Pager::new(0);
+        pager.keeps.store(libc::EOPNOTSUPP, Ordering::Relaxed);
+        let p = sparse(&pager, &dir.join("e"), 9);
+        {
+            let _h = pager.hold();
+            assert_eq!(read(&p, 0, bytes.len()).as_deref(), Some(&bytes[..]));
+        }
+        let len = bytes.len() as u64;
+        crate::bytes::wait_for("every unit refused", || {
+            pager.unwilling.load(Ordering::Relaxed) == len
+        });
+        assert_eq!(pager.held(), len, "held all the same");
+        assert_eq!(pager.mem_files(), [0; 3], "and nobody's to take");
+        assert!(len > pager.swamp.load(Ordering::Relaxed), "the premise");
+        assert!(!pager.crowded() && !pager.swamped() && !pager.holders_wait());
+        let before = pager.counts();
+        pager.breathe_swamped();
+        assert_eq!(pager.counts().breaths, before.breaths, "a read waited");
+        let began = std::time::Instant::now();
+        while began.elapsed() < Duration::from_millis(200) {
+            pager.nudge();
+            std::thread::yield_now();
+        }
+        let passes = pager.counts().passes - before.passes;
+        let rests = began.elapsed().as_millis() as u64 / 20 + 2;
+        assert!(passes <= rests, "{passes} passes in {rests} rests");
+        pager.keeps.store(0, Ordering::Relaxed);
+        crate::bytes::wait_for("the cache at its budget", || pager.held() == 0);
+        assert_eq!(pager.unwilling.load(Ordering::Relaxed), 0);
+        // A file that goes takes its count with it.
+        {
+            let _h = pager.hold();
+            pager.keeps.store(libc::EOPNOTSUPP, Ordering::Relaxed);
+            assert_eq!(read(&p, 0, bytes.len()).as_deref(), Some(&bytes[..]));
+        }
+        crate::bytes::wait_for("a unit refused", || {
+            pager.unwilling.load(Ordering::Relaxed) > 0
+        });
+        pager.stop();
+        drop(p);
+        assert_eq!(pager.unwilling.load(Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bytes of a view's mapping that are in memory.
+    #[cfg(not(supdb_emulated))]
+    fn resident(p: &Paged) -> usize {
+        crate::db::blocks::resident_of(p.base, p.mapped)
+    }
+
     /// Whether the kernel has `vm_flag` on the mapping that holds `at`.
     #[cfg(not(supdb_emulated))]
     fn has_flag(at: *const u8, vm_flag: &str) -> bool {
@@ -4634,7 +5401,6 @@ mod tests {
         let bytes = plain(3 * unit_chunks() * CHUNK, 9);
         envelope(&dir.join("e"), &bytes, 27);
         let pager = Pager::new(1 << 40);
-        let resident = |p: &Paged| crate::db::blocks::resident_of(p.base, p.mapped);
         // SAFETY: a setting of the process's own.
         let rc = unsafe { libc::mlockall(libc::MCL_FUTURE) };
         assert_eq!(rc, 0, "{}", Error::last_os_error());
@@ -4652,6 +5418,13 @@ mod tests {
         let unit = unit_chunks() * CHUNK;
         assert_eq!(resident(&p), p.mapped - unit, "the unit's stayed");
         assert!(has_flag(p.base.wrapping_add(unit), "lo"));
+        // One the kernel refuses once it is unlocked is locked again.
+        assert!(p.mark(0) > 0);
+        KEPT.set(Some(libc::EINVAL));
+        assert_eq!(p.free(0), 0, "the premise");
+        KEPT.set(None);
+        assert_eq!(resident(&p), p.mapped - unit, "the premise");
+        assert!(has_flag(p.base, "lo"), "what the kernel kept is unlocked");
         assert_eq!(
             read(&p, unit as u64, 100).as_deref(),
             Some(&bytes[unit..unit + 100])
@@ -4990,6 +5763,17 @@ mod tests {
         crate::bytes::wait_for("the range back in the kernel's cache", || {
             p.resident(1_000_000, 1_000_000) == 1.0
         });
+        // A read of several chunks asks for them all, on a device that
+        // reads 256 KiB of an ask as on any.
+        p.forget(1_000_000, 1_000_000);
+        assert!(p.resident(1_100_000, 800_000) < 0.05, "the premise");
+        TAKES.set(256 << 10);
+        p.ask_together(1_000_000 / CHUNK, 1_999_999 / CHUNK);
+        assert_eq!(pager.counts().together, 1, "the kernel took the ask");
+        crate::bytes::wait_for("what the read asked for", || {
+            p.resident(1_000_000, 1_000_000) == 1.0
+        });
+        TAKES.set(usize::MAX);
         // And as a merge reads it: what a stream maps and asks for.
         assert!(p.populate(1_000_000, 1_000_000));
         let hold = pager.hold();
@@ -5087,6 +5871,61 @@ mod tests {
         assert_eq!(pager.dropped.load(Ordering::SeqCst), 0, "nothing asked");
         pager.pass();
         assert_eq!(pager.held(), len as u64, "nothing given back");
+    }
+
+    /// A unit a drop asked for and a reader took back is given back later
+    /// for the budget, and counted so: the drop gave nothing back.
+    #[test]
+    fn a_unit_taken_back_from_a_drop_is_the_budgets_when_it_goes() {
+        let dir = scratch("dropthenbudget");
+        let bytes = plain(unit_chunks() * CHUNK, 4);
+        envelope(&dir.join("e"), &bytes, 9);
+        let pager = Pager::new(u64::MAX);
+        pager.stop();
+        let p = sparse(&pager, &dir.join("e"), 9);
+        let h = pager.hold();
+        assert!(p.ensure(0, bytes.len()));
+        p.forget(0, bytes.len());
+        let (marked, _) = pager.mark_dropped();
+        assert_eq!(marked.len(), 1, "the drop's unit marked");
+        assert!(p.ensure(0, bytes.len()), "and taken back");
+        drop(h);
+        pager.give(&marked);
+        assert_eq!(pager.counts().evicted_units, 0, "the premise");
+        pager.set_budget(0);
+        while pager.held() > 0 {
+            assert!(pager.pass());
+        }
+        let c = pager.counts();
+        assert_eq!((c.evicted_units, c.dropped_units), (1, 0), "{c:?}");
+        assert_eq!((c.dropped_bytes, p.given_bytes()), (0, bytes.len() as u64));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// So is one the budget takes in the drop's own pass, after a reader
+    /// took it back from the drop.
+    #[test]
+    fn a_unit_taken_back_from_a_drop_is_the_budgets_in_the_same_pass() {
+        let dir = scratch("dropandbudget");
+        let bytes = plain(unit_chunks() * CHUNK, 4);
+        envelope(&dir.join("e"), &bytes, 9);
+        let pager = Pager::new(u64::MAX);
+        pager.stop();
+        let p = sparse(&pager, &dir.join("e"), 9);
+        let h = pager.hold();
+        assert!(p.ensure(0, bytes.len()));
+        p.forget(0, bytes.len());
+        let (mut marked, _) = pager.mark_dropped();
+        assert_eq!(marked.len(), 1, "the drop's unit marked");
+        assert!(p.ensure(0, bytes.len()), "and taken back");
+        drop(h);
+        marked.extend(pager.mark(1));
+        assert_eq!(marked.len(), 2, "and marked for the budget");
+        pager.give(&marked);
+        let c = pager.counts();
+        assert_eq!((c.evicted_units, c.dropped_units), (1, 0), "{c:?}");
+        assert_eq!((c.dropped_bytes, p.given_bytes()), (0, bytes.len() as u64));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A paged mapping and a mapped file over the same plaintext say alike
@@ -5246,6 +6085,69 @@ mod tests {
         assert_eq!(CHUNK, 4080);
     }
 
+    /// The pages the chunks `at` of `bytes` lie in, whole, bytes.
+    fn pages_under(bytes: &[u8], at: &[usize]) -> u64 {
+        let mut pages = std::collections::BTreeSet::new();
+        for c in at {
+            let end = ((c + 1) * CHUNK).min(bytes.len());
+            pages.extend((c * CHUNK..end).map(|b| b / page_size()));
+        }
+        (pages.len() * page_size()) as u64
+    }
+
+    /// The cache counts the pages its chunks lie in: one two chunks share
+    /// once, whichever comes first, in each unit by itself, and counted
+    /// again once the unit has gone and come back; a file taken whole by all
+    /// of its pages, the last a part of one.
+    #[test]
+    fn a_page_two_chunks_share_is_counted_once() {
+        let dir = scratch("shared-pages");
+        let n = unit_chunks();
+        let bytes = plain(2 * n * CHUNK + 5_000, 3);
+        envelope(&dir.join("e"), &bytes, 7);
+        let pager = Pager::new(u64::MAX);
+        let p = sparse(&pager, &dir.join("e"), 7);
+        let h = pager.hold();
+        let mut had = Vec::new();
+        for c in [70, 69, 71, 0, n - 1, n, n + 65, 2 * n + 1, 2 * n] {
+            assert!(p.ensure((c * CHUNK) as u64, 1));
+            had.push(c);
+            assert_eq!(pager.held(), pages_under(&bytes, &had), "after chunk {c}");
+        }
+        drop(h);
+        let of = |u: usize| -> Vec<usize> {
+            let here = had.iter().copied().filter(|c| c / n == u);
+            here.collect()
+        };
+        for u in 0..3 {
+            let held = pages_under(&bytes, &of(u));
+            assert_eq!(p.mark(u), held, "what the mark holds of unit {u}");
+            let before = pager.held();
+            assert_eq!(p.free(u), held, "what unit {u} gave back");
+            assert_eq!(pager.held(), before - held);
+        }
+        assert_eq!(pager.held(), 0);
+        let h = pager.hold();
+        assert!(p.ensure((70 * CHUNK) as u64, 1));
+        assert_eq!(pager.held(), pages_under(&bytes, &[70]), "come back");
+        drop((h, p));
+        assert_eq!(pager.held(), 0);
+
+        let mem = memfile().unwrap();
+        std::io::Write::write_all(&mut &mem, &bytes).unwrap();
+        mem.set_len(bytes.len().next_multiple_of(page_size()) as u64)
+            .unwrap();
+        let p = Paged::adopt(&pager, &mem, bytes.len() as u64, "a file").unwrap();
+        let whole = bytes.len().next_multiple_of(page_size()) as u64;
+        assert_eq!((pager.held(), pager.unbacked()), (whole, whole));
+        assert_eq!(p.held_bytes(), whole);
+        assert_eq!(p.unit_held(2), 2 * page_size() as u64, "the last unit");
+        drop(p);
+        assert_eq!((pager.held(), pager.unbacked()), (0, 0));
+        pager.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Every range reads as the plaintext does, a chunk is decrypted once,
     /// and nothing is present that was not asked for.
     #[test]
@@ -5277,7 +6179,11 @@ mod tests {
             6,
             "a chunk present is not decrypted again"
         );
-        assert_eq!(pager.held(), 5 * 4080 + (bytes.len() % 4080) as u64);
+        let last = bytes.len() / CHUNK;
+        assert_eq!(
+            pager.held(),
+            pages_under(&bytes, &[0, 1, 245, 246, 247, last])
+        );
         drop(p);
         assert_eq!(pager.held(), 0, "a file gone gives back what it held");
         pager.stop();
@@ -5982,7 +6888,8 @@ mod tests {
             // Let go before anything is asserted, so that a failure ends.
             p.pause_claim.store(0, Ordering::SeqCst);
             let (first, second) = (first.join().unwrap(), second.join().unwrap());
-            assert_eq!(given, CHUNK as u64, "the one chunk that was present");
+            let held = pages_under(&bytes, &[0]);
+            assert_eq!(given, held, "the pages of the one chunk present");
             assert_eq!(unit, LIVE);
             assert_eq!(claimed, BUSY, "the pass took a reader's claim from it");
             assert_eq!(first.as_deref(), Some(&bytes[CHUNK..CHUNK + 100]));
@@ -5990,8 +6897,86 @@ mod tests {
         });
         assert_eq!(pager.counts().fills, fills + 1, "one chunk, one fill");
         assert_eq!(p.present_chunks(), 1);
-        assert_eq!(pager.held(), CHUNK as u64);
+        assert_eq!(pager.held(), pages_under(&bytes, &[1]));
         drop(h);
+        drop(p);
+        pager.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A merge or a builder waits at its rest for a cache past its line only
+    /// where it has put something there since it last waited: one that read
+    /// nothing through the cache has nothing to wait for. While a commit
+    /// waits for it, its line and the readers' change places: it goes on
+    /// where the readers wait, and waits itself no sooner than they did.
+    #[test]
+    fn a_holder_waits_for_what_it_put_there_and_a_commit_puts_it_ahead() {
+        let dir = scratch("holders");
+        let bytes = plain(32 * 1024 * 1024, 7);
+        envelope(&dir.join("e"), &bytes, 35);
+        let unit = (unit_chunks() * CHUNK) as u64;
+        let pager = Pager::new(8 * unit);
+        let p = sparse(&pager, &dir.join("e"), 35);
+        // A hold that never rests, under which nothing is given back.
+        std::thread::scope(|scope| {
+            let (put, asked) = std::sync::mpsc::channel::<u64>();
+            let (done, filled) = std::sync::mpsc::channel();
+            let (pg, view) = (&pager, &p);
+            scope.spawn(move || {
+                let _h = pg.hold();
+                let mut c = 0;
+                for to in asked {
+                    while pg.held() < to {
+                        assert!(view.ensure((c * CHUNK) as u64, 1));
+                        c += 1;
+                    }
+                    done.send(()).unwrap();
+                }
+            });
+            let fill = |to: u64| {
+                put.send(to).unwrap();
+                filled.recv().unwrap();
+            };
+            let own = Cell::new(p.state.len());
+            let put_one = || {
+                own.set(own.get() - 1);
+                assert!(p.ensure((own.get() * CHUNK) as u64, 1));
+            };
+            let waits = || {
+                let c = pager.counts();
+                (c.breaths, c.behind)
+            };
+            let h = pager.hold();
+            fill(13 * unit);
+            assert!(pager.crowded() && !pager.swamped(), "premise: between");
+            h.rest();
+            assert_eq!(waits(), (0, 0), "a holder that put nothing there");
+            put_one();
+            h.rest();
+            h.rest();
+            assert_eq!(waits(), (1, 0), "one that did waits, and once");
+            let commit = pager.hurry();
+            put_one();
+            h.rest();
+            assert_eq!(waits(), (1, 0), "a holder a commit waits for");
+            assert!(pager.swamped(), "the readers' line where the holder's was");
+            pager.set_budget(8 * unit);
+            assert!(pager.swamped(), "and where the budget is drawn again");
+            fill(15 * unit);
+            put_one();
+            h.rest();
+            assert_eq!(waits(), (2, 1), "past the readers' own line");
+            drop(commit);
+            pager.set_budget(10 * unit);
+            assert!(pager.crowded() && !pager.swamped(), "the lines as before");
+            // As though it had worked for as long as it just waited.
+            BREATHED.set(None);
+            put_one();
+            h.rest();
+            assert_eq!(waits(), (3, 1), "a holder nobody waits for");
+            drop(h);
+            drop(put);
+        });
         drop(p);
         pager.stop();
         let _ = std::fs::remove_dir_all(&dir);
@@ -6065,15 +7050,16 @@ mod tests {
         // Asserted before anything reads the chunk or marks its unit, either
         // of which would wait for ever for a chunk left `BUSY`.
         assert_eq!(p.state[1].load(Ordering::SeqCst), EMPTY);
-        assert_eq!((p.present_chunks(), pager.held()), (1, CHUNK as u64));
+        assert_eq!(p.present_chunks(), 1);
+        assert_eq!(pager.held(), pages_under(&bytes, &[0]));
         assert!(pager.check().is_ok(), "a panic is no damage");
         assert_eq!(
             read(&p, CHUNK as u64, 100).as_deref(),
             Some(&bytes[CHUNK..CHUNK + 100])
         );
-        assert_eq!(pager.held(), 2 * CHUNK as u64);
+        assert_eq!(pager.held(), pages_under(&bytes, &[0, 1]));
         wait_for("the unit marked", || p.mark(0) > 0);
-        assert_eq!(p.free(0), 2 * CHUNK as u64);
+        assert_eq!(p.free(0), pages_under(&bytes, &[0, 1]));
         drop(h);
         drop(p);
         pager.stop();

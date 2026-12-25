@@ -403,6 +403,8 @@ fn a_stride_life(name: &str) {
         scan_block_cache: false,
         seal_bytes: 1 << 20,
         partition_bytes: Some(256 << 10),
+        // Room for them, whatever the machine has free.
+        memory_budget: Some(common::ROOM),
         // Its stride files by their names, as `a_zpages_life`'s.
         ..common::files(common::machine_options())
     };

@@ -994,6 +994,7 @@ fn a_shared_index_has_the_slots_it_was_asked_for_and_fills_at_half() {
 /// each may load the other's head unwritten and stop, the length one
 /// short with both written, and the next round's inserts carry it on,
 /// so it is read at every round's end.
+///
 /// The rounds of `rounds` whose length was short at their end, the
 /// writers' `advance_shared` fenced or bare (`ADVANCE_BARE`).
 fn advance_rounds(rounds: u64, bare: bool) -> u64 {
@@ -2963,4 +2964,96 @@ fn a_wait_at_a_stripe_at_its_threads_end_goes_on() {
     .join()
     .unwrap();
     assert_eq!(*said.lock().unwrap(), Some((true, true)));
+}
+
+/// A key asked for whose tag is a shorter key's, the shorter one's record the
+/// last of its block: a lookup of the longer reads no further than the record
+/// goes, and finds none of its own.
+///
+/// The longer key is of four thousand bytes, past the block's end from where
+/// the record stands, and its tag is the shorter's by a search over both.
+#[test]
+fn a_long_key_of_a_short_records_tag_is_asked_for_at_a_blocks_end() {
+    use crate::db::{Db, Options, SyncPolicy, Upkeep};
+    let d = std::env::temp_dir().join(format!("supdb-next-long-tag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = Db::create(
+        &d,
+        Options {
+            sync: SyncPolicy::Explicit,
+            held_frames: false,
+            shared_writers: true,
+            shared_table_bytes: 64 << 20,
+            scan_block_cache: false,
+            direct_ingest: false,
+            upkeep: Upkeep::Inline,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let r = db.writer().unwrap();
+    let tag = |k: &[u8]| (r.mem().hash(k) >> 32) as u32;
+    let long_key = |i: u32| {
+        let mut k = vec![b'x'; 4000];
+        k[..4].copy_from_slice(&i.to_le_bytes());
+        k
+    };
+    let longs: std::collections::HashMap<u32, u32> =
+        (0..20_000).map(|i| (tag(&long_key(i)), i)).collect();
+    let (short, long) = (0u64..)
+        .map(u64::to_le_bytes)
+        .find_map(|k| longs.get(&tag(&k)).map(|&i| (k, long_key(i))))
+        .unwrap();
+    let block = r.mem().vals.block_len();
+    let left = || {
+        let (at, end) = r.shared_local.borrow().vals;
+        (end % block == 0).then(|| end - at)
+    };
+    for n in 0.. {
+        assert!(r
+            .put(format!("filler{n:010}").as_bytes(), &[7; 40])
+            .unwrap());
+        if left().is_some_and(|l| (200..2000).contains(&l)) {
+            break;
+        }
+    }
+    assert!(r.put(&short, b"short").unwrap());
+    assert!(
+        left().is_some_and(|l| l < 2000),
+        "premise: the block's last"
+    );
+    assert_eq!(tag(&short), tag(&long), "premise: one tag");
+    let value = |k: &[u8]| {
+        let mut got = Vec::new();
+        r.read_all(k, |v| got.push(v.to_vec())).unwrap();
+        got
+    };
+    assert_eq!(value(&long), Vec::<Vec<u8>>::new(), "a read");
+    assert!(r.put(&long, b"long").unwrap(), "a put");
+    assert_eq!(value(&long), [b"long".to_vec()]);
+    assert_eq!(value(&short), [b"short".to_vec()]);
+    drop(r);
+    drop(db);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A record's lock word counts its overwrites and goes round at its end: the
+/// overwrite there lands, and the key is read and overwritten after it.
+#[test]
+fn a_lock_word_at_its_end_goes_round() {
+    let m = rewriting(1 << 20);
+    let mut l = TableLocal::default();
+    let k = key(1);
+    let h = m.hash(&k);
+    assert!(m
+        .write_shared(&mut l, None, h, &k, SharedWrite::Put(b"a"))
+        .unwrap());
+    let (r, p) = m.lean_find(h, &k, true).unwrap().unwrap();
+    let word = m.lean_words(r, p).0;
+    word.store(u32::MAX - 1, Relaxed);
+    for (v, after) in [(b"b", 0), (b"c", 2)] {
+        assert_eq!(m.lean_overwrite(&mut l, h, &k, v, None), LeanWrite::Done);
+        assert_eq!(word.load(Relaxed), after, "even, and the next");
+        assert_eq!(copied(&m, &k), Some((vec![v.to_vec()], true)));
+    }
 }

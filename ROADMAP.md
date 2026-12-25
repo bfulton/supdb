@@ -54,7 +54,7 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   holds and not with the store.
 - **The wait for the device at the reopening of a store that synced nothing.**
   An open after a process's death writes what that process left of its log to the
-  device, waits, and reads it back before it answers (`vault::from_device`). A
+  device, reads it back (`vault::drop_pages`) and syncs it before it answers. A
   store killed with nothing synced so reopens slower than it must. Sealing the
   replayed table as the open ends, and resting nothing on the log until that
   seal's slot lands, would take the wait out. What it has to keep: a commit an
@@ -74,6 +74,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   the page cache, with a power cut at each step between the open and the slot,
   and a changed bit in a synced commit's record refused after a life that synced
   nothing.
+- **The log read back at the reopening of a store that synced.** Under
+  `SyncPolicy::Always` an open after a process's death writes back, drops and
+  reads again a log that process had synced (`vault::from_device`): nothing tells
+  the open so, and a cached page may hide a writeback that failed. Done when
+  `supdb:recover` at 10,000 and 30,000 keys, in both orders, reads no slower than
+  an open that takes the log from the page cache, with every refused writeback of
+  `tests/power.rs` still found by the open.
 - **The forms stood down through point operations.** On one thread FASTER leads
   mixes A and F with adjacent hot keys and scrambled mix D at every size in
   memory, and the smaller sizes of most others, because the scans' forms are
@@ -497,6 +504,14 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   room left for tables is computed from two maxima that only rise
   (`room_step`, `Room::copy_most`), so one early peak slows the whole run.
   Done when ten runs of ten read the fast pace and none is killed.
+- **A kill beside a rewrite, with no owner.** Under a 256 MiB bound one run in
+  twenty-eight of three million keys is killed in `beside-rewrite`, the group's
+  anonymous memory going from 83 to 252 MB in 0.58 s (`sh bench/scripts/ooc.sh
+  268435456 --arms supdb --top 3000000 --bottom 3000000 --reps 1` at
+  `bfec7abd5`). No segment writer held records or blocks there, and the pass
+  alone is not killed. Candidates: the tables standing frozen; the cached blocks
+  an upkeep pass copies under a reader's pin. Done when the owner is named by
+  count and fifty runs in a row end.
 - **A commit's sync that waits most of a second in the ten-percent burst under a
   bound.** The writer waits in one `fdatasync` for a seal's writeback in some
   passes of a store of ten million keys. Done when its rate is resolved and
@@ -578,24 +593,17 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 
 ### Correctness and durability
 
-- **A run's batch that cannot be taken back, kept in its own words.** Where a
-  refused commit's batch cannot be cut out of the open run, the store keeps the
-  failure under the log's words, though no sync of a log failed. Done when it
-  says that a write could not be put back, as [`docs/rust.md`](docs/rust.md)
-  names the case, and a test reads the words.
 - **One walk of the log at an open over a run.** An open with a run of ordered
-  ingest beside a log that names past the slot walks the log three times. Done
-  when it walks it once before the replay, counted, and reads no slower than
-  the same log with no run.
-- **A failed sync of a store in one file's table is looked at again.** After it
-  fails, the segment work does not ask again until something new syncs, so a
-  form file stays unlisted and is rebuilt at the next open. Done when another
-  sync follows within `ONE_RIDE_WAIT`, held by a test.
+  ingest beside a log walks the log three times: to decide which runs are the
+  store's, to place them, and to replay. Beside a noted range alone, or with
+  something to remove and no run, it walks it twice. Done when it walks it once
+  before the replay, counted, and reads no slower than the same log with no run.
 - **What a guard does not cover.** The writer's failed directory barrier is
   made good by guards ([Crashes](docs/design.md#crashes)). The segment work's
-  own, a seal's landing and the rename's publish, stops the seal queue instead,
-  and the store takes no write until it is reopened. Done when those are
-  guarded too, with a test at each crash window.
+  own, a seal's landing and the rename's publish, stops the seal queue instead
+  and leaves `dir-lost`: every write stays durable, and the store takes none
+  until it is reopened. Done when those names are guarded too, a cipher's
+  envelopes and a promotion's renames included, with a test at each crash window.
 - **A one-file build's reads bounded to its own extent.** In the one data file
   the kernel reads past a build's own extent into the next file, so its form
   file is checked page by page instead of trusted. Done when every read a build
@@ -609,14 +617,15 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **No key or value can panic or stall the store, as a contract.** Done when
   the crate docs promise it and the fuzz draws from the whole of the key and
   value space under it.
+- **An open on a full disk can refuse for room that files of nobody's hold.** Temp
+  names go before an open's first step that needs room. A log file kept as a
+  spare goes only once both manifest slots stand, and segments no manifest names
+  only once the named ones check out, so an earlier step can be refused for the
+  room these hold. Done when an open refused for room has first removed every
+  such file no earlier step rests on, or names those it left.
 - **An open past one damaged segment.** One segment whose key section fails its
   checksum refuses the whole store. Done when an open sets a segment aside on
   the caller's word and names what it leaves out, held by a test.
-- **A `Dirty` read under way while the writer leaves a run may miss staged keys.**
-  The run is cut to its last commit in place, so a read or a scan of another
-  thread, begun before the cut, does not see the staged keys it had not come to.
-  Done when the run is frozen at a length of its own beside its table's, with
-  that bound counted on every read of a frozen run.
 - **The log's last page without its first sector.** A log whose last page lost
   its first sector, with nothing written after it, opens without the commits of
   that page. Every earlier page is named by a later one, so the same damage there
@@ -668,6 +677,28 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   in one process share the room in equal parts, which no test holds, and a
   caller whose own memory grows is unpriced. Done when both are tested under a
   bound with nothing killed.
+- **A chunk of plaintext on a page of its own.** The cache counts whole pages, and
+  a chunk of 4,080 bytes laid end to end with the next takes two, so a cache
+  smaller than what is read holds about half the chunks its size suggests: at 64
+  MiB under a store of 562 MB, counting the pages took random point reads from
+  167,000 to 149,000 a second (medians of five alternated runs of `cargo run
+  --release --features cipher --example cipher_store -- 2500000 64` at
+  `d426a23f7` and `be772d29e`, one sitting). Plaintext is lent as one range
+  across chunks, so a page a chunk changes what a read is lent. Done when it is
+  paired against the layout as it is, on scattered reads and on runs that cross
+  chunks, and the better is kept.
+- **A cache's fill where the kernel has no page to give.** A fill writes into a
+  page of a memory file the kernel has yet to give, so under strict overcommit
+  the process gets a `SIGBUS` and not an error. Asking first
+  (`MADV_POPULATE_WRITE`) answers an error, at a price a fill that no row has.
+  Done when the read answers an error there, and a miss's price is read with the
+  ask in.
+- **A long run read through a source that copies.** Such a reader keeps the block
+  it last fetched, but not past a run of more than 1 MiB (`SCRATCH_KEEPS`), so a
+  compressed block of several such runs is fetched and decoded whole for each.
+  Done when a read or a walk fetches each block's bytes once, held by a test over
+  a source that counts what it is asked for, and a thread keeps no such buffer
+  once it is done.
 - **The heads' copy under a cipher.** `Options::heads_owned` makes no copy under
   a cipher, so every seek reads the ordered index's heads through the cache.
   Done when the copy is made by the piece and priced under a bound.
@@ -813,6 +844,14 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   shuffled load of 100 GiB is banked beside RocksDB's, with the sizes of the
   table and the log and the bytes written, and the growth is bounded or stated
   as a price.
+- **A piece cut at fences that have moved waits for the next seal.** A landing
+  does not plan its merge, which wrote more through a shuffled load. Done when a
+  store at rest merges it and a load writes the bytes it writes now.
+- **A large run's three copies.** A run larger than a block stands three times
+  while it is encoded: as the values were given, as the run, and in its block. A
+  run made straight into its block would hold one fewer, and touches every key
+  whose values have one width. Done when that is counted (`sh scripts/cost.sh`)
+  and either written or found dearer.
 - **The forms in the store's own memory.** Forms live in the host's allocator. A
   heap of the store's own, on no branch now (`src/db/formheap.rs` at the commit
   `git fetch origin f0fdefdef3f239d2a6405aa28e818170d00f3427` gets), met the bar
@@ -855,6 +894,20 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   have a small part of it and merge most blocks. Done when a handle's part
   follows who scans, and a suite cell with idle handles beside scanning ones
   reads no worse than each handle with a budget of its own.
+- **The wakes of a segment's helper.** The thread behind a segment's writer is
+  woken at every landing (`AlignedWriter::landed`), and in the suite's `multi`
+  pass at 300,000 values 17 to 29 of about 600 wakes find work. With a wake
+  only where `HelperShared::owes` says yes, as behind a run that gives its
+  blocks up, the ordered load of 300,000 keys was 2.6 to 10.4% faster on eight
+  machines, and `multi`'s appends, eight values a key, were 1.4 to 4.1% slower
+  in nine readings of twelve. The syncs, writeback asks and landings of that
+  pass are the same either way, so the cause is not known, and a duet's two
+  sides share one CPU, whose turns the wakes move as well. That one test in
+  `landed` is the whole change, read by the workflow `pair.yml` with `duets` of
+  `supdb:load:300000 supdb:multi:300000` and the commit before the change as
+  `base`. Next is the same pair one process at a time on GitHub's machines,
+  which tells a loss of the engine's from one of the duet's. Done when the
+  empty wakes are gone with the appends level, or what they buy is named.
 
 ### Performance past memory
 
@@ -863,6 +916,19 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   mappings a partition at its peak, twelve under a cipher, against two and four
   at rest. Done when merges land in groups, and a flush holds what rests and a
   constant, with a test that counts them.
+- **A store thinned evenly by deletes keeps its partitions.** A landing joins
+  small neighbours (`Maint::join_ranges`), and those left between 128 KiB and an
+  eighth of a partition stay, each a file and a mapping. Done when their number
+  follows the bytes held, with the writes the joins cost counted.
+- **The commit that syncs under `SyncPolicy::EveryN` syncs every log file since
+  the last sync, one after another.** `Db::sync_wal` pays for the directory, each
+  file a rotation closed unsynced (`Db::loose_wals`) and the live one inside one
+  commit, some of them files a landed seal has already retired. Two levers: a
+  closed file's writeback started as the file closes, and a retired file
+  (`Shared::covered_retired`) passed over at its turn. Done when a load under
+  `EveryN` on a device slow for each request reads its longest commit with each
+  lever and without, and what helps is in, with a power cut at each step of the
+  changed sync.
 - **One mapping a segment.** A segment's ordered index is a file and a mapping
   of its own, so a store meets the kernel's limit on mappings at half the
   segments it could hold. Done when a segment and its index take one mapping, or
@@ -910,6 +976,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **A budget read where the load ends.** The purchase reads the budget with the
   process at its smallest. Done when it counts what the engine's structures are
   set to hold.
+- **An ordered index in memory counted against the budget.** An open with no room
+  to write an index keeps it in memory, about 8 bytes a key, as long as the
+  segment lives, and no line of the store's memory counts it. Done when the
+  budget and the census have it by owner.
 - **The trim under a bound.** Done when `forms_to_fit`'s trim is priced under a
   bound and made the default there, or refuted.
 - **The block cache given back under pressure.** Two targets, as bytes or a
@@ -1115,15 +1185,8 @@ Work on what holds the engine, not on the engine itself.
   directory sync, a full shared table's seal behind a stopped queue, a second
   failure of the publish at a merge's start, or a merge's sync of its outputs'
   names. Done when each is fixed or failed.
-- **The read-only parsers fuzzed behind a valid checksum.** The key section is
-  forged under recomputed checksums (`tests/forged.rs`). Still to forge: the
-  block table, a block's chunks, the superblock's slots, a form file, and all
-  of it through the wasm ABI. Done when each is, with a known-red run, and the
-  long ranges run under AddressSanitizer.
-- **Formal checks beyond the loom models.** Models for the upkeep's lend and for
-  the cipher cache's unit states, which only forced orders hold today. Done when
-  a loom model holds the upkeep word's hand-over; Kani harnesses hold that no
-  decode panics or reads out of range and no flipped byte is an answer; and a
+- **Formal checks beyond the loom models.** Done when Kani harnesses hold that no
+  decode panics or reads out of range and no flipped byte is an answer, and a
   model of the commit, the seal and the manifest runs over the kernel's crash
   states. Each fails on a planted defect. They stand in the order of their cost.
 - **A cover job every change runs.** The `cover` group runs by hand, since three
@@ -1180,8 +1243,7 @@ Work on what holds the engine, not on the engine itself.
   in safe code; nine invariants are held by `debug_assert!` alone. Done when
   the first wraps, the second take an `unsafe fn` or a `Box`, and the third
   are asserts off the hot path or say what holds them.
-- **Structures nothing fills, and a field nothing reads.** Nothing fills
-  `Seg.ranks` and `BlockTable.dense`, and their readers stand;
-  `SegmentWriter::last_value` is set and never read. Done when each is out.
+- **Structures nothing fills.** Nothing fills `Seg.ranks` and `BlockTable.dense`,
+  and their readers stand. Done when each is out.
 - **`SegmentOptions::compact_records`, in or out.** Done when the option is out,
   or a test reads a segment that holds both kinds of record.

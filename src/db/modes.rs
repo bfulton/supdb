@@ -7,8 +7,8 @@ use super::*;
 /// is WRITTEN at the commit, to the WAL or, for a run of ordered ingest, to
 /// the run's own file, so a process's death takes nothing a commit
 /// returned for, and the policy decides only the barrier; `Explicit` is the
-/// one policy that writes nothing at a commit. `EveryN(n)` bounds loss at n
-/// batches: on a crash, replay stops at the first frame that is torn or
+/// one policy that writes nothing at a commit. `EveryN(n)` bounds loss at
+/// n - 1 batches: on a crash, replay stops at the first frame that is torn or
 /// missing and the sequence-gap check refuses anything past a hole, so an
 /// unsynced tail is lost whole and never served in part. A run's records
 /// stand in the same sequence as the frames, and the open takes a run only
@@ -19,12 +19,11 @@ use super::*;
 /// `EveryN` spends fewer syncs a record, for a device whose syncs bound a
 /// writer.
 ///
-/// Under `Always` an open returns with what it replayed durable. Under
-/// `EveryN` and `Explicit` the frames it replays count as unsynced, since a
-/// process kill leaves them in the page cache alone: the next sync the
-/// policy makes of the log, a `sync`, a `flush`, the durable landing of
-/// the seal they go to, or the first sync the policy makes of an ordered
-/// run's file, which syncs the log first, makes them durable.
+/// What an open replays is durable once the open returns, under every
+/// policy: a process's death leaves the newest frames in the page cache
+/// alone, so the open syncs each log file it replayed a commit from, and
+/// the directory, and fails where one of those syncs does. It takes the
+/// time of writing out what of the log no sync had covered.
 ///
 /// A commit that answers `Err` has committed none of its batch and left
 /// none of it staged (`Db::commit`). A write of the log the device refuses
@@ -61,9 +60,9 @@ use super::*;
 /// hold of it. A run's commit writes its batch to the file whatever the
 /// policy; a commit the policy syncs -- every one under `Always`, the due
 /// one under `EveryN` -- syncs whatever was written before the run and
-/// left unsynced first (frames of tables frozen before it or replayed by
-/// the open, a file a rotation left loose, a run that closed with commits
-/// no sync covered) and then the run's file; and a `sync` does the same,
+/// left unsynced first (frames of tables frozen before it, a file a
+/// rotation left loose, a run that closed with commits no sync covered)
+/// and then the run's file; and a `sync` does the same,
 /// whatever the policy. A run in the clear closed under `EveryN` -- by
 /// any write the run cannot take (an `append` of a key at or below its
 /// greatest, of an empty key or one longer than `u16::MAX` bytes, or of a
@@ -71,7 +70,8 @@ use super::*;
 /// any `delete`), or by a seal
 /// (`Db::seal`, or the one a commit makes at the seal threshold) -- with
 /// commits no sync covered is synced by the next sync, before the log,
-/// whether or not its seal has landed. The run's file reaches the device
+/// whether or not its seal has landed, unless a manifest covers it by
+/// then. The run's file reaches the device
 /// by other ways as well: the thread behind the run's writer fdatasyncs
 /// it once the file is `SegmentOptions::sync_ahead` long. On Linux, where the
 /// policy leaves commits unsynced, it also waits for the writeback of what is
@@ -143,17 +143,11 @@ use super::*;
 /// answers it makes the step again, before anything is logged past the run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncPolicy {
-    /// One fdatasync per commit. Durable per batch, LMDB's boundary. An
-    /// open returns with what it replayed durable: it syncs each log file
-    /// it replayed a commit from, and the directory, before it returns.
+    /// One fdatasync per commit. Durable per batch, LMDB's boundary.
     Always,
     /// One sync per `n` commits, of everything committed so far, and
-    /// always at `sync`, flush and close. What an open replayed after a
-    /// process's death is promised by the next of those, as a commit is:
-    /// the open counts the commits it replayed from files of the log it
-    /// did not sync, so the loss stays bounded at `n` batches whichever
-    /// life wrote them, and the first sync after such an open can come
-    /// sooner than `n` commits. An `n` of zero is refused at the create and
+    /// always at `sync`, flush and close. An open counts from zero: what it
+    /// replayed is durable. An `n` of zero is refused at the create and
     /// the open (`ErrorKind::Unsupported`).
     EveryN(u32),
     /// Nothing at a commit: the commit's frames stay in the process, and
@@ -163,9 +157,7 @@ pub enum SyncPolicy {
     /// takes at most the commits since the last of those, the newest
     /// first and each whole, never in part, so what reopens is a prefix
     /// of what was committed: what FASTER promises between two
-    /// checkpoints, for the caller who would otherwise pick it. What an
-    /// open replayed after a process's death is promised by the next
-    /// `sync`, `flush` or close, as a commit is.
+    /// checkpoints, for the caller who would otherwise pick it.
     ///
     /// The frames the log holds (`Options::wal_hold_bytes` of them at
     /// most) are written to its file by a `sync`, which syncs them, and
@@ -300,6 +292,8 @@ pub(super) fn low_background(low: bool, class: &AtomicU64, level: &AtomicU64) {
 // The door (tests/data/door.txt): not a file: a thread's I/O class.
 #[allow(clippy::disallowed_methods)]
 pub(super) fn io_priority_class() -> (u64, u64) {
+    // SAFETY: a call with two integers, which reads and writes no memory of
+    // ours.
     #[cfg(target_os = "linux")]
     unsafe {
         let v = libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_int, 0 as libc::c_int);
