@@ -1376,7 +1376,7 @@ pub struct Options {
     /// cache, and a block's copy stands in for its records for every scan:
     /// at three million keys under 1 GiB the lag sweep's full rewrite bound
     /// the budget twenty to sixty megabytes short of a copy for every block,
-    /// the fill and its conversions stop for good at a bind, and the pass
+    /// the fill and its conversions stop while it is bound, and the pass
     /// after it walked a quarter of its blocks as sparse forms over records
     /// the bound had pushed out, 410-520 ms where the arm with no budget
     /// read it in 30 and LMDB in 23-35. A point read needs the records a
