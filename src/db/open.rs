@@ -1903,9 +1903,10 @@ impl Db {
         // A run whose records a segment holds is removed below, and where the
         // system refuses hard links that segment is a copy of it: it counts
         // among what goes. One the open takes does not: its file stays until
-        // its piece is durable, so under `KeyCheck::AtFirstRead` the key
-        // sections are left to their first read, and a refusal that an
-        // ordered index's making comes to stands behind the run's taking.
+        // its piece is durable, so the key sections this open does not verify
+        // stay so here, left to their first read under `KeyCheck::AtFirstRead`
+        // and to none under `Never`, and a refusal that an ordered index's
+        // making comes to stands behind the run's taking under both.
         let mut run_files = Vec::new();
         for name in &listed {
             let Some(id) = Db::run_id(name) else {
