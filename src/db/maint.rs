@@ -721,9 +721,10 @@ impl Maint {
         let names = front.readable.get().cloned().unwrap_or_default();
         let facts = front.readable.facts.get().cloned().unwrap_or_default();
         let table = front.table.clone();
+        let wal = front.wal.clone();
         let t = std::time::Instant::now();
         self.shared.drain_steps.stamp(8);
-        match self.land_readable(&names, &facts, &table, defer_dir) {
+        match self.land_readable(&names, &facts, &table, &wal, defer_dir) {
             Ok(owed) => {
                 self.shared.drain_steps.stamp(9);
                 if let Some(s) = self.sealing.front_mut() {
@@ -1505,7 +1506,7 @@ impl Maint {
         };
         if !landed {
             let facts = readable.facts.get().cloned().unwrap_or_default();
-            if let Err(e) = self.land_readable(&names, &facts, &table, false) {
+            if let Err(e) = self.land_readable(&names, &facts, &table, &wal, false) {
                 self.stop_seals(&e);
                 self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
                 return Err(e);
@@ -1560,12 +1561,13 @@ impl Maint {
     /// Then the pieces ranked. The sequence the segments cover is taken
     /// here, since from here on they are live and the next manifest,
     /// whichever landing writes it, names them; the manifest itself waits
-    /// for phase D.
+    /// for phase D. `wal` is the log files the seal retires.
     pub(super) fn land_readable(
         &mut self,
         names: &[String],
         facts: &[Option<(BlockedBloom, Tombs)>],
         table: &std::sync::Arc<MemTable>,
+        wal: &[PathBuf],
         defer_dir: bool,
     ) -> Result<bool> {
         if self.shared.fail_landing.swap(false, AtomicOrdering::AcqRel) {
@@ -1605,6 +1607,13 @@ impl Maint {
                 self.slot_sync_due.is_none(),
                 "a pending landing over a slot owed its fdatasync"
             );
+            // An open passes this slot over for the one before it where a
+            // name it holds pending reads back torn, so the log file that
+            // one needs stands past this landing, and those after it. This
+            // one is taken where they read back whole, and needs none of
+            // the seal's own log files then.
+            let falls_back_to = self.needs_log;
+            self.slot_needs_log(wal, covered);
             let (slot, _) = self.write_slot(to, covered, &live, names)?;
             if self.sync_helper.is_none() {
                 let dir = self
@@ -1622,7 +1631,7 @@ impl Maint {
             // A helper that cannot take the job has written nothing: the
             // seal's step fails, which its caller keeps (`stop_seals`).
             helper.start(slot, fail, self.shared.life.job())?;
-            Some(to)
+            Some((to, falls_back_to))
         } else {
             None
         };
@@ -1698,7 +1707,7 @@ impl Maint {
         for name in names {
             self.covered_seq = self.covered_seq.max(Db::name_end_seq(name).unwrap_or(0));
         }
-        if let Some(to) = pending_sync {
+        if let Some((to, falls_back_to)) = pending_sync {
             // The pending slot and the directory's entries durable: the
             // durable landing writes nothing. The slot names the seal before
             // this one durable too, so what that seal's landing deferred
@@ -1718,7 +1727,7 @@ impl Maint {
             // what is covered whichever the open takes is what stood
             // before this landing.
             self.note_covered(covered_before);
-            self.retire_covered(covered_before);
+            self.retire_covered(covered_before, falls_back_to);
             SealCounts::add(
                 &self.shared.seal_counts.publish_ns,
                 tp.elapsed().as_nanos() as u64,
@@ -1931,7 +1940,7 @@ impl Maint {
             }));
         self.retiring_tmps.extend(tmp);
         if (!self.pending_on() || self.pending.is_empty()) && self.slot_sync_due.is_none() {
-            self.retire_covered(self.covered_seq);
+            self.retire_covered(self.covered_seq, self.needs_log);
         }
         SealCounts::add(
             &self.shared.seal_counts.seal_ns,
@@ -1945,12 +1954,14 @@ impl Maint {
     /// is the sequence the slot on the device covers with segments that are
     /// on the device too: a file the open left whose records end past it
     /// (`RetiringWal::end`) is their one copy still, and waits for a later
-    /// landing.
-    pub(super) fn retire_covered(&mut self, covered: u64) {
+    /// landing. `needed` is the log file that slot needs (`needs_log`), which
+    /// waits as well, whatever it holds: the open that takes the slot refuses
+    /// a store without it (`Db::log_refusal`).
+    pub(super) fn retire_covered(&mut self, covered: u64, needed: u64) {
         let _io = self.r.unlend();
         let (gone, waits): (Vec<_>, Vec<_>) = std::mem::take(&mut self.retiring_wals)
             .into_iter()
-            .partition(|w| w.end <= covered);
+            .partition(|w| w.end <= covered && Db::wal_id_of(&w.path).is_none_or(|id| id < needed));
         self.retiring_wals = waits;
         for RetiringWal {
             path: old, found, ..
@@ -3268,7 +3279,7 @@ impl Maint {
             self.slot.landed(slot);
             self.slot_unsynced = false;
             self.slot_synced(slot, self.manifest_seq);
-            self.retire_covered(covered);
+            self.retire_covered(covered, self.needs_log);
         }
         Ok(())
     }
@@ -3600,7 +3611,7 @@ impl Maint {
             // Every name durable now, on the device: what waited for
             // it retires.
             self.pending.clear();
-            self.retire_covered(self.covered_seq);
+            self.retire_covered(self.covered_seq, self.needs_log);
         }
         Ok(())
     }

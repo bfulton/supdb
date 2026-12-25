@@ -3182,6 +3182,98 @@ fn a_run_noted_by_an_open_cut_short_brings_no_deleted_key_back() {
 
 // -- a reopen that writes, under a cipher ----------------------------------
 
+/// A power cut between a seal's readable landing and its files' sync, every
+/// commit promised (`SyncPolicy::Always`). Under `Options::manifest_pending`
+/// the slot of that landing names the files before their sync, and the open
+/// passes it over for the slot before it, whose log must stand: past the
+/// third seal of one life, where the slot before names the second's files
+/// pending and they read back whole; and past the first seal of a life whose
+/// open found a log file the slot covers whole, and began the next behind its
+/// torn tail. Beside the shape whose slot waits for the sync.
+#[test]
+fn a_cut_before_a_seals_sync_falls_back_to_a_slot_whose_log_stands() {
+    for (pending, reopened) in [(false, false), (false, true), (true, false), (true, true)] {
+        let tag = format!("pending {pending}, reopened {reopened}");
+        let d = scratch(&format!("pow-pending-{pending}-{reopened}"));
+        let s = cutfs::watch(&[&d]);
+        let opts = Options {
+            manifest_pending: pending,
+            direct_ingest: false,
+            seal_bytes: 8 << 10,
+            l0_trigger: 1 << 20,
+            // A store of files: the pending shape is refused in one file.
+            ..common::files(base())
+        };
+        let value = |i: usize| vec![b'a' + (i % 26) as u8; 500];
+        let mut n = 0;
+        // Commits until the log goes to its next file, and their seal.
+        let mut sealed = |db: &mut Db| {
+            let had = db.seal_waits().wal_rotations;
+            while db.seal_waits().wal_rotations == had {
+                assert!(n < 1_000, "{tag}: premise: the log rotates");
+                db.put(format!("k{n:04}").as_bytes(), &value(n));
+                db.commit().unwrap();
+                n += 1;
+            }
+            let pieces = db.levels().1;
+            db.seal().unwrap();
+            wait_for_with(
+                || db.levels().1 > pieces,
+                || "the seal's readable landing".to_string(),
+            );
+            n
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for _ in 0..2 {
+            sealed(&mut db);
+            wait_for_with(|| !db.in_flight().0, || "the seal's landing".to_string());
+        }
+        if reopened {
+            db.flush().unwrap();
+            db.settle().unwrap();
+            db.crash();
+            // A write the kill cut short, so that the next life begins a file.
+            let last = names(&d).into_iter().rfind(|n| n.starts_with("wal-"));
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(d.join(last.expect("a log file")))
+                .unwrap();
+            std::io::Write::write_all(&mut f, &[0x5a; 100]).unwrap();
+            db = Db::open(&d, opts.clone()).unwrap();
+        }
+        db.hold_seal_durable(true);
+        let slots = db.seal_waits().publishes;
+        let n = sealed(&mut db);
+        // The end of the store's thread's turn, whose last step retires.
+        drop(db.pause_segment_work());
+        assert_eq!(
+            db.seal_waits().publishes - slots,
+            u64::from(pending),
+            "{tag}: premise: a slot names the seal before its sync"
+        );
+        // The file system's own commit of the directory, which comes in time.
+        sync_dir(&d);
+        s.cut_now();
+        db.hold_seal_durable(false);
+        drop(db);
+        s.restore(Mode::Drop);
+        let torn =
+            |n: &String| n.ends_with(".sup") && std::fs::metadata(d.join(n)).unwrap().len() == 0;
+        assert_eq!(
+            names(&d).iter().filter(|n| torn(n)).count(),
+            1,
+            "{tag}: premise: the seal's file is on the device by name alone"
+        );
+        let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        for i in 0..n {
+            let k = format!("k{i:04}");
+            assert_eq!(read_vec(&db, k.as_bytes()), [value(i)], "{tag}: {k}");
+        }
+        drop((db, s));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Every file of `d` with its bytes, by name.
 fn files_of(d: &Path) -> Vec<(String, Vec<u8>)> {
     names(d)
