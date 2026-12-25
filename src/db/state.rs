@@ -2726,6 +2726,14 @@ pub(super) const TAKEN_HOLD: u8 = 1;
 #[cfg(feature = "testing")]
 pub(super) const TAKEN_HOLDING: u8 = 2;
 
+#[cfg(test)]
+thread_local! {
+    /// Run once between the two counts `RetireList::waiting` takes, on the
+    /// thread that set it.
+    pub(super) static BETWEEN_COUNTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(feature = "testing")]
 thread_local! {
     /// Whether this thread is a store's upkeep thread, the one whose
@@ -3193,8 +3201,14 @@ impl<T> RetireList<T> {
 
     /// The bytes of what waits in the list: what a sweep handed over waits
     /// for no pin, and is in `bytes` until the trim thread has freed it.
-    fn waiting(&self) -> usize {
+    /// That is read first: freed between the two, it is in neither, and the
+    /// other way round it would be counted as a pin's.
+    pub(super) fn waiting(&self) -> usize {
         let given = self.given_bytes.load(AtomicOrdering::Relaxed);
+        #[cfg(test)]
+        if let Some(f) = BETWEEN_COUNTS.with(|f| f.borrow_mut().take()) {
+            f();
+        }
         (self.bytes.load(AtomicOrdering::Relaxed)).saturating_sub(given)
     }
 

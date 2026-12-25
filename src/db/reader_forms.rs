@@ -2232,7 +2232,7 @@ impl Reader {
             .bytes
             .load(AtomicOrdering::Relaxed);
         let over = self.shared.own().forms_over.load(AtomicOrdering::Relaxed);
-        retired + over > most && self.pins_hold_past(most, retired, over)
+        retired + over > most && self.pins_hold_past(most, over)
     }
 
     /// `held_forms_past` once the counts are past `most`: whether they are
@@ -2240,9 +2240,8 @@ impl Reader {
     /// line, being asked at every write filed.
     #[cold]
     #[inline(never)]
-    fn pins_hold_past(&self, most: usize, retired: usize, over: usize) -> bool {
-        let given = &self.shared.retired_forms.given_bytes;
-        let kept = retired.saturating_sub(given.load(AtomicOrdering::Relaxed));
+    fn pins_hold_past(&self, most: usize, over: usize) -> bool {
+        let kept = self.shared.retired_forms.waiting();
         kept + over > most && (kept > most || self.shared.readers.a_caller_stands())
     }
 
