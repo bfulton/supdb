@@ -17372,11 +17372,13 @@ mod tests {
         assert!(!tmp_of(&out).exists(), "a failed build left its temp name");
     }
 
-    /// `p`'s pages dropped from the page cache: written back first, then
-    /// `POSIX_FADV_DONTNEED`, which drops every clean page nothing maps.
+    /// `p`'s pages dropped from the page cache: read through first, since a
+    /// drop passes by a page an ask is still reading in, and written back,
+    /// then `POSIX_FADV_DONTNEED`, which drops every clean page nothing maps.
     #[cfg(target_os = "linux")]
     fn evict(p: &Path) {
         use std::os::unix::io::AsRawFd;
+        std::fs::read(p).unwrap();
         let f = std::fs::File::open(p).unwrap();
         f.sync_all().unwrap();
         // SAFETY: a hint on an open descriptor.

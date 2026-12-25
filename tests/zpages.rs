@@ -1820,12 +1820,14 @@ fn a_promotion_that_closes_a_fence_keeps_the_form_file_of_the_partition_it_renam
 }
 
 /// The pages of the store's file at `path` dropped from the page cache, as
-/// far as the cache lets a clean page go: the whole of a file of the
+/// far as the cache lets a clean page go, those on their way in at the call
+/// among them (`common::reads_landed`): the whole of a file of the
 /// directory's own, and of a file a store in one file keeps the range of
 /// its data file it lies in (`common::store_place`).
 #[cfg(target_os = "linux")]
 fn evict(path: &Path) {
     use std::os::unix::io::AsRawFd;
+    common::reads_landed(path);
     let (file, at, len) = common::store_place(path);
     let f = std::fs::File::open(&file).unwrap();
     f.sync_all().unwrap();
@@ -1906,9 +1908,11 @@ fn put_out(path: &Path) {
 /// The file at `path`, which nothing maps, out of the page cache, held to the
 /// kernel's count (`cached_pages`): a drop leaves a page that is mapped or
 /// still under writeback, so it is asked again until none is held, and the
-/// test fails with the file and the pages left where that does not end. What
-/// reads the file back meanwhile fails it so; what reads it back after is the
-/// caller's to look for.
+/// test fails with the file and the pages left where that does not end. The
+/// count alone would end at an ask of the store's that has not landed, whose
+/// pages neither it nor the drop sees: each drop waits for those first
+/// (`evict`). What reads the file back meanwhile fails it so; what reads it
+/// back after is the caller's to look for.
 #[cfg(target_os = "linux")]
 fn put_out_unmapped(path: &Path) {
     put_out_by(path, || evict(path));
@@ -1917,6 +1921,10 @@ fn put_out_unmapped(path: &Path) {
 #[cfg(target_os = "linux")]
 fn put_out_by(path: &Path, drop: impl Fn()) {
     let len = common::store_len(path) as usize;
+    if len == 0 {
+        // No page, and no mapping of it to count one by.
+        return;
+    }
     let left = std::cell::Cell::new(0);
     common::wait_for_with(
         || {
@@ -1933,6 +1941,38 @@ fn put_out_by(path: &Path, drop: impl Fn()) {
             )
         },
     );
+}
+
+/// A file put out behind an ask for it stays out once the ask has landed.
+/// The pages the ask reads are counted with those that are in by
+/// `cachestat`, and absent to `mincore`. Not under qemu-user
+/// (`supdb_emulated`), whose ask passes nothing to the kernel.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn a_file_put_out_behind_an_ask_for_it_stays_out() {
+    use std::os::unix::io::AsRawFd;
+    const LEN: usize = 2 << 20;
+    let dir = scratch("put-out-asked");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("asked");
+    std::fs::write(&file, vec![7u8; LEN]).unwrap();
+    let f = std::fs::File::open(&file).unwrap();
+    let mut on_the_way = 0;
+    for round in 0..50 {
+        put_out_unmapped(&file);
+        // SAFETY: a hint on an open descriptor.
+        let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED) };
+        assert_eq!(rc, 0, "fadvise");
+        on_the_way += usize::from(cached_pages(&file, 0, LEN) < LEN / 4096);
+        put_out_unmapped(&file);
+        let Some([held, _, _]) = common::cache_held(&file) else {
+            eprintln!("not asked: this kernel has no cachestat");
+            return;
+        };
+        assert_eq!(held, 0, "round {round}: pages held or on their way");
+    }
+    assert!(on_the_way > 0, "the premise: no ask was still on its way");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The one partition file of a store's directory.
@@ -8021,7 +8061,6 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
 #[test]
 #[cfg(feature = "cipher")]
 fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
-    use std::os::unix::io::AsRawFd;
     let cipher = || {
         supdb::Encryption::Cipher(supdb::StoreCipher::new(
             common::Gcm::new(&[0x5b; 32]),
@@ -8052,13 +8091,10 @@ fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
     // pages the attach did not read, which are most of the file.
     let mut closed = Vec::new();
     for p in common::store_paths(&dir) {
-        let f = std::fs::File::open(&p).unwrap();
-        f.sync_all().unwrap();
-        // SAFETY: a hint on an open descriptor.
-        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        put_out_unmapped(&p);
         closed.push((
             p.file_name().unwrap().to_string_lossy().into_owned(),
-            f.metadata().unwrap().len(),
+            common::store_len(&p),
         ));
     }
     let mut db = Db::open(&dir, opts(false)).unwrap();

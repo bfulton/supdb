@@ -867,6 +867,32 @@ pub fn cache_held(path: impl AsRef<std::path::Path>) -> Option<[u64; 3]> {
     Some([st[0], st[1], st[2]])
 }
 
+/// Every page of the store's file at `path` read in, wherever it lies
+/// (`store_place`), so that none is on its way when this returns: a page an
+/// ask (`WILLNEED`) has begun to read is absent to `mincore` and is passed by
+/// by a drop, and comes in after both. A read of the page waits for it. By a
+/// descriptor of its own advised for reads far apart, so that nothing beside
+/// the file is read ahead.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn reads_landed(path: impl AsRef<std::path::Path>) {
+    use std::os::unix::fs::FileExt;
+    use std::os::unix::io::AsRawFd;
+    let (file, at, len) = store_place(path);
+    let f = std::fs::File::open(file).unwrap();
+    // SAFETY: a hint on an open descriptor.
+    let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+    assert_eq!(rc, 0, "fadvise");
+    let (mut buf, mut at, end) = (vec![0u8; 1 << 20], at, at + len);
+    while at < end {
+        let want = buf.len().min((end - at) as usize);
+        match f.read_at(&mut buf[..want], at).unwrap() {
+            0 => break,
+            n => at += n as u64,
+        }
+    }
+}
+
 /// The store's file at `path` written back and waited for, wherever it
 /// lies (`store_place`): `sync_file_range` with both waits through a
 /// descriptor of the caller's own, which waits out a writeback in flight,
