@@ -768,6 +768,27 @@ src/db.rs	the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache	c
 src/db.rs	the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache	crypt	test	2	stays	the writer's own waits for the upkeep it lent, over a store under a cipher
 src/db.rs	the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache	vault::tests	test	1	stays	the writer's own waits for the upkeep it lent, over a store under a cipher
 src/db.rs	Seg::shown	piecewise/ASK_PIECES	code	1	stays	a read's error names its segment: by its file's name, and under a cipher, whose segments lend by the piece, by the kind and the id that begin it, since the rest carries keys
+src/db.rs	ordered_keys	MergeRest/NoRest	code	1	stays	a merge's walk from the count of inputs at which it keeps them in the order of their keys rests as the walk it takes over from
+src/db.rs	ordered_ranks	MergeRest/NoRest	code	1	stays	a merge's walk from the count of inputs at which it keeps them in the order of their keys rests as the walk it takes over from
+src/db.rs	GivesBack::<item>	MergeRest/NoRest	test	1	stays	a test's rest of a merge's walk, which has the cache give back all it can as the hold is let go
+src/db.rs	the_two_walks_by_the_clock	MergeRest/NoRest	test	1	stays	the measurement of a merge's two walks, in the clear and under a cipher
+src/db.rs	a_walk_goes_on_past_what_its_hold_let_go_of	cipher	test	4	stays	a merge's walk under a cipher asks again for the keys it holds across what lets go of its hold
+src/db.rs	the_two_walks_by_the_clock	cipher	test	5	stays	the measurement of a merge's two walks, in the clear and under a cipher
+src/db.rs	a_walk_goes_on_past_what_its_hold_let_go_of	crypt	test	3	stays	a merge's walk under a cipher asks again for the keys it holds across what lets go of its hold
+src/db.rs	the_two_walks_by_the_clock	crypt	test	3	stays	the measurement of a merge's two walks, in the clear and under a cipher
+src/db.rs	a_walk_goes_on_past_what_its_hold_let_go_of	item used from an encryption module	test	4	stays	a merge's walk under a cipher asks again for the keys it holds across what lets go of its hold
+src/db.rs	the_two_walks_by_the_clock	item used from an encryption module	test	4	stays	the measurement of a merge's two walks, in the clear and under a cipher
+src/db.rs	GivesBack::<item>	pager	test	4	stays	a test's rest of a merge's walk, which has the cache give back all it can as the hold is let go
+src/db.rs	GivesBack::unheld	pager	test	1	stays	a test's rest of a merge's walk, which has the cache give back all it can as the hold is let go
+src/db.rs	a_walk_goes_on_past_what_its_hold_let_go_of	pager	test	7	stays	a merge's walk under a cipher asks again for the keys it holds across what lets go of its hold
+src/db.rs	the_two_walks_by_the_clock	pager	test	1	stays	the measurement of a merge's two walks, in the clear and under a cipher
+src/db.rs	a_walk_goes_on_past_what_its_hold_let_go_of	use of an encryption module	test	1	stays	a merge's walk under a cipher asks again for the keys it holds across what lets go of its hold
+src/db.rs	the_two_walks_by_the_clock	use of an encryption module	test	1	stays	the measurement of a merge's two walks, in the clear and under a cipher
+src/db.rs	a_walk_goes_on_past_what_its_hold_let_go_of	vault (field or module word)	test	1	stays	a merge's walk under a cipher asks again for the keys it holds across what lets go of its hold
+src/db.rs	the_two_walks_by_the_clock	vault (field or module word)	test	1	stays	the measurement of a merge's two walks, in the clear and under a cipher
+src/db.rs	segments	vault::persist	test	1	stays	the inputs of a test's walk get their envelopes where their store is under a cipher
+src/db.rs	a_walk_goes_on_past_what_its_hold_let_go_of	vault::tests	test	1	stays	a merge's walk under a cipher asks again for the keys it holds across what lets go of its hold
+src/db.rs	the_two_walks_by_the_clock	vault::tests	test	1	stays	the measurement of a merge's two walks, in the clear and under a cipher
 src/db/vault.rs	said	passes(	code	1	stays	an error of a file call shows the file where it lies: a name that passes is its own under a cipher too
 src/db/vault.rs	a_merges_input_with_no_view_yet_is_counted_at_its_length	file name prefix/suffix	test	10	stays	a merge's input the cache has no view of is counted at its length: the test names one segment of a store it opens
 src/db/vault.rs	a_merges_input_with_no_view_yet_is_counted_at_its_length	seg/ord/form ident	test	5	stays	a merge's input the cache has no view of is counted at its length: the test names one segment of a store it opens

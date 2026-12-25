@@ -517,6 +517,7 @@ mod merge_join_tests {
     use super::{merge_keys, merge_ranks, MergeRest, NoRest, Result};
     use crate::blob::Blob;
     use crate::bytes::MmapBytes;
+    use crate::db::merge::{ORDERED, ORDERED_HERE};
     use std::path::Path;
 
     /// A rest every `self.0` steps, so the walk asks again for the keys it
@@ -700,7 +701,7 @@ mod merge_join_tests {
     /// The walks that join inputs at their first key give every key, with
     /// the same inputs at the same ranks in the same order, as the walk
     /// that compared every input at every key, over inputs of every shape,
-    /// with and without rests.
+    /// with and without rests, and wherever the ordered walk takes them over.
     #[test]
     fn a_walk_that_joins_inputs_at_their_first_key_is_the_walk_over_every_input() {
         let dir =
@@ -708,14 +709,23 @@ mod merge_join_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut shapes = [0usize; 4];
+        let mut handed = [0usize; 3];
         for seed in 1..=400u64 {
             let ins = inputs(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let want = linear(&ins);
-            for rest in [None, Some(1), Some(3)] {
-                let (ranks, keys) = walk_both(&dir, &ins, rest);
-                assert_eq!(ranks, want, "seed {seed}, rest {rest:?}: merge_ranks");
-                assert_eq!(keys, want, "seed {seed}, rest {rest:?}: merge_keys");
+            // Handed to the ordered walk as the first input joins, as the
+            // fifth does, and at none.
+            for from in [1, 5, usize::MAX] {
+                for rest in [None, Some(1), Some(3)] {
+                    ORDERED_HERE.set((from, 0));
+                    let (ranks, keys) = walk_both(&dir, &ins, rest);
+                    handed[usize::from(from > 1) + usize::from(from > 5)] += ORDERED_HERE.get().1;
+                    let at = format!("seed {seed}, rest {rest:?}, ordered from {from}");
+                    assert_eq!(ranks, want, "{at}: merge_ranks");
+                    assert_eq!(keys, want, "{at}: merge_keys");
+                }
             }
+            ORDERED_HERE.set((ORDERED, 0));
             let mut st = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
             rng(&mut st);
             shapes[(rng(&mut st) % 4) as usize] += 1;
@@ -724,7 +734,222 @@ mod merge_join_tests {
             shapes.iter().all(|&c| c > 0),
             "every shape drawn: {shapes:?}"
         );
+        assert!(
+            handed[0] > handed[1] && handed[1] > 0 && handed[2] == 0,
+            "walks handed on, by where: {handed:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rest of a merge under a cipher whose cache is made to give back
+    /// all it can each time the hold is let go: at every `every`th step, and
+    /// where the walk's callback asks.
+    #[cfg(all(target_os = "linux", feature = "cipher", feature = "testing"))]
+    #[derive(Clone, Copy)]
+    struct GivesBack<'a> {
+        hold: &'a crate::db::pager::Hold,
+        pager: &'a crate::db::pager::Pager,
+        room: &'a std::sync::atomic::AtomicU64,
+        most: u64,
+        every: usize,
+    }
+
+    #[cfg(all(target_os = "linux", feature = "cipher", feature = "testing"))]
+    impl MergeRest for GivesBack<'_> {
+        fn step(self, steps: usize) -> bool {
+            if steps.is_multiple_of(self.every) {
+                self.unheld(|| ());
+            }
+            self.hold.step(steps)
+        }
+        fn unheld<T>(self, wait: impl FnOnce() -> T) -> T {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.hold.idle(|| {
+                self.room.store(0, SeqCst);
+                crate::bytes::wait_for("the cache given back", || self.pager.held() == 0);
+                self.room.store(self.most, SeqCst);
+                wait()
+            })
+        }
+        fn open_input(self, path: &Path) -> Result<MmapBytes> {
+            self.hold.open_input(path)
+        }
+    }
+
+    /// `n` segments of `keys` keys in all in the store at `dir`, each key in
+    /// the inputs `of` says, with values of `value` bytes, and their
+    /// envelopes made where the store is under a cipher.
+    #[cfg(all(target_os = "linux", feature = "cipher", feature = "testing"))]
+    fn segments(
+        dir: &Path,
+        n: usize,
+        keys: usize,
+        value: usize,
+        of: impl Fn(usize, usize) -> bool,
+    ) -> Vec<std::path::PathBuf> {
+        let make = |i: usize| {
+            let name = format!("par-{:08}-{:016}--.sup", 900 + i, 1);
+            let path = dir.join(&name);
+            let mut w = crate::db::SegmentWriter::create(&path, &Default::default()).unwrap();
+            for k in (0..keys).filter(|&k| of(i, k)) {
+                w.begin(&numbered(k)).unwrap();
+                w.value(&vec![k as u8; value]);
+                w.end().unwrap();
+            }
+            w.finish(1).unwrap();
+            crate::db::vault::persist(dir, || vec![(name, None)]).unwrap();
+            path
+        };
+        (0..n).map(make).collect()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "cipher", feature = "testing"))]
+    fn numbered(k: usize) -> Vec<u8> {
+        format!("key-{k:012}").into_bytes()
+    }
+
+    /// A number of `k`'s own, for the input that holds it: an input's next
+    /// key is among the others' at no one place.
+    #[cfg(all(target_os = "linux", feature = "cipher", feature = "testing"))]
+    fn mixed(k: usize) -> usize {
+        ((k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 33) as usize
+    }
+
+    /// A merge under a cipher asks again for every key it holds across a
+    /// rest, and for those it holds across its callback, which lets go of the
+    /// merge's hold as an output ends: the cache gives back all of it there,
+    /// and the walk goes on at the right key with its inputs in order. With
+    /// all the inputs read through the cache, and with most beside it.
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "cipher", feature = "testing"))]
+    fn a_walk_goes_on_past_what_its_hold_let_go_of() {
+        use crate::db::{vault, Db, Encryption, Options, Upkeep};
+        const INPUTS: usize = 24;
+        const KEYS: usize = 60_000;
+        // One key in 97 is in every input.
+        let all = |k: usize| k.is_multiple_of(97);
+        for most in [32u64 << 20, 1 << 20] {
+            let name = format!("supdb-next-merge-let-{most}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            let room = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(most));
+            let said = room.clone();
+            let cipher = vault::tests::cipher(3)
+                .cache_room(move |_| Some(said.load(std::sync::atomic::Ordering::SeqCst)));
+            let opts = Options {
+                encryption: Encryption::Cipher(cipher),
+                upkeep: Upkeep::Inline,
+                ..Options::default()
+            };
+            let db = Db::create(&dir, opts).unwrap();
+            let pager = db.shared.pager.clone().unwrap();
+            let paths = segments(&db.dir, INPUTS, KEYS, 90, |i, k| {
+                mixed(k) % INPUTS == i || all(k)
+            });
+            for from in [1, ORDERED, usize::MAX] {
+                ORDERED_HERE.set((from, 0));
+                // Not the budget the walk before left to be read again.
+                crate::bytes::wait_for("the room read", || pager.budget() == most);
+                let hold = pager.hold();
+                let rest = GivesBack {
+                    hold: &hold,
+                    pager: &pager,
+                    room: &room,
+                    most,
+                    every: 7_001,
+                };
+                let open =
+                    |p: &std::path::PathBuf| Blob::open(rest.open_input(p).unwrap()).unwrap();
+                let maps: Vec<_> = paths.iter().map(open).collect();
+                let blobs: Vec<&Blob<MmapBytes>> = maps.iter().collect();
+                let mut at = 0;
+                merge_ranks(&blobs, rest, |k, tied| {
+                    assert_eq!(k, numbered(at), "ordered from {from}");
+                    let of = if all(at) { INPUTS } else { 1 };
+                    assert_eq!(tied.len(), of, "ordered from {from}, key {at}");
+                    assert!(tied.is_sorted(), "ordered from {from}, key {at}");
+                    if at.is_multiple_of(4_999) {
+                        rest.unheld(|| ());
+                    }
+                    at += 1;
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(at, KEYS);
+                assert_eq!(ORDERED_HERE.get().1, usize::from(from <= INPUTS));
+            }
+            ORDERED_HERE.set((ORDERED, 0));
+            let streamed = pager.counts().streamed > 0;
+            assert_eq!(streamed, most < 32 << 20, "premise: read beside the cache");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The nanoseconds a key of the walk that compares every input and of
+    /// the ordered one, over real segments past the processor's caches, in
+    /// the clear and under a cipher, the keys spread evenly over the inputs
+    /// and seven of eight in one: what `ORDERED` is read from.
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "cipher", feature = "testing"))]
+    #[ignore = "a measurement: run it by name with --release --ignored --nocapture"]
+    fn the_two_walks_by_the_clock() {
+        use crate::db::{vault, Db, Encryption, Options, Upkeep};
+        const KEYS: usize = 1_500_000;
+        for (enc, thin) in [(false, false), (false, true), (true, false), (true, true)] {
+            for n in [2usize, 4, 6, 8, 12, 16, 64] {
+                let dir =
+                    std::env::temp_dir().join(format!("supdb-next-walks-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                let mut opts = Options {
+                    upkeep: Upkeep::Inline,
+                    ..Options::default()
+                };
+                if enc {
+                    let cipher = vault::tests::cipher(3).cache_bytes(2 << 30);
+                    opts.encryption = Encryption::Cipher(cipher);
+                }
+                let db = Db::create(&dir, opts).unwrap();
+                let paths = segments(&db.dir, n, KEYS, 100, |i, k| {
+                    let r = mixed(k);
+                    let input = match thin {
+                        false => r % n,
+                        true if !r.is_multiple_of(8) => 0,
+                        true => 1 + (r >> 4) % (n - 1),
+                    };
+                    input == i
+                });
+                let _hold = db.shared.pager.as_ref().map(|p| p.hold());
+                let open = |p: &std::path::PathBuf| Blob::open(vault::map(p).unwrap()).unwrap();
+                let maps: Vec<_> = paths.iter().map(open).collect();
+                let blobs: Vec<&Blob<MmapBytes>> = maps.iter().collect();
+                let mut took = [vec![], vec![]];
+                for _ in 0..7 {
+                    for (from, took) in [usize::MAX, 1].into_iter().zip(&mut took) {
+                        ORDERED_HERE.set((from, 0));
+                        let began = std::time::Instant::now();
+                        let mut sum = 0;
+                        merge_ranks(&blobs, NoRest, |k, tied| {
+                            sum += usize::from(k[k.len() - 1]) + tied.len();
+                            Ok(())
+                        })
+                        .unwrap();
+                        std::hint::black_box(sum);
+                        took.push(began.elapsed().as_nanos() as f64 / KEYS as f64);
+                    }
+                }
+                let [all, ordered] = took.map(|mut t| {
+                    t.sort_by(f64::total_cmp);
+                    t[3]
+                });
+                println!("cipher {enc} thin {thin} inputs {n}: all {all:.0} ordered {ordered:.0} ns a key");
+                drop(maps);
+                drop(_hold);
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        ORDERED_HERE.set((ORDERED, 0));
     }
 }
 
