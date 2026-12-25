@@ -1549,6 +1549,9 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
             seal_bytes: 256 << 20,
             partition_bytes: Some(256 << 20),
             l0_trigger: 100,
+            // No second form: a pass that builds one reads the store beside
+            // the walk, and the form stays in the cache that is to be empty.
+            zpages: ZPages::Off,
             ..Options::default()
         };
         let mut db = Db::create(&dir, o.clone()).unwrap();

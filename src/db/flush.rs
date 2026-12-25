@@ -1622,13 +1622,19 @@ impl Db {
         Ok(())
     }
 
-    /// Commit, seal, and wait for the segment: the full drain, for a caller
-    /// entering a read-heavy phase. `seal` alone leaves the frozen memtable
-    /// readable until an eventual join, which is right for a writer that
-    /// keeps committing and wrong for one that stops: the ext-kv adapter
-    /// sealed without draining and every scan walked the 550k-key frozen
-    /// table for the rest of the phase -- the same artifact the seal was
-    /// supposed to remove, back through the side door.
+    /// Commit what is staged, and return once everything committed is in
+    /// partitions. It waits for a merge that is already running, then
+    /// rewrites each partition the new writes fall in; keys above every
+    /// partition become partitions of their own with nothing rewritten. Its
+    /// time therefore depends on how many partitions that is, not on how much
+    /// was written: a few writes scattered over the whole key range rewrite
+    /// the whole store.
+    ///
+    /// It is not needed for durability, which `commit` gives under
+    /// `SyncPolicy::Always` and `sync` under the others. It is for a caller
+    /// about to read a lot, whose reads then look in one segment each. With
+    /// `Options::partition_on_flush` off it writes the new data alone and
+    /// leaves the rewriting to a merge in the background.
     ///
     /// What the open replayed from the log is in the drain's segment like
     /// any other commit, and while the log holds frames no sync covered,

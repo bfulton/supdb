@@ -7,8 +7,8 @@
 <text x="167" y="24.5" font-size="13" font-weight="600">LMDB</text>
 <line x1="248" y1="20" x2="278" y2="20" stroke="#12a085" stroke-width="2.2" stroke-dasharray="2,3"/>
 <text x="285" y="24.5" font-size="13" font-weight="600">RocksDB</text>
-<text x="12" y="46" font-size="11" fill="#6b6b6b">One thread, 100-byte values. Commits are durable: 1,000 puts each in the loads, 100 updates in the mixes. Across: keys in the store. Median of 7 rounds, and its interval.</text>
-<text x="12" y="61" font-size="11" fill="#6b6b6b">x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor · 4c44eb6 · 2026-12-19</text>
+<text x="12" y="46" font-size="11" fill="#6b6b6b">One thread, 100-byte values. Commits are durable: 1,000 new keys each in the loads, 100 updates in the mixes. Across: keys in the store. Median of 7 rounds, and its interval.</text>
+<text x="12" y="61" font-size="11" fill="#6b6b6b">x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor · 4c44eb6 · 2026-12-19 · 2 sittings, each round of one</text>
 <text x="12" y="94" font-size="12" font-weight="600">Load in key order, keys/s</text>
 <line x1="56" y1="238.0" x2="234" y2="238.0" stroke="#c8c8c8" stroke-width="1"/>
 <text x="51" y="241.5" font-size="10" text-anchor="end" fill="#6b6b6b">0</text>
