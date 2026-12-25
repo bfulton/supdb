@@ -4879,6 +4879,50 @@ fn block_at(loc: &BlockLoc, at: usize) -> u64 {
     loc.off.wrapping_add(at as u64)
 }
 
+/// What `Blob::reads_whole` asks of a key section at a time.
+#[cfg(not(target_family = "wasm"))]
+const CHECK_STRETCH: usize = 64 << 10;
+
+/// What `Blob::reads_whole` asks the kernel for ahead of its walk, and gives
+/// back behind it, at a time: a segment writer's own piece.
+#[cfg(not(target_family = "wasm"))]
+const CHECK_PIECE: u64 = 1 << 20;
+
+/// A walk over a file in the order it stands, its next piece asked for ahead
+/// and those behind it let go.
+#[cfg(not(target_family = "wasm"))]
+struct Behind<'a, B: Bytes> {
+    src: &'a B,
+    from: u64,
+    asked: u64,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<B: Bytes> Behind<'_, B> {
+    /// `at..end` is read next.
+    fn ahead(&mut self, at: u64, end: u64) {
+        if at < self.from || at > self.asked {
+            // The first of a stretch apart from the one before it.
+            (self.from, self.asked) = (at, at);
+        }
+        if end.saturating_add(CHECK_PIECE / 2) > self.asked {
+            let to = self.asked.max(end).saturating_add(CHECK_PIECE);
+            let len = usize::try_from(to - self.asked).unwrap_or(usize::MAX);
+            self.src.advise_willneed(self.asked, len);
+            self.asked = to;
+        }
+    }
+
+    /// Everything before `end` has been read.
+    fn done(&mut self, end: u64) {
+        if end.saturating_sub(self.from) >= CHECK_PIECE {
+            let len = usize::try_from(end - self.from).unwrap_or(usize::MAX);
+            self.src.advise_dontneed_range(self.from, len);
+            self.from = end;
+        }
+    }
+}
+
 /// The stored bytes a read of `e` fetches from its block: the 4 KiB chunks
 /// the run spans when the block is plain and carries per-chunk checksums,
 /// else the whole block -- compressed and unchunked blocks are verified and
@@ -5708,6 +5752,61 @@ impl Blob<crate::bytes::MmapBytes> {
                 "key index checksum mismatch in piece {p}"
             )))
         }
+    }
+
+    /// Every byte a read could need read here, in the order it stands: each
+    /// value block held to its checksums, where the reader was opened to
+    /// verify them and the file has them, and to its decode, and over a source
+    /// that checks what it lends (`Bytes::authenticated`) every block and the
+    /// key section to that. How many bytes were read: a block that nothing
+    /// could find damaged is not. `rest` is called between the reads, where
+    /// nothing lent is held.
+    #[cfg(not(target_family = "wasm"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn reads_whole(&self, rest: &dyn Fn()) -> Result<u64> {
+        let checked = self.src.authenticated();
+        let sums = self.opts.verify_checksums && self.block_sums;
+        let mut walk = Behind {
+            src: &self.src,
+            from: 0,
+            asked: 0,
+        };
+        let mut read = 0;
+        for block in 0..self.blocks() as u32 {
+            let loc = self.loc_of(block)?;
+            if loc.uncompressed == 0 || !(checked || sums || !loc.is_plain()) {
+                continue;
+            }
+            let end = loc.off.saturating_add(u64::from(loc.stored));
+            walk.ahead(loc.off, end);
+            let whole = Ext {
+                block,
+                off: 0,
+                len: loc.uncompressed,
+                last: 0,
+                count: 1,
+            };
+            self.with_extent(whole, |_| Ok(()))?;
+            rest();
+            walk.done(end);
+            read += u64::from(loc.stored);
+        }
+        if let (true, Index::Flat { key, .. }) = (checked, &self.index) {
+            let (off, len) = (key.off(), key.len());
+            for at in (0..len).step_by(CHECK_STRETCH) {
+                let n = CHECK_STRETCH.min(len - at);
+                let from = off + at as u64;
+                walk.ahead(from, from + n as u64);
+                if self.src.slice_at(from, n).is_none() {
+                    return Err(corrupt("the key section does not read"));
+                }
+                rest();
+                walk.done(from + n as u64);
+                read += n as u64;
+            }
+        }
+        Ok(read)
     }
 
     /// `open_checked_as_read` after the open, in place: a reader opened with

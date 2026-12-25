@@ -73,9 +73,23 @@ impl std::fmt::Debug for CreateSeam {
 /// What stays checked under each: a value in a block against its block's
 /// checksum at the first read of it through an open reader
 /// (`SegmentOptions::checksums`), the superblock,
-/// the manifest and the log; and a store under a cipher, whose envelopes
-/// are checked as they are read, verifies no key section under any of the
-/// three (`Bytes::authenticated`). A merge verifies its inputs' sections
+/// the manifest and the log. A store under a cipher has each chunk of an
+/// envelope checked by its tag when it is read, under each of the three, and
+/// its open leaves the key sections to the reads (`Bytes::authenticated`):
+/// damage in one is a later read's to answer.
+///
+/// An open that is to remove a file a crash left, which may hold the one
+/// other copy of a segment's records -- a merge's input, or a run's file --
+/// reads more under `AtOpen` and `AtFirstRead`: each segment that may hold
+/// those records is read whole first, its value blocks held to their
+/// checksums and under a cipher its key section to its tags, and where one
+/// does not read the store is refused with every such file standing. That
+/// open takes as long as reading those segments does. A store in the clear
+/// written or opened with `SegmentOptions::checksums` off has nothing to hold
+/// a plain block to, and such a block is not read. Under `Never` nothing is
+/// held, and the file goes whether or not the segment reads.
+///
+/// A merge verifies its inputs' sections
 /// whatever this says: damage a read passed over is refused where a merge
 /// next takes the segment, that merge is not made, and nothing unverified
 /// is written again under a new checksum. A `flush` whose merge is so

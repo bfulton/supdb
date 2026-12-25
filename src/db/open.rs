@@ -5,6 +5,11 @@ use super::*;
 /// What a creation asks of its directory first, as a refusal names it.
 const ATTRIBUTES: &str = "the attributes of its directory (statx)";
 
+/// What a refusal says beside what an open read of a segment, where files it
+/// was to remove stand by it.
+const KEPT_BESIDE: &str =
+    "the files a crash left beside it, which may hold the same records, were not removed";
+
 impl Db {
     /// The new live WAL for a rotation: a recycled retiree when the pool
     /// has one, else a fresh file -- never over the live file's own name,
@@ -190,6 +195,27 @@ impl Db {
             return false;
         }
         hi.is_empty() || cmp_hex(key, hi).is_none_or(|h| h.is_lt())
+    }
+
+    /// Whether segment `name` may hold records of the segment `old`, by their
+    /// names. It was written after it or is it: a merge's output, a join's
+    /// among them, takes its id from the store's one counter as it is made
+    /// (`Emitter::take_id`), when its inputs have theirs, and a promotion
+    /// gives a segment another name with the id it had. And their ranges
+    /// meet: a key a partition holds is within its name's fences, and a name
+    /// that gives a segment no fence on a side has it open there.
+    pub(super) fn may_hold(name: &str, old: &str) -> bool {
+        let range = |n: &str| {
+            let piece = n.starts_with("pcs-");
+            let rest = n.strip_prefix("par-").or_else(|| n.strip_prefix("pcs-"));
+            let mut f = rest.and_then(|r| r.strip_suffix(".sup")).unwrap_or("");
+            f = f.splitn(3, '-').nth(2).unwrap_or("");
+            let (lo, hi) = f.split_once('-').unwrap_or(("", ""));
+            let lo = if piece { None } else { unhex(lo) };
+            (lo.unwrap_or_default(), unhex(hi).filter(|_| !hi.is_empty()))
+        };
+        let ((lo, hi), (old_lo, old_hi)) = (range(name), range(old));
+        Db::name_id(name) >= Db::name_id(old) && fences_overlap(&lo, &hi, &old_lo, &old_hi)
     }
 
     /// Whether a segment whose first and last keys are these may be the one
@@ -1954,11 +1980,14 @@ impl Db {
         }
         run_files.sort_unstable();
         let run_named = |id: u64| live.iter().any(|n| Db::name_id(n) == Some(id));
-        let run_held = run_files.iter().any(|&(id, _, len, note)| {
+        let run_goes = |id: u64, len: u64, note: Option<(u64, bool)>| {
             let held =
                 |(s, _): (u64, bool)| s < sealed || ranges.iter().any(|&(a, b, _)| a <= s && s < b);
             len > 0 && (run_named(id) || note.is_some_and(held))
-        });
+        };
+        let run_held = run_files
+            .iter()
+            .any(|&(id, _, len, note)| run_goes(id, len, note));
         // An ordered index or a form file whose segment the slot does not
         // name goes here too: an index outlives its segment by a crash window
         // at either end, written before a seal's rename, and still there
@@ -1976,15 +2005,37 @@ impl Db {
             .collect();
         let mut checked: Vec<String> = Vec::new();
         let removes = sweeps || run_held || !unnamed.is_empty();
+        // The files that go and may hold the one whole copy of a record: the
+        // segments no slot names, and the runs a segment holds. An envelope
+        // neither slot names is not among them: its key was in the slots.
+        let mut going: Vec<&str> = unnamed.iter().map(String::as_str).collect();
+        let runs_going: Vec<u64> = run_files
+            .iter()
+            .filter(|&&(id, _, len, note)| run_goes(id, len, note))
+            .map(|&(id, ..)| id)
+            .collect();
+        going.sort_unstable();
+        let mut read_whole = 0;
+        let rest = || {
+            if let Some(h) = &opening {
+                h.rest();
+            }
+        };
         if removes || !run_files.is_empty() {
             for name in &live {
-                if Seg::check(dir, name, &opts, removes)? {
+                let whole = going.iter().any(|n| Db::may_hold(name, n))
+                    || runs_going.iter().any(|&id| Db::name_id(name) >= Some(id));
+                let (held, read) = Seg::check(dir, name, &opts, (removes, whole), &rest).map_err(
+                    |e| match removes {
+                        true => vault::reworded(&e, format!("{e}; {KEPT_BESIDE}")),
+                        false => e,
+                    },
+                )?;
+                read_whole += read;
+                if held {
                     checked.push(name.clone());
                 }
-                #[cfg(feature = "cipher")]
-                if let Some(h) = &opening {
-                    h.rest();
-                }
+                rest();
             }
             for name in &unnamed {
                 let _ = vault::remove_file(dir.join(name));
@@ -3441,6 +3492,7 @@ impl Db {
         SealCounts::add(&db.shared.seal_counts.wal_set_aside, set_aside);
         SealCounts::add(&db.shared.seal_counts.stale_deletes, stale_deletes);
         SealCounts::add(&db.shared.seal_counts.log_dry_walks, u64::from(dry_walked));
+        SealCounts::add(&db.shared.seal_counts.open_read_whole, read_whole);
         db.go_away()?;
         db.start_trimmer();
         if db.opts.malloc_mmap_threshold > 0 {

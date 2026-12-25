@@ -2240,6 +2240,7 @@ pub(super) struct SealCounts {
     pub(super) wal_set_aside: AtomicU64,
     pub(super) stale_deletes: AtomicU64,
     pub(super) log_dry_walks: AtomicU64,
+    pub(super) open_read_whole: AtomicU64,
     /// Time the writer spent in the seals its commits started: the wait
     /// for room, the freeze, and the seal's writer half.
     pub(super) freeze_ns: AtomicU64,
@@ -2295,6 +2296,7 @@ impl SealCounts {
             wal_set_aside: get(&self.wal_set_aside),
             stale_deletes: get(&self.stale_deletes),
             log_dry_walks: get(&self.log_dry_walks),
+            open_read_whole: get(&self.open_read_whole),
             run_spares_made: get(&self.run_spares_made),
             keyseqs_kept: get(&self.keyseqs_kept),
             freeze_ns: get(&self.freeze_ns),
@@ -2564,6 +2566,10 @@ pub struct SealWaits {
     /// one where a run's file that holds something, or a range's name,
     /// stood beside headers naming past the slot, and none otherwise.
     pub log_dry_walks: u64,
+    /// Bytes of segments the open read whole before it removed a file that
+    /// may have held the same records: what a merge a crash cut short of its
+    /// last step wrote, and nothing where no such file stood.
+    pub open_read_whole: u64,
     pub freeze_ns: u64,
     /// Freezes by the tables frozen ahead of them, none to
     /// `FROZEN_CAP - 1`, and the waits for room the frozen tables' bytes
