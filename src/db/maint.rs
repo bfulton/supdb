@@ -788,9 +788,15 @@ impl Maint {
         }
     }
 
+    /// Whether every one of the `opened` is among the `copied`, wholly in
+    /// memory: what may be published ahead of its syncs.
+    fn all_copied(opened: &[std::sync::Arc<Seg>], copied: &[std::sync::Arc<Seg>]) -> bool {
+        !opened.is_empty() && opened.len() == copied.len() && copied.iter().all(|s| s.copied())
+    }
+
     /// The phases of the oldest seal in flight that are due: its next step
     /// towards the readers -- its segments in place and not yet opened, or
-    /// opened, synced and not yet published -- and its thread finished. The
+    /// opened, synced or in memory, and not yet published -- and its thread finished. The
     /// front alone: a seal behind it lands only once the front is durable, so
     /// one seal at most is between its phases and the landings keep hand
     /// order. Inline, `Db::seal_due` asks this at every commit.
@@ -806,7 +812,7 @@ impl Maint {
                 !s.landed
                     && match &s.opened {
                         None => s.readable.placed().is_some(),
-                        Some(_) => s.readable.synced(),
+                        Some(segs) => s.readable.synced() || Maint::all_copied(segs, &s.copied),
                     },
                 s.handle.is_finished(),
             )
@@ -854,7 +860,8 @@ impl Maint {
     /// to a reader, made once its segments are in place and beside their
     /// syncs: the segments opened, over pages the kernel still holds, and
     /// their names in the directory synced. Dropped where a sync of the
-    /// segments fails, and the table answers for good.
+    /// segments fails before they are published, and the table answers for
+    /// good.
     fn open_front(&mut self) -> Result<()> {
         let Some(front) = self.sealing.front() else {
             return Ok(());
@@ -862,8 +869,12 @@ impl Maint {
         let readable = front.readable.clone();
         let names = readable.placed().cloned().unwrap_or_default();
         let t = std::time::Instant::now();
-        let segs = self.open_placed(&names, &readable)?;
+        let charge = self.landing_copy(&names);
+        let segs = self.open_placed(&names, &readable, charge)?;
         if let Some(s) = self.sealing.front_mut() {
+            let held =
+                |s: &&std::sync::Arc<Seg>| s.blob.source().copied() || s.ord.source().copied();
+            s.copied = segs.iter().filter(held).cloned().collect();
             s.opened = Some(segs);
         }
         SealCounts::add(
@@ -873,20 +884,77 @@ impl Maint {
         Ok(())
     }
 
+    /// The charge of the copies the front seal's segments `names` are lent
+    /// from until their syncs answer (`Options::drain_lands_copied`), and
+    /// `None` where they are to be lent from their files, behind those
+    /// syncs: a seal no drain was answered over, one synced already, files
+    /// past one `seal_bytes` together, and copies that leave the live table
+    /// no room.
+    fn landing_copy(&self, names: &[String]) -> Option<LandingCopy> {
+        let front = self.sealing.front()?;
+        let due = cfg!(target_os = "linux")
+            && self.opts.drain_lands_copied
+            && front.early
+            && !front.readable.synced()
+            && names.iter().all(|n| vault::lends_copied(&self.dir.join(n)));
+        if !due {
+            return None;
+        }
+        let mut bytes = 0u64;
+        for name in names {
+            let seg = self.dir.join(name);
+            let ord = Db::ord_name_for(name)?;
+            // Under its temp name until its sync has answered.
+            let tmp = vault::len(self.dir.join(format!("{ord}.tmp")));
+            bytes +=
+                vault::len(seg).ok()? + tmp.or_else(|_| vault::len(self.dir.join(ord))).ok()?;
+        }
+        let bytes = usize::try_from(bytes).ok()?;
+        if bytes > self.opts.seal_bytes {
+            return None;
+        }
+        let pool = &self.shared.table_pool;
+        let charge = LandingCopy::new(&front.table.charge, pool.2.as_ref(), bytes);
+        // Out of reach of the top last read, the copies charged, there is
+        // room and nothing is read; in reach it is read again, the copies
+        // left out of it, and has to leave the live table its bytes.
+        let Some(room) = pool.2.as_ref().filter(|_| Options::room_near(pool)) else {
+            return Some(charge);
+        };
+        self.r.reads_pinned();
+        // SAFETY: this handle is pinned for its operation, and a state is
+        // freed only past every pinned slot.
+        let live = &unsafe { &*self.shared.state.load(AtomicOrdering::Acquire) }.mem;
+        let reread = || room_reread(&self.opts, &self.shared, live, self.segs());
+        reread();
+        if live.charge.bytes().max(SEAL_CAP_FLOOR) <= room.top.load(AtomicOrdering::Relaxed) {
+            return Some(charge);
+        }
+        drop(charge);
+        reread();
+        None
+    }
+
     /// A seal's segments opened, and the directory synced for their names:
     /// `open_front`'s work. Whether their syncs have all returned, so that
     /// their ordered indexes have their names, is read at each: over many
-    /// segments the syncs return while they are opened.
+    /// segments the syncs return while they are opened. Lent from copies in
+    /// memory where `copies` charges them (`landing_copy`).
     fn open_placed(
         &mut self,
         names: &[String],
         readable: &SealReadable,
+        copies: Option<LandingCopy>,
     ) -> Result<Vec<std::sync::Arc<Seg>>> {
+        let copies =
+            copies.map(|c| std::sync::Arc::new(c) as std::sync::Arc<dyn crate::bytes::MapHeld>);
         let facts = readable.facts.get().map_or(&[][..], |f| f);
         let mut segs = Vec::with_capacity(names.len());
         for (i, name) in names.iter().enumerate() {
             let open = if readable.synced() {
                 Seg::open_landed
+            } else if copies.is_some() {
+                Seg::open_copied
             } else {
                 Seg::open_landing
             };
@@ -896,14 +964,18 @@ impl Maint {
             // walk of every record. The walk and the row's check were three
             // quarters of the segment work's time over an ordered load,
             // inside the sync the load ends in.
-            segs.push(std::sync::Arc::new(open(
+            let seg = open(
                 &self.dir,
                 name,
                 self.advice_random(),
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
                 facts.get(i).cloned().flatten(),
-            )?));
+            )?;
+            if let Some(c) = &copies {
+                seg.charge_copies(c);
+            }
+            segs.push(std::sync::Arc::new(seg));
         }
         // The segments' directory entries -- the seal's renames, the direct
         // run's link -- made durable here, so that the publish at phase D
@@ -915,17 +987,26 @@ impl Maint {
     }
 
     /// Phase R of the front seal: its opened segments, whose every sync has
-    /// returned `Ok`, published for readers and its table retired
+    /// returned `Ok` or which are lent from memory whole, published for readers and its table retired
     /// (`land_readable`); the seal is between its phases from here until
     /// its thread returns.
     fn land_front_readable(&mut self) -> Result<()> {
         let Some(front) = self.sealing.front_mut() else {
             return Ok(());
         };
-        debug_assert!(front.readable.synced(), "published ahead of its syncs");
         let segs = front.opened.take().unwrap_or_default();
+        let owed = !front.readable.synced();
+        if owed {
+            debug_assert!(
+                Maint::all_copied(&segs, &front.copied),
+                "published ahead of its syncs and not from memory"
+            );
+        }
         let names = front.readable.placed().cloned().unwrap_or_default();
         let table = front.table.clone();
+        if owed {
+            SealCounts::add(&self.shared.seal_counts.landings_copied, 1);
+        }
         let t = std::time::Instant::now();
         self.shared.drain_steps.stamp(8);
         self.land_readable(&names, segs, &table)?;
@@ -1675,7 +1756,7 @@ impl Maint {
     /// synced yet, the drain's own seal the one in flight, and true where
     /// that leaves the drain nothing to do -- no level-0 piece and no merge
     /// in flight. The log holds every write and the table answers every
-    /// read until the segments' syncs have returned, so the seal's opens,
+    /// read until the segments are in memory or their syncs have returned, so the seal's opens,
     /// its syncs and its two landings follow in the loop (`collect_seal`),
     /// which lands it as no flush's: the slot it writes is synced there,
     /// since nobody waits for it to be. What a program could see of the
@@ -1748,6 +1829,7 @@ impl Maint {
             tmp,
             readable,
             opened,
+            copied,
             wal_unsynced,
             ..
         } = job;
@@ -1776,7 +1858,8 @@ impl Maint {
             Err(e) => {
                 // The seal thread failed: before its segments were in
                 // place, or at a sync of them. Nothing of it is landed,
-                // and readers keep its table. The queue stops and no
+                // and readers keep its table, or the copies in memory they
+                // were given in its place, which no file is put back for. The queue stops and no
                 // manifest is written from here (`seal_wedged`): a later
                 // landing's would cover the seal's sequence over bytes no
                 // fsync had covered. The WAL is not retired: it retires
@@ -1786,11 +1869,20 @@ impl Maint {
                 return Err(e);
             }
         };
+        // Every sync has answered: the files take their copies' places,
+        // under the readers of a segment published from memory.
+        for seg in &copied {
+            seg.file_back();
+        }
+        if !copied.is_empty() {
+            SealCounts::add(&self.shared.seal_counts.copies_back, 1);
+        }
+        drop(copied);
         if !landed {
             // What of the readable landing the loop has not come to.
             let opened = match opened {
                 Some(segs) => Ok(segs),
-                None => self.open_placed(&names, &readable),
+                None => self.open_placed(&names, &readable, None),
             };
             if let Err(e) = opened.and_then(|segs| self.land_readable(&names, segs, &table)) {
                 self.stop_seals(&e);
