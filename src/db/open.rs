@@ -3238,10 +3238,8 @@ impl Db {
         maint.slots_owed = slots_owed;
         let torn = torn.filter(|_| begins).map(|id| (id, valid_len));
         maint.tail = torn.map(|(id, len)| (Db::wal_path(dir, id), len));
-        maint.found_live = found
-            .as_ref()
-            .filter(|_| !begins)
-            .map(|_| Db::wal_path(dir, wal_id));
+        maint.found_live = (!begins && live_wal < applied.len() && held.is_none())
+            .then(|| Db::wal_path(dir, wal_id));
         if !maint.spares.is_empty() && (short || !r.opts.publish_in_background) {
             maint.slots_owed_synced()?;
             maint.sweep_spares();

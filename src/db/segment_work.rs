@@ -1215,9 +1215,9 @@ pub(super) struct RetiringWal {
     /// numbers taken twice. The live file is cut at its walk's end and
     /// synced at the open, and a file this life rotated into holds this
     /// life's frames and the ones of the file's own id before them, which
-    /// no later id's seed verifies. But where a table reads the live file's
-    /// records where they lie, that file is one the open found as well: a
-    /// spare is written over, under whoever still reads them
+    /// no later id's seed verifies. But in the clear the live file is one
+    /// the open found as well, where it found it: a spare is written over,
+    /// under whoever still reads the records that lie there
     /// (`Maint::found_live`).
     pub(super) found: bool,
 }
@@ -1268,11 +1268,13 @@ pub(super) struct Maint {
     /// it, where this life's frames went to a file of their own and what
     /// stands past that length is still to be cut (`Maint::open_left`).
     pub(super) tail: Option<(PathBuf, u64)>,
-    /// The live log file the open found and this life goes on in, where a
-    /// table of the open reads its records where they lie (`FoundLog`). It
+    /// The live log file, where the open found it and this life goes on in
+    /// it; none under a cipher, whose log no table reads where it lies. It
     /// retires as the files found before it do (`RetiringWal::found`): kept
-    /// as the spare, the next file of the log would be written over what a
-    /// reader that still holds that table reads.
+    /// as the spare, the next file of the log would be written over what
+    /// somebody may still read there, a handle that holds the table this open
+    /// made of it (`FoundLog`), or one that a life before did, whose store is
+    /// closed.
     pub(super) found_live: Option<PathBuf>,
     /// A merge a flush that does not partition started in the background:
     /// collected at the first commit after it finishes, where a merge the

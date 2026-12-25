@@ -2079,8 +2079,7 @@ impl Maint {
         } in gone
         {
             self.shared.note_retired(&old);
-            // A file the open found before the live one is no spare
-            // (`RetiringWal::found`).
+            // A file the open found is no spare (`RetiringWal::found`).
             if found {
                 let _ = vault::remove_file(old);
                 continue;

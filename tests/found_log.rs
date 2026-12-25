@@ -985,25 +985,90 @@ fn the_file_a_found_log_lies_in_is_never_written_over() {
     let mut db = Db::create(&made, o.clone()).unwrap();
     layered(&mut db, &mut m);
     db.crash();
-    let small = Options {
-        seal_bytes: 64 << 10,
-        seal_max_pct: 0,
-        ..served(&o)
-    };
-    let mut db = Db::open(&made, small).unwrap();
+    let mut db = Db::open(&made, sealing_often(served(&o))).unwrap();
     assert_eq!(db.seal_waits().found_logs, 1, "premise: served");
     let then = db.reader().unwrap();
     then.snapshot();
     let at_open = m.clone();
+    write_over_spares(&mut db, &mut m, &made);
+    at_open.check(&then, "the store as the open left it");
+    drop(then);
+    m.check_both(&db, "past the rotations");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&made);
+}
+
+/// A handle outlives its store, and the table of the log that store found
+/// goes with it, which reads its records in the log's file. The store is
+/// closed, or killed and its log covered by a life between, and the life
+/// after goes on in the file and serves nothing out of it. That life removes
+/// the file as well, in place of writing the log's next one over it. The
+/// kernel has taken the pages the handle read: with them in memory an open
+/// puts a copy in the file's place, and goes on in that
+/// (`vault::from_device`).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_handle_kept_past_its_store_reads_on_as_later_lives_write() {
+    for between in [false, true] {
+        let tag = format!("a life between: {between}");
+        let d = scratch("found-outlived");
+        let o = Options {
+            recycle_wal: true,
+            ..common::files(base())
+        };
+        let mut m = Model::default();
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        layered(&mut db, &mut m);
+        db.crash();
+        let db = Db::open(&d, served(&o)).unwrap();
+        assert_eq!(db.seal_waits().found_logs, 1, "premise: served, {tag}");
+        let then = db.reader().unwrap();
+        then.snapshot();
+        let at_open = m.clone();
+        if between {
+            db.crash();
+            Db::open(&d, laid(o.clone())).unwrap().close().unwrap();
+        } else {
+            db.close().unwrap();
+        }
+        let file = the_log(&d);
+        at_open.check(&then, &format!("past its store, {tag}"));
+        let_go(&d);
+        let mut db = Db::open(&d, sealing_often(laid(o.clone()))).unwrap();
+        if !between {
+            assert_eq!(the_log(&d), file, "premise: the file the handle reads");
+        }
+        assert_eq!(db.seal_waits().found_logs, 0, "premise: covered, {tag}");
+        write_over_spares(&mut db, &mut m, &d);
+        at_open.check(&then, &format!("past a later life's rotations, {tag}"));
+        drop(then);
+        m.check_both(&db, &tag);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// `o` with a seal, and a rotation of the log, due every few commits.
+fn sealing_often(o: Options) -> Options {
+    Options {
+        seal_bytes: 64 << 10,
+        seal_max_pct: 0,
+        ..o
+    }
+}
+
+/// Commits over the keys `layered` writes, past several rotations of the log
+/// at `d`, each into a file retired before it.
+fn write_over_spares(db: &mut Db, m: &mut Model, d: &Path) {
     let mut spares = 0;
     for i in 0..4_000u32 {
-        m.append(&mut db, &key(i * 7 % 1_000), &[b'0' + (i % 10) as u8; 90]);
+        m.append(db, &key(i * 7 % 1_000), &[b'0' + (i % 10) as u8; 90]);
         if i % 50 == 49 {
             db.commit().unwrap();
         }
         if i % 500 == 499 {
             db.settle().unwrap();
-            spares += names(&made, "spare-");
+            spares += names(d, "spare-");
         }
     }
     assert!(
@@ -1011,11 +1076,37 @@ fn the_file_a_found_log_lies_in_is_never_written_over() {
         "premise: spares made, {spares}, and rotated into, {}",
         db.seal_waits().wal_rotations
     );
-    at_open.check(&then, "the store as the open left it");
-    drop(then);
-    m.check_both(&db, "past the rotations");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&made);
+}
+
+/// The one log file of the store at `d`: its name and its inode.
+#[cfg(target_os = "linux")]
+fn the_log(d: &Path) -> (std::ffi::OsString, u64) {
+    let entries = std::fs::read_dir(d).unwrap().map(|e| e.unwrap());
+    let mut logs = entries.filter(|e| e.file_name().to_string_lossy().starts_with("wal-"));
+    let one = logs.next().expect("a log file");
+    assert!(logs.next().is_none(), "premise: one log file");
+    (one.file_name(), std::os::unix::fs::DirEntryExt::ino(&one))
+}
+
+/// The pages of the log files at `d` that this process has mapped, taken from
+/// it as the kernel takes them where memory is short.
+#[cfg(target_os = "linux")]
+fn let_go(d: &Path) {
+    let under = std::fs::canonicalize(d).unwrap().join("wal-");
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let logs = maps
+        .lines()
+        .filter(|l| common::maps_path(l).is_some_and(|p| p.starts_with(&*under.to_string_lossy())));
+    let mut some = 0;
+    for l in logs {
+        let (a, b) = l.split(' ').next().unwrap().split_once('-').unwrap();
+        let [a, b] = [a, b].map(|x| usize::from_str_radix(x, 16).unwrap());
+        // SAFETY: a mapping of a file, shared, whose pages the file has.
+        let r = unsafe { libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_DONTNEED) };
+        assert_eq!(r, 0, "{l}: {}", std::io::Error::last_os_error());
+        some += 1;
+    }
+    assert!(some > 0, "premise: a log file mapped");
 }
 
 /// The files a rotation by size closes hold commits of the live table, which

@@ -1670,7 +1670,9 @@ impl Drop for Wal {
 /// the table reads as it is: it cuts the torn tail and appends, both past
 /// the last whole batch, writes the file's header and its pages' again,
 /// which hold no record, and unlinks the file, which leaves the mapping its
-/// pages.
+/// pages. A handle keeps the table past its store's end, and the lock with
+/// it: the lives after go on in the file in the same way, and none writes it
+/// over from its start (`Maint::found_live`).
 pub(super) struct LogMap(MmapBytes);
 
 impl LogMap {
@@ -1949,10 +1951,10 @@ impl Wal {
     /// previous life's frames, written under another id, and is overwritten
     /// as this life appends; replay stops at the first frame whose CRC does
     /// not verify under this id. Another id, since a spare is a file this
-    /// life rotated into, or the live one its open cut: a file the open
-    /// found before the live one can hold, past its walk's end, a lost
-    /// life's frames under an id this life gives out again, and is never
-    /// a spare (`RetiringWal::found`).
+    /// life began, or under a cipher the live one its open cut: a file the
+    /// open found can hold, past its walk's end, a lost life's frames under
+    /// an id this life gives out again, and records that somebody reads where
+    /// they lie, and is never a spare (`RetiringWal::found`).
     ///
     /// Under a cipher the header is the file's own key, drawn for this
     /// life and wrapped (`begin`). What follows it is the last life's
