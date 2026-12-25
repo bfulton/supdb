@@ -1691,7 +1691,7 @@ impl Db {
             .collect();
         let goes = |n: &str| match name_kind(n) {
             Some((Named::Temp, _)) => true,
-            Some((Named::Index | Named::Form, _)) => !claimed.contains(n) && !alone(n),
+            Some((Named::Index | Named::Form, _)) => !claimed.contains(n),
             _ => false,
         };
         let acts = marked
