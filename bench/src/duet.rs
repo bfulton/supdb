@@ -154,26 +154,6 @@ fn now_ns() -> u64 {
 /// and each wakes to a turn of its own, one first in one round and the other
 /// in the next.
 pub fn meet() {
-    let Some(mb) = std::env::var_os("BENCH_COLD") else {
-        return together();
-    };
-    let mb: usize = mb.to_str().unwrap().parse().unwrap();
-    static WALL: OnceLock<Vec<u64>> = OnceLock::new();
-    let wall = WALL.get_or_init(|| vec![1; mb << 17]);
-    together();
-    let t = Instant::now();
-    let cpu = crate::run::thread_cpu_us();
-    std::hint::black_box(wall.iter().step_by(8).sum::<u64>());
-    let cpu = crate::run::thread_cpu_us() - cpu;
-    SPUN_US.fetch_add(cpu, SeqCst);
-    eprintln!(
-        "layout cold {mb} cpu_us {cpu} us {}",
-        t.elapsed().as_micros()
-    );
-    together();
-}
-
-fn together() {
     let Some(d) = duet() else { return };
     let cpu = crate::run::thread_cpu_us();
     let round = d.word(0, d.side).load(SeqCst) + 1;

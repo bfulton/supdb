@@ -104,16 +104,4 @@ had=$(git ls-tree "$base" -- scripts/slower.txt)
 : > "$bin/spent"
 [ -z "$had" ] || git show "$base:./scripts/slower.txt" > "$bin/spent"
 # shellcheck disable=SC2086
-if [ -n "${LAY_PAIRS:-}" ]; then
-  n=0
-  LAY_DIRS=
-  for c in ${LAY_COMMITS:-}; do
-    n=$((n + 1))
-    LAYOUTS_DIR=$(fresh "at$n") LAYOUTS_FROM=1 PAIR_CARGO=$options \
-      sh scripts/pair-gate.sh --build-base "$c" "$suite" > /dev/null || exit 2
-    LAY_DIRS="$LAY_DIRS $n=$here/$bin/at$n"
-  done
-  export LAY_DIRS
-  exec ${DUET_AS:-} python3 scripts/lay.py "$bin/base-$key" "$bin/head" "${LAY_RUNS:-40}" $LAY_PAIRS
-fi
-${DUET_AS:-} python3 scripts/duet.py run $length --spent "$bin/spent" "$bin/base-$key" "$bin/head" "$@"
+python3 scripts/duet.py run $length --spent "$bin/spent" "$bin/base-$key" "$bin/head" "$@"

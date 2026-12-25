@@ -30,7 +30,6 @@ pub mod env;
 pub mod figures;
 pub mod gate;
 pub mod hist;
-pub mod layout;
 pub mod ledger;
 #[cfg(feature = "lmdb")]
 pub mod lmdb_free;

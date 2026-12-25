@@ -73,11 +73,4 @@ jobs:
           PAIR_AB: ${{ inputs.ab }}
           PAIR_SIZES: ${{ inputs.sizes }}
           PAIR_DUETS: ${{ inputs.duets }}
-          LAY_PAIRS: ${{ inputs.duets }}
-          LAY_COMMITS: ${{ inputs.ab }}
-          DUET_AS: sudo -E
-          LAY_RUNS: ${{ inputs.sizes }}
-        run: |
-          git fetch -q origin refs/pull/164/head
-          uname -r; cat /sys/kernel/mm/transparent_hugepage/enabled; mount | grep ' / '; lscpu | grep -i 'cache\|model name'; nproc; free -m
-          sh scripts/check.sh pair
+        run: sh scripts/check.sh pair
