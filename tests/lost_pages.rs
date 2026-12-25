@@ -758,6 +758,49 @@ fn a_names_sync_keeps_neither_a_flush_nor_an_ask_waiting() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Which flushes sync their segment's name apart from the segment work: those
+/// answered ahead of it, of a table and of a run of ordered ingest alike, whose
+/// close says so in words of its own (`Db::hand_early`).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_runs_flush_syncs_its_names_apart_as_a_tables_does() {
+    for ordered in [false, true] {
+        let d = scratch(&format!("copy-names-run-{ordered}"));
+        let s = cutfs::watch(&[&d]);
+        let by = Arc::new(std::sync::Mutex::new(Vec::new()));
+        s.before_sync({
+            let (by, d) = (by.clone(), d.clone());
+            Arc::new(move |_: &str, p: &Path| {
+                if names_a_segment(&d, p) {
+                    let t = std::thread::current();
+                    by.lock().unwrap().push(t.name().unwrap().to_string());
+                }
+            })
+        });
+        let opts = Options {
+            sync: SyncPolicy::Always,
+            ..common::files(Options::default())
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        for n in 0..KEYS {
+            let i = if ordered { n } else { (n * 171) % KEYS };
+            db.append(&key(i), &val(i));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        common::wait_for("the landing", || !db.in_flight().0);
+        assert_eq!(
+            db.seal_waits().drains_early,
+            1,
+            "premise: ordered {ordered}"
+        );
+        assert_eq!(by.lock().unwrap()[0], "supdb-names", "ordered {ordered}");
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A power cut at each side of the names' sync and of the segment's, behind
 /// a flush answered early whose segment is read from memory, leaves every
 /// commit: the log goes on holding them until both have answered.
