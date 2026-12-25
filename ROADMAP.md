@@ -513,6 +513,17 @@ such citation to its commit.
   several times faster in both load orders. Done when the open keeps its
   gain and no read cell is slower past the pairing's lean, with a shuffled
   read cell in the suite.
+- [ ] **A handle's first scan behind a writer pays for the writes before
+  it.** Out of core a scan by a caller's handle may wait up to about 0.2 s for
+  its settle, of the whole store's pending writes whatever range it asks for:
+  5 settles over 100 ms in 7 runs, with 190 to 601 major faults each, at
+  `7f5797def`. Each run was three minutes of a writer and scanning handles
+  over a store in a memory group of 3,000 MiB, two seeds in turn, by a program
+  that is not in this tree. What is left is the writes over forms that a settle
+  resolves up to `HANDLE_EXACT_MOST` and, guessed and not counted, the keys
+  whose heads tie a sample's (`OrdIndex::floor_stride`), which no bound covers.
+  Done when no scan of such a run takes over 100 ms for its settle, with the
+  shape in the suite.
 - [ ] **A kill beside a rewrite, with no owner.** Under a 256 MiB bound one
   run in twenty-eight of three million keys is killed in `beside-rewrite`,
   the group's anonymous memory going from 83 to 252 MB in 0.58 s (`sh
