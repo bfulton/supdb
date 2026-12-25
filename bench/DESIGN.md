@@ -205,11 +205,11 @@ that differs fails the run (`src/wrote.rs`). It does so after the mixes, the
 updates of the lag sweep, the updates beside a reader, the mixes of several
 threads and YCSB's workloads. The keys are the last 256 written and about 256
 of all the store's, those of them that a pass wrote; after several threads'
-writes only the second, each held to be some thread's last. Each
-write's value is drawn from a pool of some eight million, and the draws are
-made again after the clock, so no pass records what it writes. The reads stand where they can warm no phase: before a
-read-through of the store, or after the last count taken of it. A pass of
-`bench long` is held to its counts alone.
+writes only the second, each held to be some thread's last. Each write's value
+is drawn from a pool of some eight million, and the draws are made again after
+the clock, so no pass records what it writes. The reads stand where they can
+warm no phase: before a read-through of the store, or after the last count
+taken of it. A pass of `bench long` is held to its counts alone.
 
 ### YCSB
 
