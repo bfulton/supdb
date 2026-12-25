@@ -1333,12 +1333,14 @@ fn library_lines(needle: &str) -> Vec<String> {
 
 /// `syscall` and `ioctl` are libc's own under the layer
 /// (`CHANGES_NOTHING`), so a write, a sync or a change of names made
-/// through either would pass it by. The library names eight system calls
+/// through either would pass it by. The library names nine system calls
 /// by number, none of which changes a file -- the fifth a test's, the
 /// vault's copy of its process for a snapshot's resume, the sixth the
 /// page cache's count of a file's pages (`cachestat`, `File::cache_held`),
 /// which reads, as the seventh does (`statx`, a directory's attributes),
-/// and the eighth a thread's own number -- and makes one `ioctl`.
+/// the eighth a thread's own number, and the ninth the pages of the store's
+/// own blocks given back (`process_madvise`, `blocks::give_runs`) -- and makes
+/// one `ioctl`.
 #[test]
 fn the_library_makes_no_raw_call_that_changes_a_file() {
     const RAW: &[&str] = &[
@@ -1350,6 +1352,7 @@ fn the_library_makes_no_raw_call_that_changes_a_file() {
         "SYS_CACHESTAT",
         "SYS_statx",
         "SYS_gettid",
+        "SYS_process_madvise",
     ];
     let named = library_lines("SYS_");
     assert!(

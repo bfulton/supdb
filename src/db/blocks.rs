@@ -818,7 +818,8 @@ fn give_runs_by(
 
 /// One call for the pages of all of `runs`, no more than `RUNS_MOST`, in
 /// their order: the bytes given before the kernel stopped, none where it has
-/// no such call.
+/// no such call. It takes this process by that name from Linux 6.15 on, and
+/// tells the processors once for the whole call from 6.16 on.
 #[cfg(target_os = "linux")]
 fn advise_runs(runs: &[(usize, usize)]) -> usize {
     // The calling thread's process, by the kernel's name for it and no
@@ -831,9 +832,10 @@ fn advise_runs(runs: &[(usize, usize)]) -> usize {
             iov_len: len,
         })
         .collect();
+    static NONE: AtomicBool = AtomicBool::new(false);
     // SAFETY: a vector of `v.len()` ranges, which `give_runs`'s caller vouches
     // for; a kernel that does not know the call or the name answers an error.
-    let gave = unsafe {
+    let call = || unsafe {
         libc::syscall(
             libc::SYS_process_madvise,
             PIDFD_SELF,
@@ -843,7 +845,27 @@ fn advise_runs(runs: &[(usize, usize)]) -> usize {
             0 as libc::c_uint,
         )
     };
-    usize::try_from(gave).unwrap_or(0)
+    unless_none(&NONE, || {
+        usize::try_from(call()).map_err(|_| std::io::Error::last_os_error().raw_os_error())
+    })
+}
+
+/// What `call` gave, none where it failed, and `none` set by a failure that
+/// says no later one will do better: no such call (`ENOSYS`), no such name of
+/// a process (`EBADF`), or a filter's refusal (`EPERM`). `EINVAL` is a range's,
+/// of locked pages, and the next ranges are others. Set, `none` is the answer
+/// without a call.
+#[cfg(target_os = "linux")]
+fn unless_none(none: &AtomicBool, call: impl FnOnce() -> Result<usize, Option<i32>>) -> usize {
+    if none.load(Ordering::Relaxed) {
+        return 0;
+    }
+    call().unwrap_or_else(|e| {
+        if matches!(e, Some(libc::ENOSYS | libc::EBADF | libc::EPERM)) {
+            none.store(true, Ordering::Relaxed);
+        }
+        0
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2862,6 +2884,28 @@ mod tests {
         let past = [(1, 2 * RUNS_BYTES), (2, 1024), (3, 1024)];
         let (calls, ones, _) = run(&past, &|all| all, 0);
         assert_eq!((calls, ones), (vec![(2, 2048)], vec![1]));
+    }
+
+    /// A kernel without the call for many ranges is asked once, and one that
+    /// refused a range is asked again for the next.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_kernel_without_the_call_for_many_is_asked_once() {
+        for (e, again) in [
+            (libc::ENOSYS, false),
+            (libc::EBADF, false),
+            (libc::EPERM, false),
+            (libc::EINVAL, true),
+        ] {
+            let none = AtomicBool::new(false);
+            assert_eq!(unless_none(&none, || Err(Some(e))), 0);
+            let mut asked = false;
+            let gave = unless_none(&none, || {
+                asked = true;
+                Ok(8)
+            });
+            assert_eq!((asked, gave), (again, if again { 8 } else { 0 }), "{e}");
+        }
     }
 
     /// The pages of ranges with memory between them: each range is the
