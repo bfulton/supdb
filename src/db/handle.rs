@@ -988,7 +988,8 @@ pub(super) struct FormsState {
     /// Whether the fill may build them now (`SettleRoom`), and the blocks
     /// it built with the scan tick each was built at, for a shed of the
     /// ones no scan has walked since when the room goes; and the forms so
-    /// shed, over the store's life.
+    /// shed, over the store's life. A place is a partition's in `tables`, and
+    /// moves with its table (`Reader::rebase_tables`).
     pub(super) settle_room: std::cell::Cell<SettleRoom>,
     pub(super) settle_built_at: std::cell::RefCell<Vec<(u32, u32, u32)>>,
     pub(super) settle_shed: std::cell::Cell<u64>,
