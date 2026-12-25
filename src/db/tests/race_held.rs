@@ -738,7 +738,7 @@ fn a_small_batch_waits_for_no_pass_in_flight() {
     // With the thread caught up it is settled here, once the scans have the
     // store's forms made.
     let small = |db: &mut Db, v| {
-        assert!(100 < UPKEEP_WAKE_WRITES, "the premise: a small batch");
+        const { assert!(100 < UPKEEP_WAKE_WRITES, "the premise: a small batch") };
         let at = count(&shared.settle_gathered);
         paced_batch(db, KEYS, 100, 0, v);
         db.commit().unwrap();
