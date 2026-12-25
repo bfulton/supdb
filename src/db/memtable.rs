@@ -548,7 +548,9 @@ pub(super) struct Room {
     /// `COPY_WHOLE`ths: what the copy of the live table at its top is taken
     /// to be, and left out of the room ahead of it (`Options::room_top`). A
     /// share and not the largest copy's bytes, which one early table of a
-    /// large top held against every top after it.
+    /// large top held against every top after it. A table's bytes are
+    /// whole blocks, so the share of one sealed small reads low, and the
+    /// first large one sealed raises it.
     pub(super) copy_share: AtomicU64,
     /// The readings made; what the other owners and the kernel held at
     /// the last; and the step, the most that grew from one reading to the
