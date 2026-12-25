@@ -13327,6 +13327,8 @@ mod tests {
         let mut e = supdb_with(&root.join("held"), |_| {});
         write(&mut e, 0, 20_000);
         e.db.as_mut().unwrap().flush().unwrap();
+        // The flush is answered before its landing, which makes the partitions.
+        e.db.as_mut().unwrap().settle().unwrap();
         let held = |e: &Supdb| e.db.as_ref().unwrap().upkeep_counts()[5];
         for i in 1.. {
             assert!(i < 1_000, "a thousand holds took no microsecond");
