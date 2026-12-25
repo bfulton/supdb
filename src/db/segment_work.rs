@@ -33,6 +33,7 @@ pub(super) struct SealReadable {
     pub(super) facts: std::sync::OnceLock<Vec<Option<(BlockedBloom, Tombs)>>>,
     /// Every sync of the named segments has returned `Ok`.
     pub(super) synced: std::sync::atomic::AtomicBool,
+    pub(super) written: std::sync::atomic::AtomicBool,
     pub(super) wake: Option<std::thread::Thread>,
     /// The seal's job has returned or unwound: set on its thread, then
     /// the waits woken (`SealEnd`). Its handle reads finished only after
@@ -55,7 +56,7 @@ impl SealReadable {
     /// Whoever waits for the seal's phase woken, after the phase is set:
     /// the segment work's thread, and whoever holds the segment work in a
     /// wait for it (`Shared::seal_wakers`).
-    fn wake(&self, shared: &Shared) {
+    pub(super) fn wake(&self, shared: &Shared) {
         // The waits first: the segment work's thread unparked first can
         // read the phase and leave its wait before the wake reads its
         // slot, and the wake is then counted for nobody.

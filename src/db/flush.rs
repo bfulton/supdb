@@ -1270,6 +1270,14 @@ impl Db {
             }
             shared.drain_steps.stamp(6);
             seal_placed(&shared, readable, &names, facts);
+            if std::env::var_os("PROTO").is_some() {
+                for (_, o) in &files {
+                    if let Some(o) = o { o.file.written_back(0, 0)?; }
+                }
+                for (seg, _) in &files { seg.written_back(0, 0)?; }
+                readable.written.store(true, AtomicOrdering::Release);
+                readable.wake(&shared);
+            }
             settle(&names, files)?;
             // Until here, and for good where a sync fails, the table
             // answers.
@@ -1706,7 +1714,7 @@ impl Db {
                 .map_err(crate::Error::from)
         });
         self.draining = false;
-        self.shared.drain_steps.stamp(13);
+        mark(0);
         self.shared.drain_steps.report();
         let owed = self.drain_run.take();
         let presync = self.presync_failed.take();

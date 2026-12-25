@@ -295,6 +295,11 @@ pub fn read(
     // The appends of a duet's two sides end apart.
     crate::duet::meet();
     let t = now();
+    let mono = || { let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 }; unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) }; t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64 };
+    let want_ticks = !clocked && std::env::var_os("MARKS").is_some();
+    let mut ticks: Vec<u64> = Vec::with_capacity(1 << 20);
+    if want_ticks { ticks.push(mono()); }
+    let mut nth = 0u64;
     let reads = crate::run::stretch(t, reads, min, |_, more| {
         if clocked {
             for _ in 0..more {
@@ -307,11 +312,14 @@ pub fn read(
         } else {
             for _ in 0..more {
                 got += one(g.next())?;
+                nth += 1;
+                if want_ticks && nth % 128 == 0 { ticks.push(mono()); }
             }
         }
         Ok(())
     })?;
     let read_s = t.elapsed().as_secs_f64();
+    if want_ticks { eprintln!("ticks {arm} {size} {}", ticks.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" ")); }
     // What the reads should have handed back, from the same draws again,
     // outside the clock.
     let mut g = KeyGen::new(KeyDist::Uniform, keys, seed);

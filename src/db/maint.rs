@@ -814,7 +814,7 @@ impl Maint {
                 !s.landed
                     && match &s.opened {
                         None => s.readable.placed().is_some(),
-                        Some(_) => s.readable.synced(),
+                        Some(_) => s.readable.synced() || s.readable.written.load(AtomicOrdering::Acquire),
                     },
                 s.handle.is_finished(),
             )
@@ -891,6 +891,7 @@ impl Maint {
         readable: &SealReadable,
     ) -> Result<Vec<std::sync::Arc<Seg>>> {
         let facts = readable.facts.get().map_or(&[][..], |f| f);
+        mark(7);
         let mut segs = Vec::with_capacity(names.len());
         for (i, name) in names.iter().enumerate() {
             let open = if readable.synced() {
@@ -919,8 +920,10 @@ impl Maint {
         // state a crash before the publish leaves: the WAL holds the
         // writes. The pending slot's sync helper makes them durable itself.
         if !self.pending_on() {
+            mark(8);
             self.seal_dir_sync()?;
         }
+        mark(11);
         Ok(segs)
     }
 
@@ -932,14 +935,14 @@ impl Maint {
         let Some(front) = self.sealing.front_mut() else {
             return Ok(());
         };
-        debug_assert!(front.readable.synced(), "published ahead of its syncs");
         let segs = front.opened.take().unwrap_or_default();
         let names = front.readable.placed().cloned().unwrap_or_default();
         let table = front.table.clone();
         let t = std::time::Instant::now();
-        self.shared.drain_steps.stamp(8);
+        mark(9);
         self.land_readable(&names, segs, &table)?;
-        self.shared.drain_steps.stamp(9);
+        mark(10);
+        marks_say();
         if let Some(s) = self.sealing.front_mut() {
             s.landed = true;
         }
@@ -1829,7 +1832,11 @@ impl Maint {
                 Some(segs) => Ok(segs),
                 None => self.open_placed(&names, &readable),
             };
-            if let Err(e) = opened.and_then(|segs| self.land_readable(&names, segs, &table)) {
+            mark(9);
+            let put = opened.and_then(|segs| self.land_readable(&names, segs, &table));
+            mark(10);
+            marks_say();
+            if let Err(e) = put {
                 self.stop_seals(&e);
                 self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
                 return Err(e);

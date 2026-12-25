@@ -225,27 +225,50 @@ fn write_ord_ahead(dir: &Path, seg_name: &str, bytes: &[u8]) -> Result<Option<Or
 /// whose flush covers them, so that an index's own finds nothing to write.
 /// One thread and not two: two fsyncs side by side shared no flush, and
 /// where a landing is small each waited out the other's journal commit.
+pub static MK_AT: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+#[doc(hidden)]
+pub fn mark(i: usize) {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a struct of the call's own to fill.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    MK_AT[i].store(t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64, std::sync::atomic::Ordering::Relaxed);
+}
+#[doc(hidden)]
+pub fn marks_say() {
+    if std::env::var_os("MARKS").is_none() { return; }
+    let v: Vec<String> = MK_AT.iter().map(|m| m.load(std::sync::atomic::Ordering::Relaxed).to_string()).collect();
+    eprintln!("marks {}", v.join(" "));
+}
 fn sync_landing(
     made: Vec<(vault::File, Option<OrdAhead>)>,
     mut synced: impl FnMut(),
 ) -> Result<()> {
+    mark(1);
     let own = |o: &&OrdAhead| !o.file.rides();
     for o in made.iter().filter_map(|(_, o)| o.as_ref()).filter(own) {
         o.file.written_back(0, 0)?;
     }
+    mark(2);
+    if std::env::var_os("MARKS_SPLIT").is_some() {
+        for (seg, _) in &made { seg.written_back(0, 0)?; }
+    }
+    mark(3);
     for (seg, _) in &made {
         seg.sync_all()?;
         synced();
     }
+    mark(4);
     for o in made.iter().filter_map(|(_, o)| o.as_ref()).filter(own) {
         o.file.sync_all()?;
     }
+    mark(5);
     for (_, o) in made {
         if let Some(OrdAhead { file, tmp, name }) = o {
             drop(file);
             vault::rename(&tmp, name)?;
         }
     }
+    mark(6);
     Ok(())
 }
 

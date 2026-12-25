@@ -1161,6 +1161,7 @@ impl Db {
             names: std::sync::OnceLock::new(),
             facts: std::sync::OnceLock::new(),
             synced: std::sync::atomic::AtomicBool::new(false),
+            written: std::sync::atomic::AtomicBool::new(false),
             wake,
             ended: std::sync::atomic::AtomicBool::new(false),
         });
