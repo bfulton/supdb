@@ -3489,6 +3489,10 @@ pub(super) const PANIC_SETTLE: u8 = 2;
 #[cfg(test)]
 pub(super) const PANIC_AHEAD: u8 = 4;
 
+/// The idle bytes of the forms' pool a room is asked for: under it a trim's
+/// look costs more than the pages are worth.
+pub(super) const IDLE_LEAST: u64 = 16 << 20;
+
 impl Shared {
     /// The memory as the store reads it now (`StoreBytes::budget`), with
     /// its own memory files out of the budget (`zselect::Budget::beside`).
@@ -3502,7 +3506,34 @@ impl Shared {
         // What is written between the two readings is in both.
         let files = self.mem_files();
         let b = self.table_pool.3.budget(opts, usage)?;
-        Some(files.map_or(b, |f| b.beside(f)))
+        let b = files.map_or(b, |f| b.beside(f));
+        self.idle_for_room(b.budget);
+        Some(b)
+    }
+
+    /// The forms' idle blocks asked back where they are more than half of
+    /// the `room` a reading of the memory leaves. A form is built in an idle
+    /// block before it takes a page of the kernel's, so a store with room
+    /// keeps them to the pool's look (`FormPool::look`), a second and more;
+    /// in one without, the page cache is evicted for blocks nobody has.
+    pub(super) fn idle_for_room(&self, room: u64) {
+        let idle = self.own().forms_idle();
+        if idle >= IDLE_LEAST && idle > room / 2 {
+            self.ask_trim_for_room();
+        }
+    }
+
+    /// The trim thread asked for what a room is short by (`TrimFor::Room`),
+    /// once until it has taken the ask. One that has not started takes it as
+    /// it does.
+    pub(super) fn ask_trim_for_room(&self) {
+        if self.trim_for_room.swap(true, AtomicOrdering::AcqRel) {
+            return;
+        }
+        self.trim_wanted.store(true, AtomicOrdering::Release);
+        if let Some(t) = self.trim_thread.get() {
+            t.unpark();
+        }
     }
 
     /// What `st` names, for a reading of the tables' room: each table once,

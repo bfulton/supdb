@@ -140,6 +140,111 @@ fn a_trim_for_a_room_takes_the_idle_blocks() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Blocks of the forms' pool made idle, `bytes` of them in all.
+fn idle(own: &StoreBytes, bytes: u64) {
+    const EACH: usize = 256 << 10;
+    let of = |_| FormBuf::<u8>::with_capacity(EACH, own.form_pool());
+    drop((0..bytes / EACH as u64).map(of).collect::<Vec<_>>());
+    assert_eq!(own.forms_idle(), bytes, "premise");
+}
+
+/// A reading of the memory that leaves less than twice what the pool holds
+/// idle asks the trim thread for the idle blocks, and one that leaves as much
+/// does not, nor one beside a few.
+#[test]
+fn a_reading_short_of_room_asks_the_idle_blocks_back() {
+    let (db, d) = fixture("form-blocks-asked", Upkeep::Inline, 0);
+    let sh = &db.shared;
+    let own = sh.own();
+    let asked = |room: Option<u64>| {
+        match room {
+            Some(room) => sh.idle_for_room(room),
+            None => drop(sh.budget(&Options {
+                memory_budget: Some(IDLE_LEAST),
+                ..Options::default()
+            })),
+        }
+        let wanted = sh.trim_wanted.swap(false, AtomicOrdering::Relaxed);
+        assert_eq!(
+            sh.trim_for_room.swap(false, AtomicOrdering::Relaxed),
+            wanted
+        );
+        wanted
+    };
+    idle(own, IDLE_LEAST - (256 << 10));
+    assert!(!asked(Some(0)) && !asked(None), "a few");
+    own.formed().expect("made").release();
+    idle(own, IDLE_LEAST);
+    assert!(!asked(Some(2 * IDLE_LEAST)), "room");
+    assert!(asked(Some(2 * IDLE_LEAST - 2)), "less than twice");
+    assert!(asked(None), "by the store's own reading");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A cache past its budget that the idle blocks alone leave no room to grow
+/// is not bound for them: they are asked back. With no room for it beside
+/// them either it binds, and with none idle.
+#[test]
+fn a_cache_is_not_bound_for_the_idle_blocks() {
+    let d = std::env::temp_dir().join(format!("supdb-next-idle-bind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_budget(1);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        scan_cache_auto_bytes: 8 << 20,
+        scan_cache_copies_fit: false,
+        forms_trim_bytes: 0,
+        zpages: ZPages::Off,
+        zpages_inject: Some(inject.clone()),
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    write(&mut db, 0);
+    db.flush().unwrap();
+    write(&mut db, 1);
+    db.scan(b"", KEYS as usize, |_, _| ()).unwrap();
+    let sh = db.shared.clone();
+    let asked = || sh.trim_for_room.swap(false, AtomicOrdering::Relaxed);
+    let _op = db.op();
+    let (r, held) = (&db.r, db.r.fs().cache_bytes.get());
+    const FAR: u64 = 1 << 40;
+    inject.set_budget(FAR - r.settle_room_bytes(FAR) as u64 + 1);
+    sh.own().formed().expect("forms were built").release();
+    // An eighth of the budget, which a growth must find: the byte the memory
+    // leaves and the idle blocks, and then a byte more.
+    r.fs().auto_own.set(8 << 20);
+    let budget = |bytes: u64| {
+        r.fs().auto_grown.set(bytes as usize);
+        r.set_cache_bytes(bytes as usize + 1);
+        assert_eq!(r.cache_budget() as u64, bytes, "premise");
+    };
+    idle(sh.own(), IDLE_LEAST);
+    budget(8 * (IDLE_LEAST + 1));
+    assert!(!r.cache_over_binds() && !r.fs().cache_bound.get(), "idle");
+    assert!(asked());
+    {
+        let tables = r.fs().tables.borrow();
+        let mut table = tables[0].borrow_mut();
+        r.shed(0, 0, table.as_mut().expect("the premise: scanned"));
+    }
+    assert!(asked() && !r.fs().cache_bound.get(), "nor by a shed");
+    budget(8 * (IDLE_LEAST + 2));
+    assert!(r.cache_over_binds() && !asked(), "short beside them");
+    r.fs().cache_bound.set(false);
+    sh.own().formed().expect("made").release();
+    idle(sh.own(), IDLE_LEAST - (256 << 10));
+    budget(8 * (IDLE_LEAST - (256 << 10)));
+    assert!(r.cache_over_binds() && !asked(), "a few");
+    r.fs().cache_bound.set(false);
+    r.set_cache_bytes(held);
+    drop(_op);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The segment work's loop looks again on its clock while the pool holds an
 /// idle block, whether a trim is on or not, and lets the clock go at the
 /// look that finds the store as the one before it did and gives them all.

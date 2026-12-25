@@ -404,6 +404,11 @@ impl StoreBytes {
         handles + grown.saturating_sub(held)
     }
 
+    /// The bytes of the forms' pool's idle blocks.
+    pub(super) fn forms_idle(&self) -> u64 {
+        self.formed().map_or(0, |p| p.idle_bytes()) as u64
+    }
+
     /// The memory as the store reads it: the caller's statement
     /// (`Options::memory_budget`) where there is one, charged with what the
     /// store holds and read from nothing, and the platform's reading
@@ -998,11 +1003,7 @@ pub(super) fn room_reread(
     if room.fell.swap(false, AtomicOrdering::Relaxed) && opts.forms_trim_bytes > 0 {
         start_trimmer(shared, opts);
         shared.room_trim_asks.fetch_add(1, AtomicOrdering::Relaxed);
-        shared.trim_for_room.store(true, AtomicOrdering::Release);
-        shared.trim_wanted.store(true, AtomicOrdering::Release);
-        if let Some(t) = shared.trim_thread.get() {
-            t.unpark();
-        }
+        shared.ask_trim_for_room();
     }
 }
 

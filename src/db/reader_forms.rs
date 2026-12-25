@@ -4372,6 +4372,7 @@ impl Reader {
             && !self.cache_binds()
             && self.fs().cache_bytes.get() > budget
             && !self.grow_auto_budget()
+            && !self.short_for_idle()
         {
             self.bind_cache();
             return true;
@@ -4389,6 +4390,28 @@ impl Reader {
             && self.opts.scan_cache_bytes == 0
             && own > 0
             && (self.opts.scan_cache_auto_bytes() == 0 || seam())
+    }
+
+    /// Whether the cache, refused a growth, is short for the forms' idle
+    /// blocks alone: they are asked back, and the budget is not bound for
+    /// them. What the cache builds meanwhile it builds in those blocks.
+    #[cold]
+    #[inline(never)]
+    fn short_for_idle(&self) -> bool {
+        let idle = self.shared.own().forms_idle();
+        if idle < IDLE_LEAST || !self.auto_budget_grows() {
+            return false;
+        }
+        let Some(page) = self.grant_page_budget() else {
+            return false;
+        };
+        // What a growth asks (`grow_auto_budget`), with them given back.
+        let least = i64::try_from(self.cache_budget() / 8).unwrap_or(i64::MAX);
+        let alone = self.settle_room_bytes(page.saturating_add(idle)) >= least.max(1);
+        if alone {
+            self.shared.ask_trim_for_room();
+        }
+        alone
     }
 
     /// Where the cache has passed the store's own budget: the room the
@@ -4902,6 +4925,9 @@ impl Reader {
                 if self.fs().cache_bytes.get() <= budget {
                     return;
                 }
+            }
+            if self.short_for_idle() {
+                return;
             }
             self.bind_cache();
         }
