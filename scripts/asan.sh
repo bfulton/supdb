@@ -10,7 +10,8 @@
 # The engine frees what a reader may still hold only past every pin, and a
 # read of freed memory passes a test wherever the bytes are still what they
 # were: the sanitizer keeps freed memory apart and reports the read. It fails
-# by a report, by a test that fails, and by a binary that ran none.
+# by a report, by a failure of the sanitizer's own runtime, by a test that
+# fails, and by a binary that ran none.
 #
 # The red input first: a small program, built with the same flags, that reads
 # a box after freeing it. It has to be reported, or the run has shown nothing
