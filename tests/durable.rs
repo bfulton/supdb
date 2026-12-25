@@ -17429,12 +17429,15 @@ fn a_helper_with_no_seam_syncs_on_a_description_of_its_own() {
 /// the seal fails before its readable landing. No segment is on disk under
 /// a live name, no manifest names one or covers the writes, and the flush
 /// answers the failure; the reopen replays the log.
+/// The flush is one that waits for its seal's sync, since the seal of one
+/// answered before it has no helper.
 #[test]
 fn a_seal_whose_helper_sync_failed_is_named_by_no_manifest() {
     let d = scratch("dur-hrace-seal");
     let fault = helper_seam(true, false);
     let opts = Options {
         direct_ingest: false,
+        drain_answers_readable: false,
         segment: SegmentOptions {
             write_piece: 4096,
             sync_ahead: 16384,
