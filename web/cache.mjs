@@ -234,15 +234,20 @@ export function writeWhole(handle, bytes, at) {
 /// fetcher's `{ bytes, total, version }`; `what` names the object in an
 /// error. `version` is the answer's `ETag`, a weak one's word aside, and null
 /// where the server sends none, where one of another origin does not name it
-/// in Access-Control-Expose-Headers, and where `versions` is false. A 416
-/// that says the object's length is an answer of no bytes: the object ends
-/// before `off`, and it is the cache that knows whether it should.
+/// in Access-Control-Expose-Headers, and where `versions` is false. A 416 is
+/// an answer of no bytes: the object ends at `off` or before, and it is the
+/// cache that knows whether it should. Its `total` is the length it says;
+/// where this page can read none, as from a server of another origin that
+/// does not expose the header, it is 0 for the object's first byte, which an
+/// object of any other length has, and null past it: a length unknown, and
+/// none that has a byte at `off`.
 export async function rangeAnswer(res, off, len, what, versions = true) {
   const range = res.headers.get("content-range");
   const version = (versions && res.headers.get("etag")?.replace(/^W\//, "")) || null;
   if (res.status === 416) {
     const end = /^bytes \*\/(\d+)$/.exec(range ?? "");
-    if (end) return { bytes: new Uint8Array(0), total: Number(end[1]), version };
+    const total = end ? Number(end[1]) : off === 0 ? 0 : null;
+    return { bytes: new Uint8Array(0), total, version };
   }
   if (res.status !== 206) {
     throw new Error(
@@ -268,7 +273,8 @@ export async function rangeAnswer(res, off, len, what, versions = true) {
 /// The fetcher contract every source of ranges implements (this one and
 /// `s3RangeFetcher`): `(offset, length) -> { bytes, total, version }`.
 /// `total` comes from Content-Range, so no separate HEAD request is needed
-/// and the cache can size itself from its very first fetch. `version` is a
+/// and the cache can size itself from its very first fetch; null is an object
+/// known to end at the offset or before, and not where. `version` is a
 /// string that is another for another object, and may be left out: a cache
 /// holds the answers that have one to one. A fetch that never settles
 /// holds every later `ensure` of its cache, so a caller that wants a timeout
@@ -497,7 +503,7 @@ export class CachedBytes {
     // object's, or the new one's, and is no page of this cache.
     if (this.stale) throw this.stale;
     if (this.length !== undefined && r.total !== this.length) {
-      throw this.drop(`its fetcher now answers for one of ${r.total}`);
+      throw this.drop(`its fetcher now answers for one of ${r.total ?? "another length"}`);
     }
     // One of the same length, by the server's word.
     if (r.version != null) {
