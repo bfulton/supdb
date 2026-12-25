@@ -508,6 +508,16 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   takes some ten times the writer's CPU. The planner's look for promotions and
   one merge in flight where three may run are most of it. Done when it is
   within twice.
+- **A commit waits for a whole merge where the pieces are over their allowance.**
+  A commit that seals waits in `Db::land_seal` until a merge lands
+  (`Db::pieces_over`), all of it at once. With a million keys written three
+  times over under 330 MiB beside four scanning handles, 19 runs that lived had
+  37 commits over 400 ms and 13 over 600, the longest 1.2 s (`pace_probe
+  1000000 alike DIR 4` in `bench/`, at `9aa391dae`, in a memory group of that
+  size); the longest of them wait there. The merges are at work meanwhile. That
+  they are slow because the scans take the cores and the file cache is
+  suspected, not shown. To try: the hold spread over the commits, as the pace's
+  is (`PaceLeft`). Done when no commit of that load waits 400 ms for a merge.
 - **The bounded rewrite's pace moves two and a half times between runs.** The
   room left for tables is computed from two maxima that only rise
   (`room_step`, `Room::copy_most`), so one early peak slows the whole run.

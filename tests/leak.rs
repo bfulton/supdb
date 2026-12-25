@@ -178,6 +178,8 @@ fn a_three_frozen_life(name: &str) {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    // A flush may answer with its table still in the frozen list.
+    db.settle().unwrap();
     db.hold_seal_landing(true);
     let mut x = 0x9E37_79B9_7F4A_7C15u64;
     for round in 1..=4u64 {

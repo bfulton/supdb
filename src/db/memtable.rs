@@ -5484,6 +5484,21 @@ impl Readers {
             e != 0 && e != u64::MAX && e < below && !snapshot(i)
         })
     }
+
+    /// Whether an operation of the engine's own is pinned at an epoch before
+    /// `below`, but for the one of slot `own`: past the caller's barrier
+    /// (`sync_pins`).
+    #[cold]
+    pub(super) fn engine_in_flight(&self, below: u64, own: Option<usize>) -> bool {
+        self.slots
+            .iter()
+            .take(ENGINE_SLOTS)
+            .enumerate()
+            .any(|(i, s)| {
+                let e = s.epoch.load(AtomicOrdering::SeqCst);
+                e != 0 && e != u64::MAX && e < below && Some(i) != own
+            })
+    }
 }
 
 /// What a delete adds to `MemTable::tombs`, whose lower bits count the puts
