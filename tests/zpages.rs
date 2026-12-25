@@ -1984,15 +1984,58 @@ fn put_out_by(path: &Path, drop: impl Fn(u64)) {
     );
 }
 
+#[cfg(target_os = "linux")]
+fn read_by_the_megabyte(path: &Path) {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).unwrap();
+    let mut buf = vec![0u8; 1 << 20];
+    while f.read(&mut buf).unwrap() > 0 {}
+}
+
+/// Whether the page cache holds a file read by the megabyte in runs of pages
+/// that go whole or not at all: a page in the middle of one made at `path`
+/// stays past a drop of that page alone.
+#[cfg(target_os = "linux")]
+fn holds_runs(path: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    const LEN: usize = 4 << 20;
+    // Not the first page of a run of any length but one.
+    const AT: usize = LEN / 2 + 5 * 4096;
+    std::fs::write(path, vec![7u8; LEN]).unwrap();
+    put_out_unmapped(path);
+    read_by_the_megabyte(path);
+    assert_eq!(
+        cached_pages(path, AT, 4096),
+        1,
+        "the premise: the page is in"
+    );
+    let f = std::fs::File::open(path).unwrap();
+    // SAFETY: a hint on an open descriptor.
+    let rc = unsafe {
+        libc::posix_fadvise(
+            f.as_raw_fd(),
+            AT as libc::off_t,
+            4096,
+            libc::POSIX_FADV_DONTNEED,
+        )
+    };
+    assert_eq!(rc, 0, "fadvise");
+    let stays = cached_pages(path, AT, 4096) > 0;
+    std::fs::remove_file(path).unwrap();
+    stays
+}
+
 /// A file of a store in one file is put out where its first and last pages
 /// are held in one run with its neighbours'. The data file read through by
 /// the megabyte is held in such runs, and drops of the file's own range alone
-/// leave some.
+/// leave some. Whether the filesystem holds such runs is the kernel's (ext4
+/// does from Linux 6.16), so a file of the test's own answers it first: where
+/// it holds none, no drop is short and the files are only put out.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_file_held_in_one_run_with_its_neighbours_is_put_out() {
-    use std::io::Read;
     let dir = scratch("put-out-edge");
+    let runs = holds_runs(&dir.with_extension("runs"));
     let mut db = Db::create(
         &dir,
         Options {
@@ -2011,14 +2054,13 @@ fn a_file_held_in_one_run_with_its_neighbours_is_put_out() {
         .into_iter()
         .filter(|p| *p != one && common::store_place(p).0 == one)
         .collect();
+    assert!(!files.is_empty(), "the premise: files in the data file");
     let mut kept = 0;
     for p in &files {
         // Each time from an empty cache, so that the read makes the runs.
         unmap_past(&one, 0);
         evict(&one);
-        let mut f = std::fs::File::open(&one).unwrap();
-        let mut buf = vec![0u8; 1 << 20];
-        while f.read(&mut buf).unwrap() > 0 {}
+        read_by_the_megabyte(&one);
         let len = common::store_len(p) as usize;
         for _ in 0..3 {
             unmap_past(p, 0);
@@ -2028,20 +2070,23 @@ fn a_file_held_in_one_run_with_its_neighbours_is_put_out() {
         put_out_unmapped(p);
         assert_eq!(cached_pages(p, 0, len), 0, "{}", p.display());
     }
-    assert!(
-        kept > 0,
-        "the premise: none of {} files kept a page past drops of its own range",
-        files.len()
-    );
+    if runs {
+        assert!(
+            kept > 0,
+            "the premise: none of {} files kept a page past drops of its own range",
+            files.len()
+        );
+    } else {
+        eprintln!("this filesystem's cache holds no run of pages as one: no short drop looked for");
+    }
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A file put out behind an ask for it stays out once the ask has landed.
 /// The pages the ask reads are counted with those that are in by
-/// `cachestat`, and absent to `mincore`. Not under qemu-user
-/// (`supdb_emulated`), whose ask passes nothing to the kernel.
-#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+/// `cachestat`, and absent to `mincore`.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_file_put_out_behind_an_ask_for_it_stays_out() {
     use std::os::unix::io::AsRawFd;
