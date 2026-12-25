@@ -73,4 +73,8 @@ jobs:
           PAIR_AB: ${{ inputs.ab }}
           PAIR_SIZES: ${{ inputs.sizes }}
           PAIR_DUETS: ${{ inputs.duets }}
-        run: sh scripts/check.sh pair
+          BENCH_LAYOUT: 1
+          DUET_AS: sudo -E
+        run: |
+          uname -r; cat /sys/kernel/mm/transparent_hugepage/enabled; mount | grep ' / '; lscpu | grep -i 'cache\|model name'; nproc; free -m
+          sh scripts/check.sh pair

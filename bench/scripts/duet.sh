@@ -104,4 +104,4 @@ had=$(git ls-tree "$base" -- scripts/slower.txt)
 : > "$bin/spent"
 [ -z "$had" ] || git show "$base:./scripts/slower.txt" > "$bin/spent"
 # shellcheck disable=SC2086
-python3 scripts/duet.py run $length --spent "$bin/spent" "$bin/base-$key" "$bin/head" "$@"
+${DUET_AS:-} python3 scripts/duet.py run $length --spent "$bin/spent" "$bin/base-$key" "$bin/head" "$@"

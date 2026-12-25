@@ -238,6 +238,11 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
             if end:
                 with open(os.path.join(d, "err"), errors="replace") as f:
                     raise DidNotRun(f"{test}: {('base', 'head')[side]} ended {end}: {f.read()[-1500:]}")
+            if os.environ.get("BENCH_LAYOUT"):
+                with open(os.path.join(d, "err"), errors="replace") as f:
+                    for line in f:
+                        if line.startswith("layout"):
+                            print(f"{('base', 'head')[side]} {i} {test} {line}", end="", flush=True)
             rows = glob.glob(os.path.join(d, "**", "*.json"), recursive=True)
             ms = [m for r in rows for m in json.load(open(r))["measurements"]]
             of = {quantity(m): m["samples"] for m in ms if m["arm"] == arm and judged(quantity(m))}

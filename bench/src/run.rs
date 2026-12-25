@@ -4215,6 +4215,7 @@ fn read_phase_w<const N: usize>(
     let mut kb = [0u8; N];
     let mut g = KeyGen::new(KeyDist::Uniform, size, READ_SEED);
     let mut bytes = 0u64;
+    crate::layout::look("before");
     let c0 = counting.begin();
     phase_mark(arm, "read", "start");
     let t = now();
@@ -4228,6 +4229,10 @@ fn read_phase_w<const N: usize>(
     let read_s = t.elapsed().as_secs_f64();
     phase_mark(arm, "read", "end");
     counting.end(c0, "read", ONE_THREAD, None, reads, read_s);
+    crate::layout::look("after");
+    if std::env::var_os("BENCH_LAYOUT").is_some() {
+        eprintln!("layout rate {:.0}", reads as f64 / read_s);
+    }
     answered(arm, size, "read", bytes, reads * value_size as u64)?;
     zpages_refusal(arm, size, ZStage::Read, e.zpages_state())?;
     Ok((reads, read_s))
