@@ -1155,9 +1155,6 @@ impl Drop for Wal {
     }
 }
 
-/// The log's syncs on a thread of their own (`Wal::sync_beside`).
-pub(super) type Beside = std::thread::JoinHandle<std::io::Result<Vec<(u64, u64)>>>;
-
 impl Wal {
     pub(super) fn create(
         path: &Path,
@@ -3413,38 +3410,6 @@ impl Wal {
         }
     }
 
-    /// Prototype: the log files `heard` holds, past their first page, synced
-    /// on a thread of their own, and the directory behind them.
-    pub(super) fn sync_beside(
-        dir: &Path,
-        heard: &[(String, vault::File)],
-        kept: &[String],
-    ) -> Result<Option<Beside>> {
-        let mut logs = Vec::new();
-        for (name, f) in heard {
-            if let Some(id) = Db::log_id(name).filter(|_| kept.is_empty()) {
-                let len = f.len()?;
-                if len > 8192 {
-                    logs.push((id, len, f.try_clone()?));
-                }
-            }
-        }
-        if logs.is_empty() {
-            return Ok(None);
-        }
-        logs.sort_by_key(|l| l.0);
-        let dir = dir.to_path_buf();
-        Ok(Some(std::thread::spawn(move || {
-            let mut done = Vec::new();
-            for (id, len, f) in logs {
-                f.sync_data_at(&Db::wal_path(&dir, id))?;
-                done.push((id, len));
-            }
-            vault::sync_dir(&dir)?;
-            Ok(done)
-        })))
-    }
-
     /// The log files `ids`, which an open replays frames of, made durable
     /// by a sync of each that this open issues and one of the directory
     /// that names them: read back is not synced, and an open returns only
@@ -3458,23 +3423,12 @@ impl Wal {
     /// (`Db::drop_pages`).
     pub(super) fn sync_replayed(
         dir: &Path,
-        beside: &mut Option<Beside>,
         ids: &[u64],
         heard: &[(String, vault::File)],
         done: &mut Vec<u64>,
         synced: &mut Vec<String>,
         traced: &mut Vec<(u64, u64)>,
     ) -> Result<()> {
-        if !ids.is_empty() {
-            if let Some(b) = beside.take() {
-                for (id, len) in b.join().expect("the log's syncs beside an open")? {
-                    done.push(id);
-                    synced.push(format!("wal-{id:08}"));
-                    traced.push((id, len));
-                }
-                synced.push(".".into());
-            }
-        }
         let mut any = false;
         for &id in ids {
             if done.contains(&id) {
