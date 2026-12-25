@@ -318,6 +318,15 @@ pub(super) fn compact_job(plan: MergePlan) -> Result<MergeOut> {
     Ok(out)
 }
 
+/// An output of a merge made durable, with the ordered index it has
+/// (`sync_landing`). Out of line: laid into the merge's loop, the syncs
+/// took registers the loop then paid for at every key (the merge probe,
+/// +400,008 over 200,000 keys against 0476edb57; none with this).
+#[inline(never)]
+fn merge_landing(seg: vault::File, ord: Option<OrdAhead>) -> Result<()> {
+    sync_landing(vec![(seg, ord)], || ())
+}
+
 /// A merge's fsync of the directory that names its outputs, through its
 /// own description, behind a test's hold (`merge_sync_hold`): one call out
 /// of the walk's function, which pays nothing for either.
@@ -1338,7 +1347,7 @@ impl<R: MergeRest> Emitter<'_, R> {
             .map_err(|e| vault::context(e, "compact finish"))?;
         self.syncs += flushes.load(AtomicOrdering::Relaxed);
         let ord = write_ord_ahead(self.dir, &name, &ord)?;
-        sync_landing(vec![(seg, ord)], || ()).map_err(|e| vault::context(e, "compact finish"))?;
+        merge_landing(seg, ord).map_err(|e| vault::context(e, "compact finish"))?;
         vault::rename(&tmp, self.dir.join(&name))?;
         self.out.push(name.clone());
         if std::mem::take(&mut self.fresh) == 0 {
@@ -1634,8 +1643,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
                 .finish_unsynced()
                 .map_err(|e| vault::context(e, "compact finish"))?;
             let ord = write_ord_ahead(&dir, &name, &ord)?;
-            sync_landing(vec![(seg, ord)], || ())
-                .map_err(|e| vault::context(e, "compact finish"))?;
+            merge_landing(seg, ord).map_err(|e| vault::context(e, "compact finish"))?;
             vault::rename(&tmp, dir.join(&name))?;
             empties.push(name);
             continue;
