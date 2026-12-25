@@ -2791,7 +2791,9 @@ fn replaced_seg(db: &mut Db, keys: u32) -> std::sync::Arc<Seg> {
 }
 
 /// Replaced states of the segments given, which a commit finds no pin to
-/// hold: each segment's holds after it, the frees held.
+/// hold: each segment's holds after it, the frees held. Pinned until all are
+/// in the list, so that one sweep finds them together, the commit's or the
+/// segment work's as it goes quiet: each sweep has a megabyte of its own.
 fn holds_past_a_commit(db: &mut Db, of: Vec<Vec<std::sync::Arc<Seg>>>) -> Vec<usize> {
     let sh = db.shared.clone();
     let mut weak: Vec<std::sync::Weak<Seg>> = Vec::new();
@@ -2812,9 +2814,13 @@ fn holds_past_a_commit(db: &mut Db, of: Vec<Vec<std::sync::Arc<Seg>>>) -> Vec<us
         made.collect()
     };
     hold_frees(&sh, true);
+    let slot = sh.readers.claim().unwrap();
+    sh.readers.pin(slot);
     for st in states {
         sh.retired.push(0, sh.readers.bump(), st);
     }
+    sh.readers.unpin(slot);
+    sh.readers.release(slot);
     db.put(&1u32.to_be_bytes(), &[3; 100]);
     db.commit().unwrap();
     swept(&sh, &sh.retired);
