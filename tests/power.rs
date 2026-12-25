@@ -6969,12 +6969,13 @@ fn every_step_of_a_reopen(
     n: usize,
     laid: &mut dyn FnMut(&Path) -> Result<(), String>,
 ) -> Vec<String> {
-    let cuts = every_named_step_of_a_reopen(name, opts, found, from, n, laid, |_, _| true);
+    let cuts = every_named_step_of_a_reopen(name, opts, found, from, n, laid, None);
     assert!(cuts.len() > 10, "{name}: the reopen took {cuts:?}");
     cuts
 }
 
-/// As `every_step_of_a_reopen`, of the calls `named` takes alone, whatever
+/// As `every_step_of_a_reopen`, of the calls `named` takes alone where it is
+/// given and of the layer's own steps where it is not (`cutfs`), whatever
 /// calls of the store's other threads fall between them in one run and not in
 /// the next: each of them is cut.
 #[cfg(feature = "cipher")]
@@ -6985,11 +6986,13 @@ fn every_named_step_of_a_reopen(
     from: usize,
     n: usize,
     laid: &mut dyn FnMut(&Path) -> Result<(), String>,
-    named: fn(&str, &Path) -> bool,
+    named: Option<fn(&str, &Path) -> bool>,
 ) -> Vec<String> {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
-    s.count_only(Box::new(named));
+    if let Some(named) = named {
+        s.count_only(Box::new(named));
+    }
     lay(&d, found);
     s.restore(Mode::Drop);
     let before = s.steps();
@@ -7636,7 +7639,7 @@ fn a_publish_after_a_reopen_past_a_hole_holds_the_store_at_every_cut() {
     let mut laid = |_: &Path| Ok(());
     let cuts = every_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut laid);
     let slot = |call: &str, p: &Path| named(p, "manifest") && !call.starts_with("dropped");
-    let slots = every_named_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut laid, slot);
+    let slots = every_named_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut laid, Some(slot));
     SEAL_IN_REOPEN.with(|v| v.set(false));
     let written = |w: &String| w.starts_with("write") || w.starts_with("pwrite");
     let publish = &slots[slots.iter().position(written).unwrap_or(slots.len())..];
