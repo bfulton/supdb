@@ -1037,9 +1037,11 @@ fn short_open(asked: &str) -> ! {
 /// the open's error, as a table's own block is (tests/maps.rs), never the end
 /// of the process: each array of a block of the notes, of two, eight and four
 /// bytes a record for 16,384 records, the first block's and a later one's; the
-/// copy of the records that cross a page's end; and the copy of those whose
-/// header alone does, which the walk hands on where they lie. The store is as
-/// it was, and an open with the memory reads all of it.
+/// first bytes of a group's keys, as many bytes as the last of those, which
+/// each part of the walk takes just before it; the copy of the records that
+/// cross a page's end; and the copy of those whose header alone does, which the
+/// walk hands on where they lie. The store is as it was, and an open with the
+/// memory reads all of it.
 #[test]
 fn a_log_walked_short_of_memory_is_the_opens_error() {
     if let Ok(asked) = std::env::var(SHORT) {
@@ -1068,6 +1070,7 @@ fn a_log_walked_short_of_memory_is_the_opens_error() {
         (&few, one(8 << 14), 0, 0),
         (&few, one(8 << 14), 2, 0),
         (&few, one(4 << 14), 0, 0),
+        (&few, one(4 << 14), 1, 0),
         (&few, one(4 << 14), 2, 0),
         (&cross, (3 << 20, all), 0, 0),
         (&cross, (3 << 20, all), 0, all),

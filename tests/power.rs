@@ -3462,7 +3462,9 @@ fn a_promise_over_a_slot_no_sync_reached_outlives_the_power() {
 /// The same with the power gone at each step in turn of the open, of a commit
 /// and of its sync: the next open takes the store and reads a prefix of the
 /// commits, every one of them once an open under `Always` has returned, and
-/// the new one with them once its sync has.
+/// the new one with them once its sync has. And a file begun behind a torn
+/// tail, whose first page names what the slot covers as durable, is begun
+/// after the slot's sync.
 #[test]
 fn a_cut_at_every_step_over_a_slot_no_sync_reached_keeps_every_promise() {
     let served = |o: Options| Options {
@@ -3487,6 +3489,7 @@ fn a_cut_at_every_step_over_a_slot_no_sync_reached_keeps_every_promise() {
                 torn_behind(&d);
             }
             slots_held(&s);
+            let from = s.trail().len();
             s.cut_at(s.steps() + step);
             let mut db = Db::open(&d, opts.clone()).unwrap();
             let mut promised = if always && !s.taken() { n } else { 0 };
@@ -3495,6 +3498,16 @@ fn a_cut_at_every_step_over_a_slot_no_sync_reached_keeps_every_promise() {
             whole = !s.taken();
             if whole {
                 promised = n + 1;
+                let trail = s.trail().split_off(from);
+                let first = |what: &str, name: &str| {
+                    let is = |l: &String| l.contains(what) && l.contains(name);
+                    trail.iter().position(is)
+                };
+                let (slot, begun) = (first("sync ", "/manifest"), first("", "/wal-00000001"));
+                assert!(
+                    !one || slot.is_some() && begun.is_some() && slot < begun,
+                    "{tag}: the slot's sync is step {slot:?} and the file is begun at {begun:?}"
+                );
                 s.cut_now();
             }
             drop(db);
