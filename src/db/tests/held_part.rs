@@ -407,6 +407,64 @@ fn a_turn_hears_the_helper_and_starts_another() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The seal a flush is answered over before its sync has no helper, whose
+/// sync the finish would wait for, whichever part of it streams. The same
+/// seal has one where the flush waits for its sync, and where a `sync` hands
+/// it over and waits for nothing.
+#[test]
+fn a_flush_answered_unsynced_waits_for_no_helper() {
+    let dir = fresh("held-part-flush");
+    for (shape, turns, len, vals) in [("blocks", 1, 200, 8), ("records", 0, 100, 1)] {
+        let rows = rows(2000, |_| vec![len; vals]);
+        for (way, early, flushes) in [
+            ("answered", true, true),
+            ("strict", false, true),
+            ("handed", true, false),
+        ] {
+            let what = format!("{shape}, {way}");
+            let failed = std::sync::Arc::new(AtomicU64::new(0));
+            // Any sync of a helper's fails, and is counted.
+            let opts = Options {
+                segment: SegmentOptions {
+                    fail_helper_syncs: Some(failed.clone()),
+                    ..small()
+                },
+                drain_answers_readable: early,
+                adaptive_shape: !flushes,
+                ..Options::default()
+            };
+            let mut db = Db::create(&dir.join(format!("{shape}-{way}")), opts).unwrap();
+            // Out of key order, so that a hashed table takes them and no run.
+            for (k, vals) in rows.iter().rev() {
+                for v in vals {
+                    db.append(k, v);
+                }
+            }
+            db.commit().expect(&what);
+            let done = match flushes {
+                true => db.flush(),
+                false => db.sync(),
+            }
+            .and_then(|_| db.settle());
+            let failed = failed.load(AtomicOrdering::Acquire);
+            if !(early && flushes) {
+                assert!(done.is_err() && failed > 0, "{what}: no helper ran");
+                continue;
+            }
+            done.expect(&what);
+            assert_eq!(failed, 0, "{what}: a helper ran");
+            assert_eq!(db.writer_turns(), turns, "{what}: the premise: its shape");
+            let r = db.reader().unwrap();
+            for (k, vals) in &rows {
+                let mut got = Vec::new();
+                r.read_all(k, |v| got.push(v.to_vec())).unwrap();
+                assert_eq!(&got, vals);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What stands held is bounded in bytes whatever the block's size, and a
 /// run larger than that leaves no copy of itself in the writer.
 #[test]
