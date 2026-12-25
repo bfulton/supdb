@@ -682,9 +682,18 @@ struct Links {
 }
 
 /// The records of the log files an open found, as a table.
+///
+/// The files are read where they lie for as long as it stands, and what no
+/// sync has covered of them is in the page cache alone until the kernel has
+/// written it back. A page the device refuses then is given up like any other
+/// in time, and read again it is what the device held before. So the seal
+/// that takes the records asks that of each file (`lost_no_page`) before
+/// anyone reads what it made of them.
 pub(super) struct FoundLog {
     /// The stretches of the files that held one, oldest first.
     parts: Vec<Part>,
+    /// A watch on each file, from before its walk.
+    watches: std::sync::Mutex<Vec<vault::Watch>>,
     len: usize,
     /// The seed the notes' hashes are under, the table's.
     seed: flatindex::Seed,
@@ -698,6 +707,7 @@ impl FoundLog {
     pub(super) fn new(seed: flatindex::Seed) -> FoundLog {
         FoundLog {
             parts: Vec::new(),
+            watches: std::sync::Mutex::new(Vec::new()),
             len: 0,
             seed,
             links: std::sync::OnceLock::new(),
@@ -705,12 +715,21 @@ impl FoundLog {
         }
     }
 
+    /// An error where the device refused a page of one of the files since
+    /// before it was walked, which may since have been read as it was before.
+    pub(super) fn lost_no_page(&self) -> Result<()> {
+        let mut watches = self.watches.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lost = watches.iter_mut().map(vault::Watch::lost_no_page);
+        lost.try_for_each(|r| {
+            r.map_err(|e| vault::context(e, "a page of the log did not reach the device"))
+        })
+    }
+
     /// The log file `log` of id `id`, the one at `path`, which goes on where
-    /// the last one read
-    /// ends, walked from the sequence `from` on as `Wal::replay` walks one in
-    /// the clear, and each record it applies noted in place of being laid
-    /// anywhere: `first` and `fill` are that walk's, and `runs` are the runs
-    /// the open took (`stale_delete`).
+    /// the last one read ends, walked from the sequence `from` on as
+    /// `Wal::replay` walks one in the clear, and each record it applies noted
+    /// in place of being laid anywhere: `first` and `fill` are that walk's,
+    /// and `runs` are the runs the open took (`stale_delete`).
     ///
     /// A file long enough is cut in stretches, a thread to each, and each
     /// thread begins behind the first commit frame it finds in its own. That
@@ -737,6 +756,10 @@ impl FoundLog {
         );
         let log = std::sync::Arc::new(log);
         let buf = log.bytes();
+        let watches = self.watches.get_mut();
+        watches
+            .unwrap_or_else(|e| e.into_inner())
+            .push(vault::watch(path)?);
         let mut told = Told {
             next: from,
             end: 0,

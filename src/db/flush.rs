@@ -1136,6 +1136,11 @@ impl Db {
                 facts.push(fact);
                 files.push((seg, ordf));
             }
+            // Every record of a found log has been read out of its files by
+            // now, and nobody has read a piece.
+            if let Some(found) = &mem.found {
+                found.lost_no_page()?;
+            }
             // Phase R: every piece is in place and complete, and the
             // segment work may publish it to readers. Phase D: the
             // fsyncs, which nothing but the manifest waits for.

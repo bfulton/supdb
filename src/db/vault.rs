@@ -6976,6 +6976,23 @@ impl Watch {
         Ok(())
     }
 
+    /// An error where a page of the file did not reach the device in a
+    /// writeback this watch has not been told of: such a page is clean to
+    /// the kernel, and read again once the cache has given it up it is what
+    /// the device held before. A writeback under way is waited for, and
+    /// nothing else: no page is written for the answer, and no flush asked.
+    /// Linux's alone, since nothing short of a sync asks it elsewhere.
+    pub(crate) fn lost_no_page(&mut self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.f.sync_range(0, 0, libc::SYNC_FILE_RANGE_WAIT_BEFORE) != 0 {
+            return Err(sync_failed(Error::last_os_error()));
+        }
+        if IO_SEAMS.load(Ordering::Relaxed) & SEAM_MARK != 0 {
+            return heard(file_key(&self.f)?, &mut self.heard, "file").map_err(sync_failed);
+        }
+        Ok(())
+    }
+
     /// The watched file's inode number.
     pub(crate) fn ino(&self) -> Result<u64> {
         self.f.ino()
@@ -9612,6 +9629,9 @@ mod sync_marks {
         marked(sync_file(null), "sync_file");
         marked(sync_dir(null), "sync_dir");
         marked(watch(null).unwrap().sync_data(), "Watch::sync_data");
+        // Of a kind of its own: a range is asked of a file that has one.
+        let e = watch(null).unwrap().lost_no_page();
+        assert!(is_sync_failure(&e.expect_err("Watch::lost_no_page")));
         marked(hold_dir(null).unwrap().sync(), "HeldDir::sync");
     }
 
