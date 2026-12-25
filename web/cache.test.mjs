@@ -1217,7 +1217,8 @@ for (const name of [undefined, null, 7, "half \ud800"]) {
 // The caller's headers go out however they are given; an answer whose range
 // this page may not read says what the server has to send; and an object
 // replaced by a shorter one, which answers 416 past its new end, drops the
-// cache as one of any other length does.
+// cache as one of any other length does, whether the page may read the length
+// the 416 says or not.
 {
   const ps = 1024;
   const o = new Obj(0, 8 * ps, ps);
@@ -1228,7 +1229,9 @@ for (const name of [undefined, null, 7, "half \ud800"]) {
   globalThis.fetch = async (url, init) => {
     sent = new Headers(init.headers);
     const [, a, b] = /^bytes=(\d+)-(\d+)$/.exec(sent.get("range")).map(Number);
-    if (a >= now.len) return new Response("", { status: 416, headers: { "content-range": `bytes */${now.len}` } });
+    if (a >= now.len) {
+      return new Response("", { status: 416, headers: bare ? {} : { "content-range": `bytes */${now.len}` } });
+    }
     const n = Math.min(b + 1, now.len) - a;
     const headers = bare ? {} : { "content-range": `bytes ${a}-${a + n - 1}/${now.len}` };
     return new Response(now.bytes(a, n), { status: 206, headers });
@@ -1244,16 +1247,39 @@ for (const name of [undefined, null, 7, "half \ud800"]) {
     ["http", httpRangeFetcher("https://h/o")],
     ["s3", s3RangeFetcher(s3)],
   ]) {
+    now = o;
     bare = true;
     await assert.rejects(fetcher(0, 10), /Access-Control-Expose-Headers/, what);
     bare = false;
-    now = o;
-    const st = new Storage();
-    mount(st);
-    const c = await CachedBytes.open({ name: "obj", fetcher, budgetBytes: 4 * ps, pageSize: ps });
-    now = o2;
-    await rejects(c.ensure([[6 * ps, ps]]), "SupdbCacheStale");
-    assert.equal(st.file("obj.meta").now.length, 0, `${what}: the old object's map stands`);
+    for (const [unread, words] of [
+      [false, /answers for one of 5120\./],
+      [true, /answers for one of another length\./],
+    ]) {
+      now = o;
+      const st = new Storage();
+      mount(st);
+      const open = () => CachedBytes.open({ name: "obj", fetcher, budgetBytes: 4 * ps, pageSize: ps });
+      const c = await open();
+      now = o2;
+      bare = unread;
+      const e = await rejects(c.ensure([[6 * ps, ps]]), "SupdbCacheStale");
+      assert.match(e.message, words, what);
+      assert.equal(st.file("obj.meta").now.length, 0, `${what}: the old object's map stands`);
+      c.close();
+      bare = false;
+      const next = await open();
+      assert.equal(next.length, o2.len, `${what}: the next session is of the new object`);
+      next.close();
+    }
+    // An object of no bytes has none at its start either.
+    now = new Obj(2, 0, ps);
+    for (bare of [false, true]) {
+      assert.deepEqual(await fetcher(0, 10), { bytes: new Uint8Array(0), total: 0, version: null }, what);
+      mount(new Storage());
+      const open = CachedBytes.open({ name: "obj", fetcher, budgetBytes: 4 * ps, pageSize: ps });
+      assert.match((await rejects(open, "Error")).message, /an object of no bytes/, what);
+    }
+    bare = false;
   }
 }
 
@@ -1478,6 +1504,12 @@ for (const name of [undefined, null, 7, "half \ud800"]) {
   etag = '"b"';
   await rejects(fetcher(1000, 10), "SupdbCacheStale");
   const r = await fetcher(1000, 10);
+  // One that ends before what is asked, by a 416 whose length is unread.
+  const answers = globalThis.fetch;
+  globalThis.fetch = async () => new Response("", { status: 416 });
+  const e = await rejects(fetcher(1000, 10), "SupdbCacheStale");
+  assert.match(e.message, /now answers as one of another length$/);
+  globalThis.fetch = answers;
   assert.deepEqual([r.version, r.bytes.length], ['"b"', 10]);
 }
 
