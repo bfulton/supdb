@@ -1959,7 +1959,7 @@ impl Reader {
     /// holds none, absent or deleted.
     pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> crate::Result<u64> {
         let mut x = std::hint::black_box(key.len() as u64);
-        for _ in 0..12 {
+        for _ in 0..24 {
             x = (x ^ (x >> 7)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         }
         let key = &key[(x & std::hint::black_box(0)) as usize..];
