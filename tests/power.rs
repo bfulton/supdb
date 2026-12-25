@@ -3181,6 +3181,10 @@ fn a_seal_after_a_failed_form_stands_in_the_room_the_form_was_in() {
                     let (base, _) = Db::one_place(&d, f).expect("it has a place");
                     room.iter().any(|r| r.contains(&base))
                 });
+                // A sync has failed, or a writeback has at the look: what rode
+                // beside the seal is not taken as covered by its sync.
+                let c = db.stats().one.expect("a store in one file");
+                assert!(c.listed < c.files, "{tag}: an index is listed: {c:?}");
                 if !refused {
                     assert!(in_it, "{tag}: the seal is laid in the room");
                 } else if kept {

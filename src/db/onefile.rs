@@ -3110,6 +3110,7 @@ mod tests {
             assert_eq!(one.counts().waiting, 0);
             assert_eq!(is() == data, killed, "killed {killed}");
             assert_eq!(one.s().space.take_at(at, len), !killed);
+            assert_eq!(one.s().held, [], "killed {killed}: not asked after");
         }
     }
 
@@ -3167,6 +3168,7 @@ mod tests {
         let file = OsFile::open(d.join(NAME)).unwrap();
         // SAFETY: a file of the test's own, not cut while it is mapped.
         let m = unsafe { memmap2::Mmap::map(&file) }.unwrap();
+        assert_eq!(m[at as usize..][..len as usize], data, "premise: mapped");
         one.s().behind = Some(Behind {
             end: at + len,
             kept: Space::default(),
