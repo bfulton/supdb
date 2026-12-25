@@ -2206,7 +2206,9 @@ impl Reader {
                 .map(|sk| self.mem().look(self.mem().entry(sk.mem as usize)));
             let mut start = 0usize;
             // The record the look for a tombstone read last, whose values are
-            // handed over from there.
+            // handed over from there: the one value of the common record, or
+            // any other's extents and tail.
+            let mut one = None;
             let mut read = None;
             if tombs {
                 if let Some(sk) = snap.filter(|_| in_unsealed) {
@@ -2230,13 +2232,24 @@ impl Reader {
                 if start == 0 {
                     for (j, c) in l0.iter().enumerate().rev() {
                         if c.seg.tombs && c.at == least {
-                            if let Some((_, exts, tail)) = c.seg.raw().exts_at_full(c.rank) {
+                            if let Some((v, cuts)) = c.seg.raw().one_value_at(c.rank) {
+                                one = Some((j, v));
+                                if cuts {
+                                    start = j + 1;
+                                    break;
+                                }
+                            } else if let Some((_, exts, tail)) = c.seg.raw().exts_at_full(c.rank) {
                                 let cuts = exts.iter().any(|e| e.is_tombstone());
                                 read = Some((j, exts, tail));
                                 if cuts {
                                     start = j + 1;
                                     break;
                                 }
+                            } else {
+                                // Its own read below says so, before a value
+                                // it may have deleted is handed over.
+                                start = j + 1;
+                                break;
                             }
                         }
                     }
@@ -2271,8 +2284,12 @@ impl Reader {
                         over += 1;
                     }
                     if j + 1 >= start {
-                        let handed = match &read {
-                            Some((at, exts, tail)) if *at == j => {
+                        let handed = match (&one, &read) {
+                            (Some((at, v)), _) if *at == j => {
+                                emit(v);
+                                Ok(1)
+                            }
+                            (_, Some((at, exts, tail))) if *at == j => {
                                 c.seg.raw().read_ranked(c.rank, exts, tail, &mut emit)
                             }
                             _ => c.seg.raw().values_at(c.rank, &mut emit),

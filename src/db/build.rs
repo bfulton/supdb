@@ -1274,11 +1274,13 @@ impl<'s> BuildCtx<'s> {
                     if !p.tombs {
                         continue;
                     }
-                    if let Some((_, exts)) = p.raw().exts_at(rank) {
-                        if exts.iter().any(|e| e.is_tombstone()) {
-                            start = j + 1;
-                            break;
-                        }
+                    // A record that does not read cuts too: its own read says
+                    // so, before a value it may have deleted is handed over.
+                    let cuts = (p.raw().exts_at(rank))
+                        .is_none_or(|(_, exts)| exts.iter().any(|e| e.is_tombstone()));
+                    if cuts {
+                        start = j + 1;
+                        break;
                     }
                 }
             }
