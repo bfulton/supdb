@@ -2650,7 +2650,7 @@ impl Db {
         let held = self.fs().scan_keys.borrow_mut().take();
         let carried = held
             .filter(|_| self.opts.snapshot_carry)
-            .and_then(|(_, s)| self.carry_snapshot(s, &cur.mem, &cur.frozen, next, false));
+            .and_then(|(_, s)| self.carry_snapshot(s, &cur.mem, &cur.frozen, next));
         // Before the carry forgets which blocks a scan has walked.
         self.keep_unwalked();
         self.fs()

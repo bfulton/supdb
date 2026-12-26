@@ -1947,8 +1947,7 @@ pub struct Options {
     /// rather than dropped, by the cases `carry_snapshot` knows: whole
     /// across a merge, and its live entries made frozen ones across a
     /// freeze, which keeps the bounds every partition was walked
-    /// against. The landing's filter, which drops entries and the bounds
-    /// with them, is the keeper's alone.
+    /// against.
     ///
     /// Dropped, the next commit due sorts every unsealed key again:
     /// fifteen builds over the hundred-thousand lag burst at about 2 ms
