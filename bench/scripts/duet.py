@@ -81,6 +81,8 @@ import unittest.mock
 # orders that a rate is judged.
 REPS = 1
 PASS_MS = 200
+# Measurement only: the bytes of a value, where the suite's own are 100.
+VALUE = 1024
 
 
 class DidNotRun(Exception):
@@ -245,6 +247,7 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
             args = [started, "run", "--scale", "quick", "--reps", str(reps)]
             args += ["--min-pass-ms", str(pass_ms), "--arms", arm, "--top", size]
             args += ["--bottom", size, "--passes", passes, "--out", d]
+            args += ["--value-size", str(VALUE)]
             with open(os.path.join(d, "err"), "wb") as err:
                 procs[side] = subprocess.Popen(
                     ["taskset", "-c", str(cpu)] + args,
@@ -640,6 +643,7 @@ def perf(a, sample=run, pause=time.sleep):
         lately = failed_lately()
         tests = in_order(tests, lately, seed())
     began = time.time()
+    print(f"values of {VALUE} bytes; orders of {a.base}: {len(os.listdir(a.base)) if os.path.isdir(a.base) else 1}")
 
     def left():
         return math.inf if a.seconds is None else began + a.seconds - time.time()
@@ -749,7 +753,8 @@ def perf(a, sample=run, pause=time.sleep):
                 came[d].append(m + allowed(test, q))
         runs = max(v[2] for v in said.values())
         print(f"{word:11} {test}  {runs} runs, {time.time() - at:.0f} s: {cells}", flush=True)
-        by_run(ran, [q for q, _ in slow])
+        # Measurement only: every rate's runs, and not the slow ones' alone.
+        by_run(ran, [q for q in said if q in ran and judged(q)])
     # Past the clock only while no test has failed: the verdict is in then.
     while owed and not (slower and over()):
         sit_again()
