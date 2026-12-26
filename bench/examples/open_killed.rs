@@ -7,8 +7,8 @@
 //!   open_killed open DIR POLICY
 //!
 //! POLICY is `always`, `buffered` or `explicit`. Under `always` every commit
-//! of a thousand keys is synced; under the others none is, and the open finds the pages dirty, as a kill leaves
-//! them. A store is made for each open: an open recovers it, and a copy's
+//! of a thousand keys is synced; under the others none is, and the open finds
+//! the pages dirty, as a kill leaves them. A store is made for each open: an open recovers it, and a copy's
 //! files are in the page cache in larger pieces than a writer leaves, which
 //! the kernel gives back whole. Two builds are compared with their opens
 //! alternated. The line is the open's wall in milliseconds, the megabytes

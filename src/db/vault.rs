@@ -8191,7 +8191,6 @@ pub(crate) fn put_aside(from: impl AsRef<Path>, dead: &Path) -> bool {
     false
 }
 
-/// `std::fs::remove_file`.
 /// `std::fs::remove_file`. The file's guard goes first, and is looked for
 /// again once the file has gone: one made in between was made of a file
 /// that stood, and names it still. The kernel orders the link before the

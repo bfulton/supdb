@@ -162,9 +162,9 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// The draws of a tear: each seed's its own. A seed with its low bit
-    /// set, as this once was, is its neighbour's, so that two tears of a
-    /// cut under seeds side by side were one tear made twice.
+    /// The draws of a tear: each seed's its own. A seed taken with its
+    /// low bit set would be its neighbour's, and two tears of a cut under
+    /// seeds side by side one tear made twice.
     fn draws(self) -> Option<Rng> {
         match self {
             Mode::Drop => None,
