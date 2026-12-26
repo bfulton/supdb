@@ -1000,6 +1000,45 @@ fn the_stores_room_and_its_tables_are_of_one_reading() {
     assert_eq!(top as u64, (LIMIT - held - LIMIT / 8) / 3);
 }
 
+/// Under a group's limit the tables' room leaves an eighth of the limit out
+/// (`zselect::tables_limit`), and the store's own room does not; of the
+/// machine's memory, which no kill waits at, and of a stated one neither
+/// leaves anything.
+#[test]
+fn the_tables_room_leaves_an_eighth_of_a_groups_limit() {
+    const LIMIT: u64 = 1 << 30;
+    let top = |opts: &Options, b: zselect::Budget| {
+        let own = std::sync::Arc::new(StoreBytes::default());
+        let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own);
+        let read = Some(b);
+        let top = opts.room_top(&pool, 0, 0, Standing::segs(&[]), Platform::Read(&read));
+        (top as u64, Db::room_of(opts, 0, read.as_ref()))
+    };
+    let of = |b: zselect::Budget| {
+        b.with_shmem(Some(0))
+            .with_cache(Some(0))
+            .with_usage(Some(300 << 20))
+    };
+    let machine = of(zselect::Budget::of(LIMIT, 300 << 20, None));
+    assert!(!machine.grouped, "the premise");
+    let group = zselect::Budget {
+        grouped: true,
+        ..machine
+    };
+    let opts = Options::default();
+    let left = LIMIT - (300 << 20);
+    // No step is measured, and a store holding this much keeps back an
+    // eighth of the limit it reads.
+    let (kept, limit) = (LIMIT / 8, LIMIT - LIMIT / 8);
+    assert_eq!(top(&opts, machine), ((left - kept) / 3, Some(left)));
+    assert_eq!(
+        top(&opts, group),
+        ((limit - (300 << 20) - limit / 8) / 3, Some(left))
+    );
+    let stated = zselect::Budget::stated(LIMIT, 300 << 20);
+    assert!(!stated.grouped, "a statement is no group's limit");
+}
+
 /// A table marked under one limit reads the room no more once the limit is
 /// gone: its top goes with its mark, and a commit is a commit again.
 #[test]

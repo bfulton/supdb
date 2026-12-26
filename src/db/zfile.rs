@@ -12088,6 +12088,7 @@ fn group_budget(
     Some(Budget {
         kernel,
         cache: b.cache,
+        grouped: limit < total,
         ..Budget::of(limit, anon, b.refaults).with_shmem(shmem)
     })
 }
@@ -12310,6 +12311,7 @@ mod tests {
                 asked.borrow()
             );
             assert!(room.kernel.is_some(), "{name}");
+            assert!(room.grouped, "{name}: a group's limit");
             // The rest of the reading is the plain one's.
             assert_eq!(
                 (room.limit, room.anon, room.budget),
@@ -12464,7 +12466,9 @@ mod tests {
             asked.borrow_mut().push(p.display().to_string());
             files_of(&files)(p)
         };
-        assert_eq!(budget_from(&read, false).unwrap().limit, 16 << 30);
+        let b = budget_from(&read, false).unwrap();
+        assert_eq!(b.limit, 16 << 30);
+        assert!(!b.grouped, "a group with no limit is held to the machine's");
         assert_eq!(
             asked.into_inner(),
             [
