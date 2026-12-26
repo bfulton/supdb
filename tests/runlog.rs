@@ -2220,8 +2220,13 @@ fn a_landing_that_fails_after_its_flush_was_answered_is_kept_and_loses_nothing()
     ordered_batch(&mut db, 0);
     ordered_batch(&mut db, 1);
     db.fail_next_landing();
+    // The segments in place, which the answer waits for, and their landing
+    // behind it.
+    db.hold_seal_sync(true);
+    let _release = db.release_seal_after(std::time::Duration::from_secs(30));
     db.flush().unwrap();
     assert_eq!(db.seal_waits().drains_early, 1, "premise: answered early");
+    db.hold_seal_sync(false);
     assert_eq!(db.runs_unsynced(), (None, 0), "the answer covered the run");
     assert!(holds(&db, 0) && holds(&db, 1), "read beside the failure");
     db.settle()
