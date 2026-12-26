@@ -204,18 +204,20 @@ misread it, so a reader refuses the file rather than serving wrong bytes.
 
 ### One open at a time
 
-A store is open in one place at a time. A second open, from another process
-or from the same one, fails at once while the first holds the store's
-`LOCK` and the lock on its directory. The second keeps a second open out where
-`LOCK` was removed by hand. A program that holds the directory locked exclusive
-(`flock`) keeps the store from opening, and one that holds it shared does not:
-the store then asks for that lock again at each log file or run it closes and at
-each flush, and has `LOCK` alone until it gets it. A filesystem that locks no
-directory, and a store under a cipher, have the first alone. A close gives both
-up at once, whether or not a child the process forked still holds a copy of its
-descriptors. A process that dies without a close gives them up as it ends, unless
-a child it forked is still running: they are then held until that child ends or
-calls `exec`.
+A store is open in one place at a time. A second open, from another process or
+from the same one, fails at once while the first holds the store's `LOCK` and
+the lock on its directory. The lock on the directory keeps a second open out
+where `LOCK` was removed by hand. An open waits up to three seconds for another
+holder of the directory's lock, since a program that sweeps old files, as
+`systemd-tmpfiles` does in `/tmp`, holds it for a moment, and is refused where
+that one holds on. A program that holds the directory locked shared (`flock`)
+does not keep the store from opening: the store then asks for that lock again at
+each log file or run it closes and at each flush, and has `LOCK` alone until it
+gets it. A filesystem that locks no directory, and a store under a cipher, have
+the first alone. A close gives both up at once, whether or not a child the
+process forked still holds a copy of its descriptors. A process that dies
+without a close gives them up as it ends, unless a child it forked is still
+running: they are then held until that child ends or calls `exec`.
 
 A store does not cross a `fork`. In the child, every call of an inherited
 `Db` that promises durability (`commit`, `sync`, `flush`, `seal`, `settle`,

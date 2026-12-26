@@ -916,13 +916,14 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   longest scan is 0.63 to 0.66 s against 0.21 to 0.55, and the load itself 60 to
   64 s against 176 to 206 (`beside_scans load 13900000 1 128 DIR cipher` at
   `4b7543413`, in `bench/` by `cargo run --release --no-default-features
-  --features cipher --example`, the two builds by turns). The longest wait for
-  the pieces is most of the longest commit in each. One run in several has a
-  stretch where the room seals tables of a third the size, and a commit there
-  waits several times longer still. What cuts the room there is not known. Done
-  when a trace of such a run, second by second, of the room
-  (`Options::room_top`), what is held back from it and the tables names it, and
-  no commit of that load waits longer than its own pieces owe.
+  --features cipher --example`, its source carried to the other commit, the two
+  builds by turns). The longest wait for the pieces is most of the longest
+  commit in each. One run in several has a stretch where the room seals tables
+  of a third the size, and a commit there waits several times longer still. What
+  cuts the room there is not known. Done when a trace of such a run, second by
+  second, of the room (`Options::room_top`), what is held back from it and the
+  tables names it, and no commit of that load waits longer than its own pieces
+  owe.
 - **The merges behind an encrypted load under a small stated memory.** Beside
   two handles of short scans at 128 MiB stated, the load is slower than at
   `ba0539adf`, before the store was held to its statement: 44 to 54 s against 34
@@ -932,14 +933,14 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   about as many commits over a second there. In return the peak is at most 370
   MiB against 555, and the handles, which have no set rate, scan more: 180 to
   260 a second against 103 to 200 over both sizes (`beside_scans load KEYS 1 128
-  DIR cipher short` at `4b7543413`, built as in the item above, its source
-  carried to the other commit). In one run a side the load in the clear and the
-  load with no handle are level, so what is left is of the cipher beside scans.
-  Two merges beside each other are each charged their whole time, and charging
-  it once made the load shorter in both of two rounds. Leaving a piece that lies
-  across a split to its turn gained nothing. Done when the load is within a
-  fifth of `ba0539adf`'s at both sizes beside scans at a set rate, with no
-  longer a commit than it has at the smaller.
+  DIR cipher short` at `4b7543413`, built and carried as in the item above). In
+  one run a side the load in the clear and the load with no handle are level, so
+  what is left is of the cipher beside scans. Two merges beside each other are
+  each charged their whole time, and charging it once made the load shorter in
+  both of two rounds. Leaving a piece that lies across a split to its turn
+  gained nothing. Done when the load is within a fifth of `ba0539adf`'s at both
+  sizes beside scans at a set rate, with no longer a commit than it has at the
+  smaller.
 
 ### Performance in memory
 
