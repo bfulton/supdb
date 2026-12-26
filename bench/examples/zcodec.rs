@@ -260,7 +260,7 @@ fn main() {
             other => panic!("unknown argument {other}"),
         }
     }
-    if lz4_decoder() != Lz4Decoder::Safe {
+    if lz4_decoder() != Lz4Decoder::Unsafe {
         eprintln!("the engine's decoder in this build is not the one it ships");
         std::process::exit(3);
     }

@@ -268,9 +268,6 @@ fn a_key_written_into_an_empty_partitions_range_is_in_a_scan_through_the_cache()
             scan_block_cache: true,
             l0_trigger: 2,
             promote: true,
-            // Else a settle may give the emptied range to a neighbour, by
-            // which of its merges landed last.
-            join_partitions: false,
             ..common::options()
         },
     )
@@ -968,7 +965,7 @@ fn a_commit_near_reads_files_its_batch_under_settle_every() {
                 upkeep: Upkeep::Inline,
                 scan_block_cache: true,
                 forms_settle_every: every,
-                ..common::room_to_build(common::options())
+                ..common::options()
             },
         )
         .unwrap();
@@ -1039,7 +1036,7 @@ fn a_commits_fill_builds_the_blocks_its_settle_filed_into() {
                 // enough to shed nothing: without one the fill completes
                 // every overlaid block's form whatever this option says.
                 scan_cache_bytes: 1 << 30,
-                ..common::room_to_build(common::options())
+                ..common::options()
             },
         )
         .unwrap();

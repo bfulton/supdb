@@ -88,11 +88,6 @@ pub(super) struct MergePlan {
     pub(super) ahead_shares: bool,
     /// The builds at each output's finish (`Options::zpages_build_at_finish`).
     pub(super) zfinish: Option<std::sync::Arc<ZFinish>>,
-    /// Whether a flush waits for the merge (`Maint::flush_waits`): its
-    /// outputs' ordered indexes are then written behind it
-    /// (`Options::ords_behind`), and at their landing where none does,
-    /// since they would stand in memory for nobody.
-    pub(super) waited: bool,
 }
 
 /// How many ranks of an input a merge's walk passes between two looks at
@@ -361,8 +356,9 @@ pub(super) trait MergeRest: Copy {
     fn unheld<T>(self, wait: impl FnOnce() -> T) -> T;
 
     /// The input at `path`: a plain store's mapping; under a cipher, read
-    /// beside the store's cache under the hold where the hold says so
-    /// (`pager::Hold::beside`, `pager::Stream`), else the cache's view.
+    /// beside the store's cache under the hold where the store's cipher
+    /// says so (`StoreCipher::merges_beside_cache`, `pager::Stream`), else
+    /// the cache's view.
     fn open_input(self, path: &Path) -> Result<MmapBytes>;
 }
 
@@ -399,7 +395,11 @@ impl MergeRest for &pager::Hold {
     }
 
     fn open_input(self, path: &Path) -> Result<MmapBytes> {
-        vault::stream(path, self)
+        if self.beside() {
+            vault::stream(path, self)
+        } else {
+            vault::map(path)
+        }
     }
 
     fn unheld<T>(self, wait: impl FnOnce() -> T) -> T {
@@ -860,17 +860,6 @@ pub(super) fn merge_ranks<R: MergeRest>(
                 .binary_search_by_key(&w, |&(j, _)| j)
                 .unwrap_or_else(|at| at);
             tied.insert(at, (w, 0));
-            if joins.live.len() >= ordered_from() {
-                return ordered_ranks(
-                    Ordered::from(joins, |a, b| cur[a].cmp(&cur[b])),
-                    Walk { rank, steps },
-                    &first,
-                    cur,
-                    key,
-                    rest,
-                    f,
-                );
-            }
         }
         let Some(k) = min else {
             return Ok(());
@@ -881,185 +870,6 @@ pub(super) fn merge_ranks<R: MergeRest>(
             cur[i] = key(i, rank[i])?;
             if cur[i].is_none() {
                 joins.leave(i);
-            }
-        }
-    }
-}
-
-/// The inputs in a merge's walk at once (`MergeJoins::live`) from which it
-/// keeps them in the order of their keys (`Ordered`) to its end, where a
-/// walk of fewer compares them all at each key. Asked as an input joins,
-/// and at no key. Where the clock has the ordered walk ahead and not where
-/// its count of instructions first is (`the_two_walks_by_the_clock`).
-pub(super) const ORDERED: usize = 16;
-
-#[cfg(test)]
-thread_local! {
-    /// A test's: this thread's `ORDERED`, and the walks it handed over.
-    pub(super) static ORDERED_HERE: std::cell::Cell<(usize, usize)> =
-        const { std::cell::Cell::new((ORDERED, 0)) };
-}
-
-/// Whether a walk over `n` keeps them in order, noted for a test.
-pub(super) fn walks_ordered(n: usize) -> bool {
-    let ordered = n >= ordered_from();
-    #[cfg(test)]
-    ORDERED_HERE.set((
-        ORDERED_HERE.get().0,
-        ORDERED_HERE.get().1 + usize::from(ordered),
-    ));
-    ordered
-}
-
-/// `ORDERED`, or a test's own.
-fn ordered_from() -> usize {
-    #[cfg(test)]
-    return ORDERED_HERE.get().0;
-    #[cfg(not(test))]
-    ORDERED
-}
-
-/// The inputs a walk of many has reached and that are not spent, by the key
-/// each stands at and then by input order, the least last: the next key's
-/// inputs are at the end, oldest first, and an input that goes on is put
-/// back by a search of the others' keys.
-struct Ordered {
-    /// `MergeJoins::waiting`.
-    waiting: Vec<usize>,
-    live: Vec<usize>,
-}
-
-impl Ordered {
-    /// The inputs of a walk that compared them all, each of the live put in
-    /// its place.
-    fn from(joins: MergeJoins, cmp: impl Fn(usize, usize) -> std::cmp::Ordering + Copy) -> Ordered {
-        #[cfg(test)]
-        ORDERED_HERE.set((ORDERED_HERE.get().0, ORDERED_HERE.get().1 + 1));
-        let mut o = Ordered {
-            live: Vec::with_capacity(joins.live.len() + joins.waiting.len()),
-            waiting: joins.waiting,
-        };
-        joins.live.into_iter().for_each(|i| o.put(i, cmp));
-        o
-    }
-
-    /// Input `i` among the live, by its key as `cmp` orders the inputs'.
-    fn put(&mut self, i: usize, cmp: impl Fn(usize, usize) -> std::cmp::Ordering) {
-        let before = |&j: &usize| cmp(j, i).then(j.cmp(&i)).is_gt();
-        let at = self.live.partition_point(before);
-        self.live.insert(at, i);
-    }
-
-    /// The input to join next, where the walk has reached its first key:
-    /// where no live input stands at a lesser one, as `cmp` orders the first
-    /// key of its first input against the key its second stands at.
-    fn join(&mut self, cmp: impl Fn(usize, usize) -> std::cmp::Ordering) -> Option<usize> {
-        let w = *self.waiting.last()?;
-        if self.live.last().is_some_and(|&m| cmp(w, m).is_gt()) {
-            return None;
-        }
-        self.waiting.pop()
-    }
-
-    /// The live input that stands at the least key, the oldest of them,
-    /// taken out, where `at` says it stands at the key asked for.
-    fn take(&mut self, at: impl Fn(usize) -> bool) -> Option<usize> {
-        self.live.pop_if(|i| at(*i))
-    }
-}
-
-/// Where a walk stands as it is handed on: each input's rank, and the steps
-/// it has made.
-struct Walk {
-    rank: Vec<usize>,
-    steps: usize,
-}
-
-/// `merge_ranks` from where `ORDERED` inputs are in the walk, between two
-/// steps: what it holds handed on.
-fn ordered_ranks<'a, R: MergeRest>(
-    mut joins: Ordered,
-    Walk {
-        mut rank,
-        mut steps,
-    }: Walk,
-    first: &[Vec<u8>],
-    mut cur: Vec<Option<&'a [u8]>>,
-    key: impl Fn(usize, usize) -> Result<Option<&'a [u8]>>,
-    rest: R,
-    mut f: impl FnMut(&[u8], &[(usize, usize)]) -> Result<()>,
-) -> Result<()> {
-    let mut tied: Vec<(usize, usize)> = Vec::with_capacity(first.len());
-    loop {
-        steps += 1;
-        if rest.step(steps) {
-            for &i in joins.live.iter().chain(tied.iter().map(|(i, _)| i)) {
-                cur[i] = key(i, rank[i])?;
-            }
-        }
-        // The inputs the step before took on go back here and not there:
-        // each is compared with the others' keys, which `f` may have let go
-        // of (`MergeRest::unheld`) and the rest above asks for again.
-        for (i, _) in tied.drain(..) {
-            if cur[i].is_some() {
-                joins.put(i, |a, b| cur[a].cmp(&cur[b]));
-            }
-        }
-        while let Some(w) = joins.join(|w, m| Some(first[w].as_slice()).cmp(&cur[m])) {
-            cur[w] = key(w, 0)?;
-            if cur[w].is_none() {
-                return Err(err("segment key walk: a waiting input with no key"));
-            }
-            joins.put(w, |a, b| cur[a].cmp(&cur[b]));
-        }
-        let Some((m, k)) = joins.take(|_| true).and_then(|m| Some((m, cur[m]?))) else {
-            return Ok(());
-        };
-        tied.push((m, rank[m]));
-        while let Some(i) = joins.take(|i| cur[i] == Some(k)) {
-            tied.push((i, rank[i]));
-        }
-        f(k, &tied)?;
-        for &(i, _) in &tied {
-            rank[i] += 1;
-            cur[i] = key(i, rank[i])?;
-        }
-    }
-}
-
-/// `merge_keys` from where `ORDERED` inputs are in the walk, as
-/// `ordered_ranks` is of `merge_ranks`.
-fn ordered_keys<R: MergeRest>(
-    mut joins: Ordered,
-    Walk {
-        mut rank,
-        mut steps,
-    }: Walk,
-    mut bufs: Vec<Vec<u8>>,
-    fill: impl Fn(usize, usize, &mut Vec<u8>) -> Result<bool>,
-    rest: R,
-    mut f: impl FnMut(&[u8], &[(usize, usize)]) -> Result<()>,
-) -> Result<()> {
-    let mut tied: Vec<(usize, usize)> = Vec::with_capacity(bufs.len());
-    loop {
-        steps += 1;
-        let _ = rest.step(steps);
-        while let Some(w) = joins.join(|w, m| bufs[w].cmp(&bufs[m])) {
-            joins.put(w, |a, b| bufs[a].cmp(&bufs[b]));
-        }
-        let Some(m) = joins.take(|_| true) else {
-            return Ok(());
-        };
-        tied.clear();
-        tied.push((m, rank[m]));
-        while let Some(i) = joins.take(|i| bufs[i] == bufs[m]) {
-            tied.push((i, rank[i]));
-        }
-        f(&bufs[m], &tied)?;
-        for &(i, _) in &tied {
-            rank[i] += 1;
-            if fill(i, rank[i], &mut bufs[i])? {
-                joins.put(i, |a, b| bufs[a].cmp(&bufs[b]));
             }
         }
     }
@@ -1211,16 +1021,6 @@ pub(super) fn merge_keys<R: MergeRest>(
                 .binary_search_by_key(&w, |&(j, _)| j)
                 .unwrap_or_else(|at| at);
             tied.insert(at, (w, 0));
-            if joins.live.len() >= ordered_from() {
-                return ordered_keys(
-                    Ordered::from(joins, |a, b| bufs[a].cmp(&bufs[b])),
-                    Walk { rank, steps },
-                    bufs,
-                    fill,
-                    rest,
-                    f,
-                );
-            }
         }
         let Some(m) = min else {
             return Ok(());
@@ -1401,8 +1201,6 @@ pub(super) struct Emitter<'a, R: MergeRest> {
     /// Each output's form file built as it is finished
     /// (`Options::zpages_build_at_finish`).
     pub(super) zfinish: Option<std::sync::Arc<ZFinish>>,
-    /// Whether a call waits for the merge (`MergePlan::waited`).
-    pub(super) waited: bool,
     /// The syncs the outputs' writers made behind them
     /// (`SegmentOptions::sync_ahead`).
     pub(super) syncs: u64,
@@ -1551,8 +1349,7 @@ impl<R: MergeRest> Emitter<'_, R> {
             .finish_unsynced()
             .map_err(|e| vault::context(e, "compact finish"))?;
         self.syncs += flushes.load(AtomicOrdering::Relaxed);
-        let home = self.ids.home(self.dir);
-        let ord = home.merge_ord(self.waited, &name, &ord)?;
+        let ord = write_ord_ahead(self.dir, &name, &ord)?;
         merge_landing(seg, ord).map_err(|e| vault::context(e, "compact finish"))?;
         vault::rename(&tmp, self.dir.join(&name))?;
         self.out.push(name.clone());
@@ -1742,8 +1539,7 @@ impl<R: MergeRest> Emitter<'_, R> {
 }
 
 /// A merge's outputs, and those of them it wrote no key into but keys a
-/// partition among its inputs held (`Emitter::fresh`), in the outputs'
-/// order.
+/// partition among its inputs held (`Emitter::fresh`).
 #[derive(Default)]
 pub(super) struct MergeOut {
     pub(super) names: Vec<String>,
@@ -1770,7 +1566,6 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         read_ahead,
         ahead_shares,
         zfinish,
-        waited,
     } = plan;
     let mut steps = MergeSteps::new();
     if background_io == BackgroundIo::Low {
@@ -1801,7 +1596,8 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         .map(|(name, b)| {
             let oname = Db::ord_name_for(name)?;
             let row = key_row_crc(b).ok()?;
-            let mut ord = ids.home(&dir).open_ord(&oname, b.keys(), row).ok()?;
+            let mut ord =
+                crate::ordindex::OrdIndex::open_bound(&dir.join(&oname), b.keys(), row).ok()?;
             ord.learn_prefix(b.key_at(0)?);
             let mut buf = Vec::new();
             ord.whole_key_at(0, &mut buf)?;
@@ -1852,7 +1648,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
             let (seg, ord) = w
                 .finish_unsynced()
                 .map_err(|e| vault::context(e, "compact finish"))?;
-            let ord = ids.home(&dir).merge_ord(waited, &name, &ord)?;
+            let ord = write_ord_ahead(&dir, &name, &ord)?;
             merge_landing(seg, ord).map_err(|e| vault::context(e, "compact finish"))?;
             vault::rename(&tmp, dir.join(&name))?;
             empties.push(name);
@@ -1890,7 +1686,6 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         fresh: 0,
         kept_keys: Vec::new(),
         zfinish: zfinish.clone(),
-        waited,
         syncs: 0,
         helpers: 0,
     };
@@ -2342,9 +2137,6 @@ pub(super) struct SealCounts {
     pub(super) merge_ns: AtomicU64,
     pub(super) merges: AtomicU64,
     pub(super) plans: AtomicU64,
-    /// Looks of the idle plan that planned nothing again, the store being
-    /// as the last one left it (`Maint::idle_settled`).
-    pub(super) plans_kept: AtomicU64,
     pub(super) merges_beside: AtomicU64,
     /// Partition merges started past `merge_parallel`, in a write-only
     /// stretch (`Options::merge_parallel_quiet`).
@@ -2389,32 +2181,10 @@ pub(super) struct SealCounts {
     /// Batches dropped out of the live table: a failed commit's and a
     /// rollback's (`Db::drop_staged`).
     pub(super) batches_dropped: AtomicU64,
-    /// The hashed live tables made again without the batch dropped
-    /// (`Db::drop_staged`).
-    pub(super) tables_remade: AtomicU64,
-    /// The batches dropped where they lay though the table was due to be
-    /// made again, a reader keeping the one the last such drop replaced
-    /// (`Db::remade_is_gone`).
-    pub(super) remakes_put_off: AtomicU64,
-    /// The times the greatest key was counted again from every segment and
-    /// table (`Db::recount_max_key`).
-    pub(super) max_key_counts: AtomicU64,
     /// Drains answered once their seal was readable, with its fsync and
     /// its manifest left to the segment work's loop
     /// (`Options::drain_answers_readable`).
     pub(super) drains_early: AtomicU64,
-    /// Seals published from copies of their segments in memory, their syncs
-    /// owed (`Options::drain_lands_copied`), and those whose files took the
-    /// copies' places.
-    pub(super) landings_copied: AtomicU64,
-    pub(super) copies_back: AtomicU64,
-    /// Ordered indexes written behind their landings or their open
-    /// (`Options::ords_behind`), and those never written, their segment
-    /// merged away first.
-    pub(super) ords_behind: AtomicU64,
-    pub(super) ords_unwritten: AtomicU64,
-    /// Those that met a test's hold (`Db::hold_ords_behind`).
-    pub(super) ords_held: AtomicU64,
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     pub(super) drains_beside: AtomicU64,
@@ -2456,7 +2226,6 @@ pub(super) struct SealCounts {
     pub(super) wal_set_aside: AtomicU64,
     pub(super) stale_deletes: AtomicU64,
     pub(super) log_dry_walks: AtomicU64,
-    pub(super) open_read_whole: AtomicU64,
     /// Time the writer spent in the seals its commits started: the wait
     /// for room, the freeze, and the seal's writer half.
     pub(super) freeze_ns: AtomicU64,
@@ -2494,17 +2263,7 @@ impl SealCounts {
             idle_seals: get(&self.idle_seals),
             room_seals: get(&self.room_seals),
             batches_dropped: get(&self.batches_dropped),
-            tables_remade: get(&self.tables_remade),
-            remakes_put_off: get(&self.remakes_put_off),
-            max_key_counts: get(&self.max_key_counts),
             drains_early: get(&self.drains_early),
-            landings_copied: get(&self.landings_copied),
-            copies_back: get(&self.copies_back),
-            ords_behind: get(&self.ords_behind),
-            ords_unwritten: get(&self.ords_unwritten),
-            ords_owed: 0,
-            ords_refused: 0,
-            ords_held: get(&self.ords_held),
             drains_beside: get(&self.drains_beside),
             drains_owed: get(&self.drains_owed),
             flush_owed_paid: get(&self.flush_owed_paid),
@@ -2519,7 +2278,6 @@ impl SealCounts {
             wal_set_aside: get(&self.wal_set_aside),
             stale_deletes: get(&self.stale_deletes),
             log_dry_walks: get(&self.log_dry_walks),
-            open_read_whole: get(&self.open_read_whole),
             run_spares_made: get(&self.run_spares_made),
             keyseqs_kept: get(&self.keyseqs_kept),
             freeze_ns: get(&self.freeze_ns),
@@ -2592,10 +2350,6 @@ pub struct IdleWakes {
     /// The jobs it found handed when it read its channel again past the
     /// idle flag, where it would otherwise have slept (`Maint::second_look_due`).
     pub late_jobs: u64,
-    /// The looks at whether a trim may be due (`Maint::trim_ask`), and
-    /// those that asked the trim thread.
-    pub trim_asks: u64,
-    pub trim_wants: u64,
     /// The upkeep thread's parks, its sleeps with no deadline, and the
     /// commits that woke it from one.
     pub upkeep_parks: u64,
@@ -2623,8 +2377,6 @@ pub(super) struct IdleCounts {
     pub(super) held: AtomicU64,
     pub(super) floor_looks: AtomicU64,
     pub(super) late_jobs: AtomicU64,
-    pub(super) trim_asks: AtomicU64,
-    pub(super) trim_wants: AtomicU64,
 }
 
 impl IdleCounts {
@@ -2645,8 +2397,6 @@ impl IdleCounts {
             held: g(&self.held),
             floor_looks: g(&self.floor_looks),
             late_jobs: g(&self.late_jobs),
-            trim_asks: g(&self.trim_asks),
-            trim_wants: g(&self.trim_wants),
             upkeep_parks: g(&lend.parks),
             upkeep_sleeps: g(&lend.sleeps),
             upkeep_wakes: g(&lend.wakes),
@@ -2732,34 +2482,9 @@ pub struct SealWaits {
     /// Batches dropped out of the live table, by a commit that failed
     /// and by `Db::rollback`.
     pub batches_dropped: u64,
-    /// Those of them that made the live table again without the batch,
-    /// where the others took it out where it lay.
-    pub tables_remade: u64,
-    /// The drops that would have made it again and did not, since a reader
-    /// kept the table the last of them had replaced.
-    pub remakes_put_off: u64,
-    /// The times a dropped batch had the greatest key counted again from
-    /// every segment and table: only one that had raised it.
-    pub max_key_counts: u64,
     /// Drains answered once their seal was readable
     /// (`Options::drain_answers_readable`).
     pub drains_early: u64,
-    /// Seals published from copies of their segments in memory ahead of
-    /// their syncs (`Options::drain_lands_copied`), and those whose files
-    /// took the copies' places once synced.
-    pub landings_copied: u64,
-    pub copies_back: u64,
-    /// Ordered indexes written behind their segments' landings, or behind
-    /// the open that composed them (`Options::ords_behind`); those never
-    /// written, their segment merged away first; those owed now; and those
-    /// written at the landing, there being no room to keep them, or let go,
-    /// refused a step of their write.
-    pub ords_behind: u64,
-    pub ords_unwritten: u64,
-    pub ords_owed: u64,
-    pub ords_refused: u64,
-    /// Those that met a test's hold (`Db::hold_ords_behind`).
-    pub ords_held: u64,
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     pub drains_beside: u64,
@@ -2805,10 +2530,6 @@ pub struct SealWaits {
     /// one where a run's file that holds something, or a range's name,
     /// stood beside headers naming past the slot, and none otherwise.
     pub log_dry_walks: u64,
-    /// Bytes of segments the open read whole before it removed a file that
-    /// may have held the same records: what a merge a crash cut short of its
-    /// last step wrote, and nothing where no such file stood.
-    pub open_read_whole: u64,
     pub freeze_ns: u64,
     /// Freezes by the tables frozen ahead of them, none to
     /// `FROZEN_CAP - 1`, and the waits for room the frozen tables' bytes

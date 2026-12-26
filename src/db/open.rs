@@ -5,11 +5,6 @@ use super::*;
 /// What a creation asks of its directory first, as a refusal names it.
 const ATTRIBUTES: &str = "the attributes of its directory (statx)";
 
-/// What a refusal says beside what an open read of a segment, where files it
-/// was to remove stand by it.
-const KEPT_BESIDE: &str =
-    "the files a crash left beside it, which may hold the same records, were not removed";
-
 impl Db {
     /// The new live WAL for a rotation: a recycled retiree when the pool
     /// has one, else a fresh file -- never over the live file's own name,
@@ -197,27 +192,6 @@ impl Db {
         hi.is_empty() || cmp_hex(key, hi).is_none_or(|h| h.is_lt())
     }
 
-    /// Whether segment `name` may hold records of the segment `old`, by their
-    /// names. It was written after it or is it: a merge's output, a join's
-    /// among them, takes its id from the store's one counter as it is made
-    /// (`Emitter::take_id`), when its inputs have theirs, and a promotion
-    /// gives a segment another name with the id it had. And their ranges
-    /// meet: a key a partition holds is within its name's fences, and a name
-    /// that gives a segment no fence on a side has it open there.
-    pub(super) fn may_hold(name: &str, old: &str) -> bool {
-        let range = |n: &str| {
-            let piece = n.starts_with("pcs-");
-            let rest = n.strip_prefix("par-").or_else(|| n.strip_prefix("pcs-"));
-            let mut f = rest.and_then(|r| r.strip_suffix(".sup")).unwrap_or("");
-            f = f.splitn(3, '-').nth(2).unwrap_or("");
-            let (lo, hi) = f.split_once('-').unwrap_or(("", ""));
-            let lo = if piece { None } else { unhex(lo) };
-            (lo.unwrap_or_default(), unhex(hi).filter(|_| !hi.is_empty()))
-        };
-        let ((lo, hi), (old_lo, old_hi)) = (range(name), range(old));
-        Db::name_id(name) >= Db::name_id(old) && fences_overlap(&lo, &hi, &old_lo, &old_hi)
-    }
-
     /// Whether a segment whose first and last keys are these may be the one
     /// `name` names: neither past a fence of the name, but that a piece may
     /// begin below its low one, and one over the last range, a run's, may lie
@@ -285,6 +259,18 @@ impl Db {
         // Whether something is at `p`; where the system does not say, that,
         // and never that nothing is there.
         let there = |p: &Path| vault::try_exists(p).map_err(|e| vault::wanted(e, ATTRIBUTES));
+        // The directories whose names the creation makes durable below:
+        // the store's, whoever made it, since a creation killed before its
+        // barrier leaves one the next finds standing, and each missing one
+        // above it, which this makes: at most the path's own, however the
+        // system answers of them.
+        let mut fresh: Vec<&Path> = vec![dir];
+        for p in dir.ancestors().skip(1) {
+            if there(p)? {
+                break;
+            }
+            fresh.push(p);
+        }
         // Whether the creation makes the directory itself, which a refusal
         // then takes back (`put_back`).
         let made_dir = std::cell::Cell::new(false);
@@ -300,32 +286,10 @@ impl Db {
                     ),
                 ));
             }
-            // Each missing directory from the top down, the name of the one
-            // it is made in behind a barrier first, the lowest found
-            // standing included: a creation killed at any step leaves one
-            // directory whose name is not durable, the lowest it made,
-            // which is what the next to come through it finds standing.
-            let mut missing: Vec<&Path> = Vec::new();
-            for p in dir.ancestors() {
-                if there(p)? {
-                    break;
-                }
-                missing.push(p);
-            }
-            for (i, p) in missing.iter().rev().enumerate() {
-                if let Some(over) = p.parent().filter(|o| o.parent().is_some()) {
-                    sync_name(over, i > 0)?;
-                }
-                // The door (tests/data/door.txt): the store's real directory, which holds the
-                // marker before any vault exists, and those above it.
-                #[allow(clippy::disallowed_methods)]
-                match std::fs::create_dir(p) {
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && vault::is_dir(p) => {
-                    }
-                    r => r.map_err(|e| vault::said(e, "making the directory", p))?,
-                }
-            }
-            Ok(())
+            // The door (tests/data/door.txt): the store's real directory, which holds the marker
+            // before any vault exists.
+            #[allow(clippy::disallowed_methods)]
+            std::fs::create_dir_all(dir).map_err(|e| vault::said(e, "making the directory", dir))
         };
         make_dir()?;
         // A step up to the store's lock, taken again from the directory's
@@ -380,9 +344,6 @@ impl Db {
         // fails (`put_back`): the directory is left as the creation found
         // it, the first slot included. Ok would claim a durable store whose
         // slot's or directory's sync failed.
-        // What the store holds by owner, which a cipher's cache gives way to
-        // under a stated budget (`StoreCipher::within`).
-        let own: std::sync::Arc<StoreBytes> = Default::default();
         let mut lock = None;
         #[cfg(feature = "cipher")]
         let mut held = None;
@@ -423,15 +384,44 @@ impl Db {
                     cipher_controller(&mut opts);
                     held = Some(vault::Vault::create(
                         dir,
-                        &cipher.within(Db::stated_room(&opts, &own)),
+                        &cipher.within(opts.stated_room()),
                     )?);
                 }
             }
-            // The directory's own name behind a barrier, those above it
-            // being so already (`make_dir`), before a slot can land in it:
-            // a store that opens stands under a name a power cut keeps,
-            // whatever killed its creation.
-            sync_name(dir, made_dir.get())?;
+            // The directory's own name behind a barrier, and each made for
+            // it, before a slot can land in it: a store that opens stands
+            // under a name a power cut keeps, whatever killed its creation.
+            // A directory found standing is its caller's to have made
+            // durable, where the one it is in is not this process's to read
+            // or is of a filesystem that syncs no directory. One made here
+            // in a directory this process may not read is synced through
+            // itself (`vault::sync_made`).
+            for p in fresh.iter().rev() {
+                let over = parent_of(p);
+                match vault::sync_dir_alone(over) {
+                    Err(e)
+                        if !made_dir.get()
+                            && matches!(
+                                e.kind(),
+                                std::io::ErrorKind::PermissionDenied
+                                    | std::io::ErrorKind::InvalidInput
+                            ) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        vault::sync_made(p, e).map_err(|e| {
+                            let what = format!(
+                                "the name {} is in a directory that cannot be read, \
+                                 and was not synced: {e}",
+                                p.display()
+                            );
+                            vault::reworded(&e, what)
+                        })?
+                    }
+                    r => r.map_err(|e| {
+                        let what = format!("{} could not be synced: {e}", over.display());
+                        vault::reworded(&e, format!("the name {} in {what}", p.display()))
+                    })?,
+                }
+            }
             // The creation's temp name, behind a barrier before anything
             // else of the store is made: every state a crash leaves before
             // the first slot lands holds it, and is read as no store
@@ -556,22 +546,18 @@ impl Db {
             // The platform's one reading for the whole create (`Platform`).
             let reading = Platform::read(&opts);
             let platform = Platform::Read(&reading);
-            let sized = Db::sized_by(&opts, reading.as_ref());
-            let sized = Platform::Read(&sized);
             let block_pool: TablePool = (
-                own.keeps(0, opts.block_pool(sized)),
-                Some(own.tables.clone()),
+                opts.block_pool(platform),
+                Some(Default::default()),
                 opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
-                own.clone(),
             );
             let mean_key_bytes = 0;
             let data_bytes = 0;
-            let part_totals = PartTotals::default();
             let l0_aligned = false;
             let segs_tombs = false;
             let segs_bare = false;
             let parts_scan = false;
-            let (parts, piece_runs, placed, fence_words) = State::placing(&segs, l0_aligned);
+            let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
             let layout = segs
                 .iter()
                 .take_while(|s| s.level > 0)
@@ -579,6 +565,7 @@ impl Db {
                 .collect();
             let state = State {
                 forms: Reader::forms_for(&segs),
+                forms_moved: std::sync::atomic::AtomicBool::new(false),
                 snap: AtomicPtr::new(std::ptr::null_mut()),
                 reader_scans: AtomicU64::new(0),
                 forms_at: AtomicUsize::new(FORMS_AT_NONE),
@@ -594,7 +581,7 @@ impl Db {
                     let mem = opts.live_table(
                         &block_pool,
                         opts.seal_bytes,
-                        Standing::segs(&[]),
+                        &[],
                         &AtomicU64::new(0),
                         platform,
                     )?;
@@ -604,38 +591,28 @@ impl Db {
                 },
                 frozen: Vec::new(),
                 gen: 1,
-                forms_gen: 1,
-                born: 0,
                 lives: 0,
                 replaced: std::sync::Mutex::new(Vec::new()),
                 mean_key_bytes,
                 data_bytes,
-                part_totals,
                 l0_aligned,
                 parts,
                 piece_runs,
-                placed,
                 fence_words,
                 segs_tombs,
                 segs_bare,
                 parts_scan,
                 layout,
             };
-            let frozen_bytes = Db::resolve_frozen_bytes(&opts, sized);
-            let trim_most = Db::trim_most_of(sized.budget(&opts).map(|b| b.limit));
+            let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
             let shared = std::sync::Arc::new(Shared {
                 state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
                 pager: held.as_ref().map(|h| h.vault().pager().clone()),
                 readers: Readers::new(opts.asym_pins),
-                retired: RetireList::of_states(),
+                retired: RetireList::new(),
                 raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
-                advice: std::sync::atomic::AtomicU8::new(if starts_random {
-                    ADVICE_FAR
-                } else {
-                    0
-                }),
-                near: Default::default(),
-                retired_forms: RetireList::of_forms(&own),
+                advice_random: std::sync::atomic::AtomicBool::new(starts_random),
+                retired_forms: RetireList::new(),
                 retired_snaps: RetireList::new(),
                 snap_builds: AtomicU64::new(0),
                 snap_stood: AtomicU64::new(0),
@@ -672,7 +649,7 @@ impl Db {
                 as_older: std::sync::atomic::AtomicBool::new(false),
                 cond_hold: std::sync::atomic::AtomicU8::new(0),
                 z: zfile::ZEvents::default(),
-                retired_z: RetireList::of_files(),
+                retired_z: RetireList::new(),
                 retired_heads: RetireList::new(),
                 heads_events: [
                     AtomicU64::new(0),
@@ -692,9 +669,6 @@ impl Db {
                 room_wakers: Wakers::new(),
                 merge_wakers: Wakers::new(),
                 z_job_wakers: Wakers::new(),
-                given_wakers: Wakers::new(),
-                #[cfg(test)]
-                panic_zjob: std::sync::atomic::AtomicU8::new(0),
                 #[cfg(test)]
                 panic_finish: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
@@ -715,10 +689,6 @@ impl Db {
                 #[cfg(test)]
                 ahead_gate: Default::default(),
                 #[cfg(test)]
-                joins_begun: AtomicUsize::new(0),
-                #[cfg(all(test, feature = "cipher"))]
-                grace_hold: Default::default(),
-                #[cfg(test)]
                 trim_gate: Default::default(),
                 z_finish_names: std::sync::Mutex::new(Vec::new()),
                 z_finish_coded: std::sync::Mutex::new(Vec::new()),
@@ -729,7 +699,7 @@ impl Db {
                 z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
                 zgate: ZGate::new(opts.zpages),
                 block_pool: block_pool.0.clone(),
-                piece_pool: block_pool.3.keeps(1, opts.piece_pool(&block_pool)),
+                piece_pool: opts.piece_pool(&block_pool),
                 table_pool: block_pool.clone(),
                 asks: AskCounts::default(),
                 run_remaps: AtomicU64::new(0),
@@ -762,11 +732,7 @@ impl Db {
                 merge_cap_cuts: AtomicU64::new(0),
                 merge_cut_bytes: AtomicUsize::new(0),
                 #[cfg(test)]
-                join_parts: AtomicU64::new(0),
-                #[cfg(test)]
                 twin_next_merge: std::sync::atomic::AtomicU8::new(0),
-                #[cfg(test)]
-                second: SECOND.get(),
                 #[cfg(test)]
                 last_merge_first: AtomicU64::new(0),
                 merge_helpers: AtomicU64::new(0),
@@ -775,18 +741,18 @@ impl Db {
                 mode_scans: AtomicU64::new(0),
                 mode_points: AtomicU64::new(0),
                 live_handles: AtomicUsize::new(0),
-                scan_handles: AtomicUsize::new(0),
                 table_handles: AtomicUsize::new(0),
                 shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
                 writer_slots: std::sync::Mutex::new(Vec::new()),
                 write_counts: Grown::new(WriteCount::new),
+                slots_claimed: AtomicUsize::new(0),
                 writes_departed: AtomicU64::new(0),
                 writer_pin: AtomicUsize::new(usize::MAX),
                 share_idle: Default::default(),
                 shares: opts.shares(),
                 ended: std::sync::atomic::AtomicBool::new(false),
                 index_facts: opts.key_check == KeyCheck::AtFirstRead,
-                read_asks: std::sync::atomic::AtomicU8::new(merge_asks_of(&opts)),
+                merge_asks: merge_asks_of(&opts),
                 share_counts: Default::default(),
                 share_populated: AtomicU64::new(0),
                 shared_write_hold_us: AtomicU64::new(0),
@@ -794,7 +760,6 @@ impl Db {
                 shared_grace_hold: std::sync::atomic::AtomicU8::new(0),
                 writer_forms_off: std::sync::atomic::AtomicBool::new(false),
                 write_quiet: std::sync::atomic::AtomicBool::new(false),
-                commits_read: AtomicU64::new(0),
                 blk_reader: AtomicU64::new(0),
                 blk_engine: AtomicU64::new(0),
                 blk_upkeep: AtomicU64::new(0),
@@ -803,7 +768,6 @@ impl Db {
                 snap_lean_builds: AtomicU64::new(0),
                 snap_refreshes: AtomicU64::new(0),
                 next_seg: AtomicU64::new(next_seg),
-                ords: std::sync::Arc::new(OrdsOwed::new(&opts, dir, &block_pool)),
                 seal_counts: SealCounts::default(),
                 drain_steps: DrainSteps::new(),
                 in_seal: AtomicUsize::new(0),
@@ -870,24 +834,18 @@ impl Db {
                 resume_forms: std::sync::atomic::AtomicBool::new(false),
                 upkeep: Lend::default(),
                 upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
-                mem_limit: AtomicU64::new(
-                    Db::room_of(&opts, 0, reading.as_ref()).unwrap_or(u64::MAX),
-                ),
-                keep_bytes: AtomicU64::new(Db::resolve_keep_bytes(&opts, sized)),
-                frozen_bytes: AtomicU64::new(frozen_bytes),
+                keep_bytes: Db::resolve_keep_bytes(&opts, platform),
+                frozen_bytes,
                 seal_div: Db::seal_div_of(&opts),
-                auto_cache_bytes: block_pool
-                    .3
-                    .floored(&opts, Db::resolve_auto_cache(&opts, sized)),
-                trim_most: AtomicUsize::new(trim_most),
+                auto_cache_bytes: Db::resolve_auto_cache(&opts, platform),
+                tables_bytes: Default::default(),
                 tables_refusals: AtomicU64::new(0),
                 cache_bindings: AtomicU64::new(0),
                 cache_growths: AtomicU64::new(0),
-                cache_cuts: Default::default(),
                 cache_copies_grants: AtomicU64::new(0),
                 cache_copies_revokes: AtomicU64::new(0),
-                copies_stand: std::sync::atomic::AtomicUsize::new(0),
-                copies_building: Default::default(),
+                copies_stand: std::sync::atomic::AtomicBool::new(false),
+                cache_seen: AtomicUsize::new(0),
                 points_far: std::sync::atomic::AtomicBool::new(true),
                 cache_bound_any: std::sync::atomic::AtomicBool::new(false),
                 abandon_at: AtomicU64::new(u64::MAX),
@@ -900,32 +858,17 @@ impl Db {
                 forms_off_scans: AtomicU64::new(0),
                 forms_off_stale: AtomicU64::new(0),
                 abandons_pinned: AtomicU64::new(0),
-                abandons_unscanned: AtomicU64::new(0),
                 tables_landed: AtomicU64::new(0),
                 upkeep_hold_at: std::sync::atomic::AtomicU8::new(0),
                 upkeep_holding: std::sync::atomic::AtomicBool::new(false),
                 kept_hold: std::sync::atomic::AtomicU8::new(0),
                 kept_holding: std::sync::atomic::AtomicU8::new(0),
                 trim_wanted: std::sync::atomic::AtomicBool::new(false),
-                trim_owed: AtomicU64::new(0),
-                trim_asked: AtomicU64::new(0),
-                room_given: AtomicU64::new(0),
-                fault_ns: AtomicU64::new(0),
-                blocks_walked: AtomicU64::new(0),
-                trim_refills: std::sync::atomic::AtomicBool::new(false),
-                refill_due: std::sync::atomic::AtomicBool::new(false),
-                trim: std::sync::Mutex::new(Trim {
-                    least: trim_most / 4,
-                    ..Trim::default()
-                }),
+                trim_floor: AtomicUsize::new(0),
                 trims: AtomicU64::new(0),
                 room_trim_asks: AtomicU64::new(0),
                 trim_returned: AtomicU64::new(0),
                 trim_for_room: std::sync::atomic::AtomicBool::new(false),
-                trim_for_quiet: std::sync::atomic::AtomicBool::new(false),
-                handles_freed: AtomicUsize::new(0),
-                memos_freed: AtomicUsize::new(0),
-                own_most: AtomicUsize::new(0),
                 trim_looks: AtomicU64::new(0),
                 trim_ns: AtomicU64::new(0),
                 fit_swept: AtomicUsize::new(0),
@@ -934,8 +877,6 @@ impl Db {
                 trimmer: std::sync::Mutex::new(TrimSlot::default()),
                 trim_hold: std::sync::atomic::AtomicBool::new(false),
                 trim_begun: AtomicU64::new(0),
-                #[cfg(test)]
-                free_hold: Default::default(),
             });
             shared.list()?;
             // The cache's evictor waits out this table's readers from here on
@@ -944,7 +885,9 @@ impl Db {
             // under a pin nobody waited for.
             #[cfg(feature = "cipher")]
             if let Some(p) = &shared.pager {
-                p.set_grace(Some(std::sync::Arc::new(PagerGrace(shared.clone()))));
+                p.set_grace(Some(std::sync::Arc::new(PagerGrace(
+                    std::sync::Arc::downgrade(&shared),
+                ))));
             }
             let writer_pin = shared
                 .readers
@@ -952,12 +895,13 @@ impl Db {
                 .ok_or_else(|| internal("reader table: the engine's slots are taken"))?;
             shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
             let pin_slot = Some(writer_pin);
+            let merge_asks = shared.merge_asks;
             let undo_on = opts.put_in_place && !opts.held_frames;
             let line = SlotLine::of(&shared.readers, None, pin_slot);
-            let zmemo = opts.handle_memo(&shared.table_pool.3);
             let r = Reader {
                 shared,
                 counted: false,
+                merge_asks,
                 understudy: false,
                 looks: LOOKS_NONE,
                 scan_ns: std::cell::Cell::new([0; 6]),
@@ -970,12 +914,11 @@ impl Db {
                 fall_asks: std::cell::Cell::new(0),
                 rmw_below: std::cell::Cell::new(0),
                 placed_live_probes: std::cell::Cell::new(0),
-                copy_reads: std::cell::Cell::new(0),
                 layer_reads: std::cell::Cell::new(0),
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
                 ord_declined: std::cell::Cell::new(0),
-                zmemo,
+                zmemo: opts.handle_memo(),
                 zwin: std::cell::Cell::new(ZWindow::closed()),
                 attn_open: std::cell::Cell::new(0),
                 lists_at: std::cell::Cell::new(LISTS_LOOK),
@@ -992,21 +935,14 @@ impl Db {
                 asked: std::cell::Cell::new(Isolation::Dirty),
                 page_snap: std::cell::Cell::new(false),
                 snap_owed: std::cell::Cell::new(false),
-                upto: std::cell::Cell::new(u64::MAX),
-                reaching: std::cell::Cell::new(false),
-                look_slot: std::cell::Cell::new(None),
-                moved_pin: std::cell::Cell::new(None),
                 moved: std::cell::Cell::new(None),
                 moved_under: std::cell::RefCell::new(Vec::new()),
                 cursors: std::cell::Cell::new(0),
-                cursor_upto: std::cell::Cell::new(false),
                 held: AtomicPtr::new(std::ptr::null_mut()),
                 wm: std::cell::Cell::new(SEE_ALL),
                 opts,
                 fs: FormsCell::new(),
                 signalled: std::cell::Cell::new((0, usize::MAX)),
-                scanned: std::cell::Cell::new(false),
-                walked: std::cell::Cell::new(0),
                 mode_note: ModeNote::default(),
                 log_bound: std::cell::Cell::new(usize::MAX),
                 len_bound: std::cell::Cell::new(usize::MAX),
@@ -1034,7 +970,6 @@ impl Db {
             // the `Db` it returns.
             let wkey = unsafe { WriterKey::new() };
             let direct_inline = Db::direct_inline_of(&r.opts);
-            let trim_at_close = TrimAtClose::new(r.opts.forms_trim_bytes);
             let mut db = Db {
                 dir_held: vault::hold_dir(dir)?,
                 r,
@@ -1051,16 +986,13 @@ impl Db {
                 open_replayed: [0; 2],
                 puts_in_place: 0,
                 in_place_at: (u64::MAX, u64::MAX),
-                remade_at: 0,
                 undo: Undo {
                     on: undo_on,
                     ..Undo::default()
                 },
                 run_seed: None,
-                trim_at_close,
                 direct: None,
                 mem_handed: None,
-                seal_handed: None,
                 read_mode: (0, 0, true),
                 max_key: Vec::new(),
                 direct_inline,
@@ -1073,9 +1005,6 @@ impl Db {
                 share_wrote: false,
                 look_dropped: false,
                 max_key_stale: false,
-                max_key_high: false,
-                max_key_below: Vec::new(),
-                max_key_short: false,
                 share_quiet: false,
                 share_flip: std::cell::Cell::new(false),
                 pending_err: None,
@@ -1099,9 +1028,7 @@ impl Db {
                 since_point: 0,
                 upkeep_life: 0,
                 upkeep_since_scan: 0,
-                unscanned: Unscanned::default(),
                 pace_runs: PaceRuns::default(),
-                pace_left: PaceLeft::default(),
                 wal_ahead_done: (0, 0),
                 wal_held_done: (0, 0, 0, 0),
                 forms_off_quiet: 0,
@@ -1321,9 +1248,6 @@ impl Db {
             Encryption::Cipher(c) => c.expected().map(|mark| mark.seq()),
             _ => None,
         };
-        // What the store holds by owner, which a cipher's cache gives way to
-        // under a stated budget (`StoreCipher::within`).
-        let own: std::sync::Arc<StoreBytes> = Default::default();
         // The store under a cipher and, beside it, what is left to do of
         // its opening once the lock is taken.
         type Owed = Box<dyn FnOnce() -> Result<()>>;
@@ -1345,7 +1269,7 @@ impl Db {
                 dirkey::refuse_locked(dir)?;
                 lock_taken = Db::open_verdict(dir)?;
                 cipher_controller(&mut opts);
-                let given = cipher.within(Db::stated_room(&opts, &own));
+                let given = cipher.within(opts.stated_room());
                 let held = vault::Vault::open(dir, &given)?;
                 let owed = held.owed_under_lock(given);
                 (Some(held), Some(Box::new(owed)))
@@ -1382,14 +1306,15 @@ impl Db {
         // The manifest is the truth, and every store made by `create` has
         // one from birth; a store without one is refused
         // (`Db::no_slot_refusal`).
-        // The newest valid slot, refused where it marks a name pending
+        // The newest valid slot that marks no name pending
         // (`MANIFEST_PENDING`), as an option of 0.1.0's had a slot name a
-        // seal's segments before they were durable. The slot before it is
-        // not taken in its place. A store from before the flags, any slot
-        // of version 2 or 1, gets both slots rewritten in this version
-        // below, since a reader of those versions skips a slot it cannot
-        // parse for one it can, and would take the older state for the
-        // store.
+        // seal's segments before they were durable. One that does is passed
+        // over for the slot before it: the log of a segment so marked was
+        // kept until a later slot named it without the mark. A store from
+        // before the flags, any slot of version 2 or 1, gets both slots
+        // rewritten in this version below, since a reader of those versions
+        // skips a slot it cannot parse for one it can, and would take the
+        // older state for the store.
         //
         // The files whose pages the kernel keeps are read as they are, and
         // copied once the open has decided (`kept`, below).
@@ -1412,12 +1337,13 @@ impl Db {
         let upgrade = slots
             .iter()
             .any(|m| !matches!(m.format, STORE_FORMAT | STORE_FORMAT_ONE));
-        if slots.first().is_some_and(|m| m.pending) {
+        let marked = slots.first().is_some_and(|m| m.pending);
+        let passed_over = marked.then(|| slots.remove(0).seq);
+        if marked && slots.first().is_none_or(|m| m.pending) {
             return Err(unsupported(
-                "refused: the newest manifest slot that can be read names a segment not yet \
-                 durable, as a store of release 0.1.0 under its manifest_pending does, and \
-                 this release takes no such slot; open and close the store once with 0.1.0 \
-                 first, that option off; nothing was removed",
+                "refused: every manifest slot that can be read names a segment not yet \
+                 durable, as a store of release 0.1.0 under its manifest_pending does, \
+                 and this release takes no such slot; nothing was removed",
             )
             .into());
         }
@@ -1429,21 +1355,23 @@ impl Db {
         }
         let manifest: Manifest = slots.remove(0);
         // The slot taken is the newest that checks: the other only where
-        // the newest did not check -- the write a power cut tore, which is
-        // the newer, since a publish writes the slot an open did not take
-        // and the open syncs both before it writes anything. So the
-        // sequence the walk of the log takes as covered, and the place it
-        // begins at, never fall behind what an earlier open took but by
-        // damage to a synced slot.
+        // the newest was passed over for a name it marks pending, or did not
+        // check -- the write a power cut tore, which is the newer, since a
+        // publish writes the slot an open did not take and the open syncs
+        // both before it writes anything. So the sequence the walk of the
+        // log takes as covered, and the place it begins at, never fall
+        // behind what an earlier open took but by damage to a synced slot.
         // A fall back past the other slot is counted (`Db::slot_fell_back`).
         debug_assert!(
-            slots.first().is_none_or(|o| o.seq <= manifest.seq),
-            "the slot taken is the newest that checks"
+            passed_over.is_none_or(|s| s >= manifest.seq)
+                && slots.first().is_none_or(|o| o.seq <= manifest.seq),
+            "the slot taken is the newest that checks and is not passed over"
         );
-        let slot_fell_back = slots.is_empty()
-            && slot_files[1 - manifest.slot]
-                .as_ref()
-                .is_some_and(|f| f.len().is_ok_and(|n| n > 0));
+        let slot_fell_back = passed_over.is_some()
+            || (slots.is_empty()
+                && slot_files[1 - manifest.slot]
+                    .as_ref()
+                    .is_some_and(|f| f.len().is_ok_and(|n| n > 0)));
         let mut heard: Vec<(String, vault::File)> = Vec::new();
         Db::drop_pages(dir, &mut kept, &mut heard)?;
         // Both slots made durable as the page cache holds them before
@@ -1469,10 +1397,10 @@ impl Db {
         let take = std::mem::take::<bool>;
         {
             let m = &manifest;
-            // The slot taken, and the other whatever it read as -- torn or
-            // older -- since a power cut would otherwise hand the next open
-            // what the device holds of it, which may be a state this open
-            // passed over, naming what it sweeps.
+            // The slot taken, and the other whatever it read as -- torn,
+            // older, or newer and passed over -- since a power cut would
+            // otherwise hand the next open what the device holds of it, which
+            // may be a state this open passed over, naming what it sweeps.
             // Each through the descriptor its read opened; a slot file that is
             // not there is not made.
             for (s, fail, what) in [
@@ -1659,8 +1587,6 @@ impl Db {
             slot_fell_back,
         )?;
         Db::number_refusal(&live, &listed)?;
-        Db::fences_refusal(taken, &live)?;
-        Db::ends_refusal(dir, taken, sealed, &live)?;
         let said = (told, manifest.has_log);
         Db::log_refusal(dir, taken, said, needs_log, place, &listed)?;
         if !told && needs_log == 0 {
@@ -1683,17 +1609,6 @@ impl Db {
         // and the ranges' are none of theirs.
         let sweeps = held.as_ref().is_some_and(|h| h.vault().sweep_due());
         let named = Among::of(&live);
-        // Under a cipher the listing has every name a slot holds, the older
-        // one's among them: names of files the last landing retired, and the
-        // names a promotion replaced, over files the slot taken names by
-        // others. Such a name takes no file with it, and is no reason to
-        // check the store or to walk its log ahead of a removal.
-        let alone = |n: &str| {
-            held.as_ref()
-                .is_some_and(|h| h.vault().name_alone(n, &|n| named.has(n)))
-        };
-        let (on_disk, retired): (Vec<String>, Vec<String>) =
-            on_disk.into_iter().partition(|n| named.has(n) || !alone(n));
         // The ordered indexes and the form files the slot's segments claim:
         // any other goes, as a temp name does (below).
         let claimed: std::collections::HashSet<String> = live
@@ -1706,7 +1621,8 @@ impl Db {
             Some((Named::Index | Named::Form, _)) => !claimed.contains(n),
             _ => false,
         };
-        let acts = upgrade
+        let acts = marked
+            || upgrade
             || !kept.is_empty()
             || MANIFEST_SLOTS
                 .iter()
@@ -1856,18 +1772,11 @@ impl Db {
         // life's renames durable before the file is there to say they are.
         manifest_make_slots(dir, opts.fail_open_dir_sync(), true)?;
         // The retired log files (`spare_extra`, below), where the log has been
-        // walked, ahead of what needs room: of the slot this open writes over
-        // one of another version, and otherwise of the runs' finish, behind
-        // the check of the segments, whose refusal leaves the store as found.
-        let spares_go = || {
-            for n in listed.iter().filter(|_| dry_walked) {
-                if Db::spare_id(n).is_some() {
-                    let _ = vault::remove_file(dir.join(n));
-                }
+        // walked, ahead of what needs room from here.
+        for n in listed.iter().filter(|_| dry_walked) {
+            if Db::spare_id(n).is_some() {
+                let _ = vault::remove_file(dir.join(n));
             }
-        };
-        if upgrade {
-            spares_go();
         }
         // A name an earlier open linked to a run it finished and named in no
         // slot, before the run is taken again below: the run's temp name is
@@ -1908,27 +1817,30 @@ impl Db {
         {
             let _ = vault::remove_file(dir.join(onefile::NAME));
         }
-        if upgrade {
-            // The store in both slots of this version, so neither reads as
-            // the store to a reader of the version before -- the second
-            // written once the first is durable, and the first stays the
-            // newest.
+        if marked || upgrade {
+            // The store in a slot of this version, over the one passed over,
+            // whose file would read as the newest at the next open; and the
+            // other slot too where it was of a version before, so neither
+            // reads as the store to a reader of that version -- written
+            // once the first is durable, and the first stays the newest.
             mseq += 1;
             let to =
                 slot.write_shape(dir, mseq, sealed, (needs_log, says), &live, take(&mut tear))?;
             open_synced.push(MANIFEST_SLOTS[to].into());
             synced[to] = mseq;
-            let older = slot.next();
-            manifest_write_slot(
-                dir,
-                older,
-                mseq - 1,
-                sealed,
-                needs_log,
-                says,
-                &live,
-                take(&mut tear),
-            )?;
+            if upgrade {
+                let older = slot.next();
+                manifest_write_slot(
+                    dir,
+                    older,
+                    mseq - 1,
+                    sealed,
+                    needs_log,
+                    says,
+                    &live,
+                    take(&mut tear),
+                )?;
+            }
         }
         // Orphans: files a crash left behind from a merge or a seal whose
         // manifest never landed, or a merge's inputs whose unlink a crash
@@ -1952,14 +1864,8 @@ impl Db {
         // among what goes. One the open takes does not: its file stays until
         // its piece is durable, so the key sections this open does not verify
         // stay so here, left to their first read under `KeyCheck::AtFirstRead`
-        // and to none under `Never`, and a refusal that the open comes to when
-        // it opens the segment stands behind the run's taking: under the
-        // first, of the pieces its first and last key lie in, and under both,
-        // of an ordered index's making. The run's commits are in its piece by
-        // then, and the segment put back, the next open reads them.
-        //
-        // An empty run file asks for none of it: no run began in it, and it
-        // goes once the open has taken the store (`empty_tmps`, below).
+        // and to none under `Never`, and a refusal that an ordered index's
+        // making comes to stands behind the run's taking under both.
         let mut run_files = Vec::new();
         for name in &listed {
             let Some(id) = Db::run_id(name) else {
@@ -1975,14 +1881,11 @@ impl Db {
         }
         run_files.sort_unstable();
         let run_named = |id: u64| live.iter().any(|n| Db::name_id(n) == Some(id));
-        let run_goes = |id: u64, len: u64, note: Option<(u64, bool)>| {
+        let run_held = run_files.iter().any(|&(id, _, len, note)| {
             let held =
                 |(s, _): (u64, bool)| s < sealed || ranges.iter().any(|&(a, b, _)| a <= s && s < b);
             len > 0 && (run_named(id) || note.is_some_and(held))
-        };
-        let run_held = run_files
-            .iter()
-            .any(|&(id, _, len, note)| run_goes(id, len, note));
+        });
         // An ordered index or a form file whose segment the slot does not
         // name goes here too: an index outlives its segment by a crash window
         // at either end, written before a seal's rename, and still there
@@ -2000,37 +1903,15 @@ impl Db {
             .collect();
         let mut checked: Vec<String> = Vec::new();
         let removes = sweeps || run_held || !unnamed.is_empty();
-        // The files that go and may hold the one whole copy of a record: the
-        // segments no slot names, and the runs a segment holds. An envelope
-        // neither slot names is not among them: its key was in the slots.
-        let going: Vec<&str> = unnamed.iter().map(String::as_str).collect();
-        let runs_going: Vec<u64> = run_files
-            .iter()
-            .filter(|&&(id, _, len, note)| run_goes(id, len, note))
-            .map(|&(id, ..)| id)
-            .collect();
-        let mut read_whole = 0;
-        let rest = || {
-            if let Some(h) = &opening {
-                h.rest();
-            }
-        };
-        let runs_stand = run_files.iter().any(|&(_, _, len, _)| len > 0);
-        if removes || runs_stand {
+        if removes || !run_files.is_empty() {
             for name in &live {
-                let whole = going.iter().any(|n| Db::may_hold(name, n))
-                    || runs_going.iter().any(|&id| Db::name_id(name) >= Some(id));
-                let (held, read) = Seg::check(dir, name, &opts, (removes, whole), &rest).map_err(
-                    |e| match removes {
-                        true => vault::reworded(&e, format!("{e}; {KEPT_BESIDE}")),
-                        false => e,
-                    },
-                )?;
-                read_whole += read;
-                if held {
+                if Seg::check(dir, name, &opts, removes)? {
                     checked.push(name.clone());
                 }
-                rest();
+                #[cfg(feature = "cipher")]
+                if let Some(h) = &opening {
+                    h.rest();
+                }
             }
             for name in &unnamed {
                 let _ = vault::remove_file(dir.join(name));
@@ -2038,13 +1919,6 @@ impl Db {
             if let Some(h) = &held {
                 h.vault().sweep()?;
             }
-        }
-        if !upgrade {
-            spares_go();
-        }
-        // The names alone, which the store's table would hold until it closes.
-        for name in &retired {
-            let _ = vault::remove_file(dir.join(name));
         }
         for name in stray {
             let _ = vault::remove_file(dir.join(name));
@@ -2318,13 +2192,10 @@ impl Db {
         // The platform's one reading for the whole open (`Platform`).
         let reading = Platform::read(&opts);
         let platform = Platform::Read(&reading);
-        let sized = Db::sized_by(&opts, reading.as_ref());
-        let sized = Platform::Read(&sized);
         let block_pool: TablePool = (
-            own.keeps(0, opts.block_pool(sized)),
-            Some(own.tables.clone()),
+            opts.block_pool(platform),
+            Some(Default::default()),
             opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
-            own.clone(),
         );
         // The one writer's table whatever the store shares: the replay
         // writes through the one writer's path (`MemTable::write`), which a
@@ -2339,7 +2210,7 @@ impl Db {
                 false,
                 &block_pool,
                 opts.seal_bytes,
-                Standing::segs(&[]),
+                &[],
                 &AtomicU64::new(0),
                 platform,
             )?;
@@ -2615,7 +2486,7 @@ impl Db {
             opts.live_table(
                 &block_pool,
                 opts.seal_bytes,
-                Standing::segs(&[]),
+                &[],
                 &AtomicU64::new(0),
                 platform,
             )?
@@ -2652,58 +2523,36 @@ impl Db {
             jobs.push(std::sync::Mutex::new((name.as_str(), made)));
         }
         let advise_ord = opts.read_advice != ReadAdvice::Normal;
-        // An index the open composes again is written behind it, as a
-        // landing's is.
-        let ords = std::sync::Arc::new(OrdsOwed::new(&opts, dir, &block_pool));
-        let home = Home {
-            dir,
-            ords: Some(&ords),
-        };
         let open_one = |(name, made): (&str, Option<(BlockedBloom, Tombs)>)| -> Result<_> {
             let checks = opts.segment.checksums;
-            let read = |made: Option<_>| match made {
+            let mut seg = match made {
                 // A piece this open made of a run, a moment ago.
                 Some(fact) => {
-                    Seg::open_landed(home, name, starts_random, advise_ord, checks, Some(fact))
+                    Seg::open_landed(dir, name, starts_random, advise_ord, checks, Some(fact))?
                 }
                 // A segment the open checked a moment ago, its key section
                 // verified by that read: opened as one this process has
                 // read, under every check (`Seg::open`'s `verify_index`), so
                 // that nothing checks it again.
                 None if checked.iter().any(|n| n == name) => Seg::open_full(
-                    home,
+                    dir,
                     name,
                     starts_random,
                     advise_ord,
                     checks,
                     KeyRow::Known,
                     None,
-                ),
+                )?,
                 None => Seg::open(
-                    home,
+                    dir,
                     name,
                     starts_random,
                     advise_ord,
                     checks,
                     opts.key_check,
                     &store_checks,
-                ),
+                )?,
             };
-            let read_back = made.is_none();
-            let mut seg = read(made)?;
-            // An index out of order, which only a file whose checksum was
-            // written for it holds, begins a scan at another key than it is
-            // asked for: taken away, and the segment opened as one without.
-            if read_back && !seg.ord.in_order() {
-                drop(seg);
-                let ord = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
-                vault::remove_file(dir.join(ord))?;
-                seg = read(None)?;
-            }
-            // The greatest key, which the store counts from: one that does
-            // not read refuses the open, whatever checks it was opened on.
-            // Learned here, where the chunk that holds it was just read.
-            seg.learn_last()?;
             // A partition the slot says nothing of may be one an older
             // release promoted from a piece holding a delete with no value
             // after it (`MANIFEST_CLEAN`): its records walked once, here.
@@ -2757,7 +2606,7 @@ impl Db {
         // the run's open checked it (`Seg::below_fence`): read and merged
         // from where its keys lie. Nothing is written for it here.
         let widened = if segs.iter().any(|s| s.below_fence) {
-            Db::widen_below_fence(&mut segs)?
+            Db::widen_below_fence(&mut segs)
         } else {
             0
         };
@@ -2765,12 +2614,11 @@ impl Db {
         let _ = widened;
         let mut segs: Vec<std::sync::Arc<Seg>> =
             segs.into_iter().map(std::sync::Arc::new).collect();
-        // Whether a segment is read on its checks: its handles' reads then
-        // end where a piece's failure is answered, and the segment work's
-        // turns verify what is left and return it (`ATTN_LAZY`).
-        let lazy_keys = segs.iter().any(|s| s.on_key_checks());
+        // Whether a segment's reader left pieces to its reads: its handles'
+        // reads then end where a piece's failure is answered (`ATTN_LAZY`).
+        let lazy_keys = segs.iter().any(|s| s.key_checks_pending());
         let l0_aligned = sort_segs(&mut segs);
-        let (parts, piece_runs, placed, fence_words) = State::placing(&segs, l0_aligned);
+        let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         // A store reopened under `Always` attaches the form files it finds
         // for its partitions. One that does not check out is counted and
         // the partition is read from the raw form until a settle builds it
@@ -2937,7 +2785,6 @@ impl Db {
         let spare_wal: *mut PathBuf = std::ptr::null_mut();
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
         let data_bytes = Db::data_bytes_of(&segs);
-        let part_totals = PartTotals::of(&segs);
         let segs_tombs = segs.iter().any(|s| s.tombs);
         let segs_bare = segs.iter().any(|s| s.level > 0 && s.bare);
         let parts_scan = !segs_bare && segs.first().is_some_and(|s| s.level > 0);
@@ -2965,6 +2812,7 @@ impl Db {
             .collect();
         let state = State {
             forms: Reader::forms_for(&segs),
+            forms_moved: std::sync::atomic::AtomicBool::new(false),
             snap: AtomicPtr::new(std::ptr::null_mut()),
             reader_scans: AtomicU64::new(0),
             forms_at: AtomicUsize::new(FORMS_AT_NONE),
@@ -2975,34 +2823,28 @@ impl Db {
             mem: tables[0].0.clone(),
             frozen: Vec::new(),
             gen: 1,
-            forms_gen: 1,
-            born: 0,
             lives: 0,
             replaced: std::sync::Mutex::new(Vec::new()),
             mean_key_bytes,
             data_bytes,
-            part_totals,
             l0_aligned,
             parts,
             piece_runs,
-            placed,
             fence_words,
             segs_tombs,
             segs_bare,
             parts_scan,
             layout,
         };
-        let frozen_bytes = Db::resolve_frozen_bytes(&opts, sized);
-        let trim_most = Db::trim_most_of(sized.budget(&opts).map(|b| b.limit));
+        let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
         let shared = std::sync::Arc::new(Shared {
             state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
             readers,
-            retired: RetireList::of_states(),
+            retired: RetireList::new(),
             raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
-            advice: std::sync::atomic::AtomicU8::new(if starts_random { ADVICE_FAR } else { 0 }),
-            near: Default::default(),
-            retired_forms: RetireList::of_forms(&own),
+            advice_random: std::sync::atomic::AtomicBool::new(starts_random),
+            retired_forms: RetireList::new(),
             retired_snaps: RetireList::new(),
             snap_builds: AtomicU64::new(0),
             snap_stood: AtomicU64::new(0),
@@ -3037,7 +2879,7 @@ impl Db {
             as_older: std::sync::atomic::AtomicBool::new(false),
             cond_hold: std::sync::atomic::AtomicU8::new(0),
             z: zev,
-            retired_z: RetireList::of_files(),
+            retired_z: RetireList::new(),
             retired_heads: RetireList::new(),
             heads_events: [
                 AtomicU64::new(0),
@@ -3057,9 +2899,6 @@ impl Db {
             room_wakers: Wakers::new(),
             merge_wakers: Wakers::new(),
             z_job_wakers: Wakers::new(),
-            given_wakers: Wakers::new(),
-            #[cfg(test)]
-            panic_zjob: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             panic_finish: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -3080,10 +2919,6 @@ impl Db {
             #[cfg(test)]
             ahead_gate: Default::default(),
             #[cfg(test)]
-            joins_begun: AtomicUsize::new(0),
-            #[cfg(all(test, feature = "cipher"))]
-            grace_hold: Default::default(),
-            #[cfg(test)]
             trim_gate: Default::default(),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
@@ -3094,7 +2929,7 @@ impl Db {
             z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
             zgate: ZGate::new(opts.zpages),
             block_pool: block_pool.0.clone(),
-            piece_pool: block_pool.3.keeps(1, opts.piece_pool(&block_pool)),
+            piece_pool: opts.piece_pool(&block_pool),
             table_pool: block_pool.clone(),
             asks: AskCounts::default(),
             run_remaps: AtomicU64::new(0),
@@ -3129,11 +2964,7 @@ impl Db {
             merge_cap_cuts: AtomicU64::new(0),
             merge_cut_bytes: AtomicUsize::new(0),
             #[cfg(test)]
-            join_parts: AtomicU64::new(0),
-            #[cfg(test)]
             twin_next_merge: std::sync::atomic::AtomicU8::new(0),
-            #[cfg(test)]
-            second: SECOND.get(),
             #[cfg(test)]
             last_merge_first: AtomicU64::new(0),
             merge_helpers: AtomicU64::new(0),
@@ -3142,18 +2973,18 @@ impl Db {
             mode_scans: AtomicU64::new(0),
             mode_points: AtomicU64::new(0),
             live_handles: AtomicUsize::new(0),
-            scan_handles: AtomicUsize::new(0),
             table_handles: AtomicUsize::new(0),
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
             writer_slots: std::sync::Mutex::new(Vec::new()),
             write_counts: Grown::new(WriteCount::new),
+            slots_claimed: AtomicUsize::new(0),
             writes_departed: AtomicU64::new(0),
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
             shares: opts.shares(),
             ended: std::sync::atomic::AtomicBool::new(false),
             index_facts: opts.key_check == KeyCheck::AtFirstRead,
-            read_asks: std::sync::atomic::AtomicU8::new(merge_asks_of(&opts)),
+            merge_asks: merge_asks_of(&opts),
             share_counts: Default::default(),
             share_populated: AtomicU64::new(0),
             shared_write_hold_us: AtomicU64::new(0),
@@ -3161,7 +2992,6 @@ impl Db {
             shared_grace_hold: std::sync::atomic::AtomicU8::new(0),
             writer_forms_off: std::sync::atomic::AtomicBool::new(false),
             write_quiet: std::sync::atomic::AtomicBool::new(false),
-            commits_read: AtomicU64::new(0),
             blk_reader: AtomicU64::new(0),
             blk_engine: AtomicU64::new(0),
             blk_upkeep: AtomicU64::new(0),
@@ -3170,7 +3000,6 @@ impl Db {
             snap_lean_builds: AtomicU64::new(0),
             snap_refreshes: AtomicU64::new(0),
             next_seg: AtomicU64::new(next_seg),
-            ords,
             seal_counts: SealCounts::default(),
             drain_steps: DrainSteps::new(),
             in_seal: AtomicUsize::new(0),
@@ -3241,22 +3070,18 @@ impl Db {
             resume_forms: std::sync::atomic::AtomicBool::new(false),
             upkeep: Lend::default(),
             upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
-            mem_limit: AtomicU64::new(Db::room_of(&opts, 0, reading.as_ref()).unwrap_or(u64::MAX)),
-            keep_bytes: AtomicU64::new(Db::resolve_keep_bytes(&opts, sized)),
-            frozen_bytes: AtomicU64::new(frozen_bytes),
+            keep_bytes: Db::resolve_keep_bytes(&opts, platform),
+            frozen_bytes,
             seal_div: Db::seal_div_of(&opts),
-            auto_cache_bytes: block_pool
-                .3
-                .floored(&opts, Db::resolve_auto_cache(&opts, sized)),
-            trim_most: AtomicUsize::new(trim_most),
+            auto_cache_bytes: Db::resolve_auto_cache(&opts, platform),
+            tables_bytes: Default::default(),
             tables_refusals: AtomicU64::new(0),
             cache_bindings: AtomicU64::new(0),
             cache_growths: AtomicU64::new(0),
-            cache_cuts: Default::default(),
             cache_copies_grants: AtomicU64::new(0),
             cache_copies_revokes: AtomicU64::new(0),
-            copies_stand: std::sync::atomic::AtomicUsize::new(0),
-            copies_building: Default::default(),
+            copies_stand: std::sync::atomic::AtomicBool::new(false),
+            cache_seen: AtomicUsize::new(0),
             points_far: std::sync::atomic::AtomicBool::new(true),
             cache_bound_any: std::sync::atomic::AtomicBool::new(false),
             abandon_at: AtomicU64::new(u64::MAX),
@@ -3269,32 +3094,17 @@ impl Db {
             forms_off_scans: AtomicU64::new(0),
             forms_off_stale: AtomicU64::new(0),
             abandons_pinned: AtomicU64::new(0),
-            abandons_unscanned: AtomicU64::new(0),
             tables_landed: AtomicU64::new(0),
             upkeep_hold_at: std::sync::atomic::AtomicU8::new(0),
             upkeep_holding: std::sync::atomic::AtomicBool::new(false),
             kept_hold: std::sync::atomic::AtomicU8::new(0),
             kept_holding: std::sync::atomic::AtomicU8::new(0),
             trim_wanted: std::sync::atomic::AtomicBool::new(false),
-            trim_owed: AtomicU64::new(0),
-            trim_asked: AtomicU64::new(0),
-            room_given: AtomicU64::new(0),
-            fault_ns: AtomicU64::new(0),
-            blocks_walked: AtomicU64::new(0),
-            trim_refills: std::sync::atomic::AtomicBool::new(false),
-            refill_due: std::sync::atomic::AtomicBool::new(false),
-            trim: std::sync::Mutex::new(Trim {
-                least: trim_most / 4,
-                ..Trim::default()
-            }),
+            trim_floor: AtomicUsize::new(0),
             trims: AtomicU64::new(0),
             room_trim_asks: AtomicU64::new(0),
             trim_returned: AtomicU64::new(0),
             trim_for_room: std::sync::atomic::AtomicBool::new(false),
-            trim_for_quiet: std::sync::atomic::AtomicBool::new(false),
-            handles_freed: AtomicUsize::new(0),
-            memos_freed: AtomicUsize::new(0),
-            own_most: AtomicUsize::new(0),
             trim_looks: AtomicU64::new(0),
             trim_ns: AtomicU64::new(0),
             fit_swept: AtomicUsize::new(0),
@@ -3303,8 +3113,6 @@ impl Db {
             trimmer: std::sync::Mutex::new(TrimSlot::default()),
             trim_hold: std::sync::atomic::AtomicBool::new(false),
             trim_begun: AtomicU64::new(0),
-            #[cfg(test)]
-            free_hold: Default::default(),
         });
         shared.list()?;
         // The cache's evictor waits out this table's readers from here on
@@ -3313,7 +3121,9 @@ impl Db {
         // under a pin nobody waited for.
         #[cfg(feature = "cipher")]
         if let Some(p) = &shared.pager {
-            p.set_grace(Some(std::sync::Arc::new(PagerGrace(shared.clone()))));
+            p.set_grace(Some(std::sync::Arc::new(PagerGrace(
+                std::sync::Arc::downgrade(&shared),
+            ))));
         }
         let writer_pin = shared
             .readers
@@ -3321,12 +3131,13 @@ impl Db {
             .ok_or_else(|| internal("reader table: the engine's slots are taken"))?;
         shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
         let pin_slot = Some(writer_pin);
+        let merge_asks = shared.merge_asks;
         let line = SlotLine::of(&shared.readers, None, pin_slot);
         let undo_on = opts.put_in_place && !opts.held_frames;
-        let zmemo = opts.handle_memo(&shared.table_pool.3);
         let r = Reader {
             shared,
             counted: false,
+            merge_asks,
             understudy: false,
             looks: LOOKS_NONE,
             scan_ns: std::cell::Cell::new([0; 6]),
@@ -3339,12 +3150,11 @@ impl Db {
             fall_asks: std::cell::Cell::new(0),
             rmw_below: std::cell::Cell::new(0),
             placed_live_probes: std::cell::Cell::new(0),
-            copy_reads: std::cell::Cell::new(0),
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
-            zmemo,
+            zmemo: opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
             lists_at: std::cell::Cell::new(LISTS_LOOK),
@@ -3359,21 +3169,14 @@ impl Db {
             asked: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
-            upto: std::cell::Cell::new(u64::MAX),
-            reaching: std::cell::Cell::new(false),
-            look_slot: std::cell::Cell::new(None),
-            moved_pin: std::cell::Cell::new(None),
             moved: std::cell::Cell::new(None),
             moved_under: std::cell::RefCell::new(Vec::new()),
             cursors: std::cell::Cell::new(0),
-            cursor_upto: std::cell::Cell::new(false),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts,
             fs: FormsCell::with_tables(Db::tables_for(ntables)),
             signalled: std::cell::Cell::new((0, usize::MAX)),
-            scanned: std::cell::Cell::new(false),
-            walked: std::cell::Cell::new(0),
             mode_note: ModeNote::default(),
             log_bound: std::cell::Cell::new(usize::MAX),
             len_bound: std::cell::Cell::new(usize::MAX),
@@ -3398,7 +3201,6 @@ impl Db {
             (needs_log, manifest.has_log),
         )?));
         let direct_inline = Db::direct_inline_of(&r.opts);
-        let trim_at_close = TrimAtClose::new(r.opts.forms_trim_bytes);
         let mut db = Db {
             dir_held: vault::hold_dir(dir)?,
             r,
@@ -3415,16 +3217,13 @@ impl Db {
             open_replayed: [replay_log_bytes, (filled_bytes + mem_bytes) as u64],
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
-            remade_at: 0,
             undo: Undo {
                 on: undo_on,
                 ..Undo::default()
             },
             run_seed: None,
-            trim_at_close,
             direct: None,
             mem_handed: None,
-            seal_handed: None,
             read_mode: (0, 0, true),
             max_key,
             direct_inline,
@@ -3437,9 +3236,6 @@ impl Db {
             share_wrote: false,
             look_dropped: false,
             max_key_stale: false,
-            max_key_high: false,
-            max_key_below: Vec::new(),
-            max_key_short: false,
             share_quiet: false,
             share_flip: std::cell::Cell::new(false),
             pending_err: None,
@@ -3466,9 +3262,7 @@ impl Db {
             since_point: 0,
             upkeep_life: 0,
             upkeep_since_scan: 0,
-            unscanned: Unscanned::default(),
             pace_runs: PaceRuns::default(),
-            pace_left: PaceLeft::default(),
             wal_ahead_done: (0, 0),
             wal_held_done: (0, 0, 0, 0),
             forms_off_quiet: 0,
@@ -3504,7 +3298,6 @@ impl Db {
         SealCounts::add(&db.shared.seal_counts.wal_set_aside, set_aside);
         SealCounts::add(&db.shared.seal_counts.stale_deletes, stale_deletes);
         SealCounts::add(&db.shared.seal_counts.log_dry_walks, u64::from(dry_walked));
-        SealCounts::add(&db.shared.seal_counts.open_read_whole, read_whole);
         db.go_away()?;
         db.start_trimmer();
         if db.opts.malloc_mmap_threshold > 0 {

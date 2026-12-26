@@ -75,7 +75,7 @@ fn a_store_opened_by_a_relative_path_stays_in_its_directory() {
             let (here, there) = (root.join("here"), root.join("there"));
             std::fs::create_dir_all(&here).unwrap();
             std::fs::create_dir_all(&there).unwrap();
-            let mut db = Db::create(there.join("store"), opts.clone()).unwrap();
+            let mut db = Db::create(&there.join("store"), opts.clone()).unwrap();
             fill(&mut db, "theirs", 0, THEIRS);
             db.close().unwrap();
             std::env::set_current_dir(&here).unwrap();

@@ -40,11 +40,11 @@ use super::zpages::{
     PART_STEP, STRIDE_KEY_MAX, STRIDE_MAGIC, STRIDE_W_MAX, ZCODING_BLOCK, ZCODING_RECORD,
     ZGROUP_BYTES, ZMAX_GROUPS, ZNOPAGE, ZPAGE, ZTRAILER,
 };
-use super::zpages::{fence_tree_bytes, trailer_crc, trailer_magic};
 use super::zpages::{
     stride_eps, stride_line, stride_page_crc, stride_row_crc, StrideSparse, KEY_KINDS,
     STRIDE_SAMPLE,
 };
+use super::zpages::{trailer_crc, trailer_magic};
 use crate::blob::{Blob, BlobOptions, Records, ZSource};
 use crate::bytes::{AskedRange, Bytes, MmapBytes};
 use crate::flatindex::{
@@ -58,8 +58,6 @@ use std::io::{ErrorKind, Result, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
-use std::sync::Mutex;
 
 /// The token the stride form's two borrows of a mapping take, made in this
 /// module alone (its constructor is `pub(in crate::db::zfile)`), so that
@@ -578,54 +576,6 @@ fn coded_record_to<F: FnMut(&[u8], &[u8])>(
     Ok(true)
 }
 
-/// What a read hands each value to, as `ZFile::mend` takes one.
-type Values<'a> = dyn FnMut(&[u8]) + 'a;
-
-/// The record of the segment a page's record stands for: the key a read
-/// asked for, or the rank it was read at and the key the page gave it.
-#[derive(Clone, Copy)]
-enum Whose<'a> {
-    Key(&'a [u8]),
-    Rank(usize, &'a [u8]),
-}
-
-/// What a read of a decoded group's record was asked by.
-#[derive(Clone, Copy)]
-enum Asked<'a> {
-    Key(&'a [u8]),
-    Rank(usize),
-}
-
-/// `ZFile::mend` for record `i` of a coded group, at `rank` in the partition,
-/// where `coded_record_to` refused its values with `first`.
-#[cold]
-#[inline(never)]
-fn mend_coded(
-    (zfile, p): (&ZFile, usize),
-    raw: &Blob<MmapBytes>,
-    (g, i): (&CodedGroup<'_>, usize),
-    rank: usize,
-    first: std::io::Error,
-    f: &mut dyn FnMut(&[u8], &[u8]),
-) -> crate::Result<Option<u64>> {
-    let (mut key, mut other, mut scratch) = (Vec::new(), Vec::new(), GroupBuf::new());
-    // The key is the record's, as the values before the refusal had it.
-    if let Ok(r) = coded_rec(g.payload, g.count, i) {
-        coded_key_into(g.head0, &r, &mut key);
-    }
-    zfile.mend(
-        p,
-        first.into(),
-        &mut |v| {
-            coded_record_to(raw, g, i, &mut other, &mut scratch, &mut |_, x| v(x))?;
-            Ok(())
-        },
-        raw,
-        Whose::Rank(rank, &key),
-        &mut |v| f(&key, v),
-    )
-}
-
 /// The bytes of the next entry's page a cursor asks for at the last group
 /// of a page: the header, the directory and
 /// the start of the first group, sixteen lines.
@@ -654,11 +604,10 @@ pub(super) struct ZCursor<'a> {
     door: &'a Blob<MmapBytes>,
     rank: usize,
     /// The rank the current group's records end at; the key count past the
-    /// last entry or once the cursor is the raw form's. Both ends are cells
-    /// for `leave_page`, which reads of the position make.
-    end: Cell<usize>,
+    /// last entry or once the cursor is the raw form's.
+    end: usize,
     /// The rank the current entry's records end at.
-    page_end: Cell<usize>,
+    page_end: usize,
     /// The current entry's index in the fence, its page, the group in the
     /// page and the rank of the group's first record.
     eidx: usize,
@@ -723,8 +672,8 @@ impl<'a> ZCursor<'a> {
             zfile,
             door: raw,
             rank: 0,
-            end: Cell::new(0),
-            page_end: Cell::new(0),
+            end: 0,
+            page_end: 0,
             eidx: 0,
             page: 0,
             gidx: 0,
@@ -843,10 +792,6 @@ impl<'a> ZCursor<'a> {
         if !c.open_at(&entry, j) {
             return Err(ZSeek::Fallback);
         }
-        if c.gstart >= c.end.get() {
-            c.out_of_place();
-            return Err(ZSeek::Fallback);
-        }
         // A raw-tail coded group opened in place is sought over its heads
         // (`record_group_seek`), its position a record index; a decoded one
         // by the walk of its records, its position a byte offset. The first
@@ -855,9 +800,10 @@ impl<'a> ZCursor<'a> {
         // form file out of service at the merge path's first scan over such
         // a partition, with every key still answered through the raw form.
         let sought = match &c.group {
-            Group::Coded(payload, _) => record_group_seek(payload, c.end.get() - c.gstart, key)
-                .map(|pos| (pos.index, pos.index)),
-            _ => group_seek(c.group(), c.end.get() - c.gstart, key).map(|pos| (pos.index, pos.off)),
+            Group::Coded(payload, _) => {
+                record_group_seek(payload, c.end - c.gstart, key).map(|pos| (pos.index, pos.index))
+            }
+            _ => group_seek(c.group(), c.end - c.gstart, key).map(|pos| (pos.index, pos.off)),
         };
         let (index, off) = match sought {
             Ok(at) => at,
@@ -867,10 +813,10 @@ impl<'a> ZCursor<'a> {
             }
         };
         c.rank = c.gstart + index;
-        c.off = off;
-        if c.rank >= c.end.get() {
+        if c.rank >= c.end {
             c.next_group();
         } else {
+            c.off = off;
             c.place();
         }
         Ok(c)
@@ -917,19 +863,9 @@ impl<'a> ZCursor<'a> {
         self.fell = true;
         self.part = None;
         self.group = Group::Raw;
-        self.end.set(self.zfile.nkeys);
-        self.page_end.set(self.zfile.nkeys);
+        self.end = self.zfile.nkeys;
+        self.page_end = self.zfile.nkeys;
         self.off = 0;
-    }
-
-    /// A group whose place in its page is not one the page's first check let
-    /// through -- past its entry's records, or not where the walk stands: the
-    /// page changed after that check. It leaves service and the cursor falls.
-    #[cold]
-    #[inline(never)]
-    fn out_of_place(&mut self) {
-        self.zfile.fail(self.page);
-        self.fall();
     }
 
     /// Group `j` of entry `entry`'s page opened as the cursor's group, at
@@ -939,18 +875,16 @@ impl<'a> ZCursor<'a> {
         let first = entry.first_rank as usize;
         self.part = None;
         self.eidx = entry.index;
-        self.page_end.set(
-            first
-                .saturating_add(entry.count as usize)
-                .min(self.zfile.nkeys),
-        );
+        self.page_end = first
+            .saturating_add(entry.count as usize)
+            .min(self.zfile.nkeys);
         self.off = 0;
         if entry.page == ZNOPAGE {
             self.nopage += 1;
             self.group = Group::Raw;
             self.gidx = 0;
             self.gstart = first;
-            self.end.set(self.page_end.get());
+            self.end = self.page_end;
             return true;
         }
         self.page = entry.page as usize;
@@ -1039,12 +973,11 @@ impl<'a> ZCursor<'a> {
         };
         let view = self.pview.as_ref();
         self.gstart = first.saturating_add(gfirst).min(self.zfile.nkeys);
-        self.end
-            .set(self.gstart.saturating_add(count).min(self.page_end.get()));
+        self.end = self.gstart.saturating_add(count).min(self.page_end);
         if decoded {
             self.decoded += 1;
         }
-        // The memo's group is held by its `Arc`; a borrowed one is the
+        // The memo's group is held by its `Rc`; a borrowed one is the
         // buffer's or the page's, and its borrow ends here.
         // A coded group read in place is the page's payload, taken from
         // the view, whose borrow is the mapping's and not the buffer's.
@@ -1128,8 +1061,7 @@ impl<'a> ZCursor<'a> {
                 }
                 self.memo.count_walk_part(part.have(), part.ulen());
                 self.gstart = gstart;
-                self.end
-                    .set(self.gstart.saturating_add(count).min(self.page_end.get()));
+                self.end = self.gstart.saturating_add(count).min(self.page_end);
                 self.decoded += 1;
                 self.group = Group::Buf(part.have());
                 self.part = (!part.done()).then_some(part);
@@ -1249,25 +1181,13 @@ impl<'a> ZCursor<'a> {
 
     /// The position at the end of a group: the next group of the same
     /// page where there is one, opened at its first record, else the
-    /// entry the rank falls in. The records of the group before end where
-    /// its bytes do, `off` past the last of them, or its page says of its
-    /// groups what it did not when it was checked.
+    /// entry the rank falls in.
     fn next_group(&mut self) {
-        let len = match &self.group {
-            Group::Buf(n) => self.part.as_ref().map_or(*n, |part| part.ulen()),
-            Group::Memo(_, n) => *n,
-            Group::Page(p) => p.len(),
-            _ => self.off,
-        };
-        if self.off != len {
-            self.out_of_place();
-            return;
-        }
         // A stride position's end is the run's (`stride_load`), so it comes
         // here only past the run, to the load that makes it the end; asked
         // as the block groups' range of the tag (`Group`), one test for the
         // three that are not.
-        if self.rank < self.page_end.get()
+        if self.rank < self.page_end
             && matches!(
                 self.group,
                 Group::Page(_) | Group::Buf(_) | Group::Memo(..) | Group::Coded(..)
@@ -1275,10 +1195,6 @@ impl<'a> ZCursor<'a> {
         {
             if let Some(entry) = self.zfile.fence.entry(self.eidx, self.zfile.nkeys as u32) {
                 if self.open_at(&entry, self.gidx + 1) && !matches!(self.group, Group::Raw) {
-                    if self.rank != self.gstart || self.rank >= self.end.get() {
-                        self.out_of_place();
-                        return;
-                    }
                     self.place();
                 }
                 return;
@@ -1367,7 +1283,7 @@ impl<'a> ZCursor<'a> {
         self.part = None;
         if self.rank >= self.zfile.nkeys {
             self.group = Group::None;
-            self.end.set(self.zfile.nkeys);
+            self.end = self.zfile.nkeys;
             return;
         }
         if self.fell || self.zfile.gate_out() {
@@ -1414,21 +1330,13 @@ impl<'a> ZCursor<'a> {
         if !self.open_at(&entry, j) || matches!(self.group, Group::Raw) {
             return;
         }
-        // The group the directory names for the rank holds it, unless the page
-        // changed after its first check.
-        let Some(into) =
-            (self.rank.checked_sub(self.gstart)).filter(|_| self.rank < self.end.get())
-        else {
-            self.out_of_place();
-            return;
-        };
         if matches!(self.group, Group::Coded(..)) {
             // The position in a group read in place is the record's index.
-            self.off = into;
+            self.off = self.rank - self.gstart;
             self.place();
             return;
         }
-        for _ in 0..into {
+        for _ in self.gstart..self.rank {
             // A group decoded in part is decoded on where the record to
             // step over does not lie whole in it yet.
             while self.part.is_some() && record_key_next(self.group(), self.off).is_none() {
@@ -1446,23 +1354,10 @@ impl<'a> ZCursor<'a> {
         self.place();
     }
 
-    /// Where the position has no key: whether it is past the last one, or the
-    /// damage of a record that does not read (`Blob::ends_at`).
-    #[cold]
-    #[inline(never)]
-    pub(super) fn ends(&self) -> Result<()> {
-        // The end is the file's own to know, with no look at the raw form.
-        if self.rank >= self.zfile.nkeys {
-            return Ok(());
-        }
-        self.raw().ends_at(self.rank)
-    }
-
-    /// The key at the position, or `None` past the end and where the raw
-    /// form's record does not read (`ends`).
+    /// The key at the position, or `None` past the end.
     pub(super) fn key(&self) -> Option<&[u8]> {
         debug_assert!(
-            self.rank < self.end.get() || matches!(self.group, Group::None | Group::Raw),
+            self.rank < self.end || matches!(self.group, Group::None | Group::Raw),
             "a spent group is resumed before it is read"
         );
         match self.group {
@@ -1483,7 +1378,7 @@ impl<'a> ZCursor<'a> {
     /// The values at the position, in the raw form's order, and how many.
     pub(super) fn values<F: FnMut(&[u8])>(&self, f: &mut F) -> Result<u64> {
         debug_assert!(
-            self.rank < self.end.get() || matches!(self.group, Group::None | Group::Raw),
+            self.rank < self.end || matches!(self.group, Group::None | Group::Raw),
             "a spent group is resumed before it is read"
         );
         match self.group {
@@ -1502,7 +1397,7 @@ impl<'a> ZCursor<'a> {
                 let mut key = Vec::new();
                 let mut scratch = GroupBuf::new();
                 let read = match CodedGroup::open(payload, count) {
-                    Ok(g) => match coded_record_to(
+                    Ok(g) => coded_record_to(
                         self.raw(),
                         &g,
                         self.off,
@@ -1512,91 +1407,34 @@ impl<'a> ZCursor<'a> {
                             n += 1;
                             f(v);
                         },
-                    ) {
-                        Ok(read) => read,
-                        Err(e) => {
-                            let (at, page) = ((&g, self.off), (self.zfile, self.page));
-                            let f = &mut |_: &[u8], v: &[u8]| f(v);
-                            match mend_coded(page, self.raw(), at, self.rank, e, f)? {
-                                Some(n) => {
-                                    self.leave_page();
-                                    return Ok(n);
-                                }
-                                None => false,
-                            }
-                        }
-                    },
+                    )?,
                     Err(_) => false,
                 };
                 if read {
                     Ok(n)
                 } else {
-                    self.values_past_page(f)
+                    self.zfile.fail(self.page);
+                    self.raw()
+                        .values_at(self.rank, &mut *f)
+                        .map_err(std::io::Error::from)
                 }
             }
             Group::Page(_) | Group::Buf(_) | Group::Memo(..) => {
                 match parse_record(self.group(), self.off) {
-                    Some((_, exts, tail, _)) => {
-                        match self.raw().read_exts_inline(&exts, tail, &mut *f) {
-                            Ok(n) => Ok(n),
-                            Err(e) => {
-                                let (at, asked) =
-                                    ((self.group(), self.off), Asked::Rank(self.rank));
-                                let mended = {
-                                    let f = &mut |_: &[u8], v: &[u8]| f(v);
-                                    (self.zfile).mend_record(
-                                        self.page,
-                                        at,
-                                        self.raw(),
-                                        asked,
-                                        e,
-                                        f,
-                                    )?
-                                };
-                                match mended {
-                                    Some(n) => {
-                                        self.leave_page();
-                                        Ok(n)
-                                    }
-                                    None => self.values_past_page(f),
-                                }
-                            }
-                        }
+                    Some((_, exts, tail, _)) => (self.raw().read_exts_inline(&exts, tail, &mut *f))
+                        .map_err(std::io::Error::from),
+                    None => {
+                        // The first decode walked every record of the group
+                        // whole, so this is a group changed under the mapping:
+                        // the page out of service and the raw form's values.
+                        self.zfile.fail(self.page);
+                        self.raw()
+                            .values_at(self.rank, &mut *f)
+                            .map_err(std::io::Error::from)
                     }
-                    // The first decode walked every record of the group
-                    // whole, so this is a group changed under the mapping.
-                    None => self.values_past_page(f),
                 }
             }
         }
-    }
-
-    /// The record at the position does not read in its page: the page out of
-    /// service and the segment's values, where the key the cursor gave for
-    /// them is the segment's too; the damage where it is not.
-    #[cold]
-    #[inline(never)]
-    fn values_past_page(&self, f: &mut dyn FnMut(&[u8])) -> Result<u64> {
-        self.zfile.fail(self.page);
-        self.leave_page();
-        if self.raw().key_at(self.rank) != self.key() {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidData,
-                "supdb: a page's key is not its segment's",
-            ));
-        }
-        self.raw()
-            .values_at(self.rank, f)
-            .map_err(std::io::Error::from)
-    }
-
-    /// No record after the one at the position is read from its page, which
-    /// has failed: the group and the page end behind it, so the next step
-    /// loads its position anew and finds the form out of service.
-    #[cold]
-    fn leave_page(&self) {
-        self.end.set(self.rank + 1);
-        self.page_end.set(self.rank + 1);
     }
 
     /// The bytes of the runs of the record at the position, by its extents;
@@ -1625,8 +1463,7 @@ impl<'a> ZCursor<'a> {
             return;
         }
         self.rank += 1;
-        if self.rank >= self.end.get() {
-            self.off = self.next;
+        if self.rank >= self.end {
             self.next_group();
             return;
         }
@@ -1761,7 +1598,7 @@ impl<'a> ZCursor<'a> {
             }
             if !self.asked {
                 self.asked = true;
-                let past = (limit - n).saturating_sub(self.page_end.get() - self.rank);
+                let past = (limit - n).saturating_sub(self.page_end - self.rank);
                 if self.zfile.scan_asks(self.memo)
                     && self.zfile.ask_ahead(self.memo, self.page, past)
                 {
@@ -1773,7 +1610,7 @@ impl<'a> ZCursor<'a> {
                 // its values read where its tail lies, nothing decoded.
                 let (payload, count) = (*payload, *count);
                 let raw = self.raw();
-                let (mut i, mut rank, end) = (self.off, self.rank, self.end.get());
+                let (mut i, mut rank, end) = (self.off, self.rank, self.end);
                 let mut stop: Option<KeyOrder> = None;
                 let mut damaged = false;
                 match CodedGroup::open(payload, count) {
@@ -1797,23 +1634,9 @@ impl<'a> ZCursor<'a> {
                                     }
                                 }
                             }
-                            match coded_record_to(raw, &g, i, &mut self.keybuf, &mut self.buf, f) {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    damaged = true;
-                                    break;
-                                }
-                                Err(e) => {
-                                    // The rest of the walk is the
-                                    // segment's, from this record on or
-                                    // from the one after it.
-                                    let page = (self.zfile, self.page);
-                                    let mended = mend_coded(page, raw, (&g, i), rank, e, f)?;
-                                    rank += usize::from(mended.is_some());
-                                    n += usize::from(mended.is_some());
-                                    damaged = true;
-                                    break;
-                                }
+                            if !coded_record_to(raw, &g, i, &mut self.keybuf, &mut self.buf, f)? {
+                                damaged = true;
+                                break;
                             }
                             i += 1;
                             rank += 1;
@@ -1846,7 +1669,7 @@ impl<'a> ZCursor<'a> {
             }
             // The held group: its records parsed where they lie, until it
             // is spent, the limit is reached or `until` is met.
-            let (mut off, mut rank, end) = (self.off, self.rank, self.end.get());
+            let (mut off, mut rank, end) = (self.off, self.rank, self.end);
             let mut stop: Option<KeyOrder> = None;
             let mut damaged = false;
             // A group decoded in part: a record that does not parse is one
@@ -1887,17 +1710,8 @@ impl<'a> ZCursor<'a> {
                             }
                         }
                     }
-                    if let Err(e) =
-                        (self.raw()).read_exts_inline(&exts, tail, &mut |v: &[u8]| f(k, v))
-                    {
-                        let (at, asked) = ((group, off), Asked::Rank(rank));
-                        let mended =
-                            (self.zfile).mend_record(self.page, at, self.raw(), asked, e, f)?;
-                        rank += usize::from(mended.is_some());
-                        n += usize::from(mended.is_some());
-                        damaged = true;
-                        break;
-                    }
+                    self.raw()
+                        .read_exts_inline(&exts, tail, &mut |v: &[u8]| f(k, v))?;
                     off += len;
                     rank += 1;
                     n += 1;
@@ -1913,7 +1727,7 @@ impl<'a> ZCursor<'a> {
                 let (left, wanted) = (end - rank, (limit - n).saturating_add(self.ahead));
                 let to = match &self.part {
                     Some(part) if wanted < left => {
-                        let count = (self.end.get() - self.gstart).max(1);
+                        let count = (self.end - self.gstart).max(1);
                         let share = (wanted + 1).saturating_mul(part.ulen()) / count;
                         // A step at the least, where the records left are
                         // longer than the group's mean.
@@ -1941,7 +1755,6 @@ impl<'a> ZCursor<'a> {
                     return Ok((n, KeyOrder::Greater));
                 }
                 self.want = (limit - n).saturating_add(self.ahead);
-                self.off = off;
                 self.next_group();
                 continue;
             }
@@ -1985,7 +1798,6 @@ impl<'a> ZCursor<'a> {
                 while n < limit && matches!(self.group, Group::Raw) {
                     self.want = (limit - n).saturating_add(self.ahead);
                     let Some(k) = self.raw().key_at(self.rank) else {
-                        self.raw().ends_at(self.rank)?;
                         return Ok((n, Some(KeyOrder::Greater)));
                     };
                     if let Some(u) = until {
@@ -2012,7 +1824,7 @@ impl<'a> ZCursor<'a> {
         debug_assert!(matches!(self.group, Group::Raw));
         self.last_ok = false;
         self.rank += 1;
-        if self.rank >= self.end.get() {
+        if self.rank >= self.end {
             self.next_group();
         }
     }
@@ -2022,7 +1834,7 @@ impl<'a> ZCursor<'a> {
     /// it to whoever reads on. Every read from the position goes through
     /// it first; `key` and `values` expect it done.
     pub(super) fn resume(&mut self) {
-        if self.rank >= self.end.get()
+        if self.rank >= self.end
             && matches!(
                 self.group,
                 Group::Page(_) | Group::Buf(_) | Group::Memo(..) | Group::Coded(..)
@@ -2051,8 +1863,6 @@ impl<'a> ZCursor<'a> {
     /// file cannot say -- out of service, an entry or a page that fails a
     /// check, a record that does not parse -- after which the cursor has
     /// fallen (`fell_back`) and the caller takes the cut from the raw form.
-    /// `Less`, which no cut is, where the record it stands at, one the raw
-    /// form reads, does not read.
     pub(super) fn skip_to(&mut self, until: &[u8]) -> Option<KeyOrder> {
         if self.fell || self.zfile.gate_out() {
             // A stride file's cut is the seek's arithmetic, from any
@@ -2076,7 +1886,6 @@ impl<'a> ZCursor<'a> {
         // record is.
         if self.last_ok && self.last.as_slice() <= until {
             match self.key().map(|k| k.cmp(until)) {
-                None if self.rank < self.zfile.nkeys => return Some(KeyOrder::Less),
                 None => return Some(KeyOrder::Greater),
                 Some(KeyOrder::Less) => {}
                 Some(order) => {
@@ -2117,10 +1926,6 @@ impl<'a> ZCursor<'a> {
             if !self.open_at(&entry, j) {
                 return None;
             }
-            if self.gstart >= self.end.get() {
-                self.out_of_place();
-                return None;
-            }
             self.rank = self.gstart;
             if !matches!(self.group, Group::Raw) {
                 self.place();
@@ -2129,9 +1934,6 @@ impl<'a> ZCursor<'a> {
         let order = self.advance_until(until);
         if self.fell {
             return None;
-        }
-        if order == KeyOrder::Less {
-            return Some(order);
         }
         self.remember(until);
         Some(order)
@@ -2147,8 +1949,7 @@ impl<'a> ZCursor<'a> {
     /// The records from the position parsed for their keys until one is not
     /// below `until`, or the end: the held group first, then the page's
     /// next and the next entry's, each opened once. How the key it stands
-    /// at compares with `until`, `Greater` at the end, and `Less` where it is
-    /// one of the raw form's that does not read; a record of a group that does
+    /// at compares with `until`, `Greater` at the end; a record that does
     /// not parse is damage, the page out of service and the cursor fallen,
     /// which the caller reads before the answer.
     fn advance_until(&mut self, until: &[u8]) -> KeyOrder {
@@ -2164,10 +1965,8 @@ impl<'a> ZCursor<'a> {
                     if self.fell {
                         return KeyOrder::Greater;
                     }
-                    // The run lies below the key count, so no key here is a
-                    // record that does not read.
                     let Some(k) = self.raw().key_at(self.rank) else {
-                        return KeyOrder::Less;
+                        return KeyOrder::Greater;
                     };
                     match k.cmp(until) {
                         KeyOrder::Less => self.advance(),
@@ -2178,7 +1977,7 @@ impl<'a> ZCursor<'a> {
                     // The heads compared where they lie, no key assembled
                     // until the one the position stops at.
                     let (payload, count) = (payload, count);
-                    let (mut i, mut rank, end) = (self.off, self.rank, self.end.get());
+                    let (mut i, mut rank, end) = (self.off, self.rank, self.end);
                     let mut stop: Option<KeyOrder> = None;
                     let mut damaged = false;
                     match coded_first(payload, count) {
@@ -2224,7 +2023,7 @@ impl<'a> ZCursor<'a> {
                     return stop.unwrap_or(KeyOrder::Greater);
                 }
                 _ => {
-                    let (mut off, mut rank, end) = (self.off, self.rank, self.end.get());
+                    let (mut off, mut rank, end) = (self.off, self.rank, self.end);
                     let mut stop: Option<KeyOrder> = None;
                     let mut damaged = false;
                     {
@@ -2253,7 +2052,6 @@ impl<'a> ZCursor<'a> {
                         return KeyOrder::Greater;
                     }
                     if rank >= end {
-                        self.off = off;
                         self.next_group();
                         continue;
                     }
@@ -2317,8 +2115,8 @@ impl<'a> ZCursor<'a> {
     fn stride_load(&mut self, body: &'a StrideBody) {
         self.off = 0;
         self.part = None;
-        self.end.set(self.zfile.nkeys);
-        self.page_end.set(self.zfile.nkeys);
+        self.end = self.zfile.nkeys;
+        self.page_end = self.zfile.nkeys;
         let (zfile, memo, rank) = (self.zfile, self.memo, self.rank as u64);
         let file = zfile.stride_bytes();
         // SAFETY: the file the body was opened over, and `stride_page` answers ok only for a page
@@ -2498,7 +2296,7 @@ impl<'a> ZCursor<'a> {
             self.fall();
             return (0, None);
         }
-        let (rank, end) = (self.rank, self.end.get());
+        let (rank, end) = (self.rank, self.end);
         let cap = rank.saturating_add(limit).min(end);
         let (ur, uat) = match until {
             Some(u) => {
@@ -2642,7 +2440,7 @@ enum Locate<'a> {
     /// The record: the group it lies in as it was opened, its offset in
     /// the group, the page, and whether a page was decoded. The caller
     /// parses the record out of the group, which the `Opened` keeps alive
-    /// -- an `Arc` into the memo where the group came from there.
+    /// -- an `Rc` into the memo where the group came from there.
     Found {
         opened: Opened<'a>,
         off: usize,
@@ -2680,38 +2478,6 @@ impl From<ZError> for Fail {
 /// Whether a stored payload can be parsed where it lies.
 fn aligned_for_extents(payload: &[u8]) -> bool {
     (payload.as_ptr() as usize).is_multiple_of(std::mem::align_of::<Ext>())
-}
-
-/// How many values `exts` say they hold, `tail` the inline runs' bytes, or
-/// `None` where a run says otherwise: none over bytes, values of one width
-/// the run's length is not a multiple of, or, of an inline run of many, a last
-/// one that does not end where the run does. A read of the values finds each
-/// for itself; a count reads nothing else.
-#[inline]
-fn count_of(exts: &[Ext], tail: &[u8]) -> Option<u64> {
-    let mut n = 0u64;
-    for e in exts {
-        let records = e.records();
-        let holds = if records == 0 {
-            e.len == 0
-        } else if e.is_fixed() {
-            e.fixed_width().is_some_and(|w| w > 0)
-        } else if e.block == Ext::INLINE {
-            let end = e.off as usize + e.len as usize;
-            tail.get(..end).is_some_and(|run| {
-                let mut at = e.off as usize + e.last as usize;
-                let last = crate::index::get_uvarint(run, &mut at);
-                (end - at.min(end)) as u64 == last
-            })
-        } else {
-            true
-        };
-        if !holds {
-            return None;
-        }
-        n += u64::from(records);
-    }
-    Some(n)
 }
 
 /// A group opened: its bytes, the index in the page of its first record,
@@ -2840,17 +2606,12 @@ thread_local! {
     static ZBUF: Cell<Option<GroupBuf>> = const { Cell::new(None) };
 }
 
-/// A read made as the thread's locals are destroyed, by another local's
-/// drop, may find this one gone: it decodes into a buffer of its own.
 fn take_buf() -> GroupBuf {
-    ZBUF.try_with(|c| c.take())
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+    ZBUF.with(|c| c.take()).unwrap_or_default()
 }
 
 fn put_buf(b: GroupBuf) {
-    let _ = ZBUF.try_with(|c| c.set(Some(b)));
+    ZBUF.with(|c| c.set(Some(b)));
 }
 
 thread_local! {
@@ -2860,15 +2621,11 @@ thread_local! {
 }
 
 fn take_verify_buf() -> GroupBuf {
-    ZVERIFY
-        .try_with(|c| c.take())
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+    ZVERIFY.with(|c| c.take()).unwrap_or_default()
 }
 
 fn put_verify_buf(b: GroupBuf) {
-    let _ = ZVERIFY.try_with(|c| c.set(Some(b)));
+    ZVERIFY.with(|c| c.set(Some(b)));
 }
 
 /// The pages a scan asks for ahead of its walk at most
@@ -2896,10 +2653,6 @@ const ZMEMO_HELD: usize = 12;
 pub(super) fn memo_cell_bytes(group_bytes: usize) -> Option<usize> {
     (group_bytes > 0 && group_bytes < ZPAGE).then(|| group_bytes + super::zlz4::FLAT_SLACK)
 }
-
-/// The fewest slots a memo of a stated memory is made with
-/// (`Memo::within`): under them the handle keeps none.
-const ZMEMO_LEAST: usize = 16;
 
 /// The memo of decoded groups (3.7): a reader handle's, direct-mapped over
 /// its slots and capped at `cap` bytes of the groups it holds, keyed by the
@@ -2943,16 +2696,6 @@ struct Memo {
     /// buffers, as it is without one.
     slab_cell: usize,
     slab: Option<super::blocks::Slab>,
-    /// Of a memory the caller stated (`Options::memory_budget`), who gives
-    /// the memo its part and what it was given (`Memo::within`): the memo
-    /// is sized to that at its first group, keeps groups in its slab's
-    /// cells alone, so that what it may come to is known, and has no key
-    /// table where that would be over an eighth of it.
-    own: Option<Arc<super::memtable::StoreBytes>>,
-    grant: Option<super::memtable::MemoGrant>,
-    no_keys: bool,
-    /// The slots stand and any group may be put.
-    open: bool,
     /// A test's: the slab's mapping refused (`blocks::Refusal`), the memo's
     /// own.
     slab_refusal: super::blocks::Refusal,
@@ -2960,9 +2703,7 @@ struct Memo {
     misses: u64,
     /// E2's footprint (design 4.7): while the handle reads the compact form
     /// under the controller, one bit a page it touched, by form file, and
-    /// the distinct pages so far; off and empty otherwise. The files are
-    /// those the handle's state names, held to it as the handle's window
-    /// closes (`ZMemo::footprint_of`). A list and not
+    /// the distinct pages so far; off and empty otherwise. A list and not
     /// a map: a store has a few dozen form files and a walk opens group
     /// after group of one, so the open looks at the file it touched last
     /// before it looks at the rest, where a map hashed the file's identity
@@ -2972,9 +2713,6 @@ struct Memo {
     touched: Vec<(u64, Vec<u64>)>,
     touched_last: usize,
     distinct: u64,
-    /// The state the list was last held to, by its generation, and the
-    /// files it then had.
-    touched_of: Option<(u64, usize)>,
     /// The groups point reads decoded in part lately, a tag a slot
     /// (`Memo::admit`): made at the first ask.
     admit: Vec<u32>,
@@ -3176,96 +2914,17 @@ impl Memo {
             free: Vec::new(),
             slab_cell: 0,
             slab: None,
-            own: None,
-            grant: None,
-            no_keys: false,
-            open: false,
             slab_refusal: Default::default(),
             hits: 0,
             misses: 0,
             track: false,
             touched: Vec::new(),
             touched_last: 0,
-            touched_of: None,
             distinct: 0,
             admit: Vec::new(),
             keys: Vec::new(),
             point: PointCounts::default(),
         }
-    }
-
-    /// What a memo of `n` slots comes to at its most, its groups in cells
-    /// of `cell` bytes and the key table counted where it keeps one.
-    fn most_bytes(n: usize, cell: usize, keys: bool) -> usize {
-        let slot = std::mem::size_of::<Option<MemoEntry>>()
-            // The group's `Arc`: its counts, its buffer's header and the
-            // allocator's own word, in its sixteens.
-            + (std::mem::size_of::<GroupBuf>() + 24).next_multiple_of(16);
-        let table = if keys {
-            ZKEYS_SLOTS * std::mem::size_of::<KeyAt>()
-        } else {
-            0
-        };
-        super::blocks::Slab::bytes(cell, n + ZMEMO_FREE + ZMEMO_HELD)
-            + n * slot
-            + ZADMIT_SLOTS * std::mem::size_of::<u32>()
-            + table
-    }
-
-    /// Whether the memo may keep anything: always where no memory is
-    /// stated, and of one that is, once the memo has been given a part of
-    /// it, asked for here until there is one to have.
-    #[cold]
-    #[inline(never)]
-    fn within(&mut self) -> bool {
-        let Some(own) = &self.own else {
-            return true;
-        };
-        if self.grant.is_some() {
-            return true;
-        }
-        let (most, cell) = (self.n, self.slab_cell);
-        let got = own.grant_memo(|bytes| {
-            let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-            let keys = bytes / 8 >= ZKEYS_SLOTS * std::mem::size_of::<KeyAt>();
-            let none = Memo::most_bytes(0, cell, keys);
-            let each = Memo::most_bytes(1, cell, keys) - none;
-            let n = (bytes.checked_sub(none)? / each).min(most);
-            (n >= ZMEMO_LEAST).then(|| ((n, keys), Memo::most_bytes(n, cell, keys) as u64))
-        });
-        let Some(((n, keys), grant)) = got else {
-            return false;
-        };
-        self.n = n;
-        self.no_keys = !keys;
-        self.grant = Some(grant);
-        true
-    }
-
-    /// Whether `group` may be put: into slots made here at the first, and
-    /// of a stated memory a group in a cell alone.
-    #[cold]
-    #[inline(never)]
-    fn takes(&mut self, group: &GroupBuf) -> bool {
-        if !self.within() || (self.own.is_some() && !group.is_cell()) {
-            return false;
-        }
-        if self.slots.is_empty() {
-            self.slots = (0..self.n).map(|_| None).collect();
-            self.open = self.own.is_none();
-        }
-        true
-    }
-
-    /// The bytes the memo has of the allocator, all of which go when its
-    /// handle does.
-    fn allocated(&self) -> usize {
-        let buf = |g: &GroupBuf| if g.is_cell() { 0 } else { g.capacity_bytes() };
-        let kept: usize = self.slots.iter().flatten().map(|e| buf(&e.group)).sum();
-        kept + self.free.iter().map(buf).sum::<usize>()
-            + self.slots.len() * std::mem::size_of::<Option<MemoEntry>>()
-            + self.keys.len() * std::mem::size_of::<KeyAt>()
-            + self.admit.len() * std::mem::size_of::<u32>()
     }
 
     /// The Fibonacci mix of a group's number and its form file's identity
@@ -3305,9 +2964,6 @@ impl Memo {
     /// overwrote between its two touches is asked a third time.
     fn admit(&mut self, zfile: u64, page: u32, index: u8) -> bool {
         if self.admit.is_empty() {
-            if !self.within() {
-                return false;
-            }
             self.admit = vec![0u32; ZADMIT_SLOTS];
         }
         let h = Memo::group_hash(zfile, page, index);
@@ -3352,29 +3008,17 @@ impl Memo {
         let Ok(off) = u16::try_from(off) else {
             return;
         };
+        if self.keys.is_empty() {
+            self.keys = vec![KeyAt::default(); ZKEYS_SLOTS];
+        }
         let (i, tag) = Memo::key_slot(h);
-        let at = KeyAt {
+        self.keys[i] = KeyAt {
             zfile,
             page,
             off,
             index,
             tag,
         };
-        match self.keys.get_mut(i) {
-            Some(k) => *k = at,
-            None => self.first_key(i, at),
-        }
-    }
-
-    /// The key table made at the first key, where the memo's memory has room
-    /// for one, with `at` in its slot `i`.
-    #[cold]
-    #[inline(never)]
-    fn first_key(&mut self, i: usize, at: KeyAt) {
-        if !self.no_keys && self.within() {
-            self.keys = vec![KeyAt::default(); ZKEYS_SLOTS];
-            self.keys[i] = at;
-        }
     }
 
     /// A page touched, for the footprint; nothing while it is not kept.
@@ -3431,9 +3075,6 @@ impl Memo {
             return GroupBuf::default();
         }
         if self.slab.is_none() {
-            if !self.within() {
-                return GroupBuf::default();
-            }
             let (cell, cells) = (self.slab_cell, self.n + ZMEMO_FREE + ZMEMO_HELD);
             let made = self
                 .slab_refusal
@@ -3528,8 +3169,8 @@ impl Memo {
         count: u16,
     ) {
         self.misses += 1;
-        if !self.open && !self.takes(&group) {
-            return;
+        if self.slots.is_empty() {
+            self.slots = (0..self.n).map(|_| None).collect();
         }
         let size = MemoSize::of(&group, len);
         let i = self.slot(zfile, page, index, hashed);
@@ -3576,9 +3217,6 @@ pub(super) struct ZMemo {
     /// through the form with the borrow, counted, against the three the
     /// flag costs.
     track: Cell<bool>,
-    /// The stretch of the form serving the footprint is of
-    /// (`ZGate::stretch`).
-    stretch: Cell<u64>,
     /// Whether this handle's scans ask for the pages they will cross after
     /// their first (`ZFile::ask_ahead`, the design's 3.5): the scans of
     /// its last census window that counted any took a fault in
@@ -3656,7 +3294,6 @@ impl ZMemo {
         ZMemo {
             memo: RefCell::new(memo),
             track: Cell::new(false),
-            stretch: Cell::new(0),
             ahead: Cell::new(false),
             point_part: false,
             point_keys: false,
@@ -3682,24 +3319,6 @@ impl ZMemo {
     pub(super) fn slab(self, cell: Option<usize>) -> ZMemo {
         self.memo.borrow_mut().slab_cell = cell.unwrap_or(0);
         self
-    }
-
-    /// The memo of a stated memory, where one is, its part of which `own`
-    /// gives it (`Memo::within`).
-    pub(super) fn within(self, own: Option<Arc<super::memtable::StoreBytes>>) -> ZMemo {
-        if own.is_some() {
-            let mut m = self.memo.borrow_mut();
-            m.own = own;
-            m.slab_cell = memo_cell_bytes(super::zpages::ZGROUP_BYTES).expect("a cut under a page");
-        }
-        self
-    }
-
-    /// The memo dropped with its handle, and the bytes it gave back to the
-    /// allocator.
-    pub(super) fn let_go(&self) -> usize {
-        let old = std::mem::replace(&mut *self.memo.borrow_mut(), Memo::new(1, 0));
-        old.allocated()
     }
 
     /// The memo with a walk's admission and partial decode set,
@@ -3970,39 +3589,7 @@ impl ZMemo {
             m.touched = Vec::new();
             m.touched_last = 0;
             m.distinct = 0;
-            m.touched_of = None;
         }
-    }
-
-    pub(super) fn stretch(&self) -> u64 {
-        self.stretch.get()
-    }
-
-    pub(super) fn set_stretch(&self, stretch: u64) {
-        self.stretch.set(stretch);
-    }
-
-    /// The footprint held to the form files a state of generation `gen`
-    /// has, by their identities (`live`): the pages of a file it does not
-    /// have are dropped, with the file, or the list would keep an entry for
-    /// every file the store ever had and each first touch would walk them.
-    /// Looked at once for a state, and again where a file was touched for
-    /// the first time since.
-    pub(super) fn footprint_of(&self, gen: u64, live: impl FnOnce() -> Vec<u64>) {
-        let mut m = self.memo.borrow_mut();
-        let m = &mut *m;
-        if m.touched_of == Some((gen, m.touched.len())) {
-            return;
-        }
-        let live = live();
-        m.touched.retain(|(z, _)| live.contains(z));
-        m.distinct = m
-            .touched
-            .iter()
-            .flat_map(|(_, map)| map)
-            .map(|w| u64::from(w.count_ones()))
-            .sum();
-        m.touched_of = Some((gen, m.touched.len()));
     }
 
     /// The distinct compact pages touched since the footprint began.
@@ -4028,15 +3615,6 @@ impl ZMemo {
     /// a new one.
     fn fresh_buf(&self) -> GroupBuf {
         self.memo.borrow_mut().take_free()
-    }
-
-    /// A test's: the memo's slab made as its first decode makes it, and its
-    /// bytes.
-    #[cfg(all(test, target_os = "linux"))]
-    pub(super) fn slab_made(&self) -> usize {
-        let _ = self.fresh_buf();
-        let m = self.memo.borrow();
-        m.slab.as_ref().map_or(0, |s| s.held())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4085,15 +3663,13 @@ const GATE_STRIDE: u8 = 2;
 pub(super) struct ZFile {
     /// The file, mapped. Advised `MADV_RANDOM` at attach whenever the store
     /// advises its mappings at all (`ReadAdvice` other than `Normal`), and
-    /// left so whatever mode the store is in then or later, but while the
-    /// page cache has room for what is read around a fault
-    /// (`Maint::fill_look`) or the writer commits with nobody reading
-    /// (`Maint::quiet_look`): only point reads and counts read a form file --
-    /// the scans of a covered partition are walked raw -- and a point read is
-    /// random in every phase of the store, so `Reader::advise`, which follows
-    /// the workload over the segments, does not walk this. The stage that
-    /// makes scans read form files is the one to decide what their advice is
-    /// in a scan phase.
+    /// then left alone, as the ordered companion's mapping is, whatever
+    /// mode the store is in at that moment or later: only point reads and
+    /// counts read a form file -- the scans of a covered partition are walked
+    /// raw -- and a point read is random in every phase of the store, so
+    /// `Reader::advise`, which follows the workload over the segments, does
+    /// not walk this. The stage that makes scans read form files is the one
+    /// to decide what their advice is in a scan phase.
     map: MmapBytes,
     /// The file, open, for the advice a mapping cannot give: the clean
     /// pages of a form file a re-code took out of service dropped from the
@@ -4782,105 +4358,11 @@ impl ZFile {
 
     /// A check failed on page `p`: it and the form file leave service.
     #[cold]
-    pub(super) fn fail(&self, p: usize) {
+    fn fail(&self, p: usize) {
         if p < self.checked {
             set_bit(&self.bad, p);
         }
         self.gate.fetch_or(GATE_DAMAGED, Ordering::Relaxed);
-    }
-
-    /// The rest of a read of one record of page `p` whose values were refused
-    /// with `first`: the page changed after its first check, or a block of the
-    /// segment is damaged. Only damage is mended: memory refused, or a device,
-    /// says nothing of the page, and `first` is the answer. `again` makes the
-    /// read once more over the same bytes, for the values `f` was handed
-    /// before the refusal; where it does not end in the same refusal, those
-    /// are not known, and `first` is the answer again. A page that changes a
-    /// second time, between the read and `again`, and still ends in that refusal
-    /// is not told apart: the read counts nothing.
-    ///
-    /// The segment's own record says which of the two is damaged. Where it
-    /// does not read, its error is the answer, the one a store with no form
-    /// gives, and the form stays. Where it reads, the page leaves service, and
-    /// what `f` was handed is held to it. Nothing handed over: `None`, and the
-    /// caller reads the record from the segment, its key too. The segment's
-    /// first values, under its key: the rest are handed over, and how many `f`
-    /// has had in all is the answer. Anything else is a value or a key the
-    /// store never held, which cannot be taken back: `first` is the answer.
-    #[cold]
-    #[inline(never)]
-    fn mend(
-        &self,
-        p: usize,
-        first: crate::Error,
-        again: &mut dyn FnMut(&mut Values<'_>) -> crate::Result<()>,
-        raw: &Blob<MmapBytes>,
-        whose: Whose<'_>,
-        f: &mut Values<'_>,
-    ) -> crate::Result<Option<u64>> {
-        if first.kind() != crate::ErrorKind::Damaged {
-            return Err(first);
-        }
-        let mut had: Vec<Vec<u8>> = Vec::new();
-        match again(&mut |v| had.push(v.to_vec())) {
-            Err(e) if e.kind() == first.kind() && e.to_string() == first.to_string() => {}
-            _ => return Err(first),
-        }
-        let mut same = match whose {
-            Whose::Key(_) => true,
-            Whose::Rank(rank, key) => raw.key_at(rank) == Some(key),
-        };
-        let mut at = 0usize;
-        let mut each = |v: &[u8]| {
-            match had.get(at) {
-                Some(h) => same &= h == v,
-                None if same && !had.is_empty() => f(v),
-                None => {}
-            }
-            at += 1;
-        };
-        match whose {
-            Whose::Key(key) => raw.read_all(key, &mut each)?,
-            Whose::Rank(rank, _) => raw.values_at(rank, &mut each)?,
-        };
-        self.fail(p);
-        if had.is_empty() {
-            Ok(None)
-        } else if same && at >= had.len() {
-            Ok(Some(at as u64))
-        } else {
-            Err(first)
-        }
-    }
-
-    /// `mend` for the record at `off` of a decoded group, which it parses
-    /// again: what the hot path holds of the record stays in registers there.
-    #[cold]
-    #[inline(never)]
-    fn mend_record(
-        &self,
-        p: usize,
-        (group, off): (&[u8], usize),
-        raw: &Blob<MmapBytes>,
-        asked: Asked<'_>,
-        first: crate::Error,
-        f: &mut dyn FnMut(&[u8], &[u8]),
-    ) -> crate::Result<Option<u64>> {
-        let Some((key, exts, tail, _)) = parse_record(group, off) else {
-            return Err(first);
-        };
-        let whose = match asked {
-            Asked::Key(key) => Whose::Key(key),
-            Asked::Rank(rank) => Whose::Rank(rank, key),
-        };
-        self.mend(
-            p,
-            first,
-            &mut |v| raw.read_exts(&exts, tail, v).map(|_| ()),
-            raw,
-            whose,
-            &mut |v| f(key, v),
-        )
     }
 
     /// The file's gate (`ZFile::gate`): zero for a block file in service.
@@ -5013,7 +4495,7 @@ impl ZFile {
                     if !was_verified {
                         match first_checks(page, self.bind, entry, None, self.dec()) {
                             Ok(_) => set_bit(&self.verified, p),
-                            Err(Fail::Misaligned) => return self.misaligned(p, page),
+                            Err(Fail::Misaligned) => return None,
                             Err(Fail::Check(_)) => {
                                 self.fail(p);
                                 return None;
@@ -5076,7 +4558,7 @@ impl ZFile {
                     };
                     match opened {
                         Ok((g, first, count, _)) => (first, count, g.len()),
-                        Err(Fail::Misaligned) => return self.misaligned(p, page),
+                        Err(Fail::Misaligned) => return None,
                         Err(Fail::Check(_)) => {
                             self.fail(p);
                             return None;
@@ -5117,25 +4599,12 @@ impl ZFile {
                 }
                 Some((Opened::Borrowed(g), first, count, decoded))
             }
-            Err(Fail::Misaligned) => self.misaligned(p, page),
+            Err(Fail::Misaligned) => None,
             Err(Fail::Check(_)) => {
                 self.fail(p);
                 None
             }
         }
-    }
-
-    /// A stored group of page `p` that cannot be parsed where it lies: the
-    /// page's damage where `page` itself lies on a word, since the builder puts
-    /// a payload on one and a first check holds it there; the source's, which
-    /// is no damage to the file, where not.
-    #[cold]
-    #[inline(never)]
-    fn misaligned<T>(&self, p: usize, page: &[u8]) -> Option<T> {
-        if aligned_for_extents(page) {
-            self.fail(p);
-        }
-        None
     }
 
     /// Page `p`'s view over its bytes `page`: with its directory trusted
@@ -5192,8 +4661,7 @@ impl ZFile {
     /// first keys; `None` where the page's values do not parse, the page
     /// out of service. A directory a flipped byte changed is the first
     /// decode's to refuse: the group chosen is then opened and the page's
-    /// CRC read before anything is answered from it. What opens no group
-    /// asks for a verified page first (`ZFile::owner_span_from`).
+    /// CRC read before anything is answered from it.
     fn group_of_key(&self, p: usize, key: &[u8]) -> Option<usize> {
         debug_assert!(!self.is_stride(), "a block-only helper over a stride file");
         let j = self
@@ -5516,14 +4984,9 @@ impl ZFile {
                 page,
                 decoded,
             } => match parse_record(opened.bytes(), off) {
-                Some((_, exts, tail, _)) => match raw.read_exts(&exts, tail, &mut *f) {
-                    Ok(n) => Ok(ZRead::Served { n, decoded }),
-                    Err(e) => {
-                        let (at, f) = ((opened.bytes(), off), &mut |_: &[u8], v: &[u8]| f(v));
-                        self.mend_record(page, at, raw, Asked::Key(key), e, f)
-                            .map(|n| n.map_or(ZRead::Fallback, |n| ZRead::Served { n, decoded }))
-                    }
-                },
+                Some((_, exts, tail, _)) => raw
+                    .read_exts(&exts, tail, &mut *f)
+                    .map(|n| ZRead::Served { n, decoded }),
                 None => {
                     // The first decode walked every record whole: a group
                     // changed under the mapping, the page out of service.
@@ -5568,10 +5031,11 @@ impl ZFile {
                 off,
                 page,
                 decoded,
-            } => match parse_record(opened.bytes(), off)
-                .and_then(|(_, exts, tail, _)| count_of(&exts, tail))
-            {
-                Some(n) => ZRead::Served { n, decoded },
+            } => match parse_record(opened.bytes(), off) {
+                Some((_, exts, _, _)) => ZRead::Served {
+                    n: exts.iter().map(|e| u64::from(e.records())).sum(),
+                    decoded,
+                },
                 None => {
                     self.fail(page);
                     ZRead::Fallback
@@ -5803,21 +5267,10 @@ impl ZFile {
                     let want = (limit - out.seen).min(gend.saturating_sub(rank));
                     let from = rank.saturating_sub(gstart);
                     for i in from..from + want {
-                        match coded_record_to(raw, &g, i, &mut key, buf, f) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                self.fail(p);
-                                out.end = ScanEnd::Fallback;
-                                return Ok(());
-                            }
-                            Err(e) => {
-                                // The rest of the walk is the segment's, from
-                                // this record on or from the one after it.
-                                let mended = mend_coded((self, p), raw, (&g, i), rank, e, f)?;
-                                out.seen += usize::from(mended.is_some());
-                                out.end = ScanEnd::Fallback;
-                                return Ok(());
-                            }
+                        if !coded_record_to(raw, &g, i, &mut key, buf, f)? {
+                            self.fail(p);
+                            out.end = ScanEnd::Fallback;
+                            return Ok(());
                         }
                         out.seen += 1;
                         rank += 1;
@@ -5885,26 +5338,12 @@ impl ZFile {
                                 out.end = ScanEnd::Fallback;
                                 return Ok(());
                             };
-                            if let Err(e) =
-                                raw.read_exts_inline(&exts, tail, &mut |v: &[u8]| f(k, v))
-                            {
-                                let (at, asked) = ((group, off), Asked::Rank(rank));
-                                let mended = self.mend_record(p, at, raw, asked, e, f)?;
-                                out.seen += usize::from(mended.is_some());
-                                out.end = ScanEnd::Fallback;
-                                return Ok(());
-                            }
+                            raw.read_exts_inline(&exts, tail, &mut |v: &[u8]| f(k, v))?;
                             off += len;
                         }
                     }
                     out.seen += 1;
                     rank += 1;
-                }
-                // The group's records end where its bytes do.
-                if rank == gstart + count && off != group.len() {
-                    self.fail(p);
-                    out.end = ScanEnd::Fallback;
-                    return Ok(());
                 }
                 j += 1;
             }
@@ -6019,14 +5458,9 @@ impl ZFile {
                 page,
                 decoded,
             } => match parse_record(opened.bytes(), off) {
-                Some((_, exts, tail, _)) => match raw.read_exts_inline(&exts, tail, &mut *f) {
-                    Ok(n) => Ok(ZRead::Served { n, decoded }),
-                    Err(e) => {
-                        let (at, f) = ((opened.bytes(), off), &mut |_: &[u8], v: &[u8]| f(v));
-                        self.mend_record(page, at, raw, Asked::Rank(rank), e, f)
-                            .map(|n| n.map_or(ZRead::Fallback, |n| ZRead::Served { n, decoded }))
-                    }
-                },
+                Some((_, exts, tail, _)) => raw
+                    .read_exts_inline(&exts, tail, &mut *f)
+                    .map(|n| ZRead::Served { n, decoded }),
                 None => {
                     // The first decode walked every record whole: a group
                     // changed under the mapping, the page out of service.
@@ -6224,10 +5658,8 @@ impl ZFile {
     /// or the group's first key names. A key below the first key is owned
     /// by rank zero. `None` where the form file cannot say without a decode,
     /// or at all: out of service, an entry of several records no page
-    /// holds, a page no first decode in this process has verified, since a
-    /// key damaged in its directory would name another group with nothing
-    /// raised, and a page whose view does not check (taken out of service,
-    /// as `group_of_key` takes it).
+    /// holds, a page whose view does not check (taken out of service, as
+    /// `group_of_key` takes it).
     #[cfg(test)]
     pub(super) fn owner_span(&self, key: &[u8]) -> Option<(usize, usize)> {
         let mut none = usize::MAX;
@@ -6256,11 +5688,6 @@ impl ZFile {
             return (entry.count == 1).then_some((first, first + 1));
         }
         let p = entry.page as usize;
-        // The caller's exact seek opens the group, and the page is verified
-        // by it.
-        if p < self.n_pages && !bit(&self.verified, p) {
-            return None;
-        }
         let Some(v) = self.page_bytes(p).and_then(|page| self.view(p, page).ok()) else {
             self.fail(p);
             return None;
@@ -6340,28 +5767,15 @@ impl ZFile {
         popcount(&self.bad)
     }
 
-    /// The file's mapping advised for reads far apart, or by the kernel's
-    /// default (`Reader::advise_forms`).
-    pub(super) fn advise(&self, random: bool) {
-        if random {
-            self.map.advise_random();
-        } else {
-            self.map.advise_normal();
-        }
-    }
-
     /// The share of the file a read would find in memory now, asked of
     /// its mapping (`Bytes::resident_share`): whether a build that reads
     /// the form reads memory or the device. Over the whole file whichever
     /// body it holds, so a stride file's row and trailer count as region B
     /// and the trailer do.
     pub(super) fn pages_resident(&self) -> f64 {
-        self.resident_in(0, self.map.len() as usize)
-    }
-
-    /// `pages_resident` of `len` bytes at `at`.
-    pub(super) fn resident_in(&self, at: u64, len: usize) -> f64 {
-        self.map.resident_share(at, len).unwrap_or(0.0)
+        self.map
+            .resident_share(0, self.map.len() as usize)
+            .unwrap_or(0.0)
     }
 
     /// Heap bytes the form file keeps resident: the fence and the filter, and
@@ -7098,12 +6512,8 @@ fn same_segment(
 /// The cell a segment keeps its form file in: a pointer set from null by
 /// `install`, read by an acquire load, cleared by `take` -- whose caller
 /// retires what it took through the epoch, as a replaced state is -- and
-/// given up with the segment if it still holds anything. Not a `OnceLock`,
-/// whose initialiser takes a lock a reader could wait on. The form file is
-/// counted, one count a cell and one a taken pointer: a segment opened
-/// again over the same bytes holds the form file its predecessor holds
-/// (`share`), and the two states stand together until the last reader of
-/// the older has left.
+/// freed with the segment if it still holds anything. Not a `OnceLock`,
+/// whose initialiser takes a lock a reader could wait on.
 pub(super) struct ZCell {
     p: AtomicPtr<ZFile>,
 }
@@ -7122,31 +6532,10 @@ impl ZCell {
     #[inline]
     pub(super) fn get(&self) -> Option<&ZFile> {
         let p = self.p.load(Ordering::Acquire);
-        // SAFETY: set from `Arc::into_raw` by `install` and `share`; cleared
-        // only by `take`, whose caller gives its count up past every pinned
-        // reader, and by `Drop`, which needs `&mut self`.
+        // SAFETY: set from `Box::into_raw` by `install`; cleared only by
+        // `take`, whose caller frees it past every pinned reader, and by
+        // `Drop`, which needs `&mut self`.
         unsafe { p.as_ref() }
-    }
-
-    /// A second cell over the form file this one holds, with a count of its
-    /// own; empty where this one is. Called by the segment work's thread,
-    /// which is the one that takes: the count is taken of a file this cell
-    /// holds until the call has returned.
-    pub(super) fn share(&self) -> ZCell {
-        let p = self.p.load(Ordering::Acquire);
-        if !p.is_null() {
-            // SAFETY: from `Arc::into_raw`, and this cell's count stands for
-            // the call.
-            unsafe { std::sync::Arc::increment_strong_count(p.cast_const()) };
-        }
-        ZCell {
-            p: AtomicPtr::new(p),
-        }
-    }
-
-    /// `z` counted once, as a cell holds it.
-    fn counted(z: ZFile) -> *mut ZFile {
-        std::sync::Arc::into_raw(std::sync::Arc::new(z)).cast_mut()
     }
 
     /// The form file taken out of the cell, or null: the caller owns the
@@ -7161,20 +6550,12 @@ impl ZCell {
     /// reader that loaded the old pointer before the swap may still be
     /// walking it, and one after it finds `z`, never an empty cell.
     pub(super) fn replace(&self, z: ZFile) -> *mut ZFile {
-        self.p.swap(ZCell::counted(z), Ordering::AcqRel)
-    }
-
-    /// The form file at `p`, which `take` answered, in the cell again where
-    /// it is empty; whether it was, `p` being the caller's still where not.
-    pub(super) fn put_back(&self, p: *mut ZFile) -> bool {
-        self.p
-            .compare_exchange(std::ptr::null_mut(), p, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        self.p.swap(Box::into_raw(Box::new(z)), Ordering::AcqRel)
     }
 
     /// `z` installed if the cell is empty; whether it was.
     pub(super) fn install(&self, z: ZFile) -> bool {
-        let p = ZCell::counted(z);
+        let p = Box::into_raw(Box::new(z));
         match self
             .p
             .compare_exchange(std::ptr::null_mut(), p, Ordering::AcqRel, Ordering::Acquire)
@@ -7182,7 +6563,7 @@ impl ZCell {
             Ok(_) => true,
             Err(_) => {
                 // SAFETY: ours, and the cell refused it.
-                drop(unsafe { std::sync::Arc::from_raw(p) });
+                drop(unsafe { Box::from_raw(p) });
                 false
             }
         }
@@ -7193,10 +6574,9 @@ impl Drop for ZCell {
     fn drop(&mut self) {
         let p = *self.p.get_mut();
         if !p.is_null() {
-            // SAFETY: from `Arc::into_raw`, this cell's count given up once,
-            // with no reader left that came through it: the segment that
-            // held the cell is being dropped.
-            drop(unsafe { std::sync::Arc::from_raw(p) });
+            // SAFETY: from `Box::into_raw`, freed once, with no reader left:
+            // the segment that held the cell is being dropped.
+            drop(unsafe { Box::from_raw(p) });
         }
     }
 }
@@ -7267,35 +6647,12 @@ pub(super) struct ZEvents {
     /// trims gave back.
     pub rewarm_trims: AtomicU64,
     pub rewarm_trim_bytes: AtomicU64,
-    /// The looks at the page cache's unused room, the fills begun, and
-    /// those ended for want of room (`Maint::fill_look`). No look is one
-    /// that read the room and went no further, the count of the files'
-    /// pages put off.
-    pub fill_looks: AtomicU64,
-    pub fills: AtomicU64,
-    pub fill_ends: AtomicU64,
-    /// Segment mappings given an advice by a change of the store's phase
-    /// or a fill, one a segment each time (`Reader::scan_enters`,
-    /// `Reader::far_again`, `Reader::advise_fill`), or by a stretch of
-    /// commits with nobody reading (`Reader::quiet_begins`,
-    /// `Reader::quiet_ends`).
-    pub seg_advices: AtomicU64,
-    /// Segments left the kernel's advice for a stretch of commits with no
-    /// read between (`Maint::quiet_look`).
-    pub quiets: AtomicU64,
     /// The rewarms that asked for the raw form's files, the files asked, the bytes of them
     /// the page cache did not hold, and the files left for want of room.
     pub raw_rewarms: AtomicU64,
     pub raw_rewarm_files: AtomicU64,
     pub raw_rewarm_bytes: AtomicU64,
     pub raw_rewarm_short: AtomicU64,
-    /// What the point reads that faulted waited, their wall less their CPU,
-    /// nanoseconds, in the census's windows, a commit inside or none:
-    /// written once a window, by reads that waited on the device in it.
-    pub read_waits: AtomicU64,
-    /// `ZCounts::refills` and `ZCounts::refill_left`.
-    pub refills: AtomicU64,
-    pub refill_left: AtomicU64,
     /// The settles that asked for the raw form's files and waited for them,
     /// and the milliseconds they waited.
     pub raw_settles: AtomicU64,
@@ -7361,8 +6718,6 @@ pub(super) struct ZEvents {
     /// Partitions whose raw pages the crossing asked for
     /// (`ZCounts::cross_raw_asks`).
     pub cross_raw_asks: AtomicU64,
-    /// The bytes the crossing asked for (`ZCounts::cross_ask_bytes`).
-    pub cross_ask_bytes: AtomicU64,
     /// Crossings made at a buy (`ZCounts::buy_crosses`).
     pub buy_crosses: AtomicU64,
     /// The land look's readings of the platform's budget
@@ -8233,24 +7588,17 @@ fn read_writeback(file: &super::vault::File) -> Result<()> {
 /// none.
 #[cfg(target_os = "linux")]
 pub(super) fn swap_ahead(seg: &super::vault::File, at: u64, len: u64, form: &Path) -> u64 {
-    drop_records(seg, at, len);
+    let page = ZPAGE as u64;
+    let (a, b) = (at.next_multiple_of(page), (at + len) & !(page - 1));
+    if a < b {
+        seg.drop_range(a, b - a);
+    }
     ask_file(form)
 }
 
 #[cfg(not(target_os = "linux"))]
 pub(super) fn swap_ahead(_seg: &super::vault::File, _at: u64, _len: u64, _form: &Path) -> u64 {
     0
-}
-
-/// The whole pages of `[at, at + len)` of `seg` dropped from the page cache:
-/// `swap_ahead`'s first half, and all of it for a form file the cache has no
-/// room for.
-pub(super) fn drop_records(seg: &super::vault::File, at: u64, len: u64) {
-    let page = ZPAGE as u64;
-    let (a, b) = (at.next_multiple_of(page), (at + len) & !(page - 1));
-    if a < b {
-        seg.drop_range(a, b - a);
-    }
 }
 
 /// The file at `form` asked of the kernel whole (`POSIX_FADV_WILLNEED`), in
@@ -8388,8 +7736,7 @@ pub(super) struct BuildPlan {
     pub parse: bool,
     pub parse_chains: u32,
     /// The pages the build writes checked through the engine's own decoder
-    /// (`FillScratch::own_decode`, `Dec::Own`): the same bytes and the same
-    /// refusals as the flat loop the store's readers take.
+    /// (`FillScratch::own_decode`), the one the store's readers take.
     pub own_decode: bool,
     /// A build on a thread of its own looks here once a page: set, the
     /// build stops, removes its temp file and answers `Outcome::Cancelled`.
@@ -8545,8 +7892,8 @@ impl BuildPlan {
 /// build and loop the rebuild.
 ///
 /// The file is written to `out` with `.tmp` appended, in pieces, the
-/// resident part and the trailer last, and renamed into place, synced first
-/// in a store of files: a derived file the store regenerates. The raw records are dropped from the
+/// resident part and the trailer last, synced and renamed into place
+/// (`name_built`). The raw records are dropped from the
 /// page cache behind the walk, a window at a time, where the plan says so.
 ///
 /// A partition is declined, with no file written, for a record region
@@ -10488,8 +9835,7 @@ impl StrideBody {
     /// page of a sparse form's numbers, a page a search may read: its
     /// numbers ascend, each rank of it that is a sample is that sample --
     /// the first of all the codec's base with them, which the samples
-    /// begin at (`StrideBody::with_row`) -- its last is under the next
-    /// page's first, the form's last number is the
+    /// begin at (`StrideBody::with_row`) -- the form's last number is the
     /// trailer's, and nothing follows the last. The CRC alone would let a
     /// file whose samples and numbers disagree, each under a good
     /// checksum, send a key's search to a run the key is not in and answer
@@ -10527,17 +9873,6 @@ impl StrideBody {
             return false;
         }
         let step = STRIDE_SAMPLE as usize;
-        // A page's ranks are a multiple of the samples', so the number the
-        // next page begins with is a sample.
-        let next = first + held as u64;
-        if next < n
-            && self
-                .samples
-                .get(next as usize / step)
-                .is_none_or(|s| number(held - 1) >= *s)
-        {
-            return false;
-        }
         (0..held)
             .step_by(step)
             .all(|i| self.samples.get((first as usize + i) / step) == Some(&number(i)))
@@ -10955,10 +10290,6 @@ pub struct ZInject {
     /// in place of `mincore`'s; `u64::MAX` for the kernel's. A test's
     /// files are small and fresh, and resident.
     pub records_resident: AtomicU64,
-    /// The files the merges and the form files' builds write at once, in
-    /// place of what the memory holds of them (`Maint::outputs_room`); 0
-    /// for that.
-    pub outputs_room: AtomicU64,
     /// The group's unused memory less the margin, as `Budget::slack` reads
     /// it, for the hot-raw policy's room (`Options::zpages_hot_raw_slack`);
     /// `u64::MAX` for none, which leaves the policy its fill line.
@@ -10996,9 +10327,6 @@ pub struct ZInject {
     /// the drops (`ZInject::skip_drops`): a drop that takes nothing, as one
     /// over pages dirty, under writeback, locked or mapped leaves its range.
     pub drop_skips: AtomicU64,
-    /// Looks of a settle's wait for the raw files that read a count going
-    /// up and down, counted down by the looks (`ZInject::swing_raw`).
-    pub raw_swings: AtomicU64,
     /// Second drops of an ordered index whose count after is read as every
     /// page the cache held under writeback, counted down by the drops
     /// (`ZInject::redrop_busy`): the kernel's answer under another
@@ -11018,11 +10346,6 @@ pub struct ZInject {
     /// room's reading: the reading fed back with what the store's own
     /// seals make (`set_room_piece`).
     pub room_piece: AtomicU64,
-    /// What a piece takes the merges, nanoseconds, in the writer's waits;
-    /// `u64::MAX` as measured (`set_piece_ns`).
-    pub piece_ns: AtomicU64,
-    /// The margin of the budget set (`set_margin`).
-    pub margin: AtomicU64,
 }
 
 #[cfg(feature = "testing")]
@@ -11041,20 +10364,16 @@ impl Default for ZInject {
             op_cpu_ns: AtomicU64::new(0),
             decode_cost_ns: AtomicU64::new(0),
             records_resident: AtomicU64::new(u64::MAX),
-            outputs_room: AtomicU64::new(0),
             slack: AtomicU64::new(u64::MAX),
             asked_holds: AtomicU64::new(0),
             late_ask_ms: AtomicU64::new(0),
             convert_price_ns: AtomicU64::new(0),
             drop_skips: AtomicU64::new(0),
-            raw_swings: AtomicU64::new(0),
             redrop_busies: AtomicU64::new(0),
             room_limit: AtomicU64::new(0),
             room_others: AtomicU64::new(0),
             room_kernel: AtomicU64::new(0),
             room_piece: AtomicU64::new(0),
-            piece_ns: AtomicU64::new(u64::MAX),
-            margin: AtomicU64::new(0),
         }
     }
 }
@@ -11087,16 +10406,6 @@ impl ZInject {
         self.slack.store(bytes, Ordering::Release);
     }
 
-    /// What the budget set leaves out of the limit for the margin, nothing
-    /// where it is not set (`zselect::Budget::margin`).
-    pub fn set_margin(&self, bytes: u64) {
-        self.margin.store(bytes, Ordering::Release);
-    }
-
-    pub(crate) fn margin(&self) -> u64 {
-        self.margin.load(Ordering::Acquire)
-    }
-
     /// The seal's room read as a group limited at `limit` bytes, the
     /// process's other owners at `others` anonymous bytes beside the
     /// store's tables, and the kernel's charge at `kernel`.
@@ -11111,17 +10420,6 @@ impl ZInject {
     /// and the heap's bytes, as they do, fed back through the seam.
     pub fn set_room_piece(&self, bytes: u64) {
         self.room_piece.store(bytes, Ordering::Release);
-    }
-
-    /// What a level-0 piece is taken to take the merges, in the waits of a
-    /// writer past the pieces its room allows: a second and more has it wait
-    /// for the merges' landings, and nothing for them only past its stop.
-    pub fn set_piece_ns(&self, ns: u64) {
-        self.piece_ns.store(ns, Ordering::Release);
-    }
-
-    pub(crate) fn piece_ns(&self) -> Option<u64> {
-        Some(self.piece_ns.load(Ordering::Acquire)).filter(|&ns| ns != u64::MAX)
     }
 
     /// What the reading holds more a piece standing (`set_room_piece`).
@@ -11176,20 +10474,6 @@ impl ZInject {
     /// read nothing resident.
     pub fn hold_asked(&self, looks: u64) {
         self.asked_holds.store(looks, Ordering::Release);
-    }
-
-    /// The next `looks` looks of a settle's wait for the raw files read a
-    /// page and two pages held by turns, as beside a reclaim that takes a
-    /// page for each that comes back.
-    pub fn swing_raw(&self, looks: u64) {
-        self.raw_swings.store(looks, Ordering::Release);
-    }
-
-    /// The bytes a look at the raw files reads held, if any swing is left
-    /// (`swing_raw`).
-    pub(super) fn take_raw_swing(&self) -> Option<u64> {
-        let left = self.raw_swings.load(Ordering::Acquire);
-        take_one(&self.raw_swings).then_some((1 + left % 2) * 4096)
     }
 
     /// A settle's ask for the raw form's files names its first file
@@ -11393,16 +10677,6 @@ impl ZInject {
             bits => Some(f64::from_bits(bits)),
         }
     }
-
-    /// The files written at once, in place of the memory's.
-    pub fn set_outputs_room(&self, files: usize) {
-        self.outputs_room.store(files as u64, Ordering::Release);
-    }
-
-    /// The injected files at once, if any are set.
-    pub fn outputs_room(&self) -> Option<usize> {
-        Some(self.outputs_room.load(Ordering::Acquire) as usize).filter(|n| *n > 0)
-    }
 }
 
 /// No build but the tests' has the seam: a store reads the platform. The
@@ -11423,9 +10697,6 @@ impl ZInject {
     pub(super) fn late_ask(&self) -> Option<Duration> {
         match *self {}
     }
-    pub(super) fn take_raw_swing(&self) -> Option<u64> {
-        match *self {}
-    }
     pub(super) fn take_asked_hold(&self) -> bool {
         match *self {}
     }
@@ -11436,9 +10707,6 @@ impl ZInject {
         match *self {}
     }
     pub(crate) fn slack(&self) -> Option<u64> {
-        match *self {}
-    }
-    pub(crate) fn margin(&self) -> u64 {
         match *self {}
     }
     pub(crate) fn budget(&self) -> Option<u64> {
@@ -11477,9 +10745,6 @@ impl ZInject {
     pub(crate) fn records_resident(&self) -> Option<f64> {
         match *self {}
     }
-    pub(crate) fn outputs_room(&self) -> Option<usize> {
-        match *self {}
-    }
 }
 
 /// The calling thread's major faults, cumulative, as the kernel counts
@@ -11488,34 +10753,20 @@ impl ZInject {
 /// that costs a syscall and no file. `None` off Linux and where the call
 /// fails. `RUSAGE_THREAD` is Linux's 1, named here because the libc
 /// crate this tree builds with does not name it for this target.
-pub(super) fn thread_major_faults() -> Option<u64> {
-    const RUSAGE_THREAD: libc::c_int = 1;
-    major_faults_of(RUSAGE_THREAD)
-}
-
-/// The process's major faults, cumulative, every thread's
-/// (`getrusage(RUSAGE_SELF)`): whether anything it read lately came from
-/// the device. `None` off Linux and where the call fails.
-pub(super) fn process_major_faults() -> Option<u64> {
-    major_faults_of(libc::RUSAGE_SELF)
-}
-
 // The door (tests/data/door.txt): getrusage (G3: Memory).
 #[allow(clippy::disallowed_methods)]
-#[cfg(target_os = "linux")]
-fn major_faults_of(who: libc::c_int) -> Option<u64> {
-    // SAFETY: a zeroed rusage is a valid out-buffer for the call's one
-    // write.
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    // SAFETY: `ru` is this frame's, and the call writes one of it.
-    if unsafe { libc::getrusage(who, &mut ru) } == 0 {
-        return Some(ru.ru_majflt as u64);
+pub(super) fn thread_major_faults() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        const RUSAGE_THREAD: libc::c_int = 1;
+        // SAFETY: a zeroed rusage is a valid out-buffer for the call's one
+        // write.
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: the call writes one `rusage`, `ru`.
+        if unsafe { libc::getrusage(RUSAGE_THREAD, &mut ru) } == 0 {
+            return Some(ru.ru_majflt as u64);
+        }
     }
-    None
-}
-
-#[cfg(not(target_os = "linux"))]
-fn major_faults_of(_who: libc::c_int) -> Option<u64> {
     None
 }
 
@@ -11543,8 +10794,8 @@ pub(super) struct Sample {
     /// entry a page and the filter.
     pub pages_est: u64,
     pub w_z: u64,
-    /// The form's resident part, estimated: the fence entries with the word
-    /// tree an attach makes over them, and the filter.
+    /// The form's resident part, estimated: the fence entries and the
+    /// filter.
     pub resident_est: u64,
     /// The fills' thread CPU, nanoseconds, over `records`: the build's CPU
     /// a record.
@@ -11572,10 +10823,6 @@ pub(super) const SAMPLE_GROUPS: usize = 32;
 /// from it. Three: the second fill grows by the slack the first's bytes
 /// leave and the third fits what the second compressed to.
 pub(super) const SAMPLE_CHAIN: usize = 3;
-/// The records no page holds a chain passes before its rank is given up:
-/// each is a fill's work, and a run this long at every rank is a partition
-/// with little for a page to hold.
-pub(super) const SAMPLE_PAST: usize = 64;
 
 /// The fill's shape a sample and a build take from the options: the
 /// decoded bytes a group is cut at, the coding of the groups that compress,
@@ -11691,8 +10938,6 @@ fn sample_of<I: Images>(
     let wall0 = std::time::Instant::now();
     let mut last_nopage: Option<NoPage> = None;
     let mut key_bytes = 0u64;
-    // The records no page holds passed on the way to a counted page.
-    let mut pageless = 0u64;
     for i in 0..SAMPLE_GROUPS {
         let mut rank = i * nkeys / SAMPLE_GROUPS;
         if rank >= nkeys {
@@ -11700,19 +10945,15 @@ fn sample_of<I: Images>(
         }
         // The chain from this rank, each fill after the one before (the
         // one-group shape takes the count before as its hint) and only the
-        // last counted and timed (`SAMPLE_CHAIN`). A record no page holds
-        // is passed as the build passes one, up to `SAMPLE_PAST` a chain;
-        // a chain cut short there or by the partition's end counts nothing
-        // for this rank.
-        let (mut step, mut past, mut passed) = (1, 0usize, 0usize);
-        while step <= SAMPLE_CHAIN {
+        // last counted and timed (`SAMPLE_CHAIN`); a chain cut short by the
+        // partition's end or a record no page holds counts nothing for
+        // this rank.
+        for step in 1..=SAMPLE_CHAIN {
             let c0 = super::thread_cpu_ns();
             match fill_page(images, rank, bind, &mut scratch, &mut page) {
                 Fill::Page(g) => {
-                    step += 1;
-                    if step <= SAMPLE_CHAIN {
+                    if step < SAMPLE_CHAIN {
                         rank += g.count;
-                        past = 0;
                         continue;
                     }
                     let c1 = super::thread_cpu_ns();
@@ -11736,23 +10977,14 @@ fn sample_of<I: Images>(
                     s.groups += 1;
                     s.zgroups += view.groups() as u64;
                     s.records += g.count as u64;
-                    pageless += past as u64;
                     key_bytes += record_key(images.image(rank), 0).map_or(0, |k| k.len() as u64);
                 }
                 Fill::NoPage(np) => {
-                    // Beside the counted page alone, as its fill is.
-                    if step == SAMPLE_CHAIN {
-                        s.fill_ns = s
-                            .fill_ns
-                            .saturating_add(super::thread_cpu_ns().saturating_sub(c0));
-                    }
+                    s.fill_ns = s
+                        .fill_ns
+                        .saturating_add(super::thread_cpu_ns().saturating_sub(c0));
                     last_nopage = Some(np);
-                    passed += 1;
-                    past += 1;
-                    rank += 1;
-                    if passed > SAMPLE_PAST {
-                        break;
-                    }
+                    break;
                 }
                 Fill::End => break,
                 Fill::Mismatch => {
@@ -11768,14 +11000,12 @@ fn sample_of<I: Images>(
         s.declined = Some(last_nopage.map_or(Decline::Small(recs_len), Decline::NoPage));
         return Ok(s);
     }
-    // The records the walk goes by a page.
-    let mean_count = (s.records + pageless) as f64 / s.groups as f64;
+    let mean_count = s.records as f64 / s.groups as f64;
     s.pages_est = (nkeys as f64 / mean_count).ceil().max(1.0) as u64;
     let mean_key = key_bytes / s.groups;
     s.resident_est = s
         .pages_est
         .saturating_mul(8 + mean_key)
-        .saturating_add(fence_tree_bytes(s.pages_est as usize))
         .saturating_add(filter_bytes(nkeys) as u64);
     s.w_z = s
         .pages_est
@@ -11787,7 +11017,7 @@ fn sample_of<I: Images>(
 /// What a form file on disk says of itself, for the controller's reading
 /// at the crossing (`Maint::z_reading_from_files`): its length, its pages,
 /// its resident part -- region B with the trailer, what an attach maps and
-/// keeps, and the heap an attach makes beside them; for a stride file its value pages, and its row with the trailer.
+/// keeps; for a stride file its value pages, and its row with the trailer.
 /// Read from the trailer alone, one page of the file, advised random
 /// first where `advise` says, as the attach advises its mapping; `None` where the file is
 /// missing, does not open, is not a form file of this segment (another
@@ -11805,9 +11035,6 @@ pub(super) struct FileFacts {
     pub bytes: u64,
     pub pages: u64,
     pub resident: u64,
-    /// Of the resident part, what is in no file: the word tree over the
-    /// fence (`zpages::fence_tree_bytes`), none for a stride file.
-    pub heap: u64,
     /// The file holds the stride body: no group to time a decode of
     /// (`time_file_decodes`), and a read of it decodes nothing.
     pub stride: bool,
@@ -11844,7 +11071,6 @@ pub(super) fn file_facts(
             bytes: len,
             pages: lay.v_pages,
             resident: len - lay.res_off,
-            heap: 0,
             stride: true,
         });
     }
@@ -11854,12 +11080,10 @@ pub(super) fn file_facts(
     }
     let facts = blob.z_source_facts()?;
     same_segment(&t.seg_ident(), &facts, id, end_seq).ok()?;
-    let heap = fence_tree_bytes(t.n_entries as usize);
     Some(FileFacts {
         bytes: len,
         pages: t.n_pages,
-        resident: len.saturating_sub(t.res_off).saturating_add(heap),
-        heap,
+        resident: len.saturating_sub(t.res_off),
         stride: false,
     })
 }
@@ -11955,17 +11179,14 @@ pub(super) fn time_file_decodes(
 }
 
 /// The platform's reading: the v1 memory controller's group where the
-/// process has one (a hybrid host's v1 line wins), else the unified
-/// hierarchy's, each found through its mount's root, as a container's
-/// mount shows its own group (`parse_mount`), and held to the limits on the
-/// path to its mount (`group_budget`); else the machine's total and
+/// process has one (this host is a hybrid whose v1 line wins), else the
+/// unified hierarchy's group with the least of `memory.max` and
+/// `memory.high` over the path to its mount, else the machine's total and
 /// the process's own anonymous memory; and `None` where even `/proc/meminfo`
 /// cannot be read. Whichever it is, the budget is held under the machine's
 /// `MemAvailable` less the margin (`Budget::within_available`), since
 /// neither a group's limit nor the machine's total sees the other processes
-/// beside the store. On macOS, which has no groups, it is the machine's
-/// memory and the process's footprint (`blocks::machine_memory`), with
-/// nothing counted beside them; elsewhere there is no reading.
+/// beside the store. Off Linux there is no reading.
 ///
 /// The group's usage, which only the room's top reads (`Budget::kernel`),
 /// is read where `usage` says (`Usage::Read`), and left out otherwise.
@@ -11975,7 +11196,7 @@ pub(super) fn time_file_decodes(
 /// came: the cost gate holds the reading's work under `read_budget`
 /// (scripts/cost-hot.txt), and a second caller took the body out of line.
 /// The reading itself out of line: in a build without the `cipher`
-/// feature its one caller, `StoreBytes::budget`, took it in, where
+/// feature its one caller, `Options::platform_budget`, took it in, where
 /// the gate does not hold it.
 // The door (tests/data/door.txt): /proc and cgroup reads (G3: Memory).
 #[allow(clippy::disallowed_methods)]
@@ -11985,59 +11206,14 @@ pub fn read_budget(usage: Usage) -> Option<Budget> {
     budget_from(
         &|p: &Path| std::fs::read_to_string(p).ok(),
         usage == Usage::Read,
-        &GROUP_AT,
     )
 }
 
-/// Where the process's memory group was last found (`budget_from`).
-#[cfg(target_os = "linux")]
-static GROUP_AT: Mutex<Option<Arc<GroupAt>>> = Mutex::new(None);
-
-/// Where the group that a `/proc/self/cgroup` names stands, v1's memory
-/// controller's and the unified hierarchy's: the hierarchy's mount and the
-/// group's directory at or under it (`parse_mount`). The mounts are the
-/// longest text a reading takes and the one that says the same each time.
-#[cfg(target_os = "linux")]
-struct GroupAt {
-    /// The text it was found for, which names another group once the process
-    /// is moved to one.
-    of: String,
-    v1: Option<(String, String)>,
-    v2: Option<(String, String)>,
-}
-
-#[cfg(target_os = "linux")]
-impl GroupAt {
-    /// By the mounts `/proc/self/mountinfo` lists.
-    fn find(of: String, mounts: &str) -> GroupAt {
-        let under = |kind, path: Option<String>| parse_mount(mounts, kind, &path?);
-        GroupAt {
-            v1: under("cgroup", parse_cgroup_v1_path(&of)),
-            v2: under("cgroup2", parse_cgroup_v2_path(&of)),
-            of,
-        }
-    }
-
-    /// The group's reading, `None` where neither hierarchy gives one.
-    fn budget(
-        &self,
-        read: &dyn Fn(&Path) -> Option<String>,
-        usage: bool,
-        total: u64,
-    ) -> Option<Budget> {
-        let by = |at: &Option<(String, String)>, v1| {
-            let (mount, dir) = at.as_ref()?;
-            group_budget(read, Path::new(mount), Path::new(dir), v1, usage, total)
-        };
-        by(&self.v1, true).or_else(|| by(&self.v2, false))
-    }
-}
-
 /// Whether a reading of the platform (`read_budget`) takes the group's
-/// usage: the store's room asks for it (`Options::room_top`, `Db::room_of`).
+/// usage: the room's top alone asks for it (`Options::room_top`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Usage {
-    /// Left out: a reading of the budget alone.
+    /// Left out: every reading but the room's.
     Left,
     /// Read beside the rest, so the reading carries what the kernel holds
     /// charged (`Budget::kernel`).
@@ -12051,142 +11227,74 @@ thread_local! {
     pub(crate) static BUDGET_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A control group's reading, from its directory `dir` at or under the
-/// `mount` of its hierarchy, v1's or the unified one; `None` where neither
-/// the group nor any group above it up to the mount has statistics. The
-/// nearest one that has them stands for the group: a v2 group whose parent
-/// does not hand it the memory controller has none of its own, and is held
-/// to its ancestors' limits all the same.
-///
-/// A limit binds everything charged under the group that sets it, the
-/// groups beside this one included, so each group on the path that has a
-/// limit is read with its own memory, and the one with the least left under
-/// its limit is the one read: the limit is the least on the path, and the
-/// anonymous memory is what leaves that much of it. The file pages, the
-/// shared memory and the usage are that group's, and the refaults the
-/// nearest group's, which are the store's own as near as the platform
-/// tells them.
-#[cfg(target_os = "linux")]
-#[inline(never)]
-fn group_budget(
-    read: &dyn Fn(&Path) -> Option<String>,
-    mount: &Path,
-    dir: &Path,
-    v1: bool,
-    usage: bool,
-    total: u64,
-) -> Option<Budget> {
-    let mut limit = total;
-    // The group with the least left under its limit, its shared memory out
-    // of it, and what its anonymous memory alone leaves.
-    let mut least: Option<(u64, &Path, Budget)> = None;
-    // What the nearest group holds, which every group above it holds too.
-    let mut nearest = None;
-    for at in dir.ancestors().take_while(|d| d.starts_with(mount)) {
-        let stat = || read(&at.join("memory.stat"));
-        let (own, stat) = if v1 {
-            // The limit is in the statistics, and is the least of the
-            // group's and its ancestors'.
-            let Some(s) = stat().map(|t| parse_stat_v1(&t)) else {
-                continue;
-            };
-            let own = s.limit.filter(|l| *l < V1_NO_LIMIT);
-            (own, Some((s.rss, s.cache, s.shmem, s.refaults)))
-        } else {
-            let own = ["memory.max", "memory.high"]
-                .iter()
-                .filter_map(|f| read(&at.join(f)).and_then(|t| parse_limit(&t)))
-                .min();
-            // A group with no limit is read only as the nearest.
-            let s = (own.is_some() || least.is_none())
-                .then(stat)
-                .flatten()
-                .map(|t| parse_stat_v2(&t));
-            (own, s.map(|s| (s.anon, s.file, s.shmem, s.refaults)))
-        };
-        let own_limit = own.unwrap_or(total).min(total);
-        limit = limit.min(own_limit);
-        if let Some((anon, cache, shmem, refaults)) = stat {
-            nearest = nearest.or(Some((anon, shmem.unwrap_or(0))));
-            let left = own_limit.saturating_sub(anon);
-            let refaults = least.as_ref().map_or(refaults, |(_, _, b)| b.refaults);
-            let free = |left: u64, shmem: Option<u64>| left.saturating_sub(shmem.unwrap_or(0));
-            if least
-                .as_ref()
-                .is_none_or(|(l, _, b)| free(left, shmem) < free(*l, b.shmem))
-            {
-                let b = Budget::of(own_limit, anon, refaults)
-                    .with_cache(cache)
-                    .with_shmem(shmem);
-                least = Some((left, at, b));
-            }
-        }
-        // No limit in a v1 group is none in any above it.
-        if v1 && own.is_none() {
-            break;
-        }
-    }
-    let (left, at, b) = least?;
-    let usage = usage
-        .then(|| {
-            read(&at.join(if v1 {
-                "memory.usage_in_bytes"
-            } else {
-                "memory.current"
-            }))
-        })
-        .flatten()
-        .and_then(|t| t.trim().parse::<u64>().ok());
-    let kernel = b.with_usage(usage).kernel;
-    // Under a limit less than the group's own that was read, both are what
-    // of that limit they take, and no less than the nearest group holds.
-    let (own_anon, own_shmem) = nearest?;
-    let anon = limit.saturating_sub(left).max(own_anon);
-    let shmem = b.shmem.map(|n| {
-        let rest = limit.saturating_sub(anon);
-        n.min(rest.saturating_sub(left.saturating_sub(n)))
-            .max(own_shmem.min(rest))
-    });
-    Some(Budget {
-        kernel,
-        cache: b.cache,
-        grouped: limit < total,
-        ..Budget::of(limit, anon, b.refaults).with_shmem(shmem)
-    })
-}
-
 /// `read_budget` over the files `read` gives, so a test can hand it a
 /// machine this host is not; the group's usage read where `usage` is.
-///
-/// The mounts are read where `kept` does not have the group's place: at the
-/// first reading, once the process is in another group, and where nothing
-/// of the group can be read there any more. A reading waits for no other: one
-/// that finds `kept` taken reads the mounts itself.
 #[cfg(target_os = "linux")]
-fn budget_from(
-    read: &dyn Fn(&Path) -> Option<String>,
-    usage: bool,
-    kept: &Mutex<Option<Arc<GroupAt>>>,
-) -> Option<Budget> {
+fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Budget> {
     #[cfg(test)]
     BUDGET_READS.with(|n| n.set(n.get() + 1));
     let meminfo = read(Path::new("/proc/meminfo"))?;
     let total = parse_meminfo_total(&meminfo)?;
     let available = parse_meminfo_available(&meminfo);
     let cg = read(Path::new("/proc/self/cgroup")).unwrap_or_default();
-    let known = kept.try_lock().ok().and_then(|k| k.clone());
-    let known = known.filter(|k| k.of == cg);
-    let mut group = known.and_then(|k| k.budget(read, usage, total));
-    if group.is_none() {
-        let mounts = read(Path::new("/proc/self/mountinfo")).unwrap_or_default();
-        let at = GroupAt::find(cg, &mounts);
-        group = at.budget(read, usage, total);
-        if let (Some(_), Ok(mut kept)) = (&group, kept.try_lock()) {
-            *kept = Some(Arc::new(at));
+    let mounts = read(Path::new("/proc/mounts")).unwrap_or_default();
+    if let Some(path) = parse_cgroup_v1_path(&cg) {
+        if let Some(mount) = parse_mount(&mounts, "cgroup") {
+            let dir = Path::new(&mount).join(path.trim_start_matches('/'));
+            if let Some(st) = read(&dir.join("memory.stat")).map(|t| parse_stat_v1(&t)) {
+                let limit = st
+                    .limit
+                    .filter(|l| *l < V1_NO_LIMIT)
+                    .unwrap_or(total)
+                    .min(total);
+                let usage = usage
+                    .then(|| read(&dir.join("memory.usage_in_bytes")))
+                    .flatten()
+                    .and_then(|t| t.trim().parse::<u64>().ok());
+                return Some(
+                    Budget::of(limit, st.rss.saturating_add(st.rss_huge), st.refaults)
+                        .with_cache(st.cache)
+                        .with_shmem(st.shmem)
+                        .with_usage(usage)
+                        .within_available(available),
+                );
+            }
         }
     }
-    if let Some(b) = group {
-        return Some(b.within_available(available));
+    if let Some(path) = parse_cgroup_v2_path(&cg) {
+        if let Some(mount) = parse_mount(&mounts, "cgroup2") {
+            let mount = Path::new(&mount);
+            let leaf = mount.join(path.trim_start_matches('/'));
+            if let Some(st) = read(&leaf.join("memory.stat")).map(|t| parse_stat_v2(&t)) {
+                let mut limit = total;
+                let mut dir = leaf.as_path();
+                loop {
+                    for f in ["memory.max", "memory.high"] {
+                        if let Some(l) = read(&dir.join(f)).and_then(|t| parse_limit(&t)) {
+                            limit = limit.min(l);
+                        }
+                    }
+                    if dir == mount {
+                        break;
+                    }
+                    match dir.parent() {
+                        Some(p) if p.starts_with(mount) => dir = p,
+                        _ => break,
+                    }
+                }
+                let usage = usage
+                    .then(|| read(&leaf.join("memory.current")))
+                    .flatten()
+                    .and_then(|t| t.trim().parse::<u64>().ok());
+                return Some(
+                    Budget::of(limit, st.anon, st.refaults)
+                        .with_cache(st.file)
+                        .with_shmem(st.shmem)
+                        .with_usage(usage)
+                        .within_available(available),
+                );
+            }
+        }
     }
     let status = read(Path::new("/proc/self/status"));
     let anon = status
@@ -12205,8 +11313,7 @@ fn budget_from(
 
 #[cfg(not(target_os = "linux"))]
 pub fn read_budget(_usage: Usage) -> Option<Budget> {
-    let (total, footprint) = super::blocks::machine_memory()?;
-    Some(Budget::of(total, footprint, None))
+    None
 }
 
 /// How much more the process may hold in memory the kernel cannot take
@@ -12291,88 +11398,6 @@ mod tests {
         assert_eq!(mib(slack_of(&tight, 0, 40 * MIB)), -10);
     }
 
-    /// A reading that nothing was kept for.
-    #[cfg(target_os = "linux")]
-    fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Budget> {
-        super::budget_from(read, usage, &Mutex::new(None))
-    }
-
-    /// The mounts are read once for the group a process stays in, and again
-    /// where it is moved to another, where nothing is read of the group
-    /// where it was found, and beside a reading that has the place in hand;
-    /// and every reading is of the group as it is, its limit the one it has
-    /// now.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_mounts_are_read_once_for_the_group_a_process_stays_in() {
-        use std::collections::BTreeMap;
-        let mib = 1u64 << 20;
-        for v1 in [true, false] {
-            let files = RefCell::new(BTreeMap::<String, String>::new());
-            let set = |path: &str, text: String| files.borrow_mut().insert(path.into(), text);
-            let asked = Cell::new(0);
-            let read = |p: &Path| {
-                asked.set(asked.get() + usize::from(p == Path::new("/proc/self/mountinfo")));
-                files.borrow().get(p.to_str()?).cloned()
-            };
-            let limit = |dir: &str, limit: u64| match v1 {
-                true => {
-                    let text = format!("rss {mib}\nhierarchical_memory_limit {}\n", limit * mib);
-                    set(&format!("{dir}/memory.stat"), text);
-                }
-                false => {
-                    set(&format!("{dir}/memory.stat"), format!("anon {mib}\n"));
-                    set(&format!("{dir}/memory.max"), format!("{}\n", limit * mib));
-                }
-            };
-            let member = |path: &str| match v1 {
-                true => set("/proc/self/cgroup", format!("4:memory:{path}\n0::/\n")),
-                false => set("/proc/self/cgroup", format!("0::{path}\n")),
-            };
-            let mounted = |at: &str| {
-                let fs = match v1 {
-                    true => "cgroup cgroup rw,memory",
-                    false => "cgroup2 cgroup2 rw",
-                };
-                set(
-                    "/proc/self/mountinfo",
-                    format!("45 41 0:33 / {at} rw - {fs}\n"),
-                );
-            };
-            set("/proc/meminfo", format!("MemTotal: {} kB\n", 16u64 << 20));
-            let kept = Mutex::new(None);
-            // The limit read, in MiB, and the times the mounts were.
-            let reading = || {
-                let b = super::budget_from(&read, false, &kept).unwrap();
-                (b.limit / mib, asked.replace(0))
-            };
-            // In no group: the machine, and nothing kept to look past.
-            assert_eq!(reading(), (16 << 10, 1), "v1 {v1}");
-            assert_eq!(reading(), (16 << 10, 1), "v1 {v1}");
-            mounted("/cg");
-            member("/a");
-            limit("/cg/a", 512);
-            limit("/cg/b", 256);
-            assert_eq!(reading(), (512, 1), "v1 {v1}: found");
-            assert_eq!(reading(), (512, 0), "v1 {v1}: kept");
-            limit("/cg/a", 300);
-            assert_eq!(reading(), (300, 0), "v1 {v1}: another limit");
-            member("/b");
-            assert_eq!(reading(), (256, 1), "v1 {v1}: moved");
-            assert_eq!(reading(), (256, 0), "v1 {v1}: kept");
-            // Mounted elsewhere, with nothing left where it was.
-            files.borrow_mut().retain(|p, _| !p.starts_with("/cg/"));
-            mounted("/other");
-            limit("/other/b", 128);
-            assert_eq!(reading(), (128, 1), "v1 {v1}: mounted elsewhere");
-            assert_eq!(reading(), (128, 0), "v1 {v1}: kept");
-            let held = kept.lock().unwrap();
-            assert_eq!(reading(), (128, 1), "v1 {v1}: taken");
-            drop(held);
-            assert_eq!(reading(), (128, 0), "v1 {v1}: as it was");
-        }
-    }
-
     /// A machine of 16 GiB with `available` free of it, the process in a
     /// v1 group limited to `v1` or a v2 group limited to `v2` where given,
     /// and in neither otherwise; 100 MiB anonymous in every case.
@@ -12397,9 +11422,9 @@ mod tests {
                     (None, Some(_)) => "0::/g\n".to_string(),
                     (None, None) => "0::/\n".to_string(),
                 },
-                "/proc/self/mountinfo" => match (v1, v2) {
-                    (Some(_), _) => "45 41 0:33 / /cg rw - cgroup cgroup rw,memory\n".to_string(),
-                    (None, Some(_)) => "51 41 0:39 / /cg2 rw - cgroup2 cgroup2 rw\n".to_string(),
+                "/proc/mounts" => match (v1, v2) {
+                    (Some(_), _) => "cgroup /cg cgroup rw,memory 0 0\n".to_string(),
+                    (None, Some(_)) => "cgroup2 /cg2 cgroup2 rw 0 0\n".to_string(),
                     (None, None) => String::new(),
                 },
                 "/cg/g/memory.stat" => format!(
@@ -12460,7 +11485,6 @@ mod tests {
                 asked.borrow()
             );
             assert!(room.kernel.is_some(), "{name}");
-            assert!(room.grouped, "{name}: a group's limit");
             // The rest of the reading is the plain one's.
             assert_eq!(
                 (room.limit, room.anon, room.budget),
@@ -12497,357 +11521,6 @@ mod tests {
                 "{name}"
             );
         }
-    }
-
-    /// A machine whose files are `files`, a path and its text each, and
-    /// nothing else: 16 GiB, all of it available, the process with 1 MiB
-    /// anonymous.
-    #[cfg(target_os = "linux")]
-    fn files_of<'a>(files: &'a [(&'a str, &'a str)]) -> impl Fn(&Path) -> Option<String> + 'a {
-        move |p: &Path| {
-            let host = [
-                (
-                    "/proc/meminfo",
-                    "MemTotal: 16777216 kB\nMemAvailable: 16777216 kB\n",
-                ),
-                ("/proc/self/status", "RssAnon: 1024 kB\n"),
-            ];
-            let mut all = files.iter().chain(&host);
-            all.find(|(f, _)| p == Path::new(f))
-                .map(|(_, t)| t.to_string())
-        }
-    }
-
-    /// A container's view of its own group: the mount's root is the group
-    /// the process is in, or one above it, and the group's files are at the
-    /// mount point or under it by what the path has past the root. The root
-    /// is a prefix by whole names, and a mount of the group's own hierarchy
-    /// is taken before one that shows another part of it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_group_is_found_through_the_root_of_its_mount() {
-        const STAT: &str = "cache 0\nrss 104857600\nrss_huge 0\n\
-                            hierarchical_memory_limit 1073741824\n";
-        const OTHER: &str = "cache 0\nrss 0\nhierarchical_memory_limit 536870912\n";
-        let v1 = |root: &str, at: &str| {
-            format!("70 66 0:33 {root} {at} ro,nosuid master:11 - cgroup cgroup rw,memory\n")
-        };
-        let cases: [(&str, &str, String, &str); 7] = [
-            (
-                "the mount's root",
-                "/docker/abc",
-                v1("/docker/abc", "/cg"),
-                "/cg",
-            ),
-            (
-                "under it",
-                "/docker/abc/sub",
-                v1("/docker/abc", "/cg"),
-                "/cg/sub",
-            ),
-            (
-                "the whole hierarchy",
-                "/docker/abc",
-                v1("/", "/cg"),
-                "/cg/docker/abc",
-            ),
-            // `/docker/ab` is no group of `/docker/abc`: `c` is not looked for.
-            (
-                "a prefix of a name",
-                "/docker/abc",
-                v1("/docker/ab", "/cg"),
-                "/cg",
-            ),
-            // A path the root does not have, as from a namespace of its own.
-            (
-                "no part of the root",
-                "/x/y",
-                v1("/docker/abc", "/cg"),
-                "/cg",
-            ),
-            (
-                "the second mount",
-                "/docker/abc",
-                v1("/docker/other", "/no") + &v1("/docker/abc", "/cg"),
-                "/cg",
-            ),
-            (
-                "a name with a backslash",
-                "/a\\x2db",
-                v1("/a\\134x2db", "/cg"),
-                "/cg",
-            ),
-        ];
-        for (name, path, mounts, at) in cases {
-            let cg = format!("9:memory:{path}\n0::/\n");
-            let (stat, held) = (
-                format!("{at}/memory.stat"),
-                format!("{at}/memory.usage_in_bytes"),
-            );
-            let files = [
-                ("/proc/self/cgroup", cg.as_str()),
-                ("/proc/self/mountinfo", &mounts),
-                (&stat, STAT),
-                (&held, "209715200\n"),
-                ("/cg/c/memory.stat", OTHER),
-                ("/no/memory.stat", OTHER),
-            ];
-            let b = budget_from(&files_of(&files), true).unwrap();
-            assert_eq!(
-                (b.limit, b.anon, b.kernel),
-                (1 << 30, 100 << 20, Some(100 << 20)),
-                "{name}"
-            );
-        }
-        // The group's own directory there, no other file is asked for: the
-        // reading of a store in a group of its own costs what it reads.
-        let mounts = v1("/", "/cg");
-        let files = [
-            ("/proc/self/cgroup", "9:memory:/g\n"),
-            ("/proc/self/mountinfo", mounts.as_str()),
-            (
-                "/cg/g/memory.stat",
-                "rss 1\nhierarchical_memory_limit 9223372036854771712\n",
-            ),
-        ];
-        let asked = std::cell::RefCell::new(Vec::<String>::new());
-        let read = |p: &Path| {
-            asked.borrow_mut().push(p.display().to_string());
-            files_of(&files)(p)
-        };
-        let b = budget_from(&read, false).unwrap();
-        assert_eq!(b.limit, 16 << 30);
-        assert!(!b.grouped, "a group with no limit is held to the machine's");
-        assert_eq!(
-            asked.into_inner(),
-            [
-                "/proc/meminfo",
-                "/proc/self/cgroup",
-                "/proc/self/mountinfo",
-                "/cg/g/memory.stat"
-            ]
-        );
-    }
-
-    /// A v2 group its parent does not hand the memory controller to has no
-    /// memory files: the nearest group above it that has them is read, and
-    /// its limit holds.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_group_with_no_memory_files_is_held_to_its_ancestors() {
-        let files = [
-            ("/proc/self/cgroup", "0::/a/b\n"),
-            (
-                "/proc/self/mountinfo",
-                "51 41 0:39 / /cg2 rw - cgroup2 cgroup2 rw\n",
-            ),
-            (
-                "/cg2/a/memory.stat",
-                "anon 104857600\nfile 0\nworkingset_refault_file 7\n",
-            ),
-            ("/cg2/a/memory.max", "1073741824\n"),
-            ("/cg2/a/memory.current", "115343360\n"),
-        ];
-        let b = budget_from(&files_of(&files), true).unwrap();
-        assert_eq!(
-            (b.limit, b.anon, b.refaults, b.kernel),
-            (1 << 30, 100 << 20, Some(7), Some(10 << 20))
-        );
-    }
-
-    /// A limit binds everything under the group that sets it: where an
-    /// ancestor's leaves less than the group's own does, the memory of the
-    /// groups beside it is out of the budget, the limit still the least on
-    /// the path; and where the group's own leaves less, the ancestor's
-    /// memory is not charged to it. On v1 a group's totals have the groups
-    /// under it in them.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_limit_is_read_with_the_memory_charged_to_it() {
-        let gib = 1u64 << 30;
-        let mib = 1u64 << 20;
-        let read = |own: Option<u64>, beside: u64, v1: bool| {
-            let slice = 4 * gib;
-            let max = own.map_or("max".to_string(), |l| l.to_string());
-            let hier = own.unwrap_or(slice).min(slice);
-            let (mine, all) = (100 * mib, beside + 100 * mib);
-            let v1stat = |rss: u64, total: u64, limit: u64| {
-                format!(
-                    "cache 0\nrss {rss}\nhierarchical_memory_limit {limit}\n\
-                     total_cache 5\ntotal_rss {total}\ntotal_shmem 6\n"
-                )
-            };
-            let files = if v1 {
-                vec![
-                    ("/proc/self/cgroup", "4:memory:/s/g\n".to_string()),
-                    (
-                        "/proc/self/mountinfo",
-                        "45 41 0:33 / /cg rw - cgroup cgroup rw,memory\n".to_string(),
-                    ),
-                    ("/cg/s/g/memory.stat", v1stat(mine, mine, hier)),
-                    ("/cg/s/memory.stat", v1stat(0, all, slice)),
-                    ("/cg/memory.stat", v1stat(0, 9 * gib, V1_NO_LIMIT)),
-                ]
-            } else {
-                let stat = |anon: u64| format!("anon {anon}\nfile 5\nshmem 6\n");
-                vec![
-                    ("/proc/self/cgroup", "0::/s/g\n".to_string()),
-                    (
-                        "/proc/self/mountinfo",
-                        "51 41 0:39 / /cg rw - cgroup2 cgroup2 rw\n".to_string(),
-                    ),
-                    ("/cg/s/g/memory.stat", stat(mine)),
-                    ("/cg/s/g/memory.max", max),
-                    ("/cg/s/memory.stat", stat(all)),
-                    ("/cg/s/memory.max", slice.to_string()),
-                    ("/cg/memory.stat", stat(9 * gib)),
-                ]
-            };
-            let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
-            let b = budget_from(&files_of(&files), false).unwrap();
-            assert_eq!((b.cache, b.shmem), (Some(5), Some(6)));
-            let left = (b.limit - b.anon).saturating_sub(super::super::zselect::margin(b.limit));
-            assert_eq!(b.budget, left.saturating_sub(6), "shared memory is out");
-            (b.limit, b.anon)
-        };
-        for v1 in [false, true] {
-            // No limit of its own, three gibibytes beside it.
-            assert_eq!(
-                read(None, 3 * gib, v1),
-                (4 * gib, 3 * gib + 100 * mib),
-                "v1 {v1}"
-            );
-            // A limit of its own that leaves less than the slice's.
-            assert_eq!(read(Some(gib), gib, v1), (gib, 100 * mib), "v1 {v1}");
-            // And one that leaves more: the least limit, and as much of it
-            // taken as leaves what the slice has.
-            assert_eq!(
-                read(Some(gib), 3 * gib + 412 * mib, v1),
-                (gib, 512 * mib),
-                "v1 {v1}"
-            );
-        }
-    }
-
-    /// A v2 group above the store's that sets no limit has its limit's files
-    /// read and not its statistics, which the kernel gathers over every
-    /// group under it to answer; and has them read once it sets one.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_group_above_with_no_limit_has_its_statistics_unread() {
-        let read = |max: &str| {
-            let files = [
-                ("/proc/self/cgroup", "0::/s/g\n"),
-                (
-                    "/proc/self/mountinfo",
-                    "51 41 0:39 / /cg rw - cgroup2 cgroup2 rw\n",
-                ),
-                ("/cg/s/g/memory.stat", "anon 1048576\nfile 5\nshmem 0\n"),
-                ("/cg/s/g/memory.max", "max\n"),
-                ("/cg/s/memory.stat", "anon 3221225472\nfile 5\nshmem 0\n"),
-                ("/cg/s/memory.max", max),
-            ];
-            let asked = std::cell::RefCell::new(Vec::<String>::new());
-            let b = budget_from(
-                &|p: &Path| {
-                    asked.borrow_mut().push(p.display().to_string());
-                    files_of(&files)(p)
-                },
-                false,
-            );
-            let asked = asked.into_inner();
-            let took = |f: &str| asked.iter().filter(|a| *a == f).count();
-            assert_eq!(took("/cg/s/g/memory.stat"), 1, "the store's own: {asked:?}");
-            assert_eq!(took("/cg/s/memory.max"), 1, "{asked:?}");
-            (took("/cg/s/memory.stat"), b.unwrap().limit)
-        };
-        assert_eq!(read("max\n"), (0, 16 << 30));
-        assert_eq!(read("4294967296\n"), (1, 4 << 30));
-    }
-
-    /// The group read is the one with the least left once its shared memory
-    /// is out too: one above with a limit four times the store's own, which
-    /// others' memory files fill, is the one the store is held to.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_group_read_is_the_one_its_shared_memory_leaves_the_least() {
-        let mib = 1u64 << 20;
-        let read = |shmem: u64| {
-            let own = format!("anon {}\nfile 5\nshmem 0\n", 100 * mib);
-            let slice = format!("anon {}\nfile 5\nshmem {shmem}\n", 1024 * mib);
-            let (max, all) = ((1024 * mib).to_string(), (4096 * mib).to_string());
-            let files = [
-                ("/proc/self/cgroup", "0::/s/g\n"),
-                (
-                    "/proc/self/mountinfo",
-                    "51 41 0:39 / /cg rw - cgroup2 cgroup2 rw\n",
-                ),
-                ("/cg/s/g/memory.stat", own.as_str()),
-                ("/cg/s/g/memory.max", max.as_str()),
-                ("/cg/s/memory.stat", slice.as_str()),
-                ("/cg/s/memory.max", all.as_str()),
-            ];
-            let b = budget_from(&files_of(&files), false);
-            b.unwrap()
-        };
-        let margin = super::super::zselect::margin(1024 * mib);
-        assert_eq!(read(0).budget, 924 * mib - margin, "its own group's");
-        let b = read(2900 * mib);
-        assert_eq!(b.budget, 172 * mib - margin, "the slice's");
-        let taken = b.anon + b.shmem.unwrap();
-        assert_eq!((b.limit, b.limit - taken), (1024 * mib, 172 * mib));
-    }
-
-    /// A limit whose group does not say what it holds has what the groups
-    /// under it hold taken off it, and not nothing.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_limit_whose_group_says_nothing_has_the_nearest_ones_memory_off_it() {
-        let gib = 1u64 << 30;
-        let stat = format!("anon {}\nfile 5\nshmem 6\n", 3 * gib);
-        let max = (4 * gib).to_string();
-        let files = [
-            ("/proc/self/cgroup", "0::/s/g\n"),
-            (
-                "/proc/self/mountinfo",
-                "30 23 0:26 / /cg rw - cgroup2 cgroup2 rw\n",
-            ),
-            ("/cg/s/g/memory.stat", stat.as_str()),
-            ("/cg/s/g/memory.max", "max\n"),
-            ("/cg/s/memory.max", max.as_str()),
-        ];
-        let b = budget_from(&files_of(&files), false).unwrap();
-        assert_eq!((b.limit, b.anon, b.shmem), (4 * gib, 3 * gib, Some(6)));
-    }
-
-    /// A v1 group's `rss` has its huge pages in it, and `rss_huge` is the
-    /// part of it they are: the anonymous memory is `rss`, whatever share
-    /// of it stands on huge pages.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_v1_groups_huge_pages_are_counted_once() {
-        let files = [
-            ("/proc/self/cgroup", "4:memory:/g\n"),
-            (
-                "/proc/self/mountinfo",
-                "45 41 0:33 / /cg rw - cgroup cgroup rw,memory\n",
-            ),
-            (
-                "/cg/g/memory.stat",
-                "cache 0\nrss 419430400\nrss_huge 314572800\n\
-                 hierarchical_memory_limit 1073741824\n\
-                 total_rss 419430400\ntotal_rss_huge 314572800\n",
-            ),
-            ("/cg/g/memory.usage_in_bytes", "440401920\n"),
-        ];
-        let b = budget_from(&files_of(&files), true).unwrap();
-        let limit = 1u64 << 30;
-        assert_eq!(b.anon, 419430400);
-        assert_eq!(
-            b.budget,
-            limit - 419430400 - super::super::zselect::margin(limit)
-        );
-        assert_eq!(b.kernel, Some(20971520));
     }
 
     #[cfg(target_os = "linux")]
@@ -12956,45 +11629,6 @@ mod tests {
             s.w_z,
             b.file_bytes
         );
-        // A record of random bytes over a page every five, which the build
-        // passes with an entry and no page and which ends the page before
-        // it: the sample passes it too, and its pages are the build's still.
-        let mut rng = Rng(0x5A5);
-        let mut recs = suite(5_000, 0x5A6);
-        for r in recs.iter_mut().step_by(5) {
-            r.1 = vec![rng.bytes(8 << 10)];
-        }
-        let mixed = Fixture::new("sample-pageless", recs, 1 << 16);
-        let Outcome::Built(b) = mixed.build() else {
-            panic!("the fixture with records no page holds builds")
-        };
-        let s = sample(&mixed.blob, ID, END, 0, FillShape::default()).unwrap();
-        assert_eq!(
-            (s.declined, s.groups),
-            (None, SAMPLE_GROUPS as u64),
-            "{s:?}"
-        );
-        let pages = s.pages_est as f64 / b.fill.pages as f64;
-        assert!(
-            (pages - 1.0).abs() < 0.1,
-            "{} pages estimated, {} built: {s:?}",
-            s.pages_est,
-            b.fill.pages
-        );
-        // Nothing but such records: declined, as the build declines it.
-        let recs = (0..200)
-            .map(|i| {
-                let v = rng.bytes(8 << 10);
-                (format!("{i:016}").into_bytes(), vec![v], false)
-            })
-            .collect();
-        let none = Fixture::new("sample-no-page", recs, 1 << 16);
-        assert!(matches!(
-            none.build(),
-            Outcome::Declined(Decline::NoPage(_))
-        ));
-        let s = sample(&none.blob, ID, END, 0, FillShape::default()).unwrap();
-        assert!(matches!(s.declined, Some(Decline::NoPage(_))), "{s:?}");
         // The builder's own declines, made first: the floor.
         let d = sample(&fx.blob, ID, END, usize::MAX, FillShape::default()).unwrap();
         assert!(matches!(d.declined, Some(Decline::Small(_))), "{d:?}");
@@ -13024,18 +11658,6 @@ mod tests {
         );
         let s = sample(&fx.blob, ID, END, 0, FillShape::default()).unwrap();
         assert!(s.resident_est > 0, "{s:?}");
-        // The word tree the attach makes over the fence is in both, and in
-        // no file.
-        let entries = fx.zfile().fence.len();
-        assert!(entries > 80, "a tree of levels: {entries}");
-        assert_eq!(f.heap, fence_tree_bytes(entries));
-        assert!(f.resident - f.heap < ZPAGE as u64 * 20 && f.resident > f.heap);
-        let est = s.pages_est;
-        assert_eq!(
-            s.resident_est,
-            (8 + 16) * est + fence_tree_bytes(est as usize) + filter_bytes(20_000) as u64,
-            "{s:?}"
-        );
         let ratio = f.resident as f64 / s.resident_est as f64;
         assert!(
             (0.5..2.0).contains(&ratio),
@@ -14104,114 +12726,6 @@ mod tests {
         (blocks, multi)
     }
 
-    /// The owner's span is named by a page's directory only once the page is
-    /// verified: a key of the directory damaged so that the page still
-    /// parses would name the group before the key's own, and nothing is
-    /// opened after it to say so. The seek the caller makes instead finds
-    /// the damage, or verifies the page.
-    #[test]
-    fn an_owners_span_is_named_by_a_verified_page_alone() {
-        let fx = Fixture::new("owner-span-damaged", suite(4500, 11), 1 << 20);
-        let Outcome::Built(b) = fx.build() else {
-            panic!("the fixture builds")
-        };
-        let key_of = |rank: usize| fx.recs[rank].0.as_slice();
-        // A group past the first of a page the attach does not sample, with
-        // records after its own first in another block than the group
-        // before it is in.
-        let bytes = std::fs::read(&fx.out).unwrap();
-        let sampled = sample_pages(b.fill.pages as usize);
-        let fence = &fx.attach().unwrap().fence;
-        let (off, len, rank, before) = (0..b.fill.pages as usize)
-            .filter(|p| !sampled.contains(p))
-            .find_map(|p| {
-                let page = &bytes[p * ZPAGE..][..ZPAGE];
-                let v = page_view(page).unwrap();
-                let first = (0..fence.len())
-                    .find(|&e| fence.page(e) == Some(p as u32))
-                    .and_then(|e| fence.first_rank(e))
-                    .unwrap() as usize;
-                (1..v.groups()).find_map(|j| {
-                    let at = |j: usize| first + usize::from(v.group(j).unwrap().first);
-                    let last = at(j) + usize::from(v.group(j).unwrap().count) - 1;
-                    let (lo, hi) = (at(j - 1), at(j));
-                    let rank = last - 1;
-                    let one = lo / crate::db::CACHE_BLOCK == (hi - 1) / crate::db::CACHE_BLOCK;
-                    if !one || rank / crate::db::CACHE_BLOCK == lo / crate::db::CACHE_BLOCK {
-                        return None;
-                    }
-                    let key = v.key(j).unwrap();
-                    assert_eq!(key, key_of(hi));
-                    let off = key.as_ptr() as usize - bytes.as_ptr() as usize;
-                    Some((off, key.len(), rank, (lo, hi)))
-                })
-            })
-            .expect("a group whose neighbour is in another block");
-        let key = key_of(rank);
-        // Undamaged: nothing named until the seek has verified the page.
-        let whole = fx.attach().unwrap();
-        let span = |z: &ZFile| z.owner_span_from(key, &mut { usize::MAX });
-        assert_eq!(span(&whole), None);
-        assert!(matches!(whole.seek(&fx.memo, key), ZSeek::Served { rank: r, .. } if r == rank));
-        assert!(span(&whole).is_some_and(|(lo, hi)| lo <= rank && rank < hi));
-        // The group's key now the next record's after `rank`: ascending
-        // still, and above `rank`'s.
-        let mut f = OpenOptions::new().write(true).open(&fx.out).unwrap();
-        std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(off as u64)).unwrap();
-        std::io::Write::write_all(&mut f, &key_of(rank + 1)[..len]).unwrap();
-        drop(f);
-        let z = fx.attach().expect("the page is not one the attach reads");
-        let damaged = std::fs::read(&fx.out).unwrap();
-        let v = page_view(&damaged[off / ZPAGE * ZPAGE..][..ZPAGE]).expect("the page parses");
-        let j = v.group_of_key(key);
-        assert_eq!(
-            usize::from(v.group(j).unwrap().count),
-            before.1 - before.0,
-            "premise: the directory names the group before"
-        );
-        assert_eq!(span(&z), None);
-        assert_eq!(z.seek(&fx.memo, key), ZSeek::Fallback);
-        assert!(z.damaged());
-        assert_eq!(span(&z), None);
-    }
-
-    /// The footprint keeps the files the state has and drops the rest, the
-    /// list with them and its pages out of the count; a look at the same
-    /// state asks for no files again until one is touched for the first
-    /// time. That a window's close takes the look is held by
-    /// `the_footprint_drops_the_pages_of_files_a_merge_retired`
-    /// (tests/zpages.rs).
-    #[test]
-    fn the_footprint_is_held_to_the_files_the_state_has() {
-        let m = ZMemo::new();
-        m.track(true);
-        let listed = |m: &ZMemo| m.memo.borrow().touched.len();
-        for id in 1..=1000 {
-            m.touch(id, 0, 64);
-            m.touch(id, 63, 64);
-        }
-        assert_eq!((listed(&m), m.footprint_pages()), (1000, 2000));
-        m.footprint_of(7, || vec![999, 1000, 1001]);
-        assert_eq!((listed(&m), m.footprint_pages()), (2, 4));
-        m.footprint_of(7, || panic!("the same state, no file new to it"));
-        // The file touched last is found by its identity, its page counted
-        // once.
-        m.touch(1000, 63, 64);
-        m.touch(999, 1, 64);
-        assert_eq!((listed(&m), m.footprint_pages()), (2, 5));
-        m.touch(1001, 0, 64);
-        m.footprint_of(7, || vec![1000, 1001]);
-        assert_eq!((listed(&m), m.footprint_pages()), (2, 3));
-        m.footprint_of(8, || vec![1001]);
-        assert_eq!((listed(&m), m.footprint_pages()), (1, 1));
-        // Begun again, nothing stands for the state looked at before.
-        m.track(false);
-        m.track(true);
-        m.touch(5, 0, 64);
-        m.footprint_of(8, Vec::new);
-        assert_eq!((listed(&m), m.footprint_pages()), (0, 0));
-    }
-
     /// The point read's partial decode (`Options::zpages_point_part`): on
     /// verified pages a group's first touch is decoded only as far as its
     /// key and put nowhere, its second is the whole decode the memo takes,
@@ -14488,10 +13002,9 @@ mod tests {
     /// (`walk_fixed`'s `left`). The end is the group's count, held under
     /// its page's entry and the partition's keys, and a group's bytes hold
     /// exactly its records, so no store's walk can tell the two bounds
-    /// from one. The test sets the rank by hand to three short of the end,
-    /// at the group's first record: a run bounded by the limit alone hands
-    /// over the group's next records, and the walk as written moves on to
-    /// the next group three records in.
+    /// from one. The test lowers the end by hand: a run bounded by the
+    /// limit alone hands over the group's next records, and the walk as
+    /// written moves on to the next group three records in.
     #[test]
     fn a_walk_hands_over_no_record_past_its_groups_end() {
         let fx = Fixture::new("walk-end", suite(1200, 43), 256);
@@ -14503,8 +13016,8 @@ mod tests {
         assert!(c0 > 5 && v.groups() > 1, "a first group of {c0} records");
         let memo = ZMemo::new();
         let mut cur = ZCursor::at(&memo, &zfile, &fx.blob, 0);
-        assert_eq!((cur.rank, cur.end.get()), (0, c0), "opened whole");
-        cur.rank = c0 - 3;
+        assert_eq!((cur.rank, cur.end), (0, c0), "opened whole");
+        cur.end = 3;
         let mut keys: Vec<Vec<u8>> = Vec::new();
         let (got, _) = cur
             .walk_until(None, 5, &mut |k: &[u8], _: &[u8]| keys.push(k.to_vec()))
@@ -15216,106 +13729,6 @@ mod tests {
         }
         let held = m.slots.iter().flatten().count();
         assert_eq!(m.bytes.total(), held * (ZPAGE / 2));
-    }
-
-    /// A handle's memo of a memory the caller stated has a half of what the
-    /// memos may still take, asked for at its first group and given back at
-    /// its drop, and what it keeps is inside it: its slots fit it, a group
-    /// that is in no cell of its slab is not kept, and a key table that
-    /// would be most of it is not made. A memo that found nothing left keeps
-    /// nothing, and asks again.
-    #[test]
-    fn a_memo_of_a_stated_memory_keeps_to_its_part() {
-        use super::super::memtable::StoreBytes;
-        const MB: u64 = 1 << 20;
-        let own = Arc::new(StoreBytes::default());
-        let held = || own.memos.load(Ordering::Relaxed);
-        let memo = || ZMemo::sized(ZMEMO_BYTES).within(Some(own.clone()));
-        // `n` groups read twice each and put as a decode puts them, and the
-        // memo's bytes as they came to be.
-        let fill = |z: &ZMemo, n: u32| {
-            for page in 0..n {
-                z.admit(1, page, 0);
-                if z.admit(1, page, 0) {
-                    let mut buf = z.fresh_buf();
-                    buf.stride_key();
-                    z.put(1, page, 0, true, Arc::new(buf), 2048, 0, 1);
-                    z.key_put(1, Memo::group_hash(1, page, 0), page, 0, 0);
-                }
-            }
-            let m = z.memo.borrow();
-            // The slab and the groups' `Arc`s, as they are made.
-            let cells = m.slots.len() + ZMEMO_FREE + ZMEMO_HELD;
-            let slab = super::super::blocks::Slab::bytes(m.slab_cell, cells)
-                + m.slots.len() * (std::mem::size_of::<GroupBuf>() + 16);
-            (
-                m.slots.iter().flatten().count(),
-                m.keys.len(),
-                slab,
-                m.allocated(),
-            )
-        };
-
-        own.memos_most.store(4 * MB, Ordering::Relaxed);
-        let first = memo();
-        assert_eq!(held(), 0, "a memo that has kept nothing");
-        let (kept, keys, slab, heap) = fill(&first, 9000);
-        let a = held();
-        assert!(a > 2 * MB - 4096 && a <= 2 * MB, "a half: {a}");
-        let made = (slab + heap) as u64;
-        assert!(made <= a && made > a - a / 50, "{made} made, {a} charged");
-        assert_eq!(keys, 0, "a megabyte of keys beside two of groups");
-        let slots = first.memo.borrow().slots.len();
-        assert!(
-            (800..1000).contains(&slots),
-            "{slots} slots in two megabytes"
-        );
-        assert!(
-            kept > slots * 9 / 10,
-            "{kept} of {slots} slots kept a group"
-        );
-        assert!((heap as u64) < a / 8, "the groups in cells: {heap}");
-        let mut long = GroupBuf::new();
-        long.stride_key();
-        first.put(1, 1 << 20, 0, true, Arc::new(long), 9000, 0, 1);
-        assert!(!first.holds(1, 1 << 20, 0, true), "a group in no cell");
-
-        let mut rest: Vec<ZMemo> = Vec::new();
-        for i in 1..16 {
-            let was = held();
-            let z = memo();
-            let (kept, ..) = fill(&z, 100);
-            let got = held() - was;
-            assert!(got <= (4 * MB - was) / 2, "memo {i}: {got} beside {was}");
-            assert_eq!(kept > 0, got > 0, "memo {i} keeps groups of a part it has");
-            let n = z.memo.borrow().slots.len();
-            assert!(n == 0 || n >= ZMEMO_LEAST, "memo {i} of {n} slots");
-            rest.push(z);
-        }
-        let last = rest.last().unwrap();
-        assert!(last.memo.borrow().grant.is_none(), "the parts ran out");
-        assert!(last.memo.borrow().admit.is_empty(), "and it made nothing");
-        assert!(!last.fresh_buf().is_cell() && last.memo.borrow().slab.is_none());
-        drop(first);
-        let was = held();
-        assert!(
-            fill(last, 100).0 > 0 && held() > was,
-            "room again, and asked for"
-        );
-        drop(rest);
-        assert_eq!(held(), 0, "given back");
-
-        // Room for the whole: the memo a store told nothing has, in cells.
-        own.memos_most.store(1024 * MB, Ordering::Relaxed);
-        let whole = memo();
-        let (_, keys, ..) = fill(&whole, 100);
-        assert_eq!((whole.memo.borrow().n, keys), (ZMEMO_SLOTS, ZKEYS_SLOTS));
-        let all = Memo::most_bytes(ZMEMO_SLOTS, whole.memo.borrow().slab_cell, true);
-        assert_eq!(held(), all as u64);
-        assert!(
-            all > ZMEMO_BYTES + (1 << 20),
-            "the groups and the keys: {all}"
-        );
     }
 
     /// The memo: a direct-mapped table under a byte cap. An entry put is
@@ -16455,1041 +14868,6 @@ mod tests {
         assert_eq!(zfile.verified_pages(), 0);
     }
 
-    /// A fixture's form file whose bytes a test changes under the mapping, and
-    /// the first page of it that holds records: a page read as verified, so a
-    /// byte changed in it meets no CRC.
-    struct Changed {
-        fx: Fixture,
-        zfile: ZFile,
-        file: std::fs::File,
-        good: Vec<u8>,
-        /// The page, the rank of its first record and its record count.
-        page: usize,
-        first: usize,
-        count: usize,
-    }
-
-    impl Changed {
-        fn new(fx: Fixture) -> Changed {
-            let zfile = fx.zfile();
-            let e = (0..zfile.fence.len())
-                .find(|&e| zfile.fence.page(e) != Some(ZNOPAGE))
-                .expect("a page of records");
-            let entry = zfile.fence.entry(e, zfile.nkeys as u32).unwrap();
-            let (page, first) = (entry.page as usize, entry.first_rank as usize);
-            let count = entry.count as usize;
-            let good = std::fs::read(&fx.out).unwrap();
-            let file = OpenOptions::new().write(true).open(&fx.out).unwrap();
-            let mut c = Changed {
-                fx,
-                zfile,
-                file,
-                good,
-                page,
-                first,
-                count,
-            };
-            c.fresh();
-            c
-        }
-
-        /// The page as it was built, attached anew and verified by a read.
-        fn fresh(&mut self) {
-            let at = self.page * ZPAGE;
-            self.file
-                .write_all_at(&self.good[at..at + ZPAGE], at as u64)
-                .unwrap();
-            // The memo off, as every test of a page that changes has it.
-            self.zfile = self.fx.attach_nomemo().unwrap();
-            let rec = &self.fx.recs[self.first];
-            assert_eq!(
-                z_values(&self.fx.memo, &self.zfile, &self.fx.blob, &rec.0).as_ref(),
-                Some(&rec.1),
-            );
-            assert!(bit(&self.zfile.verified, self.page) && !self.zfile.damaged());
-        }
-
-        fn good(&self, at: usize) -> u8 {
-            self.good[self.page * ZPAGE + at]
-        }
-
-        fn set(&self, at: usize, to: u8) {
-            let at = (self.page * ZPAGE + at) as u64;
-            self.file.write_all_at(&[to], at).unwrap();
-        }
-
-        /// Where the page's group `j` lies in it: its payload's offset, and
-        /// its first record and record count.
-        fn group(&self, j: usize) -> (usize, usize, usize) {
-            let page = &self.good[self.page * ZPAGE..(self.page + 1) * ZPAGE];
-            let view = page_view(page).unwrap();
-            let (g, payload) = (view.group(j).unwrap(), view.payload(j).unwrap());
-            let at = payload.as_ptr() as usize - page.as_ptr() as usize;
-            (at, usize::from(g.first), usize::from(g.count))
-        }
-    }
-
-    /// Records of keys whose length is no multiple of four, one value each,
-    /// as the suite's values are.
-    fn odd_keys(n: usize) -> Vec<Rec> {
-        let mut recs = suite(n, 71);
-        for (i, r) in recs.iter_mut().enumerate() {
-            r.0 = format!("odd-{i:013}").into_bytes();
-        }
-        assert_eq!(recs[0].0.len() % 4, 1);
-        recs
-    }
-
-    #[test]
-    fn a_coded_records_prefix_past_the_first_head_is_damage_in_a_page_that_changed() {
-        // A record's head is the first record's to a length and a suffix, and
-        // the length is a byte of the page. A page read again from the device
-        // after its check may give it changed: the seek over the heads sliced
-        // the first head by it and took the process down.
-        for (name, raw) in [("prefix-raw", true), ("prefix-lz4", false)] {
-            let fx = Fixture::with_shape(name, odd_keys(1200), 256, ZCODING_RECORD, raw);
-            let mut c = Changed::new(fx);
-            let (at, gfirst, count) = c.group(0);
-            assert!(count > 2 && count <= c.count, "{name}: a group of records");
-            for i in 1..count {
-                let slot = at + 2 * i;
-                let rec = at + usize::from(u16::from_le_bytes([c.good(slot), c.good(slot + 1)]));
-                let head0 = 4 + c.fx.recs[c.first].0.len();
-                assert!(usize::from(c.good(rec)) <= head0, "{name}: a prefix length");
-                let key = c.fx.recs[c.first + gfirst + i].0.clone();
-                for read in 0..4 {
-                    c.fresh();
-                    c.set(rec, head0 as u8 + 1);
-                    let (memo, zfile, raw) = (&c.fx.memo, &c.zfile, &c.fx.blob);
-                    match read {
-                        0 => assert_eq!(z_values(memo, zfile, raw, &key), None, "{name} {i}"),
-                        1 => assert_eq!(zfile.count(memo, &key), ZRead::Fallback, "{name} {i}"),
-                        2 => assert_eq!(zfile.seek(memo, &key), ZSeek::Fallback, "{name} {i}"),
-                        _ if !raw_tail_group_of(&c) => continue,
-                        _ => assert!(ZCursor::seek(memo, zfile, raw, &key).is_err()),
-                    }
-                    assert!(zfile.damaged(), "{name}: record {i}, read {read}");
-                }
-            }
-        }
-    }
-
-    /// Whether the page's first group is one a cursor reads in place.
-    fn raw_tail_group_of(c: &Changed) -> bool {
-        let page = &c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE];
-        let view = page_view(page).unwrap();
-        raw_tail_group(
-            view.payload(0).unwrap(),
-            usize::from(view.group(0).unwrap().count),
-        )
-    }
-
-    /// The records from `start` to `to` by a read through the form, the
-    /// segment's where the form says it cannot: a cursor stepped, its walk, a
-    /// scan, and each record by its rank.
-    fn from_rank(
-        c: &Changed,
-        start: usize,
-        to: usize,
-        read: usize,
-    ) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
-        let (memo, zfile, raw) = (&c.fx.memo, &c.zfile, &c.fx.blob);
-        let mut got: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
-        let mut kv = |k: &[u8], v: &[u8]| match got.last_mut() {
-            Some(last) if last.0 == k => last.1.push(v.to_vec()),
-            _ => got.push((k.to_vec(), vec![v.to_vec()])),
-        };
-        match read {
-            0 => {
-                let mut cur = ZCursor::at(memo, zfile, raw, start);
-                for rank in start..to {
-                    assert_eq!(cur.rank(), rank);
-                    let key = cur.key().unwrap().to_vec();
-                    cur.values(&mut |v: &[u8]| kv(&key, v)).unwrap();
-                    cur.advance();
-                }
-            }
-            1 => {
-                let mut cur = ZCursor::at(memo, zfile, raw, start);
-                let (n, _) = cur.walk_until(None, to - start, &mut kv).unwrap();
-                assert_eq!(n, to - start);
-            }
-            2 => {
-                let out = zfile
-                    .scan_at(memo, raw, start, to - start, &mut kv)
-                    .unwrap();
-                assert!(out.seen == to - start || out.end == ScanEnd::Fallback);
-                raw.scan_at(start + out.seen, to - start - out.seen, &mut kv)
-                    .unwrap();
-            }
-            _ => {
-                for rank in start..to {
-                    let mut key = Vec::new();
-                    if !matches!(
-                        zfile.key_at_into(memo, rank, &mut key),
-                        ZRead::Served { .. }
-                    ) {
-                        key = raw.key_at(rank).unwrap().to_vec();
-                    }
-                    let mut v = |v: &[u8]| kv(&key, v);
-                    if !matches!(
-                        zfile.values_at(memo, raw, rank, &mut v).unwrap(),
-                        ZRead::Served { .. }
-                    ) {
-                        raw.values_at(rank, v).unwrap();
-                    }
-                }
-            }
-        }
-        got
-    }
-
-    #[test]
-    fn a_group_that_is_not_where_its_page_said_is_damage_to_a_cursor() {
-        // The directory says which record a group begins at, and the header
-        // how many the page holds. A cursor's place is its rank less the one,
-        // under the other: changed after the page's check, the difference
-        // went below zero, or the position stood past its group's end.
-        for (name, coding, raw) in [
-            ("place-block", ZCODING_BLOCK, false),
-            ("place-raw", ZCODING_RECORD, true),
-        ] {
-            let mut c = Changed::new(Fixture::with_shape(name, odd_keys(1200), 256, coding, raw));
-            let groups = page_view(&c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE])
-                .unwrap()
-                .groups();
-            // Every bit of the header and the directory; the ranks a read
-            // begins at, and the walk from there over the page's end.
-            let (mut fell, step) = (0, crate::db::zpages::ZDIR_ENTRY);
-            for at in 0..crate::db::zpages::ZHDR + groups * step {
-                for bit in 0..8 {
-                    for start in [c.first, c.first + c.count / 2, c.first + c.count - 1] {
-                        for read in 0..4 {
-                            c.fresh();
-                            c.set(at, c.good(at) ^ (1 << bit));
-                            let got = from_rank(&c, start, c.first + c.count + 2, read);
-                            let want = &c.fx.recs[start..c.first + c.count + 2];
-                            let same = got.len() == want.len()
-                                && (got.iter().zip(want))
-                                    .all(|(g, w)| (&g.0, &g.1) == (&w.0, &w.1));
-                            // A read placed inside a compressed group by the
-                            // rank its page says the group begins at: nothing
-                            // of the group says another, short of its end.
-                            let entry = at.checked_sub(crate::db::zpages::ZHDR + step);
-                            let first = entry.is_some_and(|e| e % step < 2);
-                            let placed = start > c.first || read == 3;
-                            assert!(
-                                same || (!raw && first && placed),
-                                "{name}: byte {at} bit {bit}, from {}, read {read}",
-                                start - c.first
-                            );
-                            fell += usize::from(c.zfile.damaged());
-                        }
-                    }
-                }
-            }
-            assert!(fell > 0, "{name}: no change was met as damage");
-        }
-    }
-
-    #[test]
-    fn a_group_past_its_pages_records_is_damage_to_a_seek() {
-        // The header's count and the last group's first both changed: the
-        // group begins past what the fence gives the page.
-        for (name, coding, raw) in [
-            ("past-block", ZCODING_BLOCK, false),
-            ("past-raw", ZCODING_RECORD, true),
-        ] {
-            let mut c = Changed::new(Fixture::with_shape(name, odd_keys(1200), 256, coding, raw));
-            let page = &c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE];
-            let last = page_view(page).unwrap().groups() - 1;
-            assert!(last > 0 && c.count + 2 < 256, "{name}");
-            let key = c.fx.recs[c.first + c.count - 1].0.clone();
-            for skip in [false, true] {
-                c.fresh();
-                // The low byte of each, both under 256: the header's count at
-                // its twelfth byte, the group's first at its entry's start.
-                c.set(12, c.count as u8 + 2);
-                let entry = crate::db::zpages::ZHDR + crate::db::zpages::ZDIR_ENTRY * last;
-                c.set(entry, c.count as u8 + 1);
-                let (memo, zfile, raw) = (&c.fx.memo, &c.zfile, &c.fx.blob);
-                if skip {
-                    assert_eq!(ZCursor::unplaced(memo, zfile, raw).skip_to(&key), None);
-                } else {
-                    assert!(ZCursor::seek(memo, zfile, raw, &key).is_err());
-                }
-                assert!(zfile.damaged(), "{name}: skip {skip}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_group_that_moves_under_a_cursor_gives_no_record_another_rank() {
-        // The page changes while a cursor stands in its first group: the
-        // second is said to begin a record later or earlier than the first
-        // one ended. Its records are not the ranks the walk has come to.
-        for (name, coding, raw) in [
-            ("moved-block", ZCODING_BLOCK, false),
-            ("moved-raw", ZCODING_RECORD, true),
-        ] {
-            let mut c = Changed::new(Fixture::with_shape(name, odd_keys(1200), 256, coding, raw));
-            let (_, second, _) = c.group(1);
-            let at = crate::db::zpages::ZHDR + crate::db::zpages::ZDIR_ENTRY;
-            assert_eq!(usize::from(c.good(at)), second, "{name}: the entry's first");
-            for to in [second - 1, second + 1] {
-                c.fresh();
-                let mut cur = ZCursor::at(&c.fx.memo, &c.zfile, &c.fx.blob, c.first);
-                c.set(at, to as u8);
-                for (rank, rec) in c.fx.recs.iter().enumerate().skip(c.first).take(c.count) {
-                    assert_eq!(cur.key(), Some(&rec.0[..]), "{name}: {rank}");
-                    cur.advance();
-                }
-                assert!(cur.fell_back() && c.zfile.damaged(), "{name}: to {to}");
-            }
-        }
-    }
-
-    #[test]
-    fn false_values_handed_over_before_a_refusal_are_the_reads_error() {
-        // The run's flag for one width gone, its bytes read as lengths and
-        // values: some are handed over before one runs past the end. The
-        // segment holds none of them, and nothing takes a value back: the
-        // read's answer is the damage. The next read is the segment's.
-        let mut rng = Rng(81);
-        let mut recs = suite(600, 82);
-        let mut seven: Vec<Vec<u8>> = (0..7).map(|_| rng.bytes(9)).collect();
-        seven[0].copy_from_slice(&[0, 1, 0xa1, 0, 1, 0xb1, 0, 0, 0x7f]);
-        let mut one = rng.bytes(9);
-        one[..4].copy_from_slice(&[0, 1, 0xc1, 0x7f]);
-        recs[1].1 = seven.clone();
-        recs[2].1 = vec![one];
-        for (name, coding, raw) in [
-            ("twice-block", ZCODING_BLOCK, false),
-            ("twice-rec", ZCODING_RECORD, false),
-            ("twice-raw", ZCODING_RECORD, true),
-        ] {
-            let mut c = Changed::new(Fixture::with_shape(name, recs.clone(), 256, coding, raw));
-            assert!(c.first == 0 && c.count > 2);
-            for rank in [1usize, 2] {
-                let run = c.fx.recs[rank].1.concat();
-                let page = &c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE];
-                let at = page.windows(run.len()).position(|w| w == run).unwrap() - 1;
-                for read in 0..5 {
-                    c.fresh();
-                    c.set(at, c.good(at) ^ 0x40);
-                    let e = every_read(&c, rank, read)
-                        .expect_err(&format!("{name}: rank {rank}, read {read}"));
-                    assert_eq!(crate::Error::from(e).kind(), crate::ErrorKind::Damaged);
-                    assert!(c.zfile.damaged(), "{name}: rank {rank}, read {read}");
-                    assert_eq!(
-                        z_values(&c.fx.memo, &c.zfile, &c.fx.blob, &recs[rank].0),
-                        None
-                    );
-                }
-            }
-        }
-    }
-
-    /// Records whose keys, but for a prefix that makes record coding the
-    /// shorter, and values are noise, which a page holds as they are:
-    /// seven values each, by turns of one width, another in each record of a
-    /// group so that no header is a match of the one before, and of many.
-    fn noise(n: usize) -> Vec<Rec> {
-        let mut rng = Rng(78);
-        let mut keys: Vec<Vec<u8>> = (0..n)
-            .map(|_| [&b"a prefix"[..], &rng.bytes(12)].concat())
-            .collect();
-        keys.sort();
-        let mut value = |i: usize, j: usize| match i % 2 {
-            0 => rng.bytes(5 + i / 2 % 29),
-            _ => rng.bytes(5 + j),
-        };
-        (keys.into_iter().enumerate())
-            .map(|(i, key)| (key, (0..7).map(|j| value(i, j)).collect(), false))
-            .collect()
-    }
-
-    /// Where `bytes` lie in the page as it was built.
-    fn at_in_page(c: &Changed, bytes: &[u8]) -> usize {
-        let page = &c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE];
-        let mut at = page
-            .windows(bytes.len())
-            .enumerate()
-            .filter(|w| w.1 == bytes);
-        let (first, None) = (at.next().expect("noise is stored as it is").0, at.next()) else {
-            panic!("the bytes lie in the page twice");
-        };
-        first
-    }
-
-    /// The record at `rank` of `noise` made to be refused: before a value is
-    /// handed over, by a count of none, where its values are of one width; and
-    /// after six right ones, by a last length past the run's end, where not (the
-    /// parse walks every length but the last).
-    fn refuse(c: &Changed, rank: usize) {
-        let (at, _, to) = refusal(c, rank);
-        c.set(at, to);
-    }
-
-    /// The byte `refuse` changes, what it is as built, and to what.
-    fn refusal(c: &Changed, rank: usize) -> (usize, u8, u8) {
-        let vals = &c.fx.recs[rank].1;
-        let last = at_in_page(c, &vals[6]);
-        if vals[5].len() == vals[6].len() {
-            (last - 6 * vals[0].len() - 2, 7, 0)
-        } else {
-            (last - 1, vals[6].len() as u8, 0x7f)
-        }
-    }
-
-    /// The ranks of the page's first group, but its first, whose byte `refuse`
-    /// changes lies in the page as it is and in no match of the group's
-    /// compression: some of each kind.
-    fn refusable(c: &Changed) -> Vec<usize> {
-        let ranks: Vec<usize> = (c.first + 1..c.first + c.group(0).2)
-            .filter(|&rank| {
-                let (at, was, _) = refusal(c, rank);
-                c.good(at) == was
-            })
-            .collect();
-        assert!(ranks.iter().any(|r| r % 2 == 0) && ranks.iter().any(|r| r % 2 == 1));
-        ranks
-    }
-
-    /// A page of `noise`, coded as asked: a raw-tail group read in place.
-    fn noise_page(name: &str, coding: u8, raw: bool) -> Changed {
-        let fx = Fixture::with_shape(name, noise(900), 1 << 20, coding, raw);
-        let c = Changed::new(fx);
-        let cur = ZCursor::at(&c.fx.memo, &c.zfile, &c.fx.blob, c.first);
-        let placed = matches!(cur.group, Group::Coded(..));
-        assert_eq!(
-            placed,
-            coding == ZCODING_RECORD,
-            "{name}: the group's coding"
-        );
-        drop(cur);
-        c
-    }
-
-    const NOISE_SHAPES: [(&str, u8, bool); 3] = [
-        ("block", ZCODING_BLOCK, false),
-        ("rec", ZCODING_RECORD, false),
-        ("raw", ZCODING_RECORD, true),
-    ];
-
-    #[test]
-    fn a_walk_reads_no_record_more_of_a_page_it_found_changed() {
-        // Two neighbours changed: the first is refused, the second reads and
-        // its value is false. The walk that met the first has the segment's
-        // second.
-        let mut lasts = 0;
-        for (name, coding, raw) in NOISE_SHAPES {
-            let mut c = noise_page(&format!("on-{name}"), coding, raw);
-            // The second in the page's next group.
-            let last = c.first + c.group(1).1 - 1;
-            lasts += usize::from(refusable(&c).contains(&last));
-            for rank in refusable(&c) {
-                let next = at_in_page(&c, &c.fx.recs[rank + 1].1[4]);
-                for read in 0..4 {
-                    c.fresh();
-                    // The premise: alone, the second's false value is handed
-                    // over for a right one.
-                    c.set(next, c.good(next) ^ 1);
-                    let (memo, zfile, raw) = (&c.fx.memo, &c.zfile, &c.fx.blob);
-                    let false_one = every_read(&c, rank + 1, 1).unwrap();
-                    assert!(false_one != c.fx.recs[rank + 1].1 && !zfile.damaged());
-                    refuse(&c, rank);
-                    let mut got: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-                    let mut kv = |k: &[u8], v: &[u8]| got.push((k.to_vec(), v.to_vec()));
-                    match read {
-                        0 => {
-                            let out = zfile.scan_at(memo, raw, rank, 3, &mut kv).unwrap();
-                            assert_eq!(out.end, ScanEnd::Fallback);
-                            for rank in rank + out.seen..rank + 3 {
-                                let key = raw.key_at(rank).unwrap();
-                                raw.values_at(rank, |v: &[u8]| kv(key, v)).unwrap();
-                            }
-                        }
-                        1 => {
-                            let mut cur = ZCursor::at(memo, zfile, raw, rank);
-                            assert_eq!(cur.walk_until(None, 3, &mut kv).unwrap().0, 3);
-                            assert!(cur.fell_back());
-                        }
-                        2 => {
-                            // Three walks of one record, the position between.
-                            let mut cur = ZCursor::at(memo, zfile, raw, rank);
-                            for i in 1..4 {
-                                assert_eq!(cur.walk_until(None, 1, &mut kv).unwrap().0, 1);
-                                assert_eq!(cur.rank(), rank + i);
-                            }
-                        }
-                        _ => {
-                            let mut cur = ZCursor::at(memo, zfile, raw, rank);
-                            for _ in 0..3 {
-                                let key = cur.key().unwrap().to_vec();
-                                cur.values(&mut |v: &[u8]| kv(&key, v)).unwrap();
-                                cur.advance();
-                            }
-                        }
-                    }
-                    let want: Vec<(Vec<u8>, Vec<u8>)> = c.fx.recs[rank..rank + 3]
-                        .iter()
-                        .flat_map(|r| r.1.iter().map(|v| (r.0.clone(), v.clone())))
-                        .collect();
-                    assert_eq!(got, want, "{name}: rank {rank}, read {read}");
-                    assert!(zfile.damaged(), "{name}: rank {rank}, read {read}");
-                }
-            }
-        }
-        assert!(lasts > 0, "a group's last record refused");
-    }
-
-    #[test]
-    fn a_refused_record_of_a_changed_key_gives_no_value_under_it() {
-        for (name, coding, raw) in NOISE_SHAPES {
-            let mut c = noise_page(&format!("key-{name}"), coding, raw);
-            for rank in refusable(&c) {
-                let last = at_in_page(&c, &c.fx.recs[rank].0[12..]) + 7;
-                for read in 0..3 {
-                    c.fresh();
-                    c.set(last, c.good(last) ^ 1);
-                    refuse(&c, rank);
-                    let (memo, zfile, raw) = (&c.fx.memo, &c.zfile, &c.fx.blob);
-                    let mut got: Vec<Vec<u8>> = Vec::new();
-                    let mut kv = |k: &[u8], v: &[u8]| got.extend([k.to_vec(), v.to_vec()]);
-                    let r = match read {
-                        0 => zfile.scan_at(memo, raw, rank, 1, &mut kv).map(|o| o.seen),
-                        1 => ZCursor::at(memo, zfile, raw, rank)
-                            .walk_until(None, 1, &mut kv)
-                            .map(|w| w.0),
-                        // The key is the caller's already.
-                        _ => {
-                            let cur = ZCursor::at(memo, zfile, raw, rank);
-                            assert!(cur.key() != Some(&c.fx.recs[rank].0[..]), "{name} {rank}");
-                            cur.values(&mut |v: &[u8]| kv(&[], v)).map(|n| n as usize)
-                        }
-                    };
-                    assert!(zfile.damaged(), "{name}: rank {rank}, read {read}");
-                    // Where no value went out under the false key, the walk
-                    // is the segment's from the record on.
-                    if rank % 2 == 0 && read < 2 {
-                        assert_eq!(r.unwrap(), read, "{name}: rank {rank}");
-                        let key = &c.fx.recs[rank].0;
-                        assert_eq!(got.len(), 14 * read);
-                        assert!(got.chunks(2).all(|kv| kv[0] == *key));
-                    } else {
-                        let e = crate::Error::from(r.expect_err(name));
-                        assert_eq!(e.kind(), crate::ErrorKind::Damaged, "{name}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_refusal_that_is_not_the_pages_damage_is_the_reads_and_the_form_stays() {
-        // Memory refused once, or a record that read the second time: neither
-        // says what the page is, nor what the caller has had.
-        use crate::ErrorKind::{Damaged, Io};
-        let c = Changed::new(Fixture::with_shape(
-            "refusal",
-            noise(900),
-            1 << 20,
-            ZCODING_BLOCK,
-            false,
-        ));
-        let (zfile, raw) = (&c.zfile, &c.fx.blob);
-        let (key, vals, _) = &c.fx.recs[c.first];
-        let damage = || crate::Error::from(std::io::Error::new(ErrorKind::InvalidData, "one"));
-        let other = || crate::Error::from(std::io::Error::new(ErrorKind::InvalidData, "two"));
-        let memory = || crate::Error::from(std::io::Error::from_raw_os_error(libc::ENOMEM));
-        type End = fn() -> crate::Result<()>;
-        let ends: [(crate::Error, End, crate::ErrorKind); 4] = [
-            (memory(), || Ok(()), Io),
-            (
-                memory(),
-                || Err(std::io::Error::from_raw_os_error(libc::ENOMEM).into()),
-                Io,
-            ),
-            (damage(), || Ok(()), Damaged),
-            (
-                other(),
-                || Err(std::io::Error::new(ErrorKind::InvalidData, "one").into()),
-                Damaged,
-            ),
-        ];
-        for (i, (first, end, kind)) in ends.into_iter().enumerate() {
-            for whose in [Whose::Key(key), Whose::Rank(c.first, key)] {
-                let first = std::io::Error::new(first.as_io().kind(), first.to_string());
-                let r = zfile.mend(
-                    c.page,
-                    if kind == Io { memory() } else { first.into() },
-                    &mut |v| {
-                        v(&vals[0]);
-                        end()
-                    },
-                    raw,
-                    whose,
-                    &mut |_| panic!("a value after a refusal of its own"),
-                );
-                assert_eq!(r.unwrap_err().kind(), kind, "{i}");
-                assert!(!zfile.damaged(), "{i}");
-            }
-        }
-        // More values than the segment has, its own among them: the damage.
-        let more = zfile.mend(
-            c.page,
-            damage(),
-            &mut |v| {
-                vals.iter().chain([&vals[0]]).for_each(|x| v(x));
-                Err(damage())
-            },
-            raw,
-            Whose::Key(key),
-            &mut |_| panic!("a value past the segment's"),
-        );
-        assert_eq!(more.unwrap_err().kind(), Damaged);
-        // The same ending both times is the page's, and the rest follows.
-        let mut got = vec![vals[0].clone()];
-        let n = zfile.mend(
-            c.page,
-            damage(),
-            &mut |v| {
-                v(&vals[0]);
-                Err(damage())
-            },
-            raw,
-            Whose::Rank(c.first, key),
-            &mut |v| got.push(v.to_vec()),
-        );
-        assert_eq!((n.unwrap(), &got), (Some(7), vals));
-        assert!(zfile.damaged());
-    }
-
-    #[test]
-    fn a_count_a_changed_page_gives_is_held_to_the_runs_bytes() {
-        // Asked first of the page: a count of none over bytes; one the run's
-        // length is no multiple of; and, where each value has its own length,
-        // any count but the run's.
-        for (name, coding, raw) in NOISE_SHAPES {
-            let mut c = noise_page(&format!("count-{name}"), coding, raw);
-            let mut tried = [0; 2];
-            for rank in refusable(&c) {
-                let (key, vals, _) = c.fx.recs[rank].clone();
-                let (first, one) = (at_in_page(&c, &vals[0]), rank % 2 == 0);
-                let at = if one { first - 2 } else { first - 3 };
-                if c.good(at) != 7 {
-                    continue;
-                }
-                tried[rank % 2] += 1;
-                let run: usize = vals.iter().map(|v| v.len()).sum();
-                for to in 0..=8u8 {
-                    c.fresh();
-                    c.set(at, to);
-                    let got = c.zfile.count(&c.fx.memo, &key);
-                    let holds = match to {
-                        0 => false,
-                        _ if one => run.is_multiple_of(usize::from(to)),
-                        _ => to == 7,
-                    };
-                    if holds {
-                        assert_eq!(served(got), u64::from(to), "{name}: {rank}, {to}");
-                    } else {
-                        assert_eq!(got, ZRead::Fallback, "{name}: {rank}, {to}");
-                    }
-                    assert_eq!(c.zfile.damaged(), !holds, "{name}: {rank}, {to}");
-                }
-            }
-            assert!(tried.iter().all(|&n| n > 0), "{name}: {tried:?}");
-        }
-        // The rule of an extent of the longer form, which no parse holds.
-        let e = |len, records| Ext {
-            block: 0,
-            off: 0,
-            len,
-            last: 0,
-            count: records | Ext::FIXED,
-        };
-        assert_eq!(count_of(&[e(12, 3), e(8, 2)], &[]), Some(5));
-        assert_eq!(count_of(&[e(12, 3), e(8, 3)], &[]), None);
-        assert_eq!(count_of(&[e(0, 3)], &[]), None);
-        assert_eq!(count_of(&[e(0, 0)], &[]), Some(0));
-    }
-
-    #[test]
-    fn a_stored_group_off_its_word_is_its_pages_damage() {
-        // The offset of a group past the first, whose own is held to the keys
-        // before it, changed by one: no source lends it,
-        // and it stayed in service, asked again at every read.
-        let mut rng = Rng(0x1e4d);
-        let mut recs: Vec<Rec> = (0..600)
-            .map(|_| (rng.bytes(16), vec![rng.bytes(100)], false))
-            .collect();
-        recs.sort();
-        let fx = Fixture::with_shape("off-word", recs, 1 << 20, ZCODING_BLOCK, false);
-        let mut c = Changed::new(fx);
-        let page = &c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE];
-        let view = page_view(page).unwrap();
-        let j = (1..view.groups())
-            .find(|&j| view.group(j).unwrap().stored)
-            .expect("noise is stored");
-        let (at, first, _) = c.group(j);
-        let coff = crate::db::zpages::ZHDR + j * crate::db::zpages::ZDIR_ENTRY + 2;
-        assert_eq!(usize::from(c.good(coff)), at % 256);
-        c.fresh();
-        c.set(coff, c.good(coff) + 1);
-        let key = &c.fx.recs[c.first + first].0;
-        assert_eq!(z_values(&c.fx.memo, &c.zfile, &c.fx.blob, key), None);
-        assert!(c.zfile.damaged());
-    }
-
-    /// Every read of the record at `rank` through the form, each handing over
-    /// the values it was given: by key, by rank, a scan and a cursor's two.
-    fn every_read(c: &Changed, rank: usize, read: usize) -> Result<Vec<Vec<u8>>> {
-        let (memo, zfile, raw) = (&c.fx.memo, &c.zfile, &c.fx.blob);
-        let mut got: Vec<Vec<u8>> = Vec::new();
-        let n = match read {
-            0 => match zfile.read_all(memo, raw, &c.fx.recs[rank].0, &mut |v: &[u8]| {
-                got.push(v.to_vec())
-            })? {
-                ZRead::Served { n, .. } => Some(n),
-                other => {
-                    assert_eq!(other, ZRead::Fallback);
-                    Some(raw.read_all(&c.fx.recs[rank].0, |v: &[u8]| got.push(v.to_vec()))?)
-                }
-            },
-            1 => match zfile.values_at(memo, raw, rank, &mut |v: &[u8]| got.push(v.to_vec()))? {
-                ZRead::Served { n, .. } => Some(n),
-                other => {
-                    assert_eq!(other, ZRead::Fallback);
-                    Some(raw.values_at(rank, |v: &[u8]| got.push(v.to_vec()))?)
-                }
-            },
-            2 => {
-                let out = zfile.scan_at(memo, raw, rank, 1, &mut |_: &[u8], v: &[u8]| {
-                    got.push(v.to_vec())
-                })?;
-                if out.seen == 0 {
-                    assert_eq!(out.end, ScanEnd::Fallback);
-                    raw.values_at(rank, |v: &[u8]| got.push(v.to_vec()))?;
-                }
-                None
-            }
-            3 => Some(
-                ZCursor::at(memo, zfile, raw, rank).values(&mut |v: &[u8]| got.push(v.to_vec()))?,
-            ),
-            _ => {
-                let mut cur = ZCursor::at(memo, zfile, raw, rank);
-                let (n, _) =
-                    cur.walk_until(None, 1, &mut |_: &[u8], v: &[u8]| got.push(v.to_vec()))?;
-                assert_eq!(n, 1);
-                None
-            }
-        };
-        if let Some(n) = n {
-            assert_eq!(n as usize, got.len(), "the count the read returned");
-        }
-        Ok(got)
-    }
-
-    #[test]
-    fn a_run_a_changed_page_cuts_is_the_segments_to_answer_and_no_error() {
-        // The record parses and its run does not read: a count of none over
-        // bytes, or a last length past the run's end. The second is met
-        // with six values handed over already, and none of them comes twice.
-        for (name, coding, raw) in NOISE_SHAPES {
-            let mut c = noise_page(&format!("run-{name}"), coding, raw);
-            for rank in refusable(&c) {
-                let vals = c.fx.recs[rank].1.clone();
-                for read in 0..5 {
-                    c.fresh();
-                    assert_eq!(
-                        every_read(&c, rank, read).unwrap(),
-                        vals,
-                        "{name}: as built"
-                    );
-                    refuse(&c, rank);
-                    let got = every_read(&c, rank, read)
-                        .unwrap_or_else(|e| panic!("{name}: rank {rank} read {read}: {e}"));
-                    assert_eq!(got, vals, "{name}: rank {rank}, read {read}");
-                    assert!(c.zfile.damaged(), "{name}: rank {rank}, read {read}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_record_the_segment_does_not_read_either_is_its_error_and_the_form_stays() {
-        // The page's record and the segment's own damaged alike, by what the
-        // parse of neither meets, a last length past the run's end: the
-        // segment answers no better, so its error is the read's, as with no
-        // form at all, and the form is not blamed for it.
-        for (name, coding, raw) in NOISE_SHAPES {
-            let mut c = noise_page(&format!("both-{name}"), coding, raw);
-            let seg = std::fs::read(&c.fx.seg).unwrap();
-            let f = OpenOptions::new().write(true).open(&c.fx.seg).unwrap();
-            let mut met = 0;
-            for rank in refusable(&c) {
-                let (key, vals) = (c.fx.recs[rank].0.clone(), c.fx.recs[rank].1.clone());
-                let (_, was, to) = refusal(&c, rank);
-                if to == 0 {
-                    continue;
-                }
-                let last = vals.last().unwrap();
-                let at = seg.windows(last.len()).position(|w| w == last).unwrap() - 1;
-                assert_eq!(seg[at], was, "{name}: the last value's length");
-                f.write_all_at(&[to], at as u64).unwrap();
-                assert!(c.fx.blob.read_all(&key, |_: &[u8]| ()).is_err());
-                for read in 0..5 {
-                    c.fresh();
-                    refuse(&c, rank);
-                    let e = every_read(&c, rank, read);
-                    assert!(e.is_err(), "{name}: rank {rank}, read {read}: {e:?}");
-                    assert!(!c.zfile.damaged(), "{name}: rank {rank}, read {read}");
-                }
-                f.write_all_at(&[was], at as u64).unwrap();
-                met += 1;
-            }
-            assert!(met > 0, "{name}: premise: a run of several lengths");
-        }
-    }
-
-    /// A key and its values.
-    type Kv = (Vec<u8>, Vec<Vec<u8>>);
-
-    /// `n` records of the segment from `rank`.
-    fn segments(raw: &Blob<MmapBytes>, rank: usize, n: usize) -> Vec<Kv> {
-        (rank..rank + n)
-            .map_while(|rank| {
-                let (key, mut vals) = (raw.key_at(rank)?.to_vec(), Vec::new());
-                raw.values_at(rank, |v: &[u8]| vals.push(v.to_vec()))
-                    .unwrap();
-                Some((key, vals))
-            })
-            .collect()
-    }
-
-    /// What a read handed over, one after another, and where each ends.
-    #[derive(Default)]
-    struct Handed {
-        bytes: Vec<u8>,
-        ends: Vec<usize>,
-    }
-
-    impl Handed {
-        fn push(&mut self, it: &[u8]) {
-            self.bytes.extend_from_slice(it);
-            self.ends.push(self.bytes.len());
-        }
-
-        /// Whether they are `want`, in its order and no more.
-        fn are<'a>(&self, want: impl IntoIterator<Item = &'a Vec<u8>>) -> bool {
-            let starts = std::iter::once(0).chain(self.ends.iter().copied());
-            let got = starts.zip(&self.ends).map(|(a, &b)| &self.bytes[a..b]);
-            got.eq(want.into_iter().map(|w| &w[..]))
-        }
-    }
-
-    /// Read `read` of nine at the record `rank`, the segment's where the form
-    /// answers that it cannot, as the reader above it has it: whether it gave
-    /// what the segment gives, `model` from the page's first record, or the damage of a page out of service.
-    fn holds(c: &Changed, model: &[Kv], memo: &ZMemo, rank: usize, read: usize) -> Result<bool> {
-        let (zfile, raw) = (&c.zfile, &c.fx.blob);
-        let key = &c.fx.recs[rank].0[..];
-        let one = &model[rank - c.first];
-        // A record's values handed over one by one, and the records of a walk,
-        // a key with no value counted by the walk alone.
-        let mut vals = Handed::default();
-        let mut kvs = Handed::default();
-        let flat = |got: &Handed, from: usize, n: usize| {
-            got.are(
-                (model[from - c.first..][..n].iter())
-                    .flat_map(|(k, vals)| vals.iter().flat_map(move |v| [k, v])),
-            )
-        };
-        let long = c.count + 2;
-        Ok(match read {
-            0 | 1 => {
-                let r = if read == 0 {
-                    zfile.read_all(memo, raw, key, &mut |v: &[u8]| vals.push(v))?
-                } else {
-                    zfile.values_at(memo, raw, rank, &mut |v: &[u8]| vals.push(v))?
-                };
-                match r {
-                    ZRead::Served { n, .. } => {
-                        assert_eq!(n as usize, vals.ends.len(), "the count of a read");
-                        vals.are(&one.1)
-                    }
-                    _ => {
-                        assert!(vals.ends.is_empty(), "a value before a fallback");
-                        true
-                    }
-                }
-            }
-            2 => {
-                let mut kv = |k: &[u8], v: &[u8]| {
-                    kvs.push(k);
-                    kvs.push(v);
-                };
-                let out = zfile.scan_at(memo, raw, rank, long, &mut kv)?;
-                assert!(out.seen == long || out.end != ScanEnd::Served);
-                flat(&kvs, rank, out.seen)
-            }
-            3 => {
-                let mut at = Vec::new();
-                let keyed = match zfile.key_at_into(memo, rank, &mut at) {
-                    ZRead::Served { .. } => at == key,
-                    _ => true,
-                };
-                let count = match zfile.count(memo, key) {
-                    ZRead::Served { n, .. } => n as usize == one.1.len(),
-                    _ => true,
-                };
-                let sought = match zfile.seek(memo, key) {
-                    ZSeek::Served { rank: r, at, .. } => (r, at) == (rank, KeyOrder::Equal),
-                    _ => true,
-                };
-                keyed && count && sought
-            }
-            4 => {
-                let mut cur = ZCursor::at(memo, zfile, raw, rank);
-                let mut same = true;
-                for want in &model[rank - c.first..][..6] {
-                    same &= cur.key() == Some(&want.0[..]);
-                    vals.ends.clear();
-                    vals.bytes.clear();
-                    let n = cur.values(&mut |v: &[u8]| vals.push(v))?;
-                    assert_eq!(n as usize, vals.ends.len(), "the count of a cursor");
-                    same &= vals.are(&want.1);
-                    cur.advance();
-                }
-                same
-            }
-            5..=7 => {
-                let mut kv = |k: &[u8], v: &[u8]| {
-                    kvs.push(k);
-                    kvs.push(v);
-                };
-                let (from, n, until) = match read {
-                    5 => (c.first, rank - c.first, Some(key)),
-                    6 => (rank, 4, None),
-                    _ => (rank, 2, None),
-                };
-                let limit = if read == 5 { long } else { n };
-                let mut cur = if read == 7 {
-                    match ZCursor::seek(memo, zfile, raw, key) {
-                        Ok(cur) => cur,
-                        Err(_) => return Ok(true),
-                    }
-                } else {
-                    ZCursor::at(memo, zfile, raw, from)
-                };
-                cur.walk_until(until, limit, &mut kv)?;
-                flat(&kvs, from, n) && cur.rank() == from + n
-            }
-            _ => {
-                let mut cur = ZCursor::unplaced(memo, zfile, raw);
-                let order = cur.skip_to(key);
-                order.is_none()
-                    || (order, cur.rank(), cur.key()) == (Some(KeyOrder::Equal), rank, Some(key))
-            }
-        })
-    }
-
-    /// A page changed after its check may give a changed byte: never a panic,
-    /// and no error but the damage, whichever byte it is and whatever is asked.
-    /// Of the header and the directory never a wrong answer either, but where
-    /// the first rank of a group of whole images changed: that group's records
-    /// may take ranks beside their own, short of its end, and a read by key has
-    /// its key's values still. A byte of a record's may be read as it is. One
-    /// page of each shape, its header, its directory and the bytes after them,
-    /// and bytes from the rest of it, each changed four ways under every read,
-    /// by the plain paths and by those a store sets. A stride file is not here:
-    /// it has no directory, no count and no length to change.
-    #[test]
-    fn no_byte_of_a_page_that_changed_after_its_check_is_a_panic() {
-        let mut rng = Rng(5);
-        let noise: Vec<Rec> = (0..600)
-            .map(|i| (format!("{i:016}").into_bytes(), vec![rng.bytes(124)], false))
-            .collect();
-        for (name, recs, coding, raw) in [
-            ("sweep-block", suite(1200, 9), ZCODING_BLOCK, false),
-            ("sweep-stored", noise, ZCODING_BLOCK, false),
-            ("sweep-rec", suite(1200, 9), ZCODING_RECORD, false),
-            ("sweep-raw", suite(1200, 9), ZCODING_RECORD, true),
-            ("sweep-shapes", shapes(), ZCODING_BLOCK, false),
-            ("sweep-shapes-raw", shapes(), ZCODING_RECORD, true),
-        ] {
-            let mut c = Changed::new(Fixture::with_shape(name, recs, 1 << 20, coding, raw));
-            let (first, count) = (c.first, c.count);
-            let model = segments(&c.fx.blob, first, 2 * count + 6);
-            let groups = page_view(&c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE])
-                .unwrap()
-                .groups();
-            let head = crate::db::zpages::ZHDR + groups * crate::db::zpages::ZDIR_ENTRY;
-            for store in [false, true] {
-                let set = |z: &mut ZFile| {
-                    z.own_decoder = store;
-                    z.flat_decoder = store;
-                    z.flat_slack = store;
-                    z.cursor_view = store;
-                    z.group_ahead = store;
-                };
-                let plain = ZMemo::new();
-                let handle = crate::db::Options::default().handle_memo(&Default::default());
-                let memo = if store { &handle } else { &plain };
-                c.fresh();
-                set(&mut c.zfile);
-                let mut damaged = 0;
-                let bytes = (0..320).chain((320..ZPAGE).step_by(37));
-                for at in bytes {
-                    for flip in [0x01u8, 0x04, 0x40, 0xff] {
-                        c.set(at, c.good(at) ^ flip);
-                        for read in 0..9 {
-                            for rank in [first, first + count / 3, first + count - 1] {
-                                let what = || {
-                                    let r = rank - first;
-                                    format!(
-                                        "{name} {store}: byte {at} ^ {flip:#x}, read {read}, {r}"
-                                    )
-                                };
-                                match holds(&c, &model, memo, rank, read) {
-                                    Ok(true) => {}
-                                    Ok(false) => {
-                                        let moved = coding == ZCODING_BLOCK
-                                            && at >= crate::db::zpages::ZHDR
-                                            && (at - crate::db::zpages::ZHDR) % 8 < 2
-                                            && read != 0;
-                                        assert!(at >= head || moved, "{}", what());
-                                    }
-                                    // An error is the damage of a page out of service.
-                                    Err(e) => {
-                                        let e = crate::Error::from(e);
-                                        assert_eq!(
-                                            e.kind(),
-                                            crate::ErrorKind::Damaged,
-                                            "{}: {e}",
-                                            what()
-                                        );
-                                        assert!(c.zfile.damaged(), "{}: {e}", what());
-                                    }
-                                }
-                                if c.zfile.damaged() {
-                                    damaged += 1;
-                                    c.fresh();
-                                    set(&mut c.zfile);
-                                    c.set(at, c.good(at) ^ flip);
-                                }
-                            }
-                        }
-                    }
-                    c.set(at, c.good(at));
-                }
-                assert!(damaged > 1000, "{name}: {damaged} changes met as damage");
-            }
-        }
-    }
-
     #[test]
     fn a_verified_page_that_changes_underneath_is_never_answered_absent() {
         // Bit rot after the first decode: the page is read as verified, so
@@ -17663,13 +15041,11 @@ mod tests {
         assert!(!tmp_of(&out).exists(), "a failed build left its temp name");
     }
 
-    /// `p`'s pages dropped from the page cache: read through first, since a
-    /// drop passes by a page an ask is still reading in, and written back,
-    /// then `POSIX_FADV_DONTNEED`, which drops every clean page nothing maps.
+    /// `p`'s pages dropped from the page cache: written back first, then
+    /// `POSIX_FADV_DONTNEED`, which drops every clean page nothing maps.
     #[cfg(target_os = "linux")]
     fn evict(p: &Path) {
         use std::os::unix::io::AsRawFd;
-        std::fs::read(p).unwrap();
         let f = std::fs::File::open(p).unwrap();
         f.sync_all().unwrap();
         // SAFETY: a hint on an open descriptor.
@@ -20818,8 +18194,7 @@ mod tests {
     /// of order, two equal -- and past the last key's number, and a byte
     /// between the row and the samples where the row's words end off a
     /// multiple of eight. A page of numbers, at its check, with every other
-    /// page passing: two numbers out of order, two equal, a page's last not
-    /// under the next page's first, a number that is
+    /// page passing: two numbers out of order, two equal, a number that is
     /// a sample moved and still in order, a byte past the last number, and
     /// a last number that is not the trailer's. The read-back refuses most
     /// of these by another route as well, the key at a rank
@@ -20878,7 +18253,7 @@ mod tests {
             assert_eq!(StrideBody::from_bytes(&b).err(), Some(no), "{name}");
         }
         // The pages of numbers: `v`, `v + 1` and `v + 2`.
-        let pages_of: [(&str, u32, Option<u32>, Edit); 7] = [
+        let pages_of: [(&str, u32, Option<u32>, Edit); 6] = [
             ("two out of order", 1, Some(1), |b, _, l| {
                 let at = l.k_off() + 8 * 517;
                 let (x, y) = (word(b, at), word(b, at + 8));
@@ -20896,16 +18271,6 @@ mod tests {
                 assert!(x + 1 < word(b, at + 8));
                 put(b, at, x + 1)
             }),
-            (
-                "a page's last number the next page's first",
-                1,
-                Some(1),
-                |b, _, l| {
-                    let at = l.k_off() + 8 * 1023;
-                    let next = word(b, at + 8);
-                    put(b, at, next)
-                },
-            ),
             ("a byte past the last number", 2, Some(2), |b, _, l| {
                 let at = l.k_off() + 8 * 1500;
                 assert!(at < l.res_off);
@@ -21404,7 +18769,9 @@ mod tests {
                     "{name}: the owner of {key:?}"
                 );
                 for (lo, hi) in [(0usize, n), (0, 1), (n / 3, 2 * n / 3), (n - 1, n), (n, n)] {
-                    let r = lo + sorted[lo..hi].partition_point(|k| *k < key.as_slice());
+                    let r = (lo..hi)
+                        .find(|&i| sorted[i] >= key.as_slice())
+                        .unwrap_or(hi);
                     let a = if r < hi && sorted[r] == key.as_slice() {
                         KeyOrder::Equal
                     } else {
@@ -21421,38 +18788,14 @@ mod tests {
                     );
                 }
             }
-            // What a walk of the raw form folds to from every rank to the
-            // run's end, out of one walk of it: `fold` is a polynomial, so a
-            // walk's is the longer one's less what went before it, moved up
-            // by the keys between.
-            let mut upto = vec![0u64];
-            let whole = fx.blob.scan_at(0, n, |k, v| {
-                let mut h = upto[upto.len() - 1];
-                fold(&mut h, k, v);
-                upto.push(h);
-            });
-            assert_eq!(whole.unwrap(), n, "{name}");
-            let up = 0x100_0000_01b3u64.wrapping_pow(4);
-            let to_end = |from: usize| {
-                let before =
-                    upto[from.min(n)].wrapping_mul(up.wrapping_pow((n - from.min(n)) as u32));
-                upto[n].wrapping_sub(before)
-            };
             // The walk from every rank, past the end too.
             for from in 0..=n + 1 {
                 for limit in [0, 1, 63, 64, 65, n] {
                     let (mut want, mut got) = (0u64, 0u64);
-                    let raw_seen = if limit < n || from % 97 == 0 {
-                        fx.blob
-                            .scan_at(from, limit, |k, v| fold(&mut want, k, v))
-                            .unwrap()
-                    } else {
-                        want = to_end(from);
-                        n.saturating_sub(from)
-                    };
-                    if limit >= n {
-                        assert_eq!(want, to_end(from), "{name}: from {from}");
-                    }
+                    let raw_seen = fx
+                        .blob
+                        .scan_at(from, limit, |k, v| fold(&mut want, k, v))
+                        .unwrap();
                     let z = zfile
                         .scan_at(
                             &fx.memo,
@@ -23280,46 +20623,5 @@ mod tests {
             v.push([head, &[last.wrapping_add(1)][..]].concat());
         }
         v
-    }
-
-    /// The position a move left stands on a record the raw form reads: asked
-    /// for a later key once that record does not read, it answers the damage
-    /// and not the partition's end.
-    #[test]
-    fn a_position_whose_raw_record_is_lost_is_no_end() {
-        const AT: usize = 2000;
-        let mut recs = suite(4000, 81);
-        let mut rng = Rng(77);
-        // A record no page holds.
-        recs[AT].1 = vec![(0..12_000).map(|_| rng.below(256) as u8).collect()];
-        let fx = Fixture::new("lost-position", recs, 1 << 20);
-        let zfile = fx.zfile();
-        let key = fx.recs[AT].0.clone();
-        let mut past = key.clone();
-        past.push(0);
-        let mut c = ZCursor::unplaced(&fx.memo, &zfile, &fx.blob);
-        assert_eq!(c.skip_to(&key), Some(KeyOrder::Equal));
-        assert!(matches!(c.group, Group::Raw), "premise: no page holds it");
-        // Its word of the directory, found by three records' places.
-        let bytes = std::fs::read(&fx.seg).unwrap();
-        let place = |r: usize| {
-            let k = &fx.recs[r].0;
-            bytes.windows(k.len()).position(|w| w == &k[..]).unwrap() as u32
-        };
-        let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
-        let (before, after) = (place(AT) - place(AT - 1), place(AT + 1) - place(AT));
-        let slot = (4..bytes.len() - 8)
-            .step_by(4)
-            .find(|&i| {
-                word(i).wrapping_sub(word(i - 4)) == before
-                    && word(i + 4).wrapping_sub(word(i)) == after
-            })
-            .expect("the directory");
-        let f = OpenOptions::new().write(true).open(&fx.seg).unwrap();
-        f.write_all_at(&0xffff_fff0u32.to_le_bytes(), slot as u64)
-            .unwrap();
-        assert!(fx.blob.key_at(AT).is_none(), "premise: the record is lost");
-        assert_eq!(c.skip_to(&past), Some(KeyOrder::Less));
-        assert!(c.ends().is_err());
     }
 }

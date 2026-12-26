@@ -19,9 +19,7 @@ publish = false
 crate-type = ["rlib"]
 
 [dependencies]
-# The decoder with no unsafe code in it (`safe-decode`): it reads blocks of a
-# file someone else may have written, whose checksums are their author's too.
-lz4_flex = { version = "0.11.7", default-features = false, features = ["std", "safe-decode"] }
+lz4_flex = { version = "0.11.7", default-features = false, features = ["std"] }
 
 # Not merely unused on wasm -- unreachable there, by cfg rather than by hoping.
 #

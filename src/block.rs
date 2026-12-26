@@ -330,19 +330,6 @@ pub fn crc32_x4(data: [&[u8]; 4]) -> [u32; 4] {
     data.map(crc32)
 }
 
-/// `prev` with every byte of `data` taken into it, its quarters hashed four at
-/// once (`crc32_x4`): for a sum held in memory by the process that took it,
-/// since no file keeps one.
-#[cfg(not(target_family = "wasm"))]
-pub(crate) fn sum_in_quarters(prev: u32, data: &[u8]) -> u32 {
-    let (front, back) = data.split_at(data.len() / 2);
-    let (a, b) = front.split_at(front.len() / 2);
-    let (c, d) = back.split_at(back.len() / 2);
-    crc32_x4([a, b, c, d])
-        .iter()
-        .fold(prev, |sum, q| crc32_resume(sum, &q.to_le_bytes()))
-}
-
 /// `crc32_x4` on the instruction: the words the four inputs have in common
 /// hashed a word of each a round, and what each has past the shortest
 /// hashed on alone, from where its chain stood.
@@ -1094,71 +1081,6 @@ mod checksum_tests {
         assert!(
             through_the_word > 0,
             "the control: no size word, believed, answered other bytes"
-        );
-    }
-
-    /// A block whose author wrote its checksums too is decoded or refused,
-    /// and never panics: every chunk's stored bytes damaged and summed
-    /// again, whole blocks damaged the same, and nothing written past the
-    /// length a table names.
-    #[test]
-    fn a_forged_block_is_refused_or_decodes_to_its_length() {
-        let src = payload();
-        let mut x = 0x5EED_u64;
-        let mut below = |n: usize| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            (x % n as u64) as usize
-        };
-        let (mut refused, mut decoded) = (0, 0);
-        for chunk in [1024usize, 4096] {
-            let blk = write_chunked_sz(&src, chunk, true);
-            let n = src.len().div_ceil(chunk);
-            let header = chunk_header_len(n);
-            let start = |i: usize| {
-                header + u32::from_le_bytes(blk[8 + 4 * i..][..4].try_into().unwrap()) as usize
-            };
-            for _ in 0..4_000 {
-                let i = below(n);
-                let (lo, hi) = (start(i), start(i + 1));
-                let mut b = blk.clone();
-                for _ in 0..1 + below(4) {
-                    b[lo + below(hi - lo)] = [0, 0xF0, 0x0F, 0xFF, below(256) as u8][below(5)];
-                }
-                let sum = crc32(&b[lo..hi]).to_le_bytes();
-                b[8 + 4 * (n + 1) + 4 * i..][..4].copy_from_slice(&sum);
-                let mut dst = vec![0xA5u8; src.len()];
-                let (a, z) = (i * chunk, ((i + 1) * chunk).min(src.len()));
-                match read_chunked_range(&b, chunk, src.len(), a, z, &mut dst, true) {
-                    Ok(span) => {
-                        assert_eq!(span, (a, z));
-                        decoded += 1;
-                    }
-                    Err(_) => refused += 1,
-                }
-                assert!(
-                    dst[z - a..].iter().all(|&c| c == 0xA5),
-                    "written past chunk {i}"
-                );
-            }
-        }
-        let whole = compress(&src).expect("the payload compresses");
-        for _ in 0..4_000 {
-            let mut b = whole.clone();
-            for _ in 0..1 + below(4) {
-                b[below(whole.len())] = [0, 0xF0, 0x0F, 0xFF, below(256) as u8][below(5)];
-            }
-            let mut dst = vec![0xA5u8; src.len() + 64];
-            match decompress_into(&b, &mut dst, src.len()) {
-                Ok(()) => decoded += 1,
-                Err(_) => refused += 1,
-            }
-            assert!(dst[src.len()..].iter().all(|&c| c == 0xA5));
-        }
-        assert!(
-            refused > 1_000 && decoded > 1_000,
-            "{refused} refused and {decoded} decoded: both arms are run"
         );
     }
 

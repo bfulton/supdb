@@ -53,8 +53,8 @@
 //! at the same place: a reader that rests (`Hold::rest`) may keep a borrow
 //! across it as long as it asks for the range again before it reads it.
 //!
-//! A merge may read its inputs beside the cache instead (`Hold::beside`,
-//! `Stream`): each chunk decrypted into a buffer of
+//! A merge may read its inputs beside the cache instead (`Stream`,
+//! `StoreCipher::merges_beside_cache`): each chunk decrypted into a buffer of
 //! the merge's own, which the cache neither holds nor gives back, and
 //! which the merge's rests write again. There a range asked for again
 //! after a rest is the same bytes at another address, and what is read
@@ -206,21 +206,6 @@ pub(crate) fn filled_here() -> u64 {
     FILLED.get()
 }
 
-#[cfg(all(test, target_os = "linux"))]
-thread_local! {
-    /// This thread's looks at a cache that it found not full
-    /// (`Pager::pressed`), and of the last of them the budget, what was held
-    /// and what of it could be given back.
-    static NOT_FULL: Cell<(u64, [u64; 3])> = const { Cell::new((0, [0; 3])) };
-}
-
-/// The chunks this thread has read, and its looks at a cache not full with
-/// the last one's bytes (`NOT_FULL`), for the words of a test.
-#[cfg(all(test, target_os = "linux", feature = "cipher"))]
-pub(crate) fn reads_here() -> (u64, (u64, [u64; 3])) {
-    (FILLED.get(), NOT_FULL.get())
-}
-
 /// What this thread has put into the caches (`PUT`), for a test of whose
 /// the chunks read are.
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
@@ -245,6 +230,9 @@ pub(crate) enum Hold {}
 impl Hold {
     pub(crate) fn alone(self) -> Hold {
         match self {}
+    }
+    pub(crate) fn beside(&self) -> bool {
+        match *self {}
     }
     pub(crate) fn idle<T>(&self, _wait: impl FnOnce() -> T) -> T {
         match *self {}
@@ -282,8 +270,6 @@ pub(crate) struct Hold {
     streamed: Arc<AtomicU64>,
     /// `PUT` as it stood at the last rest that waited, or at the taking.
     put: Cell<u64>,
-    /// The bytes of the inputs opened under the hold (`beside`).
-    opened: Cell<u64>,
     /// Whether the hold is one its thread's waits are asked about
     /// (`LENT`); all but an open's are (`alone`).
     #[cfg(debug_assertions)]
@@ -395,20 +381,15 @@ impl Hold {
         self.idled.replace(false)
     }
 
-    /// Whether the holder, a merge, reads its next input, of `bytes`, beside
-    /// the cache: where it is told to (`StoreCipher::merges_beside_cache`),
-    /// and in a cache whose budget is what others leave of a room, wherever
-    /// this input and those opened under the hold before it do not fit what
-    /// the cache has free. Read through such a cache they put out what the
-    /// readers beside are reading and are put out by them, and the merge goes
-    /// at the evictor's rate while the store's pieces, and the commits that
-    /// wait for them, pile up behind it.
-    pub(crate) fn beside(&self, bytes: u64) -> bool {
-        let opened = self.opened.get().saturating_add(bytes);
-        self.opened.set(opened);
-        self.pager.beside.load(Ordering::Relaxed)
-            || self.pager.follow.is_some()
-                && self.pager.could_give().saturating_add(opened) > self.pager.budget()
+    /// Whether the holder, a merge, reads its inputs beside the cache: where
+    /// it is told to (`StoreCipher::merges_beside_cache`), and wherever the
+    /// cache has the least its room leaves it. A merge's inputs read through
+    /// a cache of that size put out what the readers beside it are reading
+    /// and are put out by them, and the merge goes at the evictor's rate
+    /// while the store's pieces, and the commits that wait for them, pile up
+    /// behind it.
+    pub(crate) fn beside(&self) -> bool {
+        self.pager.beside.load(Ordering::Relaxed) || self.pager.floored.load(Ordering::Relaxed)
     }
 
     /// A view of the file whose envelope is `back`, read in order under
@@ -597,8 +578,8 @@ struct Counts {
     kept: AtomicU64,
 }
 
-/// How far under its budget a cache counts as full (`Pager::pressed`), at
-/// the least.
+/// How far under its budget a cache counts as full (`Pager::pressed`): what
+/// a pass of the evictor leaves free.
 #[cfg(feature = "cipher")]
 const FULL: u64 = 1 << 20;
 
@@ -836,9 +817,6 @@ impl NoPager {
     pub(crate) fn budget(&self) -> u64 {
         match *self {}
     }
-    pub(crate) fn mem_files(&self) -> [u64; 3] {
-        match *self {}
-    }
     pub(crate) fn check(&self) -> Result<()> {
         match *self {}
     }
@@ -895,9 +873,8 @@ pub(crate) struct Pager {
     /// The commits waiting for the store's pieces, under the lock the lines
     /// are drawn under.
     hurried: Mutex<u32>,
-    /// A test's: the budget taken for a room's (`press`).
-    #[cfg(all(test, target_os = "linux", feature = "testing"))]
-    pressing: AtomicBool,
+    /// Whether the budget is the least the room leaves a cache.
+    floored: AtomicBool,
     /// A test's hold on the evictor (`hold_evictor`): asked, and taken.
     #[cfg(feature = "testing")]
     hold_evictor: [AtomicBool; 2],
@@ -968,28 +945,10 @@ pub(crate) struct Pager {
     /// Linux.
     tid: AtomicI64,
     counts: Counts,
-    /// What the store's writers have said is coming (`mem_files`).
-    coming: std::sync::OnceLock<Arc<super::vault::Coming>>,
 }
 
 #[cfg(feature = "cipher")]
 impl Pager {
-    /// The store's writers say what is coming to `coming`: once, as the
-    /// store's vault is made.
-    #[cfg(feature = "cipher")]
-    pub(crate) fn hears(&self, coming: Arc<super::vault::Coming>) {
-        let _ = self.coming.set(coming);
-    }
-
-    /// What the store's files hold of the memory now, bytes: the cache's
-    /// pages that can be given back (`could_give`); what the files its
-    /// writers have in hand are to hold, and the part of that still to come.
-    #[cfg(feature = "cipher")]
-    pub(crate) fn mem_files(&self) -> [u64; 3] {
-        let (announced, coming) = self.coming.get().map_or((0, 0), |c| c.sums());
-        [self.could_give(), announced, coming]
-    }
-
     /// A cache that may hold `limit` bytes of plaintext, with its evictor
     /// started.
     #[cfg(feature = "cipher")]
@@ -1044,8 +1003,7 @@ impl Pager {
             swamp: AtomicU64::new(0),
             holders: AtomicU64::new(0),
             hurried: Mutex::new(0),
-            #[cfg(all(test, target_os = "linux", feature = "testing"))]
-            pressing: AtomicBool::new(false),
+            floored: AtomicBool::new(false),
             #[cfg(feature = "testing")]
             hold_evictor: Default::default(),
             follow,
@@ -1079,7 +1037,6 @@ impl Pager {
             pid: std::process::id(),
             forks: super::forked::forks_now(),
             tid: AtomicI64::new(0),
-            coming: std::sync::OnceLock::new(),
             counts: Counts::default(),
         });
         p.set_budget(limit);
@@ -1174,21 +1131,12 @@ impl Pager {
         self.could_give() > self.holders.load(Ordering::Relaxed)
     }
 
-    /// Whether the cache is full and its budget what others leave of a room:
-    /// what is read into it from here puts out what the readers beside are
-    /// reading. Full is within what a pass of the evictor leaves free.
+    /// Whether the cache is full at the least its room leaves it: what is
+    /// read into it from here puts out what the readers beside are reading.
     #[cfg(feature = "cipher")]
     pub(crate) fn pressed(&self) -> bool {
-        let follows = self.follow.is_some();
-        #[cfg(all(test, target_os = "linux", feature = "testing"))]
-        let follows = follows || self.pressing.load(Ordering::Relaxed);
-        let (budget, could) = (self.budget(), self.could_give());
-        let full = follows && could.saturating_add((budget / 16).max(FULL)) >= budget;
-        #[cfg(all(test, target_os = "linux"))]
-        if !full {
-            NOT_FULL.set((NOT_FULL.get().0 + 1, [budget, self.held(), could]));
-        }
-        full
+        self.floored.load(Ordering::Relaxed)
+            && self.could_give().saturating_add(FULL) >= self.budget()
     }
 
     /// A test's: the units a drop asked for and the evictor has not taken.
@@ -1197,10 +1145,10 @@ impl Pager {
         self.dropped.load(Ordering::Acquire)
     }
 
-    /// A test's: the cache full, and its budget a room's, from here on.
+    /// A test's: the cache full at its floor from here on.
     #[cfg(all(test, target_os = "linux", feature = "cipher", feature = "testing"))]
     pub(crate) fn press(&self) {
-        self.pressing.store(true, Ordering::Relaxed);
+        self.floored.store(true, Ordering::Relaxed);
         self.set_budget(0);
     }
 
@@ -1269,6 +1217,7 @@ impl Pager {
                     at.debt += was.saturating_sub(now);
                 }
                 self.set_budget(now);
+                self.floored.store(now <= floor, Ordering::Relaxed);
                 return;
             }
             // The platform said nothing: the budget stands, less what has
@@ -1281,6 +1230,7 @@ impl Pager {
             let (was, now) = (self.budget(), self.budget().saturating_sub(more).max(floor));
             at.debt += was.saturating_sub(now);
             self.set_budget(now);
+            self.floored.store(now <= floor, Ordering::Relaxed);
         }
     }
 
@@ -1312,7 +1262,6 @@ impl Pager {
             rests: Arc::new(AtomicU64::new(0)),
             streamed: Arc::new(AtomicU64::new(0)),
             put: Cell::new(PUT.get()),
-            opened: Cell::new(0),
             #[cfg(debug_assertions)]
             asked: Cell::new(true),
             _thread: std::marker::PhantomData,
@@ -1331,11 +1280,7 @@ impl Pager {
     /// The store's reader table, once the store has one.
     #[cfg(feature = "cipher")]
     pub(crate) fn set_grace(&self, g: Option<Arc<dyn Grace>>) {
-        let mut grace = self.grace.write().unwrap_or_else(|e| e.into_inner());
-        let was = std::mem::replace(&mut *grace, g);
-        drop(grace);
-        // Past the lock: the store may end here (`leave`).
-        drop(was);
+        *self.grace.write().unwrap_or_else(|e| e.into_inner()) = g;
     }
 
     #[cfg(feature = "cipher")]
@@ -1486,12 +1431,12 @@ impl Pager {
     /// The store closed, or a caller's handle dropped: where it is the last
     /// to read through the cache, the evictor is stopped and joined. A
     /// handle that outlives its store reads within the budget as it did.
-    /// The share of the store the evictor was given (`PagerGrace`) goes
-    /// after it is joined: where the store's own has gone before
-    /// (`vault::Held`), the store ends here, on the caller's thread. In a
-    /// child the process forked there is no evictor to stop, and the
-    /// store's locks are as the fork found them: the share stays where it
-    /// is, and the store with it, until the child ends.
+    /// A handle calls it with its share of the store still held, so that the
+    /// evictor, which takes one for a moment (`PagerGrace`), is not the last
+    /// to let go of it. The store's own call comes after its share has gone
+    /// (`vault::Held`), and the evictor may be the last then: it lets go
+    /// before it is joined here. In a child the process forked there is no
+    /// evictor to stop, and its locks are as the fork found them.
     pub(crate) fn leave(&self) {
         if self.users.fetch_sub(1, Ordering::AcqRel) == 1 {
             if self.pid != std::process::id() {
@@ -1706,8 +1651,7 @@ impl Pager {
     ///
     /// Two waiters have a stricter rule before they come here. The writer's
     /// own fill waits a share of what it has worked, over all its commits,
-    /// and not at all where the cache is full of what others leave it
-    /// (`Reader::writer_rest`, `pressed`).
+    /// and not at all beside a cache at its floor (`Reader::writer_rest`).
     /// And a holder a commit waits for waits only past the second line,
     /// which the readers then do not reach (`Pager::hurry`): there it waits
     /// at every rest, for what it put there itself.
@@ -1782,14 +1726,11 @@ impl Pager {
             // Cleared before the look: a fill counted before this is in
             // what the look reads, and one after it tells again (`nudge`).
             clear_told::<true, _>(&p.told);
+            p.follow_room();
             #[cfg(feature = "testing")]
             let held = p.evictor_held();
             #[cfg(not(feature = "testing"))]
             let held = false;
-            // A held one leaves the budget as it stands too.
-            if !held {
-                p.follow_room();
-            }
             let kept = p.counts.kept.load(Ordering::Relaxed);
             let idle = held || !p.pass();
             if p.counts.kept.load(Ordering::Relaxed) != kept {
@@ -2575,11 +2516,6 @@ impl Paged {
         }
         self.pager.nudge();
         Ok(())
-    }
-
-    /// The plaintext's bytes.
-    pub(crate) fn len_of(&self) -> u64 {
-        self.len
     }
 
     pub(crate) fn backed(&self) -> bool {
@@ -3395,11 +3331,6 @@ impl Paging for Paged {
             }
         }
         Some(have as f64 / (b - a + 1) as f64)
-    }
-
-    #[cfg(all(test, target_os = "linux", feature = "cipher"))]
-    fn given_back(&self, off: u64) -> bool {
-        self.state[(off / CHUNK as u64) as usize].load(Ordering::SeqCst) == EMPTY
     }
 }
 
@@ -5359,7 +5290,6 @@ mod tests {
             pager.unwilling.load(Ordering::Relaxed) == len
         });
         assert_eq!(pager.held(), len, "held all the same");
-        assert_eq!(pager.mem_files(), [0; 3], "and nobody's to take");
         assert!(len > pager.swamp.load(Ordering::Relaxed), "the premise");
         assert!(!pager.crowded() && !pager.swamped() && !pager.holders_wait());
         let before = pager.counts();
@@ -6510,90 +6440,6 @@ mod tests {
         }
     }
 
-    /// In a cache whose budget is a room's a merge reads beside it the input
-    /// that does not fit what is free, counted with those opened before it
-    /// under its hold, and so every later one; and through it what fits. The
-    /// cache need not have its least. One of a fixed budget is read through
-    /// whatever its size, and any is read beside where it is told to be.
-    #[test]
-    fn a_merge_reads_beside_a_rooms_cache_what_does_not_fit_it() {
-        let dir = scratch("merge-fits");
-        const MB: u64 = 1 << 20;
-        let bytes = plain(24 << 20, 21);
-        envelope(&dir.join("e"), &bytes, 9);
-        let room = || {
-            Pager::following(Box::new(TestRoom {
-                room: Arc::new(AtomicU64::new(64 * MB)),
-                quiet: Default::default(),
-                claimed: Default::default(),
-            }))
-        };
-        let pager = room();
-        let merge = pager.hold();
-        let asked = [40, 24, 1, 1].map(|mb| merge.beside(mb * MB));
-        assert_eq!(asked, [false, false, true, true], "an empty cache of 64");
-        drop(merge);
-        // What the cache holds is not free; and a merge counts its own.
-        let merge = pager.hold();
-        let p = sparse(&pager, &dir.join("e"), 9);
-        for off in (0..bytes.len()).step_by(CHUNK) {
-            assert!(p.ensure(off as u64, 1));
-        }
-        assert!(pager.held() >= 24 * MB, "premise: {}", pager.held());
-        assert_eq!([30, 20].map(|mb| merge.beside(mb * MB)), [false, true]);
-        assert!(!pager.pressed(), "room for a third yet");
-        drop(merge);
-        let fixed = Pager::new(64 * MB);
-        let merge = fixed.hold();
-        assert!(!merge.beside(200 * MB), "a fixed budget");
-        fixed.merge_beside(true);
-        assert!(merge.beside(0), "told to");
-        drop((merge, p));
-        pager.stop();
-        fixed.stop();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A cache whose budget is a room's is `pressed` once it is within what
-    /// a pass of the evictor leaves free of that budget, a sixteenth, with
-    /// the budget well past the cache's least; one of a fixed budget is not.
-    #[test]
-    fn a_rooms_cache_is_pressed_as_it_fills_and_a_fixed_one_never() {
-        let dir = scratch("pressed");
-        const MB: u64 = 1 << 20;
-        let bytes = plain(32 << 20, 22);
-        envelope(&dir.join("e"), &bytes, 9);
-        for follows in [true, false] {
-            let pager = match follows {
-                true => Pager::following(Box::new(TestRoom {
-                    room: Arc::new(AtomicU64::new(32 * MB)),
-                    quiet: Default::default(),
-                    claimed: Default::default(),
-                })),
-                false => Pager::new(32 * MB),
-            };
-            // Nothing is given back under the hold.
-            let h = pager.hold();
-            let p = sparse(&pager, &dir.join("e"), 9);
-            let fill = |to: u64| {
-                for off in (0..to).step_by(CHUNK) {
-                    assert!(p.ensure(off, 1));
-                }
-                assert!(pager.held() >= to, "premise: {} of {to}", pager.held());
-                assert!(!pager.crowded(), "premise: within the budget");
-            };
-            fill(28 * MB);
-            assert!(!pager.pressed(), "an eighth of it free");
-            fill(61 * MB / 2);
-            let free = 32 * MB - pager.held();
-            assert!(free > FULL && free < 2 * MB, "premise: {free} B free");
-            assert_eq!(pager.pressed(), follows);
-            drop((h, p));
-            pager.stop();
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// A cache that follows its room holds what the room says as the room
     /// moves, with nobody reading: it gives back when the room falls,
     /// holds more when it rises, and between two readings gives way at
@@ -6805,7 +6651,6 @@ mod tests {
         let p = Paged::adopt(&pager, &mem, bytes.len() as u64, "unbacked").unwrap();
         drop(mem);
         assert_eq!(pager.held(), 12 * unit);
-        assert_eq!(pager.mem_files(), [0; 3], "none of it a read's to take");
         pager.release_looks();
         // Four units past the room, none of it the cache's to give back.
         crate::bytes::wait_for("the overshoot kept back", || pager.budget() == 4 * unit);
@@ -6830,8 +6675,6 @@ mod tests {
         });
         crate::bytes::wait_for("the budget at its room", || pager.budget() == 8 * unit);
         assert_eq!(pager.counts().spared, 0);
-        assert!(pager.held() > 0);
-        assert_eq!(pager.mem_files(), [pager.held(), 0, 0]);
         drop(p);
         pager.stop();
         let _ = std::fs::remove_dir_all(&dir);

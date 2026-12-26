@@ -8,8 +8,7 @@
 #
 # The gate's groups run the seeds under 24 of the sets, and of some none (the
 # plain store takes 0..4, the store under a cipher the same, the readers on
-# threads 0..3 or 0..4, the flushes answered early 0..4). This runs range
-# after range of FUZZ_CHUNK seeds, each
+# threads 0..3 or 0..4). This runs range after range of FUZZ_CHUNK seeds, each
 # a process of its own in a TMPDIR of its own under a timeout, until
 # FUZZ_MINUTES have gone, and says which seeds it covered.
 #
@@ -29,9 +28,7 @@
 #
 # A set is the switches of one line of scripts/check.sh's test, stride and
 # onefile groups, or the store under a cipher and the store in one file, each
-# plain and with batches dropped under every sync policy; `early` and
-# `early-vary` are the small stores read behind a flush answered early
-# (`early_range`); and `modes` is every
+# plain and with batches dropped under every sync policy; and `modes` is every
 # other switch and combination the fuzz has (`mode_of`), one a range, by the
 # range's first seed: a run takes as many of them as it has ranges, and the
 # runs after it, which begin at other seeds, the rest. The cargo line is the
@@ -53,15 +50,13 @@ set -eu
 cd "$(dirname "$0")/.."
 
 VARY="ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1"
-SETS="plain early early-vary share rollback stride convert onefile onefile-vary onefile-zpages onefile-rollback cipher cipher-rollback modes"
+SETS="plain share rollback stride convert onefile onefile-vary onefile-zpages onefile-rollback cipher cipher-rollback modes"
 MODES="stride-vary zpages-vary cipher-zpages cipher-small cipher-share share-vary cipher-onefile keycheck onefile-keycheck sparse headsflip census scanevery nopower"
 
 # A set's switches, then its tests after a colon.
 set_of() {
   case "$1" in
     plain)            echo ": fuzz_range concurrent_range" ;;
-    early)            echo ": early_range" ;;
-    early-vary)       echo "ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: early_range" ;;
     share)            echo "ZFUZZ_SHARE=all ZFUZZ_CACHE=all: fuzz_range" ;;
     rollback)         echo "$VARY: fuzz_range" ;;
     stride)           echo "ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1: fuzz_range concurrent_range" ;;
@@ -81,13 +76,13 @@ set_of() {
 mode_of() {
   case "$1" in
     stride-vary)      echo "ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range" ;;
-    zpages-vary)      echo "ZFUZZ_ZPAGES=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range early_range" ;;
+    zpages-vary)      echo "ZFUZZ_ZPAGES=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range" ;;
     cipher-zpages)    echo "ZFUZZ_CIPHER=1 ZFUZZ_ZPAGES=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range concurrent_range" ;;
     cipher-small)     echo "ZFUZZ_CIPHER=1 ZFUZZ_CIPHERCACHE=16384 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range" ;;
     cipher-share)     echo "ZFUZZ_CIPHER=1 ZFUZZ_SHARE=all ZFUZZ_CACHE=all: fuzz_range" ;;
     share-vary)       echo "ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1: fuzz_range" ;;
     cipher-onefile)   echo "ZFUZZ_CIPHER=1 ZFUZZ_ONEFILE=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range concurrent_range" ;;
-    keycheck)         echo "ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range early_range" ;;
+    keycheck)         echo "ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range" ;;
     onefile-keycheck) echo "ZFUZZ_ONEFILE=1 ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range" ;;
     sparse)           echo "ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_SPARSE=1: fuzz_range" ;;
     headsflip)        echo "ZFUZZ_ZPAGES=1 ZFUZZ_HEADSFLIP=1: fuzz_range concurrent_range" ;;
@@ -104,7 +99,7 @@ mode_of() {
 # build without it, and the library as it ships in the test group's others.
 build_of() {
   case "$1" in
-    plain | early | early-vary | share | rollback) echo "" ;;
+    plain | share | rollback) echo "" ;;
     *) echo "--features cipher" ;;
   esac
 }

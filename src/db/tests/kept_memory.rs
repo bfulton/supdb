@@ -597,30 +597,23 @@ pub(super) fn ends_beside_a_list(db: &mut Db, sealed: &[u8], looks: bool) {
     assert_eq!(values(db, sealed).len(), 1);
     assert_eq!(db.r.zwin.get().hops, [1, 0], "premise: counted");
     assert_eq!(db.r.attn_open.get() & ATTN_COUNTING, 0, "the writer's");
-    // A cursor's, whose stamps are its pages' alone (`zcensus_lapse`): by
-    // either end a read has, one beside it is counted by no window and
-    // begins no count, and leaves the cursor's as they were.
+    // A cursor's, which the reads beside it are part of: by either end a
+    // read has, none of them ends its count.
     let counted = || rd.zwin.get().hops.iter().sum::<u32>();
     let before = counted();
     let mut c = rd.cursor(b"", usize::MAX);
     c.next_value().unwrap().expect("a value");
     assert_eq!(counted(), before + 1, "premise: the cursor counted");
     assert_eq!(rd.count(sealed).unwrap(), 1);
-    let stands = |what: &str| {
-        assert_eq!(counted(), before + 1, "{what}");
-        assert_eq!(rd.attn_open.get() & ATTN_COUNTING, 0, "{what}");
-    };
-    stands("after a count");
+    assert_ne!(rd.attn_open.get() & ATTN_COUNTING, 0, "after a count");
     assert_eq!(values(&rd, sealed).len(), 1);
-    stands("after a read");
+    assert_ne!(rd.attn_open.get() & ATTN_COUNTING, 0, "after a read");
     assert!(rd.scan(b"", 2, |_, _| {}).unwrap() > 0);
-    stands("after a scan");
+    assert_ne!(rd.attn_open.get() & ATTN_COUNTING, 0, "after a scan");
     let mut other = rd.cursor(b"", usize::MAX);
     other.next_value().unwrap().expect("a value");
     drop(other);
-    stands("after a cursor");
-    c.next_value().unwrap().expect("another");
-    stands("after its next value");
+    assert_ne!(rd.attn_open.get() & ATTN_COUNTING, 0, "after a cursor");
     drop(c);
     assert_eq!(rd.attn_open.get() & ATTN_COUNTING, 0, "the cursor's end");
     db.shared.zgate.store(zselect::GATE_RAW);

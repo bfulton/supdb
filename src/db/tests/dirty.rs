@@ -19,23 +19,6 @@ pub(super) enum At {
     /// A read under `Isolation::Dirty` between the write log's length and
     /// the write it names (`MemTable::written_at`).
     LogRead,
-    /// The writer with a dropped batch's key put back in the live table and
-    /// not yet logged again (`MemTable::unlink_staged`).
-    HeadBack,
-    /// A count between a key's head and what the entry keeps of its chain
-    /// (`MemTable::count_kept`).
-    CountHead,
-    /// The same count between what it read and its look at the head again.
-    CountRead,
-    /// The writer with a write at its key's head, the entry's count and mark
-    /// still those of the write before it (`MemTable::write`, `put_with`).
-    HeadStored,
-    /// The writer with the write's count stored too, and not its log entry
-    /// (`MemTable::write`).
-    Counted,
-    /// The writer with a commit's batch lent to the upkeep and not yet
-    /// synced (`Db::commit`).
-    BeforeSync,
 }
 
 type Look = (At, Box<dyn FnOnce()>);
@@ -55,7 +38,7 @@ pub(super) fn look(at: At) {
     }
 }
 
-pub(super) fn set_look(at: At, look: impl FnOnce() + 'static) {
+fn set_look(at: At, look: impl FnOnce() + 'static) {
     LOOK.with(|l| *l.borrow_mut() = Some((at, Box::new(look))));
 }
 
@@ -310,242 +293,6 @@ fn a_dirty_read_does_not_wait_for_a_writer_that_panicked() {
     assert_eq!(got, [b"committed".to_vec()]);
     reader.join().unwrap();
     db.crash();
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// A read under `Isolation::Dirty` begun while the writer drops a batch from
-/// the table where it lies answers every key with what was committed, of a
-/// handle whose own blocks hold the batch too: at each key put back, where the
-/// log's last entry names a key whose newest chunk is older than other keys'
-/// committed ones, or one that holds none.
-#[test]
-fn a_dirty_read_begun_while_a_batch_is_dropped_reads_every_committed_key() {
-    let keys = [&b"a"[..], b"b", b"c", b"d", b"new"];
-    for (last, read) in keys.iter().flat_map(|&k| [(k, false), (k, true)]) {
-        let name = String::from_utf8_lossy(last).into_owned();
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-dirty-drop-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let opts = Options {
-            direct_ingest: false,
-            ..Options::default()
-        };
-        let mut db = Db::create(&dir, opts).unwrap();
-        // One key's committed value in a segment, the others' in the table.
-        db.append(b"d", b"old");
-        db.commit().unwrap();
-        db.flush().unwrap();
-        for k in &keys[..3] {
-            db.append(k, b"old");
-        }
-        // Enough beside them that the batch is not weighed over it.
-        db.append(b"zz", &[b'v'; 4000]);
-        db.commit().unwrap();
-        let dirty = db.reader().unwrap();
-        dirty.set_isolation(Isolation::Dirty);
-        for k in keys.iter().filter(|&&k| k != last).chain([&last]) {
-            db.put(k, b"staged");
-        }
-        if read {
-            // The handle's own blocks and snapshot hold the batch.
-            let mut n = 0;
-            for _ in 0..3 {
-                dirty
-                    .scan(b"", usize::MAX, |_, v| n += usize::from(v == b"staged"))
-                    .unwrap();
-            }
-            assert_eq!(n, 15, "premise: the batch read by the handle");
-        }
-        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
-        fn again(dirty: Reader, seen: std::rc::Rc<std::cell::Cell<u32>>) {
-            set_look(At::HeadBack, move || {
-                seen.set(seen.get() + 1);
-                let mut scan = Vec::new();
-                dirty
-                    .scan(b"", usize::MAX, |k, v| {
-                        scan.push((k.to_vec(), v.to_vec()));
-                    })
-                    .unwrap();
-                for k in [&b"a"[..], b"b", b"c", b"d", b"new"] {
-                    let mut point = Vec::new();
-                    dirty.read_all(k, |v| point.push(v.to_vec())).unwrap();
-                    let scan: Vec<_> = scan
-                        .iter()
-                        .filter(|(at, _)| at == k)
-                        .map(|(_, v)| v.clone())
-                        .collect();
-                    let n = dirty.count(k).unwrap();
-                    // Each read by itself: the next may begin a key later.
-                    assert_eq!(n, u64::from(k != b"new"), "{k:?} counted");
-                    for got in [&point, &scan] {
-                        let sound = match got.as_slice() {
-                            [v] => v == b"old" && k != b"new",
-                            [] => k == b"new",
-                            _ => false,
-                        };
-                        assert!(sound, "{k:?}: {got:?}");
-                    }
-                }
-                again(dirty, seen);
-            });
-        }
-        again(dirty, seen.clone());
-        db.rollback().unwrap();
-        LOOK.with(|l| l.borrow_mut().take());
-        assert_eq!(seen.get(), 5, "premise: a look at each key put back");
-        assert_eq!(db.seal_waits().tables_remade, 0, "premise: where it lies");
-        drop(db);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
-
-/// A read under `Isolation::Dirty` begun before a rollback keeps the batch
-/// it dropped to its end, of a hashed table too: the table is made again,
-/// and the batch is not taken out of the one the read walks. With no such
-/// read in progress the next is taken out where it lies, though the handle
-/// stands, or one reads commits.
-#[test]
-fn a_dirty_read_keeps_the_batch_a_rollback_drops() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-dirty-kept-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let opts = Options {
-        direct_ingest: false,
-        ..Options::default()
-    };
-    let mut db = Db::create(&dir, opts).unwrap();
-    let committed: Vec<_> = (0..40u8)
-        .map(|i| (vec![b'k', i], vec![b'v'; 100]))
-        .collect();
-    for (k, v) in &committed {
-        db.put(k, v);
-    }
-    db.commit().unwrap();
-    let h = db.reader().unwrap();
-    let staged = |db: &mut Db| {
-        db.put(&[b'k', 7], b"staged");
-        db.put(b"new", b"staged");
-        db.delete(&[b'k', 9]);
-    };
-    let whole = |r: &Reader| {
-        let mut got = Vec::new();
-        r.scan(b"", usize::MAX, |k, v| got.push((k.to_vec(), v.to_vec())))
-            .unwrap();
-        got
-    };
-    staged(&mut db);
-    h.set_isolation(Isolation::Dirty);
-    let batch = whole(&h);
-    assert_eq!(batch.len(), 40, "premise: one put more and one deleted");
-    // Inside a scan's callback, and then beside a cursor.
-    let mut first = true;
-    let mut seen = Vec::new();
-    h.scan(b"", usize::MAX, |k, v| {
-        if std::mem::take(&mut first) {
-            db.rollback().unwrap();
-            db.put(b"after", b"it");
-            assert_eq!(whole(&h), batch, "a scan inside it");
-            assert_eq!(h.count(b"new").unwrap(), 1);
-            assert_eq!(h.count(&[b'k', 9]).unwrap(), 0);
-        }
-        seen.push((k.to_vec(), v.to_vec()));
-    })
-    .unwrap();
-    assert_eq!(seen, batch, "the scan's own walk");
-    assert_eq!(db.seal_waits().tables_remade, 1);
-    db.rollback().unwrap();
-    assert_eq!(whole(&h), committed, "one begun after");
-
-    staged(&mut db);
-    let c = h.cursor(b"", usize::MAX);
-    let was = db.seal_waits().tables_remade;
-    db.rollback().unwrap();
-    assert_eq!(whole(&h), batch, "beside its cursor");
-    drop(c);
-    assert_eq!(db.seal_waits().tables_remade, was + 1);
-
-    // A handle that began under a commit, and moved inside its read.
-    staged(&mut db);
-    h.set_isolation(Isolation::Latest);
-    let mut n = 0;
-    h.scan(b"", usize::MAX, |k, v| {
-        if n == 0 {
-            h.set_isolation(Isolation::Dirty);
-            assert_eq!(whole(&h), batch, "premise: moved");
-            db.rollback().unwrap();
-            assert_eq!(whole(&h), batch, "moved inside a read");
-        }
-        assert_eq!((k, v), (&committed[n].0[..], &committed[n].1[..]));
-        n += 1;
-    })
-    .unwrap();
-    assert_eq!(n, 40);
-    let was = db.seal_waits().tables_remade;
-
-    // A later epoch than any the batch was read at.
-    db.flush().unwrap();
-    db.settle().unwrap();
-    for (k, v) in &committed {
-        db.put(k, v);
-    }
-    db.commit().unwrap();
-    h.set_isolation(Isolation::Latest);
-    staged(&mut db);
-    let c = h.cursor(b"", usize::MAX);
-    db.rollback().unwrap();
-    assert_eq!(whole(&h), committed);
-    drop(c);
-    assert_eq!(db.seal_waits().tables_remade, was, "where it lies");
-    drop(h);
-    drop(db);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// A batch a Dirty read holds, dropped where the copy without it is refused
-/// its blocks: it is not taken from under the read, and the failure is kept
-/// and said.
-#[test]
-fn a_batch_a_dirty_read_holds_is_kept_with_the_failure_where_no_copy_is_to_be_had() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-dirty-lost-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let opts = Options {
-        direct_ingest: false,
-        ..Options::default()
-    };
-    let mut db = Db::create(&dir, opts).unwrap();
-    db.put(b"a", b"old");
-    db.commit().unwrap();
-    let h = db.reader().unwrap();
-    let dirty = db.reader().unwrap();
-    dirty.set_isolation(Isolation::Dirty);
-    db.put(b"a", b"staged");
-    db.put(b"b", b"staged");
-    let whole = |r: &Reader| {
-        let mut got = Vec::new();
-        r.scan(b"", usize::MAX, |k, v| got.push((k.to_vec(), v.to_vec())))
-            .unwrap();
-        got
-    };
-    let old = vec![(b"a".to_vec(), b"old".to_vec())];
-    let c = dirty.cursor(b"", usize::MAX);
-    let batch = whole(&dirty);
-    assert_eq!(batch.len(), 2, "premise");
-    db.refuse_blocks(BlockSite::Any, 0, u64::MAX);
-    let e = db.rollback().unwrap_err().to_string();
-    db.refuse_blocks(BlockSite::Any, 0, 0);
-    assert!(e.contains("refused"), "{e}");
-    assert_eq!(whole(&dirty), batch, "the read keeps it");
-    drop(c);
-    assert_eq!(whole(&h), old, "a handle reads the commit");
-    assert_eq!(whole(&db), old, "and the writer");
-    db.put(b"c", b"after");
-    let kept = db.commit().unwrap_err().to_string();
-    assert!(kept.contains("refused"), "{kept}");
-    drop((h, dirty, db));
-    let db = Db::open(&dir, Options::default()).unwrap();
-    assert_eq!(whole(&db), old, "and a reopen");
-    drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -906,8 +653,6 @@ fn cut_to_nothing(deleted: bool) {
     let mut got = Vec::new();
     r.read_all(&run_key(4), |v| got.push(v.to_vec())).unwrap();
     assert_eq!(got, [run_value(4)], "a read");
-    let newest = r.holds_newest(&run_key(4), Some(&run_value(4)));
-    assert!(newest.unwrap(), "its newest value");
     assert_eq!(r.scan(b"", usize::MAX, |_, _| {}).unwrap(), 5, "a scan");
     drop(c);
     db.hold_seal_landing(false);

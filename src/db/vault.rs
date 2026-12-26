@@ -369,17 +369,17 @@ pub struct StoreCipher {
     expect: Option<Arc<CipherMark>>,
     beside: bool,
     drops_keep: bool,
-    room: Option<StoreRoom>,
+    room: Option<Arc<RoomFn>>,
+    /// The room of a store whose memory its caller stated
+    /// (`Options::stated_room`), which the cache is sized by in the
+    /// platform's place (`within`).
+    stated: Option<u64>,
 }
 
 /// A room handed to a store in place of the platform's
 /// (`StoreCipher::cache_room`): what its plaintext may hold, given what it
 /// holds.
 type RoomFn = dyn Fn(u64) -> Option<u64> + Send + Sync;
-
-/// A store's own room, after the least its cache is given of it whatever is
-/// coming and whatever it lately held past its budget.
-type StoreRoom = (u64, Arc<RoomFn>);
 
 impl StoreCipher {
     /// A store's cipher from what wraps its key under the caller's -- a
@@ -407,7 +407,16 @@ impl StoreCipher {
             beside: false,
             drops_keep: false,
             room: None,
+            stated: None,
         }
+    }
+
+    /// The cipher of a store whose stated memory leaves it this room
+    /// (`Options::stated_room`), or whose memory is not stated.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn within(mut self, stated: Option<u64>) -> StoreCipher {
+        self.stated = stated;
+        self
     }
 
     /// The plaintext of its files the store may hold in memory, in bytes:
@@ -420,9 +429,9 @@ impl StoreCipher {
     /// group's limit or the machine's) less what the process itself
     /// holds, less a margin, read again as the store runs, shared between
     /// the stores of the process that follow it, and sixty-four mebibytes
-    /// at least; or, where the caller states the memory
-    /// (`Options::memory_budget`), what that leaves beside the store's
-    /// tables and its block cache's share. Plaintext the store holds is memory the kernel cannot
+    /// at least; or, where the store's memory is stated
+    /// (`Options::memory_budget`), that less a margin, whatever the
+    /// process holds. Plaintext the store holds is memory the kernel cannot
     /// take back, where a store in the clear's page cache gives way to
     /// whatever the process allocates, so the store gives way itself: its
     /// cache shrinks as the process grows and grows as it shrinks. A size
@@ -461,36 +470,20 @@ impl StoreCipher {
         mut self,
         room: impl Fn(u64) -> Option<u64> + Send + Sync + 'static,
     ) -> StoreCipher {
-        self.room = Some((0, Arc::new(room)));
-        self
-    }
-
-    /// The cipher of a store whose caller states its memory
-    /// (`Options::memory_budget`), `room` the least of it the cache is given
-    /// and what the statement leaves a cache that holds so many bytes as
-    /// the store stands: the cache's room where neither a size nor a room
-    /// is set, and the platform is not read for it.
-    #[cfg(feature = "cipher")]
-    pub(crate) fn within(
-        mut self,
-        room: Option<(u64, impl Fn(u64) -> u64 + Send + Sync + 'static)>,
-    ) -> StoreCipher {
-        if let (Some((least, room)), None, None) = (room, self.cache, &self.room) {
-            self.room = Some((least, Arc::new(move |held| Some(room(held)))));
-        }
+        self.room = Some(Arc::new(room));
         self
     }
 
     /// Whether a merge reads its inputs beside the store's cache: each
     /// chunk decrypted into a buffer of the merge's own, which its rests
     /// write again, a chunk the cache holds copied from it, and nothing of
-    /// the inputs put into the cache or given back from it. Whatever this
-    /// says, a merge does so for the inputs that do not fit a cache whose
-    /// budget is what others leave of a room (`pager::Hold::beside`). As
-    /// shipped, off elsewhere: priced against the shape that reads them
-    /// through the cache it read the pass after a full rewrite better and the
-    /// passes after the load worse, the cache coming out of the load holding
-    /// the merges' outputs where it had held their inputs (`ROADMAP.md`).
+    /// the inputs put into the cache or given back from it. A merge does so
+    /// whatever this says where the cache has the least its room leaves it
+    /// (`pager::Hold::beside`). As shipped, off elsewhere: priced against
+    /// the shape that reads them through the cache it read the pass after a
+    /// full rewrite better and the passes after the load worse, the cache
+    /// coming out of the load holding the merges' outputs where it had held
+    /// their inputs (`ROADMAP.md`).
     #[doc(hidden)]
     pub fn merges_beside_cache(mut self, on: bool) -> StoreCipher {
         self.beside = on;
@@ -561,6 +554,7 @@ impl Clone for StoreCipher {
             beside: self.beside,
             drops_keep: self.drops_keep,
             room: self.room.clone(),
+            stated: self.stated,
         }
     }
 }
@@ -1877,9 +1871,6 @@ impl Vault {
     pub(crate) fn sweep_due(&self) -> bool {
         match *self {}
     }
-    pub(crate) fn name_alone(&self, _name: &str, _kept: &dyn Fn(&str) -> bool) -> bool {
-        match *self {}
-    }
     pub(crate) fn unmapped(&self, _mem: &Arc<Descriptor>) {
         match *self {}
     }
@@ -1999,36 +1990,41 @@ impl Coming {
     /// last writer's handle from here.
     #[cfg(feature = "cipher")]
     fn bytes(&self) -> u64 {
-        self.sums().1
-    }
-
-    /// What the files still in a writer's hands are to hold, and the part
-    /// of it still to come (`bytes`).
-    pub(crate) fn sums(&self) -> (u64, u64) {
         let mut c = lock(&self.files);
         c.retain(|(f, _)| f.strong_count() > 0);
         c.iter()
             .filter_map(|(f, want)| {
                 let len = f.upgrade()?.metadata().ok()?.len();
-                Some((len.max(*want), want.saturating_sub(len)))
+                Some(want.saturating_sub(len))
             })
-            .fold((0, 0), |(a, c), (all, left)| (a + all, c + left))
+            .sum()
     }
 }
 
-/// The room a store's cache follows where its cipher names no size: the
-/// platform's, or in its place the one a caller's statement leaves
-/// (`StoreCipher::within`) or a test handed it (`StoreCipher::cache_room`),
+/// The room a store's cache follows where its cipher names no size (`Of`),
 /// less what the store's writers have said is coming (`Coming`).
 #[cfg(feature = "cipher")]
-struct PlatformRoom(Option<StoreRoom>, Arc<Coming>);
+struct PlatformRoom(Of, Arc<Coming>);
+
+/// What a store's room is read from.
+#[cfg(feature = "cipher")]
+enum Of {
+    /// The platform.
+    Platform,
+    /// The memory its caller stated (`Options::stated_room`): this
+    /// store's alone, and nothing the process holds is charged to it.
+    Stated(u64),
+    /// What a test handed it (`StoreCipher::cache_room`).
+    Test(Arc<RoomFn>),
+}
 
 #[cfg(feature = "cipher")]
 impl super::pager::Room for PlatformRoom {
     fn read(&self, held: u64) -> Option<u64> {
         let room = match &self.0 {
-            Some((_, room)) => room(held)?,
-            None => PlatformRoom::platform(held)?,
+            Of::Test(room) => room(held)?,
+            Of::Stated(room) => *room,
+            Of::Platform => PlatformRoom::platform(held)?,
         };
         // Less what this store's own writers have said is coming: each
         // store's off its own share.
@@ -2036,21 +2032,22 @@ impl super::pager::Room for PlatformRoom {
     }
     fn floor(&self) -> u64 {
         match &self.0 {
-            Some((least, _)) => *least,
-            None => ROOM_FLOOR,
+            Of::Test(_) => 0,
+            Of::Stated(room) => ROOM_FLOOR.min(*room),
+            Of::Platform => ROOM_FLOOR,
         }
     }
     /// What the cache gives way to at once: this store's announcements,
     /// and beside the platform's room the buffers the process has mapped
     /// -- none of those with a room stated or a test's, since they are every
     /// store's in the process, and beside a room that is one store's alone
-    /// they took its budget to nothing whenever another store mapped a
+    /// they took its budget to nothing whenever another test mapped a
     /// table.
     fn claimed(&self) -> u64 {
         let said = self.1.said.load(Ordering::Relaxed);
         match &self.0 {
-            Some(_) => said,
-            None => super::zfile::buffers_mapped().saturating_add(said),
+            Of::Test(_) | Of::Stated(_) => said,
+            Of::Platform => super::zfile::buffers_mapped().saturating_add(said),
         }
     }
 }
@@ -2915,17 +2912,20 @@ impl Vault {
             files: Mutex::new(Table::default()),
             persisting: Mutex::new(()),
             mapped: Mutex::new(Vec::new()),
-            follows: cipher.cache.is_none() && cipher.room.is_none(),
+            follows: cipher.cache.is_none() && cipher.room.is_none() && cipher.stated.is_none(),
             pager: {
                 let pager = match cipher.cache {
                     Some(bytes) => Pager::new(bytes),
                     None => Pager::following(Box::new(PlatformRoom(
-                        cipher.room.clone(),
+                        match (&cipher.room, cipher.stated) {
+                            (Some(room), _) => Of::Test(room.clone()),
+                            (None, Some(bytes)) => Of::Stated(bytes),
+                            (None, None) => Of::Platform,
+                        },
                         coming.clone(),
                     ))),
                 };
                 pager.started()?;
-                pager.hears(coming.clone());
                 pager.merge_beside(cipher.beside);
                 pager.drops_keep(cipher.drops_keep);
                 pager
@@ -3384,9 +3384,8 @@ impl Vault {
     }
 
     /// A view of the file beside the cache, read in order under `hold`
-    /// (`pager::Stream`), where the file has its envelope and the hold is to
-    /// read it so (`pager::Hold::beside`); `None` where it is read through
-    /// the cache.
+    /// (`pager::Stream`), where the file has its envelope; `None` where it
+    /// has not, and is read through the cache.
     fn stream_of(&self, name: &str, hold: &pager::Hold) -> Result<Option<Arc<pager::Stream>>> {
         let (disk, cached) = {
             let files = self.files();
@@ -3400,13 +3399,6 @@ impl Vault {
                 (Some(d), _, page) => (d.clone(), page.clone()),
             }
         };
-        let len = match &cached {
-            Some(p) => p.len_of(),
-            None => self.back_of(&disk)?.plain_len(),
-        };
-        if !hold.beside(len) {
-            return Ok(None);
-        }
         Ok(Some(hold.stream(
             self.back_of(&disk)?,
             cached,
@@ -4469,20 +4461,6 @@ impl Vault {
         self.sweep_as(true).map_or(true, |n| n > 0)
     }
 
-    /// Whether `name` goes from the table with no file under it: it has none,
-    /// or one that a name `kept` answers for is over too, as the name a
-    /// promotion replaced and the one it gave are.
-    pub(crate) fn name_alone(&self, name: &str, kept: &dyn Fn(&str) -> bool) -> bool {
-        let files = self.files();
-        let disk = files.get(name).and_then(|e| e.disk.as_ref());
-        if disk.is_some_and(|d| files.over(d).iter().any(|n| kept(n))) {
-            return true;
-        }
-        drop(files);
-        self.len(name)
-            .is_err_and(|e| e.kind() == ErrorKind::NotFound)
-    }
-
     /// `sweep`, or with `dry` the count of what it would remove.
     fn sweep_as(&self, dry: bool) -> Result<usize> {
         let gone = |p: &Path| {
@@ -4670,21 +4648,6 @@ impl Vault {
             rest = &rest[at + wlen..];
         }
         Ok((manifest.to_vec(), files, log))
-    }
-
-    /// A test's: the sealed `slot` with what it seals changed by `f`, sealed
-    /// again.
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn resealed(&self, slot: &[u8], f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
-        let seq = u64::from_le_bytes(slot[9..17].try_into().unwrap());
-        let body = self.unseal_store(&slot_aad(seq), &slot[SLOT_HEAD..]);
-        let mut body = body.unwrap().expect("a slot of the store's");
-        f(&mut body.0);
-        let sealed = self.seal_store(&slot_aad(seq), &body.0).unwrap();
-        let mut out = slot[..SLOT_HEAD].to_vec();
-        out[SLOT_HEAD - 4..].copy_from_slice(&(sealed.len() as u32).to_le_bytes());
-        out.extend_from_slice(&sealed);
-        out
     }
 
     // -- the log -------------------------------------------------------
@@ -5423,20 +5386,13 @@ impl LogCipher {
     /// Whether the file's records, walked from its first at `head`, reach
     /// `at`: asked where the record that ends there is not the one a slot's
     /// place names, to tell a tear from a file whose records run on by
-    /// another history. And what they open to, behind `header`.
+    /// another history.
     #[cold]
     #[inline(never)]
-    pub(crate) fn reaches(
-        &self,
-        file: &LogStream<'_>,
-        head: usize,
-        at: usize,
-        header: &[u8],
-    ) -> (bool, PlainBuf) {
-        let mut plain = PlainBuf::with(header, header.len() + file.len());
+    pub(crate) fn reaches(&self, file: &LogStream<'_>, head: usize, at: usize) -> bool {
+        let mut plain = PlainBuf::with(&[], file.len());
         let after = self.link.unwrap_or(NO_LINK);
-        let stop = self.open_records(file, head, after, &mut plain).stop;
-        (stop >= at, plain)
+        self.open_records(file, head, after, &mut plain).stop >= at
     }
 
     /// Past the record `o` ended at, the first record of this file's
@@ -5823,7 +5779,9 @@ impl Plain<'_> {
     #[inline]
     pub(crate) fn sync_data(&self) -> Result<()> {
         door_sync(self.0);
-        os_sync_data(self.0).map_err(|e| said_of(sync_failed(e), "syncing", self.0))
+        self.0
+            .sync_data()
+            .map_err(|e| said_of(sync_failed(e), "syncing", self.0))
     }
 
     /// `sync_data` of the file at `path`, whose first `covers` bytes were
@@ -5836,7 +5794,9 @@ impl Plain<'_> {
     #[inline]
     pub(crate) fn sync_data_at(&self, path: &Path, covers: u64) -> Result<()> {
         door_sync(self.0);
-        os_sync_data(self.0).map_err(|e| said(sync_failed(e), "syncing", path))?;
+        self.0
+            .sync_data()
+            .map_err(|e| said(sync_failed(e), "syncing", path))?;
         if tracing() {
             note_synced(path, covers);
         }
@@ -5846,10 +5806,6 @@ impl Plain<'_> {
     /// `File::start_writeback`.
     #[inline]
     pub(crate) fn start_writeback(&self, at: u64, len: u64) {
-        #[cfg(all(test, target_os = "linux"))]
-        if unsynced(self.0) {
-            return;
-        }
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -6000,7 +5956,7 @@ impl File {
             Kept::Ext(_) => door_waits("syncs a file"),
         }
         match self.kept() {
-            Kept::Os(f) => os_sync_data(f).map_err(sync_failed),
+            Kept::Os(f) => f.sync_data().map_err(sync_failed),
             Kept::Ext(x) => x.sync().map_err(sync_failed),
         }
         .map_err(|e| self.said(e, "syncing"))
@@ -6028,7 +5984,7 @@ impl File {
             Kept::Ext(_) => door_waits("syncs a file"),
         }
         match self.kept() {
-            Kept::Os(f) => os_sync_all(f).map_err(sync_failed),
+            Kept::Os(f) => f.sync_all().map_err(sync_failed),
             Kept::Ext(x) => x.sync().map_err(sync_failed),
         }
         .map_err(|e| self.said(e, "syncing"))
@@ -6181,10 +6137,6 @@ impl File {
     #[inline]
     pub(crate) fn sync_range(&self, at: u64, len: u64, flags: libc::c_uint) -> libc::c_int {
         door("syncs a file");
-        #[cfg(test)]
-        if matches!(self.kept(), Kept::Os(f) if unsynced(f)) {
-            return 0;
-        }
         let Some((fd, at, len)) = self.fd_range(at, len) else {
             return 0;
         };
@@ -6940,54 +6892,6 @@ pub(super) fn door(_what: &'static str) {
 pub(crate) fn door_waits(what: &'static str) {
     door(what);
     super::pager::holds_nothing(what);
-}
-
-/// `File::sync_data`, past the door.
-#[inline(always)]
-fn os_sync_data(f: &OsFile) -> Result<()> {
-    #[cfg(all(test, target_os = "linux"))]
-    if unsynced(f) {
-        return Ok(());
-    }
-    f.sync_data()
-}
-
-/// `File::sync_all`, past the door.
-#[inline(always)]
-fn os_sync_all(f: &OsFile) -> Result<()> {
-    #[cfg(all(test, target_os = "linux"))]
-    if unsynced(f) {
-        return Ok(());
-    }
-    f.sync_all()
-}
-
-/// The directories whose files and names no test looks for on the device
-/// (`leave_unsynced`).
-#[cfg(all(test, target_os = "linux"))]
-static UNSYNCED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-#[cfg(all(test, target_os = "linux"))]
-static UNSYNCED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// A test's, of the store it is to make in `dir`: every sync there answers
-/// `Ok` and asks the device for nothing. For a test that counts what a read
-/// or a merge does, over a store of many small files; never for one of what
-/// a crash leaves.
-#[cfg(test)]
-pub(crate) fn leave_unsynced(dir: &Path) {
-    #[cfg(target_os = "linux")]
-    {
-        lock(&UNSYNCED).push(dir.to_path_buf());
-        UNSYNCED_ANY.store(true, Ordering::Release);
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = dir;
-}
-
-#[cfg(all(test, target_os = "linux"))]
-fn unsynced(f: &OsFile) -> bool {
-    UNSYNCED_ANY.load(Ordering::Acquire)
-        && path_of(f).is_some_and(|p| lock(&UNSYNCED).iter().any(|d| p.starts_with(d)))
 }
 
 /// `door` before `_f` is synced: a wait on the device where the file has a
@@ -8152,22 +8056,6 @@ fn link(from: &Path, to: &Path) -> Result<()> {
     }
 }
 
-/// The file at `from` taken out of service: renamed to `dead`, for its
-/// caller to unlink later, and true; or removed now, and false, where the
-/// rename fails or the store is under a cipher. A form file's envelope is
-/// found there by its segment's (`Vault::companion`), so one kept under
-/// another name would be taken back into service, and the unlink of that
-/// name could fall on the envelope of the file built in its place.
-pub(crate) fn put_aside(from: impl AsRef<Path>, dead: &Path) -> bool {
-    let from = from.as_ref();
-    if under(from.parent().unwrap_or(from)).is_none() && rename(from, dead).is_ok() {
-        return true;
-    }
-    let _ = remove_file(from);
-    false
-}
-
-/// `std::fs::remove_file`.
 /// `std::fs::remove_file`. The file's guard goes first, and is looked for
 /// again once the file has gone: one made in between was made of a file
 /// that stood, and names it still. The kernel orders the link before the
@@ -8480,8 +8368,9 @@ pub(crate) fn sync_dir_alone(dir: impl AsRef<Path>) -> Result<()> {
     door_waits("syncs a directory");
     let dir = dir.as_ref();
     let at = under(dir).map_or(dir.to_path_buf(), |v| v.real().to_path_buf());
-    let d = named(OsFile::open(&at), "opening", &at)?;
-    os_sync_all(&d).map_err(|e| said(dir_sync_failed(e), "syncing", &at))?;
+    named(OsFile::open(&at), "opening", &at)?
+        .sync_all()
+        .map_err(|e| said(dir_sync_failed(e), "syncing", &at))?;
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
         io_trace("sync_dir", dir);
     }
@@ -8592,7 +8481,9 @@ impl HeldDir {
                 .sync_seamed(seams)
                 .map_err(|e| said(sync_failed(e), "syncing", &self.dir));
         }
-        os_sync_all(&self.os).map_err(|e| said(dir_sync_failed(e), "syncing", &self.dir))
+        self.os
+            .sync_all()
+            .map_err(|e| said(dir_sync_failed(e), "syncing", &self.dir))
     }
 
     /// A test's: this party's `sync` of the directory failed in a real
@@ -9343,29 +9234,6 @@ fn map_at(path: &Path) -> Result<MmapBytes> {
             None => MmapBytes::open_store(path),
         },
     }
-}
-
-/// `map`, the file's bytes lent from a copy of them in memory until it is
-/// said to be synced (`MmapBytes::open_store_copied`): a plain store's file
-/// alone, and `map` of any other. Out of line, for the one landing that
-/// publishes ahead of a sync.
-#[cold]
-#[inline(never)]
-pub(crate) fn map_copied(path: &Path) -> Result<MmapBytes> {
-    match behind(path) {
-        Behind::Fitted(p) => round(&p, map_copied),
-        Behind::Plain => {
-            door("maps a file");
-            named(MmapBytes::open_store_copied(path), "mapping", path)
-        }
-        _ => map(path),
-    }
-}
-
-/// Whether `map_copied` lends `path` from memory: a file of a directory's
-/// own, in the clear.
-pub(crate) fn lends_copied(path: &Path) -> bool {
-    matches!(behind(path), Behind::Plain | Behind::Fitted(_))
 }
 
 /// A file of the store in `dir` read once and in order under `hold`, beside
@@ -10660,25 +10528,6 @@ pub(crate) mod tests {
         assert_eq!(forms(&real), 0);
     }
 
-    /// A stated memory's room carries the least of it the cache is given,
-    /// which stands whatever is coming; a size or a room of the caller's
-    /// own is left as it was.
-    #[test]
-    #[cfg(feature = "cipher")]
-    fn a_stated_room_keeps_its_least() {
-        use super::super::pager::Room;
-        let stated = || Some((3 << 20, |held: u64| held + 1));
-        let coming = Arc::new(Coming::default());
-        let mem = Arc::new(Descriptor::new(memfile().unwrap()));
-        coming.expect(&mem, 1 << 30);
-        let own = cipher(7).within(stated()).room;
-        let room = PlatformRoom(own, coming);
-        assert_eq!((room.read(8), room.floor()), (Some(0), 3 << 20));
-        assert!(cipher(7).cache_bytes(1).within(stated()).room.is_none());
-        let given = cipher(7).cache_room(|_| None).within(stated()).room;
-        assert_eq!(given.map(|(least, _)| least), Some(0));
-    }
-
     /// An ordered index composed again for a segment that has its envelope,
     /// as an open under `KeyCheck::AtFirstRead` does, leaves the view the
     /// segment keeps of the one before reading what it read: the second
@@ -10731,9 +10580,8 @@ pub(crate) mod tests {
         use super::super::pager::Room;
         let coming = Arc::new(Coming::default());
         let mem = Arc::new(Descriptor::new(memfile().unwrap()));
-        let fixed: StoreRoom = (7 << 20, Arc::new(|_| Some(1 << 30)));
-        let room = PlatformRoom(Some(fixed), coming.clone());
-        assert_eq!(room.floor(), 7 << 20, "the room's own least");
+        let fixed: Arc<RoomFn> = Arc::new(|_| Some(1 << 30));
+        let room = PlatformRoom(Of::Test(fixed), coming.clone());
         assert_eq!(room.claimed(), 0);
         assert_eq!(room.read(0), Some(1 << 30));
         coming.expect(&mem, 5 << 20);
@@ -10742,8 +10590,8 @@ pub(crate) mod tests {
         // Beside the platform's room: over a room with nothing announced
         // by exactly what was, read where the buffers stood still.
         let (plat, bare) = (
-            PlatformRoom(None, coming.clone()),
-            PlatformRoom(None, Arc::default()),
+            PlatformRoom(Of::Platform, coming.clone()),
+            PlatformRoom(Of::Platform, Arc::default()),
         );
         let over = loop {
             let before = bare.claimed();
@@ -11060,33 +10908,6 @@ pub(crate) mod tests {
         // for the name that is left.
         remove_file(d.join("par-1.sup")).unwrap();
         assert!(real.join(disk_name(&token, Kind::Seg)).exists());
-    }
-
-    /// A merge's input is counted at its length whether the cache has a view
-    /// of the file yet or has none, as after an open: what does not fit a
-    /// room's cache is read beside it.
-    #[test]
-    #[cfg(feature = "cipher")]
-    fn a_merges_input_with_no_view_yet_is_counted_at_its_length() {
-        let (real, body) = (dir("noview"), vec![7u8; 3 << 20]);
-        let of_two = || cipher(1).cache_room(|_| Some(2 << 20));
-        let id = {
-            let held = Vault::create(&real, &of_two()).unwrap();
-            put(&held.dir().join("seg-1.sup"), &body);
-            held.vault()
-                .persist(&pair("seg-1.sup", None), true)
-                .unwrap()[0]
-        };
-        let held = Vault::open(&real, &of_two()).unwrap();
-        let v = held.vault();
-        v.adopt("seg-1.sup", id.0, id.1, None);
-        let viewed = v.files().get("seg-1.sup").unwrap().page.is_some();
-        assert!(!viewed, "premise: no view");
-        let hold = v.pager().hold();
-        assert!(v.stream_of("seg-1.sup", &hold).unwrap().is_some());
-        drop(hold);
-        drop(held);
-        let _ = std::fs::remove_dir_all(&real);
     }
 
     /// A byte changed anywhere in an envelope, or a wrapped key that is

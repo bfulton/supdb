@@ -728,7 +728,6 @@ pub(crate) mod lend_seal {
 /// extents are read where they lie, and a section lent at another address
 /// is copied as one a source does not lend is, into bytes aligned by their
 /// type ([`flatindex::Aligned`]).
-#[derive(Clone)]
 enum Sec {
     Lent { off: u64, len: usize },
     Owned(flatindex::Aligned, u64),
@@ -1233,10 +1232,6 @@ pub struct Blob<B: Bytes> {
 /// written it, of a buffer of its own, the next read of the inner read's
 /// place was served bytes nothing had decoded there (`tests/blob.rs`,
 /// `a_read_inside_a_read_leaves_every_later_read_right`).
-///
-/// A read made as the thread's locals are destroyed, by another local's
-/// drop, may find this one gone: it reads into buffers of its own and
-/// remembers nothing.
 struct Scratch {
     raw: Cell<Fetched>,
     dec: Cell<Vec<u8>>,
@@ -1265,7 +1260,7 @@ impl Fetched {
             self.of = None;
         }
         if run <= SCRATCH_KEEPS {
-            let _ = SCRATCH.try_with(|s| s.raw.set(self));
+            SCRATCH.with(|s| s.raw.set(self));
         }
     }
 }
@@ -1308,52 +1303,22 @@ impl LastWalk {
     };
 }
 
-/// One of a thread's places for a reader it reads by rank, a cell a field:
-/// a read asks for the id and moves the other two.
-struct WalkedPlace {
-    id: Cell<u64>,
-    rank: Cell<usize>,
-    runs: Cell<flatindex::RunsApart>,
-}
-
-impl WalkedPlace {
-    const fn none() -> WalkedPlace {
-        WalkedPlace {
-            id: Cell::new(LastWalk::NONE.id),
-            rank: Cell::new(LastWalk::NONE.rank),
-            runs: Cell::new(LastWalk::NONE.runs),
-        }
-    }
-}
-
-/// The places a read by rank looks in, each at its reader's id: a scan's
-/// partition and the pieces above it are read in turn at every key.
-const WALKED_AT_HAND: usize = 16;
-
-/// The places a thread keeps for the readers another took the place at hand
-/// of, each at its id's (`Blob::walked_before`): a merge's or a scan's
-/// segments are opened one after another, or few.
+/// The places a thread keeps for the readers it read before the last, each
+/// at its id's (`Blob::walked_before`): a merge's or a scan's segments are
+/// opened one after another, or few.
 const WALKED_KEEPS: usize = 256;
 
 thread_local! {
-    /// The readers this thread reads by rank (`Blob::walked`).
-    static WALKED: [WalkedPlace; WALKED_AT_HAND] =
-        const { [const { WalkedPlace::none() }; WALKED_AT_HAND] };
-    /// The ones whose place at hand went to another.
+    /// The reader this thread read last by rank (`Blob::walked`).
+    static WALKED: Cell<LastWalk> = const { Cell::new(LastWalk::NONE) };
+    /// The ones it read before that: a walk over several segments goes from
+    /// one to the next at every key.
     static WALKED_BEFORE: std::cell::RefCell<Vec<LastWalk>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Reader ids, one per open.
 static NEXT_BLOB_ID: AtomicU64 = AtomicU64::new(1);
-
-#[cfg(test)]
-thread_local! {
-    /// A test's: how many blobs this thread has asked for their keys
-    /// (`Blob::keys`), which a walk that adds up a store's segments asks
-    /// each of.
-    pub(crate) static KEYS_ASKED: Cell<u64> = const { Cell::new(0) };
-}
 
 /// A reader's id, which takes what the thread that drops it holds of its
 /// blocks past `SCRATCH_KEEPS`.
@@ -1362,15 +1327,6 @@ struct ReaderId(u64);
 impl ReaderId {
     fn next() -> ReaderId {
         ReaderId(NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed))
-    }
-
-    /// The same reader's id, for the reader that takes its place over the
-    /// same bytes (`Blob::plain`): what a thread holds of its blocks stands
-    /// for both, and the first of the two dropped takes it from the thread
-    /// that drops it, which costs the other a block read again.
-    #[cfg(not(target_family = "wasm"))]
-    fn again(&self) -> ReaderId {
-        ReaderId(self.0)
     }
 }
 
@@ -1519,31 +1475,14 @@ macro_rules! walk_fixed {
                 };
                 // Its two halves out of one load.
                 let cb = u32::from_le_bytes(*cb);
-                let says = (cb >> 16) as u16;
-                let elen = (cb & 0xffff) as usize;
-                // One value of a live record is the common one: it is known
-                // by one compare and handed over here, with none of what the
-                // others are asked.
-                if says == flatindex::C_FIXED | 1 {
-                    let Some(run) = $recs.get(e_at + 4..e_at + 4 + elen) else {
-                        break;
-                    };
-                    if elen == 0 {
-                        break;
-                    }
-                    $past = e_at + 4 + elen;
-                    $f(k, run);
-                    words.next();
-                    continue;
-                }
-                if says & flatindex::C_FIXED == 0 {
+                if cb & u32::from(flatindex::C_FIXED) << 16 == 0 {
                     break;
                 }
                 (
                     k,
                     e_at + 4,
-                    elen,
-                    (says & !(flatindex::C_FIXED | flatindex::C_TOMB)) as usize,
+                    (cb & 0xffff) as usize,
+                    (cb >> 16 & u32::from(!(flatindex::C_FIXED | flatindex::C_TOMB))) as usize,
                 )
             } else if n == 1 {
                 let Some(to) = $recs.get(..e_at + 20) else {
@@ -1722,31 +1661,6 @@ macro_rules! indexed {
             $none
         }
     };
-}
-
-/// What `Blob::read_once` read of a record.
-#[cfg(not(target_family = "wasm"))]
-pub(crate) enum Values<'a> {
-    /// The one value of the common record.
-    One(&'a [u8]),
-    /// Any other record's extents and tail.
-    Runs(Exts<'a>, &'a [u8]),
-}
-
-/// `Blob::read_once` of a record that is not the common one. Inlined, so
-/// that what it read is not copied out to its caller: a store of such records
-/// asks for the common one in vain at each, and this is what pays for that.
-#[cfg(not(target_family = "wasm"))]
-#[inline(always)]
-fn runs_once<'a>(
-    idx: &FlatIndex,
-    recs: &'a [u8],
-    dir: &'a [u8],
-    rank: usize,
-) -> Option<(Values<'a>, bool)> {
-    let (_, exts, tail) = idx.at_full_in(recs, dir, rank)?;
-    let cuts = exts.iter().any(|e| e.is_tombstone());
-    Some((Values::Runs(exts, tail), cuts))
 }
 
 /// Whether the values of `width` bytes that `runs` hold, run after run, each
@@ -2046,8 +1960,7 @@ impl<B: Bytes> Blob<B> {
         self.decodes.load(AtomicOrdering::Relaxed)
     }
 
-    /// A number no other open blob in this process has but the plain reader
-    /// made of this one over its mapping (`Blob::plain`): what a cache
+    /// A number no other open blob in this process has: what a cache
     /// derived from one blob is keyed by, so it cannot be read against
     /// another over the same range. The caches are the engine's, which
     /// the wasm build has none of, so the accessor is compiled where a
@@ -2059,8 +1972,6 @@ impl<B: Bytes> Blob<B> {
 
     /// Number of distinct keys.
     pub fn keys(&self) -> usize {
-        #[cfg(test)]
-        KEYS_ASKED.with(|n| n.set(n.get() + 1));
         match &self.index {
             Index::Flat { idx, .. } => idx.len(),
             Index::Sparse(s) => s.hdr.nkeys,
@@ -2077,46 +1988,6 @@ impl<B: Bytes> Blob<B> {
 
     pub fn blocks(&self) -> usize {
         self.blocks.len()
-    }
-
-    /// Whether every block of the file is as this release wrote it: its row
-    /// and its bytes held to their checksums, whatever this reader verifies.
-    /// A file that keeps none is held to `aside`, what its writer took
-    /// of them as it wrote (`SegmentWriter::blocks_sum`), and is false
-    /// without. With the key section's row verified
-    /// (`BlobOptions::verify_index`) that is every byte a read is handed:
-    /// what a segment read back ahead of its sync is held to
-    /// (`Seg::map_copied`).
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn blocks_hold(&self, aside: Option<u32>) -> bool {
-        let Ok(sec) = self.blk_sec() else {
-            return false;
-        };
-        let n = self.blocks.len();
-        let holds = |i: usize| {
-            let loc = self.blocks.get(sec, i)?;
-            let raw = self.src.slice_at(loc.off, loc.stored as usize)?;
-            let vouched = if loc.chunk_crc {
-                (raw.chunks(block::CHUNK).enumerate())
-                    .all(|(j, c)| self.blocks.chunk_crc(sec, i, j) == Some(block::crc32(c)))
-            } else {
-                self.blocks.entry_vouched(sec, i)
-            };
-            Some(vouched && block::crc32(raw) == loc.crc)
-        };
-        if sec.len() != flatindex::block_table_len(n) {
-            return false;
-        }
-        if n == 0 || self.block_sums {
-            return (0..n).all(|i| holds(i) == Some(true));
-        }
-        let blocks = (0..n).try_fold(0, |sum, i| {
-            let loc = self.blocks.get(sec, i)?;
-            let raw = self.src.slice_at(loc.off, loc.stored as usize)?;
-            Some(block::sum_in_quarters(sum, raw))
-        });
-        let sum = blocks.map(|sum| block::sum_in_quarters(sum, sec));
-        aside.is_some() && sum == aside
     }
 
     /// The file's bytes outside its key section, the most its blocks take;
@@ -2679,6 +2550,17 @@ impl<B: Bytes> Blob<B> {
         }
     }
 
+    /// The record region's bytes as the section's header gives them, the
+    /// `recs_len` of [`Blob::z_source_facts`] without the checksum row's
+    /// hash: what the raw-tail form's size is read off where the coding is
+    /// picked again (`zselect::choose_coding`).
+    #[cfg(not(target_family = "wasm"))]
+    #[doc(hidden)]
+    pub fn z_records_len(&self) -> Option<u64> {
+        let (sec, _) = self.flat()?;
+        flatindex::Header::parse(sec).map(|h| h.recs_len as u64)
+    }
+
     /// What a form file binds itself to (`ZSource`), or `None` where there is
     /// nothing to bind to: a reader that does not hold the section whole,
     /// or a section with no checksum row (a store's in-place-editable
@@ -2770,23 +2652,6 @@ impl<B: Bytes> Blob<B> {
         let Some((sec, idx)) = self.flat() else {
             return self.values_at_pieces(rank, f).map_err(crate::Error::from);
         };
-        // A record of one value first, each kind by its header, with none of
-        // the parse of any other: the value in the record itself, or its run
-        // in a block.
-        #[cfg(not(target_family = "wasm"))]
-        if let Some((recs, dir)) = idx.regions(sec) {
-            if let Some((value, _)) = idx.one_value_in(recs, dir, rank) {
-                f(value);
-                return Ok(1);
-            }
-            if let Some(e) = idx.one_run_in(recs, dir, rank) {
-                self.walked(rank, e)?;
-                return Ok(self.with_extent(*e, |run| {
-                    f(run);
-                    Ok(1)
-                })?);
-            }
-        }
         let read = idx.with_record_at(sec, rank, |exts, tail| {
             self.read_ranked(rank, exts, tail, &mut f)
         });
@@ -2805,14 +2670,11 @@ impl<B: Bytes> Blob<B> {
     /// it, begins anew.
     #[inline(always)]
     fn walked(&self, rank: usize, e: &Ext) -> Result<()> {
-        let apart = self.last_walked(|last| {
-            let again = rank <= last.rank.get();
-            let mut runs = last.runs.get();
-            let apart = runs.takes(e) || again;
-            last.rank.set(rank);
-            last.runs.set(runs);
-            apart
-        });
+        let mut last = self.last_walked();
+        let again = rank <= last.rank;
+        last.rank = rank;
+        let apart = last.runs.takes(e) || again;
+        WALKED.set(last);
         if apart {
             Ok(())
         } else {
@@ -2820,33 +2682,29 @@ impl<B: Bytes> Blob<B> {
         }
     }
 
-    /// `f` of the place that says what this thread was last handed by a rank
-    /// of this reader.
+    /// What this thread was last handed by a rank of this reader.
     #[inline(always)]
-    fn last_walked<R>(&self, f: impl FnOnce(&WalkedPlace) -> R) -> R {
-        WALKED.with(|at_hand| {
-            let last = &at_hand[self.id.0 as usize % WALKED_AT_HAND];
-            if last.id.get() != self.id.0 {
-                self.walked_before(last);
-            }
-            f(last)
-        })
+    fn last_walked(&self) -> LastWalk {
+        let last = WALKED.get();
+        if last.id == self.id.0 {
+            last
+        } else {
+            self.walked_before(last)
+        }
     }
 
-    /// The place `last`, which another reader has or none, given to this one:
-    /// what it says is kept for when the thread comes back to that reader, and
-    /// it says what was kept of this one. The kept place is the id's and is
-    /// searched for nowhere, since a thread that reads or scans at random
+    /// `last_walked` where the thread read another reader last, `last`,
+    /// which is kept for when it comes back to it. The place is the id's and
+    /// is searched for nowhere, since a thread that reads or scans at random
     /// keys comes to another segment at almost every one. Two readers of one
-    /// kept place forget each other, whose walks then begin anew.
+    /// place forget each other, whose walks then begin anew.
     #[cold]
     #[inline(never)]
-    fn walked_before(&self, last: &WalkedPlace) {
+    fn walked_before(&self, last: LastWalk) -> LastWalk {
         let id = self.id.0;
-        let other = LastWalk {
-            id: last.id.get(),
-            rank: last.rank.get(),
-            runs: last.runs.get(),
+        let none = LastWalk {
+            id,
+            ..LastWalk::NONE
         };
         let place = |id: u64| id as usize % WALKED_KEEPS;
         // A thread at its end keeps none.
@@ -2855,14 +2713,10 @@ impl<B: Bytes> Blob<B> {
             if w.is_empty() {
                 w.resize(WALKED_KEEPS, LastWalk::NONE);
             }
-            w[place(other.id)] = other;
+            w[place(last.id)] = last;
             w[place(id)]
         });
-        let kept = kept.ok().filter(|was| was.id == id);
-        let kept = kept.unwrap_or(LastWalk::NONE);
-        last.id.set(id);
-        last.rank.set(kept.rank);
-        last.runs.set(kept.runs);
+        kept.ok().filter(|was| was.id == id).unwrap_or(none)
     }
 
     /// The values of a record `exts_at_full` answered, as `values_at` hands
@@ -2880,27 +2734,6 @@ impl<B: Bytes> Blob<B> {
             })?;
         }
         Ok(())
-    }
-
-    /// The record at `rank`, for a caller that asks first whether a delete
-    /// stands in it, answered beside it, and then hands its values over: the
-    /// value itself where the record is the common one
-    /// (`FlatIndex::one_value_in`), in one compare, and any other's extents and
-    /// tail, for `read_ranked`. `None` where it does not read.
-    #[cfg(not(target_family = "wasm"))]
-    #[inline(always)]
-    pub(crate) fn read_once(&self, rank: usize) -> Option<(Values<'_>, bool)> {
-        if let Some((sec, idx)) = self.flat() {
-            let (recs, dir) = idx.regions(sec)?;
-            if let Some((value, cuts)) = idx.one_value_in(recs, dir, rank) {
-                return Some((Values::One(value), cuts));
-            }
-            return runs_once(idx, recs, dir, rank);
-        }
-        core::hint::cold_path();
-        let (_, exts, tail) = self.exts_at_full(rank)?;
-        let cuts = exts.iter().any(|e| e.is_tombstone());
-        Some((Values::Runs(exts, tail), cuts))
     }
 
     /// `no_record` for a read, in its own error.
@@ -2929,15 +2762,6 @@ impl<B: Bytes> Blob<B> {
             return Err(corrupt("a key's record does not read"));
         }
         Ok(0)
-    }
-
-    /// Whether a walk that found no key at `rank` is past the last one: damage
-    /// at a key's rank (`no_record`), which is never the walk's end.
-    #[cfg(not(target_family = "wasm"))]
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn ends_at(&self, rank: usize) -> Result<()> {
-        self.no_record(rank).map(|_| ())
     }
 
     /// What a walk that handed over `seen` keys answers at `rank`, where no
@@ -3153,14 +2977,14 @@ impl<B: Bytes> Blob<B> {
     /// The span of a block the thread's decompression buffer holds, when
     /// it is this reader's.
     fn dec_at(&self) -> Option<(u32, usize, usize)> {
-        match SCRATCH.try_with(|s| s.dec_at.get()) {
-            Ok(Some((id, b, lo, hi))) if id == self.id.0 => Some((b, lo, hi)),
+        SCRATCH.with(|s| match s.dec_at.get() {
+            Some((id, b, lo, hi)) if id == self.id.0 => Some((b, lo, hi)),
             _ => None,
-        }
+        })
     }
 
     fn set_dec_at(&self, at: Option<(u32, usize, usize)>) {
-        let _ = SCRATCH.try_with(|s| s.dec_at.set(at.map(|(b, lo, hi)| (self.id.0, b, lo, hi))));
+        SCRATCH.with(|s| s.dec_at.set(at.map(|(b, lo, hi)| (self.id.0, b, lo, hi))));
     }
 
     /// Verify only the chunks `lo..hi` of a block actually touches.
@@ -3313,10 +3137,9 @@ impl<B: Bytes> Blob<B> {
             if b > un || un > raw.len().saturating_mul(block::LZ4_MAX_RATIO) {
                 return Err(corrupt("extent runs past its block"));
             }
-            let mut dec = SCRATCH.try_with(|s| s.dec.take()).unwrap_or_default();
+            let mut dec = SCRATCH.with(|s| s.dec.take());
             // What the buffer holds when the callback is called: what it
-            // is put back under, and where its bytes begin. Kept here, since
-            // a thread at its end keeps nothing (`set_dec_at`).
+            // is put back under.
             let mut held = None;
             let r = (|| -> Result<R> {
                 // Reuse when this extent falls inside the span the buffer
@@ -3325,12 +3148,9 @@ impl<B: Bytes> Blob<B> {
                 // directory's and not this reader's; or the block whole. A
                 // read inside another's callback has a buffer of its own,
                 // which is shorter than the block until it has decoded one.
-                held = self.dec_at().filter(|&(blk, l, h)| {
-                    blk == e.block && l <= a && b <= h && dec.len() >= h - l
-                });
-                let from = if let Some((_, from, _)) = held {
-                    from
-                } else {
+                let hit = matches!(self.dec_at(), Some((blk, l, h))
+                    if blk == e.block && l <= a && b <= h && dec.len() >= h - l);
+                if !hit {
                     // One stream is decoded whole for whatever part of it a
                     // read wants, so a writer makes one of no block longer
                     // than a chunk.
@@ -3355,9 +3175,9 @@ impl<B: Bytes> Blob<B> {
                         crate::bytes::fill(&mut dec, n)?;
                     }
                     self.set_dec_at(None);
-                    let (lo, hi) = if loc.chunked {
+                    if loc.chunked {
                         self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
-                        block::read_chunked_range(
+                        let (lo, hi) = block::read_chunked_range(
                             raw,
                             self.chunk,
                             un,
@@ -3365,22 +3185,23 @@ impl<B: Bytes> Blob<B> {
                             b,
                             &mut dec[..n],
                             self.opts.verify_checksums,
-                        )?
+                        )?;
+                        self.set_dec_at(Some((e.block, lo, hi)));
                     } else {
                         self.verify::<false>(e.block, loc, raw, 0, 0, raw.len())?;
                         self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
                         block::decompress_into(raw, &mut dec, un)?;
-                        (0, un)
-                    };
-                    held = Some((e.block, lo, hi));
-                    lo
-                };
+                        self.set_dec_at(Some((e.block, 0, un)));
+                    }
+                }
+                held = self.dec_at();
+                let from = held.map_or(0, |(_, from, _)| from);
                 f(&dec[a - from..b - from])
             })();
             if b - a > SCRATCH_KEEPS {
                 (dec, held) = (Vec::new(), None);
             }
-            let _ = SCRATCH.try_with(|s| s.dec.set(dec));
+            SCRATCH.with(|s| s.dec.set(dec));
             self.set_dec_at(held);
             r
         })();
@@ -3407,11 +3228,10 @@ impl<B: Bytes> Blob<B> {
     ) -> Result<&'b [u8]> {
         let id = e.block;
         let (at, n) = (block_at(&loc, span.start), span.len());
-        let scratch = SCRATCH.try_with(|s| {
+        let held = lent.insert(SCRATCH.with(|s| {
             s.trim(|id| id == self.id.0);
             s.raw.take()
-        });
-        let held = lent.insert(scratch.unwrap_or_default());
+        }));
         let skip = held
             .of
             .filter(|&(id, from)| id == self.id.0 && from <= at)
@@ -3439,12 +3259,11 @@ impl<B: Bytes> Blob<B> {
     /// What the thread holds past `SCRATCH_KEEPS` of another reader's blocks
     /// given back, `dec` among it: the buffer a decode took and is about to
     /// write over. Out of line and where a block is decoded, since a walk
-    /// that decodes nothing has this inlined into its loop. Nothing where the
-    /// thread's buffers are gone, a read made as it ends.
+    /// that decodes nothing has this inlined into its loop.
     #[cold]
     #[inline(never)]
     fn trim_for(&self, dec: &mut Vec<u8>) {
-        let _ = SCRATCH.try_with(|s| {
+        SCRATCH.with(|s| {
             s.dec.set(std::mem::take(dec));
             s.trim(|id| id == self.id.0);
             *dec = s.dec.take();
@@ -3617,17 +3436,16 @@ impl<B: Bytes> Blob<B> {
     }
 
     /// Whether a key whose index hash the caller has taken is deleted here:
-    /// `None` for a key this segment does not hold, and `Some(true)` where a
-    /// record or a slot that may be the key's does not read: the read of its
-    /// values answers that as damage, before an older value it may have deleted
-    /// is handed over.
+    /// `None` for a key this segment does not hold, and `Some(false)` where a
+    /// record or a slot that may be the key's does not read, which the read of
+    /// its values answers as damage.
     #[cfg(not(target_family = "wasm"))]
     #[inline]
     pub(crate) fn tomb_hashed(&self, key: &[u8], h: flatindex::IndexHash) -> Option<bool> {
         let tomb = |exts: &[Ext], _: &[u8]| exts.iter().any(|e| e.is_tombstone());
         indexed!(
             self,
-            |sec, idx| idx.with_lookup_or(sec, key, h, tomb, || Some(true)),
+            |sec, idx| idx.with_lookup_or(sec, key, h, tomb, || Some(false)),
             None
         )
     }
@@ -3716,12 +3534,6 @@ impl<B: Bytes> Blob<B> {
     #[inline(never)]
     fn read_block_run<F: FnMut(&[u8])>(&self, e: &Ext, f: &mut F) -> Result<u64> {
         self.with_extent(*e, |run| {
-            // A run of one value of its own width is that value, handed over
-            // without the divides that cut a run of several.
-            if e.count & !Ext::TOMBSTONE == Ext::FIXED | 1 && !run.is_empty() {
-                f(run);
-                return Ok(1);
-            }
             crate::index::each_value(run, e, &mut |v| f(v)).map_err(corrupt)
         })
     }
@@ -3925,52 +3737,6 @@ impl<B: Bytes> Blob<B> {
         let count = |exts: &[Ext], _: &[u8]| Ok(values_in(exts));
         idx.with_lookup_or(sec, key, h, count, || Some(unread_record()))
             .unwrap_or(Ok(0))
-    }
-
-    /// The newest value of a key, into `out`, by its index hash: `Some(true)`
-    /// where the key has one, `Some(false)` where a tombstone is the newest
-    /// thing it has, `None` for a key that is not there. One value is read
-    /// and no other, whatever the key holds.
-    #[cfg(not(target_family = "wasm"))]
-    #[inline(never)]
-    pub(crate) fn newest_hashed(
-        &self,
-        key: &[u8],
-        h: flatindex::IndexHash,
-        out: &mut Vec<u8>,
-    ) -> crate::Result<Option<bool>> {
-        // The common record's where it lies, whose run holds a value.
-        if let Some(found) = self.find_fixed_hashed(key, h) {
-            return Ok(found.map(|c| {
-                out.clear();
-                out.extend_from_slice(&c.run[c.run.len() - c.run.len() / c.records..]);
-                true
-            }));
-        }
-        let newest = |exts: &[Ext], tail: &[u8]| -> crate::Result<Option<bool>> {
-            for e in exts.iter().rev() {
-                if let Some(one) = e.newest().map_err(corrupt)? {
-                    let n = self.read_exts(&[one], tail, |v| {
-                        out.clear();
-                        out.extend_from_slice(v);
-                    })?;
-                    if n != 1 {
-                        return Err(corrupt("a run's newest value is not where it says").into());
-                    }
-                    return Ok(Some(true));
-                }
-                if e.is_tombstone() {
-                    return Ok(Some(false));
-                }
-            }
-            Ok(None)
-        };
-        indexed!(
-            self,
-            |sec, idx| idx.with_lookup_or(sec, key, h, newest, || Some(unread_record())),
-            None
-        )
-        .unwrap_or(Ok(None))
     }
 
     /// Stored bytes under a key: value payload *plus* the varint length
@@ -4316,23 +4082,22 @@ impl<B: Bytes> Blob<B> {
     #[cold]
     #[inline(never)]
     fn runs_below(&self, rank: usize) -> flatindex::RunsApart {
-        self.last_walked(|last| {
-            if rank > last.rank.get() {
-                last.runs.get()
-            } else {
-                flatindex::RunsApart::NONE
-            }
-        })
+        let last = self.last_walked();
+        WALKED.set(last);
+        if rank > last.rank {
+            last.runs
+        } else {
+            flatindex::RunsApart::NONE
+        }
     }
 
     /// The runs a walk that ended before `rank` went past, for the next read.
     #[cold]
     #[inline(never)]
     fn runs_to(&self, rank: usize, runs: flatindex::RunsApart) {
-        self.last_walked(|last| {
-            last.rank.set(rank.saturating_sub(1));
-            last.runs.set(runs);
-        });
+        let _ = self.last_walked();
+        let (id, rank) = (self.id.0, rank.saturating_sub(1));
+        WALKED.set(LastWalk { id, rank, runs });
     }
 
     /// `scan`, from a rank a caller already has, by the record: `limit`
@@ -4769,371 +4534,6 @@ mod tests {
         }
     }
 
-    /// A thread remembers what a rank of a reader handed it while it reads
-    /// another whose place at hand is the same: a run handed again is
-    /// refused at the later rank, and the other's reads are its own. Two of
-    /// one kept place forget each other, and each begins anew.
-    #[test]
-    fn readers_of_one_place_at_hand_are_each_remembered() {
-        let (raw, _) = segment("at-hand");
-        let open = || Blob::open(VecBytes(raw.clone())).expect("open");
-        let id = |b: &Blob<VecBytes>| b.id.0 as usize;
-        let run = |off: u32| Ext {
-            block: 1,
-            off,
-            len: 10,
-            count: 1,
-            last: 0,
-        };
-        for kept_too in [false, true] {
-            let one = open();
-            let other = std::iter::repeat_with(open)
-                .take(1 << 16)
-                .find(|b| {
-                    let same = |places: usize| id(b) % places == id(&one) % places;
-                    same(WALKED_AT_HAND) && same(WALKED_KEEPS) == kept_too
-                })
-                .expect("a reader of the place");
-            one.walked(4, &run(40)).unwrap();
-            other.walked(6, &run(10)).unwrap();
-            assert_eq!(one.walked(5, &run(40)).is_ok(), kept_too, "a run again");
-            assert_eq!(other.walked(7, &run(19)).is_ok(), kept_too, "the other's");
-            other.walked(8, &run(29)).unwrap();
-            one.walked(5, &run(0)).unwrap();
-            assert!(one.walked(6, &run(9)).is_err(), "with none between");
-        }
-    }
-
-    /// The common record of values in blocks, read by `values_at` without the
-    /// parse of any other, is read as every other is: the same values handed
-    /// out, the same count and the same words where it is refused. Of records
-    /// of each kind as written, and of the same with any of their bytes or
-    /// their directory's changed under an open that asks no checksum of them,
-    /// by ranks in their order, one past the last and one again.
-    #[test]
-    fn the_one_run_of_a_record_is_read_as_any_record_is() {
-        let dir = std::env::temp_dir().join(format!("supdb-next-one-rec-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a scratch directory");
-        let path = dir.join("segment.supdb");
-        let opts = crate::SegmentOptions::default();
-        let mut w = crate::SegmentWriter::create(&path, &opts).expect("create");
-        w.set_inline_max(4);
-        let kinds: [(&str, &[usize], bool); 9] = [
-            ("a", &[300], false),
-            ("bb", &[7], false),
-            ("ccc", &[300], true),
-            ("dddd", &[3], false),
-            ("e", &[40, 40], false),
-            ("f", &[40, 9], true),
-            ("g", &[0], false),
-            ("h", &[5000], false),
-            ("i", &[300], false),
-        ];
-        for (i, (key, lens, tomb)) in kinds.iter().enumerate() {
-            w.begin(key.as_bytes()).expect("begin");
-            for (j, len) in lens.iter().enumerate() {
-                w.value(&vec![(i * 16 + j) as u8; *len]);
-            }
-            w.end_with(*tomb).expect("end");
-        }
-        w.finish(1).expect("finish");
-        let good = std::fs::read(&path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-
-        type Said = (std::result::Result<u64, String>, Vec<Vec<u8>>);
-        let open = |b: &[u8]| {
-            let opts = BlobOptions {
-                verify_index: false,
-                ..Default::default()
-            };
-            Blob::open_with(VecBytes(b.to_vec()), opts)
-        };
-        let ranks = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 8, 0];
-        // What each of a file's ranks says, by the common record's way where
-        // it takes it and by every other's, each of a reader of its own, and
-        // how many the first took.
-        let both = |b: &[u8]| -> Option<(Vec<Said>, Vec<Said>, usize)> {
-            let (one, any) = (open(b).ok()?, open(b).ok()?);
-            let mut took = 0;
-            let got = ranks.map(|rank| {
-                let (sec, idx) = one.flat().expect("in memory");
-                took += usize::from(
-                    (idx.regions(sec)).is_some_and(|(r, d)| idx.one_run_in(r, d, rank).is_some()),
-                );
-                let mut vals = Vec::new();
-                let n = one.values_at(rank, |v: &[u8]| vals.push(v.to_vec()));
-                (n.map_err(|e| e.to_string()), vals)
-            });
-            let want = ranks.map(|rank| {
-                let (sec, idx) = any.flat().expect("in memory");
-                let mut vals = Vec::new();
-                let read = idx.with_record_at(sec, rank, |exts, tail| {
-                    any.read_ranked(rank, exts, tail, |v: &[u8]| vals.push(v.to_vec()))
-                });
-                let n = read.unwrap_or_else(|| any.no_values(rank));
-                (n.map_err(|e| e.to_string()), vals)
-            });
-            Some((got.to_vec(), want.to_vec(), took))
-        };
-        let (got, want, took) = both(&good).expect("open");
-        assert_eq!(got, want);
-        assert_eq!(
-            took, 7,
-            "premise: 300, 7, a delete's, 5000 and 300, two again"
-        );
-
-        let (at, len) = {
-            let blob = open(&good).expect("open");
-            let (sec, idx) = blob.flat().expect("in memory");
-            let (recs, dir) = idx.regions(sec).expect("regions");
-            let within = |r: &[u8]| (r.as_ptr() as usize - sec.as_ptr() as usize, r.len());
-            let (r, d) = (within(recs), within(dir));
-            let from = r.0.min(d.0);
-            let sec_at = good
-                .windows(sec.len())
-                .position(|w| w == sec)
-                .expect("there");
-            (sec_at + from, (r.0 + r.1).max(d.0 + d.1) - from)
-        };
-        let (mut taken, mut refused) = (0, std::collections::BTreeSet::new());
-        for i in at..at + len {
-            for flip in [1u8, 2, 4, 0x10, 0x40, 0x80, 0xff] {
-                let mut b = good.clone();
-                b[i] ^= flip;
-                let Some((got, want, took)) = both(&b) else {
-                    continue;
-                };
-                assert_eq!(got, want, "byte {} of the records by {flip:#x}", i - at);
-                taken += took;
-                refused.extend(got.into_iter().filter_map(|(n, _)| n.err()));
-            }
-        }
-        assert!(taken > 1_000, "premise: read the common way, {taken}");
-        for words in [SHARED_RUN, "extent runs past its block", "does not read"] {
-            assert!(
-                refused.iter().any(|e| e.contains(words)),
-                "premise: refused for {words:?}: {refused:?}"
-            );
-        }
-    }
-
-    /// A segment whose block table answers for less than its records name does
-    /// not read whole (`Blob::reads_whole`), with the blocks' checksums and
-    /// without: an entry of no bytes, one cut at a chunk's end, a block that is
-    /// not there. The table has no checksum of its own, and each of these leaves
-    /// every checksum there is standing. One whose records with no value name
-    /// the block past the last, and every segment kept from the release v0.1.0
-    /// and of version 4, does.
-    #[test]
-    fn a_segment_reads_whole_only_where_its_table_holds_every_run() {
-        let dir = std::env::temp_dir().join(format!("supdb-next-table-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a scratch directory");
-        let path = dir.join("read.supdb");
-        let read = |file: Vec<u8>, sums: bool| {
-            std::fs::write(&path, file).unwrap();
-            // SAFETY: a file of this test's alone, written again only once the
-            // reader of it is gone.
-            let src = unsafe { crate::bytes::MmapBytes::open(&path) }.expect("map");
-            let opts = BlobOptions {
-                verify_checksums: sums,
-                ..Default::default()
-            };
-            Blob::open_with(src, opts)
-                .map_err(Error::from)
-                .and_then(|b| b.reads_whole(&|| ()).map(|_| b.blocks()))
-                .map_err(|e| e.to_string())
-        };
-        for sums in [true, false] {
-            for inline in [0, 256] {
-                let what = format!("checksums {sums}, inline to {inline}");
-                let path = dir.join("segment.supdb");
-                let opts = crate::SegmentOptions {
-                    checksums: sums,
-                    ..Default::default()
-                };
-                let mut w = crate::SegmentWriter::create(&path, &opts).expect("create");
-                w.set_inline_max(inline);
-                w.set_max_extent_values(1);
-                for i in 0..60u8 {
-                    w.begin(&[b'k', i]).expect("begin");
-                    w.value(&[i; 3000]);
-                    w.end().expect("end");
-                }
-                // Two runs, the second a block of its own, so that none is
-                // begun at the record after.
-                w.begin(b"l").expect("begin");
-                w.value(&[7; 3000]);
-                w.value(&[7; 70_000]);
-                w.end().expect("end");
-                w.begin(b"none").expect("begin");
-                w.end().expect("end");
-                w.finish(1).expect("finish");
-                let file = std::fs::read(&path).unwrap();
-                let blob = Blob::open(VecBytes(file.clone())).unwrap();
-                let runs = blob.exts_at(61).expect("the record with no value").1;
-                let past = runs.iter().any(|e| e.block as usize == blob.blocks());
-                assert!(past || inline > 0, "premise, {what}: {:?}", &*runs);
-                let table = u64::from_le_bytes(file[48..56].try_into().unwrap()) as usize;
-                let (n, entry) = (blob.blocks(), |i: usize| table + 16 + 32 * i);
-                assert!(n > 2, "premise, {what}: {n} blocks");
-                assert_eq!(read(file.clone(), sums), Ok(n), "{what}");
-                let word = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
-                assert!(word(entry(1) + 8) > 8192, "premise, {what}: chunks to cut");
-                let runs = blob.exts_at(60).unwrap().1;
-                let [_, last] = *runs else {
-                    panic!("premise, {what}: two runs: {:?}", &*runs);
-                };
-                assert_eq!(
-                    (last.block as usize, last.off + last.len),
-                    (n - 1, word(entry(n - 1) + 12)),
-                    "premise, {what}: the last run ends with its block"
-                );
-                let put = |edits: &[(usize, &[u8])]| {
-                    let mut file = file.clone();
-                    for (at, bytes) in edits {
-                        file[*at..*at + bytes.len()].copy_from_slice(bytes);
-                    }
-                    file
-                };
-                let one_less = (word(entry(n - 1) + 12) - 1).to_le_bytes();
-                let cut = 4096u32.to_le_bytes();
-                for (damage, torn, why) in [
-                    ("no entry", put(&[(entry(1), &[0; 32])]), "past its block"),
-                    (
-                        "no last",
-                        put(&[(entry(n - 1), &[0; 32])]),
-                        "past its block",
-                    ),
-                    (
-                        "a block cut at a chunk's end",
-                        put(&[(entry(1) + 8, &cut), (entry(1) + 12, &cut)]),
-                        "past its block",
-                    ),
-                    (
-                        "a table of one less",
-                        put(&[(table + 8, &(n as u64 - 1).to_le_bytes())]),
-                        "past its block",
-                    ),
-                    (
-                        "a table of two less",
-                        put(&[(table + 8, &(n as u64 - 2).to_le_bytes())]),
-                        "",
-                    ),
-                    ("a table of none", put(&[(table + 8, &[0; 8])]), ""),
-                    (
-                        "a block one byte short",
-                        put(&[
-                            (entry(n - 1) + 8, &one_less),
-                            (entry(n - 1) + 12, &one_less),
-                        ]),
-                        "past its block",
-                    ),
-                    ("a block past the file", put(&[(entry(1) + 5, &[1])]), ""),
-                ] {
-                    let said = read(torn, sums).expect_err(&format!("{what}: {damage}"));
-                    assert!(said.contains(why), "{what}, {damage}: {said}");
-                }
-            }
-        }
-        let (mut kept, mut blocks) = (0, 0);
-        let mut under = vec![std::path::PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/data"
-        ))];
-        while let Some(at) = under.pop() {
-            for e in std::fs::read_dir(&at).unwrap() {
-                let at = e.unwrap().path();
-                if at.is_dir() {
-                    under.push(at);
-                } else if at.extension().is_some_and(|x| x == "sup") {
-                    let n = read(std::fs::read(&at).unwrap(), true);
-                    blocks += n.unwrap_or_else(|e| panic!("{}: {e}", at.display()));
-                    kept += 1;
-                }
-            }
-        }
-        assert!(
-            kept > 16 && blocks > 0,
-            "premise: {kept} of {blocks} blocks"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A run in a block handed out by `read_block_run` is the run with every
-    /// value of it decoded, in what is handed out, in the count answered and
-    /// in what it is refused for: whatever block it names, stored as it is or
-    /// compressed, wherever it begins and ends, and however it says its
-    /// values are laid.
-    #[test]
-    fn a_run_of_one_value_is_the_value_every_run_is_read_for() {
-        let dir = std::env::temp_dir().join(format!("supdb-next-one-run-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a scratch directory");
-        let path = dir.join("segment.supdb");
-        let opts = crate::SegmentOptions::default();
-        let mut w = crate::SegmentWriter::create(&path, &opts).expect("create");
-        w.set_compress(true);
-        w.set_inline_max(0);
-        let mut x = 0x2545_F491_4F6C_DD1Du64;
-        let noise = std::iter::repeat_with(|| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            // Small bytes too, which a run that is not fixed reads as lengths.
-            (x >> 32) as u8 >> (x >> 61)
-        });
-        let noise: Vec<u8> = noise.take(60_000).collect();
-        for (key, value) in [("a", noise), ("b", vec![5; 60_000])] {
-            w.begin(key.as_bytes()).expect("begin");
-            w.value(&value);
-            w.end().expect("end");
-        }
-        w.finish(1).expect("finish");
-        let blob = Blob::open(VecBytes(std::fs::read(&path).unwrap())).expect("open");
-        let _ = std::fs::remove_dir_all(&dir);
-        let plain = |i| blob.loc_of(i).expect("a block").is_plain();
-        assert!(plain(0) && !plain(1), "premise: a block of each kind");
-
-        let mut seen = [0; 3];
-        let runs = [0, 1, 2, Ext::INLINE].into_iter().flat_map(|block| {
-            let offs = [0, 1, 4095, 8000, 59_990, 59_999, 60_000, u32::MAX].into_iter();
-            offs.flat_map(move |off| [0, 1, 2, 6, 10, 300, 9000].map(|len| (block, off, len)))
-        });
-        for (block, off, len) in runs {
-            for n in 0..4 {
-                for says in [0, Ext::FIXED, Ext::TOMBSTONE, Ext::FIXED | Ext::TOMBSTONE] {
-                    let e = Ext {
-                        block,
-                        off,
-                        len,
-                        last: 0,
-                        count: n | says,
-                    };
-                    let (mut got, mut want) = (Vec::new(), Vec::new());
-                    let read = blob.read_block_run(&e, &mut |v: &[u8]| got.push(v.to_vec()));
-                    let whole = blob.with_extent(e, |run| {
-                        crate::index::each_value(run, &e, &mut |v| want.push(v.to_vec()))
-                            .map_err(corrupt)
-                    });
-                    let said = |r: Result<u64>| r.map_err(|e| e.to_string());
-                    let (read, whole) = (said(read), said(whole));
-                    assert_eq!((&read, &got), (&whole, &want), "{e:?}");
-                    seen[match read {
-                        Err(_) => 0,
-                        Ok(_) if e.is_fixed() && n == 1 => 1,
-                        Ok(_) => 2,
-                    }] += 1;
-                }
-            }
-        }
-        assert!(
-            seen.iter().all(|&n| n > 40),
-            "premise: runs refused, of one fixed value, and of others: {seen:?}"
-        );
-    }
-
     /// A source that lends its key section from one buffer and every other
     /// range from another, each placed where the test says: a source need
     /// not lend its sections as one image, and the open holds each section
@@ -5403,50 +4803,6 @@ fn unread_record<R>() -> crate::Result<R> {
 #[inline(always)]
 fn block_at(loc: &BlockLoc, at: usize) -> u64 {
     loc.off.wrapping_add(at as u64)
-}
-
-/// What `Blob::reads_whole` asks of a file that checks what it lends at a time.
-#[cfg(not(target_family = "wasm"))]
-const CHECK_STRETCH: usize = 64 << 10;
-
-/// What `Blob::reads_whole` asks the kernel for ahead of its walk, and gives
-/// back behind it, at a time: a segment writer's own piece.
-#[cfg(not(target_family = "wasm"))]
-const CHECK_PIECE: u64 = 1 << 20;
-
-/// A walk over a file in the order it stands, its next piece asked for ahead
-/// and those behind it let go.
-#[cfg(not(target_family = "wasm"))]
-struct Behind<'a, B: Bytes> {
-    src: &'a B,
-    from: u64,
-    asked: u64,
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl<B: Bytes> Behind<'_, B> {
-    /// `at..end` is read next.
-    fn ahead(&mut self, at: u64, end: u64) {
-        if at < self.from || at > self.asked {
-            // The first of a stretch apart from the one before it.
-            (self.from, self.asked) = (at, at);
-        }
-        if end.saturating_add(CHECK_PIECE / 2) > self.asked {
-            let to = self.asked.max(end).saturating_add(CHECK_PIECE);
-            let len = usize::try_from(to - self.asked).unwrap_or(usize::MAX);
-            self.src.advise_willneed(self.asked, len);
-            self.asked = to;
-        }
-    }
-
-    /// Everything before `end` has been read.
-    fn done(&mut self, end: u64) {
-        if end.saturating_sub(self.from) >= CHECK_PIECE {
-            let len = usize::try_from(end - self.from).unwrap_or(usize::MAX);
-            self.src.advise_dontneed_range(self.from, len);
-            self.from = end;
-        }
-    }
 }
 
 /// The stored bytes a read of `e` fetches from its block: the 4 KiB chunks
@@ -6120,63 +5476,6 @@ impl Blob<crate::bytes::MmapBytes> {
         Ok((blob, checks))
     }
 
-    /// This reader with its source lent on the bounds check alone, over the
-    /// mapping it has: what a reader checked as it is read (`check_as_read`)
-    /// is once every piece has held its word. The same reader otherwise --
-    /// its identity, what it parsed and the chunks it verified -- since
-    /// every offset and every address taken of the one is the other's.
-    /// `None` for a source with no mapped file under it, and for a sparse
-    /// index, which no store reads.
-    pub(crate) fn plain(&self) -> Option<Self> {
-        // Taken apart by name, so that a field added is said to be carried
-        // or made again here.
-        let Blob {
-            src,
-            index,
-            blk,
-            blocks,
-            generation,
-            timestamp,
-            block_sums,
-            opts,
-            verified,
-            open_ahead,
-            id,
-            chunk,
-            shared,
-            decodes,
-            #[cfg(debug_assertions)]
-            advised_random,
-        } = self;
-        let Index::Flat { key, idx } = index else {
-            return None;
-        };
-        let word = |w: &AtomicU64| AtomicU64::new(w.load(AtomicOrdering::Relaxed));
-        Some(Blob {
-            src: src.plain()?,
-            index: Index::Flat {
-                key: key.clone(),
-                idx: idx.clone(),
-            },
-            blk: blk.clone(),
-            blocks: *blocks,
-            generation: *generation,
-            timestamp: *timestamp,
-            block_sums: *block_sums,
-            opts: *opts,
-            verified: verified.iter().map(word).collect(),
-            open_ahead: *open_ahead,
-            id: id.again(),
-            chunk: *chunk,
-            shared: shared.clone(),
-            decodes: word(decodes),
-            #[cfg(debug_assertions)]
-            advised_random: std::sync::atomic::AtomicBool::new(
-                advised_random.load(AtomicOrdering::Relaxed),
-            ),
-        })
-    }
-
     /// Up to `max` pieces of the key section that `checks` has not
     /// verified, each lent through the source (`check_as_read`), which
     /// verifies a piece before it lends it: what a background verify does
@@ -6278,106 +5577,6 @@ impl Blob<crate::bytes::MmapBytes> {
                 "key index checksum mismatch in piece {p}"
             )))
         }
-    }
-
-    /// Every byte a read could need read here, in the order it stands: over a
-    /// source that checks what it lends (`Bytes::authenticated`) the file from
-    /// its first byte to its last, and otherwise every run of the records held
-    /// to the block table (`runs_lie_in_blocks`) and then each value block, held
-    /// to its checksums, where the reader was opened to verify them and the file
-    /// has them, and to its decode. How many bytes of blocks were read: one whose
-    /// bytes nothing could find damaged is not, and its entry in the table is held
-    /// to the checksum it has (`entry_sum`) and to a place in the file.
-    /// `rest` is called between the reads, where nothing lent is held.
-    ///
-    /// The file whole, and not the parts a reader asks for, since a reader
-    /// takes a part that is not lent for one that is not there wherever a file
-    /// may do without it: a chunk that holds nothing but rows of the blocks'
-    /// checksums fails no read of a block (`verify`).
-    #[cfg(not(target_family = "wasm"))]
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn reads_whole(&self, rest: &dyn Fn()) -> Result<u64> {
-        let mut walk = Behind {
-            src: &self.src,
-            from: 0,
-            asked: 0,
-        };
-        let mut read = 0;
-        if self.src.authenticated() {
-            let len = self.src.len();
-            while read < len {
-                let n = (len - read).min(CHECK_STRETCH as u64);
-                walk.ahead(read, read + n);
-                if self.src.slice_at(read, n as usize).is_none() {
-                    return Err(corrupt("a part of it does not read"));
-                }
-                rest();
-                read += n;
-                walk.done(read);
-            }
-            return Ok(read);
-        }
-        self.runs_lie_in_blocks()?;
-        let sums = self.opts.verify_checksums && self.block_sums;
-        for block in 0..self.blocks() as u32 {
-            let loc = self.loc_of(block)?;
-            let end = loc.off.saturating_add(u64::from(loc.stored));
-            if !sums && loc.is_plain() {
-                if end > self.src.len() {
-                    return Err(short(loc.off, loc.stored as usize, self.src.len()));
-                }
-                if !self.entry_sum(block) {
-                    return Err(corrupt("a block's table entry is not as it was written"));
-                }
-                continue;
-            }
-            walk.ahead(loc.off, end);
-            let whole = Ext {
-                block,
-                off: 0,
-                len: loc.uncompressed,
-                last: 0,
-                count: 1,
-            };
-            self.with_extent(whole, |_| Ok(()))?;
-            rest();
-            walk.done(end);
-            read += u64::from(loc.stored);
-        }
-        Ok(read)
-    }
-
-    /// Every run of every record held to the block table as a read of it is:
-    /// its block is there, and the run ends within it. The table has no
-    /// checksum of its own, and an entry that says less than its block holds
-    /// passes every checksum it leaves: what the records name says it, in the
-    /// key section, whose row the caller had verified. No value is touched.
-    ///
-    /// Not walked where the superblock, behind its own checksum, gives the
-    /// table room for no block: the records were written with none to name.
-    #[cfg(not(target_family = "wasm"))]
-    fn runs_lie_in_blocks(&self) -> Result<()> {
-        if self.blk.len() <= flatindex::block_table_len(0) {
-            return Ok(());
-        }
-        let walk = self
-            .flat()
-            .and_then(|(sec, idx)| idx.regions(sec).map(|(recs, dir)| (idx, recs, dir)));
-        let mut rank = 0;
-        while let Some(exts) = match walk {
-            Some((idx, recs, dir)) => idx.at_full_in(recs, dir, rank).map(|(_, e, _)| e),
-            None => self.exts_at(rank).map(|(_, e)| e),
-        } {
-            for e in exts.iter().filter(|e| !e.is_inline()) {
-                let held = self.loc_of(e.block)?.uncompressed;
-                if e.off.checked_add(e.len).is_none_or(|end| end > held) {
-                    return Err(corrupt("extent runs past its block"));
-                }
-            }
-            rank += 1;
-        }
-        self.walk_ends(rank, rank).map(|_| ())
     }
 
     /// `open_checked_as_read` after the open, in place: a reader opened with

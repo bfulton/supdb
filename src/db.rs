@@ -117,7 +117,6 @@ mod merge;
 mod modes;
 mod open;
 mod options;
-mod ords;
 mod reader_enter;
 mod reader_forms;
 mod reader_get;
@@ -146,7 +145,6 @@ pub use memtable::*;
 pub use merge::*;
 pub use modes::*;
 pub use options::*;
-use ords::*;
 use reader_enter::*;
 pub(crate) use segment::*;
 pub(crate) use segment_work::*;
@@ -638,9 +636,6 @@ mod streaming_writes;
 #[path = "db/tests/held_part.rs"]
 mod held_part;
 
-#[cfg(all(test, target_os = "linux"))]
-#[path = "db/tests/copied.rs"]
-mod copied;
 #[cfg(test)]
 #[path = "db/tests/seg_missing.rs"]
 mod seg_missing;
@@ -685,14 +680,6 @@ mod shared_table;
 mod put_index;
 
 #[cfg(test)]
-#[path = "db/tests/count_kept.rs"]
-mod count_kept;
-
-#[cfg(test)]
-#[path = "db/tests/newest.rs"]
-mod newest;
-
-#[cfg(test)]
 #[path = "db/tests/dirty.rs"]
 mod dirty;
 #[cfg(test)]
@@ -726,20 +713,8 @@ mod lockfree;
 mod owed_slot;
 
 #[cfg(test)]
-#[path = "db/tests/ords_room.rs"]
-mod ords_room;
-
-#[cfg(test)]
 #[path = "db/tests/merge_runs.rs"]
 mod merge_runs;
-
-#[cfg(all(test, target_os = "linux"))]
-#[path = "db/tests/census_ops.rs"]
-mod census_ops;
-
-#[cfg(test)]
-#[path = "db/tests/forms_room.rs"]
-mod forms_room;
 
 #[cfg(test)]
 #[path = "db/tests/trim_stride.rs"]
@@ -750,32 +725,12 @@ mod trim_stride;
 mod sweep_gate;
 
 #[cfg(test)]
-#[path = "db/tests/snapshot_ends.rs"]
-mod snapshot_ends;
-
-#[cfg(test)]
 #[path = "db/tests/finish_coding.rs"]
 mod finish_coding;
 
 #[cfg(test)]
-#[path = "db/tests/form_files.rs"]
-mod form_files;
-
-#[cfg(test)]
 #[path = "db/tests/wal_frames.rs"]
 mod wal_frames;
-
-#[cfg(test)]
-#[path = "db/tests/segment_walks.rs"]
-mod segment_walks;
-
-#[cfg(test)]
-#[path = "db/tests/straddlers.rs"]
-mod straddlers;
-
-#[cfg(test)]
-#[path = "db/tests/dropped_forms.rs"]
-mod dropped_forms;
 
 #[cfg(test)]
 #[path = "db/tests/drain_rounds.rs"]
@@ -834,10 +789,6 @@ mod failed_merges;
 mod unlinks;
 
 #[cfg(test)]
-#[path = "db/tests/handle_settles.rs"]
-mod handle_settles;
-
-#[cfg(test)]
 #[path = "db/tests/merges_refused.rs"]
 mod merges_refused;
 
@@ -860,7 +811,3 @@ mod race_held;
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
 #[path = "db/tests/cipher_holes.rs"]
 mod cipher_holes;
-
-#[cfg(all(test, target_os = "linux"))]
-#[path = "db/tests/slot_words.rs"]
-mod slot_words;

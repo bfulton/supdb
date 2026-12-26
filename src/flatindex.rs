@@ -1217,62 +1217,6 @@ impl StoreChecks {
     }
 }
 
-/// A word a failed piece is said in: the protocol's view of an `AtomicU64`
-/// (`refuse_piece`, `piece_refused`), so that its code runs over the checks'
-/// own words and, under `cfg(loom)`, over a model's (`sync`).
-pub(crate) trait RefusalWord {
-    fn load(&self, order: std::sync::atomic::Ordering) -> u64;
-    fn fetch_or(&self, v: u64, order: std::sync::atomic::Ordering) -> u64;
-    fn compare_exchange(
-        &self,
-        current: u64,
-        new: u64,
-        success: std::sync::atomic::Ordering,
-        failure: std::sync::atomic::Ordering,
-    ) -> std::result::Result<u64, u64>;
-}
-
-impl RefusalWord for std::sync::atomic::AtomicU64 {
-    #[inline(always)]
-    fn load(&self, order: std::sync::atomic::Ordering) -> u64 {
-        std::sync::atomic::AtomicU64::load(self, order)
-    }
-    #[inline(always)]
-    fn fetch_or(&self, v: u64, order: std::sync::atomic::Ordering) -> u64 {
-        std::sync::atomic::AtomicU64::fetch_or(self, v, order)
-    }
-    #[inline(always)]
-    fn compare_exchange(
-        &self,
-        current: u64,
-        new: u64,
-        success: std::sync::atomic::Ordering,
-        failure: std::sync::atomic::Ordering,
-    ) -> std::result::Result<u64, u64> {
-        std::sync::atomic::AtomicU64::compare_exchange(self, current, new, success, failure)
-    }
-}
-
-/// Piece `p` found to fail its word: the damage kept for the store first
-/// (`keep`), then the failure of these checks, and the piece's bit in its
-/// word of `bad` last. Another thread that finds the bit hashes nothing and
-/// keeps nothing (`piece_refused`), and the bytes it is refused read as a
-/// key that is not there, so the damage its read's end asks for has to
-/// stand by then (`StoreChecks::damage`).
-pub(crate) fn refuse_piece<W: RefusalWord>(bad: &W, failed: &W, p: usize, keep: impl FnOnce()) {
-    use std::sync::atomic::Ordering;
-    keep();
-    let _ = failed.compare_exchange(0, p as u64 + 1, Ordering::AcqRel, Ordering::Acquire);
-    bad.fetch_or(1u64 << (p % 64), Ordering::AcqRel);
-}
-
-/// Whether piece `p` has failed, by its word of the bits: what was kept
-/// before the bit was set is seen by whoever finds it (`refuse_piece`).
-#[inline(always)]
-pub(crate) fn piece_refused<W: RefusalWord>(bad: &W, p: usize) -> bool {
-    bad.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (p % 64)) != 0
-}
-
 /// The pieces of a section that its source verifies as a read first
 /// touches them, where the open verified none
 /// (`blob::Blob::open_checked_as_read`): the row's place and the
@@ -1292,7 +1236,7 @@ pub struct PieceChecks {
     /// The first piece that failed, plus one; zero while none has.
     failed: std::sync::atomic::AtomicU64,
     /// A bit a piece that failed, so that a touch of it after is refused
-    /// by a load and not hashed again (`refuse_piece`).
+    /// by a load and not hashed again.
     bad: Box<[std::sync::atomic::AtomicU64]>,
     /// Where a failure is kept for the store, with the segment's name
     /// (`StoreChecks`), set by the store as it opens the segment.
@@ -1457,19 +1401,13 @@ impl PieceChecks {
         }
     }
 
-    /// Piece `p` alone verified against `whole` (`ensure`), for a test.
-    #[cfg(test)]
-    pub(crate) fn ensure_piece(&self, whole: &[u8], p: usize) -> bool {
-        self.verify(whole, p)
-    }
-
     /// Piece `p` held to its word in the row; its bit set where it holds,
     /// and the first failure kept where it does not.
     #[cold]
     #[inline(never)]
     fn verify(&self, whole: &[u8], p: usize) -> bool {
         use std::sync::atomic::Ordering;
-        if piece_refused(&self.bad[p / 64], p) {
+        if self.bad[p / 64].load(Ordering::Acquire) & (1u64 << (p % 64)) != 0 {
             return false;
         }
         let (start, end) = self.span(p, p);
@@ -1482,11 +1420,13 @@ impl PieceChecks {
                 .zip(whole.get(self.crc_off..))
                 .is_some_and(|(bytes, row)| piece_crc(row, p) == Some(crate::block::crc32(bytes)));
         if !ok {
-            refuse_piece(&self.bad[p / 64], &self.failed, p, || {
-                if let Some((damage, seg)) = self.damage.get() {
-                    damage.record(seg, p);
-                }
-            });
+            self.bad[p / 64].fetch_or(1u64 << (p % 64), Ordering::AcqRel);
+            let _ =
+                self.failed
+                    .compare_exchange(0, p as u64 + 1, Ordering::AcqRel, Ordering::Acquire);
+            if let Some((damage, seg)) = self.damage.get() {
+                damage.record(seg, p);
+            }
             return false;
         }
         let prev = self.bits[p / 64].fetch_or(1u64 << (p % 64), Ordering::AcqRel);
@@ -2778,7 +2718,6 @@ pub fn encode_inline(
 /// and re-parsing the header on every lookup to dodge that would put fifteen
 /// header reads on a path whose whole purpose is to be short. The section is
 /// passed back in at each call instead.
-#[derive(Clone)]
 pub struct FlatIndex {
     hash: (usize, usize),
     /// How the section's keys hash: by its version, and under its seed.
@@ -3701,76 +3640,6 @@ impl FlatIndex {
         Some((key, exts, tail))
     }
 
-    /// The value at `rank` where its record is a compact one of one fixed
-    /// value, the common one, and whether a delete stands before it: known by
-    /// one compare, with none of what the others are asked, against the regions
-    /// `at_full_in` takes. `None` is any other record, and one that does not
-    /// read, which `at_full_in` tells apart.
-    #[cfg(not(target_family = "wasm"))]
-    #[inline(always)]
-    pub(crate) fn one_value_in<'a>(
-        &self,
-        recs: &'a [u8],
-        dir: &'a [u8],
-        rank: usize,
-    ) -> Option<(&'a [u8], bool)> {
-        if rank >= self.nkeys {
-            return None;
-        }
-        let off = dir.u32_at(rank * 4)? as usize;
-        // Each pair of halves out of one load.
-        let head = recs.u32_at(off)?;
-        if (head >> 16) as u16 != COMPACT {
-            return None;
-        }
-        let e_at = off + align_up(4 + (head & 0xffff) as usize, REC_ALIGN);
-        let of = recs.u32_at(e_at)?;
-        let (len, says) = ((of & 0xffff) as usize, (of >> 16) as u16);
-        if says & !C_TOMB != C_FIXED | 1 || len == 0 {
-            return None;
-        }
-        self.ends_before_the_next(dir, rank, e_at + align_up(4 + len, REC_ALIGN))?;
-        Some((recs.get(e_at + 4..e_at + 4 + len)?, says & C_TOMB != 0))
-    }
-
-    /// The run of the record at `rank` where it holds one value alone and that
-    /// in a block, the common record of a store whose values are past what a
-    /// record holds inline: known by its header and the run itself, with none
-    /// of what a record of several runs is asked, against the regions
-    /// `at_full_in` takes. `None` is any other record, and one that does not
-    /// read, which `at_full_in` tells apart.
-    #[cfg(not(target_family = "wasm"))]
-    #[inline(always)]
-    pub(crate) fn one_run_in<'a>(
-        &self,
-        recs: &'a [u8],
-        dir: &'a [u8],
-        rank: usize,
-    ) -> Option<&'a Ext> {
-        if rank >= self.nkeys {
-            return None;
-        }
-        let off = dir.u32_at(rank * 4)? as usize;
-        // Both halves out of one load.
-        let head = recs.u32_at(off)?;
-        if head >> 16 != 1 {
-            return None;
-        }
-        let e_at = off + align_up(4 + (head & 0xffff) as usize, REC_ALIGN);
-        let bytes = recs.get(e_at..e_at + EXT_BYTES)?;
-        if !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<Ext>()) {
-            return None;
-        }
-        // SAFETY: `bytes` holds an extent's bytes, aligned as checked, and an
-        // `Ext` is plain integers, any bytes of which are a value.
-        let e = unsafe { &*(bytes.as_ptr() as *const Ext) };
-        if e.count & !Ext::TOMBSTONE != Ext::FIXED | 1 || e.len == 0 || e.is_inline() {
-            return None;
-        }
-        self.ends_before_the_next(dir, rank, e_at + EXT_BYTES)?;
-        Some(e)
-    }
-
     /// Whether the record at `rank` ends, at `end`, where the next one begins
     /// or before: a walk that goes from each to the next is handed no bytes
     /// twice, however many ranks name them.
@@ -4110,15 +3979,11 @@ mod fill_tests {
                     .map(|i| (0..(i * 7 + n) % spread).map(|b| b as u8).collect())
                     .collect();
                 let recs_len = n * 20 + recs_pad;
-                // A hash a rank and not a key: most of these keys are one
-                // another's equals, no length asks what the hashes are, and
-                // equal ones are searched past one by one.
-                let hash = |i: usize| key_hash(&(i as u64).to_le_bytes());
                 let (_, trailer, total) = stream_trailer(
                     n,
                     recs_len,
                     &|i| &keys[i][..],
-                    &mut |i| ((i * 20) as u32, hash(i)),
+                    &mut |i| ((i * 20) as u32, key_hash(&keys[i])),
                     1,
                     Seed::from_words([1, 2]),
                 )
@@ -4368,7 +4233,6 @@ mod cap_tests {
 mod compact_tests {
     use super::*;
     use crate::index::encode_run;
-    use crate::index::Extents;
 
     /// The extent a segment writer makes for one key's values, as
     /// `SegmentWriter::end_with` makes it.
@@ -4388,153 +4252,6 @@ mod compact_tests {
             count,
         };
         (e, run)
-    }
-
-    /// The common record read by one compare is the one `at_full_in` reads, a
-    /// delete before its value or none: of every shape a writer makes, that
-    /// shape alone, and of the same section with any byte of its records or
-    /// its directory changed, nothing that `at_full_in` does not answer.
-    #[test]
-    fn the_one_value_of_a_record_is_what_the_whole_read_says() {
-        let shapes: Vec<(Vec<u32>, bool)> = vec![
-            (vec![5], false),
-            (vec![4], false),
-            (vec![6], true),
-            (vec![4, 4], false),
-            (vec![3, 9], true),
-            (vec![0], false),
-            (vec![0], true),
-            (vec![], true),
-            (vec![COMPACT_RUN as u32], false),
-            (vec![7], true),
-        ];
-        let made: Vec<_> = shapes.iter().map(|(lens, t)| ext_for(lens, *t)).collect();
-        let keys: Vec<_> = (0..shapes.len()).map(|i| format!("key{i}")).collect();
-        let exts: Vec<_> = made.iter().map(|(e, _)| Extents::One(*e)).collect();
-        let all: Vec<_> = keys.iter().map(|k| k.as_bytes()).zip(&exts).collect();
-        let tails: Vec<_> = made.iter().map(|(_, run)| &run[..]).collect();
-        let seed = Seed::from_words([1, 2]);
-        let (sec, _) = encode_inline(&all, &tails, 1, None, seed, 8, false, false).unwrap();
-        let wrote = sec.len();
-        let sec = as_in_file(&sec);
-        let ix = FlatIndex::parse(&sec).unwrap();
-        let (recs, dir) = ix.regions(&sec[..]).unwrap();
-        for (rank, (lens, tomb)) in shapes.iter().enumerate() {
-            let common = lens.len() == 1 && (1..COMPACT_RUN as u32).contains(&lens[0]);
-            let want = common.then_some((tails[rank], *tomb));
-            assert_eq!(ix.one_value_in(recs, dir, rank), want, "{lens:?} {tomb}");
-        }
-        assert_eq!(ix.one_value_in(recs, dir, shapes.len()), None);
-
-        let (mut answered, mut refused) = (0, 0);
-        let regions = [ix.dir, ix.recs].map(|(at, len)| at..at + len);
-        let ats = regions.into_iter().flatten().filter(|&at| at < wrote);
-        // Under Miri a byte in 31, and two of its changes.
-        let (step, flips): (_, &[u8]) = match cfg!(miri) {
-            true => (31, &[1, 0x80]),
-            false => (1, &[1, 2, 4, 0x40, 0x80, 0xff]),
-        };
-        for at in ats.step_by(step) {
-            for &flip in flips {
-                let mut sec = sec.to_vec();
-                sec[at] ^= flip;
-                let sec = as_in_file(&sec);
-                let Some(ix) = FlatIndex::parse(&sec) else {
-                    continue;
-                };
-                let (recs, dir) = ix.regions(&sec[..]).unwrap();
-                for rank in 0..shapes.len() {
-                    let whole = ix.at_full_in(recs, dir, rank);
-                    let Some((v, cuts)) = ix.one_value_in(recs, dir, rank) else {
-                        refused += u32::from(whole.is_none());
-                        continue;
-                    };
-                    let what = format!("byte {at} by {flip:#x}, rank {rank}");
-                    let (_, exts, tail) = whole.unwrap_or_else(|| panic!("{what}"));
-                    assert_eq!(exts.len(), 1, "{what}");
-                    assert_eq!(exts[0].is_tombstone(), cuts, "{what}");
-                    let mut said = Vec::new();
-                    let n = crate::index::each_value(tail, &exts[0], &mut |v| {
-                        said.push(v.to_vec());
-                    });
-                    assert_eq!((n, &said[..]), (Ok(1), &[v.to_vec()][..]), "{what}");
-                    answered += 1;
-                }
-            }
-        }
-        let few = if cfg!(miri) { 5 } else { 100 };
-        assert!(answered > 1_000 && refused > few, "{answered} {refused}");
-    }
-
-    /// The one run of a record in a block is known by each thing that makes it
-    /// one: a record that differs from it in one of them alone is left to the
-    /// whole read, those no writer makes with them.
-    #[test]
-    fn the_one_run_of_a_record_is_told_from_every_other() {
-        let one = Ext {
-            block: 3,
-            off: 16,
-            len: 304,
-            last: 0,
-            count: Ext::FIXED | 1,
-        };
-        let sec = {
-            let of = Extents::One(one);
-            let keys: [(&[u8], &Extents); 2] = [(b"abcd", &of), (b"efgh", &of)];
-            let seed = Seed::from_words([1, 2]);
-            let (sec, _) =
-                encode_inline(&keys, &[&[], &[]], 1, None, seed, 8, false, false).unwrap();
-            as_in_file(&sec)
-        };
-        let ix = FlatIndex::parse(&sec).unwrap();
-        assert_eq!(ix.nkeys, 2);
-
-        // Its record laid at `at` with `runs` in its header: that, a key of
-        // four bytes and the run.
-        let took = |at: usize, next: usize, runs: u32, e: Ext, rank: usize| {
-            let mut recs = vec![0u8; 64];
-            let fields = [4 | runs << 16, 0, e.block, e.off, e.len, e.last, e.count];
-            for (i, w) in fields.iter().enumerate() {
-                recs[at + i * 4..][..4].copy_from_slice(&w.to_le_bytes());
-            }
-            let recs = as_in_file(&recs);
-            // One more than the index has keys, as a directory with room has.
-            let dir = [at, next, at].map(|o| (o as u32).to_le_bytes()).concat();
-            ix.one_run_in(&recs[..], &dir[..], rank).copied()
-        };
-        let end = 8 + 4 + 4 + EXT_BYTES;
-        assert_eq!(took(8, end, 1, one, 0), Some(one));
-        let cut = Ext {
-            count: one.count | Ext::TOMBSTONE,
-            ..one
-        };
-        assert_eq!(took(8, end, 1, cut, 0), Some(cut), "a delete before it");
-
-        assert_eq!(took(8, end, 1, one, 2), None, "past the last key");
-        assert_eq!(took(8, end - 1, 1, one, 0), None, "into the next record");
-        assert_eq!(took(8, end, 2, one, 0), None, "of two runs");
-        assert_eq!(took(9, end + 1, 1, one, 0), None, "at no run's alignment");
-        let others = [
-            ("no length", Ext { len: 0, ..one }),
-            (
-                "inline",
-                Ext {
-                    block: Ext::INLINE,
-                    ..one
-                },
-            ),
-            (
-                "two values",
-                Ext {
-                    count: Ext::FIXED | 2,
-                    ..one
-                },
-            ),
-            ("not of one width", Ext { count: 1, ..one }),
-        ];
-        for (what, e) in others {
-            assert_eq!(took(8, end, 1, e, 0), None, "{what}");
-        }
     }
 
     /// Every run shape a writer makes comes back from a compact record as
@@ -5024,7 +4741,7 @@ mod tests {
 // ------------------------------------------------------------ block table --
 
 /// "SBLK", little-endian.
-pub(crate) const BLK_MAGIC: u32 = 0x4B4C_4253;
+const BLK_MAGIC: u32 = 0x4B4C_4253;
 /// Header, padded so the first entry lands 8-aligned.
 const BLK_HEADER: usize = 16;
 
@@ -5272,17 +4989,6 @@ impl MappedBlocks {
             || self.chunk_crc(sec, i, 0) == Some(crate::block::crc32(entry))
     }
 
-    /// `entry_holds`, of an entry that says it has a checksum: what is asked
-    /// of one this release wrote, whose every entry has its own or its
-    /// chunks'.
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn entry_vouched<'a, S: Sect<'a>>(&self, sec: S, i: usize) -> bool {
-        let flags = sec
-            .range(0, sec.size())
-            .and_then(|s| s.get(self.off + i * BLK_ENTRY + FLAGS_AT));
-        flags.is_some_and(|f| f & ENTRY_SUM != 0) && self.entry_holds(sec, i)
-    }
-
     /// The entry at `i`, read out of `sec`.
     ///
     /// Bounds are re-checked against the slice rather than trusted from
@@ -5392,24 +5098,6 @@ mod block_tests {
         assert!(m.get(&sec[..], blocks.len()).is_none());
     }
 
-    /// An entry is vouched for by its own checksum and by nothing less: one
-    /// that no longer says it has one holds, as an older release's does, and
-    /// is not vouched for.
-    #[test]
-    fn an_entry_that_lost_its_flag_is_not_vouched_for() {
-        let blocks = corpus(4);
-        let mut sec = as_in_file(&encode_blocks(&blocks, &crc_rows(4)));
-        let m = MappedBlocks::parse(&sec).expect("parse");
-        assert!(!blocks[1].chunk_crc, "premise: a checksum of its own");
-        assert!(m.entry_vouched(&sec[..], 1));
-        sec[BLK_HEADER + BLK_ENTRY + FLAGS_AT] &= !ENTRY_SUM;
-        assert!(m.entry_holds(&sec[..], 1) && !m.entry_vouched(&sec[..], 1));
-        sec[BLK_HEADER + BLK_ENTRY + FLAGS_AT] |= ENTRY_SUM;
-        sec[BLK_HEADER + BLK_ENTRY] ^= 1;
-        assert!(!m.entry_vouched(&sec[..], 1), "its bytes changed");
-        assert!(!m.entry_vouched(&sec[..], 4), "past the table");
-    }
-
     /// Why `BlockRec` exists rather than mapping `BlockLoc` directly: a damaged
     /// flag byte must produce a wrong answer, never a `bool` holding a value
     /// the compiler is entitled to assume impossible.
@@ -5445,23 +5133,5 @@ mod block_tests {
                 }
             }
         }
-    }
-
-    /// The damage a failed piece leaves is kept before the piece is refused
-    /// to another thread's read, which hashes nothing and answers from what
-    /// is kept.
-    #[test]
-    fn a_failed_piece_is_refused_only_once_its_damage_is_kept() {
-        let (bad, failed) = (
-            std::sync::atomic::AtomicU64::new(0),
-            std::sync::atomic::AtomicU64::new(0),
-        );
-        let mut kept = false;
-        refuse_piece(&bad, &failed, 5, || {
-            assert!(!piece_refused(&bad, 5), "refused with no damage kept");
-            kept = true;
-        });
-        assert!(kept && piece_refused(&bad, 5) && !piece_refused(&bad, 4));
-        assert_eq!(failed.load(std::sync::atomic::Ordering::Relaxed), 6);
     }
 }

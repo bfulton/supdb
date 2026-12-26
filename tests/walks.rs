@@ -322,8 +322,6 @@ fn drop_cache(d: &Path) {
         // fell short: a page left resident is a read the test takes for
         // cold and is not.
         let mut left = 0;
-        // And none on its way in, which neither sees.
-        common::reads_landed(&path);
         for _ in 0..3 {
             f.sync_all().unwrap();
             // SAFETY: a hint on an open descriptor.

@@ -23,9 +23,7 @@
 //! steps after it, whose every value is of the state it was made at, and a
 //! handle that reads the staged batch (`Isolation::Dirty`); applies and
 //! aborts transactions whose own reads are held to the model with their
-//! writes over it; and opens checkpoints of `z` and scans them. A range of
-//! its own (`early_range`) makes many small stores whose first flush is
-//! answered ahead of its segments' syncs, and reads each at once. A failure
+//! writes over it; and opens checkpoints of `z` and scans them. A failure
 //! names its seed, the step it was found at and the configuration, and one
 //! seed is rerun alone:
 //!
@@ -454,7 +452,7 @@ fn no_two_of_a_seeds_generators_are_one() {
 /// The ranges themselves refuse, each as a run of its own.
 #[test]
 fn a_range_with_a_switch_it_does_not_take_is_red() {
-    for range in ["fuzz_range", "concurrent_range", "early_range"] {
+    for range in ["fuzz_range", "concurrent_range"] {
         for (n, v, why) in [
             ("ZFUZZ_CIPHERS", "1", "no switch of the fuzz"),
             ("ZFUZZ_CACHE", "al", "it takes 1 or all or off"),
@@ -732,10 +730,6 @@ struct More {
     serial_index: bool,
     full_records: bool,
     block: Option<usize>,
-    /// Runs past this many bytes in blocks, of 128 bytes where `block`
-    /// draws none: segments whose blocks outweigh their records, whose
-    /// writers hold the records (`Db::writer_turns`).
-    out_of_line: Option<usize>,
     /// `KeyCheck::Never`, on both stores.
     unchecked: bool,
 }
@@ -764,8 +758,6 @@ impl More {
             full_records: r.chance(15),
             block: r.chance(25).then(|| [512, 4 << 10][r.below(2)]),
             unchecked: r.chance(15),
-            // The last draw, so that every other is what it was.
-            out_of_line: r.chance(25).then(|| [1, 16, 48][r.below(3)]),
         }
     }
 }
@@ -1036,40 +1028,6 @@ fn write(op: Op, staged: &mut Vec<Op>, z: &mut Db, r: &mut Db) {
     staged.push(op);
 }
 
-/// A run of appends, or of puts, written to both stores in one call
-/// (`Db::append_batch`, `Db::put_batch`), and staged and noted as `write`
-/// does each.
-fn write_batch(ops: Vec<Op>, staged: &mut Vec<Op>, z: &mut Db, r: &mut Db) {
-    power_beside_shared(z, r);
-    let mut puts = 0;
-    let items: Vec<(&[u8], &[u8])> = ops
-        .iter()
-        .map(|op| match op {
-            Op::Append(k, v) => (&k[..], &v[..]),
-            Op::Put(k, v) => {
-                puts += 1;
-                (&k[..], &v[..])
-            }
-            Op::Delete(_) => unreachable!("a batch appends or puts"),
-        })
-        .collect();
-    assert!(puts == 0 || puts == items.len(), "a batch of one kind");
-    for d in [z, r] {
-        match puts {
-            0 => d.append_batch(&items),
-            _ => d.put_batch(&items),
-        }
-    }
-    drop(items);
-    for op in ops {
-        note(Rec::Write {
-            step: STEP.get(),
-            op: op.clone(),
-        });
-        staged.push(op);
-    }
-}
-
 /// Whether a seed runs with the block cache on. The chance is drawn whenever
 /// the cache is wanted, so `all` and `off` leave the rest of a seed's stream
 /// as `1` has it.
@@ -1303,10 +1261,6 @@ fn opts(c: &Cfg) -> Options {
     o.segment.compact_records = !m.full_records;
     if let Some(n) = m.block {
         o.segment.block_size = n;
-    }
-    if let Some(n) = m.out_of_line {
-        o.inline_bytes = n;
-        o.segment.block_size = m.block.unwrap_or(128);
     }
     if m.unchecked {
         o.key_check = supdb::KeyCheck::Never;
@@ -2374,20 +2328,6 @@ fn handle_rmw(d: &mut Db, h: &Reader, k: &[u8], v: &[u8]) -> supdb::Result<Vec<V
     Err(std::io::Error::other("a handle's read-modify-write refused past every commit").into())
 }
 
-/// A write of the log that failed behind a commit is answered by the next,
-/// which commits nothing of its own: `staged` made again, and dropped.
-fn answered_once(d: &mut Db, staged: &[Op]) -> Result<(), String> {
-    for op in staged {
-        make(op, d);
-    }
-    match d.commit() {
-        Err(e) if e.to_string().contains("injected") => Ok(()),
-        other => Err(format!(
-            "a log write that failed behind a commit was answered by the next as {other:?}"
-        )),
-    }
-}
-
 /// `ZFUZZ_ROLLBACK`: what is staged dropped on both stores, one of three
 /// ways, and counted in `rolled` (`Stats::rolled`). The model takes
 /// nothing, except where a commit made to fail answered `Ok` on a store
@@ -2407,13 +2347,6 @@ fn drop_batch(
     let was = dropped(z, r);
     let way = rng.below(if always { 4 } else { 3 });
     match way {
-        // A commit of nothing writes no frames to fail: with a sync due, the
-        // write a failure would meet is the header's chaining on the way to
-        // it (`Wal::chain`), which the store keeps rather than puts back.
-        1 if staged.is_empty() => {
-            z.rollback().map_err(|e| format!("rollback z: {e}"))?;
-            r.rollback().map_err(|e| format!("rollback r: {e}"))?;
-        }
         0 => {
             z.rollback().map_err(|e| format!("rollback z: {e}"))?;
             r.rollback().map_err(|e| format!("rollback r: {e}"))?;
@@ -2459,18 +2392,20 @@ fn drop_batch(
                         // again, which the model does not take a second
                         // time.
                         if !armed {
-                            answered_once(d, staged)?;
+                            for op in staged.iter() {
+                                make(op, d);
+                            }
+                            match d.commit() {
+                                Err(e) if e.to_string().contains("injected") => {}
+                                other => {
+                                    return Err(format!(
+                                        "a log write that failed behind a commit was answered by the next as {other:?}"
+                                    ))
+                                }
+                            }
                         }
                     }
-                    Err(e) if e.to_string().contains("injected") => {
-                        // The run's write was the commit's, and the run
-                        // closed behind it: the header that says what the
-                        // log stands past took the log's failure, which
-                        // the next commit answers as above.
-                        if run_took && !armed {
-                            answered_once(d, staged)?;
-                        }
-                    }
+                    Err(e) if e.to_string().contains("injected") => {}
                     Err(e) => return Err(format!("a commit under a failed log write: {e}")),
                 }
             }
@@ -4093,17 +4028,10 @@ struct Stats {
     /// summed over the store's opens: what
     /// says a run under `ZFUZZ_KEEPONE` reached the path it is for.
     abandons: u64,
-    /// Partitions left with no key whose range a neighbour took
-    /// (`Db::ranges_given`), summed as `abandons` is.
-    given: u64,
     /// The outputs either store's merges ended ahead of a key short of
     /// the limit (`Db::merge_cap_cuts`), summed as `abandons` is: what says
     /// a run under `ZFUZZ_OPTVARY` reached the cut.
     cuts: u64,
-    /// The times a segment's writer went from holding its blocks to holding
-    /// its records or back (`Db::writer_turns`), summed as `cuts` is, over
-    /// both stores' opens.
-    turns: u64,
     /// The times either store's own cache budget bound
     /// (`Options::scan_cache_auto`), summed as `abandons` is: what says a
     /// run under `ZFUZZ_AUTOCACHE` reached the binding.
@@ -4234,18 +4162,13 @@ struct Stats {
     /// The cursors held across a commit and read after it, the
     /// transactions committed and aborted, the checkpoints opened and
     /// scanned, and the checks through a handle that reads the staged batch
-    /// with one staged (`Beside`); the batches of appends and of puts
-    /// written in one call (`write_batch`); and the reopens under other
-    /// options (`open_both`).
-    aside: [u64; 8],
+    /// with one staged (`Beside`).
+    aside: [u64; 5],
     /// Under `ZFUZZ_ROLLBACK`, the dropped batches that had overwritten a
     /// put's value where it lay (`Cfg::in_place`): where the held log builds
     /// frames, from which the table is made again, and where it builds none,
     /// and the bytes kept of each value are put back.
     placed_drops: [u64; 2],
-    /// Under `ZFUZZ_ROLLBACK`: the checkpoints made of a store whose live
-    /// table held nothing but a batch dropped where it lay.
-    drops_copied: u64,
     /// Whether it came to the reopen that is a drop over commits held, in a
     /// seed that owes one (`Power::owes_drop`).
     held_due: u64,
@@ -4428,11 +4351,9 @@ fn bank(st: &mut Stats, (z, dz): (&Db, &std::path::Path), (r, dr): (&Db, &std::p
     for (d, dir) in [(z, dz), (r, dr)] {
         st.abandons += d.stats().upkeep_abandons;
         st.cuts += d.merge_cap_cuts();
-        st.turns += d.writer_turns();
         st.bindings += d.stats().reader.cache_bindings;
         st.beside += d.seal_waits().merges_beside;
         st.owed += d.seal_waits().drains_owed;
-        st.given += d.ranges_given();
         st.recuts += d.stats().forms_recut;
         count_tailed(st, d, dir);
         count_point(st, d);
@@ -4453,41 +4374,15 @@ fn bank(st: &mut Stats, (z, dz): (&Db, &std::path::Path), (r, dr): (&Db, &std::p
 }
 
 /// Both stores opened at a seed's directories after `why`, set as the
-/// seed's stores are, some of them but for the options a store may be
-/// opened again under, and counted.
+/// seed's stores are, and counted.
 fn open_both(
     cfg: &Cfg,
     (dz, dr): (&std::path::Path, &std::path::Path),
     why: &str,
     st: &mut Stats,
 ) -> Result<(Db, Db), String> {
-    let mut now = [opts_z(cfg), opts(cfg)];
-    // Some under other options than the stores were written with, by a
-    // generator of their own: the sizes a seal and a merge go by, and what
-    // a flush makes of its pieces.
-    let mut rng = Rng::new(cfg.seal_bytes as u64 ^ (STEP.get() as u64) << 20 ^ st.reopens << 40);
-    if rng.chance(25) {
-        st.aside[7] += 1;
-        let (up, l0, promote, flush) = (
-            rng.chance(50),
-            1 + rng.below(4),
-            rng.chance(50),
-            rng.chance(50),
-        );
-        for o in &mut now {
-            o.seal_bytes = if up {
-                o.seal_bytes * 2
-            } else {
-                o.seal_bytes / 2
-            };
-            o.l0_trigger = l0;
-            o.promote = promote;
-            o.partition_on_flush = flush;
-        }
-    }
-    let [oz, or] = now;
-    let z = Db::open(dz, oz).map_err(|e| format!("open z after {why}: {e}"))?;
-    let r = Db::open(dr, or).map_err(|e| format!("open r after {why}: {e}"))?;
+    let z = Db::open(dz, opts_z(cfg)).map_err(|e| format!("open z after {why}: {e}"))?;
+    let r = Db::open(dr, opts(cfg)).map_err(|e| format!("open r after {why}: {e}"))?;
     set_both(cfg, &z, &r);
     st.reopens += 1;
     st.lazy += z.segments_checked_as_read();
@@ -4677,9 +4572,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         returned: 0,
         routed: 0,
         abandons: 0,
-        given: 0,
         cuts: 0,
-        turns: 0,
         bindings: 0,
         beside: 0,
         owed: 0,
@@ -4703,9 +4596,8 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         seal_steps_unreached: [0; 4],
         seal_steps_frameless: 0,
         seal_slots_back: [0; 3],
-        aside: [0; 8],
+        aside: [0; 5],
         placed_drops: [0; 2],
-        drops_copied: 0,
         held_due: 0,
         power: [0; 5],
     };
@@ -4741,9 +4633,6 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     let mut roll_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0004);
     // And the steps of the segment work failed, apart from them all.
     let mut seal_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0006);
-    // And the ranges deleted whole, apart from them all: wide enough to
-    // leave partitions with no key, whose ranges go to a neighbour.
-    let mut wide_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0009);
     // What the seed holds and does beside its steps.
     let mut beside = Beside {
         rng: Rng::new(seed ^ 0x5AA2_E0D3_0000_0007),
@@ -4765,24 +4654,10 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         if staged.is_empty() {
             placed = z.puts_in_place();
         }
-        if wide_rng.chance(1) {
-            let ends = [0, 1].map(|_| &pool[wide_rng.below(pool.len())]);
-            let (lo, hi) = (ends[0].min(ends[1]).clone(), ends[0].max(ends[1]).clone());
-            let keys: Vec<Vec<u8>> = model.range(lo..hi).map(|(k, _)| k.clone()).collect();
-            for k in keys {
-                write(Op::Delete(k), &mut staged, &mut z, &mut r);
-            }
-        }
         let k = pool[rng.below(pool.len())].clone();
         if let Some(s) = &cfg.stride {
-            let ops = s.ops(&mut rng, &k);
-            if ops.len() > 1 && beside.rng.chance(50) {
-                st.aside[5] += 1;
-                write_batch(ops, &mut staged, &mut z, &mut r);
-            } else {
-                for op in ops {
-                    write(op, &mut staged, &mut z, &mut r);
-                }
+            for op in s.ops(&mut rng, &k) {
+                write(op, &mut staged, &mut z, &mut r);
             }
         } else {
             match rng.below(100) {
@@ -4798,7 +4673,6 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     write(Op::Append(k.clone(), v), &mut staged, &mut z, &mut r);
                 }
                 45..=52 => {
-                    let mut run = Vec::new();
                     for _ in 0..2 + rng.below(8) {
                         let v = if rng.chance(50) {
                             // a fixed width run
@@ -4806,34 +4680,13 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         } else {
                             value(&mut rng, step, cfg.big)
                         };
-                        run.push(Op::Append(k.clone(), v));
-                    }
-                    if beside.rng.chance(50) {
-                        st.aside[5] += 1;
-                        write_batch(run, &mut staged, &mut z, &mut r);
-                    } else {
-                        for op in run {
-                            write(op, &mut staged, &mut z, &mut r);
-                        }
+                        write(Op::Append(k.clone(), v), &mut staged, &mut z, &mut r);
                     }
                 }
                 53..=60 => write(Op::Delete(k.clone()), &mut staged, &mut z, &mut r),
                 61..=65 if !env_flag("ZFUZZ_NOPUT") => {
                     let v = value(&mut rng, step, cfg.big);
-                    let put = Op::Put(k.clone(), v);
-                    if beside.rng.chance(50) {
-                        // Beside puts of other keys, the same one among them
-                        // as it may be.
-                        let mut run = vec![put];
-                        for _ in 0..1 + beside.rng.below(4) {
-                            let k = pool[beside.rng.below(pool.len())].clone();
-                            run.push(Op::Put(k, value(&mut beside.rng, step, cfg.big)));
-                        }
-                        st.aside[6] += 1;
-                        write_batch(run, &mut staged, &mut z, &mut r);
-                    } else {
-                        write(put, &mut staged, &mut z, &mut r);
-                    }
+                    write(Op::Put(k.clone(), v), &mut staged, &mut z, &mut r);
                 }
                 _ => {}
             }
@@ -4984,41 +4837,6 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         &mut fails,
                     );
                 }
-            }
-            // A checkpoint right after a drop, the last thing the live table
-            // took since its drain: what the drop left there is no key of the
-            // store's.
-            if !under_cipher() && roll_rng.chance(40) {
-                commit_both(&mut z, &mut r, &mut model, &mut staged)?;
-                z.flush()
-                    .map_err(|e| format!("flush z before a drop: {e}"))?;
-                let was = z.seal_waits();
-                z.append(&pool[roll_rng.below(pool.len())], b"dropped");
-                z.rollback().map_err(|e| format!("rollback z: {e}"))?;
-                let now = z.seal_waits();
-                if now.batches_dropped > was.batches_dropped
-                    && now.tables_remade == was.tables_remade
-                    // Not a run's, which leaves an empty table.
-                    && z.live_table_bytes() > 0
-                {
-                    st.drops_copied += 1;
-                }
-                let root = common::scratch(&format!("{tag}-dck"));
-                let ck = root.join("ck");
-                z.checkpoint(&ck)
-                    .map_err(|e| format!("a checkpoint of z after a drop: {e}"))?;
-                note_event("checkpoint z after a drop", &z, &r);
-                let c = Db::open(&ck, opts_z(&cfg))
-                    .map_err(|e| format!("open a checkpoint of z after a drop: {e}"))?;
-                check_keys(
-                    "z's checkpoint after a drop",
-                    &c,
-                    &model,
-                    &sample,
-                    &mut fails,
-                );
-                drop(c);
-                let _ = std::fs::remove_dir_all(&root);
             }
         }
         // A step of the segment work failed on both stores, answered as
@@ -5814,17 +5632,13 @@ fn run_range() {
         (Vec::new(), 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut recuts = 0u64;
     let mut cuts = 0u64;
-    let mut turns = 0u64;
     let mut point = [0u64; 18];
     let mut heads = [0u64; 2];
     let mut held = [0u64; 2];
     let mut reads = [0u64; 3];
     let mut frameless = 0u64;
-    // Of those, the ones that own their tables: a seed that shares drops
-    // no batch and fails no step, since a shared table stages nothing.
-    let mut frameless_asked = 0u64;
     let mut held_due = 0u64;
-    let (mut unpartitioned, mut owed, mut given) = (0u64, 0u64, 0u64);
+    let (mut unpartitioned, mut owed) = (0u64, 0u64);
     let mut in_place = [0u64; 2];
     let mut share = [0u64; 7];
     let mut cond = [0u64; 7];
@@ -5839,9 +5653,8 @@ fn run_range() {
     let (mut seal_steps, mut seal_unreached, mut frameless_steps) = ([0u64; 4], [0u64; 4], 0u64);
     let mut slots_back = [0u64; 3];
     let mut power = [0u64; 5];
-    let mut aside = [0u64; 8];
+    let mut aside = [0u64; 5];
     let mut placed_drops = [0u64; 2];
-    let mut drops_copied = 0u64;
     let mut placed_due = [0u64; 2];
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
@@ -5854,7 +5667,6 @@ fn run_range() {
         let drawn = seed_draws(seed, want_cache).0;
         if !drawn.held_frames {
             frameless += 1;
-            frameless_asked += u64::from(!shares(&drawn));
         }
         if !drawn.flush_partitions {
             unpartitioned += 1;
@@ -5876,11 +5688,9 @@ fn run_range() {
                 reopens += s.reopens;
                 abandons += s.abandons;
                 cuts += s.cuts;
-                turns += s.turns;
                 bindings += s.bindings;
                 beside += s.beside;
                 owed += s.owed;
-                given += s.given;
                 evicted += s.evicted;
                 fills += s.fills;
                 one += s.one;
@@ -5928,7 +5738,6 @@ fn run_range() {
                 for (a, b) in placed_drops.iter_mut().zip(s.placed_drops) {
                     *a += b;
                 }
-                drops_copied += s.drops_copied;
                 held_due += s.held_due;
                 for (a, b) in aside.iter_mut().zip(s.aside) {
                     *a += b;
@@ -5941,7 +5750,7 @@ fn run_range() {
         }
     }
     eprintln!(
-        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, merge cuts {cuts}, writers turned {turns}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, seal pieces laid {}, log frames dropped {} spilled {}, held logs with no frames {frameless}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
+        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, merge cuts {cuts}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, seal pieces laid {}, log frames dropped {} spilled {}, held logs with no frames {frameless}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
         heads[0],
         heads[1],
         point[0],
@@ -5974,33 +5783,20 @@ fn run_range() {
         paged[0], paged[1], paged[2], paged[3]
     );
     eprintln!(
-        "seeds {from}..{to}: flushes that do not partition {unpartitioned} seeds, drains that left a merge in flight owed {owed}, empty ranges given to a neighbour {given}"
+        "seeds {from}..{to}: flushes that do not partition {unpartitioned} seeds, drains that left a merge in flight owed {owed}"
     );
-    if bad.is_empty() && ran >= 24 && given == 0 {
-        bad.push(format!("no empty range went to a neighbour in {ran} seeds"));
-    }
     eprintln!(
-        "seeds {from}..{to}: cursors read past a commit {}, transactions committed {} aborted {}, checkpoints scanned {}, checks through a handle of the staged batch {}, runs of appends in one call {} of puts {}, reopens under other options {}",
-        aside[0], aside[1], aside[2], aside[3], aside[4], aside[5], aside[6], aside[7]
+        "seeds {from}..{to}: cursors read past a commit {}, transactions committed {} aborted {}, checkpoints scanned {}, checks through a handle of the staged batch {}",
+        aside[0], aside[1], aside[2], aside[3], aside[4]
     );
     // Each reached in a range of the gate's length: a store under a cipher
     // makes no checkpoint, and one whose handles all write shares its table,
-    // over which no cursor is made. A seed with a stride of its own draws
-    // its puts one at a time.
-    let skipped = [
-        share_mode() == 2,
-        false,
-        false,
-        under_cipher(),
-        false,
-        false,
-        env_flag("ZFUZZ_NOPUT") || env_flag("ZFUZZ_STRIDE"),
-        false,
-    ];
+    // over which no cursor is made.
+    let skipped = [share_mode() == 2, false, false, under_cipher(), false];
     if bad.is_empty() && ran >= GATE_SEEDS && aside.iter().zip(skipped).any(|(n, s)| *n == 0 && !s)
     {
         bad.push(format!(
-            "no cursor, transaction, checkpoint, dirty handle, run of one call or reopen under other options of one kind in {ran} seeds: {aside:?}"
+            "no cursor, transaction, checkpoint or dirty handle of one kind in {ran} seeds: {aside:?}"
         ));
     }
     // With the block cache on and the options varied, a copy's block forms
@@ -6018,14 +5814,6 @@ fn run_range() {
     {
         bad.push(format!(
             "no point part, key hit or cursor step of a form file in {ran} seeds: {forms:?}"
-        ));
-    }
-    // A range that drew runs out of line and whose writers never went from
-    // holding their blocks to holding their records tested no segment with
-    // its blocks ahead of its key section.
-    if bad.is_empty() && ran >= GATE_SEEDS && env_flag("ZFUZZ_OPTVARY") && turns == 0 {
-        bad.push(format!(
-            "no segment's writer turned to holding its records in {ran} seeds"
         ));
     }
     // A range that drew flushes that do not partition and never had one
@@ -6078,7 +5866,7 @@ fn run_range() {
     }
     if env_flag("ZFUZZ_ROLLBACK") {
         eprintln!(
-            "seeds {from}..{to}: batches dropped by a rollback {}, by a failed commit {}, by a refused write {}, out of a live table {}, by a run's failed write {}, with a write made in place {placed_drops:?}, in seeds whose log builds frames and none, of {placed_due:?} that write so; {drops_copied} checkpoints with nothing in the live table but such a batch",
+            "seeds {from}..{to}: batches dropped by a rollback {}, by a failed commit {}, by a refused write {}, out of a live table {}, by a run's failed write {}, with a write made in place {placed_drops:?}, in seeds whose log builds frames and none, of {placed_due:?} that write so",
             rolled[0], rolled[1], rolled[2], rolled[3], rolled[4]
         );
         // Asked to drop batches, a range that never dropped one out of a
@@ -6093,28 +5881,21 @@ fn run_range() {
                 "ZFUZZ_ROLLBACK dropped no batch one of its ways, or none out of a table, or none written in place, in {ran} seeds: {rolled:?} {placed_drops:?} of {placed_due:?}"
             ));
         }
-        // A cipher's store makes no checkpoint.
-        if bad.is_empty() && ran >= GATE_SEEDS && drops_copied == 0 && !under_cipher() {
-            bad.push(format!(
-                "no checkpoint was made over a batch dropped where it lay, in {ran} seeds"
-            ));
-        }
         let steps: Vec<String> = SEAL_STEPS
             .iter()
             .zip(seal_steps.iter().zip(seal_unreached))
             .map(|(k, (n, u))| format!("{} {n} (unreached {u})", k.step))
             .collect();
         eprintln!(
-            "seeds {from}..{to}: steps of the segment work failed and answered: {}; a seal's in a seed with no frames, taken back to the flush ahead: {frameless_steps}, asked of {frameless_asked} seeds; a slot's in a seed with no frames, of another publish than the batch's seal in neither store, one, both: {slots_back:?}",
+            "seeds {from}..{to}: steps of the segment work failed and answered: {}; a seal's in a seed with no frames, taken back to the flush ahead: {frameless_steps}; a slot's in a seed with no frames, of another publish than the batch's seal in neither store, one, both: {slots_back:?}",
             steps.join(", ")
         );
         // Each kind failed and answered, in a range of the gate's length.
-        // And a seal's, in every seed whose held log builds no frames and
-        // that shares no table.
-        let frameless_due = frameless_steps < frameless_asked;
+        // And a seal's, in every seed whose held log builds no frames.
+        let frameless_due = frameless_steps < frameless;
         if bad.is_empty() && ran >= GATE_SEEDS && (seal_steps.contains(&0) || frameless_due) {
             bad.push(format!(
-                "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds, or none of a seal in one of the {frameless_asked} seeds with no frames asked for one ({frameless_steps}): {}",
+                "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds, or none of a seal in one of {frameless} seeds with no frames ({frameless_steps}): {}",
                 steps.join(", ")
             ));
         }
@@ -6726,775 +6507,4 @@ fn concurrent_range() {
         eprintln!("FAIL: {b}");
     }
     assert!(bad.is_empty(), "{} seeds failed", bad.len());
-}
-
-// -- a flush answered early ---------------------------------------------------
-
-/// The small stores an early seed makes, one after another.
-const EARLY_STORES: usize = 8;
-
-/// What an early seed's stores came to. `due` flushes are those the policy
-/// and the load let be answered ahead of their segments' syncs: `shuffled` of
-/// them over a load in no order, `policies` of them under `Always`,
-/// `EveryN` and `Explicit`, `held` of them with the segments' syncs kept
-/// from the device past the flush's answer, and `copied` of those until the
-/// segments had been read from memory.
-#[derive(Clone, Copy, Debug, Default)]
-struct Early {
-    due: u64,
-    shuffled: u64,
-    policies: [u64; 3],
-    held: u64,
-    copied: u64,
-    drains_early: u64,
-    landings_copied: u64,
-    copies_back: u64,
-    /// The stores ended by a close, a crash and a copy of the directory, and
-    /// the directories laid as a power cut left them.
-    ends: [u64; 4],
-}
-
-impl Early {
-    fn add(&mut self, o: &Early) {
-        self.due += o.due;
-        self.shuffled += o.shuffled;
-        self.held += o.held;
-        self.copied += o.copied;
-        self.drains_early += o.drains_early;
-        self.landings_copied += o.landings_copied;
-        self.copies_back += o.copies_back;
-        for (a, b) in self.ends.iter_mut().zip(o.ends) {
-            *a += b;
-        }
-        for (a, b) in self.policies.iter_mut().zip(o.policies) {
-            *a += b;
-        }
-    }
-}
-
-/// The states the committed store has been in, for the threads that read
-/// beside the writer: each is put here ahead of its commit and `done` counts
-/// it behind, so a read begun with `done` at n and ended with m states here is
-/// of one of the states n to m.
-struct Shown {
-    states: std::sync::Mutex<Vec<Arc<Model>>>,
-    done: std::sync::atomic::AtomicUsize,
-}
-
-impl Shown {
-    fn since(&self, from: usize) -> Vec<Arc<Model>> {
-        self.states.lock().unwrap()[from..].to_vec()
-    }
-
-    fn done(&self) -> usize {
-        self.done.load(Ordering::SeqCst)
-    }
-}
-
-/// A hold the seal's syncs wait at until it is lifted (`Reading`), or until
-/// the bound of every wait here has gone (`common::WAIT`): a flush that waits
-/// for the syncs it was due to leave behind is a failure then and no hang.
-#[derive(Default)]
-struct Hold {
-    lifted: std::sync::Mutex<bool>,
-    told: std::sync::Condvar,
-    outwaited: std::sync::atomic::AtomicBool,
-}
-
-impl Hold {
-    fn lift(&self) {
-        *self.lifted.lock().unwrap() = true;
-        self.told.notify_all();
-    }
-
-    #[cfg(target_os = "linux")]
-    fn wait(&self) {
-        let l = self.lifted.lock().unwrap();
-        let wait = self.told.wait_timeout_while(l, common::WAIT, |l| !*l);
-        if wait.unwrap().1.timed_out() {
-            self.outwaited.store(true, Ordering::SeqCst);
-        }
-    }
-}
-
-/// The hold on a seal's syncs, and the threads that read beside it. Dropped
-/// however the store ends: the hold lifted, then the threads joined.
-struct Reading {
-    hold: Arc<Hold>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    /// The threads' reads, and the count of them that lifts the hold.
-    reads: Arc<AtomicU64>,
-    go_at: Arc<AtomicU64>,
-    threads: Vec<std::thread::JoinHandle<Vec<String>>>,
-}
-
-impl Reading {
-    fn end(&mut self) -> Vec<String> {
-        self.stop.store(true, Ordering::SeqCst);
-        self.hold.lift();
-        let mut bad = Vec::new();
-        for t in std::mem::take(&mut self.threads) {
-            match t.join() {
-                Ok(b) => bad.extend(b),
-                Err(p) => bad.push(format!("a reader panicked: {}", panic_text(p.as_ref()))),
-            }
-        }
-        bad
-    }
-}
-
-impl Drop for Reading {
-    fn drop(&mut self) {
-        let _ = self.end();
-    }
-}
-
-/// One read of `r`, drawn, held to the states it may be of: a point read, a
-/// count, or a scan or a cursor from any key.
-fn early_read(r: &Reader, keys: &[Vec<u8>], shown: &Shown, rng: &mut Rng) -> Result<(), String> {
-    let k = &keys[rng.below(keys.len())];
-    let from = shown.done();
-    let limit = [3, 1 + rng.below(40), usize::MAX][rng.below(3)];
-    let what = rng.below(12);
-    let mut got = Model::new();
-    let mut counted = None;
-    match what {
-        0..=7 => {
-            let vs = read_vec(r, k)?;
-            if !vs.is_empty() {
-                got.insert(k.clone(), vs);
-            }
-        }
-        8 => counted = Some(r.count(k).map_err(|e| format!("a count: {e}"))?),
-        9 | 10 => {
-            let f = &mut |k: &[u8], v: &[u8]| {
-                got.entry(k.to_vec()).or_default().push(v.to_vec());
-            };
-            r.scan(k, limit, common::kv(f))
-                .map_err(|e| format!("a scan: {e}"))?;
-        }
-        _ => {
-            let mut c = r.cursor(k, limit);
-            while let Some((k, v)) = c.next_value().map_err(|e| format!("a cursor: {e}"))? {
-                got.entry(k.to_vec()).or_default().push(v.to_vec());
-            }
-        }
-    }
-    let of = |m: &Model| -> Model {
-        let live = m.range(k.clone()..).filter(|(_, v)| !v.is_empty());
-        let n = if what <= 7 { 1 } else { limit };
-        live.take(n)
-            .filter(|(g, _)| what > 7 || *g == k)
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
-    };
-    let may = shown.since(from);
-    let right = may.iter().any(|m| match counted {
-        Some(n) => n == m.get(k).map_or(0, |v| v.len() as u64),
-        None => of(m) == got,
-    });
-    if right {
-        return Ok(());
-    }
-    let what = match what {
-        0..=7 => "a point read",
-        8 => "a count",
-        9 | 10 => "a scan",
-        _ => "a cursor",
-    };
-    let why = match counted {
-        Some(n) => format!("{n} counted"),
-        None => model_diff(&got, &of(&may[0])),
-    };
-    Err(format!(
-        "{what} from {} for {limit} keys, of none of the {} states it may be of: {why}",
-        show(k),
-        may.len()
-    ))
-}
-
-/// `ops` written to `db` and committed, as a transaction or a batch, and
-/// shown to the threads.
-fn early_commit(
-    db: &mut Db,
-    ops: &[Op],
-    model: &mut Model,
-    shown: &Shown,
-    rng: &mut Rng,
-) -> Result<(), String> {
-    let puts = ops.iter().any(|o| matches!(o, Op::Put(..)));
-    for op in ops {
-        apply(model, op);
-        note(Rec::Write {
-            step: STEP.get(),
-            op: op.clone(),
-        });
-    }
-    let next = Arc::new(model.clone());
-    shown.states.lock().unwrap().push(next);
-    if !puts && rng.chance(30) {
-        let mut t = db.begin();
-        for op in ops {
-            match op {
-                Op::Append(k, v) => t.append(k, v),
-                Op::Delete(k) => t.delete(k),
-                Op::Put(..) => unreachable!("no puts here"),
-            }
-        }
-        t.commit().map_err(|e| format!("a transaction: {e}"))?;
-    } else {
-        for op in ops {
-            make(op, db);
-        }
-        db.commit().map_err(|e| format!("a commit: {e}"))?;
-    }
-    shown.done.fetch_add(1, Ordering::SeqCst);
-    note_commit("commit", db, db);
-    Ok(())
-}
-
-/// Writes of any kind over any key of `keys`, `most` at the most.
-fn early_ops(rng: &mut Rng, keys: &[Vec<u8>], most: usize, big: bool) -> Vec<Op> {
-    let mut ops = Vec::new();
-    for _ in 0..1 + rng.below(most) {
-        let k = keys[rng.below(keys.len())].clone();
-        let v = value(rng, STEP.get() as u64, big);
-        ops.push(match rng.below(10) {
-            0 | 1 => Op::Delete(k),
-            2..=4 => Op::Put(k, v),
-            _ => Op::Append(k, v),
-        });
-    }
-    ops
-}
-
-/// A store and its handles read whole against the state each is of.
-fn early_check(
-    when: &str,
-    (db, model): (&Db, &Model),
-    others: &[(&str, &Reader, &Model)],
-    keys: &[Vec<u8>],
-    rng: &mut Rng,
-    fails: &mut Vec<String>,
-) {
-    let mut asked = keys.to_vec();
-    asked.extend(absent_around(&keys[..keys.len().min(20)], rng));
-    for (name, src, model) in [("the writer", &**db, model)]
-        .into_iter()
-        .chain(others.iter().copied())
-    {
-        let name = format!("{name} {when}");
-        check_keys(&name, src, model, &asked, fails);
-        let mut ends = Ends {
-            page: 1 + rng.below(40),
-            keys: &asked,
-            rng,
-        };
-        scanned_against(&name, src, model, &mut ends, fails);
-    }
-}
-
-/// The store at `dir` opened and read whole against `model`, and written on.
-fn early_reopened(
-    when: &str,
-    dir: &std::path::Path,
-    cfg: &Cfg,
-    model: &Model,
-    keys: &[Vec<u8>],
-    rng: &mut Rng,
-    fails: &mut Vec<String>,
-) -> Result<(), String> {
-    let mut db = Db::open(dir, opts_z(cfg)).map_err(|e| format!("open {when}: {e}"))?;
-    let h = db.reader().map_err(|e| format!("a handle {when}: {e}"))?;
-    early_check(
-        when,
-        (&db, model),
-        &[("a handle", &h, model)],
-        keys,
-        rng,
-        fails,
-    );
-    let mut model = model.clone();
-    let shown = Shown {
-        states: Default::default(),
-        done: Default::default(),
-    };
-    let ops = early_ops(rng, keys, 10, false);
-    early_commit(&mut db, &ops, &mut model, &shown, rng)?;
-    db.flush().map_err(|e| format!("a flush {when}: {e}"))?;
-    let when = format!("{when}, written on");
-    early_check(
-        &when,
-        (&db, &model),
-        &[("a handle", &h, &model)],
-        keys,
-        rng,
-        fails,
-    );
-    Ok(())
-}
-
-/// The configuration of store `n` of an early seed, and the generator of what
-/// is done to it. The first of a seed, loaded in order under `Always`, is one
-/// whose flush is due an early answer whatever the seed draws.
-fn early_cfg(seed: u64, n: usize, want_cache: bool) -> (Cfg, Rng) {
-    let at = seed.wrapping_mul(EARLY_STORES as u64) + n as u64;
-    let (mut cfg, mut rng) = seed_draws(at, want_cache);
-    cfg.in_place = false;
-    // The load is one table, and its copy fits the bound on one.
-    cfg.seal_bytes = [2 << 20, 8 << 20][rng.below(2)];
-    cfg.keys = [3, 40, 300][rng.below(3)] + rng.below(100);
-    if n < 2 || rng.chance(75) {
-        cfg.bg = true;
-        cfg.compact = true;
-        cfg.promote = true;
-        cfg.flush_partitions = true;
-        cfg.partition_bytes = None;
-        cfg.more.budget = None;
-        if n < 2 && one_file_on() {
-            cfg.more.sync_every = 0;
-        }
-    }
-    if share_mode() != 2 {
-        match n {
-            0 | 1 => cfg.sync = [SyncPolicy::Always, SyncPolicy::EveryN(8)][n],
-            _ if rng.chance(25) => cfg.sync = SyncPolicy::Explicit,
-            _ => {}
-        }
-        // Only a held log goes without its frames.
-        cfg.held_frames |= cfg.sync != SyncPolicy::Explicit;
-    }
-    (cfg, rng)
-}
-
-/// One small store: loaded, flushed as its first partition, and read at once
-/// by the writer and by handles made before the load and after it, one in a
-/// snapshot, with a cursor open since before the flush, while commits and a
-/// second flush go on; then closed, crashed, or opened from a copy of its
-/// directory.
-fn early_store(
-    seed: u64,
-    n: usize,
-    want_cache: bool,
-    fails: &mut Vec<String>,
-) -> Result<Early, String> {
-    let (cfg, mut rng) = early_cfg(seed, n, want_cache);
-    let mut out = Early::default();
-    let keys = key_pool(&mut rng, cfg.keys);
-    let dir = common::scratch(&format!("fuzz-early-{seed}-{n}"));
-    let _ = std::fs::create_dir_all(&dir);
-    #[cfg(target_os = "linux")]
-    let layer = cutfs::watch(&[&dir]);
-    let err = |what: &str, e: supdb::Error| format!("{what}: {e}");
-    let mut db = Db::create(&dir, opts_z(&cfg)).map_err(|e| err("create", e))?;
-    db.set_merge_cut_bytes(cfg.merge_cut);
-    census_gate(&db, zpages_forced());
-    let shown = Arc::new(Shown {
-        states: std::sync::Mutex::new(vec![Arc::new(Model::new())]),
-        done: Default::default(),
-    });
-    let before = db.reader().map_err(|e| err("a handle", e))?;
-
-    // The load: in order or not, one value a key or several, and in some
-    // stores deletes and puts, whose piece the flush has to merge.
-    let mixed = n >= 2 && rng.chance(20);
-    let (ordered, several) = (n == 0 || (n > 1 && rng.chance(40)), rng.chance(50));
-    let mut order: Vec<usize> = (0..keys.len()).collect();
-    if ordered {
-        order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
-    } else {
-        for i in (1..order.len()).rev() {
-            order.swap(i, rng.below(i + 1));
-        }
-    }
-    let mut load = Vec::new();
-    for i in order {
-        for _ in 0..if several { 1 + rng.below(4) } else { 1 } {
-            let v = value(&mut rng, i as u64, cfg.big);
-            load.push(Op::Append(keys[i].clone(), v));
-        }
-        if mixed && rng.chance(10) {
-            load.extend(early_ops(&mut rng, &keys, 1, cfg.big));
-        }
-    }
-    let mut model = Model::new();
-    let batch = match n {
-        1 => load.len(),
-        _ => [1 + rng.below(20), 100, load.len()][rng.below(3)],
-    };
-    let each = n != 1 && rng.chance(20);
-    for ops in load.chunks(if each { 1 } else { batch }) {
-        early_commit(&mut db, ops, &mut model, &shown, &mut rng)?;
-    }
-    let explicit = matches!(cfg.sync, SyncPolicy::Explicit);
-    let synced = explicit && rng.chance(70);
-    if synced {
-        db.sync().map_err(|e| err("the load's sync", e))?;
-    }
-
-    // Whether the flush is due its early answer, and its segments their copy:
-    // the load's seal is the store's first, where a run the load began in
-    // order and broke has none ahead of it. A run under a cipher is in the
-    // log until its envelope is written, so one with commits unsynced is
-    // answered behind its landing.
-    let first = !db.in_flight().0 && db.levels() == (0, 0);
-    let logged = under_cipher() && db.runs_unsynced().0 == Some(true);
-    let due = first
-        && !logged
-        && !mixed
-        && cfg.bg
-        && cfg.compact
-        && cfg.promote
-        && cfg.flush_partitions
-        && cfg.partition_bytes.is_none()
-        && (!explicit || (synced && cfg.held_frames));
-    let lends = due
-        && cfg!(all(target_os = "linux", not(supdb_emulated)))
-        && !under_cipher()
-        && !one_file_on()
-        && cfg.more.budget.is_none();
-    // The first two of a seed are always held where they are due, so that no
-    // seed's count of early answers is a race with the device.
-    let held = due && cfg!(target_os = "linux") && (n < 2 || rng.chance(75));
-    // A data file synced as its segment is written says no segment's end.
-    let held = held && !(one_file_on() && cfg.more.sync_every != 0);
-    let hold = Arc::new(Hold::default());
-    if !held {
-        hold.lift();
-    }
-    #[cfg(target_os = "linux")]
-    layer.before_sync({
-        let (hold, writer) = (hold.clone(), std::thread::current().id());
-        let names_too = rng.chance(50);
-        Arc::new(move |w: &str, p: &std::path::Path| {
-            if std::thread::current().id() == writer {
-                return;
-            }
-            let thread = std::thread::current();
-            let segment = p.extension().is_some_and(|e| e == "sup" || e == "tmp");
-            // The segment is an envelope under a cipher, and in the data file
-            // of a store in one file.
-            let one = one_file_on() && w == "fdatasync";
-            let seal = thread.name() == Some("supdb-seal") && (one || w == "fsync");
-            let names = names_too && thread.name() == Some("supdb-names");
-            if (segment && w == "fsync") || seal || names {
-                hold.wait();
-            }
-        })
-    });
-
-    // The readers, reading from before the flush on.
-    let after = db.reader().map_err(|e| err("a handle", e))?;
-    let mut reading = Reading {
-        hold: hold.clone(),
-        stop: Default::default(),
-        reads: Default::default(),
-        go_at: Arc::new(AtomicU64::new(u64::MAX)),
-        threads: Vec::new(),
-    };
-    for (name, r) in [("made before the load", before), ("made after it", after)] {
-        let (hold, stop, reads, go_at) = (
-            reading.hold.clone(),
-            reading.stop.clone(),
-            reading.reads.clone(),
-            reading.go_at.clone(),
-        );
-        let (keys, shown, mut rng) = (keys.clone(), shown.clone(), Rng::new(rng.next()));
-        reading.threads.push(std::thread::spawn(move || {
-            // The hold goes with the thread that counts to its end.
-            struct Lift(Arc<Hold>);
-            impl Drop for Lift {
-                fn drop(&mut self) {
-                    self.0.lift();
-                }
-            }
-            let _lift = Lift(hold.clone());
-            while !stop.load(Ordering::SeqCst) {
-                if let Err(e) = early_read(&r, &keys, &shown, &mut rng) {
-                    return vec![format!("a handle {name}: {e}")];
-                }
-                if reads.fetch_add(1, Ordering::SeqCst) >= go_at.load(Ordering::SeqCst) {
-                    hold.lift();
-                }
-            }
-            Vec::new()
-        }));
-    }
-    let snap = db.reader().map_err(|e| err("a handle", e))?;
-    snap.snapshot();
-    let snapped = model.clone();
-    let from = keys[rng.below(keys.len())].clone();
-    let open = db.reader().map_err(|e| err("a handle", e))?;
-    let mut cursor = Held::new(open, &from, [usize::MAX, 20][rng.below(2)], &model);
-    cursor.read(rng.below(4), fails)?;
-
-    db.flush().map_err(|e| err("the first flush", e))?;
-    let answered = db.seal_waits().drains_early;
-    if due {
-        out.due = 1;
-        out.held = u64::from(held);
-        out.shuffled = u64::from(!ordered);
-        out.policies[match cfg.sync {
-            SyncPolicy::Always => 0,
-            SyncPolicy::EveryN(_) => 1,
-            SyncPolicy::Explicit => 2,
-        }] = 1;
-        // Unheld, its syncs may have answered ahead of the flush's ask.
-        if held && (answered != 1 || hold.outwaited.load(Ordering::SeqCst)) {
-            fail(
-                fails,
-                format!("{answered} early answers of a flush due one"),
-            );
-        }
-    }
-    let fresh = db.reader().map_err(|e| err("a handle", e))?;
-    // The hold lifted once every read below has been made over the copies, or
-    // by the threads' own count, wherever the writer is by then.
-    let whole = held && lends && (n < 2 || rng.chance(50));
-    let lift = match whole {
-        true => u64::MAX,
-        false => reading.reads.load(Ordering::SeqCst) + rng.below(300) as u64,
-    };
-    reading.go_at.store(lift, Ordering::SeqCst);
-    for k in keys.iter().take(1 + rng.below(40)) {
-        check_keys(
-            "the writer at once",
-            &db,
-            &model,
-            std::slice::from_ref(k),
-            fails,
-        );
-        check_keys(
-            "a fresh handle at once",
-            &fresh,
-            &model,
-            std::slice::from_ref(k),
-            fails,
-        );
-    }
-    // Behind the reads at once: the counts it takes wait for the landing.
-    note_event("flush", &db, &db);
-    let mut copy = None;
-    if whole {
-        out.copied = 1;
-        common::wait_for("the segments read from memory", || {
-            let k = &keys[rng.below(keys.len())];
-            check_keys(
-                "a fresh handle",
-                &fresh,
-                &model,
-                std::slice::from_ref(k),
-                fails,
-            );
-            db.seal_waits().landings_copied == 1 || !fails.is_empty()
-        });
-        if db.seal_waits().copies_back != 0 {
-            fail(fails, "a file put back ahead of its sync".into());
-        }
-        let others = [
-            ("a handle", &fresh, &model),
-            ("a snapshot", &snap, &snapped),
-        ];
-        early_check(
-            "over the copies",
-            (&db, &model),
-            &others,
-            &keys,
-            &mut rng,
-            fails,
-        );
-        cursor.read(1 + rng.below(20), fails)?;
-        for _ in 0..rng.below(3) {
-            let ops = early_ops(&mut rng, &keys, 20, cfg.big);
-            early_commit(&mut db, &ops, &mut model, &shown, &mut rng)?;
-        }
-        // The directory as it stands, nothing of the store's moving in it:
-        // copied, as a crash of the process leaves it, or laid as a cut of
-        // the power does.
-        if rng.chance(50) {
-            if cfg.sync != SyncPolicy::Always {
-                db.sync().map_err(|e| err("a sync beside the seal", e))?;
-            }
-            let to = common::scratch(&format!("fuzz-early-copy-{seed}-{n}"));
-            #[cfg(target_os = "linux")]
-            if rng.chance(50) {
-                std::fs::create_dir_all(&to).map_err(|e| format!("mkdir: {e}"))?;
-                layer.cut_now();
-                let mode = match rng.below(3) {
-                    0 => cutfs::Mode::Drop,
-                    _ => cutfs::Mode::Tear(rng.next()),
-                };
-                layer.restore_into(mode, &to);
-                out.ends[3] = 1;
-            }
-            if out.ends[3] == 0 {
-                common::copy_dir(&dir, &to);
-            }
-            copy = Some((to, model.clone()));
-        }
-        hold.lift();
-    }
-
-    // What goes on beside the landing.
-    for _ in 0..rng.below(6) {
-        let ops = early_ops(&mut rng, &keys, 30, cfg.big);
-        early_commit(&mut db, &ops, &mut model, &shown, &mut rng)?;
-        let k = keys[rng.below(keys.len())].clone();
-        check_keys("a fresh handle beside", &fresh, &model, &[k], fails);
-        cursor.read(rng.below(5), fails)?;
-    }
-    if rng.chance(70) {
-        db.flush().map_err(|e| err("the second flush", e))?;
-        note_event("a second flush", &db, &db);
-    }
-    let others = [
-        ("a handle", &fresh, &model),
-        ("a snapshot", &snap, &snapped),
-    ];
-    early_check(
-        "beside the landing",
-        (&db, &model),
-        &others,
-        &keys,
-        &mut rng,
-        fails,
-    );
-    while cursor.read(50, fails)? {}
-    hold.lift();
-    common::wait_for("the seals' landings", || !db.in_flight().0);
-    let w = db.seal_waits();
-    out.drains_early = answered;
-    (out.landings_copied, out.copies_back) = (w.landings_copied, w.copies_back);
-    // A copy whose syncs answer before it is published is put back and
-    // counts no landing.
-    if w.landings_copied > w.copies_back {
-        let of = (w.landings_copied, w.copies_back);
-        fail(
-            fails,
-            format!("{} landings copied, {} put back", of.0, of.1),
-        );
-    }
-    let others = [
-        ("a handle", &fresh, &model),
-        ("a snapshot", &snap, &snapped),
-    ];
-    early_check(
-        "behind the landing",
-        (&db, &model),
-        &others,
-        &keys,
-        &mut rng,
-        fails,
-    );
-    for b in reading.end() {
-        fail(fails, b);
-    }
-
-    // The end.
-    drop((cursor, snap, fresh, reading));
-    if rng.chance(50) {
-        if cfg.sync != SyncPolicy::Always {
-            db.sync().map_err(|e| err("the last sync", e))?;
-        }
-        out.ends[1] = 1;
-        db.crash();
-    } else {
-        out.ends[0] = 1;
-        db.close().map_err(|e| err("the close", e))?;
-    }
-    #[cfg(target_os = "linux")]
-    drop(layer);
-    early_reopened("reopened", &dir, &cfg, &model, &keys, &mut rng, fails)?;
-    if let Some((to, model)) = copy {
-        out.ends[2] = 1 - out.ends[3];
-        early_reopened(
-            "opened from a copy",
-            &to,
-            &cfg,
-            &model,
-            &keys,
-            &mut rng,
-            fails,
-        )?;
-        let _ = std::fs::remove_dir_all(&to);
-    }
-    if fails.is_empty() {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    Ok(out)
-}
-
-/// One early seed: its stores one after another, and what they came to, which
-/// the seed holds to having met what it is a test of.
-fn run_early(seed: u64, want_cache: bool) -> Result<Early, String> {
-    let mut sum = Early::default();
-    for n in 0..EARLY_STORES {
-        STEP.set(n as i64);
-        LOG.with_borrow_mut(|l| *l = Log::default());
-        let heard = common::panics::seen();
-        let mut fails = Vec::new();
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            early_store(seed, n, want_cache, &mut fails)
-        }));
-        let at = format!(
-            "[store {n} of {EARLY_STORES}] [cfg {}{}]",
-            cfg_line(&early_cfg(seed, n, want_cache).0),
-            pin_note()
-        );
-        match run {
-            Ok(Ok(s)) if fails.is_empty() && common::panics::seen() == heard => sum.add(&s),
-            Ok(Ok(_)) if fails.is_empty() => {
-                return Err(format!("a thread of the store's panicked {at}"))
-            }
-            Ok(r) => {
-                fails.extend(r.err());
-                fails.truncate(4);
-                return Err(format!("{} {at}", fails.join("; ")));
-            }
-            Err(p) => return Err(format!("PANIC {} {at}", panic_text(p.as_ref()))),
-        }
-    }
-    // Stores in one file and under a cipher lend no copy, and a log held
-    // with no frames answers no flush early. Asked of a seed where its syncs
-    // are held: elsewhere they may answer ahead of a flush's ask.
-    let answers = cfg!(target_os = "linux") && share_mode() != 2;
-    let lends = answers && cfg!(not(supdb_emulated)) && !under_cipher() && !one_file_on();
-    let least = |on: bool| u64::from(on);
-    if sum.drains_early < sum.held.max(least(answers))
-        || sum.landings_copied < sum.copied.max(least(lends))
-        || sum.copies_back < sum.copied.max(least(lends))
-    {
-        return Err(format!("the seed met too few early answers: {sum:?}"));
-    }
-    Ok(sum)
-}
-
-/// Small stores whose first flush is answered ahead of its segments' syncs,
-/// read at once (`Options::drain_lands_copied`).
-#[test]
-fn early_range() {
-    known_switches();
-    let from = env_u64("ZFUZZ_FROM").unwrap_or(0);
-    let to = env_u64("ZFUZZ_TO").unwrap_or(from + DEFAULT_SEEDS);
-    let list = switch("ZFUZZ_SEEDS").and_then(|v| numbers(&v));
-    let seeds: Vec<u64> = list.unwrap_or_else(|| (from..to).collect());
-    assert!(!seeds.is_empty(), "no seed from {from} to {to}");
-    let want_cache = switch("ZFUZZ_CACHE").is_some();
-    let (mut sum, mut bad) = (Early::default(), Vec::new());
-    for seed in seeds {
-        match run_early(seed, want_cache) {
-            Ok(s) => {
-                if env_flag("ZFUZZ_VERBOSE") {
-                    eprintln!("early seed {seed}: {s:?}");
-                }
-                sum.add(&s);
-            }
-            Err(e) => {
-                eprintln!("FAIL: seed {seed}: {e}");
-                bad.push(seed);
-            }
-        }
-    }
-    eprintln!("seeds {from}..{to}: early {sum:?}");
-    assert!(bad.is_empty(), "{} seeds failed: {bad:?}", bad.len());
 }

@@ -103,67 +103,57 @@ fn retired_files(db: &Db, d: &Path) -> Vec<String> {
 /// was written throughout.
 #[test]
 fn every_kind_of_retired_file_whose_unlink_fails_is_removed_later() {
-    let case = |background: bool, word: &'static str| {
-        let what = format!("{word}, on a thread {background}");
-        let d = scratch(&format!("{word}{background}"));
-        let mut model = BTreeMap::new();
-        let mut db = Db::create(&d, opts(background)).unwrap();
-        fail(&d, word, 1);
-        // A run of ordered ingest first, whose temp name its landing
-        // retires.
-        for i in 0..600u32 {
-            let k = format!("aaa-{i:06}").into_bytes();
-            db.append(&k, b"run");
-            model.insert(k, b"run".to_vec());
+    for background in [true, false] {
+        for word in ["wal-", "direct-", "pcs-", "par-", "ord-", "zpg-"] {
+            let what = format!("{word}, on a thread {background}");
+            let d = scratch(&format!("{word}{background}"));
+            let mut model = BTreeMap::new();
+            let mut db = Db::create(&d, opts(background)).unwrap();
+            fail(&d, word, 1);
+            // A run of ordered ingest first, whose temp name its landing
+            // retires.
+            for i in 0..600u32 {
+                let k = format!("aaa-{i:06}").into_bytes();
+                db.append(&k, b"run");
+                model.insert(k, b"run".to_vec());
+            }
+            db.commit().unwrap();
+            for round in 0..4 {
+                write(&mut db, &mut model, round);
+                db.zpages_settle().unwrap();
+            }
+            crate::bytes::wait_for(&format!("{what}: the unlink that fails"), || {
+                to_come(&d) == 0
+            });
+            if !background {
+                db.with_maint(|m| {
+                    assert_eq!(m.unlinks_owed.len(), 1);
+                    let first = m.unlinks_owed[0].at;
+                    m.unlink_owed_at(first - std::time::Duration::from_millis(1));
+                    assert_eq!(m.unlinks_owed.len(), 1, "before its wait is over");
+                    // Due, as it is a second on.
+                    m.unlinks_owed[0].at = std::time::Instant::now();
+                    Ok(())
+                })
+                .unwrap();
+                write(&mut db, &mut model, 4);
+                db.zpages_settle().unwrap();
+            }
+            crate::bytes::wait_for(&format!("{what}: the next try"), || {
+                let s = db.stats();
+                s.unlinks_failed == 1 && s.unlinks_owed == 0
+            });
+            crate::bytes::wait_for(&format!("{what}: {:?}", retired_files(&db, &d)), || {
+                retired_files(&db, &d).is_empty()
+            });
+            for (k, v) in &model {
+                let mut got = Vec::new();
+                db.read_all(k, |x| got = x.to_vec()).unwrap();
+                assert_eq!(got, *v, "{what}");
+            }
+            db.close().unwrap();
+            let _ = std::fs::remove_dir_all(&d);
         }
-        db.commit().unwrap();
-        for round in 0..4 {
-            write(&mut db, &mut model, round);
-            db.zpages_settle().unwrap();
-        }
-        crate::bytes::wait_for(&format!("{what}: the unlink that fails"), || {
-            to_come(&d) == 0
-        });
-        if !background {
-            db.with_maint(|m| {
-                assert_eq!(m.unlinks_owed.len(), 1);
-                let first = m.unlinks_owed[0].at;
-                m.unlink_owed_at(first - std::time::Duration::from_millis(1));
-                assert_eq!(m.unlinks_owed.len(), 1, "before its wait is over");
-                // Due, as it is a second on.
-                m.unlinks_owed[0].at = std::time::Instant::now();
-                Ok(())
-            })
-            .unwrap();
-            write(&mut db, &mut model, 4);
-            db.zpages_settle().unwrap();
-        }
-        crate::bytes::wait_for(&format!("{what}: the next try"), || {
-            let s = db.stats();
-            s.unlinks_failed == 1 && s.unlinks_owed == 0
-        });
-        crate::bytes::wait_for(&format!("{what}: {:?}", retired_files(&db, &d)), || {
-            retired_files(&db, &d).is_empty()
-        });
-        for (k, v) in &model {
-            let mut got = Vec::new();
-            db.read_all(k, |x| got = x.to_vec()).unwrap();
-            assert_eq!(got, *v, "{what}");
-        }
-        db.close().unwrap();
-        let _ = std::fs::remove_dir_all(&d);
-    };
-    let words = ["wal-", "direct-", "pcs-", "par-", "ord-", "zpg-"];
-    // Each on a thread of the store's waits a second for its next try, so
-    // those are beside each other.
-    std::thread::scope(|s| {
-        let case = &case;
-        for word in words {
-            s.spawn(move || case(true, word));
-        }
-    });
-    for word in words {
-        case(false, word);
     }
 }
 
@@ -263,7 +253,6 @@ fn owed_unlinks_are_few_a_turn_wait_longer_and_never_take_a_live_name() {
 fn a_store_asleep_wakes_for_the_unlink_it_owes() {
     let d = scratch("asleep");
     let mut model = BTreeMap::new();
-    SECOND.set(Some(std::time::Duration::from_millis(200)));
     let mut db = Db::create(
         &d,
         Options {

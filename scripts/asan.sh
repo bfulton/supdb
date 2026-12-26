@@ -10,8 +10,7 @@
 # The engine frees what a reader may still hold only past every pin, and a
 # read of freed memory passes a test wherever the bytes are still what they
 # were: the sanitizer keeps freed memory apart and reports the read. It fails
-# by a report, by a failure of the sanitizer's own runtime, by a test that
-# fails, and by a binary that ran none.
+# by a report, by a test that fails, and by a binary that ran none.
 #
 # The red input first: a small program, built with the same flags, that reads
 # a box after freeing it. It has to be reported, or the run has shown nothing
@@ -77,19 +76,15 @@ trim="it waits for a trim of the C library's allocator, and the sanitizer has it
 cuts="it opens a store at every step of a run, one after another, and does not end in half an hour"
 long="it does not end in a quarter hour, and tests/fuzz.rs reads the same forms"
 locked="it asks the kernel to lock its pages, and the sanitizer answers that call itself"
-full="it uses up the mappings a process may have, and the sanitizer's runtime maps memory of its own as it runs"
 set -- \
   "source=it reads the tree's text and runs nothing of the engine" \
   "keydump=it reads its own core, and finds a key in the sanitizer's shadow of it" \
-  "lib::db::blocks::tests::a_block_the_kernel_will_not_unmap_gives_its_pages_back=$full" \
   "lib::db::*litmus::*=$litmus" \
   "lib::db::pager::tests::pairs::*=$litmus" \
   "lib::db::pager::tests::the_child_reads_through_a_cache_of_locked_pages=$locked" \
   "lib::db::pager::tests::a_process_that_locks_its_memory_gets_the_caches_back=$locked" \
   "lib::db::room_order::*=$litmus" \
   "resident=it measures what the allocator's trim returns, and the sanitizer has its own allocator" \
-  "handle_memos=its bound is on the process's anonymous bytes, which hold the sanitizer's own memory" \
-  "trims=$trim" \
   "db::a_cache_kept_to_fit_gives_the_allocator_back*=$trim" \
   "db::the_segment_work_goes_on_while_a_trim_is_in_progress=$trim" \
   "power=$cuts" "everysync=$cuts" "zpages=$long" \

@@ -1845,92 +1845,6 @@ fn a_claim_to_write_is_refused_where_no_handle_may_write() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The table installed for the handles is of a size with the room, whatever
-/// the seal's bytes ask: a cap that is most of the limit has its index sized
-/// for what the table's top holds and its blocks made ahead under it, so
-/// that three such tables stand in the limit; and with no commit coming to
-/// seal it, as where the writer waits for a landing, a handle fills it to
-/// its top and no further, small values as large. Under a room its first
-/// blocks pass, it takes a megabyte of records all the same.
-#[test]
-fn the_table_installed_for_the_handles_fits_a_room_under_its_cap() {
-    let _w = Watchdog::arm("a table under a small room waited a minute");
-    let mb = 1u64 << 20;
-    for (limit, len) in [(300, 16), (300, 1000), (9, 1000)] {
-        let what = format!("whole-room-{limit}-{len}");
-        let inject = std::sync::Arc::new(supdb::ZInject::new());
-        inject.set_room(limit * mb, 4 * mb, 4 * mb);
-        // Of the limit an eighth is left out, and of the rest what the others
-        // hold.
-        let top = (limit * mb - limit * mb / 8).saturating_sub(8 * mb) / 3;
-        let o = Options {
-            seal_bytes: 256 << 20,
-            seal_max_pct: 0,
-            zpages_inject: Some(inject),
-            ..options()
-        };
-        let (d, mut db, _) = loaded(&what, o);
-        let tables = |db: &Db| -> u64 {
-            let own = db.own_bytes();
-            own.iter().find(|x| x.0 == "tables").unwrap().1
-        };
-        // The writer's own table stands beside the one installed.
-        let stood = tables(&db);
-        let w = db.writer().unwrap();
-        let (made, held) = (db.share_populated(), tables(&db) - stood);
-        assert!(held <= top + 16 * mb, "{what}: {held} held");
-        assert!(
-            held - made <= top / 4 + mb,
-            "{what}: beside {made} made ahead, an index of its cap's size: {held}"
-        );
-        assert_eq!(made > 0, limit == 300, "{what}: {made} made ahead");
-        let v = vec![0x5Au8; len];
-        let mut n = 0u64;
-        while w.put(format!("fill-{n:08}").as_bytes(), &v).unwrap() {
-            n += 1;
-        }
-        let held = tables(&db) - stood;
-        assert!(
-            held <= top + 16 * mb,
-            "{what}: {n} values, {held} held of a top of {top}"
-        );
-        let laid = n * (len as u64 + 64);
-        assert!(
-            laid > (3 * mb / 4).max(top / 4),
-            "{what}: refused at {n} values"
-        );
-        db.commit().unwrap();
-        assert!(w.put(b"past the commit", b"v").unwrap(), "{what}");
-        assert_eq!(db.count(b"fill-00000000").unwrap(), 1, "{what}");
-        drop(w);
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-}
-
-/// A table of the least cap, four strides, takes the entries that fill it:
-/// its index is sized for the cap it has, whatever less the seal's bytes ask.
-#[test]
-fn a_table_of_the_least_cap_is_full_by_its_bytes() {
-    let (d, mut db, _) = loaded(
-        "whole-least",
-        Options {
-            seal_bytes: 32 << 10,
-            ..options()
-        },
-    );
-    let w = db.writer().unwrap();
-    let mut n = 0;
-    while w.put(format!("least-{n:06}").as_bytes(), b"").unwrap() {
-        n += 1;
-    }
-    assert!(n >= (256 << 10) / 64 / 2, "full at {n} keys");
-    drop(w);
-    db.commit().unwrap();
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 /// The table the writer installs for its handles is made whole before it
 /// is published: its arena to its cap and its slab, counted in bytes, at a
 /// claim and at a commit that finds a handle asking alike. A table a
@@ -2079,8 +1993,7 @@ fn a_builder_ahead_builds_over_a_live_table_a_scan_settled() {
         "idle-leave-ahead",
         Options {
             scan_cache_ahead_min_blocks: 0,
-            // The builder starts only where the cache has room.
-            ..stated()
+            ..options()
         },
     );
 }
