@@ -741,6 +741,41 @@ impl Header {
     }
 }
 
+/// The hash, the directory and the records of a section of `len` bytes, by
+/// its header: each inside the section past the header, and no two over the
+/// same bytes. `None` otherwise. They are addressed by offset, so their order
+/// is free: `encode` lays out hash, directory, fences and records, and the
+/// segment writer streams the records first. Every reader asks this at its
+/// open, so that all of them refuse the same files.
+pub(crate) fn regions_apart(sec: &[u8], len: usize) -> Option<[(usize, usize); 3]> {
+    let region = |off: usize, bytes: usize| Some((off, off.checked_add(bytes)?));
+    let dir_cap = rd_usize(sec, 144)?;
+    // Both buffers of a directory kept twice, the live one and the other.
+    let dir_bytes = match dir_cap {
+        0 => rd_usize(sec, 56)?.checked_mul(4)?,
+        cap => cap.checked_mul(8)?,
+    };
+    let regions = [
+        region(rd_usize(sec, 72)?, rd_usize(sec, 64)?.checked_mul(SLOT)?)?,
+        region(rd_usize(sec, 80)?, dir_bytes)?,
+        region(
+            rd_usize(sec, 88)?,
+            rd_usize(sec, 104)?.max(rd_usize(sec, 96)?),
+        )?,
+    ];
+    for (i, &(a0, a1)) in regions.iter().enumerate() {
+        if a0 < HEADER || a1 > len {
+            return None;
+        }
+        for &(b0, b1) in &regions[..i] {
+            if a0 < b1 && b0 < a1 && a0 != a1 && b0 != b1 {
+                return None;
+            }
+        }
+    }
+    Some(regions)
+}
+
 /// One record out of any buffer: its key, extents, inline tail, and the
 /// bytes it spans -- `record_full`'s decode, for a caller holding a copied
 /// range of the record region rather than the mapped section. `off` is
@@ -2943,41 +2978,8 @@ impl FlatIndex {
             }
             (live_off, live_n)
         };
-        // Each region must lie inside the section and after the one before it.
-        let hash_end = hash_off.checked_add(hash_cap.checked_mul(SLOT)?)?;
-        // The whole reserved directory region, not just the live half: the
-        // inactive buffer is written by an insertion and must be inside the
-        // section too.
-        let dir_region_end = if dir_cap == 0 {
-            dir_off.checked_add(nkeys.checked_mul(4)?)?
-        } else {
-            rd_usize(sec, 80)?.checked_add(dir_cap.checked_mul(8)?)?
-        };
-        let dir_end = dir_region_end;
-        let recs_end = recs_off.checked_add(recs_cap)?;
-        // Regions are addressed by offset, so their order in the section is
-        // free: `encode` lays out hash, directory, fences, records, and the
-        // segment writer streams records first and puts the rest after them.
-        // What is enforced is that every region sits inside the section past
-        // the header and that no two overlap.
-        let regions = [
-            (hash_off, hash_end),
-            (dir_off, dir_end),
-            (recs_off, recs_end),
-        ];
-        for (a, b) in regions {
-            if a < HEADER || b > len || a > b {
-                return None;
-            }
-        }
-        for i in 0..regions.len() {
-            for j in (i + 1)..regions.len() {
-                let ((a0, a1), (b0, b1)) = (regions[i], regions[j]);
-                if a0 < b1 && b0 < a1 && a0 != a1 && b0 != b1 {
-                    return None;
-                }
-            }
-        }
+        let regions = regions_apart(sec, len)?;
+        let [(_, hash_end), (_, dir_end), (_, recs_end)] = regions;
         if nkeys > hash_cap {
             return None;
         }
@@ -3005,11 +3007,7 @@ impl FlatIndex {
                 return None;
             }
             // The fence region may not overlap the others either.
-            for (a, b) in [
-                (hash_off, hash_end),
-                (dir_off, dir_end),
-                (recs_off, recs_end),
-            ] {
+            for (a, b) in regions {
                 if fence_offs_off < b && a < blob_end && a != b && fence_offs_off != blob_end {
                     return None;
                 }
@@ -4577,11 +4575,54 @@ struct BlockRec {
     _pad: [u8; 7],
 }
 
+/// A directory kept twice takes the bytes of both its buffers, whichever of
+/// them is live.
+#[cfg(test)]
+#[test]
+fn both_buffers_of_a_directory_kept_twice_are_held_apart() {
+    let header = |hash_off: u64| {
+        let mut h = vec![0u8; HEADER];
+        // Four keys, eight slots, room for four keys in each buffer.
+        for (at, v) in [
+            (56, 4),
+            (64, 8),
+            (72, hash_off),
+            (80, 192),
+            (88, 300),
+            (96, 40),
+            (104, 40),
+            (144, 4),
+        ] {
+            h[at..at + 8].copy_from_slice(&u64::to_le_bytes(v));
+        }
+        h
+    };
+    assert!(regions_apart(&header(224), 340).is_some());
+    assert!(regions_apart(&header(224), 339).is_none());
+    assert!(
+        regions_apart(&header(208), 340).is_none(),
+        "over the second"
+    );
+}
+
 /// The flag of an entry whose row's first word is the CRC-32C of the entry's
 /// own bytes, this flag among them. Every block without checksums a chunk
 /// has it, since its row holds nothing else. A reader from before the flag
 /// ignores both, and an entry without it says nothing of itself.
 const ENTRY_SUM: u8 = 8;
+
+/// docs/layout.md 6.12 gives the bits of an entry's flags their numbers.
+#[cfg(test)]
+#[test]
+fn the_document_numbers_an_entrys_checksum_bit() {
+    let doc = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/layout.md");
+    let doc = std::fs::read_to_string(doc).unwrap();
+    let said = format!(
+        "Bit {}: the row holds the entry's checksum.",
+        ENTRY_SUM.trailing_zeros()
+    );
+    assert!(ENTRY_SUM.is_power_of_two() && doc.contains(&said), "{said}");
+}
 
 const BLK_ENTRY: usize = std::mem::size_of::<BlockRec>();
 /// Where an entry's flags lie in it.

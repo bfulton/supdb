@@ -1217,9 +1217,11 @@ fn refuse_a_merge(db: &Db) {
         .fetch_or(REFUSE_MERGE, AtomicOrdering::AcqRel);
 }
 
-/// The open's look at what is due, by hand in a store of no thread of its own.
+/// The open's look at what is due, by hand in a store of no thread of its
+/// own, and as of a store that has landed no seal.
 fn look_as_an_open(db: &mut Db) {
     db.with_maint(|m| {
+        m.seal_landed = false;
         m.plan_at_open();
         Ok(())
     })
@@ -1281,6 +1283,174 @@ fn a_merge_chained_from_a_seals_beside_an_opens_is_asked_for() {
         );
         db.settle().unwrap();
         assert_eq!(db.levels(), (6, 0));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A join of small partitions says nothing of who asked for the merges: one
+/// that lands between an open's merges leaves what it chains nobody's.
+#[test]
+fn a_join_between_an_opens_merges_asks_for_none() {
+    let (d, mut db) = due_and_unmerged("dead-join-between", 1);
+    let chained = db
+        .with_maint(|m| {
+            m.seal_landed = false;
+            let ranges = m.merge_due(usize::MAX, false).unwrap();
+            m.start_compact(Some(ranges[..2].to_vec()), true)?;
+            assert!(m.compacting.iter().all(|c| c.join), "premise");
+            assert_eq!(m.compacting.len(), 1, "premise: a join in flight");
+            crate::bytes::wait_for("it to finish", || m.compacting[0].handle.is_finished());
+            m.collect();
+            Ok(m.compacting.iter().map(|c| c.unasked).collect::<Vec<_>>())
+        })
+        .unwrap();
+    assert!(!chained.is_empty(), "premise: a merge chained");
+    assert!(chained.iter().all(|&c| c), "{chained:?}");
+    db.settle().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store of no partition whose deletes a landing could not merge is due by
+/// them, and a settle merges it.
+#[test]
+fn a_settle_merges_the_deletes_of_a_store_of_no_partition() {
+    let d = scratch("dead-whole");
+    let mut model = Model::new();
+    let o = Options {
+        l0_trigger: 64,
+        ..opts()
+    };
+    let mut db = Db::create(&d, o).unwrap();
+    write(&mut db, &mut model, 0..100, 0);
+    db.seal().unwrap();
+    landed(&mut db);
+    refuse_a_merge(&db);
+    (0..100).for_each(|k| db.delete(&key(k)));
+    db.commit().unwrap();
+    db.seal().unwrap();
+    landed(&mut db);
+    assert_eq!(db.levels(), (0, 2), "premise: no merge, no partition");
+    db.settle().unwrap();
+    assert_eq!(db.levels().1, 0, "a piece left due");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The segment work does not sleep over the merges its store was opened
+/// with, which nothing would wake it for.
+#[test]
+fn a_store_that_owes_its_opens_merges_is_not_idle() {
+    let (d, mut db) = due_and_unmerged("dead-owed-open", MERGE_BYTES_CAP);
+    let mut idle = |owed: bool, stopped: bool| {
+        db.with_maint(|m| {
+            m.open_plan = owed.then(|| std::time::Instant::now() + MERGE_RETRY_MOST);
+            let was = std::mem::replace(&mut m.seals_stopped, stopped);
+            let idle = m.idle_now();
+            m.seals_stopped = was;
+            Ok(idle)
+        })
+        .unwrap()
+    };
+    assert!(idle(false, false), "premise: nothing else is owed");
+    assert!(!idle(true, false));
+    assert!(idle(true, true), "a stopped store begins none");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The merges a store was opened with wait while a seal's segments are
+/// published and not durable: what they publish would name those.
+#[test]
+fn an_opens_merges_wait_for_a_seal_between_its_phases() {
+    let (d, mut db) = due_and_unmerged("dead-open-between", MERGE_BYTES_CAP);
+    let look = |db: &mut Db| {
+        db.with_maint(|m| {
+            let now = std::time::Instant::now();
+            m.open_plan = Some(now);
+            m.open_look(now);
+            Ok((m.open_plan.is_none(), m.compacting.len()))
+        })
+        .unwrap()
+    };
+    db.hold_seal_durable(true);
+    db.append(&key(50), b"v");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    crate::bytes::wait_for("the seal between its phases", || {
+        db.commit().unwrap();
+        db.with_maint(|m| Ok(m.seal_between_phases())).unwrap()
+    });
+    assert_eq!(look(&mut db), (false, 0), "begun beside the seal");
+    // Its durable landing begins none in its place.
+    refuse_a_merge(&db);
+    db.hold_seal_durable(false);
+    landed(&mut db);
+    assert!(!db.in_flight().1, "premise: none begun");
+    assert_eq!(look(&mut db), (true, 1), "begun past it");
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (6, 0));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A join of small partitions that failed, and a fold of empty ones, are
+/// work nobody asked for: a settle answers neither and makes neither again.
+#[test]
+fn a_settle_makes_no_failed_join_again() {
+    for fold in [false, true] {
+        let d = scratch(&format!("dead-join-failed-{fold}"));
+        let mut model = Model::new();
+        let o = Options {
+            join_partitions: false,
+            partition_bytes: Some(1 << 20),
+            ..opts()
+        };
+        let mut db = Db::create(&d, o).unwrap();
+        for r in 0..4 {
+            write(&mut db, &mut model, r * 100..r * 100 + 10, 0);
+            db.flush().unwrap();
+        }
+        if fold {
+            (100..110).for_each(|k| db.delete(&key(k)));
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        assert_eq!(db.levels(), (4, 0), "premise");
+        if fold {
+            db.shared
+                .refuse_links
+                .0
+                .store(libc::ENOSPC, AtomicOrdering::Release);
+        } else {
+            db.hold_merge_landing(true);
+        }
+        db.with_maint(|m| {
+            m.r.opts.join_partitions = true;
+            m.join_ranges(true).map(drop)
+        })
+        .unwrap();
+        if fold {
+            assert_eq!(db.stats().merge_put_off_for, Some(libc::ENOSPC));
+            db.shared.refuse_links.0.store(0, AtomicOrdering::Release);
+        } else {
+            crate::bytes::wait_for("the join at its landing", || db.merge_waits_at_landing());
+            for n in strays(&db).iter().filter(|n| n.starts_with("par-")) {
+                vault::remove_file(db.dir.join(n)).unwrap();
+            }
+            db.hold_merge_landing(false);
+        }
+        db.settle().unwrap();
+        let failed = |db: &mut Db| {
+            db.with_maint(|m| Ok(m.failing.iter().map(|f| f.join).collect::<Vec<_>>()))
+                .unwrap()
+        };
+        assert_eq!(failed(&mut db), [true], "premise, fold {fold}: it failed");
+        let ids = db.shared.next_seg.load(AtomicOrdering::Acquire);
+        db.settle().unwrap();
+        assert_eq!(db.shared.next_seg.load(AtomicOrdering::Acquire), ids);
+        assert_eq!(db.levels(), (4, 0), "fold {fold}: made again");
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }

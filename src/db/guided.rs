@@ -191,9 +191,9 @@ pub fn page(d: &[u8]) {
     // A page every check has passed: each way to find a key answers as the
     // records say.
     let view = zpages::view_trusted(&page).expect("a verified page has a view");
-    for j in 0..view.groups() {
+    for (j, whole) in groups.iter().enumerate().take(view.groups()) {
         let g = view.group(j).unwrap();
-        let whole = groups[j].as_ref().expect("a verified group decodes");
+        let whole = whole.as_ref().expect("a verified group decodes");
         let recs = records(whole, usize::from(g.count)).expect("a verified group's records");
         let mut probes: Vec<Vec<u8>> = vec![Vec::new(), vec![0xff; 40]];
         for (k, _, _) in recs.iter().take(24) {
