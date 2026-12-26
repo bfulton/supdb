@@ -171,15 +171,15 @@ pub const ZVERSION: u32 = 2;
 pub const ZTRAILER: usize = ZPAGE;
 /// The trailer flag that says a filter is stored in the resident part.
 pub const ZT_FILTER: u32 = 1;
-/// How many attempts to compress a group `fill_page` may make to find one
+/// How many attempts to compress a group `fill_group` may make to find one
 /// that fits a page, and then to grow it.
 pub const ZFILL_TURNS: u32 = 12;
-/// How many times `fill_page` grows a group that fit with room to spare,
+/// How many times `fill_group` grows a group that fit with room to spare,
 /// by default: the knob that trades compress calls a page for fill.
 pub const ZGROW_ROUNDS: u32 = 1;
 
 // The page header's fields.
-pub(super) const P_CRC: usize = 0;
+const P_CRC: usize = 0;
 const P_TAG: usize = 4;
 const P_FIRST: usize = 8;
 const P_COUNT: usize = 12;
@@ -620,17 +620,12 @@ fn view_checked(page: &[u8]) -> Result<PageView<'_>, ZError> {
 /// a first decode holds a directory those checks accepted, and every slice
 /// a view hands out is bounds-checked where it is taken, so what the checks
 /// buy a verified page is a repeat of what was checked once, at every group
-/// open: a fifth of a scan's lookup work beside the decode, measured.
-///
-/// A page read again from the device may have changed since. Two values are
-/// held here, for a compare each: the first group begins at the page's first
-/// record and no second one there, and the keys end where the first payload
-/// begins. The rest of a changed directory is caught at the decode, whose
-/// length the payload no longer fits, at a record's parse, or where a group's
-/// records do not end with its bytes, and the page leaves service there. A
-/// group of whole images whose first rank alone changed is not caught by a
-/// read that begins inside it and ends short of its end. Every view the store
-/// takes of a verified page is this one (`ZFile::view`).
+/// open: a fifth of a scan's lookup work beside the decode, measured. A
+/// directory a flipped byte changed after the verification is caught where
+/// the checked view would catch it only by chance too -- at the decode, whose
+/// length the payload no longer fits, or at the record parse -- and the page
+/// leaves service there as it would. Every view the store takes of a
+/// verified page is this one (`ZFile::view`).
 pub fn view_trusted(page: &[u8]) -> Result<PageView<'_>, ZError> {
     view_with(page, false)
 }
@@ -678,16 +673,6 @@ fn view_with(page: &[u8], checked: bool) -> Result<PageView<'_>, ZError> {
             return bad("the groups' keys do not ascend");
         }
         at += 2 + klen;
-    }
-    // A group's records take their ranks from its first, and nothing stands
-    // before the first group's to hold it to; nor does a second begin there.
-    if v.entry_raw(0).0 != 0 || (groups > 1 && v.entry_raw(1).0 == 0) {
-        return bad("the first group is not the one that begins at the page's first record");
-    }
-    // The keys end where the first payload begins, to a word: a directory of
-    // another number of groups, or a key of another length, ends elsewhere.
-    if usize::from(v.entry_raw(0).1) != at.next_multiple_of(4) {
-        return bad("the first payload is not where the groups' keys end");
     }
     if !checked {
         return Ok(v);
@@ -869,12 +854,6 @@ impl GroupBuf {
 }
 
 impl GroupBuf {
-    /// The buffer sized as a decode of `n` bytes sizes it.
-    #[cfg(test)]
-    pub(crate) fn sized(&mut self, n: usize) {
-        self.bytes_for(n);
-    }
-
     /// The first `n` bytes and up to `slack` more, as many as the buffer's
     /// whole pages hold past `n`: room for a decoder's wide copies past a
     /// group's end that grows the buffer no further than the group does.
@@ -920,15 +899,8 @@ impl GroupBuf {
         }
     }
 
-    /// Whether the buffer's own words hold more than a page. A slab's cell
-    /// never does: the slab is one block of a size fixed before its first
-    /// group, whatever each cell holds.
-    #[inline]
-    pub(crate) fn past_a_page(&self) -> bool {
-        self.words.len() > ZPAGE / 8
-    }
-
     /// Whether a slab's cell holds the bytes (`in_cell`).
+    #[cfg(test)]
     pub(crate) fn is_cell(&self) -> bool {
         self.cell.is_some()
     }
@@ -1060,11 +1032,6 @@ pub fn decode_group_with<'a>(
     if g.stored {
         if (payload.as_ptr() as usize).is_multiple_of(std::mem::align_of::<crate::index::Ext>()) {
             return Ok(payload);
-        }
-        // Held equal by the page's check, which a trusted view of bytes that
-        // changed since is not (`view_trusted`).
-        if payload.len() != ulen {
-            return Err(ZError::DecodedLen);
         }
         let out = buf.bytes_for(ulen);
         out.copy_from_slice(payload);
@@ -1363,24 +1330,27 @@ pub fn seek_group_partly_with(
 /// Which LZ4 decoder a build links.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lz4Decoder {
-    /// The decoder of a build without `safe-decode`, which the engine's
-    /// manifest leaves no build of it.
+    /// The decoder the engine's manifest asks for: `lz4_flex` with its
+    /// default features off.
     Unsafe,
-    /// The decoder the engine's manifest asks for (`safe-decode`), which
-    /// has no unsafe code in it.
+    /// The decoder the crate's default features select.
     Safe,
     /// Neither answered as the version this was written against does.
     Unknown,
 }
 
-/// Which decoder this build links, found by running it. The bytes it is
-/// given are a file's, which someone else may have written with its
-/// checksums, so the engine takes the decoder that has no unsafe code; the
-/// two do not cost the same, and a timing says which it is of.
+/// Which decoder this build links, found by running it. A read's largest
+/// fixed cost is the decode of a page, and the two decoders do not cost the
+/// same; cargo unifies a dependency's features across the whole build, so a
+/// tool whose own dependencies ask for the crate's defaults (a dev-dependency
+/// of the suite did) links the engine to the other decoder, and a timing of
+/// the decode taken there is a timing of a codec the engine does not ship.
 /// The two check a malformed block in the other order -- a match at an offset
 /// there is no data for, into an output with no room for it -- and say which
 /// they are. Their encoders emit the same bytes, so no output tells them
-/// apart, and only the decoder is found here.
+/// apart, and only the decoder is found here; a build that asks for the safe
+/// decoder (`safe-decode`) asks for the safe encoder (`safe-encode`) beside
+/// it.
 pub fn lz4_decoder() -> Lz4Decoder {
     use lz4_flex::block::DecompressError;
     let block = [0x10u8, b'a', 0x05, 0x00];
@@ -1548,11 +1518,6 @@ pub fn group_seek(group: &[u8], count: usize, key: &[u8]) -> Result<GroupPos, ZE
                 })
             }
         }
-    }
-    // Past its last record, and past its last byte: a group its page now says
-    // is shorter would answer that its last key is not there.
-    if off != group.len() {
-        return Err(ZError::Walk("a group's records end short of its bytes"));
     }
     Ok(GroupPos {
         index: count,
@@ -1737,17 +1702,15 @@ impl<'a> CodedRec<'a> {
 }
 
 pub const REC_CUT: ZError = ZError::Walk("a coded record does not parse");
-const PREFIX_PAST: ZError = ZError::Walk("a coded record's prefix is longer than the first head");
 
 pub fn coded_rec(payload: &[u8], count: usize, i: usize) -> Result<CodedRec<'_>, ZError> {
     if i >= count || count > ZMAX_COUNT || payload.len() < 2 * count {
         return Err(REC_CUT);
     }
-    let begins = usize::from(u16::from_le_bytes([payload[2 * i], payload[2 * i + 1]]));
-    if begins < 2 * count {
+    let mut at = usize::from(u16::from_le_bytes([payload[2 * i], payload[2 * i + 1]]));
+    if at < 2 * count {
         return Err(REC_CUT);
     }
-    let mut at = begins;
     let plen = get_var(payload, &mut at).ok_or(REC_CUT)?;
     let slen = get_var(payload, &mut at).ok_or(REC_CUT)?;
     let suffix = payload.get(at..at + slen).ok_or(REC_CUT)?;
@@ -1776,11 +1739,6 @@ pub fn coded_rec(payload: &[u8], count: usize, i: usize) -> Result<CodedRec<'_>,
         return Err(ZError::Walk(
             "a coded group's first record is not stored whole",
         ));
-    }
-    // It lies straight after the table of offsets, an entry a record, which
-    // is the one place the group itself says how many it holds.
-    if i == 0 && begins != 2 * count {
-        return Err(ZError::Walk("a coded group is not of the page's count"));
     }
     Ok(r)
 }
@@ -1935,7 +1893,9 @@ pub fn check_coded_group(
         let r = coded_rec(payload, count, i)?;
         ulen = ulen.checked_add(r.ulen).ok_or(REC_CUT)?;
         if !coded_key_into(head0, &r, &mut cur) {
-            return Err(PREFIX_PAST);
+            return Err(ZError::Walk(
+                "a coded record's prefix is longer than the first head",
+            ));
         }
         if i == 0 && first.is_some_and(|f| f != cur.as_slice()) {
             return Err(ZError::Walk("the first key is not the one named for it"));
@@ -1956,8 +1916,8 @@ pub fn check_coded_group(
 
 /// The key of a coded record, `head_i[4..]`, compared with `key` without
 /// assembling it: the part the shared prefix holds, then the suffix's. The
-/// prefix is within the first head: every caller checks it at the read, since
-/// the page's first check does not hold for bytes that changed after it.
+/// prefix is within the first head: the caller has checked it, as
+/// `check_coded_group` has for every record of a verified group.
 pub fn cmp_coded_key(head0: &[u8], r: &CodedRec<'_>, key: &[u8]) -> Ordering {
     let a = &head0[r.plen.min(4)..r.plen];
     let b = &r.suffix[4usize.saturating_sub(r.plen)..];
@@ -1984,11 +1944,6 @@ pub fn record_group_seek(payload: &[u8], count: usize, key: &[u8]) -> Result<Gro
             payload[2 * index],
             payload[2 * index + 1],
         ]));
-        // Of a page verified once whose bytes have changed since, as the
-        // walks of a coded group ask it.
-        if r.plen > head0.len() {
-            return Err(PREFIX_PAST);
-        }
         match cmp_coded_key(head0, &r, key) {
             Ordering::Less => {}
             Ordering::Equal => {
@@ -2014,7 +1969,7 @@ pub fn record_group_seek(payload: &[u8], count: usize, key: &[u8]) -> Result<Gro
     })
 }
 
-/// Where `fill_page` reads record images from: the records of one
+/// Where `fill_group` reads record images from: the records of one
 /// partition, in rank order.
 pub trait Images {
     /// How many records there are.
@@ -2074,16 +2029,10 @@ impl Images for SegImages<'_> {
             return &[];
         };
         let off = off as usize;
-        let Some((_, end)) = record_key_next(self.recs, off) else {
-            return &[];
-        };
-        // A record that runs on into the next is no image of a page: the
-        // reads of it refuse it, and a page would hand it out.
-        let last = rank + 1 >= self.nkeys;
-        if !last && crate::flatindex::word_at(self.dir, rank + 1).is_none_or(|next| end > next) {
-            return &[];
+        match record_key_next(self.recs, off) {
+            Some((_, next)) => self.recs.get(off..next).unwrap_or(&[]),
+            None => &[],
         }
-        self.recs.get(off..end).unwrap_or(&[])
     }
 }
 
@@ -3097,9 +3046,8 @@ pub struct ZFence {
     /// ([`ZFence::index_words`]): node `k`'s words at `words[8k..8k + 8]`,
     /// its nine children the nodes `9k + 1..=9k + 9`, the words in key
     /// order through the tree, padded with `u64::MAX` past the last entry.
-    /// The last level ends at its last node with an entry's word in it, and
-    /// a node past that end is one of padding. Empty until `index_words`
-    /// builds it, and emptied by a `push`; `words_h` is the tree's height.
+    /// Empty until `index_words` builds it, and emptied by a `push`;
+    /// `words_h` is the tree's height.
     words: Vec<u64>,
     words_h: u8,
     /// The bytes every non-empty key shares, and so where an entry's word
@@ -3118,36 +3066,6 @@ fn fence_word(key: &[u8], shared: usize) -> u64 {
     let n = tail.len().min(8);
     w[..n].copy_from_slice(&tail[..n]);
     u64::from_be_bytes(w)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The keys this thread's searches of a fence have compared whole
-    /// (`ZFence::at_or_below`).
-    static FENCE_KEYS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// The height of the word tree over `n` entries, one at least, and its
-/// words: the levels above the last whole, and the last up to the node the
-/// last entry's nine are over, since in key order every eight entries of a
-/// last-level node are followed by one above it.
-fn tree_words(n: usize) -> (usize, usize) {
-    let (mut h, mut above, mut slots) = (1usize, 0usize, 8usize);
-    while slots < n {
-        h += 1;
-        above = slots;
-        slots = slots * 9 + 8;
-    }
-    (h, above + 8 * (n.saturating_sub(1) / 9 + 1))
-}
-
-/// The heap a fence of `n` entries takes past its region of the file, once
-/// attached: its word tree.
-pub fn fence_tree_bytes(n: usize) -> u64 {
-    if n == 0 {
-        return 0;
-    }
-    8 * tree_words(n).1 as u64
 }
 
 impl Default for ZFence {
@@ -3227,9 +3145,7 @@ impl ZFence {
     /// and the slots past the last entry `u64::MAX`. The height is the
     /// least with room for every entry: four levels hold 6,560, which is a
     /// partition's fence at the suite's shape, where a binary search over
-    /// the same words is thirteen dependent loads. The last level has the
-    /// nodes that hold an entry and no more (`tree_words`): whole, a fifth
-    /// level for one entry past the fourth's is 53,000 words of padding.
+    /// the same words is thirteen dependent loads.
     pub fn index_words(&mut self) {
         self.words.clear();
         self.words_h = 0;
@@ -3240,7 +3156,12 @@ impl ZFence {
         }
         self.find_shared();
         let shared = self.shared.len();
-        let (h, slots) = tree_words(n);
+        let mut h = 1usize;
+        let mut slots = 8usize;
+        while slots < n {
+            h += 1;
+            slots = slots * 9 + 8;
+        }
         let mut words = vec![u64::MAX; slots];
         // The in-order walk: each child's subtree before the node's word
         // after it, so the words ascend through the tree; a slot the walk
@@ -3256,7 +3177,7 @@ impl ZFence {
             n: usize,
             shared: usize,
         ) {
-            if depth == h || *next >= n {
+            if depth == h {
                 return;
             }
             for j in 0..8 {
@@ -3271,7 +3192,7 @@ impl ZFence {
         }
         let mut next = 0usize;
         fill(self, &mut words, 0, 0, h, &mut next, n, shared);
-        debug_assert!(next >= n, "every entry has its slot");
+        debug_assert_eq!(next, slots, "every slot has its turn");
         self.words = words;
         self.words_h = h as u8;
     }
@@ -3312,11 +3233,7 @@ impl ZFence {
         // that is not there below a leaf.
         let mut per = 9usize.pow(h.saturating_sub(1) as u32);
         for _ in 0..h {
-            // Past the last level's end every word is the padding, below
-            // which nothing is counted.
-            let Some(node) = ws.get(8 * k..8 * k + 8) else {
-                break;
-            };
+            let node = &ws[8 * k..8 * k + 8];
             let i = node.iter().filter(|&&x| x <= w).count();
             tie |= i > 0 && node[i - 1] == w;
             rank += i * per;
@@ -3407,13 +3324,10 @@ impl ZFence {
     /// from the shared bytes is below or above every non-empty entry, a key
     /// shorter than them that agrees as far as it goes is below them all (a
     /// prefix sorts first), and a key that carries them is searched by its
-    /// word, with the last entry tied on the word compared whole, and the
-    /// ties before it searched where that one is above the key
-    /// (`tied_at_or_below`): keys under two prefixes in one partition share
-    /// nothing, and every key under one of them ties on the word. The tree
-    /// reads one line a level, where the search over the keys reads a line
-    /// of the offsets and a line of the key blob a probe and mispredicts
-    /// half its probes.
+    /// word, with the entries tied on the word compared whole from the top
+    /// of the tie. The tree reads one line a level, where the search over
+    /// the keys reads a line of the offsets and a line of the key blob a
+    /// probe and mispredicts half its probes.
     pub fn entry_of(&self, key: &[u8]) -> Option<usize> {
         if self.words.is_empty() {
             return self.entry_of_search(key);
@@ -3431,53 +3345,26 @@ impl ZFence {
             Ordering::Equal => {}
         }
         let w = fence_word(key, shared);
-        let (e, tie) = self.above_by_word_wide(w);
+        let (mut e, tie) = self.above_by_word_wide(w);
         // No entry tied on the word: the one before the first above is at
         // or below by its word, and no key is read.
         if !tie {
             return e.checked_sub(1);
         }
-        // The last entry not above by word is tied, and most often alone.
-        self.tied_at_or_below(e, key)
-    }
-
-    /// Whether entry `i`'s key is at or below `key`, which is not empty.
-    #[inline]
-    fn at_or_below(&self, i: usize, key: &[u8]) -> bool {
-        #[cfg(test)]
-        FENCE_KEYS_READ.with(|n| n.set(n.get() + 1));
-        let k = self.key(i).expect("an entry has its key");
-        k.is_empty() || super::key_cmp(k, key) != Ordering::Greater
-    }
-
-    /// The greatest entry at or below `key`, which is not empty, where entry
-    /// `above` is above it: a gallop down from there and a search of the
-    /// span it brackets, so a run of ties costs the logarithm of its length.
-    /// A call of its own: most keys tie with no entry.
-    #[inline(never)]
-    fn tied_at_or_below(&self, above: usize, key: &[u8]) -> Option<usize> {
-        let mut hi = above;
-        let mut step = 1usize;
-        let mut lo = loop {
-            if hi == 0 {
-                return None;
-            }
-            let at = hi.saturating_sub(step);
-            if self.at_or_below(at, key) {
-                break at;
-            }
-            hi = at;
-            step = step.saturating_mul(2);
-        };
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            if self.at_or_below(mid, key) {
-                lo = mid;
-            } else {
-                hi = mid;
+        // Down from the first entry above by word: an entry below by word
+        // is at or below without a compare, the empty key is at or below
+        // everything, and an entry tied on the word is compared whole.
+        while e > 0 {
+            e -= 1;
+            let k = self.key(e).expect("an entry has its key");
+            if k.is_empty()
+                || fence_word(k, shared) < w
+                || super::key_cmp(k, key) != Ordering::Greater
+            {
+                return Some(e);
             }
         }
-        Some(lo)
+        None
     }
 
     /// [`entry_of`](ZFence::entry_of) by a binary search over the keys: the
@@ -4719,13 +4606,11 @@ pub enum KeyShapeNo {
 }
 
 /// The keys of a stride form: a prefix `P` the run shares and a field of
-/// `D` bytes holding a number in one of four kinds ([`KeyKind`]): decimal
-/// digits, hex digits in lowercase or in uppercase, all three padded with
-/// zeros, or big-endian bytes. Every key is `L = P + D` bytes, and in a form
-/// whose keys are a whole run rank `r`'s key is the rendering of `base + r`.
-/// Each kind renders at a fixed width, so rendering is strictly increasing
-/// under the byte order the engine's keys sort by (`key_cmp`), and a key's
-/// rank, a seek's answer and a scan's next key are arithmetic.
+/// `D` bytes holding a number, zero-padded decimal or big-endian, so that
+/// every key is `L = P + D` bytes and rank `r`'s key is the rendering of
+/// `base + r`. Both kinds render at a fixed width, so rendering is strictly
+/// increasing under the byte order the engine's keys sort by (`key_cmp`),
+/// and a key's rank, a seek's answer and a scan's next key are arithmetic.
 ///
 /// Its fields are private and its constructors check them, so a codec in
 /// hand renders every number from `base` to [`KeyCodec::top`]: a codec
@@ -5542,7 +5427,7 @@ mod tests {
                 for _ in 0..k {
                     if rng.below(3) == 0 {
                         exts.push(Ext {
-                            block: (200 * exts.len() + rng.below(200)) as u32,
+                            block: rng.below(1000) as u32,
                             off: rng.below(65_536) as u32,
                             len: 1 + rng.below(200) as u32,
                             last: 0,
@@ -5796,33 +5681,6 @@ mod tests {
         (off, off + 1, ulen_at, ulen_at + 1)
     }
 
-    /// A coded tail that is anything at all, against the first record's, is
-    /// decoded or refused and never panics: its bytes are a file's.
-    #[test]
-    fn a_coded_group_with_forged_tails_is_decoded_or_refused() {
-        let imgs = suite_images(8, 9);
-        let (all, _, payload) = coded(&imgs);
-        let (_, _, _, clen_at) = fields_of(&payload, 1);
-        let mut rng = Rng(0xF026);
-        let (mut refused, mut decoded) = (0, 0);
-        for _ in 0..20_000 {
-            let mut p = payload.clone();
-            for _ in 0..1 + rng.below(4) {
-                let at = clen_at + 1 + rng.below(p.len() - clen_at - 1);
-                p[at] = [0, 0xF0, 0x0F, 0xFF, rng.below(256) as u8][rng.below(5)];
-            }
-            let mut b = GroupBuf::new();
-            match decode_record_group(&p, imgs.len(), all.len(), &mut b) {
-                Ok(_) => decoded += 1,
-                Err(_) => refused += 1,
-            }
-        }
-        assert!(
-            refused > 1_000 && decoded > 1_000,
-            "{refused} refused and {decoded} decoded: both arms are run"
-        );
-    }
-
     #[test]
     fn a_coded_group_that_lies_is_refused() {
         let imgs = suite_images(8, 9);
@@ -5852,13 +5710,6 @@ mod tests {
         refused(&p, "a prefix past the first head");
         let mut b = GroupBuf::new();
         assert!(decode_record(&p, count, 2, &mut b).is_err());
-        // By a byte, of a record that parses: only its prefix is wrong.
-        let head0 = coded_first(&payload, count).unwrap().0.len();
-        p[plen_at] = head0 as u8 + 1;
-        let r = coded_rec(&p, count, 2).expect("premise: it parses");
-        assert!(r.plen > head0, "premise");
-        let sought = record_group_seek(&p, count, b"0000000000000003");
-        assert!(sought.is_err(), "sought to {sought:?}");
         // An image length that is not whole words, and one the tail passes.
         let mut p = payload.clone();
         let (_, _, ulen_at, _) = fields_of(&payload, 1);
@@ -6814,112 +6665,6 @@ mod tests {
         assert_eq!(fi.heap_bytes(), f.heap_bytes() + 64);
     }
 
-    /// Entries tied on the word are searched and not walked: a partition of
-    /// keys under two prefixes, or under one with a stray key before them,
-    /// shares nothing, so every key under a prefix has the same word. No
-    /// search compares more keys whole than twice the bits of the fence's
-    /// length, and a key alone on its word is one compare.
-    #[test]
-    fn a_tie_on_the_word_is_searched_and_not_walked() {
-        const N: usize = 8000;
-        let most = 2 * (usize::BITS - N.leading_zeros()) as usize + 2;
-        let two = |e: usize| {
-            let p = if e < N / 2 { "orders" } else { "users" };
-            format!("{p}/{:010}", e * 60).into_bytes()
-        };
-        type KeyOf<'a> = &'a dyn Fn(usize) -> Vec<u8>;
-        let shapes: [(&str, KeyOf); 4] = [
-            ("two prefixes", &two),
-            ("three sensors", &|e| {
-                format!("sensor-{:03}/2026-12-22T{:08}", 41 + e * 3 / N, e * 60).into_bytes()
-            }),
-            ("a stray key", &|e| match e {
-                0 => b"config".to_vec(),
-                _ => format!("users/{:010}", e * 60).into_bytes(),
-            }),
-            ("an empty key", &|e| {
-                if e == 0 {
-                    Vec::new()
-                } else {
-                    two(e)
-                }
-            }),
-        ];
-        let fence = |key: KeyOf| {
-            let mut f = ZFence::new();
-            for e in 0..N {
-                f.push(e as u32 * 60, e as u32, &key(e)).unwrap();
-            }
-            f.index_words();
-            assert!(f.worded());
-            f
-        };
-        // A search's answer, held to the search over the keys, and the keys
-        // it compared.
-        let ask = |f: &ZFence, key: &[u8]| {
-            let before = FENCE_KEYS_READ.with(|n| n.get());
-            let got = f.entry_of(key);
-            let read = FENCE_KEYS_READ.with(|n| n.get()) - before;
-            assert_eq!(got, f.entry_of_search(key), "{key:?}");
-            read
-        };
-        for (name, key) in shapes {
-            let f = fence(key);
-            let word = |e: usize| fence_word(&key(e), f.shared.len());
-            let run = (1..N)
-                .fold((1, 1), |(run, best), e| {
-                    let run = if word(e) == word(e - 1) { run + 1 } else { 1 };
-                    (run, best.max(run))
-                })
-                .1;
-            assert!(run >= N / 4, "{name}: a tie of {run}");
-            for e in 0..N {
-                let k = key(e);
-                let mut probes = vec![k.clone(), [k.as_slice(), b"0"].concat()];
-                probes.push(k[..k.len().saturating_sub(1)].to_vec());
-                for p in probes {
-                    let read = ask(&f, &p);
-                    assert!(read <= most, "{name}: {read} keys compared for {p:?}");
-                }
-            }
-        }
-        let one = |e: usize| format!("users/{:010}", e * 60).into_bytes();
-        let f = fence(&one);
-        for e in 0..N {
-            assert_eq!(ask(&f, &one(e)), 1, "alone on its word");
-        }
-    }
-
-    /// The word tree's last level ends at the last node an entry is in: a
-    /// fence one entry past what a height holds takes a line more, and not
-    /// nine times the words.
-    #[test]
-    fn a_word_tree_takes_a_line_for_every_eight_entries_and_its_upper_levels() {
-        let bytes = |n: usize| {
-            let mut f = ZFence::new();
-            for e in 0..n {
-                f.push(e as u32, e as u32, format!("{e:016}").as_bytes())
-                    .unwrap();
-            }
-            let bare = f.heap_bytes();
-            f.index_words();
-            // Every entry found, those in the levels above the last too.
-            for e in (0..n).step_by(7).chain([n - 1]) {
-                assert_eq!(f.entry_of(format!("{e:016}x").as_bytes()), Some(e));
-            }
-            let tree = f.heap_bytes() - bare - f.shared.len();
-            assert_eq!(tree as u64, fence_tree_bytes(n));
-            tree
-        };
-        assert_eq!(bytes(6560), 8 * 6560);
-        assert_eq!(bytes(6561), 8 * (6560 + 8 * 729));
-        assert_eq!(bytes(9830), 8 * (6560 + 8 * 1093));
-        assert_eq!(fence_tree_bytes(0), 0);
-        for n in [1, 8, 9, 80, 81, 728, 729] {
-            assert!(bytes(n) <= 8 * (2 * n + 8), "{n}");
-        }
-    }
-
     /// The word tree's search (`index_words`) answers as the search over
     /// the keys for
     /// every shape of fence -- the suite's digit keys with their long
@@ -6956,9 +6701,8 @@ mod tests {
         random.sort();
         random.dedup();
         fences.push(random);
-        // Every word but the first the same: a tie across nodes of the
-        // tree, told apart by the tail. The first key ends the bytes the
-        // rest share, which would be no part of their words.
+        // Every word the same: the whole fence one tie, told apart by the
+        // tail.
         let mut tied: Vec<Vec<u8>> = (0..300)
             .map(|i| {
                 let mut k = b"shared-prefix-ABCDEFGH".to_vec();
@@ -6967,9 +6711,7 @@ mod tests {
             })
             .collect();
         tied.sort();
-        tied.insert(0, b"a".to_vec());
         fences.push(tied);
-        let tied_at = fences.len() - 1;
         // Words from a small alphabet, so some tie and most do not.
         let mut mixed: Vec<Vec<u8>> = (0..1500)
             .map(|_| {
@@ -6990,32 +6732,22 @@ mod tests {
         fences.push(vec![b"only".to_vec()]);
         fences.push(vec![b"ab".to_vec(), b"abc".to_vec(), b"abd".to_vec()]);
         fences.push(vec![Vec::new(), b"ab".to_vec(), b"abc".to_vec()]);
-        for (at, keys) in fences.iter().enumerate() {
+        for keys in &fences {
             let mut f = ZFence::new();
             for (i, k) in keys.iter().enumerate() {
                 f.push(i as u32 * 10, i as u32, k).unwrap();
             }
             let mut fw = f.clone();
             fw.index_words();
-            if at == tied_at {
-                let word = |i: usize| fence_word(&keys[i], fw.shared.len());
-                assert!((1..keys.len()).all(|i| word(i) == word(1)), "one tie");
-            }
             assert_eq!(fw.worded(), !keys.is_empty());
             if !keys.is_empty() {
-                // The least height with room for every entry, and the last
-                // level's nodes those that hold one.
+                // The least height with room for every entry, and the
+                // tree's slots exactly that height's.
                 let h = usize::from(fw.words_h);
                 let slots = |h: u32| 9usize.pow(h) - 1;
                 assert!(h >= 1 && keys.len() <= slots(h as u32));
                 assert!(h == 1 || keys.len() > slots(h as u32 - 1));
-                let pad = fence_word(keys.last().unwrap(), fw.shared.len()) == u64::MAX;
-                assert!(!pad, "no entry's word is the padding's");
-                let above = slots(h as u32 - 1);
-                let real = |ws: &[u64]| ws.iter().filter(|&&w| w != u64::MAX).count();
-                assert_eq!(real(&fw.words), keys.len());
-                assert!(fw.words[above..].chunks(8).all(|node| real(node) > 0));
-                assert_eq!(fence_tree_bytes(keys.len()), 8 * fw.words.len() as u64);
+                assert_eq!(fw.words.len(), slots(h as u32));
             }
             let shared = fw.shared.clone();
             let mut probes: Vec<Vec<u8>> = vec![
@@ -9737,97 +9469,6 @@ mod tests {
         assert!(coded > 0, "a record-coded group in the page");
     }
 
-    /// A page's directory may change after its check: a payload with the page
-    /// after it is what [`PageView::payload`] hands out, or none where the
-    /// directory names bytes past the page, whichever bit of an offset or a
-    /// length changed.
-    #[test]
-    fn a_payload_and_the_rest_of_a_changed_page_is_its_payload_or_none() {
-        let bytes: Vec<u8> = (0..800u32).map(|i| (i * 7) as u8).collect();
-        let keys: Vec<Vec<u8>> = (0..5u8).map(|j| vec![b'k', j]).collect();
-        // One block a group, the group verbatim, and the record coding.
-        for (kind, stored, coded) in [
-            ("block", false, false),
-            ("stored", true, false),
-            ("records", false, true),
-        ] {
-            let groups: Vec<PageGroup> = (keys.iter().enumerate())
-                .map(|(j, key)| PageGroup {
-                    count: 3,
-                    payload: &bytes[..800 - 40 * j],
-                    ulen: (800 - 40 * j) as u32,
-                    stored,
-                    coded,
-                    key,
-                })
-                .collect();
-            let mut page = [0u8; ZPAGE];
-            encode_page(&mut page, 9, &groups, 0x5eed).unwrap();
-            let (mut offsets, mut lengths) = (0, 0);
-            for g in 0..groups.len() {
-                for bit in 0..32 {
-                    let at = ZHDR + g * ZDIR_ENTRY + D_COFF + bit / 8;
-                    page[at] ^= 1 << (bit % 8);
-                    // A view refuses a first payload that is not where the
-                    // keys end.
-                    if let Ok(v) = view_trusted(&page) {
-                        for j in 0..v.groups() {
-                            let rest = v.payload_and_rest(j).map(|(r, n)| &r[..n]);
-                            assert_eq!(rest, v.payload(j), "{kind}: group {g}, bit {bit}, of {j}");
-                        }
-                        let e = v.group(g).unwrap();
-                        let (coff, clen) = (usize::from(e.coff), usize::from(e.clen));
-                        offsets += usize::from(coff > ZPAGE);
-                        lengths += usize::from(coff <= ZPAGE && clen > ZPAGE - coff);
-                    }
-                    page[at] ^= 1 << (bit % 8);
-                }
-            }
-            assert!(offsets > 0, "{kind}: premise: an offset past the page");
-            assert!(lengths > 0, "{kind}: premise: a length past the page");
-        }
-    }
-
-    /// A stored group whose directory entry changed under a verified page, so
-    /// that its two lengths differ: refused where it is copied out, wherever
-    /// the page lies, and no reader takes the process down.
-    #[test]
-    fn a_stored_group_of_two_lengths_is_refused_and_not_copied() {
-        let mut rng = Rng::new(31);
-        let noise: Vec<Vec<u8>> = (0..40).map(|_| rng.bytes(124)).collect();
-        let mut s = FillScratch::new();
-        let mut page = [0u8; ZPAGE];
-        let Fill::Page(_) = fill_page(&noise, 0, 3, &mut s, &mut page) else {
-            panic!("a page")
-        };
-        let g = view_trusted(&page).unwrap().group(0).unwrap();
-        assert!(g.stored && !g.coded);
-        for shorter in [false, true] {
-            let mut held = Al::new(&vec![0u8; ZPAGE + 8]);
-            let at = ZHDR + 6;
-            let words = u16::from_le_bytes([page[at], page[at + 1]]);
-            let changed = if shorter { words - 1 } else { words + 1 };
-            page[at..at + 2].copy_from_slice(&changed.to_le_bytes());
-            assert!(
-                view_checked(&page).is_err(),
-                "the premise, a page no check passes"
-            );
-            // SAFETY: `held` owns that many initialised bytes and nothing
-            // else borrows them.
-            let room = unsafe {
-                std::slice::from_raw_parts_mut(held.words.as_mut_ptr() as *mut u8, ZPAGE + 8)
-            };
-            room[1..1 + ZPAGE].copy_from_slice(&page);
-            let v = view_trusted(&room[1..1 + ZPAGE]).unwrap();
-            assert_eq!(v.group(0).unwrap().ulen as usize, usize::from(changed) * 4);
-            assert_eq!(
-                decode_group_with(&v, 0, &mut GroupBuf::new(), true),
-                Err(ZError::DecodedLen)
-            );
-            page[at..at + 2].copy_from_slice(&words.to_le_bytes());
-        }
-    }
-
     /// Bytes that changed under a verified page, as the partial seek's test
     /// has them: every byte of a group's payload flipped in turn and the
     /// group decoded a part at a time through the damage. It returns and
@@ -10220,12 +9861,14 @@ mod tests {
 
     #[test]
     fn the_lz4_codec_is_the_one_the_sizes_were_measured_with() {
-        // The decoder the engine's manifest asks for, which has no unsafe
-        // code for a forged block to reach.
+        // The decoder the engine's manifest asks for. A build that links the
+        // other -- a dependency that asks for the crate's defaults -- fails
+        // here, and its timings of a decode are not the engine's.
         assert_eq!(
             lz4_decoder(),
-            Lz4Decoder::Safe,
-            "lz4_flex is built without safe-decode"
+            Lz4Decoder::Unsafe,
+            "lz4_flex is not built with default-features off: some dependency of this build \
+             turned on safe-decode"
         );
         // The encoder: the bytes it makes of a fixed input are what the
         // pages' sizes, and so every records-a-page figure, depend on. A new

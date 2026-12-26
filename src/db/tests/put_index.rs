@@ -24,7 +24,7 @@ fn the_index_population_reaches_every_index_a_table_grows() {
             index_populated: on,
             ..Options::default()
         };
-        let shape = opts.block_shape(&(None, None, None, Default::default()));
+        let shape = opts.block_shape(&(None, None, None));
         assert_eq!(shape.index_populated, on);
         let m = MemTable::new(shape).unwrap();
         assert_eq!(
@@ -424,21 +424,16 @@ fn the_walk_over_numbered_keys_is_a_random_functions() {
             [(i as u64).to_be_bytes(), [0u8; 8]].concat()
         }),
     ];
-    // The reference hashes a key's rank, the same family over either shape.
-    let sizes = [10_000usize, 100_000].map(|n| {
-        let of_rank = family(&vec![Vec::new(); n], DRAWS, |d, _, i| {
+    for (shape, n) in shapes
+        .iter()
+        .flat_map(|s| [10_000usize, 100_000].map(|n| (s, n)))
+    {
+        let (shape, key_of) = (shape.0, shape.1);
+        let keys: Vec<Vec<u8>> = (0..n).map(key_of).collect();
+        let reference = family(&keys, DRAWS, |d, _, i| {
             let s = splitmix(1_000_003 + d);
             splitmix(splitmix(s ^ i as u64).wrapping_add(s))
         });
-        (n, of_rank)
-    });
-    for (shape, (n, reference)) in shapes
-        .iter()
-        .flat_map(|s| sizes.iter().map(move |of| (s, of)))
-    {
-        let n = *n;
-        let (shape, key_of) = (shape.0, shape.1);
-        let keys: Vec<Vec<u8>> = (0..n).map(key_of).collect();
         let ours = family(&keys, DRAWS, |d, k, _| {
             flatindex::Seed::from_words([splitmix(2 * d), splitmix(2 * d + 1)]).table_hash(k)
         });
@@ -446,12 +441,10 @@ fn the_walk_over_numbered_keys_is_a_random_functions() {
             let (a, b) = words(k);
             fold(a ^ splitmix(2 * d), b ^ splitmix(2 * d + 1))
         });
-        // No draw in it, so every draw's walks are the first's.
-        let one = family(&keys, 1, |_, k, _| {
+        let before = family(&keys, DRAWS, |_, k, _| {
             let (a, b) = words(k);
             fold(a ^ 0x9E37_79B9_7F4A_7C15, b ^ 0xD6E8_FEB8_6659_FD93)
         });
-        let before = (one.0.repeat(DRAWS as usize), one.1.repeat(DRAWS as usize));
         let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
         let range = |v: &[f64]| {
             (
@@ -484,15 +477,15 @@ fn the_walk_over_numbered_keys_is_a_random_functions() {
             "{shape}, {n}: the reference family's mean walk {:.4} against the model's {model:.4}",
             mean(&reference.0)
         );
-        if let Err(e) = walks_as_random(&ours, reference) {
+        if let Err(e) = walks_as_random(&ours, &reference) {
             panic!("{shape}, {n} keys, the seeded hash: {e}");
         }
         assert!(
-            walks_as_random(&single, reference).is_err(),
+            walks_as_random(&single, &reference).is_err(),
             "{n}: the seeded fold passed"
         );
         assert!(
-            walks_as_random(&before, reference).is_err(),
+            walks_as_random(&before, &reference).is_err(),
             "{n}: the hash before seeds passed"
         );
     }

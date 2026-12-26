@@ -601,14 +601,11 @@ losses](DESIGN.md#acceptable-losses), which say what each buys.
   full at 1 GiB of records (`recs_bound`) or at the room its process has left
   (`Options::room_top`), and past the store that fills one the bytes written
   rise with the store again.
-- **The recovery's syncs.** The ordered recovery makes both where it takes its
-  run. Counted at the call, the durable arm's sixteen opens of `strace -f -c -e
-  trace=fsync,fdatasync bench ab --arms supdb,supdb --size 10000 --passes
-  recover --reps 3` make 336 fdatasyncs and 112 fsyncs at `8b555395`, and 328
-  and 104 with `src/` as of `f0b9bbb6`, the commit before: one of each more for
-  each of the eight shuffled opens, on a file its commits had synced already. A
-  buffered arm's log is as dirty as its load left it, and its open waits for all
-  of it.
+- **The durable shuffled recovery's two syncs.** The sixteen opens of `strace
+  -f -c -e trace=fsync,fdatasync bench ab --arms supdb,supdb --size 10000
+  --passes recover --reps 3` make 336 fdatasyncs and 112 fsyncs at `8b555395`,
+  and 328 and 104 with `src/` as of `f0b9bbb6`, the commit before: one of each
+  more for each of the eight shuffled opens.
 - **The held log's scan after a lent burst.** Filed by the burst's own commits
   instead (`supdb-heldfiles`), the sweep's weighted time at three hundred
   thousand keys reads 1.34x and 1.48x of the lent arm's in the two orders

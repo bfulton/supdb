@@ -18,6 +18,8 @@ fn the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of() {
         opts: &opts,
         sync_every: Options::default().seal_sync_every,
         inline_max: 256,
+        ord_durable: true,
+        index_first: false,
         pieces: vec![Piece {
             from: 0,
             to: 2,
@@ -40,7 +42,6 @@ fn the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of() {
         fresh: 0,
         kept_keys: Vec::new(),
         zfinish: None,
-        waited: false,
         syncs: 0,
         helpers: 0,
     };

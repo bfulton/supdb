@@ -106,9 +106,7 @@ fn an_index_composed_at_an_open_asks_for_no_more_than_its_segment() {
             std::fs::remove_file(&ords(&d)[0]).unwrap();
             KeyCheck::AtOpen
         };
-        let (mut db, largest, _) = counted(|| Db::open(&d, opts(check)).unwrap());
-        // Its file is written behind the open.
-        db.settle().unwrap();
+        let (db, largest, _) = counted(|| Db::open(&d, opts(check)).unwrap());
         let what = format!("facts {facts}: the largest request {largest}");
         if facts {
             let now = std::fs::read(&ords(&d)[0]).unwrap();

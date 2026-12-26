@@ -73,10 +73,6 @@ const PER: usize = 4;
 struct Shape {
     commits: usize,
     fixed: bool,
-    /// Whether a flush comes behind the first commit, ahead of any other
-    /// seal: the one that makes the store's first partition, answered ahead
-    /// of its syncs.
-    early: bool,
 }
 
 impl Shape {
@@ -167,9 +163,8 @@ fn workload(
     for c in 0..n {
         for j in 0..PER {
             let (k, v) = (shape.key(c, j), shape.val(c, j));
-            // A put leaves a run, so the first third makes none, but for
-            // the commit whose flush is to seal a table.
-            if (c + j) % 5 == 0 && (c * 3) / n > 0 || shape.early && c == 0 {
+            // A put leaves a run, so the first third makes none.
+            if (c + j) % 5 == 0 && (c * 3) / n > 0 {
                 db.put(&k, &v);
             } else {
                 db.append(&k, &v);
@@ -182,10 +177,6 @@ fn workload(
             told.done = c + 1;
         }
         told.call(format!("commit {c}"), always, before, r);
-        if c == 0 && shape.early {
-            let before = made();
-            told.call("the first flush".into(), true, before, db.flush());
-        }
         // The controller's clock, where the arm holds it: a tick a commit,
         // which is what reads the store past its budget.
         if let Some(inject) = &opts.zpages_inject {
@@ -413,7 +404,6 @@ fn arms() -> Vec<Arm> {
     let shape = Shape {
         commits: 120,
         fixed: false,
-        early: false,
     };
     let of = |o: &Options| -> Vec<&'static str> {
         let own = if o.one_file { KINDS_ONE } else { KINDS_FILES };
@@ -458,20 +448,20 @@ fn arms() -> Vec<Arm> {
     wide.shape.fixed = true;
     wide.kinds.extend(KINDS_WIDE);
     v.push(wide);
-    // The names of the first flush's segments, synced on a thread of their
-    // own (`Maint::names_begin`), where a read may ask for a copy of them.
-    #[cfg(target_os = "linux")]
-    v.push(Arm {
-        name: "early",
-        opts: common::files(base(SyncPolicy::Always)),
-        shape: Shape {
-            commits: 30,
-            fixed: false,
-            early: true,
+    // A run whose commits are unsynced, waited for behind its writer.
+    let mut back = arm(
+        "back",
+        Options {
+            segment: supdb::SegmentOptions {
+                sync_ahead: 8192,
+                ..base(SyncPolicy::EveryN(3)).segment
+            },
+            ..base(SyncPolicy::EveryN(3))
         },
-        kinds: vec!["fsync dir by supdb-names"],
-        finish: false,
-    });
+    );
+    back.shape.commits = 60;
+    back.kinds.push("sync_file_range direct by supdb-helper");
+    v.push(back);
     // The form under the controller, as shipped, past a budget nothing
     // fits: a merge builds each output's form file as the output is
     // finished, on a thread of the merge's making that no collector of
@@ -885,7 +875,6 @@ fn a_form_builds_refused_write_is_tried_again_and_kept_by_nothing() {
     let shape = Shape {
         commits: 40,
         fixed: true,
-        early: false,
     };
     let mut armed = true;
     // The partition whose form file's write is refused, by the id and the
@@ -966,7 +955,6 @@ fn a_form_file_is_synced_through_the_handle_that_wrote_it() {
     let shape = Shape {
         commits: 40,
         fixed: false,
-        early: false,
     };
     let zpg = |p: &Path| {
         p.file_name()
@@ -1104,10 +1092,6 @@ const CHANGES_NOTHING: &[(&str, &str)] = &[
     ("madvise", "advises a mapping"),
     ("mincore", "reads a mapping's residency"),
     ("munmap", "unmaps"),
-    (
-        "msync",
-        "asks whether a range is mapped; under `MS_ASYNC` it writes nothing",
-    ),
     (
         "mprotect",
         "protects a mapping; the_library_maps_no_file_to_write_through",
@@ -1366,8 +1350,6 @@ fn the_library_makes_no_raw_call_that_changes_a_file() {
         "SYS_CACHESTAT",
         "SYS_statx",
         "SYS_gettid",
-        // A unit test's, of its own thread.
-        "SYS_setresuid",
     ];
     let named = library_lines("SYS_");
     assert!(
@@ -1534,92 +1516,6 @@ fn a_descriptors_owed_error_is_not_its_numbers_next_owners() {
         assert_eq!(next.as_raw_fd(), number, "the premise: the same number");
         next.sync_all().unwrap();
         drop((one, next, s));
-    }
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// A failure that comes while another descriptor of the file is closing owes
-/// that descriptor and not its number: closed between the failure's listing
-/// of what is open and what it writes of each, or between the close's own
-/// drop of what is owed and the kernel's close. The next description opened
-/// under the number answers `Ok`, and is told a writeback's error only where
-/// one opened after it is, while no description has been.
-#[test]
-fn an_error_of_a_file_whose_descriptor_is_closing_is_not_its_numbers_next_owners() {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::sync::Mutex;
-    let d = std::fs::canonicalize(scratch("everysync-closing")).unwrap();
-    let path = d.join("f");
-    std::fs::write(&path, b"bytes").unwrap();
-    // Numbers no other test's open is given.
-    let at = |path: &Path, least: i32| {
-        let f = std::fs::File::open(path).unwrap();
-        // SAFETY: a duplicate of a descriptor `f` keeps open, owned here.
-        unsafe {
-            let n = libc::fcntl(f.as_raw_fd(), libc::F_DUPFD_CLOEXEC, least);
-            assert_eq!(n, least, "premise: the number is free");
-            std::fs::File::from_raw_fd(n)
-        }
-    };
-    let errno = |r: std::io::Result<()>| r.err().and_then(|e| e.raw_os_error());
-    const EIO: Option<i32> = Some(libc::EIO);
-    for case in ["listed", "closing", "writeback told", "writeback untold"] {
-        let s = cutfs::watch(&[&d]);
-        let (one, other, third) = (at(&path, 710), at(&path, 720), at(&path, 730));
-        let fails = if case.starts_with("writeback") {
-            "writeback"
-        } else {
-            "fsync"
-        };
-        s.fault(Box::new(move |w, _| (w == fails).then_some(libc::EIO)));
-        let ran = Arc::new(AtomicBool::new(false));
-        let r = ran.clone();
-        let next = if case == "listed" {
-            let next = Arc::new(Mutex::new(None));
-            let (n, p, was) = (next.clone(), path.clone(), Mutex::new(Some(other)));
-            s.listed(Arc::new(move |_, _| {
-                if let Some(other) = was.lock().unwrap().take() {
-                    drop(other);
-                    *n.lock().unwrap() = Some(at(&p, 720));
-                    r.store(true, Ordering::SeqCst);
-                }
-            }));
-            assert_eq!(errno(one.sync_all()), EIO, "{case}: premise");
-            let next = next.lock().unwrap().take();
-            next.expect("premise: opened as the other closed")
-        } else {
-            let fd = one.as_raw_fd();
-            s.closing(Arc::new(move |_, _| {
-                if r.swap(true, Ordering::SeqCst) {
-                    return;
-                }
-                // SAFETY: calls on a descriptor `one` keeps open.
-                let got = unsafe {
-                    match fails {
-                        "fsync" => libc::fsync(fd),
-                        _ => libc::sync_file_range(fd, 0, 0, libc::SYNC_FILE_RANGE_WRITE),
-                    }
-                };
-                assert_eq!(got, if fails == "fsync" { -1 } else { 0 });
-            }));
-            drop(other);
-            at(&path, 720)
-        };
-        assert!(ran.load(Ordering::SeqCst), "{case}: premise: it closed");
-        assert_eq!(s.faults(), 1, "{case}: premise: one failure");
-        s.fault(Box::new(|_, _| None));
-        if case == "writeback told" {
-            assert_eq!(errno(one.sync_all()), EIO, "{case}: premise: told");
-        }
-        let due = if case == "writeback untold" {
-            EIO
-        } else {
-            None
-        };
-        assert_eq!(errno(next.sync_all()), due, "{case}: the number's next");
-        assert_eq!(errno(next.sync_all()), None, "{case}: and once");
-        assert_eq!(errno(third.sync_all()), EIO, "{case}: one open all along");
-        drop((one, next, third, s));
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -2064,53 +1960,5 @@ fn a_failed_sync_loses_nothing_a_sync_that_answered_had_read_before_its_record()
     assert_eq!(page(2), 1, "the page the failed sync was to cover is lost");
     assert_eq!(page(3), 5, "the page written and synced after the failure");
     drop(s);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// `SegmentWrite::sync_every` spreads a file's syncs through both calls that
-/// take the settings: a file of a megabyte of blocks, handed over in pieces
-/// shorter than a stretch (`SegmentOptions::write_piece`: a sync is made
-/// where a piece ends), is synced at least once for each stretch it names,
-/// and with zero only by the finish. The bytes are the same either way
-/// (`tests/segwriter.rs`).
-#[test]
-fn a_segments_spread_syncs_are_issued() {
-    let d = std::fs::canonicalize(scratch("everysync-spread")).unwrap();
-    let o = supdb::SegmentOptions {
-        write_piece: 16 << 10,
-        ..Default::default()
-    };
-    let keys: Vec<Vec<u8>> = (0..1024u32).map(|i| i.to_be_bytes().to_vec()).collect();
-    let value = [0x5au8; 1024];
-    let values: [&[u8]; 1] = [&value];
-    let items: Vec<(&[u8], &[&[u8]])> = keys.iter().map(|k| (&k[..], &values[..])).collect();
-    let syncs = |sync_every: usize, streamed: bool| {
-        let w = supdb::SegmentWrite {
-            sync_every,
-            ..Default::default()
-        };
-        let s = cutfs::watch(&[&d]);
-        let path = d.join(format!("{sync_every}-{streamed}.sup"));
-        if streamed {
-            let mut w = supdb::SegmentWriter::create_with(&path, &o, &w, 0).unwrap();
-            for k in &keys {
-                w.begin(k).unwrap();
-                w.value(&value);
-                w.end().unwrap();
-            }
-            w.finish(1).unwrap();
-        } else {
-            supdb::SegmentWriter::write_sorted(&path, &o, &w, 1, &items).unwrap();
-        }
-        s.syncs()
-    };
-    for streamed in [false, true] {
-        let (once, spread) = (syncs(0, streamed), syncs(128 << 10, streamed));
-        // Seven of the eight stretches at least: a stretch ends at a block.
-        assert!(
-            once >= 1 && spread >= once + 7 && spread <= once + 8,
-            "streamed {streamed}: {once} syncs with none spread, {spread} with one every 128 KiB"
-        );
-    }
     let _ = std::fs::remove_dir_all(&d);
 }

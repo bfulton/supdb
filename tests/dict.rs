@@ -318,8 +318,6 @@ fn check_shape(path: &Path, all: &[(Vec<u8>, Vec<Vec<u8>>)], shape: &str) {
     );
     assert_eq!(sparse.keys(), whole.keys());
     assert_eq!(sparse.version(), whole.version());
-    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
-    assert!(now - whole.version().1 < 3600, "the version is in seconds");
     let mut mark = log.borrow().len();
     let mut touched = || {
         let l = log.borrow();

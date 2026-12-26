@@ -27,6 +27,7 @@
 # The group runs by hand (.github/workflows/cover.yml) while a race row
 # stands. It goes back to every change once three whole runs in a row on an
 # unchanged tree agree on every row.
+src/blob.rs	impl<B:Bytes>Blob<B>::fn prefetch_scan	16	untested
 src/blob.rs	fn sparse_fence_ranges_via_opts	12	untested
 src/blob.rs	impl<B:Bytes>SparseBlob<B>::fn open_with	12	untested
 src/blob.rs	impl Blob<crate::bytes::MmapBytes>::fn check_as_read	9	untested
@@ -211,7 +212,6 @@ src/db.rs	impl Maint::fn z_drive	5	untested
 src/db.rs	impl Maint::fn z_raw_settle	5	untested
 src/db.rs	impl Reader::fn forms_by_partition	5	untested
 src/db.rs	impl Reader::fn part_seek_z	5	race	3 by scripts/check.sh cover at b260e6fd0, 5 at 8dd4d4fbf, the function the same in both and no test taken away between: held at the larger until a test holds the state
-src/db.rs	impl Readers::fn pins_walk	5	untested
 src/db.rs	impl Wal::fn replay_view	5	untested
 src/db.rs	impl Wal::fn write_sealed	5	untested
 src/db.rs	fn ask_bounds_heads	4	untested
@@ -273,6 +273,7 @@ src/db.rs	impl Reader::fn grow_auto_budget	3	untested
 src/db.rs	impl Reader::fn hold_readable_landing_from_handle	3	untested
 src/db.rs	impl Reader::fn part_cut_z	3	untested
 src/db.rs	impl Reader::fn scan_tick	3	untested
+src/db.rs	impl Reader::fn settle_pending_more	3	untested
 src/db.rs	impl Reader::fn shed	3	race	1 by scripts/check.sh cover at b260e6fd0, 3 at 8dd4d4fbf, the function the same in both and no test taken away between: held at the larger until a test holds the state
 src/db.rs	impl Reader::fn snapshot_refused	3	untested
 src/db.rs	impl Reader::fn snapshot_stands	3	race	2 by scripts/check.sh cover at b260e6fd0, 3 at 8dd4d4fbf, the function the same in both and no test taken away between: held at the larger until a test holds the state
@@ -320,7 +321,7 @@ src/db.rs	impl Db::fn z_retire	2	untested
 src/db.rs	impl Maint::fn answer	2	untested
 src/db.rs	impl Maint::fn idle_now	2	untested
 src/db.rs	impl Maint::fn key_check_step	2	untested
-src/db.rs	impl Maint::fn land_front_whole	2	untested
+src/db.rs	impl Maint::fn land_front	2	untested
 src/db.rs	impl Maint::fn plan_mark	2	untested
 src/db.rs	impl Maint::fn promotion_names	2	untested
 src/db.rs	impl Maint::fn run	2	untested
@@ -366,6 +367,7 @@ src/db.rs	impl SegmentWriter::fn say_synced	2	untested
 src/db.rs	impl SegmentWriter::fn set_run_start	2	untested
 src/db.rs	impl Shared::fn offer_spare	2	untested
 src/db.rs	impl State::fn carry_published	2	untested
+src/db.rs	impl SyncHelper::fn start	2	untested
 src/db.rs	impl Txn<'_>::fn is_empty	2	untested
 src/db.rs	impl Wal::fn durable_named	2	untested
 src/db.rs	impl Wal::fn open_append	2	untested
@@ -552,6 +554,7 @@ src/db.rs	impl Reader::fn stop_ahead	1	untested
 src/db.rs	impl Reader::fn unpinned	1	untested
 src/db.rs	impl Reader::fn z_refused	1	untested
 src/db.rs	impl Readers::fn claim_past	1	untested
+src/db.rs	impl Readers::fn oldest_walk	1	untested
 src/db.rs	impl Room::fn ordered_in	1	untested
 src/db.rs	impl RunWalk::fn parse	1	untested
 src/db.rs	impl Seg::fn bloom_and_tombs	1	untested
@@ -567,7 +570,7 @@ src/db.rs	impl SegmentWriter::fn resume_run	1	untested
 src/db.rs	impl SegmentWriter::fn retire_helper	1	race	0 by scripts/check.sh cover at b260e6fd0, 1 at 8dd4d4fbf, the function the same in both and no test taken away between: held at the larger until a test holds the state
 src/db.rs	impl SegmentWriter::fn set_deferred_keys	1	untested
 src/db.rs	impl SegmentWriter::fn set_merge_output	1	untested
-src/db.rs	impl SegmentWriter::fn walk_run_in	1	untested
+src/db.rs	impl SegmentWriter::fn walk_run	1	untested
 src/db.rs	impl SeqTo::fn load	1	untested
 src/db.rs	impl Shared::fn covered_retired	1	untested
 src/db.rs	impl Shared::fn note_retired	1	untested
@@ -577,6 +580,7 @@ src/db.rs	impl Slab<MemEntry>::fn peek_shared_head	1	untested
 src/db.rs	impl SnapArena::fn block	1	untested
 src/db.rs	impl Snapshot::fn advance	1	untested
 src/db.rs	impl Snapshot::fn run_visible	1	untested
+src/db.rs	impl SyncHelper::fn wait	1	untested
 src/db.rs	impl Undo::fn begin	1	untested
 src/db.rs	impl Wal::fn fail_injected	1	untested
 src/db.rs	impl Wal::fn place_here	1	untested

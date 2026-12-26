@@ -254,6 +254,7 @@ fn main() {
                 d("scan_install_us") / 1e3,
                 d("upkeep_wait_us") / 1e3
             );
+            let phases = format!("{phases} partial {:.0}", d("upkeep_partial"));
             let layout = format!(
                 "parts {:.0} pieces {:.0} unsealed {:.0} forms {:.0}",
                 get(&c1, "partitions"),
