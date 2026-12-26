@@ -200,9 +200,11 @@ fn a_finish_build_that_said_it_ended_holds_the_store_under_its_count_alone() {
     let _ = std::fs::remove_dir_all(&base);
     let (store, segs) = (base.join("store"), base.join("segs"));
     std::fs::create_dir_all(&segs).unwrap();
-    // No trim thread, which would hold the shared state too.
+    // No trim thread, which would hold the shared state too, and the segment
+    // work on this thread, whose own takes a hold for a moment as it runs.
     let opts = Options {
         forms_trim_bytes: 0,
+        publish_in_background: false,
         ..Options::default()
     };
     let db = Db::create(&store, opts.clone()).unwrap();
