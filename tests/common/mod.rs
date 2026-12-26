@@ -106,6 +106,26 @@ pub fn wait_for_with(mut done: impl FnMut() -> bool, what: impl FnOnce() -> Stri
     }
 }
 
+/// What lifts a hold of the layer's, by its drop too: a test that fails with
+/// the hold standing lets go of the thread it parked, whose wait would else
+/// run out inside the layer, where a panic ends the whole binary.
+#[allow(dead_code)]
+#[derive(Default)]
+pub struct Go(pub std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+#[allow(dead_code)]
+impl Go {
+    pub fn lift(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for Go {
+    fn drop(&mut self) {
+        self.lift();
+    }
+}
+
 /// A scan's callback as a trait object. `scan` and `read_all` are generic
 /// over the callback, so every closure handed to one compiles its own copy
 /// of the engine's whole read path into the test binary: `tests/db.rs` held
@@ -212,6 +232,20 @@ pub fn options() -> supdb::Options {
         zpages_min_bytes: 0,
         ..o
     })
+}
+
+/// `o` with the machine's refaults stated, and none: room to build the forms
+/// a commit files into, for a test that says what a commit files, builds or
+/// converts. Read from a machine short of page cache, a neighbour's refaults
+/// take the room and a commit files nothing.
+#[allow(dead_code)]
+pub fn room_to_build(o: supdb::Options) -> supdb::Options {
+    let inject = supdb::ZInject::new();
+    inject.set_refault_rate(0.0);
+    supdb::Options {
+        zpages_inject: Some(std::sync::Arc::new(inject)),
+        ..o
+    }
 }
 
 /// `options`, with the memory read from the machine and not stated, as a

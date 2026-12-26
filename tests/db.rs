@@ -3093,6 +3093,9 @@ fn a_runs_piece_carries_its_facts_wherever_it_is_finished() {
         Options {
             partition_on_flush: false,
             promote: false,
+            // At its landing, the merge held keeping one owed from its file
+            // (`tests/ords_behind.rs` has the crash before it).
+            ords_behind: false,
             ..opts.clone()
         },
     )
@@ -3327,6 +3330,8 @@ fn a_segment_whose_ordered_index_is_missing_or_damaged_rebuilds_it_at_open() {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    // The indexes are written behind the flush (`Options::ords_behind`).
+    db.settle().unwrap();
     let segs = seg_names(&d);
     let ords = ord_names(&d);
     assert_eq!(
@@ -3436,6 +3441,8 @@ fn a_blocks_first_segments_ordered_index_is_bound_to_the_row_it_wrote() {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    // The indexes are written behind the flushes (`Options::ords_behind`).
+    db.settle().unwrap();
     let (segs, ords) = (seg_names(&d), ord_names(&d));
     assert!(ords.len() >= 2, "premise: a piece beside the run: {segs:?}");
     assert!(
@@ -13317,7 +13324,7 @@ fn a_copy_refused_for_its_bytes_is_not_asked_for_again_until_the_block_changes()
         scan_block_cache: true,
         // A light form converts only while the gate is at the raw form.
         zpages: supdb::ZPages::Auto,
-        ..common::options()
+        ..common::room_to_build(common::options())
     };
     let mut db = Db::create(&d, opts).unwrap();
     let key = |k: u32| format!("key-{k:05}");
@@ -13423,7 +13430,7 @@ fn a_light_form_converts_on_the_upkeep_thread_and_not_over_a_burst() {
             // only while the gate is at the raw form, and the forced
             // form's is not.
             zpages: supdb::ZPages::Auto,
-            ..common::options()
+            ..common::room_to_build(common::options())
         };
         let mut db = Db::create(&d, opts).unwrap();
         let mut m = ScanModel::default();
@@ -13495,7 +13502,7 @@ fn a_light_form_over_more_than_a_form_holds_stays_deltas() {
         scan_block_cache: true,
         // A light form converts only while the gate is at the raw form.
         zpages: supdb::ZPages::Auto,
-        ..common::options()
+        ..common::room_to_build(common::options())
     };
     let mut db = Db::create(&d, opts).unwrap();
     let mut m = ScanModel::default();
@@ -13553,7 +13560,7 @@ fn a_settles_conversion_leaves_the_fill_its_walk() {
             // In memory, the controller's FITS: a light form converts
             // only while the gate is at the raw form.
             zpages: supdb::ZPages::Auto,
-            ..common::options()
+            ..common::room_to_build(common::options())
         };
         let mut db = Db::create(&d, opts).unwrap();
         let mut m = ScanModel::default();
@@ -14523,7 +14530,7 @@ fn long_run_store(name: &str, long: &[u32], bytes: usize, each: usize) -> (Db, S
         scan_cache_ahead: false,
         forms_settle_backlog_pct: 0,
         upkeep: supdb::Upkeep::Inline,
-        ..common::options()
+        ..common::room_to_build(common::options())
     };
     let mut db = Db::create(scratch(name), opts).unwrap();
     let mut m = ScanModel::default();
@@ -23410,14 +23417,20 @@ fn room_load(
     (w.joins, w.room_seals, tops)
 }
 
+/// What the tables' room is read from under a group's `limit` of 512 MiB or
+/// less: an eighth of it is left out (`zselect::tables_limit`).
+fn tables_limit(limit: u64) -> u64 {
+    limit - limit / 8
+}
+
 /// A fresh table's top is the room read as it is made, over the tables
-/// that may stand (`Options::room_top`): the limit less the process's
-/// other owners and the kernel's charge, over three, whatever the store's
-/// own tables hold at the time -- the seam reads them into the group's
-/// anonymous bytes as the platform does, so a rule that left them in would
-/// read a top that falls as tables are made. Each of the three moved both
-/// ways moves the top by its share, and every table of a load of several
-/// is made with the same one.
+/// that may stand (`Options::room_top`): the limit, an eighth of it left
+/// out, less the process's other owners and the kernel's charge, over three,
+/// whatever the store's own tables hold at the time -- the seam reads them
+/// into the group's anonymous bytes as the platform does, so a rule that left
+/// them in would read a top that falls as tables are made. Each of the three
+/// moved both ways moves the top by its share, and every table of a load of
+/// several is made with the same one.
 #[test]
 fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
     let mb = |x: u64| x << 20;
@@ -23429,6 +23442,7 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
         let (seals, _, tops) = room_load(name, Some((l, o, k)), 1 << 20, 20_000, value);
         assert!(seals >= 3, "{name}: the load seals {seals} tables");
         assert!(!tops.is_empty(), "{name}: no table read a top");
+        let l = tables_limit(l);
         for &(t, r) in &tops {
             // The others never grow here, so no step is measured, and the
             // room holds back what they hold, an eighth of the limit at
@@ -23473,7 +23487,8 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
         "a reserve of {most} bytes"
     );
     let base = at("room-top-base", limit, others, kernel);
-    assert_eq!(base, (mb(36) - limit / 8) / 3);
+    let read = tables_limit(limit);
+    assert_eq!(base, (read - mb(24) - read / 8) / 3);
     assert!(at("room-top-limit-up", limit + mb(3), others, kernel) > base);
     assert!(at("room-top-limit-down", limit - mb(3), others, kernel) < base);
     assert!(at("room-top-others-up", limit, others + mb(3), kernel) < base);
@@ -23491,7 +23506,7 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
     let mb = |x: u64| x << 20;
     // A room the tables stand in reach of: out of reach a landing reads
     // nothing (`a_landing_out_of_reach_of_the_room_reads_nothing`).
-    let (limit, kernel) = (mb(60), mb(6));
+    let (limit, kernel) = (mb(72), mb(6));
     let d = scratch("room-landing");
     let inject = std::sync::Arc::new(supdb::ZInject::new());
     inject.set_room(limit, mb(18), kernel);
@@ -23531,9 +23546,10 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
         assert!(k < 20_000, "no seal in {k} keys");
     }
     let (before, r0) = room(&db);
+    let read = tables_limit(limit);
     assert_eq!(
         before,
-        (limit - mb(18) - kernel - r0.max((mb(18) + kernel).min(limit / 8))) / 3,
+        (read - mb(18) - kernel - r0.max((mb(18) + kernel).min(read / 8))) / 3,
         "the fresh table's top"
     );
     inject.set_room(limit, mb(33), kernel);
@@ -23549,7 +23565,7 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
         after,
         // The others grew by 15 MiB between the two readings, which the
         // room holds back from here, past the reserve.
-        (limit - mb(33) - kernel - r1.max(mb(15))) / 3,
+        (read - mb(33) - kernel - r1.max(mb(15))) / 3,
         "the landing's top"
     );
     assert!(
@@ -23709,7 +23725,8 @@ fn a_seals_copy_is_charged_and_out_of_the_room_as_it_is_made() {
         "premise: {bytes} bytes copied of {frozen} charged"
     );
     let reserve = get(&db, "room_reserve");
-    let room = limit - others - kernel - reserve.max((others + kernel).min(limit / 8)) - bytes;
+    let read = tables_limit(limit);
+    let room = read - others - kernel - reserve.max((others + kernel).min(read / 8)) - bytes;
     assert_eq!(
         get(&db, "room_top"),
         // Three tables, and the next seal's copy at its share of one.
@@ -23720,6 +23737,8 @@ fn a_seals_copy_is_charged_and_out_of_the_room_as_it_is_made() {
     db.settle().unwrap();
     db.flush().unwrap();
     db.settle().unwrap();
+    // A look behind the last pin frees a landed table.
+    common::wait_for("the landed tables' copies freed", || copies().1 == 0);
     assert_eq!(copies(), (0, 0), "the landed tables freed their copies");
     assert_eq!(
         get(&db, "room_copies_peak"),
@@ -23822,9 +23841,18 @@ fn merge_holds_off_under_the_parked_writer(
 /// The pieces a store's seals make stand as bytes no top makes room for,
 /// and a writer that outruns its merges would take the room in them: once
 /// the pieces standing cost more than one table's share, the live table's
-/// top, the writer waits for a merge's landing before it hands another
-/// seal (`Db::pieces_over`), and is woken by it; with no merge in flight
-/// nothing would retire a piece, and it goes on. The room's reading is fed
+/// top, the writer pays each seal the time its pieces take the merges, and
+/// past what two merges more give back it waits for them before it hands
+/// another (`Db::pieces_over`), and is woken by a landing; with no merge in
+/// flight nothing would retire a piece, and it goes on.
+///
+/// With a piece at a time no wait sees out, at the allowance; with a piece
+/// that takes nothing, at what two merges give back past it, and there
+/// whatever the time; and before any merge has landed, which is what
+/// measures one, at the allowance again. Over one partition, and over so
+/// many that a landing gives back fewer pieces than the next seal adds: no
+/// commit returns with more pieces than that and what one seal adds. The
+/// room's reading is fed
 /// back through the seam: the others hold four megabytes more a piece
 /// standing, so the top falls as the pieces stand and is nothing at eight
 /// of them, where the first four's merge is in flight.
@@ -23837,19 +23865,39 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
             .find(|(k, _)| k == name)
             .map_or(0, |(_, v)| *v)
     };
-    for (name, merges) in [("room-pieces", true), ("room-pieces-unmerged", false)] {
+    let (one, many) = (common::machine_options().partition_bytes, Some(1 << 20));
+    // Past any wait of a test's, and nothing.
+    let (dear, free) = (Some(u64::MAX - 1), Some(0));
+    for (name, parts, piece, cycles) in [
+        ("room-pieces", one, dear, 5),
+        ("room-pieces-many", many, dear, 5),
+        ("room-pieces-free", one, free, 5),
+        ("room-pieces-many-free", many, free, 5),
+        ("room-pieces-unmeasured", one, None, 1),
+        ("room-pieces-unmerged", one, dear, 0),
+    ] {
+        let merges = cycles > 0;
+        // With no merge due the pieces stand under the trigger, and nothing
+        // is in flight to retire one.
+        let trigger = match (merges, parts == one) {
+            (true, true) => 4,
+            (true, false) => 2,
+            (false, _) => 1000,
+        };
         let d = scratch(name);
         let inject = std::sync::Arc::new(supdb::ZInject::new());
-        inject.set_room(mb(60), mb(18), mb(6));
+        inject.set_room(mb(68), mb(18), mb(6));
         inject.set_room_piece(mb(4));
+        if let Some(ns) = piece {
+            inject.set_piece_ns(ns);
+        }
         let mut db = Db::create(
             &d,
             Options {
                 seal_bytes: 1 << 20,
                 seal_max_pct: 0,
-                // With no merge due the pieces stand under the trigger,
-                // and nothing is in flight to retire one.
-                l0_trigger: if merges { 4 } else { 1000 },
+                l0_trigger: trigger,
+                partition_bytes: parts,
                 zpages_inject: Some(inject),
                 ..common::machine_options()
             },
@@ -23870,12 +23918,13 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
             db.commit().unwrap();
         };
         let mut most = 0;
+        // The most the allowance, two merges' pieces and a seal's were.
+        let (mut allow, mut gives, mut adds) = (0, 0, 0);
         // Five times over where merges run: a merge held in flight, the
         // writer loading until it waits on it, the merge let go once the
         // writer is parked on it. The pieces are held each time; the loop
         // does not walk.
-        let cycles = if merges { 5 } else { 1 };
-        for cycle in 1..=cycles {
+        for cycle in 1..=cycles.max(1) {
             db.hold_merge_landing(merges);
             // Started before the first load, and by no reading of the
             // writer's: the load that waits returns only once the merge is
@@ -23885,9 +23934,20 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
             let released = merges.then(|| merge_holds_off_under_the_parked_writer(&db, waits));
             let mut woke = None;
             for round in 0..2000 {
+                allow = allow.max(census(&db, "room_piece_allow_n"));
+                gives = gives.max(census(&db, "room_piece_gives_n"));
                 load(&mut db);
                 let pieces = census(&db, "room_pieces_n");
                 most = most.max(pieces);
+                adds = adds.max(db.levels().0.max(1) as u64);
+                let two = if piece == free { gives } else { 0 };
+                // Or as many as stand with no merge due.
+                let due = (trigger as u64 - 1) * adds;
+                assert!(
+                    !merges || allow == 0 || pieces <= due.max(allow + two) + adds,
+                    "{name}: cycle {cycle}: {pieces} pieces stand, {allow} allowed, \
+                     {two} of two merges, {due} before one and {adds} of a seal"
+                );
                 if census(&db, "room_piece_waits_n") >= cycle {
                     // The load that waited has returned: the writer was
                     // woken no later than now.
@@ -23930,11 +23990,23 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
             );
             // Eight pieces take the top to nothing; the seal that made the
             // ninth was handed before its landing read so.
-            assert!(most <= 10, "{name}: {most} pieces stood at most");
-            assert!(
-                census(&db, "room_top") > 0,
-                "{name}: with the pieces retired the top is a table's again"
-            );
+            if parts == one && piece != free {
+                assert!(most <= 10, "{name}: {most} pieces stood at most");
+            }
+            if piece == free && parts == one {
+                let before = allow.max(trigger as u64 - 1) + adds;
+                assert!(most > before, "the premise, past the allowance: {most}");
+            }
+            if parts == many {
+                assert!(adds > 4, "the premise, many partitions: {adds}");
+            }
+            // Under two pieces a partition no merge is due.
+            if parts == one {
+                assert!(
+                    census(&db, "room_top") > 0,
+                    "{name}: with the pieces retired the top is a table's again"
+                );
+            }
         } else {
             assert_eq!(waits, 0, "{name}: nothing in flight, nothing waited for");
             assert!(most > 24, "{name}: the pieces stood past the allowance");
@@ -24349,7 +24421,7 @@ fn a_second_table_is_frozen_once_the_first_has_landed_where_the_room_is_in_reach
 #[test]
 fn the_room_holds_back_the_others_largest_step_between_two_readings() {
     let mb = |x: u64| x << 20;
-    let (limit, kernel) = (mb(60), mb(6));
+    let (limit, kernel) = (mb(72), mb(6));
     let d = scratch("room-step");
     let inject = std::sync::Arc::new(supdb::ZInject::new());
     inject.set_room(limit, mb(18), kernel);
@@ -24393,8 +24465,9 @@ fn the_room_holds_back_the_others_largest_step_between_two_readings() {
     let before = get(&db, "room_top");
     // With no step measured the room holds back what the others hold, an
     // eighth of the limit at most.
-    let back = (mb(18) + kernel).min(limit / 8);
-    assert_eq!(before, (limit - mb(18) - kernel - back) / 3);
+    let read = tables_limit(limit);
+    let back = (mb(18) + kernel).min(read / 8);
+    assert_eq!(before, (read - mb(18) - kernel - back) / 3);
     // The others grown by ten megabytes while the seal runs.
     inject.set_room(limit, mb(28), kernel);
     db.hold_readable_landing(false);
@@ -24407,7 +24480,7 @@ fn the_room_holds_back_the_others_largest_step_between_two_readings() {
     // A merge's keys are a few hundred kilobytes here: the step is the
     // larger, and is what the room leaves out.
     assert!(get(&db, "room_reserve") < mb(10));
-    let stepped = (limit - mb(28) - kernel - mb(10)) / 3;
+    let stepped = (read - mb(28) - kernel - mb(10)) / 3;
     assert_eq!(
         get(&db, "room_top"),
         stepped,
@@ -24444,7 +24517,7 @@ fn the_room_holds_back_the_others_largest_step_between_two_readings() {
     );
     assert_eq!(
         get(&db, "room_top"),
-        (limit - mb(28) - kernel - mb(12) - mb(12)) / 3
+        (read - mb(28) - kernel - mb(12) - mb(12)) / 3
     );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
@@ -24513,7 +24586,7 @@ fn a_landing_asks_a_trim_only_where_the_room_is_short() {
     // Of a limit whose eighth, held back for what the others may take, is
     // past the reserve for the merges the load comes to, which grows with
     // the store.
-    let short = Some(Some((mb(120), mb(86), mb(4))));
+    let short = Some(Some((mb(140), mb(86), mb(4))));
     let (steady, _, landings) = room_trim_asks("room-trim-steady", short, None);
     assert!(landings >= 4, "the fixture lands {landings} times");
     assert_eq!(steady, 0, "a top that never fell asked {steady} trims");
@@ -24521,7 +24594,7 @@ fn a_landing_asks_a_trim_only_where_the_room_is_short() {
     // landing that reads them there finds the top lower and asks, and the
     // trim thread trims for the ask, under any stride.
     let (short, trims, landings) =
-        room_trim_asks("room-trim-short", short, Some((mb(120), mb(98), mb(4))));
+        room_trim_asks("room-trim-short", short, Some((mb(140), mb(98), mb(4))));
     assert!(short >= 1, "a room that fell short asked {short} trims");
     // The trim is glibc's (`malloc_trim`): where the allocator is another,
     // the ask is made and nothing trims for it.
@@ -24644,7 +24717,7 @@ fn a_room_with_space_leaves_the_seals_the_threshold_makes() {
 #[test]
 fn a_small_room_seals_a_table_at_its_top_and_no_sooner_than_the_floor() {
     let mb = |x: u64| x << 20;
-    // A threshold of 256 MiB no table of this load reaches; a top of 24
+    // A threshold of 256 MiB no table of this load reaches; a top of 18
     // MiB each table's blocks pass.
     let (seals, room, _) = room_load(
         "room-small",
@@ -26455,7 +26528,7 @@ fn the_next_look_carries_the_forms_across_a_freeze_with(
         freeze_settles: false,
         snapshot_carry,
         upkeep,
-        ..common::options()
+        ..common::room_to_build(common::options())
     };
     let mut db = Db::create(&d, opts).unwrap();
     let mut m = ScanModel::default();
@@ -28403,9 +28476,30 @@ fn a_scan_inside_a_scans_callback_moves_no_forms() {
 /// lives; back in core they are taken back at the next scan. Every scan
 /// answers as the model through every switch, with writes committed
 /// between the scans, through the writer and through a handle.
+/// Under an upkeep on the thread and one at the commit alike, and at a
+/// commit that leaves the thread nothing since a shared table stands
+/// (`shares`): there the forms are taken back, and stand down with the
+/// block cache.
 #[test]
 fn scans_that_meet_their_blocks_once_out_of_core_keep_no_forms() {
-    let d = scratch("forms-off-unreused");
+    use supdb::Upkeep::{Background, Inline};
+    for (upkeep, shares) in [
+        (Background(1), false),
+        (Inline, false),
+        (Background(1), true),
+    ] {
+        scans_that_meet_their_blocks_once_keep_no_forms_under(upkeep, shares);
+    }
+}
+
+fn scans_that_meet_their_blocks_once_keep_no_forms_under(upkeep: supdb::Upkeep, shares: bool) {
+    let d = scratch(&format!("forms-off-unreused-{upkeep:?}-{shares}"));
+    let mut own = common::options();
+    if shares {
+        own.sync = supdb::SyncPolicy::Explicit;
+        own.held_frames = false;
+        own.share_on_write = true;
+    }
     let mut db = Db::create(
         &d,
         Options {
@@ -28413,8 +28507,9 @@ fn scans_that_meet_their_blocks_once_out_of_core_keep_no_forms() {
             scan_forms_off_window: 32,
             scan_forms_off_ghost_bits: 6,
             zpages: supdb::ZPages::Off,
+            upkeep,
             partition_bytes: Some(256 << 10),
-            ..common::options()
+            ..own
         },
     )
     .unwrap();
@@ -28507,14 +28602,26 @@ fn scans_that_meet_their_blocks_once_out_of_core_keep_no_forms() {
     // A handle claimed: the writer's next commit takes the forms back, and
     // neither the writer nor the handle gives them up while it lives.
     let h = db.reader().unwrap();
+    if shares {
+        // Refused, and asks the next commit for a shared table.
+        assert!(!h.put(&key(1), b"never").unwrap());
+    }
     let before = db.forms_off_counts();
     write(&mut db, &mut want, &mut next);
     let after = db.forms_off_counts();
+    assert_eq!(db.sharing(), shares, "premise");
     assert_eq!(
         after[1],
         before[1] + 1,
-        "taken back for the handle: {after:?}"
+        "{upkeep:?}, shares {shares}: taken back for the handle: {after:?}"
     );
+    if shares {
+        check(&h, &want, 2_000, "beside a shared table, the handle");
+        check(&db, &want, 2_000, "beside a shared table, the writer");
+        drop(h);
+        db.close().unwrap();
+        return;
+    }
     for i in 0..128 {
         check(
             &db,
@@ -30328,23 +30435,27 @@ fn a_copy_of_the_directory_after_an_answered_flush_opens_with_every_key() {
 
 /// A flush whose writes were all durable before it is answered with its
 /// seal's segments written and none of them synced
-/// (`Maint::drain_early`), and what readers are given stays the table until
-/// the syncs have returned. Held there (`Db::hold_seal_sync`): the flush
-/// returns, every key reads right, and a call that reports the store's
-/// segments, made from another thread, waits. Let go, that call answers
-/// with the segment and not the table. And a store crashed in the window
-/// opens with every key: the segment, which no sync covered, torn in half.
+/// (`Maint::drain_early`), and what readers are given until the syncs have
+/// returned is the table, or the segment from a copy in memory
+/// (`Options::drain_lands_copied`), on Linux. Held there
+/// (`Db::hold_seal_sync`): the flush returns, every key reads right, and a
+/// call that reports the store's segments, made from another thread, waits,
+/// or with the copy answers with the segment. Let go, it answers with the
+/// segment and not the table. And a store crashed in the window opens with
+/// every key: the segment, which no sync covered, torn in half, under a
+/// reader that goes on reading the copy.
 #[test]
 fn a_durable_flush_is_answered_before_its_segments_sync() {
-    for ordered in [true, false] {
+    for (ordered, copied) in [(true, true), (true, false), (false, true), (false, false)] {
         for crash in [false, true] {
-            let tag = format!("ordered {ordered}, crash {crash}");
-            let d = scratch(&format!("drain-in-place-{ordered}-{crash}"));
+            let tag = format!("ordered {ordered}, copied {copied}, crash {crash}");
+            let d = scratch(&format!("drain-in-place-{ordered}-{copied}-{crash}"));
             // No form files, and a store of files, as
             // `a_crash_after_a_flush_answered_at_readable_keeps_every_commit`
             // has them.
             let opts = Options {
                 zpages: supdb::ZPages::Off,
+                drain_lands_copied: copied,
                 ..common::files(common::options())
             };
             assert!(opts.drain_answers_readable, "the engine's default");
@@ -30366,13 +30477,23 @@ fn a_durable_flush_is_answered_before_its_segments_sync() {
             assert!(db.in_flight().0, "{tag}: the seal waits at its sync");
             let r = db.reader().unwrap();
             drain_check(&r, &keys, "after the flush");
+            let copied = copied && cfg!(target_os = "linux");
+            if copied {
+                assert_eq!(r.levels(), (1, 0), "{tag}: a look while held");
+                assert!(db.in_flight().0, "{tag}: the seal still at its sync");
+            }
             if crash {
+                let look = db.reader().unwrap();
                 db.crash();
                 // A handle that outlives the store waits for no landing.
                 let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || tx.send(r.levels()));
+                std::thread::spawn(move || tx.send(look.levels()));
                 let at = rx.recv_timeout(std::time::Duration::from_secs(60));
-                assert_eq!(at, Ok((0, 0)), "{tag}: a look past the crash");
+                assert_eq!(
+                    at,
+                    Ok((usize::from(copied), 0)),
+                    "{tag}: a look past the crash"
+                );
                 for (p, n) in &synced {
                     let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
                     f.set_len(*n).unwrap();
@@ -30387,8 +30508,23 @@ fn a_durable_flush_is_answered_before_its_segments_sync() {
                         f.set_len(n / 2).unwrap();
                     }
                 }
+                if copied {
+                    drain_check(&r, &keys, "from the copy, its file torn");
+                }
+                drop(r);
                 let db = Db::open(&d, opts).unwrap();
                 drain_check(&db, &keys, "after the crash");
+                continue;
+            }
+            if copied {
+                db.hold_seal_sync(false);
+                wait_for("the landing", || !db.in_flight().0);
+                drain_check(&r, &keys, "after the landing");
+                drop(r);
+                drop(db);
+                let db = Db::open(&d, opts).unwrap();
+                assert_eq!((db.segments(), db.unsealed_keys()), (1, 0), "{tag}");
+                drain_check(&db, &keys, "after the reopen");
                 continue;
             }
             let (look, answer) = (db.reader().unwrap(), std::sync::mpsc::channel());
@@ -32414,7 +32550,11 @@ fn a_seal_handed_on_the_way_to_a_sleep_is_landed() {
     // state a look is owed for (`Maint::one_look`), so the loop is not at
     // rest where the hold lets it go and takes the seal at its next turn,
     // never past the flag.
-    let opts = common::files(common::options());
+    let opts = Options {
+        // An index owed keeps the loop from the sleep as a file's look does.
+        ords_behind: false,
+        ..common::files(common::options())
+    };
     // A sleep with no deadline is the controller's (`an_idle_store_sleeps_until_woken`):
     // elsewhere the loop keeps the memory look's clock, and a job read over
     // waits for the clock's next look, which the premise below would not
@@ -32931,7 +33071,7 @@ mod empty_slots {
                 // The keys past the store's last are a run of their own, and
                 // the block they make wide is first met frozen.
                 direct_puts: true,
-                ..common::options()
+                ..common::room_to_build(common::options())
             },
         )
         .unwrap();

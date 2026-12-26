@@ -429,7 +429,7 @@ pub(super) struct Merging {
     pub(super) join: bool,
     /// Begun by the store's open and by nobody's ask (`Maint::unasked`).
     pub(super) unasked: bool,
-    pub(super) began: Option<std::time::Instant>,
+    pub(super) began: std::time::Instant,
     /// The ids the merge's outputs took (`Emitter::take_id`), for the
     /// removal of what it wrote where it lands nothing
     /// (`Maint::merge_failed`).
@@ -1060,6 +1060,11 @@ impl SegBlob {
         self.0.keys()
     }
 
+    /// The mapping the segment is read through.
+    pub(super) fn source(&self) -> &MmapBytes {
+        self.0.source()
+    }
+
     /// The bytes of the segment's record region.
     pub(super) fn record_region_bytes(&self) -> usize {
         self.0.record_region_bytes()
@@ -1192,6 +1197,10 @@ pub(super) enum KeyRow {
     /// answered: the ordered index may stand under its temp name
     /// (`sync_landing`).
     Landing,
+    /// `Landing`, the segment and its index read back into memory and lent
+    /// from there until their syncs have answered (`Seg::open_copied`), with
+    /// the writer's checksum of the blocks where the file has none.
+    Copied(Option<u32>),
 }
 
 /// A segment's reader lies at the segment's start, so that a read hands it
@@ -2253,7 +2262,8 @@ pub(super) fn age_order(a: &Seg, b: &Seg) -> Ordering {
 /// the older one, a read took the older piece's tombstone as the newest
 /// source and answered the value before the last put, and the merge that
 /// folded the two wrote it. So once a piece is unaligned the pieces sort by
-/// sequence (`age_order`): a read of such a store walks every piece anyway.
+/// sequence (`age_order`), and the publish lists each partition's in that
+/// order (`State::placed`).
 pub(super) fn sort_segs(segs: &mut [std::sync::Arc<Seg>]) -> bool {
     segs.sort_by(|a, b| seg_order(a, b));
     let aligned = Db::l0_aligned_of(segs);

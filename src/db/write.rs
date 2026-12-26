@@ -308,6 +308,64 @@ impl Db {
         }
     }
 
+    /// The end each segment the slot taken names (`names`) gives in its name
+    /// held to what the slot covers, `sealed`: every slot covers to the end
+    /// of every segment it names (`manifest_image`), so the log an open
+    /// replays from there holds nothing a segment does. One that covers less
+    /// would have its log read again over its segments, and one that ends
+    /// past it ranks above segments sealed after it.
+    pub(super) fn ends_refusal(
+        dir: &Path,
+        slot: &str,
+        sealed: u64,
+        names: &[String],
+    ) -> Result<()> {
+        let past = |n: &&String| Db::name_end_seq(n).is_some_and(|end| end > sealed);
+        match names.iter().find(past) {
+            Some(n) => Err(err(&format!(
+                "refused: the manifest slot {slot} covers the store up to sequence {sealed} and \
+                 names {}, which ends past it; nothing was removed",
+                vault::shown(dir, n)
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The partitions the slot taken names held to tiling the key space, as
+    /// every publish leaves them (`Maint::partitions_tile`): a read goes by
+    /// their fences to the one that holds its key, so a set that leaves a
+    /// key to none or to two answers wrong and raises nothing. Asked of the
+    /// names, whose fences are the segments' (`Seg::open`), in hex, which
+    /// orders as the bytes it stands for. In the clear a fence changed in the
+    /// slot alone is a name the directory lacks, which `open_refusals` finds;
+    /// under a cipher a slot is sealed under the store's key.
+    #[inline(never)]
+    pub(super) fn fences_refusal(slot: &str, names: &[String]) -> Result<()> {
+        let mut parts: Vec<(&str, Option<&str>)> = names
+            .iter()
+            .filter_map(|n| fenced_fields(n))
+            .filter(|f| f.0 == NAME_PAR)
+            .map(|(_, _, _, lo, hi)| (lo, hi))
+            .collect();
+        if parts.is_empty() {
+            return Ok(());
+        }
+        // As the slot has them, but for a slot made by hand.
+        parts.sort_unstable();
+        // Where the next begins: nowhere past the last.
+        let mut next = Some("");
+        let tiles = parts.iter().all(|&(lo, hi)| {
+            std::mem::replace(&mut next, hi) == Some(lo) && hi.is_none_or(|h| h > lo)
+        });
+        if tiles && next.is_none() {
+            return Ok(());
+        }
+        Err(err(&format!(
+            "refused: the manifest slot {slot} names partitions that leave a key to none or to \
+             two; nothing was removed"
+        )))
+    }
+
     /// The slot taken held to the log file it needs (`Manifest::needs_log`):
     /// a log file retires only behind a slot known durable that covers it,
     /// and that slot needs a later one, so where the file is gone a newer
@@ -845,11 +903,12 @@ impl Db {
     /// cover: opened with its key section's checksum row read, every key
     /// walked, the first and last held to the range its name gives, and every
     /// value read through its block's checksum; if not, what was wrong first.
-    /// `None` for one that opens and whose blocks carry none, of which that
-    /// cannot be said. A segment another release made is the error. Nothing
-    /// is written: an open asks this before it has decided, so not through
-    /// `Seg::open`, which makes a damaged ordered index again.
-    fn reads_whole(dir: &Path, name: &str) -> Result<Option<Result<()>>> {
+    /// `None` for one whose blocks carry none, of which that cannot be said,
+    /// where its keys read and its block table holds (`Blob::reads_whole`). A
+    /// segment another release made is the error. Nothing is written: an open
+    /// asks this before it has decided, so not through `Seg::open`, which makes
+    /// a damaged ordered index again.
+    pub(super) fn reads_whole(dir: &Path, name: &str) -> Result<Option<Result<()>>> {
         let opened = vault::map(dir.join(name))
             .and_then(|m| Blob::open_with(m, Default::default()).map_err(std::io::Error::from))
             .map_err(|e| Seg::refused(dir, name, e));
@@ -872,7 +931,7 @@ impl Db {
             ))));
         }
         if !blob.block_checksums() {
-            return Ok(None);
+            return Ok(blob.reads_whole(&|| ()).err().map(Err));
         }
         // The limit is a bound the walk never reaches, well under the
         // sum a rank is added to. By the piece under a cipher, whose
@@ -2481,6 +2540,7 @@ impl Db {
             let lent = if background {
                 self.finish_hand()
             } else {
+                self.forms_back_for_handles();
                 self.maintain_forms();
                 false
             };
@@ -4163,7 +4223,7 @@ impl Db {
                 } else {
                     name
                 };
-                let ordf = write_ord_ahead(&dir, &name, &ord)?;
+                let ordf = shared.home(&dir).land_ord(&name, &ord)?;
                 shared.drain_steps.stamp(4);
                 Db::name_run(&dir, id, &tmp, &name, Some(&shared.no_links))?;
                 shared.drain_steps.stamp(5);
@@ -4227,7 +4287,7 @@ impl Db {
                 } else {
                     name
                 };
-                let ordf = write_ord_ahead(&dir, &name, &ord)?;
+                let ordf = shared.home(&dir).land_ord(&name, &ord)?;
                 shared.drain_steps.stamp(4);
                 Db::name_run(&dir, id, &tmp, &name, Some(&shared.no_links))?;
                 shared.drain_steps.stamp(5);

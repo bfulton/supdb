@@ -12,14 +12,30 @@ fn a_segment_not_in_the_directory_is_damage_with_the_missing_file_under_it() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let name = "seg-00000000-0000000000000001.sup";
-    let e = Seg::open_full(&dir, name, false, false, true, KeyRow::Verify, None)
-        .err()
-        .expect("no file to map");
+    let e = Seg::open_full(
+        Home::at(&dir),
+        name,
+        false,
+        false,
+        true,
+        KeyRow::Verify,
+        None,
+    )
+    .err()
+    .expect("no file to map");
     assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
     assert_eq!(crate::Error::from(e).kind(), crate::ErrorKind::Damaged);
-    let e = Seg::open_full(&dir, name, false, false, true, KeyRow::Verify, None)
-        .err()
-        .expect("no file to map");
+    let e = Seg::open_full(
+        Home::at(&dir),
+        name,
+        false,
+        false,
+        true,
+        KeyRow::Verify,
+        None,
+    )
+    .err()
+    .expect("no file to map");
     let words = e.to_string();
     assert!(
         words.starts_with(&format!(
@@ -72,8 +88,16 @@ fn an_index_composed_again_verifies_its_segment_once() {
         std::fs::remove_file(&ord).unwrap();
         read();
         let seg = match check {
-            Some(c) => Seg::open(&dir, &name, false, false, true, c, &checks),
-            None => Seg::open_full(&dir, &name, false, false, true, KeyRow::Known, None),
+            Some(c) => Seg::open(Home::at(&dir), &name, false, false, true, c, &checks),
+            None => Seg::open_full(
+                Home::at(&dir),
+                &name,
+                false,
+                false,
+                true,
+                KeyRow::Known,
+                None,
+            ),
         }
         .unwrap();
         assert_eq!((read(), seg.ord_rebuilt), (verified, true), "{check:?}");

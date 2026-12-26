@@ -444,6 +444,7 @@ impl Db {
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
+            placed: cur.placed.clone(),
             fence_words: cur.fence_words.clone(),
             segs_tombs: cur.segs_tombs,
             segs_bare: cur.segs_bare,
@@ -749,7 +750,7 @@ impl Db {
     /// (`Options::drain_syncs_beside`). Asked by the drain for that sync,
     /// and before it by the seal, which then has no helper to wait for
     /// (`PieceWriter::helperless`).
-    fn answers_unsynced(&self) -> bool {
+    pub(super) fn answers_unsynced(&self) -> bool {
         self.drain_first && self.drain_early && (self.pays_beside() || !self.owes_sync())
     }
 
@@ -812,6 +813,9 @@ impl Db {
         let dir = self.dir.clone();
         let mut opts = Db::segment_opts(&self.opts);
         self.shared.job_buffers(&mut opts);
+        let copied_unsummed = cfg!(target_os = "linux")
+            && self.opts.drain_lands_copied
+            && !self.opts.segment.checksums;
         // The pieces a batch past the key section's limit takes over its
         // ranges' one each (`cut_ranges`), numbered here with the rest: any
         // two that a cut parts hold over the limit between them.
@@ -1135,6 +1139,11 @@ impl Db {
                         .map_err(|e| vault::context(e, "seal create"))?;
                     if whole && answered_unsynced {
                         w.helperless();
+                        // What the segment is held to when it is published
+                        // from a copy in memory (`Seg::map_copied`).
+                        if copied_unsummed {
+                            w.sum_blocks(&readable.blocks_sum);
+                        }
                     }
                     if said != 0 {
                         let keys = (at - start) as u64;
@@ -1298,7 +1307,7 @@ impl Db {
                 // Before the segment's own rename, so that whoever finds
                 // the segment finds its index too, under one name or the
                 // other (`Seg::open_landed`).
-                let ordf = write_ord_ahead(&dir, &name, &ord)?;
+                let ordf = shared.home(&dir).land_ord(&name, &ord)?;
                 shared.drain_steps.stamp(4);
                 vault::rename(tmp.as_path(), dir.join(&name))?;
                 shared.drain_steps.stamp(5);
@@ -1315,7 +1324,8 @@ impl Db {
             seal_placed(&shared, readable, &names, facts);
             settle(&names, files)?;
             // Until here, and for good where a sync fails, the table
-            // answers.
+            // answers, or the copies in memory an early flush's segments
+            // were published from (`Options::drain_lands_copied`).
             seal_readable(&shared, readable);
             SealCounts::add(&counts.seal_thread_ns, t_job.elapsed().as_nanos() as u64);
             // The directory's entries are made durable by the segment work,
@@ -1564,6 +1574,7 @@ impl Db {
         // look for the same reason.
         let shared = self.shared.clone();
         let waiting = shared.room_wakers.enter();
+        let mut owed = None;
         loop {
             waiting.arm();
             // A handed table not yet replaced has its seal in flight, whose
@@ -1574,7 +1585,7 @@ impl Db {
             if replaced {
                 break;
             }
-            let short = self.frozen_room().1;
+            let short = self.frozen_room(&mut owed).1;
             let room = short.is_none();
             by_bytes |= short == Some(Short::Bytes);
             // Before the freeze, not only before the wait: frozen under a
@@ -1602,7 +1613,7 @@ impl Db {
             }
             waited = true;
             waiting.count_park();
-            let floor = waiting.floor();
+            let floor = PiecesOwed::park(owed.as_ref(), waiting.floor());
             // Pinned through the park, where `land_seal` gives its pin up
             // (`Reader::unpinned`): this wait ends at the landing of one
             // seal, the handed table's, which replaces the table whatever
@@ -2304,6 +2315,7 @@ impl Db {
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
+            placed: cur.placed.clone(),
             fence_words: cur.fence_words.clone(),
             segs_tombs: cur.segs_tombs,
             segs_bare: cur.segs_bare,
@@ -2417,15 +2429,15 @@ impl Db {
     }
 
     /// What a stated memory leaves a store's plaintext beside what it holds
-    /// (`StoreBytes::plaintext_room`), after the least it leaves it
-    /// (`zselect::stated_least`); none where none is stated.
+    /// (`StoreBytes::plaintext_room`), after what its cache keeps whatever
+    /// they hold (`zselect::stated_kept`); none where none is stated.
     #[cfg(feature = "cipher")]
     pub(super) fn stated_room(
         opts: &Options,
         own: &std::sync::Arc<StoreBytes>,
     ) -> Option<(u64, impl Fn(u64) -> u64 + Send + Sync + 'static)> {
         let (memory, own) = (opts.memory_budget?, own.clone());
-        Some((zselect::stated_least(memory), move |held| {
+        Some((zselect::stated_kept(memory), move |held| {
             own.plaintext_room(memory, held)
         }))
     }
@@ -2735,6 +2747,7 @@ impl Db {
                 l0_aligned: cur.l0_aligned,
                 parts: cur.parts,
                 piece_runs: cur.piece_runs.clone(),
+                placed: cur.placed.clone(),
                 fence_words: cur.fence_words.clone(),
                 segs_tombs: cur.segs_tombs,
                 segs_bare: cur.segs_bare,

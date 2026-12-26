@@ -3733,6 +3733,44 @@ impl FlatIndex {
         Some((recs.get(e_at + 4..e_at + 4 + len)?, says & C_TOMB != 0))
     }
 
+    /// The run of the record at `rank` where it holds one value alone and that
+    /// in a block, the common record of a store whose values are past what a
+    /// record holds inline: known by its header and the run itself, with none
+    /// of what a record of several runs is asked, against the regions
+    /// `at_full_in` takes. `None` is any other record, and one that does not
+    /// read, which `at_full_in` tells apart.
+    #[cfg(not(target_family = "wasm"))]
+    #[inline(always)]
+    pub(crate) fn one_run_in<'a>(
+        &self,
+        recs: &'a [u8],
+        dir: &'a [u8],
+        rank: usize,
+    ) -> Option<&'a Ext> {
+        if rank >= self.nkeys {
+            return None;
+        }
+        let off = dir.u32_at(rank * 4)? as usize;
+        // Both halves out of one load.
+        let head = recs.u32_at(off)?;
+        if head >> 16 != 1 {
+            return None;
+        }
+        let e_at = off + align_up(4 + (head & 0xffff) as usize, REC_ALIGN);
+        let bytes = recs.get(e_at..e_at + EXT_BYTES)?;
+        if !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<Ext>()) {
+            return None;
+        }
+        // SAFETY: `bytes` holds an extent's bytes, aligned as checked, and an
+        // `Ext` is plain integers, any bytes of which are a value.
+        let e = unsafe { &*(bytes.as_ptr() as *const Ext) };
+        if e.count & !Ext::TOMBSTONE != Ext::FIXED | 1 || e.len == 0 || e.is_inline() {
+            return None;
+        }
+        self.ends_before_the_next(dir, rank, e_at + EXT_BYTES)?;
+        Some(e)
+    }
+
     /// Whether the record at `rank` ends, at `end`, where the next one begins
     /// or before: a walk that goes from each to the next is handed no bytes
     /// twice, however many ranks name them.
@@ -4072,11 +4110,15 @@ mod fill_tests {
                     .map(|i| (0..(i * 7 + n) % spread).map(|b| b as u8).collect())
                     .collect();
                 let recs_len = n * 20 + recs_pad;
+                // A hash a rank and not a key: most of these keys are one
+                // another's equals, no length asks what the hashes are, and
+                // equal ones are searched past one by one.
+                let hash = |i: usize| key_hash(&(i as u64).to_le_bytes());
                 let (_, trailer, total) = stream_trailer(
                     n,
                     recs_len,
                     &|i| &keys[i][..],
-                    &mut |i| ((i * 20) as u32, key_hash(&keys[i])),
+                    &mut |i| ((i * 20) as u32, hash(i)),
                     1,
                     Seed::from_words([1, 2]),
                 )
@@ -4386,8 +4428,14 @@ mod compact_tests {
 
         let (mut answered, mut refused) = (0, 0);
         let regions = [ix.dir, ix.recs].map(|(at, len)| at..at + len);
-        for at in regions.into_iter().flatten().filter(|&at| at < wrote) {
-            for flip in [1u8, 2, 4, 0x40, 0x80, 0xff] {
+        let ats = regions.into_iter().flatten().filter(|&at| at < wrote);
+        // Under Miri a byte in 31, and two of its changes.
+        let (step, flips): (_, &[u8]) = match cfg!(miri) {
+            true => (31, &[1, 0x80]),
+            false => (1, &[1, 2, 4, 0x40, 0x80, 0xff]),
+        };
+        for at in ats.step_by(step) {
+            for &flip in flips {
                 let mut sec = sec.to_vec();
                 sec[at] ^= flip;
                 let sec = as_in_file(&sec);
@@ -4414,7 +4462,79 @@ mod compact_tests {
                 }
             }
         }
-        assert!(answered > 1_000 && refused > 100, "{answered} {refused}");
+        let few = if cfg!(miri) { 5 } else { 100 };
+        assert!(answered > 1_000 && refused > few, "{answered} {refused}");
+    }
+
+    /// The one run of a record in a block is known by each thing that makes it
+    /// one: a record that differs from it in one of them alone is left to the
+    /// whole read, those no writer makes with them.
+    #[test]
+    fn the_one_run_of_a_record_is_told_from_every_other() {
+        let one = Ext {
+            block: 3,
+            off: 16,
+            len: 304,
+            last: 0,
+            count: Ext::FIXED | 1,
+        };
+        let sec = {
+            let of = Extents::One(one);
+            let keys: [(&[u8], &Extents); 2] = [(b"abcd", &of), (b"efgh", &of)];
+            let seed = Seed::from_words([1, 2]);
+            let (sec, _) =
+                encode_inline(&keys, &[&[], &[]], 1, None, seed, 8, false, false).unwrap();
+            as_in_file(&sec)
+        };
+        let ix = FlatIndex::parse(&sec).unwrap();
+        assert_eq!(ix.nkeys, 2);
+
+        // Its record laid at `at` with `runs` in its header: that, a key of
+        // four bytes and the run.
+        let took = |at: usize, next: usize, runs: u32, e: Ext, rank: usize| {
+            let mut recs = vec![0u8; 64];
+            let fields = [4 | runs << 16, 0, e.block, e.off, e.len, e.last, e.count];
+            for (i, w) in fields.iter().enumerate() {
+                recs[at + i * 4..][..4].copy_from_slice(&w.to_le_bytes());
+            }
+            let recs = as_in_file(&recs);
+            // One more than the index has keys, as a directory with room has.
+            let dir = [at, next, at].map(|o| (o as u32).to_le_bytes()).concat();
+            ix.one_run_in(&recs[..], &dir[..], rank).copied()
+        };
+        let end = 8 + 4 + 4 + EXT_BYTES;
+        assert_eq!(took(8, end, 1, one, 0), Some(one));
+        let cut = Ext {
+            count: one.count | Ext::TOMBSTONE,
+            ..one
+        };
+        assert_eq!(took(8, end, 1, cut, 0), Some(cut), "a delete before it");
+
+        assert_eq!(took(8, end, 1, one, 2), None, "past the last key");
+        assert_eq!(took(8, end - 1, 1, one, 0), None, "into the next record");
+        assert_eq!(took(8, end, 2, one, 0), None, "of two runs");
+        assert_eq!(took(9, end + 1, 1, one, 0), None, "at no run's alignment");
+        let others = [
+            ("no length", Ext { len: 0, ..one }),
+            (
+                "inline",
+                Ext {
+                    block: Ext::INLINE,
+                    ..one
+                },
+            ),
+            (
+                "two values",
+                Ext {
+                    count: Ext::FIXED | 2,
+                    ..one
+                },
+            ),
+            ("not of one width", Ext { count: 1, ..one }),
+        ];
+        for (what, e) in others {
+            assert_eq!(took(8, end, 1, e, 0), None, "{what}");
+        }
     }
 
     /// Every run shape a writer makes comes back from a compact record as
@@ -4904,7 +5024,7 @@ mod tests {
 // ------------------------------------------------------------ block table --
 
 /// "SBLK", little-endian.
-const BLK_MAGIC: u32 = 0x4B4C_4253;
+pub(crate) const BLK_MAGIC: u32 = 0x4B4C_4253;
 /// Header, padded so the first entry lands 8-aligned.
 const BLK_HEADER: usize = 16;
 
@@ -5152,6 +5272,17 @@ impl MappedBlocks {
             || self.chunk_crc(sec, i, 0) == Some(crate::block::crc32(entry))
     }
 
+    /// `entry_holds`, of an entry that says it has a checksum: what is asked
+    /// of one this release wrote, whose every entry has its own or its
+    /// chunks'.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn entry_vouched<'a, S: Sect<'a>>(&self, sec: S, i: usize) -> bool {
+        let flags = sec
+            .range(0, sec.size())
+            .and_then(|s| s.get(self.off + i * BLK_ENTRY + FLAGS_AT));
+        flags.is_some_and(|f| f & ENTRY_SUM != 0) && self.entry_holds(sec, i)
+    }
+
     /// The entry at `i`, read out of `sec`.
     ///
     /// Bounds are re-checked against the slice rather than trusted from
@@ -5259,6 +5390,24 @@ mod block_tests {
             );
         }
         assert!(m.get(&sec[..], blocks.len()).is_none());
+    }
+
+    /// An entry is vouched for by its own checksum and by nothing less: one
+    /// that no longer says it has one holds, as an older release's does, and
+    /// is not vouched for.
+    #[test]
+    fn an_entry_that_lost_its_flag_is_not_vouched_for() {
+        let blocks = corpus(4);
+        let mut sec = as_in_file(&encode_blocks(&blocks, &crc_rows(4)));
+        let m = MappedBlocks::parse(&sec).expect("parse");
+        assert!(!blocks[1].chunk_crc, "premise: a checksum of its own");
+        assert!(m.entry_vouched(&sec[..], 1));
+        sec[BLK_HEADER + BLK_ENTRY + FLAGS_AT] &= !ENTRY_SUM;
+        assert!(m.entry_holds(&sec[..], 1) && !m.entry_vouched(&sec[..], 1));
+        sec[BLK_HEADER + BLK_ENTRY + FLAGS_AT] |= ENTRY_SUM;
+        sec[BLK_HEADER + BLK_ENTRY] ^= 1;
+        assert!(!m.entry_vouched(&sec[..], 1), "its bytes changed");
+        assert!(!m.entry_vouched(&sec[..], 4), "past the table");
     }
 
     /// Why `BlockRec` exists rather than mapping `BlockLoc` directly: a damaged
