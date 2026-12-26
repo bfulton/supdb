@@ -2207,7 +2207,7 @@ pub(super) fn cut_reads(seg: &Seg, cut: (usize, Ordering)) -> Result<(usize, Ord
 #[cold]
 #[inline(never)]
 pub(super) fn lost_at(seg: &Seg, rank: usize) -> Result<()> {
-    (seg.raw().ends_at(rank)).map_err(|e| vault::context(e, "segment scan read"))
+    (seg.raw().ends_at(rank)).map_err(|e| seg.said("segment scan read", e))
 }
 
 /// The bytes of the runs a record's extents name.

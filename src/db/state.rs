@@ -205,20 +205,25 @@ pub(super) struct State {
     /// the partitions there is a price that grows with the store.
     pub(super) part_totals: PartTotals,
     /// Whether every level-0 piece is aligned to a partition -- its fence
-    /// one partition's -- so a read finds the pieces over its key by
-    /// binary search instead of a walk over all of them; see
-    /// `pieces_over`. Refreshed by `sort_segs`.
+    /// one partition's -- and with it which order the pieces of `segs` have
+    /// (`sort_segs`, which refreshes it): by range and then by age, or by
+    /// age alone.
     pub(super) l0_aligned: bool,
     /// How many of `segs` are partitions, which sort first.
     pub(super) parts: usize,
-    /// Each partition's run of pieces in `segs[parts..]`, by the
-    /// partition's place, where every piece is aligned to one
-    /// (`l0_aligned`); empty where no piece stands or one is unaligned,
-    /// and then a read consults them all. What `pieces_aligned_over`
-    /// finds by two searches of the pieces, taken once where the segments
-    /// are published (`State::placing`) for the point read that asks at
-    /// every key (`pieces_placed`, `Reader::read_placed`).
+    /// Each partition's run of pieces, by the partition's place: in
+    /// `segs[parts..]` where every piece is aligned to one (`l0_aligned`),
+    /// and in `placed` otherwise; empty where no piece stands or no
+    /// partition does, and then a read consults every piece there is.
+    /// Taken once where the segments are published (`State::placing`) for
+    /// the point read that asks at every key (`pieces_placed`,
+    /// `Reader::read_placed`).
     pub(super) piece_runs: Vec<(u32, u32)>,
+    /// The pieces that meet each partition's range, oldest first, one
+    /// partition's after another's, where a piece is aligned to none: such
+    /// a piece is in the run of every partition it meets. Empty where every
+    /// piece is aligned.
+    pub(super) placed: std::sync::Arc<[std::sync::Arc<Seg>]>,
     /// The upper fence of every partition but the last, which has none,
     /// as a word and a length (`fence_word`), for the point read's search
     /// (`State::part_of`); empty where a
@@ -460,6 +465,8 @@ impl State {
         #[cfg(test)]
         PARTS_READ.with(|n| n.set(n.get() + 1));
         let bytes = self.forms_bytes.load(AtomicOrdering::Relaxed);
+        // Its second hold on the pieces first, or none reads as its last.
+        self.placed = Default::default();
         if *room > 0 {
             let last = |s: &&std::sync::Arc<Seg>| std::sync::Arc::strong_count(s) == 1;
             let segs = self.segs.iter().filter(last).map(|s| s.file_bytes());

@@ -141,6 +141,12 @@ pub(super) fn found_right(st: &State) {
             .collect();
         assert_eq!(met[at], over);
         assert_eq!(st.pieces_met_at(at).collect::<Vec<_>>(), over);
+        let names = |of: Vec<&std::sync::Arc<Seg>>| -> Vec<String> {
+            of.into_iter().map(|s| s.name.clone()).collect()
+        };
+        let over = names(over.iter().map(|&j| &l0[j]).collect());
+        assert_eq!(names(st.pieces_placed(at).iter().collect()), over);
+        assert_eq!(names(st.pieces_over(st.parts, at).iter().collect()), over);
         assert_eq!(st.place_of(p), Some(at));
     }
     assert_eq!(st.place_of(&l0[0]), None, "a piece is no partition");
