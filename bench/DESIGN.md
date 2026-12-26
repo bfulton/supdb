@@ -1002,7 +1002,12 @@ Beside each timed phase is `cpu_us_per_op`, the CPU time of every thread of
 the process inside the phase, over its operations: what the engine's own
 threads spend beside a rate is here and nowhere else. The cold reads and the
 rewrite beside reads have none, since the first walk the caches over between
-their reads and the second is reads and updates at once. It is no cell.
+their reads and the second is reads and updates at once. It is no cell. For a
+point of `lag` it is the CPU of every thread over the scans made, so where the
+store's background work runs inside the pass, as it does with every key of
+100,000 rewritten, it moves with how many scans shared that work. A scan's own
+cost there is the scanning thread's, which `SUPDB_SCAN_OPS=1` prints
+(`lagops`).
 
 The file is written again as each rung finishes, so a run that is cut leaves
 the rungs it completed.
@@ -1115,7 +1120,13 @@ reads so there, and what is the engine's reads so on each.
   both sides are started by paths of one length, and each gives up a block of
   every heap before it does anything, as long as the run says
   (`duet::scatter`). A block the allocator maps on its own is at one place of
-  its page in every run. To sample a layout as one samples a rate is
+  its page in every run. The buffer a value of more than 256 bytes is copied
+  into starts where the run says too (`duet::place_sink`): a copy across the
+  end of a page is slower, and so are some distances between the value's place
+  in its page and the buffer's. Outside a duet it starts where the rep says,
+  the same for every arm. The draw does not reach a value of 256 bytes or less,
+  the suite's own among them: its buffer is a fixed one whose place is the
+  build's, clear of a page's end in the three builds looked at. To sample a layout as one samples a rate is
   Curtsinger and Berger's, *Stabilizer* (2013).
 - **The verdict** is read after 8, 12, 18, 27 and 40 runs, by Student's t over
   the runs' log ratios. *Slower* is by two in a hundred at least, at a chance
