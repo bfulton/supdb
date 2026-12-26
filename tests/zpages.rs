@@ -22081,30 +22081,23 @@ fn a_promotion_keeps_the_stride_file_of_the_partition_it_closes() {
 /// Under the controller, a merge's outputs given their form files at their
 /// finish (`Options::zpages_build_at_finish`) ask for the stride form as
 /// every other build of a partition's form does (`Options::z_stride_ask`):
-/// a store of numbered keys past its share of the budget, every key put
+/// a store of numbered keys past the selector's line, every key put
 /// again with one value of the load's width and the pieces merged, has its
 /// outputs built at their finish in the stride form -- and nothing else
 /// built, the builds ahead at landing held off by the scans, so that the
 /// stride builds are the finishes' alone -- and every form file it holds is
-/// a stride file. The controller's attach of those files, ticks later, is
-/// the finishes' builds' own attach come late (`Shared::z_left_seals`),
-/// with nothing built again in between; whether it trusts them is whether
-/// their read-back read the device (`zfile::Built::left_seal`). Under the
-/// selector's line the finishes write their files back and drop them as
-/// they go, the last piece too before the read-back: each file's word kept
-/// until that attach and taken by it, and each file installed with its value
-/// pages verified from the attach and none checked as the reads of every key
-/// touch them. Past the line they keep their pages, the read-back reads the
-/// cache, and no word is kept: the attach checks each page the reads touch,
-/// as a file found on disk is checked (`Options::zpages_stride_trust_built`).
+/// a stride file. The controller's attach of those files, ticks later,
+/// builds nothing again. They keep their pages, the read-back reads the
+/// cache, and no word of it is kept (`Shared::z_left_seals`): the attach
+/// checks each page the reads touch, as a file found on disk is checked
+/// (`Options::zpages_stride_trust_built`).
 #[cfg(target_os = "linux")]
 #[test]
 fn a_merges_outputs_are_built_in_the_stride_form_at_their_finish() {
-    for past in [true, false] {
-        let what = format!("the stride form at the outputs' finish, past the line {past}");
-        let what = what.as_str();
+    {
+        let what = "the stride form at the outputs' finish";
         let (dir, mut db, mut model, inject, raw) = land_store_loaded(
-            &format!("auto-finish-stride-{past}"),
+            "auto-finish-stride",
             50,
             |o| {
                 // The form files and their temp names read by name in the
@@ -22122,10 +22115,7 @@ fn a_merges_outputs_are_built_in_the_stride_form_at_their_finish() {
         db.scan(b"", 10, kv(&mut |_, _| seen += 1)).unwrap();
         assert_eq!(seen, 10);
         inject.set_decode_cost(std::time::Duration::from_micros(1));
-        // Past the line, or a third under the budget: past the share of
-        // it the builds ahead and the finishes start at (`zpages_land_pct`
-        // fifty) and under the line.
-        inject.set_budget(if past { raw / 2 } else { raw * 3 / 2 });
+        inject.set_budget(raw / 2);
         wait_steps(&db, 2);
         let c = db.zpage_counts();
         assert!(c.partitions >= 2, "{what}: {c:?}");
@@ -22169,32 +22159,18 @@ fn a_merges_outputs_are_built_in_the_stride_form_at_their_finish() {
                 "{what}: {f:?} is not a stride file"
             );
         }
-        // Under the line a word kept for each live partition's file until
-        // the attach that installs it; past it none, live or not.
         let c = db.zpage_counts();
-        assert!(c.partitions > c.form_files, "{what}: {c:?}");
-        if past {
-            assert_eq!(
-                db.zpage_left_seals_held(),
-                0,
-                "{what}: no word for a file whose read-back read the cache: {c:?}"
-            );
-        } else {
-            assert_eq!(
-                db.zpage_left_seals() as u64,
-                c.partitions - c.form_files,
-                "{what}: the finishes' words kept: {c:?}"
-            );
-            // The controller's buy: past the line, the files on disk.
-            inject.set_budget(raw / 2);
-        }
+        assert_eq!(
+            db.zpage_left_seals_held(),
+            0,
+            "{what}: no word for a file whose read-back read the cache: {c:?}"
+        );
         assert!(
             tick_until(&db, 400, |c| c.sel_installs >= 1
                 && c.form_files == c.partitions),
             "{what}: the files on disk not installed: {:?}",
             db.zpage_counts()
         );
-        assert_eq!(db.zpage_left_seals(), 0, "{what}: the words taken");
         let c = db.zpage_counts();
         assert_eq!(
             (c.stride_files, c.build_starts, c.ahead_recoded),
@@ -22210,21 +22186,82 @@ fn a_merges_outputs_are_built_in_the_stride_form_at_their_finish() {
         let c = db.zpage_counts();
         assert!(c.stride_reads > 0, "{what}: {c:?}");
         assert_eq!(c.fallbacks, 0, "{what}: {c:?}");
-        if past {
-            assert!(
-                c.verified_pages > 0 && c.stride_page_checks >= c.verified_pages,
-                "{what}: every page verified by a check at its first touch: {c:?}"
-            );
-        } else {
-            assert_eq!(
-                (c.stride_page_checks, c.verified_pages),
-                (0, c.pages),
-                "{what}: the files a build of this process left installed trusted: {c:?}"
-            );
-        }
+        assert!(
+            c.verified_pages > 0 && c.stride_page_checks >= c.verified_pages,
+            "{what}: every page verified by a check at its first touch: {c:?}"
+        );
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Under the selector's line a merge's outputs are given no form file at
+/// their finish, whatever share of its budget the store is past
+/// (`Maint::z_finish_plan`): the raw form serves the store, the next merge
+/// rewrites the output, and the files on disk would have the controller buy
+/// the form for nothing on a burst's refaults. Every key of a store a third
+/// under its budget is written again and merged, the builds ahead held off
+/// by a scan, and no build has started and no file stands beside a
+/// partition. The same store past the line has its outputs built at the
+/// next rewrite's finishes, so that the count is one that moves.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_merges_outputs_are_given_no_form_file_under_the_line() {
+    let what = "a rewrite under the line";
+    let (dir, mut db, mut model, inject, raw) =
+        land_store_with("auto-finish-under-line", 50, |o| {
+            // The form files read by name in the directory.
+            o.one_file = false;
+            o.zpages_build_at_finish = true;
+            o.zpages_ahead_builders = 8;
+            o.partition_bytes = Some(1 << 20);
+            o.l0_trigger = 1;
+        });
+    let mut seen = 0usize;
+    db.scan(b"", 10, kv(&mut |_, _| seen += 1)).unwrap();
+    assert_eq!(seen, 10);
+    inject.set_decode_cost(std::time::Duration::from_micros(1));
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let mut rng = Rng(0x11AE);
+    for (budget, past) in [(raw * 3 / 2, false), (raw / 2, true)] {
+        inject.set_budget(budget);
+        wait_steps(&db, 2);
+        let merges = db.seal_waits().merges;
+        for chunk in keys.chunks(250) {
+            for k in chunk {
+                let v = suite_value(&mut rng);
+                db.put(k, &v);
+                model.insert(k.clone(), vec![v]);
+            }
+            db.commit().unwrap();
+        }
+        db.seal().unwrap();
+        wait_for_merge(&db, merges);
+        db.settle().unwrap();
+        let c = db.zpage_counts();
+        if past {
+            assert!(
+                c.finish_starts > 0,
+                "{what}, then past it: the outputs built at their finish: {c:?}"
+            );
+        } else {
+            assert_eq!(
+                (c.finish_starts, c.build_starts, c.sel_installs),
+                (0, 0, 0),
+                "{what}: a build, or a form bought: {c:?}"
+            );
+            assert!(
+                form_files(&dir).is_empty(),
+                "{what}: {:?}",
+                form_files(&dir)
+            );
+        }
+    }
+    let r = db.reader().unwrap();
+    check(&r, &model, &keys, what);
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A build at a merge's output finish says why the stride form does not
@@ -22922,6 +22959,10 @@ fn a_finish_in_flight_at_a_crash_is_through_or_held_when_the_crash_returns() {
             "{name}: built ahead: {:?}",
             db.zpage_counts()
         );
+        // A merge builds its outputs' files past the line alone.
+        inject.set_decode_cost(std::time::Duration::from_micros(1));
+        inject.set_budget(raw / 2);
+        wait_steps(&db, 2);
         let c0 = db.zpage_counts();
         db.hold_zpage_build(true);
         let mut rng = Rng(0xF1B1);
@@ -23005,6 +23046,10 @@ fn a_finish_in_flight_across_a_promotion_is_the_one_build_of_its_form_file() {
         (c0.partitions, 0),
         "{what}: {c0:?}"
     );
+    // A merge builds its outputs' files past the line alone.
+    inject.set_decode_cost(std::time::Duration::from_micros(1));
+    inject.set_budget(raw / 2);
+    wait_steps(&db, 2);
     // The greatest keys put again, one value of the load's width: the
     // piece the seal makes is merged over the last partition, and the
     // outputs' finishes are held at their renames.

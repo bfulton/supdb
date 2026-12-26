@@ -4548,19 +4548,22 @@ impl Maint {
     }
 
     /// The builds at a merge's output finish (`Options::zpages_build_at_finish`),
-    /// where forms are wanted: under the controller, the store past the share
-    /// of its budget the builds ahead start at, past its budget, or the form
-    /// installed. The plan is the builds ahead's: past the selector's line,
-    /// or installed, the records behind a build are dropped as a bought
-    /// build's are and its file kept; under it the file's pages go and the
-    /// records stay.
+    /// where forms are wanted: under the controller, the store past the
+    /// selector's line to enter (`z_land_past`), or the form installed. Under
+    /// the line the raw form serves the store, and what a merge has just
+    /// written the next one rewrites while the writes go on: with every
+    /// output's file on disk the controller bought the form on a burst's
+    /// refaults, since the buy was an attach, and the merges beside the reads
+    /// after it had their inputs back from the device. A store that rests
+    /// there has its files from the builds ahead (`z_prebuild_next`). The
+    /// records behind a build are dropped as a bought build's are and its
+    /// file kept.
     pub(super) fn z_finish_plan(&mut self) -> Option<std::sync::Arc<ZFinish>> {
         if !self.opts.zpages_build_at_finish() || !self.z_auto || self.opts.zpages_land_pct == 0 {
             return None;
         }
-        // Before the first install and the first retire, where the raw size
-        // says a build is due (`z_land_look`), as the builds ahead
-        // (`z_prebuild_next`). From then on, while the form serves or is
+        // Before the first install and the first retire, past the line
+        // (`z_land_look`). From then on, while the form serves or is
         // being built or tried: once it is left, or a purchase given up and
         // its files retired, nothing would read an output's file, and its
         // build would drop the records that are read.
@@ -4571,18 +4574,14 @@ impl Maint {
                 zselect::Phase::Building | zselect::Phase::Compact | zselect::Phase::Trial
             )
         } else {
-            self.z_past_budget || self.z_land_due
+            self.z_land_past
         };
         // An output's form file is written beside the merge's next output.
         if !due || self.outputs_room() < 2 {
             return None;
         }
-        let past = decided || self.z_land_past;
-        let mut plan = zfile::BuildPlan::new(
-            self.opts.zpages_min_bytes(),
-            self.opts.zpages_drop_behind && past,
-        );
-        plan.drop_output = !past;
+        let mut plan =
+            zfile::BuildPlan::new(self.opts.zpages_min_bytes(), self.opts.zpages_drop_behind);
         (plan.stride_sparse, plan.stride_sparse_later) = self.z_sparse_now();
         plan.ahead = ZBUILD_AHEAD;
         plan.group_bytes = zpages::ZGROUP_BYTES;

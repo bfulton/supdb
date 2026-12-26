@@ -3223,7 +3223,7 @@ fn merges_and_form_builds_write_what_the_memory_holds_at_once() {
         // The controller's plan for a build at each output's finish, which is
         // beside the next output.
         m.z_auto = true;
-        m.z_past_budget = true;
+        m.z_land_past = true;
         assert_eq!(m.z_finish_plan().is_some(), most > 1, "{what}");
         m.z_auto = false;
         let seg = m.segs().iter().find(|s| s.level > 0).unwrap().clone();
