@@ -1548,8 +1548,9 @@ class Store:
 
     def file_of(self, s, name):
         """A file named by the slot: a directory file in format 4, an extent of
-        store.one in format 5 (section 4)."""
-        if s["format"] in (3, 5):
+        store.one in format 5 (section 4), where one with no row, which began
+        as a run, is a directory file (section 3.4)."""
+        if s["format"] in (3, 5) and name in self.rows:
             row = self.rows[name]
             return self.one[row[0]:row[0] + row[1]]
         return self.read(fitted_name(name))
@@ -1595,12 +1596,12 @@ class Store:
         # Section 3.5 step 7.
         self.segs = []
         for nm, _ in s["names"]:
-            if self.one_file:
-                need(nm in self.rows, "table has no row for %s" % nm)
+            if self.one_file and nm in self.rows:
                 base, ln, hc = self.rows[nm]
                 need(crc32c(self.one[base:base + min(ln, 4096)]) == hc, "%s: head_crc fails" % nm)
             else:
-                need(fitted_name(nm) in self.names, "%s is not in the directory" % nm)
+                need(fitted_name(nm) in self.names, "%s is not in the directory%s" % (
+                    nm, " and has no row" if self.one_file else ""))
             seg = Segment(self.file_of(s, nm), nm)
             need(name_fits(nm, seg.keys), "%s holds keys outside the range its name gives" % nm)
             self.segs.append((nm, seg))
@@ -1935,6 +1936,25 @@ def resum(st, path, name, crc):
         f.write(d)
 
 
+def unrow(st, name):
+    """The segment `name` of a store in one file as one that began as a run
+    has it (section 3.4): no row in the table of places, and a file of the
+    directory."""
+    d, at = st.slot["raw"], st.slot["table_at"]
+    base, length, crc = st.rows[name]
+    # A row's length of its name is a u32, and a u16 in format 3 (section 11).
+    n = struct.pack("<I" if d[at:at + 8] == b"SUPDBEX4" else "<H", len(name))
+    row = n + name.encode() + struct.pack("<QQI", base, length, crc)
+    tb = d[at + 16:at + 16 + u32(d, at + 8)]
+    need(tb.count(row) == 1, "the premise: one row of %s" % name)
+    tb = tb[:8] + struct.pack("<I", u32(tb, 8) - 1) + tb[12:].replace(row, b"")
+    crc = crc32c(struct.pack("<Q", st.slot["seq"]) + tb)
+    with open(os.path.join(st.dir, st.slot["file"]), "wb") as f:
+        f.write(d[:at + 8] + struct.pack("<II", len(tb), crc) + tb)
+    with open(os.path.join(st.dir, fitted_name(name)), "wb") as f:
+        f.write(st.one[base:base + length])
+
+
 def reslot(st, needs_log, checks):
     """The slot the reader took, saying another `needs_log` and `checks`, its
     checksum taken again."""
@@ -2001,6 +2021,17 @@ def red_store(top):
         cases.append(("a slot that says a log, and none", no_log, "says a log stands"))
     if st.slot["needs_log"] and st.format >= 4:
         cases.append(("a slot that needs the first log, and a later one", first_log_gone, "wal-00000000 is missing"))
+    if st.one_file:
+        first = st.segs[0][0]
+
+        def lost(c):
+            unrow(c, first)
+            os.remove(os.path.join(c.dir, fitted_name(first)))
+
+        cases += [
+            ("a segment that began as a run, in the directory with no row", lambda c: unrow(c, first), None),
+            ("a segment with no row, and no file", lost, "is not in the directory and has no row"),
+        ]
     if st.format == 4:
         cases += [
             ("slots that each have a pending name", marked, "no slot without a pending name"),

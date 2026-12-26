@@ -566,6 +566,56 @@ fn a_store_in_one_file_written_today_reads_by_the_document() {
     reads_by_the_document(true);
 }
 
+/// A run of ordered ingest that landed in a store in one file is a segment
+/// that stays a file of the directory and has no row in the table of places
+/// (section 3.4), read by the document's reader.
+#[test]
+#[cfg(all(target_os = "linux", feature = "testing", not(supdb_emulated)))]
+fn a_run_that_landed_in_a_store_in_one_file_reads_by_the_document() {
+    use std::fmt::Write;
+    let top = common::scratch("doc-landed");
+    let d = top.join("store");
+    let mut db = Db::create(
+        &d,
+        Options {
+            one_file: true,
+            direct_ingest: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let hex = |b: &[u8]| b.iter().fold(String::new(), |s, b| format!("{s}{b:02x}"));
+    let mut text = String::from("cipher 0\n");
+    for i in 0..600u32 {
+        let (k, v) = (format!("key-{i:05}"), format!("value-{i}").repeat(20));
+        db.append(k.as_bytes(), v.as_bytes());
+        if i % 100 == 99 {
+            db.commit().unwrap();
+        }
+        writeln!(text, "key {} {}", hex(k.as_bytes()), hex(v.as_bytes())).unwrap();
+    }
+    db.flush().unwrap();
+    db.close().unwrap();
+    let segments = std::fs::read_dir(&d)
+        .unwrap()
+        .filter(|f| f.as_ref().unwrap().path().extension() == Some("sup".as_ref()))
+        .count();
+    assert!(segments > 0, "the premise, a segment in the directory");
+    std::fs::write(top.join("expected.txt"), text).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/layout.py");
+    let out = std::process::Command::new("python3")
+        .args([&script, &top])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&top);
+}
+
 /// Today's seal held to the segment it wrote when `tests/data/v4/seal.sup`
 /// was checked in, byte for byte but for the superblock's clock, which is
 /// read against the seal's own time and then carried over. The store's
