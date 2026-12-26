@@ -497,9 +497,9 @@ pub fn open_probe() -> u64 {
 /// what makes every later `lookup` a pure plan over resident bytes.
 ///
 /// Refuses everything `open` would refuse about the superblock -- no valid
-/// checkpoint, a truncated object, compressed sections, an unreplayed redo
-/// log -- so a caller that gets ranges back knows the open will not stumble
-/// on the header either.
+/// checkpoint, a truncated object, compressed sections. The first word of its
+/// log is in the plan, and is the open's to judge: a log that holds a record
+/// is refused there.
 pub fn open_ranges(head: &[u8], object_len: u64) -> crate::Result<Vec<(u64, u64)>> {
     let sb = pick_super(head, object_len)?;
     let mut v = vec![
@@ -1245,8 +1245,8 @@ impl Fetched {
 /// serve no other key, and kept they would hold the longest run each thread
 /// ever read for as long as the thread lives. A longer buffer a short run
 /// leaves, out of a longer block, serves the block's other keys: it goes with
-/// its reader (`ReaderId`), or at the next read the thread makes through
-/// another.
+/// its reader (`ReaderId`), or at the next block the thread fetches or decodes
+/// through another.
 const SCRATCH_KEEPS: usize = 1 << 20;
 
 thread_local! {
@@ -1352,7 +1352,7 @@ fn run_at(at: usize, off: u32) -> usize {
     }
     // The run's own length on top may wrap: its end is then below its start,
     // and no slice.
-    at.checked_add(off as usize).unwrap_or(usize::MAX)
+    at.saturating_add(off as usize)
 }
 
 /// The walk of the common record -- one extent, inline, fixed width -- for
@@ -1473,14 +1473,6 @@ macro_rules! walk_fixed {
     };
 }
 
-/// The values of one record, each handed to `$f` with the record's key
-/// `$k`: the body of a scan's general walk, which reads a record of any
-/// shape -- an inline run out of the record's tail, a run in a block lent
-/// in place and kept in `$cached` for the keys after it, and anything else
-/// through the extent's reader. A macro, since two walks have it: the one
-/// over a key section held whole and the one over a section lent by the
-/// piece (`Blob::scan_pieces`), which is a function of its own so that the
-/// first is what it was.
 /// Whether a record's extents hold a value: a record with none is a delete a
 /// writer wrote for the segments older than its own, and no key of a scan
 /// from a key's (`Blob::scan`).
@@ -1489,6 +1481,14 @@ fn holds_value(exts: &[Ext]) -> bool {
     exts.iter().any(|e| e.records() > 0)
 }
 
+/// The values of one record, each handed to `$f` with the record's key
+/// `$k`: the body of a scan's general walk, which reads a record of any
+/// shape -- an inline run out of the record's tail, a run in a plain block lent
+/// in place and kept in `$cached` for the keys after it, and a compressed or a
+/// copied block's through the extent's reader. A macro, since two walks have it: the one
+/// over a key section held whole and the one over a section lent by the
+/// piece (`Blob::scan_pieces`), which is a function of its own so that the
+/// first is what it was.
 macro_rules! emit_record {
     ($self:ident, $f:ident, $cached:ident, $k:ident, $exts:ident, $tail:ident) => {
         for e in $exts.iter() {
@@ -2590,13 +2590,10 @@ impl<B: Bytes> Blob<B> {
     /// out, so a host that fetches lazily can fetch first, asynchronously,
     /// and the read then runs synchronously and cannot miss.
     ///
-    /// **The granularity is the stored block, not the extent.** The read path
-    /// reads a whole block from the source per extent -- `with_extent` takes
-    /// `BlockLoc::stored` bytes at `BlockLoc::off` however the block is
-    /// encoded, and verification and decompression both want the enclosing
-    /// bytes, not the extent's slice of them. A plan at extent granularity
-    /// would under-report, and the exactness test in `tests/ranges.rs` is
-    /// built to catch exactly that.
+    /// **The granularity is what a read checks, not the extent.** Of a plain
+    /// block with a checksum a chunk (`SegmentOptions::checksums`) that is the
+    /// chunks of 4 KiB the run spans, and of any other the whole stored block,
+    /// whose checksum and whose decoding want every byte of it.
     ///
     /// **What it does not cover, and until when.** The superblock probe, the
     /// key index and the block table are read at `open` (planned by
@@ -2729,7 +2726,6 @@ impl<B: Bytes> Blob<B> {
                 chunked: false,
                 crc: block::crc32(&[]),
                 chunk_crc: false,
-                solo: false,
             });
         }
         Err(corrupt(&format!(
@@ -2868,14 +2864,6 @@ impl<B: Bytes> Blob<B> {
         Ok(())
     }
 
-    /// Hand `f` the bytes of one extent, however the block is stored.
-    ///
-    /// Three arms, matching `Reader::read_all`: a plain block is handed out
-    /// where it lies, a chunked block has only the chunks the extent covers
-    /// decompressed, and a block compressed as one stream is decompressed
-    /// whole into scratch. The buffers are taken out of their `Cell`s and put
-    /// back, so a callback that re-enters gets a fresh buffer instead of a
-    /// panic.
     /// `with_extent`, for an extent that may be inline: then the run is a
     /// slice of the record's tail and no block is touched.
     fn with_run<R>(&self, e: Ext, tail: &[u8], f: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
@@ -2890,6 +2878,14 @@ impl<B: Bytes> Blob<B> {
         self.with_extent(e, f)
     }
 
+    /// Hand `f` the bytes of one extent, however the block is stored.
+    ///
+    /// Three arms, matching `Reader::read_all`: a plain block is handed out
+    /// where it lies, a chunked block has only the chunks the extent covers
+    /// decompressed, and a block compressed as one stream is decompressed
+    /// whole into scratch. The buffers are taken out of their `Cell`s and put
+    /// back, so a callback that re-enters gets a fresh buffer instead of a
+    /// panic.
     fn with_extent<R>(&self, e: Ext, f: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
         if e.is_inline() {
             return Err(corrupt("inline run read without its record"));
@@ -2925,10 +2921,7 @@ impl<B: Bytes> Blob<B> {
             if b > un || un > raw.len().saturating_mul(block::LZ4_MAX_RATIO) {
                 return Err(corrupt("extent runs past its block"));
             }
-            let mut dec = SCRATCH.with(|s| {
-                s.trim(|id| id == self.id.0);
-                s.dec.take()
-            });
+            let mut dec = SCRATCH.with(|s| s.dec.take());
             // What the buffer holds when the callback is called: what it
             // is put back under.
             let mut held = None;
@@ -2943,6 +2936,7 @@ impl<B: Bytes> Blob<B> {
                     && matches!(self.dec_at(), Some((blk, l, h))
                         if blk == e.block && l <= a && b <= h);
                 if !hit {
+                    self.trim_for(&mut dec);
                     self.entry_holds(e.block, loc)?;
                     if dec.len() < un {
                         crate::bytes::fill(&mut dec, un)?;
@@ -3019,6 +3013,20 @@ impl<B: Bytes> Blob<B> {
         }
         held.of = Some((self.id.0, at));
         Ok(&held.buf)
+    }
+
+    /// What the thread holds past `SCRATCH_KEEPS` of another reader's blocks
+    /// given back, `dec` among it: the buffer a decode took and is about to
+    /// write over. Out of line and where a block is decoded, since a walk
+    /// that decodes nothing has this inlined into its loop.
+    #[cold]
+    #[inline(never)]
+    fn trim_for(&self, dec: &mut Vec<u8>) {
+        SCRATCH.with(|s| {
+            s.dec.set(std::mem::take(dec));
+            s.trim(|id| id == self.id.0);
+            *dec = s.dec.take();
+        });
     }
 
     /// Whether a block that is not plain is as its table entry says: the
@@ -3540,21 +3548,15 @@ impl<B: Bytes> Blob<B> {
         self.walk_ends(rank, rank)
     }
 
-    /// The same walk, counting in O(extents) for a fixed-width schema.
+    /// `scan_counts` for keys whose values are all of one width.
     ///
-    /// This is the one a breakdown panel should call, and the difference is
-    /// not a detail. `scan_counts` costs a `count` per key, so a dictionary
-    /// scan is O(every posting in the range) -- for a day index that is the
-    /// whole file. This is O(extents), so it is bounded by the dictionary
-    /// rather than by the traffic, and no block is touched at all.
+    /// It costs what `scan_counts` does: both are linear in the extents and
+    /// touch no block. This one also says of a key whether its values are of
+    /// one width.
     ///
     /// `f` is handed `None` for a key whose stored bytes are not a multiple of
     /// the stride, meaning its values are not all `width` bytes; the caller
     /// can fall back to `count` for that key alone rather than for the scan.
-    ///
-    /// The two are measured against each other over a whole dictionary,
-    /// because that is what settles whether a browser can answer top-N
-    /// itself or whether the roll has to precompute it.
     pub fn scan_counts_fixed<F: FnMut(&[u8], Option<u64>) -> bool>(
         &self,
         from: &[u8],
@@ -3589,20 +3591,6 @@ impl<B: Bytes> Blob<B> {
         Ok(seen)
     }
 
-    /// Walk keys in order from `from`, visiting every value.
-    ///
-    /// Resolves each block ONCE for a run of keys that share it, rather
-    /// than per key. A segment written by a seal or a merge holds its keys
-    /// in key order (both sort before writing), so consecutive keys land in
-    /// the same block and the per-key `loc_of` + slice + buffer dance was
-    /// re-deriving an answer it already had. That indirection was priced at
-    /// 60.1ns of an ordered scan's 90.8, against 14.5 for walking the index
-    /// -- the cost is here, not in resolving keys.
-    ///
-    /// The cache holds only what a borrowed source can lend. A copying
-    /// source, or a compressed or chunk-CRC'd block, takes the original
-    /// path, which is also the one `tests/blob.rs` checks against
-    /// `store.rs`.
     /// Fetch the value bytes a `scan(from, limit, ..)` is about to walk, in
     /// one pass, before walking them. Returns the bytes the source reports it
     /// submitted, which is not always the bytes planned: a source may clamp a
@@ -3933,13 +3921,14 @@ impl<B: Bytes> Blob<B> {
             // so a word read is one load: the count word was read as four
             // bytes and reassembled, nine instructions for one.
             let want = limit.saturating_sub(seen).min(nkeys.saturating_sub(rank));
-            // Past the last key `want` is 0, and the rank any number.
-            let words = match want {
-                0 => &[],
-                _ => dir.get(rank * 4..(rank + want) * 4).unwrap_or(&[]),
-            }
-            .as_chunks::<4>()
-            .0;
+            // Past the last key `want` is 0 and the rank any number, and what
+            // wraps is an empty range or none.
+            let end = rank.wrapping_add(want).wrapping_mul(4);
+            let words = dir
+                .get(rank.wrapping_mul(4)..end)
+                .unwrap_or(&[])
+                .as_chunks::<4>()
+                .0;
             walk_fixed!(
                 recs,
                 true,
@@ -4558,15 +4547,9 @@ impl<B: Bytes> SparseBlob<B> {
         index_of_magic(&sb, hdr.key_hash)?;
         // Every region a walk will address, checked against the section now,
         // so a damaged offset fails the open rather than a read.
-        let fits = |a: usize, len: usize| {
-            a >= flatindex::HEADER_BYTES && a.checked_add(len).is_some_and(|e| e <= sec_len)
-        };
-        if !fits(hdr.hash_off, hdr.hash_cap.saturating_mul(8))
-            || !fits(hdr.dir_off, hdr.nkeys.saturating_mul(4))
-            || !fits(hdr.recs_off, hdr.bump)
-        {
+        if flatindex::regions_apart(&hb, sec_len).is_none() {
             return Err(crate::Error::from(corrupt(
-                "the key index header names a region outside its section",
+                "the key index header names a region outside its section, or two over each other",
             )));
         }
         if let Some(x) = &ext {

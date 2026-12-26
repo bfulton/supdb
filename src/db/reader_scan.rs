@@ -2387,6 +2387,15 @@ impl Reader {
         self.shared.seal_wedged.load(AtomicOrdering::Acquire)
     }
 
+    /// A test's: whether a fault set by `Db::fail_next_seal_sync` or
+    /// `Db::fail_next_seal_dir_sync` is still waiting for the sync it fails.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn seal_sync_fault_pending(&self) -> bool {
+        self.shared.fail_seal_sync.load(AtomicOrdering::Acquire)
+            || self.shared.fail_seal_dir_sync.load(AtomicOrdering::Acquire)
+    }
+
     /// A test's: whether the presync's hold is armed (`hold_presync`),
     /// and whether the writer's presync is waiting at it now, so a test's
     /// thread knows the writer is held there and not merely late.
