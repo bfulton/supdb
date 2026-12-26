@@ -891,8 +891,10 @@ pub(super) fn wal_commit_behind(buf: &[u8], id: u64) -> bool {
 /// over acknowledged frames leaves them for someone to read. The open goes
 /// on as it would without the copy: a power cut leaves the same bytes, and
 /// a store it left must open. A copy, not a link, since the cut truncates
-/// the inode. The count copied. A store under a cipher keeps no such copy:
-/// a name the vault does not class is held in memory and lost at the close.
+/// the inode. The count copied. A file that cannot be read is the open's
+/// answer: the cut would take what the copy was to keep. A store under a
+/// cipher keeps no such copy: a name the vault does not class is held in
+/// memory and lost at the close.
 pub(super) fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
     if vault::under(dir).is_some() {
         return Ok(0);
@@ -902,14 +904,20 @@ pub(super) fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
         // Only the first sector is read: a file whose first sector is not
         // lost is passed over.
         let mut bytes = Vec::new();
-        let Ok(mut f) = vault::open(Db::wal_path(dir, id)) else {
-            continue;
+        let mut f = match vault::open(Db::wal_path(dir, id)) {
+            Ok(f) => f,
+            // One the open removed since it was listed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
         };
-        let mut head = (&mut f).take(WAL_LOST_SECTOR as u64);
-        if head.read_to_end(&mut bytes).is_err() || bytes.is_empty() || !wal_head_lost(&bytes) {
+        (&mut f)
+            .take(WAL_LOST_SECTOR as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.is_empty() || !wal_head_lost(&bytes) {
             continue;
         }
-        if f.read_to_end(&mut bytes).is_err() || !wal_commit_behind(&bytes, id) {
+        f.read_to_end(&mut bytes)?;
+        if !wal_commit_behind(&bytes, id) {
             continue;
         }
         let aside = dir.join(format!("wal-{id:08}.aside"));

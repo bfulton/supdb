@@ -555,7 +555,7 @@ impl Db {
                     );
                     vault::reworded(&e, words)
                 })?;
-                if !there || fell_back && !Db::holds_its_range(dir, n) {
+                if !there || fell_back && !Db::holds_its_range(dir, n)? {
                     return refused(&format!("which {} does not hold there", onefile::NAME));
                 }
                 if fell_back {
@@ -578,37 +578,37 @@ impl Db {
     /// its pieces' checksums and no other piece is read. A segment that does
     /// not open, or a key whose piece fails, is damage, which the store's own
     /// open or its reads answer as such; one with no key has none out of its
-    /// range.
-    fn holds_its_range(dir: &Path, name: &str) -> bool {
+    /// range. A file that cannot be mapped is the error.
+    fn holds_its_range(dir: &Path, name: &str) -> Result<bool> {
         Db::holds_keys_of(dir, name, |name, first, last| {
             Db::name_takes(name, first) && Db::name_reached(name, last)
         })
     }
 
     /// Whether the first and last keys of the segment named `name` are ones
-    /// `fits` takes, each read through its pieces' checksums. True where they
-    /// cannot be read, or it has none.
+    /// `fits` takes, each read through its pieces' checksums. True where the
+    /// file is no segment, its keys do not read or it has none; a file that
+    /// cannot be mapped is the error.
     pub(super) fn holds_keys_of(
         dir: &Path,
         name: &str,
         fits: impl Fn(&str, &[u8], &[u8]) -> bool,
-    ) -> bool {
+    ) -> Result<bool> {
         let unchecked = crate::blob::BlobOptions {
             verify_index: false,
             ..Default::default()
         };
-        let Ok(Ok(mut b)) = vault::map(dir.join(name)).map(|m| Blob::open_with(m, unchecked))
-        else {
-            return true;
+        let Ok(mut b) = Blob::open_with(vault::map(dir.join(name))?, unchecked) else {
+            return Ok(true);
         };
         if b.check_as_read(Default::default(), None).is_err() {
-            return true;
+            return Ok(true);
         }
         let last = b.keys().checked_sub(1).and_then(|r| b.key_at(r));
         let (Some(first), Some(last)) = (b.key_at(0), last) else {
-            return true;
+            return Ok(true);
         };
-        fits(name, first, last)
+        Ok(fits(name, first, last))
     }
 
     /// The open's refusal of a segment the slot it takes does not name,
@@ -664,8 +664,12 @@ impl Db {
             .unwrap_or(0);
         let runs: std::collections::HashSet<u64> =
             listed.iter().filter_map(|n| Db::run_id(n)).collect();
-        let whole =
-            |n: &str| -> Option<Blob<MmapBytes>> { Blob::open(vault::map(dir.join(n)).ok()?).ok() };
+        // One whose bytes are no segment's holds nothing a read could take. A
+        // file that cannot be mapped now is not known to be one: the error is
+        // the open's answer, since what is passed over here is swept.
+        let whole = |n: &str| -> Result<Option<Blob<MmapBytes>>> {
+            Ok(Blob::open(vault::map(dir.join(n))?).ok())
+        };
         let refused = |what: String| {
             err(&format!(
                 "refused: the manifest slot {slot} is not the store: {what}; nothing was \
@@ -694,9 +698,10 @@ impl Db {
             // What a segment that may hold writes past what the slot covers
             // says it is, in its first page: a run's piece, a merge's
             // output, or neither -- a seal's. Read only there, where the
-            // questions are asked; one that cannot be read says nothing.
+            // questions are asked; one too short for a note says nothing, and
+            // one whose read fails is the open's answer, as in `whole`.
             let head = if end >= sealed {
-                SegmentWriter::head_of(&dir.join(u)).unwrap_or_default()
+                SegmentWriter::head_of(&dir.join(u))?
             } else {
                 Vec::new()
             };
@@ -746,7 +751,7 @@ impl Db {
             if end > sealed && !past {
                 continue;
             }
-            let Some(b) = whole(u) else {
+            let Some(b) = whole(u)? else {
                 continue;
             };
             if b.keys() == 0 {
@@ -760,11 +765,11 @@ impl Db {
                     if !Db::name_takes(n, k) {
                         continue;
                     }
-                    let h = opened.entry(n).or_insert_with(|| {
+                    if !opened.contains_key(n) {
                         vault::note("open_holder", dir.join(n));
-                        whole(n)
-                    });
-                    if h.as_ref().is_some_and(|h| h.lookup(k).is_some()) {
+                        opened.insert(n, whole(n)?);
+                    }
+                    if opened[n].as_ref().is_some_and(|h| h.lookup(k).is_some()) {
                         held = true;
                         break;
                     }
@@ -923,7 +928,7 @@ impl Db {
         }
         // A place a power cut left with what it held before may be another
         // segment, whole.
-        if !Db::holds_keys_of(dir, name, Db::name_fits) {
+        if !Db::holds_keys_of(dir, name, Db::name_fits)? {
             return Ok(Some(Err(Seg::refused(
                 dir,
                 name,

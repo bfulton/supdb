@@ -247,3 +247,104 @@ fn a_segment_without_block_checksums_is_held_to_its_table() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A store of one segment, in files, made and closed: its directory, its
+/// options and the segment's name.
+fn of_one_segment(name: &str) -> (std::path::PathBuf, Options, String) {
+    let dir = crate::scratch::path(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        one_file: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    for i in 0..1000u32 {
+        // Past what a record holds inline.
+        db.put(&i.to_be_bytes(), &[7; 1000]);
+    }
+    db.flush().unwrap();
+    db.close().unwrap();
+    let files = std::fs::read_dir(&dir).unwrap();
+    let names = files.map(|e| e.unwrap().file_name().into_string().unwrap());
+    let mut segs: Vec<String> = names
+        .filter(|n| Db::name_id(n).is_some() && n.ends_with(".sup") && !n.starts_with("ord-"))
+        .collect();
+    assert_eq!(segs.len(), 1, "premise: one segment: {segs:?}");
+    (dir, opts, segs.remove(0))
+}
+
+/// `path`, a link: a name the directory lists whose every open is an error,
+/// as one is past the system's limit of files or over a device's error.
+#[cfg(unix)]
+fn no_open_of(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    std::os::unix::fs::symlink(path, path).unwrap();
+}
+
+/// What the open of such a name answers.
+#[cfg(unix)]
+const NOT_OPENED: &str = "is a symbolic link";
+
+/// What an open could not read it does not take for a file that says
+/// nothing, which it would sweep: a segment no slot names whose first page
+/// or whose mapping the system refuses, and one the slot names that might
+/// hold its key, are the open's answer. A file too short to be a segment is
+/// passed over.
+#[cfg(unix)]
+#[test]
+fn a_segment_the_open_cannot_read_is_its_answer() {
+    let (dir, _, seg) = of_one_segment("unnamed-unread");
+    let (stray, named) = (Db::seg_name(90, 7), Db::seg_name(1, 3));
+    let asked = |sealed: u64, live: &[&String]| {
+        let live: Vec<String> = live.iter().map(|n| n.to_string()).collect();
+        let on_disk = [live.clone(), vec![stray.clone()]].concat();
+        Db::unnamed_refusals(&dir, "manifest", sealed, &live, &on_disk, &on_disk)
+    };
+    let refused = |r: std::io::Result<()>, what: &str| {
+        let e = r.expect_err(what);
+        assert!(e.to_string().contains(NOT_OPENED), "{what}: {e}");
+    };
+    // Past what the slot covers its first page is read, and within that its
+    // last key alone.
+    for (sealed, what) in [(5, "the first page"), (100, "the mapping")] {
+        no_open_of(&dir.join(&stray));
+        refused(asked(sealed, &[]), what);
+        std::fs::remove_file(dir.join(&stray)).unwrap();
+        std::fs::write(dir.join(&stray), b"cut").unwrap();
+        asked(sealed, &[]).expect("a file too short to be a segment");
+    }
+    std::fs::copy(dir.join(&seg), dir.join(&stray)).unwrap();
+    std::fs::copy(dir.join(&seg), dir.join(&named)).unwrap();
+    asked(100, &[&named]).expect("its key is held");
+    let e = asked(100, &[]).expect_err("nothing holds its key");
+    assert!(e.to_string().contains("holds keys nothing"), "{e}");
+    no_open_of(&dir.join(&named));
+    refused(asked(100, &[&named]), "a segment that may hold the key");
+    // The look at a segment's ends answers alike.
+    let ends = |n: &str| Db::holds_keys_of(&dir, n, |_, _, _| false);
+    assert!(!ends(&seg).unwrap(), "premise: its ends are asked about");
+    refused(ends(&named).map(|_| ()), "a segment's ends");
+    std::fs::write(dir.join(&stray), b"cut").unwrap();
+    assert!(ends(&stray).unwrap(), "no segment has no ends out of place");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A log file the copy of a damaged log cannot read is the open's answer,
+/// which cuts the file behind it; one that is gone is not.
+#[cfg(unix)]
+#[test]
+fn a_log_the_copy_cannot_read_is_the_opens_answer() {
+    let dir = crate::scratch::path("aside-unread");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(wal::wal_set_aside(&dir, &[3]).unwrap(), 0, "no such log");
+    no_open_of(&Db::wal_path(&dir, 3));
+    let e = wal::wal_set_aside(&dir, &[3]).expect_err("not opened");
+    assert!(e.to_string().contains(NOT_OPENED), "{e}");
+    // A directory opens and does not read.
+    std::fs::remove_file(Db::wal_path(&dir, 3)).unwrap();
+    std::fs::create_dir(Db::wal_path(&dir, 3)).unwrap();
+    let e = wal::wal_set_aside(&dir, &[3]).expect_err("not read");
+    assert_eq!(crate::error::raw_code(&e), Some(libc::EISDIR), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
