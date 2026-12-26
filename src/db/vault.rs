@@ -7326,7 +7326,7 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<Option<(File, bool)>> {
             }
             Err(WouldBlock) => {}
         }
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         tests::dir_found_locked(dir);
         dir_looked();
     }
