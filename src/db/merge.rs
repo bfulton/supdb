@@ -2760,9 +2760,9 @@ pub struct SealWaits {
     /// (`Options::drain_answers_readable`).
     pub drains_early: u64,
     /// Seals published from copies of their segments in memory ahead of
-    /// their syncs (`Options::drain_lands_copied`), and those whose files
-    /// took the copies' places once synced.
+    /// their syncs (`Options::drain_lands_copied`).
     pub landings_copied: u64,
+    /// Those whose files took the copies' places once synced.
     pub copies_back: u64,
     /// Ordered indexes written behind their segments' landings, or behind
     /// the open that composed them (`Options::ords_behind`); those never

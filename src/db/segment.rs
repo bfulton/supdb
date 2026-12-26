@@ -1024,32 +1024,31 @@ pub(super) fn z_dead_rename(shared: &Shared, dir: &Path, seg: &Seg) -> Option<Pa
 }
 
 /// A segment's raw form behind one door. `Seg::blob` was the `Blob` itself
-/// and every reader of a partition could read its records through it, with
-/// a form file attached or not. The type forwards only what has no raw footprint -- the key
-/// count, the id, the index size, the advice -- so the compiler lists every
-/// read of the records, and each goes through `Seg::raw` on purpose or
-/// through the form file's dispatch (`part_read_z`, `part_count_z`,
-/// `part_scan_z`, `part_seek_z`, `part_cut_z`, `part_values_z`, `PWalk`).
-/// `grep -rn '\.raw()' src/db` is the list of the deliberate reads, in
-/// these groups: the raw side of each dispatch, which the form file's answer
-/// (none, out of service, a check failed, a record no page holds) falls to;
-/// the pieces'
-/// cursors and the tombstone pre-pass over them, since a piece has no
-/// form file; the raw side of the block cache's reads of a partition
-/// (`Reader::cache_scan`, `cache_values`, `cache_cut`, `cache_seek_exact`,
-/// `cache_key_at`), which the form file's dispatch serves where a form
-/// file is in service and the door serves otherwise, and the
+/// and every reader of a partition could read its records through it, with a
+/// form file attached or not. The type forwards only what has no raw
+/// footprint -- the key count, the id, the index size, the advice -- so the
+/// compiler lists every read of the records, and each goes through `Seg::raw`
+/// on purpose or through the form file's dispatch (`part_read_z`,
+/// `part_count_z`, `part_scan_z`, `part_seek_z`, `part_cut_z`,
+/// `part_values_z`, `PWalk`). `grep -rn '\.raw()' src/db` is the list of the
+/// deliberate reads, in these groups: the raw side of each dispatch, which
+/// the form file's answer (none, out of service, a check failed, a record no
+/// page holds) falls to; the pieces' cursors and the tombstone pre-pass over
+/// them, since a piece has no form file; the raw side of the block cache's
+/// reads of a partition (`Reader::cache_scan`, `cache_values`, `cache_cut`,
+/// `cache_seek_exact`, `cache_key_at`), which the form file's dispatch serves
+/// where a form file is in service and the door serves otherwise, and the
 /// piece's side of every join the cache makes (`table_bounds`,
 /// `patch_block`'s piece reads); and the segment work's own passes at a
-/// landing, a promotion or the open
-/// (a piece's ranks and bounds against its partition, `same_blocks` one key
-/// a block of the partition a merge retires, a segment's first or last key,
-/// the recovery's walk of a pending segment). Under debug assertions a
-/// touch through `Seg::raw` on a segment with a form file installed counts
-/// (`Seg::raw_touches`), and so does a read a cursor over a stride file
-/// makes through the form file's door (`ZFile::raw_reads`), which holds
-/// no value in a block for the door to be for; `tests/zpages.rs` holds the
-/// sum to zero over a covered partition's reads and scans.
+/// landing, a promotion or the open (a piece's ranks and bounds against its
+/// partition, `same_blocks` one key a block of the partition a merge retires,
+/// a segment's first or last key, the recovery's walk of a pending segment).
+/// Under debug assertions a touch through `Seg::raw` on a segment with a form
+/// file installed counts (`Seg::raw_touches`), and so does a read a cursor
+/// over a stride file makes through the form file's door
+/// (`ZFile::raw_reads`), which holds no value in a block for the door to be
+/// for; `tests/zpages.rs` holds the sum to zero over a covered partition's
+/// reads and scans.
 pub(super) struct SegBlob(pub(super) Blob<MmapBytes>);
 
 impl SegBlob {
@@ -1230,22 +1229,21 @@ pub(super) struct Seg {
     /// under the lock of the scans' list, and handed on with the mapping or
     /// the form file (`Maint::advice_follows`).
     pub(super) near: std::sync::atomic::AtomicBool,
-    /// For a level-0 piece aligned to a partition, each of its
-    /// keys' rank in that partition, shifted left one, with the low bit
-    /// set when the partition holds the key: where the key cuts a block's
-    /// walk, found once when the piece is published instead of by a
-    /// search over the block's records at every build. Keyed by the
-    /// partition's blob id: a piece sealed while a merge of its range ran
-    /// is kept across the merge's publish, under a new partition, and
-    /// ranks taken against the old one are behind by every key the merge
-    /// folded in below. Taken once per table made, which clones the
-    /// shared vector and reads it at every block build after: a lookup
-    /// per block build and piece, when it was a lock, bounced the lock's
-    /// word between a builder's thread and the scan's, twenty-two pieces
-    /// a block at three million keys. No path ranks a piece whole now, the
-    /// shape that stalled the first scan after a full rewrite; a piece
-    /// without them has each key's cut found at the build, where the walk
-    /// stops at the key.
+    /// For a level-0 piece aligned to a partition, each of its keys' rank in
+    /// that partition, shifted left one, with the low bit set when the
+    /// partition holds the key: where the key cuts a block's walk, found once
+    /// when the piece is published instead of by a search over the block's
+    /// records at every build. Keyed by the partition's blob id: a piece
+    /// sealed while a merge of its range ran is kept across the merge's
+    /// publish, under a new partition, and ranks taken against the old one
+    /// are behind by every key the merge folded in below. Taken once per
+    /// table made, which clones the shared vector and reads it at every block
+    /// build after: a lookup per block build and piece, when it was a lock,
+    /// bounced the lock's word between a builder's thread and the scan's,
+    /// twenty-two pieces a block at three million keys. No path ranks a piece
+    /// whole now, the shape that stalled the first scan after a full rewrite;
+    /// a piece without them has each key's cut found at the build, where the
+    /// walk stops at the key.
     pub(super) ranks: IdCache<Vec<u32>>,
     /// Where this piece's positions fall against a partition's block
     /// boundaries, by the partition's blob id: a function of two sealed

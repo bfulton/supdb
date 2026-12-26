@@ -30,10 +30,10 @@ impl Clone for CountedBy {
     }
 }
 
-/// Records of one partition block a scan reads over unsealed
-/// keys. Both the block's own records and the unsealed keys that fall in
-/// its key range, each key once with its live values, in order, so a scan
-/// over the block walks this and merges nothing.
+/// Records of one partition block a scan reads over unsealed keys. Both the
+/// block's own records and the unsealed keys that fall in its key range, each
+/// key once with its live values, in order, so a scan over the block walks
+/// this and merges nothing.
 #[derive(Default, Clone)]
 pub(super) struct CachedBlock {
     pub(super) keys: Vec<u8>,
@@ -497,12 +497,12 @@ impl CachedBlock {
             key_cmp(self.key_i(i), from) == Ordering::Less
         })
     }
-    /// Pull the entries and the keys toward the core, and the
-    /// first lines of the values, ahead of a walk. After a pass over
-    /// hundreds of megabytes of blocks a copy's three buffers are cold,
-    /// and the lower bound over its entries is six dependent misses into
-    /// two of them; issued together they cost one, and the values stream
-    /// behind the walk once its first lines are in.
+    /// Pull the entries and the keys toward the core, and the first lines of
+    /// the values, ahead of a walk. After a pass over hundreds of megabytes
+    /// of blocks a copy's three buffers are cold, and the lower bound over
+    /// its entries is six dependent misses into two of them; issued together
+    /// they cost one, and the values stream behind the walk once its first
+    /// lines are in.
     pub(super) fn prefetch(&self) {
         // A copy kept past the wide bound holds thousands of entries, and a
         // walk into it from the block before starts at its first: its
@@ -635,8 +635,8 @@ pub(super) fn key_eq(a: &[u8], b: &[u8]) -> bool {
     }
 }
 
-/// A hint to the core to fetch the lines of a buffer, none of
-/// which it waits for; on any other architecture, nothing.
+/// A hint to the core to fetch the lines of a buffer, none of which it waits
+/// for; on any other architecture, nothing.
 #[inline]
 pub(crate) fn prefetch_lines(ptr: *const u8, bytes: usize) {
     #[cfg(target_arch = "x86_64")]
@@ -925,28 +925,27 @@ pub(super) enum Cached {
     Sparse(SparseBlock),
     /// Dense with unsealed keys: one merged copy, walked without a merge.
     Block(CachedBlock),
-    /// Too many keys above the partition to hold as either --
-    /// the last block of the last partition, whose range is open above
-    /// and collects every key inserted past the end -- or more bytes of
-    /// values than a form copies (`form_room`, `FORM_RUN_MAX`). Its sources are
-    /// sorted already, so a scan seeks each of them to its start and
-    /// merges only the entries it walks; the block keeps just the filed
-    /// keys in key order, and a write never drops it, since it holds no
-    /// value. Before this the block was a copy of every such key, rebuilt
-    /// after every inserting commit: 7 MB and 12 ms a rebuild by the end
-    /// of ycsb-E on a store of three million keys.
+    /// Too many keys above the partition to hold as either -- the last block
+    /// of the last partition, whose range is open above and collects every
+    /// key inserted past the end -- or more bytes of values than a form
+    /// copies (`form_room`, `FORM_RUN_MAX`). Its sources are sorted already,
+    /// so a scan seeks each of them to its start and merges only the entries
+    /// it walks; the block keeps just the filed keys in key order, and a
+    /// write never drops it, since it holds no value. Before this the block
+    /// was a copy of every such key, rebuilt after every inserting commit: 7
+    /// MB and 12 ms a rebuild by the end of ycsb-E on a store of three
+    /// million keys.
     Wide(WideBlock),
 }
 
-/// A wide block's filed keys in key order, and how many of
-/// the block's filed entries that order covers; the rest are merged in
-/// at the next walk.
+/// A wide block's filed keys in key order, and how many of the block's filed
+/// entries that order covers; the rest are merged in at the next walk.
 #[derive(Default, Clone)]
 pub(super) struct WideBlock {
     pub(super) sorted: Vec<(u32, u32)>,
     pub(super) seen: usize,
-    /// Wide by the covered rule rather than by its count of
-    /// keys, so a second touch copies it; and the touches so far.
+    /// Wide by the covered rule rather than by its count of keys, so a second
+    /// touch copies it; and the touches so far.
     pub(super) covered: bool,
     pub(super) walks: u32,
     /// The keys the walks so far merged: the rent a copy is weighed
@@ -961,8 +960,8 @@ pub(super) struct WideBlock {
     pub(super) counted_by: CountedBy,
 }
 
-/// Keys above the partition, as `overlay_count` counts them,
-/// past which a block is walked as a merge instead of built.
+/// Keys above the partition, as `overlay_count` counts them, past which a
+/// block is walked as a merge instead of built.
 pub(super) const WIDE: usize = 4 * CACHE_BLOCK;
 
 /// The blocks a caller's handle has to have room for before it builds any
@@ -977,11 +976,11 @@ pub(super) const SHARE_TURNS: u32 = 8;
 /// budget (`Reader::held_forms_past`).
 pub(super) const HELD_FORMS_LEAST: usize = 4 << 20;
 
-/// A sparse block's keys above the partition, resolved once:
-/// each key's bytes, where it cuts the walk, and its values, copied at the
-/// build from the partition, a piece or a memtable. The form names no source,
-/// so it holds over a state in which a merge has replaced the piece a value
-/// came from (`Reader::carry_tables`). A walk over the block touches three
+/// A sparse block's keys above the partition, resolved once: each key's
+/// bytes, where it cuts the walk, and its values, copied at the build from
+/// the partition, a piece or a memtable. The form names no source, so it
+/// holds over a state in which a merge has replaced the piece a value came
+/// from (`Reader::carry_tables`). A walk over the block touches three
 /// allocations however many keys it has.
 #[derive(Default, Clone)]
 pub(super) struct SparseBlock {
@@ -1010,10 +1009,10 @@ pub(super) fn fit_room<T>(v: &mut Vec<T>, need: usize) {
     }
 }
 
-/// One key of a sparse block: where its key sits in the
-/// block's keys, the first rank of the partition's records not below it,
-/// whether that rank is the key itself -- whose values are then in the
-/// run already and which the walk steps over -- and its run in `vals`.
+/// One key of a sparse block: where its key sits in the block's keys, the
+/// first rank of the partition's records not below it, whether that rank is
+/// the key itself -- whose values are then in the run already and which the
+/// walk steps over -- and its run in `vals`.
 #[derive(Clone, Copy)]
 pub(super) struct DeltaEnt {
     pub(super) key: (u32, u32),
@@ -1132,9 +1131,9 @@ impl SparseBlock {
         self.ents.shrink_to_fit();
         self.vals.shrink_to_fit();
     }
-    /// The block's three buffers toward the core ahead of a
-    /// walk, as a copy's; the lower bound over the deltas is the same
-    /// dependent misses into two of them.
+    /// The block's three buffers toward the core ahead of a walk, as a
+    /// copy's; the lower bound over the deltas is the same dependent misses
+    /// into two of them.
     pub(super) fn prefetch(&self) {
         prefetch_lines(
             self.ents.as_ptr() as *const u8,
@@ -1318,17 +1317,16 @@ pub(super) const WIDE_WINDOW: usize = 4096;
 /// to come: sixteen of a long run is room no form will fill.
 const FORM_HEADROOM: usize = 64 << 10;
 
-/// Overlay keys in a block from which a merged copy pays;
-/// below it the block is resolved deltas over the partition's own walk.
-/// Measured on ycsb-E at 300k keys: copying every block with an unsealed
-/// key held 31 MB and ran slower than copying only the blocks with eight
-/// or more, since a block the Zipfian tail touches once or twice never
-/// repays its copy, and copying by touch count instead was slower still.
-/// At thirty million, on the store A, F and D leave -- 82 pieces, most
-/// blocks with a few overlay keys and a tenth with eight or more --
-/// sixteen built E's first pass 6-13% faster than eight at half the
-/// memory and tied its second; sixty-four lost 10% on the first and a
-/// quarter on the second, a walk cut every few keys costing more than
+/// Overlay keys in a block from which a merged copy pays; below it the block
+/// is resolved deltas over the partition's own walk. Measured on ycsb-E at
+/// 300k keys: copying every block with an unsealed key held 31 MB and ran
+/// slower than copying only the blocks with eight or more, since a block the
+/// Zipfian tail touches once or twice never repays its copy, and copying by
+/// touch count instead was slower still. At thirty million, on the store A, F
+/// and D leave -- 82 pieces, most blocks with a few overlay keys and a tenth
+/// with eight or more -- sixteen built E's first pass 6-13% faster than eight
+/// at half the memory and tied its second; sixty-four lost 10% on the first
+/// and a quarter on the second, a walk cut every few keys costing more than
 /// the copy it saves. Rounds interleaved, one machine.
 pub(super) const CACHE_DENSE: usize = 16;
 
@@ -1386,15 +1384,13 @@ pub(super) struct Keep {
     pub(super) bytes: u64,
 }
 
-/// Records a block spans. A scan of the suite's length touches
-/// one or two.
+/// Records a block spans. A scan of the suite's length touches one or two.
 pub(super) const CACHE_BLOCK: usize = 64;
 
-/// One key of a block's overlay, the sources above the
-/// partition that hold it: the memtables (`sk`, folded from the
-/// snapshot's runs) and
-/// level-0 pieces (`pieces`: the piece's index among the store's level-0
-/// segments, oldest first, and the key's rank in it).
+/// One key of a block's overlay, the sources above the partition that hold
+/// it: the memtables (`sk`, folded from the snapshot's runs) and level-0
+/// pieces (`pieces`: the piece's index among the store's level-0 segments,
+/// oldest first, and the key's rank in it).
 pub(super) struct Over<'a> {
     pub(super) key: &'a [u8],
     pub(super) sk: Option<UKey>,
@@ -1424,26 +1420,25 @@ pub(super) struct Overlay<'a> {
     pub(super) cut: bool,
 }
 
-/// What emitting an overlay key needs beyond the key: whether
-/// any source holds a tombstone, and a scratch buffer for memtable chains.
+/// What emitting an overlay key needs beyond the key: whether any source
+/// holds a tombstone, and a scratch buffer for memtable chains.
 pub(super) struct Emit {
     pub(super) tombs: bool,
     pub(super) scratch: Vec<usize>,
 }
 
-/// What a block is built from: its partition and the store's
-/// level-0 pieces, oldest first.
+/// What a block is built from: its partition and the store's level-0 pieces,
+/// oldest first.
 #[derive(Clone, Copy)]
 pub(super) struct Sources<'a> {
     pub(super) seg: &'a Seg,
     pub(super) l0: &'a [std::sync::Arc<Seg>],
 }
 
-/// A partition's block cache, with what every block's build
-/// needs found once for the whole partition instead of by seeks per
-/// block: where the level-0 pieces' keys and the snapshot's fall against
-/// the block boundaries, and the keys created since the snapshot, filed
-/// by block as they are written.
+/// A partition's block cache, with what every block's build needs found once
+/// for the whole partition instead of by seeks per block: where the level-0
+/// pieces' keys and the snapshot's fall against the block boundaries, and the
+/// keys created since the snapshot, filed by block as they are written.
 pub(super) struct BlockTable {
     /// Each block's form, shared with every handle that took it from the
     /// forms table (`StateForms`) and made this handle's own by a
@@ -1622,10 +1617,10 @@ impl BlockTable {
         Some(at.1 as usize)
     }
 
-    /// Nothing above the partition anywhere in its range: no
-    /// piece meets it, the snapshot's run over it is empty, and nothing
-    /// was filed since. A scan then walks the partition's records as the
-    /// bulk walk does, with no block touched.
+    /// Nothing above the partition anywhere in its range: no piece meets it,
+    /// the snapshot's run over it is empty, and nothing was filed since. A
+    /// scan then walks the partition's records as the bulk walk does, with no
+    /// block touched.
     pub(super) fn clean_throughout(&self) -> bool {
         self.pieces.is_empty()
             && self.filed == 0
@@ -1730,15 +1725,15 @@ impl TableBounds {
     }
 }
 
-/// Where a sorted source's positions fall against a
-/// partition's block boundaries: the first position not below each
-/// block's lower bound, and last the first not below the partition's
-/// upper fence, so block `b` holds positions `at[b]..at[b + 1]`. The two
-/// fences are answered by `seek`; between them the source is walked with
-/// `advance`, the first position from the one given not below a boundary
-/// key, or the end given or the source's where none before it is, reading
-/// each boundary key of the partition once. An open fence is the source's
-/// start or end, never a compare against an empty slice.
+/// Where a sorted source's positions fall against a partition's block
+/// boundaries: the first position not below each block's lower bound, and
+/// last the first not below the partition's upper fence, so block `b` holds
+/// positions `at[b]..at[b + 1]`. The two fences are answered by `seek`;
+/// between them the source is walked with `advance`, the first position from
+/// the one given not below a boundary key, or the end given or the source's
+/// where none before it is, reading each boundary key of the partition once.
+/// An open fence is the source's start or end, never a compare against an
+/// empty slice.
 ///
 /// With `by_heads` (`Options::bounds_by_heads`) a boundary whose head is
 /// not the whole of its key is placed by the head where the head is

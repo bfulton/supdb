@@ -2158,11 +2158,10 @@ pub struct SegmentWriter {
     /// section, as of the last marker made: what a marker names
     /// (`marker_bytes`).
     pub(super) mark_synced: u32,
-    /// LZ4 the blocks. A
-    /// block above the chunk size is compressed chunk by chunk with its own
-    /// directory, so a point read decompresses one chunk rather than the
-    /// block; one that does not shrink is written verbatim. Inline runs live
-    /// in the key section and are untouched either way.
+    /// LZ4 the blocks. A block above the chunk size is compressed chunk by
+    /// chunk with its own directory, so a point read decompresses one chunk
+    /// rather than the block; one that does not shrink is written verbatim.
+    /// Inline runs live in the key section and are untouched either way.
     pub(super) compress: bool,
     /// The chunk size its compressed blocks are cut at, and the one the
     /// superblock's flags say at the finish (`format::chunk_flags`): one
@@ -2295,10 +2294,10 @@ pub(super) const HELD_CAP: usize = 1 << 20;
 /// The layouts the writer produces. Same format, same readers, one
 /// difference: what streams during the pass.
 ///
-/// `BlocksFirst` -- data blocks as they fill,
-/// then the block table and the key section built whole at the end. It is
-/// right when values live in blocks, because the blocks stream and the
-/// kernel writes them back behind the pass.
+/// `BlocksFirst` -- data blocks as they fill, then the block table and the
+/// key section built whole at the end. It is right when values live in
+/// blocks, because the blocks stream and the kernel writes them back behind
+/// the pass.
 ///
 /// `RecordsFirst` is for inline runs: the key section comes first in the
 /// file and its records stream as keys arrive, the block-backed runs
@@ -2470,9 +2469,9 @@ impl HeldBlocks {
     }
 }
 
-/// One superblock slot, field by field:
-/// sixteen little-endian u64 fields, the magic in native order as the
-/// byte-order mark, and the FNV-1a of the fields and the magic.
+/// One superblock slot, field by field: sixteen little-endian u64 fields, the
+/// magic in native order as the byte-order mark, and the FNV-1a of the fields
+/// and the magic.
 pub(super) fn superblock(fields: &[u64; 16]) -> [u8; crate::format::SUPER_BYTES] {
     let mut out = [0u8; crate::format::SUPER_BYTES];
     for (i, v) in fields.iter().enumerate() {
@@ -3628,8 +3627,8 @@ impl SegmentWriter {
 
     /// Store runs up to `bytes` long inline in the index record, and write
     /// the segment records-first so they stream. Zero keeps every run in a
-    /// block and the blocks-first layout. Must be set before
-    /// the first key: changed after it, `finish` refuses.
+    /// block and the blocks-first layout. Must be set before the first key:
+    /// changed after it, `finish` refuses.
     pub fn set_inline_max(&mut self, bytes: usize) {
         self.late |= self.mode.is_some() && bytes != self.inline_max;
         self.inline_max = bytes;

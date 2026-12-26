@@ -1063,13 +1063,13 @@ mod ahead_tests {
     }
 }
 
-/// How a [`Blob`] opens a segment, and what it checks.
-/// What a `Blob` checks as it opens and reads (`Blob::open_with`).
+/// What a [`Blob`] checks as it opens and reads (`Blob::open_with`).
 #[derive(Clone, Copy, Debug)]
 pub struct BlobOptions {
-    /// Verify block checksums as blocks are read. On by default. A file whose writer stored
-    /// no block checksums says so in its superblock, and its blocks are
-    /// read unverified whatever this says (`Blob::block_checksums`).
+    /// Verify block checksums as blocks are read. On by default. A file whose
+    /// writer stored no block checksums says so in its superblock, and its
+    /// blocks are read unverified whatever this says
+    /// (`Blob::block_checksums`).
     pub verify_checksums: bool,
     /// The open's verification of the key section's checksum row asks the
     /// kernel for the section this many bytes ahead of its walk, a window
@@ -1159,11 +1159,10 @@ struct SparseIndex {
     head: [u8; flatindex::HEADER_BYTES],
 }
 
-/// One segment, read through any [`Bytes`]: over a mapping it lends what it
-/// reads, and over a source that cannot lend it copies.
-/// A segment open for reading, over any source of its bytes (`Bytes`): a
-/// mapping (`MmapBytes`), a slice, or a host's. Its key section is held or
-/// lent whole; `SparseBlob` holds the part a read asked for.
+/// A segment open for reading, over any source of its bytes ([`Bytes`]): a
+/// mapping (`MmapBytes`), a slice, or a host's. Over a mapping it lends what
+/// it reads, and over a source that cannot lend it copies. Its key section is
+/// held or lent whole; `SparseBlob` holds the part a read asked for.
 pub struct Blob<B: Bytes> {
     src: B,
     index: Index,
@@ -2268,11 +2267,11 @@ impl<B: Bytes> Blob<B> {
         self.flat().is_none_or(|(sec, idx)| idx.ascends(sec))
     }
 
-    /// A hint to fetch the lines of the records from `rank`
-    /// for `n` ranks, ahead of a walk over them; nothing is waited for.
-    /// The directory says where the first and the last lie, and the span
-    /// between them, capped at `cap` bytes, is what the walk streams; past
-    /// the directory's own lines nothing is read here.
+    /// A hint to fetch the lines of the records from `rank` for `n` ranks,
+    /// ahead of a walk over them; nothing is waited for. The directory says
+    /// where the first and the last lie, and the span between them, capped at
+    /// `cap` bytes, is what the walk streams; past the directory's own lines
+    /// nothing is read here.
     #[cfg(not(target_family = "wasm"))]
     pub fn prefetch_ranks(&self, rank: usize, n: usize, cap: usize) {
         let Some((sec, idx)) = self.flat() else {
@@ -2531,14 +2530,14 @@ impl<B: Bytes> Blob<B> {
         Some(self.index_offset() + recs_at as u64 + a as u64)
     }
 
-    /// A hint to fetch the directory's lines for the ranks
-    /// `rank` to `n` on, ahead of a seek that will read one of them;
-    /// nothing is waited for and nothing is read. A scan's start was three
-    /// fills in a row -- the stride's heads, then the directory word the
-    /// record hint needs, then the first record -- and the stride's window
-    /// is known before its heads are read, so the window's directory lines
-    /// asked for with the heads make the directory's fill the heads' and
-    /// not a fill of its own (`Reader::scan_seek`).
+    /// A hint to fetch the directory's lines for the ranks `rank` to `n` on,
+    /// ahead of a seek that will read one of them; nothing is waited for and
+    /// nothing is read. A scan's start was three fills in a row -- the
+    /// stride's heads, then the directory word the record hint needs, then
+    /// the first record -- and the stride's window is known before its heads
+    /// are read, so the window's directory lines asked for with the heads
+    /// make the directory's fill the heads' and not a fill of its own
+    /// (`Reader::scan_seek`).
     #[cfg(not(target_family = "wasm"))]
     pub fn prefetch_dir(&self, rank: usize, n: usize) {
         let Some((sec, idx)) = self.flat() else {
@@ -3584,8 +3583,8 @@ impl<B: Bytes> Blob<B> {
     }
 
     /// How the key index hashes a key (`flatindex::KeyHash`): what gives
-    /// `read_all_hashed` and `count_hashed` their word, under this file's seed. `None` for a file
-    /// with no key index.
+    /// `read_all_hashed` and `count_hashed` their word, under this file's
+    /// seed. `None` for a file with no key index.
     ///
     /// ```no_run
     /// fn twice<B: supdb::Bytes>(b: &supdb::Blob<B>, key: &[u8]) -> supdb::Result<u64> {
