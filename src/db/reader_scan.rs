@@ -152,14 +152,13 @@ impl Reader {
         (e.at <= bound && !matches!(*e.form, Cached::Wide(_))).then(|| e.form.clone())
     }
 
-    /// The scan over partitions and everything above them,
-    /// block by block: a cached copy is walked, a clean block is walked in
-    /// the partition, a sparse one with its deltas, and a block not yet
-    /// seen is built first.
-    /// A walk stops short of its limit at the store's end, or at a window
-    /// cut short of its sources (`Overlay::cut`), where it says so
-    /// (`FormsState::walk_cut`) and the scan goes on above the window's
-    /// last key (`scan_blocks_resumed`).
+    /// The scan over partitions and everything above them, block by block: a
+    /// cached copy is walked, a clean block is walked in the partition, a
+    /// sparse one with its deltas, and a block not yet seen is built first. A
+    /// walk stops short of its limit at the store's end, or at a window cut
+    /// short of its sources (`Overlay::cut`), where it says so
+    /// (`FormsState::walk_cut`) and the scan goes on above the window's last
+    /// key (`scan_blocks_resumed`).
     pub(super) fn scan_blocks<F: FnMut(&[u8], &[u8])>(
         &self,
         from: &[u8],
@@ -931,8 +930,8 @@ impl Reader {
         }
     }
 
-    /// The cache's blocks by kind, for a measurement: clean,
-    /// sparse, copies, wide.
+    /// The cache's blocks by kind, for a measurement: clean, sparse, copies,
+    /// wide.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_kinds(&self) -> (usize, usize, usize, usize) {
@@ -1014,8 +1013,8 @@ impl Reader {
         drop(op);
     }
 
-    /// The cache's size, for a measurement: blocks held and
-    /// bytes of keys and values in them.
+    /// The cache's size, for a measurement: blocks held and bytes of keys and
+    /// values in them.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_size(&self) -> (usize, usize) {
@@ -1159,8 +1158,8 @@ impl Reader {
         self.cache_binds()
     }
 
-    /// The most bytes any one built block holds, the slack a
-    /// budget allows since the block in hand is never shed.
+    /// The most bytes any one built block holds, the slack a budget allows
+    /// since the block in hand is never shed.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_largest(&self) -> usize {
@@ -1187,8 +1186,8 @@ impl Reader {
         )
     }
 
-    /// How many blocks the cache holds as wide, for a test to
-    /// hold the count that makes one to its definition.
+    /// How many blocks the cache holds as wide, for a test to hold the count
+    /// that makes one to its definition.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_wide(&self) -> usize {

@@ -1547,17 +1547,16 @@ fn a_reads_rest_waits_for_a_cache_another_reader_holds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A look inside a read rests where the read is its handle's
-/// outermost, and nowhere else: a read inside another read's callback
-/// is lent what the outer read is, whose callback reads the key and
-/// value it was handed after the inner read returns, and a rest there
-/// would let the cache give their page back. A rest is the slot's
-/// `page` moved to the epoch as it stands, which
-/// is what the cache's evictor reads; the epoch is moved between the
-/// pin and each look so that a rest shows. A bounds walk's rest is held
-/// to the same. A handle that holds a snapshot and one beside whose read a
-/// cursor stands rest as any other: the read is as much the only one that
-/// was lent anything.
+/// A look inside a read rests where the read is its handle's outermost, and
+/// nowhere else: a read inside another read's callback is lent what the outer
+/// read is, whose callback reads the key and value it was handed after the
+/// inner read returns, and a rest there would let the cache give their page
+/// back. A rest is the slot's `page` moved to the epoch as it stands, which
+/// is what the cache's evictor reads; the epoch is moved between the pin and
+/// each look so that a rest shows. A bounds walk's rest is held to the same.
+/// A handle that holds a snapshot and one beside whose read a cursor stands
+/// rest as any other: the read is as much the only one that was lent
+/// anything.
 #[test]
 fn a_look_rests_in_a_handles_outermost_read_and_in_no_read_inside_it() {
     let dir = std::env::temp_dir().join(format!(

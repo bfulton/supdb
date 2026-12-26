@@ -1831,19 +1831,18 @@ impl Db {
     /// the call is in it, and one made while the call runs may be or may
     /// not.
     ///
-    /// The store is flushed, so that everything committed is in segments
-    /// the manifest names and the log holds nothing they do not. The
-    /// segment work, the one side that retires a segment, then links every
-    /// live segment into a directory beside `dest`, with the ordered index
-    /// and the form file each has, writes a manifest there that names
-    /// them, and renames the directory to `dest`. A segment is immutable
-    /// once it has its name, so a link is a copy that shares its blocks:
-    /// the checkpoint costs the flush and a link a file whatever the
-    /// store's size, and takes no space of its own until this store's
-    /// merges retire what the two share. A store kept in one file is copied.
-    /// Where `dest` is on another
-    /// filesystem, or one that has no links, the files are copied and
-    /// synced instead.
+    /// The store is flushed, so that everything committed is in segments the
+    /// manifest names and the log holds nothing they do not. The segment
+    /// work, the one side that retires a segment, then links every live
+    /// segment into a directory beside `dest`, with the ordered index and the
+    /// form file each has, writes a manifest there that names them, and
+    /// renames the directory to `dest`. A segment is immutable once it has
+    /// its name, so a link is a copy that shares its blocks: the checkpoint
+    /// costs the flush and a link a file whatever the store's size, and takes
+    /// no space of its own until this store's merges retire what the two
+    /// share. A store kept in one file is copied. Where `dest` is on another
+    /// filesystem, or one that has no links, the files are copied and synced
+    /// instead.
     ///
     /// `dest` must not exist, and its parent must. It is absent or a whole
     /// store at every instant: a crash before the rename leaves a
@@ -2784,8 +2783,8 @@ impl Db {
         self.run_seed = Some(seed);
     }
 
-    /// The puts this store's writer has made over the value a
-    /// put left where it lay, since the open (`Options::put_in_place`).
+    /// The puts this store's writer has made over the value a put left where
+    /// it lay, since the open (`Options::put_in_place`).
     #[doc(hidden)]
     pub fn puts_in_place(&self) -> u64 {
         self.puts_in_place

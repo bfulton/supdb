@@ -3965,9 +3965,9 @@ fn open_trailer(bytes: &[u8], magic: &[u8; 8], version: u32) -> Result<(), ZErro
 ///
 /// A form file holds values, so it is bound to its segment by content and not
 /// by a name: the engine hands segment ids out again after a crash, and the
-/// ordered index is bound the same way (`ordindex::OrdIndex::open_bound`). The
-/// segment's key-section checksum row is the strong part -- four bytes per 16 KiB are a fingerprint
-/// of every byte the records live in.
+/// ordered index is bound the same way (`ordindex::OrdIndex::open_bound`).
+/// The segment's key-section checksum row is the strong part -- four bytes
+/// per 16 KiB are a fingerprint of every byte the records live in.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Trailer {
     /// Pages in region A.

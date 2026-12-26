@@ -11397,8 +11397,8 @@ const NAMED_ELSEWHERE: &[&str] = &[
 const OWN: &str = "the names a doc comment gives";
 
 /// The words of every file of code under the repository but this part of this
-/// one, whose list and fixtures would define what they name: a Rust file's outside its
-/// comments, another's outside the lines that are one.
+/// one, whose list and fixtures would define what they name: a Rust file's
+/// outside its comments, another's outside the lines that are one.
 fn code_words(root: &Path) -> BTreeSet<String> {
     fn walk(dir: &Path, out: &mut BTreeSet<String>) {
         for e in std::fs::read_dir(dir).expect("a directory of the repository lists") {

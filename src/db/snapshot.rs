@@ -177,16 +177,15 @@ impl SlotSet {
 pub(super) static NO_SNAPSHOT: std::sync::LazyLock<Snapshot> =
     std::sync::LazyLock::new(Snapshot::default);
 
-/// The arena a snapshot's key bytes and copied runs live in,
-/// shared by every version of one snapshot and appended to by whichever
-/// thread extends or files into one: the run keeper on its own thread, a
-/// handle carrying a published snapshot forward at a scan, a handle
-/// filing its own keys. A version names bytes by offset, and an offset
-/// once written never moves or changes, so a version is a set of entries
-/// over an arena that outlives it -- which is what lets an extension
-/// append the batch alone where the version before it copied every key
-/// and every run of the base into a fresh pair of vectors first, 1.4 MB
-/// at ten thousand keys, for every batch.
+/// The arena a snapshot's key bytes and copied runs live in, shared by every
+/// version of one snapshot and appended to by whichever thread extends or
+/// files into one: the run keeper on its own thread, a handle carrying a
+/// published snapshot forward at a scan, a handle filing its own keys. A
+/// version names bytes by offset, and an offset once written never moves or
+/// changes, so a version is a set of entries over an arena that outlives it
+/// -- which is what lets an extension append the batch alone where the
+/// version before it copied every key and every run of the base into a fresh
+/// pair of vectors first, 1.4 MB at ten thousand keys, for every batch.
 ///
 /// Blocks double from a base sized at the build, so the block an offset
 /// falls in is arithmetic and not a search. A reservation is one
@@ -447,10 +446,9 @@ impl SnapArena {
         self.tail.load(AtomicOrdering::Relaxed)
     }
 
-    /// The whole chain of `e` appended, oldest chunk first,
-    /// as a count and then each chunk's memtable offset, its length and,
-    /// for a value, its bytes, in one contiguous reservation. Returns
-    /// where the run starts.
+    /// The whole chain of `e` appended, oldest chunk first, as a count and
+    /// then each chunk's memtable offset, its length and, for a value, its
+    /// bytes, in one contiguous reservation. Returns where the run starts.
     pub(super) fn copy_run(
         &self,
         mem: &MemTable,
@@ -565,22 +563,20 @@ impl Drop for SnapArena {
 /// records instead of a pointer chase.
 #[derive(Clone, Default)]
 pub(super) struct Snapshot {
-    /// The keys' bytes, and the runs: each key's
-    /// whole chain from the live table and from the frozen one, copied
-    /// here when the snapshot is built or extended -- oldest chunk
-    /// first, each with the arena offset it has in the memtable and its
-    /// length, a tombstone by `TOMB_LEN` -- so a read of an overlaid key
-    /// streams the copy instead of chasing the entry, the chain and the
-    /// value through the memtable's own layout, two or three dependent
-    /// misses a key that were a third of a block's build and of a wide
-    /// walk on the store the lag sweep's last point leaves. A reader
-    /// under a watermark honours it here as it does on the chain, by
-    /// the chunk offsets; a key written again after the copy is found
-    /// through the handle's stale set, fed from the write log past
-    /// `log_at`, and read from the chain as before.
+    /// The keys' bytes, and the runs: each key's whole chain from the live
+    /// table and from the frozen one, copied here when the snapshot is built
+    /// or extended -- oldest chunk first, each with the arena offset it has
+    /// in the memtable and its length, a tombstone by `TOMB_LEN` -- so a read
+    /// of an overlaid key streams the copy instead of chasing the entry, the
+    /// chain and the value through the memtable's own layout, two or three
+    /// dependent misses a key that were a third of a block's build and of a
+    /// wide walk on the store the lag sweep's last point leaves. A reader
+    /// under a watermark honours it here as it does on the chain, by the
+    /// chunk offsets; a key written again after the copy is found through the
+    /// handle's stale set, fed from the write log past `log_at`, and read
+    /// from the chain as before.
     pub(super) arena: std::sync::Arc<SnapArena>,
-    /// Whether the runs were copied at all; a filed key has
-    /// none either way.
+    /// Whether the runs were copied at all; a filed key has none either way.
     pub(super) runs: bool,
     /// The frozen tables' own snapshots (`FrozenSnaps`), where the state
     /// this one is of has frozen tables -- one a table, oldest first --

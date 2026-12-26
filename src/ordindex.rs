@@ -1132,11 +1132,11 @@ impl OrdIndex {
         true
     }
 
-    /// The first rank at or past `from` whose key is not below `key`, or
-    /// `n`: a walk along the heads, with the prefix's verdict
-    /// and the query's head taken once. A table walks every key of a
-    /// piece against a partition's block boundaries when it is made, a
-    /// few keys per boundary; per key this is one sequential word.
+    /// The first rank at or past `from` whose key is not below `key`, or `n`:
+    /// a walk along the heads, with the prefix's verdict and the query's head
+    /// taken once. A table walks every key of a piece against a partition's
+    /// block boundaries when it is made, a few keys per boundary; per key
+    /// this is one sequential word.
     pub fn advance_below<'a>(
         &self,
         from: usize,

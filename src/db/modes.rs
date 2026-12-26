@@ -28,89 +28,82 @@ use super::*;
 // the directory, and fails where one of those syncs does. It takes the
 // time of writing out what of the log no sync had covered.
 //
-// A commit that answers `Err` has committed none of its batch and left
-// none of it staged (`Db::commit`). A write of the log the device refuses
-// fails the commit that made it: whatever reached the file is cut back
-// off it, the batch's frames are dropped with the batch, and the next
-// commit writes its own batch where this one's would have stood, with no
-// gap in the sequence. So does a `sync`, a `flush` or a `seal` that finds
-// a batch staged and fails to commit it. A handle reads a batch from the
-// table's mark, which a commit that syncs writes once its sync has
-// returned: under `Always`, and at the commit `EveryN` syncs, no handle
-// but one under `Isolation::Dirty` reads a batch the device does not hold,
-// and between the syncs of
-// `EveryN` and under `Explicit` a handle reads a batch from its commit.
-// A failed sync of the log -- its
-// fdatasync or a closed file's -- is never retried, since Linux reports a
-// writeback error once and a later sync of the same file answers `Ok` over
-// bytes the device does not hold: every commit, `sync` and `flush` after it
-// answers with that error until the store is reopened, while reads go on,
-// and the open finds a prefix of what was acknowledged before the failure
-// and whatever the device kept of the rest. The batch whose commit made
-// the failed sync is the one batch whose fate a commit's `Err` leaves
-// open: this process reads none of it from then on, and whether a
-// reopened store holds it is the device's to say. So does a failed write
-// whose bytes cannot be cut back off the log. Nor is the directory's fsync a new
-// name needs -- a log file a rotation began, a run's temp name -- retried
-// where it fails: each name it was for is given a second entry, a hard
-// link beside it under the name with `.guard` after it, and the directory
-// is synced again, which makes durable what was done after the failure,
-// and the call goes on. The guard stands until its file goes, and an open
-// that finds a guard whose file is not there -- the entry a power cut
-// took -- gives the file its name back. Where the guard cannot be made
-// either, the failure is kept as a failed sync of the log is.
+// A commit that answers `Err` has committed none of its batch and left none
+// of it staged (`Db::commit`). A write of the log the device refuses fails
+// the commit that made it: whatever reached the file is cut back off it, the
+// batch's frames are dropped with the batch, and the next commit writes its
+// own batch where this one's would have stood, with no gap in the sequence.
+// So does a `sync`, a `flush` or a `seal` that finds a batch staged and fails
+// to commit it. A handle reads a batch from the table's mark, which a commit
+// that syncs writes once its sync has returned: under `Always`, and at the
+// commit `EveryN` syncs, no handle but one under `Isolation::Dirty` reads a
+// batch the device does not hold, and between the syncs of `EveryN` and under
+// `Explicit` a handle reads a batch from its commit. A failed sync of the log
+// -- its fdatasync or a closed file's -- is never retried, since Linux
+// reports a writeback error once and a later sync of the same file answers
+// `Ok` over bytes the device does not hold: every commit, `sync` and `flush`
+// after it answers with that error until the store is reopened, while reads
+// go on, and the open finds a prefix of what was acknowledged before the
+// failure and whatever the device kept of the rest. The batch whose commit
+// made the failed sync is the one batch whose fate a commit's `Err` leaves
+// open: this process reads none of it from then on, and whether a reopened
+// store holds it is the device's to say. So does a failed write whose bytes
+// cannot be cut back off the log. Nor is the directory's fsync a new name
+// needs -- a log file a rotation began, a run's temp name -- retried where it
+// fails: each name it was for is given a second entry, a hard link beside it
+// under the name with `.guard` after it, and the directory is synced again,
+// which makes durable what was done after the failure, and the call goes on.
+// The guard stands until its file goes, and an open that finds a guard whose
+// file is not there -- the entry a power cut took -- gives the file its name
+// back. Where the guard cannot be made either, the failure is kept as a
+// failed sync of the log is.
 //
-// An ordered run's file is its own log in the clear, and the same rules
-// hold of it. A run's commit writes its batch to the file whatever the
-// policy; a commit the policy syncs -- every one under `Always`, the due
-// one under `EveryN` -- syncs whatever was written before the run and
-// left unsynced first (frames of tables frozen before it, a file a
-// rotation left loose, a run that closed with commits no sync covered)
-// and then the run's file; and a `sync` does the same,
-// whatever the policy. A run in the clear closed under `EveryN` -- by
-// any write the run cannot take (an `append` of a key at or below its
-// greatest, of an empty key or one longer than `u16::MAX` bytes, or of a
-// value that does not inline; a `put` of a key at or below its greatest;
-// any `delete`), or by a seal
-// (`Db::seal`, or the one a commit makes at the seal threshold) -- with
-// commits no sync covered is synced by the next sync, before the log,
-// whether or not its seal has landed, unless a manifest covers it by
-// then. The run's file reaches the device
-// by other ways as well: the thread behind the run's writer fdatasyncs
-// it once the file is `SegmentOptions::sync_ahead` long. On Linux, where the
-// policy leaves commits unsynced, it also waits for the writeback of what is
-// written, two megabytes at a time or a quarter of `sync_ahead` where that is
-// less, before the table gives up the memory that held it, and fdatasyncs
-// the file in place of the first such wait on a filesystem that has none. The
-// kernel writes back the file's pages, and a run that closes has its records
-// synced by the flush that closes it and its whole file
-// by its seal. A crash that keeps such bytes and loses older frames of
-// the log keeps none of them: a run's records take sequence numbers as
-// frames do, its file says where it began and whether everything before
-// it was synced, and the open removes a run that begins past where the
-// history it finds ends, or refuses the store where the run says nothing
-// before it could be lost. Its table marks a
-// batch once the commit has written it, and synced it where the policy
-// syncs, so a reader sees no batch of a run whose commit failed. A write
-// of the run's file the device refuses fails the commit it is made in,
-// under every policy, and that commit drops its batch as a refused write
-// of the log drops one: the file, which holds every commit before it, is
-// cut back to the run's last commit, behind a sync where anything was
-// cut, the run is closed there, the batch is read by no handle and
-// written by no later call, and the next commit commits
-// (`Db::unwrite_run_batch`). Under a cipher the same holds of a write of
-// the log that was to carry the run's batch. Nothing of a refused write
-// is held for a later commit or sync; a step of the cut that fails is
-// kept as a failed sync is.
-// A failed fdatasync of the run's file, the commit's own or the one a
-// thread makes behind the writer, or a writeback that thread waited for
-// and the device refused, is kept as the log's is, and the run is
-// never closed into a segment over it. The batch of the commit that
-// answers it is cut out of the run's table at the table's mark
+// An ordered run's file is its own log in the clear, and the same rules hold
+// of it. A run's commit writes its batch to the file whatever the policy; a
+// commit the policy syncs -- every one under `Always`, the due one under
+// `EveryN` -- syncs whatever was written before the run and left unsynced
+// first (frames of tables frozen before it, a file a rotation left loose, a
+// run that closed with commits no sync covered) and then the run's file; and
+// a `sync` does the same, whatever the policy. A run in the clear closed
+// under `EveryN` -- by any write the run cannot take (an `append` of a key at
+// or below its greatest, of an empty key or one longer than `u16::MAX` bytes,
+// or of a value that does not inline; a `put` of a key at or below its
+// greatest; any `delete`), or by a seal (`Db::seal`, or the one a commit
+// makes at the seal threshold) -- with commits no sync covered is synced by
+// the next sync, before the log, whether or not its seal has landed, unless a
+// manifest covers it by then. The run's file reaches the device by other ways
+// as well: the thread behind the run's writer fdatasyncs it once the file is
+// `SegmentOptions::sync_ahead` long. On Linux, where the policy leaves
+// commits unsynced, it also waits for the writeback of what is written, two
+// megabytes at a time or a quarter of `sync_ahead` where that is less, before
+// the table gives up the memory that held it, and fdatasyncs the file in
+// place of the first such wait on a filesystem that has none. The kernel
+// writes back the file's pages, and a run that closes has its records synced
+// by the flush that closes it and its whole file by its seal. A crash that
+// keeps such bytes and loses older frames of the log keeps none of them: a
+// run's records take sequence numbers as frames do, its file says where it
+// began and whether everything before it was synced, and the open removes a
+// run that begins past where the history it finds ends, or refuses the store
+// where the run says nothing before it could be lost. Its table marks a batch
+// once the commit has written it, and synced it where the policy syncs, so a
+// reader sees no batch of a run whose commit failed. A write of the run's
+// file the device refuses fails the commit it is made in, under every policy,
+// and that commit drops its batch as a refused write of the log drops one:
+// the file, which holds every commit before it, is cut back to the run's last
+// commit, behind a sync where anything was cut, the run is closed there, the
+// batch is read by no handle and written by no later call, and the next
+// commit commits (`Db::unwrite_run_batch`). Under a cipher the same holds of
+// a write of the log that was to carry the run's batch. Nothing of a refused
+// write is held for a later commit or sync; a step of the cut that fails is
+// kept as a failed sync is. A failed fdatasync of the run's file, the
+// commit's own or the one a thread makes behind the writer, or a writeback
+// that thread waited for and the device refused, is kept as the log's is, and
+// the run is never closed into a segment over it. The batch of the commit
+// that answers it is cut out of the run's table at the table's mark
 // (`Db::cut_run_at_mark`), which stands until the store is reopened: no
-// handle reads the batch, a handle that reads what is staged included,
-// nor the writer, while the run stands or once a write has left it. What
-// a reopened store holds of it is the device's to say.
+// handle reads the batch, a handle that reads what is staged included, nor
+// the writer, while the run stands or once a write has left it. What a
+// reopened store holds of it is the device's to say.
 //
 // A seal that fails to make its segments durable -- a failed fsync of
 // their data or of the directory that names them, a failed envelope

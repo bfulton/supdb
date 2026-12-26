@@ -4146,10 +4146,11 @@ fn gives_back() -> Result<()> {
 /// hold again, and a slab's bytes are zeroes once nothing holds them.
 ///
 /// A lock can be refused (`RLIMIT_MEMLOCK`, on a platform with none): the
-/// slab is used unlocked and the refusal counted (`CipherCounts::secret_unlocked`), since
-/// a store that cannot open is the worse failure. Nothing here is on a read
-/// or a write: a piece is taken where a key is drawn or unwrapped and where
-/// a file's cipher is made, once a file.
+/// slab is used unlocked and the refusal counted
+/// (`CipherCounts::secret_unlocked`), since a store that cannot open is the
+/// worse failure. Nothing here is on a read or a write: a piece is taken
+/// where a key is drawn or unwrapped and where a file's cipher is made, once
+/// a file.
 pub(crate) mod secret {
     use std::alloc::Layout;
     use std::io::{Error, Result};

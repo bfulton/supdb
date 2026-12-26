@@ -1978,11 +1978,11 @@ impl Db {
     /// Replace a key's values with one new value: a delete and an append in
     /// the same batch, so a read after the commit sees the new value alone
     /// and a crash sees both or neither. This is the update YCSB means, and
-    /// what every single-value engine does; `append` is the
-    /// other verb, and using it for an update piled every Zipfian rewrite
-    /// onto its key until each read walked the pile. A put of a key above
-    /// every key the store holds replaces nothing and is written as an
-    /// append is, so puts in key order are ordered ingest too.
+    /// what every single-value engine does; `append` is the other verb, and
+    /// using it for an update piled every Zipfian rewrite onto its key until
+    /// each read walked the pile. A put of a key above every key the store
+    /// holds replaces nothing and is written as an append is, so puts in key
+    /// order are ordered ingest too.
     ///
     /// A key or a value past the limits `append` names is refused as
     /// `append` refuses it.

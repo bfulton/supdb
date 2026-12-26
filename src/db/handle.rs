@@ -699,10 +699,10 @@ impl<const N: usize> Counts<N> {
 pub(super) type NestedOf = (u64, usize, usize);
 
 pub(super) struct FormsState {
-    /// The block cache's table for each segment, by position
-    /// in `segs`, made on first use and dropped whenever the segments
-    /// change. One load finds a block; nothing is hashed. This handle's
-    /// own: a reader handle has tables of its own over the same segments.
+    /// The block cache's table for each segment, by position in `segs`, made
+    /// on first use and dropped whenever the segments change. One load finds
+    /// a block; nothing is hashed. This handle's own: a reader handle has
+    /// tables of its own over the same segments.
     pub(super) tables: std::cell::RefCell<Vec<std::cell::RefCell<Option<BlockTable>>>>,
     /// Sorted keys of the unsealed sources (memtable + frozen), built lazily
     /// by `scan` and reused until a write or a seal changes what is
@@ -724,8 +724,8 @@ pub(super) struct FormsState {
     /// with `scan_keys` left empty for it: what the read that finds the
     /// cache empty answers.
     pub(super) snap_refused: std::cell::Cell<Option<std::io::Error>>,
-    /// Whether any partition holds a cached block, so a write
-    /// with nothing cached skips the lookup that would drop one.
+    /// Whether any partition holds a cached block, so a write with nothing
+    /// cached skips the lookup that would drop one.
     pub(super) cache_used: std::cell::Cell<bool>,
     /// Bytes the built blocks hold, kept exact at every build,
     /// eviction and drop, for the budget.
@@ -739,18 +739,18 @@ pub(super) struct FormsState {
     /// thread was last asked to look at the allocator
     /// (`Options::forms_trim_bytes`).
     pub(super) freed: std::cell::Cell<usize>,
-    /// Counts scans on the block path; a block records the
-    /// count when walked, and the budget sheds the block with the oldest.
+    /// Counts scans on the block path; a block records the count when walked,
+    /// and the budget sheds the block with the oldest.
     pub(super) scan_tick: std::cell::Cell<u32>,
     /// The state of the sampler that picks blocks to shed.
     pub(super) shed_seed: std::cell::Cell<u64>,
-    /// Keys written since the last scan on the block path, as
-    /// (key offset, key length, created) in the live memtable's arena,
-    /// with a run of writes to one key recorded once. A write used to seek
-    /// the key in its partition to drop the block it lands in; the suite's
-    /// ycsb-A, which follows a scan phase, paid that seek twice an update
-    /// and lost a fifth. The next scan drops and files the distinct keys
-    /// at once, and a mix that never scans never pays.
+    /// Keys written since the last scan on the block path, as (key offset,
+    /// key length, created) in the live memtable's arena, with a run of
+    /// writes to one key recorded once. A write used to seek the key in its
+    /// partition to drop the block it lands in; the suite's ycsb-A, which
+    /// follows a scan phase, paid that seek twice an update and lost a fifth.
+    /// The next scan drops and files the distinct keys at once, and a mix
+    /// that never scans never pays.
     pub(super) pending: std::cell::RefCell<Vec<(u32, u32, bool, u32)>>,
     /// Writes read from a table's log, as `pending` holds them, that the
     /// table has been frozen since: each list with its table, whose arena
@@ -989,24 +989,23 @@ pub(super) struct FormsState {
     pub(super) settle_room: std::cell::Cell<SettleRoom>,
     pub(super) settle_built_at: std::cell::RefCell<Vec<(u32, u32, u32)>>,
     pub(super) settle_shed: std::cell::Cell<u64>,
-    /// Every built block holding bytes, as (partition index,
-    /// block), so the sampler draws from blocks and never from empty
-    /// slots. Sampling slots was tried: with a tenth of them built, a
-    /// round of eight misses ended the shedding and one large block left
-    /// the cache twice its budget.
+    /// Every built block holding bytes, as (partition index, block), so the
+    /// sampler draws from blocks and never from empty slots. Sampling slots
+    /// was tried: with a tenth of them built, a round of eight misses ended
+    /// the shedding and one large block left the cache twice its budget.
     pub(super) built: std::cell::RefCell<Vec<(u32, u32)>>,
-    /// The live memtable rehashed since the snapshot was built,
-    /// so its slot indices are stale and the next scan rebuilds.
-    /// Counts the snapshot's rebuilds, so a table can tell
-    /// whether its bounds were walked over the snapshot that stands.
+    /// The live memtable rehashed since the snapshot was built, so its slot
+    /// indices are stale and the next scan rebuilds. Counts the snapshot's
+    /// rebuilds, so a table can tell whether its bounds were walked over the
+    /// snapshot that stands.
     pub(super) snap_gen: std::cell::Cell<u64>,
-    /// Slots of the keys the live memtable gained since the
-    /// scan snapshot was built, sorted by key, so a commit does not force
-    /// a rebuild: materialization merges these with the snapshot's keys.
+    /// Slots of the keys the live memtable gained since the scan snapshot was
+    /// built, sorted by key, so a commit does not force a rebuild:
+    /// materialization merges these with the snapshot's keys.
     pub(super) snap_added: std::cell::RefCell<Vec<u32>>,
-    /// Live slots written since the scan snapshot's runs were
-    /// copied, by the write log from the snapshot's `log_at`: a key here
-    /// is read from its chain, not its run. See `Snapshot::vals`.
+    /// Live slots written since the scan snapshot's runs were copied, by the
+    /// write log from the snapshot's `log_at`: a key here is read from its
+    /// chain, not its run. See `Snapshot::vals`.
     pub(super) snap_stale: std::cell::RefCell<SlotSet>,
     /// How far into the memtable's write log this handle has looked, and
     /// the generation it looked in: a new generation is a new memtable
@@ -1017,8 +1016,8 @@ pub(super) struct FormsState {
     /// a key the log says was created at a number below it is in the
     /// snapshot already, not a key to file.
     pub(super) snap_entries: std::cell::Cell<usize>,
-    /// The builder ahead of the reader, while one is running
-    /// or has forms still to install. The writer's handle alone has one.
+    /// The builder ahead of the reader, while one is running or has forms
+    /// still to install. The writer's handle alone has one.
     pub(super) ahead: std::cell::RefCell<Option<Ahead>>,
     /// The memtables of the state this handle's log position and
     /// snapshot are of (`log_gen`), by identity: what a state published

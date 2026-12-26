@@ -560,15 +560,14 @@ impl Reader {
             >= blocks
     }
 
-    /// The builder started over the state as of the last
-    /// commit, by the writer's own handle at its first scan on the block
-    /// path over a state: a reader handle of its own, pinned to this
-    /// generation under the commit's watermark, the write log's length at
-    /// the commit as the first write its forms lack. Once, per state: an
-    /// installed form is kept current by the settle of every write after,
-    /// so a second builder over the same state has nothing to add, and
-    /// one that ran anyway cost the scans beside it a quarter at three
-    /// million keys.
+    /// The builder started over the state as of the last commit, by the
+    /// writer's own handle at its first scan on the block path over a state:
+    /// a reader handle of its own, pinned to this generation under the
+    /// commit's watermark, the write log's length at the commit as the first
+    /// write its forms lack. Once, per state: an installed form is kept
+    /// current by the settle of every write after, so a second builder over
+    /// the same state has nothing to add, and one that ran anyway cost the
+    /// scans beside it a quarter at three million keys.
     pub(super) fn start_ahead(&self) {
         if self.slot.is_some() {
             return;
@@ -789,9 +788,9 @@ impl Reader {
         self.builder_joined(h).err()
     }
 
-    /// The builder waited for, its forms kept for the next
-    /// scan to install. What `settle` does, for a test or an experiment
-    /// that wants the cache as the builder leaves it.
+    /// The builder waited for, its forms kept for the next scan to install.
+    /// What `settle` does, for a test or an experiment that wants the cache
+    /// as the builder leaves it.
     pub(super) fn join_ahead(&self) {
         if let Some(a) = self.fs().ahead.borrow_mut().as_mut() {
             if let Some(h) = a.handle.take() {

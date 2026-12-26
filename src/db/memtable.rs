@@ -1380,15 +1380,14 @@ pub(super) struct MemTable {
     /// word points at with `SLIM_FAT`.
     pub(super) slim_entries: bool,
     pub(super) slim: Slab<u64>,
-    /// With `refs`, the second staging arena: a value stays a copy until
-    /// the writer's buffer has carried its record to the file, which is a
-    /// piece of a megabyte at a time, so the chunks of several commits
-    /// wait in an arena together. The writer fills one arena to about a
-    /// piece and turns to the other; an arena is reset -- its pages
-    /// reused -- once no head names a chunk in it and every reader pinned
-    /// before its last chunk was converted has gone, as an index is
-    /// retired. A head says which arena with
-    /// `REF_ARENA2`.
+    /// With `refs`, the second staging arena: a value stays a copy until the
+    /// writer's buffer has carried its record to the file, which is a piece
+    /// of a megabyte at a time, so the chunks of several commits wait in an
+    /// arena together. The writer fills one arena to about a piece and turns
+    /// to the other; an arena is reset -- its pages reused -- once no head
+    /// names a chunk in it and every reader pinned before its last chunk was
+    /// converted has gone, as an index is retired. A head says which arena
+    /// with `REF_ARENA2`.
     pub(super) vals2: ByteArena,
     pub(super) keys: ByteArena,
     pub(super) vals: ByteArena,
