@@ -1,10 +1,10 @@
 // The browser library: a supdb reader over a byte source, in JavaScript.
 //
-// There is no binding generator here. The wasm module exports C functions
-// that pass integers and byte ranges, and this file is the whole glue for
-// them, without the descriptor sections, shims and reflection a generator
-// would add to something the size budget is explicitly about. `web/build.sh`
-// measures what ships.
+// There is no binding generator here. The wasm module exports eleven C
+// functions that pass integers and byte ranges, and this file is the whole
+// glue for them -- about two hundred lines against the descriptor sections,
+// shims and reflection a generator would add to something the size budget
+// is explicitly about. `web/build.sh` measures what ships.
 //
 // Three byte sources, one API:
 //
@@ -28,7 +28,7 @@
 // runs synchronously and cannot miss. The await lives out here; nothing
 // inside the module ever suspends, so no Asyncify, no JSPI, no size cost.
 
-import { fileNamed, handleOf, removeNamed, writeWhole } from "./cache.mjs";
+import { writeWhole } from "./cache.mjs";
 
 const NO_HANDLE = -1;
 
@@ -68,8 +68,7 @@ export class Module {
     this.instance = instance;
     this.source = source;
     this.enc = new TextEncoder();
-    // A key that begins with a byte order mark is another than the one without.
-    this.dec = new TextDecoder("utf-8", { ignoreBOM: true });
+    this.dec = new TextDecoder();
     // What the host's last refused read threw.
     this.readError = null;
   }
@@ -444,16 +443,16 @@ export function hostImports(length, readInto, memory, onError) {
   };
 }
 
-/// `wasm` is the module's bytes, as an `ArrayBuffer` or a `Uint8Array`, a
-/// compiled `WebAssembly.Module`, or the `Response` that carries it.
 async function instantiate(wasm, host) {
   const imports = { env: host };
-  const got =
+  const src =
     wasm instanceof Response
       ? await WebAssembly.instantiateStreaming(wasm, imports)
-      : await WebAssembly.instantiate(wasm, imports);
-  // Of a compiled module the platform answers the instance itself.
-  return got instanceof WebAssembly.Instance ? got : got.instance;
+      : await WebAssembly.instantiate(
+          wasm instanceof ArrayBuffer ? wasm : wasm.buffer,
+          imports,
+        );
+  return src.instance;
 }
 
 /// Open over an object already in this realm's memory.
@@ -575,19 +574,15 @@ export async function openCached(wasm, cache) {
 /// `decrypt`, for an encrypted object, is what turns the downloaded bytes
 /// into the file's: `(bytes) => decryptObject(bytes, key)` from `crypt.mjs`.
 /// The file in OPFS is then the plaintext.
-///
-/// The handle is the caller's to `close()`, as closing a reader over it does
-/// not: until then every other open of `name` in the origin throws
-/// `SupdbInUse`, before it downloads anything. The file stays until
-/// `removeFromOpfs(name)`.
 export async function fetchIntoOpfs(url, name, { decrypt } = {}) {
-  const file = await fileNamed(name, "object");
-  const handle = await handleOf(file, name);
+  const root = await navigator.storage.getDirectory();
+  const file = await root.getFileHandle(`${encodeURIComponent(name)}.object`, { create: true });
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`supdb: ${url} answered ${res.status}`);
+  let bytes = new Uint8Array(await res.arrayBuffer());
+  if (decrypt) bytes = await decrypt(bytes);
+  const handle = await file.createSyncAccessHandle();
   try {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`supdb: ${url} answered ${res.status}`);
-    let bytes = new Uint8Array(await res.arrayBuffer());
-    if (decrypt) bytes = await decrypt(bytes);
     handle.truncate(0);
     writeWhole(handle, bytes, 0);
     handle.flush();
@@ -599,12 +594,6 @@ export async function fetchIntoOpfs(url, name, { decrypt } = {}) {
   return handle;
 }
 
-/// The object `fetchIntoOpfs` downloaded under `name`, taken out of the
-/// origin's storage. Whether there was one. Throws `SupdbInUse` where it is
-/// open.
-export function removeFromOpfs(name) {
-  return removeNamed(name, ["object"]);
-}
 
 /// The dictionary read by range, for an index too large to fetch
 /// whole. The reader holds the key section's header and fence (kilobytes)

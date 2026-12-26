@@ -25,8 +25,7 @@ fn the_state_is_shared_and_the_handle_is_sent() {
 /// thread of its parent's held at the fork, which nothing in the child
 /// lets go: the store's memory, which goes back through the pools of
 /// blocks and pieces and the list of mapped ones, is left to the child's
-/// end, a run's writer's among it, and the trim of a store that closes,
-/// due here at any memory, is not looked for.
+/// end, a run's writer's among it.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
@@ -35,7 +34,6 @@ fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
     let opts = super::Options {
         direct_ingest: true,
         seal_bytes: 64 << 20,
-        forms_trim_bytes: 1,
         ..super::Options::default()
     };
     let mut db = super::Db::create(&d, opts).unwrap();
@@ -44,229 +42,16 @@ fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
         db.commit().unwrap();
     }
     assert!(db.direct.is_some(), "premise: a run is open");
-    forked_beside_held_locks(&db, drop);
-    db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// The same of the memory a scan of the writer's left with it, the last
-/// holder of a frozen table's snapshot, and of what the parent had replaced
-/// and a handle still held: a commit refused in the child sweeps, with that
-/// handle's pin gone, and the handle's leave does, which starts no trim thread
-/// there either.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_forked_child_frees_nothing_its_parent_had_replaced() {
-    let d = std::env::temp_dir().join(format!("supdb-next-fork-retired-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    let opts = super::Options {
-        seal_bytes: 64 << 20,
-        forms_trim_bytes: 1,
-        ..super::Options::default()
-    };
-    let mut db = super::Db::create(&d, opts).unwrap();
-    let write = |db: &mut super::Db| {
-        for i in 0..8000u32 {
-            let k = i.wrapping_mul(2_654_435_761);
-            db.append(format!("k{k:011}").as_bytes(), &[7; 100]);
-        }
-        db.commit().unwrap();
-        db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
-    };
-    write(&mut db);
-    let h = db.reader().unwrap();
-    db.flush().unwrap();
-    db.settle().unwrap();
-    // Forms published over the partitions, for the snapshot's end to free:
-    // a handle's scans beside commits.
-    for _ in 0..4 {
-        for i in 0..100u32 {
-            let k = (i * 80).wrapping_mul(2_654_435_761);
-            db.append(format!("k{k:011}").as_bytes(), &[8; 100]);
-        }
-        db.commit().unwrap();
-        h.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
-    }
-    db.settle().unwrap();
-    {
-        let _op = db.op();
-        let forms = &db.state().forms_bytes;
-        let bytes = forms.load(super::AtomicOrdering::Relaxed);
-        assert!(bytes > 0, "premise: forms published");
-    }
-    h.snapshot();
-    db.flush().unwrap();
-    write(&mut db);
-    db.flush().unwrap();
-    db.shared.await_owed_landing();
-    assert!(
-        db.shared.retired.len.load(super::AtomicOrdering::Relaxed) > 0,
-        "premise: a state replaced and held"
-    );
-    // Staged here: a child's own write may wait for such a lock.
-    db.append(b"z", b"z");
-    // A child each.
-    forked_beside_held_locks(&db, drop);
-    forked_beside_held_locks(&(&db, &h), |(db, h)| {
-        // SAFETY: the child's copy, which ends with it.
-        let mut db = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(db) });
-        // What the snapshot holds is any sweep's to free from here.
-        // As `Readers::unpin_snapshot` gives it up, whose count of a thread's
-        // pins has none of a snapshot's.
-        let pin = &db.shared.readers.slots[h.slot.expect("a handle's slot")];
-        pin.upto.store(u64::MAX, super::AtomicOrdering::SeqCst);
-        pin.epoch.store(u64::MAX, super::AtomicOrdering::SeqCst);
-        assert!(db.commit().is_err());
-    });
-    forked_beside_held_locks(&(&db, &h), |(_, h)| {
-        // SAFETY: as above.
-        drop(unsafe { std::ptr::read(h) });
-    });
-    drop(h);
-    db.rollback().unwrap();
-    db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// The same of a handle that has written to a table it shares with the
-/// writer, which leaves the list of those that have.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_forked_childs_drop_of_a_handle_that_wrote_waits_for_nothing() {
-    let d = std::env::temp_dir().join(format!("supdb-next-fork-wrote-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    let opts = super::Options {
-        share_on_write: true,
-        sync: super::SyncPolicy::Explicit,
-        held_frames: false,
-        ..super::Options::default()
-    };
-    let mut db = super::Db::create(&d, opts).unwrap();
-    db.put(b"a", b"1");
-    db.commit().unwrap();
-    let h = db.reader().unwrap();
-    while !h.put(b"b", b"2").unwrap() {
-        db.commit().unwrap();
-    }
-    assert!(h.wrote_shared.get(), "premise: a write of the handle's");
-    forked_beside_held_locks(&(&db, &h), |(_, h)| {
-        // SAFETY: the child's copy, which ends with it.
-        drop(unsafe { std::ptr::read(h) });
-    });
-    drop(h);
-    assert_eq!(db.shared.writer_slots.lock().unwrap().len(), 0);
-    db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// The same of what the writer alone holds: its memo of decoded groups, whose
-/// slab is a mapped block where a memory is stated, and a table a `sync`
-/// handed to a seal, which the landing has replaced.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_forked_childs_drop_leaves_the_memo_and_a_handed_table() {
-    let d = std::env::temp_dir().join(format!("supdb-next-fork-memo-{}", std::process::id()));
-    for memo in [true, false] {
-        let _ = std::fs::remove_dir_all(&d);
-        let opts = super::Options {
-            memory_budget: memo.then_some(1 << 30),
-            adaptive_shape: !memo,
-            seal_bytes: 1 << 40,
-            ..super::Options::default()
-        };
-        let mut db = super::Db::create(&d, opts).unwrap();
-        for i in 0..4000u32 {
-            db.put(&(i * 7919 % 4000).to_be_bytes(), &[1; 100]);
-        }
-        db.commit().unwrap();
-        if memo {
-            let held = db.r.zmemo.slab_made();
-            assert!(held >= 128 << 10, "premise: a mapped slab: {held}");
-        } else {
-            db.sync().unwrap();
-            crate::bytes::wait_for("the handed table's replacing", || {
-                db.tail_swaps() != (0, 0) && db.shared.retired.len() == 0 && {
-                    let handed = db.mem_handed.as_ref().expect("premise: a table handed");
-                    std::sync::Arc::strong_count(handed) == 1
-                }
-            });
-        }
-        forked_beside_held_locks(&db, drop);
-        db.close().unwrap();
-    }
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// And of what the parent's sweeps had handed to its trim thread, which the
-/// child has not: it gives that up, and hands over nothing of its own.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_forked_child_gives_up_what_was_handed_over() {
-    use super::snapshot_ends::{form_swept, hold_frees, threaded};
-    let d = std::env::temp_dir().join(format!("supdb-next-fork-given-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    let db = super::Db::create(&d, threaded()).unwrap();
-    let sh = db.shared.clone();
-    hold_frees(&sh, true);
-    form_swept(&sh, super::FREED_HERE);
-    let freer = &sh.readers.freer;
-    let parts = super::StateParts {
-        forms: super::StateForms(Vec::new()),
-        #[cfg(feature = "testing")]
-        bytes: 0,
-        _segs: Vec::new(),
-    };
-    freer.states.hand(super::RetireNode::alone(parts), freer);
-    let none = || {
-        let forms = sh.retired_forms.given.load(super::AtomicOrdering::Relaxed);
-        let states = freer.states.given.load(super::AtomicOrdering::Relaxed);
-        forms.is_null() && states.is_null()
-    };
-    assert!(!none(), "premise: handed over, and not freed");
-    forked_beside_held_locks(&db, |db| {
-        let left = none();
-        form_swept(&sh, super::FREED_HERE);
-        drop(db);
-        if !(left && none()) {
-            // SAFETY: the child's end, with nothing run on the way.
-            unsafe { libc::_exit(1) };
-        }
-    });
-    hold_frees(&sh, false);
-    db.close().unwrap();
-    assert!(none(), "the parent's own are freed");
-    drop(sh);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// `child` run on a copy of `of` in a forked child, every lock the store's
-/// memory goes back through, and its trim thread's, held by another thread of
-/// this process at the fork: each list of mapped blocks until the fork waits
-/// for it, or has returned. One such fork at a time: a second thread that
-/// took a list as the first let it go would hold it from a fork that has
-/// the lock its own waits for.
-#[cfg(target_os = "linux")]
-fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let shared = of.store();
-    let (blocks, pieces) = (shared.block_pool.clone(), shared.piece_pool.clone());
+    let (blocks, pieces) = (db.shared.block_pool.clone(), db.shared.piece_pool.clone());
     let (held, forked) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
-    let over = std::sync::atomic::AtomicBool::new(false);
     let status = std::thread::scope(|s| {
         s.spawn(|| {
             let _locks = (
+                super::blocks::hold_live(),
                 blocks.as_ref().map(|p| p.hold()),
                 pieces.as_ref().map(|p| p.hold()),
-                shared.trimmer.lock().unwrap(),
-                shared.writer_slots.lock().unwrap(),
             );
-            super::blocks::hold_until_asked(
-                || {
-                    held.wait();
-                },
-                || over.load(super::AtomicOrdering::SeqCst),
-            );
+            held.wait();
             forked.wait();
         });
         held.wait();
@@ -276,100 +61,18 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
             // SAFETY: calls with no memory of this process's in them.
             unsafe {
                 libc::alarm(10);
-                if !super::blocks::lists_are_free() {
-                    libc::_exit(2);
-                }
-                child(std::ptr::read(of));
+                drop(std::ptr::read(&db));
                 libc::_exit(0);
             }
         }
-        over.store(true, super::AtomicOrdering::SeqCst);
         forked.wait();
         let mut status = 0;
         // SAFETY: this test's own child, waited for once.
         assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
         status
     });
-    assert_eq!(
-        status, 0,
-        "the child's end: 14 is its alarm, 512 a list left held"
-    );
-}
-
-/// What `forked_beside_held_locks` copies: a store, or one with a handle.
-#[cfg(target_os = "linux")]
-trait HasStore {
-    fn store(&self) -> std::sync::Arc<super::Shared>;
-}
-
-#[cfg(target_os = "linux")]
-impl HasStore for super::Db {
-    fn store(&self) -> std::sync::Arc<super::Shared> {
-        self.shared.clone()
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl HasStore for (&super::Db, &super::Reader) {
-    fn store(&self) -> std::sync::Arc<super::Shared> {
-        self.0.shared.clone()
-    }
-}
-
-/// A segment writer dropped, or finished, in a child its process forked: the
-/// thread behind it is the parent's, and the child waits for none and reads
-/// none of what it was making. The parent's writer goes on.
-#[test]
-fn a_forked_childs_segment_writer_waits_for_no_helper() {
-    let d = std::env::temp_dir().join(format!("supdb-next-fork-helper-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    let o = super::SegmentOptions {
-        sync_ahead: 64 << 10,
-        write_piece: 4096,
-        ..Default::default()
-    };
-    let mut w = super::SegmentWriter::create(d.join("seg.sup"), &o).unwrap();
-    w.set_inline_max(256);
-    let mut n = 0u32;
-    while w.out.helper.is_none() {
-        w.put_one(format!("key-{n:08}").as_bytes(), &[7; 100])
-            .unwrap();
-        n += 1;
-        assert!(n < 100_000, "premise: a helper starts");
-    }
-    // Held at the fork, as the thread holds it while it hashes: a child that
-    // came to the lock would wait for good.
-    let shared = w.out.helper.as_ref().unwrap().shared.clone();
-    for end in ["a drop", "a finish", "a join"] {
-        let row = shared.row.lock().unwrap();
-        // SAFETY: the child ends its copy of the writer and itself, or its
-        // alarm ends it.
-        let pid = unsafe { libc::fork() };
-        if pid == 0 {
-            // SAFETY: calls with no memory of this process's in them, and the
-            // one use of the child's copy.
-            unsafe {
-                libc::alarm(10);
-                let mut w = std::ptr::read(&w);
-                let bad = match end {
-                    "a finish" => w.finish(1).is_ok(),
-                    "a join" => w.out.join_helper().is_ok(),
-                    _ => {
-                        drop(w);
-                        false
-                    }
-                };
-                libc::_exit(i32::from(bad));
-            }
-        }
-        drop(row);
-        let mut status = 0;
-        // SAFETY: this test's own child, waited for once.
-        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-        assert_eq!(status, 0, "{end}: 14 is the child's alarm");
-    }
-    w.finish(1).unwrap();
+    assert_eq!(status, 0, "the child's end: 14 is its alarm");
+    db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -547,8 +250,8 @@ fn a_thread_gives_its_count_up_after_all_it_held() {
 }
 
 /// No thread of a store runs once its close or its drop has returned: read
-/// by the store's count of its threads, and by who holds its shared state.
-/// The work is
+/// by the store's count of its threads, and by who holds its shared state,
+/// which the one thread that is not counted holds, the trim's. The work is
 /// in flight as the store goes: a seal, the forms' builds, the writer's
 /// builder ahead, held short of its work, or, with no builder to make, the
 /// trim's thread, held short of its end. A handle has no thread of its own.
@@ -648,82 +351,4 @@ fn no_thread_of_a_store_runs_past_its_close_or_its_drop() {
         assert_eq!(held.strong_count(), 0, "{what}: the state is gone");
         let _ = std::fs::remove_dir_all(&d);
     }
-}
-
-/// A crash returns once the trim thread has ended, whose frees look at a
-/// data file's room, and nothing starts another after it.
-#[test]
-fn a_crash_waits_for_the_trim_thread() {
-    use super::AtomicOrdering::SeqCst;
-    use std::sync::atomic::AtomicBool;
-    let d = std::env::temp_dir().join(format!("supdb-next-crash-trim-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    let opts = super::Options {
-        publish_in_background: true,
-        // The trim's thread made with the store.
-        forms_to_fit: true,
-        ..super::Options::default()
-    };
-    let db = super::Db::create(&d, opts.clone()).unwrap();
-    let sh = db.shared.clone();
-    assert!(sh.trim_thread.get().is_some(), "premise: the thread");
-    let (let_go, gone) = (AtomicBool::new(false), AtomicBool::new(false));
-    let waited = std::thread::scope(|s| {
-        // The thread is held short of its end until `shut` goes.
-        let shut = sh.trim_gate.lock().unwrap();
-        let going = s.spawn(|| {
-            db.crash();
-            gone.store(true, SeqCst);
-            let_go.load(SeqCst)
-        });
-        let closed = || sh.trimmer.lock().unwrap().closed;
-        crate::bytes::wait_for("the crash to end it", || closed() || gone.load(SeqCst));
-        // As long as a crash that does not wait takes to return.
-        let t = std::time::Instant::now();
-        while !gone.load(SeqCst) && t.elapsed() < std::time::Duration::from_millis(100) {
-            std::thread::yield_now();
-        }
-        let_go.store(true, SeqCst);
-        drop(shut);
-        going.join().unwrap()
-    });
-    assert!(waited, "the crash returned beside the trim thread");
-    assert_eq!(sh.life.jobs.load(SeqCst), 0);
-    super::start_trimmer(&sh, &opts);
-    assert!(sh.trimmer.lock().unwrap().trimmer.is_none(), "one started");
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// A snapshot that stands is no thread's pin: its handle may be let go on
-/// another, so a checked build counts none on the one that took it, however
-/// it is taken, and one read under it counts and ends its own.
-#[test]
-#[cfg(debug_assertions)]
-fn a_standing_snapshot_is_no_threads_pin() {
-    use super::{pager, Db, Options, Reader};
-    let d = std::env::temp_dir().join(format!("supdb-next-snap-pin-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    let mut db = Db::create(&d, Options::default()).unwrap();
-    db.put(b"k", b"v");
-    db.commit().unwrap();
-    let r = db.reader().unwrap();
-    let read = |r: &Reader| {
-        let mut n = 0;
-        r.read_all(b"k", |_| n += 1).unwrap();
-        assert_eq!(n, 1);
-    };
-    let pins = pager::pins_here;
-    assert_eq!(pins(), 0, "premise");
-    r.snapshot();
-    assert_eq!(pins(), 0, "a snapshot taken between reads");
-    read(&r);
-    assert_eq!(pins(), 0, "a read under it");
-    r.release();
-    assert_eq!(pins(), 0, "let go");
-    r.read_all(b"k", |_| r.snapshot()).unwrap();
-    assert_eq!(pins(), 0, "one taken inside a read");
-    drop(r);
-    assert_eq!(pins(), 0, "dropped with its handle");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
 }

@@ -278,7 +278,7 @@ fn a_block_used_before_is_given_no_pages() {
     assert_eq!(take(2 * STREAM_STEP), again, "in the block it went back to");
     a.rewind(writing(), 10);
     assert_eq!(take(block), (block + 10, 2 * block), "come to again");
-    assert_eq!(a.recycle_below(writing(), block, &rd, 0), 1);
+    assert_eq!(a.recycle_below(writing(), block, &rd), 1);
     assert_eq!(take(block), (2 * block + 10, 3 * block), "recycled");
     let fresh = (3 * block + 10, 3 * block + STREAM_STEP);
     assert_eq!(take(block), fresh, "no memory left to take");

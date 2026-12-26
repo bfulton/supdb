@@ -178,8 +178,6 @@ fn a_three_frozen_life(name: &str) {
     }
     db.commit().unwrap();
     db.flush().unwrap();
-    // A flush may answer with its table still in the frozen list.
-    db.settle().unwrap();
     db.hold_seal_landing(true);
     let mut x = 0x9E37_79B9_7F4A_7C15u64;
     for round in 1..=4u64 {
@@ -405,8 +403,6 @@ fn a_stride_life(name: &str) {
         scan_block_cache: false,
         seal_bytes: 1 << 20,
         partition_bytes: Some(256 << 10),
-        // Room for them, whatever the machine has free.
-        memory_budget: Some(common::ROOM),
         // Its stride files by their names, as `a_zpages_life`'s.
         ..common::files(common::machine_options())
     };

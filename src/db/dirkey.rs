@@ -304,7 +304,7 @@ mod sha512 {
 
 #[cfg(target_os = "linux")]
 mod sys {
-    //! The kernel's interface, as `linux/fscrypt.h` has it. Five requests
+    //! The kernel's interface, as `linux/fscrypt.h` has it. Four requests
     //! on a descriptor of the directory, each a fixed struct.
     use super::{DirKey, DirState};
     use std::io::{Error, Result};
@@ -595,35 +595,14 @@ mod sys {
                  with their `encrypt` feature on)"
             }
             Some(libc::ENOTEMPTY) => ": a directory is given a key while it is empty",
-            Some(libc::EEXIST) => {
-                ": the directory is encrypted under another key or another policy"
-            }
+            Some(libc::EEXIST) => ": the directory is encrypted under another policy",
             _ => "",
         };
         format!("{doing}: {e}{hint}")
     }
 
-    /// The answer to a step the kernel would not make for the store at
-    /// `at`: a refusal where it says that the directory or its filesystem is
-    /// not one it encrypts, and any other error as the system gave it, its
-    /// code with it. A limit of the user's keys or a device's failure is no
-    /// combination of options that another choice would cure.
-    pub(super) fn not_made(e: Error, at: &Path, doing: &str) -> Error {
-        let said = why(&e, doing);
-        match e.raw_os_error() {
-            Some(libc::EOPNOTSUPP | libc::ENOTTY | libc::ENOTEMPTY | libc::EEXIST) => {
-                super::refused(at, &said)
-            }
-            _ => super::super::vault::context(
-                e,
-                &format!("supdb: the store at {}: {doing}", at.display()),
-            ),
-        }
-    }
-
     pub fn state(dir: &Path) -> crate::Result<DirState> {
-        let d =
-            std::fs::File::open(dir).map_err(|e| super::super::vault::said(e, "opening", dir))?;
+        let d = std::fs::File::open(dir)?;
         Ok(match policy(&d, dir)? {
             None => DirState::Plain,
             // A policy of the first version names its key another way and
@@ -636,8 +615,8 @@ mod sys {
     }
 
     pub fn protect(dir: &Path, key: &DirKey) -> crate::Result<()> {
-        let d =
-            std::fs::File::open(dir).map_err(|e| super::super::vault::said(e, "opening", dir))?;
+        let d = std::fs::File::open(dir)?;
+        let refuse = |e: Error, doing: &str| super::refused(dir, &why(&e, doing));
         let want = ours(super::identifier(key));
         let has = policy(&d, dir)?;
         // Told before the key is handed over: one that is not the
@@ -645,10 +624,10 @@ mod sys {
         if has.is_some_and(|has| has != want) {
             return Err(crate::Error::from(super::wrong_key(
                 dir,
-                "the directory was not encrypted: it is encrypted under another key or another policy",
+                "the directory was not encrypted: it is encrypted under another policy",
             )));
         }
-        add(&d, key).map_err(|e| not_made(e, dir, "the kernel did not take the key"))?;
+        add(&d, key).map_err(|e| refuse(e, "the kernel did not take the key"))?;
         if has.is_some() {
             return Ok(());
         }
@@ -657,33 +636,26 @@ mod sys {
         // under every store of the user's that is open under it.
         let mut arg = want;
         ask(&d, SET_POLICY, &mut arg)
-            .map_err(|e| not_made(e, dir, "the directory was not encrypted").into())
+            .map_err(|e| crate::Error::from(refuse(e, "the directory was not encrypted")))
     }
 
-    /// The directory at `dir`, open, where it is encrypted under `key`, or
-    /// the refusal: a key that is not the directory's is never handed over,
-    /// nor given up.
-    fn under(dir: &Path, key: &DirKey) -> crate::Result<std::fs::File> {
-        let d =
-            std::fs::File::open(dir).map_err(|e| super::super::vault::said(e, "opening", dir))?;
+    pub fn unlock(dir: &Path, key: &DirKey) -> crate::Result<()> {
+        let d = std::fs::File::open(dir)?;
         let Some(has) = policy(&d, dir)? else {
             return Err(crate::Error::from(super::wrong_key(
                 dir,
                 "a key was given, and the directory is not encrypted",
             )));
         };
+        // As `protect`: a wrong key is never handed over.
         if has != ours(super::identifier(key)) {
             return Err(crate::Error::from(super::wrong_key(
                 dir,
                 "the directory is encrypted under another key or another policy",
             )));
         }
-        Ok(d)
-    }
-
-    pub fn unlock(dir: &Path, key: &DirKey) -> crate::Result<()> {
-        let d = under(dir, key)?;
-        add(&d, key).map_err(|e| not_made(e, dir, "the kernel did not take the key"))?;
+        add(&d, key)
+            .map_err(|e| super::refused(dir, &why(&e, "the kernel did not take the key")))?;
         Ok(())
     }
 
@@ -719,8 +691,6 @@ mod sys {
     }
 
     pub fn lock(dir: &Path, key: &DirKey) -> crate::Result<bool> {
-        // Closed before the key is given up (`filesystem_root`).
-        drop(under(dir, key)?);
         let d = filesystem_root(dir)?;
         // Handed over first: of a key only another user has handed over,
         // the kernel answers that this one holds none, as it does of a key
@@ -754,8 +724,7 @@ mod sys {
 }
 
 /// What the kernel says of the directory at `dir`.
-pub fn state(dir: impl AsRef<Path>) -> crate::Result<DirState> {
-    let dir = dir.as_ref();
+pub fn state(dir: &Path) -> crate::Result<DirState> {
     sys::state(dir)
 }
 
@@ -770,18 +739,13 @@ pub fn state(dir: impl AsRef<Path>) -> crate::Result<DirState> {
 /// it keeps as a failure until it is opened again. Or another user handed
 /// the same key over, and the kernel holds it for them.
 ///
-/// A key the directory is not under is refused
-/// (`crate::ErrorKind::WrongKey`), as is any key for a directory in the
-/// clear, and nothing is given up.
-///
 /// The key is held from the first `Db::create` or `Db::open` that hands it
 /// over until this call. A store does not give it up at its close, nor a
 /// `create` or an `open` that is refused after handing it over: the kernel
 /// keeps no count of who asked, so the key would go from under every other
 /// store of the user's that is open under it. The caller knows when the
 /// last has closed.
-pub fn lock(dir: impl AsRef<Path>, key: &DirKey) -> crate::Result<bool> {
-    let dir = dir.as_ref();
+pub fn lock(dir: &Path, key: &DirKey) -> crate::Result<bool> {
     sys::lock(dir, key)
 }
 
@@ -849,41 +813,6 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::Unsupported);
         let e = sys::no_policy(Error::from_raw_os_error(libc::EIO), at).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(libc::EIO));
-    }
-
-    /// A limit or a device's error met on the way to an encrypted directory
-    /// keeps its kind and its code; what says that the filesystem or the
-    /// directory is not one to encrypt is a refusal.
-    #[test]
-    fn the_systems_own_error_is_no_refusal() {
-        let at = Path::new("/a/store");
-        let made = |code| sys::not_made(Error::from_raw_os_error(code), at, "not taken");
-        for code in [
-            libc::EDQUOT,
-            libc::ENOMEM,
-            libc::EACCES,
-            libc::EROFS,
-            libc::EIO,
-        ] {
-            let e = crate::Error::from(made(code));
-            assert_eq!(e.raw_os_error(), Some(code), "{e}");
-            assert_eq!(e.kind(), crate::ErrorKind::Io, "{e}");
-            let words = e.to_string();
-            assert!(
-                words.contains("/a/store") && words.contains("not taken"),
-                "{words}"
-            );
-        }
-        for code in [
-            libc::EOPNOTSUPP,
-            libc::ENOTTY,
-            libc::ENOTEMPTY,
-            libc::EEXIST,
-        ] {
-            let e = crate::Error::from(made(code));
-            assert_eq!(e.kind(), crate::ErrorKind::Unsupported, "{e}");
-            assert!(e.to_string().contains("/a/store"), "{e}");
-        }
     }
 
     /// The identifier of a key, as another implementation of HKDF derives

@@ -50,7 +50,7 @@ fn the_child_writes_a_store_of_long_names() {
     let Some(dir) = std::env::var_os(CHILD) else {
         return;
     };
-    let mut db = Db::create(PathBuf::from(dir), options()).unwrap();
+    let mut db = Db::create(&PathBuf::from(dir), options()).unwrap();
     for j in 0..KEYS {
         db.put(&key(j * 7 % KEYS), b"v");
         if j % 500 == 499 {
