@@ -1117,7 +1117,7 @@ fn a_table_a_pin_holds_is_out_of_the_tables_room() {
         (counted, named.expect("the premise: a caller holds").0)
     };
     let room = pool.2.as_ref().unwrap();
-    let most = |held: u64| (LIMIT - zselect::TABLES_KEPT_OUT - (200 << 20) - held) / 3;
+    let most = |held: u64| (LIMIT - (200 << 20) - held) / 3;
     let fill = |db: &mut Db| {
         for k in 0..2000u32 {
             db.put(&k.to_be_bytes(), &[7u8; 512]);

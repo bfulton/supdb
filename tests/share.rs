@@ -1860,9 +1860,7 @@ fn the_table_installed_for_the_handles_fits_a_room_under_its_cap() {
         let what = format!("whole-room-{limit}-{len}");
         let inject = std::sync::Arc::new(supdb::ZInject::new());
         inject.set_room(limit * mb, 4 * mb, 4 * mb);
-        // Of the limit an eighth is left out, and of the rest what the others
-        // hold.
-        let top = (limit * mb - limit * mb / 8).saturating_sub(8 * mb) / 3;
+        let top = (limit - 8) * mb / 3;
         let o = Options {
             seal_bytes: 256 << 20,
             seal_max_pct: 0,

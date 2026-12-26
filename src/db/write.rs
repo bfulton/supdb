@@ -308,41 +308,6 @@ impl Db {
         }
     }
 
-    /// The partitions the slot taken names held to tiling the key space, as
-    /// every publish leaves them (`Maint::partitions_tile`): a read goes by
-    /// their fences to the one that holds its key, so a set that leaves a
-    /// key to none or to two answers wrong and raises nothing. Asked of the
-    /// names, whose fences are the segments' (`Seg::open`), in hex, which
-    /// orders as the bytes it stands for. In the clear a fence changed in the
-    /// slot alone is a name the directory lacks, which `open_refusals` finds;
-    /// under a cipher a slot is sealed under the store's key.
-    #[inline(never)]
-    pub(super) fn fences_refusal(slot: &str, names: &[String]) -> Result<()> {
-        let mut parts: Vec<(&str, Option<&str>)> = names
-            .iter()
-            .filter_map(|n| fenced_fields(n))
-            .filter(|f| f.0 == NAME_PAR)
-            .map(|(_, _, _, lo, hi)| (lo, hi))
-            .collect();
-        if parts.is_empty() {
-            return Ok(());
-        }
-        // As the slot has them, but for a slot made by hand.
-        parts.sort_unstable();
-        // Where the next begins: nowhere past the last.
-        let mut next = Some("");
-        let tiles = parts.iter().all(|&(lo, hi)| {
-            std::mem::replace(&mut next, hi) == Some(lo) && hi.is_none_or(|h| h > lo)
-        });
-        if tiles && next.is_none() {
-            return Ok(());
-        }
-        Err(err(&format!(
-            "refused: the manifest slot {slot} names partitions that leave a key to none or to \
-             two; nothing was removed"
-        )))
-    }
-
     /// The slot taken held to the log file it needs (`Manifest::needs_log`):
     /// a log file retires only behind a slot known durable that covers it,
     /// and that slot needs a later one, so where the file is gone a newer
@@ -4086,7 +4051,7 @@ impl Db {
         };
         let dir = self.dir.clone();
         let tmp = d.tmp;
-        let mut w = d.w;
+        let w = d.w;
         let inline_readable = self.draining && self.opts.close_readable_inline() && synced && w.3;
         // The records' sync a drain makes on this thread (below), through
         // the run's own open of its file, taken at the file's making
@@ -4298,23 +4263,6 @@ impl Db {
         // nothing and writes nothing to the log -- so its landing covers the
         // files a size rotation closed as a seal's does.
         let wals = std::mem::take(&mut self.closed_wals);
-        // The trailer goes into the file this thread syncs meanwhile, and a
-        // sync that finds it there answers for its bytes as well: its first
-        // write waits for that sync, for `trailer_waits` at the most, past
-        // which the two go to the device together. The sync is said to be
-        // over where this call ends, whichever way it does.
-        let mut under_way = None;
-        if presync.is_some() {
-            let (ours, theirs) = sync_under_way();
-            under_way = Some(ours);
-            let (shared, most) = (shared.clone(), self.trailer_waits);
-            w.0.behind = Some(Box::new(move || {
-                if !theirs.over() {
-                    SealCounts::add(&shared.seal_counts.trailers_waited, 1);
-                    theirs.wait(most);
-                }
-            }));
-        }
         let handed = {
             let job = move |readable: &SealReadable| -> Result<Vec<String>> {
                 seal_hold_wait(&shared, SEAL_HOLD_LANDING);
@@ -4352,7 +4300,6 @@ impl Db {
                 } else {
                     f.sync_data()
                 };
-                drop(under_way.take());
                 self.shared.drain_steps.stamp(14);
                 let r = r.and_then(|()| match answers {
                     true => self.drain_run_covered(),
