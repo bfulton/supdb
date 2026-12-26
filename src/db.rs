@@ -770,6 +770,9 @@ mod dropped_forms;
 #[cfg(test)]
 #[path = "db/tests/drain_rounds.rs"]
 mod drain_rounds;
+#[cfg(test)]
+#[path = "db/tests/trailer_waits.rs"]
+mod trailer_waits;
 
 #[cfg(test)]
 #[path = "db/tests/one_file_marks.rs"]

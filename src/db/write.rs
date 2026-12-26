@@ -4086,7 +4086,7 @@ impl Db {
         };
         let dir = self.dir.clone();
         let tmp = d.tmp;
-        let w = d.w;
+        let mut w = d.w;
         let inline_readable = self.draining && self.opts.close_readable_inline() && synced && w.3;
         // The records' sync a drain makes on this thread (below), through
         // the run's own open of its file, taken at the file's making
@@ -4298,6 +4298,22 @@ impl Db {
         // nothing and writes nothing to the log -- so its landing covers the
         // files a size rotation closed as a seal's does.
         let wals = std::mem::take(&mut self.closed_wals);
+        // The trailer goes into the file this thread syncs meanwhile, and a
+        // sync that finds it there writes its bytes as well: its first write
+        // waits for that sync, `trailer_waits` at the most. Nothing is sent:
+        // the wait ends where `under_way` is dropped, whichever way this
+        // call goes.
+        let under_way = presync.is_some().then(|| {
+            let (under_way, over) = std::sync::mpsc::channel::<()>();
+            let (shared, most) = (shared.clone(), self.trailer_waits);
+            w.0.behind = Some(Box::new(move || {
+                if over.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                    SealCounts::add(&shared.seal_counts.trailers_waited, 1);
+                    let _ = over.recv_timeout(most);
+                }
+            }));
+            under_way
+        });
         let handed = {
             let job = move |readable: &SealReadable| -> Result<Vec<String>> {
                 seal_hold_wait(&shared, SEAL_HOLD_LANDING);
@@ -4335,6 +4351,7 @@ impl Db {
                 } else {
                     f.sync_data()
                 };
+                drop(under_way);
                 self.shared.drain_steps.stamp(14);
                 let r = r.and_then(|()| match answers {
                     true => self.drain_run_covered(),
